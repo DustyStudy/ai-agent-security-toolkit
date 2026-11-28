@@ -20,6 +20,7 @@ import socket
 import ssl
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -28,13 +29,24 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agentsec.middleware.cef import format_cef, severity
-from agentsec.sandbox.policy_hook import _is_loopback
+from agentsec.sandbox.policy_hook import _check_headers, _is_loopback, _opener
 
 _LOG = logging.getLogger("agentsec.audit")
 
 FORMATS = ("cef", "json")
 MAX_UDP_BYTES = 8192  # larger datagrams are cut; use TCP or TLS for big records
 _FACILITY = 13 * 8  # "log audit"
+# Answers about this record, not the endpoint: retrying cannot help, and retrying in order
+# would hold every later record behind it. Auth, 404, 429 and 5xx are retried.
+_REJECTS_RECORD = frozenset({400, 413, 422})
+# Past this many rejections in a row the endpoint, not the records, is the likely problem (a
+# wrong index, body format or scheme answers 400 to everything): keep and retry instead of
+# dropping the whole feed, so the backlog metric shows it.
+MAX_CONSECUTIVE_REJECTS = 10
+
+
+class RecordRejected(OSError):
+    """The collector refused this record itself (400, 413, 422); it is dropped, not retried."""
 
 
 def _render(record: dict[str, Any], fmt: str) -> str:
@@ -177,6 +189,7 @@ class HttpSink:
             raise ValueError("put credentials in headers, not in the SIEM URL")
         if format not in FORMATS:
             raise ValueError(f"format must be one of {FORMATS}")
+        _check_headers(headers or {}, "SIEM")
         self.url = url
         self._format = format
         kind = "application/json" if format == "json" else "text/plain; charset=utf-8"
@@ -185,16 +198,21 @@ class HttpSink:
         handlers: list[Any] = [_NoRedirect]
         if ssl_context is not None:
             handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
-        self._opener = urllib.request.build_opener(*handlers)
+        self._opener = _opener(parts.hostname or "", *handlers)
 
     def write(self, record: dict[str, Any]) -> None:
         body = _render(record, self._format).encode("utf-8")
         request = urllib.request.Request(  # noqa: S310 - scheme checked in __init__
             self.url, data=body, headers=self._headers, method="POST"
         )
-        with self._opener.open(request, timeout=self._timeout) as response:
-            if not 200 <= response.status < 300:
-                raise OSError(f"SIEM endpoint answered {response.status}")
+        try:
+            with self._opener.open(request, timeout=self._timeout) as response:
+                if not 200 <= response.status < 300:
+                    raise OSError(f"SIEM endpoint answered {response.status}")
+        except urllib.error.HTTPError as e:
+            if e.code in _REJECTS_RECORD:
+                raise RecordRejected(f"SIEM endpoint rejected the record ({e.code})") from None
+            raise
 
     def last_record(self) -> dict[str, Any] | None:
         return None
@@ -206,7 +224,11 @@ class BackgroundSink:
     ``write`` only queues, so a slow or unreachable SIEM never delays a request. A failed
     delivery is retried after 1, 2, 4 ... up to *max_backoff_s* seconds. Past *max_backlog*
     queued records the oldest are dropped and counted in ``dropped`` (the audit file still has
-    them). The backlog is in memory, so a restart loses it too.
+    them). A record the sink refuses as such (:class:`RecordRejected`) is dropped and counted
+    the same way, so it cannot hold the records behind it, unless more than
+    ``MAX_CONSECUTIVE_REJECTS`` in a row are refused: then the endpoint is taken to be
+    misconfigured and the records are kept and retried like any other failure. The backlog is in memory, so a
+    restart loses it too.
     """
 
     def __init__(
@@ -229,6 +251,7 @@ class BackgroundSink:
         self._last_ok = clock()
         self._closed = False
         self.dropped = 0
+        self._rejected_in_a_row = 0
         self._thread = threading.Thread(target=self._run, name="agentsec-siem", daemon=True)
         self._thread.start()
 
@@ -255,6 +278,31 @@ class BackgroundSink:
                 record = self._pending[0]
             try:
                 self._sink.write(record)
+            except RecordRejected as e:
+                self._rejected_in_a_row += 1
+                if self._rejected_in_a_row > MAX_CONSECUTIVE_REJECTS:
+                    _LOG.error(
+                        "SIEM delivery via %s: %d records in a row rejected (%s); keeping them "
+                        "and retrying, check the endpoint",
+                        type(self._sink).__name__,
+                        self._rejected_in_a_row,
+                        e,
+                    )
+                    if self._closed:
+                        return
+                    self._wait(backoff)
+                    backoff = min(backoff * 2, self._max_backoff)
+                    continue
+                # One bad record must not stop the feed: drop it (the audit file has it).
+                _LOG.warning(
+                    "SIEM delivery via %s dropped record: %s", type(self._sink).__name__, e
+                )
+                with self._cond:
+                    if self._pending and self._pending[0] is record:
+                        self._pending.popleft()
+                        self.dropped += 1
+                    self._cond.notify_all()
+                continue
             except Exception:  # noqa: BLE001 - keep the record, back off and retry
                 _LOG.exception("SIEM delivery via %s failed", type(self._sink).__name__)
                 if self._closed:
@@ -263,6 +311,7 @@ class BackgroundSink:
                 backoff = min(backoff * 2, self._max_backoff)
                 continue
             backoff = 1.0
+            self._rejected_in_a_row = 0
             with self._cond:
                 if self._pending and self._pending[0] is record:
                     self._pending.popleft()
@@ -301,4 +350,4 @@ class BackgroundSink:
         return None
 
 
-__all__ = ["BackgroundSink", "HttpSink", "SyslogSink", "tls_context"]
+__all__ = ["BackgroundSink", "HttpSink", "RecordRejected", "SyslogSink", "tls_context"]

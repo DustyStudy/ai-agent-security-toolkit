@@ -13,13 +13,18 @@ Defences, each with a test:
 * no DTDs, entities or network access in the parser (XXE), and a size cap;
 * encrypted assertions are refused (not supported) rather than half-handled;
 * issuer, audience, recipient, destination, time window and ``InResponseTo`` must all match,
-  the request must be one this gateway started for this browser (a cookie), and an assertion
-  is accepted once (replay).
+  the request must be one this gateway started for this browser (a cookie), and a request
+  and an assertion are each accepted once (replay);
+* request ids carry their own expiry under an HMAC, so starting a sign-in stores nothing and
+  anonymous ``/saml/login`` traffic cannot fill a table and lock everyone out.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
+import re
 import secrets
 import threading
 import time
@@ -33,7 +38,8 @@ from xml.sax.saxutils import escape, quoteattr
 
 MAX_RESPONSE_BYTES = 256 * 1024
 REQUEST_TTL_S = 300.0  # a sign-in must finish within five minutes
-MAX_PENDING = 10_000
+_NONCE, _STAMP, _MAC = 16, 8, 16  # request id bytes: random, expiry (seconds), HMAC-SHA256
+_REQUEST_ID = re.compile(rf"_[0-9a-f]{{{2 * (_NONCE + _STAMP + _MAC)}}}")
 NS = {
     "samlp": "urn:oasis:names:tc:SAML:2.0:protocol",
     "saml": "urn:oasis:names:tc:SAML:2.0:assertion",
@@ -106,19 +112,18 @@ class SamlServiceProvider:
             ),  # fmt: skip
         )
         self._lock = threading.Lock()
-        self._pending: dict[str, float] = {}  # request id -> expiry
+        self._key = secrets.token_bytes(32)  # per process, like the old in-memory table
+        # Both grow only with answers the IdP signed for a request this gateway made.
+        self._used: dict[str, float] = {}  # request id -> its expiry
         self._seen: dict[str, float] = {}  # assertion id -> keep until
 
     # ------------------------------------------------------------------ outbound
     def login_redirect(self) -> tuple[str, str]:
         """``(IdP URL to redirect to, request id for the browser's cookie)``."""
         s, now = self.settings, self._clock()
-        request_id = "_" + secrets.token_hex(16)
-        with self._lock:
-            self._sweep(now)
-            if len(self._pending) >= MAX_PENDING:
-                raise SamlRejected("too many sign-ins in progress")
-            self._pending[request_id] = now + REQUEST_TTL_S
+        # Nothing is stored: the id proves itself (HMAC) and says when it expires.
+        body = secrets.token_bytes(_NONCE) + int(now + REQUEST_TTL_S).to_bytes(_STAMP, "big")
+        request_id = "_" + (body + self._mac(body)).hex()
         issued = datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         xml = (
             f'<samlp:AuthnRequest xmlns:samlp="{NS["samlp"]}" xmlns:saml="{NS["saml"]}"'
@@ -134,8 +139,21 @@ class SamlServiceProvider:
         query = urlencode({"SAMLRequest": base64.b64encode(raw).decode()})
         return f"{s.idp_sso_url}{sep}{query}", request_id
 
+    def _mac(self, body: bytes) -> bytes:
+        return hmac.new(self._key, body, hashlib.sha256).digest()[:_MAC]
+
+    def _request_expiry(self, request_id: str | None) -> float | None:
+        """When a request id this process made expires, or None if it is not one."""
+        if not request_id or not _REQUEST_ID.fullmatch(request_id):
+            return None
+        raw = bytes.fromhex(request_id[1:])
+        body, mac = raw[: _NONCE + _STAMP], raw[_NONCE + _STAMP :]
+        if not hmac.compare_digest(mac, self._mac(body)):
+            return None
+        return float(int.from_bytes(body[_NONCE:], "big"))
+
     def _sweep(self, now: float) -> None:
-        for table in (self._pending, self._seen):
+        for table in (self._used, self._seen):
             for key in [k for k, until in table.items() if until <= now]:
                 del table[key]
 
@@ -146,6 +164,10 @@ class SamlServiceProvider:
         from signxml import XMLVerifier
 
         s, now = self.settings, self._clock()
+        # Cheap checks first: an answer to no sign-in of this browser is not parsed at all.
+        expiry = self._request_expiry(browser_request_id)
+        if browser_request_id is None or expiry is None or now >= expiry:
+            raise SamlRejected("the browser has no sign-in in progress")
         if len(saml_response) > MAX_RESPONSE_BYTES * 4 // 3 + 4:
             raise SamlRejected("response too large")
         try:
@@ -192,10 +214,10 @@ class SamlServiceProvider:
             assertion = found[0]
         else:
             raise SamlRejected("the signature covers neither the response nor the assertion")
-        return self._check_assertion(assertion, browser_request_id, now)
+        return self._check_assertion(assertion, browser_request_id, expiry, now)
 
     def _check_assertion(
-        self, a: Any, browser_request_id: str | None, now: float
+        self, a: Any, browser_request_id: str, request_expiry: float, now: float
     ) -> dict[str, Any]:
         s, leeway = self.settings, self.settings.leeway_s
         issuer = a.find(_q("saml:Issuer"))
@@ -209,11 +231,13 @@ class SamlServiceProvider:
         not_after = _instant(conditions.get("NotOnOrAfter"))
         if now - leeway >= not_after:
             raise SamlRejected("assertion has expired")
-        audiences = [
-            (e.text or "").strip()
-            for e in conditions.iterfind(f"{_q('saml:AudienceRestriction')}/{_q('saml:Audience')}")
-        ]
-        if s.sp_entity_id not in audiences:
+        # SAML core 2.5.1.4: audiences in one restriction are alternatives, and every
+        # restriction must hold. Flattening them accepts an assertion also limited to another SP.
+        restrictions = conditions.findall(_q("saml:AudienceRestriction"))
+        if not restrictions or any(
+            s.sp_entity_id not in [(e.text or "").strip() for e in r.iterfind(_q("saml:Audience"))]
+            for r in restrictions
+        ):
             raise SamlRejected("assertion audience is not this gateway")
 
         subject = a.find(_q("saml:Subject"))
@@ -232,7 +256,8 @@ class SamlServiceProvider:
             break
         if request_id is None:
             raise SamlRejected("no valid bearer SubjectConfirmation for this gateway")
-        if not browser_request_id or not secrets.compare_digest(request_id, browser_request_id):
+        # Bytes: compare_digest raises TypeError on a non-ASCII str (a 500, not a refusal).
+        if not hmac.compare_digest(request_id.encode(), browser_request_id.encode()):
             raise SamlRejected("the response answers a sign-in this browser did not start")
 
         authn = a.find(_q("saml:AuthnStatement"))
@@ -251,8 +276,9 @@ class SamlServiceProvider:
             self._sweep(now)
             if assertion_id in self._seen:
                 raise SamlRejected("assertion was already used")
-            if self._pending.pop(request_id, None) is None:
-                raise SamlRejected("unknown or expired sign-in request")
+            if request_id in self._used:
+                raise SamlRejected("the sign-in request was already answered")
+            self._used[request_id] = request_expiry
             self._seen[assertion_id] = not_after + leeway
         if s.require_mfa and not mfa:
             raise SamlMfaRequired(user)

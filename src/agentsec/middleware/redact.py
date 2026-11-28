@@ -12,19 +12,27 @@ from dataclasses import dataclass
 # exception text) across a dozen regex rules, so it needs a cost ceiling.
 DEFAULT_MAX_SCAN_CHARS = 200_000
 
-# Invisible characters outside category Cf (combining grapheme joiner, Hangul fillers,
-# variation selectors, which carry "emoji smuggling"): dropped like Cf before matching.
+# Invisible characters outside category Cf, dropped like Cf before matching: the rest of
+# Unicode's Default_Ignorable_Code_Point set. Combining grapheme joiner, Hangul fillers, Khmer
+# inherent vowels, variation selectors (which carry "emoji smuggling") including the Mongolian
+# free ones, and the reserved default-ignorables that renderers also show as nothing.
 _INVISIBLE_NON_CF = frozenset(
-    "\u034f\u115f\u1160\u3164\uffa0"
+    "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180e\u180f\u2065\u3164\uffa0"
     + "".join(map(chr, range(0xFE00, 0xFE10)))
-    + "".join(map(chr, range(0xE0100, 0xE01F0)))
+    + "".join(map(chr, range(0xFFF0, 0xFFF9)))
+    + "".join(map(chr, range(0xE0000, 0xE1000)))
 )
+# The longest fold that holds an ASCII letter or digit is 6 characters (U+33AF "rad/s2"). Only
+# two Arabic ligatures fold to more (U+FDFA to 18, U+FDFB to 8); kept as they are, a scan of
+# them costs what a scan of any other text of that length costs, not 18 times as much.
+MAX_FOLD_CHARS = 6
 
 
 def _fold_char(ch: str) -> str:
     if unicodedata.category(ch) == "Cf" or ch in _INVISIBLE_NON_CF:
         return ""
-    return unicodedata.normalize("NFKC", ch)
+    folded = unicodedata.normalize("NFKC", ch)
+    return folded if len(folded) <= MAX_FOLD_CHARS else ch
 
 
 def fold(text: str) -> str:

@@ -108,7 +108,8 @@ class OidcVerifier:
         self._clock = clock
         self._lock = threading.Lock()
         self._keys: dict[str, tuple[Any, Any]] = {}  # kid -> (PyJWK, the JWK's own "alg")
-        # user -> time of a session revocation: tokens issued at or before it are refused.
+        # casefolded user -> time of a session revocation: tokens issued at or before it are
+        # refused, in any letter case of the name (as the disabled list and SCIM match it).
         self.revoked_before: dict[str, float] = {}
         self._fetched_at: float | None = None
         self._last_attempt = -math.inf
@@ -195,7 +196,7 @@ class OidcVerifier:
             or len(user) > 256
         ):
             raise TokenRejected(f"claim {s.user_claim!r} is missing or not a usable string")
-        cutoff = self.revoked_before.get(user)
+        cutoff = self.revoked_before.get(user.casefold())
         iat = claims.get("iat")
         if cutoff is not None and (not isinstance(iat, int | float) or iat <= cutoff):
             raise TokenRejected("token issued before the user's sessions were revoked")

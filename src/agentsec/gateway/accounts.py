@@ -28,8 +28,11 @@ def _domain(user: str) -> str | None:
     if user.count("@") != 1:
         return None  # "a@evil@corp": systems disagree on which part is the domain
     local, _, domain = user.partition("@")
+    if not domain.isascii():
+        # Checked before lower(): it maps some non-ASCII letters to ASCII (KELVIN SIGN to "k").
+        return None
     domain = domain.lower().rstrip(".")
-    if not local or not domain.isascii() or not _DOMAIN.fullmatch(domain):
+    if not local or not _DOMAIN.fullmatch(domain):
         return None
     return domain
 

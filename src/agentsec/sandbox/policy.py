@@ -66,6 +66,11 @@ class ArgRule:
     # None = automatic: resolve when block_private is on and there is no host allowlist, since
     # then any name (e.g. 127.0.0.1.nip.io) could point at a private address.
     resolve_dns: bool | None = None
+    # Set from the policy's ``files`` section, not by a policy key: the folder rules, checked
+    # again on every call. ``roots`` is only checked against them at load, so a symlink on a
+    # tool's own root, retargeted later, would otherwise move the root out of them.
+    # Keyword-only and in __init__, so dataclasses.replace() keeps it; never a policy-file key.
+    files_roots: list[str] = field(default_factory=list, kw_only=True, repr=False)
 
 
 @dataclass
@@ -246,10 +251,14 @@ _FIELD_KINDS: dict[str, dict[str, str]] = {
 }
 
 
+# Set by the loader, never read from a policy file.
+_INTERNAL_FIELDS = frozenset({"files_roots"})
+
+
 def _build(cls: type, raw: Any, where: str) -> Any:
     if not isinstance(raw, dict):
         raise PolicyError(f"{where} must be a mapping")
-    names = {f.name for f in dataclasses.fields(cls)}
+    names = {f.name for f in dataclasses.fields(cls) if f.init} - _INTERNAL_FIELDS
     _reject_unknown(raw, names, where)
     for key, kind in _FIELD_KINDS.get(cls.__name__, {}).items():
         if key in raw and not _KINDS[kind][0](raw[key]):
@@ -285,6 +294,7 @@ def _apply_files(files: FilesPolicy, tools: dict[str, ToolRule]) -> None:
                 continue
             where = f"tools.{name}.args.{arg_name}"
             if ceiling:
+                arg.files_roots = list(ceiling)
                 if not arg.roots:
                     arg.roots = list(ceiling)
                 for root in arg.roots:

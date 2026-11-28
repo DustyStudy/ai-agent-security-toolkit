@@ -4,8 +4,41 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-11-28
+
 ### Added
 - docs/OKTA.md: setting up Okta SAML sign-in and SCIM provisioning for the gateway, with group policy, token behaviour and lessons from the staging test.
+
+### Security
+- `HttpPolicyHook` and the SIEM `HttpSink` sent plain `http://` requests for a loopback host through `HTTP_PROXY` from the environment: the unredacted tool arguments, the records and the bearer token went in clear text to the proxy, and the proxy's answer decided the tool call. Loopback targets now never use a proxy, as the upstream transport already did.
+- `HttpPolicyHook` allowed a call on an answer with duplicate keys such as `{"allow": false, "allow": true}` (the last key won). An answer with a duplicate key is now malformed and denies.
+- A SIEM `auth` secret holding a line break was quoted, in full, by http.client's error into the gateway log on every retry. `HttpSink` and `HttpPolicyHook` now refuse header values with a line break or other control character at construction (tabs and Latin-1 stay allowed, as RFC 9110 does), without naming the value, and `serve` exits 2 with `invalid gateway config`.
+- A SIEM record the HTTP collector refuses (400, 413, 422) was retried forever in order, so no later record reached the SIEM until 100,000 had queued behind it. Such a record is now dropped (it stays in the audit file), logged and counted in `BackgroundSink.dropped`, unless more than 10 in a row are refused, which is treated as a misconfigured endpoint and retried; auth errors, 404, 429 and 5xx are still retried.
+- SAML: anonymous `GET /saml/login` requests can no longer lock everyone out of SAML sign-in. Each one used to hold a slot in an in-memory table capped at 10,000 for five minutes, so one client could make every sign-in answer 503. A request id now carries its own expiry under an HMAC with a per-process key, so starting a sign-in stores nothing. A request id is accepted once, and a `/saml/acs` post whose cookie is not a live request id from this gateway is refused before the XML is parsed.
+- SAML: an assertion with several `AudienceRestriction` elements must name the gateway in each of them, as SAML core 2.5.1.4 requires. Before, the audiences were pooled, so an assertion also restricted to another service provider was accepted.
+- SAML: `/saml/acs` signature checks share the gateway's limit on unauthenticated verifications in flight (as OIDC does), so a flood of posted answers gets 503 instead of filling the control thread pool.
+- Gateway: SCIM deprovisioning and `POST /sessions/revoke` revoked and disabled the user name only in its exact letter case, so a SCIM user `Alice@corp.example` who signs in as `alice@corp.example` kept their access tokens, and after a SCIM delete got back in with them and with the SSO identity. An OIDC session revocation for `Alice` also left `alice`'s earlier tokens working. Both now revoke and disable the name in any letter case, as SCIM matches it. Those entries go in a new `disabled_any_case` table, created in existing token stores on start-up. `agentsec token offboard` still compares names exactly.
+- Gateway SCIM: any `PUT` or `PATCH` of an active user (a routine profile push) re-enabled them, lifting a `disable` set by `POST /sessions/revoke` or `agentsec token offboard`. Only a reactivation (inactive to active), a new user or a rename now re-enables.
+- Gateway `allowed_domains`: a domain with a KELVIN SIGN (`K`), which `lower()` turns into an ASCII `k`, passed the ASCII-only check and matched an approved domain. The check now runs before lowercasing.
+- `ToolGuard(approval_timeout_s=...)`: a late `True` could still approve. An async approver that blocked the event loop (a sync prompt inside `async def`) or caught its cancellation and returned, or a sync approver that finished just after the limit, had its answer accepted. An answer that arrives after the limit now refuses the call and is audited as a refusal, in `authorize()` and `aauthorize()`.
+- Policy `files` section: a tool's own `roots` were checked against `read_roots`/`write_roots` only when the policy loaded. A symlink on such a root, retargeted later, moved every path argument of that tool out of the folder rules. Path arguments are now checked against the folder rules on every call as well.
+- `SafeCommandRunner(network="none")`: `unshare` (and the `true` used to probe it) were taken from `PATH` without the check that allowlisted executables get, so an `unshare` planted in an agent-writable directory on `PATH` ran during the probe and could run every command with the network on. The constructor now refuses either one inside `cwd_roots`.
+- Unicode folding: the rest of Unicode's default-ignorable characters (Mongolian free variation selectors U+180B-U+180F, Khmer inherent vowels U+17B4/U+17B5, and the reserved U+2065, U+FFF0-U+FFF8, U+E0000-U+E0FFF) are dropped before matching, in redaction/DLP/output validation and the injection scanner; inside a key or an instruction they hid it from every detector.
+- `ProtectedStringValidator` compared without folding, so a canary or system-prompt fragment split with a zero-width space or written in fullwidth letters got past it. It now matches the folded text and redacts the original span.
+- Unicode folding no longer expands U+FDFA and U+FDFB (18 and 8 characters under NFKC). 200,000 of them, inside the scan limit, made each detector scan 3.6 million characters, about 15 times the cost of other text of that length.
+- `ToolGuard.aauthorize`: an async policy hook that caught its cancellation at `policy_hook_timeout_s` and then returned `True` allowed the call (`asyncio.wait_for` hands back that value), so the hook failed open; an async approver doing the same could approve where the event loop fires timers early (Windows). Both are now bounded by the loop's own deadline, and only an answer that arrived before it counts.
+
+### Fixed
+- `limits.tokens_per_user_per_day`: a request whose upstream call timed out was charged nothing (holdback streams too, when no event had arrived), so a user could keep the model generating without reaching the budget. It is now charged its `max_tokens`.
+- SAML: a non-ASCII `agentsec_saml` cookie made `/saml/acs` fail with a 500 and a `gateway_error` record (a `TypeError` from `secrets.compare_digest`). It is now a 401 refusal.
+- Gateway SCIM: a `count` or `startIndex` written with non-ASCII digits (`²`, `①`) got a 500 instead of a 400.
+- `open_within_roots` closed its descriptor when `open()`'s keyword arguments were refused (`"rb"` with `encoding=`) instead of leaking it.
+- `agentsec dlp hash` hashed the value exactly as given, while the DLP scan compares the folded value (invisible characters dropped, fullwidth and other compatibility forms made plain), so an allowlist entry made from a value pasted with such characters never matched. It now folds the value first.
+
+### Changed
+- New metric `agentsec_gateway_siem_dropped_records_total`: records dropped from the `audit.siem` feeds (backlog full, or refused by the collector).
+- `ProtectedStringValidator` ignores entries that are empty after folding and removing whitespace (a whitespace-only entry used to flag every output), and `sanitize` merges overlapping matches, including a spaced-out copy that runs across whitespace, into one marker.
+- Downgrading to 0.14.0 after a SCIM deprovisioning or `POST /sessions/revoke` on this version drops the case-insensitive disables (0.14.0 ignores the new `disabled_any_case` table in the token store): rerun `agentsec token offboard` for those users after a downgrade.
 
 ## [0.14.0] - 2026-11-24
 
@@ -379,7 +412,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.11.0...v0.12.0

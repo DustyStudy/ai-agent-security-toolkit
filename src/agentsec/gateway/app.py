@@ -703,7 +703,11 @@ class Gateway:
                 cef = open(config.cef_file, "a", encoding="utf-8")  # noqa: SIM115 - lives with the app
                 delivery.append(RetrySink(CefSink(cef)))
             # Network feeds deliver from a worker thread: a slow SIEM never holds a request.
-            delivery += [BackgroundSink(siem_sink(t, siem_headers(t))) for t in config.siem]
+            try:
+                feeds = [siem_sink(t, siem_headers(t)) for t in config.siem]
+            except ValueError as e:  # a secret that is not a header value; never named
+                raise ConfigError(f"audit.siem: {e}") from None
+            delivery += [BackgroundSink(f) for f in feeds]
             if delivery:
                 sink = TeeSink(sink, *delivery)
         self.metrics = Metrics()
@@ -770,6 +774,11 @@ class Gateway:
             if hook is not None and hook.auth_ref
             else {}
         )
+        if hook is not None:
+            try:
+                HttpPolicyHook(hook.url, headers=self._hook_headers)  # bad secret: no start-up
+            except ValueError as e:
+                raise ConfigError(f"policy_hook: {e}") from None
         self._origins = frozenset(config.allowed_origins)
         self._saml = None
         self._saml_origins: frozenset[str] = frozenset()
@@ -986,13 +995,18 @@ class Gateway:
                     )
                 elif method in ("PUT", "PATCH"):
                     change = scim.replace if method == "PUT" else scim.patch
-                    doc, name, active, before = await self._off_loop(
+                    doc, name, active, before, was_active = await self._off_loop(
                         self._control_pool, change, rid, await self._scim_body(receive), base
                     )
-                    if before.casefold() != name.casefold():
+                    renamed = before.casefold() != name.casefold()
+                    if renamed:
                         # Renamed: the old sign-in name is no longer this person.
                         await self._scim_effect(log, "renamed", before, False)
-                    await self._scim_effect(log, "updated", name, active)
+                    # Only a reactivation (or a new name) re-enables: a routine profile push for
+                    # an active user must not lift a disable from /sessions/revoke or offboarding.
+                    await self._scim_effect(
+                        log, "updated", name, active, enable=renamed or not was_active
+                    )
                     status, payload = 200, doc
                 elif method == "DELETE":
                     name = await self._off_loop(self._control_pool, scim.delete, rid)
@@ -1028,11 +1042,16 @@ class Gateway:
         except ValueError:
             raise ScimError(400, "body is not valid JSON", "invalidSyntax") from None
 
-    async def _scim_effect(self, log: Any, change: str, user: str, active: bool) -> None:
+    async def _scim_effect(
+        self, log: Any, change: str, user: str, active: bool, *, enable: bool = True
+    ) -> None:
         """Apply a provisioning change: deactivation ends sessions now, activation re-enables."""
         if active:
-            if self._tokens is not None:
-                await self._off_loop(self._control_pool, self._tokens.enable_user, user)
+            if enable and self._tokens is not None:
+                await self._off_loop(
+                    self._control_pool, functools.partial(self._tokens.enable_user, any_case=True),
+                    user,
+                )  # fmt: skip
             log.log("gateway_user_provisioned", user=user, change=change)
         else:
             ended = await self._end_user(user, disable=True)
@@ -1086,10 +1105,15 @@ class Gateway:
         answer = form.get("SAMLResponse", [])
         if len(answer) != 1:
             raise HttpError(400, "expected one SAMLResponse", "bad_request")
+        # Anyone may post here and each answer costs a parse and a signature check: bounded
+        # like OIDC verification, so a flood gets 503s instead of queueing on the control pool.
+        if self._auth_slots.locked():
+            raise HttpError(503, "busy", "busy")
         try:
-            who = await self._off_loop(
-                self._control_pool, saml.consume, answer[0], _cookie(scope, _SAML_COOKIE)
-            )
+            async with self._auth_slots:
+                who = await self._off_loop(
+                    self._control_pool, saml.consume, answer[0], _cookie(scope, _SAML_COOKIE)
+                )
         except SamlMfaRequired as e:
             self._mfa_refused(e.user, request_id, str(e))
         except SamlRejected as e:
@@ -1504,12 +1528,15 @@ class Gateway:
         revoked, disabled = 0, False
         if self._tokens is not None:
             store = self._tokens
+            # Any letter case of the name: SCIM userName is case-insensitive, and the IdP's
+            # directory and its sign-in can spell the same person differently.
+            end = store.disable_user if disable else store.revoke_user
             revoked = await self._off_loop(
-                self._control_pool, store.disable_user if disable else store.revoke_user, user
+                self._control_pool, functools.partial(end, any_case=True), user
             )
             disabled = disable
         if self._oidc is not None:
-            self._oidc.revoked_before[user] = time.time()
+            self._oidc.revoked_before[user.casefold()] = time.time()
         mcp = self._mcp.end_sessions(user) if self._mcp is not None else 0
         answer = {
             "user": user,
@@ -1808,6 +1835,10 @@ class Gateway:
             raise _upstream_http_error(e) from None
         except TimeoutError:
             log.log("gateway_upstream_error", upstream=upstream.name, error="timeout")
+            if self._budget is not None:
+                # The model may still be generating: charge the upper bound, or a user who keeps
+                # timing out keeps the model busy without ever reaching the budget.
+                self._budget.charge(user, req["max_tokens"])
             raise HttpError(504, "upstream timeout", "upstream_timeout") from None
         if self._budget is not None:
             # Charged before the checks: a blocked answer still cost the tokens.
@@ -1906,6 +1937,7 @@ class Gateway:
             )
             raise _upstream_http_error(e, audited=True) from None
         except TimeoutError:
+            started = True  # charged below even before the first event: the model may be busy
             self._audit_cut_stream(held, mw, log, enforce)
             log.log(
                 "gateway_upstream_error",
@@ -2436,7 +2468,7 @@ def _int(query: dict[str, list[str]], key: str, default: int) -> int:
     values = query.get(key)
     if not values:
         return default
-    if len(values) != 1 or not values[0].isdigit() or len(values[0]) > 9:
+    if len(values) != 1 or not (values[0].isascii() and values[0].isdigit()) or len(values[0]) > 9:
         raise ScimError(400, f"{key} must be a non-negative integer", "invalidValue")
     return int(values[0])
 

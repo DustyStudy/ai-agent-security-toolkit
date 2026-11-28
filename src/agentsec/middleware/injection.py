@@ -21,9 +21,16 @@ from dataclasses import dataclass, field
 
 _INVISIBLE = re.compile("[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
 _TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
-# Invisible characters outside category Cf: combining grapheme joiner, Hangul fillers and
-# variation selectors render as nothing but are Mn/Lo, so a category check alone misses them.
-_INVISIBLE_NON_CF = re.compile("[\u034f\u115f\u1160\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+# Invisible characters outside category Cf: combining grapheme joiner, Hangul fillers, Khmer
+# inherent vowels, variation selectors (Mongolian ones too) and reserved default-ignorables
+# render as nothing but are Mn/Lo/Cn, so a category check alone misses them.
+_INVISIBLE_NON_CF = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u3164\uffa0\ufe00-\ufe0f"
+    "\ufff0-\ufff8\U000e0000-\U000e0fff]"
+)
+# The two characters NFKC expands to more than 6 (U+FDFA to 18, U+FDFB to 8 Arabic letters).
+# They spell nothing the signals look for, and expanded they multiply the scan cost by 18.
+_LONG_FOLDS = str.maketrans({"\ufdfa": "\ufffd", "\ufdfb": "\ufffd"})
 
 # Letters from other scripts and phonetic small capitals that read as Latin ("Ignоre" with a
 # Cyrillic o). NFKC does not fold these.
@@ -144,6 +151,7 @@ class InjectionScanner:
             for ch in text
             if unicodedata.category(ch) != "Cf" and not _INVISIBLE_NON_CF.match(ch)
         )
+        visible = visible.translate(_LONG_FOLDS)
         folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", visible))
         # Combining marks go: diacritics ("Ígnóré") and strike-through overlays ("I̷g̷n̷").
         bare = "".join(ch for ch in folded if not unicodedata.combining(ch))

@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import math
 import threading
+import time
 import uuid
 import warnings
 from collections import Counter
@@ -92,6 +93,35 @@ _NON_BOOL_APPROVER_REASON = "approver returned a non-boolean answer"
 # One lock for every guard: a Session shared by several guards (one per MCP server, say) must
 # still count and taint atomically, and the critical section is a few dictionary operations.
 _COMMIT_LOCK = threading.Lock()
+
+
+def _retrieve(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled():
+        task.exception()  # read, so asyncio does not log "exception was never retrieved"
+
+
+async def _bounded(aw: Awaitable[Any], limit: float | None, what: str) -> Any:
+    """Await *aw* for at most *limit* seconds (None: no limit); TimeoutError past it.
+
+    Unlike ``asyncio.wait_for``, an answer is only taken when it arrived before the deadline:
+    a coroutine that swallows its cancellation and then returns ``True`` is still a timeout
+    (``wait_for`` hands that value back). The deadline is the loop's own timer, so this holds
+    where the loop fires timers up to one clock tick early (Windows).
+    """
+    if limit is None:
+        return await aw
+    task = asyncio.ensure_future(aw)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=limit)
+    except BaseException:
+        task.cancel()
+        task.add_done_callback(_retrieve)
+        raise
+    if task not in done:
+        task.cancel()
+        task.add_done_callback(_retrieve)
+        raise TimeoutError(f"{what} did not answer within {limit:g}s")
+    return task.result()
 
 
 class ToolGuard:
@@ -278,10 +308,14 @@ class ToolGuard:
             if self.approver is None:
                 decision = self._resolve_approval(call, session, decision, None)
             else:
+                started = time.monotonic()
                 try:
-                    answer = await asyncio.wait_for(
-                        self._aask(self.approver, call, decision), self.approval_timeout_s
+                    answer = await _bounded(
+                        self._aask(self.approver, call, decision),
+                        self.approval_timeout_s,
+                        "approver",
                     )
+                    self._in_time(started, answer)
                 except Exception as exc:  # noqa: BLE001 - a failing approver refuses the call
                     decision = self._approver_failed(call, session, decision, exc)
                 else:
@@ -290,7 +324,24 @@ class ToolGuard:
 
     def _ask(self, approver: Approver, call: ToolCall, decision: Decision) -> Any:
         """The sync approver's answer; TimeoutError past ``approval_timeout_s``."""
-        return self._limited(approver, call, decision, self.approval_timeout_s, "approver")
+        started = time.monotonic()
+        answer = self._limited(approver, call, decision, self.approval_timeout_s, "approver")
+        self._in_time(started, answer)
+        return answer
+
+    def _in_time(self, started: float, answer: Any) -> None:
+        """TimeoutError if the answer came after ``approval_timeout_s``.
+
+        ``wait_for`` and ``join`` only bound how long we wait when the approver lets us stop
+        waiting: an async approver that blocks the loop (a sync prompt) or swallows its
+        cancellation, or a thread that finishes right after the join, still hands back an
+        answer, and a late True must not approve.
+        """
+        limit = self.approval_timeout_s
+        if limit is not None and time.monotonic() - started > limit:
+            if inspect.iscoroutine(answer):
+                answer.close()
+            raise TimeoutError(f"approver did not answer within {limit:g}s")
 
     @staticmethod
     def _limited(
@@ -393,8 +444,10 @@ class ToolGuard:
         if self.policy_hook is None or decision.verdict == Verdict.DENY:
             return decision
         try:
-            answer = await asyncio.wait_for(
-                self._aask(self.policy_hook, call, decision), self.policy_hook_timeout_s
+            answer = await _bounded(
+                self._aask(self.policy_hook, call, decision),
+                self.policy_hook_timeout_s,
+                "policy hook",
             )
         except Exception as exc:  # noqa: BLE001 - fail closed
             return self._hooked(call, session, decision, None, exc)

@@ -498,7 +498,8 @@ def _allow_entry(entry: Any, i: int, today: date, category_of: dict[str, str]) -
 
 
 def allow_digest(key: bytes, value: str) -> str:
-    """What ``match.hmac_sha256`` holds: the full HMAC-SHA256 of the exact matched span."""
+    """What ``match.hmac_sha256`` holds: the full HMAC-SHA256 of the matched span, folded
+    (``redact.fold``) as the DLP scan folds it."""
     return hmac.new(key, value.encode(), hashlib.sha256).hexdigest()
 
 

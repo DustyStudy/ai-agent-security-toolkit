@@ -7,6 +7,15 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 - docs/OKTA.md: setting up Okta SAML sign-in and SCIM provisioning for the gateway, with group policy, token behaviour and lessons from the staging test.
 
+### Security
+- `HttpPolicyHook` and the SIEM `HttpSink` sent plain `http://` requests for a loopback host through `HTTP_PROXY` from the environment: the unredacted tool arguments, the records and the bearer token went in clear text to the proxy, and the proxy's answer decided the tool call. Loopback targets now never use a proxy, as the upstream transport already did.
+- `HttpPolicyHook` allowed a call on an answer with duplicate keys such as `{"allow": false, "allow": true}` (the last key won). An answer with a duplicate key is now malformed and denies.
+- A SIEM `auth` secret holding a line break was quoted, in full, by http.client's error into the gateway log on every retry. `HttpSink` and `HttpPolicyHook` now refuse header values that are not visible ASCII at construction, without naming the value, so the gateway refuses to start.
+- A SIEM record the HTTP collector refuses (400, 413, 422) was retried forever in order, so no later record reached the SIEM until 100,000 had queued behind it. Such a record is now dropped (it stays in the audit file), logged and counted in `BackgroundSink.dropped`; auth errors, 404, 429 and 5xx are still retried.
+
+### Fixed
+- `limits.tokens_per_user_per_day`: a request whose upstream call timed out was charged nothing (holdback streams too, when no event had arrived), so a user could keep the model generating without reaching the budget. It is now charged its `max_tokens`.
+
 ## [0.14.0] - 2026-11-24
 
 ### Added

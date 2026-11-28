@@ -770,6 +770,8 @@ class Gateway:
             if hook is not None and hook.auth_ref
             else {}
         )
+        if hook is not None:
+            HttpPolicyHook(hook.url, headers=self._hook_headers)  # a bad secret refuses start-up
         self._origins = frozenset(config.allowed_origins)
         self._saml = None
         self._saml_origins: frozenset[str] = frozenset()
@@ -1808,6 +1810,10 @@ class Gateway:
             raise _upstream_http_error(e) from None
         except TimeoutError:
             log.log("gateway_upstream_error", upstream=upstream.name, error="timeout")
+            if self._budget is not None:
+                # The model may still be generating: charge the upper bound, or a user who keeps
+                # timing out keeps the model busy without ever reaching the budget.
+                self._budget.charge(user, req["max_tokens"])
             raise HttpError(504, "upstream timeout", "upstream_timeout") from None
         if self._budget is not None:
             # Charged before the checks: a blocked answer still cost the tokens.
@@ -1906,6 +1912,7 @@ class Gateway:
             )
             raise _upstream_http_error(e, audited=True) from None
         except TimeoutError:
+            started = True  # charged below even before the first event: the model may be busy
             self._audit_cut_stream(held, mw, log, enforce)
             log.log(
                 "gateway_upstream_error",

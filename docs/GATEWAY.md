@@ -452,7 +452,7 @@ It opens a plain TCP connection to the host and port of every `upstreams` and `m
 | `UNCHECKED` | The URL is loopback (the upstream runs on the gateway host) and `--gateway-host` was not given. With it, that port is probed on the gateway host. | 2 |
 | `ISOLATED` | Refused, timed out (`--timeout`, default 3 seconds) or the name did not resolve; the reason is printed. | 0 |
 
-It needs the same files as `serve --check` (the policy or bundle the config names), but no secrets. An `ISOLATED` result holds only for the network the probe ran on, and only if that network works: a runner with no route anywhere also sees timeouts. Run it where clients are, and read the reasons.
+It needs the same files as `serve --check` (the policy or bundle the config names), but no secrets: it never reads `api_key`, `auth` or `dlp.fingerprint_key`. (Up to 0.15.0 it still needed `dlp.fingerprint_key` to be readable; set that variable to any placeholder of 32 or more characters on the probe host.) An `ISOLATED` result holds only for the network the probe ran on, and only if that network works: a runner with no route anywhere also sees timeouts. Run it where clients are, and read the reasons.
 
 ### Pilot rollout
 
@@ -501,6 +501,7 @@ docker run -d --name agentsec-gateway \
 - **Listening.** Inside a container `listen.host` must be `0.0.0.0`, which needs `listen.tls` or `tls_terminated_by_proxy: true`. Publish the port only where the auth proxy can reach it, and set `identity.trusted_proxies` to the proxy's own address on the container network as a `/32`. A wider network lets any other container on it name a user in a header.
 - **Probes.** The image has no `HEALTHCHECK`, because the port and TLS come from your config. Probe `GET /healthz` on the listener, or `/readyz` on the admin listener. That listener is loopback only: it is reachable from the container's own network namespace, which in Kubernetes means every container in the same Pod, and from nowhere else.
 - **Secrets** are `env:NAME` or `file:/path` references as elsewhere: pass them with `-e` or mount them, never bake them into an image built on top of this one.
+- **Internal CA.** If your model or MCP upstreams use certificates from an internal CA, mount a PEM bundle and set `SSL_CERT_FILE` to it (`-e SSL_CERT_FILE=/etc/agentsec/pki/ca-bundle.pem`). Both the model and the MCP clients use it, and it replaces the image's default trust store, so include any public CAs your upstreams need. A certificate that does not chain to it gets a 502 `upstream_error`. `audit.siem` entries use their own `ca_file`.
 - **Shutdown.** `docker stop` sends SIGTERM; see `limits.shutdown_timeout_s` and give the container a stop timeout a little above it (`--stop-timeout`).
 
 ## Limits in this version

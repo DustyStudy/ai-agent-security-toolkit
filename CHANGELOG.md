@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+- `agentsec probe-isolation` refused to run when the config's `dlp.fingerprint_key` (top level or in a bundle group) was not readable on that machine, so the documented rollout gate, run from a client workstation, needed the gateway's DLP key there. It now never reads the key; a malformed reference still fails. `serve --check` still needs the key. With 0.15.0 and earlier, set the variable to any placeholder of 32 or more characters on the probe host: the probe never uses it. Found in the gateway staging rehearsal (RELEASE_CHECKLIST.md, R20).
+
+### Documentation
+- GATEWAY.md, "Container image": how to trust an internal CA for HTTPS model and MCP upstreams (`SSL_CERT_FILE`), checked in the staging rehearsal.
+
 ## [0.15.0] - 2026-11-28
 
 ### Added

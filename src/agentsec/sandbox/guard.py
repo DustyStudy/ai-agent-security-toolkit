@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import math
 import threading
+import time
 import uuid
 import warnings
 from collections import Counter
@@ -278,10 +279,12 @@ class ToolGuard:
             if self.approver is None:
                 decision = self._resolve_approval(call, session, decision, None)
             else:
+                started = time.monotonic()
                 try:
                     answer = await asyncio.wait_for(
                         self._aask(self.approver, call, decision), self.approval_timeout_s
                     )
+                    self._in_time(started, answer)
                 except Exception as exc:  # noqa: BLE001 - a failing approver refuses the call
                     decision = self._approver_failed(call, session, decision, exc)
                 else:
@@ -290,7 +293,24 @@ class ToolGuard:
 
     def _ask(self, approver: Approver, call: ToolCall, decision: Decision) -> Any:
         """The sync approver's answer; TimeoutError past ``approval_timeout_s``."""
-        return self._limited(approver, call, decision, self.approval_timeout_s, "approver")
+        started = time.monotonic()
+        answer = self._limited(approver, call, decision, self.approval_timeout_s, "approver")
+        self._in_time(started, answer)
+        return answer
+
+    def _in_time(self, started: float, answer: Any) -> None:
+        """TimeoutError if the answer came after ``approval_timeout_s``.
+
+        ``wait_for`` and ``join`` only bound how long we wait when the approver lets us stop
+        waiting: an async approver that blocks the loop (a sync prompt) or swallows its
+        cancellation, or a thread that finishes right after the join, still hands back an
+        answer, and a late True must not approve.
+        """
+        limit = self.approval_timeout_s
+        if limit is not None and time.monotonic() - started > limit:
+            if inspect.iscoroutine(answer):
+                answer.close()
+            raise TimeoutError(f"approver did not answer within {limit:g}s")
 
     @staticmethod
     def _limited(

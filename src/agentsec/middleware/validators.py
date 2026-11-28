@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import jsonschema
 
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
-from agentsec.middleware.redact import redact_text
+from agentsec.middleware.redact import _folded, redact_text
 
 
 class Action(StrEnum):
@@ -158,25 +158,60 @@ class ProtectedStringValidator:
         self.action = action
 
     @staticmethod
-    def _norm(text: str) -> str:
-        return re.sub(r"\s+", "", text).lower()
+    def _norm(text: str) -> tuple[str, list[int]]:
+        """``text`` folded (invisible characters dropped, fullwidth and other compatibility
+        forms made plain), without whitespace and case-folded, plus, for each character, the
+        index in ``text`` it came from. A zero-width space or a fullwidth letter inside a
+        canary hid it from a plain comparison but not from whoever reads the output."""
+        folded, origin = _folded(text)
+        chars: list[str] = []
+        index: list[int] = []
+        for i, ch in enumerate(folded):
+            if ch.isspace():
+                continue
+            low = ch.casefold()
+            chars.append(low)
+            index += [origin[i] if origin is not None else i] * len(low)
+        return "".join(chars), index
+
+    def _spans(self, text: str) -> list[tuple[int, int]]:
+        haystack, index = self._norm(text)
+        spans: list[tuple[int, int]] = []
+        for p in self._protected:
+            needle = self._norm(p)[0]
+            if not needle:
+                continue
+            at = haystack.find(needle)
+            while at != -1:
+                spans.append((index[at], index[at + len(needle) - 1] + 1))
+                at = haystack.find(needle, at + 1)
+        return spans
 
     def check(self, text: str) -> list[Violation]:
-        haystack = self._norm(text)
+        haystack = self._norm(text)[0]
         return [
             Violation(self.name, "protected string present in output", self.action)
             for p in self._protected
-            if self._norm(p) in haystack
+            if (needle := self._norm(p)[0]) and needle in haystack
         ]
 
     def sanitize(self, text: str) -> str:
-        # check() ignores case AND whitespace, so removal must too. Matching the literal string
-        # would report "redacted" while leaving a spaced-out copy of the secret in the output.
-        for p in self._protected:
-            chars = [re.escape(c) for c in re.sub(r"\s+", "", p)]
-            if chars:
-                text = re.sub(r"\s*".join(chars), "[REDACTED:protected]", text, flags=re.IGNORECASE)
-        return text
+        # check() ignores case, whitespace and invisible characters, so removal must too:
+        # replacing the literal string would report "redacted" while leaving a spaced-out or
+        # zero-width-split copy in the output. Overlapping matches are merged.
+        merged: list[list[int]] = []
+        for start, end in sorted(self._spans(text)):
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        out: list[str] = []
+        cursor = 0
+        for start, end in merged:
+            out += [text[cursor:start], "[REDACTED:protected]"]
+            cursor = end
+        out.append(text[cursor:])
+        return "".join(out)
 
 
 # Alt text may hold one level of nested brackets; excluding "[" from the plain-character

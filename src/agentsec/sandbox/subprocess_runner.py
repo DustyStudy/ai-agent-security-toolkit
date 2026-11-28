@@ -285,7 +285,18 @@ class SafeCommandRunner:
             raise ValueError("network must be 'inherit' or 'none'")
         self._prefix: list[str] = []
         if network == "none":
+            # The isolation helpers are PATH lookups too. One the agent can write would run in
+            # the probe and could drop --net, so refuse them like an allowlisted executable.
+            for helper in ("unshare", "true"):
+                found = _find_executable(helper)
+                if found is not None and path_within_roots(os.path.realpath(found), cwd_roots)[0]:
+                    raise ValueError(
+                        f"network='none': {helper!r} resolves to {os.path.realpath(found)}, "
+                        "which is inside cwd_roots"
+                    )
             prefix = _no_network_prefix()
+            if prefix is not None and path_within_roots(prefix[0], cwd_roots)[0]:
+                raise ValueError(f"network='none': {prefix[0]} is inside cwd_roots")
             if prefix is None:
                 raise ValueError(
                     "network='none' needs Linux with util-linux unshare and unprivileged user "

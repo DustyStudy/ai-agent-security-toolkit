@@ -127,7 +127,11 @@ def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs
     except BaseException:
         os.close(fd)
         raise
-    return os.fdopen(fd, mode, **kwargs)
+    try:
+        return os.fdopen(fd, mode, **kwargs)
+    except BaseException:  # a bad keyword ("rb" with encoding=) would leak the descriptor
+        os.close(fd)
+        raise
 
 
 def _open_nofollow(resolved: str, roots: Sequence[str], flags: int) -> int:
@@ -397,6 +401,8 @@ def check_arg(
             ok, resolved = path_within_roots(value, rule.roots)
             if not ok:
                 errors.append("path escapes allowed roots")
+            elif rule.files_roots and not path_within_roots(value, rule.files_roots)[0]:
+                errors.append("path escapes the policy's files roots")
             else:
                 normalized = PurePosixPath(resolved.replace("\\", "/")).as_posix()
                 for pat in rule.deny_patterns:

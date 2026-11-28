@@ -65,9 +65,9 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
-### Unreleased: security review of the 0.14.0 features
+### 0.14.1: security review of the 0.14.0 features
 
-The next release fixes 23 bugs found in an adversarial review of the 0.14.0 gateway, identity and sandbox features, each with a regression test that fails on 0.14.0. The most serious: a user deprovisioned through SCIM could sign in again under another letter case of their name, and a tool-call approval or an async policy hook that answered after its timeout still counted. Upgrade if you use SCIM, `POST /sessions/revoke`, `approval_timeout_s` or an async `policy_hook`. See the [changelog](CHANGELOG.md) for every fix and the behaviour changes, such as the new `agentsec_gateway_siem_dropped_records_total` metric.
+0.14.1 fixes 23 bugs found in an adversarial review of the 0.14.0 gateway, identity and sandbox features, each with a regression test that fails on 0.14.0. The most serious: a user deprovisioned through SCIM could sign in again under another letter case of their name, and a tool-call approval or an async policy hook that answered after its timeout still counted. Upgrade if you use SCIM, `POST /sessions/revoke`, `approval_timeout_s` or an async `policy_hook`. See the [changelog](CHANGELOG.md) for every fix and the behaviour changes, such as the new `agentsec_gateway_siem_dropped_records_total` metric.
 
 Latest results on the release candidate (2026-11-28, details in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)):
 

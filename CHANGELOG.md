@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-11-28
+
 ### Added
 - docs/OKTA.md: setting up Okta SAML sign-in and SCIM provisioning for the gateway, with group policy, token behaviour and lessons from the staging test.
 
@@ -410,7 +412,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.11.0...v0.12.0

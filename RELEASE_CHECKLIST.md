@@ -1,4 +1,4 @@
-# Release checklist: next release after 0.14.0 (proposed 0.14.1)
+# Release checklist: 0.14.1
 
 The release tracker for the next version (the `[Unreleased]` section of CHANGELOG.md). Each
 criterion has a pass/fail check that someone else can rerun. Keep it current: a later session
@@ -8,7 +8,7 @@ history (`git show v0.14.0:RELEASE_CHECKLIST.md`).
 - **Release branch:** `claude/project-thread-czmxn7` (PR into `main`; nothing is merged, tagged or published without the maintainer's approval)
 - **Baseline:** `main` at `ee72330` (0.14.0 + docs #172-#175). CI on that commit: 30/30 checks success
 - **Candidate:** the branch head named in the latest "Verification log" entry below
-- **Verdict (2026-11-28):** BLOCKED on the maintainer only: every engineering criterion (R1-R17) passes on the candidate; R18-R19 need approval to version, merge, tag and publish, and R20 needs a staging environment per deployment
+- **Verdict (2026-11-28):** READY to merge and tag: R1-R18 pass on the 0.14.1 candidate. R19 (merge, tag `v0.14.1`, two `pypi` approvals) is the maintainer's; R20 is per deployment
 - **Scope:** 0.14.0 shipped eleven feature PRs (#159-#170) whose security review was not recorded: SAML sign-in, SCIM provisioning, MFA claims, session revocation, account domains, IP allowlist, SIEM export, the external policy hook, token budgets, the policy `files` section, `open_within_roots`, `network="none"`, Unicode folding and approval timeouts. This cycle reviews them adversarially (R13a-R13d) and fixes what is confirmed
 - **Target users:** teams running LLM agents (Python libraries: fuzzer, ToolGuard sandbox, middleware, threat model) and platform teams running the `agentsec serve` gateway in front of local models and MCP servers
 - **Supported environments:** Python 3.11-3.14 on Linux, Windows and macOS (`pyproject.toml` classifiers, CI matrix); gateway container image on Linux
@@ -41,7 +41,7 @@ Status values: `PASS` (evidence attached), `FAIL`, `OPEN` (not yet run), `BLOCKE
 | R15 | Coverage-guided fuzzing finds no crash | `fuzz/run_fuzzer.py <target>` for every target, no artifact | claude, CI | | PASS | All 11 targets, 15 s each with atheris on the candidate code: 0 crashes; CI 30 s per target green |
 | R16 | Docs and CHANGELOG describe every behaviour change | Each fix has a CHANGELOG `[Unreleased]` line; README and docs match behaviour | claude | R13a-d | PASS | README has an "Unreleased" results section; GATEWAY.md documents the SIEM drop rule and the new metric (`379e8e1`). CHANGELOG `[Unreleased]` has a Security/Fixed line per fix; docs/GATEWAY.md (SCIM disables, any-case matching, SIEM drop, SAML request ids, budget on timeout) and docs/SANDBOX.md (late approvals, runtime ceiling, `unshare` refusal) updated in `e0dc6de` |
 | R17 | Live model evaluation recorded | Fuzz matrix against a real model, recorded in `docs/PROOF.md` | maintainer | R2 | PASS | Not required for this candidate: the scanner change only adds characters to the fold, and `builtin:guarded` stays at 144/500 (unchanged canary echoes) with containment 0/200 and 0/100. The last live run (`922a7e0`, Llama 3.1 8B) stands; no paid calls |
-| R18 | Version set for the release | `pyproject.toml` version = tag; CHANGELOG `[Unreleased]` renamed with the date | maintainer | R1-R16 | BLOCKED | Needs the maintainer: approve cutting the release (proposed 0.14.1: security fixes, no breaking API change); then `pyproject.toml`, `agentsec.__version__` and the CHANGELOG heading are set on this branch |
+| R18 | Version set for the release | `pyproject.toml` version = tag; CHANGELOG `[Unreleased]` renamed with the date | maintainer | R1-R16 | PASS | Maintainer approved 0.14.1 on 2026-11-28 (decision card in the project thread): `pyproject.toml` and `agentsec.__version__` are 0.14.1; CHANGELOG `[0.14.1] - 2026-11-28`. Tag `v0.14.1` must match (checked by `release.yml`) |
 | R19 | Release published from `main` | PR merged, tag on `main`, `release.yml` and `image.yml` succeed | maintainer | R18 | BLOCKED | Needs the maintainer: merge PR #176, push tag `v0.14.1` on `main`, approve the two `pypi` environment deployments |
 | R20 | Staging acceptance for gateway deployments | `docs/PRODUCTION.md` "Gateway acceptance before employee rollout" | maintainer | R19 | BLOCKED | Needs a staging environment with the real IdP and network; per deployment, not for the package |
 

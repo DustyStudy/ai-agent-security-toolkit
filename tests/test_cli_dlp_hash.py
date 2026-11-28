@@ -77,7 +77,7 @@ def test_the_hash_of_a_value_with_compatibility_characters_matches_the_allowlist
     # The gateway folds the matched span before hashing it, so `dlp hash` must fold too, or an
     # allowlisted value pasted with fullwidth letters or a zero-width space never matches.
     secret = fake_aws_key()
-    pasted = "Ａ" + secret[1:5] + "​" + secret[5:]  # fullwidth "A", zero-width space
+    pasted = "\uff21" + secret[1:5] + "\u200b" + secret[5:]  # fullwidth "A", zero-width space
     code, out, _ = run(monkeypatch, capsys, (pasted + "\n").encode())
     assert code == 0 and out.strip() == allow_digest(KEY.encode(), secret)
     expires = (datetime.now(UTC).date() + timedelta(days=30)).isoformat()

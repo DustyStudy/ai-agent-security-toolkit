@@ -214,6 +214,8 @@ What the gateway checks, refusing the sign-in (401, `gateway_auth_failed` with t
 
 Then the usual rules run as for any sign-in: disabled users, `allowed_groups`, `allowed_domains` and `block_personal_domains`. With `require_mfa`, the assertion's `AuthnContextClassRef` must be one of `mfa_contexts`, otherwise 403 `mfa_required` and `gateway_mfa_required`. The issued token is audited as `gateway_token_issued` with `via: saml`.
 
+For a step-by-step Okta setup (SAML app, SCIM provisioning and group policy), see [OKTA.md](OKTA.md).
+
 Limits: SP-initiated sign-in only (no IdP-initiated), no single logout, no signed AuthnRequests, no metadata endpoint, and the pending sign-ins and replay cache are in memory per gateway process, so run one process or pin a browser to one replica.
 
 ## Access tokens for IDEs and scripts

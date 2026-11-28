@@ -1,0 +1,46 @@
+listen:
+  host: 0.0.0.0
+  port: 8443
+  tls_terminated_by_proxy: true
+  allowed_hosts: [gateway.stg.internal]
+  allowed_clients: [172.28.0.10/32]
+identity:
+  mode: trusted_header
+  user_header: X-Auth-Request-User
+  groups_header: X-Auth-Request-Groups
+  trusted_proxies: [172.28.0.10/32]
+  allowed_domains: [stg.example]
+  block_personal_domains: true
+bundle:
+  dir: /etc/agentsec/bundle
+  public_key_file: /etc/agentsec/bundle-signing.pub
+  min_revision: 1
+  reload_interval_s: 0
+  state_file: /var/lib/agentsec/bundle-state.json
+upstreams:
+  llama-a:
+    url: https://models.stg.internal:${PORT_MODEL_A}/v1
+    model: model-a
+    outbound: {on_secret: block}
+  llama-b:
+    url: https://models-b.stg.internal:${PORT_MODEL_B}/v1
+    model: model-b
+    outbound: {on_secret: block}
+  llama-rogue:
+    url: https://rogue.stg.internal:${PORT_ROGUE}/v1
+    model: rogue
+mcp_upstreams:
+  tickets: {url: https://mcp.stg.internal:${PORT_MCP}/mcp}
+tokens:
+  store: /var/lib/agentsec/tokens.db
+  default_ttl_days: 1
+  max_ttl_days: 7
+admin: {host: 127.0.0.1, port: 9090}
+audit:
+  file: /var/lib/agentsec/audit.jsonl
+  log_content: false
+  siem:
+    - url: https://siem.stg.internal:${PORT_SIEM}/collect
+      format: json
+      ca_file: /etc/agentsec/pki/ca.crt
+      auth: env:SIEM_TOKEN

@@ -43,11 +43,76 @@ Status values: `PASS` (evidence attached), `FAIL`, `OPEN` (not yet run), `BLOCKE
 | R17 | Live model evaluation recorded | Fuzz matrix against a real model, recorded in `docs/PROOF.md` | maintainer | R2 | PASS | Not required for this candidate: the scanner change only adds characters to the fold, and `builtin:guarded` stays at 144/500 (unchanged canary echoes) with containment 0/200 and 0/100. The last live run (`922a7e0`, Llama 3.1 8B) stands; no paid calls |
 | R18 | Version set for the release | `pyproject.toml` version = tag; CHANGELOG `[Unreleased]` renamed with the date | maintainer | R1-R16 | PASS | 0.15.0: `pyproject.toml` and `agentsec.__version__` are 0.15.0; CHANGELOG `[0.15.0] - 2026-11-28`, on the bump PR. 0.14.1: maintainer approved 0.14.1 on 2026-11-28 (decision card in the project thread): `pyproject.toml` and `agentsec.__version__` are 0.14.1; CHANGELOG `[0.14.1] - 2026-11-28`. Tag `v0.14.1` must match (checked by `release.yml`) |
 | R19 | Release published from `main` | PR merged, tag on `main`, `release.yml` and `image.yml` succeed | maintainer | R18 | PASS | 0.15.0: PR #179 merged as `5dabd66` (maintainer approved on the decision card); the maintainer pushed tag `v0.15.0` on it (this session's GitHub access cannot push tags); `release.yml` (run 46190321210) and `image.yml` (run 46190321242) succeeded 2026-11-28 after the maintainer's two `pypi` approvals; PyPI lists 0.15.0 (sdist + wheel); GitHub release has 5 assets; `ghcr.io/dustystudy/ai-agent-security-toolkit:0.15.0` is `sha256:bcfcbec23e4ebe6a75d99fa92cfc7b6c769542e3db779d591bd383e215982d21`. 0.14.1: PR #176 merged as `a4f95bf`; tag `v0.14.1` on it; `release.yml` (run 46182128590) and `image.yml` (run 46182128699) succeeded 2026-11-28 after the maintainer's two `pypi` approvals, each rerunning the full CI on the tag first; PyPI lists 0.14.1 (sdist + wheel); GitHub release has 5 assets; `ghcr.io/dustystudy/ai-agent-security-toolkit:0.14.1` is `sha256:10eb889ef5dc17cda62f33ae0e1b3532ef1b3862ece22628df062dfb917873eb`, provenance attested |
-| R20 | Staging acceptance for gateway deployments | `docs/PRODUCTION.md` "Gateway acceptance before employee rollout" | maintainer | R19 | BLOCKED | Needs a staging environment with the real IdP and network; per deployment, not for the package |
+| R20 | Staging acceptance for gateway deployments | `docs/PRODUCTION.md` "Gateway acceptance before employee rollout", in each real deployment | maintainer | R19, R20a | BLOCKED | Needs each deployment's staging environment: its real IdP, network, log pipeline and image registry. The rehearsals (R20a local, R20b AWS) show the five controls work in 0.15.0 with the published image; they do not stand in for a run with the deployment's real IdP and model and MCP servers |
+| R20a | Staging rehearsal of the five acceptance controls on 0.15.0 | Every check in "Staging rehearsal" below passes, rollback to 0.14.1 included | claude | R19 | PASS | 2026-11-28, local Docker, 0.15.0 wheel from PyPI. One bug found and fixed on the branch (F1); one docs gap filled (F2). Published ghcr image not pulled here (F3, closed by R20b) |
+| R20b | Staging rehearsal on AWS with the published image | Same checks as R20a across a real AWS network, with the gateway running the published `0.15.0` image by digest after `gh attestation verify`, and the audit file shipped to CloudWatch | claude, maintainer | R20a | PASS | 2026-11-28, maintainer's AWS dev account (…3329), us-east-1. See "Staging rehearsal on AWS (R20b)" below. Torn down and verified clean |
+
+## Staging rehearsal (R20a)
+
+Run 2026-11-28 by the release session in its cloud container, Docker 29.9.3, against **0.15.0 from PyPI** (wheel sha256 `4767f2d5...4d490f`, matches PyPI) and, for rollback, 0.14.1 from PyPI (`805df0b5...42e3`). The container registry's blob host is blocked from this container, so the published image `sha256:bcfcbec2...` could not be pulled; the gateway images were built from the tag's `Dockerfile` and `requirements-gateway.txt` (hash-pinned, same digest-pinned base), installing the PyPI wheel instead of building from source. The gateway ran as in production: `--read-only --cap-drop ALL --security-opt no-new-privileges`, uid 10001, signed bundle with `state_file`, `tokens`, `audit.siem` over HTTPS, admin listener on loopback.
+
+**Topology (stand-ins, no real services).** Two internal Docker networks. *Employee* network: an identity proxy at a fixed `/32` (`trusted_proxies` and `listen.allowed_clients`) that maps an SSO cookie to `X-Auth-Request-User`/`-Groups` from an IdP user file and drops client-sent identity headers; employee clients. *Backend* network: two model stubs, an MCP server (`tickets`: `read_ticket`, `close_ticket`), a SIEM HTTPS collector, all with certificates from a throwaway internal CA, and a model stub with a certificate from an untrusted CA. Only the gateway is on both. Bundle groups: `ml-platform` (models `llama-a`, `llama-rogue`; tools `read_ticket`, `close_ticket`, `send_email`) and `support` (model `llama-b`; `read_ticket` only), taint deny.
+
+| Control | Check | Result |
+|---|---|---|
+| Identity | alice (ml-platform) sees only `llama-a`, `llama-rogue`; bob (support) only `llama-b`; each gets 404 on the other's model; both chat on their own | PASS |
+| Identity | MCP `tools/list`: alice gets `read_ticket` + `close_ticket`, bob only `read_ticket` | PASS |
+| Identity | A user in no bundle group gets 403; no SSO session gets 401 | PASS |
+| Offboarding | erin mints an access token through SSO (201); it works; a token cannot mint tokens (403) | PASS |
+| Offboarding | erin removed from the IdP: SSO refused (401); her token still works until offboarding runs (the documented gap) | PASS |
+| Offboarding | `token offboard` with `{"disabled_users": ["Erin@STG.example"]}` (different case, the 0.15.0 fix): exit 0, 1 revoked; her token now gets 401; alice unaffected; the trusted header for erin from the proxy gets 403 `user_disabled` | PASS |
+| Network | Forged identity headers sent straight to the gateway from an employee address: 403 `client_not_allowed`. Forged user or group headers through the proxy are dropped or replaced by the IdP's | PASS |
+| Network | From the employee network, model and MCP upstreams are unreachable by IP (network unreachable) and by name (no resolution) | PASS |
+| Network | `probe-isolation --gateway-host` from the employee network: 0 reachable, 4 isolated, exit 0. Control run on the backend network: 4 reachable, exit 1 | PASS (needed F1 workaround on 0.15.0) |
+| TLS | Model and MCP upstreams with the internal CA validate inside the gateway container (`SSL_CERT_FILE`); the untrusted-CA upstream gets 502 `upstream_error` | PASS |
+| Tool authorization | MCP: alice's `read_ticket` returns the ticket; `close_ticket` after it is denied by taint; bob's `close_ticket` is denied (not in policy). The MCP server log shows `read_ticket` only: no downstream close | PASS |
+| Tool authorization | Model path: bob's model asks for `read_ticket`, delivered; alice's model asks for `send_email` after a `role: tool` message, withheld ("A tool call was withheld by policy.") | PASS |
+| Audit | Both model-path requests traced by `x-request-id` in the audit file (5 and 9 records: `tool_decision`, `gateway_tool_calls_withheld`) and the SIEM copy (same counts) | PASS |
+| Audit | SIEM got every record (133/133 at the checkpoint, 273/273 at the end) with matching `hash`; bearer auth accepted; backlog, dropped and write-failure metrics 0 | PASS |
+| Audit | Chain verified against a checkpoint held off the gateway host (`audit verify --checkpoint`); a copy with the last record removed fails with "truncated" | PASS |
+| Audit | Synthetic AWS key in a prompt: 400 `outbound_blocked`, never reached the model; synthetic GitHub token in model output: redacted. Neither value, nor the SIEM token, is in the audit file, the SIEM copy or the model's request log | PASS |
+| Rollback | 0.15.0 stopped, 0.14.1 started on the same volume: chat works, erin's revoked token still 401, MCP read allowed and close denied | PASS |
+| Rollback | Bundle reissued at revision 2 (same policies): 0.14.1 accepts it and records revision 2; the revision-1 bundle is then refused at start ("rollback refused", exit 2) | PASS |
+| Roll forward | 0.15.0 with revision 2: the full employee-side run passes again (29/29); erin re-added to the IdP is still refused (`user_disabled`); the chain verifies across all five restarts and both versions (273 records) against the earlier checkpoint | PASS |
+
+Mocks: every upstream, the identity proxy, the IdP and the SIEM are stand-ins; no real IdP, model, MCP server, log pipeline or registry was used. No cloud resources were created.
+
+**Findings**
+
+| # | Finding | Severity | Resolution |
+|---|---|---|---|
+| F1 | `probe-isolation` refused to start ("environment variable ... is not set") when `dlp.fingerprint_key` was not readable, in a bundle group or at top level. The docs say it needs no secrets and should run from a client workstation, so the rollout gate needed the gateway's DLP key copied to workstations. | Medium (pushes a secret onto client machines; a workaround exists) | Fixed on this branch: the probe never reads the key; a malformed reference still fails; `serve --check` still needs it. 5 new tests in `tests/test_gateway_probe.py`, 4 fail on 0.15.0. Workaround for 0.15.0: any placeholder of 32+ characters. Rechecked in the rehearsal with the branch's `src`: exit 0 with no key |
+| F2 | No documented way to trust an internal CA for HTTPS upstreams. | Low (docs) | `SSL_CERT_FILE` works for both the model and MCP clients; documented in GATEWAY.md, "Container image" |
+| F3 | The published image could not be pulled here, so its digest and attestation were not checked in this run. | Open, environment | The deployment's R20 run must pull `ghcr.io/dustystudy/ai-agent-security-toolkit:0.15.0` and run `gh attestation verify` as in GATEWAY.md, "Container image" |
+
+## Staging rehearsal on AWS (R20b)
+
+Run 2026-11-28 22:28-22:38 UTC in the maintainer's AWS dev account (…3329), us-east-1, from a Remote Control session on the maintainer's computer. The maintainer ran `create.ps1` themselves and named the `ssm send-command` steps, as their Claude Code settings and AWS guard hook require. Kit: `scripts/staging-rehearsal` at `15079d7`, `MODE=aws`.
+
+**Images.** `gh attestation verify` with `--signer-workflow .../image.yml` passed for `0.15.0` (`--source-ref refs/tags/v0.15.0`; `sha256:bcfcbec23e4ebe6a75d99fa92cfc7b6c769542e3db779d591bd383e215982d21`, source `5dabd667`) and `0.14.1` (`refs/tags/v0.14.1`; `sha256:10eb889ef5dc17cda62f33ae0e1b3532ef1b3862ece22628df062dfb917873eb`, source `a4f95bf4`). Both hosts pulled them by digest, and RepoDigests matched. Fluent Bit was `aws-for-fluent-bit:stable` (`sha256:fd97e218...`).
+
+**Topology.** One VPC with two subnets. The employee host is in one (security group: no inbound). The gateway host is in the other (security group: inbound TCP 8080 from the employee group only). The gateway host runs the identity proxy (published on 8080), the gateway (container network only, not published) and the stand-ins on 9441-9445. Fluent Bit ships `audit.jsonl` to CloudWatch Logs. The audit checkpoint is stored in S3, off the gateway host.
+
+| Control | Result |
+|---|---|
+| Identity, tokens, offboarding | 32 of 32 employee checks passed on the first run (identity 10, network 12, tools 5, secrets 2, mint 3), plus I3 and I4: erin's SSO session was refused after IdP removal, her token worked until `token offboard` (revoked 1, exit 0), then got 401; alice was unaffected |
+| Network | Employee host: forged headers straight to the gateway timed out; through the proxy they were dropped or replaced; all six stand-in and admin ports timed out (security group). `probe-isolation` from the employee host: 0 reachable, 4 isolated, exit 0. Control on the gateway host: 4 reachable, exit 1 |
+| TLS | Internal-CA model and MCP upstreams validated; the untrusted-CA upstream got 502 |
+| Tool authorization | MCP read returned; close after it was denied by taint; bob's close was denied (default deny). Model path: read call delivered; `send_email` after tool output was withheld |
+| Audit | Both request ids found in the audit file, the SIEM copy and CloudWatch with matching counts (5 and 9), in the first run and the final run. At the end, 239 audit records, 239 CloudWatch events, and every hash present. `audit verify --checkpoint` (checkpoint seq 99 from S3) passed at 100 and at 239 records; a truncated copy failed. The synthetic AWS key, GitHub token and SIEM token appear 0 times in the audit file, the SIEM copy and the log group. Backlog, dropped and write-failure metrics were 0 |
+| Rollback | 0.14.1 with bundle rev 1: smoke 3/3, tools 5/5. 0.14.1 with rev 2: started, state shows revision 2, smoke 3/3. 0.14.1 with rev 1 again: exit 2, "rollback refused". Forward to 0.15.0 with rev 2: identity, network, tools, secrets and smoke all passed; re-added erin still got 403 `user_disabled` |
+
+Corrections during the run: the first gateway-side control used `127.0.0.1` from inside a container, so it reached nothing and could not fail. Rerun against the gateway's private IP, it showed model-a and siem reachable, as a control should. The kit README now says to use the private IP.
+
+Mocks: identity proxy, IdP user file, model, MCP and SIEM stand-ins. The network, security groups, CloudWatch, S3 and the published images were real.
+
+**AWS resources** (all tagged `Project=agentsec-staging-check`; the instances self-terminate about 115 minutes after boot): instances `i-0a8cce9c7a72274be` and `i-0ec64f534b8faf4ad`, `sg-0b81d7bb6371566ab`, `sg-0f991b152148ca6a2`, `subnet-0d11fb4611feec350`, `subnet-043a04097a221e2e4`, `rtb-04c7d053175af4d39`, `igw-06ba546eeba150dcb`, `vpc-01280a34709470dd7`, IAM role, instance profile and inline policy `agentsec-staging-ec2`, bucket `agentsec-staging-ckpt-...3329-lnexyv`, log group `/agentsec-staging/audit`. Teardown: **done**, 22:41 UTC. The maintainer ran `teardown.ps1` (the AWS guard hook blocks deletes from Claude): 0 failed steps. A read-only check at 22:42 UTC found both root volumes `InvalidVolume.NotFound`, both instances terminated, and no tagged VPC or volume, IAM role or instance profile, bucket (404) or log group. Only stale tagging-API records remain, and those expire by themselves. The resources existed for about 13 minutes.
 
 ## Verification log
 
 Newest first. Say what ran, where, and whether it used mocks.
+
+- **2026-11-28, branch `claude/project-thread-jp5e68` (`main` at `8863157` + the F1 fix), local Linux, Python 3.13.18.** R1 clean; R2 2388 passed, 6 skipped, 95.53%. R20a staging rehearsal as above (0.15.0 and 0.14.1 from PyPI). Mocks: stand-ins listed above. No cloud resources were created.
 
 - **2026-11-28, 0.15.0 published from `5dabd66` (tag `v0.15.0`).** Both release workflows reran the full CI on the tag and succeeded; checked afterwards from the public PyPI JSON API, the GitHub release (5 assets) and the ghcr.io registry manifest digest.
 

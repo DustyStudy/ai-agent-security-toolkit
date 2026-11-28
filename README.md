@@ -80,7 +80,9 @@ Latest results on the release candidate (2026-11-28, details in [RELEASE_CHECKLI
 | Container image | Read-only, no capabilities, uid 10001, no pip; health, host and identity checks pass (CI `container` job) |
 | Dependency audit | No known vulnerabilities in the hash-pinned locks |
 
-The simulator and stub-model runs use no real model. No live-model run was repeated for this candidate, because the fixes do not change what the detectors catch on the evaluation set. Gateway staging acceptance still has to be done for each deployment.
+The simulator and stub-model runs use no real model. No live-model run was repeated for this candidate, because the fixes do not change what the detectors catch on the evaluation set.
+
+**Gateway staging rehearsal (2026-11-28, after release).** A local rehearsal of the five [acceptance controls](docs/PRODUCTION.md#gateway-acceptance-before-employee-rollout) on Docker passed every check against the 0.15.0 wheel from PyPI, with a rollback to 0.14.1 and forward again. It used stand-ins for the identity proxy, model, MCP server and SIEM, so it does not replace the acceptance run in each real deployment. It found one bug, fixed on `main` after 0.15.0: `probe-isolation` needed the DLP fingerprint key on the client workstation (with 0.15.0, set the variable to any placeholder of 32 or more characters there). The same checks then passed on AWS (an AWS dev account, the published 0.15.0 image verified by attestation, security-group isolation, audit shipped to CloudWatch), and every AWS resource was deleted afterwards. Details are under R20 in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
 
 <a name="why-this-exists"></a>
 

@@ -1,0 +1,15 @@
+revision: 1
+expires: '2026-12-31T00:00:00Z'
+group_policies:
+  - group: ml-platform
+    tools: policies/ml-platform.yaml
+    models: [llama-a, llama-rogue]
+    mcp: [tickets]
+    output: {allowed_hosts: [stg.example], protected: []}
+    dlp: {fingerprint_key: env:AGENTSEC_DLP_FINGERPRINT_KEY}
+  - group: support
+    tools: policies/support.yaml
+    models: [llama-b]
+    mcp: [tickets]
+    output: {allowed_hosts: [stg.example], protected: []}
+    dlp: {fingerprint_key: env:AGENTSEC_DLP_FINGERPRINT_KEY}

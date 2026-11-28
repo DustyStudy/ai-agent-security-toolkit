@@ -7,7 +7,7 @@ import ipaddress
 import math
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -153,6 +153,39 @@ def resolve_secret(ref: str) -> str:
             raise ConfigError(f"secret file {value!r} is over {MAX_SECRET_FILE_BYTES} bytes")
         return data.decode("utf-8").strip()
     raise ConfigError("secrets must be references: 'env:NAME' or 'file:/path'")
+
+
+def placeholder_key_resolver(unavailable: list[str]) -> Callable[[str], str]:
+    """Resolve ``dlp.fingerprint_key`` normally, but when the key is only readable on the
+    gateway host (unset variable, missing or unreadable file), record the reference in
+    ``unavailable`` and stand in a placeholder. For commands that only parse a config or a
+    bundle (``bundle verify``, ``probe-isolation``) and never fingerprint anything. A malformed
+    reference, or a key that is present but too short, still fails."""
+
+    from agentsec.middleware.dlp import _resolve
+
+    def resolve(ref: str) -> str:
+        kind, _, value = ref.partition(":")
+        try:
+            return _resolve(ref)
+        except (FileNotFoundError, PermissionError):
+            if kind != "file":
+                raise
+        except DlpConfigError:
+            if kind != "env" or os.environ.get(value):
+                raise
+        unavailable.append(ref)
+        return "x" * 32  # never used to fingerprint anything: the caller only parses
+
+    return resolve
+
+
+def unread_key(ref: str) -> str:
+    """A ``dlp.fingerprint_key`` resolver that never reads the key: for ``probe-isolation``,
+    which runs on client workstations, where the key must not be, and never fingerprints."""
+    if ref.partition(":")[0] not in {"env", "file"}:
+        raise DlpConfigError("dlp.fingerprint_key must be 'env:NAME' or 'file:/path'")
+    return "x" * 32
 
 
 _TOP = {
@@ -622,7 +655,10 @@ def _pin_file(path: Path) -> dict[str, str]:
 
 
 def _single_policy(
-    data: dict[str, Any], base: Path, mcp_pins: dict[str, dict[str, str]] | None = None
+    data: dict[str, Any],
+    base: Path,
+    mcp_pins: dict[str, dict[str, str]] | None = None,
+    resolve_key: Callable[[str], str] = resolve_secret,
 ) -> PolicySet:
     """One policy for every authenticated user, from ``policy``, ``mode``, ``output``, ``input``
     and ``dlp``."""
@@ -640,7 +676,7 @@ def _single_policy(
     except ValueError as e:
         raise ConfigError(str(e)) from None
     try:
-        dlp = DlpPolicy.from_dict(_section(data, "dlp"), resolve_secret=resolve_secret)
+        dlp = DlpPolicy.from_dict(_section(data, "dlp"), resolve_secret=resolve_key)
     except DlpConfigError as e:
         raise ConfigError(str(e)) from None
     flags = {
@@ -723,7 +759,11 @@ def _egress(data: dict[str, Any], base: Path) -> EgressSettings | None:
 
 
 def _bundle(
-    section: dict[str, Any], base: Path, upstreams: set[str], mcp_upstreams: set[str]
+    section: dict[str, Any],
+    base: Path,
+    upstreams: set[str],
+    mcp_upstreams: set[str],
+    resolve_key: Callable[[str], str] | None = None,
 ) -> tuple[BundleSettings, PolicySet]:
     from agentsec.gateway.bundle import (
         BundleError,
@@ -745,7 +785,13 @@ def _bundle(
         key = load_public_key((base / key_file).read_bytes())
         settings = BundleSettings(str(base / root), key, min_revision, float(interval), state_file)
         # No valid bundle, no gateway: never start without a verified policy.
-        policies = load_bundle(settings.dir, key, upstreams=upstreams, mcp_upstreams=mcp_upstreams)
+        policies = load_bundle(
+            settings.dir,
+            key,
+            upstreams=upstreams,
+            mcp_upstreams=mcp_upstreams,
+            resolve_secret=resolve_key,
+        )
         if policies.numeric_revision is not None and policies.numeric_revision < min_revision:
             raise BundleError(f"bundle revision is below bundle.min_revision ({min_revision})")
         if state_file is not None:
@@ -757,7 +803,15 @@ def _bundle(
     return settings, policies
 
 
-def load_config(path: str | Path) -> GatewayConfig:
+def load_config(
+    path: str | Path, *, dlp_key_resolver: Callable[[str], str] | None = None
+) -> GatewayConfig:
+    """Load and check a gateway config.
+
+    ``dlp_key_resolver`` resolves ``dlp.fingerprint_key`` references, top level or per bundle
+    group (default: the environment variable or file contents). ``probe-isolation`` passes
+    :func:`unread_key`, so it runs on a client workstation without the key.
+    """
     path = Path(path)
     data = load_yaml_strict(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -912,10 +966,10 @@ def load_config(path: str | Path) -> GatewayConfig:
             # With a bundle every group carries its own; a second source would be ambiguous.
             raise ConfigError("with bundle, put policy, mode, output, input and dlp in the bundle")
         bundle, policies = _bundle(
-            _section(data, "bundle"), base, set(upstreams), set(mcp_upstreams)
+            _section(data, "bundle"), base, set(upstreams), set(mcp_upstreams), dlp_key_resolver
         )
     else:
-        policies = _single_policy(data, base, mcp_pins)
+        policies = _single_policy(data, base, mcp_pins, dlp_key_resolver or resolve_secret)
     require_pins = _typed(
         _section(data, "mcp").get("require_pins", False), bool, "mcp.require_pins"
     )

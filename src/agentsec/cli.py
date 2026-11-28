@@ -5,11 +5,10 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
-import os
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -487,11 +486,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_probe_isolation(args: argparse.Namespace) -> int:
-    from agentsec.gateway.config import ConfigError, load_config
+    from agentsec.gateway.config import ConfigError, load_config, unread_key
     from agentsec.gateway.probe import probe_isolation
 
     try:
-        rows = probe_isolation(load_config(args.config), args.timeout, args.gateway_host)
+        # A client workstation has no DLP fingerprint key, and the probe never uses one.
+        config = load_config(args.config, dlp_key_resolver=unread_key)
+        rows = probe_isolation(config, args.timeout, args.gateway_host)
     except (ConfigError, PolicyError, OSError, ValueError) as e:  # ValueError: a bad port or host
         print(f"invalid gateway config: {e}", file=sys.stderr)
         return 2
@@ -508,32 +509,9 @@ def cmd_probe_isolation(args: argparse.Namespace) -> int:
     return 1 if status["reachable"] else 2 if status["unchecked"] else 0
 
 
-def _verify_key_resolver(unavailable: list[str]) -> Callable[[str], str]:
-    """For ``bundle verify``: resolve ``dlp.fingerprint_key`` normally, but when the key is
-    only readable on the gateway host (unset variable, missing or unreadable file), record the
-    reference and stand in a placeholder. Signature, hashes and every other check still run;
-    a malformed reference or a key that is present but too short still fails."""
-    from agentsec.middleware.dlp import _resolve
-
-    def resolve(ref: str) -> str:
-        kind, _, value = ref.partition(":")
-        try:
-            return _resolve(ref)
-        except (FileNotFoundError, PermissionError):
-            if kind != "file":
-                raise
-        except DlpConfigError:
-            if kind != "env" or os.environ.get(value):
-                raise
-        unavailable.append(ref)
-        return "x" * 32  # never used to fingerprint anything: verify only parses
-
-    return resolve
-
-
 def cmd_bundle(args: argparse.Namespace) -> int:
     from agentsec.gateway.bundle import BundleError, load_bundle, load_public_key, sign_bundle
-    from agentsec.gateway.config import ConfigError, resolve_secret
+    from agentsec.gateway.config import ConfigError, placeholder_key_resolver, resolve_secret
 
     try:
         if args.action == "sign":
@@ -546,7 +524,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                 policies = load_bundle(
                     args.dir,
                     load_public_key(fh.read()),
-                    resolve_secret=_verify_key_resolver(unavailable),
+                    resolve_secret=placeholder_key_resolver(unavailable),
                 )
             groups = ", ".join(g.group for g in policies.groups)
             print(f"bundle ok: {policies.revision}, expires {policies.expires}, groups {groups}")

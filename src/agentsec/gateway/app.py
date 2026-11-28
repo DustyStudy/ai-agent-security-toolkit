@@ -1088,10 +1088,15 @@ class Gateway:
         answer = form.get("SAMLResponse", [])
         if len(answer) != 1:
             raise HttpError(400, "expected one SAMLResponse", "bad_request")
+        # Anyone may post here and each answer costs a parse and a signature check: bounded
+        # like OIDC verification, so a flood gets 503s instead of queueing on the control pool.
+        if self._auth_slots.locked():
+            raise HttpError(503, "busy", "busy")
         try:
-            who = await self._off_loop(
-                self._control_pool, saml.consume, answer[0], _cookie(scope, _SAML_COOKIE)
-            )
+            async with self._auth_slots:
+                who = await self._off_loop(
+                    self._control_pool, saml.consume, answer[0], _cookie(scope, _SAML_COOKIE)
+                )
         except SamlMfaRequired as e:
             self._mfa_refused(e.user, request_id, str(e))
         except SamlRejected as e:

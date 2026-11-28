@@ -12,9 +12,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `HttpPolicyHook` allowed a call on an answer with duplicate keys such as `{"allow": false, "allow": true}` (the last key won). An answer with a duplicate key is now malformed and denies.
 - A SIEM `auth` secret holding a line break was quoted, in full, by http.client's error into the gateway log on every retry. `HttpSink` and `HttpPolicyHook` now refuse header values that are not visible ASCII at construction, without naming the value, so the gateway refuses to start.
 - A SIEM record the HTTP collector refuses (400, 413, 422) was retried forever in order, so no later record reached the SIEM until 100,000 had queued behind it. Such a record is now dropped (it stays in the audit file), logged and counted in `BackgroundSink.dropped`; auth errors, 404, 429 and 5xx are still retried.
+- SAML: anonymous `GET /saml/login` requests can no longer lock everyone out of SAML sign-in. Each one used to hold a slot in an in-memory table capped at 10,000 for five minutes, so one client could make every sign-in answer 503. A request id now carries its own expiry under an HMAC with a per-process key, so starting a sign-in stores nothing. A request id is accepted once, and a `/saml/acs` post whose cookie is not a live request id from this gateway is refused before the XML is parsed.
+- SAML: an assertion with several `AudienceRestriction` elements must name the gateway in each of them, as SAML core 2.5.1.4 requires. Before, the audiences were pooled, so an assertion also restricted to another service provider was accepted.
+- SAML: `/saml/acs` signature checks share the gateway's limit on unauthenticated verifications in flight (as OIDC does), so a flood of posted answers gets 503 instead of filling the control thread pool.
 
 ### Fixed
 - `limits.tokens_per_user_per_day`: a request whose upstream call timed out was charged nothing (holdback streams too, when no event had arrived), so a user could keep the model generating without reaching the budget. It is now charged its `max_tokens`.
+- SAML: a non-ASCII `agentsec_saml` cookie made `/saml/acs` fail with a 500 and a `gateway_error` record (a `TypeError` from `secrets.compare_digest`). It is now a 401 refusal.
 
 ## [0.14.0] - 2026-11-24
 

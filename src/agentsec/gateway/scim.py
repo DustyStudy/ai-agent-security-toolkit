@@ -172,12 +172,14 @@ class ScimDirectory:
             "Resources": [self._resource(tuple(r), base) for r in rows],
         }
 
-    def replace(self, rid: str, data: Any, base: str) -> tuple[dict[str, Any], str, bool, str]:
-        """PUT: returns (resource, userName, active, the userName before)."""
+    def replace(
+        self, rid: str, data: Any, base: str
+    ) -> tuple[dict[str, Any], str, bool, str, bool]:
+        """PUT: returns (resource, userName, active, the userName and active before)."""
         user_name, active, doc = self._clean(data)
         return self._store(rid, user_name, active, doc, base)
 
-    def patch(self, rid: str, data: Any, base: str) -> tuple[dict[str, Any], str, bool, str]:
+    def patch(self, rid: str, data: Any, base: str) -> tuple[dict[str, Any], str, bool, str, bool]:
         if not isinstance(data, dict) or PATCH_SCHEMA not in data.get("schemas", []):
             raise ScimError(400, "expected a PatchOp", "invalidSyntax")
         ops = data.get("Operations")
@@ -188,7 +190,7 @@ class ScimDirectory:
 
     def _patch_locked(
         self, rid: str, ops: list[Any], base: str
-    ) -> tuple[dict[str, Any], str, bool, str]:
+    ) -> tuple[dict[str, Any], str, bool, str, bool]:
         _id, user_name, _k, active, doc_text, _c, _m = self._row(rid)
         current = {**json.loads(doc_text), "userName": user_name, "active": bool(active)}
         for op in ops:
@@ -219,9 +221,10 @@ class ScimDirectory:
 
     def _store(
         self, rid: str, user_name: str, active: bool, doc: dict[str, Any], base: str
-    ) -> tuple[dict[str, Any], str, bool, str]:
+    ) -> tuple[dict[str, Any], str, bool, str, bool]:
         with self._lock, self._db:
-            before = self._row(rid)[1]
+            before = self._row(rid)
+            before_name, was_active = str(before[1]), bool(before[3])
             try:
                 self._db.execute(
                     "UPDATE scim_users SET user_name = ?, user_key = ?, active = ?, doc = ?,"
@@ -230,7 +233,7 @@ class ScimDirectory:
                 )
             except sqlite3.IntegrityError:
                 raise ScimError(409, "userName already exists", "uniqueness") from None
-            return self._resource(self._row(rid), base), user_name, active, before
+            return self._resource(self._row(rid), base), user_name, active, before_name, was_active
 
     def delete(self, rid: str) -> str:
         with self._lock, self._db:

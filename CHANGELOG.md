@@ -15,10 +15,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - SAML: anonymous `GET /saml/login` requests can no longer lock everyone out of SAML sign-in. Each one used to hold a slot in an in-memory table capped at 10,000 for five minutes, so one client could make every sign-in answer 503. A request id now carries its own expiry under an HMAC with a per-process key, so starting a sign-in stores nothing. A request id is accepted once, and a `/saml/acs` post whose cookie is not a live request id from this gateway is refused before the XML is parsed.
 - SAML: an assertion with several `AudienceRestriction` elements must name the gateway in each of them, as SAML core 2.5.1.4 requires. Before, the audiences were pooled, so an assertion also restricted to another service provider was accepted.
 - SAML: `/saml/acs` signature checks share the gateway's limit on unauthenticated verifications in flight (as OIDC does), so a flood of posted answers gets 503 instead of filling the control thread pool.
+- Gateway: SCIM deprovisioning and `POST /sessions/revoke` revoked and disabled the user name only in its exact letter case, so a SCIM user `Alice@corp.example` who signs in as `alice@corp.example` kept their access tokens, and after a SCIM delete got back in with them and with the SSO identity. An OIDC session revocation for `Alice` also left `alice`'s earlier tokens working. Both now revoke and disable the name in any letter case, as SCIM matches it. Those entries go in a new `disabled_any_case` table, created in existing token stores on start-up. `agentsec token offboard` still compares names exactly.
+- Gateway SCIM: any `PUT` or `PATCH` of an active user (a routine profile push) re-enabled them, lifting a `disable` set by `POST /sessions/revoke` or `agentsec token offboard`. Only a reactivation (inactive to active), a new user or a rename now re-enables.
+- Gateway `allowed_domains`: a domain with a KELVIN SIGN (`K`), which `lower()` turns into an ASCII `k`, passed the ASCII-only check and matched an approved domain. The check now runs before lowercasing.
 
 ### Fixed
 - `limits.tokens_per_user_per_day`: a request whose upstream call timed out was charged nothing (holdback streams too, when no event had arrived), so a user could keep the model generating without reaching the budget. It is now charged its `max_tokens`.
 - SAML: a non-ASCII `agentsec_saml` cookie made `/saml/acs` fail with a 500 and a `gateway_error` record (a `TypeError` from `secrets.compare_digest`). It is now a 401 refusal.
+- Gateway SCIM: a `count` or `startIndex` written with non-ASCII digits (`²`, `①`) got a 500 instead of a 400.
 
 ## [0.14.0] - 2026-11-24
 

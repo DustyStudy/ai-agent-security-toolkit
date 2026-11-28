@@ -988,13 +988,18 @@ class Gateway:
                     )
                 elif method in ("PUT", "PATCH"):
                     change = scim.replace if method == "PUT" else scim.patch
-                    doc, name, active, before = await self._off_loop(
+                    doc, name, active, before, was_active = await self._off_loop(
                         self._control_pool, change, rid, await self._scim_body(receive), base
                     )
-                    if before.casefold() != name.casefold():
+                    renamed = before.casefold() != name.casefold()
+                    if renamed:
                         # Renamed: the old sign-in name is no longer this person.
                         await self._scim_effect(log, "renamed", before, False)
-                    await self._scim_effect(log, "updated", name, active)
+                    # Only a reactivation (or a new name) re-enables: a routine profile push for
+                    # an active user must not lift a disable from /sessions/revoke or offboarding.
+                    await self._scim_effect(
+                        log, "updated", name, active, enable=renamed or not was_active
+                    )
                     status, payload = 200, doc
                 elif method == "DELETE":
                     name = await self._off_loop(self._control_pool, scim.delete, rid)
@@ -1030,11 +1035,16 @@ class Gateway:
         except ValueError:
             raise ScimError(400, "body is not valid JSON", "invalidSyntax") from None
 
-    async def _scim_effect(self, log: Any, change: str, user: str, active: bool) -> None:
+    async def _scim_effect(
+        self, log: Any, change: str, user: str, active: bool, *, enable: bool = True
+    ) -> None:
         """Apply a provisioning change: deactivation ends sessions now, activation re-enables."""
         if active:
-            if self._tokens is not None:
-                await self._off_loop(self._control_pool, self._tokens.enable_user, user)
+            if enable and self._tokens is not None:
+                await self._off_loop(
+                    self._control_pool, functools.partial(self._tokens.enable_user, any_case=True),
+                    user,
+                )  # fmt: skip
             log.log("gateway_user_provisioned", user=user, change=change)
         else:
             ended = await self._end_user(user, disable=True)
@@ -1511,12 +1521,15 @@ class Gateway:
         revoked, disabled = 0, False
         if self._tokens is not None:
             store = self._tokens
+            # Any letter case of the name: SCIM userName is case-insensitive, and the IdP's
+            # directory and its sign-in can spell the same person differently.
+            end = store.disable_user if disable else store.revoke_user
             revoked = await self._off_loop(
-                self._control_pool, store.disable_user if disable else store.revoke_user, user
+                self._control_pool, functools.partial(end, any_case=True), user
             )
             disabled = disable
         if self._oidc is not None:
-            self._oidc.revoked_before[user] = time.time()
+            self._oidc.revoked_before[user.casefold()] = time.time()
         mcp = self._mcp.end_sessions(user) if self._mcp is not None else 0
         answer = {
             "user": user,
@@ -2448,7 +2461,7 @@ def _int(query: dict[str, list[str]], key: str, default: int) -> int:
     values = query.get(key)
     if not values:
         return default
-    if len(values) != 1 or not values[0].isdigit() or len(values[0]) > 9:
+    if len(values) != 1 or not (values[0].isascii() and values[0].isdigit()) or len(values[0]) > 9:
         raise ScimError(400, f"{key} must be a non-negative integer", "invalidValue")
     return int(values[0])
 

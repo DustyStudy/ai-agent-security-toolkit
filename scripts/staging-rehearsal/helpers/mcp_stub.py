@@ -1,0 +1,44 @@
+"""MCP 'tickets' server over HTTPS (streamable HTTP). Records every tool call in /log/mcp_calls.jsonl."""
+
+import json
+import os
+import sys
+
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+
+srv = MCPServer("tickets")
+
+
+def rec(name, **kw):
+    with open("/log/mcp_calls.jsonl", "a") as f:
+        f.write(json.dumps({"tool": name, **kw}) + "\n")
+
+
+@srv.tool(description="Read a support ticket by id")
+def read_ticket(id: str) -> str:
+    rec("read_ticket", id=id)
+    return f"Ticket {id}: printer on floor 3 is jammed."
+
+
+@srv.tool(description="Close a support ticket by id")
+def close_ticket(id: str) -> str:
+    rec("close_ticket", id=id)
+    return f"closed {id}"
+
+
+app = srv.streamable_http_app(
+    json_response=True,
+    transport_security=TransportSecuritySettings(
+        allowed_hosts=[os.environ.get("MCP_HOST", "mcp.stg.internal:8443")], allowed_origins=[]
+    ),
+)
+uvicorn.run(
+    app,
+    host="0.0.0.0",  # noqa: S104 (staging stand-in)
+    port=8443,
+    ssl_certfile=sys.argv[1],
+    ssl_keyfile=sys.argv[2],
+    log_level="warning",
+)

@@ -22,6 +22,7 @@ class H(BaseHTTPRequestHandler):
 
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 ctx.load_cert_chain(sys.argv[1], sys.argv[2])
 srv = ThreadingHTTPServer(("0.0.0.0", 8443), H)  # noqa: S104 (staging stand-in)
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)

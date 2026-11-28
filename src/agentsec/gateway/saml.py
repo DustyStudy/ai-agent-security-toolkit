@@ -38,6 +38,9 @@ from xml.sax.saxutils import escape, quoteattr
 
 MAX_RESPONSE_BYTES = 256 * 1024
 REQUEST_TTL_S = 300.0  # a sign-in must finish within five minutes
+# Replay entries live at most REQUEST_TTL_S, so this is sign-ins per five minutes. Past it,
+# sign-ins are refused (fail closed) rather than forgetting an entry and allowing a replay.
+MAX_REPLAY_ENTRIES = 50_000
 _NONCE, _STAMP, _MAC = 16, 8, 16  # request id bytes: random, expiry (seconds), HMAC-SHA256
 _REQUEST_ID = re.compile(rf"_[0-9a-f]{{{2 * (_NONCE + _STAMP + _MAC)}}}")
 NS = {
@@ -66,6 +69,9 @@ class SamlSettings:
     mfa_contexts: tuple[str, ...] = ()  # AuthnContextClassRef values that mean MFA
     leeway_s: float = 60.0
     token_ttl_s: float | None = None  # None: the tokens section's default
+    # None: any age. Otherwise the IdP sign-in (AuthnInstant) must be at most this old, and
+    # the request asks the IdP for a fresh sign-in (ForceAuthn).
+    max_authn_age_s: float | None = None
 
 
 def _q(tag: str) -> str:
@@ -113,7 +119,8 @@ class SamlServiceProvider:
         )
         self._lock = threading.Lock()
         self._key = secrets.token_bytes(32)  # per process, like the old in-memory table
-        # Both grow only with answers the IdP signed for a request this gateway made.
+        # Both grow only with answers the IdP signed for a request this gateway made, and each
+        # entry is dropped when its request expires (MAX_REPLAY_ENTRIES caps them besides).
         self._used: dict[str, float] = {}  # request id -> its expiry
         self._seen: dict[str, float] = {}  # assertion id -> keep until
 
@@ -130,7 +137,9 @@ class SamlServiceProvider:
             f' ID="{request_id}" Version="2.0" IssueInstant="{issued}"'
             f" Destination={quoteattr(s.idp_sso_url)} AssertionConsumerServiceURL="
             f"{quoteattr(s.acs_url)}"
-            ' ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST">'
+            ' ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"'
+            + (' ForceAuthn="true"' if s.max_authn_age_s is not None else "")
+            + ">"
             f"<saml:Issuer>{escape(s.sp_entity_id)}</saml:Issuer></samlp:AuthnRequest>"
         )
         deflated = zlib.compressobj(wbits=-15)
@@ -252,6 +261,8 @@ class SamlServiceProvider:
                 continue
             if now - leeway >= _instant(data.get("NotOnOrAfter")):
                 continue
+            if data.get("NotBefore") and now + leeway < _instant(data.get("NotBefore")):
+                continue
             request_id = data.get("InResponseTo")
             break
         if request_id is None:
@@ -263,6 +274,10 @@ class SamlServiceProvider:
         authn = a.find(_q("saml:AuthnStatement"))
         if authn is None:
             raise SamlRejected("assertion has no AuthnStatement")
+        if s.max_authn_age_s is not None:
+            # An IdP may ignore ForceAuthn and answer from an old session: check the age here.
+            if now - leeway - s.max_authn_age_s > _instant(authn.get("AuthnInstant")):
+                raise SamlRejected("the IdP sign-in is older than saml.max_authn_age_s")
         ref = authn.find(f"{_q('saml:AuthnContext')}/{_q('saml:AuthnContextClassRef')}")
         mfa = ref is not None and (ref.text or "").strip() in s.mfa_contexts
 
@@ -278,8 +293,12 @@ class SamlServiceProvider:
                 raise SamlRejected("assertion was already used")
             if request_id in self._used:
                 raise SamlRejected("the sign-in request was already answered")
+            if max(len(self._used), len(self._seen)) >= MAX_REPLAY_ENTRIES:
+                raise SamlRejected("too many sign-ins in progress; try again in a few minutes")
             self._used[request_id] = request_expiry
-            self._seen[assertion_id] = not_after + leeway
+            # Past the request's expiry a replay is refused before the XML is read (the
+            # browser's request id has expired), so the assertion id need not outlive it.
+            self._seen[assertion_id] = min(not_after + leeway, request_expiry)
         if s.require_mfa and not mfa:
             raise SamlMfaRequired(user)
         return {"user": user, "groups": groups, "mfa": mfa}

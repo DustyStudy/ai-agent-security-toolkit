@@ -4,6 +4,20 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+- SAML: `saml.max_authn_age_s` refuses an assertion whose IdP sign-in (`AuthnInstant`) is older than that many seconds, and asks the IdP for a fresh sign-in (`ForceAuthn`), so a long-lived IdP session cannot mint an access token without the user signing in again. Off by default.
+
+### Changed
+- `agentsec token offboard`, `agentsec token revoke --user`, `agentsec token enable` and group revocation now match the user name in any letter case, as SCIM deprovisioning and `POST /sessions/revoke` already did. Group names still match exactly. `TokenStore.revoke_group` takes `any_case`.
+
+### Security
+- Offboarding and `token revoke --user` compared user names exactly, so an IdP event for `Alice@corp.example` left the tokens minted as `alice@corp.example` working, and only a warning on stderr said so. They now revoke and disable the name in every letter case.
+- Plain `udp://`/`tcp://` syslog and `http://` SIEM targets accepted the name `localhost`, which a hostile resolver or hosts file could map to another machine, sending audit records and the SIEM token in clear text. Only a loopback IP address (`127.0.0.1`, `[::1]`) is accepted now; a config naming `localhost` for a plain target fails to load, so change it to `127.0.0.1`. `tls://` and `https://` targets are unaffected.
+- SAML: the request and assertion replay caches had no size limit. Entries now expire with their sign-in request (five minutes) and the caches hold at most 50,000 entries; when full, sign-ins are refused rather than an entry being forgotten. The bearer `SubjectConfirmationData` `NotBefore` is now checked when present.
+
+### Upgrading from 0.14.0
+- Users that 0.14.0 deprovisioned through SCIM are disabled under their exact name only. Run `agentsec token offboard` once with them in `disabled_users`, or deactivate them again in the IdP, to disable them in every letter case.
+
 ## [0.14.1] - 2026-11-28
 
 ### Added

@@ -276,6 +276,7 @@ _SECTIONS: dict[str, set[str]] = {
         "mfa_contexts",
         "leeway_s",
         "token_ttl_days",
+        "max_authn_age_s",
     },
 }
 
@@ -565,6 +566,9 @@ def _saml(data: dict[str, Any], base: Path, tokens: TokenSettings | None) -> Any
     contexts = _strs(section.get("mfa_contexts", []), "saml.mfa_contexts")
     if require_mfa and not contexts:
         raise ConfigError("saml.require_mfa needs mfa_contexts (AuthnContextClassRef values)")
+    max_age = section.get("max_authn_age_s")
+    if max_age is not None:
+        max_age = _positive(section, "max_authn_age_s", None, float)
     settings = SamlSettings(
         idp_entity_id=str(text("idp_entity_id")),
         idp_sso_url=sso,
@@ -577,6 +581,7 @@ def _saml(data: dict[str, Any], base: Path, tokens: TokenSettings | None) -> Any
         mfa_contexts=contexts,
         leeway_s=float(leeway),
         token_ttl_s=ttl_s,
+        max_authn_age_s=None if max_age is None else float(max_age),
     )
     try:
         SamlServiceProvider(settings)  # loads the certificate now: a bad one refuses to start

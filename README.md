@@ -65,6 +65,10 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
+### 0.15.1: `probe-isolation` runs without the DLP key
+
+0.15.1 fixes one bug found in the gateway staging rehearsal: `agentsec probe-isolation` no longer needs `dlp.fingerprint_key` to be readable, so the rollout gate runs from a client workstation without the gateway's DLP secret. GATEWAY.md now explains how to trust an internal CA for upstreams (`SSL_CERT_FILE`), and `scripts/staging-rehearsal/` holds the kit used for the rehearsal. No request-path code changed.
+
 ### 0.15.0: closing the residual risks from the 0.14.1 review
 
 0.15.0 fixes three of the six residual risks the 0.14.1 review left open, and records why the other three are accepted (see [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)). `agentsec token offboard`, `token revoke --user`, `token enable` and group revocation now match user names in any letter case, so tokens minted as `alice@corp.example` no longer survive an IdP event for `Alice@corp.example`. Plain syslog and HTTP SIEM targets need a loopback IP such as `127.0.0.1`: a config naming `localhost` for one no longer loads. SAML replay caches are bounded, the bearer `NotBefore` is checked, and the new `saml.max_authn_age_s` can require a fresh IdP sign-in. If you ran 0.14.0 with SCIM, see the upgrade note in the [changelog](CHANGELOG.md).

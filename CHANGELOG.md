@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-11-28
+
 ### Fixed
 - `agentsec probe-isolation` refused to run when the config's `dlp.fingerprint_key` (top level or in a bundle group) was not readable on that machine, so the documented rollout gate, run from a client workstation, needed the gateway's DLP key there. It now never reads the key; a malformed reference still fails. `serve --check` still needs the key. With 0.15.0 and earlier, set the variable to any placeholder of 32 or more characters on the probe host: the probe never uses it. Found in the gateway staging rehearsal (RELEASE_CHECKLIST.md, R20).
 
@@ -434,7 +436,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.14.1...v0.15.0
 [0.14.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.13.0...v0.14.0

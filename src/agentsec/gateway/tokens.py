@@ -231,7 +231,7 @@ class TokenStore:
         """Revoke the user's tokens and refuse new ones until ``enable_user``. Count revoked.
 
         ``any_case`` (SCIM, ``/sessions/revoke``): the name in any letter case is disabled, as
-        SCIM ``userName`` is case-insensitive. Without it (offboarding), names match exactly.
+        SCIM ``userName`` is case-insensitive. Every caller in the toolkit passes it.
         """
         now = self._clock()
         where, args = _user_match(user, any_case)
@@ -279,11 +279,16 @@ class TokenStore:
         ).fetchone()
         return row is not None
 
-    def revoke_group(self, user: str, group: str) -> int:
-        """Revoke the user's live tokens that were issued with ``group``."""
+    def revoke_group(self, user: str, group: str, *, any_case: bool = False) -> int:
+        """Revoke the user's live tokens that were issued with ``group``.
+
+        ``any_case`` matches the user name in any letter case; the group name stays exact.
+        """
+        where, args = _user_match(user, any_case)
         with self._lock, self._db:
             rows = self._db.execute(
-                "SELECT id, groups FROM tokens WHERE user = ? AND revoked IS NULL", (user,)
+                f"SELECT id, groups FROM tokens WHERE {where} AND revoked IS NULL",  # noqa: S608 - fixed text
+                args,
             ).fetchall()
             ids = [(self._clock(), i) for i, g in rows if group in json.loads(g)]
             self._db.executemany("UPDATE tokens SET revoked = ? WHERE id = ?", ids)

@@ -684,13 +684,13 @@ def cmd_token(args: argparse.Namespace) -> int:
         return 0
     if args.action == "enable":
         # Undoes only the block that offboarding recorded; revoked tokens stay revoked.
-        enabled = store.enable_user(args.user)
+        enabled = store.enable_user(args.user, any_case=True)
         print(f"{args.user}: {'enabled' if enabled else 'was not disabled'}")
         return 0 if enabled else 1
     if (args.id is None) == (args.user is None):
         print("token revoke takes --id ID or --user USER", file=sys.stderr)
         return 2
-    count = int(store.revoke(args.id)) if args.id else store.revoke_user(args.user)
+    count = int(store.revoke(args.id)) if args.id else store.revoke_user(args.user, any_case=True)
     print(f"revoked {count} token(s)")
     return 0 if count else 1  # a mistyped id or user must not look like a revocation
 
@@ -735,7 +735,7 @@ def cmd_token_offboard(args: argparse.Namespace) -> int:
     for kind, user, group in out.unmatched:
         what = f"user {user}" if kind == "user" else f"user {user}, group {group}"
         print(
-            f"warning: {what} matched no token in any store (names are compared exactly)",
+            f"warning: {what} matched no token in any store (names match in any letter case)",
             file=sys.stderr,
         )
     for store in out.missing:

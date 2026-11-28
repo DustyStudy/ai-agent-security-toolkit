@@ -112,7 +112,7 @@ def test_the_token_store_can_disable_a_name_in_any_letter_case(tmp_path):
     assert store.revoke_user("Alice", any_case=True) == 1
     with pytest.raises(TokenError, match="revoked"):
         store.verify(again)
-    # Offboarding keeps comparing names exactly (`token offboard` warns on no match).
+    # The store's default is still exact; every toolkit caller passes any_case=True.
     assert store.disable_user("Bob") == 0
     assert store.is_user_disabled("Bob") and not store.is_user_disabled("bob")
     store.close()

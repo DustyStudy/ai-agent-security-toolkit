@@ -14,6 +14,7 @@ with backoff.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import socket
@@ -29,9 +30,19 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agentsec.middleware.cef import format_cef, severity
-from agentsec.sandbox.policy_hook import _check_headers, _is_loopback, _opener
+from agentsec.sandbox.policy_hook import _check_headers, _opener
 
 _LOG = logging.getLogger("agentsec.audit")
+
+
+def _is_loopback_ip(host: str) -> bool:
+    """A loopback IP literal. Not the name ``localhost``: a hostile resolver or hosts file
+    could map that elsewhere, and plain syslog or HTTP has no certificate to catch it."""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
 
 FORMATS = ("cef", "json")
 MAX_UDP_BYTES = 8192  # larger datagrams are cut; use TCP or TLS for big records
@@ -82,7 +93,7 @@ class SyslogSink:
     """Writes each record as one RFC 5424 syslog message.
 
     ``address`` is ``udp://host:514``, ``tcp://host:601`` or ``tls://host:6514``. Plain UDP and
-    TCP are only allowed to a loopback host (a local relay); anything crossing the network must
+    TCP are only allowed to a loopback IP (a local relay; not the name ``localhost``); anything crossing the network must
     use TLS. A failed send closes the connection and raises, so a retrying wrapper resends.
     """
 
@@ -99,8 +110,10 @@ class SyslogSink:
         parts = urlsplit(address)
         if parts.scheme not in ("udp", "tcp", "tls") or not parts.hostname or not parts.port:
             raise ValueError("syslog address must be udp://, tcp:// or tls://host:port")
-        if parts.scheme != "tls" and not _is_loopback(parts.hostname):
-            raise ValueError("plain udp/tcp syslog only to a loopback relay; use tls:// otherwise")
+        if parts.scheme != "tls" and not _is_loopback_ip(parts.hostname):
+            raise ValueError(
+                "plain udp/tcp syslog only to a loopback IP such as 127.0.0.1; use tls:// otherwise"
+            )
         if format not in FORMATS:
             raise ValueError(f"format must be one of {FORMATS}")
         self.scheme, self.host, self.port = parts.scheme, parts.hostname, parts.port
@@ -167,7 +180,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class HttpSink:
     """POSTs each record to an HTTP event endpoint; any 2xx answer is a delivery.
 
-    https only (plain http only to a loopback host), no redirects, credentials in *headers*.
+    https only (plain http only to a loopback IP, not the name ``localhost``), no redirects, credentials in *headers*.
     shortcut: one request per record; add batching if a SIEM rate-limits requests.
     """
 
@@ -182,9 +195,11 @@ class HttpSink:
     ) -> None:
         parts = urlsplit(url)
         if parts.scheme != "https" and not (
-            parts.scheme == "http" and _is_loopback(parts.hostname or "")
+            parts.scheme == "http" and _is_loopback_ip(parts.hostname or "")
         ):
-            raise ValueError("SIEM URL must be https (http only to a loopback host)")
+            raise ValueError(
+                "SIEM URL must be https (http only to a loopback IP such as 127.0.0.1)"
+            )
         if parts.username or parts.password:
             raise ValueError("put credentials in headers, not in the SIEM URL")
         if format not in FORMATS:

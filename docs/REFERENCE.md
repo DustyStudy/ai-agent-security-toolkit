@@ -210,7 +210,7 @@ from agentsec.middleware import AuditLogger, CefSink, FileSink, TeeSink
 audit = AuditLogger(TeeSink(FileSink("audit.jsonl"), CefSink(send_to_syslog)))   # or format_cef(record) yourself
 ```
 
-To ship over the network yourself, `agentsec.middleware.siem` has `SyslogSink("tls://siem:6514")` (RFC 5424, octet-counted; plain `udp://`/`tcp://` only to a loopback relay), `HttpSink("https://...", headers=...)` and `BackgroundSink(sink)`, which delivers from a worker thread in order with retry and backoff:
+To ship over the network yourself, `agentsec.middleware.siem` has `SyslogSink("tls://siem:6514")` (RFC 5424, octet-counted; plain `udp://`/`tcp://` and `http://` only to a loopback IP such as `127.0.0.1`), `HttpSink("https://...", headers=...)` and `BackgroundSink(sink)`, which delivers from a worker thread in order with retry and backoff:
 
 ```python
 from agentsec.middleware.siem import BackgroundSink, SyslogSink

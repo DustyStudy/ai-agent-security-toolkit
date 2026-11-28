@@ -70,16 +70,20 @@ per release, one per workflow. Its protection rules (Settings, Environments, `py
 maintainer as required reviewer, with prevent self-review off for a sole maintainer, and should limit
 deployments to `v*.*.*` tags.
 
-## Residual security risks for the maintainer's review
+## Residual security risks: maintainer decisions (2026-11-28)
 
-Found in this cycle's reviews, judged not to block the release, and left open for a decision:
+Found in the 0.14.1 reviews and left open for a decision. The maintainer reviewed them on 2026-11-28 and approved the recommendation for each: accept 1, 2 and 6, and fix 3, 4 and 5 for 0.15.0 (on branch `claude/project-thread-3g0z22`, not yet released).
 
-- **OIDC revocation cutoff vs IdP clock skew.** An IdP clock ahead of the gateway by less than `leeway_s` lets a token issued just before a revocation survive it. Closing it means refusing fresh sign-ins for up to `leeway_s` after a revocation.
-- **Any-case revocation with `user_claim: sub`.** `/sessions/revoke` and the OIDC cutoff now match names in any letter case, which suits e-mail names; two OIDC subjects differing only in case would both be cut off (over-revocation, fails safe).
-- **`token offboard`, `token revoke --user` and group revocation still compare names exactly** (documented in GATEWAY.md and the CLI warning). Making them case-insensitive changes an asserted CLI behaviour.
-- **Plain syslog/HTTP SIEM targets accept the name `localhost`.** A hostile resolver or hosts file could send them elsewhere; literal loopback addresses do not have this.
-- **SAML:** a signed response without `Destination` is accepted; bearer `SubjectConfirmationData` NotBefore and the IdP sign-in age are not checked; the used-request and replay caches are uncapped (they grow only with IdP-signed answers).
-- **0.14.0 stores after upgrade:** exact-case disables that 0.14.0 wrote for SCIM-deleted users keep matching exactly until the user is deprovisioned again.
+| # | Risk | Decision | Reason / fix |
+|---|------|----------|--------------|
+| 1 | **OIDC revocation cutoff vs IdP clock skew.** An IdP clock ahead of the gateway by less than `leeway_s` lets a token issued just before a revocation survive it. | **Accepted** | The window is shorter than `leeway_s` (at most 300 s, default 60). Closing it would refuse every fresh sign-in for that long after each revocation. |
+| 2 | **Any-case revocation with `user_claim: sub`.** Two OIDC subjects differing only in case would both be cut off. | **Accepted** | Over-revocation fails safe, and IdPs do not issue subjects that differ only in case. |
+| 3 | **`token offboard`, `token revoke --user` and group revocation compared names exactly.** Fails open: tokens minted under another letter case kept working. | **Fixed for 0.15.0** | All three (and `token enable`) now match the user name in any case; group names stay exact. Tests: `tests/test_release_risk_followups.py`. |
+| 4 | **Plain syslog/HTTP SIEM targets accepted the name `localhost`.** | **Fixed for 0.15.0** | Plain `udp://`, `tcp://` and `http://` targets need a loopback IP literal. Configs naming `localhost` must change to `127.0.0.1` (CHANGELOG). |
+| 5 | **SAML:** no `Destination` accepted; bearer `SubjectConfirmationData` NotBefore and IdP sign-in age unchecked; replay caches uncapped. | **Partly fixed for 0.15.0, rest accepted** | Fixed: replay entries expire with their request and are capped at 50,000 (refuse when full); SCD `NotBefore` checked; optional `saml.max_authn_age_s` with `ForceAuthn`. Accepted: a response without `Destination`, since the signed assertion's Recipient and `InResponseTo` bind it to this gateway. |
+| 6 | **0.14.0 stores after upgrade:** exact-case disables that 0.14.0 wrote for SCIM-deleted users keep matching exactly. | **Accepted with an upgrade note** | Affects only deployments that ran 0.14.0 with SCIM. CHANGELOG and GATEWAY.md tell operators to run `token offboard` once for those users (now any-case). |
+
+Verification of the fixes (2026-11-28, branch `claude/project-thread-3g0z22`, Python 3.13, Linux): `ruff check` and `ruff format --check` clean, `mypy src` clean, `pytest` 2383 passed, 6 skipped. The 15 new tests in `tests/test_release_risk_followups.py` and `tests/test_release_risk_followups_saml.py` were run against the unfixed `src/`: 13 failed (the 2 that passed check paths that must keep working). Not yet run: a fresh-install run and the R20 staging check, which belong to the 0.15.0 release.
 
 ## Backlog (not release blockers)
 

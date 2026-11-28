@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+- docs/OKTA.md: setting up Okta SAML sign-in and SCIM provisioning for the gateway, with group policy, token behaviour and lessons from the staging test.
+
 ## [0.14.0] - 2026-11-24
 
 ### Added

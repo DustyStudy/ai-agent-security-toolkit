@@ -66,6 +66,7 @@ class Metrics:
             dlp = dict(self._dlp)
             failures = self._write_failures
         backlog = sum(f.backlog for f in self.delivery)
+        dropped = sum(getattr(f, "dropped", 0) for f in self.delivery)
         age = max((f.last_delivery_age for f in self.delivery if f.backlog), default=0.0)
         return {
             "events": events,
@@ -74,6 +75,7 @@ class Metrics:
             "write_failures": failures,
             "siem_backlog": backlog,
             "siem_age": age,
+            "siem_dropped": dropped,
         }
 
     def render(self, policies: PolicySet, blocklist_ages: dict[str, float] | None = None) -> str:
@@ -108,6 +110,9 @@ class Metrics:
             "# HELP agentsec_gateway_siem_last_delivery_age_seconds Seconds since the last SIEM delivery; 0 with no backlog.",
             "# TYPE agentsec_gateway_siem_last_delivery_age_seconds gauge",
             f"agentsec_gateway_siem_last_delivery_age_seconds {age:.3f}",
+            "# HELP agentsec_gateway_siem_dropped_records_total Records dropped from a SIEM feed (backlog full or rejected by the collector); the audit file keeps them.",
+            "# TYPE agentsec_gateway_siem_dropped_records_total counter",
+            f"agentsec_gateway_siem_dropped_records_total {snap['siem_dropped']}",
             "# HELP agentsec_gateway_policy_info The policy revision in force.",
             "# TYPE agentsec_gateway_policy_info gauge",
             f'agentsec_gateway_policy_info{{policy_rev="{_label(policies.revision)}"}} 1',

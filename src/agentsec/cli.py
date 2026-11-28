@@ -478,7 +478,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         except OSError as e:
             print(f"invalid gateway config: bundle: {e}", file=sys.stderr)
             return 2
-    serve(config)
+    try:
+        serve(config)
+    except ConfigError as e:  # found at start-up: a secret that is missing or unusable
+        print(f"invalid gateway config: {e}", file=sys.stderr)
+        return 2
     return 0
 
 

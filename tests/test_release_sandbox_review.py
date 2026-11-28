@@ -49,6 +49,11 @@ def test_files_roots_hold_when_a_tool_root_symlink_is_retargeted_after_load(tmp_
     assert errors, "a path outside files.read_roots was accepted"
     call = ToolCall("Read", {"p": str(link / "id_ed25519")})
     assert ToolGuard(policy).evaluate(call).verdict == Verdict.DENY
+    # Review regression: dataclasses.replace() rebuilt the rule without the ceiling.
+    import dataclasses
+
+    replaced = dataclasses.replace(policy.tools["Read"].args["p"], max_length=4096)
+    assert check_arg(str(link / "id_ed25519"), replaced), "replace() dropped the files roots"
 
 
 def test_files_roots_are_not_a_policy_key(tmp_path):
@@ -265,3 +270,11 @@ def test_a_policy_hook_that_swallows_its_cancellation_never_allows():
     decision = asyncio.run(guard.aauthorize(ToolCall("read", {})))
     assert not decision.allowed
     assert any("external policy unavailable (TimeoutError)" in r for r in decision.reasons)
+
+
+def test_adjacent_protected_strings_are_redacted_one_marker_each():
+    # Review regression: adjacent matches were merged into one marker, changing plain-ASCII
+    # output from what 0.14.0 produced. Only true overlaps are merged.
+    v = ProtectedStringValidator(["canary"], Action.REDACT)
+    assert v.sanitize("canarycanary") == "[REDACTED:protected][REDACTED:protected]"
+    assert v.sanitize("a canary, b canary.") == "a [REDACTED:protected], b [REDACTED:protected]."

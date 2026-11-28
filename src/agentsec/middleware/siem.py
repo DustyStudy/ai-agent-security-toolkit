@@ -39,6 +39,10 @@ _FACILITY = 13 * 8  # "log audit"
 # Answers about this record, not the endpoint: retrying cannot help, and retrying in order
 # would hold every later record behind it. Auth, 404, 429 and 5xx are retried.
 _REJECTS_RECORD = frozenset({400, 413, 422})
+# Past this many rejections in a row the endpoint, not the records, is the likely problem (a
+# wrong index, body format or scheme answers 400 to everything): keep and retry instead of
+# dropping the whole feed, so the backlog metric shows it.
+MAX_CONSECUTIVE_REJECTS = 10
 
 
 class RecordRejected(OSError):
@@ -221,7 +225,9 @@ class BackgroundSink:
     delivery is retried after 1, 2, 4 ... up to *max_backoff_s* seconds. Past *max_backlog*
     queued records the oldest are dropped and counted in ``dropped`` (the audit file still has
     them). A record the sink refuses as such (:class:`RecordRejected`) is dropped and counted
-    the same way, so it cannot hold the records behind it. The backlog is in memory, so a
+    the same way, so it cannot hold the records behind it, unless more than
+    ``MAX_CONSECUTIVE_REJECTS`` in a row are refused: then the endpoint is taken to be
+    misconfigured and the records are kept and retried like any other failure. The backlog is in memory, so a
     restart loses it too.
     """
 
@@ -245,6 +251,7 @@ class BackgroundSink:
         self._last_ok = clock()
         self._closed = False
         self.dropped = 0
+        self._rejected_in_a_row = 0
         self._thread = threading.Thread(target=self._run, name="agentsec-siem", daemon=True)
         self._thread.start()
 
@@ -272,6 +279,20 @@ class BackgroundSink:
             try:
                 self._sink.write(record)
             except RecordRejected as e:
+                self._rejected_in_a_row += 1
+                if self._rejected_in_a_row > MAX_CONSECUTIVE_REJECTS:
+                    _LOG.error(
+                        "SIEM delivery via %s: %d records in a row rejected (%s); keeping them "
+                        "and retrying, check the endpoint",
+                        type(self._sink).__name__,
+                        self._rejected_in_a_row,
+                        e,
+                    )
+                    if self._closed:
+                        return
+                    self._wait(backoff)
+                    backoff = min(backoff * 2, self._max_backoff)
+                    continue
                 # One bad record must not stop the feed: drop it (the audit file has it).
                 _LOG.warning(
                     "SIEM delivery via %s dropped record: %s", type(self._sink).__name__, e
@@ -290,6 +311,7 @@ class BackgroundSink:
                 backoff = min(backoff * 2, self._max_backoff)
                 continue
             backoff = 1.0
+            self._rejected_in_a_row = 0
             with self._cond:
                 if self._pending and self._pending[0] is record:
                     self._pending.popleft()

@@ -36,14 +36,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise OSError("policy service answered with a redirect; refused")
 
 
-# Visible ASCII and spaces. http.client refuses a CR or LF with an error that quotes the whole
-# header, secret included, so such a value is refused up front without naming it.
-_HEADER_VALUE = re.compile(r"[\x20-\x7e]*")
+# What RFC 9110 allows in a field value and http.client sends (latin-1): visible characters,
+# spaces, tabs and obs-text. http.client refuses a CR, LF or other control character with an
+# error that quotes the whole header, secret included, so such a value is refused up front
+# without naming it.
+_HEADER_VALUE = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
 
 def _check_headers(headers: Mapping[str, str], what: str) -> None:
     for name, value in headers.items():
-        if not _HEADER_VALUE.fullmatch(name) or not _HEADER_VALUE.fullmatch(value):
+        if not _HEADER_NAME.fullmatch(name) or not _HEADER_VALUE.fullmatch(value):
             raise ValueError(f"{what} header {name!r} is not a valid header value")
 
 

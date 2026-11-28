@@ -10,8 +10,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Security
 - `HttpPolicyHook` and the SIEM `HttpSink` sent plain `http://` requests for a loopback host through `HTTP_PROXY` from the environment: the unredacted tool arguments, the records and the bearer token went in clear text to the proxy, and the proxy's answer decided the tool call. Loopback targets now never use a proxy, as the upstream transport already did.
 - `HttpPolicyHook` allowed a call on an answer with duplicate keys such as `{"allow": false, "allow": true}` (the last key won). An answer with a duplicate key is now malformed and denies.
-- A SIEM `auth` secret holding a line break was quoted, in full, by http.client's error into the gateway log on every retry. `HttpSink` and `HttpPolicyHook` now refuse header values that are not visible ASCII at construction, without naming the value, so the gateway refuses to start.
-- A SIEM record the HTTP collector refuses (400, 413, 422) was retried forever in order, so no later record reached the SIEM until 100,000 had queued behind it. Such a record is now dropped (it stays in the audit file), logged and counted in `BackgroundSink.dropped`; auth errors, 404, 429 and 5xx are still retried.
+- A SIEM `auth` secret holding a line break was quoted, in full, by http.client's error into the gateway log on every retry. `HttpSink` and `HttpPolicyHook` now refuse header values with a line break or other control character at construction (tabs and Latin-1 stay allowed, as RFC 9110 does), without naming the value, and `serve` exits 2 with `invalid gateway config`.
+- A SIEM record the HTTP collector refuses (400, 413, 422) was retried forever in order, so no later record reached the SIEM until 100,000 had queued behind it. Such a record is now dropped (it stays in the audit file), logged and counted in `BackgroundSink.dropped`, unless more than 10 in a row are refused, which is treated as a misconfigured endpoint and retried; auth errors, 404, 429 and 5xx are still retried.
 - SAML: anonymous `GET /saml/login` requests can no longer lock everyone out of SAML sign-in. Each one used to hold a slot in an in-memory table capped at 10,000 for five minutes, so one client could make every sign-in answer 503. A request id now carries its own expiry under an HMAC with a per-process key, so starting a sign-in stores nothing. A request id is accepted once, and a `/saml/acs` post whose cookie is not a live request id from this gateway is refused before the XML is parsed.
 - SAML: an assertion with several `AudienceRestriction` elements must name the gateway in each of them, as SAML core 2.5.1.4 requires. Before, the audiences were pooled, so an assertion also restricted to another service provider was accepted.
 - SAML: `/saml/acs` signature checks share the gateway's limit on unauthenticated verifications in flight (as OIDC does), so a flood of posted answers gets 503 instead of filling the control thread pool.
@@ -32,6 +32,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway SCIM: a `count` or `startIndex` written with non-ASCII digits (`²`, `①`) got a 500 instead of a 400.
 - `open_within_roots` closed its descriptor when `open()`'s keyword arguments were refused (`"rb"` with `encoding=`) instead of leaking it.
 - `agentsec dlp hash` hashed the value exactly as given, while the DLP scan compares the folded value (invisible characters dropped, fullwidth and other compatibility forms made plain), so an allowlist entry made from a value pasted with such characters never matched. It now folds the value first.
+
+### Changed
+- New metric `agentsec_gateway_siem_dropped_records_total`: records dropped from the `audit.siem` feeds (backlog full, or refused by the collector).
+- `ProtectedStringValidator` ignores entries that are empty after folding and removing whitespace (a whitespace-only entry used to flag every output), and `sanitize` merges overlapping matches, including a spaced-out copy that runs across whitespace, into one marker.
+- Downgrading to 0.14.0 after a SCIM deprovisioning or `POST /sessions/revoke` on this version drops the case-insensitive disables (0.14.0 ignores the new `disabled_any_case` table in the token store): rerun `agentsec token offboard` for those users after a downgrade.
 
 ## [0.14.0] - 2026-11-24
 

@@ -163,6 +163,33 @@ def test_siem_auth_failures_are_still_retried():
     assert len(rx.seen) == 2
 
 
+def test_siem_a_collector_that_rejects_everything_keeps_the_backlog_and_counts_drops():
+    # Review regression: a misconfigured collector (wrong index, body format or scheme) answers
+    # 400 to every record. Dropping each one emptied the feed while the backlog and age metrics
+    # read 0, so nothing alerted. After MAX_CONSECUTIVE_REJECTS in a row the records are kept.
+    from agentsec.gateway.metrics import Metrics
+    from agentsec.middleware.siem import MAX_CONSECUTIVE_REJECTS
+
+    rx = _Server(decide=lambda body: (400, b""))
+    bg = BackgroundSink(HttpSink(rx.url), sleep=lambda s: time.sleep(0.01))
+    try:
+        for i in range(MAX_CONSECUTIVE_REJECTS + 5):
+            bg.write({"seq": i, "event": "x"})
+        deadline = time.monotonic() + 5
+        while bg.dropped < MAX_CONSECUTIVE_REJECTS and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.1)
+        assert not bg.drain(0.2)
+        assert bg.dropped == MAX_CONSECUTIVE_REJECTS
+        assert bg.backlog == 5
+        metrics = Metrics()
+        metrics.delivery.append(bg)
+        assert metrics.snapshot()["siem_dropped"] == MAX_CONSECUTIVE_REJECTS
+    finally:
+        bg.close(timeout_s=0.2)
+        rx.close()
+
+
 # ------------------------------------------------------------------------- budgets
 
 
@@ -219,3 +246,39 @@ def test_gateway_refuses_to_start_with_secrets_that_are_not_header_values(tmp_pa
     with pytest.raises(ValueError) as e:
         Gateway(cfg, transport=FakeUpstream())
     assert marker not in str(e.value)
+
+
+def test_header_values_with_tabs_or_latin1_are_still_accepted():
+    # Review regression: RFC 9110 allows HTAB and obs-text in a field value, and http.client sends
+    # them; only CR, LF and other control characters are refused.
+    HttpSink("http://127.0.0.1:9/x", headers={"Authorization": "Splunk a\tb"})
+    HttpSink("http://127.0.0.1:9/x", headers={"Authorization": "Bearer café"})
+    HttpPolicyHook("http://127.0.0.1:9/x", headers={"Authorization": "Bearer café"})
+    for bad in ("a\nb", "a\rb", "a\x00b", "a\x7fb", "cafĀ"):
+        with pytest.raises(ValueError):
+            HttpSink("http://127.0.0.1:9/x", headers={"Authorization": bad})
+    with pytest.raises(ValueError):
+        HttpSink("http://127.0.0.1:9/x", headers={"Bad Name": "v"})
+
+
+def test_serve_reports_an_unusable_secret_as_a_config_error(tmp_path, monkeypatch, capsys):
+    # Review regression: the ValueError reached the user as a raw traceback; `serve` now exits 2
+    # with "invalid gateway config", without naming the value.
+    import agentsec.gateway
+    from agentsec.cli import main
+    from agentsec.gateway import Gateway
+    from tests.test_gateway import write_config
+
+    marker = "do-not-log-this-value"
+    monkeypatch.setenv("SIEM_KEY", f"{marker}\nX: 1")
+    write_config(
+        tmp_path,
+        "audit:\n  file: audit.jsonl\n  siem:\n"
+        "    - url: https://siem.example/events\n      auth: env:SIEM_KEY\n",
+    )
+    monkeypatch.setattr(
+        agentsec.gateway, "serve", lambda config: Gateway(config, transport=FakeUpstream())
+    )
+    assert main(["serve", "--config", str(tmp_path / "gateway.yaml")]) == 2
+    out, err = capsys.readouterr()
+    assert "invalid gateway config: audit.siem:" in err and marker not in out + err

@@ -703,7 +703,11 @@ class Gateway:
                 cef = open(config.cef_file, "a", encoding="utf-8")  # noqa: SIM115 - lives with the app
                 delivery.append(RetrySink(CefSink(cef)))
             # Network feeds deliver from a worker thread: a slow SIEM never holds a request.
-            delivery += [BackgroundSink(siem_sink(t, siem_headers(t))) for t in config.siem]
+            try:
+                feeds = [siem_sink(t, siem_headers(t)) for t in config.siem]
+            except ValueError as e:  # a secret that is not a header value; never named
+                raise ConfigError(f"audit.siem: {e}") from None
+            delivery += [BackgroundSink(f) for f in feeds]
             if delivery:
                 sink = TeeSink(sink, *delivery)
         self.metrics = Metrics()
@@ -771,7 +775,10 @@ class Gateway:
             else {}
         )
         if hook is not None:
-            HttpPolicyHook(hook.url, headers=self._hook_headers)  # a bad secret refuses start-up
+            try:
+                HttpPolicyHook(hook.url, headers=self._hook_headers)  # bad secret: no start-up
+            except ValueError as e:
+                raise ConfigError(f"policy_hook: {e}") from None
         self._origins = frozenset(config.allowed_origins)
         self._saml = None
         self._saml_origins: frozenset[str] = frozenset()

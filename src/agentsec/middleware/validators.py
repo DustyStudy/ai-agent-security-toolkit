@@ -198,10 +198,11 @@ class ProtectedStringValidator:
     def sanitize(self, text: str) -> str:
         # check() ignores case, whitespace and invisible characters, so removal must too:
         # replacing the literal string would report "redacted" while leaving a spaced-out or
-        # zero-width-split copy in the output. Overlapping matches are merged.
+        # zero-width-split copy in the output. Overlapping matches are merged (also when the
+        # overlap is a spaced-out copy across whitespace); adjacent ones stay separate.
         merged: list[list[int]] = []
         for start, end in sorted(self._spans(text)):
-            if merged and start <= merged[-1][1]:
+            if merged and start < merged[-1][1]:
                 merged[-1][1] = max(merged[-1][1], end)
             else:
                 merged.append([start, end])

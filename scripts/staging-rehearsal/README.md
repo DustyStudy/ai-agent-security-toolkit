@@ -21,4 +21,4 @@ echo '{"disabled_users": ["Erin@STG.example"]}' | docker exec -i stg-gateway age
 ./down.sh
 ```
 
-Each check prints one JSON line with `"pass"`. `MODE=local` (default) puts employees and backends on two internal Docker networks on one host. `MODE=aws` publishes the proxy on 8080 and the stand-ins on 9441-9445 of the gateway host, and expects the employee checks to run on another host: set `PROXY_URL`, `DIRECT_URL` and `UPSTREAM_URLS` there, and let security groups do the isolation.
+Each check prints one JSON line with `"pass"`. `MODE=local` (default) puts employees and backends on two internal Docker networks on one host. `MODE=aws` publishes the proxy on 8080 and the stand-ins on 9441-9445 of the gateway host, and expects the employee checks to run on another host: set `PROXY_URL`, `DIRECT_URL` and `UPSTREAM_URLS` there, and let security groups do the isolation. As a control, run the network checks on the gateway host itself against its private IP, not `127.0.0.1`: `client.sh` runs in a container, where `127.0.0.1` is the container, so a loopback control reaches nothing and cannot fail.

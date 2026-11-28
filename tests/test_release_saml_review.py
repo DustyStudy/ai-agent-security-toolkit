@@ -197,14 +197,9 @@ def test_the_token_page_is_not_cached_or_framed(tmp_path):
     assert b"default-src 'none'" in headers[b"content-security-policy"]
 
 
-# ------------------------------------------------------------------ outside this review's files
+# ------------------------------------------------------------------ regression: case-insensitive disable (fixed in tokens.py)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="disabled_users is matched case-sensitively in tokens.py: a SCIM-deleted user signs "
-    "in again under another letter case (docs promise any case); fix belongs to the token store",
-)
 def test_a_deleted_user_cannot_sign_in_in_another_letter_case(tmp_path, monkeypatch):
     from tests.test_gateway_scim import SCIM_BEARER, create, scim
 

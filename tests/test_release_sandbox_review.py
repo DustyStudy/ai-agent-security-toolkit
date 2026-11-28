@@ -223,3 +223,45 @@ def test_answers_in_time_still_approve():
     assert (
         ToolGuard(POLICY, approver=lambda c, d: True, approval_timeout_s=5).authorize(CALL).allowed
     )
+
+
+def test_a_swallowed_cancellation_never_approves_even_if_the_timer_fires_early(monkeypatch):
+    # Windows' event loop fires timers up to one clock tick (15.6 ms) early, so the elapsed-time
+    # check alone can read a swallowed cancellation as "in time" (CI, windows-latest 3.11). A
+    # frozen clock models that: only the loop's own deadline may decide.
+    from agentsec.middleware import AuditLogger, MemorySink
+    from agentsec.sandbox import guard as guard_module
+
+    class _FrozenTime:
+        @staticmethod
+        def monotonic():
+            return 0.0
+
+    monkeypatch.setattr(guard_module, "time", _FrozenTime)
+    sink = MemorySink()
+    guard = ToolGuard(
+        POLICY,
+        approver=_swallows_the_cancellation_then_approves,
+        audit=AuditLogger(sink),
+        approval_timeout_s=0.05,
+    )
+    decision = asyncio.run(guard.aauthorize(CALL))
+    assert not decision.allowed
+    assert "approver failed (TimeoutError); refused" in decision.reasons
+
+
+def test_a_policy_hook_that_swallows_its_cancellation_never_allows():
+    # asyncio.wait_for hands back the value of a coroutine that catches the cancellation and
+    # returns: a hook answering True after its timeout allowed the call (fail open).
+    async def hook(call, decision):
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            return True
+        return True
+
+    allowed = Policy.from_dict({"tools": {"read": {"args": {}}}})
+    guard = ToolGuard(allowed, policy_hook=hook, policy_hook_timeout_s=0.05)
+    decision = asyncio.run(guard.aauthorize(ToolCall("read", {})))
+    assert not decision.allowed
+    assert any("external policy unavailable (TimeoutError)" in r for r in decision.reasons)

@@ -33,7 +33,7 @@ from agentsec.fuzzer.payloads import categories
 from agentsec.fuzzer.targets import redact_spec
 from agentsec.middleware.audit import VerifyResult, read_records, verify_file
 from agentsec.middleware.dlp import DlpConfigError, allow_digest, resolve_key
-from agentsec.middleware.redact import find_sensitive
+from agentsec.middleware.redact import find_sensitive, fold
 from agentsec.sandbox import Policy, PolicyError, ToolGuard
 from agentsec.threatmodel import (
     SYSTEM_TEMPLATE,
@@ -631,6 +631,9 @@ def cmd_dlp_hash(args: argparse.Namespace) -> int:
         value = sys.stdin.buffer.read().decode("utf-8")
         # One trailing newline is the shell's (echo, a file's last line), not the value's.
         value = value[:-2] if value.endswith("\r\n") else value.removesuffix("\n")
+    # The gateway hashes the matched span folded (invisible characters dropped, fullwidth and
+    # other compatibility forms made plain), so the allowlist entry must hold the same.
+    value = fold(value)
     if not value:
         print("error: no value on stdin", file=sys.stderr)
         return 2

@@ -30,6 +30,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - SAML: a non-ASCII `agentsec_saml` cookie made `/saml/acs` fail with a 500 and a `gateway_error` record (a `TypeError` from `secrets.compare_digest`). It is now a 401 refusal.
 - Gateway SCIM: a `count` or `startIndex` written with non-ASCII digits (`²`, `①`) got a 500 instead of a 400.
 - `open_within_roots` closed its descriptor when `open()`'s keyword arguments were refused (`"rb"` with `encoding=`) instead of leaking it.
+- `agentsec dlp hash` hashed the value exactly as given, while the DLP scan compares the folded value (invisible characters dropped, fullwidth and other compatibility forms made plain), so an allowlist entry made from a value pasted with such characters never matched. It now folds the value first.
 
 ## [0.14.0] - 2026-11-24
 

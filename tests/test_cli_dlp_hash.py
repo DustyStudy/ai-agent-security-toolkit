@@ -69,3 +69,20 @@ def test_a_terminal_reads_without_echo(monkeypatch, capsys):
     code, out, err = run(monkeypatch, capsys, b"", tty=True)
     assert code == 0 and out.strip() == allow_digest(KEY.encode(), secret)
     assert secret not in out + err
+
+
+def test_the_hash_of_a_value_with_compatibility_characters_matches_the_allowlist(
+    monkeypatch, capsys
+):
+    # The gateway folds the matched span before hashing it, so `dlp hash` must fold too, or an
+    # allowlisted value pasted with fullwidth letters or a zero-width space never matches.
+    secret = fake_aws_key()
+    pasted = "Ａ" + secret[1:5] + "​" + secret[5:]  # fullwidth "A", zero-width space
+    code, out, _ = run(monkeypatch, capsys, (pasted + "\n").encode())
+    assert code == 0 and out.strip() == allow_digest(KEY.encode(), secret)
+    expires = (datetime.now(UTC).date() + timedelta(days=30)).isoformat()
+    entry = {"id": "fixture", "reason": "ci fixture", "owner": "sec", "expires": expires,
+             "kinds": ["aws_access_key_id"], "match": {"hmac_sha256": out.strip()}}  # fmt: skip
+    p = DlpPolicy.from_dict({"allow": [entry], "fingerprint_key": "env:DLP_KEY"})
+    (m,) = p.scan(f"key {pasted}", "output").matches
+    assert m.allowed_by == "fixture"

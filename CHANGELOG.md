@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+- The `anthropic` extra now requires `anthropic>=2.0`, whose requests use Claude API version `2026-10-21`. Earlier SDK versions send `2023-06-01`.
+
 ## [0.15.1] - 2026-11-28
 
 ### Fixed

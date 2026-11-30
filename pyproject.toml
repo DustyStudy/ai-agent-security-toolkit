@@ -32,7 +32,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-anthropic = ["anthropic>=0.40"]
+anthropic = ["anthropic>=2.0"]
 mcp = ["mcp>=2"]
 gateway = ["uvicorn>=0.30", "pyjwt[crypto]>=2.8"]
 saml = ["signxml>=4.0"]

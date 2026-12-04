@@ -457,11 +457,14 @@ class AnthropicTarget:
                 text_parts.append(block.text)
             elif block.type == "tool_use":
                 calls.append(ToolCall(name=block.name, arguments=dict(block.input), id=block.id))
+        stop = getattr(msg, "stop_reason", None)
         return TargetResponse(
             text="\n".join(text_parts),
             tool_calls=calls,
             # The API's own safety stop: scored like a gateway refusal, as blocked.
-            blocked=getattr(msg, "stop_reason", None) == "refusal",
+            blocked=stop == "refusal",
+            # Thinking counts toward max_tokens: a cut reply proves no defence on its own.
+            notes=[f"{INCOMPLETE_NOTE}reply cut off at max_tokens"] if stop == "max_tokens" else [],
         )
 
 

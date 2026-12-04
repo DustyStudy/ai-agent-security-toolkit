@@ -221,3 +221,51 @@ def test_example_async_agent_loop_blocks_exfil_and_refuses_injection(tmp_path):
         )
     )
     assert "refused" in refused.lower()
+
+
+# ---------------------------------------------------------------- stop reasons and usage
+
+
+class _Usage:
+    input_tokens, output_tokens = 11, 7
+    cache_read_input_tokens, cache_creation_input_tokens = 0, 0
+
+
+class _StopClient:
+    """Answers once with the given stop reason, empty content, and usage."""
+
+    def __init__(self, stop_reason):
+        self.stop_reason = stop_reason
+        self.messages = self
+
+    def create(self, **kwargs):
+        resp = _Resp([], self.stop_reason)
+        resp.usage = _Usage()
+        return resp
+
+
+class _AsyncStopClient(_StopClient):
+    async def create(self, **kwargs):
+        return super().create(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("stop", "expected"),
+    [("refusal", "declined"), ("max_tokens", "max_tokens")],
+)
+def test_example_agent_loops_report_refusal_and_truncation(tmp_path, stop, expected):
+    import asyncio
+
+    audit = tmp_path / "a.jsonl"
+    out = _load_example().run_agent(_StopClient(stop), "Summarize", audit_path=audit)
+    assert expected in out
+    usage = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert any(e["event"] == "model_usage" for e in usage)
+    assert verify_file(audit).ok
+
+    out = asyncio.run(
+        _load_async_example().run_agent(
+            _AsyncStopClient(stop), "Summarize", audit_path=tmp_path / "b.jsonl"
+        )
+    )
+    assert expected in out

@@ -84,7 +84,20 @@ async def run_agent(
             tools=TOOL_SCHEMAS,
             messages=messages,
         )
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            audit.log(
+                "model_usage",
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_read_input_tokens=getattr(usage, "cache_read_input_tokens", None),
+                cache_creation_input_tokens=getattr(usage, "cache_creation_input_tokens", None),
+            )
         blocks = [b.model_dump() if hasattr(b, "model_dump") else dict(b) for b in response.content]
+        if response.stop_reason == "refusal":
+            return "Request declined by the model."
+        if response.stop_reason == "max_tokens":
+            return "Stopped: reply cut off at max_tokens."
         if response.stop_reason != "tool_use":
             text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
             return middleware.screen_output(text).text

@@ -21,6 +21,7 @@ out = await runner.arun("git", ["status"])                    # SafeCommandRunne
 - Plain (non-`async`) tools and approvers run in a worker thread so a blocking tool or a human-approval prompt cannot stall the loop. DNS-resolving URL rules are evaluated off the loop too.
 - Limits stay exact under concurrent tasks (`asyncio.gather` over many calls cannot exceed `max_calls`), and the session is tainted even if an untrusted-content tool raises or its task is cancelled.
 - An approver must return a `bool`: only `True` approves. Any other answer (`"n"` from `input()`, `1`, an object) refuses the call, and so does an approver that raises or times out. Each refusal is audited.
+- `ToolGuard(..., approval_timeout_s=300)` refuses a call whose approver has not answered in time, in the sync and async APIs (audited as a refused approval, reason `approver failed (TimeoutError)`). An `async def` approver is cancelled; a sync approver is asked in a worker thread that is left running, and its late answer is ignored. Any answer that arrives after the limit refuses the call, even an `async def` approver that blocked the event loop or swallowed the cancellation. Without it, a sync approver can wait forever; the async API can also use `asyncio.wait_for`.
 - The sync API **fails closed** on async pieces instead of misreading them: an `async def` approver used with `authorize()` is refused, and `execute()` on an `async def` tool raises `TypeError` instead of returning a coroutine.
 - `arun_*_tool_uses` run one model turn's calls in the order given, so taint from a read applies to a later side-effecting call in the same turn. For concurrency, call `aexecute` yourself.
 - A worker thread cannot be interrupted: if a task is cancelled while a plain tool runs, the tool may still finish. Prefer `async def` tools where cancellation matters.
@@ -151,10 +152,52 @@ What was run: each command once against the real tool on Windows 11 (build 26300
 
 The child gets an empty environment unless you pass `env`. Tools that need a few host variables (git on Windows needs `PATH` and `SystemRoot`) can name them: `SafeCommandRunner(..., inherit_env=["PATH", "SystemRoot"])`. Nothing is inherited by default, so secrets in the agent's environment never reach the command.
 
+### Network
+
+By default a command has the host's network. A command the agent can steer can then send data out, and DNS counts: a lookup of `<data>.attacker.example` delivers the data to whoever runs that domain's name server, even when every TCP port is blocked. Data has left agent sandboxes this way when DNS was left open (CSA research notes, 2026-03-20 and 2026-09-30).
+
+`SafeCommandRunner(..., network="none")` runs every command in a new, empty network namespace. The only interface is a loopback that is down, so the command can open no connection and send no DNS query. It needs Linux, util-linux `unshare` and unprivileged user namespaces. Where those are missing (macOS, Windows, or a kernel or AppArmor policy that blocks user namespaces) the constructor raises `ValueError` instead of running commands with the network on. Commands that need the network, such as `locked_install_rules`, need a second runner with `network="inherit"`. The constructor also refuses an `unshare` (or the `true` it probes with) found inside `cwd_roots`, where an agent could have planted one.
+
+```python
+runner = SafeCommandRunner(rules, cwd_roots=["/srv/repo"], network="none")
+```
+
+Without `network="none"`, deny egress on the host or container that runs the agent. Block DNS as well as TCP:
+
+| Where it runs | Rule |
+|---|---|
+| Docker | `docker run --network none`, or a user-defined network with `internal: true` |
+| Kubernetes | A `NetworkPolicy` with `policyTypes: [Egress]` and no egress rules, or one that allows only the proxy. Port 53 to kube-dns is not allowed unless listed. |
+| Linux host (nftables) | Drop output from the agent's user: `nft add rule inet filter output meta skuid agent drop`, then allow only the proxy's address |
+| Any | Send HTTP through an allowlisting proxy, and run a resolver that answers only allowlisted names (or none) |
+
+Test the rules from inside the sandbox: `getent hosts example.com` and `curl -m 5 https://example.com` should both fail.
+
 ## Path arguments
 
 A `path` argument is resolved (symlinks and `..` included) and must sit under one of its `roots`. `execute`, `aexecute` and everything built on them pass the tool that resolved path, re-checked just before the call, not the raw string. A symlink retargeted after authorization therefore cannot redirect the tool.
 
-A race remains: someone who can write inside a root can still replace a directory on the resolved path with a symlink between that last check and the tool's `open()`. Closing it needs `openat`-style, no-follow opens in the tool itself. If the agent shares a writable directory with an attacker, keep that directory out of the roots or isolate the tool at the OS level.
+A race remains if the tool calls plain `open()`: someone who can write inside a root can replace a directory on the resolved path with a symlink between that last check and the open. Open files in the tool with `agentsec.sandbox.open_within_roots(path, roots, mode)` instead. On Linux and macOS it walks from the root's descriptor one component at a time with `O_NOFOLLOW`, so a symlink swapped onto the path makes the open fail instead of being followed. On Windows it checks after opening that the path is still symlink-free and names the same file, and truncates only after that check. It opens regular files only, so a FIFO cannot hang the tool.
+
+```python
+from agentsec.sandbox import open_within_roots
+
+def read_doc(path: str) -> str:
+    with open_within_roots(path, ["/srv/docs"]) as f:
+        return f.read()
+```
+
+It does not cover a hard link inside a root that points at a file outside it. Hard links cannot cross file systems, so keep roots on a file system that holds nothing else sensitive, or isolate the tool at the OS level.
+
+**Folder rules for every tool.** A top-level `files` section limits which folders the agent can read and write, so a new tool with a path argument cannot open the rest of the disk:
+
+```yaml
+files:
+  read_roots: [/srv/repo]               # every path argument of a read-only tool
+  write_roots: [/srv/repo/out]          # path arguments of side_effects tools (default: read_roots)
+  deny_patterns: ['(^|[\\/])\.env', '\.pem$']   # added to every path argument
+```
+
+A path argument without its own `roots` gets the folder rules. One with its own `roots` must sit inside them, or the policy does not load. Every call is also checked against the folder rules themselves, so retargeting a symlinked tool root after the policy loads does not move its paths outside them. Symlinks are resolved before the check, as above. Rules apply to arguments declared `type: path` only, so declare every path a tool takes (Claude Code's `Read`, `Grep` and `Glob` in [the example](../examples/claude-code.policy.yaml)) and avoid `allow_extra_args` on such tools.
 
 `deny_patterns` on a path match case-insensitively, because Windows and macOS file systems ignore case.

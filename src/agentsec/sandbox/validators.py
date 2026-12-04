@@ -7,13 +7,17 @@ import math
 import os
 import re
 import socket
+import stat
 import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import PurePosixPath
-from typing import Any
+from typing import IO, TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from agentsec.sandbox.policy import ArgRule, dns_check_enabled
+
+if TYPE_CHECKING:
+    from agentsec.sandbox.blocklist import Blocklist
 
 Resolver = Callable[[str], list[str]]
 
@@ -65,6 +69,88 @@ def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
         if common == os.path.normcase(real_root):
             return True, resolved
     return False, resolved
+
+
+_MODE_FLAGS = {"r": os.O_RDONLY, "w": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+               "a": os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+               "x": os.O_WRONLY | os.O_CREAT | os.O_EXCL}  # fmt: skip
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs: Any) -> IO[Any]:
+    """``open(path, mode)`` for a tool, with no window to swap in a symlink.
+
+    The guard's check and the tool's ``open()`` are two lookups, so a directory on the path
+    could be replaced with a symlink in between. Here, on POSIX, the file is reached from the
+    root's descriptor one component at a time with ``O_NOFOLLOW`` (``openat``), so any symlink
+    put on the path fails the open instead of being followed. Elsewhere the opened file must be
+    the same file (device and inode) that the checked path names. Only regular files open.
+    Raises :class:`PermissionError` outside the roots and :class:`OSError` on a symlink.
+
+    Not covered: a hard link inside a root to a file outside it (the same file either way), and,
+    in the fallback only, an empty file that ``"w"``/``"a"``/``"x"`` may create outside a root
+    before the swap is detected (nothing is written to it).
+    """
+    ok, resolved = path_within_roots(path, roots)
+    if not ok:
+        raise PermissionError(f"path escapes allowed roots: {path!r}")
+    base = mode.replace("b", "").replace("t", "")
+    if base.rstrip("+") not in _MODE_FLAGS or base.count("+") > 1:
+        raise ValueError(f"unsupported mode {mode!r}")
+    flags = _MODE_FLAGS[base.rstrip("+")]
+    if "+" in base:
+        flags = (flags & ~os.O_WRONLY) | os.O_RDWR
+    flags |= _NOFOLLOW | _NONBLOCK | getattr(os, "O_BINARY", 0)  # no hang on a FIFO
+    if _NOFOLLOW and os.open in os.supports_dir_fd:
+        fd = _open_nofollow(resolved, roots, flags)
+    else:
+        # Truncate only once the file is known to be the checked one.
+        fd = os.open(resolved, flags & ~getattr(os, "O_TRUNC", 0), 0o666)
+        try:
+            # Now symlink-free and naming the opened file: then what was opened is in the root.
+            if os.path.realpath(resolved) != resolved or not os.path.samestat(
+                os.fstat(fd), os.stat(resolved)
+            ):
+                raise OSError(f"{path!r} changed while it was opened")
+            if flags & getattr(os, "O_TRUNC", 0):
+                os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path!r} is not a regular file")
+        if _NONBLOCK:
+            os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        return os.fdopen(fd, mode, **kwargs)
+    except BaseException:  # a bad keyword ("rb" with encoding=) would leak the descriptor
+        os.close(fd)
+        raise
+
+
+def _open_nofollow(resolved: str, roots: Sequence[str], flags: int) -> int:
+    for root in roots:
+        real_root = os.path.realpath(root)
+        if os.path.commonpath([resolved, real_root]) == real_root:
+            break
+    parts = [p for p in os.path.relpath(resolved, real_root).split(os.sep) if p != "."]
+    if not parts or ".." in parts:
+        raise PermissionError(f"not a file under a root: {resolved!r}")
+    fd = os.open(real_root, os.O_RDONLY | _DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return os.open(parts[-1], flags, 0o666, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 # --------------------------------------------------------------------------- urls
@@ -145,8 +231,17 @@ def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
     return None
 
 
-def check_url(value: str, rule: ArgRule, resolver: Resolver | None = None) -> list[str]:
+def check_url(
+    value: str,
+    rule: ArgRule,
+    resolver: Resolver | None = None,
+    *,
+    blocklist: Blocklist | None = None,
+    hits: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Violations for a URL argument. Blocklist matches are also appended to ``hits``."""
     errors: list[str] = []
+    addrs: list[str] | None = None  # set once the host was resolved, shared with the blocklist
     try:
         parts = urlsplit(value)
         host = parts.hostname
@@ -176,17 +271,65 @@ def check_url(value: str, rule: ArgRule, resolver: Resolver | None = None) -> li
             # loopback even when resolve_dns is off.
             errors.append(f"host {host!r} is a loopback name")
         elif dns_check_enabled(rule):
-            try:
-                addrs = (resolver or _default_resolver)(ascii_host)
-            except (OSError, UnicodeError):  # a label over 63 chars raises UnicodeError
-                errors.append(f"host {host!r} did not resolve")
-                addrs = []
-            for addr in addrs:
+            addrs = _resolve(ascii_host, host, resolver, errors)
+            for addr in addrs or ():
                 ip = _parse_ip_literal(addr)
                 if ip is not None and _is_nonpublic(ip):
                     errors.append(f"host {host!r} resolves to non-public address {addr}")
                     break
+    if blocklist is not None:
+        errors.extend(
+            _check_blocklist(
+                ascii_host, host, literal, rule, resolver, blocklist, addrs, errors, hits
+            )
+        )
     return errors
+
+
+def _resolve(
+    ascii_host: str, host: str, resolver: Resolver | None, errors: list[str]
+) -> list[str] | None:
+    """Resolve once; on failure record the error and return None."""
+    try:
+        return (resolver or _default_resolver)(ascii_host)
+    except (OSError, UnicodeError):  # a label over 63 chars raises UnicodeError
+        errors.append(f"host {host!r} did not resolve")
+        return None
+
+
+def _check_blocklist(
+    ascii_host: str,
+    host: str,
+    literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    rule: ArgRule,
+    resolver: Resolver | None,
+    blocklist: Blocklist,
+    addrs: list[str] | None,
+    errors: list[str],
+    hits: list[dict[str, Any]] | None,
+) -> list[str]:
+    from agentsec.sandbox.blocklist import reason
+
+    out = blocklist.stale_errors()
+    if blocklist.excepted(ascii_host):
+        return out
+    found = blocklist.match_domain(ascii_host)
+    if literal is not None:
+        found += blocklist.match_ip(literal)
+    elif not found and blocklist.needs_dns and not rule.hosts and not errors:
+        # An IP list cannot match a name without its addresses. A host allowlist is already the
+        # stronger control, and a URL denied for another reason needs no lookup.
+        if addrs is None:
+            addrs = _resolve(ascii_host, host, resolver, out)
+        for addr in addrs or ():
+            ip = _parse_ip_literal(addr)
+            if ip is not None and (found := blocklist.match_ip(ip)):
+                break  # any listed address denies: the attacker picks which one the client uses
+    for hit in found:
+        out.append(reason(hit, host))
+        if hits is not None:
+            hits.append(blocklist.record(hit, ascii_host, addrs))
+    return out
 
 
 # --------------------------------------------------------------------------- args
@@ -211,7 +354,14 @@ def _same_value(a: Any, b: Any) -> bool:
         return False
 
 
-def check_arg(value: Any, rule: ArgRule, *, resolver: Resolver | None = None) -> list[str]:
+def check_arg(
+    value: Any,
+    rule: ArgRule,
+    *,
+    resolver: Resolver | None = None,
+    blocklist: Blocklist | None = None,
+    hits: list[dict[str, Any]] | None = None,
+) -> list[str]:
     """Return a list of human-readable violations (empty means the value is acceptable)."""
     errors: list[str] = []
     t = rule.type
@@ -251,11 +401,13 @@ def check_arg(value: Any, rule: ArgRule, *, resolver: Resolver | None = None) ->
             ok, resolved = path_within_roots(value, rule.roots)
             if not ok:
                 errors.append("path escapes allowed roots")
+            elif rule.files_roots and not path_within_roots(value, rule.files_roots)[0]:
+                errors.append("path escapes the policy's files roots")
             else:
                 normalized = PurePosixPath(resolved.replace("\\", "/")).as_posix()
                 for pat in rule.deny_patterns:
                     if re.search(pat, normalized, flags):
                         errors.append(f"resolved path matches denied pattern {pat!r}")
         elif t == "url":
-            errors.extend(check_url(value, rule, resolver))
+            errors.extend(check_url(value, rule, resolver, blocklist=blocklist, hits=hits))
     return errors

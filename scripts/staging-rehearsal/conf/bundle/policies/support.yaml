@@ -1,0 +1,6 @@
+version: 1
+taint: {enabled: true, action: deny}
+tools:
+  tickets__read_ticket:
+    returns_untrusted: true
+    args: {id: {type: string, required: true, max_length: 20}}

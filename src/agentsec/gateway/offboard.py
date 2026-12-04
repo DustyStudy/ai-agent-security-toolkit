@@ -170,7 +170,13 @@ def run(
                 ts = open_store(store)
                 try:
                     # Disabling also blocks new tokens, so a user with none yet is still covered.
-                    n = ts.disable_user(user) if kind == "user" else ts.revoke_group(user, group)
+                    # Any letter case: an IdP may send "Alice@corp" for tokens minted as
+                    # "alice@corp", and an exact match would leave those tokens working.
+                    n = (
+                        ts.disable_user(user, any_case=True)
+                        if kind == "user"
+                        else ts.revoke_group(user, group, any_case=True)
+                    )
                 finally:
                     ts.close()
                 revoked += n

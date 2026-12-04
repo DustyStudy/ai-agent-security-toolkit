@@ -18,6 +18,10 @@ from typing import Any
 
 from agentsec.gateway.policyset import PolicySet
 from agentsec.middleware.audit import AuditSink, RetrySink
+from agentsec.middleware.dlp import CATEGORIES, SURFACES
+from agentsec.middleware.siem import BackgroundSink
+
+_DLP_ACTIONS = ("monitor", "redact", "block", "allowed")
 
 
 class Metrics:
@@ -25,31 +29,59 @@ class Metrics:
         self._lock = threading.Lock()
         self._events: Counter[str] = Counter()
         self._responses: Counter[int] = Counter()
+        self._dlp: Counter[tuple[str, str, str]] = Counter()
         self._write_failures = 0
-        self.delivery: RetrySink | None = None  # the secondary (SIEM) feed, when configured
+        # The secondary (SIEM) feeds, when configured: RetrySink or BackgroundSink.
+        self.delivery: list[RetrySink | BackgroundSink] = []
 
     def event(self, name: str) -> None:
         with self._lock:
             self._events[name] += 1
+
+    def dlp(self, data: Any) -> None:
+        """Count a dlp_match record by category, surface and action (fixed sets: no content)."""
+        if not isinstance(data, dict):
+            return
+        key = (str(data.get("category")), str(data.get("surface")), str(data.get("action")))
+        if key[0] in (*CATEGORIES, "unscanned") and key[1] in SURFACES and key[2] in _DLP_ACTIONS:
+            with self._lock:
+                self._dlp[key] += 1
 
     def response(self, status: int) -> None:
         with self._lock:
             self._responses[status] += 1
 
     def flush(self) -> None:
-        if self.delivery:
-            self.delivery.flush()
+        for feed in self.delivery:
+            feed.flush()
 
     def write_failed(self) -> None:
         with self._lock:
             self._write_failures += 1
 
-    def render(self, policies: PolicySet) -> str:
+    def snapshot(self) -> dict[str, Any]:
+        """One consistent read of every counter (for /metrics and /dashboard)."""
         with self._lock:
             events, responses = dict(self._events), dict(self._responses)
+            dlp = dict(self._dlp)
             failures = self._write_failures
-        backlog = self.delivery.backlog if self.delivery else 0
-        age = self.delivery.last_delivery_age if self.delivery and backlog else 0.0
+        backlog = sum(f.backlog for f in self.delivery)
+        dropped = sum(getattr(f, "dropped", 0) for f in self.delivery)
+        age = max((f.last_delivery_age for f in self.delivery if f.backlog), default=0.0)
+        return {
+            "events": events,
+            "responses": responses,
+            "dlp": dlp,
+            "write_failures": failures,
+            "siem_backlog": backlog,
+            "siem_age": age,
+            "siem_dropped": dropped,
+        }
+
+    def render(self, policies: PolicySet, blocklist_ages: dict[str, float] | None = None) -> str:
+        snap = self.snapshot()
+        events, responses = snap["events"], snap["responses"]
+        failures, backlog, age = snap["write_failures"], snap["siem_backlog"], snap["siem_age"]
         lines = [
             "# HELP agentsec_gateway_events_total Audit events written, by event name.",
             "# TYPE agentsec_gateway_events_total counter",
@@ -63,6 +95,12 @@ class Metrics:
                 f'agentsec_gateway_responses_total{{status="{k}"}} {v}'
                 for k, v in sorted(responses.items())
             ),
+            "# HELP agentsec_gateway_dlp_matches_total Sensitive-data findings, by category, surface and action.",
+            "# TYPE agentsec_gateway_dlp_matches_total counter",
+            *(
+                f'agentsec_gateway_dlp_matches_total{{category="{c}",surface="{s}",action="{a}"}} {v}'
+                for (c, s, a), v in sorted(snap["dlp"].items())
+            ),
             "# HELP agentsec_gateway_audit_write_failures_total Records the local audit file refused.",
             "# TYPE agentsec_gateway_audit_write_failures_total counter",
             f"agentsec_gateway_audit_write_failures_total {failures}",
@@ -72,6 +110,9 @@ class Metrics:
             "# HELP agentsec_gateway_siem_last_delivery_age_seconds Seconds since the last SIEM delivery; 0 with no backlog.",
             "# TYPE agentsec_gateway_siem_last_delivery_age_seconds gauge",
             f"agentsec_gateway_siem_last_delivery_age_seconds {age:.3f}",
+            "# HELP agentsec_gateway_siem_dropped_records_total Records dropped from a SIEM feed (backlog full or rejected by the collector); the audit file keeps them.",
+            "# TYPE agentsec_gateway_siem_dropped_records_total counter",
+            f"agentsec_gateway_siem_dropped_records_total {snap['siem_dropped']}",
             "# HELP agentsec_gateway_policy_info The policy revision in force.",
             "# TYPE agentsec_gateway_policy_info gauge",
             f'agentsec_gateway_policy_info{{policy_rev="{_label(policies.revision)}"}} 1',
@@ -84,6 +125,15 @@ class Metrics:
                 "# HELP agentsec_gateway_policy_expiry_timestamp_seconds When the policy expires.",
                 "# TYPE agentsec_gateway_policy_expiry_timestamp_seconds gauge",
                 f"agentsec_gateway_policy_expiry_timestamp_seconds {policies.expires.timestamp()}",
+            ]
+        if blocklist_ages:
+            lines += [
+                "# HELP agentsec_gateway_blocklist_age_seconds Age of each egress feed, from its signed issued_at.",
+                "# TYPE agentsec_gateway_blocklist_age_seconds gauge",
+                *(
+                    f'agentsec_gateway_blocklist_age_seconds{{list="{_label(k)}"}} {v:.0f}'
+                    for k, v in sorted(blocklist_ages.items())
+                ),
             ]
         return "\n".join(lines) + "\n"
 
@@ -102,6 +152,8 @@ class CountingSink:
             self._metrics.write_failed()
             raise
         self._metrics.event(str(record.get("event")))
+        if record.get("event") == "dlp_match":
+            self._metrics.dlp(record.get("data"))
 
     def __getattr__(self, name: str) -> Any:  # chain_key, last_record, ...
         if name.startswith("_"):  # also stops recursion while copy builds a bare instance

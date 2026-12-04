@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
+import functools
 import hashlib
+import hmac
+import html
 import http.client
 import ipaddress
 import json
@@ -26,12 +30,14 @@ import urllib.request
 import uuid
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Generator, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
+from urllib.parse import parse_qs, urlsplit
 
+from agentsec.gateway.accounts import account_refusal
 from agentsec.gateway.bundle import (
     MANIFEST,
     MAX_FILE_BYTES,
@@ -40,11 +46,28 @@ from agentsec.gateway.bundle import (
     load_bundle,
     write_state,
 )
-from agentsec.gateway.config import GatewayConfig, Upstream, loopback_hosts, unpinned
+from agentsec.gateway.config import (
+    ConfigError,
+    GatewayConfig,
+    Upstream,
+    loopback_hosts,
+    resolve_secret,
+    siem_headers,
+    siem_sink,
+    unpinned,
+)
+from agentsec.gateway.dashboard import (
+    DASHBOARD_HEADERS,
+    list_evidence,
+    load_fuzz_summary,
+    read_evidence,
+    render_dashboard,
+)
+from agentsec.gateway.feeds import FeedSet
 from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.metrics import CountingSink, Metrics
-from agentsec.gateway.oidc import OidcVerifier, TokenRejected, fetch_jwks
-from agentsec.gateway.outbound import attachments, scrub
+from agentsec.gateway.oidc import MfaRequired, OidcVerifier, TokenRejected, fetch_jwks
+from agentsec.gateway.outbound import attachments, screen, upstream_policy
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.gateway.tokens import (
     TokenError,
@@ -55,11 +78,16 @@ from agentsec.gateway.tokens import (
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
 from agentsec.middleware.cef import CefSink
+from agentsec.middleware.dlp import MAX_MATCH_RECORDS, DlpMatch
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.pipeline import AgentMiddleware
+from agentsec.middleware.siem import BackgroundSink
+from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard
 from agentsec.sandbox.adapters import parse_openai_tool_call
+from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolGuard
 from agentsec.sandbox.policy import Policy
+from agentsec.sandbox.policy_hook import HttpPolicyHook
 
 Scope = dict[str, Any]
 Receive = Callable[[], Awaitable[dict[str, Any]]]
@@ -107,14 +135,58 @@ AUDIT_KEEP_FIELDS = frozenset(
 
 
 class HttpError(Exception):
-    def __init__(self, status: int, message: str, code: str, *, audited: bool = False) -> None:
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        code: str,
+        *,
+        audited: bool = False,
+        retry_after: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.status, self.message, self.code = status, message, code
         self.audited = audited  # already has its own audit record; do not log it twice
+        self.retry_after = retry_after  # seconds, sent as Retry-After
 
 
 class UpstreamError(Exception):
     pass
+
+
+class UpstreamRateLimited(UpstreamError):
+    """The provider answered 429 (rate limit or quota). Clients get 429, not 502."""
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__("upstream returned HTTP 429")
+        self.retry_after = retry_after
+
+
+MAX_RETRY_AFTER_S = 300
+
+
+def _retry_after(value: str | None) -> int:
+    """The provider's Retry-After in whole seconds, clamped to 1..300; 1 if absent or a date.
+
+    Only digits are read, so nothing the provider wrote reaches the client but a small number.
+    """
+    value = (value or "").strip()
+    if not value.isascii() or not value.isdigit():
+        return 1
+    return min(max(int(value[:6]), 1), MAX_RETRY_AFTER_S)
+
+
+def _upstream_http_error(err: UpstreamError, audited: bool = False) -> HttpError:
+    """The client-facing error for a failed upstream call."""
+    if isinstance(err, UpstreamRateLimited):
+        return HttpError(
+            429,
+            "upstream rate limited",
+            "upstream_rate_limited",
+            audited=audited,
+            retry_after=err.retry_after,
+        )
+    return HttpError(502, "upstream error", "upstream_error", audited=audited)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -183,15 +255,49 @@ def _watch(sock: socket.socket | None) -> None:
         deadline.watch(sock)
 
 
+def _connect_within_deadline(
+    address: tuple[str, int], timeout: Any = None, source_address: Any = None, **kw: Any
+) -> socket.socket:
+    host, port = address
+    deadline = getattr(_DEADLINE, "current", None)
+    if deadline is None:
+        return socket.create_connection(address, timeout, source_address, **kw)
+    # getaddrinfo cannot be interrupted, and the system resolver may wait far longer than the
+    # call may. One thread per lookup, not a shared pool: a name that hangs must not queue
+    # other upstreams' lookups behind it. Calls are already bounded by the upstream pool.
+    lookup: Future[Any] = Future()
+
+    def resolve() -> None:
+        try:
+            lookup.set_result(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except BaseException as e:  # noqa: BLE001 - handed to the waiting call
+            lookup.set_exception(e)
+
+    threading.Thread(target=resolve, name="agentsec-dns", daemon=True).start()
+    try:
+        infos = lookup.result(timeout=max(deadline.at - time.monotonic(), 0.0))
+    except TimeoutError:
+        raise TimeoutError("upstream name resolution timed out") from None
+    error: OSError = OSError("name resolved to no address")
+    for *_, sockaddr in infos:
+        try:  # a numeric address: create_connection does no lookup of its own
+            return socket.create_connection((str(sockaddr[0]), port), timeout, source_address, **kw)
+        except OSError as e:
+            error = e
+    raise error
+
+
 class _WatchedHTTPConnection(http.client.HTTPConnection):
     def connect(self) -> None:
+        self._create_connection = _connect_within_deadline
         super().connect()
         _watch(self.sock)
 
 
 class _WatchedHTTPSConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
-        super().connect()  # self.sock is the TLS socket from here on
+        self._create_connection = _connect_within_deadline
+        super().connect()  # self.sock is the TLS socket from here on; SNI uses self.host
         _watch(self.sock)
 
 
@@ -250,6 +356,10 @@ def _upstream_failure(e: Exception, deadline: _Deadline) -> Exception:
         return e
     if isinstance(e, urllib.error.HTTPError):
         e.close()  # the error body is never read; release the connection
+        if e.code == 429:
+            return UpstreamRateLimited(
+                _retry_after(e.headers.get("Retry-After") if e.headers else None)
+            )
         return UpstreamError(f"upstream returned HTTP {e.code}")
     if isinstance(e, urllib.error.URLError):
         reason = e.reason
@@ -393,6 +503,73 @@ class _Limiter:
                     del self._active[user]
 
 
+class _TokenBudget:
+    """Per-user model tokens over a rolling 24 hours, in memory: per gateway process.
+
+    shortcut: a restart forgets what was spent, and each replica counts on its own; move the
+    ledger to shared storage when budgets must hold across restarts or replicas.
+    Checked before the upstream call and charged after it, so requests already in flight (at most
+    concurrent_requests per user) can take a user past the budget by those requests' tokens.
+    """
+
+    WINDOW_S = 86400.0
+
+    def __init__(self, per_day: int, clock: Callable[[], float]) -> None:
+        self._per_day, self._clock = per_day, clock
+        self._spent: dict[str, deque[tuple[float, int]]] = {}
+        self._totals: dict[str, int] = {}
+        self._lock = threading.Lock()
+        self._swept = clock()
+
+    def _expire(self, user: str, now: float) -> None:
+        spent = self._spent.get(user)
+        while spent and now - spent[0][0] >= self.WINDOW_S:
+            self._totals[user] -= spent.popleft()[1]
+        if spent is not None and not spent:
+            del self._spent[user], self._totals[user]
+
+    def check(self, user: str) -> None:
+        with self._lock:
+            now = self._clock()
+            if now - self._swept >= 3600:
+                # Forget users with nothing left in the window, or every user ever seen stays.
+                self._swept = now
+                for u in list(self._spent):
+                    self._expire(u, now)
+            self._expire(user, now)
+            if self._totals.get(user, 0) < self._per_day:
+                return
+            # Retry once enough of the oldest spending has left the window to go under budget.
+            over, wait = self._totals[user] - self._per_day, 1
+            for at, tokens in self._spent[user]:
+                over -= tokens
+                if over < 0:
+                    wait = math.ceil(self.WINDOW_S - (now - at))
+                    break
+        raise HttpError(429, "token budget exceeded", "budget_exceeded", retry_after=max(1, wait))
+
+    def charge(self, user: str, tokens: int) -> None:
+        if tokens <= 0:
+            return
+        with self._lock:
+            self._spent.setdefault(user, deque()).append((self._clock(), tokens))
+            self._totals[user] = self._totals.get(user, 0) + tokens
+
+
+def _tokens_used(usage: Any, max_tokens: int) -> int:
+    """The upstream's reported total, or max_tokens when it reported none (an upper bound on the
+    completion; the prompt then goes uncounted)."""
+    if isinstance(usage, dict):
+        total = usage.get("total_tokens")
+        if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+            return total
+        parts = [usage.get("prompt_tokens"), usage.get("completion_tokens")]
+        counts = [p for p in parts if isinstance(p, int) and not isinstance(p, bool) and p >= 0]
+        if len(counts) == 2:
+            return sum(counts)
+    return max_tokens
+
+
 class _AuditBudget:
     """Per-peer token bucket for audit records written before authentication.
 
@@ -430,6 +607,20 @@ class _AuditBudget:
         if bucket[2]:
             _LOG.warning("suppressed %d pre-auth audit records from peer %r", int(bucket[2]), peer)
             bucket[2] = 0
+
+
+def _client_allowed(
+    scope: Scope, nets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+) -> bool:
+    """The TCP peer is inside ``nets``. A missing or unparsable peer (a Unix socket) is not."""
+    client = scope.get("client")
+    try:
+        peer = ipaddress.ip_address(client[0]) if client else None
+    except ValueError:
+        return False
+    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
+        peer = peer.ipv4_mapped  # a dual-stack socket reports IPv4 peers as ::ffff:a.b.c.d
+    return peer is not None and any(peer in net for net in nets)
 
 
 def _peer(scope: Scope) -> str | None:
@@ -499,7 +690,7 @@ class Gateway:
         self.config = config
         self._transport = transport
         self._stream_transport = stream_transport
-        delivery: RetrySink | None = None
+        delivery: list[Any] = []
         self._audit_probe: Callable[[], None] | None = None
         if sink is None:
             sink = FileSink(config.audit_file)
@@ -510,14 +701,24 @@ class Gateway:
                 # The hash-chained file is the record; CEF is a copy for the SIEM, and TeeSink
                 # carries on (and logs) if that copy fails.
                 cef = open(config.cef_file, "a", encoding="utf-8")  # noqa: SIM115 - lives with the app
-                delivery = RetrySink(CefSink(cef))
-                sink = TeeSink(sink, delivery)
+                delivery.append(RetrySink(CefSink(cef)))
+            # Network feeds deliver from a worker thread: a slow SIEM never holds a request.
+            try:
+                feeds = [siem_sink(t, siem_headers(t)) for t in config.siem]
+            except ValueError as e:  # a secret that is not a header value; never named
+                raise ConfigError(f"audit.siem: {e}") from None
+            delivery += [BackgroundSink(f) for f in feeds]
+            if delivery:
+                sink = TeeSink(sink, *delivery)
         self.metrics = Metrics()
         self.metrics.delivery = delivery
         sink = CountingSink(sink, self.metrics)  # counts a record only once it was written
         # The chain head is read once here; bind() gives each request a logger on that chain.
         self._audit = AuditLogger(
-            sink, actor="gateway", log_content=config.log_content, keep_fields=AUDIT_KEEP_FIELDS
+            sink,
+            actor="gateway",
+            log_content=config.log_content,
+            keep_fields=AUDIT_KEEP_FIELDS,
         )
         self._policies = config.policies
         self._reload_lock = threading.Lock()
@@ -529,8 +730,14 @@ class Gateway:
         self._last_reject: str | None = None
         self._scanner = InjectionScanner()
         self._oidc = None if config.oidc is None else OidcVerifier(config.oidc, fetch=jwks_fetch)
+        self._require_mfa = config.oidc is not None and config.oidc.require_mfa
         self._auth_slots = asyncio.Semaphore(MAX_CONCURRENT_AUTH)
         self._limiter = _Limiter(config.requests_per_min, config.concurrent_requests, clock)
+        self._budget = (
+            None
+            if config.tokens_per_user_per_day is None
+            else _TokenBudget(config.tokens_per_user_per_day, clock)
+        )
         self._preauth_audit = _AuditBudget(PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_PER_MIN, clock)
         # Two pools, so slow generations cannot starve auth and policy lookups of threads. A
         # request holds at most one upstream thread, and _upstream_active (event loop only) keeps
@@ -546,11 +753,52 @@ class Gateway:
         self._tokens = (
             None if config.tokens is None else TokenStore(config.tokens.store, clock=wall_clock)
         )
+        self._scim = None
+        self._scim_secret: bytes | None = None
+        if config.scim_token_ref is not None and config.tokens is not None:
+            from agentsec.gateway.scim import ScimDirectory
+
+            self._scim_secret = resolve_secret(config.scim_token_ref).encode()
+            if len(self._scim_secret) < 32:
+                raise ConfigError("scim.token must be at least 32 characters")
+            self._scim = ScimDirectory(config.scim_store, clock=wall_clock)
+        self._revoke_secret = None
+        if config.admin_revoke_token_ref is not None:
+            self._revoke_secret = resolve_secret(config.admin_revoke_token_ref).encode()
+            if len(self._revoke_secret) < 32:
+                raise ConfigError("admin.revoke_token must be at least 32 characters")
+        hook = config.policy_hook
+        # Read once at start, like upstream keys: a missing secret refuses startup.
+        self._hook_headers = (
+            {"Authorization": f"Bearer {resolve_secret(hook.auth_ref)}"}
+            if hook is not None and hook.auth_ref
+            else {}
+        )
+        if hook is not None:
+            try:
+                HttpPolicyHook(hook.url, headers=self._hook_headers)  # bad secret: no start-up
+            except ValueError as e:
+                raise ConfigError(f"policy_hook: {e}") from None
         self._origins = frozenset(config.allowed_origins)
+        self._saml = None
+        self._saml_origins: frozenset[str] = frozenset()
+        if config.saml is not None:
+            from agentsec.gateway.saml import SamlServiceProvider
+
+            self._saml = SamlServiceProvider(config.saml, clock=wall_clock)
+            sso = urlsplit(config.saml.idp_sso_url)
+            # "null": browsers send it after a cross-site redirect chain; the answer is signed.
+            self._saml_origins = frozenset({f"{sso.scheme}://{sso.netloc}".lower(), "null"})
         # None: a non-loopback bind with no listen.allowed_hosts; the Host header is not checked.
         self._hosts = frozenset(config.allowed_hosts) or loopback_hosts(config.host)
         # The admin listener is for scrapers and probes on this host: no Origin is ever allowed.
         self._admin_hosts = loopback_hosts(config.admin_host)
+        # Verified and parsed at startup: a missing, unsigned or invalid feed refuses to start.
+        self._feeds = (
+            None
+            if config.egress is None
+            else FeedSet(config.egress, wall_clock=wall_clock, clock=clock)
+        )
         self._mcp = None
         if config.mcp_upstreams:
             try:
@@ -561,7 +809,15 @@ class Gateway:
                     '[gateway,mcp]"'
                 ) from e
             extra = {} if mcp_connector is None else {"connector": mcp_connector}
-            self._mcp = McpGateway(config, self._audit, self._scanner, clock=clock, **extra)
+            self._mcp = McpGateway(
+                config,
+                self._audit,
+                self._scanner,
+                clock=clock,
+                blocklist=self._blocklist,
+                hook_args=self.policy_hook_args,
+                **extra,
+            )
         self._audit.log(
             "gateway_start",
             policy_rev=config.policies.revision,
@@ -573,8 +829,34 @@ class Gateway:
             # No reviewed pins: these upstreams' tools are trusted as first listed.
             unpinned_mcp_upstreams=unpinned(config.policies, config.mcp_upstreams),
         )
+        for event, data in self._feeds.loaded_events() if self._feeds else ():
+            self._audit.log(event, **data)
+        self._log_allow_expiry(config.policies)
+
+    def _log_allow_expiry(self, policies: PolicySet) -> None:
+        """At start and on each bundle load: allowlist entries that no longer match, and
+        those about to stop, so an operator renews or drops them before traffic changes."""
+        for gp in policies.groups:
+            expired, soon = gp.dlp.allow_expiry()
+            for event, entries in (("dlp_allow_expired", expired), ("dlp_allow_expiring", soon)):
+                if entries:
+                    self._audit.log(
+                        event,
+                        policy_group=gp.group,
+                        policy_rev=policies.revision,
+                        entries=[{"id": e.id, "expires": e.expires.isoformat()} for e in entries],
+                    )
+
+    def _blocklist(self) -> Blocklist | None:
+        return None if self._feeds is None else self._feeds.current
+
+    def _refresh_feeds(self) -> None:
+        if self._feeds is not None:
+            for event, data in self._feeds.refresh():
+                self._audit.log(event, **data)
 
     # ------------------------------------------------------------------ ASGI
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             return  # lifespan is turned off in serve(); websockets are not served
@@ -586,7 +868,21 @@ class Gateway:
             if path == "/healthz" and method == "GET":
                 await self._json(send, 200, {"status": "ok"}, request_id)
                 return  # exempt: a container probe sends the pod address as Host
-            _check_origin_host(scope, self._origins, self._hosts)
+            # The IdP's page posts the sign-in answer here: its origin may, for this path only.
+            acs = self._saml is not None and path == "/saml/acs"
+            _check_origin_host(
+                scope, self._origins | self._saml_origins if acs else self._origins, self._hosts
+            )
+            if self.config.allowed_clients and not _client_allowed(
+                scope, self.config.allowed_clients
+            ):
+                raise HttpError(403, "client address not allowed", "client_not_allowed")
+            if self._scim is not None and (path == "/scim/v2" or path.startswith("/scim/v2/")):
+                await self._serve_scim(scope, receive, send, request_id)
+                return
+            if self._saml is not None and path in ("/saml/login", "/saml/acs"):
+                await self._serve_saml(scope, receive, send, request_id, peer)
+                return
             user, groups, token_id = await self._identify(scope, request_id)
             _TOKEN_ID.set(token_id)  # recorded on this request's audit records
             # A reload reads and verifies files: off the event loop.
@@ -659,7 +955,198 @@ class Gateway:
         else:
             await self._json(send, status, payload, request_id)
 
+    # ------------------------------------------------------------------ SCIM
+    async def _serve_scim(
+        self, scope: Scope, receive: Receive, send: Send, request_id: str
+    ) -> None:
+        """/scim/v2/Users and /scim/v2/ServiceProviderConfig for the IdP's provisioning."""
+        from agentsec.gateway.scim import SERVICE_PROVIDER_CONFIG, ScimError
+
+        scim = self._scim
+        assert scim is not None  # noqa: S101 - the route checks it
+        if not self._scim_authorized(scope):
+            self._log_auth_failed(request_id, "scim: bad bearer token", _peer(scope))
+            await self._scim_json(send, 401, ScimError(401, "unauthenticated").body(), request_id)
+            return
+        path, method = scope["path"].rstrip("/"), scope["method"]
+        base = "/scim/v2"
+        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        log = self._audit.bind(actor="scim", session_id=request_id)
+        try:
+            if path == f"{base}/ServiceProviderConfig" and method == "GET":
+                status, payload = 200, SERVICE_PROVIDER_CONFIG
+            elif path == f"{base}/Users" and method == "GET":
+                status, payload = 200, await self._off_loop(
+                    self._control_pool, scim.search, (query.get("filter") or [None])[0],
+                    _int(query, "startIndex", 1), _int(query, "count", 100), base,
+                )  # fmt: skip
+            elif path == f"{base}/Users" and method == "POST":
+                doc, name, active = await self._off_loop(
+                    self._control_pool, scim.create, await self._scim_body(receive), base
+                )
+                await self._scim_effect(log, "created", name, active)
+                status, payload = 201, doc
+            elif path.startswith(f"{base}/Users/") and path.count("/") == 4:
+                rid = path.rsplit("/", 1)[1]
+                if method == "GET":
+                    status, payload = (
+                        200,
+                        await self._off_loop(self._control_pool, scim.get, rid, base),
+                    )
+                elif method in ("PUT", "PATCH"):
+                    change = scim.replace if method == "PUT" else scim.patch
+                    doc, name, active, before, was_active = await self._off_loop(
+                        self._control_pool, change, rid, await self._scim_body(receive), base
+                    )
+                    renamed = before.casefold() != name.casefold()
+                    if renamed:
+                        # Renamed: the old sign-in name is no longer this person.
+                        await self._scim_effect(log, "renamed", before, False)
+                    # Only a reactivation (or a new name) re-enables: a routine profile push for
+                    # an active user must not lift a disable from /sessions/revoke or offboarding.
+                    await self._scim_effect(
+                        log, "updated", name, active, enable=renamed or not was_active
+                    )
+                    status, payload = 200, doc
+                elif method == "DELETE":
+                    name = await self._off_loop(self._control_pool, scim.delete, rid)
+                    await self._scim_effect(log, "deleted", name, False)
+                    await self._scim_json(send, 204, None, request_id)
+                    return
+                else:
+                    raise ScimError(405, "method not allowed")
+            else:
+                raise ScimError(404, "not found (only Users are provisioned)")
+        except ScimError as e:
+            await self._scim_json(send, e.status, e.body(), request_id)
+            return
+        await self._scim_json(send, status, payload, request_id)
+
+    def _scim_authorized(self, scope: Scope) -> bool:
+        assert self._scim_secret is not None  # noqa: S101 - set with the directory
+        auth = [v for k, v in scope.get("headers", []) if k.lower() == b"authorization"]
+        given = auth[0][7:] if len(auth) == 1 and auth[0][:7].lower() == b"bearer " else b""
+        return hmac.compare_digest(given, self._scim_secret)
+
+    async def _scim_body(self, receive: Receive) -> Any:
+        from agentsec.gateway.scim import ScimError
+
+        try:
+            raw = await asyncio.wait_for(self._read_body(receive), self.config.body_timeout_s)
+        except TimeoutError:
+            raise ScimError(408, "request body timed out") from None
+        except HttpError as e:
+            raise ScimError(e.status, e.message) from None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise ScimError(400, "body is not valid JSON", "invalidSyntax") from None
+
+    async def _scim_effect(
+        self, log: Any, change: str, user: str, active: bool, *, enable: bool = True
+    ) -> None:
+        """Apply a provisioning change: deactivation ends sessions now, activation re-enables."""
+        if active:
+            if enable and self._tokens is not None:
+                await self._off_loop(
+                    self._control_pool, functools.partial(self._tokens.enable_user, any_case=True),
+                    user,
+                )  # fmt: skip
+            log.log("gateway_user_provisioned", user=user, change=change)
+        else:
+            ended = await self._end_user(user, disable=True)
+            log.log("gateway_user_deprovisioned", change=change, **ended)
+
+    @staticmethod
+    async def _scim_json(send: Send, status: int, payload: Any, request_id: str) -> None:
+        body = b"" if payload is None else json.dumps(payload).encode()
+        headers = [(b"x-request-id", request_id.encode()), (b"cache-control", b"no-store")]
+        if payload is not None:
+            headers.append((b"content-type", b"application/scim+json"))
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    # ------------------------------------------------------------------ SAML
+    async def _serve_saml(
+        self, scope: Scope, receive: Receive, send: Send, request_id: str, peer: str | None
+    ) -> None:
+        """GET /saml/login starts a sign-in; POST /saml/acs ends it with a new access token."""
+        from agentsec.gateway.saml import SamlMfaRequired, SamlRejected
+
+        saml, tokens, settings = self._saml, self._tokens, self.config.tokens
+        assert saml is not None and tokens is not None and settings is not None  # noqa: S101
+        path, method = scope["path"], scope["method"]
+        if path == "/saml/login":
+            if method != "GET":
+                raise HttpError(405, "method not allowed", "method_not_allowed")
+            try:
+                url, rid = saml.login_redirect()
+            except SamlRejected:
+                raise HttpError(503, "busy", "busy") from None
+            cookie = (
+                f"{_SAML_COOKIE}={rid}; Path=/saml; Max-Age=300; Secure; HttpOnly; SameSite=None"
+            )
+            await send({"type": "http.response.start", "status": 302, "headers": [
+                (b"location", url.encode()), (b"set-cookie", cookie.encode()),
+                (b"x-request-id", request_id.encode()), *DASHBOARD_HEADERS,
+            ]})  # fmt: skip
+            await send({"type": "http.response.body", "body": b""})
+            return
+        if method != "POST":
+            raise HttpError(405, "method not allowed", "method_not_allowed")
+        try:
+            body = await asyncio.wait_for(self._read_body(receive), self.config.body_timeout_s)
+        except TimeoutError:
+            raise HttpError(408, "request body timed out", "body_timeout") from None
+        try:
+            form = parse_qs(body.decode("ascii"), strict_parsing=True, max_num_fields=4)
+        except (UnicodeDecodeError, ValueError):
+            raise HttpError(400, "expected a form post", "bad_request") from None
+        answer = form.get("SAMLResponse", [])
+        if len(answer) != 1:
+            raise HttpError(400, "expected one SAMLResponse", "bad_request")
+        # Anyone may post here and each answer costs a parse and a signature check: bounded
+        # like OIDC verification, so a flood gets 503s instead of queueing on the control pool.
+        if self._auth_slots.locked():
+            raise HttpError(503, "busy", "busy")
+        try:
+            async with self._auth_slots:
+                who = await self._off_loop(
+                    self._control_pool, saml.consume, answer[0], _cookie(scope, _SAML_COOKIE)
+                )
+        except SamlMfaRequired as e:
+            self._mfa_refused(e.user, request_id, str(e))
+        except SamlRejected as e:
+            self._log_auth_failed(request_id, f"saml: {e}", peer)
+            raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
+        user, groups = who["user"], who["groups"]
+        await self._admit(user, groups, None, request_id, peer)
+        ttl_s = self.config.saml.token_ttl_s if self.config.saml else None
+        try:
+            info, token = await self._off_loop(
+                self._control_pool,
+                functools.partial(tokens.issue, mfa=who["mfa"]),
+                user, groups, "saml sign-in", ttl_s or settings.default_ttl_s, settings.max_per_user,
+            )  # fmt: skip
+        except TokenError as e:
+            raise HttpError(409, str(e), "too_many_tokens") from None
+        self._audit.bind(actor=user, session_id=request_id).log(
+            "gateway_token_issued", token_id=info.id, name=info.name, expires=info.expires,
+            via="saml", mfa=who["mfa"],
+        )  # fmt: skip
+        page = _SAML_PAGE.format(token=html.escape(token), expires=html.escape(
+            datetime.fromtimestamp(info.expires, UTC).strftime("%Y-%m-%d %H:%M UTC")
+        ))  # fmt: skip
+        clear = f"{_SAML_COOKIE}=; Path=/saml; Max-Age=0; Secure; HttpOnly; SameSite=None"
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-type", b"text/html; charset=utf-8"), (b"set-cookie", clear.encode()),
+            (b"referrer-policy", b"no-referrer"), (b"x-request-id", request_id.encode()),
+            *DASHBOARD_HEADERS,
+        ]})  # fmt: skip
+        await send({"type": "http.response.body", "body": page.encode()})
+
     # ------------------------------------------------------------------ tokens
+
     async def _serve_tokens(
         self, scope: Scope, receive: Receive, send: Send, user: str, groups: tuple[str, ...],
         token_id: str | None, request_id: str, policies: PolicySet, gp: GroupPolicy,
@@ -692,7 +1179,9 @@ class Gateway:
             try:
                 info, token = await self._off_loop(
                     self._control_pool,
-                    tokens.issue, user, groups, name, ttl_s, settings.max_per_user,
+                    # With require_mfa on, this SSO sign-in has passed the MFA check.
+                    functools.partial(tokens.issue, mfa=self._require_mfa),
+                    user, groups, name, ttl_s, settings.max_per_user,
                 )  # fmt: skip
             except TokenError as e:
                 # Disabled after this request was identified: not the per-user limit.
@@ -754,7 +1243,16 @@ class Gateway:
             # The store's reasons are a fixed set; the only variable part is its own token id.
             self._log_auth_failed(request_id, str(e), peer)
             raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
+        if self._require_mfa and not info.mfa:
+            # Minted before require_mfa was on, or from a sign-in that was not checked for it.
+            self._mfa_refused(info.user, request_id, f"token {info.id} was issued without MFA")
         return info.user, info.groups, info.id
+
+    def _mfa_refused(self, user: str, request_id: str, reason: str) -> NoReturn:
+        self._audit.bind(actor=user).log(
+            "gateway_mfa_required", request_id=request_id, reason=reason
+        )
+        raise HttpError(403, "multi-factor sign-in required", "mfa_required", audited=True)
 
     async def _serve_mcp(
         self,
@@ -802,8 +1300,13 @@ class Gateway:
         return counted
 
     # ------------------------------------------------------------------ admin
+
     async def admin(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """The admin listener: /healthz, /readyz, /metrics. No auth, so loopback only."""
+        """The admin listener: /healthz, /readyz, /metrics, /dashboard, /evidence/. Loopback only.
+
+        Every route is a GET that changes nothing, except POST /sessions/revoke, which exists
+        only when ``admin.revoke_token`` is set and needs that secret as a bearer token.
+        """
         if scope["type"] != "http":
             return
         request_id = uuid.uuid4().hex
@@ -814,8 +1317,32 @@ class Gateway:
             await self._error(send, e, request_id)
             return
         path, method = scope["path"], scope["method"]
-        if method != "GET" or path not in {"/healthz", "/readyz", "/metrics"}:
+        if path == "/sessions/revoke" and method == "POST" and self._revoke_secret is not None:
+            try:
+                answer = await self._revoke_sessions(scope, receive, request_id)
+            except HttpError as e:
+                self._log_rejection(e, request_id, None, _peer(scope))
+                await self._error(send, e, request_id)
+                return
+            await self._json(send, 200, answer, request_id)
+            return
+        evidence = path.startswith("/evidence/")
+        if method != "GET" or not (
+            evidence or path in {"/healthz", "/readyz", "/metrics", "/dashboard"}
+        ):
             await self._error(send, HttpError(404, "not found", "not_found"), request_id)
+            return
+        if evidence:
+            found = await self._off_loop(
+                self._control_pool, read_evidence, self.config.admin_evidence_dir, path
+            )
+            if found is None:
+                await self._error(send, HttpError(404, "not found", "not_found"), request_id)
+                return
+            ctype, data = found
+            headers = [(b"content-type", ctype), *DASHBOARD_HEADERS]
+            await send({"type": "http.response.start", "status": 200, "headers": headers})
+            await send({"type": "http.response.body", "body": data})
             return
         if path == "/healthz":
             await self._json(send, 200, {"status": "ok"}, request_id)
@@ -829,7 +1356,8 @@ class Gateway:
         await self._off_loop(self._control_pool, self.metrics.flush)
         policies = self._policies
         if path == "/metrics":
-            body = self.metrics.render(policies).encode()
+            ages = {} if self._feeds is None else self._feeds.ages()
+            body = self.metrics.render(policies, ages).encode()
             await send(
                 {
                     "type": "http.response.start",
@@ -859,9 +1387,32 @@ class Gateway:
             # Shown so a group left in monitor mode is not forgotten.
             "monitor_groups": [g.group for g in policies.groups if g.mode == "monitor"],
         }
+        if self._feeds is not None:
+            # Still ready: a stale deny list keeps blocking what it listed (on_stale decides).
+            payload["blocklist_stale"] = self._feeds.stale()
+        if path == "/dashboard":
+            report = await self._off_loop(
+                self._control_pool, load_fuzz_summary, self.config.admin_fuzz_report
+            )
+            listing = await self._off_loop(
+                self._control_pool, list_evidence, self.config.admin_evidence_dir
+            )
+            snap = self.metrics.snapshot()
+            feeds = None if self._feeds is None else self._feeds.status()
+            body = render_dashboard(payload, policies, snap, report, listing, feeds).encode()
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/html; charset=utf-8"), *DASHBOARD_HEADERS],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
         await self._json(send, 503 if expired or not audit_ok else 200, payload, request_id)
 
     # ------------------------------------------------------------ policy
+
     def _group_policy(self, groups: tuple[str, ...]) -> tuple[PolicySet, GroupPolicy]:
         self._maybe_reload()
         policies = self._policies  # one read: the request keeps this revision throughout
@@ -890,6 +1441,7 @@ class Gateway:
         return h.hexdigest()
 
     def _maybe_reload(self) -> None:
+        self._refresh_feeds()  # on its own interval; reads files, so also off the event loop
         bundle = self.config.bundle
         if bundle is None or bundle.reload_interval_s == 0:
             return
@@ -939,8 +1491,76 @@ class Gateway:
                 groups=[g.group for g in new.groups],
                 unpinned_mcp_upstreams=missing,
             )
+            self._log_allow_expiry(new)
         finally:
             self._reload_lock.release()
+
+    async def _revoke_sessions(
+        self, scope: Scope, receive: Receive, request_id: str
+    ) -> dict[str, Any]:
+        """POST /sessions/revoke {"user": ..., "disable": false}: end a user's sessions now.
+
+        Revokes their access tokens, refuses OIDC tokens issued until now, and ends their MCP
+        sessions. ``disable`` also refuses new tokens and the SSO identity until re-enabled.
+        """
+        assert self._revoke_secret is not None  # noqa: S101 - checked by the caller
+        auth = [v for k, v in scope.get("headers", []) if k.lower() == b"authorization"]
+        given = auth[0][7:] if len(auth) == 1 and auth[0][:7].lower() == b"bearer " else b""
+        if not hmac.compare_digest(given, self._revoke_secret):
+            raise HttpError(401, "unauthenticated", "unauthenticated")
+        try:
+            body = json.loads(await self._read_body(receive))
+        except ValueError:
+            raise HttpError(400, "body must be JSON", "bad_request") from None
+        user = body.get("user") if isinstance(body, dict) else None
+        disable = body.get("disable", False) if isinstance(body, dict) else None
+        if not isinstance(user, str) or not user or len(user) > 256 or not user.isprintable():
+            raise HttpError(400, "user must be a non-empty string", "bad_request")
+        if not isinstance(disable, bool) or set(body) - {"user", "disable"}:
+            raise HttpError(400, "only user and disable (a boolean) are accepted", "bad_request")
+        answer = await self._end_user(user, disable)
+        self._audit.log("gateway_sessions_revoked", request_id=request_id, **answer)
+        return answer
+
+    async def _end_user(self, user: str, disable: bool) -> dict[str, Any]:
+        """Revoke a user's access tokens, refuse their OIDC tokens issued until now and end
+        their MCP sessions; ``disable`` also refuses them until re-enabled."""
+        revoked, disabled = 0, False
+        if self._tokens is not None:
+            store = self._tokens
+            # Any letter case of the name: SCIM userName is case-insensitive, and the IdP's
+            # directory and its sign-in can spell the same person differently.
+            end = store.disable_user if disable else store.revoke_user
+            revoked = await self._off_loop(
+                self._control_pool, functools.partial(end, any_case=True), user
+            )
+            disabled = disable
+        if self._oidc is not None:
+            self._oidc.revoked_before[user.casefold()] = time.time()
+        mcp = self._mcp.end_sessions(user) if self._mcp is not None else 0
+        answer = {
+            "user": user,
+            "tokens_revoked": revoked,
+            "oidc_tokens_refused_until_now": self._oidc is not None,
+            "mcp_sessions_ended": mcp,
+            "disabled": disabled,
+        }
+        if disable and self._tokens is None:
+            answer["note"] = "disable needs a tokens section (the disabled list lives there)"
+        return answer
+
+    def policy_hook_args(self, user: str) -> dict[str, Any]:
+        """``ToolGuard`` keyword arguments for the configured external policy service, if any."""
+        hook = self.config.policy_hook
+        if hook is None:
+            return {}
+        return {
+            "policy_hook": HttpPolicyHook(
+                hook.url, headers=self._hook_headers, actor=user, timeout_s=hook.timeout_s
+            ),
+            # The guard's own limit, a little above the HTTP timeout so that one fires first.
+            "policy_hook_timeout_s": hook.timeout_s + 1,
+        }
 
     @staticmethod
     async def _off_loop(pool: ThreadPoolExecutor, fn: Callable[..., Any], *args: Any) -> Any:
@@ -953,7 +1573,10 @@ class Gateway:
         gp: GroupPolicy, request_id: str, **data: Any,
     ) -> None:  # fmt: skip
         """The record of a request that is not a chat completion, shaped like gateway_request."""
-        self._audit.bind(actor=user, session_id=request_id).log(
+        key = gp.dlp.fingerprint_key
+        self._audit.bind(
+            actor=user, session_id=request_id, email_key=key, detectors=gp.dlp.detectors
+        ).log(
             event,
             groups=list(groups),
             policy_group=gp.group,
@@ -1019,11 +1642,31 @@ class Gateway:
                 user, groups = await self._off_loop(
                     self._control_pool, self._from_token, self._oidc, scope, request_id
                 )
+        await self._admit(user, groups, token_id, request_id, peer)
+        return user, groups, token_id
+
+    async def _admit(
+        self,
+        user: str,
+        groups: tuple[str, ...],
+        token_id: str | None,
+        request_id: str,
+        peer: str | None,
+    ) -> None:
+        """The rules every sign-in passes, whatever proved the identity. Raises HttpError."""
         e = None
+        if self._scim is not None:
+            # Any case of the name: SCIM user names are case-insensitive. Access tokens too.
+            state = await self._off_loop(self._control_pool, self._scim.status, user)
+            if state is False:
+                e = HttpError(403, "user deprovisioned", "user_deprovisioned", audited=True)
+            elif state is None and self.config.scim_require_provisioned:
+                e = HttpError(403, "user not provisioned", "user_not_provisioned", audited=True)
         # The disabled list lives in the token store: without a `tokens` section there is none,
         # and a disabled user's SSO identity is accepted. An access token was checked by verify().
         if (
-            self._tokens is not None
+            e is None
+            and self._tokens is not None
             and token_id is None
             and await self._off_loop(self._control_pool, self._tokens.is_user_disabled, user)
         ):
@@ -1031,11 +1674,19 @@ class Gateway:
         allowed = self.config.allowed_groups
         if e is None and allowed and not set(groups) & set(allowed):
             e = HttpError(403, "forbidden", "forbidden", audited=True)
+        refusal = account_refusal(
+            user, self.config.allowed_domains, self.config.block_personal_domains
+        )
+        if e is None and refusal is not None:
+            # Also refuses an access token minted before the rule was turned on.
+            self._audit.bind(actor=user).log(
+                "gateway_account_refused", request_id=request_id, reason=refusal
+            )
+            e = HttpError(403, "account not allowed", "account_not_allowed", audited=True)
         if e is not None:
             # Audited here, where the user is known: the caller only sees the error.
             self._log_rejection(e, request_id, user, peer)
             raise e
-        return user, groups, token_id
 
     def _from_token(
         self, verifier: OidcVerifier, scope: Scope, request_id: str
@@ -1046,9 +1697,12 @@ class Gateway:
             if scheme.lower() != "bearer" or not token.strip():
                 raise TokenRejected("no single bearer token")
             return verifier.verify(token.strip())
+        except MfaRequired as e:
+            self._mfa_refused(e.user, request_id, str(e))
         except TokenRejected:
             # A fixed reason: the verifier's message can quote the token's own header (alg).
-            self._log_auth_failed(request_id, "bearer token rejected", _peer(scope))
+            reason = "bearer token rejected" if auth else "no bearer token"
+            self._log_auth_failed(request_id, reason, _peer(scope))
             raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
 
     def _from_trusted_header(self, scope: Scope) -> tuple[str, tuple[str, ...]]:
@@ -1093,6 +1747,7 @@ class Gateway:
                 return b"".join(chunks)
 
     # ------------------------------------------------------------- the request
+
     def _complete(
         self,
         body: bytes,
@@ -1103,7 +1758,11 @@ class Gateway:
         gp: GroupPolicy,
     ) -> tuple[int, dict[str, Any] | Generator[dict[str, Any], None, None], bool]:
         cfg = self.config
-        log = self._audit.bind(actor=user, session_id=request_id)
+        # Email addresses in this request's records: the group's DLP fingerprint key.
+        key = gp.dlp.fingerprint_key
+        log = self._audit.bind(
+            actor=user, session_id=request_id, email_key=key, detectors=gp.dlp.detectors
+        )
         enforce = gp.mode == "enforce"
         req = self._parse(body, gp)
         stream = req.pop("stream")
@@ -1120,7 +1779,19 @@ class Gateway:
             token_id=_TOKEN_ID.get(),
         )
         upstream = cfg.upstreams[req["model"]]
-        guard = ToolGuard(gp.policy, audit=log)
+        blocklist = self._blocklist()  # one read: this request keeps the list it started with
+        if blocklist is not None and cfg.egress is not None and cfg.egress.check_model_links:
+            links = BlocklistLinkValidator(
+                blocklist, lambda fields: log.log("egress_blocked", **fields)
+            )
+            guard_out = OutputGuard(
+                [*gp.output_guard.validators, links],
+                blocked_message=gp.output_guard.blocked_message,
+            )
+            gp = dataclasses.replace(gp, output_guard=guard_out)
+        guard = ToolGuard(
+            gp.policy, audit=log, blocklist=blocklist, dlp=gp.dlp, **self.policy_hook_args(user)
+        )
         mw = AgentMiddleware(
             guard=guard,
             output_guard=gp.output_guard,
@@ -1137,15 +1808,22 @@ class Gateway:
             log.log("gateway_input_blocked", reasons=blocked, enforced=enforce)
             if enforce:
                 raise HttpError(400, "request blocked by input policy", "input_blocked")
-        self._screen_outbound(req, upstream, log)
+        self._screen_outbound(req, upstream, log, gp)
+        if self._budget is not None:
+            try:
+                self._budget.check(user)
+            except HttpError as e:
+                log.log("gateway_budget_exceeded", retry_after_s=e.retry_after)
+                e.audited = True
+                raise
 
         if stream and gp.stream_mode == "holdback":
             req["model"], req["stream"] = upstream.model, True
-            if include_usage:
+            if include_usage or self._budget is not None:
                 req["stream_options"] = {"include_usage": True}
             events = self._holdback_events(
                 upstream, json.dumps(req).encode(), mw, session, enforce, log, gp,
-                request_id, include_usage, removed_tools,
+                request_id, include_usage, removed_tools, user, req["max_tokens"],
             )  # fmt: skip
             return 200, events, True
         req["model"], req["stream"] = upstream.model, False
@@ -1154,10 +1832,18 @@ class Gateway:
             raw = self._transport(upstream, payload, cfg.upstream_timeout_s, cfg.max_response_bytes)
         except UpstreamError as e:
             log.log("gateway_upstream_error", upstream=upstream.name, error=str(e))
-            raise HttpError(502, "upstream error", "upstream_error") from None
+            raise _upstream_http_error(e) from None
         except TimeoutError:
             log.log("gateway_upstream_error", upstream=upstream.name, error="timeout")
+            if self._budget is not None:
+                # The model may still be generating: charge the upper bound, or a user who keeps
+                # timing out keeps the model busy without ever reaching the budget.
+                self._budget.charge(user, req["max_tokens"])
             raise HttpError(504, "upstream timeout", "upstream_timeout") from None
+        if self._budget is not None:
+            # Charged before the checks: a blocked answer still cost the tokens.
+            usage = raw.get("usage") if isinstance(raw, dict) else None
+            self._budget.charge(user, _tokens_used(usage, req["max_tokens"]))
 
         result = self._check_response(raw, mw, session, enforce, log, gp)
         result.update(
@@ -1185,6 +1871,8 @@ class Gateway:
         request_id: str,
         include_usage: bool,
         removed_tools: list[str],
+        user: str,
+        max_tokens: int,
     ) -> Generator[dict[str, Any], None, None]:
         """Chunks to send. Text is released through Holdback; tool calls only at the end."""
         cfg = self.config
@@ -1202,12 +1890,13 @@ class Gateway:
         calls: dict[int, dict[str, Any]] = {}
         finish: Any = None
         usage: Any = None
-        first = True
+        first, started = True, False
         upstream_events = self._stream_transport(
             upstream, payload, cfg.upstream_timeout_s, cfg.max_response_bytes
         )
         try:
             for event in upstream_events:
+                started = True
                 if not isinstance(event, dict):
                     raise UpstreamError("upstream stream event is not an object")
                 if event.get("error") is not None:
@@ -1246,8 +1935,9 @@ class Gateway:
                 error=str(e),
                 released_chars=len(held.released),
             )
-            raise HttpError(502, "upstream error", "upstream_error", audited=True) from None
+            raise _upstream_http_error(e, audited=True) from None
         except TimeoutError:
+            started = True  # charged below even before the first event: the model may be busy
             self._audit_cut_stream(held, mw, log, enforce)
             log.log(
                 "gateway_upstream_error",
@@ -1271,6 +1961,9 @@ class Gateway:
             raise HttpError(500, "internal error", "internal_error", audited=True) from None
         finally:
             upstream_events.close()  # client gone or upstream failed: stop the upstream too
+            if self._budget is not None and started:
+                # A cut stream without a usage event is charged max_tokens: an upper bound.
+                self._budget.charge(user, _tokens_used(usage, max_tokens))
 
         raw = {
             "choices": [
@@ -1537,21 +2230,24 @@ class Gateway:
             m["content"] = _replace_texts(m["content"], out)
         return reasons
 
-    def _screen_outbound(self, req: dict[str, Any], upstream: Upstream, log: AuditLogger) -> None:
-        """Per-upstream policy on secrets in the whole request; independent of monitor/enforce."""
-        mode = upstream.outbound_on_secret
-        if mode == "off":
+    def _screen_outbound(
+        self, req: dict[str, Any], upstream: Upstream, log: AuditLogger, gp: GroupPolicy
+    ) -> None:
+        """DLP on the whole request (the ``upstream`` surface), with the upstream's
+        ``outbound`` overrides. Independent of monitor/enforce: it is a data-handling setting."""
+        policy = upstream_policy(gp.dlp, upstream.outbound_on_secret, upstream.outbound_on_pii)
+        hits: list[DlpMatch] = []
+        clean = screen(req, "request", policy, hits)
+        for m in hits[:MAX_MATCH_RECORDS]:
+            log.log("dlp_match", upstream=upstream.name, **m.audit())
+        acted = [m for m in hits if m.action in ("redact", "block")]
+        # Attachments cannot be scanned, so they are refused whenever anything would be acted on.
+        stuck = attachments(req["messages"]) if policy.strictest("upstream") != "monitor" else []
+        if not acted and not stuck:
             return
-        # Attachments cannot be scanned for secrets, so they are refused whenever the policy is on.
-        found = [(p, "attachment") for p in attachments(req["messages"])]
-        clean = req
-        if not found:
-            clean = scrub(req, "request", found)
-        if not found:
-            return
-        kinds = sorted({k for _, k in found})
-        where = [p for p, _ in found][:20]
-        if mode == "block" or "attachment" in kinds:
+        kinds = sorted({m.kind for m in acted} | ({"attachment"} if stuck else set()))
+        where = ([m.location for m in acted] + stuck)[:20]
+        if stuck or any(m.action == "block" for m in acted):
             log.log(
                 "gateway_outbound_blocked", upstream=upstream.name, kinds=kinds, locations=where
             )
@@ -1662,7 +2358,13 @@ class Gateway:
 
     # ------------------------------------------------------------- responses
     @staticmethod
-    async def _json(send: Send, status: int, payload: dict[str, Any], request_id: str) -> None:
+    async def _json(
+        send: Send,
+        status: int,
+        payload: dict[str, Any],
+        request_id: str,
+        extra_headers: list[tuple[bytes, bytes]] | None = None,
+    ) -> None:
         body = json.dumps(payload).encode()
         await send(
             {
@@ -1672,6 +2374,7 @@ class Gateway:
                     (b"content-type", b"application/json"),
                     (b"x-request-id", request_id.encode()),
                     (b"cache-control", b"no-store"),
+                    *(extra_headers or []),
                 ],
             }
         )
@@ -1679,7 +2382,8 @@ class Gateway:
 
     async def _error(self, send: Send, e: HttpError, request_id: str) -> None:
         payload = {"error": {"message": e.message, "type": "gateway_error", "code": e.code}}
-        await self._json(send, e.status, payload, request_id)
+        extra = [] if e.retry_after is None else [(b"retry-after", str(e.retry_after).encode())]
+        await self._json(send, e.status, payload, request_id, extra)
 
     @staticmethod
     async def _sse(send: Send, result: dict[str, Any], request_id: str) -> None:
@@ -1756,6 +2460,42 @@ def _check_origin_host(scope: Scope, origins: frozenset[str], hosts: frozenset[s
     name = _HOST.fullmatch(host[0].decode("latin-1").lower())
     if len(host) > 1 or name is None or name.group(1) not in hosts:
         raise HttpError(403, "host not allowed", "host_not_allowed")
+
+
+def _int(query: dict[str, list[str]], key: str, default: int) -> int:
+    from agentsec.gateway.scim import ScimError
+
+    values = query.get(key)
+    if not values:
+        return default
+    if len(values) != 1 or not (values[0].isascii() and values[0].isdigit()) or len(values[0]) > 9:
+        raise ScimError(400, f"{key} must be a non-negative integer", "invalidValue")
+    return int(values[0])
+
+
+_SAML_COOKIE = "agentsec_saml"
+_SAML_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Gateway access token</title>
+<style>body{{font:16px system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}}
+code{{display:block;padding:1rem;background:#eee;color:#000;word-break:break-all}}</style></head>
+<body><h1>Your gateway access token</h1>
+<p>Copy it into your IDE or script now. It is shown only once and expires {expires}.</p>
+<code>{token}</code>
+<p>Use it as <code>Authorization: Bearer &lt;token&gt;</code>. Revoke it with
+<code>DELETE /tokens/&lt;id&gt;</code> or ask an administrator.</p></body></html>
+"""
+
+
+def _cookie(scope: Scope, name: str) -> str | None:
+    """The value of one cookie, or None when it is absent or sent more than once."""
+    values = []
+    for key, raw in scope.get("headers", []):
+        if key.lower() == b"cookie":
+            for part in raw.decode("latin-1").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == name:
+                    values.append(v)
+    return values[0] if len(values) == 1 else None
 
 
 def _bearer(scope: Scope) -> str | None:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import sys
+import time
 from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -29,6 +31,8 @@ from agentsec.fuzzer.harness import DEFAULT_SCENARIOS, NOT_RUN_PREFIX, SCENARIOS
 from agentsec.fuzzer.payloads import categories
 from agentsec.fuzzer.targets import redact_spec
 from agentsec.middleware.audit import VerifyResult, read_records, verify_file
+from agentsec.middleware.dlp import DlpConfigError, allow_digest, resolve_key
+from agentsec.middleware.redact import find_sensitive, fold
 from agentsec.sandbox import Policy, PolicyError, ToolGuard
 from agentsec.threatmodel import (
     SYSTEM_TEMPLATE,
@@ -55,7 +59,11 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
         mutators=_csv(args.mutators),
         categories=_csv(args.categories),
         max_cases=args.max_cases,
+        max_consecutive_errors=args.max_consecutive_errors,
     )
+    if args.max_consecutive_errors < 0:
+        print("error: --max-consecutive-errors must be 0 or more", file=sys.stderr)
+        return 2
     # A misspelt name must not shrink the matrix silently: an unknown category selects nothing.
     for kind, given, valid in (
         ("scenario", config.scenarios, SCENARIOS),
@@ -155,7 +163,16 @@ def cmd_audit(args: argparse.Namespace) -> int:
     try:
         if args.action == "summary":
             return _audit_summary(args)
-        result = verify_file(args.file)
+        checkpoint = None
+        if args.checkpoint:
+            try:
+                checkpoint = json.loads(Path(args.checkpoint).read_text(encoding="utf-8"))
+            except ValueError:
+                checkpoint = None
+            if not isinstance(checkpoint, dict):
+                print("error: --checkpoint must be a JSON object file", file=sys.stderr)
+                return 2
+        result = verify_file(args.file, checkpoint=checkpoint)
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -436,6 +453,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
     except (ConfigError, PolicyError, OSError) as e:
         print(f"invalid gateway config: {e}", file=sys.stderr)
         return 2
+    if config.egress is not None:
+        from agentsec.gateway.feeds import FeedError, verify_feed
+        from agentsec.sandbox.blocklist import parse_feed
+
+        try:
+            # Read-only here; the gateway also refuses to start on a bad feed.
+            for fc in config.egress.feeds:
+                data, _ = verify_feed(fc.file, fc.name, config.egress.public_key, time.time())
+                parse_feed(data, fc.kind, fc.name)
+        except (FeedError, ValueError) as e:
+            print(f"invalid gateway config: egress: {e}", file=sys.stderr)
+            return 2
     if args.check:
         print(f"config ok: {len(config.upstreams)} upstream(s), policy {config.policies.revision}")
         return 0
@@ -448,16 +477,22 @@ def cmd_serve(args: argparse.Namespace) -> int:
         except OSError as e:
             print(f"invalid gateway config: bundle: {e}", file=sys.stderr)
             return 2
-    serve(config)
+    try:
+        serve(config)
+    except ConfigError as e:  # found at start-up: a secret that is missing or unusable
+        print(f"invalid gateway config: {e}", file=sys.stderr)
+        return 2
     return 0
 
 
 def cmd_probe_isolation(args: argparse.Namespace) -> int:
-    from agentsec.gateway.config import ConfigError, load_config
+    from agentsec.gateway.config import ConfigError, load_config, unread_key
     from agentsec.gateway.probe import probe_isolation
 
     try:
-        rows = probe_isolation(load_config(args.config), args.timeout, args.gateway_host)
+        # A client workstation has no DLP fingerprint key, and the probe never uses one.
+        config = load_config(args.config, dlp_key_resolver=unread_key)
+        rows = probe_isolation(config, args.timeout, args.gateway_host)
     except (ConfigError, PolicyError, OSError, ValueError) as e:  # ValueError: a bad port or host
         print(f"invalid gateway config: {e}", file=sys.stderr)
         return 2
@@ -476,7 +511,7 @@ def cmd_probe_isolation(args: argparse.Namespace) -> int:
 
 def cmd_bundle(args: argparse.Namespace) -> int:
     from agentsec.gateway.bundle import BundleError, load_bundle, load_public_key, sign_bundle
-    from agentsec.gateway.config import ConfigError, resolve_secret
+    from agentsec.gateway.config import ConfigError, placeholder_key_resolver, resolve_secret
 
     try:
         if args.action == "sign":
@@ -484,12 +519,58 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             out = sign_bundle(args.dir, resolve_secret(args.key).encode())
             print(f"signed: {out}")
         else:
+            unavailable: list[str] = []
             with open(args.public_key, "rb") as fh:
-                policies = load_bundle(args.dir, load_public_key(fh.read()))
+                policies = load_bundle(
+                    args.dir,
+                    load_public_key(fh.read()),
+                    resolve_secret=placeholder_key_resolver(unavailable),
+                )
             groups = ", ".join(g.group for g in policies.groups)
             print(f"bundle ok: {policies.revision}, expires {policies.expires}, groups {groups}")
+            for ref in dict.fromkeys(unavailable):
+                print(
+                    f"  note: dlp.fingerprint_key {ref} is not readable here; the gateway "
+                    "checks it when it loads the bundle"
+                )
+            for g in policies.groups:
+                expired, soon = g.dlp.allow_expiry()
+                for e in expired:
+                    print(f"  warning: {g.group}: dlp.allow {e.id} expired {e.expires}")
+                for e in soon:
+                    print(f"  warning: {g.group}: dlp.allow {e.id} expires {e.expires}")
     except (BundleError, ConfigError, OSError, ValueError) as e:
         print(f"bundle {args.action} failed: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_egress(args: argparse.Namespace) -> int:
+    from agentsec.gateway.bundle import BundleError, load_public_key
+    from agentsec.gateway.config import ConfigError, resolve_secret
+    from agentsec.gateway.feeds import FeedError, sign_feed, verify_feed
+    from agentsec.sandbox.blocklist import parse_feed
+
+    try:
+        if args.action == "sign-feed":
+            with open(args.file, "rb") as fh:
+                parse_feed(
+                    fh.read(), args.kind, args.name
+                )  # never sign a file the gateway would refuse
+            out = sign_feed(args.file, resolve_secret(args.key).encode(), args.name)
+            print(f"signed: {out}")
+        else:
+            if args.public_key:
+                with open(args.public_key, "rb") as fh:
+                    key = load_public_key(fh.read())
+                data, _ = verify_feed(args.file, args.name, key, time.time())
+            else:
+                with open(args.file, "rb") as fh:
+                    data = fh.read()
+            feed = parse_feed(data, args.kind, args.name)
+            print(f"feed ok: {feed.entries} entries, sha256 {feed.sha256}")
+    except (FeedError, BundleError, ConfigError, OSError, ValueError) as e:
+        print(f"egress {args.action} failed: {e}", file=sys.stderr)
         return 1
     return 0
 
@@ -510,6 +591,50 @@ def _token_settings(path: str) -> TokenSettings:
     if tokens is None:
         raise ConfigError(f"{path} has no tokens section")
     return tokens
+
+
+def cmd_dlp_hash(args: argparse.Namespace) -> int:
+    """HMAC-SHA256 of one value from stdin under the policy's ``fingerprint_key``, for a
+    ``dlp.allow`` entry's ``match.hmac_sha256``. Keyed, because a plain hash of a password or
+    SSN in the policy bundle is reversed by trying every value.
+
+    The value is never echoed or printed: from a terminal it is read without echo (so it is
+    not in shell history), and only the digest goes to stdout.
+    """
+    try:
+        key = resolve_key(args.key)
+    except (DlpConfigError, OSError) as e:
+        print(f"error: --key: {e}", file=sys.stderr)
+        return 2
+    if sys.stdin.isatty():
+        value = getpass.getpass("value to hash (not echoed): ")
+    else:
+        # Bytes, decoded as UTF-8: the gateway hashes value.encode(), whatever the locale.
+        value = sys.stdin.buffer.read().decode("utf-8")
+        # One trailing newline is the shell's (echo, a file's last line), not the value's.
+        value = value[:-2] if value.endswith("\r\n") else value.removesuffix("\n")
+    # The gateway hashes the matched span folded (invisible characters dropped, fullwidth and
+    # other compatibility forms made plain), so the allowlist entry must hold the same.
+    value = fold(value)
+    if not value:
+        print("error: no value on stdin", file=sys.stderr)
+        return 2
+    print(allow_digest(key, value))
+    kinds = [
+        f.kind
+        for f in find_sensitive(value, include_email=True, max_scan_chars=len(value))
+        if f.start == 0 and f.end == len(value)
+    ]
+    if kinds:
+        print(f"matches built-in kind {kinds[0]}", file=sys.stderr)
+    else:
+        print(
+            "warning: no built-in detector matches the whole value (custom detectors are not "
+            "checked here). The allowlist compares the exact span a detector matched: for "
+            "cards and SSNs that includes the spaces or dashes.",
+            file=sys.stderr,
+        )
+    return 0
 
 
 def cmd_token(args: argparse.Namespace) -> int:
@@ -537,13 +662,13 @@ def cmd_token(args: argparse.Namespace) -> int:
         return 0
     if args.action == "enable":
         # Undoes only the block that offboarding recorded; revoked tokens stay revoked.
-        enabled = store.enable_user(args.user)
+        enabled = store.enable_user(args.user, any_case=True)
         print(f"{args.user}: {'enabled' if enabled else 'was not disabled'}")
         return 0 if enabled else 1
     if (args.id is None) == (args.user is None):
         print("token revoke takes --id ID or --user USER", file=sys.stderr)
         return 2
-    count = int(store.revoke(args.id)) if args.id else store.revoke_user(args.user)
+    count = int(store.revoke(args.id)) if args.id else store.revoke_user(args.user, any_case=True)
     print(f"revoked {count} token(s)")
     return 0 if count else 1  # a mistyped id or user must not look like a revocation
 
@@ -588,7 +713,7 @@ def cmd_token_offboard(args: argparse.Namespace) -> int:
     for kind, user, group in out.unmatched:
         what = f"user {user}" if kind == "user" else f"user {user}, group {group}"
         print(
-            f"warning: {what} matched no token in any store (names are compared exactly)",
+            f"warning: {what} matched no token in any store (names match in any letter case)",
             file=sys.stderr,
         )
     for store in out.missing:
@@ -623,8 +748,17 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument(
         "--timeout",
         type=float,
-        help="wall-clock seconds per case for HTTP and model targets, retries included "
-        "(default: 60 for http(s)://, 300 for ollama: and openai-compat:; per request for anthropic:)",
+        help="wall-clock seconds per case for HTTP, model and module:callable targets, retries "
+        "included (default: 60 for http(s)://, 300 for ollama:, openai-compat: and "
+        "module:callable; per request for anthropic:)",
+    )
+    f.add_argument(
+        "--max-consecutive-errors",
+        type=int,
+        default=10,
+        metavar="N",
+        help="stop the run after N errors in a row; the rest are recorded as not run "
+        "(default 10, 0 = never stop)",
     )
     f.add_argument("--json", help="write full JSON report to this path")
     f.add_argument("--md", help="write Markdown report to this path")
@@ -661,6 +795,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-empty",
         action="store_true",
         help="exit 0 for a log with zero records (default: exit 2, as a truncated log has none)",
+    )
+    av.add_argument(
+        "--checkpoint",
+        help="JSON file from AuditLogger.checkpoint(), kept off the agent host; the log must "
+        "still hold that record unchanged (detects tail truncation and a rebuilt log)",
     )
     asum = a_sub.add_parser(
         "summary",
@@ -773,6 +912,34 @@ def build_parser() -> argparse.ArgumentParser:
     bv.add_argument("dir")
     bv.add_argument("--public-key", required=True, help="Ed25519 public key PEM file")
     b.set_defaults(func=cmd_bundle)
+
+    eg = sub.add_parser("egress", help="Sign or check a gateway egress blocklist feed.")
+    eg_sub = eg.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("sign-feed", "Validate a feed file and write FILE.sig (run where the feed key lives)."),
+        ("check-feed", "Parse a feed file, and verify FILE.sig when --public-key is given."),
+    ):
+        ep = eg_sub.add_parser(action, help=help_text)
+        ep.add_argument("file")
+        ep.add_argument("--kind", required=True, choices=["ip", "domain"])
+        ep.add_argument("--name", required=True, help="the list name in egress.blocklists")
+        if action == "sign-feed":
+            ep.add_argument(
+                "--key", required=True, help="Ed25519 private key PEM as env:NAME or file:/path"
+            )
+        else:
+            ep.add_argument("--public-key", help="Ed25519 public key PEM file of the feed key")
+    eg.set_defaults(func=cmd_egress)
+
+    d = sub.add_parser("dlp", help="Data-loss prevention utilities.")
+    d_sub = d.add_subparsers(dest="action", required=True)
+    dh = d_sub.add_parser(
+        "hash", help="Print the keyed hash of a value from stdin, for dlp.allow match.hmac_sha256."
+    )
+    dh.add_argument(
+        "--key", required=True, help="the policy's dlp.fingerprint_key, as env:NAME or file:/path"
+    )
+    dh.set_defaults(func=cmd_dlp_hash)
 
     t = sub.add_parser("token", help="List or revoke gateway access tokens (admin).")
     t_sub = t.add_subparsers(dest="action", required=True)

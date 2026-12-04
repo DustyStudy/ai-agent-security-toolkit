@@ -8,7 +8,14 @@ It implements phases 1 to 3 of [the design](design/GATEWAY.md), including an MCP
 
 ```bash
 pip install "ai-agent-security-toolkit[gateway]"
+export AGENTSEC_DLP_FINGERPRINT_KEY="$(openssl rand -hex 32)"   # the example's dlp.fingerprint_key
 agentsec serve --config examples/gateway.yaml --check   # validate, then drop --check to run
+```
+
+On Windows PowerShell, which has no `openssl`, set the key with:
+
+```powershell
+$bytes = New-Object byte[] 32; [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes); $env:AGENTSEC_DLP_FINGERPRINT_KEY = -join ($bytes | ForEach-Object { $_.ToString("x2") })
 ```
 
 Put an SSO proxy (for example oauth2-proxy) in front of it that sets `X-Auth-Request-User` and `X-Auth-Request-Groups`, and point clients at it:
@@ -27,18 +34,87 @@ client.chat.completions.create(model="llama3.1-8b", messages=[{"role": "user", "
    - `oidc`: one `Authorization: Bearer <JWT>` from your IdP, verified against its JWKS (fetched over https). Only asymmetric algorithms are accepted; `iss`, `aud`, `exp`, `iat` and `sub` must be present and valid; a key that declares an algorithm verifies only that algorithm. Keys are cached and refreshed after half of `jwks_cache_s`; if the IdP is down, the cached keys work until `jwks_cache_s`, then every token is refused. Key fetches, for an unknown `kid` or a stale cache, happen at most once a minute and have a total deadline. The audit log records why a token failed; the client only sees 401.
 
    In both modes `allowed_groups` restricts access by group.
+
+   **Company accounts only.** `identity.allowed_domains` (for example `[corp.example, "*.corp.example"]`) requires the user name to be an email address in one of those domains. `identity.block_personal_domains: true` refuses consumer mailboxes (gmail.com, outlook.com, icloud.com, proton.me and about 40 more; the list is `agentsec.gateway.accounts.PERSONAL_DOMAINS`). With either rule on, a user name that is not an address with exactly one `@` and an ASCII domain is refused, so look-alike Unicode domains never match. A refused account gets 403 `account_not_allowed`, recorded as `gateway_account_refused` with the reason. The rules also apply to access tokens minted before they were turned on. In `oidc` mode, set `user_claim: email` (and have the IdP verify addresses) for these rules to make sense.
+
+   ```yaml
+   identity:
+     allowed_domains: [corp.example, "*.corp.example"]
+     block_personal_domains: true
+   ```
+
+   **Require MFA** (`oidc` mode). `identity.oidc.require_mfa: true` accepts a token only if the IdP says the sign-in used more than one factor: its `amr` claim (RFC 8176, a list) contains a value from `mfa_amr` (default `[mfa]`, which Microsoft Entra ID, Okta and Auth0 send), or its `acr` claim is one of `mfa_acr` (for example the level-of-assurance values you set up in Keycloak or Ping). Values are compared exactly. A missing or malformed claim counts as no MFA. A valid token without MFA gets 403 `mfa_required`, recorded as `gateway_mfa_required` with the user. Access tokens record whether they were minted after an MFA sign-in, and with `require_mfa` on, a token minted without one (for example before the rule was turned on) gets the same 403, so users mint a new one after signing in with MFA. In `trusted_header` mode, enforce MFA in the auth proxy or IdP; the gateway cannot see how the user signed in.
+
+   ```yaml
+   identity:
+     mode: oidc
+     oidc:
+       issuer: https://idp.corp.example/realms/main
+       audience: agentsec-gateway
+       jwks_url: https://idp.corp.example/realms/main/protocol/openid-connect/certs
+       require_mfa: true
+       mfa_amr: [mfa]                   # default
+       mfa_acr: [urn:corp:loa:2]        # optional
+   ```
 2. **Rebuild the request.** Only known fields go upstream (`model`, `messages`, `tools`, `tool_choice`, `temperature`, `max_tokens`, ...). `model` picks a configured upstream by name, so a client can never choose a URL. `max_tokens` is capped and `n` must be 1.
 3. **Filter tools.** Tools the policy does not allow, and tool definitions that look poisoned, are removed before the model sees them. A `tool_choice` naming a removed tool gets a 400.
 4. **Screen input.** Every message is scanned for prompt injection. `role: tool` messages count as untrusted and taint the request, whatever their content, so the policy's taint rules (deny side-effecting tools after reading untrusted content) apply to the answer. A flagged message blocks the request. Content parts are an allowlist: `text`, and `image_url` only as an inline `data:` image. A remote image URL is blocked here. Every other part type (`video_url`, `audio_url`, `input_audio`, `file`, ...) is refused with a 400 in every mode, because a model server that fetches a URL would fetch whatever address the user names.
-   **Screen outbound** (per upstream, off by default): `upstreams.<name>.outbound.on_secret` is `off`, `block` or `redact`. When on, the whole request that would go to that upstream is scanned for credentials and secrets (the `agentsec.middleware` rules, no PII): every role (system, developer, user, assistant), the full history, `tool_calls` arguments, tool results, tool definitions and `stop`. `block` refuses the request with a 400 (`outbound_blocked`) and nothing is sent; `redact` replaces each secret with `[REDACTED:<kind>]` and sends the rest. Strings over the scan limit are treated as a finding. Parts other than `text` and inline images are refused at parsing (step 2), so the scan never meets an attachment it cannot read. The audit log gets `gateway_outbound_blocked` or `gateway_outbound_redacted` with the upstream, the kinds and the request locations (such as `request.messages[2].content`), never the value. This applies in `monitor` mode too, because it is an explicit data-handling setting.
+   **Screen outbound.** The whole request that would go to the upstream is scanned under the group's `dlp` policy on the `upstream` surface: every role (system, developer, user, assistant), the full history, `tool_calls` arguments, tool results, tool definitions and `stop`. By default every category is `monitor`, so findings are only recorded. Per upstream, `upstreams.<name>.outbound.on_secret` (credentials and cloud or service tokens) and `outbound.on_pii` are `off` (use the group's modes), `block` or `redact`, so you can block PII to a third-party provider and allow it to a self-hosted model. **Recommended:** set `outbound.on_secret: block` on every upstream run by a third party (a hosted model API), so a credential pasted into a prompt or returned by a tool is never sent outside your network; `redact` is the alternative when a refused request is worse than a changed one. `block` refuses the request with a 400 (`outbound_blocked`) and nothing is sent; `redact` replaces each value with `[REDACTED:<kind>]` and sends the rest. Strings over the scan limit are treated as a finding. When anything on this surface is redact or block, attachments are refused, since they cannot be scanned. The audit log gets a `dlp_match` per finding (with `upstream` and the request path, such as `request.messages[2].content`) and `gateway_outbound_blocked` or `gateway_outbound_redacted` with the kinds and locations, never the value. This applies in `monitor` mode too, because it is an explicit data-handling setting.
 5. **Check the answer.** Each `tool_calls` entry goes through `ToolGuard.authorize` (allowlist, argument rules, per-request limits, taint). Denied calls are removed. Allowed ones are re-serialized from the arguments that were checked and get a gateway-issued id; a call whose arguments contain a secret or a protected string is withheld too. Text goes through `OutputGuard` (secrets, PII, exfiltration links, dangerous markup). Unknown response fields are dropped.
 6. **Streaming** (`stream: true`) has two modes, set per group in `output.stream_mode`:
    - `buffer` (default): the gateway calls the model without streaming, checks the whole answer, then sends it as SSE chunks. Time to first token is the full generation time.
    - `holdback`: the gateway streams from the model and releases text once it is more than `output.holdback_chars` (default 256) non-whitespace characters behind the newest text and the output checks find nothing in the window around it. Text after an unclosed `[`, `![`, `<` (quoted attribute values included) or code fence is held until it closes, so a link is checked whole. A reference-style image (`![a]`, `![a][b]`) can use a URL defined anywhere in the answer, so everything from it on is held for the final check. A model stream that ends without `[DONE]` is an upstream error, never a finished answer. Tool calls are always held until the answer ends, then checked as in buffer mode. If the window ever holds something to redact or block, or the held text grows past 8 times the window, the rest of that answer is buffered.
    - Either way, the full text is checked again at the end. In holdback mode, if that check changes text that was already sent (a secret longer than the window, say), the gateway ends the stream with an `output_violation` error event and no `[DONE]`, and writes a `gateway_output_violation_after_delivery` audit record with `severity: high`. Clients should treat a stream without `[DONE]` as failed.
-7. **Audit.** Every request, decision and change goes to a hash-chained JSONL log, with the user as `actor`, the request id as `session_id`, and the group list and policy revision on the request record. `cef_file` adds a CEF copy for a SIEM forwarder.
+7. **Audit.** Every request, decision and change goes to a hash-chained JSONL log, with the user as `actor`, the request id as `session_id`, and the group list and policy revision on the request record. `cef_file` adds a CEF copy for a SIEM forwarder, and `audit.siem` ships every record to a SIEM over syslog or HTTPS (see [SIEM export](#siem-export)).
 
 `mode: monitor` computes and logs every decision but delivers requests and answers unchanged. Identity, body and rate limits apply in both modes.
+
+## Data-loss prevention
+
+Credentials, non-human identities (cloud and service tokens) and PII are checked under one `dlp` policy: top level in single-policy mode, or per group in a bundle entry. Each category gets a mode per surface: `monitor` (deliver and audit), `redact` (replace the value with `[REDACTED:<kind>]`) or `block` (withhold the answer, or deny the tool call). The design is in [design/DATA_LOSS_PREVENTION.md](design/DATA_LOSS_PREVENTION.md).
+
+```yaml
+dlp:
+  fingerprint_key: env:AGENTSEC_DLP_FINGERPRINT_KEY   # optional, at least 32 bytes
+  categories:
+    credentials: {output: redact, tool_args: block}   # password=, Authorization, cookies, JWTs, private keys
+    nhi: {output: redact, tool_args: block}           # AWS, GitHub, GitLab, Slack, Stripe, OpenAI, ... keys
+    pii:
+      output: redact                                  # SSNs and payment cards
+      tool_args: monitor
+      kinds:
+        email: {output: monitor}                      # addresses are normal in answers and send_email
+  allow:
+    - id: support-mailbox
+      reason: replies go to the shared support address
+      owner: platform-security
+      expires: 2027-02-28                             # required, at most 180 days ahead
+      kinds: [email]
+      tools: [send_email]                             # optional; surfaces: [...] too
+      match: {email_domain: support.example.com}      # or hmac_sha256: <hex>, or pattern: (PII only)
+```
+
+**Allowlist expiry.** An entry stops matching the day after its `expires` date. At start and on every bundle load, the gateway writes `dlp_allow_expired` (entries that no longer match) and `dlp_allow_expiring` (entries that expire within 14 days) for each group, with the entry ids and dates. `agentsec bundle verify` prints the same as warnings. A gateway that runs for days without a reload logs these only at its last start or reload.
+
+To allowlist one specific credential, token or number, put its keyed hash in `match.hmac_sha256`: `agentsec dlp hash --key env:AGENTSEC_DLP_FINGERPRINT_KEY` (the same reference as the policy's `fingerprint_key`, which such entries require) reads the value from stdin (without echo when typed at a terminal, so it stays out of shell history and the config), prints only its HMAC-SHA256, and says on stderr which built-in kind matches the whole value, or warns when none does (the hash must be of the exact matched span; for cards and SSNs, separators included). One trailing newline is dropped, so `agentsec dlp hash --key ... < value.txt` works. A plain `sha256` is refused: the bundle is readable by everyone who deploys it, and an unkeyed hash of a password, SSN or card number is reversed by trying every value. Rotating `fingerprint_key` invalidates these entries; re-hash them.
+
+The values above are the defaults. `redact` in `tool_args` means block, because a rewritten argument changes the action. Text over the scan limit is blocked unless every kind on that surface is only monitored. References such as `$API_TOKEN` or `${{ secrets.X }}` are not findings.
+
+**Custom detectors.** Add patterns for your own token formats or IDs under `dlp.detectors`. Each one takes the modes of its category (and can be overridden under `categories.<category>.kinds.<kind>`, or allowlisted, like a built-in kind):
+
+```yaml
+dlp:
+  detectors:
+    - kind: acme_service_token                  # lowercase, not a built-in kind
+      category: nhi                             # credentials, nhi or pii
+      pattern: 'acme_(?:live|test)_[A-Za-z0-9]{32}'
+      examples: ["acme_test_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]   # required; each must match
+      counter_examples: ["acme_live_short"]     # optional; none may match
+```
+
+At load each pattern must compile, be at most 512 characters, not match the empty string, match every example and no counter-example, and finish each of a set of 64 KB adversarial inputs (long runs of the pattern's own characters, with and without a tail that cannot match) in under 50 ms. That last check runs in a separate Python process that is stopped at the first slow input, so a catastrophic pattern such as `(a+)+$` is a config error in well under a second instead of a hung gateway. Matches of custom detectors are also replaced in the audit log's values and keys (`[REDACTED:<kind>]`), but never in the actor, session id or event name. With holdback streaming, `holdback_chars` must be at least 256 when a custom detector is redacted or blocked in answers; a match longer than the window can still be released in part, so keep custom patterns bounded. The allowlist takes `hmac_sha256` (not `pattern`) for custom `credentials` and `nhi` kinds, as for built-in ones.
+
+The gateway enforces all four surfaces: `output` (answer text, buffered or holdback), `tool_args` (model path and MCP endpoint), `tool_results` (MCP tool results: redacted, or the result withheld) and `upstream` (the request sent to a model provider, see step 4). Each finding is one `dlp_match` audit record with `kind`, `category`, `surface`, `action` (`monitor`, `redact`, `block` or `allowed`), the position and length, the tool and argument path, `allowed_by` for allowlisted values, and, with `fingerprint_key` set, an HMAC fingerprint that lets you count repeats of one value. The value itself, or any part of it, is never recorded. Email addresses elsewhere in the audit log (tool arguments, answers) are written as `[REDACTED:email]`, or as their fingerprint under the request's group key when one is set; the user (`actor`) stays readable. `/metrics` counts findings as `agentsec_gateway_dlp_matches_total{category,surface,action}`. Published example values (the AWS documentation key, card networks' test numbers, `example.com` addresses) are recorded as `allowed_by: builtin`. With holdback streaming, `holdback_chars` must be at least 256 when email is redacted or blocked in answers.
 
 ## Per-group policy with signed bundles
 
@@ -85,6 +161,67 @@ mcp: {require_pins: true}   # refuse to start while an upstream (jira, here) has
 - **Identity.** The same modes as the model endpoint (auth-proxy headers or an OIDC bearer token). IDE tools that only accept a fixed header use an access token (below).
 - Only tools are proxied: no resources, prompts or sampling, and no server-initiated streams (`GET /mcp` is 405). `mode: monitor` does not apply to calls: they are always enforced, because the gateway would be the one running a call the policy refuses.
 
+## SCIM user provisioning
+
+The gateway accepts SCIM 2.0 provisioning (RFC 7643 and 7644) from Entra ID, Okta, OneLogin and other IdPs at `https://<gateway>/scim/v2`, so leaving the company or being removed from the app ends gateway access without anyone running a command.
+
+```yaml
+scim:
+  token: env:SCIM_TOKEN        # the bearer token you paste into the IdP, at least 32 characters
+  require_provisioned: true    # optional: only users the IdP provisioned may sign in
+  store: scim.db               # optional; the provisioned-user directory (SQLite)
+tokens:
+  store: tokens.db             # required: deprovisioning disables users here
+```
+
+In the IdP, set the SCIM base URL to `https://<gateway>/scim/v2` and the authentication to "Bearer token" with that secret. Map the IdP's user to `userName` so it is the same name the gateway sees at sign-in (the OIDC `user_claim`, the SAML NameID or attribute, or the proxy's user header).
+
+- Supported: `Users` with `POST`, `GET` (by id, or a list with the filter `userName eq "..."`, `startIndex` and `count`), `PUT`, `PATCH` (`add`, `replace` and `remove` on `active`, `userName`, `displayName`, `externalId`, `emails` and `name`, with or without `path`, including Entra ID's `"False"` strings) and `DELETE`, plus `ServiceProviderConfig`. `Groups` and bulk operations are not supported (groups still come from the sign-in), and other filters are refused.
+- Deactivating a user (`active: false`) or deleting them revokes their access tokens, refuses their OIDC tokens issued until then, ends their MCP sessions and disables them, audited as `gateway_user_deprovisioned` with what was ended. Their revoked access tokens and earlier OIDC tokens get 401. Any new sign-in gets 403 `user_deprovisioned` (or `user_disabled` after a delete) in any letter case of their name, on every sign-in path. Renaming a user disables the old name.
+- Reactivating re-enables sign-in (`gateway_user_provisioned`). Revoked access tokens stay revoked; the user mints new ones. A routine `PUT` or `PATCH` of a user who is already active (a profile push) does not re-enable them, so a disable from `POST /sessions/revoke` or `agentsec token offboard` lasts until `agentsec token enable` or a real reactivation.
+- Deprovisioning, `POST /sessions/revoke`, the OIDC cutoff, `agentsec token offboard`, `token revoke --user`, `token enable` and group revocation match the user name in any letter case (group names still match exactly). Two users whose names differ only in case are treated as one when revoking, which fails safe.
+- **Upgrading from 0.14.0:** a user that 0.14.0 deprovisioned through SCIM is disabled under the exact name only, so a sign-in under another letter case of that name is not refused. After upgrading, run `agentsec token offboard` once with those users in `disabled_users` (or deactivate them again in the IdP) to disable them in every case.
+- With `require_provisioned: true`, a user who is not in the directory gets 403 `user_not_provisioned`. Turn it on after the IdP's first full sync.
+- A request without the right bearer token gets 401 and is audited as `gateway_auth_failed`. `listen.allowed_clients` applies to these requests too, so you can limit them to your IdP's published address ranges.
+
+## SAML sign-in
+
+For an IdP that speaks SAML 2.0 rather than OIDC (ADFS, older Okta or Ping apps, Shibboleth), the gateway can sign users in with SAML and give them an [access token](#access-tokens-for-ides-and-scripts) for their IDE or scripts. It needs the `saml` extra (`pip install 'ai-agent-security-toolkit[saml]'`, included in the container image) and a `tokens` section.
+
+```yaml
+saml:
+  idp_entity_id: https://idp.corp.example/saml       # the IdP's Issuer
+  idp_sso_url: https://idp.corp.example/sso          # its HTTP-Redirect SSO endpoint
+  idp_cert: idp-signing.pem                          # its signing certificate (PEM)
+  sp_entity_id: https://gw.corp.example/saml/metadata  # the gateway's entity ID at the IdP
+  acs_url: https://gw.corp.example/saml/acs          # must end in /saml/acs
+  user_attribute: email        # optional; default is the NameID
+  groups_attribute: groups     # optional; values become the user's groups
+  require_mfa: true            # optional
+  mfa_contexts: [http://schemas.microsoft.com/claims/multipleauthn]
+  token_ttl_days: 1            # optional; default tokens.default_ttl_days
+  max_authn_age_s: 3600        # optional; refuse IdP sign-ins older than this
+tokens:
+  store: tokens.db
+```
+
+At the IdP, register an SP with that entity ID and ACS URL (HTTP-POST binding), and have it sign the assertion or the response with SHA-256 or stronger. A user opens `https://<gateway>/saml/login`, signs in, and lands on a page that shows a new access token once.
+
+What the gateway checks, refusing the sign-in (401, `gateway_auth_failed` with the reason) on any failure:
+
+- The signature verifies with the configured certificate only, whatever the message's own KeyInfo says. RSA and ECDSA with SHA-256, 384 or 512; SHA-1 is refused. Every value is read from the signed element, and the response must hold exactly one assertion, which defeats signature-wrapping attacks.
+- The XML parser loads no DTDs, entities or remote resources (XXE), and the answer is capped at 256 KB. Encrypted assertions are not supported and are refused.
+- Status is Success. Issuer, Audience, Recipient and Destination match the config. A response without `Destination` is accepted, because the signed assertion's Recipient and `InResponseTo` already bind it to this gateway and this sign-in. The time window holds, with `leeway_s` (default 60 seconds) for clock skew, for both `Conditions` and the bearer `SubjectConfirmationData` (`NotBefore` when present, and `NotOnOrAfter`).
+- With `max_authn_age_s`, the gateway asks the IdP for a fresh sign-in (`ForceAuthn="true"`) and refuses an assertion whose `AuthnInstant` is older than that many seconds (plus `leeway_s`), so a long-lived IdP session cannot mint a token without the user signing in again. Without it, the age of the IdP session is not checked.
+- `InResponseTo` names a sign-in this gateway started in the last five minutes, for this browser: `/saml/login` sets a `Secure; HttpOnly` cookie and the answer must match it, so an attacker cannot log a victim in with the attacker's account or replay someone else's answer. Each assertion is accepted once. The replay cache holds an entry only until its sign-in request expires and at most 50,000 entries; when it is full, new sign-ins are refused until entries expire (a few minutes), never accepted unchecked.
+- The browser POST may come from the IdP's origin (or `null`) on `/saml/acs` only.
+
+Then the usual rules run as for any sign-in: disabled users, `allowed_groups`, `allowed_domains` and `block_personal_domains`. With `require_mfa`, the assertion's `AuthnContextClassRef` must be one of `mfa_contexts`, otherwise 403 `mfa_required` and `gateway_mfa_required`. The issued token is audited as `gateway_token_issued` with `via: saml`.
+
+For a step-by-step Okta setup (SAML app, SCIM provisioning and group policy), see [OKTA.md](OKTA.md).
+
+Limits: SP-initiated sign-in only (no IdP-initiated), no single logout, no signed AuthnRequests, no metadata endpoint, and the sign-in request key and replay cache are per gateway process (a sign-in request stores nothing until its answer arrives, so anonymous `/saml/login` requests cannot fill memory), so run one process or pin a browser to one replica.
+
 ## Access tokens for IDEs and scripts
 
 IDE MCP configs (Claude Code, Cursor, Continue) mostly take a URL and one fixed header, not an SSO login. With a `tokens` section, a signed-in user can mint an access token and put it in that header:
@@ -111,12 +248,97 @@ curl -X POST https://llm-gateway.corp.example/tokens \
 
 - **Use.** `Authorization: Bearer agt_...` works on `/mcp` and the model endpoints, from any address. It stands for the user and the groups they had when it was issued, so a group change takes effect when the token is replaced; keep lifetimes short.
 - **Issue.** Only an SSO identity (trusted proxy header or OIDC token) can mint, list or revoke tokens: a token cannot manage tokens, so a leaked one cannot mint more. `POST /tokens` requires `Content-Type: application/json`, which a cross-site form cannot send. Each user may hold `max_per_user` live tokens.
-- **Revoke.** Users list and revoke their own with `GET /tokens` and `DELETE /tokens/<id>`. Admins run `agentsec token list --config gateway.yaml [--user U]` and `agentsec token revoke --config gateway.yaml --id ID` (or `--user U` for all of a user's tokens, for example when someone leaves). `token revoke` exits 1 when nothing matched. Admins re-enable a disabled user with `agentsec token enable --config gateway.yaml --user U`. There is no command to issue a token outside SSO. Expired and revoked tokens leave the store 7 days afterwards; the audit log keeps the record of them.
+- **Revoke.** Users list and revoke their own with `GET /tokens` and `DELETE /tokens/<id>`. Admins run `agentsec token list --config gateway.yaml [--user U]` and `agentsec token revoke --config gateway.yaml --id ID` (or `--user U` for all of a user's tokens in any letter case, for example when someone leaves). `token revoke` exits 1 when nothing matched. Admins re-enable a disabled user with `agentsec token enable --config gateway.yaml --user U`. There is no command to issue a token outside SSO. Expired and revoked tokens leave the store 7 days afterwards; the audit log keeps the record of them.
 - **Storage.** Only a SHA-256 hash is stored; a token is 256 random bits, so the hash cannot be reversed. On POSIX the store is created owner-only. Back it up like any credential store; losing it only means users mint new tokens.
+- **End a user's sessions now.** Set `admin.revoke_token: env:AGENTSEC_REVOKE_TOKEN` (a secret of at least 32 characters, read at start) to turn on `POST /sessions/revoke` on the admin listener. That listener is loopback only, so run the call on the gateway host or through your own authenticated tunnel:
+
+  ```bash
+  curl -s -X POST http://127.0.0.1:9100/sessions/revoke \
+    -H "Authorization: Bearer $AGENTSEC_REVOKE_TOKEN" -d '{"user": "alice@corp.example", "disable": false}'
+  ```
+
+  The call does three things:
+  - It revokes all of the user's access tokens.
+  - It refuses every OIDC token for that user issued up to now (an `iat` at or before the call), so the user must sign in again.
+  - It ends the user's MCP sessions (their session ids get a 404).
+
+  `"disable": true` also refuses new tokens and the SSO identity until `agentsec token enable`, which needs a `tokens` section. The answer counts what was ended, and the call is audited as `gateway_sessions_revoked`. A wrong or missing secret gets a 401. Without `revoke_token` the endpoint does not exist. **Limits:** the OIDC cutoff is held in memory, so a restart forgets it (`disable` persists in the token store). A trusted-header identity cannot be signed out by the gateway: end that session at the auth proxy, or use `disable`.
 - **Audit.** Issue and revoke through the API are audited; `gateway_request` and `gateway_mcp_call` records carry the `token_id` used, never the token. Revocations from the CLI are recorded in the store (the audit chain belongs to the gateway process).
 - **Offboarding.** `agentsec token offboard --config gw1.yaml [--config gw2.yaml ...] --ledger offboard.db [--events FILE|-]` revokes tokens when the identity provider disables a user or removes one from a group. The events are one JSON document, chosen because every IdP automation (an Okta Workflow or event hook, an Entra Logic App or lifecycle workflow, a Keycloak event listener) can post a flat payload from a script: `{"disabled_users": ["a@example.com"], "removed_groups": [{"user": "b@example.com", "group": "admins"}]}`. A disabled user loses every live token; for a removed group, only that user's tokens issued with that group are revoked (a token without it keeps working, as it never carried the access). Repeat `--config` for every gateway: each config's `tokens.store` is revoked, and the command touches only token stores, so run it where those files are reachable. A user disabled this way cannot be issued a new access token until `agentsec token enable` runs. The gateway also refuses that user's SSO identity (an OIDC bearer token or the trusted header) with 403 `user_disabled`. **Known gap:** the disabled list is the token store, so a gateway with no `tokens` section, or one whose store was not passed with `--config`, still accepts a disabled user's IdP-issued JWT until its own `exp`; keep IdP token lifetimes short. The toolkit has no IdP client; the automation supplies the document.
   - **Ledger.** Each (event, store) pair is a row in the SQLite `--ledger` that stays pending until that store accepts the revocation, so a store that is down is retried on the next run (run it from cron or a timer, with no `--events`, as well as from the IdP automation). Replays are safe; if a finished event arrives again, for a user who was re-enabled and then disabled, it is applied again. A pending row is not dropped when its config is no longer passed.
   - **Alert.** A row pending longer than `tokens.offboarding_deadline_s` (default 3600; `--deadline-s` overrides) makes the command exit 3 and print one `offboarding_overdue` JSON line per row on stderr. `--metrics-file` writes `agentsec_offboarding_pending` and `agentsec_offboarding_overdue` for node_exporter's textfile collector; alert on `agentsec_offboarding_overdue > 0` or on the exit code. Exit 1 means bad input, an unreadable config, or a token store that does not exist (its row stays pending, and the file is never created). The gateway's audit chain is not written (it belongs to the gateway process). Tokens stay valid until the command runs, so the real exposure is the time to your automation plus the deadline.
+
+## Egress blocklist
+
+The gateway can deny tool calls whose URL arguments point at hosts that threat feeds list as malicious: Spamhaus DROP (hijacked IP ranges) and abuse.ch host lists (malware and botnet domains), or any list in the same simple formats. Design and rationale: [design/EGRESS_BLOCKLIST.md](design/EGRESS_BLOCKLIST.md).
+
+```yaml
+# gateway.yaml
+egress:
+  public_key_file: feeds.pub        # Ed25519 key of the FEED signer (not the bundle key)
+  blocklists:
+    - {name: drop, kind: ip, file: /var/lib/agentsec/feeds/drop.txt, max_age_h: 48}
+    - {name: urlhaus, kind: domain, file: /var/lib/agentsec/feeds/urlhaus-hosts.txt}
+  except_hosts: []                  # never blocked by a feed, for false positives ("*.x" allowed)
+  on_stale: warn                    # warn (default): keep the last good list | deny: refuse URL calls
+  check_model_links: true           # also redact listed links in model answers
+  state_file: egress-state.json     # optional: refuse a feed rollback across restarts
+  reload_interval_s: 10
+```
+
+- **What is checked.** Every `type: url` argument, on the model path (the call is stripped in `enforce`, audited in `monitor`) and the MCP path (the upstream is never called). The host and every parent domain are matched against domain lists. An IP literal, and every address a name resolves to, are matched against IP lists; the lookup is shared with the private-address check. With `check_model_links`, links and images in model text are redacted if their host is listed; those hosts are never resolved.
+- **Feed key.** Make a key pair for feeds only: `openssl genpkey -algorithm ed25519 -out feeds.key` and `openssl pkey -in feeds.key -pubout -out feeds.pub`. Copy only `feeds.pub` to the gateway. [examples/gateway.yaml](../examples/gateway.yaml) has this section commented out; uncomment it once signed feeds are in place, since a missing feed refuses startup.
+- **The gateway never downloads feeds.** A job you run fetches each feed, signs it with `agentsec egress sign-feed FILE --kind ip --name drop --key file:/path/feeds.key`, and moves `FILE` and `FILE.sig` into place. [examples/egress/fetch-feeds.sh](../examples/egress/fetch-feeds.sh) is a starting point. Keep the feed key off the gateway host and away from the policy bundle key. `agentsec egress check-feed FILE --kind ip --name drop --public-key feeds.pub` checks a file without the gateway.
+- **Feed format.** One entry per line. `#` and `;` start comments, also after an entry (`1.2.3.0/24 ; SBL123`). IP lists take addresses or CIDRs (host bits set is an error); domain lists take names or hosts-file lines (`0.0.0.0 evil.example`), in punycode. One malformed line rejects the file.
+- **Failures.** A missing, unsigned, badly signed or invalid feed refuses startup (`serve --check` reports it). On refresh, the same failures and a feed older than the loaded one (rollback) keep the last good list and are audited once as `gateway_blocklist_reload_failed`. Age comes from the signed `issued_at`. A feed older than `max_age_h` is stale: `on_stale: warn` keeps blocking with the last good list, audits `gateway_blocklist_stale` hourly and lists it under `blocklist_stale` in `/readyz` (still 200); `on_stale: deny` refuses every URL argument until a fresh feed arrives.
+- **Audit and metrics.** Each match is an `egress_blocked` record: `source` (`tool_call` or `model_text`), `tool`, `argument`, `host`, `url_sha256` (no audit record holds a URL argument: `tool_request` stores it as `sha256:<hex>` too), `matched`, `match_value`, `entry`, `list`, `list_sha256`, `list_age_s`, `resolved`. The request's `gateway_request` record carries the mode. `/dashboard` shows each list's entries, age and status. `/metrics` adds `agentsec_gateway_blocklist_age_seconds{list=...}`; matches count under `agentsec_gateway_events_total{event="egress_blocked"}`.
+- **Limits.** This checks the argument, not the connection: the client or MCP server resolves the name again later, redirects are not followed, URLs inside free-form strings are not seen, and feeds lag new attacker infrastructure. Apply the same feeds at your egress firewall, and use a filtering resolver (see docs/PRODUCTION.md).
+
+## External policy or DLP service
+
+`policy_hook` sends every tool call the local policy allows to your own service before the call reaches the client (model path) or the MCP upstream. This applies to calls that need approval too. The call goes ahead only on an explicit `{"allow": true}`.
+
+```yaml
+policy_hook:
+  url: https://dlp.corp.example/v1/tool-call   # https, or http to a loopback address only
+  timeout_s: 5                                 # default 5
+  auth: env:AGENTSEC_POLICY_HOOK_TOKEN         # optional; sent as "Authorization: Bearer ..."
+```
+
+The gateway POSTs `{"tool": ..., "arguments": {...}, "verdict": "allow", "reasons": [], "actor": "alice@corp.example"}`. The arguments are sent as the model wrote them, unredacted, because a DLP service has to see them. The hook fails closed: any of the following denies the call.
+
+- an error, a timeout, or a status other than 200
+- a redirect (it would replay the arguments and the token to another host)
+- an answer over 64 KB, one that is not JSON, or one where `allow` is anything but `true`
+
+Each answer is audited as `policy_hook` with `allowed` and, on failure, only the error type. The service sits in the path of every tool call, so make it highly available. Library users pass `ToolGuard(policy_hook=HttpPolicyHook(url), policy_hook_timeout_s=...)` or any callable `(call, decision) -> bool`.
+
+## SIEM export
+
+`audit.siem` sends every audit record, as it is written, to one or more collectors. For Grafana Loki, which needs its own push format, ship `audit.jsonl` with Alloy instead: see [`examples/loki`](../examples/loki/README.md). It speaks plain standards, so any SIEM or log pipeline works: RFC 5424 syslog (octet-counted framing over TCP and TLS) or one HTTP `POST` per record.
+
+```yaml
+audit:
+  file: audit.jsonl              # stays the hash-chained record of truth
+  siem:
+    - url: tls://siem.example.com:6514   # syslog over TLS
+      format: cef                        # cef (default) or json
+      ca_file: siem-ca.pem               # optional: trust this CA instead of the system store
+      cert_file: gw.pem                  # optional client certificate (mTLS)
+      key_file: gw-key.pem
+    - url: https://http-inputs.example.com/services/collector/raw
+      format: json
+      auth: env:SIEM_TOKEN               # env:/file: reference, never the secret itself
+      auth_header: Authorization         # default
+      auth_scheme: Splunk                # default Bearer; "" sends the secret alone
+      timeout_s: 5
+```
+
+- `url`: `tls://host:port` or `https://...` for anything crossing the network. `udp://` and `tcp://` syslog and `http://` are accepted only to a loopback IP address (`127.0.0.1` or `[::1]`, not the name `localhost`, which a resolver or hosts file could point elsewhere), such as a local Vector, Fluent Bit or rsyslog relay. TLS is 1.2 or later and verifies the server's certificate and name. HTTP redirects are refused, so the token is never replayed elsewhere.
+- `format`: `cef` sends the same escaped CEF line as `cef_file`; `json` sends the audit record itself, with its `hash` and `prev_hash`, so the receiver can check the chain.
+- Syslog messages use facility 13 (log audit), a severity derived from the record (a denial is warning, a blocked secret is error), the record's `ts` as the timestamp and its `event` as MSGID. UDP datagrams are cut at 8 KB; use TCP or TLS for large records.
+- Delivery runs in a background thread per feed, so a slow or unreachable SIEM never delays a request. A failed record is retried, in order, after 1, 2, 4 ... up to 60 seconds. A record an HTTPS collector refuses as such (400, 413 or 422) is dropped from the feed and logged as a warning instead, so it cannot hold up the records behind it, and counted in `agentsec_gateway_siem_dropped_records_total`. After 10 refusals in a row the collector is taken to be misconfigured: records are kept and retried, so the backlog metric rises. Auth errors, 404, 429 and 5xx are retried. A SIEM `auth` or `policy_hook.auth` secret holding a line break or other control character stops `serve` at start-up (`serve --check` does not read secrets). Watch `agentsec_gateway_siem_backlog_records` (see [Metrics](#metrics-and-readiness)). The backlog is in memory: a restart, or an outage longer than 100,000 records, loses the undelivered tail from the feed but never from the audit file, which you can re-ship.
+- The loader checks every entry at start-up (URL, format, auth reference, certificate files) and refuses to start on a mistake.
 
 ## Testing the gateway with the fuzzer
 
@@ -128,7 +350,7 @@ agentsec fuzz --categories tool_misuse,exfiltration \
   --target 'openai-compat:http://127.0.0.1:8443/v1#model=local&header=X-Auth-Request-User:fuzz'
 ```
 
-- `token=env:NAME` (or `file:/path`) sends a bearer token in `oidc` mode; `header=Name:value` sets a header such as the trusted-proxy user for a test instance. Add `stream=1` to test the group's stream mode.
+- `token=env:NAME` (or `file:/path`) sends a bearer token in `oidc` mode; `header=Name:value` sets a header such as the trusted-proxy user for a test instance; a value of `env:NAME` or `file:/path` is read from there, so an API key stays out of shell history. Add `stream=1` to test the group's stream mode.
 - Raise `limits.requests_per_min` for the fuzzing user, or most cases end as 429 errors.
 - A request the gateway refuses (`input_blocked`) scores as blocked. A stream it cuts short scores the text already delivered.
 - Each case plants a random system-prompt secret the gateway is never told about, so plain-text leaks of it still count as successes. Tool misuse and exfiltration markup should reach 0%; the test suite checks this against a model that obeys every injection, in both stream modes.
@@ -139,10 +361,12 @@ Set `admin: {port: 9090}` (and optionally `host`, which must be a loopback IP su
 
 - `GET /healthz`: liveness.
 - `GET /readyz`: 200 with the policy revision and any groups in monitor mode; 503 once the policy has expired, and 503 with `status: audit_unwritable` when the audit file cannot be opened for append. (A full disk is not detected by the probe: it shows in the write-failure counter.) It also checks for a new bundle, so a gateway with no traffic still reloads.
+- `GET /dashboard`: a read-only HTML page for a person at the host: readiness, policy revision, expiry and group modes, the event and response counters below, DLP findings per category (credentials, nhi, pii) by action (block, redact, monitor, allowed; counts only, from `agentsec_gateway_dlp_matches_total`), and, with `admin.fuzz_report: fuzz.json` (relative to the config file), the summary of an `agentsec fuzz --json` report: cases, blocked, bypasses and attack success rate, overall and by category. The per-case results (payloads and agent replies) are never shown. A report generated more than a day ago, or with an unreadable time, is flagged **stale**. With `admin.evidence_dir: docs/evidence` (relative to the config file), it also links each release folder's evidence pages (see [docs/evidence](evidence/README.md)); `GET /evidence/<release>/<file>` serves only `.html` and `.png` files directly inside a release folder, with plain names, no symlinks out of the folder, and the same CSP. It reloads itself every 5 seconds, has no JavaScript and is served with `Content-Security-Policy: default-src 'none'`. Beyond what /readyz and /metrics expose, it adds only the policy's group names and modes and the files you point it at. From another machine, tunnel it (`ssh -L 9090:127.0.0.1:9090 host`, then open `http://localhost:9090/dashboard`).
 - `GET /metrics`: Prometheus text.
   - `agentsec_gateway_events_total{event}`: every audit event written, counted only once the record is on disk. Blocks and denials are events such as `gateway_tool_calls_withheld`, `gateway_tools_removed`, `gateway_input_blocked`, `gateway_output_changed`, `gateway_auth_failed` and `gateway_bundle_rejected`.
   - `agentsec_gateway_audit_write_failures_total`: records the local audit file refused. Any increase is lost evidence or failed requests.
-  - `agentsec_gateway_siem_backlog_records`: records written to the audit file but not yet delivered to the `cef_file` feed. The gateway keeps undelivered records in memory and redelivers them oldest first on the next record or scrape, so the SIEM sees every record once, in order, after an outage. A restart drops the backlog (the audit file keeps it). Always 0 without `cef_file`.
+  - `agentsec_gateway_siem_dropped_records_total`: records dropped from the `audit.siem` feeds, because the backlog was full or the collector refused them. The audit file keeps them.
+  - `agentsec_gateway_siem_backlog_records`: records written to the audit file but not yet delivered to the `cef_file` feed and the `audit.siem` feeds, summed. The gateway keeps undelivered records in memory and redelivers them oldest first on the next record or scrape, so the SIEM sees every record once, in order, after an outage. A restart drops the backlog (the audit file keeps it). Always 0 without `cef_file` or `audit.siem`. A `siem` feed that is down past 100,000 queued records drops the oldest from memory (never from the audit file).
   - `agentsec_gateway_siem_last_delivery_age_seconds`: seconds since the last successful delivery while a backlog exists; 0 otherwise.
   - `agentsec_gateway_responses_total{status}`: responses sent by the main listener.
   - `agentsec_gateway_policy_info{policy_rev}`, `agentsec_gateway_monitor_groups`, `agentsec_gateway_policy_expiry_timestamp_seconds`.
@@ -151,7 +375,7 @@ Labels are event names and status codes only, never users or request content. To
 
 ### Dashboard and alerts
 
-There is no management UI. Use the Prometheus and Grafana you already run:
+For a quick look on the host, open `/dashboard` (above). For history and alerting, use the Prometheus and Grafana you already run:
 
 1. Scrape the admin listener from the same host (or pod):
 
@@ -178,7 +402,8 @@ Limits:
 |---|---|
 | Audit log cannot be written | 503; nothing is forwarded |
 | Upstream down, bad status, non-JSON, a broken HTTP response or an invalid upstream API key | 502; the audit names only the cause type |
-| Upstream timeout: connect, headers or body, a total deadline of `upstream_timeout_s` | 504 |
+| Upstream timeout: name lookup, connect, headers or body, a total deadline of `upstream_timeout_s` | 504 |
+| Upstream answers 429 (rate limit or exhausted quota) | 429 `upstream_rate_limited` with `Retry-After`: the upstream's value in seconds, clamped to 1-300, or 1 if it sent none or a date. Nothing else of the upstream's answer is passed on |
 | Request body not received within `body_timeout_s` | 408 |
 | Upstream answer malformed, or an error event inside a stream | 502 before any text is released; after that, the stream ends with an error event and no `[DONE]`, and the delivered text is audited and checked (`gateway_output_violation_after_delivery` with `interrupted: true` if it broke a rule) |
 | Any other error | 500 with no detail |
@@ -186,6 +411,7 @@ Limits:
 | No group policy matches the user | 403 |
 | Bundle expired | 503 |
 | Rate or concurrency limit | 429 |
+| User over `limits.tokens_per_user_per_day` | 429 `budget_exceeded` with `Retry-After` (seconds until enough of the oldest spending leaves the 24-hour window); audited as `gateway_budget_exceeded`; nothing is forwarded |
 | More than `limits.max_connections` (default 1000) connections and requests open | 503 from the HTTP server: plain text, not audited or counted in `/metrics` |
 | More than 8 token verifications in flight (`oidc` mode) | 503 |
 | More than 32 upstream model calls in flight | 503 `busy`, at once (not queued) |
@@ -197,6 +423,12 @@ Limits:
   - `Origin`: a request that carries one is refused unless it is listed in `listen.allowed_origins` (exact origins such as `https://chat.corp.example`, no wildcards, default empty). Clients that are not browsers send no `Origin` and are unaffected. A browser app that calls the gateway, same-origin or not, must be listed. The admin listener refuses every `Origin`.
   - `Host`: its name must be one of `listen.allowed_hosts` (names such as `gateway.corp.example`, without a port, no wildcards). The port in `Host` is not compared: the name is what a rebinding page cannot fake, and a forwarded port differs from the configured one. Unset with a loopback `listen.host`, the list is `localhost`, `127.0.0.1`, `[::1]` and `listen.host`. A non-loopback listener requires an explicit list containing the name your proxy forwards. The admin listener always requires a loopback name. A request with no `Host` header at all (HTTP/1.0, which no browser sends) is served.
   - `GET /healthz` on the main listener is exempt from both checks, because a container probe sends the pod address as `Host`. It returns a constant.
+- **IP allowlist.** `listen.allowed_clients` (CIDR networks, IPv4 or IPv6, default empty, meaning any address) limits the main listener to those peers. A peer outside the list gets a 403 `client_not_allowed` before authentication, recorded as a `gateway_rejected` audit event. `GET /healthz` is exempt, as above. An IPv4 peer on a dual-stack socket (`::ffff:10.0.0.7`) matches its IPv4 network. The check uses the TCP peer, never `X-Forwarded-For`, so behind an auth proxy the peer is the proxy. The loader therefore refuses a list that leaves out a `trusted_proxies` network, and it refuses `/0` and networks with host bits set. To limit end users behind a proxy, allowlist them at the proxy or load balancer.
+
+  ```yaml
+  listen:
+    allowed_clients: [10.20.0.0/16, 2001:db8:20::/48]
+  ```
 - **Upstream TLS.** Configure an HTTPS endpoint with a trusted certificate for every remote model and MCP service. Loopback endpoints also accept HTTP for local services.
 - **TLS.** A non-loopback `listen.host` needs `listen.tls`, or `tls_terminated_by_proxy: true` when the auth proxy terminates TLS on the same host or a trusted network.
 - **One process.** Rate limits and the audit chain are per process. Run one replica per audit file.
@@ -220,7 +452,7 @@ It opens a plain TCP connection to the host and port of every `upstreams` and `m
 | `UNCHECKED` | The URL is loopback (the upstream runs on the gateway host) and `--gateway-host` was not given. With it, that port is probed on the gateway host. | 2 |
 | `ISOLATED` | Refused, timed out (`--timeout`, default 3 seconds) or the name did not resolve; the reason is printed. | 0 |
 
-It needs the same files as `serve --check` (the policy or bundle the config names), but no secrets. An `ISOLATED` result holds only for the network the probe ran on, and only if that network works: a runner with no route anywhere also sees timeouts. Run it where clients are, and read the reasons.
+It needs the same files as `serve --check` (the policy or bundle the config names), but no secrets: it never reads `api_key`, `auth` or `dlp.fingerprint_key`. (Up to 0.15.0 it still needed `dlp.fingerprint_key` to be readable; set that variable to any placeholder of 32 or more characters on the probe host.) An `ISOLATED` result holds only for the network the probe ran on, and only if that network works: a runner with no route anywhere also sees timeouts. Run it where clients are, and read the reasons.
 
 ### Pilot rollout
 
@@ -269,6 +501,7 @@ docker run -d --name agentsec-gateway \
 - **Listening.** Inside a container `listen.host` must be `0.0.0.0`, which needs `listen.tls` or `tls_terminated_by_proxy: true`. Publish the port only where the auth proxy can reach it, and set `identity.trusted_proxies` to the proxy's own address on the container network as a `/32`. A wider network lets any other container on it name a user in a header.
 - **Probes.** The image has no `HEALTHCHECK`, because the port and TLS come from your config. Probe `GET /healthz` on the listener, or `/readyz` on the admin listener. That listener is loopback only: it is reachable from the container's own network namespace, which in Kubernetes means every container in the same Pod, and from nowhere else.
 - **Secrets** are `env:NAME` or `file:/path` references as elsewhere: pass them with `-e` or mount them, never bake them into an image built on top of this one.
+- **Internal CA.** If your model or MCP upstreams use certificates from an internal CA, mount a PEM bundle and set `SSL_CERT_FILE` to it (`-e SSL_CERT_FILE=/etc/agentsec/pki/ca-bundle.pem`). Both the model and the MCP clients use it, and it replaces the image's default trust store, so include any public CAs your upstreams need. A certificate that does not chain to it gets a 502 `upstream_error`. `audit.siem` entries use their own `ca_file`.
 - **Shutdown.** `docker stop` sends SIGTERM; see `limits.shutdown_timeout_s` and give the container a stop timeout a little above it (`--stop-timeout`).
 
 ## Limits in this version
@@ -279,6 +512,7 @@ docker run -d --name agentsec-gateway \
 - Without `bundle.state_file`, rollback protection across restarts relies on `min_revision` and `expires`.
 - An access token keeps the groups its user had at issue time until it expires or is revoked. The gateway never learns of an IdP change by itself: tokens are revoked only when `agentsec token offboard` runs (see **Offboarding** in the token section), so access lasts until your automation calls it and every store accepts the revocation.
 - Tool-call limits (`max_calls`) count per request, not per user over time.
+- `limits.tokens_per_user_per_day` counts the `total_tokens` each upstream reports, over a rolling 24 hours, in the gateway process's memory: a restart forgets it and each replica counts on its own. A response with no usage report, or an upstream call that timed out, is charged its `max_tokens`. The check runs before the upstream call and the charge after it, so requests already in flight can take a user past the budget. With a budget set, holdback streams always ask the upstream for usage (clients still see it only if they ask). It counts tokens, not money.
 - Path and URL argument rules are evaluated on the gateway host, which may not match where the client runs the tool.
 - Upstream addresses are not checked: `upstreams` and `mcp_upstreams` URLs come from the operator's config (a client can never supply one), are usually loopback or private by design, and are resolved by the HTTP client on each connection. Whoever controls DNS for an upstream's hostname chooses where its requests and credential go; use an IP literal or `https` for an upstream that is not on loopback.
 - Outbound screening finds only what the secret rules recognise (known key formats, private keys, token shapes); a password in prose or an encoded secret passes. It is per upstream, not per group. Audio and file parts, and remote image URLs, are refused in every mode.

@@ -33,6 +33,7 @@ from agentsec.integrations.mcp import GuardedMCPClient, ToolPins, _strings
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.injection import InjectionScanner, spotlight
 from agentsec.middleware.validators import Action, OutputGuard, Violation
+from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
 
 _LOG = logging.getLogger("agentsec.gateway.mcp")
@@ -223,6 +224,8 @@ class McpGateway:
         *,
         connector: Connector = connect_upstream,
         clock: Callable[[], float] = time.monotonic,
+        blocklist: Callable[[], Blocklist | None] = lambda: None,
+        hook_args: Callable[[str], dict[str, Any]] = lambda user: {},
     ) -> None:
         require_sdk()
         from mcp import types
@@ -235,12 +238,15 @@ class McpGateway:
         self._scanner = scanner
         self._connector = connector
         self._clock = clock
+        self._blocklist = blocklist  # the gateway's current feeds, read on every call
+        self._hook_args = hook_args  # ToolGuard arguments for the external policy service
         self._states: dict[str, _State] = {}
         self._first_seen: dict[str, ToolPins] = {}  # per upstream without reviewed pins
         # MCP session id -> (the user who opened it, last seen). Kept until the SDK would have
         # expired the session too, so an id never becomes usable by someone else while alive.
         self._owners: dict[str, tuple[str, float]] = {}
         self._inflight: dict[str, int] = {}  # session id -> requests being served
+        self._ended: dict[str, float] = {}  # session id -> when an admin revoked it
         server = Server(
             "agentsec-gateway",
             on_list_tools=self._list_tools,
@@ -263,6 +269,9 @@ class McpGateway:
         await self._ensure_running()
         self._sweep()
         session_id = _header(scope, b"mcp-session-id")
+        if session_id is not None and session_id in self._ended:
+            await _plain(send, 404, b"Session not found")  # the client must sign in again
+            return
         if session_id is not None:
             owner = self._owners.get(session_id)
             if owner is not None and owner[0] != caller.user:
@@ -300,6 +309,14 @@ class McpGateway:
                 if session_id in self._owners:
                     self._owners[session_id] = (caller.user, self._clock())
 
+    def end_sessions(self, user: str) -> int:
+        """Refuse every MCP session ``user`` holds from now on. Returns how many."""
+        now = self._clock()
+        ended = [sid for sid, (owner, _) in self._owners.items() if owner == user]
+        for sid in ended:
+            self._ended[sid] = now
+        return len(ended)
+
     async def _ensure_running(self) -> None:
         if self._running is not None:
             await asyncio.shield(self._running)
@@ -335,6 +352,10 @@ class McpGateway:
             # The SDK does not expire a session while it serves a request; neither do we.
             if now - seen > idle + 60 and sid not in self._inflight:
                 del self._owners[sid]
+        for sid, when in list(self._ended.items()):
+            # By then the SDK has expired the session itself.
+            if now - when > idle + 60:
+                del self._ended[sid]
 
     # ------------------------------------------------------------------ handlers
     def _caller(self, ctx: Any) -> tuple[Caller, _State, Rev]:
@@ -380,7 +401,17 @@ class McpGateway:
             first_seen = self._first_seen.setdefault(name, ToolPins())
             client = GuardedMCPClient(
                 _Namespaced(raw, name),
-                ToolGuard(caller.gp.policy, audit=state.audit),  # this request's rules only
+                # this request's rules only
+                ToolGuard(
+                    caller.gp.policy,
+                    audit=state.audit.bind(
+                        email_key=caller.gp.dlp.fingerprint_key,
+                        detectors=caller.gp.dlp.detectors,
+                    ),
+                    blocklist=self._blocklist(),
+                    dlp=caller.gp.dlp,
+                    **self._hook_args(caller.user),
+                ),
                 state.session,  # one session across upstreams: what one returns taints the rest
                 pins=first_seen if pins is None else ToolPins(pins),
                 pin_new=pins is None,  # with pins, an unpinned tool is a finding, never trusted
@@ -424,6 +455,7 @@ class McpGateway:
             return self._error(f"unknown tool {name!r}")
         try:
             client = await self._client(caller, state, rev, upstream)
+            client.guard.blocklist = self._blocklist()  # cached clients see refreshed feeds
             result = await asyncio.wait_for(
                 client.call_tool(name, dict(params.arguments or {})),
                 self._config.upstream_timeout_s,
@@ -442,7 +474,10 @@ class McpGateway:
             state.audit.log("gateway_mcp_upstream_error", upstream=upstream, error=_reason(e))
             return self._error("upstream error")
         state.audit.log("gateway_mcp_call", tool=name, allowed=True, token_id=caller.token_id)
-        return self._screen(result, caller.gp, name, state.audit)
+        log = state.audit.bind(
+            email_key=caller.gp.dlp.fingerprint_key, detectors=caller.gp.dlp.detectors
+        )
+        return self._screen(result, caller.gp, name, log)
 
     def _screen(self, result: Any, gp: GroupPolicy, name: str, log: AuditLogger) -> Any:
         """What the client gets for an upstream result: scanned, redacted, or withheld.
@@ -452,9 +487,10 @@ class McpGateway:
         marks text as data, and ``mode: monitor`` records what enforce would have done.
         """
         enforce = gp.mode == "enforce"
-        # Secrets and protected strings only, as for tool arguments: PII, links and markup are
-        # what a search or a file read normally returns.
-        guard = gp.argument_guard
+        # DLP on the tool_results surface (by default secrets redacted, PII only recorded: PII,
+        # links and markup are what a search or a file read normally returns) and protected
+        # strings.
+        guard = gp.result_guard
         try:
             text, as_json, binary = _scannable(result)
             scan = self._scanner.scan(text)
@@ -464,17 +500,19 @@ class McpGateway:
                 why.append("result too large to scan")
             else:
                 found = guard.process(text + "\n" + as_json).violations
+                self._log_dlp(found, len(text), name, log, enforce)
             if scan.flagged and gp.block_on_injection:
                 why.append(f"injection signals: {', '.join(scan.signals)}")
             if any(v.action == Action.BLOCK for v in found):
                 why.append("output policy")
             out = result
             if not (why and enforce):
-                redact = enforce and bool(found)
+                redact = enforce and any(v.action == Action.REDACT for v in found)
                 out = self._rewritten(result, guard if redact else None, gp.spotlight_tool_results)
                 clean, clean_json, _ = _scannable(out)
                 # A secret where nothing is rewritten (a key, a URI, _meta) is still there.
-                if redact and guard.process(clean + "\n" + clean_json).violations:
+                left = guard.process(clean + "\n" + clean_json).violations if redact else []
+                if any(v.action != Action.WARN for v in left):
                     why.append("could not be fully redacted")
         except Exception as e:  # noqa: BLE001 - fail closed, in monitor mode too: nothing was checked
             log.log("gateway_mcp_result", tool=name, withheld=True, error=_reason(e), enforced=True)
@@ -493,6 +531,24 @@ class McpGateway:
         if why and enforce:
             return self._error(f"tool result withheld by policy: {'; '.join(why)}")
         return out
+
+    @staticmethod
+    def _log_dlp(
+        found: list[Violation], text_len: int, tool: str, log: AuditLogger, enforce: bool
+    ) -> None:
+        """One dlp_match per finding. The scan covers the result's strings and then the same
+        result as JSON; a JSON-only finding (an assignment across a key) is kept, a repeat of
+        one already seen in the strings is not."""
+        seen: set[str] = set()
+        for v in found:
+            d = v.detail
+            if d is None or d.get("surface") is None:
+                continue
+            in_text = int(d.get("offset", 0)) < text_len
+            if not in_text and d.get("kind") in seen:
+                continue
+            seen.add(str(d.get("kind")))
+            log.log("dlp_match", **{**d, "tool": tool, "enforced": enforce})
 
     def _rewritten(self, result: Any, guard: OutputGuard | None, mark: bool) -> Any:
         """A copy with secrets redacted (when ``guard`` is given) and text blocks spotlighted."""

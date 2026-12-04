@@ -20,6 +20,7 @@ Not supported: tools with *injected* arguments (``InjectedState``, ``InjectedToo
 Those values would reach the guard as ordinary arguments, so wrap such tools by hand.
 """
 
+import sys
 from collections.abc import Iterable
 from typing import Any
 
@@ -31,7 +32,7 @@ except ImportError as exc:  # pragma: no cover - exercised only without the opti
         'agentsec.integrations.langchain needs LangChain: pip install "ai-agent-security-toolkit[langchain]"'
     ) from exc
 
-from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
+from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard, _warn_if_shared
 from agentsec.types import ToolCall
 
 __all__ = ["guard_tool", "guard_tools"]
@@ -51,18 +52,26 @@ def _by_alias(schema: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     ``Field(alias="recipient")`` only validates under its alias: every call the guard allowed
     failed in the original tool with a ValidationError.
     """
-    if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
+    if not isinstance(schema, type):
         return arguments
-    if schema.model_config.get("populate_by_name") or schema.model_config.get("validate_by_name"):
+    aliases: dict[str, str | None] = {}
+    if issubclass(schema, BaseModel):
+        config = schema.model_config
+        if config.get("populate_by_name") or config.get("validate_by_name"):
+            return arguments
+        for key, info in schema.model_fields.items():
+            va = info.validation_alias
+            aliases[key] = va if isinstance(va, str) else info.alias
+    elif (v1 := sys.modules.get("pydantic.v1")) is not None and issubclass(schema, v1.BaseModel):
+        # pydantic.v1 models, which LangChain still accepts as args_schema. Looked up, not
+        # imported: a v1 schema means it is loaded, and importing it warns on Python 3.14.
+        v1_schema: Any = schema
+        if getattr(v1_schema.__config__, "allow_population_by_field_name", False):
+            return arguments
+        aliases = {key: f.alias for key, f in v1_schema.__fields__.items()}
+    else:
         return arguments
-    out: dict[str, Any] = {}
-    for key, value in arguments.items():
-        info = schema.model_fields.get(key)
-        alias = None
-        if info is not None:
-            alias = info.validation_alias if isinstance(info.validation_alias, str) else info.alias
-        out[alias or key] = value
-    return out
+    return {aliases.get(key) or key: value for key, value in arguments.items()}
 
 
 def guard_tool(
@@ -84,6 +93,7 @@ def guard_tool(
     A single-input ``Tool`` (no ``args_schema``) keeps its one-string schema; the policy
     names its argument ``tool_input``.
     """
+    _warn_if_shared(session)
     policy_name = name or tool.name
     if tool.args_schema is None:
         return _guard_single_input(tool, guard, session, policy_name)

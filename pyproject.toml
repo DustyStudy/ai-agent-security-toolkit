@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-agent-security-toolkit"
-version = "0.12.0"
+version = "0.15.1"
 description = "Security toolkit for LLM agents: prompt-injection fuzzer, tool-call allowlist/sandbox, output validation + tamper-evident audit logging, and a STRIDE-for-agents threat-modeling template."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -32,9 +32,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-anthropic = ["anthropic>=0.40"]
+anthropic = ["anthropic>=2.0"]
 mcp = ["mcp>=2"]
 gateway = ["uvicorn>=0.30", "pyjwt[crypto]>=2.8"]
+saml = ["signxml>=4.0"]
 langchain = ["langchain-core>=0.3"]
 dev = [
     "pytest>=8.0",

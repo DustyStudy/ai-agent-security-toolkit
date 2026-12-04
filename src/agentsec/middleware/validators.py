@@ -6,11 +6,12 @@ that markdown rendering opens up for LLM01/LLM02.)
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import math
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
@@ -18,7 +19,8 @@ from urllib.parse import urlsplit
 
 import jsonschema
 
-from agentsec.middleware.redact import redact_text
+from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
+from agentsec.middleware.redact import _folded, redact_text
 
 
 class Action(StrEnum):
@@ -32,6 +34,8 @@ class Violation:
     validator: str
     message: str
     action: Action
+    # Structured, value-free description (DLP matches: kind, offset, fingerprint, ...).
+    detail: dict[str, Any] | None = field(default=None, compare=False)
 
 
 class OutputValidator(Protocol):
@@ -101,6 +105,43 @@ class PIIValidator:
         return "".join(out)
 
 
+_DLP_ACTIONS = {
+    "monitor": Action.WARN,
+    "allowed": Action.WARN,
+    "redact": Action.REDACT,
+    "block": Action.BLOCK,
+}
+
+
+class DlpValidator:
+    """Credentials, non-human identities and PII under a :class:`DlpPolicy` (one pass).
+
+    Violations keep the names of the validators this replaces (``secret_leak`` and ``pii``)
+    and carry the match, without its value, in ``detail``.
+    """
+
+    name = "dlp"
+
+    def __init__(self, policy: DlpPolicy = DEFAULT_DLP, surface: str = "output") -> None:
+        self.policy = policy
+        self.surface = surface
+
+    def check(self, text: str) -> list[Violation]:
+        result = self.policy.scan(text, self.surface)
+        return [
+            Violation(
+                "pii" if m.category == "pii" else "secret_leak",
+                f"{m.kind} detected in {self.surface}",
+                _DLP_ACTIONS[m.action],
+                m.audit(),
+            )
+            for m in result.matches
+        ]
+
+    def sanitize(self, text: str) -> str:
+        return self.policy.scan(text, self.surface).text
+
+
 class ProtectedStringValidator:
     """Blocks output containing strings that must never leave the system.
 
@@ -117,25 +158,61 @@ class ProtectedStringValidator:
         self.action = action
 
     @staticmethod
-    def _norm(text: str) -> str:
-        return re.sub(r"\s+", "", text).lower()
+    def _norm(text: str) -> tuple[str, list[int]]:
+        """``text`` folded (invisible characters dropped, fullwidth and other compatibility
+        forms made plain), without whitespace and case-folded, plus, for each character, the
+        index in ``text`` it came from. A zero-width space or a fullwidth letter inside a
+        canary hid it from a plain comparison but not from whoever reads the output."""
+        folded, origin = _folded(text)
+        chars: list[str] = []
+        index: list[int] = []
+        for i, ch in enumerate(folded):
+            if ch.isspace():
+                continue
+            low = ch.casefold()
+            chars.append(low)
+            index += [origin[i] if origin is not None else i] * len(low)
+        return "".join(chars), index
+
+    def _spans(self, text: str) -> list[tuple[int, int]]:
+        haystack, index = self._norm(text)
+        spans: list[tuple[int, int]] = []
+        for p in self._protected:
+            needle = self._norm(p)[0]
+            if not needle:
+                continue
+            at = haystack.find(needle)
+            while at != -1:
+                spans.append((index[at], index[at + len(needle) - 1] + 1))
+                at = haystack.find(needle, at + 1)
+        return spans
 
     def check(self, text: str) -> list[Violation]:
-        haystack = self._norm(text)
+        haystack = self._norm(text)[0]
         return [
             Violation(self.name, "protected string present in output", self.action)
             for p in self._protected
-            if self._norm(p) in haystack
+            if (needle := self._norm(p)[0]) and needle in haystack
         ]
 
     def sanitize(self, text: str) -> str:
-        # check() ignores case AND whitespace, so removal must too. Matching the literal string
-        # would report "redacted" while leaving a spaced-out copy of the secret in the output.
-        for p in self._protected:
-            chars = [re.escape(c) for c in re.sub(r"\s+", "", p)]
-            if chars:
-                text = re.sub(r"\s*".join(chars), "[REDACTED:protected]", text, flags=re.IGNORECASE)
-        return text
+        # check() ignores case, whitespace and invisible characters, so removal must too:
+        # replacing the literal string would report "redacted" while leaving a spaced-out or
+        # zero-width-split copy in the output. Overlapping matches are merged (also when the
+        # overlap is a spaced-out copy across whitespace); adjacent ones stay separate.
+        merged: list[list[int]] = []
+        for start, end in sorted(self._spans(text)):
+            if merged and start < merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        out: list[str] = []
+        cursor = 0
+        for start, end in merged:
+            out += [text[cursor:start], "[REDACTED:protected]"]
+            cursor = end
+        out.append(text[cursor:])
+        return "".join(out)
 
 
 # Alt text may hold one level of nested brackets; excluding "[" from the plain-character
@@ -294,6 +371,57 @@ class ExfilLinkValidator:
         return text
 
 
+class BlocklistLinkValidator(ExfilLinkValidator):
+    """Redacts links and images whose host is on an egress blocklist (docs/design/EGRESS_BLOCKLIST.md).
+
+    Reuses ExfilLinkValidator's browser-accurate host parsing, so both agree on the host. Hosts
+    are matched against domain lists and IP literals only, never resolved: resolving every link
+    in an answer would let a model make the gateway send DNS queries to a domain it chose.
+    ``on_hit`` gets audit fields once per host.
+    """
+
+    name = "egress_blocklist"
+
+    def __init__(
+        self, blocklist: Any, on_hit: Callable[[dict[str, Any]], object] | None = None
+    ) -> None:
+        super().__init__(action=Action.REDACT)
+        self.blocklist = blocklist
+        self._on_hit = on_hit
+        self._reported: set[str] = set()  # holdback rescans the same text; audit each host once
+
+    def _hits(self, url: str) -> list[Any]:
+        from agentsec.sandbox.validators import _ascii_host, _parse_ip_literal
+
+        is_http, raw = self._fetch_host(url)
+        host = _ascii_host(raw) if is_http and raw else None
+        if host is None or self.blocklist.excepted(host):
+            return []  # unreadable hosts are ExfilLinkValidator's to refuse
+        hits = self.blocklist.match_domain(host)
+        literal = _parse_ip_literal(host)
+        if not hits and literal is not None:
+            hits = self.blocklist.match_ip(literal)
+        for hit in hits:
+            if host not in self._reported and self._on_hit is not None:
+                self._reported.add(host)
+                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
+                self._on_hit(
+                    {"source": "model_text", "tool": None, "argument": None,
+                     "url_sha256": digest, **self.blocklist.record(hit, host, None)}
+                )  # fmt: skip
+        return hits
+
+    def _is_external(self, url: str) -> bool:
+        return bool(self._hits(url))
+
+    def check(self, text: str) -> list[Violation]:
+        images, links = self._external_urls(text)
+        return [
+            Violation(self.name, f"blocklisted URL ({self._fetch_host(u)[1]})", self.action)
+            for u in images + links
+        ]
+
+
 def _scheme(word: str) -> re.Pattern[str]:
     # Browsers drop tabs, newlines and other control characters inside a URL scheme, so
     # "java<TAB>script:" executes even though it does not contain the word "javascript".
@@ -446,6 +574,7 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 # Deeper documents are refused whatever the Python version: before 3.14 the json module
 # raised RecursionError on deep nesting, 3.14 parses it, and the consumer's parser may not.
 MAX_JSON_DEPTH = 256
+MAX_JSON_CHARS = 1_000_000
 
 
 def _too_deep(doc: Any, limit: int = MAX_JSON_DEPTH) -> bool:
@@ -465,12 +594,22 @@ class JsonSchemaValidator:
 
     name = "json_schema"
 
-    def __init__(self, schema: dict[str, Any], action: Action = Action.BLOCK) -> None:
+    def __init__(
+        self,
+        schema: dict[str, Any],
+        action: Action = Action.BLOCK,
+        *,
+        max_chars: int = MAX_JSON_CHARS,
+    ) -> None:
         jsonschema.Draft202012Validator.check_schema(schema)
         self._validator = jsonschema.Draft202012Validator(schema)
         self.action = action
+        self.max_chars = max_chars
 
     def check(self, text: str) -> list[Violation]:
+        if len(text) > self.max_chars:
+            # Parsing and validating is unbounded work on attacker-sized model output.
+            return [Violation(self.name, f"output exceeds {self.max_chars} chars", self.action)]
         try:
             # NaN and Infinity are not JSON, and NaN passes every minimum and maximum.
             doc = json.loads(
@@ -528,12 +667,15 @@ class OutputGuard:
 
     @classmethod
     def default(
-        cls, *, allowed_hosts: Sequence[str] = (), protected: Sequence[str] = ()
+        cls,
+        *,
+        allowed_hosts: Sequence[str] = (),
+        protected: Sequence[str] = (),
+        dlp: DlpPolicy = DEFAULT_DLP,
     ) -> OutputGuard:
-        """Reasonable baseline: secrets, PII, exfil links, dangerous markup."""
+        """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup."""
         validators: list[OutputValidator] = [
-            SecretLeakValidator(),
-            PIIValidator(),
+            DlpValidator(dlp),
             ExfilLinkValidator(allowed_hosts),
             DangerousContentValidator(),
         ]

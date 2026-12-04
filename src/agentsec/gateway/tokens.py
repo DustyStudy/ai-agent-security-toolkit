@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS disabled_users (
     user TEXT PRIMARY KEY,
     disabled_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS disabled_any_case (  -- casefolded names, disabled in any letter case
+    user_key TEXT PRIMARY KEY,
+    disabled_at REAL NOT NULL
+);
 """
 
 
@@ -71,6 +75,7 @@ class TokenInfo:
     expires: float
     revoked: float | None
     last_used: float | None
+    mfa: bool = False  # issued after a sign-in that used multi-factor authentication
 
     def public(self) -> dict[str, Any]:
         """What a listing shows: never the hash."""
@@ -86,6 +91,18 @@ class TokenInfo:
 
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _fold(user: str | None) -> str | None:
+    # For names that match in any letter case, as SCIM userName does (RFC 7643 section 4.1.1):
+    # the IdP's directory and its sign-in can differ in case.
+    return user.casefold() if isinstance(user, str) else user
+
+
+def _user_match(user: str, any_case: bool) -> tuple[str, tuple[str, ...]]:
+    if any_case:
+        return "fold(user) = ?", (user.casefold(),)
+    return "user = ?", (user,)
 
 
 def looks_like_token(value: str) -> bool:
@@ -112,13 +129,31 @@ class TokenStore:
                 fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
                 os.close(fd)
             self._db = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
+        self._db.create_function("fold", 1, _fold, deterministic=True)
         self._db.executescript(_SCHEMA)
+        columns = {r[1] for r in self._db.execute("PRAGMA table_info(tokens)")}
+        if "mfa" not in columns:
+            # Stores from before MFA tracking: their tokens count as issued without MFA.
+            try:
+                with self._db:
+                    self._db.execute("ALTER TABLE tokens ADD COLUMN mfa INTEGER NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError:
+                # Another process sharing the file added it first.
+                if "mfa" not in {r[1] for r in self._db.execute("PRAGMA table_info(tokens)")}:
+                    raise
         self._lock = threading.Lock()
         self._clock = clock
 
     # ---------------------------------------------------------------- issue/revoke
     def issue(
-        self, user: str, groups: tuple[str, ...], name: str, ttl_s: float, max_per_user: int
+        self,
+        user: str,
+        groups: tuple[str, ...],
+        name: str,
+        ttl_s: float,
+        max_per_user: int,
+        *,
+        mfa: bool = False,
     ) -> tuple[TokenInfo, str]:
         """A new token for ``user``; the plain token is returned once and never stored."""
         now = self._clock()
@@ -134,6 +169,7 @@ class TokenStore:
             expires=now + ttl_s,
             revoked=None,
             last_used=None,
+            mfa=mfa,
         )
         with self._lock:
             # One write-locked transaction for count and insert: the lock above covers one
@@ -155,10 +191,10 @@ class TokenStore:
                 if live >= max_per_user:
                     raise TokenError(f"at most {max_per_user} live tokens per user; revoke one")
                 self._db.execute(
-                    "INSERT INTO tokens (id, user, groups, hash, name, created, expires) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO tokens (id, user, groups, hash, name, created, expires, mfa) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (info.id, user, json.dumps(list(groups)), _hash(token), name, now,
-                     info.expires),
+                     info.expires, int(mfa)),
                 )  # fmt: skip
             except BaseException:
                 self._db.execute("ROLLBACK")
@@ -182,45 +218,77 @@ class TokenStore:
                 )
             return cur.rowcount > 0
 
-    def revoke_user(self, user: str) -> int:
+    def revoke_user(self, user: str, *, any_case: bool = False) -> int:
+        """Revoke the user's live tokens; ``any_case`` also those of the name in another case."""
+        where, args = _user_match(user, any_case)
         with self._lock, self._db:
             return self._db.execute(
-                "UPDATE tokens SET revoked = ? WHERE user = ? AND revoked IS NULL",
-                (self._clock(), user),
+                f"UPDATE tokens SET revoked = ? WHERE {where} AND revoked IS NULL",  # noqa: S608 - fixed text
+                (self._clock(), *args),
             ).rowcount
 
-    def disable_user(self, user: str) -> int:
-        """Revoke the user's tokens and refuse new ones until ``enable_user``. Count revoked."""
+    def disable_user(self, user: str, *, any_case: bool = False) -> int:
+        """Revoke the user's tokens and refuse new ones until ``enable_user``. Count revoked.
+
+        ``any_case`` (SCIM, ``/sessions/revoke``): the name in any letter case is disabled, as
+        SCIM ``userName`` is case-insensitive. Every caller in the toolkit passes it.
+        """
         now = self._clock()
+        where, args = _user_match(user, any_case)
         with self._lock, self._db:
             self._db.execute(
                 "INSERT OR IGNORE INTO disabled_users (user, disabled_at) VALUES (?, ?)",
                 (user, now),
             )
+            if any_case:
+                self._db.execute(
+                    "INSERT OR IGNORE INTO disabled_any_case (user_key, disabled_at) VALUES (?, ?)",
+                    (user.casefold(), now),
+                )
             return self._db.execute(
-                "UPDATE tokens SET revoked = ? WHERE user = ? AND revoked IS NULL", (now, user)
+                f"UPDATE tokens SET revoked = ? WHERE {where} AND revoked IS NULL",  # noqa: S608 - fixed text
+                (now, *args),
             ).rowcount
 
-    def enable_user(self, user: str) -> bool:
-        """Let ``user`` mint tokens again (revoked ones stay revoked). False if not disabled."""
+    def enable_user(self, user: str, *, any_case: bool = False) -> bool:
+        """Let ``user`` mint tokens again (revoked ones stay revoked). False if not disabled.
+
+        Lifts every entry that disables ``user``. Lifting an any-case disable, or ``any_case``
+        itself, also lifts the exact entries of the name in another letter case.
+        """
         with self._lock, self._db:
-            return (
-                self._db.execute("DELETE FROM disabled_users WHERE user = ?", (user,)).rowcount > 0
-            )
+            folded = self._db.execute(
+                "DELETE FROM disabled_any_case WHERE user_key = ?", (user.casefold(),)
+            ).rowcount
+            where, args = _user_match(user, any_case or folded > 0)
+            exact = self._db.execute(
+                f"DELETE FROM disabled_users WHERE {where}",  # noqa: S608 - fixed text
+                args,
+            ).rowcount
+            return folded + exact > 0
 
     def is_user_disabled(self, user: str) -> bool:
         with self._lock:
             return self._disabled(user)
 
     def _disabled(self, user: str) -> bool:
-        row = self._db.execute("SELECT 1 FROM disabled_users WHERE user = ?", (user,)).fetchone()
+        row = self._db.execute(
+            "SELECT 1 FROM disabled_users WHERE user = ? "
+            "UNION ALL SELECT 1 FROM disabled_any_case WHERE user_key = ?",
+            (user, user.casefold()),
+        ).fetchone()
         return row is not None
 
-    def revoke_group(self, user: str, group: str) -> int:
-        """Revoke the user's live tokens that were issued with ``group``."""
+    def revoke_group(self, user: str, group: str, *, any_case: bool = False) -> int:
+        """Revoke the user's live tokens that were issued with ``group``.
+
+        ``any_case`` matches the user name in any letter case; the group name stays exact.
+        """
+        where, args = _user_match(user, any_case)
         with self._lock, self._db:
             rows = self._db.execute(
-                "SELECT id, groups FROM tokens WHERE user = ? AND revoked IS NULL", (user,)
+                f"SELECT id, groups FROM tokens WHERE {where} AND revoked IS NULL",  # noqa: S608 - fixed text
+                args,
             ).fetchall()
             ids = [(self._clock(), i) for i, g in rows if group in json.loads(g)]
             self._db.executemany("UPDATE tokens SET revoked = ? WHERE id = ?", ids)
@@ -266,7 +334,7 @@ class TokenStore:
 
 
 def _info(row: tuple[Any, ...]) -> TokenInfo:
-    token_id, user, groups, _hash_, name, created, expires, revoked, last_used = row
+    token_id, user, groups, _hash_, name, created, expires, revoked, last_used, mfa = row
     return TokenInfo(
         id=token_id,
         user=user,
@@ -276,4 +344,5 @@ def _info(row: tuple[Any, ...]) -> TokenInfo:
         expires=expires,
         revoked=revoked,
         last_used=last_used,
+        mfa=bool(mfa),
     )

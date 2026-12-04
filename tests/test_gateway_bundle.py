@@ -446,3 +446,110 @@ def test_a_tampered_pin_file_fails_the_signature(tmp_path):
 def test_mcp_bundle_settings_are_validated(tmp_path, kw, upstreams, error):
     with pytest.raises(BundleError, match=error):
         load_mcp(mcp_bundle(tmp_path / "b", **kw), mcp_upstreams=upstreams)
+
+
+def bundle_with_group(root, entry):
+    make_bundle(root)
+    with (root / "manifest.yaml").open("a") as f:  # group_policies is the last key
+        f.write(entry)
+    sign_bundle(root, pem(KEY))
+    return root
+
+
+def test_each_bundle_group_carries_its_own_dlp_policy(tmp_path):
+    entry = (
+        "  - group: support\n"
+        "    tools: policies/eng.yaml\n"
+        "    dlp: {categories: {pii: {tool_args: block}}}\n"
+    )
+    policies = load(bundle_with_group(tmp_path / "b", entry))
+    assert policies.resolve(["support"]).dlp.mode("email", "tool_args") == "block"
+    assert policies.resolve(["eng"]).dlp.mode("email", "tool_args") == "monitor"
+    bad = "  - group: x\n    tools: policies/eng.yaml\n    dlp: {categories: {secrets: {}}}\n"
+    with pytest.raises(BundleError, match="secrets|category"):
+        load(bundle_with_group(tmp_path / "c", bad))
+
+
+# --------------------------------------------------------------------- DLP allowlist expiry
+
+
+def _allow_group(today):
+    def entry(id_, days):
+        return (
+            f"          - {{id: {id_}, reason: r, owner: sec, kinds: [email],\n"
+            f"             expires: '{(today + timedelta(days=days)).isoformat()}',\n"
+            f"             match: {{email_domain: {id_}.example.org}}}}\n"
+        )
+
+    return (
+        "# textwrap.dedent keeps the indentation\n  - group: support\n    tools: policies/eng.yaml\n    models: [local]\n"
+        "    dlp:\n      allow:\n" + entry("old", -1) + entry("soon", 14) + entry("later", 15)
+    )
+
+
+def test_expired_and_expiring_allowlist_entries_are_audited_on_start_and_reload(tmp_path):
+    today = datetime.now(UTC).date()
+    root = make_bundle(tmp_path / "b", extra_entries=_allow_group(today))
+    app, sink, clock = gateway(tmp_path, root)
+
+    def records(event):
+        return [r["data"] for r in sink.records if r["event"] == event]
+
+    (expired,) = records("dlp_allow_expired")
+    assert expired["policy_group"] == "support"
+    assert [e["id"] for e in expired["entries"]] == ["old"]
+    assert [e["id"] for e in records("dlp_allow_expiring")[0]["entries"]] == ["soon"]
+    make_bundle(root, revision=2, extra_entries=_allow_group(today))
+    clock.t = 11
+    call(app, body=chat(), headers=who("eng"))
+    assert len(records("dlp_allow_expired")) == 2 and len(records("dlp_allow_expiring")) == 2
+
+
+def test_bundle_verify_warns_about_allowlist_expiry(tmp_path, capsys):
+    from agentsec.cli import main
+
+    root = make_bundle(tmp_path / "b", extra_entries=_allow_group(datetime.now(UTC).date()))
+    assert main(["bundle", "verify", str(root), "--public-key", str(pub(tmp_path))]) == 0
+    out = capsys.readouterr().out
+    assert "support: dlp.allow old expired" in out and "support: dlp.allow soon expires" in out
+    assert "later" not in out
+
+
+def _keyed_group(ref):
+    return (
+        "# textwrap.dedent keeps the indentation\n  - group: support\n    tools: policies/eng.yaml\n"
+        f"    models: [local]\n    dlp:\n      fingerprint_key: '{ref}'\n"
+    )
+
+
+def test_bundle_verify_works_where_the_fingerprint_key_is_not_present(
+    tmp_path, monkeypatch, capsys
+):
+    from agentsec.cli import main
+
+    monkeypatch.delenv("AGENTSEC_TEST_DLP_KEY", raising=False)
+    for ref in ("env:AGENTSEC_TEST_DLP_KEY", f"file:{tmp_path / 'missing'}"):
+        root = make_bundle(tmp_path / "b", extra_entries=_keyed_group(ref))
+        assert main(["bundle", "verify", str(root), "--public-key", str(pub(tmp_path))]) == 0
+        out = capsys.readouterr().out
+        assert "bundle ok" in out and f"dlp.fingerprint_key {ref} is not readable here" in out
+        # The gateway itself still refuses to load the bundle without the key.
+        with pytest.raises((BundleError, OSError), match="not set|No such file"):
+            load(root)
+
+
+def test_bundle_verify_still_checks_a_present_key_and_the_reference(tmp_path, monkeypatch, capsys):
+    from agentsec.cli import main
+
+    monkeypatch.setenv("AGENTSEC_TEST_DLP_KEY", "short")
+    for ref in ("env:AGENTSEC_TEST_DLP_KEY", "vault:x"):
+        root = make_bundle(tmp_path / "b", extra_entries=_keyed_group(ref))
+        assert main(["bundle", "verify", str(root), "--public-key", str(pub(tmp_path))]) == 1
+        assert "fingerprint_key" in capsys.readouterr().err
+    monkeypatch.setenv("AGENTSEC_TEST_DLP_KEY", "k" * 32)
+    root = make_bundle(tmp_path / "b", extra_entries=_keyed_group("env:AGENTSEC_TEST_DLP_KEY"))
+    assert main(["bundle", "verify", str(root), "--public-key", str(pub(tmp_path))]) == 0
+    assert "not readable here" not in capsys.readouterr().out
+    (root / "policies" / "eng.yaml").write_text("version: 1\n")  # signature still checked
+    monkeypatch.delenv("AGENTSEC_TEST_DLP_KEY")
+    assert main(["bundle", "verify", str(root), "--public-key", str(pub(tmp_path))]) == 1

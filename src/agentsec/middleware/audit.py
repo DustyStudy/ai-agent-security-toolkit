@@ -16,8 +16,10 @@ from __future__ import annotations
 import copy
 import functools
 import hashlib
+import hmac
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -26,13 +28,13 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Protocol
 
-from agentsec.middleware.redact import find_sensitive, redact_text
+from agentsec.middleware.redact import _EMAIL, _Rule, find_sensitive, redact_text
 
 _LOG = logging.getLogger("agentsec.audit")
 
@@ -50,6 +52,7 @@ TOOL_RESULT = "tool_result"
 APPROVAL = "approval"
 VALIDATION = "validation"
 ERROR = "error"
+DLP_MATCH = "dlp_match"
 
 
 class AuditSink(Protocol):
@@ -311,6 +314,13 @@ _HEADS: weakref.WeakValueDictionary[str, _ChainHead] = weakref.WeakValueDictiona
 _HEADS_LOCK = threading.Lock()
 
 
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()  # bind(): keep this logger's email key
+
+
 class AuditLogger:
     """Append-only, hash-chained structured logger.
 
@@ -330,6 +340,13 @@ class AuditLogger:
             ``reasons`` that an analyst must be able to read. Never list a content field.
         max_field_chars: Truncation limit for any single string field. The full
             content's SHA-256 is always recorded when truncation happens.
+        email_key: With ``redact``, email addresses in logged values become
+            ``[EMAIL:hmac-sha256:<16 hex>]`` under this key (the same value and format as a
+            DLP fingerprint), so repeats correlate. Without a key they become
+            ``[REDACTED:email]``: an unkeyed hash of an address is reversed by guessing it.
+            The actor, session id and event name are never changed.
+        detectors: DLP custom detectors (``DlpPolicy.detectors``): their matches in logged
+            values and keys become ``[REDACTED:<kind>]``, like the built-in ones.
     """
 
     def __init__(
@@ -344,7 +361,11 @@ class AuditLogger:
         max_field_chars: int = 4000,
         keep_fields: Iterable[str] = (),
         clock: Callable[[], datetime] | None = None,
+        email_key: bytes | None = None,
+        detectors: tuple[_Rule, ...] = (),
     ) -> None:
+        self.email_key = email_key
+        self.detectors = detectors
         self.sink = sink
         self.session_id = session_id or uuid.uuid4().hex
         self.actor = actor
@@ -383,7 +404,7 @@ class AuditLogger:
                 "actor": self._clean_key(self.actor),
                 "event": self._clean_key(event),
                 "data": {
-                    self._clean_key(k): self._clean_item(k, v, keep=k in self._keep_fields)
+                    self._clean_data_key(k): self._clean_item(k, v, keep=k in self._keep_fields)
                     for k, v in data.items()
                 },
                 "prev_hash": head.prev_hash,
@@ -394,8 +415,16 @@ class AuditLogger:
             head.prev_hash = record["hash"]
             return record
 
-    def bind(self, *, actor: str | None = None, session_id: str | None = None) -> AuditLogger:
-        """A logger with another actor or session that appends to this logger's chain.
+    def bind(
+        self,
+        *,
+        actor: str | None = None,
+        session_id: str | None = None,
+        email_key: bytes | None | _Unset = _UNSET,
+        detectors: tuple[_Rule, ...] | None = None,
+    ) -> AuditLogger:
+        """A logger with another actor, session, email key or set of custom detectors that
+        appends to this logger's chain.
 
         Cheaper than a new ``AuditLogger`` on the same sink, which re-reads the sink's last
         record: use it for one logger per request or user in a long-running service.
@@ -405,6 +434,10 @@ class AuditLogger:
             bound.actor = actor
         if session_id is not None:
             bound.session_id = session_id
+        if not isinstance(email_key, _Unset):
+            bound.email_key = email_key
+        if detectors is not None:
+            bound.detectors = detectors
         return bound
 
     def checkpoint(self) -> dict[str, Any]:
@@ -422,7 +455,7 @@ class AuditLogger:
             return self._clean_str(value, keep)
         if isinstance(value, dict):
             # Keys are redacted too: an agent can put a secret in a key as easily as a value.
-            return {self._clean_key(k): self._clean_item(k, v, keep) for k, v in value.items()}
+            return {self._clean_data_key(k): self._clean_item(k, v, keep) for k, v in value.items()}
         if (
             self._redact
             and isinstance(value, list | tuple)
@@ -436,6 +469,8 @@ class AuditLogger:
             return [self._clean(value[0], keep), self._clean_item(value[0], value[1], keep)]
         if isinstance(value, list | tuple | set | frozenset):
             return [self._clean(v, keep) for v in value]
+        if isinstance(value, float) and not math.isfinite(value):
+            return repr(value)  # "nan", "inf": NaN/Infinity are not JSON other parsers accept
         if isinstance(value, int | float | bool) or value is None:
             return value
         return self._clean_str(repr(value), keep)
@@ -453,9 +488,28 @@ class AuditLogger:
         text = str(key)
         return redact_text(text)[0] if self._redact else text
 
+    def _clean_data_key(self, key: Any) -> str:
+        # Custom detectors apply to data, not to the actor, session id or event name: an
+        # employee-ID pattern must not erase who did what.
+        text = self._clean_key(key)
+        return self._custom(text) if self._redact else text
+
+    def _custom(self, text: str) -> str:
+        for rule in self.detectors:
+            text = rule.pattern.sub(f"[REDACTED:{rule.kind}]", text)
+        return text
+
+    def _email(self, m: re.Match[str]) -> str:
+        if self.email_key is None:
+            return "[REDACTED:email]"
+        digest = hmac.new(self.email_key, m[0].encode(), hashlib.sha256).hexdigest()
+        return f"[EMAIL:hmac-sha256:{digest[:16]}]"
+
     def _clean_str(self, text: str, keep: bool = False) -> Any:
         if self._redact:
-            text, _ = redact_text(text)
+            text = self._custom(redact_text(text)[0])
+            # Only values: the actor (often an address) goes through _clean_key and stays.
+            text = _EMAIL.pattern.sub(self._email, text)
         if not self._log_content and not keep and len(text) > self._preview_chars:
             return {"sha256": _sha256(text), "length": len(text)}
         if len(text) > self._max_field_chars:
@@ -523,10 +577,25 @@ class VerifyResult:
     reason: str = ""
 
 
-def verify_records(records: Iterable[dict[str, Any]]) -> VerifyResult:
+def verify_records(
+    records: Iterable[dict[str, Any]], checkpoint: Mapping[str, Any] | None = None
+) -> VerifyResult:
+    """Verify the chain. With ``checkpoint`` (from :meth:`AuditLogger.checkpoint`, kept off the
+    host), the record at its ``seq`` must carry its ``hash``: a truncated or rebuilt log fails."""
     prev = GENESIS_HASH
     expected_seq: int | None = None
     checked = 0
+    want_seq = want_hash = None
+    if checkpoint is not None:
+        want_seq, want_hash = checkpoint.get("seq"), checkpoint.get("hash")
+        if (
+            not isinstance(want_seq, int)
+            or isinstance(want_seq, bool)
+            or not isinstance(want_hash, str)
+        ):
+            return VerifyResult(False, 0, None, "checkpoint needs an integer seq and a hash")
+        if want_seq < 0:  # taken before the first record: nothing to anchor
+            want_seq = None
     for rec in records:
         if not isinstance(rec, dict):
             return VerifyResult(False, checked, None, "record is not a JSON object")
@@ -539,9 +608,17 @@ def verify_records(records: Iterable[dict[str, Any]]) -> VerifyResult:
         body = {k: v for k, v in rec.items() if k != "hash"}
         if compute_hash(body) != claimed:
             return VerifyResult(False, checked, seq, "record contents do not match hash")
+        if want_seq is not None and seq == want_seq:
+            if not hmac.compare_digest(str(claimed), want_hash or ""):
+                return VerifyResult(False, checked, seq, "record does not match the checkpoint")
+            want_seq = None
         prev = str(claimed)
         expected_seq = (seq + 1) if isinstance(seq, int) else None
         checked += 1
+    if want_seq is not None:
+        return VerifyResult(
+            False, checked, None, f"log ends before checkpoint seq {want_seq} (truncated)"
+        )
     return VerifyResult(True, checked)
 
 
@@ -565,15 +642,18 @@ def read_records(path: str | Path, bad: list[str]) -> Iterator[Any]:
 
 
 def verify_file(
-    path: str | Path, records: Callable[[Iterator[Any]], Iterator[Any]] | None = None
+    path: str | Path,
+    records: Callable[[Iterator[Any]], Iterator[Any]] | None = None,
+    checkpoint: Mapping[str, Any] | None = None,
 ) -> VerifyResult:
     """Verify a JSONL audit file. Malformed lines are reported as tampering.
 
     ``records`` wraps the record stream, so a caller can read the records in the same pass.
+    ``checkpoint``: see :func:`verify_records`.
     """
     bad: list[str] = []
     stream = read_records(path, bad)
-    result = verify_records(records(stream) if records else stream)
+    result = verify_records(records(stream) if records else stream, checkpoint)
     if result.ok and bad:
         return VerifyResult(False, result.records_checked, None, bad[0])
     return result

@@ -7,7 +7,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
 from agentsec.middleware.validators import (
+    DlpValidator,
     OutputGuard,
     OutputValidator,
     ProtectedStringValidator,
@@ -33,6 +35,11 @@ class GroupPolicy:
     stream_mode: str = "buffer"  # holdback: stream text that is held_chars behind and checked
     holdback_chars: int = 256
     mcp: frozenset[str] | None = frozenset()  # MCP upstreams this group may reach; None: all
+    dlp: DlpPolicy = DEFAULT_DLP  # credentials, NHI and PII: answers here, arguments in ToolGuard
+    # MCP tool results: DLP on the tool_results surface, and protected strings.
+    result_guard: OutputGuard = field(
+        default_factory=lambda: OutputGuard([DlpValidator(DEFAULT_DLP, "tool_results")])
+    )
 
 
 def stream_settings(output: dict[str, Any], where: str) -> tuple[str, int]:
@@ -65,25 +72,43 @@ def group_policy(
     stream_mode: str = "buffer",
     holdback_chars: int = 256,
     mcp: Iterable[str] | None = (),
+    dlp: DlpPolicy = DEFAULT_DLP,
 ) -> GroupPolicy:
     protected = tuple(protected)
+    if (
+        stream_mode == "holdback"
+        and holdback_chars < 256
+        and any(dlp.mode(k, "output") != "monitor" for k in ("email", *dlp.custom_categories))
+    ):
+        # An address can be 254 characters: a shorter window could release half of one. A
+        # custom detector's longest match is unknown, so it gets the same floor.
+        raise ValueError(
+            "holdback_chars must be at least 256 when email or a custom detector is redacted "
+            "or blocked"
+        )
     # Tool arguments: secrets and protected strings only. PII and links are normal in
     # arguments (an email address for send_email); the policy's argument rules cover those.
     arg_validators: list[OutputValidator] = [SecretLeakValidator()]
+    result_validators: list[OutputValidator] = [DlpValidator(dlp, "tool_results")]
     if protected:
         arg_validators.append(ProtectedStringValidator(protected))
+        result_validators.append(ProtectedStringValidator(protected))
     return GroupPolicy(
         group=group,
         policy=policy,
         mode=mode,
         models=None if models is None else frozenset(models),
-        output_guard=OutputGuard.default(allowed_hosts=tuple(allowed_hosts), protected=protected),
+        output_guard=OutputGuard.default(
+            allowed_hosts=tuple(allowed_hosts), protected=protected, dlp=dlp
+        ),
         argument_guard=OutputGuard(arg_validators),
         block_on_injection=block_on_injection,
         spotlight_tool_results=spotlight_tool_results,
         stream_mode=stream_mode,
         holdback_chars=holdback_chars,
         mcp=None if mcp is None else frozenset(mcp),
+        dlp=dlp,
+        result_guard=OutputGuard(result_validators),
     )
 
 

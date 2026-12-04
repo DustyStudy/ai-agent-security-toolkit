@@ -88,12 +88,12 @@ def test_a_disabled_user_cannot_mint_or_use_tokens_until_enabled(tmp_path, capsy
 # ---------------------------------------------------------------- T3: no match
 def test_an_event_that_matches_no_token_warns_and_counts_are_per_event(tmp_path, capsys):
     cfgs, _ = _two_gateways(tmp_path)
-    doc = {"disabled_users": ["Alice"], "removed_groups": [{"user": "bob", "group": "admins"}]}
+    doc = {"disabled_users": ["carol"], "removed_groups": [{"user": "bob", "group": "admins"}]}
     assert _offboard(tmp_path, cfgs, "--events", _events(tmp_path, doc)) == 0
     captured = capsys.readouterr()
-    assert "user Alice: revoked 0 token(s)" in captured.out
+    assert "user carol: revoked 0 token(s)" in captured.out
     assert "user bob, group admins: revoked 2 token(s)" in captured.out
-    assert "warning: user Alice matched no token" in captured.err
+    assert "warning: user carol matched no token" in captured.err
     assert "bob" not in captured.err
 
 

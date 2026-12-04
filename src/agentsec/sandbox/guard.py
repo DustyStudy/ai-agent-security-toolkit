@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import functools
+import hashlib
 import inspect
+import math
 import threading
+import time
 import uuid
 import warnings
 from collections import Counter
@@ -15,12 +18,14 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg, path_within_roots
 from agentsec.types import ToolCall
 
 if TYPE_CHECKING:
     from agentsec.middleware.audit import AuditLogger
+    from agentsec.sandbox.blocklist import Blocklist
 
 
 class Verdict(StrEnum):
@@ -34,6 +39,11 @@ class Decision:
     verdict: Verdict
     tool: str
     reasons: tuple[str, ...] = ()
+    # Blocklist matches behind a deny, as audit fields (never the URL itself).
+    egress: tuple[dict[str, Any], ...] = field(default=(), compare=False, hash=False, repr=False)
+    # Sensitive data found in the arguments, described without its value. Audited once, when
+    # the call is evaluated, so later decisions (approval, limits) do not carry it.
+    dlp_matches: tuple[DlpMatch, ...] = field(default=(), compare=False, hash=False, repr=False)
 
     @property
     def allowed(self) -> bool:
@@ -85,6 +95,35 @@ _NON_BOOL_APPROVER_REASON = "approver returned a non-boolean answer"
 _COMMIT_LOCK = threading.Lock()
 
 
+def _retrieve(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled():
+        task.exception()  # read, so asyncio does not log "exception was never retrieved"
+
+
+async def _bounded(aw: Awaitable[Any], limit: float | None, what: str) -> Any:
+    """Await *aw* for at most *limit* seconds (None: no limit); TimeoutError past it.
+
+    Unlike ``asyncio.wait_for``, an answer is only taken when it arrived before the deadline:
+    a coroutine that swallows its cancellation and then returns ``True`` is still a timeout
+    (``wait_for`` hands that value back). The deadline is the loop's own timer, so this holds
+    where the loop fires timers up to one clock tick early (Windows).
+    """
+    if limit is None:
+        return await aw
+    task = asyncio.ensure_future(aw)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=limit)
+    except BaseException:
+        task.cancel()
+        task.add_done_callback(_retrieve)
+        raise
+    if task not in done:
+        task.cancel()
+        task.add_done_callback(_retrieve)
+        raise TimeoutError(f"{what} did not answer within {limit:g}s")
+    return task.result()
+
+
 class ToolGuard:
     """Evaluate, gate, and optionally execute tool calls under a :class:`Policy`."""
 
@@ -95,20 +134,63 @@ class ToolGuard:
         approver: Approver | None = None,
         audit: AuditLogger | None = None,
         resolver: Resolver | None = None,
+        blocklist: Blocklist | None = None,
+        dlp: DlpPolicy | None = DEFAULT_DLP,
+        approval_timeout_s: float | None = None,
+        policy_hook: Approver | None = None,
+        policy_hook_timeout_s: float = 5.0,
     ) -> None:
+        """``dlp`` checks every string in a call's arguments for credentials, non-human
+        identities and PII (see :mod:`agentsec.middleware.dlp`); ``None`` turns that off.
+
+        ``approval_timeout_s``: an approver that has not answered within this many seconds
+        refuses the call. A sync approver is then asked in a worker thread, which is left
+        running past the limit (its late answer is ignored).
+
+        ``policy_hook``: called as ``hook(call, decision)`` for every call the local policy
+        does not deny, before any approver, e.g. :class:`agentsec.sandbox.HttpPolicyHook` for
+        an external DLP or policy service. Only ``True`` lets the call go on. Anything else, an
+        exception, or no answer within ``policy_hook_timeout_s`` denies it (fail closed)."""
+        for name, value in (
+            ("approval_timeout_s", approval_timeout_s),
+            ("policy_hook_timeout_s", policy_hook_timeout_s),
+        ):
+            if value is not None and not (
+                isinstance(value, int | float)
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+                and value > 0
+            ):
+                raise ValueError(f"{name} must be a positive finite number of seconds")
+        self.approval_timeout_s = approval_timeout_s
+        self.policy_hook = policy_hook
+        self.policy_hook_timeout_s = policy_hook_timeout_s
         self.policy = policy
+        self.dlp = dlp
         self.approver = approver
         self.audit = audit
         self._resolver = resolver
+        # Public so a long-lived guard can be handed a refreshed list (an immutable swap).
+        self.blocklist = blocklist
+        self._has_url_args = any(
+            arg.type == "url" for rule in policy.tools.values() for arg in rule.args.values()
+        )
         # A DNS-resolving URL rule (or a custom resolver) does blocking I/O inside evaluate(),
         # so the async API runs evaluation in a worker thread instead of on the event loop.
-        self._blocking_eval = resolver is not None or any(
+        self._blocking_eval_policy = resolver is not None or any(
             arg.type == "url" and dns_check_enabled(arg)
             for rule in policy.tools.values()
             for arg in rule.args.values()
         )
         self._lock = _COMMIT_LOCK
         self.default_session = Session()
+
+    @property
+    def _blocking_eval(self) -> bool:
+        bl = self.blocklist
+        return self._blocking_eval_policy or (
+            bl is not None and bl.needs_dns and self._has_url_args
+        )
 
     # ------------------------------------------------------------- evaluation
     def evaluate(self, call: ToolCall, session: Session | None = None) -> Decision:
@@ -128,16 +210,37 @@ class ToolGuard:
         if not isinstance(args, dict):
             return Decision(Verdict.DENY, call.name, ("arguments must be an object",))
 
+        found = self.dlp.scan_args(args, call.name) if self.dlp is not None else None
+        dlp = found.matches if found is not None else ()
+
+        def decide(verdict: Verdict, why: tuple[str, ...] = ()) -> Decision:
+            return Decision(verdict, call.name, why, dlp_matches=dlp)
+
+        if found is not None and found.blocked:
+            kinds = sorted({m.kind for m in found.matches if m.action == "block"})
+            reasons.append(f"sensitive data in arguments ({', '.join(kinds)})")
         for arg_name in args:
             if arg_name not in rule.args and not rule.allow_extra_args:
                 reasons.append(f"unexpected argument {arg_name!r}")
+        egress: list[dict[str, Any]] = []
+        blocklist = self.blocklist  # one read: a refresh mid-call must not mix two lists
         for arg_name, arg_rule in rule.args.items():
             if arg_name not in args:
                 if arg_rule.required:
                     reasons.append(f"missing required argument {arg_name!r}")
                 continue
-            for err in check_arg(args[arg_name], arg_rule, resolver=self._resolver):
+            hits: list[dict[str, Any]] = []
+            for err in check_arg(
+                args[arg_name], arg_rule, resolver=self._resolver, blocklist=blocklist, hits=hits
+            ):
                 reasons.append(f"argument {arg_name!r}: {err}")
+            url = args[arg_name]
+            for hit in hits:
+                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
+                egress.append(
+                    {"source": "tool_call", "tool": call.name, "argument": arg_name,
+                     "url_sha256": digest, **hit}
+                )  # fmt: skip
 
         if rule.max_calls is not None and session.calls[call.name] >= rule.max_calls:
             reasons.append(f"per-session limit of {rule.max_calls} calls reached")
@@ -145,7 +248,9 @@ class ToolGuard:
         if cap is not None and session.total_calls >= cap:
             reasons.append(f"session total limit of {cap} tool calls reached")
         if reasons:
-            return Decision(Verdict.DENY, call.name, tuple(reasons))
+            return Decision(
+                Verdict.DENY, call.name, tuple(reasons), egress=tuple(egress), dlp_matches=dlp
+            )
 
         needs_approval: list[str] = []
         if rule.require_approval:
@@ -153,11 +258,11 @@ class ToolGuard:
         why = self._taint_reason(rule, session)
         if why is not None:
             if self.policy.taint.action == "deny":
-                return Decision(Verdict.DENY, call.name, (why,))
+                return decide(Verdict.DENY, (why,))
             needs_approval.append(why)
         if needs_approval:
-            return Decision(Verdict.APPROVE, call.name, tuple(needs_approval))
-        return Decision(Verdict.ALLOW, call.name)
+            return decide(Verdict.APPROVE, tuple(needs_approval))
+        return decide(Verdict.ALLOW)
 
     def _taint_reason(self, rule: ToolRule, session: Session) -> str | None:
         if self.policy.taint.enabled and session.tainted and rule.side_effects:
@@ -177,7 +282,7 @@ class ToolGuard:
                 decision = self._resolve_approval(call, session, decision, None)
             else:
                 try:
-                    answer = self.approver(call, decision)
+                    answer = self._ask(self.approver, call, decision)
                 except Exception as exc:  # noqa: BLE001 - a failing approver refuses the call
                     return self._commit(
                         call, session, self._approver_failed(call, session, decision, exc)
@@ -203,20 +308,77 @@ class ToolGuard:
             if self.approver is None:
                 decision = self._resolve_approval(call, session, decision, None)
             else:
+                started = time.monotonic()
                 try:
-                    if inspect.iscoroutinefunction(self.approver):
-                        answer = await self.approver(call, decision)
-                    else:
-                        # A plain approver usually blocks (a prompt, an HTTP round trip), so run
-                        # it in a worker thread rather than stalling every task on the loop.
-                        answer = await asyncio.to_thread(self.approver, call, decision)
-                        if inspect.isawaitable(answer):
-                            answer = await answer
+                    answer = await _bounded(
+                        self._aask(self.approver, call, decision),
+                        self.approval_timeout_s,
+                        "approver",
+                    )
+                    self._in_time(started, answer)
                 except Exception as exc:  # noqa: BLE001 - a failing approver refuses the call
                     decision = self._approver_failed(call, session, decision, exc)
                 else:
                     decision = self._answer(call, session, decision, answer)
         return self._commit(call, session, decision)
+
+    def _ask(self, approver: Approver, call: ToolCall, decision: Decision) -> Any:
+        """The sync approver's answer; TimeoutError past ``approval_timeout_s``."""
+        started = time.monotonic()
+        answer = self._limited(approver, call, decision, self.approval_timeout_s, "approver")
+        self._in_time(started, answer)
+        return answer
+
+    def _in_time(self, started: float, answer: Any) -> None:
+        """TimeoutError if the answer came after ``approval_timeout_s``.
+
+        ``wait_for`` and ``join`` only bound how long we wait when the approver lets us stop
+        waiting: an async approver that blocks the loop (a sync prompt) or swallows its
+        cancellation, or a thread that finishes right after the join, still hands back an
+        answer, and a late True must not approve.
+        """
+        limit = self.approval_timeout_s
+        if limit is not None and time.monotonic() - started > limit:
+            if inspect.iscoroutine(answer):
+                answer.close()
+            raise TimeoutError(f"approver did not answer within {limit:g}s")
+
+    @staticmethod
+    def _limited(
+        approver: Approver, call: ToolCall, decision: Decision, limit: float | None, what: str
+    ) -> Any:
+        """``approver(call, decision)``; TimeoutError past ``limit`` seconds (None: no limit)."""
+        if limit is None:
+            return approver(call, decision)
+        out: dict[str, Any] = {}
+
+        def ask() -> None:
+            try:
+                out["answer"] = approver(call, decision)
+            except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
+                out["error"] = exc
+
+        worker = threading.Thread(
+            target=ask, name=f"agentsec-{what.replace(' ', '-')}", daemon=True
+        )
+        worker.start()
+        worker.join(limit)
+        if worker.is_alive():
+            raise TimeoutError(f"{what} did not answer within {limit:g}s")
+        if "error" in out:
+            raise out["error"]
+        return out["answer"]
+
+    @staticmethod
+    async def _aask(approver: Approver, call: ToolCall, decision: Decision) -> Any:
+        if inspect.iscoroutinefunction(approver):
+            return await approver(call, decision)
+        # A plain approver usually blocks (a prompt, an HTTP round trip), so run it in a worker
+        # thread rather than stalling every task on the loop.
+        answer = await asyncio.to_thread(approver, call, decision)
+        if inspect.isawaitable(answer):
+            answer = await answer
+        return answer
 
     def _answer(
         self, call: ToolCall, session: Session, decision: Decision, answer: Any
@@ -238,15 +400,92 @@ class ToolGuard:
         reason = f"approver failed ({type(exc).__name__}); refused"
         return Decision(Verdict.DENY, call.name, (*decision.reasons, reason))
 
+    def logged_arguments(self, call: ToolCall) -> Any:
+        """Arguments as audited: URL arguments become ``sha256:<hex>``, whatever log_content says.
+
+        Query strings carry tokens and personal data, and short strings are kept verbatim even
+        with log_content off, so a URL argument is never written to the audit trail.
+        """
+        rule = self.policy.tools.get(call.name) if isinstance(call.name, str) else None
+        args = call.arguments
+        if rule is None or not isinstance(args, dict):
+            return args
+        return {
+            k: "sha256:" + hashlib.sha256(v.encode("utf-8", "surrogatepass")).hexdigest()
+            if isinstance(v, str) and k in rule.args and rule.args[k].type == "url"
+            else v
+            for k, v in args.items()
+        }
+
     def _begin(self, call: ToolCall, session: Session) -> Decision:
-        self._audit("tool_request", session, tool=call.name, arguments=call.arguments)
-        return self.evaluate(call, session)
+        self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
+        decision = self._audit_dlp(self.evaluate(call, session), session)
+        if self.policy_hook is None or decision.verdict == Verdict.DENY:
+            return decision
+        try:
+            answer = self._limited(
+                self.policy_hook, call, decision, self.policy_hook_timeout_s, "policy hook"
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return self._hooked(call, session, decision, None, exc)
+        if inspect.isawaitable(answer):
+            if inspect.iscoroutine(answer):
+                answer.close()
+            return self._hooked(call, session, decision, None, TypeError("async hook"))
+        return self._hooked(call, session, decision, answer, None)
 
     async def _abegin(self, call: ToolCall, session: Session) -> Decision:
-        self._audit("tool_request", session, tool=call.name, arguments=call.arguments)
+        self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
         if self._blocking_eval:
-            return await asyncio.to_thread(self.evaluate, call, session)
-        return self.evaluate(call, session)
+            decision = await asyncio.to_thread(self.evaluate, call, session)
+        else:
+            decision = self.evaluate(call, session)
+        decision = self._audit_dlp(decision, session)
+        if self.policy_hook is None or decision.verdict == Verdict.DENY:
+            return decision
+        try:
+            answer = await _bounded(
+                self._aask(self.policy_hook, call, decision),
+                self.policy_hook_timeout_s,
+                "policy hook",
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return self._hooked(call, session, decision, None, exc)
+        return self._hooked(call, session, decision, answer, None)
+
+    def _hooked(
+        self,
+        call: ToolCall,
+        session: Session,
+        decision: Decision,
+        answer: Any,
+        exc: Exception | None,
+    ) -> Decision:
+        """The policy hook's answer applied: only ``True`` keeps the local decision.
+
+        Only an exception's type is recorded: its message may quote the arguments.
+        """
+        allowed = exc is None and answer is True
+        reason = None
+        if exc is not None:
+            reason = f"external policy unavailable ({type(exc).__name__}); refused"
+        elif not allowed:
+            reason = "denied by external policy"
+        self._audit(
+            "policy_hook",
+            session,
+            tool=call.name,
+            allowed=allowed,
+            **({"error": type(exc).__name__} if exc is not None else {}),
+        )
+        if allowed:
+            return decision
+        return Decision(Verdict.DENY, call.name, (*decision.reasons, str(reason)))
+
+    def _audit_dlp(self, decision: Decision, session: Session) -> Decision:
+        for match in decision.dlp_matches:
+            self._audit("dlp_match", session, **match.audit())
+        return decision
 
     def _resolve_approval(
         self, call: ToolCall, session: Session, decision: Decision, approved: bool | None
@@ -285,6 +524,8 @@ class ToolGuard:
                     # cancelled: it may already have fetched attacker-controlled content.
                     if rule.returns_untrusted:
                         session.mark_untrusted(call.name)
+        for record in decision.egress:
+            self._audit("egress_blocked", session, **record)
         self._audit(
             "tool_decision",
             session,

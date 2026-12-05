@@ -36,6 +36,23 @@ data_flows:
 
 **Flags that raise the triage hint:** `ingests_untrusted` (anything an outsider can write into), `side_effects` (writes, sends, deletes, spends, or egresses data), `holds_sensitive_data`, and `privileges`.
 
+**Ratings (optional).** Once the team has judged a register row, record it under `ratings` and re-render: the row's Status, Owner, L and I cells are filled in. Each entry names a `component` and a catalog `threat` that applies to it; a rating for a pair that is not in the register is rejected.
+
+```yaml
+ratings:
+  - {component: mail, threat: AG-E-02, impact: high, likelihood: possible,
+     status: partially_mitigated, controls: human approval on send, owner: platform-team}
+```
+
+| Field | Values |
+|---|---|
+| `impact` | `low` (nuisance) · `medium` (limited exposure or degraded service for some users) · `high` (significant exposure, integrity loss, or full outage) · `critical` (full compromise of a primary asset) · `existential` (threatens the organisation) |
+| `likelihood` | `very_rare` (nation-state or an unlikely chain) · `rare` (skill plus a non-default configuration) · `possible` (a motivated attacker with public tooling) · `likely` (reachable, well-known technique, prior evidence) · `almost_certain` (exploited in the wild or trivially automatable) |
+| `status` | `unmitigated` · `partially_mitigated` · `mitigated` · `risk_accepted` · `not_applicable` |
+| `controls`, `owner` | Free text |
+
+Score likelihood **after** current controls. Fuzzer hits or past incidents on that surface move it up. The scales follow the `THREAT_MODEL.md` schema in Anthropic's [defending-code reference harness](https://github.com/anthropics/defending-code-reference-harness).
+
 **Trust zones** are free-form labels. A data flow whose endpoints are in different zones is drawn dashed and listed under *Trust-boundary crossings*. Treat everything that crosses a boundary inbound as untrusted, including content from your own knowledge base if outsiders can edit it.
 
 ## Running a session

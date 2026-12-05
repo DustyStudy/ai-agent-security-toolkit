@@ -33,6 +33,14 @@ STRIDE_ORDER = (
 )
 
 
+# Rating scales from the defending-code reference harness THREAT_MODEL.md schema; see
+# docs/threat-model/README.md for what each value means. Score residual risk after controls.
+IMPACTS = ("low", "medium", "high", "critical", "existential")
+LIKELIHOODS = ("very_rare", "rare", "possible", "likely", "almost_certain")
+STATUSES = ("unmitigated", "partially_mitigated", "mitigated", "risk_accepted", "not_applicable")
+_RATING_KEYS = {"component", "threat", "impact", "likelihood", "status", "controls", "owner"}
+
+
 class SystemSpecError(ValueError):
     pass
 
@@ -120,6 +128,29 @@ def validate_system(spec: Any) -> dict[str, Any]:
         for end in ("from", "to"):
             if flow.get(end) not in ids:
                 raise SystemSpecError(f"data flow references unknown component {flow.get(end)!r}")
+    pairs: set[tuple[str, str]] = set()
+    for r in spec.get("ratings") or []:
+        if not isinstance(r, dict):
+            raise SystemSpecError(f"rating must be a mapping: {r!r}")
+        if unknown := set(r) - _RATING_KEYS:
+            raise SystemSpecError(f"rating has unknown keys {sorted(unknown)}: {r}")
+        if r.get("component") not in ids:
+            raise SystemSpecError(f"rating references unknown component {r.get('component')!r}")
+        if not r.get("threat"):
+            raise SystemSpecError(f"rating missing 'threat': {r}")
+        pair = (r["component"], str(r["threat"]))
+        if pair in pairs:
+            raise SystemSpecError(f"duplicate rating for threat {pair[1]} on {pair[0]!r}")
+        pairs.add(pair)
+        for key, allowed in (
+            ("impact", IMPACTS),
+            ("likelihood", LIKELIHOODS),
+            ("status", STATUSES),
+        ):
+            if key in r and r[key] not in allowed:
+                raise SystemSpecError(
+                    f"rating {pair[1]} on {pair[0]!r}: {key} {r[key]!r} not in {list(allowed)}"
+                )
     return spec
 
 
@@ -255,11 +286,28 @@ def render_markdown(spec: dict[str, Any], catalog: list[Threat] | None = None) -
         "| Threat | Component | STRIDE | Threat | Priority hint | Suggested mitigations | Toolkit control | Status | Owner | L | I |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
+    ratings = {(r["component"], str(r["threat"])): r for r in spec.get("ratings") or []}
+    if stray := set(ratings) - {(c["id"], t.id) for c, t in rows}:
+        comp, tid = sorted(stray)[0]
+        raise SystemSpecError(
+            f"rating for threat {tid} on {comp!r}: no such threat applies to that component"
+        )
     order = {s: i for i, s in enumerate(STRIDE_ORDER)}
     for c, t in sorted(rows, key=lambda r: (order[r[1].stride], r[1].id, r[0]["id"])):
+        r = ratings.get((c["id"], t.id), {})
+        status = str(r.get("status", "Open")).replace("_", " ")
+        if r.get("controls"):
+            status += f"; controls: {r['controls']}"
+        rated = [
+            _esc(status),
+            _esc(str(r.get("owner", ""))),
+            str(r.get("likelihood", "")).replace("_", " "),
+            str(r.get("impact", "")),
+        ]
         lines.append(
             f"| {t.id} | {c['id']} | {t.stride} | {_esc(t.title)} | {_priority(c, t)} | "
-            f"{_esc('; '.join(t.mitigations))} | {_esc(', '.join(t.toolkit) or '-')} | Open | | | |"
+            f"{_esc('; '.join(t.mitigations))} | {_esc(', '.join(t.toolkit) or '-')} |"
+            + "".join(f" {v} |" if v else " |" for v in rated)
         )
     lines.append("")
 
@@ -361,4 +409,12 @@ data_flows:
   - {from: orch, to: llm,  data: prompt + context}
   - {from: kb,   to: orch, data: retrieved chunks}
   - {from: orch, to: mail, data: message body}
+
+# (optional) Your team's rating of a register row, filled into Status, Owner, L and I.
+# impact: low | medium | high | critical | existential
+# likelihood: very_rare | rare | possible | likely | almost_certain  (after current controls)
+# status: unmitigated | partially_mitigated | mitigated | risk_accepted | not_applicable
+# ratings:
+#   - {component: mail, threat: AG-E-02, impact: high, likelihood: possible,
+#      status: partially_mitigated, controls: human approval on send, owner: platform-team}
 """

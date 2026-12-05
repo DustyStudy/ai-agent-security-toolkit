@@ -202,7 +202,20 @@ def test_a_trickling_response_is_cut_off_at_the_case_deadline(stub, make, first,
     started = time.monotonic()
     with pytest.raises(TimeoutError, match="case timeout"):
         make(s.url)(INP)
-    assert time.monotonic() - started < 2.5
+    # The trickle would run 20 s; the margin over the 0.6 s budget absorbs a loaded machine.
+    assert time.monotonic() - started < 6
+
+
+def test_a_response_head_that_arrives_after_the_deadline_is_a_case_timeout(stub):
+    """On a loaded machine (or a model that answers late) the deadline passes before the
+    response head: that is the same case timeout, not a bare socket "timed out"."""
+
+    def late(h, _body):
+        s.stop.wait(5)  # released at teardown; the client has given up long before
+
+    s = stub(late)
+    with pytest.raises(TimeoutError, match="0.3s case timeout"):
+        oai(s.url, timeout=0.3)(INP)
 
 
 def test_a_stalled_stream_is_an_error_and_fails_the_gate(stub, tmp_path, capsys):

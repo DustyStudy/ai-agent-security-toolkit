@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-05
+
 ### Added
 - Threat model: an optional `ratings` list in the system description records the team's impact, likelihood, status, controls and owner for a register row, and `threatmodel render` fills them into that row. Values use fixed scales (impact `low`..`existential`, likelihood `very_rare`..`almost_certain`, scored after current controls); unknown values, keys, components, duplicate pairs and threats that do not apply to the component are rejected. Unrated rows render as before.
 
@@ -12,6 +14,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 - Gateway `/dashboard`: a fuzz report whose cases all errored no longer reads as fully contained. The fuzzer writes an attack success rate of 0 when nothing was scored; the page now shows "No scored cases", counts against scored cases only, and shows per-category containment as unknown when the report has errors. Rates outside 0 to 1 show as `?`.
+- Gateway `/dashboard`: a fuzz report with malformed counts (`errors: false`, `total: "10"`) no longer draws full containment bars; per-category containment needs integer counts, no errors and at least one scored case. An unknown bypass count no longer shows the attack success rate tile as OK. When no case was scored, the summary row's attack success rate shows `—` instead of the fuzzer's 0.0%; when the report has errors, each category's attack success rate shows `—` and its case count `?`, since per-category scoring is unknown.
+- Threat model: a `ratings` value that is not a list, or a rating whose `component` or `threat` is not a string, is now rejected with a validation error instead of a traceback.
+- The image release workflow allows Docker Hub's S3 blob host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`). Docker Hub sometimes serves base-image layers from it, and the 0.16.2 image build timed out once when the egress block stopped it.
 
 ## [0.16.2] - 2026-12-05
 

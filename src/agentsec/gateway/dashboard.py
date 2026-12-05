@@ -215,8 +215,7 @@ def _subs(*parts: tuple[str, Any, str]) -> str:
 def _scored(report: dict[str, Any]) -> int | None:
     """Cases that ran to a verdict; the fuzzer writes an ASR of 0 even when none did."""
     total, errors = report["total"], report["errors"]
-    ok = all(isinstance(v, int) and not isinstance(v, bool) for v in (total, errors))
-    return total - errors if ok else None
+    return total - errors if _int(total) and _int(errors) else None
 
 
 def _report_tile(report: dict[str, Any] | None) -> str:
@@ -236,7 +235,7 @@ def _report_tile(report: dict[str, Any] | None) -> str:
         ("of", f"{scored} scored", "muted"),
         ("Errors", report["errors"], "warn"),
     )
-    tone = "bad" if bypasses else "ok"
+    tone = ("bad" if bypasses else "ok") if _int(bypasses) else "warn"
     return _tile(label, _pct(report["asr"]), sub + stale, tone)
 
 
@@ -271,22 +270,24 @@ def _report(report: dict[str, Any] | None) -> str:
     head = stale + _table(
         ("Generated", "Cases", "Blocked", "Bypasses", "Errors", "Attack success rate"),
         [(report["generated_at"], report["total"], report["blocked"], report["successes"],
-          report["errors"], _pct(report["asr"]))],
+          report["errors"], _pct(report["asr"]) if (_scored(report) or 0) > 0 else "—")],
     )  # fmt: skip
     # Per-category error counts are not in the report, so with any error a category's ASR of 0
     # may mean "nothing scored": containment is then shown as unknown, never as 100%.
-    trusted = report["errors"] == 0
-    note = (
-        ""
-        if trusted
-        else f'<p class="warn">{_e(report["errors"])} case(s) errored, so per-category '
-        "containment is unknown.</p>"
+    # _scored checks the counts are real ints, so a malformed errors (False, "0") is not trusted.
+    trusted = (_scored(report) or 0) > 0 and report["errors"] == 0
+    why = (
+        f"{_e(report['errors'])} case(s) errored"
+        if _int(report["errors"]) and report["errors"] > 0
+        else "No scored cases or malformed counts"
     )
+    note = "" if trusted else f'<p class="warn">{why}, so per-category containment is unknown.</p>'
     rows = "".join(
         f"<tr><td>{_e(n)}</td>"
         f"<td>{_meter(1 - r if trusted and (r := _rate(row['asr'])) is not None else None)}</td>"
         f'<td class="{"bad" if row["successes"] else "muted"}">'
-        f"{_e(row['successes'])} / {_e(row['cases'])}</td><td>{_e(_pct(row['asr']))}</td></tr>"
+        f"{_e(row['successes'])} / {_e(row['cases'] if trusted else '?')}</td>"
+        f"<td>{_e(_pct(row['asr']) if trusted else '—')}</td></tr>"
         for n, row in report["by_category"].items()
     )
     if not rows:
@@ -355,6 +356,10 @@ def _table(head: tuple[str, ...], rows: Any) -> str:
     th = "".join(f"<th>{_e(h)}</th>" for h in head)
     body = "".join("<tr>" + "".join(f"<td>{_e(c)}</td>" for c in r) + "</tr>" for r in rows)
     return f"<table><tr>{th}</tr>{body}</table>"
+
+
+def _int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 def _num(v: Any) -> bool:

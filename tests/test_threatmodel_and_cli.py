@@ -107,11 +107,15 @@ def test_ratings_fill_register_and_unrated_rows_are_unchanged():
         ({"component": "mail", "threat": "AG-E-02", "impact": "huge"}, "impact 'huge'"),
         ({"component": "mail", "threat": "AG-E-02", "likelyhood": "rare"}, "unknown keys"),
         ({"component": "mail", "threat": "AG-T-02"}, "no such threat applies"),
+        ({"component": ["mail"], "threat": "AG-E-02"}, "component must be a string"),
+        ({"component": "mail", "threat": ["AG-E-02"]}, "threat must be a string"),
+        ("mail", "rating must be a mapping"),
+        (5, "ratings must be a list"),
     ],
 )
 def test_bad_ratings_rejected(rating, msg):
     spec = yaml.safe_load(SYSTEM_TEMPLATE)
-    spec["ratings"] = [rating]
+    spec["ratings"] = rating if rating == 5 else [rating]
     with pytest.raises(SystemSpecError, match=msg):
         render_markdown(validate_system(spec))
 

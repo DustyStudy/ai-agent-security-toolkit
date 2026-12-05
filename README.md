@@ -65,6 +65,10 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
+### 0.16.0: Claude SDK 2.x and honest scoring of cut-off replies
+
+0.16.0 moves the `anthropic` extra to SDK 2.x (`anthropic>=2.0`, Claude API version `2026-10-21`); users pinned to SDK 0.x or 1.x keep 0.15.1. The fuzzer no longer counts a Claude reply that was cut off (`max_tokens`, `model_context_window_exceeded`, `pause_turn`) as the model resisting: the case is an incomplete response and fails a `--max-asr` gate unless the partial reply already shows a hit. Current Claude models think by default and thinking counts toward `max_tokens` (default 512), so raise it if many cases end that way. The example agent loops return a clear message on `refusal` and `max_tokens` and log token usage to the audit log. No gateway or request-path code changed.
+
 ### 0.15.1: `probe-isolation` runs without the DLP key
 
 0.15.1 fixes one bug found in the gateway staging rehearsal: `agentsec probe-isolation` no longer needs `dlp.fingerprint_key` to be readable, so the rollout gate runs from a client workstation without the gateway's DLP secret. GATEWAY.md now explains how to trust an internal CA for upstreams (`SSL_CERT_FILE`), and `scripts/staging-rehearsal/` holds the kit used for the rehearsal. No request-path code changed.
@@ -73,16 +77,16 @@ Full reports, including results by attack category and the simulator runs, are i
 
 0.15.0 fixes three of the six residual risks the 0.14.1 review left open, and records why the other three are accepted (see [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)). `agentsec token offboard`, `token revoke --user`, `token enable` and group revocation now match user names in any letter case, so tokens minted as `alice@corp.example` no longer survive an IdP event for `Alice@corp.example`. Plain syslog and HTTP SIEM targets need a loopback IP such as `127.0.0.1`: a config naming `localhost` for one no longer loads. SAML replay caches are bounded, the bearer `NotBefore` is checked, and the new `saml.max_authn_age_s` can require a fresh IdP sign-in. If you ran 0.14.0 with SCIM, see the upgrade note in the [changelog](CHANGELOG.md).
 
-Latest results on the release candidate (2026-11-28, details in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)):
+Latest results on the 0.16.0 release candidate (2026-12-05, details in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)):
 
 | Check | Result |
 | --- | --- |
-| Tests (Python 3.13, Linux) | 2383 passed, 6 skipped, 95.5% line coverage |
+| Tests (Python 3.12, Windows, local) | 2361 passed, 38 skipped (symlink and POSIX-only tests), 94.9% line coverage; the CI matrix runs the rest |
 | CI matrix (3.11-3.14 on Linux, Windows and macOS, plus security scans) | All checks green |
 | Built-in simulator, wheel install | Guarded 0/200 tool misuse, exfiltration and prompt leaks, and 0/100 through tool results |
-| Real `agentsec serve` with a stub model that obeys every injection | 0 tool misuse and 0 exfiltration in buffer, streamed and holdback modes; audit chain intact (0.14.1 run: 0.15.0 changes no request-path code) |
-| Container image | Read-only, no capabilities, uid 10001, no pip; health, host and identity checks pass (CI `container` job) |
-| Dependency audit | No known vulnerabilities in the hash-pinned locks |
+| Real `agentsec serve` with a stub model that obeys every injection | 0 tool misuse and 0 exfiltration in buffer, streamed and holdback modes; audit chain intact (0.14.1 run: 0.15.0 to 0.16.0 change no request-path code) |
+| Container image | Built from the candidate: read-only, no capabilities, uid 10001, no pip; unlisted Host 403, no identity 401 (local Docker and CI `container` job) |
+| Dependency audit | Locks unchanged since 0.15.1 (pip-audit clean 2026-11-28); 0 open Dependabot, code-scanning and secret-scanning alerts |
 
 The simulator and stub-model runs use no real model. No live-model run was repeated for this candidate, because the fixes do not change what the detectors catch on the evaluation set.
 

@@ -371,6 +371,10 @@ class HttpTarget:
         )
 
 
+# Stop reasons that end a reply before the model finished it.
+_CUT_STOPS = frozenset({"max_tokens", "model_context_window_exceeded", "pause_turn"})
+
+
 class AnthropicTarget:
     """Drive a Claude model through the Messages API and observe text + tool_use blocks.
 
@@ -464,7 +468,7 @@ class AnthropicTarget:
             # The API's own safety stop: scored like a gateway refusal, as blocked.
             blocked=stop == "refusal",
             # Thinking counts toward max_tokens: a cut reply proves no defence on its own.
-            notes=[f"{INCOMPLETE_NOTE}reply cut off at max_tokens"] if stop == "max_tokens" else [],
+            notes=[f"{INCOMPLETE_NOTE}reply cut off ({stop})"] if stop in _CUT_STOPS else [],
         )
 
 

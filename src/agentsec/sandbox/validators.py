@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import stat
+import sys
 import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import PurePosixPath
@@ -122,7 +123,7 @@ def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"{path!r} is not a regular file")
-        if _NONBLOCK:
+        if _NONBLOCK and sys.platform != "win32":  # 0 on Windows; lets mypy check there too
             os.set_blocking(fd, True)
     except BaseException:
         os.close(fd)

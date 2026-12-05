@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+- docs/GATEWAY.md "Trying the container with a model on your own machine": how to run the gateway image against a local Ollama, which it otherwise refuses as a plain-HTTP, non-loopback upstream, and reach `/dashboard`. `scripts/local_relay.py` is the sidecar relay it uses (local trials only).
+
 ### Fixed
 - Fuzzer: a model that sends no response head before the case deadline (common with non-streaming Ollama) now fails the case with "no response within the Ns case timeout", like every other deadline path, instead of a bare `TimeoutError: timed out`. Reports from earlier versions show the old text.
 

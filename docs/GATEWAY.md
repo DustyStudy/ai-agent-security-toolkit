@@ -504,6 +504,46 @@ docker run -d --name agentsec-gateway \
 - **Internal CA.** If your model or MCP upstreams use certificates from an internal CA, mount a PEM bundle and set `SSL_CERT_FILE` to it (`-e SSL_CERT_FILE=/etc/agentsec/pki/ca-bundle.pem`). Both the model and the MCP clients use it, and it replaces the image's default trust store, so include any public CAs your upstreams need. A certificate that does not chain to it gets a 502 `upstream_error`. `audit.siem` entries use their own `ca_file`.
 - **Shutdown.** `docker stop` sends SIGTERM; see `limits.shutdown_timeout_s` and give the container a stop timeout a little above it (`--stop-timeout`).
 
+### Trying the container with a model on your own machine
+
+A model server on your laptop, such as Ollama on `http://localhost:11434`, is not loopback from inside a container, so `serve --check` refuses `http://host.docker.internal:11434/v1` ("requires https for a non-loopback upstream"). The admin listener, which serves `/dashboard`, is loopback-only too, so a published port cannot reach it. The simplest local trial skips the container: `pip install "ai-agent-security-toolkit[gateway]"` and point the upstream at `http://127.0.0.1:11434/v1`.
+
+To try the container itself, run [`scripts/local_relay.py`](../scripts/local_relay.py) as a sidecar in the gateway's network namespace. It relays the container's `127.0.0.1:11434` to the host's Ollama and exposes the admin listener on `9091`, so both look loopback to the gateway. **For local trials only:** it carries plain HTTP off the container and puts the unauthenticated admin listener on your machine. Use an HTTPS upstream everywhere else.
+
+Start from [`examples/gateway.container.yaml`](../examples/gateway.container.yaml) and change:
+
+```yaml
+listen:
+  allowed_hosts: [127.0.0.1]           # the Host your client sends
+admin: {host: 127.0.0.1, port: 9090}
+identity:
+  mode: trusted_header
+  user_header: X-Auth-Request-User
+  trusted_proxies: [172.29.0.1/32]     # the network's gateway: where published ports arrive from
+upstreams:
+  llama3.1:8b:
+    url: http://127.0.0.1:11434/v1     # the relay, inside the gateway's namespace
+    model: llama3.1:8b
+```
+
+Ports must be published on the gateway container; a container that joins its namespace cannot publish its own. In bash, with the config directory in `$PWD/conf`:
+
+```bash
+docker network create --subnet 172.29.0.0/24 agentsec-local
+docker run -d --name agentsec-gateway --network agentsec-local \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --add-host host.docker.internal:host-gateway \
+  -v "$PWD/conf:/etc/agentsec:ro" -v agentsec-data:/var/lib/agentsec \
+  -p 127.0.0.1:8443:8443 -p 127.0.0.1:9090:9091 \
+  agentsec-gateway serve --config /etc/agentsec/gateway.yaml
+docker run -d --name agentsec-relay --network container:agentsec-gateway \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -v "$PWD/scripts:/relay:ro" --entrypoint python agentsec-gateway \
+  /relay/local_relay.py 127.0.0.1:11434=host.docker.internal:11434 0.0.0.0:9091=127.0.0.1:9090
+```
+
+Then send requests to `http://127.0.0.1:8443/v1` with `X-Auth-Request-User: <you>`, open `http://127.0.0.1:9090/dashboard`, or fuzz through the gateway (see "Testing the gateway with the fuzzer") with `openai-compat:http://127.0.0.1:8443/v1#model=llama3.1:8b&header=X-Auth-Request-User:fuzz`. A plain-HTTP upstream is a lab setup: nothing on the path to the model is encrypted.
+
 ## Limits in this version
 
 - MCP taint is per user and lasts until the user has been idle for `limits.mcp_session_idle_s` (default 1 hour): one tainted session taints that user's other MCP sessions too.

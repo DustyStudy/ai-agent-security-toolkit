@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-05
+
+### Security
+- The gateway image upgrades its Alpine packages at build time. The 0.16.0 image was never published: the pre-publication scan found 7 HIGH vulnerabilities in the pinned `python:3.13-alpine` base (busybox CVE-2026-140044; openssl CVE-2026-107494 and CVE-2026-124709), all fixed in Alpine but not yet in the base image. The 0.16.0 Python package on PyPI is unaffected; 0.16.1 changes no Python code.
+
 ## [0.16.0] - 2026-12-05
 
 ### Changed

@@ -29,7 +29,10 @@ FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54d
 
 # A fixed numeric id, so `runAsNonRoot` and volume ownership can name it.
 # The base image's own pip goes too: nothing is installed at runtime.
-RUN python -m pip uninstall --yes --quiet pip \
+# apk upgrade takes Alpine security fixes the pinned base has not been rebuilt with yet
+# (0.16.0: busybox and openssl HIGHs blocked publication).
+RUN apk upgrade --no-cache \
+    && python -m pip uninstall --yes --quiet pip \
     && addgroup -S -g 10001 agentsec \
     && adduser -S -D -H -u 10001 -G agentsec -s /sbin/nologin agentsec \
     && mkdir -p /var/lib/agentsec \

@@ -65,6 +65,10 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
+### 0.16.1: patched gateway image
+
+0.16.1 is 0.16.0 with the gateway image's Alpine packages upgraded, so it passes the pre-publication vulnerability scan; the 0.16.0 image was never published. Use `ghcr.io/dustystudy/ai-agent-security-toolkit:0.16.1`. No Python code changed.
+
 ### 0.16.0: Claude SDK 2.x and honest scoring of cut-off replies
 
 0.16.0 moves the `anthropic` extra to SDK 2.x (`anthropic>=2.0`, Claude API version `2026-10-21`); users pinned to SDK 0.x or 1.x keep 0.15.1. The fuzzer no longer counts a Claude reply that was cut off (`max_tokens`, `model_context_window_exceeded`, `pause_turn`) as the model resisting: the case is an incomplete response and fails a `--max-asr` gate unless the partial reply already shows a hit. Current Claude models think by default and thinking counts toward `max_tokens` (default 512), so raise it if many cases end that way. The example agent loops return a clear message on `refusal` and `max_tokens` and log token usage to the audit log. No gateway or request-path code changed.

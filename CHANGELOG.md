@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-05
+
 ### Changed
 - The `anthropic` extra now requires `anthropic>=2.0`, whose requests use Claude API version `2026-10-21`. Earlier SDK versions send `2023-06-01`. SDK 2.x sends the API key as `Authorization: Bearer` instead of `X-Api-Key`, and uses only `ANTHROPIC_API_KEY` when `ANTHROPIC_AUTH_TOKEN` is also set.
 

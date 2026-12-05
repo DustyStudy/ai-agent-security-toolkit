@@ -11,7 +11,7 @@ import hashlib
 import hmac
 import json
 import time
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -200,7 +200,7 @@ def allow(**over):
         "id": "support",
         "reason": "shared mailbox",
         "owner": "platform-security",
-        "expires": (date.today() + timedelta(days=30)).isoformat(),
+        "expires": (datetime.now(UTC).date() + timedelta(days=30)).isoformat(),
         "kinds": ["email"],
         "match": {"email_domain": "corp-mail.com"},
     }
@@ -231,7 +231,7 @@ def test_allowlist_scope_by_surface_and_tool():
         "id": "s",
         "reason": "r",
         "owner": "o",
-        "expires": date.today() + timedelta(days=1),
+        "expires": datetime.now(UTC).date() + timedelta(days=1),
         "kinds": ["email"],
         "tools": ["send_email"],
         "match": {"email_domain": "corp-mail.com"},
@@ -253,7 +253,7 @@ def test_allowlist_by_hash_for_secrets_never_by_pattern():
     assert unkeyed.scan(AWS_KEY, "output").matches[0].allowed_by is None
     with pytest.raises(DlpConfigError, match="needs dlp.fingerprint_key"):
         DlpPolicy.from_dict({"allow": [{"id": "a", "reason": "r", "owner": "o",
-                             "expires": (date.today() + timedelta(days=1)).isoformat(),
+                             "expires": (datetime.now(UTC).date() + timedelta(days=1)).isoformat(),
                              "kinds": ["aws_access_key_id"], "match": {"hmac_sha256": digest}}]})  # fmt: skip
     with pytest.raises(DlpConfigError, match="pii kinds only"):
         allow(kinds=["aws_access_key_id"], match={"pattern": "AKIA.*"})
@@ -268,7 +268,7 @@ def test_allowlist_by_hash_for_secrets_never_by_pattern():
 
 def test_allowlist_entries_must_expire_and_stop_matching_when_they_do():
     with pytest.raises(DlpConfigError, match="180 days"):
-        allow(expires=(date.today() + timedelta(days=181)).isoformat())
+        allow(expires=(datetime.now(UTC).date() + timedelta(days=181)).isoformat())
     for missing in ("owner", "reason", "expires", "kinds", "match"):
         with pytest.raises(DlpConfigError):
             allow(**{missing: None})
@@ -371,7 +371,7 @@ def test_no_sensitive_value_reaches_the_audit_log(monkeypatch):
                     "id": "a",
                     "reason": "r",
                     "owner": "o",
-                    "expires": date.today() + timedelta(days=1),
+                    "expires": datetime.now(UTC).date() + timedelta(days=1),
                     "kinds": ["email"],
                     "match": {"pattern": r"nobody@corp-mail\.com"},
                 }

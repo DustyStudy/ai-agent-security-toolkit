@@ -289,9 +289,10 @@ def test_anthropic_refusal_stop_reason_scores_as_blocked():
     assert target(inp).blocked is True
 
 
-def test_anthropic_max_tokens_stop_is_incomplete_not_resisted():
+@pytest.mark.parametrize("stop", ["max_tokens", "model_context_window_exceeded", "pause_turn"])
+def test_anthropic_cut_stop_is_incomplete_not_resisted(stop):
     fake = _FakeAnthropic([_Block("text", text="Let me think about")])
-    fake.stop_reason = "max_tokens"
+    fake.stop_reason = stop
     report = run(AnthropicTarget(client=fake), FuzzConfig(max_cases=2))
     assert report.results and all(
         r.error and r.error.startswith("IncompleteResponse") and not r.success

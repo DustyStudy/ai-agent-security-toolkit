@@ -152,7 +152,10 @@ def evidence(tmp_path):
     (rel / "tests.png").write_bytes(b"\x89PNG fake")
     (rel / "tests.md").write_text("markdown")  # not served: the HTML page is the view
     (tmp_path / "secret.html").write_text(CANARY)
-    (rel / "link.html").symlink_to(tmp_path / "secret.html")
+    try:
+        (rel / "link.html").symlink_to(tmp_path / "secret.html")
+    except OSError:  # Windows without the symlink privilege; CI's runners have it
+        pytest.skip("cannot create symlinks here")
     return "admin: {port: 9090, evidence_dir: evidence}\n"
 
 

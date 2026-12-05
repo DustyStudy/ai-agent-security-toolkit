@@ -65,6 +65,10 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
+### 0.17.0: threat-model ratings and an honest gateway dashboard
+
+0.17.0 lets a threat-model system description carry the team's own ratings (impact, likelihood, status, controls, owner) for a register row, validated against fixed scales; unrated rows render as before. The gateway `/dashboard` has a new server-rendered layout with no JavaScript, and no longer shows a fuzz run whose cases all errored as contained: unscored runs read "No scored cases" and per-category containment reads unknown when a report has errors.
+
 ### 0.16.2: patched gateway image
 
 0.16.2 is 0.16.0 with the gateway image's Alpine packages upgraded, so it passes the pre-publication vulnerability scan. The 0.16.0 and 0.16.1 images were never published (the 0.16.1 build was blocked from the Alpine CDN). Use `ghcr.io/dustystudy/ai-agent-security-toolkit:0.16.2`. No Python code changed since 0.16.0.

@@ -52,6 +52,7 @@ jobs:
         # uses the workflow file of the tag, so a host missing here cannot be added for a
         # release that has already been tagged: the harden-runner log names what was blocked.
         # The Alpine CDN serves the Dockerfile's apk upgrade (since 0.16.2; 0.16.1's image failed without it).
+        # Docker Hub can also serve blobs from its S3 host (0.16.2's first image attempt timed out on it).
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: block
@@ -65,6 +66,7 @@ jobs:
             auth.docker.io:443
             production.cloudfront.docker.com:443
             production.cloudflare.docker.com:443
+            docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443
             dl-cdn.alpinelinux.org:443
             pypi.org:443
             files.pythonhosted.org:443

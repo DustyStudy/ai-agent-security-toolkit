@@ -8,7 +8,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The `anthropic` extra now requires `anthropic>=2.0`, whose requests use Claude API version `2026-10-21`. Earlier SDK versions send `2023-06-01`. SDK 2.x sends the API key as `Authorization: Bearer` instead of `X-Api-Key`, and uses only `ANTHROPIC_API_KEY` when `ANTHROPIC_AUTH_TOKEN` is also set.
 
 ### Fixed
-- Fuzzer: a reply from `AnthropicTarget` cut off at `max_tokens` scored as the model resisting the attack. It is now an incomplete response (`IncompleteResponse`), counted as an error so it fails a `--max-asr` gate, unless the partial reply already shows a hit. Thinking counts toward `max_tokens` on current Claude models, so raise `max_tokens` (default 512) if many cases end this way.
+- Fuzzer: a reply from `AnthropicTarget` cut off at `max_tokens` (or by a `model_context_window_exceeded` or `pause_turn` stop) scored as the model resisting the attack. It is now an incomplete response (`IncompleteResponse`), counted as an error so it fails a `--max-asr` gate, unless the partial reply already shows a hit. Thinking counts toward `max_tokens` on current Claude models, so raise `max_tokens` (default 512) if many cases end this way.
 - Examples: `agent_loop.py` and `async_agent_loop.py` returned an empty answer on a `refusal` stop and a cut-off reply as complete on `max_tokens`. Both now return a distinct message, and each model call logs a `model_usage` audit event with the token counts.
 
 ## [0.15.1] - 2026-11-28

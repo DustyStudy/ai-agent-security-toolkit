@@ -113,6 +113,8 @@ def _post(
         try:
             # Connect and response headers: each socket operation is bounded by what is left.
             resp = _OPENER.open(req, timeout=left)  # noqa: S310 - callers check the scheme
+        except TimeoutError:  # no response head before the deadline (a model that answers late)
+            raise TimeoutError(f"no response within the {timeout:g}s case timeout") from None
         except urllib.error.HTTPError as e:
             if e.code in fatal:
                 e.close()

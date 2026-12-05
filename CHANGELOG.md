@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+- Fuzzer: a model that sends no response head before the case deadline (common with non-streaming Ollama) now fails the case with "no response within the Ns case timeout", like every other deadline path, instead of a bare `TimeoutError: timed out`. Reports from earlier versions show the old text.
+
 ## [0.17.0] - 2026-12-05
 
 ### Added

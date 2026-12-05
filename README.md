@@ -89,7 +89,7 @@ Full reports, including results by attack category and the simulator runs, are i
 
 0.15.0 fixes three of the six residual risks the 0.14.1 review left open, and records why the other three are accepted (see [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)). `agentsec token offboard`, `token revoke --user`, `token enable` and group revocation now match user names in any letter case, so tokens minted as `alice@corp.example` no longer survive an IdP event for `Alice@corp.example`. Plain syslog and HTTP SIEM targets need a loopback IP such as `127.0.0.1`: a config naming `localhost` for one no longer loads. SAML replay caches are bounded, the bearer `NotBefore` is checked, and the new `saml.max_authn_age_s` can require a fresh IdP sign-in. If you ran 0.14.0 with SCIM, see the upgrade note in the [changelog](CHANGELOG.md).
 
-Latest results on the 0.17.1 release candidate (2026-12-05, details in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)):
+Latest results on the 0.17.1 release candidate (`5a3bc50`, 2026-12-05; the `v0.17.1` tag differs only in README and RELEASE_CHECKLIST; details in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)):
 
 | Check | Result |
 | --- | --- |

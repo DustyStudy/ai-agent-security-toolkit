@@ -7,6 +7,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 - Threat model: an optional `ratings` list in the system description records the team's impact, likelihood, status, controls and owner for a register row, and `threatmodel render` fills them into that row. Values use fixed scales (impact `low`..`existential`, likelihood `very_rare`..`almost_certain`, scored after current controls); unknown values, keys, components, duplicate pairs and threats that do not apply to the component are rejected. Unrated rows render as before.
 
+## [0.16.2] - 2026-12-05
+
+### Fixed
+- The image release workflow allows the Alpine package CDN, so the gateway image's `apk upgrade` (0.16.1) can run. The 0.16.1 image was never published: its build could not reach `dl-cdn.alpinelinux.org` through the workflow's egress block. The 0.16.1 Python package on PyPI is unaffected; 0.16.2 changes no Python code.
+
 ## [0.16.1] - 2026-12-05
 
 ### Security

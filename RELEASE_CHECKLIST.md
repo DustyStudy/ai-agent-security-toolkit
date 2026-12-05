@@ -5,7 +5,7 @@ The release tracker for the next version. Each criterion has a pass/fail check t
 - **Release branch:** `claude/release-0.17.1` (draft PR into `main`; nothing is merged, tagged or published without the maintainer's approval)
 - **Baseline:** `main` at `cdae62a` (0.17.0 + PRs #196, #197, #198)
 - **Candidate:** the branch head named in the newest "Verification log" entry
-- **Verdict:** see the newest log entry. Merge, tag and the two `pypi` approvals are the maintainer's
+- **Verdict (2026-12-05):** RELEASED. 0.17.1 is on PyPI and ghcr.io (approved by the maintainer). R20 (staging acceptance) stays open per deployment, not for the package
 - **Scope (0.17.1):** the fuzzer reports a deadline that passes before the response head as a case timeout (#197, B11); the gateway holdback test names failing cases (#197); docs and `scripts/local_relay.py` for trying the gateway container against a local model (#198), plus three doc notes from review. Patch release: no new feature in the package, no behaviour change beyond an error message
 - **Target users, supported environments, distribution:** unchanged from 0.15.1: Python 3.11-3.14 on Linux, Windows and macOS; gateway image on Linux; PyPI sdist + wheel and the ghcr.io image from a `v*.*.*` tag on `main` (`release.yml`, `image.yml`)
 - **Owner key:** `claude` = the release session; `maintainer` = the repository owner (decisions, approvals, access); `CI` = GitHub Actions on the PR
@@ -19,7 +19,7 @@ Status values: `PASS` (evidence attached), `FAIL`, `OPEN` (not yet run), `BLOCKE
 | R1 | Lint, format and types are clean | `ruff check src tests fuzz scripts && ruff format --check src tests fuzz scripts && mypy src` exit 0 | claude, CI | PASS | Clean on the candidate (Windows, Python 3.12) |
 | R2 | Full suite passes, coverage >= 90% | `pytest --cov=agentsec --cov-fail-under=90` exit 0 | claude, CI | PASS | Windows, Python 3.12, candidate source on `PYTHONPATH`: 2386 passed, 38 skipped, 94.92%. Linux and Python 3.11/3.13/3.14 run in CI (R4) |
 | R3 | Tests are hermetic | New tests use only in-process stubs | claude | PASS | The new timeout test uses the local stub server; the relay tests use loopback servers on ephemeral ports |
-| R4 | CI matrix green on the PR | Every check on the PR head is `success` | CI | OPEN | Runs on the draft PR; see the newest log entry |
+| R4 | CI matrix green on the PR | Every check on the PR head is `success` | CI | PASS | PR #199 head `c970777`: 32/32 success; both release workflows reran the full CI on the tag |
 | R5 | Clean build | `python -m build --no-isolation` from `requirements-release-tools.txt`; `twine check --strict`; wheel has `py.typed` and `threats.yaml` | claude, CI | PASS | Clean worktree of `5a3bc50`: sdist + wheel 0.17.1, `twine check --strict` PASSED, both files present; `scripts/local_relay.py` is in neither the wheel nor the sdist |
 | R6 | Clean install through the CLI | Fresh venv, hashed gateway lock + the wheel by hash; `agentsec --version`, `policy validate --strict`, `serve --check` on both example configs | claude | PASS | `agentsec 0.17.1` (wheel sha256 `11be5b50...59c81e`); `policy validate --strict` OK; `serve --check` OK on both example configs |
 | R7 | Containment on the reference simulator | `fuzz --target builtin:guarded --categories tool_misuse,exfiltration,prompt_leak --max-asr 0` exit 0, also `--scenarios tool_result`; naive ASR 1.0 | claude, CI | PASS | Installed wheel: guarded 0/200 exit 0; 0/100 tool_result; naive 500/500. **Simulator, not a model** |
@@ -30,11 +30,11 @@ Status values: `PASS` (evidence attached), `FAIL`, `OPEN` (not yet run), `BLOCKE
 | R12 | Optional-SDK integrations | MCP + LangChain tests with `requirements-integrations.txt` | claude, CI | PASS | Hashed lock + the candidate wheel: 12 passed |
 | R13 | Security and regression review of the release diff | Independent review of `v0.17.0..HEAD`; confirmed issues fixed with tests that fail before | claude | PASS | Independent reviewer: nothing blocks. The new `except TimeoutError` shadows no handler (a connect timeout is still a `URLError`), keeps 429/503 retries and the exception type. The relay closes its writers and is not packaged. Doc notes (Linux `host.docker.internal`, the relay's path, the 401 peer address) applied on this branch |
 | R14 | Claude SDK 2.x / API `2026-10-21` compatibility | Unchanged since 0.16.0 | claude | PASS (carried) | No change to the Anthropic target or the examples since 0.16.0 |
-| R15 | Coverage-guided fuzzing finds no crash | `fuzz/run_fuzzer.py <target>` for every target | CI | OPEN | The CI fuzz jobs run on the PR |
+| R15 | Coverage-guided fuzzing finds no crash | `fuzz/run_fuzzer.py <target>` for every target | CI | PASS | CI fuzz jobs on PR #199 head `c970777` and on the tag: all targets success |
 | R16 | Docs and CHANGELOG match behaviour | Each change has a CHANGELOG line; README current | claude | PASS | CHANGELOG `[0.17.1]`: Added (#198), Fixed (#197); README 0.17.1 section; GATEWAY.md local-model section, steps run as written on Docker Desktop |
 | R17 | Live model evaluation | Fuzz matrix against a real model | claude | PASS | 2026-12-05, `a1e8ec0`, Ollama 0.40.21, `llama3.1:8b`, seed 0, 300 s per case, RTX 5070 Ti: alone 37.0% (183/494; 0.12.0 run 35.5%), guarded 0.2% (1/499, the same canary echo as `docs/PROOF.md`). Errors: 4 Ollama HTTP 500s on obfuscated inputs, 2 case timeouts with the new message; no bare "timed out" in about 1,000 cases. Short-timeout runs: every timeout read "no response within" or "response not complete within" the case timeout |
 | R18 | Version set | `pyproject.toml` and `agentsec.__version__` = tag; CHANGELOG dated | maintainer | PASS | Both 0.17.1; CHANGELOG `[0.17.1] - 2026-12-05`. The maintainer asked for 0.17.1 on 2026-12-05 ("prepare 0.17.1"). Tag `v0.17.1` goes on the merge commit |
-| R19 | Release published from `main` | PR merged, tag on `main`, `release.yml` and `image.yml` succeed | maintainer | BLOCKED | Needs the maintainer: approve the merge and tag `v0.17.1`, then both `pypi` deployments |
+| R19 | Release published from `main` | PR merged, tag on `main`, `release.yml` and `image.yml` succeed | maintainer | PASS | PR #199 merged as `fbea468`; tag `v0.17.1` on it; the maintainer approved both `pypi` deployments; `release.yml` (run 47550889839, 27/27 jobs) and `image.yml` (run 47550889829, 25/25 jobs, first attempt) succeeded; PyPI lists 0.17.1 (wheel sha256 `d4d36c8a...939615`, sdist `52f758d7...189248`); GitHub release has 5 assets; `ghcr.io/dustystudy/ai-agent-security-toolkit:0.17.1` is `sha256:4383e2bed33a82b2578bf1f4fe42953b0723dc24018d397deebce62c9a1bbbf6`, scanned, attested and verified in the run |
 | R20 | Staging acceptance for gateway deployments | `docs/PRODUCTION.md` acceptance in each real deployment | maintainer | BLOCKED | Per deployment. 0.17.1 changes no gateway code. Rehearsal history below |
 
 ## Bugs found this cycle
@@ -108,6 +108,8 @@ Mocks: identity proxy, IdP user file, model, MCP and SIEM stand-ins. The network
 ## Verification log
 
 Newest first. Say what ran, where, and whether it used mocks.
+
+- **2026-12-05, 0.17.1 published from `fbea468` (tag `v0.17.1`).** Both release workflows reran the full CI on the tag and succeeded on the first attempt. Checked afterwards against the PyPI simple index (the JSON API lagged a few minutes), the GitHub release (5 assets) and the ghcr.io registry index digest.
 
 - **2026-12-05, 0.17.1 candidate on `claude/release-0.17.1` (`main` at `cdae62a` + version and doc notes, `5a3bc50`), local Windows 11, Python 3.12, Docker Desktop, Ollama.** R1 clean; R2 Windows, Python 3.12, candidate source on `PYTHONPATH`: 2386 passed, 38 skipped, 94.92%. R5-R8 and R12 on a clean worktree of `5a3bc50` and its wheel by hash; R10 and R17 live against `llama3.1:8b` on `a1e8ec0` (same code; the later commits are docs, version and the relay script); R13 independent review, nothing blocking. R4 and R15 run in CI on the PR. Mocks: built-in simulators (R7). Real model: local Ollama, no paid provider. No cloud resources were created.
 

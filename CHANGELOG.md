@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-05
+
 ### Added
 - docs/GATEWAY.md "Trying the container with a model on your own machine": how to run the gateway image against a local Ollama, which it otherwise refuses as a plain-HTTP, non-loopback upstream, and reach `/dashboard`. `scripts/local_relay.py` is the sidecar relay it uses (local trials only).
 

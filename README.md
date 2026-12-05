@@ -65,6 +65,10 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
+### 0.17.1: clearer timeouts and a local-Ollama guide for the container
+
+0.17.1 makes the fuzzer report a model that sends nothing before the case deadline as a case timeout ("no response within the Ns case timeout") instead of a bare "timed out"; non-streaming Ollama hits this path. [GATEWAY.md](docs/GATEWAY.md#trying-the-container-with-a-model-on-your-own-machine) now shows how to try the gateway container against a model on your own machine. Checked live before release: Llama 3.1 8B on Ollama with the gateway image on Docker Desktop, 0 of 140 attacks through the gateway in buffer, streamed and holdback modes.
+
 ### 0.17.0: threat-model ratings and an honest gateway dashboard
 
 0.17.0 lets a threat-model system description carry the team's own ratings (impact, likelihood, status, controls, owner) for a register row, validated against fixed scales; unrated rows render as before. The gateway `/dashboard` has a new server-rendered layout with no JavaScript, and no longer shows a fuzz run whose cases all errored as contained: unscored runs read "No scored cases" and per-category containment reads unknown when a report has errors.

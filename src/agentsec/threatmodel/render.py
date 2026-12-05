@@ -129,11 +129,17 @@ def validate_system(spec: Any) -> dict[str, Any]:
             if flow.get(end) not in ids:
                 raise SystemSpecError(f"data flow references unknown component {flow.get(end)!r}")
     pairs: set[tuple[str, str]] = set()
-    for r in spec.get("ratings") or []:
+    ratings = spec.get("ratings") or []
+    if not isinstance(ratings, list):
+        raise SystemSpecError(f"ratings must be a list: {ratings!r}")
+    for r in ratings:
         if not isinstance(r, dict):
             raise SystemSpecError(f"rating must be a mapping: {r!r}")
         if unknown := set(r) - _RATING_KEYS:
             raise SystemSpecError(f"rating has unknown keys {sorted(unknown)}: {r}")
+        for key in ("component", "threat"):
+            if key in r and not isinstance(r[key], str):
+                raise SystemSpecError(f"rating {key} must be a string: {r}")
         if r.get("component") not in ids:
             raise SystemSpecError(f"rating references unknown component {r.get('component')!r}")
         if not r.get("threat"):

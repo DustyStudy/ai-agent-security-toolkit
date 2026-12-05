@@ -241,6 +241,35 @@ def test_an_all_error_run_never_shows_as_contained(tmp_path):
     assert "containment is unknown" in html and 'style="width' not in html
 
 
+@pytest.mark.parametrize("over", [{"errors": False}, {"total": "10"}])
+def test_malformed_counts_never_show_as_contained(tmp_path, over):
+    app, _ = gateway(tmp_path, extra=report(tmp_path, **over))
+    html = admin(app)[2]
+    assert "No scored cases" in html
+    assert 'style="width' not in html and "containment is unknown" in html
+
+
+def test_an_unknown_bypass_count_is_not_shown_as_ok(tmp_path):
+    app, _ = gateway(tmp_path, extra=report(tmp_path, successes=None, asr=0.5))
+    tile = admin(app)[2].split("Attack success rate", 1)[1].split('<div class="tile">', 1)[0]
+    assert '<div class="v ok">' not in tile and "50.0%" in tile
+
+
+def test_partial_errors_count_scored_cases_and_hide_containment(tmp_path):
+    app, _ = gateway(tmp_path, extra=report(tmp_path, blocked=6, errors=3))
+    html = admin(app)[2]
+    assert "of 7 scored" in html and "3 case(s) errored" in html
+    assert "containment is unknown" in html and 'style="width' not in html
+
+
+def test_an_all_error_run_prints_no_attack_success_rate(tmp_path):
+    cats = {"exfiltration": {"cases": 3, "successes": 0, "asr": 0.0}}
+    app, _ = gateway(tmp_path, extra=report(tmp_path, total=6, successes=0, blocked=0, errors=6,
+                                            asr=0.0, by_category=cats))  # fmt: skip
+    html = admin(app)[2]
+    assert "0.0%" not in html and "0 / 3" not in html and "0 / ?" in html
+
+
 def test_a_clean_run_draws_one_bar_per_category(tmp_path):
     app, _ = gateway(tmp_path, extra=report(tmp_path))
     html = admin(app)[2]

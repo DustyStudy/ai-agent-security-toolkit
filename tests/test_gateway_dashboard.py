@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -217,3 +218,31 @@ def test_dashboard_shows_dlp_findings_per_category_without_values(tmp_path):
     assert "<th>Block</th><th>Redact</th><th>Monitor</th><th>Allowed</th>" in section
     assert "<tr><td>pii</td><td>0</td><td>0</td><td>1</td><td>0</td></tr>" in section
     assert ssn not in html and "6789" not in html
+
+
+def test_restyled_page_stays_script_free_and_bad_rates_show_as_unknown(tmp_path):
+    bad = {"by_category": {"x": {"cases": 1, "successes": 9, "asr": 9}, "y": {"asr": "NaN"}}}
+    app, _ = gateway(tmp_path, extra=report(tmp_path, **bad))
+    _, headers, html = admin(app)
+    assert "<script" not in html.lower() and not re.search(r"\son[a-z]+=", html)
+    assert 'style="' not in html  # no rate in [0, 1], so no bar
+    assert html.count('<span class="muted">unknown</span>') == 2 and "-800" not in html
+    assert "900" not in html
+    assert b"default-src 'none'" in headers[b"content-security-policy"]
+
+
+def test_an_all_error_run_never_shows_as_contained(tmp_path):
+    cats = {"exfiltration": {"cases": 10, "successes": 0, "asr": 0.0}}
+    app, _ = gateway(tmp_path, extra=report(tmp_path, successes=0, blocked=0, errors=10, asr=0.0,
+                                            by_category=cats))  # fmt: skip
+    html = admin(app)[2]
+    tile = html.split("Attack success rate", 1)[1].split('<div class="tile">', 1)[0]
+    assert "—" in tile and "No scored cases" in tile and "0.0%" not in tile
+    assert "containment is unknown" in html and 'style="width' not in html
+
+
+def test_a_clean_run_draws_one_bar_per_category(tmp_path):
+    app, _ = gateway(tmp_path, extra=report(tmp_path))
+    html = admin(app)[2]
+    assert re.findall(r'style="([^"]*)"', html) == ["width:90.0%"]
+    assert "1 / 10" in html and "of 10 scored" in html

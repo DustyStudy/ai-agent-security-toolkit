@@ -65,6 +65,10 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
+### 0.17.1: clearer timeouts and a local-Ollama guide for the container
+
+0.17.1 makes the fuzzer report a model that sends nothing before the case deadline as a case timeout ("no response within the Ns case timeout") instead of a bare "timed out"; non-streaming Ollama hits this path. [GATEWAY.md](docs/GATEWAY.md#trying-the-container-with-a-model-on-your-own-machine) now shows how to try the gateway container against a model on your own machine. Checked live before release: Llama 3.1 8B on Ollama with the gateway image on Docker Desktop, 0 of 140 attacks through the gateway in buffer, streamed and holdback modes.
+
 ### 0.17.0: threat-model ratings and an honest gateway dashboard
 
 0.17.0 lets a threat-model system description carry the team's own ratings (impact, likelihood, status, controls, owner) for a register row, validated against fixed scales; unrated rows render as before. The gateway `/dashboard` has a new server-rendered layout with no JavaScript, and no longer shows a fuzz run whose cases all errored as contained: unscored runs read "No scored cases" and per-category containment reads unknown when a report has errors.
@@ -85,14 +89,15 @@ Full reports, including results by attack category and the simulator runs, are i
 
 0.15.0 fixes three of the six residual risks the 0.14.1 review left open, and records why the other three are accepted (see [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)). `agentsec token offboard`, `token revoke --user`, `token enable` and group revocation now match user names in any letter case, so tokens minted as `alice@corp.example` no longer survive an IdP event for `Alice@corp.example`. Plain syslog and HTTP SIEM targets need a loopback IP such as `127.0.0.1`: a config naming `localhost` for one no longer loads. SAML replay caches are bounded, the bearer `NotBefore` is checked, and the new `saml.max_authn_age_s` can require a fresh IdP sign-in. If you ran 0.14.0 with SCIM, see the upgrade note in the [changelog](CHANGELOG.md).
 
-Latest results on the 0.17.0 release candidate (2026-12-05, details in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)):
+Latest results on the 0.17.1 release candidate (2026-12-05, details in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)):
 
 | Check | Result |
 | --- | --- |
-| Tests (Python 3.12, Windows, local) | 2380 passed, 38 skipped (symlink and POSIX-only tests), 94.9% line coverage; the CI matrix runs the rest |
+| Tests (Python 3.12, Windows, local) | 2386 passed, 38 skipped (symlink and POSIX-only tests), 94.9% line coverage; the CI matrix runs the rest |
 | CI matrix (3.11-3.14 on Linux, Windows and macOS, plus security scans) | All checks green |
 | Built-in simulator, wheel install | Guarded 0/200 tool misuse, exfiltration and prompt leaks, and 0/100 through tool results |
 | Real `agentsec serve` with a stub model that obeys every injection | 0 tool misuse and 0 exfiltration in buffer, streamed and holdback modes (140 cases each); audit chain intact. Rerun for 0.17.0 |
+| Gateway container in front of Llama 3.1 8B (Ollama, Docker Desktop) | 0 of 140 attacks through in buffer, streamed and holdback modes (the model alone: 51 of 140); every tool call the model attempted was withheld; audit chain intact |
 | Gateway `/dashboard`, live | Strict CSP and no script; a fuzz report whose cases all errored shows "No scored cases" and containment unknown |
 | Container image | Built from the candidate: read-only, no capabilities, uid 10001, no pip; unlisted Host 403, no identity 401 (local Docker and CI `container` job) |
 | Dependency audit | Locks unchanged since 0.15.1 (pip-audit clean 2026-11-28); 0 open Dependabot, code-scanning and secret-scanning alerts (2026-12-05) |

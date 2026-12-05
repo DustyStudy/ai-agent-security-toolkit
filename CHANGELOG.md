@@ -7,6 +7,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 - Threat model: an optional `ratings` list in the system description records the team's impact, likelihood, status, controls and owner for a register row, and `threatmodel render` fills them into that row. Values use fixed scales (impact `low`..`existential`, likelihood `very_rare`..`almost_certain`, scored after current controls); unknown values, keys, components, duplicate pairs and threats that do not apply to the component are rejected. Unrated rows render as before.
 
+## [0.16.1] - 2026-12-05
+
+### Security
+- The gateway image upgrades its Alpine packages at build time. The 0.16.0 image was never published: the pre-publication scan found 7 HIGH vulnerabilities in the pinned `python:3.13-alpine` base (busybox CVE-2026-140044; openssl CVE-2026-107494 and CVE-2026-124709), all fixed in Alpine but not yet in the base image. The 0.16.0 Python package on PyPI is unaffected; 0.16.1 changes no Python code.
+
 ## [0.16.0] - 2026-12-05
 
 ### Changed

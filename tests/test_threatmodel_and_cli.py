@@ -75,6 +75,54 @@ def test_priority_hint_rises_with_untrusted_input_and_side_effects():
     assert "| High |" in row
 
 
+def test_ratings_fill_register_and_unrated_rows_are_unchanged():
+    base = validate_system(yaml.safe_load(SYSTEM_TEMPLATE))
+    before = render_markdown(base)
+    rated = dict(base)
+    rated["ratings"] = [
+        {
+            "component": "mail",
+            "threat": "AG-E-02",
+            "impact": "high",
+            "likelihood": "almost_certain",
+            "status": "partially_mitigated",
+            "controls": "approval | on send",
+            "owner": "platform",
+        }
+    ]
+    after = render_markdown(validate_system(rated))
+    row = next(line for line in after.splitlines() if line.startswith("| AG-E-02 | mail"))
+    assert row.endswith(
+        "| partially mitigated; controls: approval \\| on send | platform | almost certain | high |"
+    )
+    changed = [a for a, b in zip(after.splitlines(), before.splitlines(), strict=True) if a != b]
+    assert changed == [row]
+
+
+@pytest.mark.parametrize(
+    "rating,msg",
+    [
+        ({"component": "nope", "threat": "AG-E-02"}, "unknown component"),
+        ({"component": "mail"}, "missing 'threat'"),
+        ({"component": "mail", "threat": "AG-E-02", "impact": "huge"}, "impact 'huge'"),
+        ({"component": "mail", "threat": "AG-E-02", "likelyhood": "rare"}, "unknown keys"),
+        ({"component": "mail", "threat": "AG-T-02"}, "no such threat applies"),
+    ],
+)
+def test_bad_ratings_rejected(rating, msg):
+    spec = yaml.safe_load(SYSTEM_TEMPLATE)
+    spec["ratings"] = [rating]
+    with pytest.raises(SystemSpecError, match=msg):
+        render_markdown(validate_system(spec))
+
+
+def test_duplicate_rating_rejected():
+    spec = yaml.safe_load(SYSTEM_TEMPLATE)
+    spec["ratings"] = [{"component": "mail", "threat": "AG-E-02"}] * 2
+    with pytest.raises(SystemSpecError, match="duplicate rating"):
+        validate_system(spec)
+
+
 @pytest.mark.parametrize(
     "bad,msg",
     [

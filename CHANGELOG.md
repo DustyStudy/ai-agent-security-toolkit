@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+- Threat model: an optional `ratings` list in the system description records the team's impact, likelihood, status, controls and owner for a register row, and `threatmodel render` fills them into that row. Values use fixed scales (impact `low`..`existential`, likelihood `very_rare`..`almost_certain`, scored after current controls); unknown values, keys, components, duplicate pairs and threats that do not apply to the component are rejected. Unrated rows render as before.
+
 ### Changed
 - Gateway `/dashboard`: new layout, dark by default (light follows `prefers-color-scheme`). A row of tiles shows requests by status class, attack success rate, DLP findings by action, egress feed freshness and audit write failures; panels sit in two columns, and each fuzz category has one row with a containment bar. The page is still rendered on the server with no JavaScript, under the same CSP.
 

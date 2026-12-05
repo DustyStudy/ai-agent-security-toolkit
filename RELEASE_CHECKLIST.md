@@ -1,11 +1,11 @@
-# Release checklist: 0.16.0 and 0.16.1
+# Release checklist: 0.16.0 to 0.16.2
 
 The release tracker for the next version. Each criterion has a pass/fail check that someone else can rerun. Keep it current: a later session picks up from the Status and Evidence columns. Earlier trackers are in git history (`git show v0.15.1:RELEASE_CHECKLIST.md`).
 
 - **Release branch:** `claude/release-next` (draft PR into `main`; nothing is merged, tagged or published without the maintainer's approval)
 - **Baseline:** `main` at `7251b30` (0.15.1 + PRs #183-#188)
 - **Candidate:** the branch head named in the newest "Verification log" entry
-- **Verdict (2026-12-05):** 0.16.0 is on PyPI; its gateway image was not published (B5). 0.16.1 CANDIDATE on `claude/release-0.16.1` fixes B5 and waits for the maintainer's merge, tag and `pypi` approvals
+- **Verdict (2026-12-05):** 0.16.0 and 0.16.1 are on PyPI; neither gateway image was published (B5, B6). 0.16.2 CANDIDATE on `claude/release-0.16.2` fixes B6 and waits for the maintainer's merge, tag and `pypi` approvals
 - **Scope (0.16.0):** the `anthropic` extra requires SDK 2.x (#186); example loops handle `refusal`/`max_tokens` and log usage (#187); the fuzzer scores a cut-off Claude reply as incomplete (#188, widened here to `model_context_window_exceeded` and `pause_turn`); GitHub Actions pins bumped (#184). Version 0.16.0, not 0.15.2, because raising the extra's floor drops SDK 0.x/1.x users (a minor bump below 1.0, per the CHANGELOG policy)
 - **Target users, supported environments, distribution:** unchanged from 0.15.1: Python 3.11-3.14 on Linux, Windows and macOS; gateway image on Linux; PyPI sdist + wheel and the ghcr.io image from a `v*.*.*` tag on `main` (`release.yml`, `image.yml`)
 - **Owner key:** `claude` = the release session; `maintainer` = the repository owner (decisions, approvals, access); `CI` = GitHub Actions on the PR
@@ -34,7 +34,7 @@ Status values: `PASS` (evidence attached), `FAIL`, `OPEN` (not yet run), `BLOCKE
 | R16 | Docs and CHANGELOG match behaviour | Each change has a CHANGELOG line; README current | claude | PASS | CHANGELOG `[0.16.0]` has Changed and Fixed lines for #186, #187, #188 and B1; README has a 0.16.0 section and the new results |
 | R17 | Live model evaluation | Fuzz matrix against a real model in `docs/PROOF.md` | maintainer | PASS (not required) | Scoring changes only for Claude replies that were cut off; the last live run (`922a7e0`, Llama 3.1 8B) is unaffected. A paid Claude run would need the maintainer's approval |
 | R18 | Version set | `pyproject.toml` and `agentsec.__version__` = tag; CHANGELOG dated | maintainer | PASS | Both 0.16.0; CHANGELOG `[0.16.0] - 2026-12-05`. The maintainer approved 0.16.0 on 2026-12-05 (decision card in the release session). Tag `v0.16.0` goes on the merge commit |
-| R19 | Release published from `main` | PR merged, tag on `main`, `release.yml` and `image.yml` succeed | maintainer | FAIL (0.16.0), BLOCKED (0.16.1) | 0.16.0: PR #189 merged as `c2d4716`; tag `v0.16.0` on it; the maintainer approved both `pypi` deployments; `release.yml` (run 47481087634) succeeded 2026-12-05; PyPI lists 0.16.0 (wheel sha256 `2105e856...1e3fd7`, sdist `fc99d3fb...ac95e3`); GitHub release has 5 assets. `image.yml` (run 47481087609) FAILED at the pre-publication Trivy scan (B5), so no 0.16.0 image was pushed. 0.16.1 needs the maintainer: merge the PR, tag `v0.16.1`, approve both `pypi` deployments |
+| R19 | Release published from `main` | PR merged, tag on `main`, `release.yml` and `image.yml` succeed | maintainer | FAIL (0.16.0, 0.16.1), BLOCKED (0.16.2) | 0.16.1: PR #190 merged as `9c181a8`; tag `v0.16.1` on it; the maintainer approved both `pypi` deployments; `release.yml` (run 47530893967, 27/27 jobs) succeeded; PyPI lists 0.16.1 (wheel sha256 `66d9550b...0df256`, sdist `82a360a1...dc98ec`); GitHub release has 5 assets. `image.yml` (run 47530893966) FAILED in "Build the image": harden-runner blocked `dl-cdn.alpinelinux.org` (B6), so no 0.16.1 image. 0.16.0: PR #189 merged as `c2d4716`; tag `v0.16.0` on it; the maintainer approved both `pypi` deployments; `release.yml` (run 47481087634) succeeded 2026-12-05; PyPI lists 0.16.0 (wheel sha256 `2105e856...1e3fd7`, sdist `fc99d3fb...ac95e3`); GitHub release has 5 assets. `image.yml` (run 47481087609) FAILED at the pre-publication Trivy scan (B5), so no 0.16.0 image was pushed. 0.16.2 needs the maintainer: merge the PR, tag `v0.16.2`, approve both `pypi` deployments |
 | R20 | Staging acceptance for gateway deployments | `docs/PRODUCTION.md` acceptance in each real deployment | maintainer | BLOCKED | Per deployment, unchanged from 0.15.1 (0.16.0 has no gateway change). Rehearsal history below |
 
 ## Bugs found this cycle
@@ -45,6 +45,7 @@ Status values: `PASS` (evidence attached), `FAIL`, `OPEN` (not yet run), `BLOCKE
 | B2 | The DLP expiry test used the local date while the code uses UTC, so it failed whenever the two differ (US evenings). Test defect; code correct | `tests/test_dlp.py` uses `datetime.now(UTC).date()` | Failed at 22:37 CST on `7251b30`; passes now |
 | B3 | 15 dashboard evidence tests errored on Windows without the symlink privilege (WinError 1314) | Skip when the link cannot be made, like the other symlink tests; CI's Windows runners still run them | 15 skipped locally instead of erroring |
 | B5 | The 0.16.0 gateway image failed the pre-publication scan: 7 HIGH in the pinned `python:3.13-alpine` base (busybox CVE-2026-140044, openssl CVE-2026-107494 and CVE-2026-124709), fixed in Alpine but not in the base digest | `Dockerfile` runtime stage runs `apk upgrade --no-cache`; released as 0.16.1 | Local build: busybox 1.37.0-r32, libssl3/libcrypto3 3.5.10-r0 (the fixed versions); `serve --check` OK read-only with cap-drop ALL; CI `image.yml` reruns the scan on the tag |
+| B6 | The 0.16.1 image build could not run `apk upgrade`: `image.yml` blocks egress and its allowlist lacked `dl-cdn.alpinelinux.org`. CI's container job only audits egress, so the PR passed. Missed when B5 was fixed | `image.yml` allows `dl-cdn.alpinelinux.org:443`; released as 0.16.2 (a re-run uses the tag's workflow file, so 0.16.1 cannot be rebuilt) | The `image.yml` run on tag `v0.16.2` |
 | B4 | `mypy src` failed on Windows: `os.set_blocking` is not in typeshed for win32 at Python 3.11 | Platform guard (`_NONBLOCK` is 0 on Windows, so no runtime change) | `mypy src` clean on Windows |
 
 ## Staging rehearsal (R20a)
@@ -111,6 +112,8 @@ Mocks: identity proxy, IdP user file, model, MCP and SIEM stand-ins. The network
 ## Verification log
 
 Newest first. Say what ran, where, and whether it used mocks.
+
+- **2026-12-05, 0.16.2 candidate on `claude/release-0.16.2` (`main` at `9c181a8` + the B6 fix and version bump).** 0.16.1 published to PyPI from `9c181a8` (checked against the PyPI JSON API and the GitHub release); its image build was blocked from the Alpine CDN (B6). The only changes are the `image.yml` allowlist entry, version strings and docs. The image build, Trivy scan and push run in `image.yml` on the tag. Mocks: none. No cloud resources were created.
 
 - **2026-12-05, 0.16.1 candidate on `claude/release-0.16.1` (`main` at `c2d4716` + the B5 fix and version bump), local Windows 11, Docker.** 0.16.0 published to PyPI from `c2d4716` (checked against the PyPI JSON API and the GitHub release); its image run failed the Trivy gate (B5). The patched image built locally: the four flagged packages are at their fixed versions, no pip, uid 10001, `serve --check` OK on `gateway.container.yaml` read-only with cap-drop ALL. No Python code changed since the 0.16.0 verification. The Trivy scan itself runs in `image.yml` on the tag. Mocks: none. No cloud resources were created.
 

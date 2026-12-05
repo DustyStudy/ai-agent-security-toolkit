@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-05
+
+### Fixed
+- The image release workflow allows the Alpine package CDN, so the gateway image's `apk upgrade` (0.16.1) can run. The 0.16.1 image was never published: its build could not reach `dl-cdn.alpinelinux.org` through the workflow's egress block. The 0.16.1 Python package on PyPI is unaffected; 0.16.2 changes no Python code.
+
 ## [0.16.1] - 2026-12-05
 
 ### Security

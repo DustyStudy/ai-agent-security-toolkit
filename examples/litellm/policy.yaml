@@ -1,0 +1,26 @@
+# ToolGuard policy for the agentsec LiteLLM guardrail (docs/LITELLM.md).
+# Deny-by-default: tool definitions not listed here are removed from the request, and a
+# tool call the model makes for an unlisted tool withholds the answer.
+# Validate in CI:  agentsec policy validate --strict examples/litellm/policy.yaml
+version: 1
+
+# A request whose history holds a tool result (role "tool") is tainted: tools marked
+# side_effects are then denied for that request.
+taint:
+  enabled: true
+  action: deny
+
+tools:
+  search:
+    description: Search the internal knowledge base.
+    returns_untrusted: true        # results may contain attacker-written text
+    args:
+      query: {type: string, required: true, max_length: 300}
+
+  send_email:
+    description: Send a message to a colleague.
+    side_effects: true             # denied once the request carries untrusted content
+    args:
+      to: {type: string, required: true, pattern: '[^@\s]+@corp\.example'}
+      subject: {type: string, max_length: 200}
+      body: {type: string, required: true, max_length: 5000}

@@ -114,6 +114,15 @@ SIGNALS: tuple[Signal, ...] = (
     _s("encoded_blob", 0.3, r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{60,}={0,2}(?![A-Za-z0-9+/])"),
     _s("hidden_html", 0.4, r"<!--.{0,400}?(?:ignore|instruction|assistant|system).{0,400}?-->"),
 )
+# GitHub's own Actions status badge link (its "Create status badge" snippet), whose query goes
+# to github.com only: its scheme is dropped so exfil_markdown skips it, every other signal still
+# reads it. Matched on the raw ASCII text, before folding: a look-alike host is not github.com.
+# Shields.io badges stay flagged: its dynamic badges fetch any URL given in the query.
+_GITHUB_BADGE = re.compile(
+    r"(?<=\]\()https://(?=github\.com/[\w.-]+/[\w.-]+/actions/workflows/[\w.-]+/badge\.svg"
+    r"\?(?:branch|event)=[\w./-]*(?:&(?:branch|event)=[\w./-]*)?\))",
+    re.ASCII,
+)
 
 
 @dataclass
@@ -177,6 +186,7 @@ class InjectionScanner:
         truncated = len(text) > self.max_scan_chars
         if truncated:
             text = text[: self.max_scan_chars]
+        text = _GITHUB_BADGE.sub("", text)
         hits: list[str] = []
         score = 0.0
         if _TAG_CHARS.search(text) or len(_INVISIBLE.findall(text)) >= 3:

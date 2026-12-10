@@ -1,0 +1,14 @@
+# DLP policy for the agentsec LiteLLM guardrail (agentsec_dlp; docs/LITELLM.md).
+# Surfaces: upstream = prompts and tool-call history sent to the model provider,
+# output = the model's answer, tool_args = arguments of tool calls the model makes.
+# Modes: monitor (audit only), redact, block. Surfaces not set here keep agentsec's defaults.
+# fingerprint_key: env:AGENTSEC_DLP_FINGERPRINT_KEY   # optional; keys audit fingerprints (>= 32 bytes)
+categories:
+  credentials: {upstream: redact, output: redact, tool_args: block}  # password=, Authorization, JWTs, private keys
+  nhi: {upstream: redact, output: redact, tool_args: block}          # AWS, GitHub, Slack, OpenAI, ... keys
+  pii:
+    upstream: monitor
+    output: redact                                                    # SSNs and payment cards
+    tool_args: monitor
+    kinds:
+      email: {output: monitor}                                        # addresses are normal in answers

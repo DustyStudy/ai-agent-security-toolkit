@@ -127,6 +127,7 @@ Each has its own section in [`docs/SANDBOX.md`](SANDBOX.md), with the limits of 
 | MCP servers | `agentsec.integrations.mcp.GuardedMCPClient`: allowlists and pins tool definitions, and drops poisoned or changed ones |
 | A coding agent's own tools (Claude Code) | `agentsec hook`: a `PreToolUse` hook that applies the policy and taint to the shell, file, fetch and MCP tools on the developer's machine. After untrusted content is read, side-effecting calls go to the human or are blocked |
 | External commands | `SafeCommandRunner`: no shell, executable and option allowlists, scrubbed environment, timeout. It is **not** an OS sandbox |
+| A LiteLLM proxy | `agentsec.integrations.litellm.AgentsecGuardrail`: a guardrail that applies the policy, taint, DLP, output checks and audit to LiteLLM requests and answers. See [`docs/LITELLM.md`](LITELLM.md) |
 | A central gateway in front of local models and MCP servers (preview) | `agentsec serve`: see [section 5](#5-put-a-gateway-in-front-of-local-models-and-mcp-servers-preview) |
 
 ### Scan and pin agent configuration

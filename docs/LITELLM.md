@@ -54,13 +54,13 @@ Another LiteLLM base: `docker build -f examples/litellm/docker/Dockerfile --buil
 
 ### pip, into an existing LiteLLM
 
-No release on PyPI ships the plugin yet: 0.17.1 and earlier have neither the `[litellm]` extra nor `agentsec.integrations.litellm`, so `pip install "ai-agent-security-toolkit[litellm]"` installs 0.17.1 without it. Until the first release with the plugin, install from a checkout of this repository:
+0.18.0 is the first release with the plugin: 0.17.1 and earlier have neither the `[litellm]` extra nor `agentsec.integrations.litellm`. Pin both packages:
 
 ```bash
-pip install "./[litellm]" "litellm[proxy]==1.113.0"    # from the repository root
+pip install "ai-agent-security-toolkit[litellm]>=0.18.0" "litellm[proxy]==1.113.0"
 ```
 
-After that release, pin it: `pip install "ai-agent-security-toolkit[litellm]>=<first release with the plugin>" "litellm[proxy]==1.113.0"`.
+To install from a checkout of this repository instead: `pip install "./[litellm]" "litellm[proxy]==1.113.0"` from the repository root.
 
 The extra installs `litellm[proxy]>=1.113,<2`; pin LiteLLM to a tested version as above, or pip may move it and the guardrail then refuses to start. agentsec must be importable by the Python that runs the proxy: LiteLLM loads the class by its import path.
 

@@ -57,6 +57,16 @@ LOCKS: dict[str, list[str]] = {
         f"{REQ}langgraph.in",
         f"{REQ}build.in",
     ],  # fmt: skip
+    # The LiteLLM plugin's integration tests run against a real, exact LiteLLM proxy.
+    "litellm": [
+        "pyproject.toml",
+        "--extra",
+        "dev",
+        "--extra",
+        "gateway",
+        f"{REQ}litellm.in",
+        f"{REQ}build.in",
+    ],  # fmt: skip
     "fuzz": ["pyproject.toml", f"{REQ}fuzz.in", f"{REQ}build.in"],
     "build": [f"{REQ}build.in"],
     "release-tools": [f"{REQ}release-tools.in"],

@@ -1,0 +1,2570 @@
+"""The decisions behind the LiteLLM proxy guardrail (:mod:`agentsec.integrations.litellm`).
+
+No LiteLLM import here: the main test matrix, which has no LiteLLM, covers this module. It
+checks plain data generically instead of route by route: the whole client request body, and a
+plain-dict view of the whole answer. Every string is scanned, every tool-call-shaped object is
+authorized, and a shape it does not understand fails closed. It reuses the toolkit's own
+controls: ToolGuard, the injection scanner, DLP, OutputGuard and the audit log.
+"""
+
+from __future__ import annotations
+
+import base64
+import bisect
+import contextvars
+import dataclasses
+import hashlib
+import itertools
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, NamedTuple
+
+from agentsec.integrations.mcp import scan_tool_definitions
+from agentsec.middleware import audit as _ev
+from agentsec.middleware.audit import AuditLogger, FileSink
+from agentsec.middleware.dlp import DEFAULT_DLP, MAX_MATCH_RECORDS, DlpMatch, DlpPolicy
+from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.pipeline import AgentMiddleware
+from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive
+from agentsec.middleware.validators import (
+    GuardResult,
+    OutputGuard,
+    SecretLeakValidator,
+    _unique_keys,
+)
+from agentsec.sandbox.adapters import parse_openai_tool_call
+from agentsec.sandbox.guard import Session, ToolGuard
+from agentsec.sandbox.policy import Policy, PolicyError, load_yaml_strict
+
+WITHHELD_NOTICE = "A tool call was withheld by policy."
+UNSCANNABLE_NOTICE = "Output that cannot be scanned was withheld by policy."
+TAINT_KEY = "agentsec_taint"
+# Call types whose request and answer shapes the checks cover. Others are refused (403) unless
+# the operator lists them in agentsec_unguarded_call_types.
+COVERED = frozenset(
+    """
+        acompletion completion atext_completion text_completion aembedding embedding
+        anthropic_messages aresponses responses
+    """.split()
+)
+_EMBEDDINGS = frozenset({"embedding", "aembedding"})
+# The gateway's AUDIT_KEEP_FIELDS plus this plugin's decision metadata. Never a content field,
+# nor one the client sets (call id, model, tool names): log_content false hashes those when long.
+KEEP_FIELDS = frozenset(
+    """
+        reasons reason error validators signals policy_rev groups token_id code team
+        key_hash route call_type stage status files warnings paths sources role policy mode
+    """.split()
+)
+_PLAIN_KEY = re.compile(r"[\w-]{1,32}")
+_KEYS = frozenset(
+    """
+        agentsec_policy agentsec_audit_log agentsec_mode agentsec_dlp agentsec_allowed_hosts
+        agentsec_block_on_injection agentsec_log_content agentsec_team_policies
+        agentsec_single_worker agentsec_unguarded_call_types agentsec_check_timeout_s
+        agentsec_max_stream_bytes
+    """.split()
+)
+
+# Control keys LiteLLM sends upstream as HTTP headers, query or body fields, set by the client
+# or by the proxy from the client's own headers: every string screened and DLP-checked, never
+# rewritten (a redaction refuses). Session ids go out as a session header (ChatGPT, Fireworks).
+_SENT = (
+    "headers",
+    "extra_headers",
+    "provider_specific_header",
+    "organization",
+    "deployment",
+    "api_version",
+    "litellm_call_id",
+    "litellm_trace_id",
+    "litellm_session_id",
+)
+# Request keys that are not rewritable client content. Checked against LiteLLM 1.113:
+_CONTROL = frozenset(
+    {
+        # Proxy state. What a provider still gets from them is checked in check_request
+        # (requester_metadata: Vertex labels; user_id: Anthropic metadata).
+        "metadata",
+        "litellm_metadata",
+        # Overwritten by the proxy (litellm_pre_call_utils add_litellm_data_to_request).
+        "proxy_server_request",
+        "secret_fields",
+        "litellm_logging_obj",  # an in-process object, never serialised upstream
+        "tags",  # routing and spend only; no provider mapper reads a top-level tags
+        # Banned by the proxy (auth_utils _BANNED_REQUEST_BODY_PARAMS) unless the operator
+        # opts in to client-side credentials.
+        "api_base",
+        "base_url",
+        # The caller's provider credential, sent only as the auth header: not content.
+        "api_key",
+        "model",  # checked in check_request (a wildcard route sends it)
+        *_SENT,
+    }
+)
+# Header names whose value is the caller's provider credential (forwarded OAuth, x-api-key).
+_CREDENTIAL_HEADERS = frozenset(
+    {"authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key"}
+)
+# Top-level keys LiteLLM turns into provider-native tools, by the policy name that allows them.
+_HOSTED = {
+    "web_search_options": "web_search",
+    "mcp_servers": "mcp_servers",
+    "toolConfig": "toolConfig",
+    "tool_config": "tool_config",
+}
+_TOOL_KEYS = frozenset(
+    {"tools", "tool_choice", "functions", "function_call", "parallel_tool_calls", *_HOSTED}
+)
+# Tool keys LiteLLM's provider mappers turn into a provider tool of their own (Bedrock blocks,
+# Gemini built-ins), whatever the tool's type: a tool holding one is refused.
+_FOREIGN = frozenset(
+    """
+        toolSpec systemTool cachePoint googleSearch google_search googleSearchRetrieval
+        google_search_retrieval enterpriseWebSearch enterprise_web_search urlContext url_context
+        codeExecution code_execution googleMaps google_maps computerUse computer_use
+    """.split()
+)
+# Every other top-level request key is refused: LiteLLM forwards a key it does not know to the
+# provider, where a provider-specific one (OpenRouter `plugins`, xAI `search_parameters`) can
+# turn on a tool the policy never saw. API parameters of the covered call types, plus the keys
+# LiteLLM and its proxy consume (fallback lists are checked by _fallbacks_ok).
+_PARAMS = (
+    frozenset(
+        """
+        messages frequency_penalty logit_bias logprobs top_logprobs max_tokens
+        max_completion_tokens n presence_penalty response_format seed stop stream stream_options
+        temperature top_p user audio modalities prediction reasoning_effort service_tier store
+        verbosity prompt_cache_key prompt_cache_retention safety_identifier thinking timeout
+        prompt suffix echo best_of input dimensions encoding_format instructions include
+        max_output_tokens previous_response_id conversation reasoning text truncation background
+        max_tool_calls system stop_sequences top_k context_management output_format output_config
+        extra_body _litellm_stream_usage_injected _litellm_strip_stream_usage cache caching
+        num_retries max_retries request_timeout stream_timeout client_side_timeout
+        keepalive_seconds disable_fallbacks enable_prompt_caching allowed_model_region
+        drop_params additional_drop_params guardrails mock_response fallbacks
+        context_window_fallbacks content_policy_fallbacks router_settings_override _router_weights
+        model_group_retry_policy routing_strategy enable_tag_filtering
+    """.split()
+    )
+    | _CONTROL
+    | _TOOL_KEYS
+)
+_FALLBACKS = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+# Call types whose `metadata` is client content sent upstream (the proxy uses litellm_metadata).
+_CLIENT_METADATA = frozenset({"anthropic_messages", "aresponses", "responses"})
+_BUCKETS = ("metadata", "litellm_metadata")
+# Never scanned as text: base64 payloads and signatures. The first three are media.
+_OPAQUE = frozenset({"data", "file_data", "b64_json", "signature", "encrypted_content"})
+_MEDIA = frozenset({"data", "file_data", "b64_json"})
+# Identifiers and enums, not content.
+_STRUCTURAL = frozenset(
+    """
+        id call_id tool_call_id tool_use_id item_id object model role type finish_reason
+        stop_reason system_fingerprint created status index media_type obfuscation
+    """.split()
+)
+# Token-level copies of the answer text: dropped whenever the text is changed.
+_SIDE = frozenset({"logprobs", "top_logprobs", "token_ids"})
+_NO_FETCH = frozenset({"annotations", "citations"})  # URLs there are references, not fetched
+# Top-level answer keys that echo the request's own settings (Responses API), not model output.
+_ECHO = ("instructions", "tools", "tool_choice", "metadata", "user", "prompt", "text", "reasoning")
+# Request item and block types that hold neither tool output nor server-side state.
+_BENIGN = frozenset(
+    """
+        text input_text output_text image image_url input_image document file input_file
+        input_audio thinking redacted_thinking reasoning refusal message function_call
+        custom_tool_call tool_use summary_text reasoning_text
+    """.split()
+)
+_ARG_KEYS = ("arguments", "input", "action", "operation")
+_CHOICE_MODES = frozenset(
+    {"auto", "none", "any", "required", "function", "tool", "custom", "allowed_tools"}
+)
+_TERMINAL = frozenset({"response.completed", "response.incomplete", "response.failed"})
+_ANTHROPIC_EVENTS = frozenset(
+    """
+        message_start content_block_start content_block_delta content_block_stop
+        message_delta message_stop ping error
+    """.split()
+)
+# The part of each Anthropic event the final message is built from (see _anthropic), and the
+# known fields of events that add nothing to it.
+_FOLDED = {
+    "message_start": "message",
+    "content_block_start": "content_block",
+    "message_delta": "delta",
+}
+_BARE_EVENTS = {
+    "message_stop": frozenset({"type"}),
+    "ping": frozenset({"type"}),
+    "content_block_stop": frozenset({"type", "index"}),
+    "message_delta": frozenset({"type", "delta", "usage", "context_management"}),
+}
+_FILE_REFS = frozenset({"file_id", "file_data", "file_uri"})
+_URL = re.compile(r"\s*[a-z][a-z0-9+.-]*://", re.IGNORECASE)  # a provider would fetch it
+_URL_HOST = re.compile(r"(?<=URL) [(][^\n]*[)]$")  # validators' "external URL (host)"
+_DATA_URL = re.compile(r"\s*data:", re.IGNORECASE)
+_DATA_URI = re.compile(r"\s*data:[\w.+-]+/[\w.+-]+[;,]", re.IGNORECASE)  # data:image/png;...
+
+Path_ = tuple[str | int, ...]
+
+# LiteLLM versions the final-body gate (litellm_gate) was tested with: it wraps a method that
+# is not a public hook. The rc's own version string, as its image reports it.
+TESTED_LITELLM = frozenset({"1.113.0", "1.113.0rc1"})
+# LiteLLM's Rust gateway serves /v1/messages with no Python, so no hook or gate runs there.
+_RUST_ENV = ("LITELLM_RUST_FIRST", "_LITELLM_GATEWAY_SUPERVISED")
+# Gemini built-in tool keys by the policy name that allows them (others: their snake_case).
+_HOSTED_KEYS = {
+    "googleSearch": "web_search",
+    "google_search": "web_search",
+    "codeExecution": "code_execution",
+    "code_execution": "code_execution",
+}
+_DATED = re.compile(r"_\d{8}$")  # Anthropic server tool versions: web_search_20250305
+_BASE64 = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
+FINAL_MAX_CHARS = 8 * 1024 * 1024  # text the final-body check scans before it refuses
+# Attribute on a call's LiteLLM logging object: the strings the request hook screened alone that
+# have injection signals too weak to flag. The final-body gate screens them apart wherever a
+# provider mapper joined them (in-process only: never logged or sent).
+SCREENED = "_agentsec_weak_screened"
+_JSON_DEPTH = 4  # JSON inside JSON strings, decoded this deep
+
+
+def check_runtime(version: str, environ: Mapping[str, str]) -> None:
+    """Refuse a LiteLLM the final-body gate was not tested with, or its Rust gateway."""
+    if version not in TESTED_LITELLM:
+        raise AgentsecConfigError(
+            f"agentsec: LiteLLM {version} is not a tested version "
+            f"({', '.join(sorted(TESTED_LITELLM))}); see docs/LITELLM.md"
+        )
+    for key in _RUST_ENV:
+        if key in environ:
+            raise AgentsecConfigError(
+                f"agentsec: {key} is set: LiteLLM's Rust gateway serves requests the guardrail "
+                "cannot check; unset it"
+            )
+
+
+# Set by the glue for a check run in a worker thread: once the hook gave up on it (timeout),
+# the check stops at its next audit write or scanned string instead of running on.
+CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "agentsec_cancel", default=None
+)
+_MAX_LISTED = 20  # per-request audit lists (flagged sources, reasons) keep this many
+
+
+class Cancelled(Exception):
+    """The hook stopped waiting for this check."""
+
+
+def _live() -> None:
+    stop = CANCEL.get()
+    if stop is not None and stop.is_set():
+        raise Cancelled
+
+
+class _LiveSink:
+    """An audit sink that refuses writes once the check was abandoned: no record may claim
+    a decision the client never got."""
+
+    def __init__(self, sink: Any) -> None:
+        self.sink = sink
+
+    def write(self, record: dict[str, Any]) -> None:
+        _live()
+        self.sink.write(record)
+
+    def last_record(self) -> dict[str, Any] | None:
+        return self.sink.last_record()
+
+
+class AgentsecConfigError(RuntimeError):
+    """Bad plugin configuration. A RuntimeError on purpose: LiteLLM starts the proxy without a
+    guardrail whose init raises ValueError or TypeError, and this must stop it instead."""
+
+
+class Blocked(Exception):
+    """Raised by :class:`Checker` in enforce mode only. ``code`` is stable (``[agentsec:code]``)."""
+
+    def __init__(
+        self, code: str, message: str, *, status: int = 400, passthrough: bool = False
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+        self.passthrough = passthrough  # 200 with the notice instead of an error (non-stream)
+
+
+class WriteBackError(RuntimeError):
+    """A checked value could not be written back onto the live object: fail closed."""
+
+
+class _Mark(tuple[str, ...]):
+    """``(call_type, *taint sources)`` of one request, kept in its metadata for the answer
+    check. A client can put JSON in the request metadata but cannot create this type."""
+
+    __slots__ = ()
+
+    @property
+    def call_type(self) -> str:
+        return self[0]
+
+    @property
+    def sources(self) -> tuple[str, ...]:
+        return self[1:]
+
+
+REMOVE: Any = object()  # Edit value: delete the list element or dict key at the path
+
+
+class Edit(NamedTuple):
+    path: Path_
+    old: Any  # a str is compared with the live value before the write
+    new: Any
+
+
+@dataclass(frozen=True)
+class PluginConfig:
+    mode: str  # "enforce" | "monitor"
+    policy: Policy
+    team_policies: Mapping[str, Policy]
+    dlp: DlpPolicy
+    output_guard: OutputGuard
+    argument_guard: OutputGuard
+    block_on_injection: bool
+    audit: AuditLogger
+    unguarded: frozenset[str] = frozenset()
+    timeout_s: float = 10.0
+    max_stream_bytes: int = 8 * 1024 * 1024
+
+    @classmethod
+    def from_params(cls, params: Mapping[str, Any]) -> PluginConfig:
+        """Build from the ``agentsec_*`` guardrail params. Every error is AgentsecConfigError."""
+        kw, files, log_content = check_params(params)
+        policy, team_policies, dlp = kw["policy"], kw["team_policies"], kw["dlp"]
+        # One hash chain per worker process: AuditLogger forbids several processes on one file.
+        log_path = params["agentsec_audit_log"].replace("{pid}", str(os.getpid()))
+        try:
+            sink = FileSink(log_path)
+            sink.check_writable()
+            audit = AuditLogger(
+                sink,
+                actor="litellm",
+                log_content=log_content,
+                keep_fields=KEEP_FIELDS,
+                email_key=dlp.fingerprint_key,
+                detectors=dlp.detectors,
+            )
+            audit.log(
+                "litellm_start",
+                mode=kw["mode"],
+                files=files,
+                warnings=[
+                    *policy.lint(),
+                    *(f"{t}: {w}" for t, p in team_policies.items() for w in p.lint()),
+                ],
+            )
+        except (OSError, ValueError) as exc:
+            raise AgentsecConfigError(f"agentsec: agentsec_audit_log: {exc}") from exc
+        return cls(audit=audit, **kw)
+
+
+def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str], bool]:
+    """Validate the ``agentsec_*`` params and load their files, without opening the audit log:
+    ``(PluginConfig fields but audit, {file: sha256}, log_content)``. For a preflight too."""
+    unknown = sorted(set(params) - _KEYS)
+    if unknown:
+        raise AgentsecConfigError(f"agentsec: unknown parameter(s): {', '.join(unknown)}")
+    for key in ("agentsec_policy", "agentsec_audit_log"):
+        if not isinstance(params.get(key), str) or not params[key]:
+            raise AgentsecConfigError(f"agentsec: {key} is required (a file path)")
+    mode = params.get("agentsec_mode", "enforce")
+    if mode not in ("enforce", "monitor"):
+        raise AgentsecConfigError("agentsec: agentsec_mode must be 'enforce' or 'monitor'")
+    flags = {}
+    for key, default in (
+        ("agentsec_block_on_injection", True),
+        ("agentsec_log_content", False),
+        ("agentsec_single_worker", False),
+    ):
+        flags[key] = params.get(key, default)
+        if not isinstance(flags[key], bool):
+            raise AgentsecConfigError(f"agentsec: {key} must be true or false")
+    hosts = _str_list(params, "agentsec_allowed_hosts")
+    # Either spelling: the request hook gets the proxy's name (transcription), the gate
+    # LiteLLM's async one (atranscription).
+    listed = {
+        n: {n, "a" + n, n.removeprefix("a")}
+        for n in _str_list(params, "agentsec_unguarded_call_types")
+    }
+    unguarded = frozenset().union(*listed.values())
+    if unguarded & COVERED:
+        raise AgentsecConfigError(
+            "agentsec: agentsec_unguarded_call_types cannot exempt a checked call type: "
+            + ", ".join(sorted(n for n, names in listed.items() if names & COVERED))
+        )
+    timeout = params.get("agentsec_check_timeout_s", 10)
+    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or not 0 < timeout <= 120:
+        raise AgentsecConfigError("agentsec: agentsec_check_timeout_s must be a number in (0, 120]")
+    cap = params.get("agentsec_max_stream_bytes", 8 * 1024 * 1024)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        raise AgentsecConfigError("agentsec: agentsec_max_stream_bytes must be a positive integer")
+    teams = params.get("agentsec_team_policies", {})
+    if not isinstance(teams, Mapping) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in teams.items()
+    ):
+        raise AgentsecConfigError(
+            "agentsec: agentsec_team_policies must map team ids to policy file paths"
+        )
+    if "{pid}" not in params["agentsec_audit_log"] and not flags["agentsec_single_worker"]:
+        # Workers writing one file break each other's hash chain.
+        raise AgentsecConfigError(
+            "agentsec: agentsec_audit_log needs {pid} in the path (one file per worker), "
+            "or agentsec_single_worker: true"
+        )
+
+    files: dict[str, str] = {}
+    policy = _policy(params["agentsec_policy"], "agentsec_policy", files)
+    team_policies = {t: _policy(p, f"agentsec_team_policies.{t}", files) for t, p in teams.items()}
+    dlp = DEFAULT_DLP
+    if params.get("agentsec_dlp") is not None:
+        path = params["agentsec_dlp"]
+        if not isinstance(path, str):
+            raise AgentsecConfigError("agentsec: agentsec_dlp must be a file path")
+        dlp = _load(path, "agentsec_dlp", files, DlpPolicy.from_dict)
+    return (
+        {
+            "mode": mode,
+            "policy": policy,
+            "team_policies": team_policies,
+            "dlp": dlp,
+            "output_guard": OutputGuard.default(allowed_hosts=hosts, dlp=dlp),
+            # Tool arguments: secrets only, as in the gateway (PII and links are normal).
+            "argument_guard": OutputGuard([SecretLeakValidator()]),
+            "block_on_injection": flags["agentsec_block_on_injection"],
+            "unguarded": unguarded,
+            "timeout_s": float(timeout),
+            "max_stream_bytes": cap,
+        },
+        files,
+        flags["agentsec_log_content"],
+    )
+
+
+def _str_list(params: Mapping[str, Any], key: str) -> list[str]:
+    value = params.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise AgentsecConfigError(f"agentsec: {key} must be a list of strings")
+    return value
+
+
+_QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
+
+
+def _load(path: str, key: str, files: dict[str, str], build: Callable[[Any], Any]) -> Any:
+    # Never the YAML error text or a chained exception: both quote the file, which may hold a
+    # pasted secret. Parameter, file, error class and position only.
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise AgentsecConfigError(f"agentsec: {key}: cannot read {path} ({exc.strerror})") from None
+    try:
+        doc = load_yaml_strict(raw)
+    except PolicyError as exc:  # a duplicate key: the message names the line only
+        raise AgentsecConfigError(f"agentsec: {key}: {path}: {exc}") from None
+    except Exception as exc:  # noqa: BLE001 - YAML errors
+        mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise AgentsecConfigError(f"agentsec: {key}: {path}: {type(exc).__name__}{where}") from None
+    if not isinstance(doc, dict):  # `false`, a list or an empty file: never the defaults
+        raise AgentsecConfigError(f"agentsec: {key}: {path} must hold a YAML mapping")
+    try:
+        value = build(doc)
+    except Exception as exc:  # PolicyError, DlpConfigError, wrong types
+        # The validators quote file values with repr (a type, regex, root, example): redacted.
+        message = _QUOTED.sub("'<redacted>'", str(exc))
+        raise AgentsecConfigError(f"agentsec: {key}: {message}") from None
+    files[path] = hashlib.sha256(raw).hexdigest()
+    return value
+
+
+def _policy(path: str, key: str, files: dict[str, str]) -> Policy:
+    policy: Policy = _load(path, key, files, Policy.from_dict)
+    return policy
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def identity(
+    user_id: Any = None,
+    team_id: Any = None,
+    key_alias: Any = None,
+    api_key: Any = None,
+    end_user_id: Any = None,
+    user_role: Any = None,
+) -> dict[str, Any]:
+    """Who made the call, from the proxy's authenticated key only. ``end_user`` is client-set:
+    recorded, never used for a decision. The key is a hash prefix, never the key: always hashed,
+    as a 64-hex value may be LiteLLM's hashed token or a raw custom_auth token."""
+    key_hash = _sha256(api_key)[:12] if _text(api_key) else None
+    return {
+        "actor": _text(user_id)
+        or _text(key_alias)
+        or (f"key:{key_hash}" if key_hash else "anonymous"),
+        "team": _text(team_id),
+        "key_hash": key_hash,
+        "end_user": _text(end_user_id),
+        "role": _text(user_role),
+    }
+
+
+def _sha256(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()
+
+
+def _fmt(path: Path_) -> str:
+    """A path for the audit log. A client dict key that is long or not a plain name is shown as
+    its hash: reason paths are kept readable even with agentsec_log_content false."""
+    return "".join(
+        f"[{p}]"
+        if isinstance(p, int)
+        else f".{p}"
+        if _PLAIN_KEY.fullmatch(str(p))
+        else f".<sha256:{_sha256(str(p))[:12]}>"
+        for p in path
+    ).lstrip(".")
+
+
+# ---------------------------------------------------------------------------- walkers
+@dataclass(frozen=True)
+class _Str:
+    kind: str  # text | remote | inline | media | file
+    path: Path_
+    text: str
+    holder: Any  # the dict or list that holds it
+
+
+def strings(
+    node: Any, *, answer: bool, skip: Iterable[Path_] = (), every: bool = False
+) -> list[_Str]:
+    """Every string in ``node`` with its path, classified. Opaque payloads are ``media`` (or
+    left out), URLs a provider would fetch are ``remote`` / ``inline`` (requests only).
+    ``every``: also the strings normally left out (ids, enums, signatures, token copies)."""
+    out: list[_Str] = []
+    _walk(
+        node, (), out, answer=answer, skip=frozenset(skip), parent_key="", cite=False, every=every
+    )
+    return out
+
+
+def _walk(
+    node: Any,
+    path: Path_,
+    out: list[_Str],
+    *,
+    answer: bool,
+    skip: frozenset[Path_],
+    parent_key: str,
+    cite: bool,
+    every: bool,
+) -> None:
+    if path in skip:
+        return
+    if isinstance(node, list):
+        for i, v in enumerate(node):
+            if isinstance(v, str):
+                if v:
+                    out.append(_Str("text", (*path, i), v, node))
+            else:
+                _walk(
+                    v,
+                    (*path, i),
+                    out,
+                    answer=answer,
+                    skip=skip,
+                    parent_key=parent_key,
+                    cite=cite,
+                    every=every,
+                )
+        return
+    if not isinstance(node, dict):
+        return
+    for k, v in node.items():
+        p = (*path, k)
+        if (k in _SIDE and not every) or p in skip:
+            continue
+        if not isinstance(v, str):
+            _walk(
+                v,
+                p,
+                out,
+                answer=answer,
+                skip=skip,
+                parent_key=str(k),
+                cite=cite or k in _NO_FETCH,
+                every=every,
+            )
+            continue
+        if not v or (k in _STRUCTURAL and not every):
+            continue
+        if answer and (
+            _DATA_URI.match(v)
+            or str(k).endswith("_b64")  # e.g. partial_image_b64
+            or (k == "result" and node.get("type") == "image_generation_call")
+        ):
+            out.append(_Str("media", p, v, node))  # an image, whatever its key
+            continue
+        if not answer and not cite and k in _FILE_REFS and _URL.match(v):
+            out.append(_Str("remote", p, v, node))
+            continue
+        if k in _OPAQUE and not (k == "data" and node.get("type") == "text"):  # text document
+            if k in _MEDIA and node.get("type") != "redacted_thinking":
+                out.append(_Str("media", p, v, node))
+                continue
+            if not every:
+                continue
+        # LiteLLM's media mappers also read a bare `url` on the media part itself.
+        url_key = str(k).endswith("_url") or (
+            k == "url"
+            and (parent_key == "source" or parent_key.endswith("_url") or _media_part(node))
+        )
+        if url_key and answer and _DATA_URL.match(v):
+            out.append(_Str("media", p, v, node))  # an inline image, like audio data
+        elif not answer and not cite and url_key:
+            out.append(_Str("inline" if v.startswith("data:") else "remote", p, v, node))
+        elif not answer and k == "file_id":
+            out.append(_Str("file", p, v, node))
+        else:
+            out.append(_Str("text", p, v, node))
+
+
+def _keys(node: Any, skip: frozenset[Path_], path: Path_ = ()) -> Iterator[str]:
+    """Every dict key in ``node`` outside the ``skip`` paths."""
+    if isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from _keys(v, skip, (*path, i))
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            if (*path, k) not in skip:
+                yield str(k)
+                yield from _keys(v, skip, (*path, k))
+
+
+def _float32s(vec: str) -> bool:
+    """Strict base64 of a non-empty float32 array (what ``encoding_format: base64`` returns)."""
+    try:
+        raw = base64.b64decode(vec, validate=True)
+    except ValueError:
+        return False
+    return len(raw) > 0 and len(raw) % 4 == 0 and base64.b64encode(raw).decode() == vec
+
+
+def _vectors(view: Any, base64_asked: bool) -> list[Path_] | None:
+    """The vector paths of an embeddings answer (``data[i].embedding``: numbers, or base64
+    float32s if the request asked for base64), or None if the answer is not of that shape."""
+    items = view.get("data") if isinstance(view, dict) else None
+    if not isinstance(items, list):
+        return None
+    out: list[Path_] = []
+    for i, item in enumerate(items):
+        vec = item.get("embedding") if isinstance(item, dict) else None
+        numbers = isinstance(vec, list) and all(
+            isinstance(x, int | float) and not isinstance(x, bool) for x in vec
+        )
+        if not numbers and not (base64_asked and isinstance(vec, str) and _float32s(vec)):
+            return None
+        out.append(("data", i, "embedding"))
+    return out
+
+
+def _media_part(node: Mapping[Any, Any]) -> bool:
+    kind = node.get("type")
+    return isinstance(kind, str) and any(
+        m in kind for m in ("image", "video", "audio", "file", "document")
+    )
+
+
+def _embedded(s: _Str) -> _Str:
+    """Embedding input that LiteLLM's mappers send as media: data URLs (Cohere, Titan, Jina,
+    Vertex) and storage URIs (Vertex reads `gs://` anywhere in the string, Nova and Marengo
+    `s3://`). Any input starting with a URL is refused as remote: a provider may fetch it.
+    A dict element is a Vertex multimodal instance: every string but its `text` is media."""
+    if s.kind != "text" or s.path[:1] != ("input",):
+        return s
+    if _URL.match(s.text) or "gs://" in s.text:
+        return dataclasses.replace(s, kind="remote")
+    if _DATA_URL.match(s.text) or (len(s.path) > 2 and s.path[-1] != "text"):
+        return dataclasses.replace(s, kind="inline")
+    return s
+
+
+def _decoded(text: str) -> str | None:
+    """The strings of a JSON text with escapes, decoded: LiteLLM's mappers json.loads tool-call
+    arguments and tool results (Anthropic, Gemini, Ollama, Cohere) and send what an escape hid
+    from the raw scan in clear. None when there is no escape or no JSON."""
+    if "\\" not in text:
+        return None
+    try:
+        stack = [json.loads(text)]
+    except (ValueError, RecursionError):
+        return None
+    out: list[str] = []
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            out.append(node)
+        elif isinstance(node, dict):
+            out += [str(k) for k in node]
+            stack += node.values()
+        elif isinstance(node, list):
+            stack += node
+    return "\n".join(out) or None
+
+
+def _fixed(node: Any) -> Iterator[str]:
+    """Dict keys, identifier values and JSON numbers (as their decimal text, which DLP sees as
+    it would a string): sent upstream, but not rewritable in place."""
+    if isinstance(node, int | float) and not isinstance(node, bool):
+        yield json.dumps(node)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _fixed(v)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield str(k)
+            if k in _STRUCTURAL and isinstance(v, str):
+                yield v
+            else:
+                yield from _fixed(v)
+
+
+def _credential(path: Path_) -> bool:
+    """A credential header's value in a header map LiteLLM forwards (``headers``,
+    ``extra_headers``, ``provider_specific_header[i].extra_headers``), nowhere else. The path
+    must be that exact shape: a string key right under each dict, an index only where LiteLLM
+    takes a list of ``provider_specific_header`` entries."""
+    head = path[:-1]
+    if isinstance(path[-1], int) or str(path[-1]).lower() not in _CREDENTIAL_HEADERS:
+        return False
+    if len(head) == 3 and type(head[1]) is int:
+        head = (head[0], head[2])
+    return head in _HEADER_MAPS
+
+
+_HEADER_MAPS = frozenset(
+    {("headers",), ("extra_headers",), ("provider_specific_header", "extra_headers")}
+)
+
+
+def _taint(data: Mapping[str, Any]) -> list[str]:
+    """Why the request's history cannot be trusted: tool results, server-side history, or an
+    item or block of a type not known to be benign (it may hold tool output)."""
+    sources = [k for k in ("previous_response_id", "conversation") if data.get(k)]
+    for key in ("messages", "input", "system"):
+        _items(data.get(key), (key,), sources)
+    return sources
+
+
+def _items(node: Any, path: Path_, sources: list[str]) -> None:
+    if isinstance(node, list):
+        for i, item in enumerate(node):
+            _item(item, (*path, i), sources)
+    elif isinstance(node, dict):
+        _item(node, path, sources)
+
+
+def _item(item: Any, path: Path_, sources: list[str]) -> None:
+    if not isinstance(item, dict):
+        return
+    kind = item.get("type")
+    if item.get("role") in ("tool", "function") or ("type" in item and kind not in _BENIGN):
+        sources.append(_fmt(path))
+    for k, v in item.items():
+        if k in _ARG_KEYS:
+            continue  # the assistant's own call arguments: data, not items
+        if isinstance(v, list):
+            _items(v, (*path, k), sources)
+        elif isinstance(v, dict):
+            for k2, v2 in v.items():  # e.g. provider_specific_fields.web_search_results
+                if isinstance(v2, list):
+                    _items(v2, (*path, k, k2), sources)
+
+
+def _windows(parts: Sequence[str], reach: int = 1024) -> list[tuple[int, int]]:
+    """Where to scan the no-separator join of ``parts``: all of it (past the detectors' scan
+    limit, in windows of that size overlapping by half, so a match up to half of it long is
+    whole in one), and, at each join inside a word (no word boundary there for a detector),
+    the parts ending and the parts starting there, as each part alone ends or starts with a
+    boundary.
+    shortcut: about ``reach`` chars of whole parts each way; raise it for longer split secrets."""
+    starts = [0, *itertools.accumulate(len(p) for p in parts)]
+    joined = "".join(parts)
+    size, step = DEFAULT_MAX_SCAN_CHARS, DEFAULT_MAX_SCAN_CHARS // 2
+    out = {(lo, min(lo + size, len(joined))) for lo in range(0, max(len(joined) - step, 1), step)}
+    for k in range(1, len(parts)):
+        e = starts[k]
+        _live()
+        if 0 < e < len(joined) and joined[e - 1 : e + 1].isalnum():
+            lo = min(starts[bisect.bisect_left(starts, e - reach)], starts[k - 1])
+            hi = max(starts[bisect.bisect_right(starts, e + reach) - 1], starts[k + 1])
+            out |= {(lo, e), (e, hi)}
+    return sorted(out)
+
+
+def _audit_text(c: _Ctx, parts: Sequence[str]) -> str:
+    """Strings joined with newlines for an audit record. LiteLLM and clients join them with no
+    separator, so a secret split across them is cut out first: the record's own redactor only
+    sees the parts apart."""
+    joined = "".join(parts)
+    if len(parts) < 2 or len(joined) > DEFAULT_MAX_SCAN_CHARS:
+        return "\n".join(parts)  # longer still with newlines: the logger withholds it whole
+    starts = [0, *itertools.accumulate(len(p) for p in parts)]
+    extra = getattr(c.log, "detectors", ())
+    spans: dict[int, list[tuple[int, int, str]]] = {}
+    for lo, hi in _windows(parts):
+        text = joined[lo:hi]
+        for f in find_sensitive(text, include_email=True, extra=extra, max_scan_chars=len(text)):
+            start, stop = f.start + lo, f.end + lo
+            first = bisect.bisect_right(starts, start) - 1
+            last = bisect.bisect_right(starts, stop - 1) - 1
+            for i in range(first, last + 1) if first != last else ():
+                cut = (max(start, starts[i]) - starts[i], min(stop, starts[i + 1]) - starts[i])
+                spans.setdefault(i, []).append((*cut, f.kind))
+    out = list(parts)
+    for i, cuts in spans.items():
+        merged: list[list[Any]] = []
+        for a, b, kind in sorted(cuts):
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b, kind])
+        for a, b, kind in reversed(merged):
+            out[i] = f"{out[i][:a]}[REDACTED:{kind}]{out[i][b:]}"
+    return "\n".join(out)
+
+
+def _upstream_joins(body: Mapping[str, Any], red: Mapping[Path_, str]) -> list[Any]:
+    """The strings LiteLLM joins with no separator across items, in its order (after per-string
+    redaction): a prompt list (Ollama's text path), and every message's content then its
+    ``search_results`` texts (get_str_from_messages / convert_content_list_to_str), the system
+    prompt or instructions first (the bridges make them the first message)."""
+
+    def text(path: Path_, value: Any) -> list[str]:
+        return [red.get(path, value)] if isinstance(value, str) else []
+
+    def content(path: Path_, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            return text(path, value)
+        out: list[str] = []
+        for i, part in enumerate(value):
+            if isinstance(part, dict):
+                out += text((*path, i, "text"), part.get("text"))
+        return out
+
+    joins: list[Any] = []
+    prompt = body.get("prompt")
+    if isinstance(prompt, list):
+        joins.append(
+            (
+                ("prompt",),
+                [red.get(("prompt", i), p) for i, p in enumerate(prompt) if isinstance(p, str)],
+            )
+        )
+    for key in ("messages", "input"):
+        items = body.get(key)
+        if not isinstance(items, list):
+            continue
+        group: list[str] = []
+        for head in ("system", "instructions"):
+            group += content((head,), body.get(head))
+        for i, m in enumerate(items):
+            if not isinstance(m, dict):
+                continue
+            group += content((key, i, "content"), m.get("content"))
+            results = m.get("search_results")
+            for j, r in enumerate(results if isinstance(results, list) else []):
+                if not isinstance(r, dict):
+                    continue
+                at: Path_ = (key, i, "search_results", j)
+                group += text((*at, "source"), r.get("source"))
+                group += text((*at, "title"), r.get("title"))
+                group += content(
+                    (*at, "content"),
+                    r.get("content") if isinstance(r.get("content"), list) else None,
+                )
+        joins.append(((key,), group))
+    return joins
+
+
+def _answer_taint(view: Any) -> list[str]:
+    """Hosted tool results inside the answer itself (Anthropic server tool results, Responses
+    hosted *_call items, web citations): the model read them before it made this answer's
+    calls. Judged as the same items would be in the next request's history."""
+    sources: list[str] = []
+    if not isinstance(view, dict):
+        return sources
+    for key in ("content", "output"):
+        _items(view.get(key), (key,), sources)
+    choices = view.get("choices")
+    for i, choice in enumerate(choices if isinstance(choices, list) else []):
+        for key in ("message", "delta"):
+            m = choice.get(key) if isinstance(choice, dict) else None
+            if isinstance(m, dict):  # its own calls are what is being authorized
+                rest = {k: v for k, v in m.items() if k not in ("tool_calls", "function_call")}
+                _item(rest, ("choices", i, key), sources)
+    return sources
+
+
+class _Call(NamedTuple):
+    path: Path_
+    id: str | None
+    name: str
+    arguments: Any
+    arg_path: Path_ | None
+
+
+def tool_calls(node: Any, path: Path_ = ()) -> list[_Call]:
+    """Every tool-call-shaped object: chat ``tool_calls`` (function and custom) and
+    ``function_call``, Anthropic ``*tool_use`` blocks, Responses ``*_call`` items, and any other
+    ``*_call`` / ``*_tool_use`` type (named by its type when it has no name). A ``tool_calls``
+    entry of any other shape is a call named by its type, so default deny refuses it."""
+    out: list[_Call] = []
+    if isinstance(node, list):
+        for i, v in enumerate(node):
+            out += tool_calls(v, (*path, i))
+    elif isinstance(node, dict):
+        call = _call(node, path)
+        own_args = None
+        if call is not None:
+            # A call-shaped object may still hold real calls (a wrapper the client also reads):
+            # look inside everything but the call's own arguments, which are data.
+            out.append(call)
+            if call.arg_path is not None and call.arg_path[:-1] == path:
+                own_args = call.arg_path[-1] if call.arg_path[-1] in _ARG_KEYS else None
+        for k, v in node.items():
+            p = (*path, k)
+            if k == own_args:
+                continue
+            if k == "function_call" and isinstance(v, dict):
+                out.append(
+                    _Call(p, None, str(v.get("name")), v.get("arguments"), (*p, "arguments"))
+                )
+                out += tool_calls({k2: v2 for k2, v2 in v.items() if k2 != "arguments"}, p)
+            elif k == "tool_calls" and isinstance(v, list):
+                for i, t in enumerate(v):
+                    kind = t.get("type") if isinstance(t, dict) else None
+                    if isinstance(t, dict) and _call(t, (*p, i)) is not None:
+                        out += tool_calls(t, (*p, i))
+                    else:
+                        out.append(_Call((*p, i), None, f"?{kind or ''}", None, None))
+            else:
+                out += tool_calls(v, p)
+    return out
+
+
+def _call(node: dict[str, Any], path: Path_) -> _Call | None:
+    call = _call_shape(node, path)
+    if call is not None and node.get("namespace") not in (None, ""):
+        # A namespaced call (Responses `namespace`) runs as namespace + name: never authorized
+        # by its bare name.
+        return call._replace(name="?namespace")
+    return call
+
+
+def _call_shape(node: dict[str, Any], path: Path_) -> _Call | None:
+    kind, ident = node.get("type"), _text(node.get("id"))
+    custom, fn = node.get("custom"), node.get("function")
+    if "custom" in node and "function" in node:  # clients disagree on which one runs
+        return _Call(path, ident, "?custom+function", None, None)
+    # Clients run different argument keys (Anthropic `input`, Responses `arguments`): a call
+    # carrying two is refused, so the checked one is always the one that runs.
+    holder = custom if kind == "custom" else fn
+    for args_node in (node, holder if isinstance(holder, dict) else {}):
+        if sum(k in args_node for k in _ARG_KEYS) > 1:
+            return _Call(path, ident, "?arguments", None, None)
+    if kind == "custom" and isinstance(custom, dict):
+        # Only the argument value is skipped from the output check, never the rest of its holder.
+        args_at = (*path, "custom", "input")
+        return _Call(path, ident, str(custom.get("name")), custom.get("input"), args_at)
+    if isinstance(fn, dict):
+        # Under another type a client may run it as this function or as that type: refused.
+        name = str(fn.get("name")) if kind in (None, "function") else f"?{kind}"
+        return _Call(path, ident, name, fn.get("arguments"), (*path, "function", "arguments"))
+    if isinstance(kind, str) and (kind == "tool_use" or kind.endswith(("_call", "_tool_use"))):
+        key = next((k for k in _ARG_KEYS if k in node), None)
+        args = node[key] if key else {}
+        name = _text(node.get("name")) or kind
+        return _Call(path, ident, name, args, (*path, key) if key else None)
+    return None
+
+
+_TOOL_ITEMS = frozenset({"additional_tools", "tool_search_output"})
+
+
+def _carries_tools(node: Any) -> bool:
+    """An input item, message or content block that loads tools: its type, or a ``tools`` key
+    on the item or block itself. Never inside tool-call arguments or other nested values."""
+    items = node if isinstance(node, list) else [node]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content")
+        for part in [item, *(content if isinstance(content, list) else [content])]:
+            if isinstance(part, dict) and ("tools" in part or part.get("type") in _TOOL_ITEMS):
+                return True
+    return _replays_unknown(node)
+
+
+# provider_specific_fields keys LiteLLM 1.113 replays to a provider that never define tools
+# (their strings are checked as content). Any other key, tool_search_items and Anthropic
+# tool_results among them, may load tools: refused rather than enumerated.
+_PSF_KEYS = frozenset(
+    {"phase", "signature", "thought_signature", "citations", "web_search_results", "namespace"}
+)
+
+
+def _replays_unknown(node: Any) -> bool:
+    """A ``provider_specific_fields`` anywhere in ``node`` with a key outside _PSF_KEYS."""
+    if isinstance(node, list):
+        return any(_replays_unknown(v) for v in node)
+    if not isinstance(node, dict):
+        return False
+    psf = node.get("provider_specific_fields")
+    if psf is not None and not (isinstance(psf, dict) and _PSF_KEYS.issuperset(psf)):
+        return True
+    return any(_replays_unknown(v) for v in node.values())
+
+
+def _names_models(value: Any) -> bool:
+    """A fallback list naming models only: strings, ``{"model": name}`` entries, or router-style
+    ``{group: [name, ...]}`` entries, the last two never mixed (LiteLLM would then read a
+    group entry as request params)."""
+    if not isinstance(value, list):
+        return False
+    kinds = set()
+    for entry in value:
+        if isinstance(entry, str):
+            continue
+        if not isinstance(entry, dict) or len(entry) != 1:
+            return False
+        ((key, names),) = entry.items()
+        if key == "model" and isinstance(names, str):
+            kinds.add("model")
+        elif isinstance(names, list) and all(isinstance(n, str) for n in names):
+            kinds.add("group")
+        else:
+            return False
+    return len(kinds) <= 1
+
+
+def _token_ids(value: Any) -> bool:
+    """A prompt or embedding input given as token IDs, which no scanner here can read."""
+    return isinstance(value, list) and any(isinstance(v, int | list) for v in value)
+
+
+def _json_ok(text: str) -> bool:
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+_DEF_KEYS = ("name", "description", "parameters", "input_schema", "format")
+# input_examples is model-visible: screened with the other tool settings.
+_FN_TOOL_KEYS = frozenset(
+    {"type", "function", "custom", *_DEF_KEYS, "strict", "cache_control", "defer_loading"}
+    | {"input_examples"}
+)
+
+
+_NATIVE_FORBIDDEN = frozenset({"function", "custom", "parameters", "input_schema"})
+
+
+def _tool_def(tool: Any) -> tuple[str, Mapping[str, Any] | None]:
+    """``(name, definition)``; definition None for a provider-native tool, which is named by
+    its ``type``: a client-chosen name could borrow an allowed function tool's name. A function
+    or custom tool defined in more than one place (top level, ``function``, ``custom``) is
+    ``"?"``, refused: LiteLLM's provider mappers do not all read the same place. So is a tool
+    holding a provider tool block (:data:`_FOREIGN`), or a function or custom tool holding any
+    key outside :data:`_FN_TOOL_KEYS`: a mapper may pass it through raw."""
+    if not isinstance(tool, dict) or _FOREIGN & tool.keys():
+        return "?", None
+    kind = tool.get("type")
+    if kind not in (None, "function", "custom"):
+        # LiteLLM's Gemini, Bedrock and /v1/messages mappers read these whatever the type.
+        return ("?" if _NATIVE_FORBIDDEN & tool.keys() else str(kind)), None
+    if tool.keys() - _FN_TOOL_KEYS:
+        return "?", None
+    nested = [tool[k] for k in ("function", "custom") if k in tool]
+    if len(nested) + any(k in tool for k in _DEF_KEYS) != 1 or not all(
+        isinstance(d, dict) for d in nested
+    ):
+        return "?", None
+    d = nested[0] if nested else tool
+    return str(d.get("name")), d
+
+
+def _scannable(tool: Any) -> dict[str, Any]:
+    name, d = _tool_def(tool)
+    d = d if d is not None else tool if isinstance(tool, dict) else {}
+    schema = d.get("parameters") or d.get("input_schema") or d.get("format")
+    return {"name": name, "description": d.get("description"), "input_schema": schema}
+
+
+# ---------------------------------------------------------------------------- live objects
+def _child(obj: Any, key: str | int) -> Any:
+    if isinstance(obj, dict | list):
+        return obj[key]  # type: ignore[index]
+    return getattr(obj, str(key))
+
+
+def apply_edits(target: Any, edits: Sequence[Edit]) -> None:
+    """Write checked values back at their paths on ``target`` (dicts, lists and attribute
+    objects such as LiteLLM's pydantic responses). Any mismatch raises WriteBackError."""
+    removed = sorted(
+        (e.path for e in edits if e.new is REMOVE),
+        key=lambda p: tuple((isinstance(x, str), x) for x in p),
+        reverse=True,  # later list elements first, so earlier indexes stay valid
+    )
+    try:
+        for e in edits:
+            if e.new is REMOVE or any(e.path[: len(r)] == r for r in removed):
+                continue
+            parent = target
+            for key in e.path[:-1]:
+                parent = _child(parent, key)
+            key = e.path[-1]
+            if isinstance(e.old, str) and _child(parent, key) != e.old:
+                raise WriteBackError(f"value at {_fmt(e.path)} changed")
+            if isinstance(parent, dict | list):
+                parent[key] = e.new  # type: ignore[index]
+            else:
+                setattr(parent, str(key), e.new)
+            if _child(parent, key) != e.new:
+                raise WriteBackError(f"value at {_fmt(e.path)} not written")
+        for path in removed:
+            parent = target
+            for key in path[:-1]:
+                parent = _child(parent, key)
+            if isinstance(parent, list) and isinstance(path[-1], int):
+                del parent[path[-1]]
+            elif isinstance(parent, dict):
+                parent.pop(path[-1], None)
+            else:
+                raise WriteBackError(f"cannot remove {_fmt(path)}")
+    except WriteBackError:
+        raise
+    except Exception as exc:  # KeyError, IndexError, AttributeError, pydantic errors
+        raise WriteBackError(f"cannot write back: {type(exc).__name__}") from exc
+
+
+def _bucket(data: dict[str, Any]) -> dict[str, Any]:
+    for key in ("litellm_metadata", "metadata"):
+        if isinstance(data.get(key), dict):
+            bucket: dict[str, Any] = data[key]
+            return bucket
+    bucket = data["metadata"] = {}
+    return bucket
+
+
+def remember(data: dict[str, Any], mark: _Mark) -> None:
+    """Keep the request's call type and taint in its metadata for the answer check."""
+    _bucket(data)[TAINT_KEY] = mark
+
+
+def _mark(data: Mapping[str, Any]) -> _Mark | None:
+    for key in ("litellm_metadata", "metadata"):
+        bucket = data.get(key)
+        mark = bucket.get(TAINT_KEY) if isinstance(bucket, dict) else None
+        if isinstance(mark, _Mark):
+            return mark
+    return None
+
+
+# ---------------------------------------------------------------------------- streams
+class _Bad(Exception):
+    """A stream that cannot be read as a whole answer: blocked."""
+
+
+class _Media(str):
+    """A stream event string that is media (image or audio bytes), not text."""
+
+    __slots__ = ()
+
+
+def _echoed(response: Any, request: Mapping[str, Any]) -> list[str]:
+    """Responses keys that echo the request's own value unchanged: not model output. Any other
+    value under them (a hostile upstream may put text there) is output-checked."""
+    if not isinstance(response, dict):
+        return []
+    return [k for k in _ECHO if k in response and response[k] == request.get(k)]
+
+
+def assemble(
+    views: Sequence[Any], request: Mapping[str, Any] | None = None
+) -> tuple[dict[str, Any], list[str], list[_Call]]:
+    """One answer from buffered stream items (plain dicts, or bytes for SSE), plus every string
+    of every item (delta text joined across items, as a client joins it) and the tool calls a
+    client could also see outside that answer. ``request``: its settings echoed back unchanged
+    in Responses events are not output."""
+    raw = [v for v in views if isinstance(v, bytes)]
+    items = [v for v in views if not isinstance(v, bytes)]
+    if raw and not items:  # SSE bytes, possibly torn anywhere: parsed only once joined
+        return _anthropic(_sse_events(b"".join(raw)))
+    if not all(_comment_only(v) for v in raw) or not all(isinstance(v, dict) for v in items):
+        raise _Bad("unrecognised stream items")  # keepalive comments are the only bytes allowed
+    if not items:
+        return {}, [], []
+    kind = items[0].get("type")
+    if all(isinstance(v.get("type"), str) and v["type"].startswith("response.") for v in items):
+        return _responses(items, request or {})
+    if isinstance(kind, str) and all(v.get("type") in _ANTHROPIC_EVENTS for v in items):
+        return _anthropic(items)
+    if all(isinstance(v.get("choices"), list) for v in items):
+        answer: dict[str, Any] = {}
+        joined: dict[tuple[Any, ...], str] = {}  # a client reading choices[0] joins every index
+        for v in items:
+            _merge(answer, v)
+            # Every chunk field is a delta: the SDK concatenates strings across chunks.
+            rest = {k: x for k, x in v.items() if k != "choices"}
+            _join(joined, rest, (), at=("chunk",), part=())
+            for choice in v["choices"]:
+                skip = [c.arg_path for c in tool_calls(choice) if c.arg_path]
+                _join(joined, choice, skip, at=("choice",), part=())
+        return answer, list(joined.values()), []
+    raise _Bad("unrecognised stream items")
+
+
+def _join(
+    groups: dict[tuple[Any, ...], str],
+    node: Any,
+    skip: Any,
+    *,
+    at: tuple[Any, ...],
+    part: Path_ | None,
+    across: tuple[Any, ...] | None = None,
+) -> None:
+    """Every string of one stream item. Strings under ``part`` (the item's delta) are appended
+    to the text of the same field at ``at`` across items, and with ``across`` also to that
+    field's text across every ``at`` (a client joins parts and blocks); any other string is
+    its own text, and so are the item's dict keys. Media strings are kept as :class:`_Media`."""
+    names = "\n".join(dict.fromkeys(_keys(node, frozenset(skip))))
+    if names:
+        groups[("keys", len(groups))] = names
+    for s in strings(node, answer=True, skip=skip, every=True):
+        if s.kind == "media":
+            groups[("media", len(groups))] = _Media(s.text)
+            continue
+        if part is not None and s.path[: len(part)] == part:
+            keys: list[tuple[Any, ...]] = [("delta", *at, s.path)]
+            keys += [("across", *across, s.path)] if across is not None else []
+        else:
+            keys = [("own", len(groups))]  # unique: a later value may replace it for the client
+        for key in keys:
+            groups[key] = groups.get(key, "") + s.text
+
+
+# SSE comments a client may get: empty or a keepalive word. Any other comment text is refused.
+_KEEPALIVE = frozenset({"", "ping", "keepalive", "keep-alive"})
+
+
+def _keepalive(line: str) -> bool:
+    return line.startswith(":") and line[1:].strip() in _KEEPALIVE
+
+
+def _comment_only(raw: bytes) -> bool:
+    try:
+        lines = [ln for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+    except UnicodeDecodeError:
+        return False
+    return all(_keepalive(ln) for ln in lines)
+
+
+def _merge(acc: dict[str, Any], new: Mapping[str, Any]) -> None:
+    """Merge one chunk into the answer as the OpenAI SDK does: strings concatenate, lists of
+    indexed dicts merge per ``index``, ``type`` takes the last value, ``id``/``index`` the first."""
+    for k, v in new.items():
+        old = acc.get(k)
+        if v is None:
+            continue
+        if old is None and isinstance(v, dict | list):
+            # Built by merging, never copied whole: nested indexed lists are merged per entry
+            # as the SDK does, even within the first chunk.
+            acc[k] = {} if isinstance(v, dict) else []
+            _merge(acc, {k: v})
+        elif old is None:
+            acc[k] = v
+        elif (
+            k in ("id", "index", "type")
+            and not isinstance(old, dict | list)
+            and not isinstance(v, dict | list)
+        ):
+            # Scalars only: a structured value kept or replaced here would leave the check.
+            if k == "type":
+                acc[k] = v
+        elif isinstance(old, str) and isinstance(v, str):
+            acc[k] = old + v
+        elif isinstance(old, dict) and isinstance(v, dict):
+            _merge(old, v)
+        elif isinstance(old, list) and isinstance(v, list):
+            for part in v:
+                if not _indexed(part):
+                    old.append(json.loads(json.dumps(part)))
+                    continue
+                # The OpenAI SDK reads `index` as a list position (and choices too); other
+                # clients group by its value. Both agree only when it is the entry's position.
+                at = part["index"]
+                if type(at) is not int or not 0 <= at <= len(old):
+                    raise _Bad("stream list index is not a position")
+                if at == len(old):
+                    old.append({})
+                    _merge(old[-1], part)
+                elif isinstance(old[at], dict) and old[at].get("index") == at:
+                    _merge(old[at], part)
+                else:
+                    raise _Bad("stream list index is not a position")
+        elif isinstance(old, str | dict | list) or isinstance(v, str | dict | list):
+            # Replacing would drop the earlier value from the check, not from the client.
+            raise _Bad("stream field changes type")
+        else:
+            acc[k] = v
+
+
+def _indexed(part: Any) -> bool:
+    return isinstance(part, dict) and "index" in part
+
+
+def _sse_events(raw: bytes) -> list[dict[str, Any]]:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _Bad("stream is not UTF-8") from exc
+    events = []
+    for frame in text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n"):
+        data: list[str] = []
+        name = None
+        for line in frame.split("\n"):
+            if not line or _keepalive(line):
+                continue
+            # As the SSE spec (and the SDK's decoder): a line without a colon is a field with
+            # an empty value, so a bare "event" line clears the frame's event name.
+            field, colon, value = line.partition(":")
+            value = value.removeprefix(" ") if colon else ""
+            if field == "data":
+                data.append(value)
+            elif field == "event":
+                if name is not None:  # the client keeps the last name: one per frame only
+                    raise _Bad("SSE frame with more than one event line")
+                name = value
+            else:  # a comment with text, or another field: replayed raw, never parsed here
+                raise _Bad("unrecognised SSE line")
+        if not data:
+            if name:  # an event-only frame: its name reaches the client unchecked
+                raise _Bad("SSE event without data")
+            continue  # keepalive comments
+        try:
+            event = json.loads("\n".join(data))
+        except (ValueError, RecursionError) as exc:
+            raise _Bad("unreadable stream event") from exc
+        if not isinstance(event, dict):
+            raise _Bad("unreadable stream event")
+        # The Anthropic SDK reads a frame by its event name and skips one without (or a ping):
+        # any other frame is not the event checked here.
+        if name is None or name != event.get("type"):
+            raise _Bad("stream event name does not match its data")
+        events.append(event)
+    return events
+
+
+def _anthropic(
+    events: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], list[str], list[_Call]]:
+    message: dict[str, Any] = {}
+    blocks: dict[int, dict[str, Any]] = {}
+    started = False
+    joined: dict[tuple[Any, ...], str] = {}
+    jsons: dict[int, str] = {}  # partial_json per block: never a key a block could hold
+    extra: list[_Call] = []
+    try:
+        for ev in events:
+            kind = ev.get("type")
+            # Events the message is not built from may hold nothing beyond their known fields.
+            if kind in _BARE_EVENTS and not _BARE_EVENTS[kind].issuperset(ev):
+                raise _Bad(f"unexpected field in {kind} event")
+            # Tool-call input is checked as the call's arguments, not as text: only for calls
+            # the final message keeps (its content blocks), where they are authorized. A call
+            # anywhere else in a folded part may be replaced by a later event: authorized here,
+            # and its input text-checked.
+            folded = _FOLDED.get(str(kind), "")
+            part = ev.get(folded) if folded else None
+            calls = tool_calls(part, (folded,)) if part else []
+            kept = ("content_block",) if kind == "content_block_start" else ("message", "content")
+            skip = [c.arg_path for c in calls if c.arg_path and c.path[: len(kept)] == kept]
+            extra += [c._replace(arg_path=None) for c in calls if c.path[: len(kept)] != kept]
+            skip += [("delta", "partial_json")] if kind == "content_block_delta" else []
+            delta = ("delta",) if kind == "content_block_delta" else None
+            _join(joined, ev, skip, at=(ev.get("index"),), part=delta, across=())
+            # A repeated start would drop earlier blocks from the check, not from the replay.
+            if kind == "message_start":
+                if started:
+                    raise _Bad("repeated message_start")
+                started = True
+                message = dict(ev["message"])
+                blocks = dict(enumerate(json.loads(json.dumps(message.get("content") or []))))
+            elif kind == "content_block_start":
+                # The SDK appends blocks in arrival order and applies deltas by position.
+                if int(ev["index"]) != len(blocks):
+                    raise _Bad("content_block_start out of order")
+                blocks[len(blocks)] = dict(ev["content_block"])
+            elif kind == "content_block_delta":
+                at = int(ev["index"])
+                jsons[at] = jsons.get(at, "") + _block_delta(blocks[at], ev["delta"])
+            elif kind == "message_delta":
+                message.update(ev.get("delta") or {})
+                if isinstance(ev.get("usage"), dict):
+                    message["usage"] = ev["usage"]
+            elif kind == "error":  # the SDK raises it, message and all
+                raise _Bad("error event in stream")
+            elif kind not in _ANTHROPIC_EVENTS:
+                raise _Bad("unknown stream event type")  # never echoed: upstream-chosen text
+        for at, raw in jsons.items():
+            if raw and blocks[at].get("input"):
+                # The client got the start input as sent; only the delta input is checked.
+                raise _Bad("tool_use start input replaced by input deltas")
+            if raw:  # as the SDK: no JSON keeps the start input
+                blocks[at]["input"] = json.loads(raw, object_pairs_hook=_unique_keys)
+    except _Bad:
+        raise
+    except Exception as exc:  # KeyError, TypeError, ValueError: malformed events
+        raise _Bad("malformed stream event") from exc
+    message["content"] = [blocks[i] for i in sorted(blocks)]
+    return message, list(joined.values()), extra
+
+
+# The one field each delta type carries, as the SDK applies it: any other shape is refused.
+_DELTAS = {
+    "text_delta": "text",
+    "input_json_delta": "partial_json",
+    "thinking_delta": "thinking",
+    "signature_delta": "signature",
+    "citations_delta": "citation",
+}
+
+
+def _block_delta(block: dict[str, Any], delta: Mapping[str, Any]) -> str:
+    """Apply one delta to its block; returns its partial JSON ("" for other types)."""
+    field = _DELTAS.get(str(delta.get("type")))
+    if field is None or set(delta) != {"type", field}:
+        raise _Bad("unrecognised content_block_delta")
+    value = delta[field]
+    if field == "citation" and isinstance(value, dict):
+        block.setdefault("citations", []).append(value)
+    elif field == "partial_json" and isinstance(value, str):
+        return value
+    elif field != "citation" and isinstance(value, str):
+        old = block.get(field)
+        block[field] = (old if isinstance(old, str) else "") + value
+    else:
+        raise _Bad("unrecognised content_block_delta")
+    return ""
+
+
+def _responses(
+    events: Sequence[dict[str, Any]], request: Mapping[str, Any]
+) -> tuple[dict[str, Any], list[str], list[_Call]]:
+    terminal = next((e for e in reversed(events) if e["type"] in _TERMINAL), None)
+    if terminal is None or not isinstance(terminal.get("response"), dict):
+        raise _Bad("stream ended without a final response event")
+    answer: dict[str, Any] = terminal["response"]
+    # The OpenAI SDK reads a content event by its output_index alone and LiteLLM's polling
+    # state by its item_id: refuse an event where the two name different items.
+    by_index: dict[Any, Any] = {}
+    by_id: dict[Any, Any] = {}
+    done: dict[Any, Any] = {}
+    # The SDK seeds its output items, by position, from response.created's output.
+    created = next((e for e in events if e["type"] == "response.created"), None)
+    seeded = created.get("response") if created is not None else None
+    seeded = seeded.get("output") if isinstance(seeded, dict) else None
+    for i, item in enumerate(seeded if isinstance(seeded, list) else []):
+        item_id = item.get("id") if isinstance(item, dict) else None
+        by_index[i] = item_id
+        if isinstance(item_id, str):
+            by_id.setdefault(item_id, i)
+    for ev in events:
+        if "output_index" not in ev:
+            continue
+        index = ev["output_index"]
+        item = ev.get("item")
+        item_id = item.get("id") if isinstance(item, dict) else ev.get("item_id")
+        if type(index) is not int or not isinstance(item_id, str | None):
+            raise _Bad("malformed output_index or item_id")
+        if ev["type"] == "response.output_item.added":
+            by_index.setdefault(index, item_id)
+            by_id.setdefault(item_id, index)
+        if by_index.get(index, item_id) != item_id or by_id.get(item_id, index) != index:
+            raise _Bad("stream event does not match the item at its output_index")
+        if ev["type"] == "response.output_item.done":
+            done[index] = item
+    if answer.get("output") is None:
+        # As the SDK: a final response without output is rebuilt from the finished items.
+        answer = {**answer, "output": [done[i] for i in sorted(done)]}
+    elif not isinstance(answer.get("output"), list):
+        raise _Bad("final response output is not a list")
+    final = {c.id: c for c in tool_calls(answer) if c.id}
+    # Argument streams: what a client reading deltas (or the .done event) gets as arguments.
+    versions: dict[Any, list[str]] = {}
+    deltas: dict[Any, str] = {}
+    for ev in events:
+        if "arguments" in ev["type"] or "tool_call_input" in ev["type"]:
+            if any(k in ev and not isinstance(ev[k], str) for k in ("delta", "arguments", "input")):
+                raise _Bad("streamed tool-call arguments are not a string")
+            if isinstance(ev.get("delta"), str):
+                deltas[ev.get("item_id")] = deltas.get(ev.get("item_id"), "") + ev["delta"]
+            for key in ("arguments", "input"):
+                if isinstance(ev.get(key), str):
+                    versions.setdefault(ev.get("item_id"), []).append(ev[key])
+    for item_id, text in deltas.items():
+        versions.setdefault(item_id, []).append(text)
+    for item_id, seen in versions.items():
+        call = final.get(item_id)
+        if call is None or any(v != call.arguments for v in seen):
+            raise _Bad("streamed tool-call arguments differ from the final response")
+    groups: dict[tuple[Any, ...], str] = {}
+    extra: list[_Call] = []
+    for ev in events:
+        kind = ev["type"]
+        if ev is terminal:
+            # Its response is the answer, checked as such; the rest of the replayed envelope here.
+            envelope = {k: v for k, v in ev.items() if k != "response"}
+            _join(groups, envelope, [], at=(kind,), part=None)
+            continue
+        calls = tool_calls(ev)
+        for call in calls:
+            known = final.get(call.id or "")  # a call that differs from it is checked as is
+            if (
+                known is None
+                or known.name != call.name
+                or call.arguments not in ("", None, known.arguments)
+            ):
+                extra.append(call)
+        skip = [*(c.arg_path for c in calls if c.arg_path)]
+        skip += [("response", k) for k in _echoed(ev.get("response"), request)]
+        if "arguments" in kind or "tool_call_input" in kind:  # matched the final call above
+            skip += [("delta",), ("arguments",), ("input",)]
+        where = (kind, ev.get("item_id"), ev.get("output_index"), ev.get("content_index"))
+        delta = ("delta",) if kind.endswith(".delta") else None
+        _join(groups, ev, skip, at=where, part=delta, across=(kind,))
+    return answer, list(groups.values()), extra
+
+
+# ---------------------------------------------------------------------------- final body
+class _Stop(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclasses.dataclass
+class _Walk:
+    """Everything in a provider-bound body the final check reads, collected in one pass:
+    dicts and lists (structure), strings with their paths, dict keys and numbers (``fixed``),
+    and base64 media. A string holding JSON is walked again, decoded (provider mappers
+    json.loads tool arguments), as text only."""
+
+    deadline: float
+    dicts: list[tuple[Path_, Mapping[str, Any]]] = dataclasses.field(default_factory=list)
+    lists: list[tuple[Path_, list[Any]]] = dataclasses.field(default_factory=list)
+    texts: list[tuple[Path_, str, int]] = dataclasses.field(default_factory=list)  # with depth
+    fixed: list[str] = dataclasses.field(default_factory=list)
+    media: list[Path_] = dataclasses.field(default_factory=list)
+    size: int = 0
+
+    def tick(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise _Stop("timeout")
+
+    def walk(self, node: Any, path: Path_, depth: int, key: Any = None) -> None:
+        """``depth``: how many JSON strings deep (0: the body itself). ``key``: the dict key
+        that holds ``node`` (or the list it is in)."""
+        if isinstance(node, Mapping):
+            self.tick()
+            if depth == 0:
+                self.dicts.append((path, node))
+            for k, v in node.items():
+                self.fixed.append(str(k))
+                if depth == 0 and _call_args(node, key, k):
+                    # Decoded by the mapper (json.loads): text only, as while a JSON string.
+                    self.walk(v, (*path, k), depth + 1, k)
+                else:  # redacted_thinking data is opaque model state, not media (as strings())
+                    opaque = node.get("type") == "redacted_thinking"
+                    self.walk(v, (*path, k), depth, None if opaque else k)
+        elif isinstance(node, list):
+            self.tick()
+            if depth == 0:
+                self.lists.append((path, node))
+            for i, v in enumerate(node):
+                self.walk(v, (*path, i), depth, key)
+        elif isinstance(node, str):
+            if depth == 0 and _media(key, node):
+                self.media.append(path)
+                return
+            self.size += len(node)
+            if self.size > FINAL_MAX_CHARS:
+                raise _Stop("size_limit")
+            self.texts.append((path, node, depth))
+            if depth < _JSON_DEPTH and node.lstrip()[:1] in ("{", "["):
+                try:
+                    inner = json.loads(node)
+                except (ValueError, RecursionError):
+                    return
+                self.walk(inner, (*path, "(json)"), depth + 1)
+        elif isinstance(node, int | float) and not isinstance(node, bool):
+            self.fixed.append(json.dumps(node))
+
+
+# Keys provider bodies keep media bytes under (OpenAI, Anthropic, Gemini; Bedrock; Ollama).
+_MEDIA_KEYS = _MEDIA | {"bytes", "images"}
+_CALL_BLOCKS = frozenset({"tool_use", "server_tool_use", "mcp_tool_use"})
+# Client tool types LiteLLM's mappers rename (web_search_preview to web_search_options, then the
+# provider's web search tool; mcp to mcp_servers): the name the request hook allowed still counts.
+_RENAMED = {"web_search": ("web_search_preview",), "mcp_servers": ("mcp",)}
+
+
+def _call_args(node: Mapping[str, Any], key: Any, k: Any) -> bool:
+    """``node[k]`` is a tool call's arguments or result a mapper decoded into an object
+    (Anthropic tool_use ``input``, Bedrock toolUse ``input``, Gemini function_call ``args`` and
+    function_response ``response``, Ollama tool_calls ``function.arguments``): data the model
+    or a tool wrote, never a file or media the provider resolves."""
+    if k == "input":
+        return node.get("type") in _CALL_BLOCKS or key == "toolUse"
+    if k == "arguments":  # still a JSON string everywhere else: read as one
+        return key == "function" and isinstance(node[k], Mapping)
+    if k == "response":  # Gemini reads a part only from its sibling "parts" (or a $ref string)
+        return key in ("functionResponse", "function_response")
+    return k == "args" and key in ("functionCall", "function_call")
+
+
+def _media(key: Any, value: str) -> bool:
+    """Inline media: a data URI, or a long base64 run under a media key (shorter: scanned)."""
+    return bool(_DATA_URI.match(value)) or (
+        key in _MEDIA_KEYS and len(value) >= 64 and bool(_BASE64.fullmatch(value))
+    )
+
+
+def _tool_entry(path: Path_) -> bool:
+    """A tool definition: an item of a ``tools`` list outside the conversation."""
+    return (
+        len(path) > 1
+        and path[-2] == "tools"
+        and isinstance(path[-1], int)
+        and not {"messages", "contents", "input"} & set(path)
+    )
+
+
+def _hosted(tool: Mapping[str, Any]) -> tuple[str, ...]:
+    """The policy names that allow a provider-run tool, () for a function: its type (as the
+    request hook names a native tool) or that type undated (Anthropic server tools); a Gemini
+    or Bedrock built-in by its key, its snake_case, or the name of the option it comes from."""
+    kind = tool.get("type")
+    if isinstance(kind, str) and kind not in ("function", "custom"):
+        return kind, _DATED.sub("", kind)
+    for key in tool:
+        if key in _FOREIGN and key not in ("toolSpec", "cachePoint"):
+            snake = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", key).lower()
+            if key == "systemTool" and tool[key] == {"name": "nova_grounding"}:
+                return key, snake, "web_search"  # Bedrock's mapping of web_search_options (Nova)
+            return key, snake, _HOSTED_KEYS.get(key, snake)
+    return ()
+
+
+def _file_ref(node: Mapping[str, Any]) -> bool:
+    """A provider-side file the check cannot read (OpenAI and Anthropic file ids, Anthropic
+    container uploads, Gemini file data: one with a file URI, not a schema property so named)."""
+    gemini = (node.get(k) for k in ("fileData", "file_data"))
+    return (
+        isinstance(node.get("file_id"), str)
+        or node.get("type") == "container_upload"
+        or any(isinstance(v, Mapping) and {"fileUri", "file_uri"} & v.keys() for v in gemini)
+    )
+
+
+def _still_flagged(
+    scanner: InjectionScanner,
+    text: str,
+    depth: int,
+    signals: Sequence[str],
+    screened: Collection[str],
+    w: _Walk,
+) -> bool:
+    """Whether ``text`` (with ``signals``, flagged whole) stays flagged once the request hook's
+    weak strings in it (``screened``: screened alone, signals too weak to flag) are screened
+    apart, as the request hook did and as providers that keep them apart are: a mapper that
+    joins them (text parts, a system prompt merged into the first turn, tool definitions
+    written into the prompt) adds no refusal. Everything else in ``text`` (the mapper's or the
+    operator's text, never screened alone) and any signal only the join makes counts with each
+    of them, so it refuses as before."""
+    spans: list[tuple[int, int]] = []
+    # As written, JSON-escaped, or as Python writes it in a dict's str() (Ollama's tool prompt).
+    forms = {f for t in screened for f in (t, json.dumps(t)[1:-1], repr(t)[1:-1])}
+    for form in sorted(forms, key=len, reverse=True):
+        at = text.find(form)
+        while at >= 0:
+            w.tick()
+            end = at + len(form)
+            free = all(end <= lo or hi <= at for lo, hi in spans)
+            if free:
+                spans.append((at, end))
+            at = text.find(form, end if free else at + 1)
+    if len(spans) < 2:
+        return True
+
+    def found(lo: int, hi: int) -> set[str]:
+        piece = text[lo:hi]  # off the text's start: no start-anchored signal (see _final)
+        return set(scanner.scan(piece if lo == 0 and not depth else f" {piece}").signals)
+
+    cuts = sorted({0, len(text), *(x for span in spans for x in span)})
+    own = [found(lo, hi) for lo, hi in spans]
+    rest = [found(lo, hi) for lo, hi in itertools.pairwise(cuts) if (lo, hi) not in spans]
+    shared = set().union(*rest) | (set(signals) - set().union(*own))
+    weight = {s.name: s.weight for s in scanner.signals}
+    return any(
+        min(sum(weight.get(n, 1.0) for n in sig | shared), 1.0) >= scanner.threshold for sig in own
+    )
+
+
+# ---------------------------------------------------------------------------- the checks
+@dataclass
+class _Ctx:
+    log: AuditLogger
+    mw: AgentMiddleware
+    guard: ToolGuard
+    session: Session
+    policy_name: str
+
+
+class Checker:
+    """Request and answer checks on plain data. Raises :class:`Blocked` in enforce mode;
+    monitor mode audits what enforce would have done and changes nothing."""
+
+    def __init__(self, config: PluginConfig, scanner: InjectionScanner | None = None) -> None:
+        self.config = config
+        self.scanner = scanner or InjectionScanner()  # stateless: one for all calls
+
+    @property
+    def enforce(self) -> bool:
+        return self.config.mode == "enforce"
+
+    def _logger(self, data: Mapping[str, Any], who: Mapping[str, Any]) -> AuditLogger:
+        dlp = self.config.dlp
+        actor = who.get("actor") or "anonymous"
+        # The client may set LiteLLM's call id (x-litellm-call-id): bound to the key, so one
+        # key cannot file its records under another key's call.
+        call_id = _text(data.get("litellm_call_id"))
+        owner = who.get("key_hash") or actor
+        session = _sha256(f"{owner}\0{call_id}")[:32] if call_id else uuid.uuid4().hex
+        log = self.config.audit.bind(
+            actor=actor, session_id=session, email_key=dlp.fingerprint_key, detectors=dlp.detectors
+        )
+        if CANCEL.get() is not None:
+            log.sink = _LiveSink(log.sink)
+        return log
+
+    def _ctx(self, data: Mapping[str, Any], who: Mapping[str, Any]) -> _Ctx:
+        """Per-call state. Team policy by the authenticated key's team, never a client field."""
+        log = self._logger(data, who)
+        cfg = self.config
+        policy, name = self._policy(who)
+        guard = ToolGuard(policy, audit=log, dlp=cfg.dlp)
+        mw = AgentMiddleware(
+            guard=guard,
+            output_guard=cfg.output_guard,
+            scanner=self.scanner,
+            audit=log,
+            block_on_injection=cfg.block_on_injection,
+            spotlight_untrusted=False,
+        )
+        return _Ctx(log, mw, guard, Session(id=log.session_id), name)
+
+    def _policy(self, who: Mapping[str, Any]) -> tuple[Policy, str]:
+        team = who.get("team")
+        if team is not None and team in self.config.team_policies:
+            return self.config.team_policies[team], f"team:{team}"
+        return self.config.policy, "default"
+
+    def _block(self, c: _Ctx, code: str, message: str, status: int = 400, **data: Any) -> None:
+        c.log.log("litellm_input_blocked", code=code, enforced=self.enforce, **data)
+        if self.enforce:
+            raise Blocked(code, message, status=status)
+
+    # ------------------------------------------------------------------ request
+    def check_request(
+        self, data: dict[str, Any], call_type: str, who: Mapping[str, Any]
+    ) -> tuple[list[Edit], _Mark]:
+        """Check the client request. Returns the edits to apply (none in monitor mode) and the
+        mark to :func:`remember`. Reads ``data``, never changes it (it notes :data:`SCREENED`
+        on the call's LiteLLM logging object)."""
+        c = self._ctx(data, who)
+        c.log.log(
+            "litellm_request",
+            litellm_call_id=_text(data.get("litellm_call_id")),
+            team=who.get("team"),
+            key_hash=who.get("key_hash"),
+            end_user=who.get("end_user"),
+            role=who.get("role"),
+            model=_text(data.get("model")),
+            call_type=call_type,
+            policy=c.policy_name,
+            mode=self.config.mode,
+        )
+        if call_type not in COVERED:
+            if call_type in self.config.unguarded:
+                c.log.log("litellm_unguarded", call_type=call_type)
+            else:
+                msg = "this endpoint is not covered by the agentsec guardrail"
+                self._block(c, "unsupported_route", msg, status=403, call_type=call_type)
+            return [], _Mark((call_type,))
+        edits: list[Edit] = []
+        self._params(c, data)
+        sent = self._tools(c, data, edits)
+        body = {
+            k: v
+            for k, v in data.items()
+            if (k not in _CONTROL or (k == "metadata" and call_type in _CLIENT_METADATA))
+            and k not in _TOOL_KEYS
+        }
+        found = strings(body, answer=False)
+        if call_type in _EMBEDDINGS:
+            found = [_embedded(s) for s in found]
+        texts = [s for s in found if s.kind == "text"]
+        # Strings the walk leaves out (signatures, encrypted content, token copies) still go
+        # upstream, and LiteLLM's bridges may turn them into prompt text: screened, and not
+        # rewritable in place.
+        seen = {s.path for s in found}
+        texts += [
+            _Str("fixed", s.path, s.text, None)
+            for s in strings(body, answer=False, every=True)
+            if s.path not in seen and s.path[-1] not in _STRUCTURAL
+        ]
+        # Control keys a provider still gets (see _CONTROL): headers and ids, the client's model
+        # string (a wildcard route sends it), metadata.user_id (LiteLLM's Anthropic mapper) and
+        # the client's metadata the proxy keeps as requester_metadata (Vertex labels).
+        owned = ("litellm_metadata",) if call_type in _CLIENT_METADATA else _BUCKETS
+        sent_ctl: dict[str, Any] = {k: data[k] for k in (*_SENT, "model") if k in data}
+        for k in owned:
+            if isinstance(b := data.get(k), dict):
+                req = b.get("requester_metadata")
+                sent_ctl[k] = {
+                    "user_id": b.get("user_id"),
+                    # Its headers are the proxy's own logging copy; labels take strings only.
+                    "req": {x: v for x, v in req.items() if x != "headers"}
+                    if isinstance(req, dict)
+                    else None,
+                }
+        forwarded = [
+            s.text for s in strings(sent_ctl, answer=False, every=True) if not _credential(s.path)
+        ]
+        texts += [
+            _Str("fixed", ("(forwarded keys)",), t, None)
+            for t in dict.fromkeys([*forwarded, *_fixed(sent_ctl)])
+            if t
+        ]
+        fixed = "\n".join(dict.fromkeys(s for s in _fixed(body) if s))
+        if fixed:
+            texts.append(_Str("fixed", ("(keys and ids)",), fixed, None))
+        # Tool settings that go upstream: every string whatever its key (in a JSON Schema
+        # `signature` or `logprobs` is an ordinary keyword), screened and DLP-checked. They are
+        # not rewritten in place, so a DLP redact or block there refuses.
+        settings = [s.text for s in strings(sent, answer=False, every=True)] + list(_fixed(sent))
+        texts += [
+            _Str("fixed", ("(tool settings)",), t, None) for t in dict.fromkeys(settings) if t
+        ]
+        if call_type not in _EMBEDDINGS:
+            # Embeddings are not acted on, and documents that quote an injection would fail.
+            views = [
+                _Str("fixed", (*s.path, "(decoded)"), d, None)
+                for s in texts
+                if (d := _decoded(s.text))
+            ]
+            weak = self._screen(c, [*texts, *views])
+            # For the final-body gate, on the in-process object LiteLLM sends this call with.
+            call = data.get("litellm_logging_obj")
+            if weak and call is not None:
+                setattr(call, SCREENED, (*getattr(call, SCREENED, ()), *weak))
+        self._attachments(c, found)
+        rules = c.guard.policy.tools
+        if (
+            any(s.kind == "file" for s in found)
+            and any(sent.get(k) is not None for k in ("tools", *_HOSTED))
+            and not ("code_execution" in rules and rules["code_execution"].allow)
+        ):
+            # LiteLLM's Anthropic mapper sends a non-URL file_id as a container_upload block,
+            # then adds the hosted code_execution tool to a request that has another tool.
+            msg = "a file reference with tools adds code_execution, which the policy must allow"
+            self._block(c, "tool_definition", msg, tools=["code_execution"])
+        # A lone message's token list goes upstream as the prompt (text-completion bridge).
+        contents = [
+            m.get("content")
+            for k in ("messages", "input")
+            if isinstance(data.get(k), list)
+            for m in data[k]
+            if isinstance(m, dict)
+        ]
+        if any(_token_ids(v) for v in (data.get("input"), data.get("prompt"), *contents)):
+            self._token_input(c, call_type)
+        self._outbound(c, texts, edits, body)
+        return (edits if self.enforce else []), _Mark((call_type, *_taint(data)))
+
+    def _screen(self, c: _Ctx, texts: Sequence[_Str]) -> list[str]:
+        """Injection scan of every string, audited as one record per request (not per string,
+        which let a request of many short strings write many times its size to the log).
+        Returns the strings with signals too weak to flag (for the final-body gate)."""
+        flagged: list[dict[str, Any]] = []
+        reasons: list[str] = []
+        cut = []
+        weak: list[str] = []
+        for s in texts:
+            _live()
+            where = _fmt(s.path)
+            scan = self.scanner.scan(s.text)
+            if scan.signals and not scan.flagged and not scan.truncated:
+                weak.append(s.text)
+            if scan.truncated:  # only a prefix was screened
+                cut.append(where)
+            if scan.signals or scan.truncated:
+                flagged.append(
+                    {"source": where, "score": round(scan.score, 2), "signals": scan.signals}
+                )
+            if scan.flagged and self.config.block_on_injection:
+                reasons.append(f"{where}: injection signals: {', '.join(scan.signals)}")
+        # Forwarded headers and ids are not prompt text, and their names (by which the audit
+        # logger redacts credentials) are gone once joined: kept out of the record.
+        prompt = [s.text for s in texts if s.path != ("(forwarded keys)",)]
+        c.log.log(_ev.PROMPT, source="request", strings=len(texts), text=_audit_text(c, prompt))
+        if flagged:
+            c.log.log(
+                _ev.INJECTION_SIGNAL,
+                flagged=len(flagged),
+                sources=flagged[:_MAX_LISTED],
+                truncated=len(cut),
+                blocked=bool(reasons),
+            )
+        if cut and self.config.block_on_injection:
+            reasons += [f"{where}: scan_limit" for where in cut]
+        elif cut:
+            c.log.log("litellm_input_unscanned", paths=cut[:_MAX_LISTED], reasons=["scan_limit"])
+        if reasons:
+            more = [f"(+{len(reasons) - _MAX_LISTED} more)"] if len(reasons) > _MAX_LISTED else []
+            reasons = reasons[:_MAX_LISTED] + more
+            self._block(c, "injection", "request blocked by input policy", reasons=reasons)
+        return weak
+
+    def _token_input(self, c: _Ctx, call_type: str) -> None:
+        reasons = ["token_ids"]
+        if self.config.dlp.strictest("upstream") != "monitor":
+            self._block(c, "dlp_input", "token-ID input cannot be scanned", reasons=reasons)
+        elif self.config.block_on_injection and call_type not in _EMBEDDINGS:
+            self._block(c, "injection", "token-ID input cannot be scanned", reasons=reasons)
+        else:
+            c.log.log("litellm_input_unscanned", reasons=reasons)
+
+    def _params(self, c: _Ctx, data: Mapping[str, Any]) -> None:
+        """Top-level keys: only those in :data:`_PARAMS`, and fallback lists that name models
+        only (LiteLLM's router merges a fallback entry's other keys into the fallback call)."""
+        unknown = [k for k in data if k not in _PARAMS]
+        if isinstance(data.get("prompt"), dict):  # a stored prompt may carry its own tools
+            unknown.append("prompt")
+        if unknown:  # the names are client-chosen: counted, never echoed
+            msg = "request parameter not supported by the agentsec guardrail"
+            self._block(c, "unsupported_param", msg, count=len(unknown))
+        override = data.get("router_settings_override")
+        lists = [data.get(k) for k in _FALLBACKS]
+        if isinstance(override, dict):
+            lists += [override.get(k) for k in _FALLBACKS]
+        elif override is not None:
+            lists.append(override)  # not a settings object: refused below
+        if not all(v is None or _names_models(v) for v in lists):
+            self._block(c, "unsupported_param", "fallbacks may only name models")
+
+    def _tools(self, c: _Ctx, data: Mapping[str, Any], edits: list[Edit]) -> dict[str, Any]:
+        """Tool policy. Returns the tool settings that go upstream (kept tools only)."""
+        rules = c.guard.policy.tools
+
+        def allowed(name: str) -> bool:
+            return name in rules and rules[name].allow
+
+        if data.get("functions") or data.get("function_call") not in (None, "none", "auto"):
+            self._block(c, "tool_definition", "legacy functions are not supported; use tools")
+        if data.get("extra_body") not in (None, {}):
+            # LiteLLM merges it into the provider body, where any key may add a hosted tool.
+            self._block(c, "tool_definition", "extra_body is not supported")
+        tools = data.get("tools") or []
+        if not isinstance(tools, list):
+            self._block(c, "tool_definition", "tools must be a list")
+            tools = []
+        if any(isinstance(t, dict) and "tools" in t for t in tools):
+            # Namespaces: their nested tools would reach the provider unchecked.
+            self._block(c, "tool_definition", "nested tool lists are not supported")
+        if _carries_tools(data.get("input")) or _carries_tools(data.get("messages")):
+            # Responses `additional_tools` / `tool_search_output` items load tools of their own.
+            self._block(c, "tool_definition", "input items that carry tools are not supported")
+        native = [t for t in tools if _tool_def(t)[1] is None]
+        refused = [_tool_def(t)[0] for t in native if not allowed(_tool_def(t)[0])]
+        # Gemini's mapper and the /v1/messages adapter declare a function by a native tool's
+        # `name`: it must be allowed as well.
+        refused += [
+            str(t["name"])
+            for t in native
+            if isinstance(t, dict) and "name" in t and not allowed(str(t["name"]))
+        ]
+        refused += [n for k, n in _HOSTED.items() if data.get(k) is not None and not allowed(n)]
+        if refused:
+            self._block(c, "tool_definition", "provider tool not in policy", tools=refused)
+        kept = [t for t in tools if allowed(_tool_def(t)[0]) and _tool_def(t)[0] not in refused]
+        removed = [
+            _tool_def(t)[0] for t in tools if t not in kept and _tool_def(t)[0] not in refused
+        ]
+        flagged = {f.tool for f in scan_tool_definitions([_scannable(t) for t in kept])}
+        if flagged:
+            c.log.log("litellm_tool_definition_flagged", tools=sorted(flagged))
+            removed += sorted(flagged)
+            kept = [t for t in kept if _tool_def(t)[0] not in flagged]
+        if removed:
+            c.log.log("litellm_tools_removed", tools=removed, enforced=self.enforce)
+        # A kept provider tool may be chosen by the name the client gave it.
+        offered = {_tool_def(t)[0] for t in kept}
+        offered |= {str(t.get("name")) for t in kept if isinstance(t, dict) and t.get("name")}
+        choice = data.get("tool_choice")
+        named: set[str] = set()
+        if isinstance(choice, dict):
+            fn = choice.get("function")
+            for one in (fn.get("name") if isinstance(fn, dict) else None, choice.get("name")):
+                if isinstance(one, str):
+                    named.add(one)
+            listed = choice.get("tools")
+            named |= {_tool_def(t)[0] for t in listed} if isinstance(listed, list) else set()
+            if not named and choice.get("type") not in _CHOICE_MODES:
+                named.add(str(choice.get("type")))  # a hosted tool, e.g. {"type": "web_search"}
+        must = choice in ("required", "any") or (
+            isinstance(choice, dict) and choice.get("type") in ("required", "any")
+        )
+        if (named - offered) or (must and not offered):
+            self._block(c, "tool_choice", "tool_choice names a tool that is not offered")
+        sent = {k: data[k] for k in _TOOL_KEYS if k in data and k != "tools"}
+        if kept:
+            sent["tools"] = kept
+        if not removed:
+            return sent
+        if kept:
+            edits.append(Edit(("tools",), None, kept))
+        else:  # an empty tools list is rejected by OpenAI
+            edits += [
+                Edit((k,), None, REMOVE) for k in ("tools", "tool_choice", "parallel_tool_calls")
+            ]
+            sent = {
+                k: v for k, v in sent.items() if k not in ("tool_choice", "parallel_tool_calls")
+            }
+        return sent
+
+    def _attachments(self, c: _Ctx, found: Sequence[_Str]) -> None:
+        def where(kind: str) -> list[str]:
+            return [_fmt(s.path) for s in found if s.kind == kind]
+
+        dlp_acts = self.config.dlp.strictest("upstream") != "monitor"
+        remote = where("remote")
+        if remote:
+            # The model provider would fetch it from its own network position (SSRF).
+            self._block(c, "attachment", "remote attachment URLs are not allowed", paths=remote)
+        files = where("file")
+        if files and dlp_acts:
+            self._block(c, "unscannable_file", "unscannable file reference", paths=files)
+        inline = where("inline") + where("media")
+        if inline and dlp_acts:
+            # Inline images, audio and files cannot be scanned: refused whenever DLP acts.
+            self._block(c, "attachment", "request blocked by outbound policy", paths=inline)
+        if (files or inline) and not dlp_acts:
+            c.log.log("litellm_input_unscanned", paths=files + inline)
+
+    def _outbound(
+        self, c: _Ctx, texts: Sequence[_Str], edits: list[Edit], body: Mapping[str, Any]
+    ) -> None:
+        """DLP on the ``upstream`` surface: every content string, redacted in place."""
+        dlp = self.config.dlp
+        hits: list[DlpMatch] = []
+        changes: list[Edit] = []
+        broken = False
+        # LiteLLM's mappers (DeepSeek, Mistral, Ollama, the text-completion bridge) join a
+        # content list's texts into one upstream string: checked joined, after per-part changes.
+        parts: dict[Path_, list[str]] = {}
+        red: dict[Path_, str] = {}
+        for s in texts:
+            _live()
+            r = dlp.scan(s.text, "upstream")
+            red[s.path] = r.text
+            hits += [dataclasses.replace(m, location=_fmt(s.path)) for m in r.matches]
+            if len(s.path) > 2 and s.path[-1] == "text" and isinstance(s.path[-2], int):
+                parts.setdefault(s.path[:-2], []).append(r.text)
+            if (d := _decoded(r.text)) is not None:
+                # What the redacted text still holds once a mapper decodes it: an escaped
+                # secret cannot be redacted in place.
+                late = [
+                    m for m in dlp.scan(d, "upstream").matches if m.action in ("redact", "block")
+                ]
+                at = _fmt((*s.path, "(decoded)"))
+                hits += [dataclasses.replace(m, location=at) for m in late]
+                broken |= bool(late)
+            if r.text != s.text:
+                changes.append(Edit(s.path, s.text, r.text))
+                # A redaction that breaks JSON arguments or a signed block cannot be delivered.
+                json_broken = (
+                    s.path[-1] == "arguments" and _json_ok(s.text) and not _json_ok(r.text)
+                )
+                broken |= (
+                    json_broken
+                    or s.kind == "fixed"  # dict keys and ids cannot be rewritten in place
+                    or (isinstance(s.holder, dict) and bool(s.holder.get("signature")))
+                )
+        for where, group in [*parts.items(), *_upstream_joins(body, red)]:
+            if len(group) > 1:
+                text = "".join(group)
+                joined = [
+                    m
+                    for lo, hi in _windows(group)
+                    for m in dlp.scan(text[lo:hi], "upstream").matches
+                    if m.action in ("redact", "block")
+                ]
+                at = _fmt((*where, "(joined)"))
+                hits += [dataclasses.replace(m, location=at) for m in joined]
+                broken |= bool(joined)  # a match across parts cannot be redacted in place
+        for m in hits[:MAX_MATCH_RECORDS]:
+            c.log.log("dlp_match", **m.audit())
+        acted = [m for m in hits if m.action in ("redact", "block")]
+        if not acted:
+            return
+        kinds = sorted({m.kind for m in acted})
+        if broken or any(m.action == "block" for m in acted):
+            self._block(c, "dlp_input", "request blocked by outbound policy", reasons=kinds)
+            return
+        c.log.log(
+            "litellm_outbound_redacted", count=len(acted), reasons=kinds, enforced=self.enforce
+        )
+        edits += changes
+
+    # ------------------------------------------------------------------ final body
+    def final_body_problem(
+        self,
+        body: Any,
+        who: Mapping[str, Any],
+        call_type: str | None = None,
+        *,
+        deadline: float | None = None,
+        screened: Collection[str] = (),
+    ) -> tuple[str, str] | None:
+        """Why the body LiteLLM is about to send to the provider (after its mappers) must not
+        go out, as ``(reason, audit path)``, or None. Allow or refuse only: the body cannot be
+        rewritten here, so a DLP redact refuses like a block. Writes no audit record (the gate
+        does, off the event loop). Bounded: ``timeout`` past ``deadline`` (default: now plus
+        agentsec_check_timeout_s), ``size_limit`` past :data:`FINAL_MAX_CHARS` of text.
+        ``screened``: the request hook's :data:`SCREENED` strings for this call."""
+        if call_type is not None and call_type in self.config.unguarded:
+            return None  # an operator-exempted call type, unchecked by the request hook too
+        if not isinstance(body, Mapping):
+            return "unreadable", ""
+        end = time.monotonic() + self.config.timeout_s if deadline is None else deadline
+        try:
+            return self._final(body, who, call_type, _Walk(end), screened)
+        except _Stop as stop:
+            return stop.reason, ""
+
+    def _final(
+        self,
+        body: Mapping[str, Any],
+        who: Mapping[str, Any],
+        call_type: str | None,
+        w: _Walk,
+        screened: Collection[str],
+    ) -> tuple[str, str] | None:
+        rules = self._policy(who)[0].tools
+        dlp = self.config.dlp
+        dlp_acts = dlp.strictest("upstream") != "monitor"
+        w.walk(body, (), 0)
+        for path, node in w.dicts:
+            hosted = [_hosted(node)] if _tool_entry(path) else []
+            hosted += [("mcp_servers",)] if not path and node.get("mcp_servers") else []
+            for names in hosted:
+                names = (*names, *(a for n in names for a in _RENAMED.get(n, ())))
+                if names and not any(n in rules and rules[n].allow for n in names):
+                    return "hosted_tool", _fmt(path)
+            if dlp_acts and _file_ref(node):  # as the request hook's unscannable_file
+                return "file_reference", _fmt(path)
+        if dlp_acts and w.media:  # as the request hook's attachment rule
+            return "media", _fmt(w.media[0])
+        screen = self.config.block_on_injection and call_type not in _EMBEDDINGS
+        # Every key and number in one text, in windows: their total size alone refuses nothing.
+        keys = [f"{k}\n" for k in dict.fromkeys(w.fixed)]
+        joined = "".join(keys)
+        ids = [(("(keys and ids)",), joined[lo:hi], 0) for lo, hi in _windows(keys)]
+        for path, text, depth in [*w.texts, *(ids if keys else ())]:
+            w.tick()
+            if any(m.action in ("redact", "block") for m in dlp.scan(text, "upstream").matches):
+                return "dlp", _fmt(path)
+            if screen and text:
+                if len(text) > self.scanner.max_scan_chars:
+                    return "injection", _fmt(path)
+                # A decoded JSON value never starts the text the model reads (its JSON does), so
+                # a start-anchored signal (a "## System ..." heading) cannot apply to it.
+                scan = self.scanner.scan(f" {text}" if depth else text)
+                if scan.flagged and _still_flagged(
+                    self.scanner, text, depth, scan.signals, screened, w
+                ):
+                    return "injection", _fmt(path)
+        # Text runs a provider or the model reads as one: content parts, and LiteLLM's joins.
+        groups = [*_upstream_joins(body, {})]
+        for path, items in w.lists:
+            parts = [x.get("text") for x in items if isinstance(x, Mapping)]
+            groups.append((path, [p for p in parts if isinstance(p, str)]))
+        for where, group in groups:
+            if len(group) < 2:
+                continue
+            text = "".join(group)
+            for lo, hi in _windows(group):
+                w.tick()
+                found = dlp.scan(text[lo:hi], "upstream").matches
+                if any(m.action in ("redact", "block") for m in found):
+                    return "dlp", _fmt((*where, "(joined)"))
+        return None
+
+    # ------------------------------------------------------------------ answer
+    def check_answer(
+        self,
+        view: Any,
+        data: Mapping[str, Any],
+        who: Mapping[str, Any],
+        *,
+        streamed: bool = False,
+        extra_strings: Sequence[str] = (),
+        extra_calls: Sequence[_Call] = (),
+        headers: Mapping[str, Any] | None = None,
+    ) -> list[Edit]:
+        """Check a plain-dict view of the answer. Returns the edits to apply to the live answer
+        (none in monitor mode). ``streamed``: any change blocks, since chunks replay as sent.
+        ``headers``: provider response headers LiteLLM forwards as ``llm_provider-*``; one
+        that fails is deleted from a mutable (live) map, and refuses the answer otherwise."""
+        mark = _mark(data)
+        if mark is not None and mark.call_type not in COVERED:
+            return []  # an operator-exempted call type
+        c = self._ctx(data, who)
+        skip: list[Path_] = []
+        # Embeddings: the vectors alone are exempt, once their shape is valid; every other field
+        # is output-checked. Refusals are errors there, not a chat-shaped notice.
+        notice = mark is None or mark.call_type not in _EMBEDDINGS
+        if not notice:
+            vectors = _vectors(view, data.get("encoding_format") == "base64")
+            if vectors is None:
+                c.log.log("litellm_output_blocked", enforced=self.enforce, reasons=["shape"])
+                if self.enforce:
+                    raise Blocked("output_blocked", "embedding answer of unknown shape")
+                return []
+            skip += vectors
+        # Fail closed: without the request side's record, assume the history held tool results.
+        for source in mark.sources if mark is not None else ("unknown",):
+            c.session.mark_untrusted(source)
+        for source in _answer_taint(view):
+            c.session.mark_untrusted(f"answer:{source}")
+        calls = [*tool_calls(view), *extra_calls]
+        withheld = [call.name for call in calls if not self._tool_call(c, call)]
+        if withheld:
+            c.log.log(
+                "litellm_tool_calls_withheld",
+                count=len(withheld),
+                tools=withheld,
+                enforced=self.enforce,
+                streamed=streamed,
+            )
+            if self.enforce:
+                raise Blocked("tool_call_withheld", WITHHELD_NOTICE, passthrough=notice)
+        echo = mark is not None and mark.call_type in ("aresponses", "responses")
+        skip += [call.arg_path for call in calls if call.arg_path]
+        skip += [(k,) for k in _echoed(view, data)] if echo else []
+        found = strings(view, answer=True, skip=skip)
+        media = [_fmt(s.path) for s in found if s.kind == "media"]
+        media += ["(stream event)" for t in extra_strings if isinstance(t, _Media)]
+        if media and self.config.dlp.strictest("output") != "monitor":
+            # Audio and image bytes cannot be scanned: withheld while output DLP acts.
+            c.log.log("litellm_output_withheld", paths=media, enforced=self.enforce)
+            if self.enforce:
+                raise Blocked("unscannable_output", UNSCANNABLE_NOTICE, passthrough=notice)
+        edits: list[Edit] = []
+        blocked = False
+        texts = [s for s in found if s.kind == "text"]
+        results = self._screen_output(c, [s.text for s in texts])
+        # Clients join the text parts (the SDKs' output_text across message items, and
+        # get_final_text across text blocks), nothing else: checked joined as they join them,
+        # after the per-part changes.
+        parts: dict[Path_, list[str]] = {}
+        for s, r in zip(texts, results, strict=True):
+            if s.path[-1] == "text" and isinstance(s.holder, dict):
+                if s.holder.get("type") in ("text", "output_text"):
+                    key = tuple(p for p in s.path if not isinstance(p, int))
+                    parts.setdefault(key, []).append(r.text)
+        for group in parts.values():
+            if len(group) > 1:
+                joined = "".join(group)
+                r = self.config.output_guard.process(joined)
+                blocked |= not r.allowed or r.text != joined
+        for s, r in zip(texts, results, strict=True):
+            blocked |= not r.allowed
+            if not r.allowed or r.text == s.text:
+                continue
+            if not (isinstance(s.holder, dict) and s.holder.get("signature")):
+                edits.append(Edit(s.path, s.text, r.text))
+            elif len(s.path) > 1 and isinstance(s.path[-2], int):
+                # A signed block (Anthropic thinking) cannot be edited: it is removed instead.
+                if Edit(s.path[:-1], None, REMOVE) not in edits:
+                    edits.append(Edit(s.path[:-1], None, REMOVE))
+            else:
+                blocked = True
+        # Strings the walk above leaves out (ids, enums, signatures, token copies): a hostile
+        # upstream can put text there too. Joined per field, so a value split across list
+        # items is still seen. Token copies (logprobs) are dropped once anything changed.
+        seen = {s.path for s in found}
+        hidden: dict[tuple[Any, ...], str] = {}
+        for s in strings(view, answer=True, skip=skip, every=True):
+            if s.path not in seen:
+                key = tuple(p for p in s.path if not isinstance(p, int))
+                hidden[key] = hidden.get(key, "") + s.text
+        changed_elsewhere = False
+        for key, text in hidden.items():
+            r = self.config.output_guard.process(text)
+            blocked |= not r.allowed or (r.text != text and not _SIDE & set(key))
+            changed_elsewhere |= r.text != text
+        # Dict keys reach the client too (a Responses metadata key, say) and cannot be rewritten.
+        keys = "\n".join(dict.fromkeys(_keys(view, frozenset(skip))))
+        if keys:
+            r = self.config.output_guard.process(keys)
+            blocked |= not r.allowed or r.text != keys
+        # Per header: a provider Set-Cookie or Link must not withhold a clean answer. A failing
+        # header is removed when the map is the live one LiteLLM sends from; else it refuses.
+        failed = []
+        for k, v in (headers or {}).items():
+            text = f"{k}: {v}"
+            r = self.config.output_guard.process(text)
+            if not r.allowed or r.text != text:
+                failed.append(k)
+        if failed:
+            removed = self.enforce and isinstance(headers, MutableMapping)
+            c.log.log("litellm_response_headers_failed", count=len(failed), removed=removed)
+            if not isinstance(headers, MutableMapping):
+                blocked = True
+            elif self.enforce:
+                for k in failed:
+                    del headers[k]
+        # Stream events outside the final answer object: a change there cannot be written back.
+        for text in extra_strings:
+            r = self.config.output_guard.process(text)
+            blocked |= not r.allowed
+            changed_elsewhere |= r.text != text
+        if blocked:
+            c.log.log("litellm_output_blocked", enforced=self.enforce, streamed=streamed)
+            if self.enforce and streamed:
+                raise Blocked("stream_blocked", "streamed answer withheld by output policy")
+            if self.enforce:
+                msg = self.config.output_guard.blocked_message
+                raise Blocked("output_blocked", msg, passthrough=notice)
+        if edits or changed_elsewhere:
+            c.log.log("litellm_output_changed", enforced=self.enforce, streamed=streamed)
+            if self.enforce and streamed:
+                # Buffered streams replay the original chunks: a rewrite cannot be delivered.
+                raise Blocked("stream_blocked", "streamed answer withheld by output policy")
+            edits += _side_channels(view)
+        c.log.log(
+            "litellm_response",
+            delivered=not (blocked and self.enforce),
+            changed=bool(edits),
+            tool_calls=len(calls),
+            withheld=len(withheld),
+            streamed=streamed,
+            enforced=self.enforce,
+        )
+        return edits if self.enforce else []
+
+    def _screen_output(self, c: _Ctx, texts: Sequence[str]) -> list[GuardResult]:
+        """OutputGuard on every answer string, audited once per answer (as :meth:`_screen`)."""
+        results = []
+        for text in texts:
+            _live()
+            results.append(self.config.output_guard.process(text))
+        if not results:
+            return results
+        # r.text, never the original: what a validator blocked or redacted stays out.
+        c.log.log(
+            _ev.MODEL_OUTPUT,
+            strings=len(results),
+            text=_audit_text(c, [r.text for r in results]),
+            delivered=all(r.allowed for r in results),
+        )
+        found = [v for r in results for v in r.violations]
+        matches = [v.detail for v in found if v.detail and v.detail.get("surface") is not None]
+        for detail in matches[:MAX_MATCH_RECORDS]:
+            c.log.log(_ev.DLP_MATCH, **detail)
+        if found:
+            c.log.log(
+                _ev.VALIDATION,
+                count=len(found),
+                violations=[
+                    {
+                        "validator": v.validator,
+                        # The URL validators quote the answer's host lowercased, where the
+                        # logger's case-sensitive redaction misses a secret: never logged.
+                        "message": _URL_HOST.sub("", v.message),
+                        "action": v.action.value,
+                    }
+                    for v in found[:_MAX_LISTED]
+                ],
+                allowed=all(r.allowed for r in results),
+            )
+        return results
+
+    def _tool_call(self, c: _Ctx, call: _Call) -> bool:
+        """Whether the call may go out: ToolGuard (policy, taint, argument DLP) and secrets."""
+        raw = call.arguments
+        raw = raw if isinstance(raw, str) else "{}" if raw is None else json.dumps(raw)
+        parsed, refusal = parse_openai_tool_call(
+            {
+                "id": call.id or "",
+                "type": "function",
+                "function": {"name": call.name, "arguments": raw},
+            }
+        )
+        if refusal is None:
+            try:
+                # The client gets exactly this string: refuse what parsers read differently.
+                json.loads(raw or "{}", object_pairs_hook=_unique_keys)
+            except (ValueError, RecursionError):
+                refusal = "Tool call refused: duplicate key in arguments"
+        if refusal is not None:
+            c.log.log("litellm_tool_call_malformed", tool=call.name, reason=refusal)
+            c.guard.authorize(parsed, c.session)  # denied; called so the attempt is audited
+            return False
+        if not c.mw.authorize_tool(parsed, c.session).allowed:
+            return False
+        result = self.config.argument_guard.process(raw)
+        if result.violations:
+            c.log.log(
+                "litellm_tool_call_output_violation",
+                tool=call.name,
+                validators=sorted({v.validator for v in result.violations}),
+            )
+            return False
+        return True
+
+    def check_stream(
+        self, views: Sequence[Any], data: Mapping[str, Any], who: Mapping[str, Any]
+    ) -> None:
+        """Check a whole buffered stream (plain dicts, bytes, or None for an item that could
+        not be read). Raises Blocked in enforce mode; the caller replays the items unchanged."""
+        try:
+            if any(v is None for v in views):
+                raise _Bad("unrecognised stream item")
+            answer, extra_strings, extra_calls = assemble(views, data)
+        except _Bad as exc:
+            c = self._ctx(data, who)
+            c.log.log("litellm_stream_blocked", reason=str(exc), enforced=self.enforce)
+            if self.enforce:
+                raise Blocked("stream_blocked", "streamed answer could not be checked") from None
+            return
+        self.check_answer(
+            answer, data, who, streamed=True, extra_strings=extra_strings, extra_calls=extra_calls
+        )
+
+    def stream_too_large(self, data: Mapping[str, Any], who: Mapping[str, Any], size: int) -> None:
+        c = self._ctx(data, who)
+        c.log.log("litellm_stream_blocked", reason="too large", bytes=size, enforced=self.enforce)
+        if self.enforce:
+            raise Blocked("stream_too_large", "streamed answer is larger than the check allows")
+
+    # ------------------------------------------------------------------ records
+    def record(
+        self, event: str, data: Mapping[str, Any], who: Mapping[str, Any], **fields: Any
+    ) -> None:
+        self._logger(data, who).log(event, **fields)
+
+    def record_error(
+        self,
+        data: Mapping[str, Any],
+        stage: str,
+        exc: BaseException,
+        who: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Best effort, never raises: the caller is already failing the request."""
+        try:
+            self._logger(data, who or {}).log(
+                "litellm_error",
+                stage=stage,
+                error=type(exc).__name__,
+                litellm_call_id=_text(data.get("litellm_call_id")),
+            )
+        except Exception:  # noqa: BLE001, S110 - the audit log itself may be what failed
+            pass
+
+    def record_call_end(self, kwargs: Mapping[str, Any], status: str) -> None:
+        """From LiteLLM's standard logging object only: never ``messages``, ``response`` or
+        ``error_str``, which hold the raw (possibly blocked) prompt and answer."""
+        slo = kwargs.get("standard_logging_object")
+        slo = slo if isinstance(slo, dict) else {}
+        meta = slo["metadata"] if isinstance(slo.get("metadata"), dict) else {}
+        seconds = slo.get("response_time")
+        info = slo.get("guardrail_information")
+        who = identity(
+            user_id=meta.get("user_api_key_user_id"),  # stamped by the proxy from the key
+            team_id=meta.get("user_api_key_team_id"),
+            key_alias=meta.get("user_api_key_alias"),
+            api_key=meta.get("user_api_key_hash"),
+        )
+        call_id = slo.get("litellm_call_id") or kwargs.get("litellm_call_id")
+        self._logger({"litellm_call_id": call_id}, who).log(
+            "litellm_call_end",
+            litellm_call_id=_text(call_id),
+            status=status,
+            model=_text(slo.get("model")),
+            call_type=_text(slo.get("call_type")),
+            tokens=slo.get("total_tokens"),
+            duration_ms=round(seconds * 1000) if isinstance(seconds, int | float) else None,
+            guardrail_status=[g.get("guardrail_status") for g in info if isinstance(g, dict)]
+            if isinstance(info, list)
+            else None,
+        )
+
+
+def _side_channels(view: Any, path: Path_ = ()) -> list[Edit]:
+    """Token-level copies of the text (logprobs, token IDs): emptied once the text changed."""
+    out: list[Edit] = []
+    if isinstance(view, dict):
+        for k, v in view.items():
+            if k in _SIDE and v is not None and v != []:
+                out.append(Edit((*path, k), None, [] if isinstance(v, list) else None))
+            else:
+                out += _side_channels(v, (*path, k))
+    elif isinstance(view, list):
+        for i, v in enumerate(view):
+            out += _side_channels(v, (*path, i))
+    return out

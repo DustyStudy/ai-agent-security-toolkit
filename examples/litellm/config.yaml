@@ -1,0 +1,43 @@
+# LiteLLM proxy config with agentsec as a guardrail (docs/LITELLM.md).
+# Run from this folder (the preflight exits non-zero if the guardrail entry would not load):
+#   python -m agentsec.integrations.litellm_preflight --config config.yaml && litellm --config config.yaml
+# A LiteLLM-level mistake in the guardrail entry makes LiteLLM start without it, and
+# GET /guardrails/list still lists it, so that list is no proof. Proof that agentsec loaded:
+# the proxy log has no "WITHOUT this guardrail" line, and the audit log has a litellm_start
+# record from this start.
+model_list:
+  - model_name: gpt-4o
+    litellm_params: {model: openai/gpt-4o, api_key: os.environ/OPENAI_API_KEY}
+
+guardrails:
+  - guardrail_name: agentsec
+    litellm_params:
+      guardrail: agentsec.integrations.litellm.AgentsecGuardrail
+      mode: [pre_call, post_call]
+      default_on: true
+      agentsec_mode: enforce                       # monitor: audit only, change nothing
+      agentsec_policy: policy.yaml
+      agentsec_dlp: dlp.yaml                       # optional; default: agentsec's built-in DLP policy
+      agentsec_audit_log: agentsec-litellm-{pid}.jsonl   # {pid}: one hash-chained file per worker
+      agentsec_allowed_hosts: [docs.example.com]   # optional; link and image hosts answers may use
+      # agentsec_team_policies: {team-finance: finance.policy.yaml}   # chosen by the key's team
+      # agentsec_unguarded_call_types: [aimage_generation]   # other routes are refused (403)
+      # agentsec_check_timeout_s: 10          # a check that takes longer fails closed (500)
+      # agentsec_max_stream_bytes: 8388608    # a longer streamed answer is refused
+
+# Close the routes the guardrail never sees (assistants, threads, rag, count_tokens, MCP...):
+# an exact-path allowlist for every caller, the master key too; other paths get 403. Add the
+# management routes you use, e.g. /key/generate (docs/LITELLM.md). LiteLLM labels it Enterprise.
+# general_settings:
+#   allowed_routes:
+#     - /v1/chat/completions
+#     - /v1/completions
+#     - /v1/embeddings
+#     - /v1/messages
+#     - /v1/responses
+#     - /health/liveliness
+#     - /health/readiness
+#     - /guardrails/list
+
+litellm_settings:
+  turn_off_message_logging: true   # LiteLLM's own logs otherwise keep a blocked prompt

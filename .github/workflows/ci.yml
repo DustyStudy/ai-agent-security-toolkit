@@ -247,6 +247,36 @@ jobs:
       - name: Integration tests (real MCP SDK, LangChain and LangGraph)
         run: pytest tests/test_integration_mcp.py tests/test_integration_langchain.py -v --no-cov
 
+  litellm-integration:
+    # The LiteLLM guardrail against the exact, hash-locked LiteLLM proxy (no model is called).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install the locked LiteLLM proxy
+        run: |
+          python -m pip install --require-hashes -r requirements/requirements-litellm.txt
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: LiteLLM guardrail tests
+        env:
+          AGENTSEC_REQUIRE_LITELLM_PROXY: "1"  # a broken proxy import fails the job, not a skip
+        run: >
+          pytest tests/test_litellm_policy.py tests/test_integration_litellm.py tests/test_integration_litellm_proxy.py -v --no-cov
+
   toolkit-self-checks:
     # Dogfooding: the toolkit's own CLI validates its example assets and proves the
     # containment layers still hold against the reference simulator.
@@ -273,7 +303,9 @@ jobs:
           python -m pip install --no-deps --no-build-isolation -e .
 
       - name: Validate example tool policy (strict)
-        run: agentsec policy validate --strict examples/policy.yaml
+        run: |
+          agentsec policy validate --strict examples/policy.yaml
+          agentsec policy validate --strict examples/litellm/policy.yaml
 
       - name: Example threat model is current
         run: |

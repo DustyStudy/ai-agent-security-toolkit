@@ -1,0 +1,55 @@
+# LiteLLM proxy with the agentsec guardrail (docs/LITELLM.md, "Docker").
+#
+#   cp .env.example .env        # then fill it in; .env is git-ignored, keep it out of source control
+#   docker compose up -d --build
+#   docker compose logs litellm | grep "WITHOUT this guardrail"   # must print nothing
+#
+# /guardrails/list is no proof the plugin loaded: LiteLLM lists a config entry it skipped.
+# A config mistake stops the container (exit code != 0, AgentsecConfigError in its log): the
+# image's preflight checks the guardrail entry (guardrail path, mode, default_on, agentsec_*
+# params) before LiteLLM starts, since LiteLLM itself would skip a bad entry and serve unguarded.
+#
+# Rollback: set AGENTSEC_LITELLM_IMAGE to your previous image and drop the guardrail entry from
+# config.yaml, then `docker compose up -d` (docs/LITELLM.md, "Rollback").
+name: agentsec-litellm
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: llm
+      POSTGRES_DB: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llm -d litellm"]
+      interval: 2s
+      retries: 30
+
+  litellm:
+    image: ${AGENTSEC_LITELLM_IMAGE:-agentsec-litellm:local}
+    build:
+      context: ../../..
+      dockerfile: examples/litellm/docker/Dockerfile
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgresql://llm:${POSTGRES_PASSWORD}@db:5432/litellm
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      LITELLM_TELEMETRY: "False"
+    command: ["--config", "/etc/agentsec/config.yaml", "--port", "4000"]
+    volumes:
+      - ./config.yaml:/etc/agentsec/config.yaml:ro
+      - ../policy.yaml:/etc/agentsec/policy.yaml:ro
+      - ../dlp.yaml:/etc/agentsec/dlp.yaml:ro
+      - audit:/var/log/agentsec
+    ports: ["127.0.0.1:4000:4000"]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      db: {condition: service_healthy}
+
+volumes:
+  db: {}
+  audit: {}

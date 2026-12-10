@@ -1,0 +1,23 @@
+# Team policy for team e2e-team-a (agentsec_team_policies): the default policy plus
+# lookup_order, which every other team lacks. Used by the tenant-isolation test.
+version: 1
+taint:
+  enabled: true
+  action: deny
+tools:
+  search:
+    description: Search the internal knowledge base.
+    returns_untrusted: true
+    args:
+      query: {type: string, required: true, max_length: 300}
+  send_email:
+    description: Send a message to a colleague.
+    side_effects: true
+    args:
+      to: {type: string, required: true, pattern: '[^@\s]+@corp\.example'}
+      subject: {type: string, max_length: 200}
+      body: {type: string, required: true, max_length: 5000}
+  lookup_order:
+    description: Look up an order by id.
+    args:
+      order_id: {type: string, required: true, pattern: 'ORD-[0-9]{4}'}

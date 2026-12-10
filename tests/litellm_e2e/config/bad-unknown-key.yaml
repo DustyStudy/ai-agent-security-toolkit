@@ -1,0 +1,36 @@
+# Invalid: an unknown agentsec_ key (typo) -> the proxy must refuse to start.
+# E2E proxy config (tests/litellm_e2e): fake models only (../fake_upstream.py), synthetic data.
+# The other files in this folder are variants of this one; each says what it changes.
+model_list:
+  - model_name: fake-openai          # chat, completions, responses (native /v1/responses upstream)
+    litellm_params: {model: openai/fake-openai, api_base: http://upstream:8080/v1, api_key: fake-upstream-key}
+  - model_name: fake-anthropic       # /v1/messages (native Anthropic upstream)
+    litellm_params: {model: anthropic/fake-anthropic, api_base: http://upstream:8080, api_key: fake-upstream-key}
+  - model_name: fake-embed
+    litellm_params: {model: openai/fake-embed, api_base: http://upstream:8080/v1, api_key: fake-upstream-key}
+
+guardrails:
+  - guardrail_name: agentsec
+    litellm_params:
+      guardrail: agentsec.integrations.litellm.AgentsecGuardrail
+      mode: [pre_call, post_call]
+      default_on: true
+      agentsec_mode: enforce
+      agentsec_blok_on_injection: false
+      agentsec_policy: /etc/agentsec/policy.yaml
+      agentsec_dlp: /etc/agentsec/dlp.yaml
+      agentsec_audit_log: /var/log/agentsec/litellm-{pid}.jsonl
+      agentsec_allowed_hosts: [docs.example.com]
+      agentsec_team_policies: {e2e-team-a: /etc/agentsec/policy-team-a.yaml}
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  admin_only_routes: ["/v1/models"]   # Enterprise-only; enforced only with a valid license
+
+litellm_settings:
+  turn_off_message_logging: true
+  num_retries: 0
+
+router_settings:
+  disable_cooldowns: true   # an upstream error must not take the fake model out of rotation

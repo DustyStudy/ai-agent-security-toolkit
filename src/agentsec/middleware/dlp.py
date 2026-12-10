@@ -399,7 +399,13 @@ def _strictest(matches: list[DlpMatch]) -> str | None:
 
 
 def _cap(matches: list[DlpMatch]) -> tuple[tuple[DlpMatch, ...], int]:
-    return tuple(matches[:MAX_MATCH_RECORDS]), max(0, len(matches) - MAX_MATCH_RECORDS)
+    if len(matches) <= MAX_MATCH_RECORDS:
+        return tuple(matches), 0
+    # Keep the strictest records (in text order): callers act on .matches, so 50 monitor-only
+    # matches in front must not push a redact or block match out of them.
+    order = sorted(range(len(matches)), key=lambda i: -_RANK.get(matches[i].action, -1))
+    kept = sorted(order[:MAX_MATCH_RECORDS])
+    return tuple(matches[i] for i in kept), len(matches) - MAX_MATCH_RECORDS
 
 
 def _only(section: dict[str, Any], allowed: set[str], where: str) -> None:

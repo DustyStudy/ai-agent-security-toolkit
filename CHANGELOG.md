@@ -4,6 +4,18 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+- Gateway SCIM: a `POST /Users` create, or a `PUT`/`PATCH` that renames a user (even one that also reactivates), no longer lifts a disable set by `POST /sessions/revoke`, `agentsec token offboard` or an earlier SCIM delete. Only a reactivation of the same name does. **Behaviour change:** a user deleted in the IdP and assigned again, or renamed back to an earlier name, stays disabled until `agentsec token enable`.
+- Gateway holdback: the scan for unclosed tags ran in quadratic time on every streamed chunk (a CPU DoS from crafted model output). It is now linear, and a `<` inside a tag still holds the text, so a fake tag cannot release the start of a real `<img>` early.
+- Gateway outbound DLP scans dict keys too (`response_format`, tool parameter schemas). A key hit under `redact` blocks, because a key cannot be rewritten.
+- DLP: a secret after the first 50 monitor-only matches is redacted or blocked again; before, violations were built from the capped match list. A password embedded in a URL is no longer swallowed by the overlapping monitor-only email match.
+- OutputGuard: the inline event-handler check follows the HTML tokenizer: a stray quote in an unquoted value, or non-HTML whitespace (`\xa0`, `\x0b`) before a quote, no longer hides `onerror=`. The exfil-link check decodes CSS escapes, reads protocol-relative URLs and `image-set()` in styles, and finds Markdown images whose alt text is nested to any depth or holds a code span with `]`.
+- LiteLLM guardrail: answer text that starts with a `data:` URI goes through OutputGuard; before, it was treated as media and skipped.
+- LangChain guard: arguments shaped like a LangChain `ToolCall` (`type: "tool_call"`) are refused, so the wrapped tool cannot run nested `args` that were never checked.
+- Audit log: dict keys get the same `log_content=False` hashing and `max_field_chars` cap as values, and a literal `sha256:` key is hashed too, so it cannot pose as another key's hash.
+- Fuzzer `openai-compat` target: errors that quote a secret from a `header=Name:env:VAR`/`file:` reference, or a literal `Authorization` header, are withheld from the report.
+- `scan-workflows` refuses files that are not regular (FIFOs, devices) and reads at most the size limit, as `scan-config` does.
+
 ## [0.18.0] - 2026-12-10
 
 ### Added

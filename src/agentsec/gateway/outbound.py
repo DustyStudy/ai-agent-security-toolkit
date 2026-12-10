@@ -52,5 +52,23 @@ def screen(value: Any, path: str, policy: DlpPolicy, hits: list[DlpMatch]) -> An
     if isinstance(value, list):
         return [screen(v, f"{path}[{i}]", policy, hits) for i, v in enumerate(value)]
     if isinstance(value, dict):
-        return {k: screen(v, f"{path}.{k}", policy, hits) for k, v in value.items()}
+        out = {}
+        for k, v in value.items():
+            label = k
+            found = policy.scan(k, "upstream").matches if isinstance(k, str) else []
+            if found:
+                # A key cannot be redacted without changing what the request means (and two
+                # redacted keys could collide), so redact becomes block. Paths are audited:
+                # neither names the key itself (as dlp.scan_args does).
+                label = f"[REDACTED:{found[0].kind}]"
+                hits += [
+                    dataclasses.replace(
+                        m,
+                        location=f"{path}.<key>",
+                        action="block" if m.action == "redact" else m.action,
+                    )
+                    for m in found
+                ]
+            out[k] = screen(v, f"{path}.{label}", policy, hits)
+        return out
     return value

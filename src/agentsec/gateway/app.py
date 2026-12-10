@@ -984,7 +984,9 @@ class Gateway:
                 doc, name, active = await self._off_loop(
                     self._control_pool, scim.create, await self._scim_body(receive), base
                 )
-                await self._scim_effect(log, "created", name, active)
+                # A create is not a reactivation: it must not lift a disable from
+                # /sessions/revoke, offboarding or an earlier SCIM delete (`token enable` does).
+                await self._scim_effect(log, "created", name, active, enable=False)
                 status, payload = 201, doc
             elif path.startswith(f"{base}/Users/") and path.count("/") == 4:
                 rid = path.rsplit("/", 1)[1]
@@ -1002,10 +1004,10 @@ class Gateway:
                     if renamed:
                         # Renamed: the old sign-in name is no longer this person.
                         await self._scim_effect(log, "renamed", before, False)
-                    # Only a reactivation (or a new name) re-enables: a routine profile push for
-                    # an active user must not lift a disable from /sessions/revoke or offboarding.
+                    # Only a reactivation of the same name re-enables: a profile push or a rename
+                    # onto a disabled name must not lift a disable from /sessions/revoke or offboarding.
                     await self._scim_effect(
-                        log, "updated", name, active, enable=renamed or not was_active
+                        log, "updated", name, active, enable=not was_active and not renamed
                     )
                     status, payload = 200, doc
                 elif method == "DELETE":

@@ -215,13 +215,11 @@ class ProtectedStringValidator:
         return "".join(out)
 
 
-# Alt text may hold one level of nested brackets; excluding "[" from the plain-character
-# class keeps every start position O(1) on "![![![...", where "[^\]]*" was quadratic.
-_ALT = r"(?:[^\[\]]|\[[^\[\]]*\])*"
-_MD_IMAGE = re.compile(r"!\[" + _ALT + r"\]\(\s*<?([^)\s>]+)")
-# Reference-style images: ![alt][label], ![label][] and ![label], resolved through a
-# "[label]: url" definition. Labels cannot contain brackets and are capped at 999 characters.
-_MD_REF_IMAGE = re.compile(r"!\[(" + _ALT + r")\](?:\[([^\[\]]{0,999})\])?")
+# After an image's closing "]": an inline destination, or a reference label. Reference
+# labels cannot contain brackets and are capped at 999 characters.
+_MD_DEST = re.compile(r"\(\s*<?([^)\s>]+)")
+_MD_LABEL = re.compile(r"\[([^\[\]]{0,999})\]")
+_MD_BRACKET = re.compile(r"\\.|!?\[|\]", re.DOTALL)
 _MD_REF_DEF = re.compile(r"^[ ]{0,3}\[([^\[\]]{1,999})\]:[ \t]*<?([^\s>]+)", re.MULTILINE)
 # Tags are found quote-aware first, then tokenised into attributes, so a quoted value such
 # as title=' src="..."' is one attribute, not a src. One regex that finds tags and
@@ -233,6 +231,10 @@ _FETCH_ATTRS = {"src", "srcset", "poster", "background", "data"}
 _FETCH_HREF_TAGS = {"link", "image", "use", "feimage"}
 _CSS_URL = re.compile(r"""url\(\s*["']?([^"')\s]+)""", re.IGNORECASE)
 _CSS_IMPORT = re.compile(r"""@import\s+["']([^"']+)""", re.IGNORECASE)
+# image-set("a.png" 1x, ...) takes bare strings as well as url(); -webkit- included.
+_CSS_IMAGE_SET = re.compile(r"image-set\(([^)]*)", re.IGNORECASE)
+_CSS_STRING = re.compile(r"""["']([^"']+)""")
+_CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\n|(.))", re.DOTALL)
 _C0_AND_SPACE = "".join(map(chr, range(0x21)))
 _URL = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
 
@@ -244,7 +246,7 @@ def _label(text: str) -> str:
 
 def _fetched_urls(text: str) -> list[str]:
     """URLs a renderer fetches with no click: images, srcset, poster, stylesheets, CSS."""
-    urls = _MD_IMAGE.findall(text)
+    urls, refs = _md_images(text)
     # Every definition of a label counts, not only the first: one inside a code block is not
     # a definition to a renderer, so the "first" one cannot be picked reliably here.
     definitions: dict[str, list[str]] = {}
@@ -253,7 +255,7 @@ def _fetched_urls(text: str) -> list[str]:
     if definitions:
         # A set: each referenced label's URLs are added once, however often it is used
         # (otherwise N references x M definitions of one label is quadratic).
-        used = {_label(label or alt) for alt, label in _MD_REF_IMAGE.findall(text)}
+        used = {_label(r) for r in refs}
         for label in used & definitions.keys():
             urls += dict.fromkeys(definitions[label])
     for tag in _TAG.finditer(text):
@@ -270,8 +272,77 @@ def _fetched_urls(text: str) -> list[str]:
                 name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS
             ):
                 urls.append(value)
-    urls += _CSS_URL.findall(text) + _CSS_IMPORT.findall(text)
+    # Style attributes are HTML-decoded, then CSS-decoded, before the URL is read.
+    css = _css_unescape(html.unescape(text))
+    urls += _CSS_URL.findall(css) + _CSS_IMPORT.findall(css)
+    for args in _CSS_IMAGE_SET.findall(css):
+        urls += _CSS_STRING.findall(args)
     return urls
+
+
+def _css_unescape(text: str) -> str:
+    def char(m: re.Match[str]) -> str:
+        if m[1]:
+            n = int(m[1], 16)
+            return chr(n) if 0 < n <= 0x10FFFF and not 0xD800 <= n <= 0xDFFF else "\ufffd"
+        return m[2] or ""  # an escaped newline is a line continuation
+
+    return _CSS_ESCAPE.sub(char, text) if "\\" in text else text
+
+
+def _code_spans(text: str) -> list[tuple[int, int]]:
+    """CommonMark code spans: a backtick run closes at the next run of the same length."""
+    runs = [(m.start(), m.end()) for m in re.finditer(r"`+", text)]
+    following: list[int | None] = [None] * len(runs)
+    last: dict[int, int] = {}
+    for k in range(len(runs) - 1, -1, -1):  # next run of each length, linear
+        n = runs[k][1] - runs[k][0]
+        following[k] = last.get(n)
+        last[n] = k
+    spans, k = [], 0
+    while k < len(runs):
+        j = following[k]
+        if j is None:
+            k += 1  # an unmatched run is literal backticks
+        else:
+            spans.append((runs[k][0], runs[j][1]))
+            k = j + 1
+    return spans
+
+
+def _md_images(text: str) -> tuple[list[str], list[str]]:
+    """Inline image destinations and reference labels, with alt text nested to any depth.
+
+    One pass with a bracket stack, as CommonMark matches brackets: a regex for balanced
+    brackets stops at a fixed depth, and "![a[b[c]]](//evil/x)" is still an image.
+    """
+    dests: list[str] = []
+    refs: list[str] = []
+    stack: list[tuple[int, bool]] = []  # (index after "[", opened by "![")
+    spans = _code_spans(text)
+    s = 0
+    for t in _MD_BRACKET.finditer(text):
+        while s < len(spans) and spans[s][1] <= t.start():
+            s += 1
+        if s < len(spans) and spans[s][0] <= t.start():
+            continue  # a code span binds tighter than brackets: "![a`]`](//x)" is one image
+        if t[0][0] == "\\":
+            continue  # an escaped character is not a bracket
+        if t[0] != "]":
+            stack.append((t.end(), t[0] == "!["))
+        elif stack:
+            start, image = stack.pop()
+            if image:
+                end = t.end()
+                if m := _MD_DEST.match(text, end):
+                    dests.append(m[1])
+                elif (m := _MD_LABEL.match(text, end)) and m[1]:
+                    refs.append(m[1])
+                # ![alt] and ![alt][] use the alt text as the label. A label has no brackets
+                # and at most 999 characters, which also keeps nested alts from costing N^2.
+                elif t.start() - start <= 999 and _MD_LABEL.fullmatch(text, start - 1, end):
+                    refs.append(text[start : t.start()])
+    return dests, refs
 
 
 def _host_allowed(host: str, allowed: Sequence[str]) -> bool:
@@ -433,23 +504,30 @@ class _InTagEventHandler:
     """Any on* attribute inside a tag, with the ``search``/``sub`` shape of a pattern.
 
     A deny-list of handler names always misses some (onbegin, onpageshow, ...), and
-    requiring a tag keeps prose and code like "one = 1" from matching. Tags are found
-    quote-aware, as browsers do (``<img title=">" onerror=...>`` is one tag), and quoted
-    attribute values are masked so ``title="online=true"`` is not a handler. One regex
+    requiring a tag keeps prose and code like "one = 1" from matching. Tags are tokenised
+    as the HTML tokenizer does: a quote opens a value only right after "=", so
+    ``<img title=">" onerror=...>`` is one tag and ``title="online=true"`` is not a handler,
+    while the stray quote in ``src=x' onerror=...`` is part of an unquoted value. One regex
     doing all of it retries from every "<" and is quadratic; finding tags first
     (non-overlapping) and then attributes inside each keeps it linear.
     """
 
-    _TAG = re.compile(r"""<[a-z](?:[^>"']|"[^"]*"|'[^']*')*""", re.IGNORECASE)
-    _QUOTED = re.compile(r""""[^"]*"|'[^']*'""")
-    # Attributes follow whitespace, "/" or a closing quote. {1,30} bounds the backtracking.
-    _ATTR = re.compile(r"(?<=[\s/\"'])on[a-z]{1,30}\s*=", re.IGNORECASE)
+    # An attribute name runs to whitespace, "/", ">" or "="; quotes are ordinary characters.
+    # Only HTML whitespace (tab, LF, FF, CR, space) separates: "\xa0" or "\x0b" is part of a
+    # name or unquoted value to a browser, so a quote after it does not open a quoted value.
+    _ATTR_SRC = r"""([^\t\n\f\r />][^\t\n\f\r />=]*)(?:([\t\n\f\r ]*=)[\t\n\f\r ]*(?:"[^"]*"|'[^']*'|[^\t\n\f\r >]*))?"""
+    _TAG = re.compile(r"<[a-z][^\t\n\f\r />]*(?:[\t\n\f\r /]+|" + _ATTR_SRC + ")*", re.IGNORECASE)
+    _ATTR = re.compile(_ATTR_SRC)
+    _HANDLER = re.compile(r"on[a-z]+", re.IGNORECASE)
 
     @classmethod
     def _spans(cls, tag: str) -> list[tuple[int, int]]:
-        # Same-length mask keeps match positions valid in the original tag.
-        masked = cls._QUOTED.sub(lambda m: m[0][0] + "_" * (len(m[0]) - 2) + m[0][-1], tag)
-        return [m.span() for m in cls._ATTR.finditer(masked)]
+        start = re.match(r"<[^\t\n\f\r />]*", tag).end()  # type: ignore[union-attr]
+        return [
+            (m.start(1), m.end(2))
+            for m in cls._ATTR.finditer(tag, start)
+            if m[2] and cls._HANDLER.fullmatch(m[1])
+        ]
 
     def search(self, text: str) -> bool:
         return any(self._spans(m[0]) for m in self._TAG.finditer(text))

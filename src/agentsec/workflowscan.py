@@ -15,7 +15,9 @@ as zizmor or actionlint for that.
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -105,9 +107,16 @@ def _gated(job: Mapping[Any, Any], step: Mapping[Any, Any]) -> bool:
 
 def _scan_file(path: Path, rel: str) -> list[ConfigFinding]:
     try:
-        if path.stat().st_size > MAX_FILE_BYTES:
+        # As configscan: one descriptor, checked before the read. O_NONBLOCK keeps a FIFO from
+        # waiting for a writer; a device has no size, so a link to /dev/zero would read forever.
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return [ConfigFinding(rel, "unparsed", "not a regular file")]
+            raw = handle.read(MAX_FILE_BYTES + 1)
+        if len(raw) > MAX_FILE_BYTES:
             return [ConfigFinding(rel, "unparsed", f"over {MAX_FILE_BYTES} bytes")]
-        text = path.read_text(encoding="utf-8-sig")
+        text = raw.decode("utf-8-sig").replace("\r\n", "\n")
         workflow = yaml.safe_load(text)
     except (
         OSError,

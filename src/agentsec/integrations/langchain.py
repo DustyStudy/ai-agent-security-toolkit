@@ -45,6 +45,17 @@ def _refusal(exc: ToolDenied) -> ToolException:
     return ToolException(f"Tool call refused by security policy: {exc.decision.message()}")
 
 
+def _plain_input(value: Any) -> Any:
+    """Refuse input that LangChain's ``invoke`` would unwrap as a ToolCall envelope.
+
+    ``invoke`` runs a dict with ``type == "tool_call"`` on its nested ``args``, which the guard
+    never checked (reachable with ``allow_extra_args`` and a schema that keeps unknown keys).
+    """
+    if isinstance(value, dict) and value.get("type") == "tool_call":
+        raise ToolException("Tool call refused: arguments must not form a tool_call envelope")
+    return value
+
+
 def _by_alias(schema: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     """Rename validated fields back to the names the tool's schema accepts as input.
 
@@ -101,7 +112,7 @@ def guard_tool(
 
     def run(**kwargs: Any) -> Any:
         def call(**arguments: Any) -> Any:
-            return tool.invoke(_by_alias(schema, arguments))
+            return tool.invoke(_plain_input(_by_alias(schema, arguments)))
 
         try:
             return guard.execute(ToolCall(name=policy_name, arguments=kwargs), call, session)
@@ -110,7 +121,7 @@ def guard_tool(
 
     async def arun(**kwargs: Any) -> Any:
         async def call(**arguments: Any) -> Any:
-            return await tool.ainvoke(_by_alias(schema, arguments))
+            return await tool.ainvoke(_plain_input(_by_alias(schema, arguments)))
 
         try:
             return await guard.aexecute(ToolCall(name=policy_name, arguments=kwargs), call, session)
@@ -142,7 +153,7 @@ def _guard_single_input(
 
     def run(tool_input: Any) -> Any:
         def call(**arguments: Any) -> Any:
-            return tool.invoke(arguments[_SINGLE_INPUT])
+            return tool.invoke(_plain_input(arguments[_SINGLE_INPUT]))
 
         try:
             return guard.execute(
@@ -153,7 +164,7 @@ def _guard_single_input(
 
     async def arun(tool_input: Any) -> Any:
         async def call(**arguments: Any) -> Any:
-            return await tool.ainvoke(arguments[_SINGLE_INPUT])
+            return await tool.ainvoke(_plain_input(arguments[_SINGLE_INPUT]))
 
         try:
             return await guard.aexecute(

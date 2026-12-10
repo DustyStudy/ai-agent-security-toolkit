@@ -627,11 +627,15 @@ def _walk(
         if not v or (k in _STRUCTURAL and not every):
             continue
         if answer and (
-            _DATA_URI.match(v)
+            # Only where media can sit: answer text that merely starts with "data:" is text.
+            (
+                _DATA_URI.match(v)
+                and (k in _MEDIA or k == "url" or str(k).endswith("_url") or _media_part(node))
+            )
             or str(k).endswith("_b64")  # e.g. partial_image_b64
             or (k == "result" and node.get("type") == "image_generation_call")
         ):
-            out.append(_Str("media", p, v, node))  # an image, whatever its key
+            out.append(_Str("media", p, v, node))  # an image
             continue
         if not answer and not cite and k in _FILE_REFS and _URL.match(v):
             out.append(_Str("remote", p, v, node))

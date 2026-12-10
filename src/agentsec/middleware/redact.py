@@ -438,8 +438,12 @@ def find_sensitive(
     for f in found:
         if merged and f.start < merged[-1].end:
             previous = merged[-1]
-            if f.end > previous.end:
-                merged[-1] = Finding(previous.kind, previous.start, f.end, previous.category)
+            # A secret inside an overlapping PII match (the password in
+            # "scheme://user:pw@host" also reads as an email) keeps its stricter kind.
+            kind, category = previous.kind, previous.category
+            if category == "pii" and f.category != "pii":
+                kind, category = f.kind, f.category
+            merged[-1] = Finding(kind, previous.start, max(f.end, previous.end), category)
             continue
         merged.append(f)
     return merged

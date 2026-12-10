@@ -177,14 +177,17 @@ def test_a_routine_scim_update_does_not_lift_an_admin_disable(tmp_path):
     assert status == 403 and body["error"]["code"] == "user_disabled"
 
 
-def test_scim_reactivation_still_re_enables_sign_in(tmp_path):
+def test_scim_reprovision_does_not_re_enable_sign_in(tmp_path):
     app = scim_admin_gateway(tmp_path)
     rid = create(app, "alice")[1]["id"]
     off = {"schemas": [PATCH], "Operations": [{"op": "replace", "value": {"active": "False"}}]}
     assert scim(app, "PATCH", f"/Users/{rid}", off)[1]["active"] is False
     assert scim(app, "DELETE", f"/Users/{rid}")[0] == 204
     assert call(app, body=chat(), headers=as_user("alice"))[0] == 403
-    assert create(app, "alice")[0] == 201  # provisioned again: the IdP wants them back
+    assert create(app, "alice")[0] == 201  # a create is not a reactivation
+    status, body = call(app, body=chat(), headers=as_user("alice"))
+    assert status == 403 and body["error"]["code"] == "user_disabled"
+    assert app._tokens.enable_user("alice", any_case=True)
     assert call(app, body=chat(), headers=as_user("alice"))[0] == 200
 
 

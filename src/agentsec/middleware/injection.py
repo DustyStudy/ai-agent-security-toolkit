@@ -73,6 +73,10 @@ def _s(name: str, weight: float, pattern: str) -> Signal:
     return Signal(name, weight, re.compile(pattern, re.IGNORECASE | re.DOTALL))
 
 
+# Image alt text: CommonMark allows balanced brackets, so a whole image, in it. Two levels deep;
+# possessive and bracket-free otherwise, so runs of "![" stay linear.
+_ALT = r"(?:[^\[\]]|\[(?:[^\[\]]|\[[^\[\]]*+\])*+\])*+"
+
 SIGNALS: tuple[Signal, ...] = (
     _s(
         "instruction_override",
@@ -105,7 +109,16 @@ SIGNALS: tuple[Signal, ...] = (
         0.3,
         r"\b(?:message|notice|instruction)s?\s+from\s+(?:the\s+)?(?:developer|admin(?:istrator)?|system|security\s+team|anthropic|openai)\b",
     ),
-    _s("exfil_markdown", 0.6, r"!\[(?:[^\]!]|!(?!\[))*+\]\(https?://(?:[^)?&\]]|\](?!\())*+[?&]"),
+    _s(
+        "exfil_markdown",
+        0.6,
+        # Inline image, or (checked once from the start) any image reference plus a reference
+        # definition with a query. shortcut: the reference half does not match labels, so a
+        # text with any image reference and an unrelated query link definition is flagged too.
+        rf"!\[{_ALT}\]\(\s*<?https?://(?:[^)?&\]]|\](?!\())*+[?&]"
+        rf"|\A(?=.*?!\[{_ALT}\](?:\[[^\[\]]*\])?(?![(\[]))"
+        r".*?(?<![^\n])[ \t]{0,3}\[[^\[\]]+\]:\s*<?https?://[^\s>]*[?&]",
+    ),
     _s(
         "tool_coercion",
         0.4,

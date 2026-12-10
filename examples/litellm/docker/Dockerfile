@@ -27,6 +27,8 @@ COPY --from=build /opt/agentsec /opt/agentsec
 COPY --from=build --chown=65532:65532 /empty /var/log/agentsec
 # Prepended, so the image's own PYTHONPATH (/app) still applies.
 ENV PYTHONPATH=/opt/agentsec:/app
+# The base image's own non-root user, stated so the image never runs as root.
+USER 65532:65532
 # Fails the build if agentsec cannot be imported next to this LiteLLM.
 RUN ["python", "-c", "import agentsec.integrations.litellm"]
 # LiteLLM starts WITHOUT a guardrail entry it finds invalid (no `mode`, say). The preflight

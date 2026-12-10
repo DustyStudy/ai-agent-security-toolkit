@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from types import MappingProxyType, SimpleNamespace
@@ -2695,6 +2696,11 @@ def test_sse_keepalive_comments_pass(setup):
 # ---------------------------------------------------------------------- preflight
 from agentsec.integrations import litellm_preflight as preflight  # noqa: E402
 
+# These run LiteLLM's own config parsers; the litellm-integration CI job installs it.
+_needs_litellm = pytest.mark.skipif(
+    importlib.util.find_spec("litellm") is None, reason="LiteLLM is not installed"
+)
+
 _ENTRY = {
     "guardrail_name": "agentsec",
     "litellm_params": {
@@ -2721,6 +2727,7 @@ def _config(tmp_path, **params: Any) -> str:
     return str(path)
 
 
+@_needs_litellm
 def test_preflight_passes_a_good_config_without_writing_audit(tmp_path, monkeypatch):
     monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
@@ -2745,6 +2752,7 @@ def test_preflight_passes_a_good_config_without_writing_audit(tmp_path, monkeypa
         {"agentsec_unknown": 1},
     ],
 )
+@_needs_litellm
 def test_preflight_refuses_a_config_that_would_start_unguarded(
     tmp_path, monkeypatch, capsys, params
 ):
@@ -2757,6 +2765,7 @@ def test_preflight_refuses_a_config_that_would_start_unguarded(
     assert "AgentsecConfigError" in capsys.readouterr().err
 
 
+@_needs_litellm
 def test_preflight_refuses_unreadable_or_missing_configs(tmp_path, monkeypatch):
     monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
@@ -2794,6 +2803,7 @@ def test_preflight_refuses_untested_litellm_and_its_rust_gateway(tmp_path, monke
         {"stream_scope": 5, "timeout": "s3cr3t-val"},
     ],
 )
+@_needs_litellm
 def test_preflight_refuses_entries_litellm_would_skip(tmp_path, monkeypatch, capsys, params):
     monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
@@ -2805,6 +2815,7 @@ def test_preflight_refuses_entries_litellm_would_skip(tmp_path, monkeypatch, cap
     assert "s3cr3t-val" not in capsys.readouterr().err
 
 
+@_needs_litellm
 def test_preflight_refuses_an_entry_without_a_name(tmp_path, monkeypatch):
     monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
     path = _config(tmp_path)
@@ -2815,6 +2826,7 @@ def test_preflight_refuses_an_entry_without_a_name(tmp_path, monkeypatch):
         preflight.check_config(path)
 
 
+@_needs_litellm
 def test_preflight_reads_the_config_litellm_reads(tmp_path, monkeypatch):
     monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
@@ -3248,6 +3260,7 @@ def test_responses_delta_applied_to_an_item_from_response_created_is_matched(set
     checker.check_stream([created, delta, final], data, WHO)
 
 
+@_needs_litellm
 def test_preflight_refuses_policies_that_name_agentsec(tmp_path, monkeypatch):
     # A pipeline step runs agentsec on a shallow copy: its top-level edits (tool removal) are lost.
     monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
@@ -3267,7 +3280,7 @@ def test_preflight_refuses_policies_that_name_agentsec(tmp_path, monkeypatch):
 
 
 def test_log_content_keeps_forwarded_header_values_out_of_the_prompt_record(setup, tmp_path):
-    token = "Zq7Xk2LmP9vR4tW8yB3nC6dF1gH5jK0s"
+    token = "Zq7Xk2LmP9vR4tW8" + "yB3nC6dF1gH5jK0s"  # split, like the other fixtures
     checker = setup(agentsec_log_content=True)
     for extra in (
         {"extra_headers": {"X-Auth-Token": token}},

@@ -106,7 +106,7 @@ def install() -> None:
             return original(self, input, api_key, model=model, additional_args=additional_args)
 
         setattr(pre_call, _MARK, True)
-        Logging.pre_call = pre_call  # type: ignore[method-assign]
+        Logging.pre_call = pre_call  # type: ignore[method-assign,unused-ignore]
     for name in _OLLAMA:
         if not getattr(getattr(ollama, name), _MARK, False):
             setattr(ollama, name, _with_pre_call(getattr(ollama, name)))

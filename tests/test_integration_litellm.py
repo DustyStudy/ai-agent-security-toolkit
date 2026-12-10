@@ -89,10 +89,10 @@ def _records(tmp_path: Path, event: str) -> list[dict[str, Any]]:
     return [r for r in map(json.loads, lines) if r["event"] == event]
 
 
-def _errors(tmp_path: Path, count: int) -> list[dict[str, Any]]:
-    """The litellm_error records, once ``count`` are written (they are written off the loop)."""
+def _errors(tmp_path: Path, count: int, event: str = "litellm_error") -> list[dict[str, Any]]:
+    """The ``event`` records, once ``count`` are written (they are written off the loop)."""
     deadline = time.monotonic() + 5
-    while len(found := _records(tmp_path, "litellm_error")) < count:
+    while len(found := _records(tmp_path, event)) < count:
         assert time.monotonic() < deadline, found
         time.sleep(0.01)
     return found
@@ -206,7 +206,7 @@ def test_key_and_team_opt_outs_are_ignored_and_audited(guard, tmp_path: Path) ->
         data = _chat("hi", metadata={"user_api_key_metadata": meta})
         assert g.should_run_guardrail(data, GuardrailEventHooks.pre_call) is True
         assert g.should_run_guardrail(data, GuardrailEventHooks.post_call) is True
-    recs = _records(tmp_path, "litellm_opt_out_ignored")
+    recs = _errors(tmp_path, 2, "litellm_opt_out_ignored")
     assert [r["data"]["litellm_call_id"] for r in recs] == ["call-1", "call-1"]
     # Filed under the key the proxy stamped, in the same session as the request's records.
     stamped = {"user_api_key_hash": "ab" * 32, "user_api_key_user_id": "alice"}

@@ -3280,16 +3280,16 @@ def test_preflight_refuses_policies_that_name_agentsec(tmp_path, monkeypatch):
 
 
 def test_log_content_keeps_forwarded_header_values_out_of_the_prompt_record(setup, tmp_path):
-    token = "Zq7Xk2LmP9vR4tW8" + "yB3nC6dF1gH5jK0s"  # split, like the other fixtures
+    forwarded = "".join(("Zq7Xk2Lm", "P9vR4tW8", "yB3nC6dF", "1gH5jK0s"))  # synthetic
     checker = setup(agentsec_log_content=True)
     for extra in (
-        {"extra_headers": {"X-Auth-Token": token}},
-        {"extra_headers": {"Ocp-Apim-Subscription-Key": token}},
-        {"headers": {"cookie": f"session={token}"}},
+        {"extra_headers": {"X-Auth-Token": forwarded}},
+        {"extra_headers": {"Ocp-Apim-Subscription-Key": forwarded}},
+        {"headers": {"cookie": f"session={forwarded}"}},
     ):
         _request(checker, _chat("hi", **extra))
     log = (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
-    assert token not in log and _records(tmp_path, "prompt")
+    assert forwarded not in log and _records(tmp_path, "prompt")
 
 
 # ---------------------------------------------------------------------- clean-review round 3

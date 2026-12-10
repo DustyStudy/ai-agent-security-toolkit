@@ -23,3 +23,5 @@ f3d2b3d4688efab20ac6fc2acb8d5a81ad9595b3:tests/test_release_authz_secrets.py:gen
 # Synthetic header value in a LiteLLM audit test, since split like the other fixtures. Reviewed: not a secret.
 68015251be10eda2e1dfc592e3285a11bc373204:tests/test_litellm_policy.py:generic-api-key:3270
 c924d9c886de4b80b303bf41810044f199337c96:tests/test_litellm_policy.py:generic-api-key:3283
+# Fake fuzzer header key in a secret-withholding test (PR 208 commit d92a509), since split like the other fixtures.
+d92a509547032774161903e4e4fd3d291a012d7a:tests/test_secfix_misc.py:generic-api-key:128

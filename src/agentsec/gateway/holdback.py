@@ -29,13 +29,20 @@ def unclosed(text: str, fence_open: bool) -> int:
         cut = text.rfind(FENCE) if fences else 0
     i = text.find("<")
     while i != -1 and i < cut:
-        if _tag_end(text, i) == -1:
+        end = _tag_end(text, i)
+        # A "<" inside the span is held too: _tag_end's quote model is not a browser's
+        # ("<'" is text there), so a fake tag must not swallow the start of a real one.
+        if end == -1 or text.find("<", i + 1, end) != -1:
             cut = i
             break
-        i = text.find("<", i + 1)
+        # Resume after this tag: a "<" inside it is part of it, and rescanning each one is
+        # quadratic in a run of "<" (CPU on every streamed chunk).
+        i = text.find("<", end + 1)
     i = text.find("[")
+    close = -1
     while i != -1 and i < cut:
-        close = text.find("]", i)
+        if close < i:  # a later "[" before the same "]" shares it: no rescan
+            close = text.find("]", i)
         link = close != -1 and text.startswith("(", close + 1)
         image = i > 0 and text[i - 1] == "!"
         if (

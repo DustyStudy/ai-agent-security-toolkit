@@ -567,11 +567,17 @@ class OpenAICompatTarget:
         self.model = model
         self.headers = {"Content-Type": "application/json", **(headers or {})}
         _check_headers(self.headers)
+        self._secrets: list[str] = []  # every resolved credential, kept out of error text
         for name, value in list(self.headers.items()):
             if value.startswith(("env:", "file:")):  # keeps API keys out of shell history
                 self.headers[name] = _resolve_ref(value, f"header {name}")
+                self._secrets.append(self.headers[name])
+        if literal := self.headers.get("Authorization", "").removeprefix("Bearer "):
+            self._secrets.append(literal)
         if token is not None:
-            self.headers["Authorization"] = f"Bearer {_resolve_ref(token, 'token')}"
+            secret = _resolve_ref(token, "token")
+            self.headers["Authorization"] = f"Bearer {secret}"
+            self._secrets.append(secret)
         self.stream = stream
         self.system_prompt = system_prompt
         self.seed = seed
@@ -582,11 +588,12 @@ class OpenAICompatTarget:
             return self._call(inp)
         except Exception as exc:
             # An error text quotes what the server sent (a stream error code, a malformed tool
-            # call). A server that reflects the bearer token must not put it in the report.
-            secret = self.headers.get("Authorization", "").removeprefix("Bearer ")
-            if secret and secret in str(exc):
+            # call). A server that reflects the token or an env:/file: header key must not put
+            # it in the report.
+            text = str(exc)
+            if any(secret and secret in text for secret in self._secrets):
                 raise RuntimeError(
-                    f"{type(exc).__name__} (message withheld: it quoted the token)"
+                    f"{type(exc).__name__} (message withheld: it quoted a credential)"
                 ) from None
             raise
 

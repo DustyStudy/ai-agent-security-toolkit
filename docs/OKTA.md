@@ -77,7 +77,7 @@ Then on **Provisioning > To App**, enable **Create Users**, **Update User Attrib
 
 Assign users (or a group) to the app. Okta pushes each new user over SCIM; the Okta system log shows "Push new user" with SUCCESS.
 
-**Check the Username field on the assignment form before saving.** The form can prefill the username of the last user you assigned, or a value from browser autofill, so the new user's push lands on someone else's record. If that happens, unassign both users, move the SCIM store aside, restart the gateway and assign them again, retyping each username.
+**Check the Username field on the assignment form before saving.** The form can prefill the username of the last user you assigned, or a value from browser autofill, so the new user's push lands on someone else's record. If that happens, unassign both users, move the SCIM store aside, restart the gateway and assign them again, retyping each username. Re-creating a user does not lift a gateway disable (from `POST /sessions/revoke`, `agentsec token offboard`, or the deactivation when you unassigned them): run `agentsec token enable --config gateway.yaml --user <name>` for each user you mean to let back in.
 
 A user signs in by opening `https://<gateway>/saml/login`. **Always start there**, not from the Okta dashboard tile or a bookmarked Okta URL: the gateway accepts SP-initiated sign-in only, and `/saml/login` sets a short-lived cookie (5 minutes) that the answer must match. A sign-in started anywhere else is refused with "sign-in this browser did not start". After sign-in, the page shows a new access token once.
 

@@ -455,7 +455,10 @@ class AuditLogger:
             return self._clean_str(value, keep)
         if isinstance(value, dict):
             # Keys are redacted too: an agent can put a secret in a key as easily as a value.
-            return {self._clean_data_key(k): self._clean_item(k, v, keep) for k, v in value.items()}
+            return {
+                self._clean_data_key(k, keep): self._clean_item(k, v, keep)
+                for k, v in value.items()
+            }
         if (
             self._redact
             and isinstance(value, list | tuple)
@@ -488,11 +491,24 @@ class AuditLogger:
         text = str(key)
         return redact_text(text)[0] if self._redact else text
 
-    def _clean_data_key(self, key: Any) -> str:
+    def _clean_data_key(self, key: Any, keep: bool = False) -> str:
         # Custom detectors apply to data, not to the actor, session id or event name: an
         # employee-ID pattern must not erase who did what.
         text = self._clean_key(key)
-        return self._custom(text) if self._redact else text
+        if self._redact:
+            text = self._custom(text)
+        # A key carries content as easily as a value, so it gets the same length policy. The
+        # hash stays in the key, so two long keys cannot collapse into one. A literal
+        # "sha256:..." key is hashed too, so it cannot pose as another key's hash.
+        if (
+            not self._log_content
+            and not keep
+            and (len(text) > self._preview_chars or text.startswith("sha256:"))
+        ):
+            return f"sha256:{_sha256(text)}"
+        if len(text) > self._max_field_chars:
+            return f"{text[: self._max_field_chars]}...sha256:{_sha256(text)}"
+        return text
 
     def _custom(self, text: str) -> str:
         for rule in self.detectors:

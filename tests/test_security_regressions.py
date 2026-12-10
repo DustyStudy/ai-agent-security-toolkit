@@ -1500,7 +1500,8 @@ def test_bracket_heavy_text_does_not_stall_the_exfil_signal():
     start = time.perf_counter()
     for text in ("![" * 50_000, "![ [" * 40_000, "![x]" * 40_000, "[r]: " * 40_000, "\n[" * 80_000):
         scanner.scan(text)
-    assert time.perf_counter() - start < 2.0
+    # About 0.6 s locally; a quadratic scan takes minutes. The margin absorbs slow CI runners.
+    assert time.perf_counter() - start < 5.0
 
 
 @pytest.mark.parametrize(

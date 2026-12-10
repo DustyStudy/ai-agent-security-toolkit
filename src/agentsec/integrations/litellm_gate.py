@@ -42,9 +42,18 @@ from agentsec.integrations.litellm_policy import (
 )
 from agentsec.middleware.injection import SIGNALS
 
-CHECKED = "agentsec_final_checked"  # model_call_details key: True once the body passed
-NO_UPSTREAM = "no_upstream"  # its value for a mock call, which sends nothing
-CACHE_HIT = "cache_hit"  # its value for an answer from LiteLLM's cache
+
+class _Checked(str):
+    """A value only agentsec sets. LiteLLM copies a request body's unknown top-level keys into
+    model_call_details, so a client can put any JSON value there under any key, never this type."""
+
+
+CHECKED = "agentsec_final_checked"  # model_call_details key, holding a _Checked
+PASSED = _Checked("passed")  # its value once the body passed
+NO_UPSTREAM = _Checked("no_upstream")  # for a call that sends nothing (a mock, a proxy failure)
+CACHE_HIT = _Checked("cache_hit")  # for an answer from LiteLLM's cache
+# The one LiteLLM function that sets LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL before its pre_call.
+_PROXY_FAILURE = ("_handle_logging_proxy_only_error", "litellm.proxy.utils")
 MESSAGE = "[agentsec:final_body] request refused by policy"
 _MARK = "_agentsec_final_body_gate"
 # Marks an agentsec guardrail class. Not isinstance: LiteLLM loads the class from a file next to
@@ -199,8 +208,8 @@ def _cache_hit(convert: Callable[..., Any]) -> Callable[..., Any]:
 def _mark(logging_obj: Any, value: str) -> None:
     """Mark a call that sent nothing, unless the gate already passed it."""
     details = getattr(logging_obj, "model_call_details", None)
-    if isinstance(details, dict):
-        details.setdefault(CHECKED, value)
+    if isinstance(details, dict) and not isinstance(details.get(CHECKED), _Checked):
+        details[CHECKED] = value
 
 
 def _gate(
@@ -227,8 +236,11 @@ def _decide(logging_obj: Any, input: Any, additional_args: Any, caller: FrameTyp
 
     details = logging_obj.model_call_details
     module = caller.f_globals.get("__name__")
-    if LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL in details:
-        return False  # a proxy-side failure logged as a call: nothing is sent
+    # A proxy-side failure logged as a call: nothing is sent. Trusted only from the LiteLLM
+    # function that sets the key: a client's body key of that name lands in details too.
+    if (caller.f_code.co_name, module) == _PROXY_FAILURE:
+        if details.get(LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL) is True:
+            return False
     mock = (caller.f_code.co_name, module) == ("mock_completion", "litellm.main")
     if mock and "complete_input_dict" not in (additional_args or {}):
         # LiteLLM's mock_completion answers mock_response and sends nothing (no body either).
@@ -255,7 +267,7 @@ def _decide(logging_obj: Any, input: Any, additional_args: Any, caller: FrameTyp
     for guard in guards:
         refuse |= guard.final_body(body, who, call_id, str(call_type or ""), screened)
     if not refuse:
-        details[CHECKED] = True
+        details[CHECKED] = PASSED
     return refuse
 
 
@@ -346,12 +358,15 @@ def unchecked(data: Mapping[str, Any], response: Any) -> str | None:
     and ``cache_hit`` (nothing was sent), or ``unchecked`` (sent by a path with no gate)."""
     details = getattr(data.get("litellm_logging_obj"), "model_call_details", None)
     details = details if isinstance(details, Mapping) else {}
+    # Only agentsec's own marks and the response's hidden params count: a client can copy any
+    # key (agentsec_final_checked, cache_hit, litellm_no_upstream_llm_call) into details.
     mark = details.get(CHECKED)
-    if mark is True:
+    mark = mark if isinstance(mark, _Checked) else None
+    if mark == PASSED:
         return None
-    if mark == NO_UPSTREAM or LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL in details:
-        return NO_UPSTREAM
+    if mark == NO_UPSTREAM:
+        return "no_upstream"
     hidden = get_hidden_params_dict(response) if response is not None else {}
-    if mark == CACHE_HIT or details.get("cache_hit") is True or hidden.get("cache_hit") is True:
+    if mark == CACHE_HIT or hidden.get("cache_hit") is True:
         return "cache_hit"
     return "unchecked"

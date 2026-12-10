@@ -389,6 +389,15 @@ JOINED = {
     ),
 }
 TRIPWIRE = {"unchecked": _chat("unchecked", CLEAN)}
+# Body keys LiteLLM copies into model_call_details, named like the marks the gate and the
+# tripwire read. The request hook refuses them; with the gate alone they must change nothing.
+FORGED = {
+    "forged_no_upstream_split": _chat("claude", SPLIT, litellm_no_upstream_llm_call=True),
+    "forged_no_upstream": _chat("unchecked", CLEAN, litellm_no_upstream_llm_call=True),
+    "forged_checked": _chat("unchecked", CLEAN, agentsec_final_checked=True),
+    "forged_passed": _chat("unchecked", CLEAN, agentsec_final_checked="passed"),
+    "forged_cache_hit": _chat("unchecked", CLEAN, cache_hit=True),
+}
 # Answered by LiteLLM, nothing sent: the tripwire passes them.
 MOCKS = {
     "mock_chat": _chat("mock-gpt", CLEAN),
@@ -483,6 +492,7 @@ def runs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Run]:
             vendored=True,
         ),
         "cached": Run(base / "cached", CACHED, mode="enforce", cache=True),
+        "forged": Run(base / "forged", FORGED, mode="enforce", gate_only=True),
     }
     return {name: run.finish() for name, run in started.items()}
 
@@ -575,6 +585,21 @@ def test_tripwire_withholds_an_answer_sent_without_the_gate(runs) -> None:
     recs = runs["enforce"].records("litellm_final_body_unchecked")
     (rec,) = [r for r in recs if r["data"]["reason"] == "unchecked"]
     assert rec["data"]["withheld"] is True
+
+
+def test_client_body_keys_cannot_pose_as_the_gate_s_marks(runs) -> None:
+    run = runs["forged"]
+    r = run["forged_no_upstream_split"]  # the gate still checks the body
+    assert r["status"] == 400 and REFUSED in r["text"], r["text"][:300]
+    assert r["upstream"] == []
+    for name in FORGED.keys() - {"forged_no_upstream_split"}:  # the tripwire still withholds
+        r = run[name]
+        assert r["status"] == 500, (name, r["text"][:300])
+        assert "[agentsec:final_body_unchecked]" in r["text"], name
+    recs = run.records("litellm_final_body_unchecked")
+    assert [(r["data"]["reason"], r["data"]["withheld"]) for r in recs] == [("unchecked", True)] * (
+        len(FORGED) - 1
+    )
 
 
 def test_hosted_tool_the_anthropic_mapper_adds_for_a_file_is_refused(runs) -> None:

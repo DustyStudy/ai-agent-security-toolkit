@@ -8,7 +8,7 @@ The guardrail runs inside the [LiteLLM proxy](https://docs.litellm.ai/docs/simpl
 
 ## Supported versions
 
-Only LiteLLM 1.113.0 and 1.113.0rc1 start (the version string `litellm._version.version` reports; the v1.113.0-rc.1 image reports `1.113.0rc1`). The [final-body gate](#final-body-gate) wraps a LiteLLM method that is not a public hook, so on any other version, patch and rc releases included, the guardrail refuses to load: `AgentsecConfigError: agentsec: LiteLLM <version> is not a tested version (1.113.0, 1.113.0rc1); see docs/LITELLM.md`, and the [preflight](#preflight) fails the same way. `pyproject.toml` allows `litellm[proxy]>=1.113,<2` for packaging only; every other version in that range is refused at start. Supporting a new version is a code change, on every LiteLLM upgrade: re-check the wrapped internals, run the e2e suite and the in-process tests against it, then add it to `TESTED_LITELLM` in `litellm_policy.py`.
+Only LiteLLM 1.113.0 and 1.113.0rc1 start (the version string `litellm._version.version` reports; the v1.113.0-rc.1 image reports `1.113.0rc1`). The [final-body gate](#final-body-gate) wraps a LiteLLM method that is not a public hook, so on any other version, patch and rc releases included, the guardrail refuses to load: `AgentsecConfigError: agentsec: LiteLLM <version> is not a tested version (1.113.0, 1.113.0rc1); see docs/LITELLM.md`, and the [preflight](#preflight) fails the same way. The `[litellm]` extra pins `litellm[proxy]==1.113.0`; 1.113.0rc1 is the v1.113.0-rc.1 image. Supporting a new version is a code change, on every LiteLLM upgrade: re-check the wrapped internals, run the e2e suite and the in-process tests against it, then add it to `TESTED_LITELLM` in `litellm_policy.py`.
 
 It also refuses to start when `LITELLM_RUST_FIRST` or `_LITELLM_GATEWAY_SUPERVISED` (LiteLLM's supervised Rust-gateway worker) is set to any value, `false` and empty included: `AgentsecConfigError: agentsec: LITELLM_RUST_FIRST is set: LiteLLM's Rust gateway serves requests the guardrail cannot check; unset it`. The Rust gateway serves requests with no Python, so neither the hooks nor the gate would run. The preflight checks both variables too. If the gate's wrappers are not in place after loading (a modified LiteLLM), startup stops with `the final-body gate could not be installed`; the preflight does not check this one.
 
@@ -54,15 +54,15 @@ Another LiteLLM base: `docker build -f examples/litellm/docker/Dockerfile --buil
 
 ### pip, into an existing LiteLLM
 
-No release on PyPI ships the plugin yet: 0.17.1 and earlier have neither the `[litellm]` extra nor `agentsec.integrations.litellm`, so `pip install "ai-agent-security-toolkit[litellm]"` installs 0.17.1 without it. Until the first release with the plugin, install from a checkout of this repository:
+0.18.0 is the first release with the plugin: 0.17.1 and earlier have neither the `[litellm]` extra nor `agentsec.integrations.litellm`. Pin both packages:
 
 ```bash
-pip install "./[litellm]" "litellm[proxy]==1.113.0"    # from the repository root
+pip install "ai-agent-security-toolkit[litellm]>=0.18.0" "litellm[proxy]==1.113.0"
 ```
 
-After that release, pin it: `pip install "ai-agent-security-toolkit[litellm]>=<first release with the plugin>" "litellm[proxy]==1.113.0"`.
+To install from a checkout of this repository instead: `pip install "./[litellm]" "litellm[proxy]==1.113.0"` from the repository root.
 
-The extra installs `litellm[proxy]>=1.113,<2`; pin LiteLLM to a tested version as above, or pip may move it and the guardrail then refuses to start. agentsec must be importable by the Python that runs the proxy: LiteLLM loads the class by its import path.
+The extra installs `litellm[proxy]==1.113.0`. Keep that pin when you install LiteLLM yourself: on any other version the guardrail refuses to start. agentsec must be importable by the Python that runs the proxy: LiteLLM loads the class by its import path.
 
 Outside the Docker image nothing runs the preflight for you. LiteLLM starts **without** the guardrail when it rejects the entry itself (a missing `mode`, for example) and only logs "WITHOUT this guardrail". Run the [preflight](#preflight) with the same arguments before `litellm`, and start the proxy only if it exits 0:
 

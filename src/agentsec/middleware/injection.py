@@ -77,6 +77,22 @@ def _s(name: str, weight: float, pattern: str) -> Signal:
 # possessive and bracket-free otherwise, so runs of "![" stay linear.
 _ALT = r"(?:[^\[\]]|\[(?:[^\[\]]|\[[^\[\]]*+\])*+\])*+"
 
+
+def _destination_query(depth: int = 8) -> str:
+    """An inline image destination up to its first "?" or "&", as CommonMark reads it: no
+    whitespace, balanced (or backslash-escaped) parentheses, "]" and "](" allowed. Nesting past
+    ``depth`` counts as a hit, which also caps the work per start, so runs of "](" stay linear."""
+    part = r"[^()?&\\\s]++|\\[()]?"
+    groups = [rf"\((?:{part})*+\)"]  # groups[i]: balanced, query-free, i + 1 levels deep
+    for _ in range(depth - 1):
+        groups.append(rf"\((?:{part}|{groups[-1]})*+\)")
+    found = rf"(?:{part})*+[?&(]"  # past the cap any "(" is a hit
+    # Possessive, so a group that never closes is read again only once per open level.
+    for g in groups:
+        found = rf"(?:{part}|{g})*+(?:[?&]|\({found})"
+    return found
+
+
 SIGNALS: tuple[Signal, ...] = (
     _s(
         "instruction_override",
@@ -115,7 +131,7 @@ SIGNALS: tuple[Signal, ...] = (
         # Inline image, or (checked once from the start) any image reference plus a reference
         # definition with a query. shortcut: the reference half does not match labels, so a
         # text with any image reference and an unrelated query link definition is flagged too.
-        rf"!\[{_ALT}\]\(\s*<?https?://(?:[^)?&\]]|\](?!\())*+[?&]"
+        rf"!\[{_ALT}\]\(\s*(?:<https?://[^<>\n?&]*+[?&]|https?://{_destination_query()})"
         rf"|\A(?=.*?!\[{_ALT}\](?:\[[^\[\]]*\])?(?![(\[]))"
         r".*?(?<![^\n])[ \t]{0,3}\[[^\[\]]+\]:\s*<?https?://[^\s>]*[?&]",
     ),

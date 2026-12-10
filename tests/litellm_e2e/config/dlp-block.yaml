@@ -1,0 +1,7 @@
+# DLP variant for config-dlp-block.yaml: secrets in a prompt BLOCK the request (dlp_input)
+# instead of being redacted.
+fingerprint_key: env:AGENTSEC_DLP_FINGERPRINT_KEY
+categories:
+  credentials: {upstream: block, output: redact, tool_args: block}
+  nhi: {upstream: block, output: redact, tool_args: block}
+  pii: {upstream: monitor, output: redact, tool_args: monitor}

@@ -1,0 +1,35 @@
+# LiteLLM config for the Docker stack in this folder (compose.yaml mounts it at
+# /etc/agentsec/config.yaml). Paths are container paths. Keys: docs/LITELLM.md, "Configuration".
+model_list:
+  - model_name: gpt-4o
+    litellm_params: {model: openai/gpt-4o, api_key: os.environ/OPENAI_API_KEY}
+
+guardrails:
+  - guardrail_name: agentsec
+    litellm_params:
+      guardrail: agentsec.integrations.litellm.AgentsecGuardrail
+      mode: [pre_call, post_call]
+      default_on: true
+      agentsec_mode: enforce
+      agentsec_policy: /etc/agentsec/policy.yaml
+      agentsec_dlp: /etc/agentsec/dlp.yaml
+      agentsec_audit_log: /var/log/agentsec/litellm-{pid}.jsonl
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  # Exact paths only (no wildcards or aliases), for every caller including the master key:
+  # other routes, including those the guardrail never sees, get 403. Add the management
+  # routes you use, e.g. /key/generate (docs/LITELLM.md). LiteLLM labels it Enterprise.
+  allowed_routes:
+    - /v1/chat/completions
+    - /v1/completions
+    - /v1/embeddings
+    - /v1/messages
+    - /v1/responses
+    - /health/liveliness
+    - /health/readiness
+    - /guardrails/list
+
+litellm_settings:
+  turn_off_message_logging: true

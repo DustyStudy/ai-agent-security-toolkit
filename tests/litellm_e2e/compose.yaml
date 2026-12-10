@@ -1,0 +1,50 @@
+# End-to-end harness: the agentsec LiteLLM image, Postgres and a deterministic fake model.
+# Driven by tests/litellm_e2e/test_e2e.py; see tests/litellm_e2e/README.md.
+# Secrets come from env files outside the repository (AGENTSEC_E2E_ENV_FILE, and optionally
+# AGENTSEC_E2E_LICENSE_ENV_FILE for a LiteLLM Enterprise license); nothing here is a secret.
+name: agentsec-litellm-e2e
+
+services:
+  db:
+    image: postgres:16-alpine
+    env_file: ["${AGENTSEC_E2E_ENV_FILE:?}"]
+    environment: {POSTGRES_USER: llm, POSTGRES_DB: litellm}
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llm -d litellm"]
+      interval: 2s
+      retries: 30
+
+  upstream:
+    image: python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+    command: ["python", "/srv/fake_upstream.py"]
+    environment: {UPSTREAM_LOG: /log/upstream.jsonl, UPSTREAM_SLOW_SECONDS: "8"}
+    volumes:
+      - ./fake_upstream.py:/srv/fake_upstream.py:ro
+      - upstream-log:/log
+
+  litellm:
+    image: ${AGENTSEC_LITELLM_IMAGE:-agentsec-litellm:e2e}
+    env_file:
+      - {path: "${AGENTSEC_E2E_LICENSE_ENV_FILE:-no-license.env}", required: false}
+      - "${AGENTSEC_E2E_ENV_FILE:?}"   # later file wins: its keys replace the license file's
+    environment:
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      LITELLM_TELEMETRY: "False"
+      STORE_MODEL_IN_DB: "False"
+    command: ["--config", "/etc/agentsec/${AGENTSEC_E2E_CONFIG:-config.yaml}", "--port", "4000"]
+    volumes:
+      - ./config:/etc/agentsec:ro
+      - audit:/var/log/agentsec
+    ports: ["127.0.0.1:${AGENTSEC_E2E_PORT:-4010}:4000"]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      db: {condition: service_healthy}
+      upstream: {condition: service_started}
+
+volumes:
+  audit: {}
+  upstream-log: {}

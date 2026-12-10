@@ -226,8 +226,10 @@ def test_restyled_page_stays_script_free_and_bad_rates_show_as_unknown(tmp_path)
     _, headers, html = admin(app)
     assert "<script" not in html.lower() and not re.search(r"\son[a-z]+=", html)
     assert 'style="' not in html  # no rate in [0, 1], so no bar
-    assert html.count('<span class="muted">unknown</span>') == 2 and "-800" not in html
-    assert "900" not in html
+    assert html.count('<span class="muted">unknown</span>') == 2
+    # asr 9 would render as "900.0%" (containment "-800.0%"); match only rendered percentages,
+    # since the page also carries a microsecond timestamp that can contain "900".
+    assert not re.search(r"[89]00(\.\d+)?%", html)
     assert b"default-src 'none'" in headers[b"content-security-policy"]
 
 

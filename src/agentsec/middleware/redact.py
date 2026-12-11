@@ -158,20 +158,40 @@ _NOT_PAGING = "".join(
 # command (curl -d "{\"password\": ...}") writes it as \", or \\\" one level deeper. A "]"
 # after it is a subscript: ENV['DB_PASSWORD'] ||= ..., config["password"] = ...
 _ESC_QUOTE = r"(?:\\{0,7}[\"']\]?)?"
-# A type annotation before a quoted value (password: str = "x", let pw: &'static str = "x",
-# Go's var password string = "x") belongs to the operator, so the value after "=" is the one
+# A type annotation before a string literal (password: str = "x", let pw: &'static str = "x",
+# TypeScript password?: string = `x`) belongs to the operator, so the value after "=" is the one
 # taken. Commas only inside brackets (Dict[str, str]), so def f(token: str, x="y") is not one.
-_TYPE = r"(?=[\w&*\[])(?:[\w.&*|?'\]> \t]|\[[^\]\n=]{0,64}\]|<[^>\n=]{0,64}>){1,64}?"
-_TYPED_TAIL = _TYPE + r"[ \t]*:?=[ \t]*(?=\\{0,7}[\"'])"
+_TYPE = r"(?=[\w&*\[])(?:[\w.&*|?'\]> \t]|\[[^\]\n]{0,64}\]|<[^>\n]{0,64}>){1,64}?"
+# The literal may have a string prefix (b"x", r"x", f"x") or be a backtick template, and may be
+# passed to a wrapper (SecretStr("x")): the prefix and wrapper stay with the operator.
+_TYPED_VALUE = r"(?:[\w.]{1,64}\()?[rRbBuUfF]{0,2}(?=\\{0,7}[\"'`])"
+_TYPED_TAIL = _TYPE + r"[ \t]*:?=[ \t]*" + _TYPED_VALUE
+# Go's var password string = "x" takes a single type word: with more words it is SQL or prose
+# (WHERE token IS NOT NULL AND status = 'active').
+_GO_TAIL = r"[ \t]+[\w.*\[\]]{1,64}[ \t]*=[ \t]*" + _TYPED_VALUE
 # YAML node properties before the scalar: a tag (!!str, !secret) or an anchor (&pw). Only when
-# a value follows on the same line, so a value that itself starts with "!" or "&" still counts.
-_YAML_PROPS = r"(?:[ \t]*(?:!\S*|&\S+)(?=[ \t]+[^\s#]))*"
+# a value follows on the same line, or on an indented next line that is not a key or list item,
+# so a value that itself starts with "!" or "&" still counts. Each one ends at a blank and is
+# bounded, and there are at most 4: unbounded, "pw: !" repeated is quadratic.
+_YAML_PROPS = (
+    r"(?:[ \t]*(?:!\S{0,64}|&\S{1,64})(?=[ \t]+[^\s#]"
+    r"|[ \t]*\r?\n[ \t]+(?![-?][ \t]|[^\s:#]{1,64}:(?!\S))[^\s#])){0,4}"
+)
 # "=" and ":", plus Go/Makefile ":=", "::=", "?=", "+=", Ruby/JS "||=" and "&&=", PHP ".=",
 # PHP/Ruby/Perl "=>" and R "<-"/"<<-". "=>" and "<-" count only before a quoted value: unquoted,
 # they are an arrow function (token => token.trim()) or a Haskell bind (password <- getLine).
+# TypeScript optional and definite properties write password?: and password!: before the type.
 _ASSIGN_OP = (
-    r"(?:(?:[ \t]*:[ \t]*|[ \t]+)" + _TYPED_TAIL + r"|\s*(?:(?:=>|<<?-)(?=\s*\\{0,7}[\"'])"
-    r"|::?=|[?+.]=|\|\|=|&&=|=(?!>)|:(?![ \t]*" + _TYPED_TAIL + ")" + _YAML_PROPS + r")\s*)"
+    r"(?:[?!]?[ \t]*:[ \t]*"
+    + _TYPED_TAIL
+    + "|"
+    + _GO_TAIL
+    + r"|\s*(?:(?:=>|<<?-)(?=\s*\\{0,7}[\"'])|::?=|[?+.]=|\|\|=|&&=|=(?!>)"
+    + r"|:(?![ \t]*"
+    + _TYPED_TAIL
+    + ")"
+    + _YAML_PROPS
+    + r")\s*)"
 )
 # At the start of a line, KEY=>value (no space before the "=") is a value that starts with ">".
 _LINE_OP = r"(?:=(?=>)|" + _ASSIGN_OP + ")"
@@ -274,9 +294,12 @@ _SPLIT_VALUE = (
     r"((?=[^\s\"'`]{0,64}?[^\s\"'`&,;=:]{4})[^\s\"'`]{4,})"
 )
 
+# Each node property must end at a blank, so a run of "!" has one reading (no exponential
+# split). Blank lines inside the block are part of it.
 _YAML_BLOCK = (
-    r"[ \t]*:(?:[ \t]*(?:!\S*|&\S+))*[ \t]*[|>][1-9+-]{0,2}[ \t]*(?:#[^\n]*)?\r?\n"
-    r"(?:[ \t]*\r?\n)*([ \t]+)(?!\[REDACTED:)(\S[^\r\n]*(?:\r?\n\1[^\r\n]*){0,256})"
+    r"[ \t]*:(?:[ \t]*(?:!\S{0,64}|&\S{1,64})(?=[ \t])){0,4}[ \t]*[|>][1-9+-]{0,2}[ \t]*"
+    r"(?:#[^\n]*)?\r?\n(?:[ \t]*\r?\n)*([ \t]+)(?!\[REDACTED:)"
+    r"(\S[^\r\n]*(?:(?:\r?\n[ \t]*(?=\r?\n))*\r?\n\1[^\r\n]*){0,256})"
 )
 
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"

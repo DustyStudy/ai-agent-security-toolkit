@@ -132,3 +132,89 @@ def test_new_forms_stay_linear(attack):
     start = time.perf_counter()
     redact_text(attack, max_scan_chars=len(attack))
     assert time.perf_counter() - start < 2.0
+
+
+# Round-17 follow-up review: the YAML property and typed-tail forms above.
+
+
+@pytest.mark.parametrize(
+    "attack",
+    [
+        "password: " + "!" * 40 + "x",  # exponential split of a run of '!' in the block rule
+        "token: " + "!" * 40 + "x",
+        "password: " + "!" * 60_000,
+        "pw: !" * 12_000,  # quadratic YAML-property loop under every key (was ~50 s)
+        "pw: &" * 12_000,
+        "token: !a\n" * 6_000,
+        "password: |\n" + "  x\n\n" * 10_000,
+        "password: str = " * 4_000,
+        "var password " * 5_000,
+    ],
+)
+def test_yaml_properties_and_typed_tails_stay_linear(attack):
+    start = time.perf_counter()
+    redact_text(attack, max_scan_chars=len(attack))
+    OutputGuard.default().process(attack)
+    assert time.perf_counter() - start < 2.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "SELECT * FROM sessions WHERE token IS NOT NULL AND status = 'active'",
+        "DELETE FROM api_key WHERE owner = 'alice'",
+        "SELECT secret FROM vault WHERE name = 'prod-db'",
+        'the token for this user = "abc123def"',
+    ],
+)
+def test_words_between_key_and_equals_are_not_a_go_type(text):
+    assert redact_text(text)[0] == text
+    assert DEFAULT_DLP.scan_args({"sql": text}, "run_query").action != "block"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'password: bytes = b"{_PW}"',
+        f'password: str = b"{_PW}"',
+        f'password: str = r"{_PW}"',
+        f'password: str = f"{_PW}"',
+        f'password: str = u"{_PW}"',
+        f'password: str = r"""{_PW}"""',
+        f"const password: string = `{_PW}`;",
+        f'password: SecretStr = SecretStr("{_PW}")',
+        f'password: Annotated[str, Field(min_length=8)] = "{_PW}"',
+        f'password?: string = "{_PW}"',
+        f'password!: string = "{_PW}"',
+        f"var password string = `{_PW}`",
+        f"password: !!str\n  {_PW}",  # tag ends the line, plain scalar continues below
+        f"password: !secret\n  {_PW}",
+    ],
+)
+def test_typed_and_tagged_value_forms_are_caught(text):
+    _assert_hidden(text)
+
+
+def test_type_name_is_not_what_gets_redacted():
+    redacted, _ = redact_text(f'password: bytes = b"{_PW}"')
+    assert redacted == 'password: bytes = b"[REDACTED:password_assignment]"'
+    redacted, _ = redact_text(f'password: SecretStr = SecretStr("{_PW}")')
+    assert redacted == 'password: SecretStr = SecretStr("[REDACTED:password_assignment]")'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"db:\n  password: !{_PW}\n  user: admin",  # next line is a sibling key
+        f"items:\n  password: !{_PW}\n  - x",
+    ],
+)
+def test_bang_value_before_a_sibling_line_is_still_the_value(text):
+    assert _PW not in redact_text(text)[0]
+
+
+def test_yaml_block_scalar_spans_blank_lines():
+    text = f"password: |\n    {_PW}\n\n    rest{_PW}\nuser: admin\n"
+    redacted, _ = redact_text(text)
+    assert _PW not in redacted, redacted
+    assert redacted.endswith("\nuser: admin\n"), redacted

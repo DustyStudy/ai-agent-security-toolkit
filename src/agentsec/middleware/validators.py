@@ -466,12 +466,12 @@ def _linked_urls(text: str) -> list[str]:
 def _html_attrs(text: str) -> Iterator[tuple[str, str, str]]:
     """(tag, attribute, value) for each attribute with a value; names lowercased.
 
-    Tokenised as _InTagEventHandler does, in both its comment-aware and comment-blind
-    passes: a quote opens a value only right after "=", so the stray quote in
+    Tokenised as _InTagEventHandler does, in its comment-aware, comment-blind and
+    markdown (no "<" inside a tag) passes: a quote opens a value only right after "=", so the stray quote in
     ``<img alt=a"b src=//x>`` does not hide src, and a fake tag's quote inside a comment
     does not swallow the real tag after "-->". Extra hits from either pass fail closed."""
     h = _InTagEventHandler
-    for start, end in dict.fromkeys(m.span() for p in (h._TAG, h._BLIND) for m in p.finditer(text)):
+    for start, end in dict.fromkeys(m.span() for p in h._PASSES for m in p.finditer(text)):
         tag = text[start:end]
         if tag[1] in "!?/":
             continue  # a comment
@@ -917,6 +917,11 @@ class _InTagEventHandler:
     _COMMENT = r"<!--(?:-?>|[\s\S]*?--!?>|[\s\S]*)|<(?:![^>]*|\?[^>]*|/(?![a-z])[^>]*)>?|"
     _BLIND = re.compile(r"<[a-z][^\t\n\f\r />]*(?:[\t\n\f\r /]+|" + _ATTR_SRC + ")*", re.IGNORECASE)
     _TAG = re.compile(_COMMENT + _BLIND.pattern, re.IGNORECASE)
+    # Markdown prints a construct with an invalid tag or attribute name, a code span or a
+    # blank line as text, so a tag inside its quoted "value" is live HTML. In this third pass
+    # nothing after the opening "<" may hold "<", so every tag start is read: fail closed.
+    _NO_LT = re.compile(_BLIND.pattern.replace("[^", "[^<"), re.IGNORECASE)
+    _PASSES = (_TAG, _BLIND, _NO_LT)
     _ATTR = re.compile(_ATTR_SRC)
     _HANDLER = re.compile(r"on[a-z]+", re.IGNORECASE)
 
@@ -932,7 +937,7 @@ class _InTagEventHandler:
         ]
 
     def search(self, text: str) -> bool:
-        return any(self._spans(m[0]) for p in (self._TAG, self._BLIND) for m in p.finditer(text))
+        return any(self._spans(m[0]) for p in self._PASSES for m in p.finditer(text))
 
     def sub(self, repl: str, text: str) -> str:
         def clean(m: re.Match[str]) -> str:
@@ -943,7 +948,9 @@ class _InTagEventHandler:
                 cursor = end
             return "".join(parts) + tag[cursor:]
 
-        return self._BLIND.sub(clean, self._TAG.sub(clean, text))
+        for p in self._PASSES:
+            text = p.sub(clean, text)
+        return text
 
 
 # (pattern, label, also check after decoding character references)

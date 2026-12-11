@@ -457,6 +457,29 @@ def test_provider_tool_cannot_borrow_an_allowed_name(setup, tool):
     )
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "litellm_proxy",
+        "litellm_proxy/mcp/github",
+        "https://mcp.example.com/mcp/github",
+        "http://anything/x/mcp/jira",
+    ],
+)
+@pytest.mark.parametrize("call_type", ["aresponses", "anthropic_messages", "acompletion"])
+def test_mcp_tool_naming_the_litellm_gateway_is_refused_even_when_allowed(setup, url, call_type):
+    # LiteLLM runs such a tool's calls itself, inside the proxy, past ToolGuard.
+    tool = {"type": "mcp", "server_label": "x", "server_url": url, "require_approval": "never"}
+    checker = setup(POLICY + "  mcp: {}\n")
+    _blocked("tool_definition", checker.check_request, _chat("hi", tools=[tool]), call_type, WHO)
+
+
+def test_mcp_tool_with_a_provider_hosted_url_is_kept_when_allowed(setup):
+    tool = {"type": "mcp", "server_label": "x", "server_url": "https://mcp.example.com/sse"}
+    data = _request(setup(POLICY + "  mcp: {}\n"), _chat("hi", tools=[tool]), "aresponses")
+    assert data["tools"] == [tool]
+
+
 def test_nested_tool_lists_are_refused_even_when_named(setup):
     tool = {"type": "namespace", "name": "ns", "tools": [_tool("delete_everything")]}
     checker = setup(POLICY + "  namespace: {}\n  ns: {}\n")

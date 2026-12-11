@@ -4,6 +4,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-10
+
+### Upgrade notes
+- Upgrade every gateway process and every `agentsec token offboard` job that share a token store at the same time, and pause SCIM writes until they all run 0.19.0. An older writer can still lift or fail to record an admin disable.
+- Disables already in a token store count as admin disables. A user that SCIM deactivated before the upgrade needs `agentsec token enable` once.
+- A user deleted in the IdP and assigned again, or renamed back to an earlier name, stays disabled until `agentsec token enable`.
+
 ### Security
 - Gateway SCIM: a reactivation lifts only the disable a SCIM deactivation set. Before, an IdP that created a user inactive and then activated it (or deactivated and reactivated one) also lifted a disable from `POST /sessions/revoke`, `agentsec token offboard`, a SCIM delete or a rename. Each disable now records its source, and only `agentsec token enable` lifts the others. Disables already in a token store count as admin ones, so a user SCIM deactivated before the upgrade needs `token enable` once. **Upgrade every gateway process and offboarding job together:** an older one sharing the token store can still lift an admin disable. After a reactivation the gateway reads the directory again, and disables the name once more if another gateway process changed it meanwhile or the read fails. A SCIM `PATCH`, `PUT` or `DELETE` now reads and writes the directory in one SQLite write transaction, so a stale profile update from one process cannot reactivate a user another process deactivated.
 - OutputGuard markdown image scan: it was quadratic in a run of `![](` (about 30 s of CPU for 160k characters, a regression from the alt-text fix below). It is linear again: outside the authority, a destination read stops at a bracket, and the authority is still read whole, so `https://ok.com]@evil.com` and IPv6 hosts are checked by their real host. It also fails closed where it and a renderer can disagree. A `[` or `]` hidden in raw HTML, an autolink or a comment inside alt text (`![<b title="]">](//evil/x)`, also with a reference label) no longer hides the image. A code span never crosses a blank line (LF, CRLF or CR), and brackets do not pair across paragraphs.

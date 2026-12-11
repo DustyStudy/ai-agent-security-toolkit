@@ -363,10 +363,12 @@ class ToolGuard:
                     decision = self._answer(call, session, decision, answer)
         return self._commit(call, session, self._dns_checked(call, decision))
 
-    async def aauthorize(self, call: ToolCall, session: Session | None = None) -> Decision:
+    async def aauthorize(
+        self, call: ToolCall, session: Session | None = None, refuse: str | None = None
+    ) -> Decision:
         """Async :meth:`authorize`. The approver may be a plain function or a coroutine function."""
         session = session or self.default_session
-        decision = await self._abegin(call, session)
+        decision = await self._abegin(call, session, refuse)
         if decision.verdict == Verdict.APPROVE:
             if self.approver is None:
                 decision = self._resolve_approval(call, session, decision, None)
@@ -480,14 +482,18 @@ class ToolGuard:
             for k, v in args.items()
         }
 
-    def _begin(self, call: ToolCall, session: Session, refuse: str | None = None) -> Decision:
+    def _first_check(self, call: ToolCall, session: Session, refuse: str | None) -> Decision:
+        """Audit the request; :meth:`_evaluate`, denied with ``refuse`` when it is given."""
         self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
         decision = self._evaluate(call, session)
         if refuse is not None and decision.verdict != Verdict.DENY:
             decision = Decision(
                 Verdict.DENY, call.name, (refuse,), dlp_matches=decision.dlp_matches
             )
-        decision = self._audit_dlp(decision, session)
+        return self._audit_dlp(decision, session)
+
+    def _begin(self, call: ToolCall, session: Session, refuse: str | None = None) -> Decision:
+        decision = self._first_check(call, session, refuse)
         if self.policy_hook is None or decision.verdict == Verdict.DENY:
             return decision
         try:
@@ -502,9 +508,10 @@ class ToolGuard:
             return self._hooked(call, session, decision, None, TypeError("async hook"))
         return self._hooked(call, session, decision, answer, None)
 
-    async def _abegin(self, call: ToolCall, session: Session) -> Decision:
-        self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
-        decision = self._audit_dlp(self._evaluate(call, session), session)
+    async def _abegin(
+        self, call: ToolCall, session: Session, refuse: str | None = None
+    ) -> Decision:
+        decision = self._first_check(call, session, refuse)
         if self.policy_hook is None or decision.verdict == Verdict.DENY:
             return decision
         try:

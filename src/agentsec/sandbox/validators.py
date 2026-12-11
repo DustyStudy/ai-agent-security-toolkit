@@ -260,6 +260,7 @@ def check_url(
 
     ``resolve=False`` skips the checks that need a DNS lookup of the host, so a caller can
     first refuse the call on other grounds without contacting a name server it chose.
+    A URL that already failed another check (scheme, allowlist) is not looked up either.
     """
     errors: list[str] = []
     addrs: list[str] | None = None  # set once the host was resolved, shared with the blocklist
@@ -291,7 +292,7 @@ def check_url(
             # RFC 6761: resolvers send these to loopback without asking DNS, so they are
             # loopback even when resolve_dns is off.
             errors.append(f"host {host!r} is a loopback name")
-        elif resolve and dns_check_enabled(rule):
+        elif resolve and not errors and dns_check_enabled(rule):
             addrs = _resolve(ascii_host, host, resolver, errors)
             for addr in addrs or ():
                 ip = _parse_ip_literal(addr)

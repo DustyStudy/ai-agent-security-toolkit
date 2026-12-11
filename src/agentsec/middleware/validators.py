@@ -250,6 +250,8 @@ _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\n|(.))", re.DOTA
 _NO_HOST = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?[/\\]*", re.IGNORECASE)
 _C0_AND_SPACE = "".join(map(chr, range(0x21)))
 _URL = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
+_AUTOLINK = re.compile(r"<([a-z][a-z0-9+.-]{1,31}:[^\s<>]*)>", re.IGNORECASE)
+_LINK_ATTRS = {"href", "xlink:href", "action", "formaction"}
 
 
 def _label(text: str) -> str:
@@ -291,6 +293,20 @@ def _fetched_urls(text: str) -> list[str]:
     for args in _CSS_IMAGE_SET.findall(css):
         urls += _CSS_STRING.findall(args)
     return urls
+
+
+def _linked_urls(text: str) -> list[str]:
+    """URLs a click follows: markdown inline and reference links, autolinks, HTML href on any
+    tag, and bare http(s) URLs. A superset (code spans and unused definitions included), so
+    an extra hit fails closed; each one goes through the same _fetch_host as an image."""
+    urls = [m[1] for t in re.finditer(r"\]", text) if (m := _MD_DEST.match(text, t.end())) and m[1]]
+    urls += [url for _, url in _MD_REF_DEF.findall(text)]
+    urls += _AUTOLINK.findall(text)
+    for tag in _TAG.finditer(text):
+        for m in _ATTR.finditer(tag[0], len(tag[1]) + 1):
+            if m[1].lower() in _LINK_ATTRS and (value := m[2] or m[3] or m[4]):
+                urls.append(value)
+    return list(dict.fromkeys(urls + _URL.findall(text)))
 
 
 def _css_unescape(text: str) -> str:
@@ -438,7 +454,7 @@ class ExfilLinkValidator:
         images = _fetched_urls(text)
         image_set = set(images)
         bad_images = [u for u in images if self._is_external(u)]
-        bad_links = [u for u in _URL.findall(text) if u not in image_set and self._is_external(u)]
+        bad_links = [u for u in _linked_urls(text) if u not in image_set and self._is_external(u)]
         return bad_images, bad_links
 
     @staticmethod
@@ -497,7 +513,8 @@ class ExfilLinkValidator:
                 text = text.replace(u, "[removed-external-url]")
         if self.links_action == Action.REDACT:
             for u in sorted(set(links), key=len, reverse=True):
-                text = text.replace(u, "[removed-external-url]")
+                if not _NO_HOST.fullmatch(u):  # as for images above
+                    text = text.replace(u, "[removed-external-url]")
         return text
 
 

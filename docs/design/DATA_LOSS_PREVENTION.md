@@ -71,7 +71,7 @@ DLP is one function, `DlpPolicy.scan(text, surface) -> DlpResult`, called from t
 | Surface name | What is scanned | Hook |
 |---|---|---|
 | `output` | Model answer text, buffered or holdback-streamed | `OutputGuard`: `SecretLeakValidator` and `PIIValidator` are replaced by one `DlpValidator` built from the policy |
-| `tool_args` | Every string in a tool call's arguments, keys included, walked as the audit logger walks them | `ToolGuard.evaluate`, so the gateway model path, the gateway MCP path and library users all get it. The gateway's separate `argument_guard` keeps only the protected-string check |
+| `tool_args` | Every string in a tool call's arguments, keys included, walked as the audit logger walks them; JSON numbers are scanned as their decimal text | `ToolGuard.evaluate`, so the gateway model path, the gateway MCP path and library users all get it. The gateway's separate `argument_guard` keeps only the protected-string check |
 | `tool_results` | MCP tool results (text, structured content, resource text) | `mcp.py` `_screen`, using the policy instead of `argument_guard` |
 | `upstream` | The whole request the gateway sends to a model upstream | `_screen_outbound`; `outbound.on_secret` becomes a per-upstream override of this surface (see "Configuration") |
 

@@ -412,11 +412,13 @@ def find_sensitive(
     include_email: bool = False,
     extra: tuple[_Rule, ...] = (),
     rank: Callable[[Finding], int] | None = None,
+    skip: Callable[[Finding], bool] | None = None,
 ) -> list[Finding]:
     """Return non-overlapping findings, ordered by position. ``extra``: more rules (DLP's
     custom detectors), run after the built-in ones. Overlapping findings merge into one span
     that keeps the kind ``rank`` scores highest (default: a secret beats PII), so a stricter
-    match is never hidden inside a laxer, longer one.
+    match is never hidden inside a laxer, longer one. ``skip`` drops a finding before the
+    merge, so it cannot take a real finding that overlaps it down with it.
 
     Only the first ``max_scan_chars`` characters are scanned; pass ``max_scan_chars=len(text)``
     (or ``math.inf``) to scan all of it regardless of size.
@@ -438,7 +440,9 @@ def find_sensitive(
             start, end = m.start(rule.group), m.end(rule.group)
             if origin is not None:  # back to positions in the caller's text
                 start, end = origin[start], origin[end - 1] + 1
-            found.append(Finding(rule.kind, start, end, rule.category))
+            f = Finding(rule.kind, start, end, rule.category)
+            if skip is None or not skip(f):
+                found.append(f)
             pos = max(m.end(), m.start() + 1)
     found.sort(key=lambda f: (f.start, -(f.end - f.start)))
     if rank is None:

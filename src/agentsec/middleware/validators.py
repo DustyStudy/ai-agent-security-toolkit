@@ -228,7 +228,14 @@ _MD_LABEL = re.compile(r"\[([^\[\]]{0,999})\]")
 _MD_BRACKET = re.compile(r"\\.|!?\[|\]", re.DOTALL)
 # The first line end cannot be a bare "\r" before "\n": one CRLF is not a blank line.
 _BLANK_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)")
-_MD_REF_DEF = re.compile(r"^[ ]{0,3}\[([^\[\]]{1,999})\]:[ \t]*<?([^\s>]+)", re.MULTILINE)
+# A definition can sit inside blockquotes and list items ("> [r]: ...", "- [r]: ...") and its
+# destination can start on the next line. Any indent is accepted: a superset (indented code
+# too), which fails closed.
+_MD_REF_DEF = re.compile(
+    r"^(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]))*[ \t]*\[([^\[\]]{1,999})\]:"
+    r"[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?<?([^\s>]+)",
+    re.MULTILINE,
+)
 # Tags are found quote-aware first, then tokenised into attributes, so a quoted value such
 # as title=' src="..."' is one attribute, not a src. One regex that finds tags and
 # attributes together retries from every "<" and is quadratic on "<img<img<img...".
@@ -250,6 +257,10 @@ _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\n|(.))", re.DOTA
 _NO_HOST = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?[/\\]*", re.IGNORECASE)
 _C0_AND_SPACE = "".join(map(chr, range(0x21)))
 _URL = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
+_AUTOLINK = re.compile(r"<([a-z][a-z0-9+.-]{1,31}:[^\s<>]*)>", re.IGNORECASE)
+_LINK_ATTRS = {"href", "xlink:href", "action", "formaction"}
+# GFM extended autolinks: "www." text becomes an http link with no scheme written.
+_WWW = re.compile(r"(?<![\w.@/-])www\.[^\s<>\"')\]]+", re.IGNORECASE)
 
 
 def _label(text: str) -> str:
@@ -291,6 +302,23 @@ def _fetched_urls(text: str) -> list[str]:
     for args in _CSS_IMAGE_SET.findall(css):
         urls += _CSS_STRING.findall(args)
     return urls
+
+
+def _linked_urls(text: str) -> list[str]:
+    """URLs a click follows: markdown inline and reference links, autolinks, HTML href on any
+    tag (and ping), and bare http(s) and "www." URLs. A superset (code spans and unused definitions included), so
+    an extra hit fails closed; each one goes through the same _fetch_host as an image."""
+    urls = [m[1] for t in re.finditer(r"\]", text) if (m := _MD_DEST.match(text, t.end())) and m[1]]
+    urls += [url for _, url in _MD_REF_DEF.findall(text)]
+    urls += _AUTOLINK.findall(text)
+    for tag in _TAG.finditer(text):
+        for m in _ATTR.finditer(tag[0], len(tag[1]) + 1):
+            value = m[2] or m[3] or m[4]
+            if value and m[1].lower() in _LINK_ATTRS:
+                urls.append(value)
+            elif value and m[1].lower() == "ping":  # a click POSTs to each URL in the list
+                urls += value.split()
+    return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
 
 
 def _css_unescape(text: str) -> str:
@@ -438,7 +466,13 @@ class ExfilLinkValidator:
         images = _fetched_urls(text)
         image_set = set(images)
         bad_images = [u for u in images if self._is_external(u)]
-        bad_links = [u for u in _URL.findall(text) if u not in image_set and self._is_external(u)]
+        # A link with no host ("//", "https:") cannot reach another host, and sanitize cannot
+        # remove it, so counting it would withhold answers such as code with "fn[x](// ...".
+        bad_links = [
+            u
+            for u in _linked_urls(text)
+            if u not in image_set and not _NO_HOST.fullmatch(u) and self._is_external(u)
+        ]
         return bad_images, bad_links
 
     @staticmethod
@@ -455,12 +489,15 @@ class ExfilLinkValidator:
           "https:/evil/" and "https:///evil/" both go to evil;
         - character references are decoded (as in attribute values and markdown
           destinations) and leading/trailing spaces and controls are stripped, so
-          "https&#58;//evil" and " https://evil" go to evil.
+          "https&#58;//evil" and " https://evil" go to evil;
+        - "www.host/x" is read as "http://www.host/x", as GFM autolinks it.
         """
         url = html.unescape(url).strip(_C0_AND_SPACE)
         url = re.sub(r"[\t\n\r]", "", url).replace("\\", "/")
         if url.startswith("//"):
             url = "https:" + url
+        elif url[:4].lower() == "www.":
+            url = "http://" + url
         m = re.match(r"(?i)(https?):/*", url)
         if not m:
             # relative/data/javascript URLs are handled by DangerousContentValidator

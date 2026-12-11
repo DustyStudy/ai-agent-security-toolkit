@@ -675,9 +675,16 @@ class ExfilLinkValidator:
         bad_links = [
             u
             for u in _linked_urls(text)
-            if u not in image_set and not _NO_HOST.fullmatch(u) and self._bad_hosts(u)
+            if u not in image_set and not self._host_less(u) and self._bad_hosts(u)
         ]
         return bad_images, bad_links
+
+    @classmethod
+    def _host_less(cls, url: str) -> bool:
+        """True for a scheme or slashes with no host ("https:", "//"). Host characters are legal
+        scheme characters, so "www.evil.example:" also looks like a bare scheme, but GFM drops
+        the trailing ":" and links to http://www.evil.example: only skip what has no host."""
+        return bool(_NO_HOST.fullmatch(url)) and cls._fetch_host(url)[1] is None
 
     @staticmethod
     def _fetch_hosts(url: str) -> list[tuple[bool, str | None]]:
@@ -752,7 +759,7 @@ class ExfilLinkValidator:
             # A scheme or "//" with no host ("https:", "//") has nothing to remove, and
             # replacing it would rewrite every link in the answer. Left alone it is still a
             # violation: OutputGuard's re-check then blocks the answer.
-            if not _NO_HOST.fullmatch(u):
+            if not self._host_less(u):
                 text = text.replace(u, "[removed-external-url]")
         if self.links_action == Action.REDACT:
             for u in sorted(set(links), key=len, reverse=True):

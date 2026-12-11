@@ -15,6 +15,8 @@ from agentsec.middleware.validators import DlpValidator, OutputGuard
 
 _B64 = "YWRtaW46UzNjcjN0UGFzcw=="
 _SID = "q8x2k9fj3l"
+_RESP = "6629fae49393a05397450978507c4ef1"
+_DIGEST = f'Digest username="bob", realm="r", response="{_RESP}"'
 
 
 def _assert_hidden(text: str, *secrets: str) -> None:
@@ -68,10 +70,36 @@ def _assert_hidden(text: str, *secrets: str) -> None:
         ('{\\"Set-Cookie\\":\\"sessionid=q8x2k9fj3l; Path=/\\"}', (_SID,)),
         ('"cmd": "curl -H \\"Authorization: Bearer abc12\\" https://x"', ("abc12",)),
         (f'headers["Authorization"] = "Basic {_B64}"', (_B64,)),
+        # Quoted auth-params in escaped quotes: the password-derived response goes too.
+        (json.dumps({"Authorization": _DIGEST}), ("bob", _RESP)),
+        (json.dumps({"m": json.dumps({"Authorization": _DIGEST})}), ("bob", _RESP)),
+        (json.dumps({"m": json.dumps({"Authorization": [_DIGEST]})}), ("bob", _RESP)),
+        # Go's fmt.Println(http.Header).
+        (f"map[Authorization:[Basic {_B64}] Cookie:[sessionid={_SID}]]", (_B64, _SID)),
+        ("map[Authorization:[Bearer abcdefghij123] Accept:[*/*]]", ("abcdefghij123",)),
+        # Node's util.inspect switches to double quotes for a value with a single quote.
+        (f"{{ 'set-cookie': [ 'sessionid={_SID}', \"csrf=it's9zzzz\" ] }}", (_SID, "9zzzz")),
     ],
 )
 def test_list_values_and_escaped_header_keys_are_caught(text, secrets):
     _assert_hidden(text, *secrets)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"Authorization": _DIGEST, "Host": "x"},
+        {"m": json.dumps({"Authorization": _DIGEST, "Host": "x"})},
+        {"m": json.dumps({"headers": {"Authorization": f"Basic {_B64}", "Host": "x"}})},
+        {"m": json.dumps({"Authorization": "Bearer YWRtaW46cGFzczE=", "Host": "x"})},
+        {"Authorization": "Basic YWRtaW46cGFzczE=", "Host": "x"},
+    ],
+)
+def test_redacted_json_stays_parseable(value):
+    text = json.dumps(value)
+    for out in (DEFAULT_DLP.scan(text, "output").text, OutputGuard.default().process(text).text):
+        assert "REDACTED" in out
+        assert json.loads(out)
 
 
 def test_gateway_mcp_screen_input_is_caught():
@@ -121,6 +149,9 @@ def test_list_values_stay_fast():
         '"Cookie":["a=' + "b" * 200_000,
         '"Authorization":["Basic x", "' * 20_000,
         '\\"Authorization\\":\\"' * 20_000,
+        'Authorization: Digest a=\\"b\\", ' * 20_000,
+        '"set-cookie": [\'a=b\', "c=d", ' * 20_000,
+        "Authorization:[" * 20_000,
     ):
         start = time.perf_counter()
         redact_text(text, max_scan_chars=len(text), raw=True)

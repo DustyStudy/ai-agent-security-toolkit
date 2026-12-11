@@ -230,12 +230,21 @@ _CLI_FLAG = (
 _CURL_USER = r"\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ \t]*"
 # An Authorization credential written as auth-params (Digest, OAuth 1.0): name=value or
 # name="value", comma separated on one line, with optional blanks around "=" (RFC 7235 BWS).
-# A cut-off quoted value runs to the line end.
-_AUTH_PARAM = r"[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\\n]|\\.)*\"?|[^\s,\"']+)"
+# A quoted value may be in backslash-escaped quotes (JSON inside a JSON string). A cut-off quoted
+# value runs to the line end. A closing quote followed by a word character is the enclosing
+# string's (Bearer abc=", "Host"), so the param does not match there. An unquoted value never
+# takes a backslash before a quote: that closes the enclosing escaped string.
+_AUTH_PARAM = (
+    r"[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:"
+    r"\"(?:[^\"\\\n]|\\.)*(?:\"(?!\w)|(?=\n|\Z))"
+    r"|\\{1,7}\"(?:[^\"\\\n]|\\(?!\\{0,6}\")[^\n])*(?:\\{1,7}\"(?!\w)|(?=\n|\Z))"
+    r"|(?:[^\s,\"'\\]|\\(?!\\{0,6}[\"']))+)"
+)
 _AUTH_PARAMS = _AUTH_PARAM + r"(?:[ \t]*,[ \t]*" + _AUTH_PARAM + r")*"
 # A header name's separator and the value's opening quote, either plain or backslash-escaped
-# (\"Authorization\":\"Basic ...\" is JSON inside a JSON string).
-_HDR_SEP = _ESC_QUOTE + r"\s*[=:]\s*(?:\\{0,7}[\"'])?"
+# (\"Authorization\":\"Basic ...\" is JSON inside a JSON string), or Go's "[" before an unquoted
+# list (fmt.Println(http.Header) writes map[Authorization:[Basic ...]]).
+_HDR_SEP = _ESC_QUOTE + r"\s*[=:]\s*(?:\[(?!REDACTED:|[\\\"'])|\\{0,7}[\"'])?"
 
 
 def _list_rule(kind: str, key: str, first: str = "") -> _Rule:
@@ -244,9 +253,14 @@ def _list_rule(kind: str, key: str, first: str = "") -> _Rule:
 
     Every element is taken, from the first one's text to the last one's, so later values
     (a second Set-Cookie) go too. An element ends at the quote that opened it, plain or
-    escaped the same way. ``first``: a lookahead the first element must pass.
+    escaped the same way; a later element may switch quotes (Node and Python repr write
+    "it's" in double quotes). ``first``: a lookahead the first element must pass.
     """
-    elem = r"(?:(?!\1\2)(?:[^\n\\]|\\.)){1,4096}"
+
+    def elem(quote: str) -> str:
+        # An escaped quote right after an escaped backslash (\\\") is one level deeper: content.
+        return r"(?:(?!" + quote + r")(?!(?<!\\)\1" + quote + r")(?:[^\n\\]|\\.)){1,4096}"
+
     return _Rule(
         kind,
         "secret",
@@ -255,9 +269,9 @@ def _list_rule(kind: str, key: str, first: str = "") -> _Rule:
             + r"\[\s{0,64}(\\{0,7})([\"'])(?!\[REDACTED:)"
             + first
             + "("
-            + elem
-            + r"(?:\1\2\s{0,64},\s{0,64}\1\2"
-            + elem
+            + elem(r"\2")
+            + r"(?:\1[\"']\s{0,64},\s{0,64}\1([\"'])"
+            + elem(r"\4")
             + "){0,64})"
         ),
         group=3,

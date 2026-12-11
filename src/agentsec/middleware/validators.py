@@ -511,8 +511,9 @@ _BASE64_WS = re.compile(rb"[\t\n\f\r ]")
 
 
 def _data_url_texts(url: str) -> list[str] | None:
-    """The text a data: URL holds, read in every encoding that can hide ASCII from a UTF-8
-    reading (its charset or a BOM picks the one a browser uses); None if ``url`` is not a
+    """The text a data: URL holds, read in UTF-8 and in each WHATWG encoding that can read
+    its ASCII differently (its charset, an @charset rule or a BOM picks the one a browser
+    uses; all are read, which fails closed); None if ``url`` is not a
     data: URL. Decoded as the WHATWG data: URL processor does: the fragment dropped, the body
     percent-decoded, then forgiving-base64-decoded if the type ends in ";base64". Raises
     ValueError for a base64 body that does not decode."""
@@ -530,6 +531,10 @@ def _data_url_texts(url: str) -> list[str] | None:
     # ASCII in UTF-16 always has a zero byte; ISO-2022-JP needs ESC to leave ASCII.
     encodings = ["utf-8"] + ["utf-16-le", "utf-16-be"] * (b"\0" in body)
     encodings += ["iso2022_jp"] * (b"\x1b" in body)
+    # Shift_JIS, GBK/GB18030 and Big5 (as WHATWG decodes them) take "\" as a trail byte, so
+    # "\x81\\" swallows it and the next quote ends a CSS string. The URL's charset or an
+    # @charset rule can pick one; gb18030 pairs every lead byte 0x81-0xFE, so all fail closed.
+    encodings += ["cp932", "gb18030", "big5hkscs"] * bool(re.search(rb"[\x80-\xff]", body))
     return list(dict.fromkeys(body.decode(e, "replace") for e in encodings))
 
 

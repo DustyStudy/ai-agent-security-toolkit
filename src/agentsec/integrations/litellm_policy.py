@@ -1649,6 +1649,16 @@ def _responses(
         if call is None or any(v != call.arguments for v in seen):
             raise _Bad("streamed tool-call arguments differ from the final response")
     groups: dict[tuple[Any, ...], str] = {}
+    seeds = _seeds(events)
+    args = ("arguments", "tool_call_input")  # argument deltas: matched to the final call above
+    if seeds and any(
+        e["type"].endswith(".delta") and not any(a in e["type"] for a in args) for e in events
+    ):
+        # The SDK appends deltas to the seeded text: the client gets seed + deltas as one
+        # string, checked nowhere. Normal providers seed parts empty (as tool_use start input).
+        raise _Bad("seeded part text followed by text deltas")
+    for where, s in seeds:  # parts a client reads joined, as the answer's text parts
+        groups[("seeds", where)] = groups.get(("seeds", where), "") + s
     extra: list[_Call] = []
     for ev in events:
         kind = ev["type"]
@@ -1675,6 +1685,33 @@ def _responses(
         delta = ("delta",) if kind.endswith(".delta") else None
         _join(groups, ev, skip, at=where, part=delta, across=(kind,))
     return answer, list(groups.values()), extra
+
+
+def _seeds(events: Sequence[dict[str, Any]]) -> list[tuple[Any, str]]:
+    """Non-empty text a Responses stream starts its parts with, as the OpenAI SDK snapshot
+    does (response.created's output, output_item.added's item, a ``*part.added`` part), keyed
+    by where it lands (content or summary) and its field (text or refusal)."""
+    out: list[tuple[Any, str]] = []
+    for ev in events:
+        kind = ev["type"]
+        if kind == "response.created":
+            created = ev.get("response")
+            items = created.get("output") if isinstance(created, dict) else None
+        elif kind == "response.output_item.added":
+            items = [ev.get("item")]
+        elif kind.endswith("part.added"):
+            items = [{"summary" if "summary" in kind else "content": [ev.get("part")]}]
+        else:
+            continue
+        for item in items if isinstance(items, list) else []:
+            for where in ("content", "summary"):
+                parts = item.get(where) if isinstance(item, dict) else None
+                for p in parts if isinstance(parts, list) else []:
+                    for field in ("text", "refusal"):
+                        s = p.get(field) if isinstance(p, dict) else None
+                        if isinstance(s, str) and s:
+                            out.append(((where, field), s))
+    return out
 
 
 # ---------------------------------------------------------------------------- final body

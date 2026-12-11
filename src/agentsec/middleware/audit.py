@@ -300,6 +300,24 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
+def _unique_keys(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
+    """A dict that keeps every entry when two keys clean to the same text.
+
+    Two emails or secrets both redact to "[REDACTED:email]": the later one gets "#2", "#3"
+    (in input order), so the log loses no entry and the suffix reveals nothing.
+    """
+    out: dict[str, Any] = {}
+    last: dict[str, int] = {}  # next suffix to try per key: N collisions stay O(N), not O(N^2)
+    for key, value in items:
+        unique, n = key, last.get(key, 1)
+        while unique in out:
+            n += 1
+            unique = f"{key}#{n}"
+        last[key] = n
+        out[unique] = value
+    return out
+
+
 @dataclass
 class _ChainHead:
     seq: int = 0
@@ -340,7 +358,7 @@ class AuditLogger:
             ``reasons`` that an analyst must be able to read. Never list a content field.
         max_field_chars: Truncation limit for any single string field. The full
             content's SHA-256 is always recorded when truncation happens.
-        email_key: With ``redact``, email addresses in logged values become
+        email_key: With ``redact``, email addresses in logged values and keys become
             ``[EMAIL:hmac-sha256:<16 hex>]`` under this key (the same value and format as a
             DLP fingerprint), so repeats correlate. Without a key they become
             ``[REDACTED:email]``: an unkeyed hash of an address is reversed by guessing it.
@@ -403,10 +421,10 @@ class AuditLogger:
                 "session_id": self._clean_key(self.session_id),
                 "actor": self._clean_key(self.actor),
                 "event": self._clean_key(event),
-                "data": {
-                    self._clean_data_key(k): self._clean_item(k, v, keep=k in self._keep_fields)
+                "data": _unique_keys(
+                    (self._clean_data_key(k), self._clean_item(k, v, keep=k in self._keep_fields))
                     for k, v in data.items()
-                },
+                ),
                 "prev_hash": head.prev_hash,
             }
             record["hash"] = compute_hash(record)
@@ -455,10 +473,10 @@ class AuditLogger:
             return self._clean_str(value, keep)
         if isinstance(value, dict):
             # Keys are redacted too: an agent can put a secret in a key as easily as a value.
-            return {
-                self._clean_data_key(k, keep): self._clean_item(k, v, keep)
+            return _unique_keys(
+                (self._clean_data_key(k, keep), self._clean_item(k, v, keep))
                 for k, v in value.items()
-            }
+            )
         if (
             self._redact
             and isinstance(value, list | tuple)
@@ -496,7 +514,7 @@ class AuditLogger:
         # employee-ID pattern must not erase who did what.
         text = self._clean_key(key)
         if self._redact:
-            text = self._custom(text)
+            text = _EMAIL.pattern.sub(self._email, self._custom(text))
         # A key carries content as easily as a value, so it gets the same length policy. The
         # hash stays in the key, so two long keys cannot collapse into one. A literal
         # "sha256:..." key is hashed too, so it cannot pose as another key's hash.
@@ -524,7 +542,7 @@ class AuditLogger:
     def _clean_str(self, text: str, keep: bool = False) -> Any:
         if self._redact:
             text = self._custom(redact_text(text)[0])
-            # Only values: the actor (often an address) goes through _clean_key and stays.
+            # Data only: the actor (often an address) goes through _clean_key and stays.
             text = _EMAIL.pattern.sub(self._email, text)
         if not self._log_content and not keep and len(text) > self._preview_chars:
             return {"sha256": _sha256(text), "length": len(text)}

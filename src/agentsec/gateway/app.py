@@ -762,6 +762,11 @@ class Gateway:
             if len(self._scim_secret) < 32:
                 raise ConfigError("scim.token must be at least 32 characters")
             self._scim = ScimDirectory(config.scim_store, clock=wall_clock)
+        # One SCIM write at a time, so a directory change and its token-store effect are not
+        # interleaved with another write (a rename's disable undone by a racing reactivation).
+        # shortcut: per process only; several gateway processes on shared stores can still
+        # interleave, upgrade to a store-level transaction if that deployment is supported.
+        self._scim_write = asyncio.Lock()
         self._revoke_secret = None
         if config.admin_revoke_token_ref is not None:
             self._revoke_secret = resolve_secret(config.admin_revoke_token_ref).encode()
@@ -981,13 +986,18 @@ class Gateway:
                     _int(query, "startIndex", 1), _int(query, "count", 100), base,
                 )  # fmt: skip
             elif path == f"{base}/Users" and method == "POST":
-                doc, name, active = await self._off_loop(
-                    self._control_pool, scim.create, await self._scim_body(receive), base
-                )
-                # A create is not a reactivation: it must not lift a disable from
-                # /sessions/revoke, offboarding or an earlier SCIM delete (`token enable` does).
-                await self._scim_effect(log, "created", name, active, enable=False)
-                status, payload = 201, doc
+                body = await self._scim_body(receive)
+
+                async def create() -> Any:
+                    doc, name, active = await self._off_loop(
+                        self._control_pool, scim.create, body, base
+                    )
+                    # A create is not a reactivation: it must not lift a disable from
+                    # /sessions/revoke, offboarding or an earlier SCIM delete (`token enable` does).
+                    await self._scim_effect(log, "created", name, active, enable=False)
+                    return doc
+
+                status, payload = 201, await self._scim_locked(create)
             elif path.startswith(f"{base}/Users/") and path.count("/") == 4:
                 rid = path.rsplit("/", 1)[1]
                 if method == "GET":
@@ -997,22 +1007,32 @@ class Gateway:
                     )
                 elif method in ("PUT", "PATCH"):
                     change = scim.replace if method == "PUT" else scim.patch
-                    doc, name, active, before, was_active = await self._off_loop(
-                        self._control_pool, change, rid, await self._scim_body(receive), base
-                    )
-                    renamed = before.casefold() != name.casefold()
-                    if renamed:
-                        # Renamed: the old sign-in name is no longer this person.
-                        await self._scim_effect(log, "renamed", before, False)
-                    # Only a reactivation of the same name re-enables: a profile push or a rename
-                    # onto a disabled name must not lift a disable from /sessions/revoke or offboarding.
-                    await self._scim_effect(
-                        log, "updated", name, active, enable=not was_active and not renamed
-                    )
-                    status, payload = 200, doc
+                    body = await self._scim_body(receive)
+
+                    async def update() -> Any:
+                        doc, name, active, before, was_active = await self._off_loop(
+                            self._control_pool, change, rid, body, base
+                        )
+                        renamed = before.casefold() != name.casefold()
+                        if renamed:
+                            # Renamed: the old sign-in name is no longer this person.
+                            await self._scim_effect(log, "renamed", before, False)
+                        # Only a reactivation of the same name re-enables: a profile push or a
+                        # rename onto a disabled name must not lift a disable from
+                        # /sessions/revoke or offboarding.
+                        await self._scim_effect(
+                            log, "updated", name, active, enable=not was_active and not renamed
+                        )
+                        return doc
+
+                    status, payload = 200, await self._scim_locked(update)
                 elif method == "DELETE":
-                    name = await self._off_loop(self._control_pool, scim.delete, rid)
-                    await self._scim_effect(log, "deleted", name, False)
+
+                    async def delete() -> None:
+                        name = await self._off_loop(self._control_pool, scim.delete, rid)
+                        await self._scim_effect(log, "deleted", name, False)
+
+                    await self._scim_locked(delete)
                     await self._scim_json(send, 204, None, request_id)
                     return
                 else:
@@ -1043,6 +1063,19 @@ class Gateway:
             return json.loads(raw)
         except ValueError:
             raise ScimError(400, "body is not valid JSON", "invalidSyntax") from None
+
+    async def _scim_locked(self, work: Callable[[], Awaitable[Any]]) -> Any:
+        """Run a SCIM write and its token-store effects under the write lock, to the end.
+
+        Shielded: a cancelled request (client gone) must not release the lock while a pool
+        thread can still finish its change, or a later write could land before it.
+        """
+
+        async def locked() -> Any:
+            async with self._scim_write:
+                return await work()
+
+        return await asyncio.shield(locked())
 
     async def _scim_effect(
         self, log: Any, change: str, user: str, active: bool, *, enable: bool = True

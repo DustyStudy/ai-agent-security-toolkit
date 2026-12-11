@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Any
 
-from agentsec.middleware.dlp import DlpMatch, DlpPolicy
+from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy
 
 MODES = ("off", "block", "redact")
 
@@ -30,6 +30,15 @@ def upstream_policy(dlp: DlpPolicy, cred_mode: str, pii_mode: str) -> DlpPolicy:
     kinds = {k: dict(v) for k, v in dlp.kind_modes.items()}
     if cred_mode != "off":
         modes["credentials"]["upstream"] = modes["nhi"]["upstream"] = cred_mode
+        for kind, override in kinds.items():
+            # on_secret beats a weaker per-kind override, never a stricter one.
+            mode = override.get("upstream")
+            if (
+                dlp.category(kind) in ("credentials", "nhi")
+                and mode
+                and _RANK[mode] < _RANK[cred_mode]
+            ):
+                override.pop("upstream")
     if pii_mode != "off":
         modes["pii"]["upstream"] = pii_mode
         for kind, override in kinds.items():

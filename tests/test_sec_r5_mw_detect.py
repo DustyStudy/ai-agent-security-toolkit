@@ -57,6 +57,13 @@ def test_listed_host_in_another_spelling_is_redacted(host: str) -> None:
         "a%FFb.s3.amazonaws.com",  # not UTF-8
         "a%2Fb.s3.amazonaws.com",  # decodes to "/"
         "a\u200db.s3.amazonaws.com",  # zero-width joiner
+        # Newer UTS-46 tables than Python's map these to ASCII: attacker-bucket to a browser.
+        "attacker\u3164-bucket.s3.amazonaws.com",  # Hangul filler, ignored
+        "attacker-bucket\uffa0.s3.amazonaws.com",  # halfwidth Hangul filler, ignored
+        "attacker-bucket\u1160.s3.amazonaws.com",  # Hangul jungseong filler, ignored
+        "attacker-bucket\u17b4.s3.amazonaws.com",  # Khmer inherent vowel, ignored
+        "\U0001ccd6ttacker-bucket.s3.amazonaws.com",  # outlined "a" (Unicode 16)
+        "attacker-bucket.\ua7f13.amazonaws.com",  # maps to "s" (Unicode 17)
     ],
 )
 def test_unreadable_host_is_redacted(host: str) -> None:
@@ -82,3 +89,21 @@ def test_encoded_ip_literal_is_redacted_when_links_only_warn() -> None:
     result = guard.process("see [x](https://1%2E2.3.4/p?d=SECRET)")
     assert result.text == "see [x]([removed-external-url])"
     assert "egress_blocklist" in [v.validator for v in result.violations]
+
+
+@pytest.mark.parametrize(
+    ("raw", "host"),
+    [
+        # Values from node's WHATWG URL parser (ada, UTS-46 for Unicode 17).
+        ("a\u03a3.example", "xn--a-0mb.example"),  # capital sigma folds to sigma, not final sigma
+        ("a\u03c2.example", "xn--a-ymb.example"),  # typed final sigma is kept
+        ("a\u03f2.example", "xn--a-0mb.example"),  # lunate sigma: NFKC gives final sigma, folded
+        ("\uab70b.example", "xn--b-18h.example"),  # Cherokee small letter folds to the capital
+        ("stra\u1e9ee.example", "xn--strae-oqa.example"),  # capital sharp s is sharp s
+        ("stra\u00dfe.example", "xn--strae-oqa.example"),
+    ],
+)
+def test_case_folding_matches_browser(raw: str, host: str) -> None:
+    from agentsec.middleware.validators import _browser_host
+
+    assert _browser_host(raw) == host

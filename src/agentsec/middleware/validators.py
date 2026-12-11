@@ -661,6 +661,15 @@ _UTS46_IGNORED = re.compile(
     "[\u00ad\u034f\u180b-\u180d\u180f\u200b\u2060\u2064\ufe00-\ufe0f\ufeff"
     "\U0001bca0-\U0001bca3\U000e0100-\U000e01ef]"
 )
+# Every Default_Ignorable_Code_Point. Those not dropped above (the Hangul fillers, U+17B4/5) are
+# ignored only by newer UTS-46 tables, so such a host is refused rather than guessed at.
+_DEFAULT_IGNORABLE = re.compile(
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
+    "\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3"
+    "\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+)
+
+_UTS46_DEVIATIONS = {"\u00df": "\u00df", "\u03c2": "\u03c2", "\u1e9e": "\u00df"}
 
 
 def _browser_host(raw: str) -> str | None:
@@ -668,8 +677,10 @@ def _browser_host(raw: str) -> str | None:
 
     Browsers percent-decode the host and apply UTS-46 (non-transitional) mapping, so
     "a%2Db.example", "\uff41-b.example" and "a-b\u3002example" all reach a-b.example. The
-    mapping here is NFKC plus lowercase with ignored code points dropped, which keeps "\u00df"
-    as browsers do. Other format characters (joiners, bidi controls) are refused.
+    mapping here is NFKC plus case folding with ignored code points dropped, keeping "\u00df"
+    and "\u03c2" as browsers do. Other format characters (joiners, bidi controls), other
+    default-ignorable code points and code points Python's Unicode tables do not know are
+    refused: a newer browser may map them to ASCII ("\U0001ccd6" is "a" in Unicode 16).
     """
     from agentsec.sandbox.validators import _ascii_host
 
@@ -678,9 +689,17 @@ def _browser_host(raw: str) -> str | None:
     except UnicodeDecodeError:
         return None
     if not host.isascii():
-        if any(ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf"} for ch in host):
+        if _DEFAULT_IGNORABLE.search(host) or any(
+            ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cn", "Co", "Cs"}
+            for ch in host
+        ):
             return None
-        host = unicodedata.normalize("NFKC", host).lower().replace("\u3002", ".")
+        # UTS-46 case-folds (Cherokee, sigma) but keeps the deviations sharp s and final sigma when
+        # typed as such; capital sharp s maps to sharp s. Per-character NFKC, then the whole host.
+        host = "".join(
+            _UTS46_DEVIATIONS.get(ch) or unicodedata.normalize("NFKC", ch).casefold() for ch in host
+        )
+        host = unicodedata.normalize("NFKC", host).replace("\u3002", ".")
         try:
             host = ".".join(
                 label if label.isascii() else "xn--" + label.encode("punycode").decode()

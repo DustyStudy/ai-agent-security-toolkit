@@ -585,6 +585,7 @@ class _AuditBudget:
         self._swept = clock()
 
     def allow(self, peer: str) -> bool:
+        peer = _budget_key(peer)
         with self._lock:
             now = self._clock()
             if now - self._swept >= 60:
@@ -608,6 +609,19 @@ class _AuditBudget:
         if bucket[2]:
             _LOG.warning("suppressed %d pre-auth audit records from peer %r", int(bucket[2]), peer)
             bucket[2] = 0
+
+
+def _budget_key(peer: str) -> str:
+    """An IPv6 peer's /64, since one host usually owns the whole /64 and can rotate within it."""
+    try:
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped:
+            return str(addr.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    return peer
 
 
 def _client_allowed(

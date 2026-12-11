@@ -263,6 +263,18 @@ def test_the_audit_budget_forgets_idle_peers(caplog):
     assert "suppressed 1 pre-auth audit records" in caplog.text
 
 
+def test_the_audit_budget_groups_ipv6_peers_by_64():
+    budget = gw._AuditBudget(1, 6, Clock())
+    # One host rotating source addresses inside its /64 still has one budget.
+    assert budget.allow("2001:db8::1") and not budget.allow("2001:db8::2")
+    assert not budget.allow("2001:db8::ffff:1:2:3")
+    assert budget.allow("2001:db8:0:1::1")  # another /64
+    # A dual-stack socket's IPv4-mapped peer shares the IPv4 peer's budget.
+    assert budget.allow("10.1.1.1") and not budget.allow("::ffff:10.1.1.1")
+    assert budget.allow("") and not budget.allow("")  # Unix socket: no address
+    assert set(budget._peers) == {"2001:db8::/64", "2001:db8:0:1::/64", "10.1.1.1", ""}
+
+
 def test_an_oidc_failure_reason_does_not_echo_the_token(tmp_path):
     jwt = pytest.importorskip("jwt")
     from tests.test_gateway_oidc import oidc_gateway

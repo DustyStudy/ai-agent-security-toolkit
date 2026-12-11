@@ -12,7 +12,7 @@ import html
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
@@ -267,11 +267,6 @@ _MD_REF_DEF = re.compile(
     r"[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<?([^\x00-\x20\x7f]+))",
     re.MULTILINE,
 )
-# Tags are found quote-aware first, then tokenised into attributes, so a quoted value such
-# as title=' src="..."' is one attribute, not a src. One regex that finds tags and
-# attributes together retries from every "<" and is quadratic on "<img<img<img...".
-_TAG = re.compile(r"""<([a-z][^\s/>"']*)(?:[^>"']|"[^"]*"|'[^']*')*""", re.IGNORECASE)
-_ATTR = re.compile(r"""([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]*)))?""")
 _FETCH_ATTRS = {"src", "srcset", "poster", "background", "data"}
 # Elements whose href is fetched without a click: stylesheets/preloads and SVG resources.
 _FETCH_HREF_TAGS = {"link", "image", "use", "feimage"}
@@ -341,6 +336,23 @@ def _md_urls(dest: str | None) -> list[str]:
     return [dest, plain] if plain != dest else [dest]
 
 
+def _html_attrs(text: str) -> Iterator[tuple[str, str, str]]:
+    """(tag name, attribute name, value), names lowercased, for each attribute with a value.
+
+    Tokenised as _InTagEventHandler does: a quote opens a value only right after "=", so the
+    src in ``<img alt=a'b src=...>`` is read, while ``title=' src="..."'`` is one attribute.
+    Both its passes run (comment-aware and comment-blind): a superset, which fails closed.
+    """
+    for pattern in (_InTagEventHandler._TAG, _InTagEventHandler._BLIND):
+        for tag in pattern.finditer(text):
+            if tag[0][1] in "!?/":
+                continue  # a comment
+            end = re.match(r"<[^\t\n\f\r />]*", tag[0]).end()  # type: ignore[union-attr]
+            for m in _InTagEventHandler._ATTR.finditer(tag[0], end):
+                if value := m[3] or m[4] or m[5]:
+                    yield tag[0][1:end].lower(), m[1].lower(), value
+
+
 def _fetched_urls(text: str) -> list[str]:
     """URLs a renderer fetches with no click: images, srcset, poster, stylesheets, CSS."""
     urls, refs = _md_images(text)
@@ -355,20 +367,14 @@ def _fetched_urls(text: str) -> list[str]:
         used = {_label(r) for r in refs}
         for label in used & definitions.keys():
             urls += dict.fromkeys(definitions[label])
-    for tag in _TAG.finditer(text):
-        tag_name = tag[1].lower()
-        for m in _ATTR.finditer(tag[0], len(tag[1]) + 1):
-            name = m[1].lower()
-            value = m[2] or m[3] or m[4] or ""
-            if not value:
-                continue
-            if name == "srcset":
-                # "a.png 1x, b.png 2x": the URL is the first token of each candidate.
-                urls += [c.split()[0] for c in value.split(",") if c.strip()]
-            elif name in _FETCH_ATTRS or (
-                name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS
-            ):
-                urls.append(value)
+    for tag_name, name, value in _html_attrs(text):
+        if name == "srcset":
+            # "a.png 1x, b.png 2x": the URL is the first token of each candidate.
+            urls += [c.split()[0] for c in value.split(",") if c.strip()]
+        elif name in _FETCH_ATTRS or (
+            name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS
+        ):
+            urls.append(value)
     # Style attributes are HTML-decoded, then CSS-decoded, before the URL is read.
     css = css_decoded(text)
     found = _CSS_URL.findall(css) + _CSS_IMPORT.findall(css)
@@ -389,13 +395,11 @@ def _linked_urls(text: str) -> list[str]:
     ]
     urls += [u for _, pointy, bare in _MD_REF_DEF.findall(text) for u in _md_urls(pointy or bare)]
     urls += _AUTOLINK.findall(text)
-    for tag in _TAG.finditer(text):
-        for m in _ATTR.finditer(tag[0], len(tag[1]) + 1):
-            value = m[2] or m[3] or m[4]
-            if value and m[1].lower() in _LINK_ATTRS:
-                urls.append(value)
-            elif value and m[1].lower() == "ping":  # a click POSTs to each URL in the list
-                urls += value.split()
+    for _, name, value in _html_attrs(text):
+        if name in _LINK_ATTRS:
+            urls.append(value)
+        elif name == "ping":  # a click POSTs to each URL in the list
+            urls += value.split()
     return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
 
 
@@ -703,7 +707,7 @@ class _InTagEventHandler:
     # An attribute name runs to whitespace, "/", ">" or "="; quotes are ordinary characters.
     # Only HTML whitespace (tab, LF, FF, CR, space) separates: "\xa0" or "\x0b" is part of a
     # name or unquoted value to a browser, so a quote after it does not open a quoted value.
-    _ATTR_SRC = r"""([^\t\n\f\r />][^\t\n\f\r />=]*)(?:([\t\n\f\r ]*=)[\t\n\f\r ]*(?:"[^"]*"|'[^']*'|[^\t\n\f\r >]*))?"""
+    _ATTR_SRC = r"""([^\t\n\f\r />][^\t\n\f\r />=]*)(?:([\t\n\f\r ]*=)[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r >]*)))?"""
     # Comments and bogus comments ("<!x", "<?", "</ ") are consumed before tags, as the
     # tokenizer does, so a fake tag's quote inside one cannot swallow the real tag after
     # "-->". An unclosed comment runs to the end of the text, as in a browser. "<!--" is not

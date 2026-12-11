@@ -39,13 +39,16 @@ CREATE TABLE IF NOT EXISTS tokens (
     last_used REAL
 );
 CREATE INDEX IF NOT EXISTS tokens_user ON tokens (user);
+-- source: "scim" (set by SCIM, which SCIM may lift) or "admin" (only `token enable` lifts it)
 CREATE TABLE IF NOT EXISTS disabled_users (
     user TEXT PRIMARY KEY,
-    disabled_at REAL NOT NULL
+    disabled_at REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT 'admin'
 );
 CREATE TABLE IF NOT EXISTS disabled_any_case (  -- casefolded names, disabled in any letter case
     user_key TEXT PRIMARY KEY,
-    disabled_at REAL NOT NULL
+    disabled_at REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT 'admin'
 );
 """
 
@@ -131,18 +134,26 @@ class TokenStore:
             self._db = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
         self._db.create_function("fold", 1, _fold, deterministic=True)
         self._db.executescript(_SCHEMA)
-        columns = {r[1] for r in self._db.execute("PRAGMA table_info(tokens)")}
-        if "mfa" not in columns:
-            # Stores from before MFA tracking: their tokens count as issued without MFA.
-            try:
-                with self._db:
-                    self._db.execute("ALTER TABLE tokens ADD COLUMN mfa INTEGER NOT NULL DEFAULT 0")
-            except sqlite3.OperationalError:
-                # Another process sharing the file added it first.
-                if "mfa" not in {r[1] for r in self._db.execute("PRAGMA table_info(tokens)")}:
-                    raise
+        # Stores from before MFA tracking: their tokens count as issued without MFA. Stores
+        # from before disable sources: every disable counts as an admin one (fails closed).
+        self._add_column("tokens", "mfa", "INTEGER NOT NULL DEFAULT 0")
+        self._add_column("disabled_users", "source", "TEXT NOT NULL DEFAULT 'admin'")
+        self._add_column("disabled_any_case", "source", "TEXT NOT NULL DEFAULT 'admin'")
         self._lock = threading.Lock()
         self._clock = clock
+
+    def _add_column(self, table: str, column: str, spec: str) -> None:
+        def present() -> bool:
+            return column in {r[1] for r in self._db.execute(f"PRAGMA table_info({table})")}
+
+        if present():
+            return
+        try:
+            with self._db:
+                self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
+        except sqlite3.OperationalError:
+            if not present():  # otherwise another process sharing the file added it first
+                raise
 
     # ---------------------------------------------------------------- issue/revoke
     def issue(
@@ -227,43 +238,56 @@ class TokenStore:
                 (self._clock(), *args),
             ).rowcount
 
-    def disable_user(self, user: str, *, any_case: bool = False) -> int:
+    def disable_user(self, user: str, *, any_case: bool = False, source: str = "admin") -> int:
         """Revoke the user's tokens and refuse new ones until ``enable_user``. Count revoked.
 
         ``any_case`` (SCIM, ``/sessions/revoke``): the name in any letter case is disabled, as
         SCIM ``userName`` is case-insensitive. Every caller in the toolkit passes it.
+        ``source`` is "scim" for a disable SCIM set, which a SCIM reactivation may lift, or
+        "admin" (``/sessions/revoke``, offboarding), which only ``token enable`` lifts. An
+        admin disable of a name SCIM already disabled turns it into an admin one.
         """
+        if source not in ("admin", "scim"):
+            raise ValueError(f"unknown disable source {source!r}")
         now = self._clock()
         where, args = _user_match(user, any_case)
         with self._lock, self._db:
+            # An admin disable of a name SCIM disabled makes it an admin one; never the reverse.
             self._db.execute(
-                "INSERT OR IGNORE INTO disabled_users (user, disabled_at) VALUES (?, ?)",
-                (user, now),
+                "INSERT INTO disabled_users (user, disabled_at, source) VALUES (?, ?, ?) "
+                "ON CONFLICT (user) DO UPDATE SET source = 'admin' WHERE excluded.source = 'admin'",
+                (user, now, source),
             )
             if any_case:
                 self._db.execute(
-                    "INSERT OR IGNORE INTO disabled_any_case (user_key, disabled_at) VALUES (?, ?)",
-                    (user.casefold(), now),
+                    "INSERT INTO disabled_any_case (user_key, disabled_at, source) VALUES (?, ?, ?) "
+                    "ON CONFLICT (user_key) DO UPDATE SET source = 'admin' "
+                    "WHERE excluded.source = 'admin'",
+                    (user.casefold(), now, source),
                 )
             return self._db.execute(
                 f"UPDATE tokens SET revoked = ? WHERE {where} AND revoked IS NULL",  # noqa: S608 - fixed text
                 (now, *args),
             ).rowcount
 
-    def enable_user(self, user: str, *, any_case: bool = False) -> bool:
+    def enable_user(self, user: str, *, any_case: bool = False, source: str | None = None) -> bool:
         """Let ``user`` mint tokens again (revoked ones stay revoked). False if not disabled.
 
         Lifts every entry that disables ``user``. Lifting an any-case disable, or ``any_case``
-        itself, also lifts the exact entries of the name in another letter case.
+        itself, also lifts the exact entries of the name in another letter case. ``source``
+        ("scim") lifts only the entries of that source: a SCIM reactivation must not undo
+        ``/sessions/revoke`` or offboarding.
         """
+        only, extra = ("", ()) if source is None else (" AND source = ?", (source,))
         with self._lock, self._db:
             folded = self._db.execute(
-                "DELETE FROM disabled_any_case WHERE user_key = ?", (user.casefold(),)
+                f"DELETE FROM disabled_any_case WHERE user_key = ?{only}",  # noqa: S608 - fixed text
+                (user.casefold(), *extra),
             ).rowcount
             where, args = _user_match(user, any_case or folded > 0)
             exact = self._db.execute(
-                f"DELETE FROM disabled_users WHERE {where}",  # noqa: S608 - fixed text
-                args,
+                f"DELETE FROM disabled_users WHERE {where}{only}",  # noqa: S608 - fixed text
+                (*args, *extra),
             ).rowcount
             return folded + exact > 0
 

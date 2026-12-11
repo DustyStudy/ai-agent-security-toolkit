@@ -442,3 +442,19 @@ def test_output_guard_keeps_its_validator_names():
     result = OutputGuard.default().process(f"{AWS_KEY} {SSN}")
     assert [v.validator for v in result.violations] == ["secret_leak", "pii"]
     assert all(v.detail and "fingerprint" not in v.detail for v in result.violations)
+
+
+@pytest.mark.parametrize("key", ["password", "api_key", "client_secret"])
+@pytest.mark.parametrize("slashes", [1, 3])
+def test_backslash_escaped_quotes_in_tool_args_are_blocked(key, slashes):
+    # curl -d "{\"password\": \"...\"}" puts a backslash before the key's closing quote; JSON
+    # text inside JSON text puts three.
+    q = "\\" * slashes + '"'
+    command = f'curl -d "{{{q}{key}{q}: {q}Zx9Qm2Lk8Pq4Rt6V{q}}}"'
+    result = DlpPolicy().scan_args({"command": command}, "Bash")
+    assert result.action == "block"
+    assert result.matches[0].length == len("Zx9Qm2Lk8Pq4Rt6V")
+
+
+def test_backslash_escaped_json_number_is_not_a_secret():
+    assert DlpPolicy().scan_args({"command": 'echo "{\\"maxToken\\": 1024}"'}, "Bash").matches == ()

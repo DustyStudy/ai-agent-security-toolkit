@@ -325,3 +325,10 @@ def test_escaped_quotes_after_an_escaped_newline_are_redacted():
     sink = MemorySink()
     AuditLogger(sink).log("tool_result", result=text)
     assert "Sup3rS3cretXyz" not in json.dumps(sink.records)
+
+
+def test_backslash_escaped_quotes_in_a_dict_key_are_redacted():
+    # Keys skip _clean_str's decode pass, so the rules themselves must read \".
+    sink = MemorySink()
+    AuditLogger(sink).log("tool_result", result={'{\\"password\\": \\"Zx9Qm2Lk8Pq4Rt6V\\"}': 1})
+    assert "Zx9Qm2Lk8Pq4Rt6V" not in json.dumps(sink.records)

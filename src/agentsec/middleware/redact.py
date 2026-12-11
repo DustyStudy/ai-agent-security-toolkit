@@ -154,11 +154,17 @@ _NOT_LITERAL = r"(?!(?i:true|false|null)(?:[\s,;&}\])]|$))"
 _NOT_PAGING = "".join(
     f"(?<!(?i:{p}{sep}))" for p in ("next", "page", "pagination", "continuation") for sep in "_-"
 ) + "".join(f"(?<!(?i:{p}))" for p in ("next", "page", "pagination", "continuation"))
+# The key's closing quote, plain or backslash-escaped: JSON text inside a string or a shell
+# command (curl -d "{\"password\": ...}") writes it as \", or \\\" one level deeper.
+_ESC_QUOTE = r"(?:\\{0,7}[\"'])?"
 # PGPASSWORD / SSHPASS / MYSQL_PWD: the tool-specific prefix is part of the word, so the
 # lookbehind alone would skip them.
 _PW_KEY = (
-    _KEY_START + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd|pass|pw))"
-    r"[\"']?\s*[=:]\s*" + _NOT_LITERAL
+    _KEY_START
+    + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd|pass|pw))"
+    + _ESC_QUOTE
+    + r"\s*[=:]\s*"
+    + _NOT_LITERAL
 )
 # api_key=..., client_secret: ..., "access_token": "...", AccountKey=... (Azure). The key must
 # sit right before the separator, so max_tokens: 1024 or secretary=x do not match.
@@ -170,7 +176,9 @@ _CREDENTIAL_FIELD = (
     r"|account[_-]?key|shared[_-]?access[_-]?key|sig"  # sig=: Azure SAS
     # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key ...
     r"|(?:private|secret|signing|encryption|master|(?:secret[_-]?)?access)[_-]?key"
-    r")[\"']?\s*[=:]\s*"
+    r")"
+    + _ESC_QUOTE
+    + r"\s*[=:]\s*"
     + _NOT_LITERAL
     # A JSON number ({"maxToken": 1024}); a bare number ending a line (PIN=1234) still counts.
     + r"(?!-?\d+(?:\.\d+)?[,}\]])"
@@ -198,7 +206,10 @@ def _assignment_rules(kind: str, key: str) -> tuple[_Rule, ...]:
     """
     return (
         _Rule(
-            kind, "secret", re.compile(key + r"(?![\"'])(?!\[REDACTED:)([^\s\"'&,;]{4,})"), group=1
+            kind,
+            "secret",
+            re.compile(key + r"(?!\\{0,7}[\"'])(?!\[REDACTED:)([^\s\"'&,;]{4,})"),
+            group=1,
         ),
         _Rule(
             kind,
@@ -210,6 +221,17 @@ def _assignment_rules(kind: str, key: str) -> tuple[_Rule, ...]:
             kind,
             "secret",
             re.compile(key + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|\\.){1,4096})'?"),
+            group=1,
+        ),
+        # A value in backslash-escaped quotes (\"x\"): it ends at the next escaped quote.
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                key
+                + r"\\{1,7}\"(?!\[REDACTED:[a-z_]+\]\\)"
+                + r"((?:[^\"\\\n]|\\(?!\\{0,7}\")[^\n]){1,4096})"
+            ),
             group=1,
         ),
     )

@@ -223,6 +223,9 @@ def _is_nonpublic(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         or ip.is_reserved
         or ip.is_multicast
         or ip.is_unspecified
+        # Deprecated site-local fec0::/10 is still routed on some internal networks;
+        # Python counts it as global and sets none of the flags above.
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
     )
 
 

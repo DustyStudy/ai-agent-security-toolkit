@@ -89,6 +89,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - LiteLLM plugin: text parts in a non-final Responses snapshot (an earlier terminal event, `response.in_progress`, each `response.output_item.done` item) and finished-part texts (`*part.done`, `*text.done`) were never checked joined.
 - Model-link exfil checks: an image nested in a link was downgraded to a plain link when its alt text held a `]` inside raw HTML, an autolink, an unmodelled code span or a nested link's target, so an auto-fetched image passed.
 - Credential redaction (DLP, OutputGuard, audit log): when the assigned value was an expression whose literal is a fallback or a later argument (`SECRET_KEY = os.environ.get("X", "lit")`, `password = getenv("X") or "lit"`, `token = getSecret() || "lit"`), only the first token was redacted and the literal was delivered. The whole expression is now redacted, including calls wrapped across lines (balanced brackets up to 3 deep), backslash line continuations and `await`/`new`/`typeof`/`not` prefixes.
+- Credential redaction (DLP, OutputGuard, audit log): header and credential values wrapped in a JSON/JS list (`{"Authorization": ["Basic ..."]}`, `{"Cookie": ["sid=...", "csrf=..."]}`, `{"password": ["..."]}`), JSON-escaped header keys (`\"Authorization\":\"Basic ...\"`), auth-params in backslash-escaped quotes and Go `http.Header` dumps (`map[Authorization:[Basic ...]]`) were not detected in text. Redacting an escaped Basic or Bearer value with `=` padding now keeps the JSON parseable.
+- Gateway: concurrent `agentsec token offboard` runs could drop an offboarding event, because the inbox read and delete were not one transaction. The inbox is now read and cleared under a write lock.
+- LiteLLM plugin: the `name` on a streamed Responses `function_call_arguments.done` event was never compared with the final call or authorized. An argument event whose name differs from the final call, or is not a string, now blocks the stream.
+- Sandbox URL checks (`block_private`): IPv6 site-local addresses (`fec0::/10`) passed, both as literals and as DNS answers.
 
 ## [0.19.0] - 2026-12-10
 

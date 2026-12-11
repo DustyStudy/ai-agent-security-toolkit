@@ -258,7 +258,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
 
     if args.no_verify:
         bad: list[str] = []
-        for _ in tally(read_records(args.file, bad)):
+        for _ in tally(read_records(args.file, bad, exact=False)):
             pass
         if bad:
             print(f"warning: stopped reading: {bad[0]}", file=sys.stderr)

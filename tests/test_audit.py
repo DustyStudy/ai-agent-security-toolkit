@@ -100,6 +100,43 @@ def test_verify_file_flags_edited_line_and_garbage(tmp_path):
     assert "not valid JSON" in verify_file(path).reason
 
 
+def test_verify_rejects_forged_duplicate_keys(tmp_path):
+    # json.loads keeps the last duplicate, so forged copies ahead of the real keys hashed to the
+    # original record, while grep and first-match JSON readers saw the forgery.
+    path = tmp_path / "audit.jsonl"
+    log = AuditLogger(FileSink(path))
+    log.log("tool_decision", tool="shell", verdict="deny")
+    log.log("b")
+    cp = log.checkpoint()
+    lines = path.read_text().splitlines()
+    forged = '{"actor":"mallory","data":{"tool":"shell","verdict":"allow"},' + lines[0][1:]
+    path.write_text(forged + "\n" + lines[1] + "\n")
+    for res in (verify_file(path), verify_file(path, checkpoint=cp)):
+        assert not res.ok and "line 1 is not in the form" in res.reason
+    path.write_text(lines[0] + "\n" + '{"seq":0,' + lines[1][1:] + "\n")
+    with pytest.raises(ValueError):
+        AuditLogger(FileSink(path)).log("c")  # the chain will not resume onto a forged line
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [('"verdict":"deny"', '"verdict":"d\\u0065ny"'), (',"verdict"', ', "verdict"')],
+)
+def test_verify_rejects_lines_not_written_by_the_logger(tmp_path, capsys, old, new):
+    # The hash covers the parsed record, so an escape or extra whitespace hashed the same while
+    # a grep of the file for the deny missed the record.
+    path = tmp_path / "audit.jsonl"
+    log = AuditLogger(FileSink(path))
+    log.log("tool_decision", tool="shell", verdict="deny")
+    log.log("b")
+    lines = path.read_text().splitlines()
+    path.write_text(lines[0].replace(old, new) + "\n" + lines[1] + "\n")
+    res = verify_file(path)
+    assert not res.ok and "line 1 is not in the form" in res.reason
+    code, out, err = _summary(capsys, str(path), "--no-verify")
+    assert code == 0 and "UNVERIFIED" in out and err == ""  # still reads the edited line
+
+
 def test_checkpoint_reports_head():
     log = AuditLogger(MemorySink())
     rec = log.log("a")
@@ -204,7 +241,8 @@ def test_summary_bounds_the_verification_reason(tmp_path, capsys):
     path = tmp_path / "audit.jsonl"
     first = {"seq": 10**1000, "prev_hash": "0" * 64}
     first["hash"] = compute_hash(first)
-    path.write_text(json.dumps(first) + "\n" + json.dumps({"seq": 0}) + "\n")
+    compact = {"sort_keys": True, "separators": (",", ":")}
+    path.write_text(json.dumps(first, **compact) + "\n" + json.dumps({"seq": 0}, **compact) + "\n")
     code, out, err = _summary(capsys, str(path))
     assert code == 1 and out == "" and "sequence gap" in err
     assert max(map(len, err.splitlines())) < 400

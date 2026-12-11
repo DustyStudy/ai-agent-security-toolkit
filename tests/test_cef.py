@@ -18,6 +18,7 @@ from agentsec.middleware import (
     format_cef,
     verify_file,
 )
+from agentsec.middleware.audit import RetrySink
 from agentsec.middleware.cef import MAX_VALUE_CHARS, severity
 from tests.cef_reference import parse_cef
 
@@ -196,3 +197,21 @@ def test_a_failing_primary_sink_propagates():
 
     with pytest.raises(OSError):
         AuditLogger(TeeSink(Broken(), MemorySink())).log("tool_request", tool="a")
+
+
+def test_a_lone_surrogate_cannot_stall_the_feed(tmp_path):
+    # json.loads('"x\\ud800"') yields a lone surrogate, which utf-8 cannot encode. A tool name
+    # like that from a model or MCP server used to raise on every write and block the queue.
+    evil = "x" + chr(0xD800)
+    line = format_cef(_record(tool=evil, reasons=[evil], event="ev" + chr(0xDFFF)), vendor=evil)
+    line.encode("utf-8")
+    header, ext = parse_cef(line)
+    assert ext["cs1"] == "x " and header[1] == "x " and header[4] == "ev "
+    out = tmp_path / "audit.cef"
+    with out.open("w", encoding="utf-8") as fh:
+        sink = RetrySink(CefSink(fh))
+        log = AuditLogger(TeeSink(MemorySink(), sink))
+        log.log("tool_decision", tool=evil, verdict="deny")
+        log.log("tool_decision", tool="ok", verdict="allow")
+        assert sink.backlog == 0
+    assert len(out.read_text(encoding="utf-8").splitlines()) == 2

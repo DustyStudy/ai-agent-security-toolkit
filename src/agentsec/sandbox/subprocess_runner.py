@@ -358,14 +358,28 @@ class SafeCommandRunner:
                 )
             self._prefix = prefix
         self.network = network
-        self._resolved: dict[str, tuple[str, ExecRule]] = {}
+        self._resolved: dict[str, tuple[str, str, ExecRule]] = {}
         for alias, rule in rules.items():
-            path = _find_executable(rule.executable)
-            if path is None:
+            found = _find_executable(rule.executable)
+            if found is None:
                 raise ValueError(f"executable {rule.executable!r} for {alias!r} not found")
             # Check the canonical path that is actually run: realpath turns "npm.cmd." or
             # "npm.cmd " into "npm.cmd" on Windows.
-            path = os.path.realpath(path)
+            path = os.path.realpath(found)
+            # argv[0] keeps the name that was allowlisted: a multi-call binary picks its program
+            # from it (/bin/cat -> busybox run as "busybox" makes `cat sh x` run sh, rbash -> bash
+            # is unrestricted). Only the directory is resolved, so it does not lead into /run,
+            # which network="none" hides.
+            argv0 = os.path.join(os.path.realpath(os.path.dirname(found)), os.path.basename(found))
+            if self._prefix and path_within_roots(os.path.dirname(argv0), cwd_roots)[0]:
+                # Under network="none" unshare starts argv0 by path, so the link must not be
+                # one the agent can replace.
+                # shortcut: a link outside cwd_roots that points into them and back out is not
+                # caught; walk every hop if anyone builds such a chain.
+                raise ValueError(
+                    f"executable {rule.executable!r} for {alias!r} is found at {argv0}, "
+                    "whose directory is inside cwd_roots"
+                )
             if os.name == "nt" and os.path.splitext(path)[1].lower() in {".bat", ".cmd"}:
                 # Windows runs batch files through cmd.exe even with shell=False, which
                 # re-parses the arguments ("BatBadBut"): `x&ver` would run `ver`.
@@ -404,7 +418,7 @@ class SafeCommandRunner:
                 )
             ):
                 raise ValueError(f"exact_args for {alias!r} must be a non-empty list of argv lists")
-            self._resolved[alias] = (path, rule)
+            self._resolved[alias] = (argv0, path, rule)
         self.cwd_roots = list(cwd_roots)
         self.timeout = timeout
         self.max_output_bytes = max_output_bytes
@@ -413,7 +427,9 @@ class SafeCommandRunner:
         self._env = {k: os.environ[k] for k in inherit_env if k in os.environ}
         self._env.update(env or {})
 
-    def _run_bounded(self, argv: list[str], workdir: str) -> tuple[bytes, bytes, int, bool, bool]:
+    def _run_bounded(
+        self, argv: list[str], workdir: str, executable: str | None = None
+    ) -> tuple[bytes, bytes, int, bool, bool]:
         """Run ``argv`` and read its output incrementally, stopping the process at the cap.
 
         ``subprocess.run(capture_output=True)`` buffers everything the child writes and only
@@ -423,6 +439,7 @@ class SafeCommandRunner:
         limit = self.max_output_bytes
         proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False, allowlisted binary
             argv,
+            executable=executable,
             cwd=workdir,
             env=self._env,
             # Never hand the child our stdin: under an MCP stdio server it is the JSON-RPC
@@ -490,7 +507,7 @@ class SafeCommandRunner:
     def run(self, alias: str, args: Sequence[str] = (), *, cwd: str | None = None) -> CommandResult:
         if alias not in self._resolved:
             raise CommandDenied(f"command {alias!r} is not allowlisted")
-        exe, rule = self._resolved[alias]
+        argv0, exe, rule = self._resolved[alias]
         args = list(args)
         if rule.exact_args is not None:
             if not args and len(rule.exact_args) == 1:
@@ -539,9 +556,12 @@ class SafeCommandRunner:
         if not ok:
             raise CommandDenied("working directory escapes allowed roots")
 
-        argv = [exe, *args]
-        isolate = [*self._prefix, workdir] if self._prefix else []  # the prefix cds to workdir
-        out, err, code, timed_out, overflow = self._run_bounded([*isolate, *argv], workdir)
+        argv = [argv0, *args]
+        if self._prefix:  # the prefix cds to workdir; unshare then starts argv0 by path
+            run = self._run_bounded([*self._prefix, workdir, *argv], workdir)
+        else:  # exec the checked file itself, whatever happens to the link later
+            run = self._run_bounded(argv, workdir, executable=exe)
+        out, err, code, timed_out, overflow = run
 
         limit = self.max_output_bytes
         truncated = overflow or len(out) > limit or len(err) > limit

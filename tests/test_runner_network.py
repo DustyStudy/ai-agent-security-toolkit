@@ -168,7 +168,26 @@ def test_no_network_still_runs_the_command_in_its_workdir(tmp_path):
     out = _runner(tmp_path, network="none").run("py", [str(script)])
     assert out.returncode == 0, out.stderr
     assert (tmp_path / "made.txt").read_text() == "x"
-    assert out.argv[0] == os.path.realpath(sys.executable)  # the allowlisted command, no prefix
+    # The allowlisted command, no prefix: its directory resolved, its own name kept.
+    exe_dir, exe_name = os.path.split(sys.executable)
+    assert out.argv[0] == os.path.join(os.path.realpath(exe_dir), exe_name)
+
+
+def test_no_network_refuses_a_link_the_agent_could_replace(tmp_path, monkeypatch):
+    """Under network='none' the link itself is started by path, so it must sit outside cwd_roots."""
+    link = tmp_path / ("py" + os.path.splitext(sys.executable)[1])
+    try:
+        os.symlink(os.path.realpath(sys.executable), link)
+    except OSError:
+        pytest.skip("cannot create symlinks here")
+    monkeypatch.setattr(
+        runner_mod, "_no_network_prefix", lambda: [os.path.realpath(sys.executable)]
+    )
+    monkeypatch.setattr(runner_mod, "_ISOLATION_HELPERS", ())
+    with pytest.raises(ValueError, match="whose directory is inside cwd_roots"):
+        SafeCommandRunner(
+            {"py": ExecRule(executable=str(link))}, cwd_roots=[str(tmp_path)], network="none"
+        )
 
 
 def test_no_network_fails_closed_when_isolation_is_unavailable(tmp_path, monkeypatch):

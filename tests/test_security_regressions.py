@@ -1721,3 +1721,23 @@ def test_ip_literal_never_matches_a_wildcard():
     assert not _host_matches("1.2.3.4", ["*.3.4"])
     assert not _host_matches("::ffff:1.2.3.4%x.good.com", ["*.good.com"])
     assert _host_matches("a.good.com", ["*.good.com"])
+
+
+def test_the_runner_keeps_the_allowlisted_name_as_argv0(tmp_path):
+    """A multi-call binary (busybox: /bin/cat -> /bin/busybox) picks its program from argv[0].
+    Run as its realpath, `cat sh x` ran the sh applet; argv[0] must keep the allowlisted name."""
+    real = os.path.realpath(sys._base_executable)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "work").mkdir()
+    alias = str(tmp_path / "bin" / ("mytool" + os.path.splitext(real)[1]))
+    try:
+        os.symlink(real, alias)
+    except OSError:  # Windows without the symlink privilege: another spelling of the same file
+        alias = real.upper()
+    runner = SafeCommandRunner(
+        {"tool": ExecRule(executable=alias)}, cwd_roots=[str(tmp_path / "work")], timeout=20
+    )
+    out = runner.run("tool", ["-c", "import sys; print(sys.orig_argv[0])"])
+    assert out.returncode == 0, out.stderr
+    assert os.path.basename(out.stdout.strip()) == os.path.basename(alias)
+    assert out.argv[0] == out.stdout.strip()

@@ -290,16 +290,35 @@ _CSS_URL = re.compile(
     r"""|((?:\\.|[^"')\\\t\n\f\r ])+))""",
     re.IGNORECASE | re.DOTALL,
 )
-_CSS_IMPORT = re.compile(
-    r"""@import\s*(?:"((?:\\.|[^"\\])+)|'((?:\\.|[^'\\])+))""", re.IGNORECASE | re.DOTALL
-)
+# The string an @import names, read where _css_gap_end says the gap after the keyword ends.
+_CSS_IMPORT_STRING = re.compile(r""""((?:\\.|[^"\\])+)|'((?:\\.|[^'\\])+)""", re.DOTALL)
+_CSS_WS = re.compile(r"\s*")
+# An unclosed comment runs to the end; one lazy scan per comment keeps a scan linear.
+_CSS_COMMENT = r"/\*[\s\S]*?(?:\*/|\Z)"
 # image-set("a.png" 1x, ...) takes bare strings as well as url(); -webkit- included. The
 # candidates run to the end of the declaration, not to the first ")": url() and type()
 # candidates hold their own parentheses. A quoted string is stepped over whole, so a ";" or
 # ">" inside one does not end the list; an unclosed one runs to the end. Matches never
-# overlap, so this stays linear.
-_CSS_IMAGE_SET = re.compile(
-    r"""image-set\(((?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|\\.|[^;{}<>"'\\])*)""",
+# overlap, so this stays linear. The second reading steps over comments as the CSS tokenizer
+# does, so a quote or ";" inside one ('image-set(/*"*/ "//x")') moves no string boundary;
+# both are read, which fails closed.
+_CSS_IMAGE_SETS = [
+    re.compile(
+        rf"""image-set\(((?:{comment}"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|\\.|[^;{{}}<>"'\\])*)""",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for comment in ("", _CSS_COMMENT + "|")
+]
+_CSS_STRINGS = [
+    re.compile(rf"""\\.|{comment}"((?:\\.|[^"\\])*)"?|'((?:\\.|[^'\\])*)'?""", re.DOTALL)
+    for comment in ("", _CSS_COMMENT + "|")
+]
+# <meta http-equiv=refresh content="0; url='//x'">, read as the HTML refresh algorithm does:
+# a delay, then ";", "," or whitespace, then an optional "url =" and an optional quote. Any
+# meta content is read this way, which fails closed.
+_REFRESH = re.compile(
+    r"[\t\n\f\r ]*[\d.]+(?![^\t\n\f\r ;,])[\t\n\f\r ]*[;,]?[\t\n\f\r ]*"
+    r"""(?:url[\t\n\f\r ]*=[\t\n\f\r ]*)?(?:"([^"]*)|'([^']*)|(.+))""",
     re.IGNORECASE | re.DOTALL,
 )
 _CSS_STRING = re.compile(r"""\\.|"((?:\\.|[^"\\])*)"?|'((?:\\.|[^'\\])*)'?""", re.DOTALL)
@@ -376,16 +395,52 @@ def _fetched_urls(text: str) -> list[str]:
             urls += dict.fromkeys(
                 u.strip() for v in (html.unescape(value), value) for u in v.split(";") if u.strip()
             )
+        elif tag_name == "meta" and name == "content":  # http-equiv=refresh navigates
+            urls += dict.fromkeys(
+                u for v in (html.unescape(value), value) if (m := _REFRESH.match(v))
+                for u in m.groups() if u
+            )  # fmt: skip
         elif name in _FETCH_ATTRS or (
             name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS
         ):
             urls.append(value)
-    # Style attributes are HTML-decoded, then CSS-decoded, before the URL is read.
-    css = css_decoded(text)
-    found = _CSS_URL.findall(css) + _CSS_IMPORT.findall(css)
-    for args in _CSS_IMAGE_SET.findall(css):
-        found += _CSS_STRING.findall(args)
-    return urls + [_CSS_KEPT.sub(r"\1", u) for groups in found for u in groups if u]
+    # Style attributes are HTML-decoded once, then CSS-decoded, before the URL is read. A
+    # <style> element's text is not HTML-decoded at all, so the text is read as written too.
+    found = []
+    for css in (css_decoded(text), _css_unescape(text)):
+        found += _CSS_URL.findall(css)
+        closes = [m.start() for m in re.finditer(r"\*/", css)]
+        gap_ends: dict[int, int] = {}
+        for m in re.finditer("@import", css, re.IGNORECASE):
+            if s := _CSS_IMPORT_STRING.match(css, _css_gap_end(css, m.end(), closes, gap_ends)):
+                found.append(s.groups())
+        for image_set, string in zip(_CSS_IMAGE_SETS, _CSS_STRINGS, strict=True):
+            for args in image_set.findall(css):
+                found += string.findall(args)
+    return urls + list(dict.fromkeys(_CSS_KEPT.sub(r"\1", u) for g in found for u in g if u))
+
+
+def _css_gap_end(css: str, pos: int, closes: list[int], memo: dict[int, int]) -> int:
+    """End of the whitespace and comments at ``pos``, which the CSS tokenizer skips, so
+    '@import/**/"//x"' imports //x. Comments are found from the keyword, not from the start of
+    the text: a "/*" earlier in prose, a string or another rule does not hide it.
+
+    ``closes`` holds the start of each "*/", so no comment is scanned twice. ``memo`` maps
+    a comment's end to the gap end after it: gaps after different @imports share a tail only
+    after a shared comment end, so with it the scans stay linear."""
+    seen = []
+    while True:
+        pos = _CSS_WS.match(css, pos).end()  # type: ignore[union-attr]
+        if not css.startswith("/*", pos):
+            break
+        i = bisect.bisect_left(closes, pos + 2)  # "/*/" is not closed
+        pos = closes[i] + 2 if i < len(closes) else len(css)
+        if pos in memo:
+            pos = memo[pos]
+            break
+        seen.append(pos)
+    memo.update(dict.fromkeys(seen, pos))
+    return pos
 
 
 def _linked_urls(text: str) -> list[str]:
@@ -614,15 +669,40 @@ class ExfilLinkValidator:
     def _external_urls(self, text: str) -> tuple[list[str], list[str]]:
         images = _fetched_urls(text)
         image_set = set(images)
-        bad_images = [u for u in images if self._is_external(u)]
+        bad_images = [u for u in images if self._bad_hosts(u)]
         # A link with no host ("//", "https:") cannot reach another host, and sanitize cannot
         # remove it, so counting it would withhold answers such as code with "fn[x](// ...".
         bad_links = [
             u
             for u in _linked_urls(text)
-            if u not in image_set and not _NO_HOST.fullmatch(u) and self._is_external(u)
+            if u not in image_set and not _NO_HOST.fullmatch(u) and self._bad_hosts(u)
         ]
         return bad_images, bad_links
+
+    @staticmethod
+    def _fetch_hosts(url: str) -> list[tuple[bool, str | None]]:
+        """_fetch_host of ``url`` as written and with character references decoded.
+
+        Attribute values and markdown destinations are decoded once; a <style> element's
+        text, autolinks and bare URLs are not, so "https://ok.com&num;@evil" goes to evil
+        there. Both readings are checked, which fails closed.
+
+        A host ending in "&" is dropped: it is what the raw reading of "https://ok.com&#47;x"
+        gives when "#" cuts it. No public TLD and no IP literal ends in "&", so it reaches no
+        server, and the decoded reading of the same URL is still checked. A host with "&"
+        anywhere else ("ok.com&sol;.evil.example") can be a subdomain and is kept."""
+        fetch = ExfilLinkValidator._fetch_host
+        readings = dict.fromkeys((fetch(url), fetch(html.unescape(url))))
+        return [r for r in readings if not (r[1] or "").endswith("&")]
+
+    def _bad_hosts(self, url: str) -> list[str | None]:
+        """Hosts of the readings of ``url`` that fail the check; None is an unreadable host."""
+        return [
+            host
+            for is_http, host in self._fetch_hosts(url)
+            # An http(s) URL whose host we cannot read is treated as external (fail closed).
+            if is_http and (host is None or not _host_allowed(host, self.allowed_hosts))
+        ]
 
     @staticmethod
     def _fetch_host(url: str) -> tuple[bool, str | None]:
@@ -636,12 +716,12 @@ class ExfilLinkValidator:
           scheme;
         - for http(s), any number of slashes after the scheme is accepted, so
           "https:/evil/" and "https:///evil/" both go to evil;
-        - character references are decoded (as in attribute values and markdown
-          destinations) and leading/trailing spaces (Unicode ones too) and controls are
-          stripped, so "https&#58;//evil" and " https://evil" go to evil;
+        - leading/trailing spaces (Unicode ones too) and controls are stripped, so
+          " https://evil" goes to evil (_fetch_hosts also reads it with character
+          references decoded, so "https&#58;//evil" goes to evil);
         - "www.host/x" is read as "http://www.host/x", as GFM autolinks it.
         """
-        url = html.unescape(url).strip(_URL_TRIM)
+        url = url.strip(_URL_TRIM)
         url = re.sub(r"[\t\n\r]", "", url).replace("\\", "/")
         if url.startswith("//"):
             url = "https:" + url
@@ -656,18 +736,11 @@ class ExfilLinkValidator:
         except ValueError:  # e.g. a malformed "[...]" host
             return True, None
 
-    def _is_external(self, url: str) -> bool:
-        is_http, host = self._fetch_host(url)
-        if not is_http:
-            return False
-        # An http(s) URL whose host we cannot read is treated as external (fail closed).
-        return host is None or not _host_allowed(host, self.allowed_hosts)
-
     def check(self, text: str) -> list[Violation]:
         images, links = self._external_urls(text)
 
         def host(u: str) -> str:
-            return self._fetch_host(u)[1] or "unparseable host"
+            return self._bad_hosts(u)[0] or "unparseable host"
 
         out = [Violation(self.name, f"external image URL ({host(u)})", self.action) for u in images]
         out += [Violation(self.name, f"external URL ({host(u)})", self.links_action) for u in links]
@@ -762,13 +835,18 @@ class BlocklistLinkValidator(ExfilLinkValidator):
         self._on_hit = on_hit
         self._reported: set[str] = set()  # holdback rescans the same text; audit each host once
 
-    def _hits(self, url: str) -> list[Any] | None:
-        """Blocklist hits for the URL's host, or None for an http(s) URL whose host is unreadable."""
+    def _bad_hosts(self, url: str) -> list[str | None]:
+        # An unreadable host is None, so check() reports it as such, not as blocklisted.
+        return [
+            raw if hits else None
+            for is_http, raw in self._fetch_hosts(url)
+            if is_http and (hits := self._hits(url, raw)) != []
+        ]
+
+    def _hits(self, url: str, raw: str | None) -> list[Any] | None:
+        """Blocklist hits for a host of the URL, or None for a host that is unreadable."""
         from agentsec.sandbox.validators import _parse_ip_literal
 
-        is_http, raw = self._fetch_host(url)
-        if not is_http:
-            return []
         # Fail closed: ExfilLinkValidator passes such a host under a wildcard or links_action=warn.
         host = _browser_host(raw) if raw else None
         if host is None:
@@ -789,27 +867,23 @@ class BlocklistLinkValidator(ExfilLinkValidator):
                 )  # fmt: skip
         return hits
 
-    def _is_external(self, url: str) -> bool:
-        hits = self._hits(url)
-        return hits is None or bool(hits)
-
     def check(self, text: str) -> list[Violation]:
         images, links = self._external_urls(text)
+
+        def reason(host: str | None) -> str:
+            return f"blocklisted URL ({host})" if host else "URL with unreadable host"
+
         return [
-            Violation(
-                self.name,
-                f"blocklisted URL ({self._fetch_host(u)[1] or 'unparseable host'})",
-                self.action,
-            )
-            for u in images + links
+            Violation(self.name, reason(self._bad_hosts(u)[0]), self.action) for u in images + links
         ]
 
 
 def _scheme(word: str) -> re.Pattern[str]:
     # Browsers drop tabs, newlines and other control characters inside a URL scheme, so
     # "java<TAB>script:" executes even though it does not contain the word "javascript".
+    # A markdown destination drops a backslash escape, so "javascript\:" is the scheme too.
     gap = r"[\s\x00-\x1f]*"
-    return re.compile(gap.join(word) + gap + ":", re.IGNORECASE)
+    return re.compile(gap.join(word) + gap + r"\\?:", re.IGNORECASE)
 
 
 class _InTagEventHandler:
@@ -871,7 +945,7 @@ _DANGEROUS = (
     (_scheme("javascript"), "javascript: URL", True),
     (_scheme("vbscript"), "vbscript: URL", True),
     (_InTagEventHandler(), "inline event handler", False),
-    (re.compile(r"data\s*:\s*text/html", re.IGNORECASE), "data:text/html URL", True),
+    (re.compile(r"data\s*\\?:\s*text\\?/html", re.IGNORECASE), "data:text/html URL", True),
     (re.compile(r"<\s*(?:iframe|object|embed)\b", re.IGNORECASE), "embedded frame/object", False),
 )
 

@@ -142,8 +142,11 @@ def check_state(policies: PolicySet, state: tuple[int, str] | None) -> None:
     if state is None or policies.numeric_revision is None:
         return
     revision, rev_id = state
+    # shortcut: a state file from an older version recorded only bundle:<n>:<manifest hash>, so
+    # it can match only that much until `serve` rewrites it with the full policy_rev.
+    legacy = rev_id.count(":") == 2 and policies.revision.startswith(rev_id + ":")
     if policies.numeric_revision < revision or (
-        policies.numeric_revision == revision and policies.revision != rev_id
+        policies.numeric_revision == revision and policies.revision != rev_id and not legacy
     ):
         raise BundleError(
             f"bundle revision {policies.numeric_revision} does not follow the last accepted "
@@ -344,9 +347,12 @@ def load_bundle(
         if not isinstance(rel, str) or rel not in contents:
             raise BundleError(f"mcp_pins.{name} must name a signed pin file")
         mcp_pins[str(name)] = _pins(contents[rel], rel)
+    signed = _sha(_payload(_sha(manifest_bytes), {k: _sha(v) for k, v in contents.items()}))
     return PolicySet(
-        # Short enough to stay readable in the audit log with log_content off.
-        revision=f"bundle:{revision}:{_sha(manifest_bytes)[:16]}",
+        # Short enough to stay readable in the audit log with log_content off. The last part
+        # covers every signed file, so re-signing an edited policy at the same revision is a
+        # different bundle; the manifest part keeps state files from older versions readable.
+        revision=f"bundle:{revision}:{_sha(manifest_bytes)[:16]}:{signed[:16]}",
         groups=tuple(groups),
         expires=expires,
         numeric_revision=revision,

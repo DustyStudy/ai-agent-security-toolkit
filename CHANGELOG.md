@@ -79,6 +79,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Audit redaction: Digest and OAuth 1.0 `Authorization` headers are redacted whole (the password-derived `response` and its inputs stayed in the log), including auth-params with blanks around `=` and `Authentication-Info` `rspauth`.
 - `SafeCommandRunner` on Windows: CR or LF inside an argument split it into new options when a native shim passed the command line to a Cygwin/MSYS program, and globify's full trigger set (`(`, `)`, `]`) is now refused as well.
 - DLP / ToolGuard: tool-argument keys and values were scanned apart, so structured credentials (`{"password": ...}`, `{"auth": [user, password]}`, `{"headers": {"Authorization": "Basic ..."}}`) passed the `credentials` check on the gateway `/mcp` path and in library integrations.
+- Credential redaction (DLP, OutputGuard, audit log): type-annotated declarations leaked the value (`password: str = "x"` was not matched; in `password: string = "x"` only the type name was redacted). Python, TypeScript and Go typed forms, string prefixes (`b"`, `r"`, `f"`), triple-quoted values and wrapper calls such as `SecretStr("x")` are now caught.
+- Credential redaction: YAML block scalars (`password: |`), anchors (`&pw`) and tags (`!!str`, `!secret`, also with the value on the next indented line) hid the value or redacted only the tag.
 
 ## [0.19.0] - 2026-12-10
 

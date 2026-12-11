@@ -158,10 +158,41 @@ _NOT_PAGING = "".join(
 # command (curl -d "{\"password\": ...}") writes it as \", or \\\" one level deeper. A "]"
 # after it is a subscript: ENV['DB_PASSWORD'] ||= ..., config["password"] = ...
 _ESC_QUOTE = r"(?:\\{0,7}[\"']\]?)?"
+# A type annotation before a string literal (password: str = "x", let pw: &'static str = "x",
+# TypeScript password?: string = `x`) belongs to the operator, so the value after "=" is the one
+# taken. Commas only inside brackets (Dict[str, str]), so def f(token: str, x="y") is not one.
+_TYPE = r"(?=[\w&*\[])(?:[\w.&*|?'\]> \t]|\[[^\]\n]{0,64}\]|<[^>\n]{0,64}>){1,64}?"
+# The literal may have a string prefix (b"x", r"x", f"x") or be a backtick template, and may be
+# passed to a wrapper (SecretStr("x")): the prefix and wrapper stay with the operator.
+_TYPED_VALUE = r"(?:[\w.]{1,64}\()?[rRbBuUfF]{0,2}(?=\\{0,7}[\"'`])"
+_TYPED_TAIL = _TYPE + r"[ \t]*:?=[ \t]*" + _TYPED_VALUE
+# Go's var password string = "x" takes a single type word: with more words it is SQL or prose
+# (WHERE token IS NOT NULL AND status = 'active').
+_GO_TAIL = r"[ \t]+[\w.*\[\]]{1,64}[ \t]*=[ \t]*" + _TYPED_VALUE
+# YAML node properties before the scalar: a tag (!!str, !secret) or an anchor (&pw). Only when
+# a value follows on the same line, or on an indented next line that is not a key or list item,
+# so a value that itself starts with "!" or "&" still counts. Each one ends at a blank and is
+# bounded, and there are at most 4: unbounded, "pw: !" repeated is quadratic.
+_YAML_PROPS = (
+    r"(?:[ \t]*(?:!\S{0,64}|&\S{1,64})(?=[ \t]+[^\s#]"
+    r"|[ \t]*\r?\n[ \t]+(?![-?][ \t]|[^\s:#]{1,64}:(?!\S))[^\s#])){0,4}"
+)
 # "=" and ":", plus Go/Makefile ":=", "::=", "?=", "+=", Ruby/JS "||=" and "&&=", PHP ".=",
 # PHP/Ruby/Perl "=>" and R "<-"/"<<-". "=>" and "<-" count only before a quoted value: unquoted,
 # they are an arrow function (token => token.trim()) or a Haskell bind (password <- getLine).
-_ASSIGN_OP = r"\s*(?:(?:=>|<<?-)(?=\s*\\{0,7}[\"'])|::?=|[?+.]=|\|\|=|&&=|=(?!>)|:)\s*"
+# TypeScript optional and definite properties write password?: and password!: before the type.
+_ASSIGN_OP = (
+    r"(?:[?!]?[ \t]*:[ \t]*"
+    + _TYPED_TAIL
+    + "|"
+    + _GO_TAIL
+    + r"|\s*(?:(?:=>|<<?-)(?=\s*\\{0,7}[\"'])|::?=|[?+.]=|\|\|=|&&=|=(?!>)"
+    + r"|:(?![ \t]*"
+    + _TYPED_TAIL
+    + ")"
+    + _YAML_PROPS
+    + r")\s*)"
+)
 # At the start of a line, KEY=>value (no space before the "=") is a value that starts with ">".
 _LINE_OP = r"(?:=(?=>)|" + _ASSIGN_OP + ")"
 # PGPASSWORD / SSHPASS / MYSQL_PWD: the tool-specific prefix is part of the word, so the
@@ -228,6 +259,15 @@ def _assignment_rules(kind: str, key: str) -> tuple[_Rule, ...]:
             re.compile(key + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|\\.){1,4096})'?"),
             group=1,
         ),
+        # Python triple quotes ("""x""", '''x'''), which may span lines.
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                key + r"(\"\"\"|''')(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
+            ),
+            group=2,
+        ),
         # A value in backslash-escaped quotes (\"x\"): it ends at the next escaped quote.
         _Rule(
             kind,
@@ -252,6 +292,14 @@ _SPLIT_VALUE = (
     r"(?!\\{0,7}[\"'])(?!\[REDACTED:)(?![^\s\"'&,;]{4})"
     r"(?![^\s\"'`]{0,64}?[&,;][\w.-]{1,64}[=:])"
     r"((?=[^\s\"'`]{0,64}?[^\s\"'`&,;=:]{4})[^\s\"'`]{4,})"
+)
+
+# Each node property must end at a blank, so a run of "!" has one reading (no exponential
+# split). Blank lines inside the block are part of it.
+_YAML_BLOCK = (
+    r"[ \t]*:(?:[ \t]*(?:!\S{0,64}|&\S{1,64})(?=[ \t])){0,4}[ \t]*[|>][1-9+-]{0,2}[ \t]*"
+    r"(?:#[^\n]*)?\r?\n(?:[ \t]*\r?\n)*([ \t]+)(?!\[REDACTED:)"
+    r"(\S[^\r\n]*(?:(?:\r?\n[ \t]*(?=\r?\n))*\r?\n\1[^\r\n]*){0,256})"
 )
 
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
@@ -315,6 +363,15 @@ _RULES: tuple[_Rule, ...] = (
         for start, op, value in (
             (_LINE_START, _LINE_OP, _LINE_VALUE),
             ("", _ASSIGN_OP, _SPLIT_VALUE),
+        )
+    ),
+    # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;
+    # the value runs while lines keep the first line's indent.
+    *(
+        _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
         )
     ),
     _Rule(

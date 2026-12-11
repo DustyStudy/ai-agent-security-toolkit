@@ -2364,6 +2364,9 @@ class Gateway:
                 out.append(screen.text)
                 if screen.blocked:
                     reasons += [f"{m['role']}[{i}]: {r}" for r in screen.reasons]
+                elif screen.scan.truncated and mw.block_on_injection:
+                    # Only a prefix was screened: padding would hide a payload past it.
+                    reasons.append(f"{m['role']}[{i}]: too large to scan")
             m["content"] = _replace_texts(m["content"], out)
         return reasons
 

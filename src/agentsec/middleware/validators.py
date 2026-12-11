@@ -466,12 +466,13 @@ def _linked_urls(text: str) -> list[str]:
 def _html_attrs(text: str) -> Iterator[tuple[str, str, str]]:
     """(tag, attribute, value) for each attribute with a value; names lowercased.
 
-    Tokenised as _InTagEventHandler does, in both its comment-aware and comment-blind
-    passes: a quote opens a value only right after "=", so the stray quote in
-    ``<img alt=a"b src=//x>`` does not hide src, and a fake tag's quote inside a comment
-    does not swallow the real tag after "-->". Extra hits from either pass fail closed."""
+    Tokenised as _InTagEventHandler does, in its comment-aware, comment-blind, no-"<" and
+    every-"<" passes: a quote opens a value only right after "=", so
+    the stray quote in ``<img alt=a"b src=//x>`` does not hide src, a fake tag's quote
+    inside a comment does not swallow the real tag after "-->", and neither does a
+    markdown non-tag's quoted value. Extra hits from any pass fail closed."""
     h = _InTagEventHandler
-    for start, end in dict.fromkeys(m.span() for p in (h._TAG, h._BLIND) for m in p.finditer(text)):
+    for start, end in dict.fromkeys(h._tags(text)):
         tag = text[start:end]
         if tag[1] in "!?/":
             continue  # a comment
@@ -917,6 +918,17 @@ class _InTagEventHandler:
     _COMMENT = r"<!--(?:-?>|[\s\S]*?--!?>|[\s\S]*)|<(?:![^>]*|\?[^>]*|/(?![a-z])[^>]*)>?|"
     _BLIND = re.compile(r"<[a-z][^\t\n\f\r />]*(?:[\t\n\f\r /]+|" + _ATTR_SRC + ")*", re.IGNORECASE)
     _TAG = re.compile(_COMMENT + _BLIND.pattern, re.IGNORECASE)
+    # Markdown prints a construct with an invalid tag or attribute name, a code span or a
+    # blank line as text, so a tag inside its quoted "value" is live HTML. A third pass reads
+    # browser names but no "<" anywhere, so every tag start is read (a"b is a name to a browser,
+    # as in an HTML block). A fourth reads a tag at every "<" with quoted values that may hold
+    # "<", as markdown does. Like a markdown tag it has no "<" or quote outside a quoted value,
+    # so its tags overlap only through quoted values and the reads stay linear ("<a<a<a...").
+    _NO_LT = re.compile(_BLIND.pattern.replace("[^", "[^<"), re.IGNORECASE)
+    _PASSES = (_TAG, _BLIND, _NO_LT)
+    _AT_EVERY_LT = re.compile(
+        "(?=(" + _BLIND.pattern.replace("[^\\t", "[^<\"'\\t") + "))", re.IGNORECASE
+    )
     _ATTR = re.compile(_ATTR_SRC)
     _HANDLER = re.compile(r"on[a-z]+", re.IGNORECASE)
 
@@ -931,19 +943,33 @@ class _InTagEventHandler:
             if m[2] and cls._HANDLER.fullmatch(m[1])
         ]
 
+    @classmethod
+    def _tags(cls, text: str) -> Iterator[tuple[int, int]]:
+        """(start, end) of each tag every pass reads; the fourth pass's tags overlap."""
+        yield from (m.span() for p in cls._PASSES for m in p.finditer(text))
+        yield from (m.span(1) for m in cls._AT_EVERY_LT.finditer(text))
+
+    @staticmethod
+    def _cut(text: str, spans: Iterable[tuple[int, int]], repl: str) -> str:
+        """``text`` with each span (sorted; overlapping ones merge) replaced by ``repl``."""
+        parts: list[str] = []
+        cursor = 0
+        for start, end in spans:  # one join: no copy of the text per span
+            if start >= cursor:
+                parts += (text[cursor:start], repl)
+            cursor = max(cursor, end)
+        return "".join(parts) + text[cursor:]
+
     def search(self, text: str) -> bool:
-        return any(self._spans(m[0]) for p in (self._TAG, self._BLIND) for m in p.finditer(text))
+        return any(self._spans(text[start:end]) for start, end in self._tags(text))
 
     def sub(self, repl: str, text: str) -> str:
-        def clean(m: re.Match[str]) -> str:
-            tag, cursor = m[0], 0
-            parts: list[str] = []
-            for start, end in self._spans(tag):  # one join: no copy of the tag per handler
-                parts += (tag[cursor:start], repl)
-                cursor = end
-            return "".join(parts) + tag[cursor:]
-
-        return self._BLIND.sub(clean, self._TAG.sub(clean, text))
+        for p in self._PASSES:
+            text = p.sub(lambda m: self._cut(m[0], self._spans(m[0]), repl), text)
+        # The fourth pass's tags overlap: cut the union of their handlers at once.
+        tags = [m.span(1) for m in self._AT_EVERY_LT.finditer(text)]
+        spans = {(s + a, s + b) for s, e in tags for a, b in self._spans(text[s:e])}
+        return self._cut(text, sorted(spans), repl)
 
 
 # (pattern, label, also check after decoding character references)

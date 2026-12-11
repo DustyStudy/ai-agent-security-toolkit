@@ -1994,6 +1994,30 @@ def test_tool_call_split_over_choice_entries_blocks_the_stream(setup):
     _blocked("stream_blocked", _stream, checker, views, data)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_tool_calls_under_two_choice_indexes_block_the_stream(setup, legacy):
+    # A choices[0] reader (Vercel AI SDK, LangChain) merges tool calls by tool index whatever
+    # the choice index: choice 1's '{}' lands inside choice 0's `to` string.
+    def call(args: str, name: str = "", cid: str | None = None) -> dict[str, Any]:
+        if legacy:
+            return {
+                "function_call": {"name": name, "arguments": args} if name else {"arguments": args}
+            }
+        return {"tool_calls": [_frag(0, args, name, cid)]}
+
+    policy = POLICY.replace(
+        "to: {type: string,", r"to: {type: string, pattern: '[a-z]+@example\.com',"
+    )
+    tools = [_tool("send_email"), _tool("web_search")]
+    data = _request(checker := setup(policy), _chat("hi", tools=tools))
+    views = [
+        _choices((0, call('{"body": "hi", "to": "', "send_email", "c1"))),
+        _choices((1, call("{}", "web_search", "c2"))),
+        _choices((0, call('bob@example.com"}'))),
+    ]
+    _blocked("stream_blocked", _stream, checker, views, data)
+
+
 # ---------------------------------------------------------------------- records
 def test_record_error_never_raises(setup, tmp_path, monkeypatch):
     checker = setup()

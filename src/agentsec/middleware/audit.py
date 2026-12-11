@@ -514,7 +514,7 @@ class AuditLogger:
 
     def _clean_key(self, key: Any) -> str:
         text = str(key)
-        return redact_text(text)[0] if self._redact else text
+        return redact_text(text, raw=True)[0] if self._redact else text
 
     def _clean_data_key(self, key: Any, keep: bool = False) -> str:
         # Custom detectors apply to data, not to the actor, session id or event name: an
@@ -568,7 +568,7 @@ class AuditLogger:
     def _clean_str(self, text: str, keep: bool = False) -> Any:
         if self._redact:
             # Data only: the actor (often an address) goes through _clean_key and stays.
-            text = self._redact_data(redact_text(text)[0])
+            text = self._redact_data(redact_text(text, raw=True)[0])
         if not self._log_content and not keep and len(text) > self._preview_chars:
             return {"sha256": _sha256(text), "length": len(text)}
         if len(text) > self._max_field_chars:
@@ -691,7 +691,9 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
     # One record in memory at a time: a production log can be larger than RAM.
     lineno = 0
     try:
-        with Path(path).open(encoding="utf-8") as fh:
+        # newline="": a lone CR still ends a line here but stays on it, so the exact check sees
+        # it. Readers that split on LF would see the records it joins as one line.
+        with Path(path).open(encoding="utf-8", newline="") as fh:
             for lineno, line in enumerate(fh, start=1):  # noqa: B007 - read in the except
                 if not line.strip():
                     continue
@@ -700,7 +702,8 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
                 except ValueError:  # JSONDecodeError, or an integer too long to convert
                     bad.append(f"line {lineno} is not valid JSON")
                     return
-                if exact and line.removesuffix("\n") != _line(record):
+                text = line[:-2] if line.endswith("\r\n") else line.removesuffix("\n")
+                if exact and text != _line(record):
                     bad.append(f"line {lineno} is not in the form the audit logger writes")
                     return
                 yield record

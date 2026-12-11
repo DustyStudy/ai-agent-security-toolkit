@@ -120,6 +120,23 @@ def test_verify_rejects_forged_duplicate_keys(tmp_path):
         AuditLogger(FileSink(path)).log("c")  # the chain will not resume onto a forged line
 
 
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"])
+def test_verify_rejects_a_lone_cr_as_a_record_terminator(tmp_path, eol):
+    # Universal newlines read a bare CR as a line end, so records merged onto one line (one
+    # unparseable JSON line to a reader that splits on LF) still verified, checkpoint and all.
+    path = tmp_path / "audit.jsonl"
+    log = AuditLogger(FileSink(path))
+    for event in ("a", "tool_decision", "c"):
+        log.log(event)
+    cp = log.checkpoint()
+    recs = path.read_bytes().splitlines()
+    path.write_bytes(eol.join(recs) + eol)  # what FileSink writes, on POSIX or Windows
+    assert verify_file(path, checkpoint=cp).ok
+    path.write_bytes(recs[0] + b"\r" + recs[1] + b"\r" + recs[2] + eol)
+    for res in (verify_file(path), verify_file(path, checkpoint=cp)):
+        assert not res.ok and "line 1 is not in the form" in res.reason
+
+
 @pytest.mark.parametrize(
     ("old", "new"),
     [('"verdict":"deny"', '"verdict":"d\\u0065ny"'), (',"verdict"', ', "verdict"')],
@@ -383,3 +400,24 @@ def test_redaction_is_never_laxer_than_the_raw_pattern(tail: str) -> None:
     log.log("x", a=email, b=emp, data={email: 1, emp: 2})
     out = json.dumps(sink.records[0]["data"], ensure_ascii=False)
     assert "alice" not in out and "123456" not in out
+
+
+@pytest.mark.parametrize("tail", ["\xb9", "\uff11", "\u2460", "\u200bABC"])
+@pytest.mark.parametrize(
+    ("secret", "kind"),
+    [
+        (fake_aws_key(), "aws_access_key_id"),
+        ("AI" + "za" + "B" * 35, "google_api_key"),
+        ("SSN 123-45-6789", "us_ssn"),
+        ("card 4111111111111111", "payment_card"),
+    ],
+)
+def test_builtin_redaction_is_never_laxer_than_the_raw_text(secret, kind, tail) -> None:
+    # Folding turns the trailing character into a digit, or drops the zero-width one so the
+    # value runs into the next letter; either broke the built-in rules' end guards.
+    sink = MemorySink()
+    value = f"{secret}{tail} (see note)"
+    AuditLogger(sink).log("x", v=value, data={value: 1})
+    out = json.dumps(sink.records[0]["data"], ensure_ascii=False)
+    assert secret.split()[-1] not in out
+    assert out.count(f"[REDACTED:{kind}]") == 2

@@ -1329,13 +1329,24 @@ def assemble(
     if all(isinstance(v.get("choices"), list) for v in items):
         answer: dict[str, Any] = {}
         joined: dict[tuple[Any, ...], str] = {}  # a client reading choices[0] joins every index
+        calls_at: list[Any] = []  # the one choice index that may carry tool calls
         for v in items:
+            if len(v["choices"]) > 1:
+                # OpenAI sends one choice per chunk. LangChain and the Vercel AI SDK read only
+                # choices[0], so the other entries would hide what they join from this check.
+                raise _Bad("stream chunk has more than one choice")
             _merge(answer, v)
             # Every chunk field is a delta: the SDK concatenates strings across chunks.
             rest = {k: x for k, x in v.items() if k != "choices"}
             _join(joined, rest, (), at=("chunk",), part=())
             for choice in v["choices"]:
-                skip = [c.arg_path for c in tool_calls(choice) if c.arg_path]
+                calls = tool_calls(choice)
+                if calls and calls_at and calls_at[0] != choice.get("index"):
+                    # A choices[0] reader merges tool calls by tool index across every choice
+                    # index, splicing one choice's arguments into another's call.
+                    raise _Bad("tool calls under more than one choice index")
+                calls_at = calls_at or ([choice.get("index")] if calls else [])
+                skip = [c.arg_path for c in calls if c.arg_path]
                 _join(joined, choice, skip, at=("choice",), part=())
         return answer, list(joined.values()), []
     raise _Bad("unrecognised stream items")

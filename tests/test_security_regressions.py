@@ -338,7 +338,11 @@ def test_runner_refuses_cygwin_and_msys_programs_that_reparse_their_command_line
     SafeCommandRunner({"py": ExecRule(executable=sys.executable)}, cwd_roots=[str(root)])
 
 
-@pytest.mark.parametrize("arg", ["*", "[-]-version", "{-n,x}", "'-n'", '"-n"', "@opts", "~", "a?"])
+@pytest.mark.parametrize(
+    "arg",
+    # globify also strips backslash escapes, so '\--x)' would arrive as the option '--x)'.
+    ["*", "[-]-version", "{-n,x}", "'-n'", '"-n"', "@opts", "~", "a?", "\\--x)", "\\-c(", "\\-a}"],
+)
 def test_runner_refuses_args_a_cygwin_program_behind_a_launcher_would_reparse(
     tmp_path, monkeypatch, arg
 ):
@@ -359,6 +363,39 @@ def test_runner_refuses_args_a_cygwin_program_behind_a_launcher_would_reparse(
     # A rule that checks no arguments has nothing to bypass, so it is left alone.
     monkeypatch.undo()
     assert runner.run("free", ["-c", "import sys; print(sys.argv[1])", arg]).stdout.strip() == arg
+
+
+@pytest.mark.parametrize("arg", ["x\n-c", "x\r-c", "\n-c\necho>pwned.txt", "x\n@opts", "x\r~"])
+def test_runner_refuses_line_breaks_a_cygwin_program_behind_a_launcher_would_split_on(
+    tmp_path, monkeypatch, arg
+):
+    """list2cmdline leaves an argument with CR or LF unquoted and the MSYS argv builder splits
+    words on them, so 'x\\n-c' would reach bash as two arguments, the second an option."""
+    runner = SafeCommandRunner(
+        {
+            "opts": ExecRule(executable=sys.executable, allowed_options=[]),
+            "deny": ExecRule(executable=sys.executable, deny_args=["-c"]),
+        },
+        cwd_roots=[str(tmp_path)],
+    )
+    monkeypatch.setattr(os, "name", "nt")
+    for alias in ("opts", "deny"):
+        with pytest.raises(CommandDenied, match="re-parse"):
+            runner.run(alias, [arg])
+
+
+@pytest.mark.skipif(
+    not os.path.isfile(r"C:\Program Files\Git\bin\bash.exe"), reason="needs Git for Windows"
+)
+def test_runner_newline_does_not_inject_an_option_through_gits_native_bash_launcher(tmp_path):
+    runner = SafeCommandRunner(
+        {"t": ExecRule(executable=r"C:\Program Files\Git\bin\bash.exe", allowed_options=[])},
+        cwd_roots=[str(tmp_path)],
+        inherit_env=["PATH", "SystemRoot"],
+    )
+    with pytest.raises(CommandDenied, match="re-parse"):
+        runner.run("t", ["\n-c\necho>pwned.txt"])
+    assert not (tmp_path / "pwned.txt").exists()
 
 
 @pytest.mark.skipif(

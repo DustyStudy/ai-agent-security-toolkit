@@ -30,7 +30,7 @@ client.chat.completions.create(model="llama3.1-8b", messages=[{"role": "user", "
 ## What it does on each request
 
 1. **Identity**, one of two modes (`identity.mode`):
-   - `trusted_header`: the user header is accepted only when the TCP peer is in `identity.trusted_proxies`. A missing, empty, repeated or untrusted header gets a 401. A `/0` network is refused, and so is a network with host bits set or broader than /16 (IPv4) or /48 (IPv6).
+   - `trusted_header`: the user header is accepted only when the TCP peer is in `identity.trusted_proxies`. A missing, empty, repeated or untrusted header gets a 401. The proxy must send the user and groups headers as UTF-8 (oauth2-proxy, nginx and Envoy pass an IdP name through as UTF-8); a value that is not valid UTF-8 gets a 401, so a non-ASCII name is the same name SCIM, `/sessions/revoke` and offboarding use. A `/0` network is refused, and so is a network with host bits set or broader than /16 (IPv4) or /48 (IPv6).
    - `oidc`: one `Authorization: Bearer <JWT>` from your IdP, verified against its JWKS (fetched over https). Only asymmetric algorithms are accepted; `iss`, `aud`, `exp`, `iat` and `sub` must be present and valid; a key that declares an algorithm verifies only that algorithm. Keys are cached and refreshed after half of `jwks_cache_s`; if the IdP is down, the cached keys work until `jwks_cache_s`, then every token is refused. Key fetches, for an unknown `kid` or a stale cache, happen at most once a minute and have a total deadline. The audit log records why a token failed; the client only sees 401.
 
    In both modes `allowed_groups` restricts access by group.

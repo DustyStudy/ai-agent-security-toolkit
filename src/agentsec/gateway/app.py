@@ -1854,12 +1854,17 @@ class Gateway:
         if peer is None or not any(peer in net for net in self.config.trusted_proxies):
             raise HttpError(401, "unauthenticated", "unauthenticated")
         users, groups_raw = [], []
-        for name, value in scope.get("headers", []):
-            key = name.decode("latin-1").lower()
-            if key == self.config.user_header:
-                users.append(value.decode("latin-1"))
-            elif key == self.config.groups_header:
-                groups_raw.append(value.decode("latin-1"))
+        try:
+            # UTF-8, as proxies forward an IdP name: Latin-1 would store a mojibake name that
+            # SCIM, /sessions/revoke and offboarding (all Unicode) never match.
+            for name, value in scope.get("headers", []):
+                key = name.decode("latin-1").lower()
+                if key == self.config.user_header:
+                    users.append(value.decode("utf-8"))
+                elif key == self.config.groups_header:
+                    groups_raw.append(value.decode("utf-8"))
+        except UnicodeDecodeError:
+            raise HttpError(401, "unauthenticated", "unauthenticated") from None
         user = users[0].strip() if len(users) == 1 else ""
         # Repeated identity headers are refused: proxies and apps disagree on which one wins.
         if not user or len(user) > 256 or not user.isprintable() or len(groups_raw) > 1:

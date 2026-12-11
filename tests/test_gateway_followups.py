@@ -11,6 +11,7 @@ from tests.test_gateway import POLICY, USER, call, chat, write_config
 from tests.test_gateway_bundle import KEY, load, make_bundle, manifest, pem
 from tests.test_gateway_oidc import bearer, oidc_gateway, token
 from tests.test_gateway_tokens import TOKENS, events, gateway, issue
+from tests.test_gateway_tokens import bearer as bearer_token
 
 
 def assert_refused_as_disabled(app, sink, headers):
@@ -36,6 +37,24 @@ def test_a_disabled_users_trusted_header_is_refused(tmp_path):
     app._tokens.disable_user("alice")
     assert_refused_as_disabled(app, sink, USER)
     assert call(app, body=chat(), headers=[(b"x-auth-request-user", b"bob")])[0] == 200
+
+
+def test_a_utf8_trusted_header_name_is_the_name_revoke_and_disable_use(tmp_path):
+    # Proxies send a non-ASCII user as raw UTF-8; read as Latin-1 it escaped every revoke path.
+    app, _, _ = gateway(tmp_path)
+    jose = [(b"x-auth-request-user", "josé@corp.example".encode()), USER[1]]
+    status, body = issue(app, headers=jose)
+    assert status == 201
+    assert app._tokens.disable_user("JOSÉ@corp.example", any_case=True) == 1
+    assert call(app, body=chat(), headers=bearer_token(body["token"]), peer="10.20.30.40")[0] == 401
+    assert call(app, body=chat(), headers=jose)[0] == 403
+
+
+@pytest.mark.parametrize("header", [b"x-auth-request-user", b"x-auth-request-groups"])
+def test_a_trusted_header_that_is_not_utf8_is_refused(tmp_path, header):
+    app, _, _ = gateway(tmp_path)
+    headers = [*(h for h in USER if h[0] != header), (header, b"jos\xe9")]
+    assert call(app, body=chat(), headers=headers)[0] == 401
 
 
 def test_without_a_token_store_there_is_no_disabled_list(tmp_path):

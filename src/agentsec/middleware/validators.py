@@ -600,6 +600,7 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
     counts as an image too. So does one after any later "]" in the paragraph once an image
     closed with no target or with a "<" or "`" in its alt: its "]" may be hidden in one of
     those, and the real one closes an enclosing link (``[![<https://a/]>x](//evil)](//ok)``).
+    Likewise once a link or label closes inside an open alt: its target can hide the "]".
     """
     dests: list[str] = []
     refs: list[str] = []
@@ -635,6 +636,8 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
             images_open -= image
             if not image and (images_open or suspect):  # a "[...](" inside an open alt
                 _md_target(text, t.end(), dests, refs)
+                # Its title or destination can hide the alt's "]": ``![[a](x "](//ok)")y](//evil)``.
+                suspect |= images_open > 0
             if image:
                 end = t.end()
                 alt = text[start : t.start()]

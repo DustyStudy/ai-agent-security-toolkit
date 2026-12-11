@@ -65,7 +65,7 @@ agentsec = ["py.typed", "threatmodel/data/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = ["src", "."]  # this checkout's src first, ahead of a shared editable install
 
 [tool.coverage.run]
 source = ["agentsec"]

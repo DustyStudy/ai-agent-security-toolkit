@@ -147,6 +147,9 @@ def run(
     db = sqlite3.connect(str(ledger), timeout=5.0)
     try:
         with db:
+            # Write-lock before the read: an event another run records between this read and
+            # the DELETE below would otherwise be cleared with no ledger row made for it.
+            db.execute("BEGIN IMMEDIATE")
             waiting = db.execute("SELECT kind, user, grp, first_seen FROM inbox").fetchall()
             for kind, user, group, seen in waiting:
                 for store in stores:

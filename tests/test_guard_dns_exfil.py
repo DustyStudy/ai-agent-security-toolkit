@@ -200,7 +200,7 @@ def test_gateway_checks_arguments_before_the_guard_resolves(monkeypatch, tmp_pat
     status, body = call(app, body=chat(tools=[tool("fetch")]))
     assert status == 200
     (kept,) = body["choices"][0]["message"]["tool_calls"]
-    assert "example.com" in kept["function"]["arguments"]
+    assert json.loads(kept["function"]["arguments"]) == {"url": "https://example.com/"}
     assert dns.seen == ["example.com"]  # the withheld host never reached a name server
     assert [r["event"] for r in sink.records].count("gateway_tool_call_output_violation") == 1
 

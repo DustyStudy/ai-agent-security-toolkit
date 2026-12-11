@@ -378,6 +378,60 @@ def test_the_state_file_refuses_rollback_across_restarts(tmp_path):
     assert write_config(tmp_path, root, extra).policies.numeric_revision == 11
 
 
+def resign_eng_only(root, policy="version: 1\ntools: {}\n"):
+    """The same manifest.yaml re-signed after editing only a policy file."""
+    (root / "policies" / "eng.yaml").write_text(policy)
+    sign_bundle(root, pem(KEY))
+
+
+def test_policy_rev_covers_every_signed_file_not_just_the_manifest(tmp_path):
+    root = make_bundle(tmp_path / "b", revision=5)
+    before = load(root).revision
+    resign_eng_only(root)
+    assert load(root).revision.startswith("bundle:5:") and load(root).revision != before
+
+
+def test_the_state_file_refuses_old_policy_files_at_the_same_revision(tmp_path):
+    root = make_bundle(tmp_path / "b", revision=5)
+    extra = ", state_file: state.json"
+    old = {p: (root / p).read_bytes() for p in ("policies/eng.yaml", "manifest.sig")}
+    resign_eng_only(root)  # tightened, same revision number
+    write_state(tmp_path / "state.json", write_config(tmp_path, root, extra).policies)
+    for p, data in old.items():  # a bundle-directory writer puts the old signed files back
+        (root / p).write_bytes(data)
+    with pytest.raises(ConfigError, match="rollback refused"):
+        write_config(tmp_path, root, extra)
+
+
+def test_a_state_file_from_before_policy_rev_covered_files_still_starts(tmp_path):
+    """Older versions recorded bundle:<n>:<manifest hash>; the same bundle must still start."""
+    import hashlib
+
+    root = make_bundle(tmp_path / "b", revision=5)
+    legacy = f"bundle:5:{hashlib.sha256((root / 'manifest.yaml').read_bytes()).hexdigest()[:16]}"
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"revision": 5, "policy_rev": legacy}))
+    extra = ", state_file: state.json"
+    assert write_config(tmp_path, root, extra).policies.numeric_revision == 5
+    (root / "manifest.yaml").write_text(manifest(5).replace("FIN-CANARY", "OTHER"))
+    sign_bundle(root, pem(KEY))
+    with pytest.raises(ConfigError, match="rollback refused"):
+        write_config(tmp_path, root, extra)
+
+
+def test_a_reload_at_the_same_revision_with_other_policy_files_is_audited(tmp_path):
+    root = make_bundle(tmp_path / "b", revision=5)
+    app, sink, clock = gateway(tmp_path, root)
+    call(app, body=chat(), headers=who("eng"))
+    before = rev_of_last_request(sink)
+    resign_eng_only(root)
+    clock.t = 11
+    call(app, body=chat(), headers=who("eng"))
+    assert rev_of_last_request(sink) == before  # the last good bundle stays in force
+    rejected = [r for r in sink.records if r["event"] == "gateway_bundle_rejected"]
+    assert len(rejected) == 1 and "rollback refused" in rejected[0]["data"]["reason"]
+
+
 def test_reloads_record_the_state_before_enforcing(tmp_path):
     root = make_bundle(tmp_path / "b")
     app, sink, clock = gateway(tmp_path, root, extra=", state_file: state.json")

@@ -421,3 +421,25 @@ def test_builtin_redaction_is_never_laxer_than_the_raw_text(secret, kind, tail) 
     out = json.dumps(sink.records[0]["data"], ensure_ascii=False)
     assert secret.split()[-1] not in out
     assert out.count(f"[REDACTED:{kind}]") == 2
+
+
+_KEY = fake_aws_key()
+
+
+@pytest.mark.parametrize(
+    ("label", "value", "kind"),
+    [
+        ("", _KEY[:4] + "\u200b" + _KEY[4:], "aws_access_key_id"),
+        ("", _KEY[:8] + "\xad" + _KEY[8:], "aws_access_key_id"),  # soft hyphen
+        ("", _KEY[:12] + "\uff17" + _KEY[13:], "aws_access_key_id"),
+        ("SSN ", "\uff11\uff12\uff13-45-6789", "us_ssn"),
+        ("card ", "4111\u200b111111111111", "payment_card"),
+        ("", "AI" + "za" + "B" * 10 + "\u200b" + "B" * 25, "google_api_key"),
+    ],
+)
+def test_builtin_redaction_survives_a_trick_inside_and_a_superscript_after(label, value, kind):
+    # Full folding breaks the end guard on the footnote mark; the raw text keeps the trick
+    # inside the value. Neither of those passes alone finds these.
+    sink = MemorySink()
+    AuditLogger(sink).log("x", v=f"{label}{value}\xb9 x")
+    assert sink.records[0]["data"]["v"] == f"{label}[REDACTED:{kind}]\xb9 x"

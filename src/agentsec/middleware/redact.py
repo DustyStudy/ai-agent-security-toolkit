@@ -41,7 +41,17 @@ def fold(text: str) -> str:
     return text if text.isascii() else "".join(map(_fold_char, text))
 
 
-def _folded(text: str) -> tuple[str, list[int] | None]:
+def _strip_char(ch: str) -> str:
+    """Invisible characters dropped and fullwidth forms folded; superscripts, circled digits
+    and the like kept as written, so one can still end a value under ASCII rules."""
+    if unicodedata.category(ch) == "Cf" or ch in _INVISIBLE_NON_CF:
+        return ""
+    return _fold_char(ch) if unicodedata.decomposition(ch).startswith("<wide>") else ch
+
+
+def _folded(
+    text: str, fold_char: Callable[[str], str] = _fold_char
+) -> tuple[str, list[int] | None]:
     """``fold(text)`` plus, for each folded character, the index it came from in ``text``.
 
     A zero-width space or a fullwidth letter inside a key ("AKIA\u200b...") hides it from every
@@ -52,7 +62,7 @@ def _folded(text: str) -> tuple[str, list[int] | None]:
     out: list[str] = []
     origin: list[int] = []
     for i, ch in enumerate(text):
-        folded = _fold_char(ch)
+        folded = fold_char(ch)
         out.append(folded)
         origin += [i] * len(folded)
     return "".join(out), origin
@@ -425,9 +435,12 @@ def find_sensitive(
 ) -> list[Finding]:
     """Return non-overlapping findings, ordered by position. ``extra``: more rules (DLP's
     custom detectors), run after the built-in ones; ``builtin=False`` skips the built-in
-    secret and PII rules (not email). ``raw``: also run the built-in rules on the unfolded
-    text, since folding a trailing superscript into a digit, or dropping a zero-width space
-    before a letter, breaks a value's end guard. Overlapping findings merge into one span
+    secret and PII rules (not email). ``raw``: also run the built-in rules, with ASCII word
+    boundaries, on the unfolded text (folding a trailing superscript into a digit, or dropping
+    a zero-width space before a letter, breaks a value's end guard) and on the text with only
+    invisible characters dropped and fullwidth forms folded (a soft hyphen inside a value and a
+    footnote mark after it). Still missed: a trick inside a value plus a fullwidth or
+    zero-width-joined character after it, or a superscript both inside and after. Overlapping findings merge into one span
     that keeps the kind ``rank`` scores highest (default: a secret beats PII), so a stricter
     match is never hidden inside a laxer, longer one. ``skip`` drops a finding before the
     merge, so it cannot take a real finding that overlaps it down with it.
@@ -446,6 +459,7 @@ def find_sensitive(
     passes = [(scanned, origin, rules)]
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, _RAW_RULES))
+        passes.append((*_folded(prefix, _strip_char), _RAW_RULES))
     for scanned, origin, rules in passes:
         for rule in rules:
             if rule.category == "pii" and not include_pii:

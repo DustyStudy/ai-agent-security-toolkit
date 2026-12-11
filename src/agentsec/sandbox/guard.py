@@ -330,10 +330,16 @@ class ToolGuard:
         return None
 
     # ---------------------------------------------------------- authorization
-    def authorize(self, call: ToolCall, session: Session | None = None) -> Decision:
-        """Evaluate, run approval if required, record the call, and audit."""
+    def authorize(
+        self, call: ToolCall, session: Session | None = None, refuse: str | None = None
+    ) -> Decision:
+        """Evaluate, run approval if required, record the call, and audit.
+
+        ``refuse``: a reason from the caller's own check to deny the call. It is still
+        evaluated and audited, but neither the hook, the approver nor DNS is asked.
+        """
         session = session or self.default_session
-        decision = self._begin(call, session)
+        decision = self._begin(call, session, refuse)
         if decision.verdict == Verdict.APPROVE:
             if self.approver is None:
                 decision = self._resolve_approval(call, session, decision, None)
@@ -474,9 +480,14 @@ class ToolGuard:
             for k, v in args.items()
         }
 
-    def _begin(self, call: ToolCall, session: Session) -> Decision:
+    def _begin(self, call: ToolCall, session: Session, refuse: str | None = None) -> Decision:
         self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
-        decision = self._audit_dlp(self._evaluate(call, session), session)
+        decision = self._evaluate(call, session)
+        if refuse is not None and decision.verdict != Verdict.DENY:
+            decision = Decision(
+                Verdict.DENY, call.name, (refuse,), dlp_matches=decision.dlp_matches
+            )
+        decision = self._audit_dlp(decision, session)
         if self.policy_hook is None or decision.verdict == Verdict.DENY:
             return decision
         try:

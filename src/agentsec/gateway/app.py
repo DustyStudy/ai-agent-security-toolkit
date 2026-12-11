@@ -2419,15 +2419,6 @@ class Gateway:
         kept, withheld = [], 0
         for tc in tool_calls:
             call, refusal = parse_openai_tool_call(tc if isinstance(tc, dict) else {})
-            if refusal is None:
-                allowed = mw.authorize_tool(call, session).allowed
-            else:
-                log.log("gateway_tool_call_malformed", tool=call.name, reason=refusal)
-                allowed = False
-            if not allowed:
-                withheld += 1
-                if enforce:
-                    continue
             if enforce:
                 # Re-serialized from what was checked, so the client cannot parse something else.
                 arguments = json.dumps(call.arguments)
@@ -2441,16 +2432,26 @@ class Gateway:
                 call_id = call_id or f"call_{uuid.uuid4().hex}"
             # Arguments are model output too: a secret or protected string must not ride out in
             # one. Withheld rather than rewritten, since a rewritten argument changes the action.
+            # Checked before the guard, whose URL rule may resolve the host: a lookup of
+            # <secret>.attacker.example would deliver the secret to that name server.
             arg_check = gp.argument_guard.process(argument_text(arguments, call.arguments))
+            refuse = None
             if arg_check.violations:
+                validators = sorted({v.validator for v in arg_check.violations})
                 log.log(
                     "gateway_tool_call_output_violation",
                     tool=call.name,
-                    validators=sorted({v.validator for v in arg_check.violations}),
+                    validators=validators,
                     enforced=enforce,
                 )
-                if allowed:
-                    withheld += 1
+                refuse = f"argument check: {', '.join(validators)}"
+            if refusal is None:
+                allowed = mw.authorize_tool(call, session, refuse).allowed
+            else:
+                log.log("gateway_tool_call_malformed", tool=call.name, reason=refusal)
+                allowed = False
+            if not allowed:
+                withheld += 1
                 if enforce:
                     continue
             kept.append(

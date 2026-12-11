@@ -88,13 +88,17 @@ def _write_access(permissions: Any) -> str:
     return "all" if permissions == "write-all" else "none"
 
 
-def _agent_step(job: Mapping[Any, Any]) -> tuple[Mapping[Any, Any], str] | None:
-    """The first step (or the job itself) whose ``uses:`` or ``run:`` names an agent."""
+def _ungated_agent(job: Mapping[Any, Any]) -> str | None:
+    """The first ``uses:`` or ``run:`` (of the job or a step) that names an agent with no gate.
+
+    Every match is checked: a gated step that only mentions an agent must not cover a later
+    step that runs one.
+    """
     for step in (job, *_steps(job)):
         for key in ("uses", "run"):
             value = step.get(key)
-            if isinstance(value, str) and _AGENT.search(value):
-                return step, value
+            if isinstance(value, str) and _AGENT.search(value) and not _gated(job, step):
+                return value
     return None
 
 
@@ -144,10 +148,9 @@ def _scan_file(path: Path, rel: str) -> list[ConfigFinding]:
     for name, job in jobs.items():
         if not isinstance(job, Mapping):
             continue
-        match = _agent_step(job)
-        if match is None or _gated(job, match[0]):
+        step = _ungated_agent(job)
+        if step is None:
             continue
-        step = match[1]
         permissions = job["permissions"] if "permissions" in job else workflow.get("permissions")
         detail = (
             f"runs an agent ({show(step.strip(), 80)}) on {', '.join(events)} with no check on "

@@ -2588,18 +2588,20 @@ class Checker:
 
     def record_call_end(self, kwargs: Mapping[str, Any], status: str) -> None:
         """From LiteLLM's standard logging object only: never ``messages``, ``response`` or
-        ``error_str``, which hold the raw (possibly blocked) prompt and answer."""
+        ``error_str``, which hold the raw (possibly blocked) prompt and answer. The identity is
+        the request hook's authenticated key, else the proxy's own metadata bucket
+        (:func:`stamped`), never the logging object's merged ``metadata``, where the client's
+        body ``metadata`` wins on /v1/messages and /v1/responses."""
         slo = kwargs.get("standard_logging_object")
         slo = slo if isinstance(slo, dict) else {}
-        meta = slo["metadata"] if isinstance(slo.get("metadata"), dict) else {}
         seconds = slo.get("response_time")
         info = slo.get("guardrail_information")
-        who = identity(
-            user_id=meta.get("user_api_key_user_id"),  # stamped by the proxy from the key
-            team_id=meta.get("user_api_key_team_id"),
-            key_alias=meta.get("user_api_key_alias"),
-            api_key=meta.get("user_api_key_hash"),
-        )
+        call = kwargs.get("litellm_logging_obj")
+        who = getattr(call, CALLER, None)
+        if not isinstance(who, Mapping):
+            params = kwargs.get("litellm_params")
+            call_type = slo.get("call_type") or getattr(call, "call_type", None)
+            who = stamped(params if isinstance(params, Mapping) else {}, str(call_type or ""))
         call_id = slo.get("litellm_call_id") or kwargs.get("litellm_call_id")
         self._logger({"litellm_call_id": call_id}, who).log(
             "litellm_call_end",

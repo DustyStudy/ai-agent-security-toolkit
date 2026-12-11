@@ -215,3 +215,94 @@ def test_dlp_sees_strings_inside_nested_model_and_set_arguments():
 
     assert guarded.invoke({"to": "a@b.example", "body": {"text": "hi"}, "cc": ["x"]}) == "sent"
     assert got == [Body(text="hi")]
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")  # pydantic.v1 warns on Python 3.14
+def test_pydantic_v1_nested_model_arguments_reach_the_guard_and_the_tool():
+    """pydantic_core cannot serialize a v1 model, so every call with a nested v1 model was
+    refused as uncheckable, benign ones included."""
+    from langchain_core.tools import StructuredTool
+
+    v1 = pytest.importorskip("pydantic.v1")
+
+    class Body(v1.BaseModel):
+        text: str = v1.Field(alias="t")
+
+    class Args(v1.BaseModel):
+        to: str
+        body: Body
+
+    Args.update_forward_refs(Body=Body)  # local classes under postponed annotations
+
+    got: list[object] = []
+
+    def send(to: str, body: Body) -> str:
+        got.append(body)
+        return "sent"
+
+    mail = StructuredTool.from_function(send, name="mail", description="Mail.", args_schema=Args)
+    args = {"to": {"type": "string"}, "body": {"type": "any"}}
+    guarded = guard_tool(
+        mail, ToolGuard(Policy.from_dict({"tools": {"mail": {"args": args}}})), Session()
+    )
+    token = "ghp_" + "A1b2C3d4" * 4 + "E5f6"
+
+    assert guarded.invoke({"to": "a@b.example", "body": {"t": "hi"}}) == "sent"
+    assert asyncio.run(guarded.ainvoke({"to": "a@b.example", "body": {"t": "yo"}})) == "sent"
+    assert got == [Body(t="hi"), Body(t="yo")]
+    assert "refused by security policy" in guarded.invoke({"to": "x", "body": {"t": token}})
+    assert len(got) == 2
+
+
+def test_nested_field_with_only_a_serialization_alias_still_runs():
+    """by_alias wrote the nested field under its serialization alias, which the tool's own
+    validation rejects: the ValidationError escaped and crashed the agent run."""
+    from langchain_core.tools import StructuredTool
+    from pydantic import BaseModel, Field
+
+    class Body(BaseModel):
+        text: str = Field(serialization_alias="t")
+
+    class Args(BaseModel):
+        to: str
+        body: Body
+
+    got: list[object] = []
+
+    def send(to: str, body: Body) -> str:
+        got.append(body)
+        return "sent"
+
+    mail = StructuredTool.from_function(send, name="mail", description="Mail.", args_schema=Args)
+    args = {"to": {"type": "string"}, "body": {"type": "any"}}
+    guarded = guard_tool(
+        mail, ToolGuard(Policy.from_dict({"tools": {"mail": {"args": args}}})), Session()
+    )
+    token = "ghp_" + "A1b2C3d4" * 4 + "E5f6"
+
+    assert guarded.invoke({"to": "a@b.example", "body": {"text": "hi"}}) == "sent"
+    assert asyncio.run(guarded.ainvoke({"to": "a@b.example", "body": {"text": "yo"}})) == "sent"
+    assert got == [Body(text="hi"), Body(text="yo")]
+    assert "refused by security policy" in guarded.invoke({"to": "x", "body": {"text": token}})
+    assert len(got) == 2
+
+
+def test_nested_field_that_validates_under_neither_form_is_refused_not_crashed():
+    """A nested validation_alias without populate_by_name has no JSON form the tool accepts."""
+    from langchain_core.tools import StructuredTool
+    from pydantic import AliasChoices, BaseModel, Field
+
+    class Body(BaseModel):
+        text: str = Field(validation_alias=AliasChoices("t", "txt"))
+
+    class Args(BaseModel):
+        body: Body
+
+    mail = StructuredTool.from_function(
+        lambda body: "sent", name="mail", description="Mail.", args_schema=Args
+    )
+    args = {"body": {"type": "any"}}
+    guarded = guard_tool(
+        mail, ToolGuard(Policy.from_dict({"tools": {"mail": {"args": args}}})), Session()
+    )
+    assert "do not validate" in guarded.invoke({"body": {"t": "hi"}})

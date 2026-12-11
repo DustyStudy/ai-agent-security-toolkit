@@ -42,7 +42,7 @@ agent = create_react_agent(model, guard_tools([search_docs, send_email], guard, 
 
 A refused call comes back to the model as readable text ("Tool call refused by security policy: ...") instead of crashing the run, and the original tool never runs. The caller's run configuration (callbacks, tags) is passed through to the original tool. `pip install "ai-agent-security-toolkit[langchain]"`.
 
-The guard sees the arguments after LangChain's own validation, including defaults LangChain fills in, so the policy must allow every argument in the tool's schema. They reach the guard as JSON-shaped data (a nested model becomes a dict, a set a list), so argument checks and DLP see every string inside them; an argument that cannot be turned into JSON-shaped data is refused. Tools with injected arguments (`InjectedState`, `InjectedToolCallId`) and tool artifacts (`content_and_artifact`) are not supported. Tested against real `langchain-core` and a LangGraph `ToolNode` in CI; not run against a live model.
+The guard sees the arguments after LangChain's own validation, including defaults LangChain fills in, so the policy must allow every argument in the tool's schema. They reach the guard as JSON-shaped data (a nested model becomes a dict, a set a list), so argument checks and DLP see every string inside them; an argument that cannot be turned into JSON-shaped data, or does not validate against the schema in that form, is refused (a refusal message, not a crash). Tools with injected arguments (`InjectedState`, `InjectedToolCallId`) and tool artifacts (`content_and_artifact`) are not supported. Tested against real `langchain-core` and a LangGraph `ToolNode` in CI; not run against a live model.
 
 ## MCP servers
 

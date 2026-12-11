@@ -2589,6 +2589,18 @@ def test_responses_snapshot_text_split_across_parts_is_checked_joined(setup):
     dones = [{"type": "response.output_item.done", "output_index": i, "item": it}
              for i, it in enumerate(items)]  # fmt: skip
     _blocked("stream_blocked", _stream, checker, [*dones, final], data)
+    # A later finished item at the same index does not hide the earlier one from the check.
+    dup = [{"type": "response.output_item.done", "output_index": 0, "item": it}
+           for it in (split, msg("ok"))]  # fmt: skip
+    _blocked("stream_blocked", _stream, checker, [*dup, final], data)
+    # Finished-part events, split across parts with no deltas, are joined as deltas are.
+    for kind, field in (("output_text.done", "text"), ("content_part.done", "part")):
+        evs = [
+            {"type": f"response.{kind}", "item_id": "m1", "output_index": 0, "content_index": i,
+             field: t if field == "text" else {"type": "output_text", "text": t, "annotations": []}}
+            for i, t in enumerate((token[:10], token[10:]))
+        ]  # fmt: skip
+        _blocked("stream_blocked", _stream, checker, [*evs, final], data)
     # A second terminal event, or one before other events, is refused outright.
     clean = {"type": "response.completed", "response": {"id": "r", "output": [msg("hi")]}}
     _blocked("stream_blocked", _stream, checker, [clean, final], data)

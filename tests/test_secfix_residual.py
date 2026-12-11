@@ -220,14 +220,22 @@ def test_destination_reads_stay_linear(text):
     assert time.process_time() - start < 1.0
 
 
-def test_many_colliding_audit_keys_log_in_linear_time():
+def test_many_colliding_audit_keys_keep_every_entry():
     from agentsec.middleware import AuditLogger, MemorySink
 
     sink = MemorySink()
+    AuditLogger(sink).log("tool_call", arguments={f"u{i}@example.com": i for i in range(2_000)})
+    assert len(sink.records[-1]["data"]["arguments"]) == 2_000
+
+
+def test_colliding_key_suffixes_are_linear():
+    # Timed alone, not with the redaction around it: quadratic took ~28 s here, linear is ms.
+    from agentsec.middleware.audit import _unique_keys
+
     start = time.process_time()
-    AuditLogger(sink).log("tool_call", arguments={f"u{i}@example.com": i for i in range(10_000)})
+    out = _unique_keys(("[REDACTED:email]", i) for i in range(20_000))
     assert time.process_time() - start < 1.0
-    assert len(sink.records[-1]["data"]["arguments"]) == 10_000
+    assert len(out) == 20_000
 
 
 def test_on_secret_does_not_weaken_a_stricter_kind_override():

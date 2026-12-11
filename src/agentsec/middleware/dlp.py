@@ -23,6 +23,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from agentsec.middleware.audit import _credential_key
 from agentsec.middleware.redact import (
     _EMAIL,
     _RULES,
@@ -563,10 +564,46 @@ def _strings(
         for k, v in value.items():
             key = str(k)
             yield f"{path}.<key>", key
-            yield from _strings(v, f"{path}.{_safe_key(key, extra)}", extra, depth + 1)
+            yield from _keyed(key, v, f"{path}.{_safe_key(key, extra)}", extra, depth + 1)
+    elif (
+        isinstance(value, list | tuple)
+        and len(value) == 2
+        and isinstance(value[0], str)
+        and _credential_key(value[0][-200:]) is not None
+    ):
+        # A (name, value) pair, as in httpx/aiohttp header lists, read as the audit logger does.
+        yield from _strings(value[0], f"{path}[0]", extra, depth + 1)
+        yield from _keyed(value[0], value[1], f"{path}[1]", extra, depth + 1)
     elif isinstance(value, list | tuple):
         for i, v in enumerate(value):
             yield from _strings(v, f"{path}[{i}]", extra, depth + 1)
+
+
+def _keyed(
+    key: str, value: Any, path: str, extra: tuple[_Rule, ...], depth: int
+) -> Iterator[tuple[str, str]]:
+    """``value`` under dict key or header name ``key``. A scalar under a credential key (by
+    the audit logger's rule) is scanned with its name: {"password": x} is "password: x", so
+    the assignment and header rules, which need the name, see it."""
+    kind = None
+    if isinstance(value, str | int | float) and not isinstance(value, bool):
+        kind = _credential_key(key[-200:])
+    if kind is None:
+        yield from _strings(value, path, extra, depth)
+        return
+    if depth > MAX_ARG_DEPTH:
+        raise _TooDeep
+    text = value if isinstance(value, str) else json.dumps(value)
+    # A header keeps its name (Authorization, Cookie). Any other key gets the word its kind
+    # is named for: the text rules miss names (auth, sessionToken) the audit logger decides.
+    name = (
+        key
+        if kind == "credential_header"
+        else "password"
+        if kind == "password_assignment"
+        else "secret"
+    )
+    yield path, f"{name}: {text}"
 
 
 def _safe_key(key: str, extra: tuple[_Rule, ...] = ()) -> str:

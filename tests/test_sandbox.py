@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import sys
+import types
 
 import pytest
 
@@ -20,6 +22,7 @@ from agentsec.sandbox import (
     Verdict,
     run_anthropic_tool_uses,
     run_openai_tool_calls,
+    validators,
 )
 from agentsec.sandbox.validators import check_arg, check_url, path_within_roots
 from agentsec.types import ToolCall
@@ -81,6 +84,43 @@ def test_symlink_escape_blocked(tmp_path):
     except (OSError, NotImplementedError):
         pytest.skip("symlinks not permitted on this platform")
     assert not path_within_roots(str(link / "file"), [str(root)])[0]
+
+
+@pytest.fixture
+def as_windows(monkeypatch):
+    """Run the validators' Windows branch on any OS (CI is Linux-only)."""
+    monkeypatch.setattr(validators, "os", types.SimpleNamespace(name="nt", path=ntpath))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        r"\\192.0.2.7\share\x.txt",
+        "//192.0.2.7/share/x.txt",
+        r"\/192.0.2.7\share\x.txt",
+        r"\\?\UNC\192.0.2.7\share\x.txt",
+        r"\\?\C:\Users\x.txt",
+        r"\\.\pipe\x",
+    ],
+)
+def test_unc_and_device_paths_refused_before_realpath(value, monkeypatch, as_windows):
+    # realpath opens the path, so a UNC value would make the host connect (and send NTLM) to
+    # the named server even though the call is denied afterwards.
+    def no_realpath(p, *a, **k):
+        if ntpath.normcase(p).startswith("\\\\"):
+            raise AssertionError(f"realpath called on {p!r}")
+        return p
+
+    monkeypatch.setattr(ntpath, "realpath", no_realpath)
+    assert not path_within_roots(value, ["C:/Users"])[0]
+
+
+def test_unc_path_allowed_when_root_is_on_that_share(monkeypatch, as_windows):
+    monkeypatch.setattr(ntpath, "realpath", lambda p, *a, **k: ntpath.abspath(p))
+    root = r"\\fileserver\team\ws"
+    assert path_within_roots(r"\\fileserver\team\ws\a.txt", [root])[0]
+    assert path_within_roots("//FILESERVER/team/ws/a.txt", [root])[0]
+    assert not path_within_roots(r"\\fileserver\team\other.txt", [root])[0]
 
 
 @pytest.mark.parametrize(

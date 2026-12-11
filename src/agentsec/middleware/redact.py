@@ -158,10 +158,21 @@ _NOT_PAGING = "".join(
 # command (curl -d "{\"password\": ...}") writes it as \", or \\\" one level deeper. A "]"
 # after it is a subscript: ENV['DB_PASSWORD'] ||= ..., config["password"] = ...
 _ESC_QUOTE = r"(?:\\{0,7}[\"']\]?)?"
+# A type annotation before a quoted value (password: str = "x", let pw: &'static str = "x",
+# Go's var password string = "x") belongs to the operator, so the value after "=" is the one
+# taken. Commas only inside brackets (Dict[str, str]), so def f(token: str, x="y") is not one.
+_TYPE = r"(?=[\w&*\[])(?:[\w.&*|?'\]> \t]|\[[^\]\n=]{0,64}\]|<[^>\n=]{0,64}>){1,64}?"
+_TYPED_TAIL = _TYPE + r"[ \t]*:?=[ \t]*(?=\\{0,7}[\"'])"
+# YAML node properties before the scalar: a tag (!!str, !secret) or an anchor (&pw). Only when
+# a value follows on the same line, so a value that itself starts with "!" or "&" still counts.
+_YAML_PROPS = r"(?:[ \t]*(?:!\S*|&\S+)(?=[ \t]+[^\s#]))*"
 # "=" and ":", plus Go/Makefile ":=", "::=", "?=", "+=", Ruby/JS "||=" and "&&=", PHP ".=",
 # PHP/Ruby/Perl "=>" and R "<-"/"<<-". "=>" and "<-" count only before a quoted value: unquoted,
 # they are an arrow function (token => token.trim()) or a Haskell bind (password <- getLine).
-_ASSIGN_OP = r"\s*(?:(?:=>|<<?-)(?=\s*\\{0,7}[\"'])|::?=|[?+.]=|\|\|=|&&=|=(?!>)|:)\s*"
+_ASSIGN_OP = (
+    r"(?:(?:[ \t]*:[ \t]*|[ \t]+)" + _TYPED_TAIL + r"|\s*(?:(?:=>|<<?-)(?=\s*\\{0,7}[\"'])"
+    r"|::?=|[?+.]=|\|\|=|&&=|=(?!>)|:(?![ \t]*" + _TYPED_TAIL + ")" + _YAML_PROPS + r")\s*)"
+)
 # At the start of a line, KEY=>value (no space before the "=") is a value that starts with ">".
 _LINE_OP = r"(?:=(?=>)|" + _ASSIGN_OP + ")"
 # PGPASSWORD / SSHPASS / MYSQL_PWD: the tool-specific prefix is part of the word, so the
@@ -228,6 +239,15 @@ def _assignment_rules(kind: str, key: str) -> tuple[_Rule, ...]:
             re.compile(key + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|\\.){1,4096})'?"),
             group=1,
         ),
+        # Python triple quotes ("""x""", '''x'''), which may span lines.
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                key + r"(\"\"\"|''')(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
+            ),
+            group=2,
+        ),
         # A value in backslash-escaped quotes (\"x\"): it ends at the next escaped quote.
         _Rule(
             kind,
@@ -252,6 +272,11 @@ _SPLIT_VALUE = (
     r"(?!\\{0,7}[\"'])(?!\[REDACTED:)(?![^\s\"'&,;]{4})"
     r"(?![^\s\"'`]{0,64}?[&,;][\w.-]{1,64}[=:])"
     r"((?=[^\s\"'`]{0,64}?[^\s\"'`&,;=:]{4})[^\s\"'`]{4,})"
+)
+
+_YAML_BLOCK = (
+    r"[ \t]*:(?:[ \t]*(?:!\S*|&\S+))*[ \t]*[|>][1-9+-]{0,2}[ \t]*(?:#[^\n]*)?\r?\n"
+    r"(?:[ \t]*\r?\n)*([ \t]+)(?!\[REDACTED:)(\S[^\r\n]*(?:\r?\n\1[^\r\n]*){0,256})"
 )
 
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
@@ -315,6 +340,15 @@ _RULES: tuple[_Rule, ...] = (
         for start, op, value in (
             (_LINE_START, _LINE_OP, _LINE_VALUE),
             ("", _ASSIGN_OP, _SPLIT_VALUE),
+        )
+    ),
+    # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;
+    # the value runs while lines keep the first line's indent.
+    *(
+        _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
         )
     ),
     _Rule(

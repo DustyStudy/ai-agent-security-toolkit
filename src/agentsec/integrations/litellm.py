@@ -265,6 +265,7 @@ class AgentsecGuardrail(CustomGuardrail):
             check = functools.partial(
                 self._checker.check_answer,
                 headers=headers if isinstance(headers, Mapping) else None,
+                hidden_params=hidden if isinstance(hidden, Mapping) else None,
             )
             edits = await self._thread(check, _plain(response), data, who)
             apply_edits(response, edits)

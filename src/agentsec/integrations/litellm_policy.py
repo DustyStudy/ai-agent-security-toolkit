@@ -798,12 +798,42 @@ _HEADER_MAPS = frozenset(
 )
 
 
+# Provider-run tools that read content from outside (web, files, remote MCP) by the names
+# _hosted and _HOSTED give them: the answer may carry no trace of what they read (LiteLLM keeps
+# Gemini grounding in _hidden_params), so offering one taints the request.
+_RETRIEVAL = re.compile(
+    r"web_search|web_fetch|file_search|url_context|mcp|google_search|enterprise_web_search"
+    r"|google_maps"
+)
+# Top-level answer keys LiteLLM fills with what a provider-run search read (Gemini grounding and
+# URL context, Perplexity citations and search results), in the answer or its hidden params.
+_EVIDENCE = (
+    "vertex_ai_grounding_metadata",
+    "vertex_ai_url_context_metadata",
+    "citations",
+    "search_results",
+)
+
+
 def _taint(data: Mapping[str, Any]) -> list[str]:
     """Why the request's history cannot be trusted: tool results, server-side history, or an
-    item or block of a type not known to be benign (it may hold tool output)."""
+    item or block of a type not known to be benign (it may hold tool output); and a provider-run
+    retrieval tool it offers, whose results the model reads before this answer's calls."""
     sources = [k for k in ("previous_response_id", "conversation") if data.get(k)]
     for key in ("messages", "input", "system"):
         _items(data.get(key), (key,), sources)
+    sources += [
+        f"hosted:{n}" for k, n in _HOSTED.items() if data.get(k) is not None and _RETRIEVAL.match(n)
+    ]
+    # The tools list, and Bedrock's toolConfig.tools (systemTool nova_grounding).
+    lists = [data.get("tools")]
+    lists += [
+        c.get("tools") for k in ("toolConfig", "tool_config") if isinstance(c := data.get(k), dict)
+    ]
+    for tool in (t for tools in lists if isinstance(tools, list) for t in tools):
+        names = _hosted(tool) if isinstance(tool, dict) else ()
+        if any(_RETRIEVAL.match(n) for n in names):
+            sources.append(f"hosted:{names[-1]}")
     return sources
 
 
@@ -942,9 +972,9 @@ def _answer_taint(view: Any) -> list[str]:
     """Hosted tool results inside the answer itself (Anthropic server tool results, Responses
     hosted *_call items, web citations): the model read them before it made this answer's
     calls. Judged as the same items would be in the next request's history."""
-    sources: list[str] = []
     if not isinstance(view, dict):
-        return sources
+        return []
+    sources = [k for k in _EVIDENCE if view.get(k)]
     for key in ("content", "output"):
         _items(view.get(key), (key,), sources)
     choices = view.get("choices")
@@ -2339,11 +2369,13 @@ class Checker:
         extra_strings: Sequence[str] = (),
         extra_calls: Sequence[_Call] = (),
         headers: Mapping[str, Any] | None = None,
+        hidden_params: Mapping[str, Any] | None = None,
     ) -> list[Edit]:
         """Check a plain-dict view of the answer. Returns the edits to apply to the live answer
         (none in monitor mode). ``streamed``: any change blocks, since chunks replay as sent.
         ``headers``: provider response headers LiteLLM forwards as ``llm_provider-*``; one
-        that fails is deleted from a mutable (live) map, and refuses the answer otherwise."""
+        that fails is deleted from a mutable (live) map, and refuses the answer otherwise.
+        ``hidden_params``: the answer's LiteLLM hidden params, read for retrieval evidence (taint)."""
         mark = _mark(data)
         if mark is not None and mark.call_type not in COVERED:
             return []  # an operator-exempted call type
@@ -2363,7 +2395,8 @@ class Checker:
         # Fail closed: without the request side's record, assume the history held tool results.
         for source in mark.sources if mark is not None else ("unknown",):
             c.session.mark_untrusted(source)
-        for source in _answer_taint(view):
+        unseen = [f"(hidden).{k}" for k in _EVIDENCE if hidden_params and hidden_params.get(k)]
+        for source in [*_answer_taint(view), *unseen]:
             c.session.mark_untrusted(f"answer:{source}")
         calls = [*tool_calls(view), *extra_calls]
         withheld = [call.name for call in calls if not self._tool_call(c, call)]

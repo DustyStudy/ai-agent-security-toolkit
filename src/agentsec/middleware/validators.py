@@ -600,7 +600,8 @@ class _InTagEventHandler:
 
     def sub(self, repl: str, text: str) -> str:
         def clean(m: re.Match[str]) -> str:
-            tag, parts, cursor = m[0], [], 0
+            tag, cursor = m[0], 0
+            parts: list[str] = []
             for start, end in self._spans(tag):  # one join: no copy of the tag per handler
                 parts += (tag[cursor:start], repl)
                 cursor = end

@@ -101,7 +101,7 @@ class FileSink:
         self._lock = threading.Lock()
 
     def write(self, record: dict[str, Any]) -> None:
-        line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        line = _line(record) + "\n"
         with self._lock, self.path.open("a", encoding="utf-8") as fh:
             fh.write(line)
             fh.flush()
@@ -139,6 +139,8 @@ class FileSink:
             and type(record.get("seq")) is int
             and isinstance(record.get("hash"), str)
             and compute_hash({k: v for k, v in record.items() if k != "hash"}) == record["hash"]
+            # Text-mode appends end lines in \r\n on Windows.
+            and lines[-1].removesuffix(b"\r") == _line(record).encode()
         )
         if not valid:
             # Appending after it would chain onto a guess, so refuse to start; fail closed
@@ -191,22 +193,16 @@ class FileSink:
 _NOT_JSON = object()
 
 
-def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    # json.loads keeps the last of a repeated key and the hash covers that; grep and first-match
-    # readers would see a forged copy placed before it, so a repeated key is tampering.
-    doc: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in doc:
-            raise ValueError("duplicate key")
-        doc[key] = value
-    return doc
+def _line(record: dict[str, Any]) -> str:
+    """The exact text FileSink writes for ``record``, without the newline."""
+    return json.dumps(record, sort_keys=True, separators=(",", ":"))
 
 
 def _parse(line: bytes) -> Any:
     """The JSON value on ``line``, or ``_NOT_JSON``."""
     try:
-        return json.loads(line.decode("utf-8", "replace"), object_pairs_hook=_no_duplicate_keys)
-    except ValueError:  # JSONDecodeError, a duplicate key, or an integer too long to convert
+        return json.loads(line.decode("utf-8", "replace"))
+    except ValueError:  # JSONDecodeError, or an integer too long to convert
         return _NOT_JSON
 
 
@@ -667,8 +663,13 @@ def verify_records(
     return VerifyResult(True, checked)
 
 
-def read_records(path: str | Path, bad: list[str]) -> Iterator[Any]:
-    """Yield each JSON line of an audit file. Stops at an unreadable line, noting it in ``bad``."""
+def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Iterator[Any]:
+    """Yield each JSON line of an audit file. Stops at an unreadable line, noting it in ``bad``.
+
+    ``exact``: also stop at a line that is not byte for byte what FileSink writes. The hash
+    covers the parsed record, so a repeated key, an escaped character or extra whitespace would
+    otherwise verify while grep and first-match readers saw something else.
+    """
     # One record in memory at a time: a production log can be larger than RAM.
     lineno = 0
     try:
@@ -677,12 +678,12 @@ def read_records(path: str | Path, bad: list[str]) -> Iterator[Any]:
                 if not line.strip():
                     continue
                 try:
-                    record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
-                except ValueError as e:  # JSONDecodeError, or an integer too long to convert
-                    why = (
-                        "has a duplicate key" if str(e) == "duplicate key" else "is not valid JSON"
-                    )
-                    bad.append(f"line {lineno} {why}")
+                    record = json.loads(line)
+                except ValueError:  # JSONDecodeError, or an integer too long to convert
+                    bad.append(f"line {lineno} is not valid JSON")
+                    return
+                if exact and line.removesuffix("\n") != _line(record):
+                    bad.append(f"line {lineno} is not in the form the audit logger writes")
                     return
                 yield record
     except UnicodeDecodeError:

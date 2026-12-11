@@ -61,10 +61,10 @@ def stamp(offset_s=0):
 
 
 def assertion_xml(rid, *, user="alice@corp.example", aid="_a1", issuer=IDP, audience=SP,
-                  recipient=ACS, expires=300, ctx=MFA_CTX, groups=("eng",)):  # fmt: skip
+                  recipient=ACS, expires=300, ctx=MFA_CTX, groups=("eng",), issued=0):  # fmt: skip
     attrs = "".join(f"<saml:AttributeValue>{g}</saml:AttributeValue>" for g in groups)
     return (
-        f'<saml:Assertion xmlns:saml="{A}" ID="{aid}" Version="2.0" IssueInstant="{stamp()}">'
+        f'<saml:Assertion xmlns:saml="{A}" ID="{aid}" Version="2.0" IssueInstant="{stamp(issued)}">'
         f"<saml:Issuer>{issuer}</saml:Issuer>"
         "<saml:Subject><saml:NameID>" + user + "</saml:NameID>"
         '<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">'
@@ -273,6 +273,17 @@ def test_the_answer_must_reach_the_browser_that_started_and_only_once(tmp_path):
     assert acs(app, answer, other_cookie)[0] == 401  # another browser's sign-in
     assert acs(app, answer, cookie)[0] == 200
     assert acs(app, answer, cookie)[0] == 401  # replay
+
+
+def test_an_assertion_issued_before_a_session_revoke_mints_nothing(tmp_path):
+    app, _ = saml_gateway(tmp_path)
+    rid, cookie = login(app)
+    app._tokens.revoke_user("Alice@corp.example", any_case=True)  # POST /sessions/revoke
+    status, _, body = acs(app, response(rid, issued=-30), cookie)  # the IdP answered earlier
+    assert status == 401, body
+    assert app._tokens.list(user="alice@corp.example") == []
+    rid, cookie = login(app)
+    assert acs(app, response(rid, aid="_a2", issued=2), cookie)[0] == 200  # signed in again
 
 
 def test_only_the_idp_origin_may_post_the_answer(tmp_path):

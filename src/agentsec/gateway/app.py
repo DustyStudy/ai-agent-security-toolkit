@@ -1194,6 +1194,8 @@ class Gateway:
             self._log_auth_failed(request_id, f"saml: {e}", peer)
             raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
         user, groups = who["user"], who["groups"]
+        # An assertion the IdP issued before a revoke is refused, like an OIDC token's iat.
+        identified_at = min(identified_at, who["issued_at"])
         await self._admit(user, groups, None, request_id, peer)
         ttl_s = self.config.saml.token_ttl_s if self.config.saml else None
         try:

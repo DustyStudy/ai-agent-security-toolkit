@@ -20,6 +20,12 @@ from agentsec.middleware.validators import OutputGuard, _parens, css_decoded
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
+
+
+def _one_space(run: re.Match[str]) -> str:
+    return "\n" if "\n" in run[0] else " "
+
+
 # A CSS fetch (in a <style> body, say) is not held like a tag: escaped newlines, comments or
 # slashes can pad its URL out of the window, so one sends the rest to the final check.
 # So does any <style>: in <svg> or <math> its text is HTML-decoded, and "&#000...117;" (any
@@ -185,7 +191,9 @@ class Holdback:
         out, self._pending = self._pending[:limit], self._pending[limit:]
         self._sent.append(out)
         # Whitespace runs collapsed: 2 * hold characters then hold at least hold non-space ones.
-        self._tail = _SPACES.sub(" ", self._tail + out)[-2 * self._hold :]
+        # A run with a line break stays "\n", so ^-anchored rules (reference definitions)
+        # see the same line starts as the final check.
+        self._tail = _SPACES.sub(_one_space, self._tail + out)[-2 * self._hold :]
         self._fence_open ^= out.count(FENCE) % 2 == 1
         return out
 

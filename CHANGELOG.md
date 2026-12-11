@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-11
+
 ### Upgrade notes
 - With `saml.require_mfa` on and `identity.oidc.require_mfa` off, `POST /tokens` is now refused with 403 `mfa_required`, so trusted-header and non-MFA OIDC sign-ins can no longer mint tokens there. Users mint tokens through `/saml/login`. Existing `agt_` tokens minted without MFA are refused on use and need a new sign-in through `/saml/login`.
 - Gateway SAML: when `user_attribute` is not set, the NameID Format must now equal `saml.name_id_format` (default `urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress`). If your IdP sends another format, or none, every sign-in is refused until you set `saml.name_id_format` to its format or set `user_attribute`.
@@ -623,7 +625,9 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.19.0...v0.20.0
+[0.19.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.16.2...v0.17.0

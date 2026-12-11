@@ -66,6 +66,10 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
+### 0.19.0: security fixes from the Dec 10 review
+
+0.19.0 fixes the bypasses found in a security review of the toolkit and in Codex and Opus reviews of those fixes: OutputGuard's Markdown, HTML and CSS exfiltration checks; DLP overlaps where a low-severity match hid a secret; gateway SCIM, holdback and outbound DLP; audit-log key redaction; and fuzzer credential handling. A SCIM reactivation now lifts only the disable a SCIM deactivation set, so `/sessions/revoke` and offboarding hold until `agentsec token enable`. Read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading a gateway that uses SCIM.
+
 ### 0.18.0: LiteLLM proxy guardrail
 
 0.18.0 adds `agentsec.integrations.litellm.AgentsecGuardrail`, which applies prompt-injection screening, DLP, ToolGuard, OutputGuard and the audit log to requests and answers on a LiteLLM proxy, and checks the final body LiteLLM sends to the provider a second time. It fails closed and starts only on LiteLLM 1.113.0 (and 1.113.0rc1); install it with the `[litellm]` extra. Setup, the tested versions and the known limits are in [LITELLM.md](docs/LITELLM.md). The injection scanner's `exfil_markdown` signal now also flags Markdown images with nested alt text, angle-bracket destinations and reference-style links.

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 
 import pytest
@@ -113,6 +114,12 @@ def test_a_junction_flipped_around_the_post_open_checks_is_caught(tree, monkeypa
     real_open, real_realpath = os.open, os.path.realpath
     opened = []
 
+    def is_junction():  # Path.is_junction is 3.12+; CI also runs 3.11
+        try:
+            return os.lstat(sub).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        except FileNotFoundError:
+            return False
+
     def to_junction():
         os.rmdir(sub)
         _winapi.CreateJunction(str(outside), str(sub))
@@ -132,7 +139,7 @@ def test_a_junction_flipped_around_the_post_open_checks_is_caught(tree, monkeypa
 
     def flipping_realpath(path, *args, **kwargs):
         result = real_realpath(path, *args, **kwargs)
-        if opened and os.fspath(path) == target and not sub.is_junction():
+        if opened and os.fspath(path) == target and not is_junction():
             to_junction()
         return result
 
@@ -143,7 +150,7 @@ def test_a_junction_flipped_around_the_post_open_checks_is_caught(tree, monkeypa
             open_within_roots(str(root / "sub" / "token.txt"), [str(root)], mode)
     finally:
         monkeypatch.undo()
-        if sub.is_junction():
+        if is_junction():
             os.rmdir(sub)
     assert (outside / "token.txt").read_text() == "OUTSIDE-SECRET"
 

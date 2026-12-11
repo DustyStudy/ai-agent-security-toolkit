@@ -157,13 +157,16 @@ _NOT_PAGING = "".join(
 # The key's closing quote, plain or backslash-escaped: JSON text inside a string or a shell
 # command (curl -d "{\"password\": ...}") writes it as \", or \\\" one level deeper.
 _ESC_QUOTE = r"(?:\\{0,7}[\"'])?"
+# "=" and ":", plus Go/Makefile ":=", "::=", "?=", "+=" and PHP/Ruby/Perl "=>". "=>" counts
+# only before a quoted value: unquoted, it is an arrow function (token => token.trim()).
+_ASSIGN_OP = r"\s*(?:=>(?=\s*\\{0,7}[\"'])|::?=|[?+]=|=(?!>)|:)\s*"
 # PGPASSWORD / SSHPASS / MYSQL_PWD: the tool-specific prefix is part of the word, so the
 # lookbehind alone would skip them.
 _PW_KEY = (
     _KEY_START
     + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd|pass|pw))"
     + _ESC_QUOTE
-    + r"\s*[=:]\s*"
+    + _ASSIGN_OP
     + _NOT_LITERAL
 )
 # api_key=..., client_secret: ..., "access_token": "...", AccountKey=... (Azure). The key must
@@ -178,7 +181,7 @@ _CREDENTIAL_FIELD = (
     r"|(?:private|secret|signing|encryption|master|(?:secret[_-]?)?access)[_-]?key"
     r")"
     + _ESC_QUOTE
-    + r"\s*[=:]\s*"
+    + _ASSIGN_OP
     + _NOT_LITERAL
     # A JSON number ({"maxToken": 1024}); a bare number ending a line (PIN=1234) still counts.
     + r"(?!-?\d+(?:\.\d+)?[,}\]])"
@@ -237,6 +240,9 @@ def _assignment_rules(kind: str, key: str) -> tuple[_Rule, ...]:
     )
 
 
+_LINE_START = r"(?m:^)[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?[\w.-]{0,64}?"
+_LINE_VALUE = r"(?!\\{0,7}[\"'])(?!\[REDACTED:)(\S{4,})"
+
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
 
 _RULES: tuple[_Rule, ...] = (
@@ -287,6 +293,15 @@ _RULES: tuple[_Rule, ...] = (
     *_assignment_rules("password_assignment", _PW_KEY),
     *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD),
     *_assignment_rules("cli_credential", _CLI_FLAG),
+    # A key that starts a line (.env, export, compose "- KEY=...", YAML) has no fields after it:
+    # the value runs to whitespace, '&', ',' and ';' included (DB_PASSWORD=xY;9kQ2...).
+    *(
+        _Rule(kind, "secret", re.compile(_LINE_START + key + _LINE_VALUE), group=1)
+        for kind, key in (
+            ("password_assignment", _PW_KEY),
+            ("secret_assignment", _CREDENTIAL_FIELD),
+        )
+    ),
     _Rule(
         "cli_credential",
         "secret",

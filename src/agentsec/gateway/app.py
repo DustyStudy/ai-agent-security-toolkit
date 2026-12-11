@@ -67,7 +67,7 @@ from agentsec.gateway.feeds import FeedSet
 from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.metrics import CountingSink, Metrics
 from agentsec.gateway.oidc import MfaRequired, OidcVerifier, TokenRejected, fetch_jwks
-from agentsec.gateway.outbound import attachments, screen, upstream_policy
+from agentsec.gateway.outbound import attachments, joined, screen, upstream_policy
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.gateway.tokens import (
     SessionRevoked,
@@ -2383,6 +2383,7 @@ class Gateway:
         policy = upstream_policy(gp.dlp, upstream.outbound_on_secret, upstream.outbound_on_pii)
         hits: list[DlpMatch] = []
         clean = screen(req, "request", policy, hits)
+        hits += joined(clean["messages"], policy)
         for m in hits[:MAX_MATCH_RECORDS]:
             log.log("dlp_match", upstream=upstream.name, **m.audit())
         acted = [m for m in hits if m.action in ("redact", "block")]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Any
 
+from agentsec.integrations.litellm_policy import _windows
 from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy
 
 MODES = ("off", "block", "redact")
@@ -45,6 +46,32 @@ def upstream_policy(dlp: DlpPolicy, cred_mode: str, pii_mode: str) -> DlpPolicy:
             if dlp.category(kind) == "pii":
                 override.pop("upstream", None)
     return dataclasses.replace(dlp, modes=modes, kind_modes=kinds)
+
+
+def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
+    """Redact or block matches in each message's text parts joined with no separator, as
+    model servers join them into one prompt: a secret split across parts matches in none.
+    Pass the already screened messages. Each is a block: it cannot be redacted in place."""
+    hits = []
+    for i, m in enumerate(messages):
+        content = m.get("content") if isinstance(m, dict) else None
+        parts = [
+            p["text"]
+            for p in (content if isinstance(content, list) else [])
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+        ]
+        if len(parts) < 2:
+            continue
+        text = "".join(parts)
+        hits += [
+            dataclasses.replace(
+                f, location=f"request.messages[{i}].content.(joined)", action="block"
+            )
+            for lo, hi in _windows(parts)
+            for f in policy.scan(text[lo:hi], "upstream").matches
+            if f.action in ("redact", "block")
+        ]
+    return hits
 
 
 def screen(value: Any, path: str, policy: DlpPolicy, hits: list[DlpMatch]) -> Any:

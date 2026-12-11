@@ -185,7 +185,10 @@ class ScimDirectory:
         ops = data.get("Operations")
         if not isinstance(ops, list) or not ops:
             raise ScimError(400, "Operations must be a non-empty list", "invalidSyntax")
-        with self._lock:
+        with self._lock, self._db:
+            # One write transaction from the read to the write: another gateway process must
+            # not deactivate the user between them, or this stale copy would reactivate it.
+            self._db.execute("BEGIN IMMEDIATE")
             return self._patch_locked(rid, ops, base)
 
     def _patch_locked(
@@ -223,6 +226,8 @@ class ScimDirectory:
         self, rid: str, user_name: str, active: bool, doc: dict[str, Any], base: str
     ) -> tuple[dict[str, Any], str, bool, str, bool]:
         with self._lock, self._db:
+            if not self._db.in_transaction:
+                self._db.execute("BEGIN IMMEDIATE")  # the read below is part of the write
             before = self._row(rid)
             before_name, was_active = str(before[1]), bool(before[3])
             try:
@@ -237,6 +242,7 @@ class ScimDirectory:
 
     def delete(self, rid: str) -> str:
         with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
             user_name = self._row(rid)[1]
             self._db.execute("DELETE FROM scim_users WHERE id = ?", (rid,))
         return str(user_name)

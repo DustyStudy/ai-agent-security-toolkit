@@ -764,8 +764,12 @@ class Gateway:
             self._scim = ScimDirectory(config.scim_store, clock=wall_clock)
         # One SCIM write at a time, so a directory change and its token-store effect are not
         # interleaved with another write (a rename's disable undone by a racing reactivation).
-        # shortcut: per process only; several gateway processes on shared stores can still
-        # interleave, upgrade to a store-level transaction if that deployment is supported.
+        # Per process only. Across processes: a reactivation lifts only a deactivation's
+        # disable, and _scim_effect re-reads the directory after the enable. The directory's
+        # read-modify-write is one SQLite write transaction.
+        # shortcut: a deactivation racing a later reactivation in another process can leave an
+        # active user disabled (fails closed); `token enable` or a later SCIM deactivate and
+        # reactivate fixes it.
         self._scim_write = asyncio.Lock()
         self._revoke_secret = None
         if config.admin_revoke_token_ref is not None:
@@ -1015,8 +1019,9 @@ class Gateway:
                         )
                         renamed = before.casefold() != name.casefold()
                         if renamed:
-                            # Renamed: the old sign-in name is no longer this person.
-                            await self._scim_effect(log, "renamed", before, False)
+                            # Renamed: the old sign-in name is no longer this person. Like a
+                            # delete, only `token enable` lifts it: no SCIM write can.
+                            await self._scim_effect(log, "renamed", before, False, source="admin")
                         # Only a reactivation of the same name re-enables: a profile push or a
                         # rename onto a disabled name must not lift a disable from
                         # /sessions/revoke or offboarding.
@@ -1030,7 +1035,7 @@ class Gateway:
 
                     async def delete() -> None:
                         name = await self._off_loop(self._control_pool, scim.delete, rid)
-                        await self._scim_effect(log, "deleted", name, False)
+                        await self._scim_effect(log, "deleted", name, False, source="admin")
 
                     await self._scim_locked(delete)
                     await self._scim_json(send, 204, None, request_id)
@@ -1078,18 +1083,47 @@ class Gateway:
         return await asyncio.shield(locked())
 
     async def _scim_effect(
-        self, log: Any, change: str, user: str, active: bool, *, enable: bool = True
+        self,
+        log: Any,
+        change: str,
+        user: str,
+        active: bool,
+        *,
+        enable: bool = True,
+        source: str = "scim",
     ) -> None:
-        """Apply a provisioning change: deactivation ends sessions now, activation re-enables."""
+        """Apply a provisioning change: deactivation ends sessions now, activation re-enables.
+
+        Only a deactivation's disable has source "scim", the one a reactivation lifts. A
+        delete, a rename's old name, ``/sessions/revoke`` and offboarding stay until
+        ``agentsec token enable``.
+        """
         if active:
             if enable and self._tokens is not None:
-                await self._off_loop(
-                    self._control_pool, functools.partial(self._tokens.enable_user, any_case=True),
-                    user,
-                )  # fmt: skip
+                enable_scim = functools.partial(
+                    self._tokens.enable_user, any_case=True, source="scim"
+                )
+                await self._off_loop(self._control_pool, enable_scim, user)
+                # Checked again after the enable: a deactivation of this name by another
+                # gateway process that landed in between is not undone. If the check fails,
+                # the name is disabled again (fail closed) before the error is raised.
+                assert self._scim is not None  # noqa: S101 - SCIM effects need the directory
+                try:
+                    now = await self._off_loop(self._control_pool, self._scim.status, user)
+                except BaseException:
+                    # A deactivation's disable again, so the IdP can recover with a deactivate
+                    # and reactivate; audited before the error goes to the client.
+                    ended = await self._end_user(user, disable=True, source="scim")
+                    log.log("gateway_user_deprovisioned", change="recheck_failed", **ended)
+                    raise
+                if now is not True:
+                    gone = "scim" if now is False else "admin"
+                    ended = await self._end_user(user, disable=True, source=gone)
+                    log.log("gateway_user_deprovisioned", change="changed_meanwhile", **ended)
+                    return
             log.log("gateway_user_provisioned", user=user, change=change)
         else:
-            ended = await self._end_user(user, disable=True)
+            ended = await self._end_user(user, disable=True, source=source)
             log.log("gateway_user_deprovisioned", change=change, **ended)
 
     @staticmethod
@@ -1557,7 +1591,7 @@ class Gateway:
         self._audit.log("gateway_sessions_revoked", request_id=request_id, **answer)
         return answer
 
-    async def _end_user(self, user: str, disable: bool) -> dict[str, Any]:
+    async def _end_user(self, user: str, disable: bool, source: str = "admin") -> dict[str, Any]:
         """Revoke a user's access tokens, refuse their OIDC tokens issued until now and end
         their MCP sessions; ``disable`` also refuses them until re-enabled."""
         revoked, disabled = 0, False
@@ -1565,10 +1599,12 @@ class Gateway:
             store = self._tokens
             # Any letter case of the name: SCIM userName is case-insensitive, and the IdP's
             # directory and its sign-in can spell the same person differently.
-            end = store.disable_user if disable else store.revoke_user
-            revoked = await self._off_loop(
-                self._control_pool, functools.partial(end, any_case=True), user
+            end = (
+                functools.partial(store.disable_user, any_case=True, source=source)
+                if disable
+                else functools.partial(store.revoke_user, any_case=True)
             )
+            revoked = await self._off_loop(self._control_pool, end, user)
             disabled = disable
         if self._oidc is not None:
             self._oidc.revoked_before[user.casefold()] = time.time()

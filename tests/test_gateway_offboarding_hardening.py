@@ -73,7 +73,7 @@ def test_a_disabled_user_cannot_mint_or_use_tokens_until_enabled(tmp_path, capsy
         # A token that is live in a disabled user's name is refused as well.
         _, token = store.issue("bob", (), "n", 60, 5)
         with sqlite3.connect(tmp_path / "tokens.db") as db:
-            db.execute("INSERT INTO disabled_users VALUES ('bob', 0)")
+            db.execute("INSERT INTO disabled_users (user, disabled_at) VALUES ('bob', 0)")
         with pytest.raises(TokenError, match="disabled user"):
             store.verify(token)
     finally:

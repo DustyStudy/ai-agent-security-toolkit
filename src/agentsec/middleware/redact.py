@@ -413,9 +413,11 @@ def find_sensitive(
     extra: tuple[_Rule, ...] = (),
     rank: Callable[[Finding], int] | None = None,
     skip: Callable[[Finding], bool] | None = None,
+    builtin: bool = True,
 ) -> list[Finding]:
     """Return non-overlapping findings, ordered by position. ``extra``: more rules (DLP's
-    custom detectors), run after the built-in ones. Overlapping findings merge into one span
+    custom detectors), run after the built-in ones; ``builtin=False`` skips the built-in
+    secret and PII rules (not email). Overlapping findings merge into one span
     that keeps the kind ``rank`` scores highest (default: a secret beats PII), so a stricter
     match is never hidden inside a laxer, longer one. ``skip`` drops a finding before the
     merge, so it cannot take a real finding that overlaps it down with it.
@@ -426,7 +428,11 @@ def find_sensitive(
     prefix = text if len(text) <= max_scan_chars else text[:max_scan_chars]
     scanned, origin = _folded(prefix)
     found: list[Finding] = []
-    rules = (*((*_RULES, _EMAIL) if include_email and include_pii else _RULES), *extra)
+    rules = (
+        *(_RULES if builtin else ()),
+        *((_EMAIL,) if include_email and include_pii else ()),
+        *extra,
+    )
     for rule in rules:
         if rule.category == "pii" and not include_pii:
             continue

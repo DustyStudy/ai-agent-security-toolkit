@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Protocol
 
-from agentsec.middleware.redact import _EMAIL, _Rule, find_sensitive, redact_text
+from agentsec.middleware.redact import _EMAIL, _Rule, find_sensitive, fold, redact_text
 
 _LOG = logging.getLogger("agentsec.audit")
 
@@ -521,7 +521,7 @@ class AuditLogger:
         # employee-ID pattern must not erase who did what.
         text = self._clean_key(key)
         if self._redact:
-            text = _EMAIL.pattern.sub(self._email, self._custom(text))
+            text = self._redact_data(text)
         # A key carries content as easily as a value, so it gets the same length policy. The
         # hash stays in the key, so two long keys cannot collapse into one. A literal
         # "sha256:..." key is hashed too, so it cannot pose as another key's hash.
@@ -535,22 +535,35 @@ class AuditLogger:
             return f"{text[: self._max_field_chars]}...sha256:{_sha256(text)}"
         return text
 
-    def _custom(self, text: str) -> str:
-        for rule in self.detectors:
-            text = rule.pattern.sub(f"[REDACTED:{rule.kind}]", text)
-        return text
+    def _redact_data(self, text: str) -> str:
+        """Custom detector matches and email addresses, found on folded text like DLP does,
+        so a zero-width or fullwidth character cannot carry a value DLP flagged into the log."""
+        findings = find_sensitive(
+            text, max_scan_chars=len(text), include_email=True, extra=self.detectors, builtin=False
+        )
+        out: list[str] = []
+        cursor = 0
+        for f in findings:
+            out.append(text[cursor : f.start])
+            out.append(
+                self._email(fold(text[f.start : f.end]))
+                if f.kind == _EMAIL.kind
+                else f"[REDACTED:{f.kind}]"
+            )
+            cursor = f.end
+        out.append(text[cursor:])
+        return "".join(out)
 
-    def _email(self, m: re.Match[str]) -> str:
+    def _email(self, address: str) -> str:
         if self.email_key is None:
             return "[REDACTED:email]"
-        digest = hmac.new(self.email_key, m[0].encode(), hashlib.sha256).hexdigest()
+        digest = hmac.new(self.email_key, address.encode(), hashlib.sha256).hexdigest()
         return f"[EMAIL:hmac-sha256:{digest[:16]}]"
 
     def _clean_str(self, text: str, keep: bool = False) -> Any:
         if self._redact:
-            text = self._custom(redact_text(text)[0])
             # Data only: the actor (often an address) goes through _clean_key and stays.
-            text = _EMAIL.pattern.sub(self._email, text)
+            text = self._redact_data(redact_text(text)[0])
         if not self._log_content and not keep and len(text) > self._preview_chars:
             return {"sha256": _sha256(text), "length": len(text)}
         if len(text) > self._max_field_chars:

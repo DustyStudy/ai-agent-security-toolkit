@@ -58,6 +58,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Audit log: MCP tool results and other objects are redacted as text, including JSON text whose newlines are written as `\n` escapes, so credential lines after the first line are no longer logged in clear. A malformed escape in an object's repr no longer makes the audit call raise.
 - LiteLLM plugin: a request that offers provider-run tools that may read outside content (Gemini Google Search and URL context, and any provider tool other than code execution, image generation, computer use, shell, editor or memory tools) taints the answer, as do grounding results kept only in LiteLLM's hidden params, so side-effect calls made after reading the web are withheld. Unlisted provider tools now taint (fail closed).
 - Model-link exfil check: `<base href>` is treated as a fetched URL, since it moves relative images to its host; under `links_action: warn` it is now redacted like other no-click fetches.
+- DLP and secret redaction: a `password`, `api_key`, `client_secret` or other credential assignment written with backslash-escaped quotes (`curl -d "{\"password\": \"...\"}"`, or JSON text inside JSON text) is now matched. Before, the default DLP policy let it through in tool arguments (and the LiteLLM guardrail scan likewise), and the audit log kept it in clear in a dict key.
+- ToolGuard and the model-link checks: a host with an IPv6 zone ID (`https://[::ffff:203.0.114.7%25.ok.example]/`) is refused, and an IP literal never matches a `*.` wildcard in an allowlist or `except_hosts`. Before, a wildcard such as `*.ok.example` matched the zone ID, and curl drops an unknown zone and connects to the bare address, so a URL could reach any IP address.
 
 ## [0.19.0] - 2026-12-10
 

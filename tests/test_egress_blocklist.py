@@ -164,6 +164,11 @@ def test_except_hosts_override_the_feeds():
     assert url_errors("https://other.evil.example/", lst)[0]
 
 
+def test_wildcard_except_host_does_not_exempt_an_ip_literal():
+    lst = Blocklist(bl().feeds, except_hosts=["*.101.5"])
+    assert url_errors(f"https://{BAD_IP}/", lst)[0]
+
+
 # --------------------------------------------------------------------------- stale feeds
 
 

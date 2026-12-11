@@ -1200,7 +1200,6 @@ def test_percent_encoded_private_ip_is_rejected_without_an_allowlist():
 def test_ipv6_literals_and_idna_hosts_still_parse():
     rule = ArgRule(type="url", schemes=["http", "https"], block_private=False)
     assert not check_url("http://[2606:4700::1111]/", rule)
-    assert not check_url("http://[fe80::1%25eth0]/", rule)
     # Unicode hosts are refused since IDNA 2003 and 2008 disagree; the punycode form parses.
     assert check_url("https://bücher.example/", rule)
     assert not check_url("https://xn--bcher-kva.example/", rule)
@@ -1607,3 +1606,25 @@ def test_parenthesis_heavy_image_urls_do_not_stall_the_exfil_signal():
         start = time.perf_counter()
         scanner.scan(text)
         assert time.perf_counter() - start < 1.0, text[:40]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://[::ffff:203.0.114.7%25.good.com]/c?d=x",
+        "https://[::ffff:8.8.8.8%.good.com]/c",
+        "http://[fe80::1%25eth0]/",
+    ],
+)
+def test_ipv6_zone_id_is_refused(url):
+    """curl drops an unknown zone and connects to the bare address, so "%.good.com" passed *.good.com."""
+    rule = ArgRule(type="url", schemes=["http", "https"], hosts=["*.good.com"], block_private=False)
+    assert any("valid hostname" in e for e in check_url(url, rule, resolve=False))
+
+
+def test_ip_literal_never_matches_a_wildcard():
+    from agentsec.sandbox.validators import _host_matches
+
+    assert not _host_matches("1.2.3.4", ["*.3.4"])
+    assert not _host_matches("::ffff:1.2.3.4%x.good.com", ["*.good.com"])
+    assert _host_matches("a.good.com", ["*.good.com"])

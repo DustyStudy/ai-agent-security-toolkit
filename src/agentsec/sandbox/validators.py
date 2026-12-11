@@ -201,7 +201,8 @@ def _host_matches(host: str, patterns: Sequence[str]) -> bool:
     for pattern in patterns:
         p = pattern.lower()
         if p.startswith("*."):
-            if host.endswith(p[1:]) and host != p[2:]:
+            # An IP literal is never a subdomain, whatever text follows it.
+            if host.endswith(p[1:]) and host != p[2:] and _parse_ip_literal(host) is None:
                 return True
         elif host == p:
             return True
@@ -252,8 +253,12 @@ def _ascii_host(host: str) -> str | None:
     # urlsplit keeps "\" and "%XX" in the host, but WHATWG fetchers read "\" as "/" and
     # percent-decode the host, so they would connect somewhere other than what we checked.
     if not _HOSTNAME_CHARS.fullmatch(ascii_form):
+        # An IPv6 zone ID ("%eth0") is free text that a "*." allowlist would match and that
+        # curl drops before connecting to the bare address. A remote fetch never needs one.
+        if "%" in ascii_form:
+            return None
         try:
-            ipaddress.ip_address(ascii_form)  # IPv6 literal, possibly with a %zone
+            ipaddress.ip_address(ascii_form)  # IPv6 literal
         except ValueError:
             return None
     return ascii_form

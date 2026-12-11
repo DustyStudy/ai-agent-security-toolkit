@@ -583,13 +583,19 @@ class AuditLogger:
         if self._redact:
             # Data only: the actor (often an address) goes through _clean_key and stays.
             text = self._redact_data(redact_text(text, raw=True)[0])
-            if "\\" in text:
-                # JSON text (an MCP tool's dict result) writes a newline as "\n": the key
-                # after it has no word boundary, so the rules also see the escapes decoded.
-                decoded = _REPR_ESCAPE.sub(_unescape, text)
-                cleaned = self._redact_data(redact_text(decoded, raw=True)[0])
-                if cleaned != decoded:
-                    text = cleaned
+            # JSON text (an MCP tool's dict result) writes a newline as "\n" and a quote as
+            # '\"': the key then has no word boundary, or a backslash before its ":", so the
+            # rules also see the escapes decoded. JSON inside JSON is decoded level by level.
+            decoded = text
+            for _ in range(3):
+                if "\\" not in decoded:
+                    break
+                unescaped = _REPR_ESCAPE.sub(_unescape, decoded)
+                if unescaped == decoded:
+                    break
+                decoded = self._redact_data(redact_text(unescaped, raw=True)[0])
+                if decoded != unescaped:
+                    text = decoded
         if not self._log_content and not keep and len(text) > self._preview_chars:
             return {"sha256": _sha256(text), "length": len(text)}
         if len(text) > self._max_field_chars:
@@ -601,8 +607,8 @@ class AuditLogger:
         return text
 
 
-# The escapes repr() writes inside a str: \\ \n \t \r \xhh \uhhhh \Uhhhhhhhh.
-_REPR_ESCAPE = re.compile(r"\\(?:[\\ntr]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})")
+# The escapes repr() and JSON write inside a str: \\ \" \' \n \t \r \xhh \uhhhh \Uhhhhhhhh.
+_REPR_ESCAPE = re.compile(r"\\(?:[\\\"'ntr]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})")
 
 
 def _unescape(match: re.Match[str]) -> str:

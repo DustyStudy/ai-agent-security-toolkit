@@ -32,7 +32,7 @@ library users:       ToolGuard.authorize / execute ─────────�
                      ToolGuard.evaluate -> check_arg -> check_url (sandbox/validators.py)
 ```
 
-`check_url` already normalises the host the way a fetcher would (`_ascii_host`: trailing dot, case, IDNA refusal, legacy IP literals such as `0x7f000001` via `_parse_ip_literal`) and, when DNS checks are on, resolves it once. The blocklist check goes there, after the existing checks, and uses the same normalised host and the same resolved addresses. That keeps one definition of "the host" across SSRF and blocklist checks, so the two cannot disagree about a tricky URL.
+`check_url` already normalises the host the way a fetcher would (`_ascii_host`: trailing dot, case, IDNA refusal, IPv6 zone ID refusal, legacy IP literals such as `0x7f000001` via `_parse_ip_literal`) and, when DNS checks are on, resolves it once. The blocklist check goes there, after the existing checks, and uses the same normalised host and the same resolved addresses. That keeps one definition of "the host" across SSRF and blocklist checks, so the two cannot disagree about a tricky URL.
 
 Plumbing follows the existing `resolver` argument:
 

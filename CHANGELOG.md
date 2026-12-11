@@ -9,6 +9,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway SAML: when `user_attribute` is not set, the NameID Format must now equal `saml.name_id_format` (default `urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress`). If your IdP sends another format, or none, every sign-in is refused until you set `saml.name_id_format` to its format or set `user_attribute`.
 - Gateway: with `block_on_injection` on, a user or tool message part over 200,000 characters is refused with `400 input_blocked`. Turn `block_on_injection` off if you need to send larger parts.
 - `SafeCommandRunner` on Windows: Cygwin/MSYS executables (Git for Windows `usr\bin` tools and similar) are refused, and with `allowed_options`, `deny_args` or `arg_pattern` set, any argument containing `*`, `?`, `[`, `{` or a quote, or starting with `@` or `~`, is refused.
+- Gateway `trusted_header` auth: the user and groups headers are decoded as UTF-8 (they were read as Latin-1), and a header that is not valid UTF-8 gets a 401. Configure the proxy to send these headers as UTF-8.
+- LiteLLM plugin: a chat stream chunk with more than one entry in `choices`, or tool calls under more than one choice index in one stream, now blocks the stream (`stream_blocked`). OpenAI sends one choice per chunk; text-only `n` > 1 streams are unaffected.
+- `SafeCommandRunner` on Windows: with argument rules set, arguments containing CR, LF, `(`, `)` or `]` are refused too.
 
 ### Security
 - Gateway: `saml.require_mfa` now applies when an access token is used, as `oidc.require_mfa` already did. Before, an `agt_` token minted without an MFA sign-in (before the rule was turned on, or by `POST /tokens` from a trusted-header or non-MFA OIDC sign-in) was accepted; now it gets 403 `mfa_required` and `gateway_mfa_required`. With `saml.require_mfa` on and `oidc.require_mfa` off, `POST /tokens` is refused with the same 403, because that sign-in was not checked for MFA.
@@ -69,6 +72,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `SafeCommandRunner` on Windows: Cygwin and MSYS programs re-parse their command line after the argument checks (`*` and `{-n,x}` expand into options, quotes are stripped, `@file` inserts lines), so they are refused like batch files. Because a native launcher or shim can hand its command line to one, on Windows an argument containing `*`, `?`, `[`, `{`, a quote, or starting with `@` or `~` is refused when the rule checks arguments (`allowed_options`, `deny_args` or `arg_pattern`).
 - LiteLLM plugin: a streamed Responses answer that seeds non-empty text or a refusal in `response.created`, `output_item.added` or a `*part.added` event is blocked (`stream_blocked`). The seed and its later deltas were checked apart, but the client joins them, so a link or secret split across them got through. LiteLLM's own chat-to-Responses bridge seeds parts empty.
 - Model-link exfil and blocklist checks: Markdown destinations are read as CommonMark renderers decode them, including a backslash-escaped character reference next to a plain one and zero-padded numeric references (`&#00000064;`, `&#x0000040;`), so a host hidden that way is caught.
+- Gateway: a non-ASCII user name in a `trusted_header` identity was decoded as Latin-1, so revoke, disable, SCIM deprovisioning and offboarding (which match the UTF-8 name) missed that user's tokens.
+- LiteLLM plugin: a chat stream chunk carrying several choices could hide a split secret or tool call from clients that read only `choices[0]` of each chunk (LangChain, Vercel AI SDK), and tool calls spliced across choice indexes reached such clients with arguments the check never saw.
+- Model-link exfil checks: a link reference definition inside a GFM footnote definition, or after a leading BOM, was not seen, so an auto-fetched reference image passed `ExfilLinkValidator`.
+- Audit redaction: Digest and OAuth 1.0 `Authorization` headers are redacted whole (the password-derived `response` and its inputs stayed in the log), including auth-params with blanks around `=` and `Authentication-Info` `rspauth`.
+- `SafeCommandRunner` on Windows: CR or LF inside an argument split it into new options when a native shim passed the command line to a Cygwin/MSYS program, and globify's full trigger set (`(`, `)`, `]`) is now refused as well.
 
 ## [0.19.0] - 2026-12-10
 

@@ -40,6 +40,15 @@ def has_win32_trailing_dot_or_space(path: str) -> bool:
     )
 
 
+def _lexically_under(path: str, root: str) -> bool:
+    try:
+        return os.path.commonpath([os.path.normcase(path), os.path.normcase(root)]) == (
+            os.path.normcase(root)
+        )
+    except ValueError:  # different drives on Windows
+        return False
+
+
 def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
     """Resolve ``value`` (following symlinks) and require it to live under a root.
 
@@ -75,15 +84,19 @@ def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
         return False, value
     if os.name == "nt" and has_win32_trailing_dot_or_space(value):
         return False, value
+    # realpath looks up every prefix of the path, and a lookup under an automount trigger
+    # (/net/<host>, /afs/<cell>) makes the host resolve and contact the name it holds. So only
+    # a path whose lexical form already sits under a root is resolved; a symlink inside a root
+    # is still followed.
+    if not any(
+        _lexically_under(os.path.abspath(value), f(r))
+        for r in roots
+        for f in (os.path.abspath, os.path.realpath)
+    ):
+        return False, value
     resolved = os.path.realpath(value)
-    for root in roots:
-        real_root = os.path.realpath(root)
-        try:
-            common = os.path.commonpath([os.path.normcase(resolved), os.path.normcase(real_root)])
-        except ValueError:  # different drives on Windows
-            continue
-        if common == os.path.normcase(real_root):
-            return True, resolved
+    if any(_lexically_under(resolved, os.path.realpath(r)) for r in roots):
+        return True, resolved
     return False, resolved
 
 

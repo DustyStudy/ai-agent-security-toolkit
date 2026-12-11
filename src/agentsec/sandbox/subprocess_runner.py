@@ -400,7 +400,8 @@ class SafeCommandRunner:
                         "inside cwd_roots"
                     )
             prefix = _no_network_prefix()
-            if prefix is not None and path_within_roots(prefix[0], cwd_roots)[0]:
+            # Resolved: path_within_roots only resolves a path that is already under a root.
+            if prefix is not None and path_within_roots(os.path.realpath(prefix[0]), cwd_roots)[0]:
                 raise ValueError(f"network='none': {prefix[0]} is inside cwd_roots")
             if prefix is None:
                 raise ValueError(

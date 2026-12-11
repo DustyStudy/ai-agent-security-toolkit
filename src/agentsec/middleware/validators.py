@@ -863,6 +863,11 @@ def argument_text(raw: str, arguments: Any) -> str:
     plus every decoded string and key. JSON escaping turns a newline into ``\\n`` and other
     characters into ``\\uXXXX``, which hides a value from a guard that reads only the JSON."""
     parts, stack = [raw], [arguments]
+    try:
+        # Every pair, duplicates too: ``arguments`` keeps only the last, a client may keep the first.
+        stack.append(json.loads(raw, object_pairs_hook=lambda pairs: pairs))
+    except (ValueError, RecursionError):
+        pass  # not JSON: ``raw`` itself is still scanned
     while stack:
         node = stack.pop()
         if isinstance(node, str):

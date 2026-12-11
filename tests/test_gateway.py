@@ -589,6 +589,18 @@ def test_argument_guard_reads_decoded_arguments(tmp_path, mode, protected, args)
     assert (delivered is None) == (mode == "enforce")
 
 
+def test_argument_guard_reads_every_duplicate_key_in_monitor_mode(tmp_path):
+    """Monitor mode passes the model's raw arguments on: ``json.loads`` keeps the last duplicate,
+    a client may keep the first, so the escaped first value must still be audited."""
+    raw = '{"q": "CANARY\\u002d1234", "q": "x"}'
+    message = {"role": "assistant", "content": None, "tool_calls": [tool_call("search", raw)]}
+    extra = "output:\n  protected: [CANARY-1234]\n"
+    app, sink = gateway(tmp_path, FakeUpstream(message), extra=extra, mode="monitor")
+    status, _ = call(app, body=chat(tools=[tool("search")]))
+    assert status == 200
+    assert events(sink).count("gateway_tool_call_output_violation") == 1
+
+
 INLINE_IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
 
 

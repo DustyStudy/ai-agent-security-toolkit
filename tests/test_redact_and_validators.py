@@ -181,3 +181,9 @@ def test_argument_text_adds_every_decoded_string_and_key():
     guard = OutputGuard([ProtectedStringValidator(["CANARY-1234", "Größe"])])
     assert not guard.process(raw).violations
     assert len(guard.process(text).violations) == 2
+
+
+def test_argument_text_keeps_every_duplicate_key():
+    raw = '{"q": "CANARY\\u002d1234", "q": "x"}'
+    text = argument_text(raw, json.loads(raw))
+    assert "CANARY-1234" in text and "CANARY-1234" not in raw

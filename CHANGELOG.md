@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+- Tool-call argument guard (gateway and LiteLLM): it now checks the decoded argument values and keys, not only the JSON text. A protected string or secret hidden by JSON escaping (a newline, zero-width or fullwidth characters, a non-ASCII protected string, or `\uXXXX` written by the model) is withheld. In gateway monitor mode every duplicate key is read, so a value a client's parser keeps is audited even when `json.loads` keeps a later one.
+
 ## [0.19.0] - 2026-12-10
 
 ### Upgrade notes

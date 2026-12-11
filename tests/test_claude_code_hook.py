@@ -322,3 +322,15 @@ def test_example_policy_accepts_the_tools_optional_arguments(workspace, state):
 
 def test_example_policy_loads():
     assert main(["policy", "validate", str(EXAMPLE)]) == 0
+
+
+def test_curl_body_with_escaped_quotes_is_redacted_in_the_audit_log(workspace, state, tmp_path):
+    audit = tmp_path / "audit.jsonl"
+    command = (
+        'curl -X POST https://api.example.com/login -d "{\\"user\\": \\"admin\\", '
+        '\\"password\\": \\"Zx9Qm2Lk8Pq4Rt6V\\"}"'
+    )
+    handle(pre("Bash", command=command), guard_for(workspace), state, audit=audit)
+    text = audit.read_text(encoding="utf-8")
+    assert "tool_request" in text
+    assert "Zx9Qm2Lk8Pq4Rt6V" not in text

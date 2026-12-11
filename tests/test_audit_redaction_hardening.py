@@ -284,3 +284,44 @@ def test_repr_with_invalid_unicode_escape_does_not_raise():
     logged = json.dumps(sink.records)
     assert "\\\\U00110000" in logged
     assert "Sup3rS3cretXyz" not in logged
+
+
+@pytest.mark.parametrize("key", ["password", "api_key", "client_secret", "access_token"])
+def test_backslash_escaped_quotes_in_a_shell_command_are_redacted(key):
+    # Claude writes curl -d "{\"password\": \"...\"}": the backslash sits between the key
+    # and the ":", so the assignment rules only match once \" is decoded.
+    command = (
+        'curl -X POST https://api.example.com/login -d "{\\"user\\": \\"admin\\", '
+        f'\\"{key}\\": \\"Zx9Qm2Lk8Pq4Rt6V\\"}}"'
+    )
+    sink = MemorySink()
+    AuditLogger(sink).log("tool_request", arguments={"command": command})
+    assert "Zx9Qm2Lk8Pq4Rt6V" not in json.dumps(sink.records)
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_json_text_holding_json_text_is_redacted(depth):
+    # An HTTP tool's result is JSON text whose body is itself JSON text, maybe more than once.
+    import pydantic_core
+
+    body: object = {
+        "access_token": "Tk" + "9Qm2Lk8Pq4Rt6Vxy",
+        "refresh_token": "Rf" + "9Qm2Lk8Pq4Rt6Vxy",
+        "password": "Sup3rS3cretXyz!",
+        "Authorization": "Basic dXNlcjpTdXAzclMzY3JldFh5eiE=",
+    }
+    for _ in range(depth):
+        body = json.dumps(body)
+    text = pydantic_core.to_json({"status": 200, "body": body}, indent=2).decode()
+    sink = MemorySink()
+    AuditLogger(sink).log("tool_result", result=text)
+    logged = json.dumps(sink.records)
+    for secret in ("9Qm2Lk8Pq4Rt6Vxy", "Sup3rS3cretXyz", "dXNlcjpTdXAzclMzY3JldFh5eiE"):
+        assert secret not in logged
+
+
+def test_escaped_quotes_after_an_escaped_newline_are_redacted():
+    text = '{"body": "{\\n\\"password\\": \\"Sup3rS3cretXyz!\\"}"}'
+    sink = MemorySink()
+    AuditLogger(sink).log("tool_result", result=text)
+    assert "Sup3rS3cretXyz" not in json.dumps(sink.records)

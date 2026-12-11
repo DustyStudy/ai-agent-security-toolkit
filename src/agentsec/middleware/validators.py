@@ -275,6 +275,9 @@ _ANIMATE_TAGS = {"set", "animate"}
 _ANIMATE_ATTRS = {"to", "from", "by", "values"}
 # A srcset comma, written or as a character reference ("&#44;" splits a browser's list too).
 _SRCSET_COMMA = re.compile(r",|&(?:#0*44|#x0*2c);?|&comma;", re.IGNORECASE)
+# HTML splits srcset and ping on ASCII whitespace only: a raw U+00A0 is part of the URL.
+_ASCII_WS = "\t\n\f\r "
+_ASCII_WS_RUN = re.compile(f"[{_ASCII_WS}]+")
 # A quoted url() value is read whole (an unclosed one to the end), so a leading space or tab
 # inside the quotes, which the URL parser strips, does not hide it. An unquoted one ends only
 # at CSS whitespace: "//ok.com\xa0@evil.com" is one value, with host evil.com.
@@ -361,8 +364,8 @@ def _fetched_urls(text: str) -> list[str]:
         if name in {"srcset", "imagesrcset"}:
             # "a.png 1x, b.png 2x": the URL is the first token of each candidate.
             urls += dict.fromkeys(
-                c.split()[0] for v in (html.unescape(value), value)
-                for c in _SRCSET_COMMA.split(v) if c.strip()
+                _ASCII_WS_RUN.split(c.strip(_ASCII_WS))[0] for v in (html.unescape(value), value)
+                for c in _SRCSET_COMMA.split(v) if c.strip(_ASCII_WS)
             )  # fmt: skip
         elif tag_name in _ANIMATE_TAGS and name in _ANIMATE_ATTRS:
             urls += dict.fromkeys(
@@ -396,7 +399,7 @@ def _linked_urls(text: str) -> list[str]:
         if name in _LINK_ATTRS:
             urls.append(value)
         elif name == "ping":  # a click POSTs to each URL in the list, split after decoding
-            urls += html.unescape(value).split() + value.split()
+            urls += [u for v in (html.unescape(value), value) for u in _ASCII_WS_RUN.split(v) if u]
     return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
 
 
@@ -1005,14 +1008,26 @@ class OutputGuard:
         if not blocked and current != text:
             # A later rewrite can build what an earlier validator would refuse ("!x(//evil)"
             # with x replaced by "[removed-external-url]" is an image), so recheck them all.
-            for v in self.validators:
-                if any(x.action != Action.WARN for x in v.check(current)):
-                    violations.append(
-                        Violation(v.name, "redaction left content it refuses; output withheld",
-                                  Action.BLOCK)
-                    )  # fmt: skip
-                    blocked = True
-                    break
+            # A redaction that only cuts the end (max_length after a longer placeholder) builds
+            # nothing: it is applied and every validator rechecks the shorter text from the start.
+            i = 0
+            while i < len(self.validators):
+                v = self.validators[i]
+                i += 1
+                found = [x for x in v.check(current) if x.action != Action.WARN]
+                if not found:
+                    continue
+                if all(x.action == Action.REDACT for x in found):
+                    cut = v.sanitize(current)
+                    if len(cut) < len(current) and current.startswith(cut):
+                        current, i = cut, 0
+                        continue
+                violations.append(
+                    Violation(v.name, "redaction left content it refuses; output withheld",
+                              Action.BLOCK)
+                )  # fmt: skip
+                blocked = True
+                break
         if blocked:
             return GuardResult(self.blocked_message, False, violations)
         return GuardResult(current, True, violations)

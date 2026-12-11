@@ -513,14 +513,17 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
                 scan._add(ConfigItem(rel, "symlink", _sha256(target.encode()), show(target)))
                 # The agent opens its settings through the link, wherever the file is, so the
                 # target is scanned under the link's name. Files are classified by that name:
-                # under an agent directory every file counts, under .github or .vscode only a
-                # few, by the last two names. So a target is followed once per reading, or one
+                # under an agent directory every file counts, under .vscode, .github or
+                # .github/hooks only a few. So a target is followed once per reading, or one
                 # first reached through .github would hide what .roo reads, and a link to its
-                # own parent would never end.
+                # own parent would never end. A weak reading is keyed on those names alone, not
+                # the link's parent, or every <dir>/.vscode link to one target would walk it again.
                 named = (*context, *link.relative_to(root).parts)
                 if _reads_through((), named):
+                    last = tuple(p.casefold() for p in named[-2:])
+                    weak = ".github/hooks" if last == (".github", "hooks") else last[-1]
                     agent = _classify((*named, "x"))  # "file" in an agent directory
-                    reading = (os.path.realpath(link), agent or "/".join(named[-2:]).casefold())
+                    reading = (os.path.realpath(link), agent or weak)
                     if reading not in followed:
                         followed.add(reading)
                         pending.append(link)

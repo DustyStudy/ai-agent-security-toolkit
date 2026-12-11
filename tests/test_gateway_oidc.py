@@ -318,14 +318,14 @@ def test_token_verification_is_bounded_across_clients(tmp_path, monkeypatch):
     monkeypatch.setattr(app_mod, "MAX_CONCURRENT_AUTH", 1)
     app, _ = oidc_gateway(tmp_path)
     started, release = threading.Event(), threading.Event()
-    real = app._oidc.verify
+    real = app._oidc.verify_claims
 
     def slow_verify(tok):
         started.set()
         release.wait(5)
         return real(tok)
 
-    app._oidc.verify = slow_verify
+    app._oidc.verify_claims = slow_verify
     scope = {
         "type": "http",
         "method": "POST",

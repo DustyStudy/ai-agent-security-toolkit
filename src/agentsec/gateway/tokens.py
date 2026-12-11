@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS revoked_users (
     user_key TEXT PRIMARY KEY,
     revoked_at REAL NOT NULL
 );
+-- (casefolded name, group) -> last revoke_group: a sign-in identified at or before it
+-- cannot mint a token with that group (its IdP token still lists the removed group).
+CREATE TABLE IF NOT EXISTS revoked_groups (
+    user_key TEXT NOT NULL,
+    grp TEXT NOT NULL,
+    revoked_at REAL NOT NULL,
+    PRIMARY KEY (user_key, grp)
+);
 """
 
 
@@ -180,7 +188,8 @@ class TokenStore:
         """A new token for ``user``; the plain token is returned once and never stored.
 
         ``identified_at``: when the sign-in asking for it was checked. A ``revoke_user`` or
-        ``disable_user`` of the name (any letter case) at or after then refuses the token.
+        ``disable_user`` of the name (any letter case) at or after then refuses the token, as
+        does a ``revoke_group`` of one of ``groups`` for the name.
         """
         now = self._clock()
         token = PREFIX + secrets.token_urlsafe(32)
@@ -207,9 +216,11 @@ class TokenStore:
                     "DELETE FROM tokens WHERE MIN(expires, COALESCE(revoked, expires)) < ?",
                     (now - PRUNE_AFTER_S,),
                 )
-                self._db.execute(
-                    "DELETE FROM revoked_users WHERE revoked_at < ?", (now - PRUNE_AFTER_S,)
-                )
+                for table in ("revoked_users", "revoked_groups"):
+                    self._db.execute(
+                        f"DELETE FROM {table} WHERE revoked_at < ?",  # noqa: S608 - fixed text
+                        (now - PRUNE_AFTER_S,),
+                    )
                 if self._disabled(user):
                     raise TokenError(f"user {user} is disabled; no token can be issued")
                 if (
@@ -220,6 +231,17 @@ class TokenStore:
                     ).fetchone()
                 ):
                     raise SessionRevoked(f"sessions of {user} were revoked; sign in again")
+                if identified_at is not None and groups:
+                    removed = {
+                        g for (g,) in self._db.execute(
+                            "SELECT grp FROM revoked_groups WHERE user_key = ? AND revoked_at >= ?",
+                            (user.casefold(), identified_at),
+                        )
+                    } & set(groups)  # fmt: skip
+                    if removed:
+                        raise SessionRevoked(
+                            f"{user} was removed from {sorted(removed)}; sign in again"
+                        )
                 live = self._db.execute(
                     "SELECT COUNT(*) FROM tokens WHERE user = ? AND revoked IS NULL "
                     "AND expires > ?",
@@ -344,14 +366,24 @@ class TokenStore:
         """Revoke the user's live tokens that were issued with ``group``.
 
         ``any_case`` matches the user name in any letter case; the group name stays exact.
+        A sign-in identified at or before now (an IdP token that still lists the group)
+        cannot then be issued a token with ``group``; see ``issue``.
         """
+        now = self._clock()
         where, args = _user_match(user, any_case)
         with self._lock, self._db:
+            # In the revoking transaction, like _mark_revoked; the cutoff is any letter case.
+            self._db.execute(
+                "INSERT INTO revoked_groups (user_key, grp, revoked_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (user_key, grp) DO UPDATE SET "
+                "revoked_at = MAX(revoked_at, excluded.revoked_at)",
+                (user.casefold(), group, now),
+            )
             rows = self._db.execute(
                 f"SELECT id, groups FROM tokens WHERE {where} AND revoked IS NULL",  # noqa: S608 - fixed text
                 args,
             ).fetchall()
-            ids = [(self._clock(), i) for i, g in rows if group in json.loads(g)]
+            ids = [(now, i) for i, g in rows if group in json.loads(g)]
             self._db.executemany("UPDATE tokens SET revoked = ? WHERE id = ?", ids)
             return len(ids)
 

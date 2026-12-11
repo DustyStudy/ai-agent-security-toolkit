@@ -6,6 +6,7 @@ that markdown rendering opens up for LLM01/LLM02.)
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import html
 import json
@@ -217,9 +218,15 @@ class ProtectedStringValidator:
 
 # After an image's closing "]": an inline destination, or a reference label. Reference
 # labels cannot contain brackets and are capped at 999 characters.
-_MD_DEST = re.compile(r"\(\s*<?([^)\s>]+)")
+# Reads must not overlap, or one per "]" is quadratic (a long run of "![]("). So the scheme
+# part and the path stop at a bracket, and only the authority, from the first "/" to the
+# next "/", "?", "#" or "\", reads through brackets: there a "]" can be userinfo
+# ("https://ok.com]@evil.com") or an IPv6 host, so the whole host is always read. Two
+# authorities never overlap, because each one ends at the next "/".
+_MD_DEST = re.compile(r"\(\s*<?([^)\s>\[\]/]*(?:/+[^/?#\\)\s>]*)?[^)\s>\[\]]*)")
 _MD_LABEL = re.compile(r"\[([^\[\]]{0,999})\]")
 _MD_BRACKET = re.compile(r"\\.|!?\[|\]", re.DOTALL)
+_BLANK_LINE = re.compile(r"(?:\r\n|\r|\n)[ \t]*(?:\r\n|\r|\n)")
 _MD_REF_DEF = re.compile(r"^[ ]{0,3}\[([^\[\]]{1,999})\]:[ \t]*<?([^\s>]+)", re.MULTILINE)
 # Tags are found quote-aware first, then tokenised into attributes, so a quoted value such
 # as title=' src="..."' is one attribute, not a src. One regex that finds tags and
@@ -231,8 +238,12 @@ _FETCH_ATTRS = {"src", "srcset", "poster", "background", "data"}
 _FETCH_HREF_TAGS = {"link", "image", "use", "feimage"}
 _CSS_URL = re.compile(r"""url\(\s*["']?([^"')\s]+)""", re.IGNORECASE)
 _CSS_IMPORT = re.compile(r"""@import\s+["']([^"']+)""", re.IGNORECASE)
-# image-set("a.png" 1x, ...) takes bare strings as well as url(); -webkit- included.
-_CSS_IMAGE_SET = re.compile(r"image-set\(([^)]*)", re.IGNORECASE)
+# image-set("a.png" 1x, ...) takes bare strings as well as url(); -webkit- included. The
+# candidates run to the end of the declaration, not to the first ")": url() and type()
+# candidates hold their own parentheses. A quoted string is stepped over whole, so a ";" or
+# ">" inside one does not end the list; an unclosed one runs to the end. Matches never
+# overlap, so this stays linear.
+_CSS_IMAGE_SET = re.compile(r"""image-set\(((?:"[^"]*"?|'[^']*'?|[^;{}<>"'])*)""", re.IGNORECASE)
 _CSS_STRING = re.compile(r"""["']([^"']+)""")
 _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\n|(.))", re.DOTALL)
 _C0_AND_SPACE = "".join(map(chr, range(0x21)))
@@ -291,11 +302,18 @@ def _css_unescape(text: str) -> str:
 
 
 def _code_spans(text: str) -> list[tuple[int, int]]:
-    """CommonMark code spans: a backtick run closes at the next run of the same length."""
+    """CommonMark code spans: a backtick run closes at the next run of the same length in the
+    same paragraph. A span never crosses a blank line: a stray backtick two paragraphs apart
+    must not hide the image between them."""
     runs = [(m.start(), m.end()) for m in re.finditer(r"`+", text)]
+    breaks = [m.start() for m in _BLANK_LINE.finditer(text)]
     following: list[int | None] = [None] * len(runs)
     last: dict[int, int] = {}
+    paragraph = None
     for k in range(len(runs) - 1, -1, -1):  # next run of each length, linear
+        here = bisect.bisect_left(breaks, runs[k][0])
+        if here != paragraph:
+            last, paragraph = {}, here
         n = runs[k][1] - runs[k][0]
         following[k] = last.get(n)
         last[n] = k
@@ -310,18 +328,44 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _md_target(text: str, pos: int, dests: list[str], refs: list[str]) -> bool:
+    """Record the inline destination or reference label that starts at ``pos``, if any."""
+    if (m := _MD_DEST.match(text, pos)) and m[1]:
+        dests.append(m[1])
+    elif (m := _MD_LABEL.match(text, pos)) and m[1]:
+        refs.append(m[1])
+    else:
+        return False
+    return True
+
+
 def _md_images(text: str) -> tuple[list[str], list[str]]:
     """Inline image destinations and reference labels, with alt text nested to any depth.
 
     One pass with a bracket stack, as CommonMark matches brackets: a regex for balanced
     brackets stops at a fixed depth, and "![a[b[c]]](//evil/x)" is still an image.
+
+    Fails closed where this scan and a renderer can disagree. Raw HTML, autolinks and code
+    spans bind tighter than brackets, so a "[" or "]" inside one (``![<b title="]">](//x)``)
+    is text to a renderer but a bracket here. So once an image has opened, a destination
+    after a "]" with no "[" to match, or after a "]" while an image is still open below it,
+    counts as an image too.
     """
     dests: list[str] = []
     refs: list[str] = []
     stack: list[tuple[int, bool]] = []  # (index after "[", opened by "![")
+    images_open = 0  # image openers on the stack
+    seen_image = False
     spans = _code_spans(text)
-    s = 0
+    breaks = [m.start() for m in _BLANK_LINE.finditer(text)]
+    s = paragraph = 0
     for t in _MD_BRACKET.finditer(text):
+        while paragraph < len(breaks) and breaks[paragraph] < t.start():
+            # Brackets never pair across a blank line: an unfinished "![" in one paragraph
+            # must not turn a link in the next one into an image.
+            paragraph += 1
+            stack.clear()
+            images_open, seen_image = 0, False
         while s < len(spans) and spans[s][1] <= t.start():
             s += 1
         if s < len(spans) and spans[s][0] <= t.start():
@@ -329,18 +373,27 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
         if t[0][0] == "\\":
             continue  # an escaped character is not a bracket
         if t[0] != "]":
-            stack.append((t.end(), t[0] == "!["))
-        elif stack:
+            image = t[0] == "!["
+            stack.append((t.end(), image))
+            images_open += image
+            seen_image |= image
+        elif not stack:
+            if seen_image:  # an unmatched "]" after an image: alt with hidden brackets
+                _md_target(text, t.end(), dests, refs)
+        else:
             start, image = stack.pop()
+            images_open -= image
+            if not image and images_open:  # a "[...](" or "[...][x]" inside an open alt
+                _md_target(text, t.end(), dests, refs)
             if image:
                 end = t.end()
-                if m := _MD_DEST.match(text, end):
-                    dests.append(m[1])
-                elif (m := _MD_LABEL.match(text, end)) and m[1]:
-                    refs.append(m[1])
                 # ![alt] and ![alt][] use the alt text as the label. A label has no brackets
                 # and at most 999 characters, which also keeps nested alts from costing N^2.
-                elif t.start() - start <= 999 and _MD_LABEL.fullmatch(text, start - 1, end):
+                if (
+                    not _md_target(text, end, dests, refs)
+                    and t.start() - start <= 999
+                    and _MD_LABEL.fullmatch(text, start - 1, end)
+                ):
                     refs.append(text[start : t.start()])
     return dests, refs
 
@@ -435,7 +488,11 @@ class ExfilLinkValidator:
     def sanitize(self, text: str) -> str:
         images, links = self._external_urls(text)
         for u in sorted(set(images), key=len, reverse=True):
-            text = text.replace(u, "[removed-external-url]")
+            # A bare "//" has no host to remove, and replacing it would rewrite each
+            # "https://" in the answer. Left alone it is still a violation: OutputGuard's
+            # re-check then blocks the answer.
+            if len(u) > 2:
+                text = text.replace(u, "[removed-external-url]")
         if self.links_action == Action.REDACT:
             for u in sorted(set(links), key=len, reverse=True):
                 text = text.replace(u, "[removed-external-url]")
@@ -516,12 +573,21 @@ class _InTagEventHandler:
     # Only HTML whitespace (tab, LF, FF, CR, space) separates: "\xa0" or "\x0b" is part of a
     # name or unquoted value to a browser, so a quote after it does not open a quoted value.
     _ATTR_SRC = r"""([^\t\n\f\r />][^\t\n\f\r />=]*)(?:([\t\n\f\r ]*=)[\t\n\f\r ]*(?:"[^"]*"|'[^']*'|[^\t\n\f\r >]*))?"""
-    _TAG = re.compile(r"<[a-z][^\t\n\f\r />]*(?:[\t\n\f\r /]+|" + _ATTR_SRC + ")*", re.IGNORECASE)
+    # Comments and bogus comments ("<!x", "<?", "</ ") are consumed before tags, as the
+    # tokenizer does, so a fake tag's quote inside one cannot swallow the real tag after
+    # "-->". An unclosed comment runs to the end of the text, as in a browser. "<!--" is not
+    # a comment inside title/style/textarea/... or in markdown (unclosed or invalid inline
+    # comments render as text), so a second, comment-blind pass runs too: fail closed.
+    _COMMENT = r"<!--(?:-?>|[\s\S]*?--!?>|[\s\S]*)|<(?:![^>]*|\?[^>]*|/(?![a-z])[^>]*)>?|"
+    _BLIND = re.compile(r"<[a-z][^\t\n\f\r />]*(?:[\t\n\f\r /]+|" + _ATTR_SRC + ")*", re.IGNORECASE)
+    _TAG = re.compile(_COMMENT + _BLIND.pattern, re.IGNORECASE)
     _ATTR = re.compile(_ATTR_SRC)
     _HANDLER = re.compile(r"on[a-z]+", re.IGNORECASE)
 
     @classmethod
     def _spans(cls, tag: str) -> list[tuple[int, int]]:
+        if tag[1] in "!?/":
+            return []  # a comment: nothing in it is an element
         start = re.match(r"<[^\t\n\f\r />]*", tag).end()  # type: ignore[union-attr]
         return [
             (m.start(1), m.end(2))
@@ -530,16 +596,18 @@ class _InTagEventHandler:
         ]
 
     def search(self, text: str) -> bool:
-        return any(self._spans(m[0]) for m in self._TAG.finditer(text))
+        return any(self._spans(m[0]) for p in (self._TAG, self._BLIND) for m in p.finditer(text))
 
     def sub(self, repl: str, text: str) -> str:
         def clean(m: re.Match[str]) -> str:
-            tag = m[0]
-            for start, end in reversed(self._spans(tag)):
-                tag = tag[:start] + repl + tag[end:]
-            return tag
+            tag, cursor = m[0], 0
+            parts: list[str] = []
+            for start, end in self._spans(tag):  # one join: no copy of the tag per handler
+                parts += (tag[cursor:start], repl)
+                cursor = end
+            return "".join(parts) + tag[cursor:]
 
-        return self._TAG.sub(clean, text)
+        return self._BLIND.sub(clean, self._TAG.sub(clean, text))
 
 
 # (pattern, label, also check after decoding character references)

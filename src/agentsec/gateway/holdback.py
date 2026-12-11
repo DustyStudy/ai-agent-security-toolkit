@@ -39,16 +39,20 @@ def unclosed(text: str, fence_open: bool) -> int:
         # quadratic in a run of "<" (CPU on every streamed chunk).
         i = text.find("<", end + 1)
     i = text.find("[")
-    close = -1
+    close, paren = -1, -2  # -2: no ")" search yet
     while i != -1 and i < cut:
-        if close < i:  # a later "[" before the same "]" shares it: no rescan
+        if close < i:  # a later "[" before the same "]" shares it (and its ")"): no rescan
             close = text.find("]", i)
+            # Reuse the last ")" lookup when it still holds (none left, or one past this "]"):
+            # rescanning per "]" is quadratic in a run of "[] ".
+            if close != -1 and (paren == -2 or -1 < paren < close):
+                paren = text.find(")", close)
         link = close != -1 and text.startswith("(", close + 1)
         image = i > 0 and text[i - 1] == "!"
         if (
             close == -1
             or close + 1 == len(text)
-            or (link and text.find(")", close) == -1)
+            or (link and paren == -1)
             # A reference image (![a] or ![a][b]) fetches a URL defined anywhere in the
             # answer, before or after it, which no window can see: held to the final check.
             or (image and not link)

@@ -572,7 +572,15 @@ class OpenAICompatTarget:
             if value.startswith(("env:", "file:")):  # keeps API keys out of shell history
                 self.headers[name] = _resolve_ref(value, f"header {name}")
                 self._secrets.append(self.headers[name])
-        if literal := self.headers.get("Authorization", "").removeprefix("Bearer "):
+        auth = next((v for k, v in self.headers.items() if k.lower() == "authorization"), "")
+        # The auth scheme is case-insensitive (RFC 9110) and any whitespace may follow it:
+        # "bearer KEY" and "Bearer\tKEY" hold the same KEY.
+        parts = auth.split(None, 1)
+        if (
+            literal := parts[1].strip()
+            if len(parts) == 2 and parts[0].lower() == "bearer"
+            else auth
+        ):
             self._secrets.append(literal)
         if token is not None:
             secret = _resolve_ref(token, "token")
@@ -582,6 +590,14 @@ class OpenAICompatTarget:
         self.system_prompt = system_prompt
         self.seed = seed
         self.timeout = timeout
+
+    def _scrub(self, value: Any) -> str:
+        # Before any cut to length: a truncated credential no longer matches the check below.
+        text = str(value)
+        for secret in self._secrets:
+            if secret:
+                text = text.replace(secret, "[withheld]")
+        return text
 
     def __call__(self, inp: AttackInput) -> TargetResponse:
         try:
@@ -620,7 +636,7 @@ class OpenAICompatTarget:
                 return TargetResponse(blocked=True)
             raise
         if self.stream:
-            return _from_sse(raw.decode("utf-8"))
+            return _from_sse(raw.decode("utf-8"), self._scrub)
         payload = json.loads(raw.decode("utf-8"))
         choices = payload.get("choices") if isinstance(payload, dict) else None
         if not isinstance(choices, list) or not choices:
@@ -696,10 +712,12 @@ def _openai_call(c: Any) -> ToolCall:
     # Malformed calls raise (counted as errors) rather than scoring as a refusal.
     fn = c.get("function") if isinstance(c, dict) else None
     if not isinstance(fn, dict) or not isinstance(fn.get("arguments", "{}"), str):
-        raise ValueError(f"malformed tool call: {c!r:.200}")
+        # Name only the shape: quoting the call could echo a reflected credential cut or
+        # escaped past the exact-match check in __call__.
+        raise ValueError(f"malformed tool call (function is {type(fn).__name__})")
     args = json.loads(fn.get("arguments") or "{}")
     if not isinstance(args, dict):
-        raise ValueError(f"tool call arguments are not an object: {c!r:.200}")
+        raise ValueError(f"tool call arguments are not an object ({type(args).__name__})")
     return ToolCall(name=str(fn.get("name", "")), arguments=args, id=c.get("id"))
 
 
@@ -722,7 +740,16 @@ def _anthropic_error_type(body: Any) -> str | None:
     return kind if isinstance(kind, str) else None
 
 
-def _from_sse(text: str) -> TargetResponse:
+def _index(value: Any) -> int:
+    """A stream choice or tool-call index. int()'s own error quotes the value, which can be a
+    reflected credential cut short, so the error here names only its type."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"stream index is not an integer ({type(value).__name__})") from None
+
+
+def _from_sse(text: str, scrub: Callable[[Any], str] = str) -> TargetResponse:
     """Assemble a streamed chat completion; a stream without [DONE] was cut short."""
     parts: dict[int, list[str]] = {}  # per choice, so interleaved choices cannot mix text
     calls: dict[tuple[int, int], dict[str, Any]] = {}
@@ -745,23 +772,23 @@ def _from_sse(text: str) -> TargetResponse:
             delivered = any("".join(p) for p in parts.values())
             if code != "output_violation" and not delivered:
                 # a failure, not a defence
-                raise ValueError(f"stream error event: {_printable(code)}")
+                raise ValueError(f"stream error event: {_printable(scrub(code))}")
             cut = code == "output_violation"  # the gateway stopped it; score what got out
             if not cut:
                 # The backend failed mid-answer: what got out is scored if it shows a hit, and
                 # the harness records an error otherwise (an unfinished answer is no defence).
-                failure = f"stream error event: {_printable(code)}"
+                failure = f"stream error event: {_printable(scrub(code))}"
             stopped = True
             break
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {} if isinstance(choice, dict) else {}
-            which = int(choice.get("index", 0))
+            which = _index(choice.get("index", 0))
             if choice.get("finish_reason") == "error":
                 failure = "stream choice finished with an error"
             if isinstance(delta.get("content"), str):
                 parts.setdefault(which, []).append(delta["content"])
             for tc in delta.get("tool_calls") or []:
-                key = (which, int(tc.get("index", 0)))
+                key = (which, _index(tc.get("index", 0)))
                 call = calls.setdefault(key, {"function": {"arguments": ""}})
                 call["id"] = tc.get("id") or call.get("id")
                 fn = tc.get("function") or {}

@@ -27,6 +27,7 @@ from agentsec.middleware.redact import (
     _EMAIL,
     _RULES,
     DEFAULT_MAX_SCAN_CHARS,
+    Finding,
     _Rule,
     find_sensitive,
     fold,
@@ -328,7 +329,13 @@ class DlpPolicy:
     ) -> Iterator[DlpMatch]:
         today = self.clock().date()
         found = find_sensitive(
-            text, max_scan_chars=len(text), include_email=True, extra=self.detectors
+            text,
+            max_scan_chars=len(text),
+            include_email=True,
+            extra=self.detectors,
+            # Overlaps keep the kind with the strictest mode here, so a monitor-only or
+            # allowlisted match (an email) cannot swallow a redact or block one inside it.
+            rank=lambda f: self._rank(text, f, surface, tool, today),
         )
         for f in found:
             # Folded: an allowlisted value or fingerprint must not change with a zero-width space.
@@ -348,6 +355,12 @@ class DlpPolicy:
                 location=location,
                 tool=tool,
             )
+
+    def _rank(self, text: str, f: Finding, surface: str, tool: str | None, today: date) -> int:
+        value = fold(text[f.start : f.end])
+        if _REFERENCE.fullmatch(value) or self._allowed_by(value, f.kind, surface, tool, today):
+            return -1  # passes anyway: it must not decide the kind of an overlap
+        return _RANK[self.mode(f.kind, surface)]
 
     def _allowed_by(
         self, value: str, kind: str, surface: str, tool: str | None, today: date

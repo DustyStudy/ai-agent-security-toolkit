@@ -400,6 +400,10 @@ _EMAIL = _Rule(
 )
 
 
+def _secret_first(f: Finding) -> int:
+    return f.category != "pii"
+
+
 def find_sensitive(
     text: str,
     *,
@@ -407,9 +411,12 @@ def find_sensitive(
     max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
     include_email: bool = False,
     extra: tuple[_Rule, ...] = (),
+    rank: Callable[[Finding], int] | None = None,
 ) -> list[Finding]:
     """Return non-overlapping findings, ordered by position. ``extra``: more rules (DLP's
-    custom detectors), run after the built-in ones.
+    custom detectors), run after the built-in ones. Overlapping findings merge into one span
+    that keeps the kind ``rank`` scores highest (default: a secret beats PII), so a stricter
+    match is never hidden inside a laxer, longer one.
 
     Only the first ``max_scan_chars`` characters are scanned; pass ``max_scan_chars=len(text)``
     (or ``math.inf``) to scan all of it regardless of size.
@@ -434,14 +441,16 @@ def find_sensitive(
             found.append(Finding(rule.kind, start, end, rule.category))
             pos = max(m.end(), m.start() + 1)
     found.sort(key=lambda f: (f.start, -(f.end - f.start)))
+    if rank is None:
+        rank = _secret_first
     merged: list[Finding] = []
     for f in found:
         if merged and f.start < merged[-1].end:
             previous = merged[-1]
-            # A secret inside an overlapping PII match (the password in
-            # "scheme://user:pw@host" also reads as an email) keeps its stricter kind.
+            # The stricter kind wins: the password in "scheme://user:pw@host", or the SSN in
+            # "123-45-6789@corp.io", also reads as part of a (monitor-only) email.
             kind, category = previous.kind, previous.category
-            if category == "pii" and f.category != "pii":
+            if rank(f) > rank(previous):
                 kind, category = f.kind, f.category
             merged[-1] = Finding(kind, previous.start, max(f.end, previous.end), category)
             continue

@@ -359,3 +359,22 @@ def test_a_literal_backslash_in_a_value_does_not_split_it(text):
     sink = MemorySink()
     AuditLogger(sink).log("tool_result", result=text)
     assert "w0rdXyz9" not in json.dumps(sink.records)
+
+
+@pytest.mark.parametrize(
+    ("obj", "tail"),
+    [
+        # PHP's json_encode writes every "/" as "\/".
+        ({"dsn": "redis://:Sup3rS3cret@10.0.0.5:6379/0"}, "Sup3rS3cret"),
+        ({"dsn": "postgres://admin:S3cr3tP4ss@db:5432/app"}, "S3cr3tP4ss"),
+        ("use token Bearer ya29.a0AfH6SMB/x9Qw+kTail0Zp", "kTail0Zp"),
+        ("Authorization: Bearer abc/def+ghi/jklSecretTail", "jklSecretTail"),
+        ({"note": "line\fBearer abc/def+ghi/jklSecretTail\b"}, "jklSecretTail"),
+    ],
+)
+@pytest.mark.parametrize("as_key", [False, True])
+def test_slash_escaped_json_is_decoded_before_redaction(obj, tail, as_key):
+    text = json.dumps(obj).replace("/", "\\/")
+    sink = MemorySink()
+    AuditLogger(sink).log("tool_result", result={text: 1} if as_key else text)
+    assert tail not in json.dumps(sink.records)

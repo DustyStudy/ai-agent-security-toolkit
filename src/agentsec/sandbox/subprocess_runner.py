@@ -11,6 +11,7 @@ Firecracker / seccomp boundary and treat this as an additional layer inside it.
 from __future__ import annotations
 
 import asyncio
+import mmap
 import os
 import re
 import shlex
@@ -114,6 +115,25 @@ def _runnable(path: str) -> str | None:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     return None
+
+
+_CYGWIN_RUNTIME = re.compile(rb"(?i)cygwin1\.dll|msys-[12]\.0\.dll")
+
+
+def _uses_cygwin_runtime(path: str) -> bool:
+    """True if the binary names the Cygwin or MSYS runtime DLL (in its import table)."""
+    # shortcut: a byte search, not a PE import parse; a native binary that merely contains the
+    # name is refused too (fails closed). Parse the imports if that ever bites.
+    with open(path, "rb") as f:
+        if os.fstat(f.fileno()).st_size == 0:
+            return False
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _CYGWIN_RUNTIME.search(data) is not None
+
+
+# What the Cygwin/MSYS runtime re-parses: globs and braces expand (`*` to a planted `--x`),
+# quotes are stripped (`'-n'`), a leading `@` reads a response file and `~` becomes the home directory.
+_WINDOWS_REPARSED = re.compile(r"""[*?\[{'"]|^[@~]""")
 
 
 # Helpers _no_network_prefix runs before the command; the constructor refuses any in cwd_roots.
@@ -350,6 +370,15 @@ class SafeCommandRunner:
                     f"executable {rule.executable!r} for {alias!r} resolves to a batch file "
                     f"({path}); batch files run through cmd.exe and cannot be argument-safe"
                 )
+            if os.name == "nt" and _uses_cygwin_runtime(path):
+                # The Cygwin/MSYS runtime re-parses its command line after our checks: `*` and
+                # `{-n,x}` expand to options, `'-n'` loses its quotes, `@file` inserts a file's
+                # contents. MSYS=noglob stops only the first two.
+                raise ValueError(
+                    f"executable {rule.executable!r} for {alias!r} resolves to a Cygwin/MSYS "
+                    f"program ({path}), which expands wildcards, quotes and @file arguments "
+                    "itself and cannot be argument-safe"
+                )
             if path_within_roots(path, cwd_roots)[0]:
                 # The agent can write there, so it could replace the binary it is allowed to run.
                 raise ValueError(
@@ -479,6 +508,20 @@ class SafeCommandRunner:
             if rule.arg_pattern is not None and not re.fullmatch(rule.arg_pattern, a):
                 raise CommandDenied(f"argument {a!r} does not match allowed pattern")
         check_options(args, rule)
+        # A native launcher or shim (Git's bin\bash.exe, scoop and chocolatey shims) can pass its
+        # raw command line to a Cygwin/MSYS program the constructor never sees, which re-parses
+        # the arguments checked above. The operator's own exact_args are trusted.
+        if (
+            os.name == "nt"
+            and rule.exact_args is None
+            and (rule.allowed_options is not None or rule.deny_args or rule.arg_pattern is not None)
+        ):
+            for a in args:
+                if _WINDOWS_REPARSED.search(a):
+                    raise CommandDenied(
+                        f"argument {a!r} has a wildcard, brace, quote or leading @/~ that a "
+                        "Cygwin/MSYS program would re-parse after this check"
+                    )
 
         if rule.cwd is not None or rule.exact_args is not None:
             # An exact command is only as fixed as the directory its relative arguments and

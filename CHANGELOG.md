@@ -46,6 +46,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway policy bundles: `policy_rev` covers every signed file, not only `manifest.yaml`. A bundle re-signed at the same revision with different policy files is no longer treated as the bundle already in force: the state-file rollback check refuses it and hot reload audits it as `gateway_bundle_rejected`. Bump the revision when re-signing. A state file in the old format is still accepted and rewritten on start.
 - LiteLLM plugin: a chat stream whose tool name (or a different id) arrives in a later chunk for the same tool call is blocked, since some clients (Vercel AI SDK) run the first piece as a separate tool.
 - `agentsec scan-config`: an agent directory that is a symlink is no longer skipped when a `.github` or `.vscode` link to the same target was walked first.
+- Model-link exfil check: a bare `www.<host>:` autolink (GFM links it as `http://www.<host>`) is checked instead of being skipped as a URL scheme.
+- Redaction and DLP: camelCase credential keys (`adminPassword`, `appSecret`, `apiToken`, `sessionToken`, `idToken`) are redacted like snake_case ones. Paging cursors (`nextToken`, `pageToken`, `ContinuationToken`), `true`/`false`/`null` values and JSON numbers after token or secret keys are not treated as secrets. Known limit: a token sent as a raw JSON number (`{"token": 123456}`) is no longer redacted; password keys still redact numbers.
+- Redaction and DLP: `url_credentials` redacts the whole password of a URL whose password contains `@` (and quotes), not only the part before the first `@`.
 
 ## [0.19.0] - 2026-12-10
 

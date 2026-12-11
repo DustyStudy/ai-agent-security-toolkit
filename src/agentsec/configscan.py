@@ -399,8 +399,10 @@ def _scan_file(
     # Files are fingerprinted as bytes: two invalid UTF-8 sequences decode to the same
     # replacement. A script is pinned on its exact bytes, because to sh and the shebang loader
     # a CR is part of the last word on a line. Only text a model reads has its newlines
-    # normalised, so its pin made on Linux matches a Windows checkout.
-    whole = _sha256(raw if kind == "file" else raw.replace(b"\r\n", b"\n"))
+    # normalised, so its pin made on Linux matches a Windows checkout; so is opencode.jsonc,
+    # whose parser reads a CR as whitespace.
+    exact = kind == "file" and path.name.casefold() != "opencode.jsonc"
+    whole = _sha256(raw if exact else raw.replace(b"\r\n", b"\n"))
     try:
         decoded: str | None = raw.decode("utf-8-sig").replace("\r\n", "\n")
     except UnicodeDecodeError:

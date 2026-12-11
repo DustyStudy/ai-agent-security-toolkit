@@ -1141,6 +1141,19 @@ def _tool_def(tool: Any) -> tuple[str, Mapping[str, Any] | None]:
     return str(d.get("name")), d
 
 
+_GATEWAY_MCP_PATH = re.compile(r"^https?://.+/mcp/[^/]+$")
+
+
+def _names_mcp_gateway(tool: Any) -> bool:
+    """An ``mcp`` tool LiteLLM routes to its own MCP gateway (as
+    ``litellm.responses.mcp.tool_precheck.may_name_litellm_mcp_gateway``): LiteLLM then runs
+    the model's calls to the proxy's MCP servers itself, where no guardrail authorizes them."""
+    url = tool.get("server_url") if isinstance(tool, dict) and tool.get("type") == "mcp" else None
+    return isinstance(url, str) and (
+        url.startswith("litellm_proxy") or _GATEWAY_MCP_PATH.match(url) is not None
+    )
+
+
 def _scannable(tool: Any) -> dict[str, Any]:
     name, d = _tool_def(tool)
     d = d if d is not None else tool if isinstance(tool, dict) else {}
@@ -2054,6 +2067,8 @@ class Checker:
         if _carries_tools(data.get("input")) or _carries_tools(data.get("messages")):
             # Responses `additional_tools` / `tool_search_output` items load tools of their own.
             self._block(c, "tool_definition", "input items that carry tools are not supported")
+        if any(_names_mcp_gateway(t) for t in tools):  # whatever the policy says
+            self._block(c, "tool_definition", "LiteLLM's MCP gateway is not supported")
         native = [t for t in tools if _tool_def(t)[1] is None]
         refused = [_tool_def(t)[0] for t in native if not allowed(_tool_def(t)[0])]
         # Gemini's mapper and the /v1/messages adapter declare a function by a native tool's

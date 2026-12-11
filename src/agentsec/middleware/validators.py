@@ -6,6 +6,7 @@ that markdown rendering opens up for LLM01/LLM02.)
 
 from __future__ import annotations
 
+import binascii
 import bisect
 import hashlib
 import html
@@ -17,7 +18,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 import jsonschema
 
@@ -502,6 +503,36 @@ def css_decoded(text: str) -> str:
     return _css_unescape(html.unescape(text))
 
 
+# A data: URL in a data: URL is read this many levels deep; deeper ones fail closed.
+_DATA_URL_DEPTH = 2
+_DATA_URL = re.compile(r"data:([^,]*),", re.IGNORECASE)
+_DATA_BASE64 = re.compile(r";[ ]*base64\Z", re.IGNORECASE)
+_BASE64_WS = re.compile(rb"[\t\n\f\r ]")
+
+
+def _data_url_texts(url: str) -> list[str] | None:
+    """The text a data: URL holds, read in every encoding that can hide ASCII from a UTF-8
+    reading (its charset or a BOM picks the one a browser uses); None if ``url`` is not a
+    data: URL. Decoded as the WHATWG data: URL processor does: the fragment dropped, the body
+    percent-decoded, then forgiving-base64-decoded if the type ends in ";base64". Raises
+    ValueError for a base64 body that does not decode."""
+    url = re.sub(r"[\t\n\r]", "", url.strip(_URL_TRIM)).partition("#")[0]
+    if not (m := _DATA_URL.match(url)):
+        return None
+    body = unquote_to_bytes(url[m.end() :])
+    if _DATA_BASE64.search(m[1].rstrip(_ASCII_WS)):
+        body = _BASE64_WS.sub(b"", body)
+        if len(body) % 4 == 0:
+            body = body.removesuffix(b"=").removesuffix(b"=")
+        if len(body) % 4 == 1 or not re.fullmatch(rb"[A-Za-z0-9+/]*", body):
+            raise ValueError("invalid base64")
+        body = binascii.a2b_base64(body + b"=" * (-len(body) % 4))
+    # ASCII in UTF-16 always has a zero byte; ISO-2022-JP needs ESC to leave ASCII.
+    encodings = ["utf-8"] + ["utf-16-le", "utf-16-be"] * (b"\0" in body)
+    encodings += ["iso2022_jp"] * (b"\x1b" in body)
+    return list(dict.fromkeys(body.decode(e, "replace") for e in encodings))
+
+
 def _css_unescape(text: str) -> str:
     """CSS escapes decoded, except that one which gives a quote, parenthesis, backslash or
     space stays escaped: in CSS it is a plain character, so it must not end a string or
@@ -709,19 +740,37 @@ class ExfilLinkValidator:
         return bool(_NO_HOST.fullmatch(url)) and cls._fetch_host(url)[1] is None
 
     @staticmethod
-    def _fetch_hosts(url: str) -> list[tuple[bool, str | None]]:
+    def _fetch_hosts(url: str, depth: int = 0) -> list[tuple[bool, str | None]]:
         """_fetch_host of ``url`` as written and with character references decoded.
 
         Attribute values and markdown destinations are decoded once; a <style> element's
         text, autolinks and bare URLs are not, so "https://ok.com&num;@evil" goes to evil
         there. Both readings are checked, which fails closed.
 
+        A data: URL is decoded and the URLs it fetches are read instead: as a stylesheet
+        ("data:text/css,@import url(https%3A//evil)") it imports them with no click. One that
+        cannot be decoded, or nested past _DATA_URL_DEPTH, reads as an unreadable host.
+
         A host ending in "&" is dropped: it is what the raw reading of "https://ok.com&#47;x"
         gives when "#" cuts it. No public TLD and no IP literal ends in "&", so it reaches no
         server, and the decoded reading of the same URL is still checked. A host with "&"
         anywhere else ("ok.com&sol;.evil.example") can be a subdomain and is kept."""
-        fetch = ExfilLinkValidator._fetch_host
-        readings = dict.fromkeys((fetch(url), fetch(html.unescape(url))))
+        readings: dict[tuple[bool, str | None], None] = {}
+        for u in dict.fromkeys((url, html.unescape(url))):
+            try:
+                texts = _data_url_texts(u)
+            except ValueError:  # base64 a browser cannot decode: fail closed
+                texts = []
+            if texts is None:
+                readings[ExfilLinkValidator._fetch_host(u)] = None
+            elif not texts or depth >= _DATA_URL_DEPTH:
+                readings[(True, None)] = None  # unreadable: an http(s) URL with no host
+            else:
+                # A data: stylesheet's @import and url() are fetched with no click.
+                for inner in dict.fromkeys(i for t in texts for i in _fetched_urls(t)):
+                    readings.update(
+                        dict.fromkeys(ExfilLinkValidator._fetch_hosts(inner, depth + 1))
+                    )
         return [r for r in readings if not (r[1] or "").endswith("&")]
 
     def _bad_hosts(self, url: str) -> list[str | None]:
@@ -758,7 +807,8 @@ class ExfilLinkValidator:
             url = "http://" + url
         m = re.match(r"(?i)(https?):/*", url)
         if not m:
-            # relative/data/javascript URLs are handled by DangerousContentValidator
+            # relative URLs fetch nothing new; _fetch_hosts reads data: URLs, and
+            # DangerousContentValidator javascript: ones
             return False, None
         try:
             return True, urlsplit(f"{m.group(1)}://{url[m.end() :]}").hostname

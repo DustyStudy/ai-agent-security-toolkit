@@ -462,8 +462,9 @@ def _scan_file(
 
 def _reads_through(context: tuple[str, ...], parts: tuple[str, ...]) -> bool:
     """Would an agent read settings through this directory: an agent directory, one under it,
-    ``.vscode`` or ``.github/hooks``."""
-    return _classify((*context, *parts, "settings.json")) is not None
+    ``.vscode``, ``.github/hooks`` or ``.github`` (whose ``hooks`` it reads)."""
+    path = (*context, *parts)
+    return any(_classify((*path, *probe)) for probe in (("settings.json",), ("hooks", "x.json")))
 
 
 def _item_path(path: Path, root: Path) -> str:

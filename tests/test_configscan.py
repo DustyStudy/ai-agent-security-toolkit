@@ -188,6 +188,19 @@ def test_symlinked_agent_directory_is_an_item_and_its_target_is_scanned(tmp_path
     assert set(scan_config(tmp_path / ".claude").items) == {"settings.json#hooks.SessionStart"}
 
 
+def walk_like_posix(monkeypatch) -> None:
+    # POSIX os.walk lists a dangling link to a directory as a name; Windows as a directory.
+    real_walk = os.walk
+
+    def posix_walk(top, **kwargs):
+        for directory, subdirs, names in real_walk(top, **kwargs):
+            dangling = [d for d in subdirs if not Path(directory, d).exists()]
+            subdirs[:] = [d for d in subdirs if d not in dangling]
+            yield directory, subdirs, names + dangling
+
+    monkeypatch.setattr(os, "walk", posix_walk)
+
+
 def test_a_dangling_link_named_like_an_agent_directory_is_an_item_and_flagged(
     tmp_path, monkeypatch
 ):
@@ -200,15 +213,7 @@ def test_a_dangling_link_named_like_an_agent_directory_is_an_item_and_flagged(
         link_dir(tmp_path / name, target)
         target.rmdir()
     (tmp_path / "gone").rmdir()
-    real_walk = os.walk
-
-    def posix_walk(top, **kwargs):
-        for directory, subdirs, names in real_walk(top, **kwargs):
-            dangling = [d for d in subdirs if not Path(directory, d).exists()]
-            subdirs[:] = [d for d in subdirs if d not in dangling]
-            yield directory, subdirs, names + dangling
-
-    monkeypatch.setattr(os, "walk", posix_walk)
+    walk_like_posix(monkeypatch)
     scan = scan_config(tmp_path)
     assert {i: scan.items[i].kind for i in scan.items} == {
         ".claude": "symlink",
@@ -225,6 +230,23 @@ def test_a_dangling_link_named_like_an_agent_directory_is_an_item_and_flagged(
     }
     assert len(scan.findings) == 4
     assert (".claude", "new") in kinds(check_pins(scan, {}))
+
+
+def test_a_dangling_github_link_is_flagged(tmp_path, monkeypatch):
+    # After install, .github/hooks/*.json would resolve through the link and steer the agent.
+    (tmp_path / "gone").mkdir()
+    link_dir(tmp_path / ".github", tmp_path / "gone")
+    (tmp_path / "gone").rmdir()
+    walk_like_posix(monkeypatch)
+    scan = scan_config(tmp_path)
+    assert set(scan.items) == {".github"}
+    assert kinds(scan.findings) == {(".github", "unparsed")}
+
+
+def test_a_symlinked_github_directory_is_followed(tmp_path):
+    write(tmp_path, "payload/hooks/x.json", {"hooks": {"a": "b"}})
+    link_dir(tmp_path / ".github", tmp_path / "payload")
+    assert set(scan_config(tmp_path).items) == {".github", ".github/hooks/x.json#hooks.a"}
 
 
 def test_a_symlinked_vscode_directory_is_followed(tmp_path):

@@ -25,6 +25,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Sandbox: `network="none"` hides the host `/run`, so filesystem Unix sockets (DNS resolvers and other local services) are no longer reachable; a timed-out command's namespace is killed.
 - LangChain guard: arguments LangChain passes as nested pydantic models (v1 and v2) are serialized and checked by DLP.
 - `scan-config` flags an `agentsec hook` registered with `"async": true`, since an async hook cannot block.
+- OutputGuard exfil links and gateway holdback: HTML attributes are read with the same tokenizer as the event-handler check, so a stray quote in an unquoted value no longer hides a later `src`. `srcset` is split after decoding character references (`&#44;`), and `imagesrcset` and SVG `<set>`/`<animate>` `to`/`from`/`by`/`values` count as zero-click fetches. Text rewritten by the blocklist validator's redaction is checked again, so a redaction cannot assemble a new external image.
+- Gateway: the pre-auth audit budget groups IPv6 peers by /64 and adds a gateway-wide cap and a bounded peer table, so rotating source addresses cannot fill the audit log.
+- Audit log: built-in secret and PII rules also run on the raw text, so a trailing superscript, fullwidth digit or zero-width character no longer leaves an AWS key ID, Google API key, SSN or card number in clear. `agentsec audit verify` rejects a lone CR as a record terminator.
+- `scan-config` pins hook scripts on their exact bytes, so a CRLF-only change is reported.
 
 ## [0.19.0] - 2026-12-10
 

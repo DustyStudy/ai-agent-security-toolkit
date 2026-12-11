@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # Same rationale as agentsec.middleware.injection.DEFAULT_MAX_SCAN_CHARS: this runs over
 # attacker-influenceable text of unbounded size (audit log fields, tool output, tool-call
@@ -41,7 +41,17 @@ def fold(text: str) -> str:
     return text if text.isascii() else "".join(map(_fold_char, text))
 
 
-def _folded(text: str) -> tuple[str, list[int] | None]:
+def _strip_char(ch: str) -> str:
+    """Invisible characters dropped and fullwidth forms folded; superscripts, circled digits
+    and the like kept as written, so one can still end a value under ASCII rules."""
+    if unicodedata.category(ch) == "Cf" or ch in _INVISIBLE_NON_CF:
+        return ""
+    return _fold_char(ch) if unicodedata.decomposition(ch).startswith("<wide>") else ch
+
+
+def _folded(
+    text: str, fold_char: Callable[[str], str] = _fold_char
+) -> tuple[str, list[int] | None]:
     """``fold(text)`` plus, for each folded character, the index it came from in ``text``.
 
     A zero-width space or a fullwidth letter inside a key ("AKIA\u200b...") hides it from every
@@ -52,7 +62,7 @@ def _folded(text: str) -> tuple[str, list[int] | None]:
     out: list[str] = []
     origin: list[int] = []
     for i, ch in enumerate(text):
-        folded = _fold_char(ch)
+        folded = fold_char(ch)
         out.append(folded)
         origin += [i] * len(folded)
     return "".join(out), origin
@@ -399,6 +409,13 @@ _EMAIL = _Rule(
     ),
 )
 
+# _RULES for the unfolded text, with ASCII-only \b, \w and \d: a trailing superscript or
+# fullwidth digit is a word character to a Unicode \b, so it would hide the value's end there too.
+_RAW_RULES = tuple(
+    replace(r, pattern=re.compile(r.pattern.pattern, r.pattern.flags & ~re.UNICODE | re.ASCII))
+    for r in _RULES
+)
+
 
 def _secret_first(f: Finding) -> int:
     return f.category != "pii"
@@ -414,10 +431,16 @@ def find_sensitive(
     rank: Callable[[Finding], int] | None = None,
     skip: Callable[[Finding], bool] | None = None,
     builtin: bool = True,
+    raw: bool = False,
 ) -> list[Finding]:
     """Return non-overlapping findings, ordered by position. ``extra``: more rules (DLP's
     custom detectors), run after the built-in ones; ``builtin=False`` skips the built-in
-    secret and PII rules (not email). Overlapping findings merge into one span
+    secret and PII rules (not email). ``raw``: also run the built-in rules, with ASCII word
+    boundaries, on the unfolded text (folding a trailing superscript into a digit, or dropping
+    a zero-width space before a letter, breaks a value's end guard) and on the text with only
+    invisible characters dropped and fullwidth forms folded (a soft hyphen inside a value and a
+    footnote mark after it). Still missed: a trick inside a value plus a fullwidth or
+    zero-width-joined character after it, or a superscript both inside and after. Overlapping findings merge into one span
     that keeps the kind ``rank`` scores highest (default: a secret beats PII), so a stricter
     match is never hidden inside a laxer, longer one. ``skip`` drops a finding before the
     merge, so it cannot take a real finding that overlaps it down with it.
@@ -433,23 +456,28 @@ def find_sensitive(
         *((_EMAIL,) if include_email and include_pii else ()),
         *extra,
     )
-    for rule in rules:
-        if rule.category == "pii" and not include_pii:
-            continue
-        pos = 0
-        while (m := rule.pattern.search(scanned, pos)) is not None:
-            if rule.check and not rule.check(m.group(rule.group)):
-                # Retry from the next start, not past the rejected span: "ref 12 <card>" would
-                # otherwise hide the card inside a longer candidate that fails the check.
-                pos = m.start() + 1
+    passes = [(scanned, origin, rules)]
+    if raw and builtin and origin is not None:  # ASCII text folds to itself
+        passes.append((prefix, None, _RAW_RULES))
+        passes.append((*_folded(prefix, _strip_char), _RAW_RULES))
+    for scanned, origin, rules in passes:
+        for rule in rules:
+            if rule.category == "pii" and not include_pii:
                 continue
-            start, end = m.start(rule.group), m.end(rule.group)
-            if origin is not None:  # back to positions in the caller's text
-                start, end = origin[start], origin[end - 1] + 1
-            f = Finding(rule.kind, start, end, rule.category)
-            if skip is None or not skip(f):
-                found.append(f)
-            pos = max(m.end(), m.start() + 1)
+            pos = 0
+            while (m := rule.pattern.search(scanned, pos)) is not None:
+                if rule.check and not rule.check(m.group(rule.group)):
+                    # Retry from the next start, not past the rejected span: "ref 12 <card>"
+                    # would otherwise hide the card inside a longer candidate that fails.
+                    pos = m.start() + 1
+                    continue
+                start, end = m.start(rule.group), m.end(rule.group)
+                if origin is not None:  # back to positions in the caller's text
+                    start, end = origin[start], origin[end - 1] + 1
+                f = Finding(rule.kind, start, end, rule.category)
+                if skip is None or not skip(f):
+                    found.append(f)
+                pos = max(m.end(), m.start() + 1)
     found.sort(key=lambda f: (f.start, -(f.end - f.start)))
     if rank is None:
         rank = _secret_first
@@ -469,15 +497,19 @@ def find_sensitive(
 
 
 def redact_text(
-    text: str, *, include_pii: bool = True, max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS
+    text: str,
+    *,
+    include_pii: bool = True,
+    max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
+    raw: bool = False,
 ) -> tuple[str, list[Finding]]:
-    """Replace sensitive spans with ``[REDACTED:<kind>]``.
+    """Replace sensitive spans with ``[REDACTED:<kind>]``. ``raw``: see :func:`find_sensitive`.
 
     Oversized fields are withheld whole because a credential can cross the scan boundary.
     """
     if len(text) > max_scan_chars:
         return "[REDACTED:scan_limit]", [Finding("scan_limit", 0, len(text), "unscanned")]
-    findings = find_sensitive(text, include_pii=include_pii, max_scan_chars=max_scan_chars)
+    findings = find_sensitive(text, include_pii=include_pii, max_scan_chars=max_scan_chars, raw=raw)
     if not findings:
         return text, []
     out: list[str] = []

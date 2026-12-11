@@ -69,19 +69,19 @@ def unclosed(text: str, fence_open: bool) -> int:
     return cut
 
 
+# A tag as the HTML tokenizer reads it: a quote opens a value only right after "=" (elsewhere
+# it is part of a name or unquoted value), and an unclosed one runs to the end of the text.
+# The match stops only at the ">" that ends the tag, or at the end of the text.
+_TAG_OPEN = re.compile(
+    r"""<[^\t\n\f\r />]*(?:[\t\n\f\r /]+|[^\t\n\f\r />][^\t\n\f\r />=]*"""
+    r"""(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"[^"]*"?|'[^']*'?|[^\t\n\f\r >]*))?)*"""
+)
+
+
 def _tag_end(text: str, start: int) -> int:
     """The ``>`` that ends the tag opened at ``start``, skipping quoted attribute values."""
-    quote = ""
-    for j in range(start + 1, len(text)):
-        ch = text[j]
-        if quote:
-            if ch == quote:
-                quote = ""
-        elif ch in "\"'":
-            quote = ch
-        elif ch == ">":
-            return j
-    return -1
+    end = _TAG_OPEN.match(text, start).end()  # type: ignore[union-attr]
+    return end if end < len(text) else -1
 
 
 def _behind(text: str, hold: int) -> int:

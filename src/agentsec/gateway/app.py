@@ -113,6 +113,10 @@ MAX_CONCURRENT_UPSTREAM = 32
 # Audit records one peer can cause before it is authenticated: a burst, then a slow refill.
 PREAUTH_AUDIT_BURST = 10
 PREAUTH_AUDIT_PER_MIN = 6
+# The same across all peers, since a routed prefix (a /48 is 65,536 /64s) gives one attacker many.
+PREAUTH_AUDIT_TOTAL_BURST = 100
+PREAUTH_AUDIT_TOTAL_PER_MIN = 60
+PREAUTH_AUDIT_MAX_PEERS = 10_000  # peers tracked; past this, new peers share one bucket
 _TOKEN_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "agentsec_token_id", default=None
 )
@@ -575,16 +579,29 @@ class _AuditBudget:
     """Per-peer token bucket for audit records written before authentication.
 
     Without it a peer looping bad tokens fills the audit volume, and a full volume fails every
-    user's request closed. Suppressed records are counted in a log line instead.
+    user's request closed. Suppressed records are counted in a log line instead. A gateway-wide
+    bucket caps the total, since one attacker can hold many /64s.
     """
 
-    def __init__(self, burst: int, per_min: float, clock: Callable[[], float]) -> None:
+    def __init__(
+        self,
+        burst: int,
+        per_min: float,
+        clock: Callable[[], float],
+        total_burst: int = PREAUTH_AUDIT_TOTAL_BURST,
+        total_per_min: float = PREAUTH_AUDIT_TOTAL_PER_MIN,
+        max_peers: int = PREAUTH_AUDIT_MAX_PEERS,
+    ) -> None:
         self._burst, self._rate, self._clock = burst, per_min / 60, clock
         self._peers: dict[str, list[float]] = {}  # peer -> [tokens, last refill, suppressed]
+        self._total = [float(total_burst), clock()]  # all peers together: [tokens, last refill]
+        self._total_burst, self._total_rate = total_burst, total_per_min / 60
+        self._max_peers = max_peers
         self._lock = threading.Lock()
         self._swept = clock()
 
     def allow(self, peer: str) -> bool:
+        peer = _budget_key(peer)
         with self._lock:
             now = self._clock()
             if now - self._swept >= 60:
@@ -593,13 +610,19 @@ class _AuditBudget:
                 full = self._burst / self._rate
                 for idle in [p for p, b in self._peers.items() if now - b[1] >= full]:
                     self._summary(idle, self._peers.pop(idle))
+            if peer not in self._peers and len(self._peers) >= self._max_peers:
+                peer = "(other peers)"  # bounds memory when peers rotate faster than the sweep
             bucket = self._peers.setdefault(peer, [self._burst, now, 0])
             bucket[0] = min(self._burst, bucket[0] + (now - bucket[1]) * self._rate)
             bucket[1] = now
-            if bucket[0] < 1:
+            total = self._total
+            total[0] = min(self._total_burst, total[0] + (now - total[1]) * self._total_rate)
+            total[1] = now
+            if bucket[0] < 1 or total[0] < 1:
                 bucket[2] += 1
                 return False
             bucket[0] -= 1
+            total[0] -= 1
             self._summary(peer, bucket)
             return True
 
@@ -608,6 +631,19 @@ class _AuditBudget:
         if bucket[2]:
             _LOG.warning("suppressed %d pre-auth audit records from peer %r", int(bucket[2]), peer)
             bucket[2] = 0
+
+
+def _budget_key(peer: str) -> str:
+    """An IPv6 peer's /64, since one host usually owns the whole /64 and can rotate within it."""
+    try:
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped:
+            return str(addr.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    return peer
 
 
 def _client_allowed(

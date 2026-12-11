@@ -12,7 +12,7 @@ import html
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
@@ -267,14 +267,17 @@ _MD_REF_DEF = re.compile(
     r"[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<?([^\x00-\x20\x7f]+))",
     re.MULTILINE,
 )
-# Tags are found quote-aware first, then tokenised into attributes, so a quoted value such
-# as title=' src="..."' is one attribute, not a src. One regex that finds tags and
-# attributes together retries from every "<" and is quadratic on "<img<img<img...".
-_TAG = re.compile(r"""<([a-z][^\s/>"']*)(?:[^>"']|"[^"]*"|'[^']*')*""", re.IGNORECASE)
-_ATTR = re.compile(r"""([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]*)))?""")
-_FETCH_ATTRS = {"src", "srcset", "poster", "background", "data"}
+_FETCH_ATTRS = {"src", "poster", "background", "data"}
 # Elements whose href is fetched without a click: stylesheets/preloads and SVG resources.
 _FETCH_HREF_TAGS = {"link", "image", "use", "feimage"}
+# SVG animation can point an image's href anywhere: <set attributeName=href to=...>.
+_ANIMATE_TAGS = {"set", "animate"}
+_ANIMATE_ATTRS = {"to", "from", "by", "values"}
+# A srcset comma, written or as a character reference ("&#44;" splits a browser's list too).
+_SRCSET_COMMA = re.compile(r",|&(?:#0*44|#x0*2c);?|&comma;", re.IGNORECASE)
+# HTML splits srcset and ping on ASCII whitespace only: a raw U+00A0 is part of the URL.
+_ASCII_WS = "\t\n\f\r "
+_ASCII_WS_RUN = re.compile(f"[{_ASCII_WS}]+")
 # A quoted url() value is read whole (an unclosed one to the end), so a leading space or tab
 # inside the quotes, which the URL parser strips, does not hide it. An unquoted one ends only
 # at CSS whitespace: "//ok.com\xa0@evil.com" is one value, with host evil.com.
@@ -355,20 +358,23 @@ def _fetched_urls(text: str) -> list[str]:
         used = {_label(r) for r in refs}
         for label in used & definitions.keys():
             urls += dict.fromkeys(definitions[label])
-    for tag in _TAG.finditer(text):
-        tag_name = tag[1].lower()
-        for m in _ATTR.finditer(tag[0], len(tag[1]) + 1):
-            name = m[1].lower()
-            value = m[2] or m[3] or m[4] or ""
-            if not value:
-                continue
-            if name == "srcset":
-                # "a.png 1x, b.png 2x": the URL is the first token of each candidate.
-                urls += [c.split()[0] for c in value.split(",") if c.strip()]
-            elif name in _FETCH_ATTRS or (
-                name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS
-            ):
-                urls.append(value)
+    for tag_name, name, value in _html_attrs(text):
+        # List attributes are split as a browser does, after decoding character references,
+        # and as written, so sanitize finds each item in the text; any disagreement adds items.
+        if name in {"srcset", "imagesrcset"}:
+            # "a.png 1x, b.png 2x": the URL is the first token of each candidate.
+            urls += dict.fromkeys(
+                _ASCII_WS_RUN.split(c.strip(_ASCII_WS))[0] for v in (html.unescape(value), value)
+                for c in _SRCSET_COMMA.split(v) if c.strip(_ASCII_WS)
+            )  # fmt: skip
+        elif tag_name in _ANIMATE_TAGS and name in _ANIMATE_ATTRS:
+            urls += dict.fromkeys(
+                u.strip() for v in (html.unescape(value), value) for u in v.split(";") if u.strip()
+            )
+        elif name in _FETCH_ATTRS or (
+            name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS
+        ):
+            urls.append(value)
     # Style attributes are HTML-decoded, then CSS-decoded, before the URL is read.
     css = css_decoded(text)
     found = _CSS_URL.findall(css) + _CSS_IMPORT.findall(css)
@@ -389,14 +395,30 @@ def _linked_urls(text: str) -> list[str]:
     ]
     urls += [u for _, pointy, bare in _MD_REF_DEF.findall(text) for u in _md_urls(pointy or bare)]
     urls += _AUTOLINK.findall(text)
-    for tag in _TAG.finditer(text):
-        for m in _ATTR.finditer(tag[0], len(tag[1]) + 1):
-            value = m[2] or m[3] or m[4]
-            if value and m[1].lower() in _LINK_ATTRS:
-                urls.append(value)
-            elif value and m[1].lower() == "ping":  # a click POSTs to each URL in the list
-                urls += value.split()
+    for _, name, value in _html_attrs(text):
+        if name in _LINK_ATTRS:
+            urls.append(value)
+        elif name == "ping":  # a click POSTs to each URL in the list, split after decoding
+            urls += [u for v in (html.unescape(value), value) for u in _ASCII_WS_RUN.split(v) if u]
     return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
+
+
+def _html_attrs(text: str) -> Iterator[tuple[str, str, str]]:
+    """(tag, attribute, value) for each attribute with a value; names lowercased.
+
+    Tokenised as _InTagEventHandler does, in both its comment-aware and comment-blind
+    passes: a quote opens a value only right after "=", so the stray quote in
+    ``<img alt=a"b src=//x>`` does not hide src, and a fake tag's quote inside a comment
+    does not swallow the real tag after "-->". Extra hits from either pass fail closed."""
+    h = _InTagEventHandler
+    for start, end in dict.fromkeys(m.span() for p in (h._TAG, h._BLIND) for m in p.finditer(text)):
+        tag = text[start:end]
+        if tag[1] in "!?/":
+            continue  # a comment
+        name = re.match(r"<[^\t\n\f\r />]*", tag)[0]  # type: ignore[index]
+        for m in h._ATTR.finditer(tag, len(name)):
+            if value := m[3] or m[4] or m[5]:
+                yield name[1:].lower(), m[1].lower(), value
 
 
 def css_decoded(text: str) -> str:
@@ -703,7 +725,7 @@ class _InTagEventHandler:
     # An attribute name runs to whitespace, "/", ">" or "="; quotes are ordinary characters.
     # Only HTML whitespace (tab, LF, FF, CR, space) separates: "\xa0" or "\x0b" is part of a
     # name or unquoted value to a browser, so a quote after it does not open a quoted value.
-    _ATTR_SRC = r"""([^\t\n\f\r />][^\t\n\f\r />=]*)(?:([\t\n\f\r ]*=)[\t\n\f\r ]*(?:"[^"]*"|'[^']*'|[^\t\n\f\r >]*))?"""
+    _ATTR_SRC = r"""([^\t\n\f\r />][^\t\n\f\r />=]*)(?:([\t\n\f\r ]*=)[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r >]*)))?"""
     # Comments and bogus comments ("<!x", "<?", "</ ") are consumed before tags, as the
     # tokenizer does, so a fake tag's quote inside one cannot swallow the real tag after
     # "-->". An unclosed comment runs to the end of the text, as in a browser. "<!--" is not
@@ -930,7 +952,8 @@ class OutputGuard:
     """Runs validators in order and applies the strictest resulting action.
 
     ``BLOCK`` withholds the output and returns ``blocked_message``. ``REDACT``
-    lets each validator rewrite the text. ``WARN`` only reports.
+    lets each validator rewrite the text; the rewritten text is then rechecked by every
+    validator and withheld if any still objects. ``WARN`` only reports.
     """
 
     def __init__(
@@ -982,6 +1005,29 @@ class OutputGuard:
                         )
                     )
                     blocked = True
+        if not blocked and current != text:
+            # A later rewrite can build what an earlier validator would refuse ("!x(//evil)"
+            # with x replaced by "[removed-external-url]" is an image), so recheck them all.
+            # A redaction that only cuts the end (max_length after a longer placeholder) builds
+            # nothing: it is applied and every validator rechecks the shorter text from the start.
+            i = 0
+            while i < len(self.validators):
+                v = self.validators[i]
+                i += 1
+                found = [x for x in v.check(current) if x.action != Action.WARN]
+                if not found:
+                    continue
+                if all(x.action == Action.REDACT for x in found):
+                    cut = v.sanitize(current)
+                    if len(cut) < len(current) and current.startswith(cut):
+                        current, i = cut, 0
+                        continue
+                violations.append(
+                    Violation(v.name, "redaction left content it refuses; output withheld",
+                              Action.BLOCK)
+                )  # fmt: skip
+                blocked = True
+                break
         if blocked:
             return GuardResult(self.blocked_message, False, violations)
         return GuardResult(current, True, violations)

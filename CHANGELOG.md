@@ -88,6 +88,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway outbound DLP: the joined-parts scan dropped matches whose keyword sat in an earlier text part (`api_key:` in one part, the value in the next), so the secret went upstream in clear. Any joined match the per-part scan did not already act on now blocks.
 - LiteLLM plugin: text parts in a non-final Responses snapshot (an earlier terminal event, `response.in_progress`, each `response.output_item.done` item) and finished-part texts (`*part.done`, `*text.done`) were never checked joined.
 - Model-link exfil checks: an image nested in a link was downgraded to a plain link when its alt text held a `]` inside raw HTML, an autolink, an unmodelled code span or a nested link's target, so an auto-fetched image passed.
+- Credential redaction (DLP, OutputGuard, audit log): when the assigned value was an expression whose literal is a fallback or a later argument (`SECRET_KEY = os.environ.get("X", "lit")`, `password = getenv("X") or "lit"`, `token = getSecret() || "lit"`), only the first token was redacted and the literal was delivered. The whole expression is now redacted, including calls wrapped across lines (balanced brackets up to 3 deep), backslash line continuations and `await`/`new`/`typeof`/`not` prefixes.
 
 ## [0.19.0] - 2026-12-10
 

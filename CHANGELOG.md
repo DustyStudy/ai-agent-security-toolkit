@@ -18,6 +18,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Sandbox: path checks refuse UNC and device paths before resolving them, so a check on Windows no longer opens an attacker-chosen SMB share (NTLM leak).
 - `scan-workflows` checks every agent step for an author gate, not only the first.
 - Example Claude Code policy: Grep and Glob can no longer read the secret files its deny patterns protect (dotfile and brace gaps closed).
+- Gateway holdback: a CSS `url()` or `@import` fetch can no longer be streamed past the window by padding it with CSS escaped newlines or HTML character references; streaming falls back to buffering once a CSS fetch or a `<style>` tag is in the window.
+- Gateway offboarding: removing a group now also stops a still-valid OIDC token or SAML assertion carrying that group from minting a new access token with it. OIDC sign-ins are dated by the JWT's `iat`, so a revoke cutoff applies to JWTs issued before it; a non-numeric `iat` is refused.
+- OutputGuard exfil links: Markdown destinations, autolinks, bare URLs and parenthesised destinations are read whole, including whitespace CommonMark keeps, so a scheme-relative image or an `@` userinfo link to another host is caught. CSS `url()` values that start with whitespace or hold escapes are extracted.
+- Audit log: custom DLP detectors and email redaction run on folded text too, so a zero-width, soft-hyphen or fullwidth variant is redacted before it reaches the log and SIEM.
+- Sandbox: `network="none"` hides the host `/run`, so filesystem Unix sockets (DNS resolvers and other local services) are no longer reachable; a timed-out command's namespace is killed.
+- LangChain guard: arguments LangChain passes as nested pydantic models (v1 and v2) are serialized and checked by DLP.
+- `scan-config` flags an `agentsec hook` registered with `"async": true`, since an async hook cannot block.
 
 ## [0.19.0] - 2026-12-10
 

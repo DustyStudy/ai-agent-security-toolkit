@@ -184,3 +184,30 @@ def test_mcp_sessions_of_the_user_are_ended():
     gw._clock = lambda: 1.0
     assert gw.end_sessions("alice") == 2
     assert set(gw._ended) == {"s1", "s3"}
+
+
+def test_the_store_refuses_a_removed_group_to_a_sign_in_checked_before_the_removal(tmp_path):
+    from agentsec.gateway.tokens import TokenError, TokenStore
+
+    clock = Clock()
+    store = TokenStore(tmp_path / "t.db", clock=clock)
+    store.issue("bob", ("admins", "eng"), "x", 60, 5, identified_at=clock.now - 5)
+    assert store.revoke_group("Bob", "admins", any_case=True) == 1
+    with pytest.raises(TokenError, match="removed from"):
+        store.issue("bob", ("admins", "eng"), "x", 60, 5, identified_at=clock.now - 5)
+    store.issue("bob", ("eng",), "x", 60, 5, identified_at=clock.now - 5)  # other groups: fine
+    clock.now += 1
+    store.issue("bob", ("admins",), "x", 60, 5, identified_at=clock.now)  # added back later
+
+
+def test_a_jwt_with_a_removed_group_cannot_mint_a_token_after_offboarding(tmp_path):
+    from tests.test_gateway_oidc import bearer as jwt_bearer
+    from tests.test_gateway_oidc import oidc_gateway, token
+
+    app, _ = oidc_gateway(tmp_path, TOKENS)
+    old = jwt_bearer(token(sub="bob", groups=["admins"], iat=int(time.time()) - 10))
+    assert issue(app, headers=old)[0] == 201
+    assert app._tokens.revoke_group("bob", "admins", any_case=True) == 1  # offboard.run
+    assert issue(app, headers=old)[0] == 401  # signed in before the removal: sign in again
+    fresh = jwt_bearer(token(sub="bob", groups=["admins"], iat=int(time.time()) + 1))
+    assert issue(app, headers=fresh)[0] == 201  # an IdP sign-in after it still works

@@ -157,6 +157,11 @@ class OidcVerifier:
     # ---------------------------------------------------------------- tokens
     def verify(self, token: str) -> tuple[str, tuple[str, ...]]:
         """Return ``(user, groups)`` for a valid token, or raise :class:`TokenRejected`."""
+        user, groups, _iat = self.verify_claims(token)
+        return user, groups
+
+    def verify_claims(self, token: str) -> tuple[str, tuple[str, ...], float]:
+        """``verify`` plus the token's ``iat``: when the IdP vouched for those groups."""
         jwt, s = self._jwt, self.settings
         if len(token) > MAX_TOKEN_CHARS:
             raise TokenRejected("token too long")
@@ -196,16 +201,18 @@ class OidcVerifier:
             or len(user) > 256
         ):
             raise TokenRejected(f"claim {s.user_claim!r} is missing or not a usable string")
-        cutoff = self.revoked_before.get(user.casefold())
         iat = claims.get("iat")
-        if cutoff is not None and (not isinstance(iat, int | float) or iat <= cutoff):
+        if not isinstance(iat, int | float) or not math.isfinite(iat):
+            raise TokenRejected("claim 'iat' must be a number")  # PyJWT accepts "123" too
+        cutoff = self.revoked_before.get(user.casefold())
+        if cutoff is not None and iat <= cutoff:
             raise TokenRejected("token issued before the user's sessions were revoked")
         raw_groups = claims.get(s.groups_claim, [])
         if not isinstance(raw_groups, list) or not all(isinstance(g, str) for g in raw_groups):
             raise TokenRejected(f"claim {s.groups_claim!r} must be a list of strings")
         if s.require_mfa and not _signed_in_with_mfa(claims, s):
             raise MfaRequired(user, "sign-in did not use multi-factor authentication")
-        return user, tuple(g for g in raw_groups if g)
+        return user, tuple(g for g in raw_groups if g), float(iat)
 
 
 def _signed_in_with_mfa(claims: dict[str, Any], s: OidcSettings) -> bool:

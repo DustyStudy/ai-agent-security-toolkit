@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from agentsec.cli import main
 from agentsec.middleware import AuditLogger, FileSink, MemorySink, verify_file, verify_records
 from agentsec.middleware.audit import compute_hash
+from agentsec.middleware.redact import _Rule
 from tests.conftest import fake_aws_key
 
 
@@ -345,3 +347,39 @@ def test_verify_rejects_a_malformed_checkpoint(tmp_path, bad):
     log, cp = _anchored_log(tmp_path)
     cp.write_text(bad)
     assert main(["audit", "verify", str(log), "--checkpoint", str(cp)]) in (1, 2)
+
+
+@pytest.mark.parametrize("variant", ["EMP\u200b-123456", "\uff25MP-123456", "EMP\xad-123456"])
+def test_custom_detector_redacts_folded_variants_in_values_and_keys(variant: str) -> None:
+    # DLP folds text before its detectors run; the audit log must redact what DLP flags.
+    rule = _Rule("employee_id", "pii", re.compile(r"EMP-\d{6}"))
+    sink = MemorySink()
+    AuditLogger(sink, detectors=(rule,)).log("x", text=f"id {variant}", data={variant: 1})
+    out = json.dumps(sink.records[0]["data"], ensure_ascii=False)
+    assert "123456" not in out
+    assert out.count("[REDACTED:employee_id]") == 2
+
+
+def test_email_redaction_folds_invisible_and_fullwidth_characters() -> None:
+    sink = MemorySink()
+    log = AuditLogger(sink, email_key=b"k" * 32)
+    log.log("x", a="alice@corp.com", b="alice\u200b@corp.com", c="\uff41lice@corp.com")
+    data = sink.records[0]["data"]
+    assert data["a"].startswith("[EMAIL:hmac-sha256:")
+    # The fingerprint covers the whole address and matches the plain form, so repeats correlate.
+    assert data["b"] == data["a"]
+    assert data["c"] == data["a"]
+    log.log("x", **{"bob\u200b@corp.com": 1})
+    assert "bob" not in json.dumps(sink.records[1]["data"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("tail", ["\xb2", "\u2460", "\uff11", "\uff0d"])
+def test_redaction_is_never_laxer_than_the_raw_pattern(tail: str) -> None:
+    # Folding turns the trailing character into a digit or hyphen that breaks the end guard.
+    rule = _Rule("employee_id", "pii", re.compile(r"EMP-\d{6}(?![0-9])"))
+    sink = MemorySink()
+    log = AuditLogger(sink, email_key=b"k" * 32, detectors=(rule,), keep_fields=("a",))
+    email, emp = f"alice@corp.com{tail}", f"EMP-123456{tail}"
+    log.log("x", a=email, b=emp, data={email: 1, emp: 2})
+    out = json.dumps(sink.records[0]["data"], ensure_ascii=False)
+    assert "alice" not in out and "123456" not in out

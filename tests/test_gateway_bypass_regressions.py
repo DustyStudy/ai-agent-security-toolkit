@@ -203,7 +203,7 @@ def test_an_oidc_verifier_that_raises_is_a_refusal(tmp_path, monkeypatch, error)
     def verify(_token):
         raise error
 
-    monkeypatch.setattr(app._oidc, "verify", verify)
+    monkeypatch.setattr(app._oidc, "verify_claims", verify)
     for method, path in (("POST", CHAT), ("GET", "/v1/models"), ("POST", "/tokens")):
         result = attempt(app, method, path, bearer(jwt_token()), OUTSIDE)
         assert_refused(result, sink, upstream, statuses=(500, 503))

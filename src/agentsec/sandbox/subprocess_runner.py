@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
 import signal
 import subprocess  # noqa: S404 - the point of this module is to constrain subprocess use
 import sys
@@ -115,32 +116,59 @@ def _runnable(path: str) -> str | None:
     return None
 
 
+# Helpers _no_network_prefix runs before the command; the constructor refuses any in cwd_roots.
+_ISOLATION_HELPERS = ("unshare", "sh", "mount", "true")
+
+
 def _no_network_prefix() -> list[str] | None:
     """argv prefix that runs a command in a new, empty network namespace, or None.
 
     Linux only, through util-linux ``unshare`` and an unprivileged user namespace. Inside, the
-    only interface is a loopback that is down, so the command cannot open a connection or send
-    a DNS query (the channel DNS-tunnelling exfiltration uses). Probed once with ``true``.
+    only interface is a loopback that is down, so the command cannot open a TCP or UDP
+    connection or send a DNS query itself (the channel DNS-tunnelling exfiltration uses).
+
+    A network namespace does not scope pathname Unix sockets, and host daemons behind them
+    resolve names and connect for the caller: systemd-resolved (nss-resolve) and nscd, D-Bus,
+    docker.sock. So the command also gets a new mount namespace with an empty tmpfs over
+    ``/run`` (and ``/var/run`` where it is not a link to it), and a new PID namespace with its
+    own ``/proc`` so ``/proc/<host pid>/root/run`` cannot lead back. The command runs in a
+    nested user namespace, where those mounts are locked and cannot be unmounted. Sockets
+    elsewhere (``/tmp``, the home directory, ``cwd_roots``) stay reachable. Probed once with
+    ``true``.
+
+    The first argument after the prefix is the working directory. The script changes into it
+    by absolute path after mounting: the directory Popen set still points into the host mount,
+    so a workdir under ``/run`` would reach every host socket there by relative path. It fails
+    (exit 125) instead. ``--kill-child`` makes the namespace's PID 1 die with ``unshare``, so
+    killing the process group on timeout takes the whole namespace down even if the command
+    called ``setsid()``.
     """
     if not sys.platform.startswith("linux"):
         return None
-    unshare = _find_executable("unshare")
-    probe = _find_executable("true")
-    if unshare is None or probe is None:
+    found = [_find_executable(name) for name in _ISOLATION_HELPERS]
+    if None in found:
         return None
-    unshare = os.path.realpath(unshare)
-    for mapping in ("--map-current-user", "--map-root-user"):
-        prefix = [unshare, "--net", mapping, "--"]
-        try:
-            ok = subprocess.run(  # noqa: S603 - fixed argv, no shell
-                [*prefix, probe], env={}, stdin=subprocess.DEVNULL, capture_output=True,
-                timeout=5, check=False,
-            ).returncode == 0  # fmt: skip
-        except (OSError, subprocess.SubprocessError):
-            ok = False
-        if ok:
-            return prefix
-    return None
+    unshare, sh, mount, probe = (os.path.realpath(p) for p in found if p is not None)
+    # Positional arguments reach the command through "$@" untouched; the script is fixed.
+    script = (
+        'for d in /run /var/run; do [ -d "$d" ] && [ ! -L "$d" ] || continue; '
+        f'{shlex.quote(mount)} -t tmpfs -o nosuid,nodev,mode=755 agentsec "$d" || exit 125; '
+        'done; cd "$1" || exit 125; shift; '
+        f'exec {shlex.quote(unshare)} --user --mount --map-current-user -- "$@"'
+    )
+    # Mounting needs uid 0 in the outer namespace; the nested one locks the mounts.
+    prefix = [
+        unshare, "--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc",
+        "--map-root-user", "--", sh, "-c", script, "sh",
+    ]  # fmt: skip
+    try:
+        ok = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [*prefix, "/", probe], env={}, stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=5, check=False,
+        ).returncode == 0  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    return prefix if ok else None
 
 
 def _find_executable(name: str) -> str | None:
@@ -276,8 +304,10 @@ class SafeCommandRunner:
         default, so secrets in this process's environment never reach the command.
 
         ``network="none"`` runs every command with no network at all, DNS included (Linux,
-        unprivileged user namespaces). Where that cannot be set up, the constructor raises
-        rather than run commands with the network on. ``"inherit"`` (the default) leaves the
+        unprivileged user namespaces), and hides the host's ``/run``, where resolver and other
+        daemon sockets live. Unix sockets elsewhere stay reachable (docs/SANDBOX.md). Where
+        that cannot be set up, the constructor raises rather than run commands with the
+        network on. ``"inherit"`` (the default) leaves the
         host's network, so put egress rules on the host (docs/SANDBOX.md)."""
         if not cwd_roots:
             raise ValueError("cwd_roots must not be empty")
@@ -287,7 +317,7 @@ class SafeCommandRunner:
         if network == "none":
             # The isolation helpers are PATH lookups too. One the agent can write would run in
             # the probe and could drop --net, so refuse them like an allowlisted executable.
-            for helper in ("unshare", "true"):
+            for helper in _ISOLATION_HELPERS:
                 found = _find_executable(helper)
                 if found is not None and path_within_roots(os.path.realpath(found), cwd_roots)[0]:
                     raise ValueError(
@@ -299,8 +329,9 @@ class SafeCommandRunner:
                 raise ValueError(f"network='none': {prefix[0]} is inside cwd_roots")
             if prefix is None:
                 raise ValueError(
-                    "network='none' needs Linux with util-linux unshare and unprivileged user "
-                    "namespaces; isolate the runner's host or container instead (docs/SANDBOX.md)"
+                    "network='none' needs Linux with util-linux unshare and mount and "
+                    "unprivileged user, mount and PID namespaces; isolate the runner's host or "
+                    "container instead (docs/SANDBOX.md)"
                 )
             self._prefix = prefix
         self.network = network
@@ -463,7 +494,8 @@ class SafeCommandRunner:
             raise CommandDenied("working directory escapes allowed roots")
 
         argv = [exe, *args]
-        out, err, code, timed_out, overflow = self._run_bounded([*self._prefix, *argv], workdir)
+        isolate = [*self._prefix, workdir] if self._prefix else []  # the prefix cds to workdir
+        out, err, code, timed_out, overflow = self._run_bounded([*isolate, *argv], workdir)
 
         limit = self.max_output_bytes
         truncated = overflow or len(out) > limit or len(err) > limit

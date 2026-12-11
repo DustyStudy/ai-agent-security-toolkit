@@ -900,7 +900,11 @@ class Gateway:
                 await self._serve_saml(scope, receive, send, request_id, peer)
                 return
             identified_at = self._wall_clock()  # before the check: a revoke during it counts
-            user, groups, token_id = await self._identify(scope, request_id)
+            user, groups, token_id, issued_at = await self._identify(scope, request_id)
+            if issued_at is not None:
+                # A JWT the IdP issued before a revoke or group removal is refused a token,
+                # like a SAML assertion: its groups may be ones the user no longer has.
+                identified_at = min(identified_at, issued_at)
             _TOKEN_ID.set(token_id)  # recorded on this request's audit records
             # A reload reads and verifies files: off the event loop.
             policies, gp = await self._off_loop(self._control_pool, self._group_policy, groups)
@@ -1715,8 +1719,9 @@ class Gateway:
 
     async def _identify(
         self, scope: Scope, request_id: str
-    ) -> tuple[str, tuple[str, ...], str | None]:
-        token_id = None
+    ) -> tuple[str, tuple[str, ...], str | None, float | None]:
+        """``(user, groups, access token id, when the IdP issued the identity if known)``."""
+        token_id = issued_at = None
         bearer, peer = _bearer(scope), _peer(scope)
         if self._tokens is not None and bearer is not None and looks_like_token(bearer):
             # An access token stands in for the SSO sign-in it was issued after, from any peer.
@@ -1735,11 +1740,11 @@ class Gateway:
                 raise HttpError(503, "busy", "busy")
             async with self._auth_slots:
                 # A JWKS refresh is blocking network I/O: keep it off the event loop.
-                user, groups = await self._off_loop(
+                user, groups, issued_at = await self._off_loop(
                     self._control_pool, self._from_token, self._oidc, scope, request_id
                 )
         await self._admit(user, groups, token_id, request_id, peer)
-        return user, groups, token_id
+        return user, groups, token_id, issued_at
 
     async def _admit(
         self,
@@ -1786,13 +1791,13 @@ class Gateway:
 
     def _from_token(
         self, verifier: OidcVerifier, scope: Scope, request_id: str
-    ) -> tuple[str, tuple[str, ...]]:
+    ) -> tuple[str, tuple[str, ...], float]:
         auth = [v for k, v in scope.get("headers", []) if k.lower() == b"authorization"]
         scheme, _, token = (auth[0].decode("latin-1") if len(auth) == 1 else "").partition(" ")
         try:
             if scheme.lower() != "bearer" or not token.strip():
                 raise TokenRejected("no single bearer token")
-            return verifier.verify(token.strip())
+            return verifier.verify_claims(token.strip())
         except MfaRequired as e:
             self._mfa_refused(e.user, request_id, str(e))
         except TokenRejected:

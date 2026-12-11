@@ -218,12 +218,43 @@ class ProtectedStringValidator:
 
 # After an image's closing "]": an inline destination, or a reference label. Reference
 # labels cannot contain brackets and are capped at 999 characters.
+# A destination ends where CommonMark ends it, or the host is judged from a prefix: a pointy
+# one ("<...>", group 1) holds spaces and ends at the first unescaped ">"; a bare one (group
+# 2) ends only at an ASCII space or control, so NBSP and U+3000 are part of it, and a
+# backslash escape ("\)", "\@", "\>") is a character, not an end.
 # Reads must not overlap, or one per "]" is quadratic (a long run of "![]("). So the scheme
-# part and the path stop at a bracket, and only the authority, from the first "/" to the
-# next "/", "?", "#" or "\", reads through brackets: there a "]" can be userinfo
-# ("https://ok.com]@evil.com") or an IPv6 host, so the whole host is always read. Two
-# authorities never overlap, because each one ends at the next "/".
-_MD_DEST = re.compile(r"\(\s*<?([^)\s>\[\]/]*(?:/+[^/?#\\)\s>]*)?[^)\s>\[\]]*)")
+# part and the path stop at a bracket (escaped or not), and only the authority, from the
+# first "/" to the next unescaped "/", "?", "#" or ")", reads through brackets: there a "]"
+# can be userinfo ("https://ok.com]@evil.com") or an IPv6 host, so the whole host is always
+# read. Two authorities never overlap, because each one ends at the next "/".
+# A bare destination also holds balanced parentheses, nested up to 32 deep as in cmark and
+# markdown-it, so "https://ok.com:(a)@evil.com" is read whole. When a "(" is left open
+# (unbalanced, or a bracket inside the pair), _md_dest reads again with _MD_DEST_LOOSE, which
+# runs to the first ")" as before.
+def _parens(atom: str, depth: int = 32) -> str:
+    """Any run of ``atom`` (which matches no parenthesis) and balanced pairs around such runs."""
+    inner = atom
+    for _ in range(depth):
+        inner = rf"{atom}|\((?:{inner})*\)"
+    return f"(?:{inner})*"
+
+
+_MD_POINTY = r"\(\s*(?:<((?:\\.|[^<>\n\\])*)>"
+_MD_DEST = re.compile(
+    rf"{_MD_POINTY}|<?("
+    + _parens(r"\\[^\x00-\x20\x7f\[\]]|[^()\x00-\x20\x7f\[\]/\\]")
+    + "(?:/+"
+    + _parens(r"\\[^\x00-\x20\x7f]|[^()/?#\x00-\x20\x7f\\]")
+    + ")?"
+    + _parens(r"\\[^\x00-\x20\x7f\[\]]|[^()\x00-\x20\x7f\[\]\\]")
+    + "))"
+)
+_MD_DEST_LOOSE = re.compile(
+    rf"{_MD_POINTY}|<?((?:\\[^\x00-\x20\x7f\[\]]|[^)\x00-\x20\x7f\[\]/\\])*"
+    r"(?:/+(?:\\[^\x00-\x20\x7f]|[^/?#)\x00-\x20\x7f\\])*)?"
+    r"(?:\\[^\x00-\x20\x7f\[\]]|[^)\x00-\x20\x7f\[\]\\])*))"
+)
+_MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 _MD_LABEL = re.compile(r"\[([^\[\]]{0,999})\]")
 _MD_BRACKET = re.compile(r"\\.|!?\[|\]", re.DOTALL)
 # The first line end cannot be a bare "\r" before "\n": one CRLF is not a blank line.
@@ -233,7 +264,7 @@ _BLANK_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)")
 # too), which fails closed.
 _MD_REF_DEF = re.compile(
     r"^(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]))*[ \t]*\[([^\[\]]{1,999})\]:"
-    r"[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?<?([^\s>]+)",
+    r"[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<?([^\x00-\x20\x7f]+))",
     re.MULTILINE,
 )
 # Tags are found quote-aware first, then tokenised into attributes, so a quoted value such
@@ -244,28 +275,70 @@ _ATTR = re.compile(r"""([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]*)
 _FETCH_ATTRS = {"src", "srcset", "poster", "background", "data"}
 # Elements whose href is fetched without a click: stylesheets/preloads and SVG resources.
 _FETCH_HREF_TAGS = {"link", "image", "use", "feimage"}
-_CSS_URL = re.compile(r"""url\(\s*["']?([^"')\s]+)""", re.IGNORECASE)
-_CSS_IMPORT = re.compile(r"""@import\s+["']([^"']+)""", re.IGNORECASE)
+# A quoted url() value is read whole (an unclosed one to the end), so a leading space or tab
+# inside the quotes, which the URL parser strips, does not hide it. An unquoted one ends only
+# at CSS whitespace: "//ok.com\xa0@evil.com" is one value, with host evil.com.
+# These run on _css_unescape output, where an escaped quote, parenthesis, backslash or space
+# is still escaped ("\'"): it is a character of the value, not its end. _css_value decodes.
+_CSS_URL = re.compile(
+    r"""url\([\t\n\f\r ]*(?:"((?:\\.|[^"\\])*)"?|'((?:\\.|[^'\\])*)'?"""
+    r"""|((?:\\.|[^"')\\\t\n\f\r ])+))""",
+    re.IGNORECASE | re.DOTALL,
+)
+_CSS_IMPORT = re.compile(
+    r"""@import\s*(?:"((?:\\.|[^"\\])+)|'((?:\\.|[^'\\])+))""", re.IGNORECASE | re.DOTALL
+)
 # image-set("a.png" 1x, ...) takes bare strings as well as url(); -webkit- included. The
 # candidates run to the end of the declaration, not to the first ")": url() and type()
 # candidates hold their own parentheses. A quoted string is stepped over whole, so a ";" or
 # ">" inside one does not end the list; an unclosed one runs to the end. Matches never
 # overlap, so this stays linear.
-_CSS_IMAGE_SET = re.compile(r"""image-set\(((?:"[^"]*"?|'[^']*'?|[^;{}<>"'])*)""", re.IGNORECASE)
-_CSS_STRING = re.compile(r"""["']([^"']+)""")
+_CSS_IMAGE_SET = re.compile(
+    r"""image-set\(((?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|\\.|[^;{}<>"'\\])*)""",
+    re.IGNORECASE | re.DOTALL,
+)
+_CSS_STRING = re.compile(r"""\\.|"((?:\\.|[^"\\])*)"?|'((?:\\.|[^'\\])*)'?""", re.DOTALL)
+_CSS_SYNTAX = "\"'()\\ \t\n\r\f"  # kept escaped by _css_unescape
+_CSS_KEPT = re.compile(r"\\(.)", re.DOTALL)
+_CSS_NEWLINE = re.compile(r"\r\n?|\f")
 _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\n|(.))", re.DOTALL)
 _NO_HOST = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?[/\\]*", re.IGNORECASE)
-_C0_AND_SPACE = "".join(map(chr, range(0x21)))
-_URL = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
-_AUTOLINK = re.compile(r"<([a-z][a-z0-9+.-]{1,31}:[^\s<>]*)>", re.IGNORECASE)
+# Stripped from both ends before a URL is read: the URL parser's C0 controls and space, plus
+# the Unicode spaces a markdown renderer's JS trim() removes first (markdown-it's mdurl).
+_URL_TRIM = "".join(map(chr, range(0x21))) + "\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004"
+_URL_TRIM += "\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+# Autolinks and bare URLs end only at an ASCII space or control, as in CommonMark and
+# cmark-gfm: NBSP and U+3000 are part of "<https://ok.com\xa0@evil.com>" (host evil.com).
+_URL = re.compile(r"https?://[^\x00-\x20<>\"')\]]+", re.IGNORECASE)
+_AUTOLINK = re.compile(r"<([a-z][a-z0-9+.-]{1,31}:[^\x00-\x20<>]*)>", re.IGNORECASE)
 _LINK_ATTRS = {"href", "xlink:href", "action", "formaction"}
 # GFM extended autolinks: "www." text becomes an http link with no scheme written.
-_WWW = re.compile(r"(?<![\w.@/-])www\.[^\s<>\"')\]]+", re.IGNORECASE)
+_WWW = re.compile(r"(?<![\w.@/-])www\.[^\x00-\x20<>\"')\]]+", re.IGNORECASE)
 
 
 def _label(text: str) -> str:
     # CommonMark matches labels case-insensitively with internal whitespace collapsed.
     return " ".join(text.split()).casefold()
+
+
+def _md_dest(m: re.Match[str]) -> str:
+    """The destination an _MD_DEST match read. A bare one cut at a bracket (only so reads
+    stay linear) keeps the cut, so "https:[@evil.com" is not read as the host-less "https:"."""
+    if m[1] is not None:
+        return m[1]
+    if m.string.startswith("(", m.end()):
+        m = _MD_DEST_LOOSE.match(m.string, m.start()) or m  # same start, so it always matches
+    cut = re.match(r"\\?[\[\]]", m.string[m.end() : m.end() + 2])
+    return m[2] + cut[0] if cut else m[2]
+
+
+def _md_urls(dest: str | None) -> list[str]:
+    """A markdown destination as written and, if it has backslash escapes, as a renderer
+    reads it ("https\\://evil" is "https://evil"). Both are checked, which fails closed."""
+    if not dest:
+        return []
+    plain = _MD_ESCAPE.sub(r"\1", dest)
+    return [dest, plain] if plain != dest else [dest]
 
 
 def _fetched_urls(text: str) -> list[str]:
@@ -274,8 +347,8 @@ def _fetched_urls(text: str) -> list[str]:
     # Every definition of a label counts, not only the first: one inside a code block is not
     # a definition to a renderer, so the "first" one cannot be picked reliably here.
     definitions: dict[str, list[str]] = {}
-    for label, url in _MD_REF_DEF.findall(text):
-        definitions.setdefault(_label(label), []).append(url)
+    for label, pointy, bare in _MD_REF_DEF.findall(text):
+        definitions.setdefault(_label(label), []).extend(_md_urls(pointy or bare))
     if definitions:
         # A set: each referenced label's URLs are added once, however often it is used
         # (otherwise N references x M definitions of one label is quadratic).
@@ -297,19 +370,24 @@ def _fetched_urls(text: str) -> list[str]:
             ):
                 urls.append(value)
     # Style attributes are HTML-decoded, then CSS-decoded, before the URL is read.
-    css = _css_unescape(html.unescape(text))
-    urls += _CSS_URL.findall(css) + _CSS_IMPORT.findall(css)
+    css = css_decoded(text)
+    found = _CSS_URL.findall(css) + _CSS_IMPORT.findall(css)
     for args in _CSS_IMAGE_SET.findall(css):
-        urls += _CSS_STRING.findall(args)
-    return urls
+        found += _CSS_STRING.findall(args)
+    return urls + [_CSS_KEPT.sub(r"\1", u) for groups in found for u in groups if u]
 
 
 def _linked_urls(text: str) -> list[str]:
     """URLs a click follows: markdown inline and reference links, autolinks, HTML href on any
     tag (and ping), and bare http(s) and "www." URLs. A superset (code spans and unused definitions included), so
     an extra hit fails closed; each one goes through the same _fetch_host as an image."""
-    urls = [m[1] for t in re.finditer(r"\]", text) if (m := _MD_DEST.match(text, t.end())) and m[1]]
-    urls += [url for _, url in _MD_REF_DEF.findall(text)]
+    urls = [
+        u
+        for t in re.finditer(r"\]", text)
+        if (m := _MD_DEST.match(text, t.end()))
+        for u in _md_urls(_md_dest(m))
+    ]
+    urls += [u for _, pointy, bare in _MD_REF_DEF.findall(text) for u in _md_urls(pointy or bare)]
     urls += _AUTOLINK.findall(text)
     for tag in _TAG.finditer(text):
         for m in _ATTR.finditer(tag[0], len(tag[1]) + 1):
@@ -321,14 +399,28 @@ def _linked_urls(text: str) -> list[str]:
     return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
 
 
+def css_decoded(text: str) -> str:
+    """Text as CSS reads it: HTML-decoded (style attributes), then CSS-decoded."""
+    return _css_unescape(html.unescape(text))
+
+
 def _css_unescape(text: str) -> str:
+    """CSS escapes decoded, except that one which gives a quote, parenthesis, backslash or
+    space stays escaped: in CSS it is a plain character, so it must not end a string or
+    url() in the regexes that read this. They decode it with _CSS_KEPT."""
+
     def char(m: re.Match[str]) -> str:
         if m[1]:
             n = int(m[1], 16)
-            return chr(n) if 0 < n <= 0x10FFFF and not 0xD800 <= n <= 0xDFFF else "\ufffd"
-        return m[2] or ""  # an escaped newline is a line continuation
+            c = chr(n) if 0 < n <= 0x10FFFF and not 0xD800 <= n <= 0xDFFF else "\ufffd"
+        else:
+            c = m[2] or ""  # an escaped newline is a line continuation
+        return "\\" + c if c and c in _CSS_SYNTAX else c
 
-    return _CSS_ESCAPE.sub(char, text) if "\\" in text else text
+    if "\\" not in text:
+        return text
+    # CSS reads CR, CRLF and form feed as a newline, so "\" + form feed is a continuation too.
+    return _CSS_ESCAPE.sub(char, _CSS_NEWLINE.sub("\n", text))
 
 
 def _code_spans(text: str) -> list[tuple[int, int]]:
@@ -360,8 +452,8 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
 
 def _md_target(text: str, pos: int, dests: list[str], refs: list[str]) -> bool:
     """Record the inline destination or reference label that starts at ``pos``, if any."""
-    if (m := _MD_DEST.match(text, pos)) and m[1]:
-        dests.append(m[1])
+    if (m := _MD_DEST.match(text, pos)) and (found := _md_urls(_md_dest(m))):
+        dests += found
     elif (m := _MD_LABEL.match(text, pos)) and m[1]:
         refs.append(m[1])
     else:
@@ -488,11 +580,11 @@ class ExfilLinkValidator:
         - for http(s), any number of slashes after the scheme is accepted, so
           "https:/evil/" and "https:///evil/" both go to evil;
         - character references are decoded (as in attribute values and markdown
-          destinations) and leading/trailing spaces and controls are stripped, so
-          "https&#58;//evil" and " https://evil" go to evil;
+          destinations) and leading/trailing spaces (Unicode ones too) and controls are
+          stripped, so "https&#58;//evil" and " https://evil" go to evil;
         - "www.host/x" is read as "http://www.host/x", as GFM autolinks it.
         """
-        url = html.unescape(url).strip(_C0_AND_SPACE)
+        url = html.unescape(url).strip(_URL_TRIM)
         url = re.sub(r"[\t\n\r]", "", url).replace("\\", "/")
         if url.startswith("//"):
             url = "https:" + url

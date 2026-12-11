@@ -5,7 +5,8 @@ the output guard finds nothing in the window around it (the released tail plus e
 not yet released). Everything after an unclosed ``[``, ``![``, ``<`` or code fence is held,
 so a link or a fenced block is checked whole.
 
-Once the window is not clean, or the held text grows past ``8 * hold``, nothing more is
+Once the window is not clean, holds a CSS fetch (``url(``, ``@import``, ``image-set(``) or
+a ``<style`` tag, or the held text grows past ``8 * hold``, nothing more is
 released: the rest goes out after the final check of the full text, as in buffer mode. A
 secret longer than the window, or a rule that needs the whole text, can still only be caught
 by that final check; the gateway then ends the stream with an error (see app.py).
@@ -15,10 +16,15 @@ from __future__ import annotations
 
 import re
 
-from agentsec.middleware.validators import OutputGuard
+from agentsec.middleware.validators import OutputGuard, css_decoded
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
+# A CSS fetch (in a <style> body, say) is not held like a tag: escaped newlines, comments or
+# slashes can pad its URL out of the window, so one sends the rest to the final check.
+# So does any <style>: in <svg> or <math> its text is HTML-decoded, and "&#000...117;" (any
+# number of zeros) pads the opener itself ("url(") apart, past what one window can decode.
+_CSS_FETCH = re.compile(r"url\(|@import|image-set\(|<style", re.IGNORECASE)
 
 
 def unclosed(text: str, fence_open: bool) -> int:
@@ -121,7 +127,12 @@ class Holdback:
             return ""
         window = self._tail + self._pending
         checked = self._guard.process(window)
-        if not checked.allowed or checked.violations or checked.text != window:
+        if (
+            not checked.allowed
+            or checked.violations
+            or checked.text != window
+            or _CSS_FETCH.search(css_decoded(window))
+        ):
             self.buffering = True  # something to redact or block: the final check decides
             return ""
         out, self._pending = self._pending[:limit], self._pending[limit:]

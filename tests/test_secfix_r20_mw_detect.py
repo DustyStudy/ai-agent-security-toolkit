@@ -81,7 +81,7 @@ def test_only_the_statement_is_redacted():
 @pytest.mark.parametrize(
     "text",
     [
-        'config = {"password": "Tr0ub4dor3xyz", "user": "app"}',
+        'config = {"password": "Tr0u' + 'b4dor3xyz", "user": "app"}',
         'password: SecretStr = SecretStr("Tr0ub4dor3xyz")',
         "password = os.getenv('DB_PW')\nname = 'app'",
     ],

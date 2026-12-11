@@ -60,6 +60,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Model-link exfil check: `<base href>` is treated as a fetched URL, since it moves relative images to its host; under `links_action: warn` it is now redacted like other no-click fetches.
 - DLP and secret redaction: a `password`, `api_key`, `client_secret` or other credential assignment written with backslash-escaped quotes (`curl -d "{\"password\": \"...\"}"`, or JSON text inside JSON text) is now matched. Before, the default DLP policy let it through in tool arguments (and the LiteLLM guardrail scan likewise), and the audit log kept it in clear in a dict key.
 - ToolGuard and the model-link checks: a host with an IPv6 zone ID (`https://[::ffff:203.0.114.7%25.ok.example]/`) is refused, and an IP literal never matches a `*.` wildcard in an allowlist or `except_hosts`. Before, a wildcard such as `*.ok.example` matched the zone ID, and curl drops an unknown zone and connects to the bare address, so a URL could reach any IP address.
+- Model-link exfil check: an IPv6 zone ID no longer satisfies a `*.` wildcard in `allowed_hosts`, and an IP literal never matches one (the round 11 fix covered only ToolGuard). `https://[::ffff:8.8.8.8%25.ok.example]/x` was treated as allowed under `*.ok.example`.
+- Audit log: escapes such as `"` and `'` (System.Text.Json and ASP.NET Core output) are decoded before redaction, in values and dict keys, so a quoted multi-word secret (`--password="correct horse battery staple"`) is redacted whole instead of only its first word.
+- LiteLLM plugin: in a streamed Responses answer, a tool call seen only in a stream event no longer exempts its event-relative argument path from the DLP, link and media checks on the final response.
 
 ## [0.19.0] - 2026-12-10
 

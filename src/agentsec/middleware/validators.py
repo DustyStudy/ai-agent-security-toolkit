@@ -290,20 +290,29 @@ _CSS_URL = re.compile(
     r"""|((?:\\.|[^"')\\\t\n\f\r ])+))""",
     re.IGNORECASE | re.DOTALL,
 )
-_CSS_IMPORT = re.compile(
-    r"""@import\s*(?:"((?:\\.|[^"\\])+)|'((?:\\.|[^'\\])+))""", re.IGNORECASE | re.DOTALL
-)
+# The string an @import names, read where _css_gap_end says the gap after the keyword ends.
+_CSS_IMPORT_STRING = re.compile(r""""((?:\\.|[^"\\])+)|'((?:\\.|[^'\\])+)""", re.DOTALL)
+_CSS_WS = re.compile(r"\s*")
+# An unclosed comment runs to the end; one lazy scan per comment keeps a scan linear.
+_CSS_COMMENT = r"/\*[\s\S]*?(?:\*/|\Z)"
 # image-set("a.png" 1x, ...) takes bare strings as well as url(); -webkit- included. The
 # candidates run to the end of the declaration, not to the first ")": url() and type()
 # candidates hold their own parentheses. A quoted string is stepped over whole, so a ";" or
 # ">" inside one does not end the list; an unclosed one runs to the end. Matches never
-# overlap, so this stays linear.
-_CSS_IMAGE_SET = re.compile(
-    r"""image-set\(((?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|\\.|[^;{}<>"'\\])*)""",
-    re.IGNORECASE | re.DOTALL,
-)
-# An unclosed comment runs to the end; one lazy scan per comment keeps sub() linear.
-_CSS_COMMENT = re.compile(r"/\*[\s\S]*?(?:\*/|\Z)")
+# overlap, so this stays linear. The second reading steps over comments as the CSS tokenizer
+# does, so a quote or ";" inside one ('image-set(/*"*/ "//x")') moves no string boundary;
+# both are read, which fails closed.
+_CSS_IMAGE_SETS = [
+    re.compile(
+        rf"""image-set\(((?:{comment}"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|\\.|[^;{{}}<>"'\\])*)""",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for comment in ("", _CSS_COMMENT + "|")
+]
+_CSS_STRINGS = [
+    re.compile(rf"""\\.|{comment}"((?:\\.|[^"\\])*)"?|'((?:\\.|[^'\\])*)'?""", re.DOTALL)
+    for comment in ("", _CSS_COMMENT + "|")
+]
 # <meta http-equiv=refresh content="0; url='//x'">, read as the HTML refresh algorithm does:
 # a delay, then ";", "," or whitespace, then an optional "url =" and an optional quote. Any
 # meta content is read this way, which fails closed.
@@ -399,12 +408,39 @@ def _fetched_urls(text: str) -> list[str]:
     # <style> element's text is not HTML-decoded at all, so the text is read as written too.
     found = []
     for css in (css_decoded(text), _css_unescape(text)):
-        found += _CSS_URL.findall(css) + _CSS_IMPORT.findall(css)
-        # The CSS tokenizer drops comments: '@import/**/"//x"' imports //x.
-        found += _CSS_IMPORT.findall(_CSS_COMMENT.sub("", css))
-        for args in _CSS_IMAGE_SET.findall(css):
-            found += _CSS_STRING.findall(args)
+        found += _CSS_URL.findall(css)
+        closes = [m.start() for m in re.finditer(r"\*/", css)]
+        gap_ends: dict[int, int] = {}
+        for m in re.finditer("@import", css, re.IGNORECASE):
+            if s := _CSS_IMPORT_STRING.match(css, _css_gap_end(css, m.end(), closes, gap_ends)):
+                found.append(s.groups())
+        for image_set, string in zip(_CSS_IMAGE_SETS, _CSS_STRINGS, strict=True):
+            for args in image_set.findall(css):
+                found += string.findall(args)
     return urls + list(dict.fromkeys(_CSS_KEPT.sub(r"\1", u) for g in found for u in g if u))
+
+
+def _css_gap_end(css: str, pos: int, closes: list[int], memo: dict[int, int]) -> int:
+    """End of the whitespace and comments at ``pos``, which the CSS tokenizer skips, so
+    '@import/**/"//x"' imports //x. Comments are found from the keyword, not from the start of
+    the text: a "/*" earlier in prose, a string or another rule does not hide it.
+
+    ``closes`` holds the start of each "*/", so no comment is scanned twice. ``memo`` maps
+    a comment's end to the gap end after it: gaps after different @imports share a tail only
+    after a shared comment end, so with it the scans stay linear."""
+    seen = []
+    while True:
+        pos = _CSS_WS.match(css, pos).end()  # type: ignore[union-attr]
+        if not css.startswith("/*", pos):
+            break
+        i = bisect.bisect_left(closes, pos + 2)  # "/*/" is not closed
+        pos = closes[i] + 2 if i < len(closes) else len(css)
+        if pos in memo:
+            pos = memo[pos]
+            break
+        seen.append(pos)
+    memo.update(dict.fromkeys(seen, pos))
+    return pos
 
 
 def _linked_urls(text: str) -> list[str]:
@@ -649,9 +685,15 @@ class ExfilLinkValidator:
 
         Attribute values and markdown destinations are decoded once; a <style> element's
         text, autolinks and bare URLs are not, so "https://ok.com&num;@evil" goes to evil
-        there. Both readings are checked, which fails closed."""
+        there. Both readings are checked, which fails closed.
+
+        A host ending in "&" is dropped: it is what the raw reading of "https://ok.com&#47;x"
+        gives when "#" cuts it. No public TLD and no IP literal ends in "&", so it reaches no
+        server, and the decoded reading of the same URL is still checked. A host with "&"
+        anywhere else ("ok.com&sol;.evil.example") can be a subdomain and is kept."""
         fetch = ExfilLinkValidator._fetch_host
-        return list(dict.fromkeys((fetch(url), fetch(html.unescape(url)))))
+        readings = dict.fromkeys((fetch(url), fetch(html.unescape(url))))
+        return [r for r in readings if not (r[1] or "").endswith("&")]
 
     def _bad_hosts(self, url: str) -> list[str | None]:
         """Hosts of the readings of ``url`` that fail the check; None is an unreadable host."""
@@ -794,8 +836,11 @@ class BlocklistLinkValidator(ExfilLinkValidator):
         self._reported: set[str] = set()  # holdback rescans the same text; audit each host once
 
     def _bad_hosts(self, url: str) -> list[str | None]:
+        # An unreadable host is None, so check() reports it as such, not as blocklisted.
         return [
-            raw for is_http, raw in self._fetch_hosts(url) if is_http and self._hits(url, raw) != []
+            raw if hits else None
+            for is_http, raw in self._fetch_hosts(url)
+            if is_http and (hits := self._hits(url, raw)) != []
         ]
 
     def _hits(self, url: str, raw: str | None) -> list[Any] | None:
@@ -824,13 +869,12 @@ class BlocklistLinkValidator(ExfilLinkValidator):
 
     def check(self, text: str) -> list[Violation]:
         images, links = self._external_urls(text)
+
+        def reason(host: str | None) -> str:
+            return f"blocklisted URL ({host})" if host else "URL with unreadable host"
+
         return [
-            Violation(
-                self.name,
-                f"blocklisted URL ({self._bad_hosts(u)[0] or 'unparseable host'})",
-                self.action,
-            )
-            for u in images + links
+            Violation(self.name, reason(self._bad_hosts(u)[0]), self.action) for u in images + links
         ]
 
 

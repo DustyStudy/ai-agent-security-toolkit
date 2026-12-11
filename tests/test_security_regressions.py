@@ -671,6 +671,61 @@ def test_path_retargeted_after_authorization_is_rechecked_in_full(tmp_path, monk
     assert decisions == ["allow", "deny"]
 
 
+def test_path_retargeted_after_the_recheck_is_not_handed_to_the_tool(tmp_path, monkeypatch):
+    """_pin_paths rechecked one resolution and handed the tool a second, unchecked one."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "notes.txt").write_text("ok")
+    (root / "blocked.dat").write_text("PROTECTED")
+    alias = os.path.join(os.path.realpath(root), "alias.txt")
+    policy = Policy.from_dict(
+        {
+            "tools": {
+                "read": {
+                    "args": {
+                        "p": {"type": "path", "roots": [str(root)], "deny_patterns": ["blocked"]}
+                    }
+                }
+            }
+        }
+    )
+    lookups = []
+    real_realpath = os.path.realpath
+
+    def flipping_realpath(path, *args, **kwargs):
+        # Authorization and the recheck see notes.txt; the flip lands after the second lookup.
+        if os.fspath(path) != alias:
+            return real_realpath(path, *args, **kwargs)
+        lookups.append(path)
+        return real_realpath(root / ("notes.txt" if len(lookups) <= 2 else "blocked.dat"))
+
+    monkeypatch.setattr(os.path, "realpath", flipping_realpath)
+    seen = []
+    with pytest.raises(ToolDenied, match="changed after authorization"):
+        ToolGuard(policy).execute(
+            ToolCall("read", {"p": alias}), lambda p: seen.append(p), Session()
+        )
+    assert seen == []
+
+
+def test_files_roots_are_checked_on_the_resolution_the_roots_saw(tmp_path, monkeypatch):
+    """check_arg resolved the path again for files_roots, so the two lookups could disagree."""
+    (tmp_path / "pub").mkdir()
+    (tmp_path / "priv").mkdir()
+    alias = os.path.join(os.path.realpath(tmp_path), "alias.txt")
+    answers = [os.path.realpath(tmp_path / d) + os.sep + "x" for d in ("priv", "pub")]
+    real_realpath = os.path.realpath
+
+    def flipping_realpath(path, *args, **kwargs):
+        if os.fspath(path) == alias and answers:
+            return answers.pop(0)
+        return real_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", flipping_realpath)
+    rule = ArgRule(type="path", roots=[str(tmp_path)], files_roots=[str(tmp_path / "pub")])
+    assert check_arg(alias, rule) == ["path escapes the policy's files roots"]
+
+
 def test_guard_hands_the_tool_the_resolved_path(tmp_path):
     """The tool used to re-resolve the raw string, so a symlink swapped after the check escaped."""
     root = tmp_path / "root"

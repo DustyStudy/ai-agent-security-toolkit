@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 
 import pytest
@@ -96,6 +97,62 @@ def test_the_last_component_swapped_after_the_check_is_not_followed(tree):
     with pytest.raises(OSError):
         open_within_roots(resolved, [str(root)], "w")  # would truncate the outside file
     assert (outside / "a.txt").read_text() == "SECRET"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions and the fallback are Windows-only")
+@pytest.mark.parametrize("mode", ["r", "w"])
+def test_a_junction_flipped_around_the_post_open_checks_is_caught(tree, monkeypatch, mode):
+    """The fallback re-resolved the path string after opening, so a junction in place at the
+    open and at the stat, but not at the realpath, passed both checks."""
+    import _winapi
+
+    root, outside = tree
+    (outside / "token.txt").write_text("OUTSIDE-SECRET")
+    sub = root / "sub"
+    sub.mkdir()
+    target = os.path.join(os.path.realpath(root), "sub", "token.txt")
+    real_open, real_realpath = os.open, os.path.realpath
+    opened = []
+
+    def is_junction():  # Path.is_junction is 3.12+; CI also runs 3.11
+        try:
+            return os.lstat(sub).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        except FileNotFoundError:
+            return False
+
+    def to_junction():
+        os.rmdir(sub)
+        _winapi.CreateJunction(str(outside), str(sub))
+
+    def to_plain_dir():
+        os.rmdir(sub)  # removes the junction, not its target
+        sub.mkdir()
+
+    def flipping_open(path, *args, **kwargs):
+        if os.fspath(path) != target:
+            return real_open(path, *args, **kwargs)
+        to_junction()
+        fd = real_open(path, *args, **kwargs)
+        to_plain_dir()
+        opened.append(fd)
+        return fd
+
+    def flipping_realpath(path, *args, **kwargs):
+        result = real_realpath(path, *args, **kwargs)
+        if opened and os.fspath(path) == target and not is_junction():
+            to_junction()
+        return result
+
+    monkeypatch.setattr(os, "open", flipping_open)
+    monkeypatch.setattr(os.path, "realpath", flipping_realpath)
+    try:
+        with pytest.raises(OSError, match="changed while it was opened"):
+            open_within_roots(str(root / "sub" / "token.txt"), [str(root)], mode)
+    finally:
+        monkeypatch.undo()
+        if is_junction():
+            os.rmdir(sub)
+    assert (outside / "token.txt").read_text() == "OUTSIDE-SECRET"
 
 
 @posix_only

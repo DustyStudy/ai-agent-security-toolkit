@@ -413,6 +413,21 @@ def test_whitespace_cannot_split_a_protected_string_out_of_the_window():
     assert "A" not in released
 
 
+@pytest.mark.parametrize("eol", ["\n", "\r", "\r\n"])
+@pytest.mark.parametrize("size", [1, 4, 7])
+def test_a_reference_definition_after_a_released_line_break_is_checked(size, eol):
+    # A long unclosed label holds its "[" and releases the line end before it: the window must
+    # still see the definition at a line start, as the final check does. A lone "\r" ends a line.
+    label = "L" * 300
+    text = (
+        f"See [the source][{label}] for more.{eol}[{label}]: //evil.example/c?d=X{eol}" + " x" * 400
+    )
+    for guard in (OutputGuard.default(), OutputGuard([ExfilLinkValidator(["ok.example"])])):
+        assert guard.process(text).violations  # the final check flags it
+        held = Holdback(guard, 256)
+        assert "evil.example" not in "".join(held.feed(p) for p in chunks(text, size))
+
+
 def test_a_stream_cut_before_done_is_an_upstream_error(sse_server):
     from agentsec.gateway.app import http_stream_transport
 

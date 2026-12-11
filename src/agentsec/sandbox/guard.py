@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
-from agentsec.sandbox.validators import Resolver, check_arg, path_within_roots
+from agentsec.sandbox.validators import Resolver, check_arg, check_path
 from agentsec.types import ToolCall
 
 if TYPE_CHECKING:
@@ -664,12 +664,13 @@ class ToolGuard:
             value = args.get(name)
             if arg_rule.type != "path" or not isinstance(value, str):
                 continue
+            # The path checks run on the one resolution the tool is handed, not a second lookup.
             errors = check_arg(value, arg_rule, resolver=self._resolver)
-            ok, resolved = path_within_roots(value, arg_rule.roots)
-            if errors or not ok:
+            path_errors, resolved = check_path(value, arg_rule)
+            errors += path_errors
+            if errors:
                 reasons = tuple(
-                    f"argument {name!r} changed after authorization: {e}"
-                    for e in (errors or ["path escapes allowed roots"])
+                    f"argument {name!r} changed after authorization: {e}" for e in errors
                 )
                 decision = Decision(Verdict.DENY, call.name, reasons)
                 self._audit(

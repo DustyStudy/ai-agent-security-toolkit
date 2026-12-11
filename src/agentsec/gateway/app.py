@@ -82,7 +82,7 @@ from agentsec.middleware.dlp import MAX_MATCH_RECORDS, DlpMatch
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.siem import BackgroundSink
-from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard
+from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard, argument_text
 from agentsec.sandbox.adapters import parse_openai_tool_call
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolGuard
@@ -2384,7 +2384,7 @@ class Gateway:
                 call_id = call_id or f"call_{uuid.uuid4().hex}"
             # Arguments are model output too: a secret or protected string must not ride out in
             # one. Withheld rather than rewritten, since a rewritten argument changes the action.
-            arg_check = gp.argument_guard.process(arguments)
+            arg_check = gp.argument_guard.process(argument_text(arguments, call.arguments))
             if arg_check.violations:
                 log.log(
                     "gateway_tool_call_output_violation",

@@ -9,6 +9,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Security
 - Gateway: `saml.require_mfa` now applies when an access token is used, as `oidc.require_mfa` already did. Before, an `agt_` token minted without an MFA sign-in (before the rule was turned on, or by `POST /tokens` from a trusted-header or non-MFA OIDC sign-in) was accepted; now it gets 403 `mfa_required` and `gateway_mfa_required`. With `saml.require_mfa` on and `oidc.require_mfa` off, `POST /tokens` is refused with the same 403, because that sign-in was not checked for MFA.
+### Security
+- Tool-call argument guard (gateway and LiteLLM): it now checks the decoded argument values and keys, not only the JSON text. A protected string or secret hidden by JSON escaping (a newline, zero-width or fullwidth characters, a non-ASCII protected string, or `\uXXXX` written by the model) is withheld. In gateway monitor mode every duplicate key is read, so a value a client's parser keeps is audited even when `json.loads` keeps a later one.
 
 ## [0.19.0] - 2026-12-10
 

@@ -856,3 +856,25 @@ class OutputGuard:
         if blocked:
             return GuardResult(self.blocked_message, False, violations)
         return GuardResult(current, True, violations)
+
+
+def argument_text(raw: str, arguments: Any) -> str:
+    """Tool-call arguments as a guard should read them: ``raw`` (the JSON text the client gets)
+    plus every decoded string and key. JSON escaping turns a newline into ``\\n`` and other
+    characters into ``\\uXXXX``, which hides a value from a guard that reads only the JSON."""
+    parts, stack = [raw], [arguments]
+    try:
+        # Every pair, duplicates too: ``arguments`` keeps only the last, a client may keep the first.
+        stack.append(json.loads(raw, object_pairs_hook=lambda pairs: pairs))
+    except (ValueError, RecursionError):
+        pass  # not JSON: ``raw`` itself is still scanned
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            parts.append(node)
+        elif isinstance(node, dict):
+            parts.extend(str(k) for k in node)
+            stack.extend(node.values())
+        elif isinstance(node, list | tuple):
+            stack.extend(node)
+    return "\n".join(parts)

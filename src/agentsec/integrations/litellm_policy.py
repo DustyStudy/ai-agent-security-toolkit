@@ -46,6 +46,7 @@ from agentsec.middleware.validators import (
     OutputGuard,
     SecretLeakValidator,
     _unique_keys,
+    argument_text,
 )
 from agentsec.sandbox.adapters import parse_openai_tool_call
 from agentsec.sandbox.guard import Session, ToolGuard
@@ -2471,7 +2472,7 @@ class Checker:
             return False
         if not c.mw.authorize_tool(parsed, c.session).allowed:
             return False
-        result = self.config.argument_guard.process(raw)
+        result = self.config.argument_guard.process(argument_text(raw, parsed.arguments))
         if result.violations:
             c.log.log(
                 "litellm_tool_call_output_violation",

@@ -27,6 +27,7 @@ from typing import Any
 try:
     from langchain_core.tools import BaseTool, StructuredTool, Tool, ToolException
     from pydantic import BaseModel
+    from pydantic_core import PydanticSerializationError, to_jsonable_python
 except ImportError as exc:  # pragma: no cover - exercised only without the optional extra
     raise ImportError(
         'agentsec.integrations.langchain needs LangChain: pip install "ai-agent-security-toolkit[langchain]"'
@@ -54,6 +55,20 @@ def _plain_input(value: Any) -> Any:
     if isinstance(value, dict) and value.get("type") == "tool_call":
         raise ToolException("Tool call refused: arguments must not form a tool_call envelope")
     return value
+
+
+def _json_args(arguments: dict[str, Any]) -> dict[str, Any]:
+    """LangChain's validated arguments as JSON-shaped data, the form the guard inspects.
+
+    Validation turns a nested model, dataclass or set into an object the guard's argument
+    checks and DLP walk past; the original tool validates the plain data again.
+    """
+    try:
+        return {
+            k: to_jsonable_python(v, by_alias=True, round_trip=True) for k, v in arguments.items()
+        }
+    except PydanticSerializationError as exc:  # an object it cannot check is refused
+        raise ToolException(f"Tool call refused: arguments cannot be checked ({exc})") from None
 
 
 def _by_alias(schema: Any, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -96,6 +111,8 @@ def guard_tool(
 
     The guard sees the arguments the model supplied after LangChain's own validation, including
     defaults LangChain fills in, so the policy must allow every argument in the tool's schema.
+    They reach the guard as JSON-shaped data (a nested model becomes a dict, a set a list), so
+    argument checks and DLP see every string; an argument that cannot be turned into it is refused.
     The original tool then validates them once more: a schema validator that changes its input
     (dollars to cents, say) must give the same result when run twice.
     Tool artifacts (``response_format="content_and_artifact"``) are not passed through.
@@ -115,7 +132,7 @@ def guard_tool(
             return tool.invoke(_plain_input(_by_alias(schema, arguments)))
 
         try:
-            return guard.execute(ToolCall(name=policy_name, arguments=kwargs), call, session)
+            return guard.execute(ToolCall(policy_name, _json_args(kwargs)), call, session)
         except ToolDenied as exc:
             raise _refusal(exc) from None
 
@@ -124,7 +141,7 @@ def guard_tool(
             return await tool.ainvoke(_plain_input(_by_alias(schema, arguments)))
 
         try:
-            return await guard.aexecute(ToolCall(name=policy_name, arguments=kwargs), call, session)
+            return await guard.aexecute(ToolCall(policy_name, _json_args(kwargs)), call, session)
         except ToolDenied as exc:
             raise _refusal(exc) from None
 

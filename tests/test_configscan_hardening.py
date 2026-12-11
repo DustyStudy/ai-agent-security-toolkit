@@ -98,6 +98,32 @@ def test_a_command_after_the_hook_is_failopen(tmp_path, tail):
     assert settings(tmp_path, HOOK + tail) == {(ITEM, "failopen")}
 
 
+@pytest.mark.parametrize("key", ["async", "asyncRewake"])
+@pytest.mark.parametrize("value", [True, "true", 1])
+def test_an_async_hook_is_failopen(tmp_path, key, value):
+    # Claude Code runs an async command hook in the background: it can never block a call.
+    handler = {"type": "command", "command": HOOK, "onFailure": "block", key: value}
+    data = {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}}
+    write(tmp_path, ".claude/settings.json", data)
+    assert kinds(scan_config(tmp_path).findings) == {(ITEM, "failopen")}
+    write(
+        tmp_path,
+        ".claude/settings.json",
+        data | {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [handler | {key: False}]}]}},
+    )
+    assert kinds(scan_config(tmp_path).findings) == set()
+
+
+def test_an_async_hook_does_not_cover_for_a_narrow_one(tmp_path):
+    handler = {"type": "command", "command": HOOK, "onFailure": "block"}
+    groups = [
+        {"matcher": "*", "hooks": [handler | {"async": True}]},
+        {"matcher": "Bash", "hooks": [handler]},
+    ]
+    write(tmp_path, ".claude/settings.json", {"hooks": {"PreToolUse": groups}})
+    assert kinds(scan_config(tmp_path).findings) == {(ITEM, "unguarded"), (ITEM, "failopen")}
+
+
 def test_a_chained_hook_does_not_cover_for_a_narrow_one(tmp_path):
     handler = {"type": "command", "onFailure": "block"}
     groups = [

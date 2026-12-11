@@ -305,13 +305,14 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
     """Flag an ``agentsec hook`` registration, in Claude Code's settings format, that leaves
     tool calls ungated: a matcher or ``if`` filter narrower than every tool, or no
     ``"onFailure": "block"``, without which a hook that times out or crashes lets the call run,
-    or a command line that goes on after the hook, or ``"disableAllHooks": true`` beside it.
+    or a command line that goes on after the hook, or an ``async``/``asyncRewake`` handler, which
+    runs in the background and cannot block, or ``"disableAllHooks": true`` beside it.
     A file that does not register the hook has nothing to check: it may be registered elsewhere.
     """
     hooks = data.get("hooks") if isinstance(data, Mapping) else None
     groups = hooks.get("PreToolUse") if isinstance(hooks, Mapping) else None
     narrow: list[str] = []
-    covered = failopen = chained = registered = False
+    covered = failopen = chained = background = registered = False
     for group in groups if isinstance(groups, list) else []:
         handlers = group.get("hooks") if isinstance(group, Mapping) else None
         for handler in handlers if isinstance(handlers, list) else []:
@@ -326,6 +327,10 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
             if _AFTER_HOOK.search(line, found.end()):
                 # `agentsec hook ... || true` turns the blocking exit status 2 into 0.
                 chained = True
+                continue
+            if any(handler.get(k) not in (None, False) for k in ("async", "asyncRewake")):
+                # Claude Code runs an async hook in the background: it never blocks the call.
+                background = True
                 continue
             matcher = group.get("matcher", "")
             if matcher in _MATCH_ALL and "if" not in handler:
@@ -348,6 +353,9 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
     if chained:
         detail = "agentsec hook is followed by another command (||, ;, &&, |, exit): its "
         detail += "blocking exit status can be replaced"
+        scan.findings.append(ConfigFinding(item, "failopen", detail))
+    if background:
+        detail = 'agentsec hook is "async" or "asyncRewake": a background hook cannot block a call'
         scan.findings.append(ConfigFinding(item, "failopen", detail))
 
 

@@ -178,3 +178,40 @@ def test_guard_tool_without_a_session_warns_like_wrap():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         guard_tool(add, guard, Session())
+
+
+def test_dlp_sees_strings_inside_nested_model_and_set_arguments():
+    """LangChain validates arguments into objects (a nested model, a set); DLP must still see
+    every string in them, as it does for the same call sent as plain JSON."""
+    from langchain_core.tools import StructuredTool
+    from pydantic import BaseModel
+
+    class Body(BaseModel):
+        text: str
+
+    class Args(BaseModel):
+        to: str
+        body: Body
+        cc: set[str] = set()
+
+    got: list[object] = []
+
+    def send(to: str, body: Body, cc: set[str] = set()) -> str:  # noqa: B006
+        got.append(body)
+        return "sent"
+
+    mail = StructuredTool.from_function(send, name="mail", description="Mail.", args_schema=Args)
+    args = {"to": {"type": "string"}, "body": {"type": "any"}, "cc": {"type": "any"}}
+    guard = ToolGuard(Policy.from_dict({"tools": {"mail": {"args": args}}}))
+    guarded = guard_tool(mail, guard, Session())
+    token = "ghp_" + "A1b2C3d4" * 4 + "E5f6"
+
+    out = guarded.invoke({"to": "a@b.example", "body": {"text": token}})
+    assert "refused by security policy" in out and got == []
+    out = guarded.invoke({"to": "a@b.example", "body": {"text": "hi"}, "cc": [token]})
+    assert "refused by security policy" in out and got == []
+    out = asyncio.run(guarded.ainvoke({"to": "a@b.example", "body": {"text": token}}))
+    assert "refused by security policy" in out and got == []
+
+    assert guarded.invoke({"to": "a@b.example", "body": {"text": "hi"}, "cc": ["x"]}) == "sent"
+    assert got == [Body(text="hi")]

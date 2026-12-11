@@ -1739,5 +1739,6 @@ def test_the_runner_keeps_the_allowlisted_name_as_argv0(tmp_path):
     )
     out = runner.run("tool", ["-c", "import sys; print(sys.orig_argv[0])"])
     assert out.returncode == 0, out.stderr
-    assert os.path.basename(out.stdout.strip()) == os.path.basename(alias)
-    assert out.argv[0] == out.stdout.strip()
+    assert os.path.basename(out.argv[0]) == os.path.basename(alias)
+    if sys.platform != "darwin":  # macOS framework Python re-execs its stub, which resets argv[0]
+        assert out.stdout.strip() == out.argv[0]

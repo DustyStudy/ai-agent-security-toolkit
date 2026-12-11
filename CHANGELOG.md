@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Upgrade notes
 - With `saml.require_mfa` on and `identity.oidc.require_mfa` off, `POST /tokens` is now refused with 403 `mfa_required`, so trusted-header and non-MFA OIDC sign-ins can no longer mint tokens there. Users mint tokens through `/saml/login`. Existing `agt_` tokens minted without MFA are refused on use and need a new sign-in through `/saml/login`.
+- Gateway SAML: when `user_attribute` is not set, the NameID Format must now equal `saml.name_id_format` (default `urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress`). If your IdP sends another format, or none, every sign-in is refused until you set `saml.name_id_format` to its format or set `user_attribute`.
+- Gateway: with `block_on_injection` on, a user or tool message part over 200,000 characters is refused with `400 input_blocked`. Turn `block_on_injection` off if you need to send larger parts.
 
 ### Security
 - Gateway: `saml.require_mfa` now applies when an access token is used, as `oidc.require_mfa` already did. Before, an `agt_` token minted without an MFA sign-in (before the rule was turned on, or by `POST /tokens` from a trusted-header or non-MFA OIDC sign-in) was accepted; now it gets 403 `mfa_required` and `gateway_mfa_required`. With `saml.require_mfa` on and `oidc.require_mfa` off, `POST /tokens` is refused with the same 403, because that sign-in was not checked for MFA.
@@ -49,6 +51,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Model-link exfil check: a bare `www.<host>:` autolink (GFM links it as `http://www.<host>`) is checked instead of being skipped as a URL scheme.
 - Redaction and DLP: camelCase credential keys (`adminPassword`, `appSecret`, `apiToken`, `sessionToken`, `idToken`) are redacted like snake_case ones. Paging cursors (`nextToken`, `pageToken`, `ContinuationToken`), `true`/`false`/`null` values and JSON numbers after token or secret keys are not treated as secrets. Known limit: a token sent as a raw JSON number (`{"token": 123456}`) is no longer redacted; password keys still redact numbers.
 - Redaction and DLP: `url_credentials` redacts the whole password of a URL whose password contains `@` (and quotes), not only the part before the first `@`.
+- Model-link exfil and dangerous-content checks (high): a tag inside a quoted attribute value of a Markdown non-tag (which markdown-it renders as text, letting the inner tag become live HTML) is now read, so an image fetch or an inline event handler hidden there is caught and redacted. Known residual: inside a Markdown HTML block, a block-start tag that uses both a browser-only quote in an attribute name and `<` in a quoted value is still not read.
+- Gateway: with `block_on_injection` on, a message part longer than the 200,000-character injection scan limit is refused (`400 input_blocked`; recorded only in monitor mode) instead of being forwarded with only its first part scanned.
+- Gateway SAML: the NameID is used only when its Format matches the new `saml.name_id_format` (default `emailAddress`), and the AuthnRequest asks for that format. Before, a user could edit the unsigned AuthnRequest to get a transient or persistent NameID and so a new gateway identity, escaping a disable or offboarding. `transient` is refused in config.
 
 ## [0.19.0] - 2026-12-10
 

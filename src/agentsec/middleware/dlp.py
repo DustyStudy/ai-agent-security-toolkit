@@ -565,35 +565,30 @@ def _strings(
             key = str(k)
             yield f"{path}.<key>", key
             yield from _keyed(key, v, f"{path}.{_safe_key(key, extra)}", extra, depth + 1)
-    elif (
-        isinstance(value, list | tuple)
-        and len(value) == 2
-        and isinstance(value[0], str)
-        and _credential_key(value[0][-200:]) is not None
-    ):
-        # A (name, value) pair, as in httpx/aiohttp header lists, read as the audit logger does.
-        yield from _strings(value[0], f"{path}[0]", extra, depth + 1)
-        yield from _keyed(value[0], value[1], f"{path}[1]", extra, depth + 1)
     elif isinstance(value, list | tuple):
+        # A list of (name, value) pairs, as in httpx/aiohttp header lists. Only a list of
+        # pairs: a bare ["password", "email"] is two column names, not an assignment.
+        pairs = all(
+            isinstance(v, list | tuple) and len(v) == 2 and isinstance(v[0], str) for v in value
+        )
         for i, v in enumerate(value):
-            yield from _strings(v, f"{path}[{i}]", extra, depth + 1)
+            if pairs and _credential_key(v[0][-200:]) is not None:
+                yield from _strings(v[0], f"{path}[{i}][0]", extra, depth + 2)
+                yield from _keyed(v[0], v[1], f"{path}[{i}][1]", extra, depth + 2)
+            else:
+                yield from _strings(v, f"{path}[{i}]", extra, depth + 1)
 
 
 def _keyed(
     key: str, value: Any, path: str, extra: tuple[_Rule, ...], depth: int
 ) -> Iterator[tuple[str, str]]:
-    """``value`` under dict key or header name ``key``. A scalar under a credential key (by
-    the audit logger's rule) is scanned with its name: {"password": x} is "password: x", so
-    the assignment and header rules, which need the name, see it."""
-    kind = None
-    if isinstance(value, str | int | float) and not isinstance(value, bool):
-        kind = _credential_key(key[-200:])
+    """``value`` under dict key or header name ``key``. Under a credential key (by the audit
+    logger's rule) every scalar, nested or not, is scanned with its name: {"password": x} is
+    "password: x", so the assignment and header rules, which need the name, see it."""
+    kind = _credential_key(key[-200:])
     if kind is None:
         yield from _strings(value, path, extra, depth)
         return
-    if depth > MAX_ARG_DEPTH:
-        raise _TooDeep
-    text = value if isinstance(value, str) else json.dumps(value)
     # A header keeps its name (Authorization, Cookie). Any other key gets the word its kind
     # is named for: the text rules miss names (auth, sessionToken) the audit logger decides.
     name = (
@@ -603,7 +598,25 @@ def _keyed(
         if kind == "password_assignment"
         else "secret"
     )
-    yield path, f"{name}: {text}"
+    yield from _named(name, value, path, extra, depth)
+
+
+def _named(
+    name: str, value: Any, path: str, extra: tuple[_Rule, ...], depth: int
+) -> Iterator[tuple[str, str]]:
+    # The audit logger redacts the whole value under a credential key, so every leaf of
+    # auth=("user", "pw") or {"Authorization": ["Basic ..."]} keeps the key's name.
+    if depth > MAX_ARG_DEPTH:
+        raise _TooDeep
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield f"{path}.<key>", str(k)
+            yield from _named(name, v, f"{path}.{_safe_key(str(k), extra)}", extra, depth + 1)
+    elif isinstance(value, list | tuple):
+        for i, v in enumerate(value):
+            yield from _named(name, v, f"{path}[{i}]", extra, depth + 1)
+    elif isinstance(value, str | int | float) and not isinstance(value, bool):
+        yield path, f"{name}: {value if isinstance(value, str) else json.dumps(value)}"
 
 
 def _safe_key(key: str, extra: tuple[_Rule, ...] = ()) -> str:

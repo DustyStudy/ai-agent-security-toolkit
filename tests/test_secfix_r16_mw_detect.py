@@ -28,6 +28,13 @@ _KEYED = [
     {"pin": {"db_password": 12345678}},
     {"headers": [["Authorization", "Basic dXNlcjpodW50ZXIy"]]},
     {"headers": [["X-Api-Key", "a8f5f167f44f4964e6c998dee827110c"]]},
+    {"headers": [("Accept", "application/json"), ("Authorization", "Basic dXNlcjpodW50ZXIy")]},
+    # A non-scalar under a credential key: every leaf keeps the key's name.
+    {"auth": ["admin", "Tr0ub4dor3xyz"]},  # requests' auth=(user, password)
+    {"auth": ("admin", "Tr0ub4dor3xyz")},
+    {"password": ["Tr0ub4dor3xyz"]},
+    {"headers": {"Authorization": ["Basic dXNlcjpodW50ZXIy"]}},  # a multi-value header
+    {"auth": {"user": "admin", "pass": "Tr0ub4dor3xyz"}},
 ]
 
 
@@ -58,7 +65,15 @@ def test_mcp_path_and_model_path_agree(args):
         {"password_hint": "first pet"},
         {"password": True},
         {"headers": [["Accept", "application/json"]]},
-        ["password", "x"],  # too short to be a credential, as in text
+        [["password", "x"]],  # too short to be a credential, as in text
+        {"password": [None, True, "${DB_PASSWORD}"]},
+        # A bare two-item list is field or column names, not a [name, value] pair.
+        {"fields": ["password", "username"]},
+        {"columns": ["password", "email_address"]},
+        {"select": ["token", "created_at"]},
+        {"cols": ["access_token", "refresh_token"]},
+        {"exclude": ["password", "password_hash"]},
+        {"rename": ["auth", "authentication"]},
     ],
 )
 def test_keyed_values_that_are_not_credentials_pass(args):

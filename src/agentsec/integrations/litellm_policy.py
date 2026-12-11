@@ -1652,10 +1652,16 @@ def _responses(
     # Argument streams: what a client reading deltas (or the .done event) gets as arguments.
     versions: dict[Any, list[str]] = {}
     deltas: dict[Any, str] = {}
+    names: dict[Any, list[str]] = {}
     for ev in events:
         if "arguments" in ev["type"] or "tool_call_input" in ev["type"]:
-            if any(k in ev and not isinstance(ev[k], str) for k in ("delta", "arguments", "input")):
-                raise _Bad("streamed tool-call arguments are not a string")
+            if any(
+                k in ev and not isinstance(ev[k], str)
+                for k in ("delta", "arguments", "input", "name")
+            ):
+                raise _Bad("streamed tool-call name or arguments are not a string")
+            if "name" in ev:  # a client may run the call the event names, not the final one
+                names.setdefault(ev.get("item_id"), []).append(ev["name"])
             if isinstance(ev.get("delta"), str):
                 deltas[ev.get("item_id")] = deltas.get(ev.get("item_id"), "") + ev["delta"]
             for key in ("arguments", "input"):
@@ -1667,6 +1673,10 @@ def _responses(
         call = final.get(item_id)
         if call is None or any(v != call.arguments for v in seen):
             raise _Bad("streamed tool-call arguments differ from the final response")
+    for item_id, seen in names.items():
+        call = final.get(item_id)
+        if call is None or any(n != call.name for n in seen):
+            raise _Bad("streamed tool-call name differs from the final response")
     groups: dict[tuple[Any, ...], str] = {}
     if _seeded(events):
         # The SDK starts a part's text from its seed and appends deltas and later parts by

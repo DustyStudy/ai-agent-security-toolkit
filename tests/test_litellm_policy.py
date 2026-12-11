@@ -1891,6 +1891,25 @@ def test_responses_argument_events_are_scanned_as_text_beyond_their_arguments(se
     _blocked("stream_blocked", _stream, setup(), [{**done, "note": "ok", "arguments": {}}, final])
 
 
+def test_responses_argument_event_name_must_match_the_final_call(setup):
+    # A client may run the call the .done event names: it must be the final (authorized) call.
+    call = {**_FC, "arguments": '{"q": "vpn"}'}
+    done = {
+        "type": "response.function_call_arguments.done",
+        "item_id": "fc1",
+        "output_index": 0,
+        "name": "search",
+        "arguments": call["arguments"],
+    }
+    added = {"type": "response.output_item.added", "output_index": 0, "item": {**call}}
+    item_done = {"type": "response.output_item.done", "output_index": 0, "item": call}
+    final = {"type": "response.completed", "response": {"output": [call]}}
+    _stream(setup(), [added, done, item_done, final])
+    for name in ("delete_all_files", {"x": 1}):
+        bad = {**done, "name": name}
+        _blocked("stream_blocked", _stream, setup(), [added, bad, item_done, final])
+
+
 _SEND = {"type": "tool_use", "id": "t", "name": "search", "input": {}}
 
 

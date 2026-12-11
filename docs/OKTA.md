@@ -19,7 +19,7 @@ In the Okta admin console, go to **Applications > Create App Integration > SAML 
 |---|---|
 | Single sign-on URL | `https://<gateway>/saml/acs` (check **Use this for Recipient URL and Destination URL**) |
 | Audience URI (SP Entity ID) | `https://<gateway>/saml/metadata` |
-| Name ID format | `EmailAddress` |
+| Name ID format | `EmailAddress` (the gateway's default `saml.name_id_format`; it refuses any other format) |
 | Application username | `Email` |
 | Response / Assertion signature | `Signed`, algorithm `RSA-SHA256` (SHA-1 is refused by the gateway) |
 | Assertion encryption | `Unencrypted` (the gateway refuses encrypted assertions) |

@@ -29,6 +29,9 @@ SSO, ACS = "https://idp.corp.example/sso", "https://gw.corp.example/saml/acs"
 P, A = "urn:oasis:names:tc:SAML:2.0:protocol", "urn:oasis:names:tc:SAML:2.0:assertion"
 MFA_CTX = "http://schemas.microsoft.com/claims/multipleauthn"
 PWD_CTX = "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport"
+EMAIL = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"
+TRANSIENT = "urn:oasis:names:tc:SAML:2.0:nameid-format:transient"
+PERSISTENT = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent"
 
 
 def keypair(cn="idp"):
@@ -61,12 +64,14 @@ def stamp(offset_s=0):
 
 
 def assertion_xml(rid, *, user="alice@corp.example", aid="_a1", issuer=IDP, audience=SP,
-                  recipient=ACS, expires=300, ctx=MFA_CTX, groups=("eng",), issued=0):  # fmt: skip
+                  recipient=ACS, expires=300, ctx=MFA_CTX, groups=("eng",), issued=0,
+                  name_format=EMAIL):  # fmt: skip
+    fmt = f' Format="{name_format}"' if name_format else ""
     attrs = "".join(f"<saml:AttributeValue>{g}</saml:AttributeValue>" for g in groups)
     return (
         f'<saml:Assertion xmlns:saml="{A}" ID="{aid}" Version="2.0" IssueInstant="{stamp(issued)}">'
         f"<saml:Issuer>{issuer}</saml:Issuer>"
-        "<saml:Subject><saml:NameID>" + user + "</saml:NameID>"
+        f"<saml:Subject><saml:NameID{fmt}>" + user + "</saml:NameID>"
         '<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">'
         f'<saml:SubjectConfirmationData InResponseTo="{rid}" Recipient="{recipient}"'
         f' NotOnOrAfter="{stamp(expires)}"/></saml:SubjectConfirmation></saml:Subject>'
@@ -160,7 +165,7 @@ def saml_gateway(tmp_path, extra="", saml_extra=""):
     return Gateway(cfg, transport=FakeUpstream(), sink=sink), sink
 
 
-def login(app):
+def login(app, *, xml_out=None):
     status, headers, _ = raw_call(app, "/saml/login")
     assert status == 302
     location = headers[b"location"].decode()
@@ -169,6 +174,8 @@ def login(app):
         base64.b64decode(parse_qs(urlsplit(location).query)["SAMLRequest"][0]), -15
     )
     rid = etree.fromstring(xml).get("ID")
+    if xml_out is not None:
+        xml_out.append(etree.fromstring(xml))
     cookie = headers[b"set-cookie"].decode()
     assert "HttpOnly" in cookie and "Secure" in cookie and f"agentsec_saml={rid}" in cookie
     return rid, cookie.split(";")[0]
@@ -353,3 +360,42 @@ def test_config_checks(tmp_path):
     (tmp_path / "bad.pem").write_text("not a certificate")
     with pytest.raises(ConfigError):
         write_config(tmp_path, SAML.replace("idp.pem", "bad.pem") + TOKENS)
+
+
+def test_the_request_names_the_nameid_format_and_the_answer_must_use_it(tmp_path):
+    """The AuthnRequest travels through the user's browser unsigned: a user who adds
+    NameIDPolicy transient or persistent gets a signed assertion with a new name, and every
+    per-user control (disable, revoke, budgets, audit) missed it."""
+    app, sink = saml_gateway(tmp_path)
+    request = []
+    rid, cookie = login(app, xml_out=request)
+    policy = request[0].find(f"{{{P}}}NameIDPolicy")
+    assert policy is not None and policy.get("Format") == EMAIL
+    app._tokens.disable_user("alice@corp.example")  # POST /sessions/revoke disable
+    for n, fmt in enumerate((TRANSIENT, PERSISTENT, None)):
+        rid, cookie = login(app)
+        answer = response(rid, aid=f"_x{n}", user="G-3f2a9c", name_format=fmt)
+        status, _, body = acs(app, answer, cookie)
+        assert status == 401, (fmt, body)
+    assert not any(r["event"] == "gateway_token_issued" for r in sink.records)
+
+
+def test_a_configured_nameid_format_is_requested_and_enforced(tmp_path):
+    app, _ = saml_gateway(tmp_path, saml_extra=f"  name_id_format: {PERSISTENT}\n")
+    request = []
+    rid, cookie = login(app, xml_out=request)
+    assert request[0].find(f"{{{P}}}NameIDPolicy").get("Format") == PERSISTENT
+    assert acs(app, response(rid, name_format=EMAIL), cookie)[0] == 401
+    rid, cookie = login(app)
+    assert acs(app, response(rid, aid="_a2", name_format=PERSISTENT), cookie)[0] == 200
+    with pytest.raises(ConfigError, match="transient"):
+        write_config(tmp_path, SAML + f"  name_id_format: {TRANSIENT}\n" + TOKENS)
+
+
+def test_with_user_attribute_the_nameid_is_not_used(tmp_path):
+    extra = "  user_attribute: groups\n"
+    app, _ = saml_gateway(tmp_path, saml_extra=extra)
+    request = []
+    rid, cookie = login(app, xml_out=request)
+    assert request[0].find(f"{{{P}}}NameIDPolicy") is None
+    assert acs(app, response(rid, name_format=TRANSIENT), cookie)[0] == 200

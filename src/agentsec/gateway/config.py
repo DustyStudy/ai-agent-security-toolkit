@@ -304,6 +304,7 @@ _SECTIONS: dict[str, set[str]] = {
         "sp_entity_id",
         "acs_url",
         "user_attribute",
+        "name_id_format",
         "groups_attribute",
         "require_mfa",
         "mfa_contexts",
@@ -552,7 +553,12 @@ def siem_headers(target: SiemTarget) -> dict[str, str]:
 def _saml(data: dict[str, Any], base: Path, tokens: TokenSettings | None) -> Any:
     if "saml" not in data:
         return None
-    from agentsec.gateway.saml import SamlServiceProvider, SamlSettings
+    from agentsec.gateway.saml import (
+        NAMEID_EMAIL,
+        NAMEID_TRANSIENT,
+        SamlServiceProvider,
+        SamlSettings,
+    )
 
     try:
         import lxml  # noqa: F401
@@ -602,6 +608,9 @@ def _saml(data: dict[str, Any], base: Path, tokens: TokenSettings | None) -> Any
     max_age = section.get("max_authn_age_s")
     if max_age is not None:
         max_age = _positive(section, "max_authn_age_s", None, float)
+    name_id_format = text("name_id_format", required=False) or NAMEID_EMAIL
+    if name_id_format == NAMEID_TRANSIENT:
+        raise ConfigError("saml.name_id_format must not be transient: a new user every sign-in")
     settings = SamlSettings(
         idp_entity_id=str(text("idp_entity_id")),
         idp_sso_url=sso,
@@ -609,6 +618,7 @@ def _saml(data: dict[str, Any], base: Path, tokens: TokenSettings | None) -> Any
         sp_entity_id=str(text("sp_entity_id")),
         acs_url=acs,
         user_attribute=text("user_attribute", required=False),
+        name_id_format=name_id_format,
         groups_attribute=text("groups_attribute", required=False),
         require_mfa=require_mfa,
         mfa_contexts=contexts,

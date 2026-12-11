@@ -10,6 +10,8 @@ Defences, each with a test:
 * only the IdP certificate from the config verifies, with SHA-2 RSA/ECDSA signatures only;
 * every value is read from the element the signature covers, never from the unverified tree,
   and the document may hold exactly one assertion (signature wrapping);
+* the NameID must have the configured Format (sent as NameIDPolicy): the user could edit the
+  unsigned request to get a transient or pairwise name the per-user controls never saw;
 * no DTDs, entities or network access in the parser (XXE), and a size cap;
 * encrypted assertions are refused (not supported) rather than half-handled;
 * issuer, audience, recipient, destination, time window and ``InResponseTo`` must all match,
@@ -50,6 +52,9 @@ NS = {
 }
 _SUCCESS = "urn:oasis:names:tc:SAML:2.0:status:Success"
 _BEARER = "urn:oasis:names:tc:SAML:2.0:cm:bearer"
+NAMEID_EMAIL = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"
+NAMEID_TRANSIENT = "urn:oasis:names:tc:SAML:2.0:nameid-format:transient"
+_NAMEID_UNSPECIFIED = "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified"
 
 
 class SamlRejected(Exception):
@@ -64,6 +69,10 @@ class SamlSettings:
     sp_entity_id: str
     acs_url: str
     user_attribute: str | None = None  # None: the NameID
+    # With the NameID as the user: requested as NameIDPolicy and required in the answer. The
+    # request goes through the user's browser unsigned, so the user can ask for another format
+    # (a transient or pairwise name the disabled list and budgets have never seen).
+    name_id_format: str = NAMEID_EMAIL
     groups_attribute: str | None = None
     require_mfa: bool = False
     mfa_contexts: tuple[str, ...] = ()  # AuthnContextClassRef values that mean MFA
@@ -140,7 +149,13 @@ class SamlServiceProvider:
             ' ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"'
             + (' ForceAuthn="true"' if s.max_authn_age_s is not None else "")
             + ">"
-            f"<saml:Issuer>{escape(s.sp_entity_id)}</saml:Issuer></samlp:AuthnRequest>"
+            f"<saml:Issuer>{escape(s.sp_entity_id)}</saml:Issuer>"
+            + (
+                ""
+                if s.user_attribute
+                else f"<samlp:NameIDPolicy Format={quoteattr(s.name_id_format)}/>"
+            )
+            + "</samlp:AuthnRequest>"
         )
         deflated = zlib.compressobj(wbits=-15)
         raw = deflated.compress(xml.encode()) + deflated.flush()
@@ -313,7 +328,13 @@ class SamlServiceProvider:
             user = values[0] if len(values) == 1 else ""
         else:
             name_id = subject.find(_q("saml:NameID"))
-            user = (name_id.text or "").strip() if name_id is not None else ""
+            if name_id is None:
+                raise SamlRejected("the assertion names no usable user")
+            # SAML core 2.2.2: an omitted Format means unspecified.
+            fmt = name_id.get("Format", _NAMEID_UNSPECIFIED)
+            if fmt != s.name_id_format or fmt == NAMEID_TRANSIENT:
+                raise SamlRejected("the NameID Format is not saml.name_id_format")
+            user = (name_id.text or "").strip()
         if not user or len(user) > 256 or not user.isprintable():
             raise SamlRejected("the assertion names no usable user")
         return user

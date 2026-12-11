@@ -399,6 +399,12 @@ _DIGEST_PARTS = ("bob", "dcd98b71", "0a4f113b", "6629fae4", "00000001")
         'Authorization: OAuth oauth_consumer_key="ck", oauth_signature="Zq7sig%3D"',
         'Authorization: username="bob", response="6629fae49393a05397450978507c4ef1"',
         'Authorization: Digest username="bob", response="6629fae4',  # cut off mid-value
+        # RFC 7235 allows blanks around "=".
+        'Authorization: Digest username = "bob", response = "6629fae49393a05397450978507c4ef1"',
+        "curl -H 'Authorization: Digest username = \"bob\", response =6629fae4' x",
+        # The server's rspauth is derived from the password like the response.
+        '< Authentication-Info: rspauth="6629fae4", cnonce="0a4f113b", nc=00000001, qop=auth',
+        'Proxy-Authentication-Info: qop=auth, rspauth="6629fae4", cnonce="0a4f113b"',
     ],
 )
 def test_auth_param_credentials_are_redacted_whole(text):

@@ -198,8 +198,9 @@ _CLI_FLAG = (
 # curl -u user:PASSWORD - the user name stays for context.
 _CURL_USER = r"\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ \t]*"
 # An Authorization credential written as auth-params (Digest, OAuth 1.0): name=value or
-# name="value", comma separated on one line. A cut-off quoted value runs to the line end.
-_AUTH_PARAM = r"[A-Za-z0-9_-]+=(?:\"(?:[^\"\\\n]|\\.)*\"?|[^\s,\"']+)"
+# name="value", comma separated on one line, with optional blanks around "=" (RFC 7235 BWS).
+# A cut-off quoted value runs to the line end.
+_AUTH_PARAM = r"[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\\n]|\\.)*\"?|[^\s,\"']+)"
 _AUTH_PARAMS = _AUTH_PARAM + r"(?:[ \t]*,[ \t]*" + _AUTH_PARAM + r")*"
 
 
@@ -371,6 +372,17 @@ _RULES: tuple[_Rule, ...] = (
         re.compile(
             r"(?i)\bauthorization[\"']?\s*[=:]\s*[\"']?(?:[a-z][a-z0-9-]*\s+)?"
             r"(?!\[REDACTED:)(" + _AUTH_PARAMS + r"|[A-Za-z0-9._~+/=:-]{12,})"
+        ),
+        group=1,
+    ),
+    _Rule(
+        "authorization_header",
+        "secret",
+        # A Digest server's rspauth (curl -v "< Authentication-Info:") is derived from the
+        # password like the request's response, so it allows the same offline guessing.
+        re.compile(
+            r"(?i)\b(?:proxy-)?authentication-info[\"']?\s*[=:]\s*[\"']?"
+            r"(?!\[REDACTED:)(" + _AUTH_PARAMS + r")"
         ),
         group=1,
     ),

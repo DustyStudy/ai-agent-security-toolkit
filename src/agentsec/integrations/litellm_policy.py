@@ -1359,11 +1359,11 @@ def _join(
     *,
     at: tuple[Any, ...],
     part: Path_ | None,
-    across: tuple[Any, ...] | None = None,
+    across: Sequence[tuple[Any, ...]] = (),
 ) -> None:
     """Every string of one stream item. Strings under ``part`` (the item's delta) are appended
-    to the text of the same field at ``at`` across items, and with ``across`` also to that
-    field's text across every ``at`` (a client joins parts and blocks); any other string is
+    to the text of the same field at ``at`` across items, and also to that field's text at each
+    key in ``across`` (a client joins parts and blocks); any other string is
     its own text, and so are the item's dict keys. Media strings are kept as :class:`_Media`."""
     names = "\n".join(dict.fromkeys(_keys(node, frozenset(skip))))
     if names:
@@ -1374,7 +1374,7 @@ def _join(
             continue
         if part is not None and s.path[: len(part)] == part:
             keys: list[tuple[Any, ...]] = [("delta", *at, s.path)]
-            keys += [("across", *across, s.path)] if across is not None else []
+            keys += [("across", *a, s.path) for a in across]
         else:
             keys = [("own", len(groups))]  # unique: a later value may replace it for the client
         for key in keys:
@@ -1533,7 +1533,7 @@ def _anthropic(
             extra += [c._replace(arg_path=None) for c in calls if c.path[: len(kept)] != kept]
             skip += [("delta", "partial_json")] if kind == "content_block_delta" else []
             delta = ("delta",) if kind == "content_block_delta" else None
-            _join(joined, ev, skip, at=(ev.get("index"),), part=delta, across=())
+            _join(joined, ev, skip, at=(ev.get("index"),), part=delta, across=[()])
             # A repeated start would drop earlier blocks from the check, not from the replay.
             if kind == "message_start":
                 if started:
@@ -1666,6 +1666,7 @@ def _responses(
         # chat bridge) seed parts empty, as tool_use start input; anything else is refused.
         raise _Bad("non-empty seeded part text")
     extra: list[_Call] = []
+    last: dict[tuple[Any, ...], tuple[int, int]] = {}  # each item's latest delta part, per kind
     for ev in events:
         kind = ev["type"]
         if ev is terminal:
@@ -1687,9 +1688,23 @@ def _responses(
         skip += [("response", k) for k in _echoed(ev.get("response"), request)]
         if "arguments" in kind or "tool_call_input" in kind:  # matched the final call above
             skip += [("delta",), ("arguments",), ("input",)]
-        where = (kind, ev.get("item_id"), ev.get("output_index"), ev.get("content_index"))
+        item = (kind, ev.get("item_id"), ev.get("output_index"))
+        at_part = (ev.get("content_index"), ev.get("summary_index"))
         delta = ("delta",) if kind.endswith(".delta") else None
-        _join(groups, ev, skip, at=where, part=delta, across=(kind,))
+        if delta:
+            if not all(p is None or type(p) is int for p in at_part):
+                raise _Bad("malformed content_index or summary_index")
+            # The Vercel AI SDK joins an item's deltas in stream order whatever the part, the
+            # OpenAI SDK by part position: they agree only if no delta goes back to an earlier part.
+            pos = (
+                -1 if at_part[0] is None else at_part[0],
+                -1 if at_part[1] is None else at_part[1],
+            )
+            if last.setdefault(item, pos) > pos:
+                raise _Bad("text delta for an earlier part of its item")
+            last[item] = pos
+        # Joined per part, per item (as the AI SDK joins) and across the stream (a printing loop).
+        _join(groups, ev, skip, at=(*item, *at_part), part=delta, across=[(kind,), item])
     return answer, list(groups.values()), extra
 
 

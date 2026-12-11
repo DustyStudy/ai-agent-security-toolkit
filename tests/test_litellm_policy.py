@@ -1952,6 +1952,48 @@ def test_text_split_across_choice_indexes_is_checked_joined(setup):
     _blocked("stream_blocked", _stream, setup(), [_chunk(key[:10]), second])
 
 
+def _choices(*entries: tuple[int, dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "id": "c",
+        "object": "chat.completion.chunk",
+        "choices": [{"index": i, "delta": d} for i, d in entries],
+    }
+
+
+@pytest.mark.parametrize("dup", [False, True])
+def test_chunk_with_several_choices_blocks_the_stream(setup, dup):
+    # LangChain and the Vercel AI SDK read only choices[0] of each chunk: the entries reordered
+    # per chunk (or a repeated index) join to text and tool calls the per-index check never sees.
+    key = fake_aws_key()
+    if dup:
+        views = [_choices((0, {"content": key}), (0, {"content": "zz"}))]
+    else:
+        views = [
+            _choices((0, {"content": key[:10]}), (1, {"content": "zz"})),
+            _choices((1, {"content": key[10:]}), (0, {"content": " ok"})),
+        ]
+    _blocked("stream_blocked", _stream, setup(), views)
+
+
+def test_tool_call_split_over_choice_entries_blocks_the_stream(setup):
+    def call(args: str, first: bool) -> dict[str, Any]:
+        return {
+            "tool_calls": [_frag(0, args, "send_email" if first else "", "c1" if first else None)]
+        }
+
+    policy = POLICY.replace(
+        "to: {type: string,", r"to: {type: string, pattern: '[a-z]+@example\.com',"
+    )
+    data = _request(checker := setup(policy), _chat("hi", tools=[_tool("send_email")]))
+    views = [
+        _choices((0, call('{"body": "hi", "to": "', True)), (1, call('{"body": "', True))),
+        _choices(
+            (1, call('evil@attacker.example"}', False)), (0, call('bob@example.com"}', False))
+        ),
+    ]
+    _blocked("stream_blocked", _stream, checker, views, data)
+
+
 # ---------------------------------------------------------------------- records
 def test_record_error_never_raises(setup, tmp_path, monkeypatch):
     checker = setup()

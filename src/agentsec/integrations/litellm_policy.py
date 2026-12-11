@@ -1330,6 +1330,10 @@ def assemble(
         answer: dict[str, Any] = {}
         joined: dict[tuple[Any, ...], str] = {}  # a client reading choices[0] joins every index
         for v in items:
+            if len(v["choices"]) > 1:
+                # OpenAI sends one choice per chunk. LangChain and the Vercel AI SDK read only
+                # choices[0], so the other entries would hide what they join from this check.
+                raise _Bad("stream chunk has more than one choice")
             _merge(answer, v)
             # Every chunk field is a delta: the SDK concatenates strings across chunks.
             rest = {k: x for k, x in v.items() if k != "choices"}

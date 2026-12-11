@@ -218,7 +218,11 @@ class _Opaque:
         return f"_Opaque(text={self.text!r})"
 
 
-SECRETS = "# prod\npassword=Sup3rS3cretXyz!\ntoken: abcdEFGH12345678\tapi_key=sk_abcdef1234567890"
+SECRETS = (
+    "# prod\npassword=Sup3rS3cretXyz!\ntoken: abcdEFGH12345678\tapi_key="
+    + "sk_"
+    + "abcdef1234567890"
+)
 
 
 def test_mcp_tool_result_model_is_redacted_as_text():

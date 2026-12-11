@@ -338,7 +338,11 @@ def test_runner_refuses_cygwin_and_msys_programs_that_reparse_their_command_line
     SafeCommandRunner({"py": ExecRule(executable=sys.executable)}, cwd_roots=[str(root)])
 
 
-@pytest.mark.parametrize("arg", ["*", "[-]-version", "{-n,x}", "'-n'", '"-n"', "@opts", "~", "a?"])
+@pytest.mark.parametrize(
+    "arg",
+    # globify also strips backslash escapes, so '\--x)' would arrive as the option '--x)'.
+    ["*", "[-]-version", "{-n,x}", "'-n'", '"-n"', "@opts", "~", "a?", "\\--x)", "\\-c(", "\\-a}"],
+)
 def test_runner_refuses_args_a_cygwin_program_behind_a_launcher_would_reparse(
     tmp_path, monkeypatch, arg
 ):

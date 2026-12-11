@@ -13,6 +13,7 @@ Logs with a restricted resource policy) and periodically anchor
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import hashlib
@@ -507,7 +508,14 @@ class AuditLogger:
                 return self._clean_str(text, keep)
         if isinstance(value, int | float | bool) or value is None:
             return value
-        return self._clean_str(repr(value), keep)
+        if hasattr(value, "model_dump") and not isinstance(value, type):
+            # A pydantic model (an MCP CallToolResult, say) is logged as its data, so
+            # credential keys and multi-line text are redacted like any other dict.
+            with contextlib.suppress(Exception):  # an unserializable model falls back to repr
+                return self._clean(value.model_dump(mode="json"), keep)
+        # repr() writes a newline as the text "\n": the key after it then has no word
+        # boundary, so the rules see the repr with its escapes decoded.
+        return self._clean_str(_REPR_ESCAPE.sub(_unescape, repr(value)), keep)
 
     def _clean_item(self, key: Any, value: Any, keep: bool) -> Any:
         if self._redact and value is not None:
@@ -584,6 +592,15 @@ class AuditLogger:
                 "length": len(text),
             }
         return text
+
+
+# The escapes repr() writes inside a str: \\ \n \t \r \xhh \uhhhh \Uhhhhhhhh.
+_REPR_ESCAPE = re.compile(r"\\(?:[\\ntr]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})")
+
+
+def _unescape(match: re.Match[str]) -> str:
+    char = match[0].encode("ascii").decode("unicode_escape")
+    return match[0] if "\ud800" <= char <= "\udfff" else char  # a lone surrogate stays escaped
 
 
 # camelCase, snake_case, kebab-case and dotted names all split into the same words.

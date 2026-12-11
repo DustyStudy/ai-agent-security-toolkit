@@ -11,6 +11,7 @@ Firecracker / seccomp boundary and treat this as an additional layer inside it.
 from __future__ import annotations
 
 import asyncio
+import mmap
 import os
 import re
 import shlex
@@ -114,6 +115,20 @@ def _runnable(path: str) -> str | None:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     return None
+
+
+_CYGWIN_RUNTIME = re.compile(rb"(?i)cygwin1\.dll|msys-[12]\.0\.dll")
+
+
+def _uses_cygwin_runtime(path: str) -> bool:
+    """True if the binary names the Cygwin or MSYS runtime DLL (in its import table)."""
+    # shortcut: a byte search, not a PE import parse; a native binary that merely contains the
+    # name is refused too (fails closed). Parse the imports if that ever bites.
+    with open(path, "rb") as f:
+        if os.fstat(f.fileno()).st_size == 0:
+            return False
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _CYGWIN_RUNTIME.search(data) is not None
 
 
 # Helpers _no_network_prefix runs before the command; the constructor refuses any in cwd_roots.
@@ -349,6 +364,15 @@ class SafeCommandRunner:
                 raise ValueError(
                     f"executable {rule.executable!r} for {alias!r} resolves to a batch file "
                     f"({path}); batch files run through cmd.exe and cannot be argument-safe"
+                )
+            if os.name == "nt" and _uses_cygwin_runtime(path):
+                # The Cygwin/MSYS runtime re-parses its command line after our checks: `*` and
+                # `{-n,x}` expand to options, `'-n'` loses its quotes, `@file` inserts a file's
+                # contents. MSYS=noglob stops only the first two.
+                raise ValueError(
+                    f"executable {rule.executable!r} for {alias!r} resolves to a Cygwin/MSYS "
+                    f"program ({path}), which expands wildcards, quotes and @file arguments "
+                    "itself and cannot be argument-safe"
                 )
             if path_within_roots(path, cwd_roots)[0]:
                 # The agent can write there, so it could replace the binary it is allowed to run.

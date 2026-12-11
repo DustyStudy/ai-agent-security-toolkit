@@ -318,6 +318,26 @@ def test_runner_refuses_batch_files_whose_args_cmd_exe_would_reparse(tmp_path, m
                 SafeCommandRunner({"t": ExecRule(executable=spelling)}, cwd_roots=[str(tmp_path)])
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="the Cygwin runtime only re-parses on Windows")
+def test_runner_refuses_cygwin_and_msys_programs_that_reparse_their_command_line(tmp_path):
+    """Cygwin/MSYS programs expand `*`, `{-n,x}`, `'-n'` and `@file` into options themselves,
+    after allowed_options has passed them (`tar ... *` ran a planted --checkpoint-action)."""
+    bin_dir, root = tmp_path / "bin", tmp_path / "ws"
+    bin_dir.mkdir()
+    root.mkdir()
+    for runtime in (b"cygwin1.dll", b"MSYS-2.0.DLL", b"msys-1.0.dll"):
+        exe = bin_dir / "tool.exe"
+        exe.write_bytes(b"MZ" + b"\0" * 300 + runtime + b"\0" * 10)
+        with pytest.raises(ValueError, match="Cygwin/MSYS"):
+            SafeCommandRunner({"t": ExecRule(executable=str(exe))}, cwd_roots=[str(root)])
+    real = r"C:\Program Files\Git\usr\bin\echo.exe"
+    if os.path.isfile(real):
+        with pytest.raises(ValueError, match="Cygwin/MSYS"):
+            SafeCommandRunner({"t": ExecRule(executable=real)}, cwd_roots=[str(root)])
+    # A native program is still accepted.
+    SafeCommandRunner({"py": ExecRule(executable=sys.executable)}, cwd_roots=[str(root)])
+
+
 @pytest.mark.parametrize(
     "markup",
     ["[x](java\tscript:alert(1))", "[x](java\nscript:alert(1))", "[x](vbscript:msgbox(1))"],

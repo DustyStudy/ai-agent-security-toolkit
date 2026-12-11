@@ -253,6 +253,7 @@ _CSS_IMPORT = re.compile(r"""@import\s+["']([^"']+)""", re.IGNORECASE)
 # overlap, so this stays linear.
 _CSS_IMAGE_SET = re.compile(r"""image-set\(((?:"[^"]*"?|'[^']*'?|[^;{}<>"'])*)""", re.IGNORECASE)
 _CSS_STRING = re.compile(r"""["']([^"']+)""")
+_CSS_NEWLINE = re.compile(r"\r\n?|\f")
 _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\n|(.))", re.DOTALL)
 _NO_HOST = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?[/\\]*", re.IGNORECASE)
 _C0_AND_SPACE = "".join(map(chr, range(0x21)))
@@ -296,8 +297,7 @@ def _fetched_urls(text: str) -> list[str]:
                 name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS
             ):
                 urls.append(value)
-    # Style attributes are HTML-decoded, then CSS-decoded, before the URL is read.
-    css = _css_unescape(html.unescape(text))
+    css = css_decoded(text)
     urls += _CSS_URL.findall(css) + _CSS_IMPORT.findall(css)
     for args in _CSS_IMAGE_SET.findall(css):
         urls += _CSS_STRING.findall(args)
@@ -321,6 +321,11 @@ def _linked_urls(text: str) -> list[str]:
     return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
 
 
+def css_decoded(text: str) -> str:
+    """Text as CSS reads it: HTML-decoded (style attributes), then CSS-decoded."""
+    return _css_unescape(html.unescape(text))
+
+
 def _css_unescape(text: str) -> str:
     def char(m: re.Match[str]) -> str:
         if m[1]:
@@ -328,7 +333,10 @@ def _css_unescape(text: str) -> str:
             return chr(n) if 0 < n <= 0x10FFFF and not 0xD800 <= n <= 0xDFFF else "\ufffd"
         return m[2] or ""  # an escaped newline is a line continuation
 
-    return _CSS_ESCAPE.sub(char, text) if "\\" in text else text
+    if "\\" not in text:
+        return text
+    # CSS reads CR, CRLF and form feed as a newline, so "\" + form feed is a continuation too.
+    return _CSS_ESCAPE.sub(char, _CSS_NEWLINE.sub("\n", text))
 
 
 def _code_spans(text: str) -> list[tuple[int, int]]:

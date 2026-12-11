@@ -131,7 +131,7 @@ def test_bang_or_ampersand_led_value_alone_is_still_the_value(text):
 def test_new_forms_stay_linear(attack):
     start = time.perf_counter()
     redact_text(attack, max_scan_chars=len(attack))
-    assert time.perf_counter() - start < 2.0
+    assert time.perf_counter() - start < 5.0  # generous for slow CI runners
 
 
 # Round-17 follow-up review: the YAML property and typed-tail forms above.
@@ -155,7 +155,8 @@ def test_yaml_properties_and_typed_tails_stay_linear(attack):
     start = time.perf_counter()
     redact_text(attack, max_scan_chars=len(attack))
     OutputGuard.default().process(attack)
-    assert time.perf_counter() - start < 2.0
+    # Generous for slow CI runners (macOS, Python 3.11 took 2.4 s); the quadratic form took ~50 s.
+    assert time.perf_counter() - start < 5.0
 
 
 @pytest.mark.parametrize(

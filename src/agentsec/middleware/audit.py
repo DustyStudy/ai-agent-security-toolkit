@@ -659,9 +659,10 @@ class AuditLogger:
         return text
 
 
-# The escapes repr() and JSON write inside a str: \\ \" \' \n \t \r \xhh \uhhhh \Uhhhhhhhh.
+# The escapes repr() and JSON write inside a str: \\ \" \' \n \t \r \xhh \uhhhh \Uhhhhhhhh,
+# and JSON's \/ \b \f (PHP's json_encode writes every slash as \/).
 # JSON allows uppercase hex, and .NET writes it (a plus sign as backslash-u002B).
-_REPR_ESCAPE = re.compile(r"\\(?:[\\\"'ntr]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
+_REPR_ESCAPE = re.compile(r"\\(?:[\\\"'ntr/bf]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
 
 
 def _decode_map(text: str) -> list[int]:
@@ -679,6 +680,8 @@ def _decode_map(text: str) -> list[int]:
 
 
 def _unescape(match: re.Match[str]) -> str:
+    if match[0] == "\\/":  # not a Python escape, so unicode_escape would keep it
+        return "/"
     try:
         char = match[0].encode("ascii").decode("unicode_escape")
     except (UnicodeDecodeError, ValueError):  # \U00110000 is past the last code point

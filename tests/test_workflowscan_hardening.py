@@ -28,6 +28,18 @@ def test_a_gate_on_another_step_does_not_cover_the_agent_step(tmp_path):
     assert scan_workflows(workflow(tmp_path, on_job)) == []
 
 
+def test_a_gated_step_naming_an_agent_does_not_cover_a_later_ungated_agent_step(tmp_path):
+    text = (
+        "on: issue_comment\npermissions:\n  contents: write\njobs:\n  a:\n    steps:\n"
+        "      - if: github.event.comment.author_association == 'OWNER'\n"
+        '        run: gh issue comment 1 --body "claude is on it"\n'
+        "      - uses: anthropics/claude-code-action@v1\n"
+    )
+    (finding,) = scan_workflows(workflow(tmp_path, text))
+    assert finding.kind == "agent_untrusted_input"
+    assert "anthropics/claude-code-action@v1" in finding.detail
+
+
 def test_a_directory_with_no_workflows_is_an_error_not_a_clean_scan(tmp_path, capsys):
     with pytest.raises(ValueError, match="no workflow files found under"):
         scan_workflows(tmp_path)

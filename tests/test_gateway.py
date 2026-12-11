@@ -561,6 +561,34 @@ def test_tool_call_arguments_cannot_carry_secrets_or_protected_strings(tmp_path)
     assert secret not in json.dumps(sink.records)
 
 
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+@pytest.mark.parametrize(
+    ("protected", "args"),
+    [
+        ("CANARY-1234", {"q": "CANARY\n-1234"}),
+        ("CANARY-1234", {"q": "CANA​RY-1234"}),
+        ("CANARY-1234", {"q": "ＣＡＮＡＲＹ-1234"}),
+        ("Projekt Größe", {"q": "Projekt Größe"}),
+    ],
+)
+def test_argument_guard_reads_decoded_arguments(tmp_path, mode, protected, args):
+    """The guard read the JSON text, where a newline is ``\\n`` and other characters are
+    ``\\uXXXX``: the client decodes them back, so the protected string went out unseen."""
+    # The model's own text escapes non-ASCII too (json.dumps default), which monitor mode passes on.
+    calls = [tool_call("search", json.dumps(args))]
+    message = {"role": "assistant", "content": None, "tool_calls": calls}
+    extra = f"output:\n  protected: [{json.dumps(protected)}]\n"
+    app, sink = gateway(tmp_path, FakeUpstream(message), extra=extra, mode=mode)
+    status, body = call(app, body=chat(tools=[tool("search")]))
+    assert status == 200
+    (violation,) = [
+        r["data"] for r in sink.records if r["event"] == "gateway_tool_call_output_violation"
+    ]
+    assert violation["validators"] == ["protected_string"]
+    delivered = body["choices"][0]["message"].get("tool_calls")
+    assert (delivered is None) == (mode == "enforce")
+
+
 INLINE_IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
 
 

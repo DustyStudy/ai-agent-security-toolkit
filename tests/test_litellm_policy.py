@@ -1019,6 +1019,19 @@ def test_tool_calls_policy_does_not_allow_withhold_the_answer(setup, tmp_path, v
     assert fake_aws_key() not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
 
 
+def test_argument_guard_reads_decoded_arguments(setup, tmp_path):
+    """The secrets check read the raw JSON, where ``\\u0041KIA...`` is not a key; the client
+    decodes it to one. Argument DLP is monitor-only here, so that check was the only one."""
+    checker = setup(
+        dlp="categories:\n  credentials: {tool_args: monitor}\n  nhi: {tool_args: monitor}\n"
+    )
+    raw = '{"q": "\\u0041' + fake_aws_key()[1:] + '"}'
+    assert json.loads(raw)["q"] == fake_aws_key()
+    view = _answer(content=None, tool_calls=[_tc("search", raw)])
+    _blocked("tool_call_withheld", checker.check_answer, view, _request(checker, _chat("hi")), WHO)
+    assert _records(tmp_path, "litellm_tool_call_output_violation")
+
+
 @pytest.mark.parametrize(
     "view",
     [

@@ -12,6 +12,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway `trusted_header` auth: the user and groups headers are decoded as UTF-8 (they were read as Latin-1), and a header that is not valid UTF-8 gets a 401. Configure the proxy to send these headers as UTF-8.
 - LiteLLM plugin: a chat stream chunk with more than one entry in `choices`, or tool calls under more than one choice index in one stream, now blocks the stream (`stream_blocked`). OpenAI sends one choice per chunk; text-only `n` > 1 streams are unaffected.
 - `SafeCommandRunner` on Windows: with argument rules set, arguments containing CR, LF, `(`, `)` or `]` are refused too.
+- DLP tool-argument scan: a value under a credential key (`password`, `secret`, `auth`, a credential header name, or a `[name, value]` pair in a list of pairs) is now scanned with its key name, so with the default `credentials` `tool_args: block` a tool call carrying e.g. `{"password": "..."}` or `{"headers": {"Authorization": "Basic ..."}}` is denied by ToolGuard.
 
 ### Security
 - Gateway: `saml.require_mfa` now applies when an access token is used, as `oidc.require_mfa` already did. Before, an `agt_` token minted without an MFA sign-in (before the rule was turned on, or by `POST /tokens` from a trusted-header or non-MFA OIDC sign-in) was accepted; now it gets 403 `mfa_required` and `gateway_mfa_required`. With `saml.require_mfa` on and `oidc.require_mfa` off, `POST /tokens` is refused with the same 403, because that sign-in was not checked for MFA.
@@ -77,6 +78,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Model-link exfil checks: a link reference definition inside a GFM footnote definition, or after a leading BOM, was not seen, so an auto-fetched reference image passed `ExfilLinkValidator`.
 - Audit redaction: Digest and OAuth 1.0 `Authorization` headers are redacted whole (the password-derived `response` and its inputs stayed in the log), including auth-params with blanks around `=` and `Authentication-Info` `rspauth`.
 - `SafeCommandRunner` on Windows: CR or LF inside an argument split it into new options when a native shim passed the command line to a Cygwin/MSYS program, and globify's full trigger set (`(`, `)`, `]`) is now refused as well.
+- DLP / ToolGuard: tool-argument keys and values were scanned apart, so structured credentials (`{"password": ...}`, `{"auth": [user, password]}`, `{"headers": {"Authorization": "Basic ..."}}`) passed the `credentials` check on the gateway `/mcp` path and in library integrations.
 
 ## [0.19.0] - 2026-12-10
 

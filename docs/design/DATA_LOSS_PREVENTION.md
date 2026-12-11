@@ -189,7 +189,7 @@ Measured on the cloud dev container (Python 3.13) with the current rule set: `fi
 
 - **One pass per string** (above), instead of up to six for an answer today.
 - **Per-string cap** stays at `DEFAULT_MAX_SCAN_CHARS` (200,000).
-- **Per-unit cap**: 1,000,000 characters in total across all strings in one tool call, result or upstream request, and at most 10,000 strings. Past either cap the unit is handled as over the scan limit (blocked if any category is `redact`/`block` on that surface).
+- **Per-unit cap**: 1,000,000 characters in total across all strings in one tool call, result or upstream request, and at most 10,000 strings. Tool-call arguments nested more than 64 levels deep are not walked. Past any of these caps the unit is handled as over the scan limit (blocked if any category is `redact`/`block` on that surface).
 - **Streaming**: DLP runs inside `OutputGuard`, so holdback streaming works unchanged. The longest match a detector can produce must fit in the holdback window, or a value could be partly released before it is complete. Config load rejects `holdback_chars` below 256 when `email` is `redact` or `block` on `output` (an address can be 254 characters); the other built-in PII kinds fit in the 32-character minimum.
 - **Budget, enforced in CI**: added p95 latency at most 2 ms for a 10 KB answer and at most 15 ms for a 100 KB tool result, measured by new rows in `scripts/bench_overhead.py` and recorded in the release evidence report. A regression past the budget fails the benchmark job.
 

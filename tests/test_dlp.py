@@ -169,6 +169,24 @@ def test_oversized_text_fails_closed_unless_everything_is_monitored():
     assert DlpPolicy().scan_args({"a": ["y" * 100_000] * 11}, "t").blocked  # unit cap
 
 
+def test_arguments_nested_past_the_depth_limit_fail_closed():
+    # Deep subtrees were scanned as repr() text, where "\n" before a token hides it.
+    guard = ToolGuard(
+        Policy.from_dict(
+            {"taint": {"enabled": False}, "tools": {"search": {"args": {"opts": {"type": "any"}}}}}
+        )
+    )
+    deep: object = "x\n" + GH_TOKEN
+    for _ in range(70):
+        deep = [deep]
+    assert DlpPolicy().scan_args({"opts": deep}, "search").blocked
+    assert not guard.evaluate(ToolCall("search", {"opts": deep})).allowed
+    shallow: object = "fine"
+    for _ in range(60):
+        shallow = {"k": shallow}
+    assert DlpPolicy().scan_args({"opts": shallow}, "search").action is None
+
+
 def test_secret_references_are_not_secrets():
     found = DlpPolicy().scan_args(
         {"cmd": 'curl -H "Authorization: Bearer $API_TOKEN"', "env": "password=${DB_PASS}"},

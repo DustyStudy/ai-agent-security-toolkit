@@ -52,7 +52,22 @@ def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
     if "\x00" in value or not os.path.isabs(value):
         return False, value
     # Windows: "\x" (no drive) resolves against the current drive, so require a drive or UNC.
-    if os.name == "nt" and not os.path.splitdrive(value)[0]:
+    drive = os.path.normcase(os.path.splitdrive(value)[0])
+    if os.name == "nt" and not drive:
+        return False, value
+    # Windows: realpath opens the path, so a UNC or device path (\\host\share, \\?\, \\.\)
+    # would make this host connect, and send NTLM, to the named server before the roots
+    # check denies it. Only a share that a root is itself on gets that far.
+    if (
+        os.name == "nt"
+        and not (len(drive) == 2 and drive[1] == ":")
+        and drive
+        not in {
+            os.path.normcase(os.path.splitdrive(f(r))[0])
+            for r in roots
+            for f in (os.path.abspath, os.path.realpath)
+        }
+    ):
         return False, value
     # Windows: "file::$DATA" and "file:stream" open a stream of "file" under another name,
     # which no deny pattern written for the file name matches.

@@ -149,6 +149,40 @@ def test_file_tools_are_confined_and_cannot_write_agent_config(workspace, state,
     assert handle(pre("Read", file_path=str(workspace / ".env")), guard, state).exit_code == BLOCK
 
 
+def test_grep_and_glob_cannot_reach_the_files_read_is_denied(workspace, state):
+    """A search over a folder reads every file in it, so a file deny_pattern never sees them.
+
+    A ripgrep glob also overrides .gitignore, so a glob that can match a secret file's name
+    reaches it even when ripgrep would otherwise skip it.
+    """
+    guard = guard_for(workspace)
+    handle(pre("WebSearch", query="x"), guard, state)  # tainted: a read-only tool still runs
+    proj = str(workspace)
+    for glob in (
+        ".env", ".ENV", ".env.local", "*.local", "*", "**/*", ".*", "*.pem", "*.{py,pem}",
+        "id_rsa", "**/.ssh/id_*", "*.py,.env", "*.py .env", "!*.py", "*.py\n.env",
+        # "*" matches a leading dot, so these reach a git-ignored .env.yaml or .env.json.
+        "*.yaml", "**/*.json", "src/*.toml", "[!.]*.{py,pem}", "[!.]*.pem",
+    ):  # fmt: skip
+        result = handle(pre("Grep", pattern=".", path=proj, glob=glob), guard, state)
+        assert result.exit_code == BLOCK, glob
+    # Without a path the tool searches the working directory, and no roots check runs.
+    assert handle(pre("Grep", pattern="."), guard, state).exit_code == BLOCK
+    assert handle(pre("Glob", pattern="**/*.py"), guard, state).exit_code == BLOCK
+    for pattern in (
+        "/etc/*", "../**", "~/.ssh/*", "C:/Users/*", "src/../../*",
+        "{..,x}/*", "{/etc,x}/*",  # brace expansion builds ../ and /etc after the check
+    ):  # fmt: skip
+        result = handle(pre("Glob", pattern=pattern, path=proj), guard, state)
+        assert result.exit_code == BLOCK, pattern
+    # Ordinary searches still run.
+    for glob in ("[!.]*.py", "**/[!.]*.tsx", "src/**/[!.]*.md", ".github/workflows/[!.]*.yml"):
+        result = handle(pre("Grep", pattern="x", path=proj, glob=glob), guard, state)
+        assert result.exit_code == 0, glob
+    assert handle(pre("Grep", pattern="x", path=proj, type="py"), guard, state).exit_code == 0
+    assert handle(pre("Glob", pattern="**/*.py", path=proj), guard, state).exit_code == 0
+
+
 def test_session_id_cannot_name_a_path(workspace, state, tmp_path):
     handle(pre("Bash", session="../../escape", command="ls"), guard_for(workspace), state)
     assert not (tmp_path / "escape.jsonl").exists()

@@ -101,7 +101,7 @@ class FileSink:
         self._lock = threading.Lock()
 
     def write(self, record: dict[str, Any]) -> None:
-        line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        line = _line(record) + "\n"
         with self._lock, self.path.open("a", encoding="utf-8") as fh:
             fh.write(line)
             fh.flush()
@@ -139,6 +139,8 @@ class FileSink:
             and type(record.get("seq")) is int
             and isinstance(record.get("hash"), str)
             and compute_hash({k: v for k, v in record.items() if k != "hash"}) == record["hash"]
+            # Text-mode appends end lines in \r\n on Windows.
+            and lines[-1].removesuffix(b"\r") == _line(record).encode()
         )
         if not valid:
             # Appending after it would chain onto a guess, so refuse to start; fail closed
@@ -189,6 +191,11 @@ class FileSink:
 
 
 _NOT_JSON = object()
+
+
+def _line(record: dict[str, Any]) -> str:
+    """The exact text FileSink writes for ``record``, without the newline."""
+    return json.dumps(record, sort_keys=True, separators=(",", ":"))
 
 
 def _parse(line: bytes) -> Any:
@@ -656,8 +663,13 @@ def verify_records(
     return VerifyResult(True, checked)
 
 
-def read_records(path: str | Path, bad: list[str]) -> Iterator[Any]:
-    """Yield each JSON line of an audit file. Stops at an unreadable line, noting it in ``bad``."""
+def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Iterator[Any]:
+    """Yield each JSON line of an audit file. Stops at an unreadable line, noting it in ``bad``.
+
+    ``exact``: also stop at a line that is not byte for byte what FileSink writes. The hash
+    covers the parsed record, so a repeated key, an escaped character or extra whitespace would
+    otherwise verify while grep and first-match readers saw something else.
+    """
     # One record in memory at a time: a production log can be larger than RAM.
     lineno = 0
     try:
@@ -666,10 +678,14 @@ def read_records(path: str | Path, bad: list[str]) -> Iterator[Any]:
                 if not line.strip():
                     continue
                 try:
-                    yield json.loads(line)
+                    record = json.loads(line)
                 except ValueError:  # JSONDecodeError, or an integer too long to convert
                     bad.append(f"line {lineno} is not valid JSON")
                     return
+                if exact and line.removesuffix("\n") != _line(record):
+                    bad.append(f"line {lineno} is not in the form the audit logger writes")
+                    return
+                yield record
     except UnicodeDecodeError:
         # The logger only writes ASCII-escaped JSON, so invalid UTF-8 was put there by hand.
         bad.append(f"line {lineno + 1} is not valid UTF-8")
@@ -688,6 +704,6 @@ def verify_file(
     bad: list[str] = []
     stream = read_records(path, bad)
     result = verify_records(records(stream) if records else stream, checkpoint)
-    if result.ok and bad:
+    if bad:  # the reader stopped there, so name it rather than a checkpoint "truncated"
         return VerifyResult(False, result.records_checked, None, bad[0])
     return result

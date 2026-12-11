@@ -12,7 +12,7 @@ from agentsec.gateway import ConfigError, Gateway
 from agentsec.gateway.oidc import TokenRejected
 from agentsec.middleware.audit import MemorySink
 from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
-from tests.test_gateway_tokens import TOKENS, Clock, bearer, issue
+from tests.test_gateway_tokens import JSON, TOKENS, Clock, bearer, issue
 
 SECRET = "r" * 40
 ADMIN = "admin:\n  port: 9100\n  revoke_token: env:REVOKE\n"
@@ -52,6 +52,57 @@ def test_revoke_ends_every_access_token_of_the_user(app):
     assert all(call(gw, body=chat(), headers=bearer(t))[0] == 401 for t in tokens)
     assert call(gw, body=chat())[0] == 200  # a fresh SSO sign-in still works
     assert [r for r in sink.records if r["event"] == "gateway_sessions_revoked"]
+
+
+@pytest.mark.parametrize(("disable", "status"), [(False, 401), (True, 403)])
+def test_a_token_request_held_open_across_a_revoke_mints_nothing(
+    tmp_path, monkeypatch, disable, status
+):
+    # POST /tokens identified before the revoke, body sent after it: no live token may result.
+    monkeypatch.setenv("REVOKE", SECRET)
+    clock = Clock()
+    gw = Gateway(write_config(tmp_path, TOKENS + ADMIN), transport=FakeUpstream(),
+                 sink=MemorySink(), wall_clock=clock)  # fmt: skip
+    scope = {"type": "http", "method": "POST", "path": "/tokens", "headers": [*USER, *JSON],
+             "client": ("127.0.0.1", 1)}  # fmt: skip
+    sent: list[dict] = []
+
+    async def scenario():
+        release = asyncio.Event()
+
+        async def receive():
+            await release.wait()  # the body is held back until after the revoke
+            return {"type": "http.request", "body": b'{"name": "x"}', "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        held = asyncio.create_task(gw(scope, receive, send))
+        await asyncio.sleep(0.05)  # identified, now waiting for the body
+        clock.now += 1
+        await asyncio.to_thread(revoke, gw, {"user": "alice", "disable": disable})
+        release.set()
+        await held
+
+    asyncio.run(scenario())
+    assert sent[0]["status"] == status
+    assert gw._tokens.list(user="alice") == []
+
+
+def test_the_store_refuses_a_token_for_a_sign_in_checked_before_a_revoke(tmp_path):
+    from agentsec.gateway.tokens import TokenError, TokenStore
+
+    clock = Clock()
+    store = TokenStore(tmp_path / "t.db", clock=clock)
+    store.revoke_user("Alice", any_case=True)
+    with pytest.raises(TokenError, match="revoked"):  # identified at the revoke: fails closed
+        store.issue("alice", (), "x", 60, 5, identified_at=clock.now)
+    clock.now += 1
+    store.issue("alice", (), "x", 60, 5, identified_at=clock.now)  # signed in afterwards
+    store.disable_user("bob", any_case=True)
+    store.enable_user("bob", any_case=True)
+    with pytest.raises(TokenError, match="revoked"):  # a disable lifted meanwhile still counts
+        store.issue("bob", (), "x", 60, 5, identified_at=clock.now - 1)
 
 
 def test_disable_also_refuses_the_sso_identity_and_new_tokens(app):

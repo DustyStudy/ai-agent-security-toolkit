@@ -46,6 +46,7 @@ from agentsec.middleware.validators import (
     OutputGuard,
     SecretLeakValidator,
     _unique_keys,
+    argument_text,
 )
 from agentsec.sandbox.adapters import parse_openai_tool_call
 from agentsec.sandbox.guard import Session, ToolGuard
@@ -949,7 +950,7 @@ class _Call(NamedTuple):
 def tool_calls(node: Any, path: Path_ = ()) -> list[_Call]:
     """Every tool-call-shaped object: chat ``tool_calls`` (function and custom) and
     ``function_call``, Anthropic ``*tool_use`` blocks, Responses ``*_call`` items, and any other
-    ``*_call`` / ``*_tool_use`` type (named by its type when it has no name). A ``tool_calls``
+    ``*_call`` / ``*_tool_use`` type (named by its type; refused if it also has a name). A ``tool_calls``
     entry of any other shape is a call named by its type, so default deny refuses it."""
     out: list[_Call] = []
     if isinstance(node, list):
@@ -1016,9 +1017,21 @@ def _call_shape(node: dict[str, Any], path: Path_) -> _Call | None:
     if isinstance(kind, str) and (kind == "tool_use" or kind.endswith(("_call", "_tool_use"))):
         key = next((k for k in _ARG_KEYS if k in node), None)
         args = node[key] if key else {}
-        name = _text(node.get("name")) or kind
+        given = _text(node.get("name"))
+        if kind in _NAMED_CALLS:
+            name = given or kind
+        else:
+            # Clients run other types (shell_call, computer_call, ...) by type: a name the
+            # upstream adds could borrow an allowed tool's rule, so it is refused.
+            name = f"?{kind}" if given else kind
         return _Call(path, ident, name, args, (*path, key) if key else None)
     return None
+
+
+# Call types a client dispatches by their `name`; any other type is named by its type.
+_NAMED_CALLS = frozenset(
+    {"function_call", "custom_tool_call", "tool_use", "server_tool_use", "mcp_tool_use", "mcp_call"}
+)
 
 
 _TOOL_ITEMS = frozenset({"additional_tools", "tool_search_output"})
@@ -1126,6 +1139,19 @@ def _tool_def(tool: Any) -> tuple[str, Mapping[str, Any] | None]:
         return "?", None
     d = nested[0] if nested else tool
     return str(d.get("name")), d
+
+
+_GATEWAY_MCP_PATH = re.compile(r"^https?://.+/mcp/[^/]+$")
+
+
+def _names_mcp_gateway(tool: Any) -> bool:
+    """An ``mcp`` tool LiteLLM routes to its own MCP gateway (as
+    ``litellm.responses.mcp.tool_precheck.may_name_litellm_mcp_gateway``): LiteLLM then runs
+    the model's calls to the proxy's MCP servers itself, where no guardrail authorizes them."""
+    url = tool.get("server_url") if isinstance(tool, dict) and tool.get("type") == "mcp" else None
+    return isinstance(url, str) and (
+        url.startswith("litellm_proxy") or _GATEWAY_MCP_PATH.match(url) is not None
+    )
 
 
 def _scannable(tool: Any) -> dict[str, Any]:
@@ -1631,7 +1657,9 @@ class _Walk:
         elif isinstance(node, str):
             if depth == 0 and _media(key, node):
                 self.media.append(path)
-                return
+                if _opaque_media(node):
+                    return
+                # Readable after its prefix (message text "data:text/plain,..."): screened too.
             self.size += len(node)
             if self.size > FINAL_MAX_CHARS:
                 raise _Stop("size_limit")
@@ -1673,6 +1701,14 @@ def _media(key: Any, value: str) -> bool:
     return bool(_DATA_URI.match(value)) or (
         key in _MEDIA_KEYS and len(value) >= 64 and bool(_BASE64.fullmatch(value))
     )
+
+
+def _opaque_media(value: str) -> bool:
+    """Media no scanner reads: a bare base64 run, or a data URI whose payload is one."""
+    head, sep, payload = value.partition(",")
+    if not sep:
+        return bool(_BASE64.fullmatch(value))
+    return head.rstrip().lower().endswith(";base64") and bool(_BASE64.fullmatch(payload))
 
 
 def _tool_entry(path: Path_) -> bool:
@@ -2031,6 +2067,8 @@ class Checker:
         if _carries_tools(data.get("input")) or _carries_tools(data.get("messages")):
             # Responses `additional_tools` / `tool_search_output` items load tools of their own.
             self._block(c, "tool_definition", "input items that carry tools are not supported")
+        if any(_names_mcp_gateway(t) for t in tools):  # whatever the policy says
+            self._block(c, "tool_definition", "LiteLLM's MCP gateway is not supported")
         native = [t for t in tools if _tool_def(t)[1] is None]
         refused = [_tool_def(t)[0] for t in native if not allowed(_tool_def(t)[0])]
         # Gemini's mapper and the /v1/messages adapter declare a function by a native tool's
@@ -2471,7 +2509,7 @@ class Checker:
             return False
         if not c.mw.authorize_tool(parsed, c.session).allowed:
             return False
-        result = self.config.argument_guard.process(raw)
+        result = self.config.argument_guard.process(argument_text(raw, parsed.arguments))
         if result.violations:
             c.log.log(
                 "litellm_tool_call_output_violation",

@@ -98,7 +98,7 @@ dlp:
 
 To allowlist one specific credential, token or number, put its keyed hash in `match.hmac_sha256`: `agentsec dlp hash --key env:AGENTSEC_DLP_FINGERPRINT_KEY` (the same reference as the policy's `fingerprint_key`, which such entries require) reads the value from stdin (without echo when typed at a terminal, so it stays out of shell history and the config), prints only its HMAC-SHA256, and says on stderr which built-in kind matches the whole value, or warns when none does (the hash must be of the exact matched span; for cards and SSNs, separators included). One trailing newline is dropped, so `agentsec dlp hash --key ... < value.txt` works. A plain `sha256` is refused: the bundle is readable by everyone who deploys it, and an unkeyed hash of a password, SSN or card number is reversed by trying every value. Rotating `fingerprint_key` invalidates these entries; re-hash them.
 
-The values above are the defaults. `redact` in `tool_args` means block, because a rewritten argument changes the action. Text over the scan limit is blocked unless every kind on that surface is only monitored. References such as `$API_TOKEN` or `${{ secrets.X }}` are not findings.
+The values above are the defaults. `redact` in `tool_args` means block, because a rewritten argument changes the action. Text over the scan limit is blocked unless every kind on that surface is only monitored. References such as `$API_TOKEN` or `${{ secrets.X }}` are not findings, but a real token wrapped in reference syntax (`$ghp_...`, `{{sk-ant-...}}`) still is.
 
 **Custom detectors.** Add patterns for your own token formats or IDs under `dlp.detectors`. Each one takes the modes of its category (and can be overridden under `categories.<category>.kinds.<kind>`, or allowlisted, like a built-in kind):
 
@@ -216,7 +216,7 @@ What the gateway checks, refusing the sign-in (401, `gateway_auth_failed` with t
 - `InResponseTo` names a sign-in this gateway started in the last five minutes, for this browser: `/saml/login` sets a `Secure; HttpOnly` cookie and the answer must match it, so an attacker cannot log a victim in with the attacker's account or replay someone else's answer. Each assertion is accepted once. The replay cache holds an entry only until its sign-in request expires and at most 50,000 entries; when it is full, new sign-ins are refused until entries expire (a few minutes), never accepted unchecked.
 - The browser POST may come from the IdP's origin (or `null`) on `/saml/acs` only.
 
-Then the usual rules run as for any sign-in: disabled users, `allowed_groups`, `allowed_domains` and `block_personal_domains`. With `require_mfa`, the assertion's `AuthnContextClassRef` must be one of `mfa_contexts`, otherwise 403 `mfa_required` and `gateway_mfa_required`. The issued token is audited as `gateway_token_issued` with `via: saml`.
+Then the usual rules run as for any sign-in: disabled users, `allowed_groups`, `allowed_domains` and `block_personal_domains`. With `require_mfa`, the assertion's `AuthnContextClassRef` must be one of `mfa_contexts`, otherwise 403 `mfa_required` and `gateway_mfa_required`. As with OIDC, `require_mfa` also applies when a token is used: an access token minted without an MFA sign-in (for example before the rule was turned on, or by `POST /tokens`) gets the same 403, so users sign in again through `/saml/login`. With `saml.require_mfa` on and `identity.oidc.require_mfa` off, `POST /tokens` is refused with 403 `mfa_required`, because that sign-in was not checked for MFA. The issued token is audited as `gateway_token_issued` with `via: saml`.
 
 For a step-by-step Okta setup (SAML app, SCIM provisioning and group policy), see [OKTA.md](OKTA.md).
 
@@ -258,7 +258,7 @@ curl -X POST https://llm-gateway.corp.example/tokens \
   ```
 
   The call does three things:
-  - It revokes all of the user's access tokens.
+  - It revokes all of the user's access tokens. A `POST /tokens` whose identity was checked before the call, for example one whose body was still on its way, gets a 401 instead of a token, and so does a SAML sign-in whose assertion the IdP issued (`IssueInstant`) before the call. `agentsec token revoke --user` does the same.
   - It refuses every OIDC token for that user issued up to now (an `iat` at or before the call), so the user must sign in again.
   - It ends the user's MCP sessions (their session ids get a 404).
 

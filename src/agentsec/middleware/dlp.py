@@ -336,12 +336,13 @@ class DlpPolicy:
             # Overlaps keep the kind with the strictest mode here, so a monitor-only or
             # allowlisted match (an email) cannot swallow a redact or block one inside it.
             rank=lambda f: self._rank(text, f, surface, tool, today),
+            # Per finding, before the merge: "token=$ghp_..." is a reference-shaped assignment
+            # around a real token, and the token must survive it.
+            skip=lambda f: bool(_REFERENCE.fullmatch(fold(text[f.start : f.end]))),
         )
         for f in found:
             # Folded: an allowlisted value or fingerprint must not change with a zero-width space.
             value = fold(text[f.start : f.end])
-            if _REFERENCE.fullmatch(value):
-                continue
             allowed_by = self._allowed_by(value, f.kind, surface, tool, today)
             yield DlpMatch(
                 kind=f.kind,
@@ -358,7 +359,7 @@ class DlpPolicy:
 
     def _rank(self, text: str, f: Finding, surface: str, tool: str | None, today: date) -> int:
         value = fold(text[f.start : f.end])
-        if _REFERENCE.fullmatch(value) or self._allowed_by(value, f.kind, surface, tool, today):
+        if self._allowed_by(value, f.kind, surface, tool, today):
             return -1  # passes anyway: it must not decide the kind of an overlap
         return _RANK[self.mode(f.kind, surface)]
 
@@ -547,6 +548,8 @@ def _strings(
         yield path, repr(value)
     elif isinstance(value, str):
         yield path, value
+    elif isinstance(value, int | float) and not isinstance(value, bool):
+        yield path, json.dumps(value)  # a JSON number, as its decimal text (as LiteLLM's path)
     elif isinstance(value, dict):
         for k, v in value.items():
             key = str(k)

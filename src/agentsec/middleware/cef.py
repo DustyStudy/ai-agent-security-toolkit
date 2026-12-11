@@ -11,7 +11,9 @@ new ``key=value`` pair or start a new event:
 
 * header fields: ``\\`` and ``|`` are escaped;
 * extension values: ``\\`` and ``=`` are escaped, newlines become ``\\n`` and ``\\r``, and other
-  control characters are replaced with a space.
+  control characters are replaced with a space;
+* everywhere: lone surrogates (which UTF-8 cannot encode) become a space, so one hostile value
+  cannot make a write fail and hold up the records behind it.
 
 Ship the hash-chained JSONL file as the evidence of record and use these lines as the live feed
 to your SIEM (see :class:`~agentsec.middleware.audit.TeeSink`). The CEF lines include each
@@ -36,13 +38,18 @@ def _header(text: str) -> str:
     return _plain(text).replace("\\", "\\\\").replace("|", "\\|")
 
 
+# Control characters, line/paragraph separators, and lone surrogates (which UTF-8 cannot
+# encode: one in a record would fail every write and stall the feed behind it).
+_SPACED = frozenset({"Cc", "Cs", "Zl", "Zp"})
+
+
 def _plain(text: str) -> str:
-    """Replace control characters and Unicode line/paragraph separators with spaces.
+    """Replace control characters, lone surrogates and Unicode line breaks with spaces.
 
     U+2028 and U+2029 are not control characters, but many parsers (Python's ``splitlines``,
     JavaScript, several log shippers) treat them as line breaks.
     """
-    return "".join(" " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in text)
+    return "".join(" " if unicodedata.category(ch) in _SPACED else ch for ch in text)
 
 
 def _value(value: Any, limit: int = MAX_VALUE_CHARS) -> str:
@@ -60,7 +67,7 @@ def _value(value: Any, limit: int = MAX_VALUE_CHARS) -> str:
             out.append("\\n")
         elif ch == "\r":
             out.append("\\r")
-        elif unicodedata.category(ch) in ("Cc", "Zl", "Zp"):
+        elif unicodedata.category(ch) in _SPACED:
             out.append(" ")
         else:
             out.append(ch)

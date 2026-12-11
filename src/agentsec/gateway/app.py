@@ -70,6 +70,7 @@ from agentsec.gateway.oidc import MfaRequired, OidcVerifier, TokenRejected, fetc
 from agentsec.gateway.outbound import attachments, screen, upstream_policy
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.gateway.tokens import (
+    SessionRevoked,
     TokenError,
     TokenSettings,
     TokenStore,
@@ -82,7 +83,7 @@ from agentsec.middleware.dlp import MAX_MATCH_RECORDS, DlpMatch
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.siem import BackgroundSink
-from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard
+from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard, argument_text
 from agentsec.sandbox.adapters import parse_openai_tool_call
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolGuard
@@ -688,6 +689,7 @@ class Gateway:
         wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self.config = config
+        self._wall_clock = wall_clock
         self._transport = transport
         self._stream_transport = stream_transport
         delivery: list[Any] = []
@@ -730,7 +732,12 @@ class Gateway:
         self._last_reject: str | None = None
         self._scanner = InjectionScanner()
         self._oidc = None if config.oidc is None else OidcVerifier(config.oidc, fetch=jwks_fetch)
+        # Issue time: an OIDC sign-in that reached POST /tokens has passed the MFA check.
         self._require_mfa = config.oidc is not None and config.oidc.require_mfa
+        # Use time: either rule refuses access tokens minted without an MFA sign-in.
+        self._token_needs_mfa = self._require_mfa or (
+            config.saml is not None and config.saml.require_mfa
+        )
         self._auth_slots = asyncio.Semaphore(MAX_CONCURRENT_AUTH)
         self._limiter = _Limiter(config.requests_per_min, config.concurrent_requests, clock)
         self._budget = (
@@ -892,6 +899,7 @@ class Gateway:
             if self._saml is not None and path in ("/saml/login", "/saml/acs"):
                 await self._serve_saml(scope, receive, send, request_id, peer)
                 return
+            identified_at = self._wall_clock()  # before the check: a revoke during it counts
             user, groups, token_id = await self._identify(scope, request_id)
             _TOKEN_ID.set(token_id)  # recorded on this request's audit records
             # A reload reads and verifies files: off the event loop.
@@ -908,8 +916,9 @@ class Gateway:
             if self._tokens is not None and (path == "/tokens" or path.startswith("/tokens/")):
                 with self._limiter.slot(user):
                     await self._serve_tokens(
-                        scope, receive, send, user, groups, token_id, request_id, policies, gp
-                    )
+                        scope, receive, send, user, groups, token_id, request_id, policies, gp,
+                        identified_at,
+                    )  # fmt: skip
                 return
             if path == "/mcp" and self._mcp is not None:
                 if method not in {"POST", "GET", "DELETE"}:
@@ -1178,6 +1187,7 @@ class Gateway:
         # like OIDC verification, so a flood gets 503s instead of queueing on the control pool.
         if self._auth_slots.locked():
             raise HttpError(503, "busy", "busy")
+        identified_at = self._wall_clock()
         try:
             async with self._auth_slots:
                 who = await self._off_loop(
@@ -1189,14 +1199,18 @@ class Gateway:
             self._log_auth_failed(request_id, f"saml: {e}", peer)
             raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
         user, groups = who["user"], who["groups"]
+        # An assertion the IdP issued before a revoke is refused, like an OIDC token's iat.
+        identified_at = min(identified_at, who["issued_at"])
         await self._admit(user, groups, None, request_id, peer)
         ttl_s = self.config.saml.token_ttl_s if self.config.saml else None
         try:
             info, token = await self._off_loop(
                 self._control_pool,
-                functools.partial(tokens.issue, mfa=who["mfa"]),
+                functools.partial(tokens.issue, mfa=who["mfa"], identified_at=identified_at),
                 user, groups, "saml sign-in", ttl_s or settings.default_ttl_s, settings.max_per_user,
             )  # fmt: skip
+        except SessionRevoked:
+            raise HttpError(401, "sessions revoked; sign in again", "unauthenticated") from None
         except TokenError as e:
             raise HttpError(409, str(e), "too_many_tokens") from None
         self._audit.bind(actor=user, session_id=request_id).log(
@@ -1219,6 +1233,7 @@ class Gateway:
     async def _serve_tokens(
         self, scope: Scope, receive: Receive, send: Send, user: str, groups: tuple[str, ...],
         token_id: str | None, request_id: str, policies: PolicySet, gp: GroupPolicy,
+        identified_at: float,
     ) -> None:  # fmt: skip
         """POST /tokens, GET /tokens, DELETE /tokens/<id>: a user's own access tokens."""
         tokens = self._tokens
@@ -1245,13 +1260,22 @@ class Gateway:
             except TimeoutError:
                 raise HttpError(408, "request body timed out", "body_timeout") from None
             name, ttl_s = self._token_request(body, settings)
+            if self._token_needs_mfa and not self._require_mfa:
+                # saml.require_mfa only: this sign-in was not checked for MFA, so its token
+                # would be refused on use. Mint one through /saml/login instead.
+                self._mfa_refused(user, request_id, "sign in with /saml/login to mint a token")
             try:
                 info, token = await self._off_loop(
                     self._control_pool,
                     # With require_mfa on, this SSO sign-in has passed the MFA check.
-                    functools.partial(tokens.issue, mfa=self._require_mfa),
+                    functools.partial(
+                        tokens.issue, mfa=self._require_mfa, identified_at=identified_at
+                    ),
                     user, groups, name, ttl_s, settings.max_per_user,
                 )  # fmt: skip
+            except SessionRevoked:
+                # Sessions revoked while this request's body was on its way.
+                raise HttpError(401, "sessions revoked; sign in again", "unauthenticated") from None
             except TokenError as e:
                 # Disabled after this request was identified: not the per-user limit.
                 if await self._off_loop(self._control_pool, tokens.is_user_disabled, user):
@@ -1312,7 +1336,7 @@ class Gateway:
             # The store's reasons are a fixed set; the only variable part is its own token id.
             self._log_auth_failed(request_id, str(e), peer)
             raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
-        if self._require_mfa and not info.mfa:
+        if self._token_needs_mfa and not info.mfa:
             # Minted before require_mfa was on, or from a sign-in that was not checked for it.
             self._mfa_refused(info.user, request_id, f"token {info.id} was issued without MFA")
         return info.user, info.groups, info.id
@@ -1595,6 +1619,9 @@ class Gateway:
         """Revoke a user's access tokens, refuse their OIDC tokens issued until now and end
         their MCP sessions; ``disable`` also refuses them until re-enabled."""
         revoked, disabled = 0, False
+        if self._oidc is not None:
+            # First: a JWT checked after the store's revocation would otherwise still pass.
+            self._oidc.revoked_before[user.casefold()] = time.time()
         if self._tokens is not None:
             store = self._tokens
             # Any letter case of the name: SCIM userName is case-insensitive, and the IdP's
@@ -1606,8 +1633,6 @@ class Gateway:
             )
             revoked = await self._off_loop(self._control_pool, end, user)
             disabled = disable
-        if self._oidc is not None:
-            self._oidc.revoked_before[user.casefold()] = time.time()
         mcp = self._mcp.end_sessions(user) if self._mcp is not None else 0
         answer = {
             "user": user,
@@ -2375,7 +2400,7 @@ class Gateway:
                 call_id = call_id or f"call_{uuid.uuid4().hex}"
             # Arguments are model output too: a secret or protected string must not ride out in
             # one. Withheld rather than rewritten, since a rewritten argument changes the action.
-            arg_check = gp.argument_guard.process(arguments)
+            arg_check = gp.argument_guard.process(argument_text(arguments, call.arguments))
             if arg_check.violations:
                 log.log(
                     "gateway_tool_call_output_violation",

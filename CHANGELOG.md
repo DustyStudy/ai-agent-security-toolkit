@@ -4,6 +4,21 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Upgrade notes
+- With `saml.require_mfa` on and `identity.oidc.require_mfa` off, `POST /tokens` is now refused with 403 `mfa_required`, so trusted-header and non-MFA OIDC sign-ins can no longer mint tokens there. Users mint tokens through `/saml/login`. Existing `agt_` tokens minted without MFA are refused on use and need a new sign-in through `/saml/login`.
+
+### Security
+- Gateway: `saml.require_mfa` now applies when an access token is used, as `oidc.require_mfa` already did. Before, an `agt_` token minted without an MFA sign-in (before the rule was turned on, or by `POST /tokens` from a trusted-header or non-MFA OIDC sign-in) was accepted; now it gets 403 `mfa_required` and `gateway_mfa_required`. With `saml.require_mfa` on and `oidc.require_mfa` off, `POST /tokens` is refused with the same 403, because that sign-in was not checked for MFA.
+- Tool-call argument guard (gateway and LiteLLM): it now checks the decoded argument values and keys, not only the JSON text. A protected string or secret hidden by JSON escaping (a newline, zero-width or fullwidth characters, a non-ASCII protected string, or `\uXXXX` written by the model) is withheld. In gateway monitor mode every duplicate key is read, so a value a client's parser keeps is audited even when `json.loads` keeps a later one.
+- Gateway: a token can no longer be minted, and a SAML assertion is refused, for a sign-in identified before `POST /sessions/revoke` (also with `disable: false`). Before, a client holding a `POST /tokens` request body, or an assertion issued before the revoke, got a live token after it.
+- LiteLLM guardrail: a typed Responses call (`shell_call`, `local_shell_call`, `computer_call`, `apply_patch_call`) can no longer be authorized under an allowed tool's name. The final-body gate no longer treats text that only starts with `data:<type>/<subtype>,` as media, so a delimiter split across content parts is screened. An allowed `mcp` tool that names LiteLLM's own MCP gateway is refused, because agentsec never sees the tool calls LiteLLM runs inside the proxy.
+- DLP: a token inside a credential key's value is no longer skipped when it merges with a `$X`, `{{X}}` or `%X%` reference span. ToolGuard DLP scans numeric tool arguments.
+- OutputGuard exfil links: scheme-relative, backslash and entity-encoded destinations, reference links in quotes and lists, `www.` autolinks and `ping` URLs are checked.
+- SIEM and audit: a lone surrogate in a CEF string no longer stalls the CEF file and syslog feeds. `agentsec audit verify` requires each line to match the logger's exact output, so a record edited with duplicate JSON keys fails verification.
+- Sandbox: path checks refuse UNC and device paths before resolving them, so a check on Windows no longer opens an attacker-chosen SMB share (NTLM leak).
+- `scan-workflows` checks every agent step for an author gate, not only the first.
+- Example Claude Code policy: Grep and Glob can no longer read the secret files its deny patterns protect (dotfile and brace gaps closed).
+
 ## [0.19.0] - 2026-12-10
 
 ### Upgrade notes

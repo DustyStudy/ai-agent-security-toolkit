@@ -16,6 +16,7 @@ from agentsec.middleware import (
     find_sensitive,
     redact_text,
 )
+from agentsec.middleware.validators import argument_text
 from tests.conftest import (
     fake_anthropic_key,
     fake_aws_key,
@@ -170,3 +171,19 @@ def test_json_schema_validator_refuses_oversized_output_before_parsing():
     assert v.check("[" + "1," * 10 + "1]") == []
     (violation,) = v.check("[" + "1," * 100 + "1]")
     assert "exceeds 100 chars" in violation.message
+
+
+def test_argument_text_adds_every_decoded_string_and_key():
+    args = {"q": ["x", {"CANARY\n-1234": 1, "n": "Größe"}]}
+    raw = json.dumps(args)
+    text = argument_text(raw, args)
+    assert text.startswith(raw) and "Größe" not in raw
+    guard = OutputGuard([ProtectedStringValidator(["CANARY-1234", "Größe"])])
+    assert not guard.process(raw).violations
+    assert len(guard.process(text).violations) == 2
+
+
+def test_argument_text_keeps_every_duplicate_key():
+    raw = '{"q": "CANARY\\u002d1234", "q": "x"}'
+    text = argument_text(raw, json.loads(raw))
+    assert "CANARY-1234" in text and "CANARY-1234" not in raw

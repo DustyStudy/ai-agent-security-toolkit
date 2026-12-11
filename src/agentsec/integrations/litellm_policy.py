@@ -949,7 +949,7 @@ class _Call(NamedTuple):
 def tool_calls(node: Any, path: Path_ = ()) -> list[_Call]:
     """Every tool-call-shaped object: chat ``tool_calls`` (function and custom) and
     ``function_call``, Anthropic ``*tool_use`` blocks, Responses ``*_call`` items, and any other
-    ``*_call`` / ``*_tool_use`` type (named by its type when it has no name). A ``tool_calls``
+    ``*_call`` / ``*_tool_use`` type (named by its type; refused if it also has a name). A ``tool_calls``
     entry of any other shape is a call named by its type, so default deny refuses it."""
     out: list[_Call] = []
     if isinstance(node, list):
@@ -1016,9 +1016,21 @@ def _call_shape(node: dict[str, Any], path: Path_) -> _Call | None:
     if isinstance(kind, str) and (kind == "tool_use" or kind.endswith(("_call", "_tool_use"))):
         key = next((k for k in _ARG_KEYS if k in node), None)
         args = node[key] if key else {}
-        name = _text(node.get("name")) or kind
+        given = _text(node.get("name"))
+        if kind in _NAMED_CALLS:
+            name = given or kind
+        else:
+            # Clients run other types (shell_call, computer_call, ...) by type: a name the
+            # upstream adds could borrow an allowed tool's rule, so it is refused.
+            name = f"?{kind}" if given else kind
         return _Call(path, ident, name, args, (*path, key) if key else None)
     return None
+
+
+# Call types a client dispatches by their `name`; any other type is named by its type.
+_NAMED_CALLS = frozenset(
+    {"function_call", "custom_tool_call", "tool_use", "server_tool_use", "mcp_tool_use", "mcp_call"}
+)
 
 
 _TOOL_ITEMS = frozenset({"additional_tools", "tool_search_output"})
@@ -1631,7 +1643,9 @@ class _Walk:
         elif isinstance(node, str):
             if depth == 0 and _media(key, node):
                 self.media.append(path)
-                return
+                if _opaque_media(node):
+                    return
+                # Readable after its prefix (message text "data:text/plain,..."): screened too.
             self.size += len(node)
             if self.size > FINAL_MAX_CHARS:
                 raise _Stop("size_limit")
@@ -1673,6 +1687,14 @@ def _media(key: Any, value: str) -> bool:
     return bool(_DATA_URI.match(value)) or (
         key in _MEDIA_KEYS and len(value) >= 64 and bool(_BASE64.fullmatch(value))
     )
+
+
+def _opaque_media(value: str) -> bool:
+    """Media no scanner reads: a bare base64 run, or a data URI whose payload is one."""
+    head, sep, payload = value.partition(",")
+    if not sep:
+        return bool(_BASE64.fullmatch(value))
+    return head.rstrip().lower().endswith(";base64") and bool(_BASE64.fullmatch(payload))
 
 
 def _tool_entry(path: Path_) -> bool:

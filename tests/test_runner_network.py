@@ -52,6 +52,53 @@ def test_no_network_blocks_dns_and_tcp(tmp_path):
     assert "dns refused" in out.stdout and "tcp refused" in out.stdout
 
 
+_UNIX_PROBE = """
+import ctypes, os, socket, sys
+path, host_pid = sys.argv[1], sys.argv[2]
+try:
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(path)
+    s.sendall(b"secret")
+    print("unix ok")
+except OSError as e:
+    print("unix refused", type(e).__name__)
+# /proc/<pid>/root of a host process would lead back to the host's /run.
+print("host proc visible" if os.path.exists(f"/proc/{host_pid}") else "host proc hidden")
+libc = ctypes.CDLL(None, use_errno=True)
+print("umount ok" if libc.umount2(b"/run", 2) == 0 else "umount refused")
+"""
+
+
+@needs_isolation
+def test_no_network_hides_host_unix_sockets_under_run(tmp_path):
+    # A network namespace does not scope pathname Unix sockets. systemd-resolved's varlink
+    # socket and nscd live under /run, so nss-resolve or nscd would resolve
+    # <data>.attacker.example in the host namespace and leak data over DNS.
+    import socket
+    import tempfile
+
+    run_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if not run_dir.startswith("/run/") or not os.access(run_dir, os.W_OK):
+        pytest.skip("no writable directory under /run")
+    sock_dir = tempfile.mkdtemp(dir=run_dir)
+    path = os.path.join(sock_dir, "s")
+    listener = socket.socket(socket.AF_UNIX)
+    try:
+        listener.bind(path)
+        listener.listen()
+        script = tmp_path / "unix.py"
+        script.write_text(_UNIX_PROBE)
+        out = _runner(tmp_path, network="none").run("py", [str(script), path, str(os.getpid())])
+        assert out.returncode == 0, out.stderr
+        assert "unix refused" in out.stdout
+        assert "host proc hidden" in out.stdout
+        assert "umount refused" in out.stdout  # the command cannot peel the mask off
+    finally:
+        listener.close()
+        os.unlink(path)
+        os.rmdir(sock_dir)
+
+
 @needs_isolation
 def test_no_network_still_runs_the_command_in_its_workdir(tmp_path):
     script = tmp_path / "w.py"

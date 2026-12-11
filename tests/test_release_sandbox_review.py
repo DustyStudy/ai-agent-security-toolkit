@@ -77,14 +77,15 @@ def test_open_within_roots_does_not_leak_the_descriptor_when_fdopen_refuses(tmp_
 
 # -------------------------------------------------------------------- network="none"
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="network='none' is Linux-only")
-def test_network_none_refuses_an_unshare_the_agent_can_write(tmp_path, monkeypatch):
+@pytest.mark.parametrize("helper", ["unshare", "sh", "mount"])
+def test_network_none_refuses_an_unshare_the_agent_can_write(tmp_path, monkeypatch, helper):
     # An agent that can write in cwd_roots could plant an "unshare" that drops --net and runs
     # the command with the network on. The runner already refuses executables there; the
     # isolation helper was found on PATH without that check, and run by the probe.
     bindir = tmp_path / "bin"
     bindir.mkdir()
     ran = tmp_path / "planted-ran"
-    fake = bindir / "unshare"
+    fake = bindir / helper
     fake.write_text(
         f'#!/bin/sh\n: > "{ran}"\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n'
     )

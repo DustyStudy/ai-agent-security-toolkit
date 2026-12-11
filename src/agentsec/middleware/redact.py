@@ -148,20 +148,32 @@ class _Rule:
 # The key starts a word or a camelCase part of one (adminPassword, DBPassword, apiToken), not
 # the middle of a word (bypass, compass). Case-sensitive, so the case change can be seen.
 _KEY_START = r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))"
+# An unquoted true/false/null is a flag about the credential (hasPassword: false), not one.
+_NOT_LITERAL = r"(?!(?i:true|false|null)(?:[\s,;&}\])]|$))"
+# Paging cursors (NextToken, nextPageToken, ContinuationToken, next_token) are not credentials.
+_NOT_PAGING = "".join(
+    f"(?<!(?i:{p}{sep}))" for p in ("next", "page", "pagination", "continuation") for sep in "_-"
+) + "".join(f"(?<!(?i:{p}))" for p in ("next", "page", "pagination", "continuation"))
 # PGPASSWORD / SSHPASS / MYSQL_PWD: the tool-specific prefix is part of the word, so the
 # lookbehind alone would skip them.
 _PW_KEY = (
     _KEY_START + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd|pass|pw))"
-    r"[\"']?\s*[=:]\s*"
+    r"[\"']?\s*[=:]\s*" + _NOT_LITERAL
 )
 # api_key=..., client_secret: ..., "access_token": "...", AccountKey=... (Azure). The key must
 # sit right before the separator, so max_tokens: 1024 or secretary=x do not match.
 _CREDENTIAL_FIELD = (
-    _KEY_START + r"(?i:api[_-]?key|client[_-]?secret|secret|(?:access|auth|refresh)?[_-]?token"
+    _KEY_START
+    + r"(?i:api[_-]?key|client[_-]?secret|secret|(?:access|auth|refresh)?[_-]?"
+    + _NOT_PAGING
+    + "token"
     r"|account[_-]?key|shared[_-]?access[_-]?key|sig"  # sig=: Azure SAS
     # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key ...
     r"|(?:private|secret|signing|encryption|master|(?:secret[_-]?)?access)[_-]?key"
     r")[\"']?\s*[=:]\s*"
+    + _NOT_LITERAL
+    # A JSON number ({"maxToken": 1024}); a bare number ending a line (PIN=1234) still counts.
+    + r"(?!-?\d+(?:\.\d+)?[,}\]])"
 )
 
 # Command lines give the secret after a space, with no "=" or ":" for the rules above to key
@@ -203,6 +215,8 @@ def _assignment_rules(kind: str, key: str) -> tuple[_Rule, ...]:
     )
 
 
+_URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
+
 _RULES: tuple[_Rule, ...] = (
     _Rule(
         "aws_access_key_id",
@@ -228,10 +242,12 @@ _RULES: tuple[_Rule, ...] = (
         # from every "." (quadratic). Skipping our own placeholder keeps redaction idempotent,
         # so OutputGuard's recheck does not mistake a redacted value for a leftover secret.
         # URL parsers end the userinfo at the last "@" before the path (P@ssw0rd@db), so the
-        # password runs on through later "@"s, but not past a quote that ends the URL.
+        # password runs on through later "@"s. A quote, "<", ">" or "`" is part of it unless it
+        # ends the URL (a JSON string close: '","email":"a@b'), so the match stays in its field.
         re.compile(
             r"\b[a-z][a-z0-9+.-]{0,31}://[^\s:/@]*:(?!\[REDACTED:)"
-            r"([^\s/@]+(?:@[^\s/?#@\"'<>`]+)*)@",
+            r"((?:[^\s/@\"'<>`]|" + _URL_QUOTE + r")+"
+            r"(?:@(?:[^\s/?#@\"'<>`]|" + _URL_QUOTE + r")+)*)@",
             re.IGNORECASE,
         ),
         group=1,

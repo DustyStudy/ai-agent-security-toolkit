@@ -67,3 +67,56 @@ def test_url_password_does_not_swallow_the_next_json_field():
     text = '{"db":"postgres://u:pw1234@db.internal","email":"a@b.example"}'
     redacted, _ = redact_text(text)
     assert redacted == text.replace("pw1234", "[REDACTED:url_credentials]")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"NextToken": "AAEAAWkxZGRiNmQ2"}',  # AWS pagination
+        '{"nextToken": "eyJ2IjoxfQ=="}',
+        '{"nextPageToken": "CAoQAA"}',  # Google
+        '{"pageToken": "CAoQAA"}',
+        '{"NextContinuationToken": "1ueGcxLPRx1Tr"}',  # S3 ListObjectsV2
+        '{"ContinuationToken": "1ueGcxLPRx1Tr"}',
+        '{"PaginationToken": "abcd1234"}',
+        "next_token=abcd1234",
+        '{"hasPassword": false}',
+        '{"isSecret": true, "x": 1}',
+        '{"password": null}',
+        '{"maxToken": 1024}',
+        '{"maxToken": 1024, "n": 2}',
+    ],
+)
+def test_pagination_tokens_and_json_literals_are_not_credentials(text):
+    for raw in (False, True):
+        assert redact_text(text, raw=raw)[0] == text
+    assert DEFAULT_DLP.scan_args({"body": text}, "http").action is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["password: 12345678", "PIN_TOKEN=482913\n", "token=trueBlue99", '{"password": "false"}'],
+)
+def test_numeric_and_literal_looking_secrets_outside_json_stay_redacted(text):
+    assert redact_text(text)[1], text
+
+
+@pytest.mark.parametrize(
+    ("text", "password"),
+    [
+        ("postgres://u:P@ss'w0rd@db/x", "P@ss'w0rd"),
+        ('postgres://u:P@ss"w0rd@db/x', 'P@ss"w0rd'),
+        ("postgres://u:P@ss<w0rd@db/x", "P@ss<w0rd"),
+        ("postgres://u:P@ss`w0rd@db/x", "P@ss`w0rd"),
+        ("postgres://u:P'@ss@db/x", "P'@ss"),
+    ],
+)
+def test_url_password_with_at_and_quote_is_redacted_whole(text, password):
+    want = text.replace(":" + password + "@", ":[REDACTED:url_credentials]@")
+    for raw in (False, True):
+        assert redact_text(text, raw=raw)[0] == want
+
+
+def test_url_password_first_segment_stops_at_a_closing_quote():
+    text = '{"db":"postgres://u:pw1234","email":"a@b.example"}'
+    assert "a@b.example" in redact_text(text)[0]

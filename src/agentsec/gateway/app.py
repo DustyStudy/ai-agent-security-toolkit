@@ -730,7 +730,12 @@ class Gateway:
         self._last_reject: str | None = None
         self._scanner = InjectionScanner()
         self._oidc = None if config.oidc is None else OidcVerifier(config.oidc, fetch=jwks_fetch)
+        # Issue time: an OIDC sign-in that reached POST /tokens has passed the MFA check.
         self._require_mfa = config.oidc is not None and config.oidc.require_mfa
+        # Use time: either rule refuses access tokens minted without an MFA sign-in.
+        self._token_needs_mfa = self._require_mfa or (
+            config.saml is not None and config.saml.require_mfa
+        )
         self._auth_slots = asyncio.Semaphore(MAX_CONCURRENT_AUTH)
         self._limiter = _Limiter(config.requests_per_min, config.concurrent_requests, clock)
         self._budget = (
@@ -1245,6 +1250,10 @@ class Gateway:
             except TimeoutError:
                 raise HttpError(408, "request body timed out", "body_timeout") from None
             name, ttl_s = self._token_request(body, settings)
+            if self._token_needs_mfa and not self._require_mfa:
+                # saml.require_mfa only: this sign-in was not checked for MFA, so its token
+                # would be refused on use. Mint one through /saml/login instead.
+                self._mfa_refused(user, request_id, "sign in with /saml/login to mint a token")
             try:
                 info, token = await self._off_loop(
                     self._control_pool,
@@ -1312,7 +1321,7 @@ class Gateway:
             # The store's reasons are a fixed set; the only variable part is its own token id.
             self._log_auth_failed(request_id, str(e), peer)
             raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
-        if self._require_mfa and not info.mfa:
+        if self._token_needs_mfa and not info.mfa:
             # Minted before require_mfa was on, or from a sign-in that was not checked for it.
             self._mfa_refused(info.user, request_id, f"token {info.id} was issued without MFA")
         return info.user, info.groups, info.id

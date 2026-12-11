@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import types
 
 import pytest
 
@@ -158,6 +159,32 @@ def test_unknown_or_malformed_tokens_are_refused(tmp_path, token):
     app, sink, _ = gateway(tmp_path)
     assert call(app, body=chat(), headers=bearer(token), peer="10.0.0.9")[0] == 401
     assert events(sink, "gateway_auth_failed")
+
+
+def test_saml_require_mfa_refuses_tokens_minted_without_mfa(tmp_path, monkeypatch):
+    # Stands in for the signxml-backed provider: only the token checks run here.
+    for name in ("lxml", "signxml"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or types.ModuleType(name))
+    monkeypatch.setattr("agentsec.gateway.saml.SamlServiceProvider", lambda *a, **k: object())
+    (tmp_path / "idp.pem").write_text("cert")
+    saml = (
+        "saml:\n  idp_entity_id: https://idp.corp.example/saml\n"
+        "  idp_sso_url: https://idp.corp.example/sso\n  idp_cert: idp.pem\n"
+        "  sp_entity_id: https://gw.corp.example/saml\n"
+        "  acs_url: https://gw.corp.example/saml/acs\n"
+        "  require_mfa: true\n  mfa_contexts: [urn:corp:mfa]\n"
+    )
+    app, sink, clock = gateway(tmp_path, TOKENS + saml)
+    store = TokenStore(tmp_path / "tokens.db", clock=clock)
+    _, old = store.issue("alice@corp.example", (), "saml sign-in", 3600, 3, mfa=False)
+    status, body = call(app, body=chat(), headers=bearer(old))
+    assert status == 403 and body["error"]["code"] == "mfa_required"
+    assert events(sink, "gateway_mfa_required")
+    # A trusted-header sign-in was not checked for MFA: no token from it.
+    status, body = issue(app)
+    assert status == 403 and body["error"]["code"] == "mfa_required"
+    _, new = store.issue("alice@corp.example", (), "saml sign-in", 3600, 3, mfa=True)
+    assert call(app, body=chat(), headers=bearer(new))[0] == 200
 
 
 def test_a_token_carries_the_groups_it_was_issued_with(tmp_path):

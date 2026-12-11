@@ -155,3 +155,28 @@ def test_parts_that_are_clean_when_joined_pass(tmp_path):
     parts = [{"type": "text", "text": "hello "}, {"type": "text", "text": "world"}]
     body = {"model": "local", "messages": [{"role": "user", "content": parts}]}
     assert call(app, body=body)[0] == 200 and len(up.requests) == 1
+
+
+def test_a_key_block_one_line_per_part_is_blocked_under_redact(tmp_path):
+    # Redacting the header part alone hid the rest from the joined scan, so the key body went
+    # upstream in clear. Assembled at runtime so this file holds no contiguous key block.
+    kind = "RSA " + "PRIVATE KEY"
+    body = [
+        "MIIEowIBAAKCAQEAsecretmaterialAAAAAAAAAAAAAAAA",
+        "ZZZZsecretmaterialBBBBBBBBBBBBBBBBBBBBBBBB",
+    ]
+    lines = ["-----BEGIN " + kind + "-----", *body, "-----END " + kind + "-----"]
+    parts = [{"type": "text", "text": line + "\n"} for line in lines]
+    app, up, sink = app_for(tmp_path, "redact")
+    status, _ = call(app, body={"model": "local", "messages": [{"role": "user", "content": parts}]})
+    assert status == 400 and up.requests == []
+    rec = [r for r in sink.records if r["event"] == "gateway_outbound_blocked"]
+    assert rec and "request.messages[0].content.(joined)" in rec[0]["data"]["locations"]
+
+
+def test_a_secret_inside_one_of_several_parts_is_still_redacted(tmp_path):
+    app, up, _ = app_for(tmp_path, "redact")
+    parts = [{"type": "text", "text": "hello "}, {"type": "text", "text": f"key {SECRET}"}]
+    body = {"model": "local", "messages": [{"role": "user", "content": parts}]}
+    assert call(app, body=body)[0] == 200 and len(up.requests) == 1
+    assert SECRET not in json.dumps(up.requests)

@@ -2383,7 +2383,7 @@ class Gateway:
         policy = upstream_policy(gp.dlp, upstream.outbound_on_secret, upstream.outbound_on_pii)
         hits: list[DlpMatch] = []
         clean = screen(req, "request", policy, hits)
-        hits += joined(clean["messages"], policy)
+        hits += joined(req["messages"], policy)
         for m in hits[:MAX_MATCH_RECORDS]:
             log.log("dlp_match", upstream=upstream.name, **m.audit())
         acted = [m for m in hits if m.action in ("redact", "block")]

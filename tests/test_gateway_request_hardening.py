@@ -275,6 +275,22 @@ def test_the_audit_budget_groups_ipv6_peers_by_64():
     assert set(budget._peers) == {"2001:db8::/64", "2001:db8:0:1::/64", "10.1.1.1", ""}
 
 
+def test_the_audit_budget_caps_all_peers_together(caplog):
+    clock = Clock()
+    budget = gw._AuditBudget(10, 6, clock, total_burst=3, total_per_min=60, max_peers=4)
+    # Rotating across /64s inside one routed /48 still meets the gateway-wide ceiling.
+    peers = [f"2001:db8:0:{n:x}::1" for n in range(6)]
+    assert [budget.allow(p) for p in peers] == [True, True, True, False, False, False]
+    assert len(budget._peers) == 5  # four tracked peers, then one shared bucket
+    assert "(other peers)" in budget._peers
+    clock.now += 1  # one gateway-wide token back
+    assert budget.allow(peers[0]) and not budget.allow(peers[1])
+    with caplog.at_level(logging.WARNING, logger="agentsec.gateway"):
+        clock.now += 1
+        assert budget.allow(peers[5])
+    assert "suppressed 2 pre-auth audit records from peer '(other peers)'" in caplog.text
+
+
 def test_an_oidc_failure_reason_does_not_echo_the_token(tmp_path):
     jwt = pytest.importorskip("jwt")
     from tests.test_gateway_oidc import oidc_gateway

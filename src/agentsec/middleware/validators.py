@@ -226,7 +226,8 @@ class ProtectedStringValidator:
 _MD_DEST = re.compile(r"\(\s*<?([^)\s>\[\]/]*(?:/+[^/?#\\)\s>]*)?[^)\s>\[\]]*)")
 _MD_LABEL = re.compile(r"\[([^\[\]]{0,999})\]")
 _MD_BRACKET = re.compile(r"\\.|!?\[|\]", re.DOTALL)
-_BLANK_LINE = re.compile(r"(?:\r\n|\r|\n)[ \t]*(?:\r\n|\r|\n)")
+# The first line end cannot be a bare "\r" before "\n": one CRLF is not a blank line.
+_BLANK_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)")
 _MD_REF_DEF = re.compile(r"^[ ]{0,3}\[([^\[\]]{1,999})\]:[ \t]*<?([^\s>]+)", re.MULTILINE)
 # Tags are found quote-aware first, then tokenised into attributes, so a quoted value such
 # as title=' src="..."' is one attribute, not a src. One regex that finds tags and
@@ -246,6 +247,7 @@ _CSS_IMPORT = re.compile(r"""@import\s+["']([^"']+)""", re.IGNORECASE)
 _CSS_IMAGE_SET = re.compile(r"""image-set\(((?:"[^"]*"?|'[^']*'?|[^;{}<>"'])*)""", re.IGNORECASE)
 _CSS_STRING = re.compile(r"""["']([^"']+)""")
 _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\n|(.))", re.DOTALL)
+_NO_HOST = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?[/\\]*", re.IGNORECASE)
 _C0_AND_SPACE = "".join(map(chr, range(0x21)))
 _URL = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
 
@@ -488,10 +490,10 @@ class ExfilLinkValidator:
     def sanitize(self, text: str) -> str:
         images, links = self._external_urls(text)
         for u in sorted(set(images), key=len, reverse=True):
-            # A bare "//" has no host to remove, and replacing it would rewrite each
-            # "https://" in the answer. Left alone it is still a violation: OutputGuard's
-            # re-check then blocks the answer.
-            if len(u) > 2:
+            # A scheme or "//" with no host ("https:", "//") has nothing to remove, and
+            # replacing it would rewrite every link in the answer. Left alone it is still a
+            # violation: OutputGuard's re-check then blocks the answer.
+            if not _NO_HOST.fullmatch(u):
                 text = text.replace(u, "[removed-external-url]")
         if self.links_action == Action.REDACT:
             for u in sorted(set(links), key=len, reverse=True):

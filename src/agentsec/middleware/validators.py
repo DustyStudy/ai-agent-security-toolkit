@@ -262,9 +262,9 @@ _MD_BRACKET = re.compile(r"\\.|!?\[|\]", re.DOTALL)
 _BLANK_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)")
 # A definition can sit inside blockquotes and list items ("> [r]: ...", "- [r]: ...") and its
 # destination can start on the next line. Any indent is accepted: a superset (indented code
-# too), which fails closed.
+# too), which fails closed. A lone "\r" is a line end too (CommonMark), not only "\n".
 _MD_REF_DEF = re.compile(
-    r"^(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]))*[ \t]*\[([^\[\]]{1,999})\]:"
+    r"(?:^|(?<=\r))(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]))*[ \t]*\[([^\[\]]{1,999})\]:"
     r"[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<?([^\x00-\x20\x7f]+))",
     re.MULTILINE,
 )

@@ -55,7 +55,9 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
     Pass the unredacted messages: redacting one part can hide the rest of a match (a key block
     one line per part). Each match the per-part scan did not report at the same span is
     returned as a block: it cannot be redacted in place. That covers a match crossing a part
-    boundary and one inside a part whose context (``password = ``) sits in an earlier part."""
+    boundary and one inside a part whose context (``password = ``) sits in an earlier part.
+    A match within a span the per-part scan acts on is skipped: past the scan limit a window
+    edge can cut a value, and the shorter match is still redacted whole in its part."""
     hits = []
     for i, m in enumerate(messages):
         content = m.get("content") if isinstance(m, dict) else None
@@ -69,19 +71,20 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
         text = "".join(parts)
         starts = [0, *itertools.accumulate(len(p) for p in parts)]
         # Spans (in the joined text) the per-part scan in screen() acts on itself.
-        seen = {
-            (start + f.offset, f.length)
+        seen = [
+            (start + f.offset, start + f.offset + f.length)
             for start, part in zip(starts, parts, strict=False)
             for f in policy.scan(part, "upstream").matches
             if f.action in ("redact", "block")
-        }
+        ]
         hits += [
             dataclasses.replace(
                 f, location=f"request.messages[{i}].content.(joined)", action="block"
             )
             for lo, hi in _windows(parts)
             for f in policy.scan(text[lo:hi], "upstream").matches
-            if f.action in ("redact", "block") and (lo + f.offset, f.length) not in seen
+            if f.action in ("redact", "block")
+            and not any(a <= lo + f.offset and lo + f.offset + f.length <= b for a, b in seen)
         ]
     return hits
 

@@ -27,3 +27,7 @@ c924d9c886de4b80b303bf41810044f199337c96:tests/test_litellm_policy.py:generic-ap
 d92a509547032774161903e4e4fd3d291a012d7a:tests/test_secfix_misc.py:generic-api-key:128
 # Fake api_key in an MCP audit redaction test (review round 10), since split like the other fixtures.
 3bc7ad1547c0ae18af54fc66557b9d58bb0fd6a8:tests/test_audit_redaction_hardening.py:generic-api-key:221
+# Fake header/secret values in a DLP tool-argument test (review round 16), since split like the other fixtures.
+f1a28f307b2293de1d4ecb95c4138b31e3c7e6fc:tests/test_secfix_r16_mw_detect.py:generic-api-key:22
+f1a28f307b2293de1d4ecb95c4138b31e3c7e6fc:tests/test_secfix_r16_mw_detect.py:generic-api-key:27
+f1a28f307b2293de1d4ecb95c4138b31e3c7e6fc:tests/test_secfix_r16_mw_detect.py:generic-api-key:30

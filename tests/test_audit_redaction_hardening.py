@@ -332,3 +332,29 @@ def test_backslash_escaped_quotes_in_a_dict_key_are_redacted():
     sink = MemorySink()
     AuditLogger(sink).log("tool_result", result={'{\\"password\\": \\"Zx9Qm2Lk8Pq4Rt6V\\"}': 1})
     assert "Zx9Qm2Lk8Pq4Rt6V" not in json.dumps(sink.records)
+
+
+@pytest.mark.parametrize(
+    ("text", "tail"),
+    [
+        # .NET's default JSON encoder writes quotes and plus signs as backslash-u escapes.
+        ('{"cmd":"mysql --password=\\u0022correct horse battery staple\\u0022 db"}', "battery"),
+        ("export CLIENT_SECRET=\\u0027abc def ghi jkl\\u0027", "ghi jkl"),
+        ("Authorization: Bearer abcDEF123\\u002Bxyz789secretTail", "secretTail"),
+    ],
+)
+def test_unicode_escaped_quotes_are_decoded_before_redaction(text, tail):
+    # The raw pass would redact only the first word and drop the key, leaving the rest.
+    sink = MemorySink()
+    AuditLogger(sink).log("tool_result", result=text)
+    assert tail not in json.dumps(sink.records)
+
+
+@pytest.mark.parametrize(
+    "text", ["mysql --password=P@ss\\tw0rdXyz9 db", "PGPASSWORD='Abcd\\'w0rdXyz9' psql"]
+)
+def test_a_literal_backslash_in_a_value_does_not_split_it(text):
+    # Read decoded, \t or \' would end the value early: the raw reading still covers it.
+    sink = MemorySink()
+    AuditLogger(sink).log("tool_result", result=text)
+    assert "w0rdXyz9" not in json.dumps(sink.records)

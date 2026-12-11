@@ -597,13 +597,16 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
     spans bind tighter than brackets, so a "[" or "]" inside one (``![<b title="]">](//x)``)
     is text to a renderer but a bracket here. So once an image has opened, a destination
     after a "]" with no "[" to match, or after a "]" while an image is still open below it,
-    counts as an image too.
+    counts as an image too. So does one after any later "]" in the paragraph once an image
+    closed with no target or with a "<" or "`" in its alt: its "]" may be hidden in one of
+    those, and the real one closes an enclosing link (``[![<https://a/]>x](//evil)](//ok)``).
+    Likewise once a link or label closes inside an open alt: its target can hide the "]".
     """
     dests: list[str] = []
     refs: list[str] = []
     stack: list[tuple[int, bool]] = []  # (index after "[", opened by "![")
     images_open = 0  # image openers on the stack
-    seen_image = False
+    seen_image = suspect = False  # suspect: an image closed early, see the docstring
     spans = _code_spans(text)
     breaks = [m.start() for m in _BLANK_LINE.finditer(text)]
     s = paragraph = 0
@@ -613,7 +616,7 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
             # must not turn a link in the next one into an image.
             paragraph += 1
             stack.clear()
-            images_open, seen_image = 0, False
+            images_open, seen_image, suspect = 0, False, False
         while s < len(spans) and spans[s][1] <= t.start():
             s += 1
         if s < len(spans) and spans[s][0] <= t.start():
@@ -631,20 +634,26 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
         else:
             start, image = stack.pop()
             images_open -= image
-            if not image and images_open:  # a "[...](" or "[...][x]" inside an open alt
+            if not image and (images_open or suspect):  # a "[...](" inside an open alt
                 _md_target(text, t.end(), dests, refs)
+                # Its title or destination can hide the alt's "]": ``![[a](x "](//ok)")y](//evil)``.
+                suspect |= images_open > 0
             if image:
                 end = t.end()
+                alt = text[start : t.start()]
+                suspect |= "<" in alt or "`" in alt
                 # ![alt] and ![alt][] use the alt text as the label. A label has no brackets
                 # and at most 999 characters, which also keeps nested alts from costing N^2.
                 # So does ![alt](...) when cmark finds no valid destination in the "(...)"
                 # ("![r](not a link)"): the label is added after any "(", which fails closed.
+                if not (target := _md_target(text, end, dests, refs)):
+                    suspect = True
                 if (
-                    (not _md_target(text, end, dests, refs) or text.startswith("(", end))
+                    (not target or text.startswith("(", end))
                     and t.start() - start <= 999
                     and _MD_LABEL.fullmatch(text, start - 1, end)
                 ):
-                    refs.append(text[start : t.start()])
+                    refs.append(alt)
     return dests, refs
 
 

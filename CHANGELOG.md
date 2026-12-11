@@ -13,6 +13,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - LiteLLM plugin: a chat stream chunk with more than one entry in `choices`, or tool calls under more than one choice index in one stream, now blocks the stream (`stream_blocked`). OpenAI sends one choice per chunk; text-only `n` > 1 streams are unaffected.
 - `SafeCommandRunner` on Windows: with argument rules set, arguments containing CR, LF, `(`, `)` or `]` are refused too.
 - DLP tool-argument scan: a value under a credential key (`password`, `secret`, `auth`, a credential header name, or a `[name, value]` pair in a list of pairs) is now scanned with its key name, so with the default `credentials` `tool_args: block` a tool call carrying e.g. `{"password": "..."}` or `{"headers": {"Authorization": "Basic ..."}}` is denied by ToolGuard.
+- LiteLLM plugin: a streamed Responses answer with more than one terminal event (`response.completed`, `response.incomplete`, `response.failed`), or with events after it, is now blocked (`stream_blocked`).
 
 ### Security
 - Gateway: `saml.require_mfa` now applies when an access token is used, as `oidc.require_mfa` already did. Before, an `agt_` token minted without an MFA sign-in (before the rule was turned on, or by `POST /tokens` from a trusted-header or non-MFA OIDC sign-in) was accepted; now it gets 403 `mfa_required` and `gateway_mfa_required`. With `saml.require_mfa` on and `oidc.require_mfa` off, `POST /tokens` is refused with the same 403, because that sign-in was not checked for MFA.
@@ -83,6 +84,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Credential redaction: YAML block scalars (`password: |`), anchors (`&pw`) and tags (`!!str`, `!secret`, also with the value on the next indented line) hid the value or redacted only the tag.
 - Gateway outbound DLP: each content part was scanned on its own, so a credential split across a message's text parts (a key block one line per part, for example) reached the upstream. The parts are now also scanned joined, unredacted; a match that crosses a part boundary blocks the request.
 - LiteLLM plugin: streamed Responses text deltas are joined per output item, so a secret split across two content parts of one item with another item's delta between them is caught, also when a delta leaves out `output_index` or `item_id`. A delta to an earlier part of an item blocks the stream.
+- `SafeCommandRunner`: the command ran as its realpath, so a multi-call binary reached through a symlink ran under its target's name. On Alpine, `/bin/cat` (busybox) ran the applet named by the model's first argument, so `cat sh script` ran a shell; `rbash`, `xzcat` and `rview` lost their restricted modes. `argv[0]` is now the allowlisted name with only its directory resolved; the checked realpath still runs. Under `network="none"` the isolation helpers keep their names too, and a link chain through `cwd_roots` is refused.
+- Gateway outbound DLP: the joined-parts scan dropped matches whose keyword sat in an earlier text part (`api_key:` in one part, the value in the next), so the secret went upstream in clear. Any joined match the per-part scan did not already act on now blocks.
+- LiteLLM plugin: text parts in a non-final Responses snapshot (an earlier terminal event, `response.in_progress`, each `response.output_item.done` item) and finished-part texts (`*part.done`, `*text.done`) were never checked joined.
+- Model-link exfil checks: an image nested in a link was downgraded to a plain link when its alt text held a `]` inside raw HTML, an autolink, an unmodelled code span or a nested link's target, so an auto-fetched image passed.
 
 ## [0.19.0] - 2026-12-10
 

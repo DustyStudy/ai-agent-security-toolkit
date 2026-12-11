@@ -168,7 +168,103 @@ def test_no_network_still_runs_the_command_in_its_workdir(tmp_path):
     out = _runner(tmp_path, network="none").run("py", [str(script)])
     assert out.returncode == 0, out.stderr
     assert (tmp_path / "made.txt").read_text() == "x"
-    assert out.argv[0] == os.path.realpath(sys.executable)  # the allowlisted command, no prefix
+    # The allowlisted command, no prefix: its directory resolved, its own name kept.
+    exe_dir, exe_name = os.path.split(sys.executable)
+    assert out.argv[0] == os.path.join(os.path.realpath(exe_dir), exe_name)
+
+
+def test_no_network_refuses_a_link_the_agent_could_replace(tmp_path, monkeypatch):
+    """Under network='none' the link itself is started by path, so it must sit outside cwd_roots."""
+    link = tmp_path / ("py" + os.path.splitext(sys.executable)[1])
+    try:
+        os.symlink(os.path.realpath(sys.executable), link)
+    except OSError:
+        pytest.skip("cannot create symlinks here")
+    monkeypatch.setattr(
+        runner_mod, "_no_network_prefix", lambda: [os.path.realpath(sys.executable)]
+    )
+    monkeypatch.setattr(runner_mod, "_ISOLATION_HELPERS", ())
+    with pytest.raises(ValueError, match="starting it looks up a link in"):
+        SafeCommandRunner(
+            {"py": ExecRule(executable=str(link))}, cwd_roots=[str(tmp_path)], network="none"
+        )
+
+
+posix_links = pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks")
+
+
+def _fake_isolation(monkeypatch):
+    monkeypatch.setattr(
+        runner_mod, "_no_network_prefix", lambda: [os.path.realpath(sys.executable)]
+    )
+    monkeypatch.setattr(runner_mod, "_ISOLATION_HELPERS", ())
+
+
+@posix_links
+def test_no_network_refuses_a_link_chain_that_passes_through_cwd_roots(tmp_path, monkeypatch):
+    # /usr/local/bin/py -> /srv/repo/.venv/bin/python -> /usr/bin/python3: both ends sit
+    # outside the repo, but the agent can swap the middle link before unshare follows it.
+    repo, outside = tmp_path / "repo", tmp_path / "outside"
+    (repo / ".venv").mkdir(parents=True)
+    outside.mkdir()
+    os.symlink(os.path.realpath(sys.executable), repo / ".venv" / "python")
+    os.symlink(repo / ".venv" / "python", outside / "py")
+    _fake_isolation(monkeypatch)
+    with pytest.raises(ValueError, match="starting it looks up a link in"):
+        SafeCommandRunner(
+            {"py": ExecRule(executable=str(outside / "py"))}, cwd_roots=[str(repo)], network="none"
+        )
+    # The same link without the detour is fine.
+    os.symlink(os.path.realpath(sys.executable), outside / "py2")
+    SafeCommandRunner(
+        {"py": ExecRule(executable=str(outside / "py2"))}, cwd_roots=[str(repo)], network="none"
+    )
+
+
+@posix_links
+def test_no_network_refuses_a_link_through_a_directory_link_in_cwd_roots(tmp_path, monkeypatch):
+    repo, outside = tmp_path / "repo", tmp_path / "outside"
+    repo.mkdir()
+    outside.mkdir()
+    os.symlink(os.path.dirname(os.path.realpath(sys.executable)), repo / "bin")
+    exe = os.path.basename(os.path.realpath(sys.executable))
+    os.symlink(f"../repo/bin/{exe}", outside / "py")  # relative, via a swappable directory link
+    _fake_isolation(monkeypatch)
+    with pytest.raises(ValueError, match="starting it looks up a link in"):
+        SafeCommandRunner(
+            {"py": ExecRule(executable=str(outside / "py"))}, cwd_roots=[str(repo)], network="none"
+        )
+
+
+@posix_links
+def test_isolation_helpers_keep_their_names_for_busybox(tmp_path, monkeypatch):
+    # On Alpine sh and mount are links to busybox, which started as "busybox -c" fails.
+    for name in runner_mod._ISOLATION_HELPERS:
+        os.symlink(os.path.realpath(sys.executable), tmp_path / name)
+    monkeypatch.setattr(runner_mod.sys, "platform", "linux")
+    monkeypatch.setattr(runner_mod, "_find_executable", lambda n: str(tmp_path / n))
+    monkeypatch.setattr(
+        runner_mod.subprocess, "run", lambda *a, **k: runner_mod.subprocess.CompletedProcess(a, 0)
+    )
+    prefix = runner_mod._no_network_prefix()
+    real = os.path.realpath(tmp_path)
+    assert prefix is not None
+    assert prefix[0] == os.path.join(real, "unshare")
+    assert prefix[prefix.index("-c") - 1] == os.path.join(real, "sh")
+    assert f"{os.path.join(real, 'mount')} -t tmpfs" in prefix[prefix.index("-c") + 1]
+
+
+@posix_links
+def test_no_network_refuses_a_helper_linked_through_cwd_roots(tmp_path, monkeypatch):
+    repo, outside = tmp_path / "repo", tmp_path / "outside"
+    repo.mkdir()
+    outside.mkdir()
+    os.symlink(os.path.realpath(sys.executable), repo / "sh")
+    os.symlink(repo / "sh", outside / "sh")
+    monkeypatch.setattr(runner_mod, "_ISOLATION_HELPERS", ("sh",))
+    monkeypatch.setattr(runner_mod, "_find_executable", lambda n: str(outside / n))
+    with pytest.raises(ValueError, match="starting 'sh' looks up a link in"):
+        SafeCommandRunner({}, cwd_roots=[str(repo)], network="none")
 
 
 def test_no_network_fails_closed_when_isolation_is_unavailable(tmp_path, monkeypatch):

@@ -174,9 +174,39 @@ def test_a_key_block_one_line_per_part_is_blocked_under_redact(tmp_path):
     assert rec and "request.messages[0].content.(joined)" in rec[0]["data"]["locations"]
 
 
+@pytest.mark.parametrize("mode", ["block", "redact"])
+@pytest.mark.parametrize("keyword", ['password = "', "db_password: "])
+def test_a_keyword_in_one_part_and_its_value_in_the_next_is_blocked(tmp_path, mode, keyword):
+    # The assignment detectors report only the value's span, which lies inside the second part;
+    # that part alone has no keyword, so the per-part scan finds nothing to redact.
+    value = "Xk9vQ2mLp7rTzz88QwErTy"
+    parts = [{"type": "text", "text": keyword}, {"type": "text", "text": value + '"'}]
+    app, up, sink = app_for(tmp_path, mode)
+    status, _ = call(app, body={"model": "local", "messages": [{"role": "user", "content": parts}]})
+    assert status == 400 and up.requests == []
+    rec = [r for r in sink.records if r["event"] == "gateway_outbound_blocked"]
+    assert rec and "request.messages[0].content.(joined)" in rec[0]["data"]["locations"]
+    dlp = [r for r in sink.records if r["event"] == "dlp_match" or "outbound" in r["event"]]
+    assert value not in json.dumps(dlp)
+
+
 def test_a_secret_inside_one_of_several_parts_is_still_redacted(tmp_path):
     app, up, _ = app_for(tmp_path, "redact")
     parts = [{"type": "text", "text": "hello "}, {"type": "text", "text": f"key {SECRET}"}]
     body = {"model": "local", "messages": [{"role": "user", "content": parts}]}
     assert call(app, body=body)[0] == 200 and len(up.requests) == 1
     assert SECRET not in json.dumps(up.requests)
+
+
+def test_a_secret_a_scan_window_edge_cuts_inside_one_part_is_still_redacted(tmp_path):
+    # Joined past the scan limit, the text is scanned in windows overlapping by half; one window
+    # edge cuts this value, giving a shorter match inside the per-part span. That is not a new
+    # finding: the per-part scan already redacts the whole value, so the request is not blocked.
+    value = "Qw8rTz2mLp7XkV9nB4sD6fGhJ1aZcE3yU5iO0pRt"
+    texts = [" " * 150_000, " " * (49_980 - 9) + "api_key: " + value + " " * 10_000]
+    parts = [{"type": "text", "text": t} for t in texts]
+    app, up, sink = app_for(tmp_path, "redact")
+    status, _ = call(app, body={"model": "local", "messages": [{"role": "user", "content": parts}]})
+    assert status == 200 and len(up.requests) == 1
+    assert value not in json.dumps(up.requests)
+    assert [r for r in sink.records if r["event"] == "gateway_outbound_redacted"]

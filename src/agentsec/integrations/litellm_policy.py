@@ -1599,12 +1599,20 @@ def _block_delta(block: dict[str, Any], delta: Mapping[str, Any]) -> str:
     return ""
 
 
+_ITEM_DONE = "response.output_item.done"
+# Event type suffix -> path of the finished part text it carries.
+_FINISHED = {"part.done": ("part", "text"), "text.done": ("text",), "refusal.done": ("refusal",)}
+
+
 def _responses(
     events: Sequence[dict[str, Any]], request: Mapping[str, Any]
 ) -> tuple[dict[str, Any], list[str], list[_Call]]:
     terminal = next((e for e in reversed(events) if e["type"] in _TERMINAL), None)
     if terminal is None or not isinstance(terminal.get("response"), dict):
         raise _Bad("stream ended without a final response event")
+    if terminal is not events[-1] or sum(e["type"] in _TERMINAL for e in events) > 1:
+        # A client may stop at, or render, an earlier one: only one answer, the last event.
+        raise _Bad("more than one final response event, or events after it")
     answer: dict[str, Any] = terminal["response"]
     # The OpenAI SDK reads a content event by its output_index alone and LiteLLM's polling
     # state by its item_id: refuse an event where the two name different items.
@@ -1633,7 +1641,7 @@ def _responses(
             by_id.setdefault(item_id, index)
         if by_index.get(index, item_id) != item_id or by_id.get(item_id, index) != index:
             raise _Bad("stream event does not match the item at its output_index")
-        if ev["type"] == "response.output_item.done":
+        if ev["type"] == _ITEM_DONE:
             done[index] = item
     if answer.get("output") is None:
         # As the SDK: a final response without output is rebuilt from the finished items.
@@ -1697,6 +1705,9 @@ def _responses(
         item = (kind, ref)
         at_part = (ev.get("content_index"), ev.get("summary_index"))
         delta = ("delta",) if kind.endswith(".delta") else None
+        # A finished part's text (output_text.done, content_part.done, ...) a client may print
+        # or join as it does deltas: joined the same way, not checked alone.
+        finished = next((p for end, p in _FINISHED.items() if kind.endswith(end)), None)
         if delta:
             if not all(p is None or type(p) is int for p in at_part):
                 raise _Bad("malformed content_index or summary_index")
@@ -1710,8 +1721,31 @@ def _responses(
                 raise _Bad("text delta for an earlier part of its item")
             last[item] = pos
         # Joined per part, per item (as the AI SDK joins) and across the stream (a printing loop).
-        _join(groups, ev, skip, at=(*item, *at_part), part=delta, across=[(kind,), item])
+        _join(
+            groups, ev, skip, at=(*item, *at_part), part=delta or finished, across=[(kind,), item]
+        )
+    # A client may render output_text of any response snapshot (response.created, in_progress)
+    # or of the finished items: their text parts joined as check_answer joins the answer's.
+    snapshots = [e.get("response") for e in events if e is not terminal]
+    # Each finished item as the client gets it: a later one at the same index does not replace it.
+    snapshots += [{"output": [e.get("item")]} for e in events if e["type"] == _ITEM_DONE]
+    snapshots.append({"output": [done[i] for i in sorted(done)]})
+    for snap in snapshots:
+        if isinstance(snap, dict):
+            _parts(groups, snap, [(k,) for k in _echoed(snap, request)])
     return answer, list(groups.values()), extra
+
+
+def _parts(groups: dict[tuple[Any, ...], str], node: Any, skip: Any) -> None:
+    """The ``text``/``output_text`` parts of ``node`` joined across message items and parts."""
+    parts: dict[tuple[Any, ...], str] = {}
+    for s in strings(node, answer=True, skip=skip):
+        if s.kind == "text" and s.path[-1] == "text" and isinstance(s.holder, dict):
+            if s.holder.get("type") in ("text", "output_text"):
+                key = tuple(p for p in s.path if not isinstance(p, int))
+                parts[key] = parts.get(key, "") + s.text
+    for key, text in parts.items():
+        groups[("parts", len(groups), key)] = text
 
 
 def _seeded(events: Sequence[dict[str, Any]]) -> bool:

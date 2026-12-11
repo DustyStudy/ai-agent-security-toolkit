@@ -171,7 +171,9 @@ def _no_network_prefix() -> list[str] | None:
     found = [_find_executable(name) for name in _ISOLATION_HELPERS]
     if None in found:
         return None
-    unshare, sh, mount, probe = (os.path.realpath(p) for p in found if p is not None)
+    # Keep each found name: on Alpine sh and mount are links to busybox, which started as
+    # "busybox" would take "-c" and "-t" for applet names.
+    unshare, sh, mount, probe = (_keep_name(p) for p in found if p is not None)
     # Positional arguments reach the command through "$@" untouched; the script is fixed.
     script = (
         'for d in /run /var/run; do [ -d "$d" ] && [ ! -L "$d" ] || continue; '
@@ -192,6 +194,43 @@ def _no_network_prefix() -> list[str] | None:
     except (OSError, subprocess.SubprocessError):
         ok = False
     return prefix if ok else None
+
+
+def _keep_name(found: str) -> str:
+    """``found`` with its directory resolved but its own name kept, for use as argv[0]."""
+    return os.path.join(os.path.realpath(os.path.dirname(found)), os.path.basename(found))
+
+
+def _lookup_dir_in_roots(path: str, roots: Sequence[str]) -> str | None:
+    """First directory inside ``roots`` in which resolving ``path`` looks up a name, or None.
+
+    Starting a program by path follows every symlink again at exec time, so a link (or a
+    directory on the way) that sits in a directory the agent can write could be swapped after
+    the constructor checked the target. POSIX paths only.
+    """
+    todo = path.split("/")[::-1]
+    cur, hops = "/", 0
+    while todo:
+        name = todo.pop()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            cur = os.path.dirname(cur)  # cur is already resolved, so this is the real parent
+            continue
+        if path_within_roots(cur, roots)[0]:
+            return cur
+        nxt = os.path.join(cur, name)
+        if os.path.islink(nxt):
+            hops += 1
+            if hops > 40:  # the kernel's ELOOP limit; refuse rather than loop
+                return nxt
+            target = os.readlink(nxt)
+            if target.startswith("/"):
+                cur = "/"
+            todo.extend(target.split("/")[::-1])
+        else:
+            cur = nxt
+    return None
 
 
 def _find_executable(name: str) -> str | None:
@@ -342,10 +381,23 @@ class SafeCommandRunner:
             # the probe and could drop --net, so refuse them like an allowlisted executable.
             for helper in _ISOLATION_HELPERS:
                 found = _find_executable(helper)
-                if found is not None and path_within_roots(os.path.realpath(found), cwd_roots)[0]:
+                if found is None:
+                    continue
+                if path_within_roots(os.path.realpath(found), cwd_roots)[0]:
                     raise ValueError(
                         f"network='none': {helper!r} resolves to {os.path.realpath(found)}, "
                         "which is inside cwd_roots"
+                    )
+                # The prefix starts it through the name it was found as (Linux only).
+                bad = (
+                    _lookup_dir_in_roots(_keep_name(found), cwd_roots)
+                    if os.name == "posix"
+                    else None
+                )
+                if bad is not None:
+                    raise ValueError(
+                        f"network='none': starting {helper!r} looks up a link in {bad}, "
+                        "inside cwd_roots"
                     )
             prefix = _no_network_prefix()
             if prefix is not None and path_within_roots(prefix[0], cwd_roots)[0]:
@@ -358,14 +410,32 @@ class SafeCommandRunner:
                 )
             self._prefix = prefix
         self.network = network
-        self._resolved: dict[str, tuple[str, ExecRule]] = {}
+        self._resolved: dict[str, tuple[str, str, ExecRule]] = {}
         for alias, rule in rules.items():
-            path = _find_executable(rule.executable)
-            if path is None:
+            found = _find_executable(rule.executable)
+            if found is None:
                 raise ValueError(f"executable {rule.executable!r} for {alias!r} not found")
             # Check the canonical path that is actually run: realpath turns "npm.cmd." or
             # "npm.cmd " into "npm.cmd" on Windows.
-            path = os.path.realpath(path)
+            path = os.path.realpath(found)
+            # argv[0] keeps the name that was allowlisted: a multi-call binary picks its program
+            # from it (/bin/cat -> busybox run as "busybox" makes `cat sh x` run sh, rbash -> bash
+            # is unrestricted). Only the directory is resolved, so it does not lead into /run,
+            # which network="none" hides.
+            argv0 = _keep_name(found)
+            # Under network="none" unshare starts argv0 by path, following every link again, so
+            # no link on the way may sit where the agent can replace it. (Without the prefix
+            # Popen runs the checked realpath.)
+            bad = None
+            if self._prefix and os.name == "posix":
+                bad = _lookup_dir_in_roots(argv0, cwd_roots)
+            elif self._prefix and path_within_roots(os.path.dirname(argv0), cwd_roots)[0]:
+                bad = os.path.dirname(argv0)  # only tests patch a prefix in off Linux
+            if bad is not None:
+                raise ValueError(
+                    f"executable {rule.executable!r} for {alias!r} is found at {argv0}, and "
+                    f"starting it looks up a link in {bad}, inside cwd_roots"
+                )
             if os.name == "nt" and os.path.splitext(path)[1].lower() in {".bat", ".cmd"}:
                 # Windows runs batch files through cmd.exe even with shell=False, which
                 # re-parses the arguments ("BatBadBut"): `x&ver` would run `ver`.
@@ -404,7 +474,7 @@ class SafeCommandRunner:
                 )
             ):
                 raise ValueError(f"exact_args for {alias!r} must be a non-empty list of argv lists")
-            self._resolved[alias] = (path, rule)
+            self._resolved[alias] = (argv0, path, rule)
         self.cwd_roots = list(cwd_roots)
         self.timeout = timeout
         self.max_output_bytes = max_output_bytes
@@ -413,7 +483,9 @@ class SafeCommandRunner:
         self._env = {k: os.environ[k] for k in inherit_env if k in os.environ}
         self._env.update(env or {})
 
-    def _run_bounded(self, argv: list[str], workdir: str) -> tuple[bytes, bytes, int, bool, bool]:
+    def _run_bounded(
+        self, argv: list[str], workdir: str, executable: str | None = None
+    ) -> tuple[bytes, bytes, int, bool, bool]:
         """Run ``argv`` and read its output incrementally, stopping the process at the cap.
 
         ``subprocess.run(capture_output=True)`` buffers everything the child writes and only
@@ -423,6 +495,7 @@ class SafeCommandRunner:
         limit = self.max_output_bytes
         proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False, allowlisted binary
             argv,
+            executable=executable,
             cwd=workdir,
             env=self._env,
             # Never hand the child our stdin: under an MCP stdio server it is the JSON-RPC
@@ -490,7 +563,7 @@ class SafeCommandRunner:
     def run(self, alias: str, args: Sequence[str] = (), *, cwd: str | None = None) -> CommandResult:
         if alias not in self._resolved:
             raise CommandDenied(f"command {alias!r} is not allowlisted")
-        exe, rule = self._resolved[alias]
+        argv0, exe, rule = self._resolved[alias]
         args = list(args)
         if rule.exact_args is not None:
             if not args and len(rule.exact_args) == 1:
@@ -539,9 +612,12 @@ class SafeCommandRunner:
         if not ok:
             raise CommandDenied("working directory escapes allowed roots")
 
-        argv = [exe, *args]
-        isolate = [*self._prefix, workdir] if self._prefix else []  # the prefix cds to workdir
-        out, err, code, timed_out, overflow = self._run_bounded([*isolate, *argv], workdir)
+        argv = [argv0, *args]
+        if self._prefix:  # the prefix cds to workdir; unshare then starts argv0 by path
+            run = self._run_bounded([*self._prefix, workdir, *argv], workdir)
+        else:  # exec the checked file itself, whatever happens to the link later
+            run = self._run_bounded(argv, workdir, executable=exe)
+        out, err, code, timed_out, overflow = run
 
         limit = self.max_output_bytes
         truncated = overflow or len(out) > limit or len(err) > limit

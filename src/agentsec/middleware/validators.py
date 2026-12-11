@@ -636,15 +636,12 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
 
 
 def _host_allowed(host: str, allowed: Sequence[str]) -> bool:
-    host = host.lower().rstrip(".")
-    for pattern in allowed:
-        p = pattern.lower()
-        if p.startswith("*."):
-            if host.endswith(p[1:]):
-                return True
-        elif host == p:
-            return True
-    return False
+    from agentsec.sandbox.validators import _host_matches
+
+    # An IPv6 zone ID ("[::1%25.good.com]") is free text that curl drops before connecting to
+    # the bare address; _host_matches never matches an IP literal against "*.". Only an IPv6
+    # host has ":", so a percent-encoded DNS name under an allowed suffix still matches.
+    return not (":" in host and "%" in host) and _host_matches(host, allowed)
 
 
 class ExfilLinkValidator:

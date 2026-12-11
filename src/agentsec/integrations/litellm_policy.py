@@ -1665,7 +1665,8 @@ def _responses(
                 or known.name != call.name
                 or call.arguments not in ("", None, known.arguments)
             ):
-                extra.append(call)
+                # Its argument path is within the event, not the final response: no skip there.
+                extra.append(call._replace(arg_path=None))
         skip = [*(c.arg_path for c in calls if c.arg_path)]
         skip += [("response", k) for k in _echoed(ev.get("response"), request)]
         if "arguments" in kind or "tool_call_input" in kind:  # matched the final call above

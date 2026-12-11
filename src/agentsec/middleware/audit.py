@@ -35,7 +35,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Protocol
 
-from agentsec.middleware.redact import _EMAIL, _Rule, find_sensitive, fold, redact_text
+from agentsec.middleware.redact import (
+    _EMAIL,
+    DEFAULT_MAX_SCAN_CHARS,
+    _Rule,
+    find_sensitive,
+    fold,
+    redact_text,
+)
 
 _LOG = logging.getLogger("agentsec.audit")
 
@@ -533,9 +540,7 @@ class AuditLogger:
     def _clean_data_key(self, key: Any, keep: bool = False) -> str:
         # Custom detectors apply to data, not to the actor, session id or event name: an
         # employee-ID pattern must not erase who did what.
-        text = self._clean_key(key)
-        if self._redact:
-            text = self._redact_data(text)
+        text = self._redact_escaped(str(key)) if self._redact else str(key)
         # A key carries content as easily as a value, so it gets the same length policy. The
         # hash stays in the key, so two long keys cannot collapse into one. A literal
         # "sha256:..." key is hashed too, so it cannot pose as another key's hash.
@@ -579,23 +584,70 @@ class AuditLogger:
         digest = hmac.new(self.email_key, address.encode(), hashlib.sha256).hexdigest()
         return f"[EMAIL:hmac-sha256:{digest[:16]}]"
 
+    def _redact_escaped(self, text: str) -> str:
+        """Redact ``text``, and redact it read with its string escapes decoded as well.
+
+        JSON text (an MCP tool's dict result) writes a newline as a backslash-n and a quote
+        as a backslash-quote or a backslash-u0022 (.NET): the key then has no word boundary,
+        a backslash before its ":", or a value the raw scan cuts at the escape. So the rules
+        also run on the text decoded, up to three levels for JSON inside JSON. Every level's
+        findings are mapped onto the most decoded text and redacted there together, so a
+        value is redacted whole whether its backslash is an escape or a literal character.
+        """
+        levels = [text]
+        while len(levels) < 4 and "\\" in levels[-1] and len(text) <= DEFAULT_MAX_SCAN_CHARS:
+            decoded = _REPR_ESCAPE.sub(_unescape, levels[-1])
+            if decoded == levels[-1]:
+                break
+            levels.append(decoded)
+        if len(levels) == 1:
+            return self._redact_data(redact_text(text, raw=True)[0])
+        maps = [_decode_map(level) for level in levels[:-1]]
+        spans: list[tuple[int, int, str]] = []
+        decoded_hit = False
+        for k, level in enumerate(levels):
+            findings = find_sensitive(level, raw=True) + find_sensitive(
+                level,
+                max_scan_chars=len(level),
+                include_email=True,
+                extra=self.detectors,
+                builtin=False,
+            )
+            decoded_hit = decoded_hit or (k > 0 and bool(findings))
+            for f in findings:
+                start, end = f.start, f.end
+                for pos in maps[k:]:
+                    start, end = pos[start], max(pos[end], pos[end - 1] + 1)
+                spans.append((start, end, f.kind))
+        if not decoded_hit:
+            return self._redact_data(redact_text(text, raw=True)[0])
+        deepest = levels[-1]
+        spans.sort()
+        merged: list[list[Any]] = []
+        for start, end, kind in spans:
+            if merged and start < merged[-1][1]:
+                merged[-1][1] = max(end, merged[-1][1])
+                if merged[-1][2] == _EMAIL.kind:  # a secret beats the address it overlaps
+                    merged[-1][2] = kind
+            else:
+                merged.append([start, end, kind])
+        out: list[str] = []
+        cursor = 0
+        for start, end, kind in merged:
+            out.append(deepest[cursor:start])
+            out.append(
+                self._email(fold(deepest[start:end]))
+                if kind == _EMAIL.kind
+                else f"[REDACTED:{kind}]"
+            )
+            cursor = end
+        out.append(deepest[cursor:])
+        return self._redact_data("".join(out))
+
     def _clean_str(self, text: str, keep: bool = False) -> Any:
         if self._redact:
             # Data only: the actor (often an address) goes through _clean_key and stays.
-            text = self._redact_data(redact_text(text, raw=True)[0])
-            # JSON text (an MCP tool's dict result) writes a newline as "\n" and a quote as
-            # '\"': the key then has no word boundary, or a backslash before its ":", so the
-            # rules also see the escapes decoded. JSON inside JSON is decoded level by level.
-            decoded = text
-            for _ in range(3):
-                if "\\" not in decoded:
-                    break
-                unescaped = _REPR_ESCAPE.sub(_unescape, decoded)
-                if unescaped == decoded:
-                    break
-                decoded = self._redact_data(redact_text(unescaped, raw=True)[0])
-                if decoded != unescaped:
-                    text = decoded
+            text = self._redact_escaped(text)
         if not self._log_content and not keep and len(text) > self._preview_chars:
             return {"sha256": _sha256(text), "length": len(text)}
         if len(text) > self._max_field_chars:
@@ -608,7 +660,22 @@ class AuditLogger:
 
 
 # The escapes repr() and JSON write inside a str: \\ \" \' \n \t \r \xhh \uhhhh \Uhhhhhhhh.
-_REPR_ESCAPE = re.compile(r"\\(?:[\\\"'ntr]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})")
+# JSON allows uppercase hex, and .NET writes it (a plus sign as backslash-u002B).
+_REPR_ESCAPE = re.compile(r"\\(?:[\\\"'ntr]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
+
+
+def _decode_map(text: str) -> list[int]:
+    """Where each index of ``text`` (and its end) lands once _REPR_ESCAPE is decoded."""
+    pos: list[int] = []
+    out = cursor = 0
+    for m in _REPR_ESCAPE.finditer(text):
+        pos.extend(range(out, out + m.start() - cursor))
+        out += m.start() - cursor
+        pos.extend([out] * (m.end() - m.start()))  # inside an escape: where its output starts
+        out += len(_unescape(m))
+        cursor = m.end()
+    pos.extend(range(out, out + len(text) - cursor + 1))
+    return pos
 
 
 def _unescape(match: re.Match[str]) -> str:

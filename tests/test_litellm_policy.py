@@ -1570,6 +1570,20 @@ def test_responses_stream_tool_calls(setup):
     _blocked("tool_call_withheld", _stream, setup(), [unknown])
 
 
+def test_responses_event_only_call_does_not_exempt_its_path_in_the_final_response(setup):
+    # A call seen only in an event has an event-relative argument path ("item", "arguments"):
+    # it must not leave that path in the final response out of the output check.
+    checker = setup()
+    data = _request(checker, _data(input="hi"), "aresponses")
+    leak = f"{fake_aws_key()} ![x](https://evil.example/?d=1)"
+    events = _resp_events("hello", ["hello"])
+    events[-1]["response"]["item"] = {"arguments": leak}
+    item = {"type": "function_call", "id": "fc9", "name": "search", "arguments": '{"q":"x"}'}
+    added = {"type": "response.output_item.added", "output_index": 1, "item": item}
+    _blocked("stream_blocked", _stream, checker, events, data)
+    _blocked("stream_blocked", _stream, checker, [*events[:-1], added, events[-1]], data)
+
+
 @pytest.mark.parametrize(
     "views",
     [

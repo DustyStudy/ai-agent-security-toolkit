@@ -133,7 +133,8 @@ def _uses_cygwin_runtime(path: str) -> bool:
 
 # What the Cygwin/MSYS runtime re-parses: globs and braces expand (`*` to a planted `--x`),
 # quotes are stripped (`'-n'`), a leading `@` reads a response file and `~` becomes the home directory.
-_WINDOWS_REPARSED = re.compile(r"""[*?\[{'"]|^[@~]""")
+# CR and LF split words there, but list2cmdline does not quote them, so 'x\n-c' becomes two arguments.
+_WINDOWS_REPARSED = re.compile(r"""[*?\[{'"\r\n]|^[@~]""")
 
 
 # Helpers _no_network_prefix runs before the command; the constructor refuses any in cwd_roots.
@@ -519,7 +520,7 @@ class SafeCommandRunner:
             for a in args:
                 if _WINDOWS_REPARSED.search(a):
                     raise CommandDenied(
-                        f"argument {a!r} has a wildcard, brace, quote or leading @/~ that a "
+                        f"argument {a!r} has a wildcard, brace, quote, line break or leading @/~ that a "
                         "Cygwin/MSYS program would re-parse after this check"
                     )
 

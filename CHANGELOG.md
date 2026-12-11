@@ -81,6 +81,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - DLP / ToolGuard: tool-argument keys and values were scanned apart, so structured credentials (`{"password": ...}`, `{"auth": [user, password]}`, `{"headers": {"Authorization": "Basic ..."}}`) passed the `credentials` check on the gateway `/mcp` path and in library integrations.
 - Credential redaction (DLP, OutputGuard, audit log): type-annotated declarations leaked the value (`password: str = "x"` was not matched; in `password: string = "x"` only the type name was redacted). Python, TypeScript and Go typed forms, string prefixes (`b"`, `r"`, `f"`), triple-quoted values and wrapper calls such as `SecretStr("x")` are now caught.
 - Credential redaction: YAML block scalars (`password: |`), anchors (`&pw`) and tags (`!!str`, `!secret`, also with the value on the next indented line) hid the value or redacted only the tag.
+- Gateway outbound DLP: each content part was scanned on its own, so a credential split across a message's text parts (a key block one line per part, for example) reached the upstream. The parts are now also scanned joined, unredacted; a match that crosses a part boundary blocks the request.
+- LiteLLM plugin: streamed Responses text deltas are joined per output item, so a secret split across two content parts of one item with another item's delta between them is caught, also when a delta leaves out `output_index` or `item_id`. A delta to an earlier part of an item blocks the stream.
 
 ## [0.19.0] - 2026-12-10
 

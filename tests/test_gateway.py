@@ -566,7 +566,7 @@ def test_tool_call_arguments_cannot_carry_secrets_or_protected_strings(tmp_path)
     ("protected", "args"),
     [
         ("CANARY-1234", {"q": "CANARY\n-1234"}),
-        ("CANARY-1234", {"q": "CANA​RY-1234"}),
+        ("CANARY-1234", {"q": "CANA\u200bRY-1234"}),
         ("CANARY-1234", {"q": "ＣＡＮＡＲＹ-1234"}),
         ("Projekt Größe", {"q": "Projekt Größe"}),
     ],

@@ -168,7 +168,8 @@ class SamlServiceProvider:
 
     # ------------------------------------------------------------------ inbound
     def consume(self, saml_response: str, browser_request_id: str | None) -> dict[str, Any]:
-        """Check a POSTed ``SAMLResponse``; ``{"user", "groups", "mfa"}`` or SamlRejected."""
+        """Check a POSTed ``SAMLResponse``; ``{"user", "groups", "mfa", "issued_at"}`` or
+        SamlRejected."""
         from lxml import etree
         from signxml import XMLVerifier
 
@@ -232,6 +233,8 @@ class SamlServiceProvider:
         issuer = a.find(_q("saml:Issuer"))
         if issuer is None or (issuer.text or "").strip() != s.idp_entity_id:
             raise SamlRejected("assertion issuer is not the configured IdP")
+        # Required by SAML core 2.3.3; when the IdP vouched for the user (like an OIDC iat).
+        issued_at = _instant(a.get("IssueInstant"))
         conditions = a.find(_q("saml:Conditions"))
         if conditions is None:
             raise SamlRejected("assertion has no Conditions")
@@ -301,7 +304,7 @@ class SamlServiceProvider:
             self._seen[assertion_id] = min(not_after + leeway, request_expiry)
         if s.require_mfa and not mfa:
             raise SamlMfaRequired(user)
-        return {"user": user, "groups": groups, "mfa": mfa}
+        return {"user": user, "groups": groups, "mfa": mfa, "issued_at": issued_at}
 
     def _user(self, a: Any, subject: Any) -> str:
         s = self.settings

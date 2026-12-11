@@ -50,11 +50,21 @@ CREATE TABLE IF NOT EXISTS disabled_any_case (  -- casefolded names, disabled in
     disabled_at REAL NOT NULL,
     source TEXT NOT NULL DEFAULT 'admin'
 );
+-- casefolded name -> last revoke_user/disable_user: a sign-in identified at or before it
+-- cannot mint a token afterwards (a POST /tokens whose body arrives after the revoke).
+CREATE TABLE IF NOT EXISTS revoked_users (
+    user_key TEXT PRIMARY KEY,
+    revoked_at REAL NOT NULL
+);
 """
 
 
 class TokenError(ValueError):
     pass
+
+
+class SessionRevoked(TokenError):
+    """The user's sessions were revoked after the sign-in asking for a token was identified."""
 
 
 @dataclass(frozen=True)
@@ -165,8 +175,13 @@ class TokenStore:
         max_per_user: int,
         *,
         mfa: bool = False,
+        identified_at: float | None = None,
     ) -> tuple[TokenInfo, str]:
-        """A new token for ``user``; the plain token is returned once and never stored."""
+        """A new token for ``user``; the plain token is returned once and never stored.
+
+        ``identified_at``: when the sign-in asking for it was checked. A ``revoke_user`` or
+        ``disable_user`` of the name (any letter case) at or after then refuses the token.
+        """
         now = self._clock()
         token = PREFIX + secrets.token_urlsafe(32)
         info = TokenInfo(
@@ -192,8 +207,19 @@ class TokenStore:
                     "DELETE FROM tokens WHERE MIN(expires, COALESCE(revoked, expires)) < ?",
                     (now - PRUNE_AFTER_S,),
                 )
+                self._db.execute(
+                    "DELETE FROM revoked_users WHERE revoked_at < ?", (now - PRUNE_AFTER_S,)
+                )
                 if self._disabled(user):
                     raise TokenError(f"user {user} is disabled; no token can be issued")
+                if (
+                    identified_at is not None
+                    and self._db.execute(
+                        "SELECT 1 FROM revoked_users WHERE user_key = ? AND revoked_at >= ?",
+                        (user.casefold(), identified_at),
+                    ).fetchone()
+                ):
+                    raise SessionRevoked(f"sessions of {user} were revoked; sign in again")
                 live = self._db.execute(
                     "SELECT COUNT(*) FROM tokens WHERE user = ? AND revoked IS NULL "
                     "AND expires > ?",
@@ -231,12 +257,22 @@ class TokenStore:
 
     def revoke_user(self, user: str, *, any_case: bool = False) -> int:
         """Revoke the user's live tokens; ``any_case`` also those of the name in another case."""
+        now = self._clock()
         where, args = _user_match(user, any_case)
         with self._lock, self._db:
+            self._mark_revoked(user, now)
             return self._db.execute(
                 f"UPDATE tokens SET revoked = ? WHERE {where} AND revoked IS NULL",  # noqa: S608 - fixed text
-                (self._clock(), *args),
+                (now, *args),
             ).rowcount
+
+    def _mark_revoked(self, user: str, now: float) -> None:
+        # In the revoking transaction: an issue() identified before it then cannot insert.
+        self._db.execute(
+            "INSERT INTO revoked_users (user_key, revoked_at) VALUES (?, ?) ON CONFLICT "
+            "(user_key) DO UPDATE SET revoked_at = MAX(revoked_at, excluded.revoked_at)",
+            (user.casefold(), now),
+        )
 
     def disable_user(self, user: str, *, any_case: bool = False, source: str = "admin") -> int:
         """Revoke the user's tokens and refuse new ones until ``enable_user``. Count revoked.
@@ -265,6 +301,7 @@ class TokenStore:
                     "WHERE excluded.source = 'admin'",
                     (user.casefold(), now, source),
                 )
+            self._mark_revoked(user, now)
             return self._db.execute(
                 f"UPDATE tokens SET revoked = ? WHERE {where} AND revoked IS NULL",  # noqa: S608 - fixed text
                 (now, *args),

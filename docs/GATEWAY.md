@@ -258,7 +258,7 @@ curl -X POST https://llm-gateway.corp.example/tokens \
   ```
 
   The call does three things:
-  - It revokes all of the user's access tokens.
+  - It revokes all of the user's access tokens. A `POST /tokens` whose identity was checked before the call, for example one whose body was still on its way, gets a 401 instead of a token, and so does a SAML sign-in whose assertion the IdP issued (`IssueInstant`) before the call. `agentsec token revoke --user` does the same.
   - It refuses every OIDC token for that user issued up to now (an `iat` at or before the call), so the user must sign in again.
   - It ends the user's MCP sessions (their session ids get a 404).
 

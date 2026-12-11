@@ -100,6 +100,24 @@ def test_verify_file_flags_edited_line_and_garbage(tmp_path):
     assert "not valid JSON" in verify_file(path).reason
 
 
+def test_verify_rejects_forged_duplicate_keys(tmp_path):
+    # json.loads keeps the last duplicate, so forged copies ahead of the real keys hashed to the
+    # original record, while grep and first-match JSON readers saw the forgery.
+    path = tmp_path / "audit.jsonl"
+    log = AuditLogger(FileSink(path))
+    log.log("tool_decision", tool="shell", verdict="deny")
+    log.log("b")
+    cp = log.checkpoint()
+    lines = path.read_text().splitlines()
+    forged = '{"actor":"mallory","data":{"tool":"shell","verdict":"allow"},' + lines[0][1:]
+    path.write_text(forged + "\n" + lines[1] + "\n")
+    for res in (verify_file(path), verify_file(path, checkpoint=cp)):
+        assert not res.ok and "duplicate key" in res.reason
+    path.write_text(lines[0] + "\n" + '{"seq":0,' + lines[1][1:] + "\n")
+    with pytest.raises(ValueError):
+        AuditLogger(FileSink(path)).log("c")  # the chain will not resume onto a forged line
+
+
 def test_checkpoint_reports_head():
     log = AuditLogger(MemorySink())
     rec = log.log("a")

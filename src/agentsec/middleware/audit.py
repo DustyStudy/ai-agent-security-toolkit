@@ -191,11 +191,22 @@ class FileSink:
 _NOT_JSON = object()
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # json.loads keeps the last of a repeated key and the hash covers that; grep and first-match
+    # readers would see a forged copy placed before it, so a repeated key is tampering.
+    doc: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in doc:
+            raise ValueError("duplicate key")
+        doc[key] = value
+    return doc
+
+
 def _parse(line: bytes) -> Any:
     """The JSON value on ``line``, or ``_NOT_JSON``."""
     try:
-        return json.loads(line.decode("utf-8", "replace"))
-    except ValueError:  # JSONDecodeError, or an integer too long to convert
+        return json.loads(line.decode("utf-8", "replace"), object_pairs_hook=_no_duplicate_keys)
+    except ValueError:  # JSONDecodeError, a duplicate key, or an integer too long to convert
         return _NOT_JSON
 
 
@@ -666,10 +677,14 @@ def read_records(path: str | Path, bad: list[str]) -> Iterator[Any]:
                 if not line.strip():
                     continue
                 try:
-                    yield json.loads(line)
-                except ValueError:  # JSONDecodeError, or an integer too long to convert
-                    bad.append(f"line {lineno} is not valid JSON")
+                    record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
+                except ValueError as e:  # JSONDecodeError, or an integer too long to convert
+                    why = (
+                        "has a duplicate key" if str(e) == "duplicate key" else "is not valid JSON"
+                    )
+                    bad.append(f"line {lineno} {why}")
                     return
+                yield record
     except UnicodeDecodeError:
         # The logger only writes ASCII-escaped JSON, so invalid UTF-8 was put there by hand.
         bad.append(f"line {lineno + 1} is not valid UTF-8")
@@ -688,6 +703,6 @@ def verify_file(
     bad: list[str] = []
     stream = read_records(path, bad)
     result = verify_records(records(stream) if records else stream, checkpoint)
-    if result.ok and bad:
+    if bad:  # the reader stopped there, so name it rather than a checkpoint "truncated"
         return VerifyResult(False, result.records_checked, None, bad[0])
     return result

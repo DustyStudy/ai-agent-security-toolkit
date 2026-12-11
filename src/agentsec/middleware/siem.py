@@ -129,7 +129,8 @@ class SyslogSink:
         stamp = _token(record.get("ts") or datetime.now(UTC).isoformat(), 64)
         pri = _FACILITY + _syslog_severity(record)
         head = f"<{pri}>1 {stamp} {self._hostname} {self._app} - {_token(record.get('event'))} - "
-        return (head + _render(record, self._format)).encode("utf-8")
+        # backslashreplace: a character UTF-8 cannot encode must not fail the record forever.
+        return (head + _render(record, self._format)).encode("utf-8", "backslashreplace")
 
     def _connect(self) -> socket.socket:
         if self.scheme == "udp":
@@ -216,7 +217,7 @@ class HttpSink:
         self._opener = _opener(parts.hostname or "", *handlers)
 
     def write(self, record: dict[str, Any]) -> None:
-        body = _render(record, self._format).encode("utf-8")
+        body = _render(record, self._format).encode("utf-8", "backslashreplace")
         request = urllib.request.Request(  # noqa: S310 - scheme checked in __init__
             self.url, data=body, headers=self._headers, method="POST"
         )

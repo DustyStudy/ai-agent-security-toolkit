@@ -467,9 +467,10 @@ def _html_attrs(text: str) -> Iterator[tuple[str, str, str]]:
     """(tag, attribute, value) for each attribute with a value; names lowercased.
 
     Tokenised as _InTagEventHandler does, in its comment-aware, comment-blind and
-    markdown (no "<" inside a tag) passes: a quote opens a value only right after "=", so the stray quote in
-    ``<img alt=a"b src=//x>`` does not hide src, and a fake tag's quote inside a comment
-    does not swallow the real tag after "-->". Extra hits from either pass fail closed."""
+    markdown (no "<" inside a tag) passes: a quote opens a value only right after "=", so
+    the stray quote in ``<img alt=a"b src=//x>`` does not hide src, a fake tag's quote
+    inside a comment does not swallow the real tag after "-->", and neither does a
+    markdown non-tag's quoted value. Extra hits from any pass fail closed."""
     h = _InTagEventHandler
     for start, end in dict.fromkeys(m.span() for p in h._PASSES for m in p.finditer(text)):
         tag = text[start:end]

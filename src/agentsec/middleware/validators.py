@@ -267,9 +267,14 @@ _MD_REF_DEF = re.compile(
     r"[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<?([^\x00-\x20\x7f]+))",
     re.MULTILINE,
 )
-_FETCH_ATTRS = {"src", "srcset", "poster", "background", "data"}
+_FETCH_ATTRS = {"src", "poster", "background", "data"}
 # Elements whose href is fetched without a click: stylesheets/preloads and SVG resources.
 _FETCH_HREF_TAGS = {"link", "image", "use", "feimage"}
+# SVG animation can point an image's href anywhere: <set attributeName=href to=...>.
+_ANIMATE_TAGS = {"set", "animate"}
+_ANIMATE_ATTRS = {"to", "from", "by", "values"}
+# A srcset comma, written or as a character reference ("&#44;" splits a browser's list too).
+_SRCSET_COMMA = re.compile(r",|&(?:#0*44|#x0*2c);?|&comma;", re.IGNORECASE)
 # A quoted url() value is read whole (an unclosed one to the end), so a leading space or tab
 # inside the quotes, which the URL parser strips, does not hide it. An unquoted one ends only
 # at CSS whitespace: "//ok.com\xa0@evil.com" is one value, with host evil.com.
@@ -336,23 +341,6 @@ def _md_urls(dest: str | None) -> list[str]:
     return [dest, plain] if plain != dest else [dest]
 
 
-def _html_attrs(text: str) -> Iterator[tuple[str, str, str]]:
-    """(tag name, attribute name, value), names lowercased, for each attribute with a value.
-
-    Tokenised as _InTagEventHandler does: a quote opens a value only right after "=", so the
-    src in ``<img alt=a'b src=...>`` is read, while ``title=' src="..."'`` is one attribute.
-    Both its passes run (comment-aware and comment-blind): a superset, which fails closed.
-    """
-    for pattern in (_InTagEventHandler._TAG, _InTagEventHandler._BLIND):
-        for tag in pattern.finditer(text):
-            if tag[0][1] in "!?/":
-                continue  # a comment
-            end = re.match(r"<[^\t\n\f\r />]*", tag[0]).end()  # type: ignore[union-attr]
-            for m in _InTagEventHandler._ATTR.finditer(tag[0], end):
-                if value := m[3] or m[4] or m[5]:
-                    yield tag[0][1:end].lower(), m[1].lower(), value
-
-
 def _fetched_urls(text: str) -> list[str]:
     """URLs a renderer fetches with no click: images, srcset, poster, stylesheets, CSS."""
     urls, refs = _md_images(text)
@@ -368,9 +356,18 @@ def _fetched_urls(text: str) -> list[str]:
         for label in used & definitions.keys():
             urls += dict.fromkeys(definitions[label])
     for tag_name, name, value in _html_attrs(text):
-        if name == "srcset":
+        # List attributes are split as a browser does, after decoding character references,
+        # and as written, so sanitize finds each item in the text; any disagreement adds items.
+        if name in {"srcset", "imagesrcset"}:
             # "a.png 1x, b.png 2x": the URL is the first token of each candidate.
-            urls += [c.split()[0] for c in value.split(",") if c.strip()]
+            urls += dict.fromkeys(
+                c.split()[0] for v in (html.unescape(value), value)
+                for c in _SRCSET_COMMA.split(v) if c.strip()
+            )  # fmt: skip
+        elif tag_name in _ANIMATE_TAGS and name in _ANIMATE_ATTRS:
+            urls += dict.fromkeys(
+                u.strip() for v in (html.unescape(value), value) for u in v.split(";") if u.strip()
+            )
         elif name in _FETCH_ATTRS or (
             name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS
         ):
@@ -398,9 +395,27 @@ def _linked_urls(text: str) -> list[str]:
     for _, name, value in _html_attrs(text):
         if name in _LINK_ATTRS:
             urls.append(value)
-        elif name == "ping":  # a click POSTs to each URL in the list
-            urls += value.split()
+        elif name == "ping":  # a click POSTs to each URL in the list, split after decoding
+            urls += html.unescape(value).split() + value.split()
     return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
+
+
+def _html_attrs(text: str) -> Iterator[tuple[str, str, str]]:
+    """(tag, attribute, value) for each attribute with a value; names lowercased.
+
+    Tokenised as _InTagEventHandler does, in both its comment-aware and comment-blind
+    passes: a quote opens a value only right after "=", so the stray quote in
+    ``<img alt=a"b src=//x>`` does not hide src, and a fake tag's quote inside a comment
+    does not swallow the real tag after "-->". Extra hits from either pass fail closed."""
+    h = _InTagEventHandler
+    for start, end in dict.fromkeys(m.span() for p in (h._TAG, h._BLIND) for m in p.finditer(text)):
+        tag = text[start:end]
+        if tag[1] in "!?/":
+            continue  # a comment
+        name = re.match(r"<[^\t\n\f\r />]*", tag)[0]  # type: ignore[index]
+        for m in h._ATTR.finditer(tag, len(name)):
+            if value := m[3] or m[4] or m[5]:
+                yield name[1:].lower(), m[1].lower(), value
 
 
 def css_decoded(text: str) -> str:
@@ -934,7 +949,8 @@ class OutputGuard:
     """Runs validators in order and applies the strictest resulting action.
 
     ``BLOCK`` withholds the output and returns ``blocked_message``. ``REDACT``
-    lets each validator rewrite the text. ``WARN`` only reports.
+    lets each validator rewrite the text; the rewritten text is then rechecked by every
+    validator and withheld if any still objects. ``WARN`` only reports.
     """
 
     def __init__(
@@ -986,6 +1002,17 @@ class OutputGuard:
                         )
                     )
                     blocked = True
+        if not blocked and current != text:
+            # A later rewrite can build what an earlier validator would refuse ("!x(//evil)"
+            # with x replaced by "[removed-external-url]" is an image), so recheck them all.
+            for v in self.validators:
+                if any(x.action != Action.WARN for x in v.check(current)):
+                    violations.append(
+                        Violation(v.name, "redaction left content it refuses; output withheld",
+                                  Action.BLOCK)
+                    )  # fmt: skip
+                    blocked = True
+                    break
         if blocked:
             return GuardResult(self.blocked_message, False, violations)
         return GuardResult(current, True, violations)

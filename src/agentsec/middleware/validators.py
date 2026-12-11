@@ -256,7 +256,8 @@ _MD_DEST_LOOSE = re.compile(
     r"(?:\\[^\x00-\x20\x7f\[\]]|[^)\x00-\x20\x7f\[\]\\])*))"
 )
 _MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
-_MD_LABEL = re.compile(r"\[([^\[\]]{0,999})\]")
+# A label holds no unescaped bracket; an escaped one ("[a\\]b]") is allowed, as in CommonMark.
+_MD_LABEL = re.compile(r"\[((?:\\[\s\S]|[^\[\]\\]){0,999})\]")
 _MD_BRACKET = re.compile(r"\\.|!?\[|\]", re.DOTALL)
 # The first line end cannot be a bare "\r" before "\n": one CRLF is not a blank line.
 _BLANK_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)")
@@ -264,7 +265,7 @@ _BLANK_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)")
 # destination can start on the next line. Any indent is accepted: a superset (indented code
 # too), which fails closed. A lone "\r" is a line end too (CommonMark), not only "\n".
 _MD_REF_DEF = re.compile(
-    r"(?:^|(?<=\r))(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]))*[ \t]*\[([^\[\]]{1,999})\]:"
+    r"(?:^|(?<=\r))(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]))*[ \t]*\[((?:\\[\s\S]|[^\[\]\\]){1,999})\]:"
     r"[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<?([^\x00-\x20\x7f]+))",
     re.MULTILINE,
 )
@@ -320,9 +321,12 @@ _LINK_ATTRS = {"href", "xlink:href", "action", "formaction"}
 _WWW = re.compile(r"(?<![\w.@/-])www\.[^\x00-\x20<>\"')\]]+", re.IGNORECASE)
 
 
-def _label(text: str) -> str:
-    # CommonMark matches labels case-insensitively with internal whitespace collapsed.
-    return " ".join(text.split()).casefold()
+def _labels(text: str) -> set[str]:
+    """A label's match keys: whitespace collapsed, case folded as cmark (Unicode case fold)
+    and as markdown-it does (JS whitespace, which has U+FEFF, then toLowerCase().toUpperCase(),
+    so "\u0131" matches "i"). Labels that share any key match, which fails closed."""
+    plain = " ".join(text.replace("\ufeff", " ").split())
+    return {plain.casefold(), plain.lower().upper()}
 
 
 def _md_dest(m: re.Match[str]) -> str:
@@ -352,13 +356,13 @@ def _fetched_urls(text: str) -> list[str]:
     # a definition to a renderer, so the "first" one cannot be picked reliably here.
     definitions: dict[str, list[str]] = {}
     for label, pointy, bare in _MD_REF_DEF.findall(text):
-        definitions.setdefault(_label(label), []).extend(_md_urls(pointy or bare))
+        for key in _labels(label):
+            definitions.setdefault(key, []).extend(_md_urls(pointy or bare))
     if definitions:
         # A set: each referenced label's URLs are added once, however often it is used
         # (otherwise N references x M definitions of one label is quadratic).
-        used = {_label(r) for r in refs}
-        for label in used & definitions.keys():
-            urls += dict.fromkeys(definitions[label])
+        used = set().union(*map(_labels, refs))
+        urls += dict.fromkeys(u for key in used & definitions.keys() for u in definitions[key])
     for tag_name, name, value in _html_attrs(text):
         # List attributes are split as a browser does, after decoding character references,
         # and as written, so sanitize finds each item in the text; any disagreement adds items.
@@ -449,26 +453,40 @@ def _css_unescape(text: str) -> str:
 def _code_spans(text: str) -> list[tuple[int, int]]:
     """CommonMark code spans: a backtick run closes at the next run of the same length in the
     same paragraph. A span never crosses a blank line: a stray backtick two paragraphs apart
-    must not hide the image between them."""
+    must not hide the image between them.
+
+    Autolinks and raw HTML bind as tightly as code spans, so a backtick inside
+    ``<https://ok/`>`` is literal and does not open a span. Rather than mirror each renderer,
+    a paragraph with a backtick run between a "<" and a ">" gets no code spans: it fails closed."""
     runs = [(m.start(), m.end()) for m in re.finditer(r"`+", text)]
     breaks = [m.start() for m in _BLANK_LINE.finditer(text)]
+    opens = [m.start() for m in re.finditer("<", text)]
+    closes = [m.start() for m in re.finditer(">", text)]
     following: list[int | None] = [None] * len(runs)
+    paragraphs = [bisect.bisect_left(breaks, start) for start, _ in runs]
+    unsure: set[int] = set()  # paragraphs where a "<...>" construct may hold a backtick
     last: dict[int, int] = {}
     paragraph = None
     for k in range(len(runs) - 1, -1, -1):  # next run of each length, linear
-        here = bisect.bisect_left(breaks, runs[k][0])
+        here = paragraphs[k]
         if here != paragraph:
             last, paragraph = {}, here
         n = runs[k][1] - runs[k][0]
         following[k] = last.get(n)
         last[n] = k
+        first = breaks[here - 1] if here else 0
+        end = breaks[here] if here < len(breaks) else len(text)
+        lt, gt = bisect.bisect_left(opens, first), bisect.bisect_left(closes, runs[k][1])
+        if lt < len(opens) and opens[lt] < runs[k][0] and gt < len(closes) and closes[gt] < end:
+            unsure.add(here)
     spans, k = [], 0
     while k < len(runs):
         j = following[k]
         if j is None:
             k += 1  # an unmatched run is literal backticks
         else:
-            spans.append((runs[k][0], runs[j][1]))
+            if paragraphs[k] not in unsure:
+                spans.append((runs[k][0], runs[j][1]))
             k = j + 1
     return spans
 

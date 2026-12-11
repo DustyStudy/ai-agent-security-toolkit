@@ -37,6 +37,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Model-link egress blocklist: hosts are read as a browser reads them (percent-decoding and UTS-46 mapping) before the blocklist check, so a listed subdomain written with percent escapes, fullwidth letters or ideographic dots under an allowed wildcard is caught. A host with characters Python's Unicode tables cannot judge is refused. Known limit: a real IDN host in a script newer than Unicode 15.0 is redacted.
 - ToolGuard: tool arguments nested deeper than the DLP depth limit (64) are blocked like oversized arguments, unless every category is monitor-only, so a secret nested deeper is no longer missed.
 - `agentsec scan-config`: a dangling symlink named like an agent directory (or a `.github` link) is listed, pinned and flagged instead of skipped.
+- Model-link exfil check (high): an image reference whose label has a backslash-escaped bracket (`![a\]b][r]`) is now matched to its definition, so a `//host` destination is caught under the default `OutputGuard`. Reference labels are matched the way cmark and markdown-it normalize them, and a paragraph whose backticks a renderer would not read as a code span (escaped, inside `<...>`, or opened after `](`, `][` or `]:`) no longer hides an image, so an image is not downgraded to a plain link (warn only).
+- Gateway holdback: the released tail keeps line breaks, and a lone `\r` counts as a line end, so a reference definition to an external host is checked before it is released.
+- ToolGuard: the path checked against `files_roots` and `deny_patterns` is the exact path handed to the tool, so a symlink flipped between two lookups no longer skips them. On Windows, `open_within_roots` checks the open handle's own final path, so a junction flipped around the open cannot read or truncate a file outside the root.
 
 ## [0.19.0] - 2026-12-10
 

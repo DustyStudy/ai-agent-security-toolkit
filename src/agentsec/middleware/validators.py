@@ -455,16 +455,27 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     same paragraph. A span never crosses a blank line: a stray backtick two paragraphs apart
     must not hide the image between them.
 
-    Autolinks and raw HTML bind as tightly as code spans, so a backtick inside
-    ``<https://ok/`>`` is literal and does not open a span. Rather than mirror each renderer,
-    a paragraph with a backtick run between a "<" and a ">" gets no code spans: it fails closed."""
-    runs = [(m.start(), m.end()) for m in re.finditer(r"`+", text)]
+    Other syntax can take a backtick before a span does: autolinks and raw HTML
+    (``<https://ok/`>``), a backslash escape (``\\` ``), and a link destination, title or
+    reference label after "]", or a definition after "]:" (``[x](https://ok/`)``). Rather than
+    mirror each renderer, a paragraph where a backtick run is escaped or sits between a "<" and
+    a ">", or where a span opens after a "](", "][" or "]:", gets no code spans: it fails
+    closed."""
+    found = list(re.finditer(r"(?<!\\)(\\*)(`+)", text))  # linear: starts a backslash run
+    runs = [m.span(2) for m in found]
+    escaped = [len(m[1]) % 2 == 1 for m in found]
     breaks = [m.start() for m in _BLANK_LINE.finditer(text)]
     opens = [m.start() for m in re.finditer("<", text)]
     closes = [m.start() for m in re.finditer(">", text)]
+    links = [m.start() for m in re.finditer(r"\][(\[:]", text)]
+
+    def between(positions: list[int], lo: int, hi: int) -> bool:
+        i = bisect.bisect_left(positions, lo)
+        return i < len(positions) and positions[i] < hi
+
     following: list[int | None] = [None] * len(runs)
     paragraphs = [bisect.bisect_left(breaks, start) for start, _ in runs]
-    unsure: set[int] = set()  # paragraphs where a "<...>" construct may hold a backtick
+    unsure: set[int] = set()  # paragraphs where other syntax may take a backtick
     last: dict[int, int] = {}
     paragraph = None
     for k in range(len(runs) - 1, -1, -1):  # next run of each length, linear
@@ -476,19 +487,22 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
         last[n] = k
         first = breaks[here - 1] if here else 0
         end = breaks[here] if here < len(breaks) else len(text)
-        lt, gt = bisect.bisect_left(opens, first), bisect.bisect_left(closes, runs[k][1])
-        if lt < len(opens) and opens[lt] < runs[k][0] and gt < len(closes) and closes[gt] < end:
+        start, stop = runs[k]
+        if escaped[k] or (between(opens, first, start) and between(closes, stop, end)):
             unsure.add(here)
-    spans, k = [], 0
+    found_spans, k = [], 0
     while k < len(runs):
         j = following[k]
         if j is None:
             k += 1  # an unmatched run is literal backticks
         else:
-            if paragraphs[k] not in unsure:
-                spans.append((runs[k][0], runs[j][1]))
+            here = paragraphs[k]
+            # Only an opener is checked here: "`![a](//x)`" closes after a "](" of its own.
+            if between(links, breaks[here - 1] if here else 0, runs[k][0]):
+                unsure.add(here)
+            found_spans.append((here, runs[k][0], runs[j][1]))
             k = j + 1
-    return spans
+    return [(start, stop) for here, start, stop in found_spans if here not in unsure]
 
 
 def _md_target(text: str, pos: int, dests: list[str], refs: list[str]) -> bool:

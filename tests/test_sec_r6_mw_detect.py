@@ -51,3 +51,30 @@ def test_code_span_still_hides_image_when_no_angle_brackets() -> None:
     v = ExfilLinkValidator(["ok.example"], links_action=Action.WARN)
     found = v.check(f"see `![a]({_EVIL})` here")
     assert not any("image" in x.message for x in found)
+
+
+# Backticks that open no code span to a renderer: escaped, or taken by a link destination,
+# title or definition. The image between them is still an image.
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"\\`![a]({_EVIL})`",
+        f"\\`![a]`\n\n[a]: {_EVIL}",
+        f"\\``![a]({_EVIL})``",
+        f"\\`` foo `![a]({_EVIL})`",  # the escape leaves "`", which closes at the next "`"
+        f"[x](https://ok.example/`) ![a]({_EVIL}) `",
+        f'[x](https://ok.example/ "`") ![a]({_EVIL}) `',
+        f'[r]: https://ok.example/ "`"\n![a]({_EVIL}) `',
+        f"[x][a`] ![b]({_EVIL}) `\n\n[a`]: https://ok.example/",
+    ],
+)
+def test_literal_backtick_does_not_hide_image(text: str) -> None:
+    v = ExfilLinkValidator(["ok.example"], links_action=Action.WARN)
+    found = v.check(text)
+    assert any("image" in x.message and x.action is Action.REDACT for x in found), found
+
+
+def test_escaped_backslash_backtick_still_opens_code_span() -> None:
+    v = ExfilLinkValidator(["ok.example"], links_action=Action.WARN)
+    found = v.check(f"see \\\\`![a]({_EVIL})` here")  # "\\" is a literal backslash
+    assert not any("image" in x.message for x in found)

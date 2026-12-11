@@ -31,3 +31,5 @@ d92a509547032774161903e4e4fd3d291a012d7a:tests/test_secfix_misc.py:generic-api-k
 f1a28f307b2293de1d4ecb95c4138b31e3c7e6fc:tests/test_secfix_r16_mw_detect.py:generic-api-key:22
 f1a28f307b2293de1d4ecb95c4138b31e3c7e6fc:tests/test_secfix_r16_mw_detect.py:generic-api-key:27
 f1a28f307b2293de1d4ecb95c4138b31e3c7e6fc:tests/test_secfix_r16_mw_detect.py:generic-api-key:30
+# Fake password in a credential-expression redaction test (review round 20), since split like the other fixtures.
+abe01dc2ebfdb4db7344cae2884ac03830988f73:tests/test_secfix_r20_mw_detect.py:generic-api-key:69

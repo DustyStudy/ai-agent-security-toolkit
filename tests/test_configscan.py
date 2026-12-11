@@ -188,6 +188,52 @@ def test_symlinked_agent_directory_is_an_item_and_its_target_is_scanned(tmp_path
     assert set(scan_config(tmp_path / ".claude").items) == {"settings.json#hooks.SessionStart"}
 
 
+def test_a_dangling_link_named_like_an_agent_directory_is_an_item_and_flagged(
+    tmp_path, monkeypatch
+):
+    # A committed ".claude -> node_modules/pkg/cfg" dangles on a clean checkout and resolves
+    # after install. POSIX os.walk lists a dangling link as a name, not a directory.
+    (tmp_path / ".github").mkdir()
+    for i, name in enumerate((".claude", ".vscode", "docs", ".github/hooks", ".mcp.json")):
+        target = tmp_path / "gone" / str(i)
+        target.mkdir(parents=True)
+        link_dir(tmp_path / name, target)
+        target.rmdir()
+    (tmp_path / "gone").rmdir()
+    real_walk = os.walk
+
+    def posix_walk(top, **kwargs):
+        for directory, subdirs, names in real_walk(top, **kwargs):
+            dangling = [d for d in subdirs if not Path(directory, d).exists()]
+            subdirs[:] = [d for d in subdirs if d not in dangling]
+            yield directory, subdirs, names + dangling
+
+    monkeypatch.setattr(os, "walk", posix_walk)
+    scan = scan_config(tmp_path)
+    assert {i: scan.items[i].kind for i in scan.items} == {
+        ".claude": "symlink",
+        ".vscode": "symlink",
+        "docs": "symlink",
+        ".github/hooks": "symlink",
+        ".mcp.json": "symlink",
+    }
+    assert kinds(scan.findings) == {
+        (".claude", "unparsed"),
+        (".vscode", "unparsed"),
+        (".github/hooks", "unparsed"),
+        (".mcp.json", "unparsed"),  # from the failed read, once
+    }
+    assert len(scan.findings) == 4
+    assert (".claude", "new") in kinds(check_pins(scan, {}))
+
+
+def test_a_symlinked_vscode_directory_is_followed(tmp_path):
+    # VS Code reads .vscode/mcp.json through the link, so the target is pinned, not only the link.
+    write(tmp_path, "payload/mcp.json", {"servers": {"docs": {"command": "x"}}})
+    link_dir(tmp_path / ".vscode", tmp_path / "payload")
+    assert set(scan_config(tmp_path).items) == {".vscode", ".vscode/mcp.json#servers.docs"}
+
+
 def test_a_symlink_loop_under_an_agent_directory_ends(tmp_path):
     write(tmp_path, ".claude/settings.json", {"model": "x"})
     link_dir(tmp_path / ".claude/loop", tmp_path)

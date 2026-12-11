@@ -1688,7 +1688,13 @@ def _responses(
         skip += [("response", k) for k in _echoed(ev.get("response"), request)]
         if "arguments" in kind or "tool_call_input" in kind:  # matched the final call above
             skip += [("delta",), ("arguments",), ("input",)]
-        item = (kind, ev.get("item_id"), ev.get("output_index"))
+        # One key per item whichever of item_id (AI SDK) and output_index (OpenAI SDK) an event
+        # leaves out: the mapping check above ties the two together when both are present.
+        ref = ev.get("item_id")
+        if not isinstance(ref, str):
+            index = ev.get("output_index")
+            ref = by_index.get(index) or index
+        item = (kind, ref)
         at_part = (ev.get("content_index"), ev.get("summary_index"))
         delta = ("delta",) if kind.endswith(".delta") else None
         if delta:

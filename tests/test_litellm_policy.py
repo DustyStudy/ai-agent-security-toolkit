@@ -2554,6 +2554,14 @@ def test_responses_item_text_split_across_parts_is_joined_per_item(setup, index,
     reversed_parts = [("m1", 1, tail), ("m1", 0, head)]
     for deltas in (interleaved, returning, reversed_parts):
         _blocked("stream_blocked", _stream, checker, _two_items(deltas, index), data)
+    # The last delta leaves out output_index (the AI SDK needs only item_id) or item_id (the
+    # OpenAI SDK reads output_index): still the same item, part and order as the others.
+    same_part = [("m1", 0, head), ("m2", 0, " "), ("m1", 0, tail)]
+    for deltas in (interleaved, returning, same_part):
+        for dropped in ("output_index", "item_id"):
+            events = _two_items(deltas, index)
+            del events[-2][dropped]
+            _blocked("stream_blocked", _stream, checker, events, data)
     # Usual shape: each item's parts in order, items one after another.
     _stream(checker, _two_items([("m1", 0, "he"), ("m1", 1, "llo"), ("m2", 0, "x")], index), data)
 

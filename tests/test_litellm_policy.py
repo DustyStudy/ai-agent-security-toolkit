@@ -3565,6 +3565,12 @@ _PLAIN_SEND = {"content": None, "tool_calls": [_tc("send_email", '{"to": "a@corp
         ({"tools": [{"type": "file_search", "vector_store_ids": ["v"]}]}, "file_search"),
         ({"tools": [{"type": "mcp", "server_url": "https://mcp.example/x"}]}, "mcp"),
         ({"mcp_servers": [{"type": "url", "url": "https://mcp.example/x"}]}, "mcp_servers"),
+        # Not on a list of known retrieval tools: any provider tool not known to be benign.
+        ({"tools": [{"type": "browser_search"}]}, "browser_search"),
+        ({"tools": [{"type": "x_search"}]}, "x_search"),
+        ({"tools": [{"type": "collections_search"}]}, "collections_search"),
+        ({"tools": [{"type": "document_library"}]}, "document_library"),
+        ({"tools": [{"type": "shell"}]}, "shell"),
     ],
 )
 def test_request_with_a_retrieval_tool_taints_its_answer(setup, extra, policy):
@@ -3576,11 +3582,29 @@ def test_request_with_a_retrieval_tool_taints_its_answer(setup, extra, policy):
     _blocked("tool_call_withheld", checker.check_answer, _answer(**_PLAIN_SEND), data, WHO)
 
 
-def test_request_without_a_retrieval_tool_stays_trusted(setup):
-    checker = setup(POLICY + "  code_interpreter: {}\n")
-    tools = [_tool("send_email"), {"type": "code_interpreter", "container": {"type": "auto"}}]
-    data = _request(checker, _chat("find the vpn notice", tools=tools))
+@pytest.mark.parametrize(
+    ("tool", "policy"),
+    [
+        ({"type": "code_interpreter", "container": {"type": "auto"}}, "code_interpreter"),
+        ({"type": "code_execution_20250825"}, "code_execution_20250825"),
+        ({"type": "image_generation"}, "image_generation"),
+    ],
+)
+def test_request_without_a_retrieval_tool_stays_trusted(setup, tool, policy):
+    checker = setup(POLICY + f"  {policy}: {{}}\n")
+    data = _request(checker, _chat("find the vpn notice", tools=[_tool("send_email"), tool]))
     assert checker.check_answer(_answer(**_PLAIN_SEND), data, WHO) == []
+
+
+@pytest.mark.parametrize(
+    "tool", [{"systemTool": {"name": "nova_grounding"}}, {"systemTool": {"name": "x", "y": 1}}]
+)
+def test_bedrock_system_tool_taints_whatever_its_shape(tool):
+    from agentsec.integrations.litellm_policy import _taint
+
+    for key in ("toolConfig", "tool_config"):
+        assert any(s.startswith("hosted:") for s in _taint({key: {"tools": [tool]}}))
+    assert _taint({"toolConfig": {"tools": [{"toolSpec": {"name": "f"}}]}}) == []
 
 
 @pytest.mark.parametrize(

@@ -368,6 +368,25 @@ def test_tainted_request_withholds_side_effect_calls(guard) -> None:
     assert resp.choices[0].message.tool_calls[0].function.name == "send_email"
 
 
+def test_grounding_kept_only_in_hidden_params_withholds_side_effect_calls(guard) -> None:
+    # A deployment-added googleSearch: the request shows no retrieval tool, and LiteLLM keeps the
+    # grounding only in _hidden_params, which the hook must pass to the answer check.
+    g = guard()
+    args = json.dumps({"to": "ann@corp.example", "body": "hi"})
+    data = _pre(g, _chat("mail ann"))
+    resp = _model_response(content=None, tool_calls=_tc("send_email", args))
+    grounding = {"groundingChunks": [{"web": {"uri": "https://x.example", "title": INJECTION}}]}
+    resp._hidden_params["vertex_ai_grounding_metadata"] = [grounding]
+    assert "vertex_ai_grounding_metadata" not in resp.model_dump()
+    with pytest.raises(ModifyResponseException):
+        _post(g, data, resp)
+    clean = _pre(g, _chat("mail ann"))
+    resp = _model_response(content=None, tool_calls=_tc("send_email", args))
+    resp._hidden_params["vertex_ai_grounding_metadata"] = []
+    _post(g, clean, resp)
+    assert resp.choices[0].message.tool_calls[0].function.name == "send_email"
+
+
 def test_other_answer_types_are_written_back(guard) -> None:
     g = guard()
     data = _chat("hi")

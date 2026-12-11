@@ -798,12 +798,16 @@ _HEADER_MAPS = frozenset(
 )
 
 
-# Provider-run tools that read content from outside (web, files, remote MCP) by the names
-# _hosted and _HOSTED give them: the answer may carry no trace of what they read (LiteLLM keeps
-# Gemini grounding in _hidden_params), so offering one taints the request.
-_RETRIEVAL = re.compile(
-    r"web_search|web_fetch|file_search|url_context|mcp|google_search|enterprise_web_search"
-    r"|google_maps"
+# Provider tools known to read nothing from outside, by the last name _hosted gives them (the
+# undated type, or a Gemini built-in's policy name): sandboxed code, image output, and client-run
+# tools whose results come back as tool results (which taint). Any other provider tool may read
+# the web, files or a remote service and leave no trace in the answer (LiteLLM keeps Gemini
+# grounding in _hidden_params), so offering one taints the request: fail closed.
+_NO_RETRIEVAL = frozenset(
+    """
+        code_execution code_interpreter image_generation bash text_editor computer computer_use
+        local_shell apply_patch memory
+    """.split()
 )
 # Top-level answer keys LiteLLM fills with what a provider-run search read (Gemini grounding and
 # URL context, Perplexity citations and search results), in the answer or its hidden params.
@@ -818,12 +822,16 @@ _EVIDENCE = (
 def _taint(data: Mapping[str, Any]) -> list[str]:
     """Why the request's history cannot be trusted: tool results, server-side history, or an
     item or block of a type not known to be benign (it may hold tool output); and a provider-run
-    retrieval tool it offers, whose results the model reads before this answer's calls."""
+    tool it offers that may read outside content, whose results the model reads before this
+    answer's calls."""
     sources = [k for k in ("previous_response_id", "conversation") if data.get(k)]
     for key in ("messages", "input", "system"):
         _items(data.get(key), (key,), sources)
+    # toolConfig and tool_config are only settings: their tools are judged one by one below.
     sources += [
-        f"hosted:{n}" for k, n in _HOSTED.items() if data.get(k) is not None and _RETRIEVAL.match(n)
+        f"hosted:{n}"
+        for k, n in _HOSTED.items()
+        if data.get(k) is not None and k not in ("toolConfig", "tool_config")
     ]
     # The tools list, and Bedrock's toolConfig.tools (systemTool nova_grounding).
     lists = [data.get("tools")]
@@ -832,7 +840,7 @@ def _taint(data: Mapping[str, Any]) -> list[str]:
     ]
     for tool in (t for tools in lists if isinstance(tools, list) for t in tools):
         names = _hosted(tool) if isinstance(tool, dict) else ()
-        if any(_RETRIEVAL.match(n) for n in names):
+        if names and names[-1] not in _NO_RETRIEVAL:
             sources.append(f"hosted:{names[-1]}")
     return sources
 

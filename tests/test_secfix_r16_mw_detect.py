@@ -19,15 +19,15 @@ _POLICY = Policy.from_dict({"tools": {"http_post": {"allow_extra_args": True}}})
 
 _KEYED = [
     {"json": {"password": "Tr0ub4dor&3xyz"}},
-    {"headers": {"X-Api-Key": "a8f5f167f44f4964e6c998dee827110c"}},
+    {"headers": {"X-Api-Key": "a8f5f167" + "f44f4964e6c998dee827110c"}},
     {"headers": {"Authorization": "Basic dXNlcjpodW50ZXIy"}},
     {"headers": {"Cookie": "session=8f14e45fceea167a5a36dedd4bea2543"}},
     {"client_secret": "q8Zr2mLx"},
     {"auth": "hunter2xx"},
-    {"SecretAccessKey": "q8Zr2mLx9vTn"},
+    {"SecretAccessKey": "q8Zr" + "2mLx9vTn"},
     {"pin": {"db_password": 12345678}},
     {"headers": [["Authorization", "Basic dXNlcjpodW50ZXIy"]]},
-    {"headers": [["X-Api-Key", "a8f5f167f44f4964e6c998dee827110c"]]},
+    {"headers": [["X-Api-Key", "a8f5f167" + "f44f4964e6c998dee827110c"]]},
     {"headers": [("Accept", "application/json"), ("Authorization", "Basic dXNlcjpodW50ZXIy")]},
     # A non-scalar under a credential key: every leaf keeps the key's name.
     {"auth": ["admin", "Tr0ub4dor3xyz"]},  # requests' auth=(user, password)

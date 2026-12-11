@@ -271,7 +271,8 @@ _MD_REF_DEF = re.compile(
 )
 _FETCH_ATTRS = {"src", "poster", "background", "data"}
 # Elements whose href is fetched without a click: stylesheets/preloads and SVG resources.
-_FETCH_HREF_TAGS = {"link", "image", "use", "feimage"}
+# <base> too: it re-bases every relative fetch after it (images included) onto its host.
+_FETCH_HREF_TAGS = {"link", "image", "use", "feimage", "base"}
 # SVG animation can point an image's href anywhere: <set attributeName=href to=...>.
 _ANIMATE_TAGS = {"set", "animate"}
 _ANIMATE_ATTRS = {"to", "from", "by", "values"}
@@ -369,7 +370,8 @@ def _md_urls(dest: str | None) -> list[str]:
 
 
 def _fetched_urls(text: str) -> list[str]:
-    """URLs a renderer fetches with no click: images, srcset, poster, stylesheets, CSS."""
+    """URLs a renderer fetches with no click: images, srcset, poster, stylesheets, CSS, and a
+    <base> href (relative fetches after it go to its host)."""
     urls, refs = _md_images(text)
     # Every definition of a label counts, not only the first: one inside a code block is not
     # a definition to a renderer, so the "first" one cannot be picked reliably here.

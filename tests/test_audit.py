@@ -371,3 +371,15 @@ def test_email_redaction_folds_invisible_and_fullwidth_characters() -> None:
     assert data["c"] == data["a"]
     log.log("x", **{"bob\u200b@corp.com": 1})
     assert "bob" not in json.dumps(sink.records[1]["data"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("tail", ["\xb2", "\u2460", "\uff11", "\uff0d"])
+def test_redaction_is_never_laxer_than_the_raw_pattern(tail: str) -> None:
+    # Folding turns the trailing character into a digit or hyphen that breaks the end guard.
+    rule = _Rule("employee_id", "pii", re.compile(r"EMP-\d{6}(?![0-9])"))
+    sink = MemorySink()
+    log = AuditLogger(sink, email_key=b"k" * 32, detectors=(rule,), keep_fields=("a",))
+    email, emp = f"alice@corp.com{tail}", f"EMP-123456{tail}"
+    log.log("x", a=email, b=emp, data={email: 1, emp: 2})
+    out = json.dumps(sink.records[0]["data"], ensure_ascii=False)
+    assert "alice" not in out and "123456" not in out

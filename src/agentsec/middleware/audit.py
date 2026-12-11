@@ -552,7 +552,12 @@ class AuditLogger:
             )
             cursor = f.end
         out.append(text[cursor:])
-        return "".join(out)
+        # The raw pass too: folding can turn a trailing "²" or "１" into a digit that breaks a
+        # pattern's end guard, so the folded scan alone would miss what the raw one catches.
+        text = "".join(out)
+        for rule in self.detectors:
+            text = rule.pattern.sub(f"[REDACTED:{rule.kind}]", text)
+        return _EMAIL.pattern.sub(lambda m: self._email(m[0]), text)
 
     def _email(self, address: str) -> str:
         if self.email_key is None:

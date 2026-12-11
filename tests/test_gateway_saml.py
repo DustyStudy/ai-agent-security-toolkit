@@ -22,7 +22,7 @@ from signxml import XMLSigner  # noqa: E402
 
 from agentsec.gateway import ConfigError, Gateway  # noqa: E402
 from agentsec.middleware.audit import MemorySink  # noqa: E402
-from tests.test_gateway import FakeUpstream, chat, write_config  # noqa: E402
+from tests.test_gateway import USER, FakeUpstream, chat, write_config  # noqa: E402
 
 IDP, SP = "https://idp.corp.example/saml", "https://gw.corp.example/saml/metadata"
 SSO, ACS = "https://idp.corp.example/sso", "https://gw.corp.example/saml/acs"
@@ -298,6 +298,32 @@ def test_gateway_rules_and_mfa_apply_to_saml_sign_ins(tmp_path):
     assert any(r["event"] == "gateway_mfa_required" for r in sink.records)
     rid, cookie = login(app)
     assert acs(app, response(rid, aid="_a2"), cookie)[0] == 200
+
+
+def test_saml_require_mfa_refuses_tokens_minted_without_mfa(tmp_path):
+    def chat_with(app, token):
+        hdrs = [(b"authorization", f"Bearer {token}".encode())]
+        return raw_call(app, "/v1/chat/completions", "POST", json.dumps(chat()).encode(), hdrs)
+
+    # Minted from a password-only sign-in while saml.require_mfa was off.
+    app, _ = saml_gateway(tmp_path)
+    rid, cookie = login(app)
+    status, _, page = acs(app, response(rid, ctx=PWD_CTX), cookie)
+    assert status == 200, page
+    old = token_from(page)
+    assert chat_with(app, old)[0] == 200
+    mfa = "  require_mfa: true\n  mfa_contexts: [" + MFA_CTX + "]\n"
+    app, sink = saml_gateway(tmp_path, saml_extra=mfa)
+    status, _, body = chat_with(app, old)
+    assert status == 403 and json.loads(body)["error"]["code"] == "mfa_required"
+    assert any(r["event"] == "gateway_mfa_required" for r in sink.records)
+    # A trusted-header sign-in is not checked for MFA, so it cannot mint a replacement.
+    hdrs = [*USER, (b"content-type", b"application/json")]
+    status, _, body = raw_call(app, "/tokens", "POST", b'{"name": "x"}', hdrs)
+    assert status == 403 and json.loads(body)["error"]["code"] == "mfa_required"
+    rid, cookie = login(app)
+    status, _, page = acs(app, response(rid, aid="_a2"), cookie)
+    assert status == 200 and chat_with(app, token_from(page))[0] == 200
 
 
 def test_config_checks(tmp_path):

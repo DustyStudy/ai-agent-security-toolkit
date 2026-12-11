@@ -657,16 +657,17 @@ class ExfilLinkValidator:
 
 # Code points UTS-46 maps to nothing: soft hyphen, zero-width space, word joiner, BOM, the
 # combining grapheme joiner and variation selectors. "a\u00adb.example" is a.b... to a browser.
-_UTS46_IGNORED = re.compile(
-    "[\u00ad\u034f\u180b-\u180d\u180f\u200b\u2060\u2064\ufe00-\ufe0f\ufeff"
-    "\U0001bca0-\U0001bca3\U000e0100-\U000e01ef]"
-)
+_UTS46_IGNORED = frozenset(
+    [0xAD, 0x34F, *range(0x180B, 0x180E), 0x180F, 0x200B, 0x2060, 0x2064, *range(0xFE00, 0xFE10)]
+    + [0xFEFF, *range(0x1BCA0, 0x1BCA4), *range(0xE0100, 0xE01F0)]
+)  # code point sets, not a regex class: CodeQL misreads non-BMP ranges in a class
 # Every Default_Ignorable_Code_Point. Those not dropped above (the Hangul fillers, U+17B4/5) are
 # ignored only by newer UTS-46 tables, so such a host is refused rather than guessed at.
-_DEFAULT_IGNORABLE = re.compile(
-    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
-    "\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3"
-    "\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+_DEFAULT_IGNORABLE = frozenset(
+    [0xAD, 0x34F, 0x61C, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810)]
+    + [*range(0x200B, 0x2010), *range(0x202A, 0x202F), *range(0x2060, 0x2070), 0x3164]
+    + [*range(0xFE00, 0xFE10), 0xFEFF, 0xFFA0, *range(0xFFF0, 0xFFF9), *range(0x1BCA0, 0x1BCA4)]
+    + [*range(0x1D173, 0x1D17B), *range(0xE0000, 0xE1000)]
 )
 
 _UTS46_DEVIATIONS = {"\u00df": "\u00df", "\u03c2": "\u03c2", "\u1e9e": "\u00df"}
@@ -685,11 +686,11 @@ def _browser_host(raw: str) -> str | None:
     from agentsec.sandbox.validators import _ascii_host
 
     try:
-        host = _UTS46_IGNORED.sub("", unquote(raw, errors="strict"))
+        host = "".join(c for c in unquote(raw, errors="strict") if ord(c) not in _UTS46_IGNORED)
     except UnicodeDecodeError:
         return None
     if not host.isascii():
-        if _DEFAULT_IGNORABLE.search(host) or any(
+        if any(ord(c) in _DEFAULT_IGNORABLE for c in host) or any(
             ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cn", "Co", "Cs"}
             for ch in host
         ):

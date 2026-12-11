@@ -39,7 +39,7 @@ There is one detector set, the `_RULES` table in `middleware/redact.py`. It stay
 
 A kind missing from the map is a startup error (enforced by a test), so a new rule cannot land without a category.
 
-When the value after a credential field name is a call or a fallback expression rather than a literal (`os.environ.get("X", "lit")`, `getenv("X") or "lit"`, `process.env.X || "lit"`, `new String("lit")`, `ConvertTo-SecureString "lit"`), `password_assignment`/`secret_assignment` redact it up to the last quoted literal before the next `;` or the line end. This fails closed: a later field on the same line (`, "user": "app"`) is redacted with it.
+When the value after a credential field name is a call or a fallback expression rather than a literal (`os.environ.get("X", "lit")`, `getenv("X") or "lit"`, `process.env.X || "lit"`, `new String("lit")`, `ConvertTo-SecureString "lit"`), `password_assignment`/`secret_assignment` redact it up to the last quoted literal or closing bracket before the next `;` or the line end. A bracket closed on a later line (a call that black or ruff-format wraps, up to 3 brackets deep) and a backslash line continuation carry the value onto the next lines; a fallback on a new line with no open bracket or continuation is not covered. This fails closed: a later field on the same line (`, "user": "app"`) is redacted with it.
 
 ### Detector changes
 

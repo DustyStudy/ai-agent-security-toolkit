@@ -50,6 +50,17 @@ def _assert_hidden(text: str, secret: str = _PW) -> None:
         f'config = {{"password": os.getenv("DB_PW", "{_PW}"), "user": "app"}}',
         f'"code": "password = os.getenv(\\"DB_PW\\", \\"{_PW}\\")"',  # code inside JSON
         f"password = os.environ.get('DB_PW', '{_PW}",  # cut off before the closing quote
+        # Wrapped across lines, as black/ruff-format writes a long call.
+        f'SECRET_KEY = os.environ.get(\n    "DJANGO_SECRET_KEY", "{_PW}"\n)\nDEBUG = True',
+        f"password = os.getenv('X',\n    '{_PW}')",
+        f"password = os.getenv('X') or\\\n    '{_PW}'",
+        f'password = (\n    os.getenv("X")\n    or "{_PW}"\n)',
+        f'password = get(\n    "X",\n    default=cfg.get(\n        "Y", "{_PW}"\n    ),\n)',
+        # A keyword, a bracket or a blank before the call.
+        f'const password = await getSecret("DB_PW") || "{_PW}"',
+        f"password = (os.getenv('X') or '{_PW}')",
+        f"password = [os.getenv('X'), '{_PW}']",
+        f"password = getenv ('X', '{_PW}')",
     ],
 )
 def test_fallback_and_later_argument_literals_are_caught(text):
@@ -58,9 +69,13 @@ def test_fallback_and_later_argument_literals_are_caught(text):
 
 def test_only_the_statement_is_redacted():
     redacted, _ = redact_text(f"SECRET_KEY = os.environ.get('X', '{_PW}'); DEBUG = True")
-    assert redacted == "SECRET_KEY = [REDACTED:secret_assignment]); DEBUG = True"
+    assert redacted == "SECRET_KEY = [REDACTED:secret_assignment]; DEBUG = True"
     redacted, _ = redact_text(f'password = getenv("X") or "{_PW}"\nuser = "app"')
     assert redacted == 'password = [REDACTED:password_assignment]\nuser = "app"'
+    # A wrapped call ends at its closing bracket, not at the next line's literal.
+    text = f'SECRET_KEY = os.environ.get(\n    "DJANGO_SECRET_KEY", "{_PW}"\n)\nNAME = "app"'
+    redacted, _ = redact_text(text)
+    assert redacted == 'SECRET_KEY = [REDACTED:secret_assignment]\nNAME = "app"'
 
 
 @pytest.mark.parametrize(
@@ -78,7 +93,15 @@ def test_neighbouring_fields_are_kept(text):
 
 
 def test_long_expression_lines_stay_fast():
-    for text in ("password=a(" * 20_000, "password=a( 'x " * 20_000, "token = f(" + "x" * 200_000):
+    for text in (
+        "password=a(" * 20_000,
+        "password=a( 'x " * 20_000,
+        "token = f(" + "x" * 200_000,
+        "password=a(\n" * 20_000,
+        "password = a(x) or \\\n" * 20_000,
+        "password = f(" + "(((x" * 50_000,
+        "password = f(" + ('("x",' * 3 + ")" * 3) * 20_000,
+    ):
         start = time.perf_counter()
         redact_text(text, max_scan_chars=len(text), raw=True)
         assert time.perf_counter() - start < 5, text[:40]

@@ -295,15 +295,44 @@ _SPLIT_VALUE = (
 )
 # A value that is a call or a fallback expression carries its literal later on the line:
 # os.environ.get("X", "lit"), getenv("X") or "lit", process.env.X || "lit", new String("lit"),
-# ConvertTo-SecureString "lit". The value runs to the last literal before ";" or the line end
-# (fail closed: a later field on the line goes too), or through a literal cut off at the end.
+# ConvertTo-SecureString "lit". The value runs to the last literal or closing bracket before ";"
+# or the line end (fail closed: a later field on the line goes too), or through a literal cut
+# off at the end. A bracket closed on a later line (black wraps a long call as
+# get(\n    "X", "lit"\n)) and a backslash continuation carry the value across lines.
 # Also from a quoted first argument whose call the typed operator took (x: str = getenv("X", ...
 _QUOTED = r"\"(?:[^\"\\\n]|\\.){0,4096}\"|'(?:[^'\\\n]|\\.){0,4096}'|`[^`\n]{0,4096}`"
+
+
+def _brackets(inner: str) -> str:
+    return r"\((?:" + inner + r"){0,256}\)|\[(?:" + inner + r"){0,256}\]"
+
+
+# Balanced brackets up to 3 deep, which may span lines. Each element starts with a different
+# character, so there is one parse and a failed match backtracks linearly.
+_IN_BRACKETS = r"[^()\[\]\"'`]|" + _QUOTED
+_BRACKETED = _brackets(_IN_BRACKETS + "|" + _brackets(_IN_BRACKETS + "|" + _brackets(_IN_BRACKETS)))
+# await getSecret(...), not getenv (...), [getenv("X"), "lit"]: keyword prefixes, a blank before
+# the bracket, and a value that opens with a bracket.
+_EXPR_HEAD = (
+    r"(?:(?:new|await|yield|typeof|not)[ \t]+){0,2}[A-Za-z_$][\w$.:\[\]-]{0,128}"
+    r"(?=[ \t]*[(\[]|[ \t]*(?:\|\||\?\?|or\b)|[ \t]+[rRbBuUfF]{0,2}[\"'`])"
+)
 _EXPR_VALUE = (
-    r"((?:(?:new[ \t]+)?[A-Za-z_$][\w$.:\[\]-]{0,128}"
-    r"(?=[(\[]|[ \t]*(?:\|\||\?\?|or\b)|[ \t]+[rRbBuUfF]{0,2}[\"'`])"
-    r"|(?<=\()(?=(?:" + _QUOTED + r")[ \t]*(?:,|\)[ \t]*(?:\|\||\?\?|or\b))))"
-    r"(?:[^\r\n;\"'`]|" + _QUOTED + r"){0,256}(?:(?<=[\"'`])|[\"'`][^\r\n]*))"
+    r"((?:(?=[(\[]\s{0,64}"
+    + _EXPR_HEAD
+    + ")|"
+    + _EXPR_HEAD
+    + r"|(?<=\()(?=(?:"
+    + _QUOTED
+    + r")[ \t]*(?:,|\)[ \t]*(?:\|\||\?\?|or\b))))"
+    # Atomic: a bracket closed later is never re-read as an unclosed one when the match
+    # backtracks. An unclosed bracket is one character and the value stays on its line.
+    r"(?:[^\r\n;\"'`(\[\\]|\\(?:\r?\n|(?![\r\n]))|"
+    + _QUOTED
+    + r"|(?>"
+    + _BRACKETED
+    + r"|[(\[])){0,256}"
+    r"(?:(?<=[\"'`)\]])|[\"'`][^\r\n]*))"
 )
 
 # Each node property must end at a blank, so a run of "!" has one reading (no exponential

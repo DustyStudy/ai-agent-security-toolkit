@@ -338,6 +338,42 @@ def test_runner_refuses_cygwin_and_msys_programs_that_reparse_their_command_line
     SafeCommandRunner({"py": ExecRule(executable=sys.executable)}, cwd_roots=[str(root)])
 
 
+@pytest.mark.parametrize("arg", ["*", "[-]-version", "{-n,x}", "'-n'", '"-n"', "@opts", "~", "a?"])
+def test_runner_refuses_args_a_cygwin_program_behind_a_launcher_would_reparse(
+    tmp_path, monkeypatch, arg
+):
+    """Git's bin\\bash.exe and scoop/chocolatey shims are native, so the constructor accepts
+    them, but they pass the raw command line to an MSYS program that expands `*` into a
+    planted `--version` file after allowed_options has passed it."""
+    (tmp_path / "--version").write_text("")
+    rules = {
+        "opts": ExecRule(executable=sys.executable, allowed_options=["--"]),
+        "deny": ExecRule(executable=sys.executable, deny_args=["-c"]),
+        "free": ExecRule(executable=sys.executable),
+    }
+    runner = SafeCommandRunner(rules, cwd_roots=[str(tmp_path)])
+    monkeypatch.setattr(os, "name", "nt")
+    for alias in ("opts", "deny"):
+        with pytest.raises(CommandDenied, match="re-parse"):
+            runner.run(alias, [arg])
+    # A rule that checks no arguments has nothing to bypass, so it is left alone.
+    monkeypatch.undo()
+    assert runner.run("free", ["-c", "import sys; print(sys.argv[1])", arg]).stdout.strip() == arg
+
+
+@pytest.mark.skipif(
+    not os.path.isfile(r"C:\Program Files\Git\bin\bash.exe"), reason="needs Git for Windows"
+)
+def test_runner_glob_does_not_reach_an_option_through_gits_native_bash_launcher(tmp_path):
+    (tmp_path / "--version").write_text("")
+    runner = SafeCommandRunner(
+        {"t": ExecRule(executable=r"C:\Program Files\Git\bin\bash.exe", allowed_options=["--"])},
+        cwd_roots=[str(tmp_path)],
+    )
+    with pytest.raises(CommandDenied, match="re-parse"):
+        runner.run("t", ["*"])
+
+
 @pytest.mark.parametrize(
     "markup",
     ["[x](java\tscript:alert(1))", "[x](java\nscript:alert(1))", "[x](vbscript:msgbox(1))"],

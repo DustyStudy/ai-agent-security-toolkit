@@ -551,9 +551,9 @@ def test_tool_call_arguments_cannot_carry_secrets_or_protected_strings(tmp_path)
     status, text = call(app, body=chat(tools=[tool("search")], stream=True))
     assert status == 200 and secret not in text and "CANARY-1234" not in text
     assert '\\"fine\\"' in text
-    # The secret is now refused by the tool guard's DLP check (before the argument guard sees
-    # it); the protected string is still caught by the argument guard.
-    assert events(sink).count("gateway_tool_call_output_violation") == 1
+    # The argument guard runs first (before the tool guard may resolve a URL host) and catches
+    # both; the tool guard still audits the secret's DLP match without its value.
+    assert events(sink).count("gateway_tool_call_output_violation") == 2
     dlp = [r["data"] for r in sink.records if r["event"] == "dlp_match"]
     assert [(d["kind"], d["action"], d["location"]) for d in dlp] == [
         ("aws_access_key_id", "block", "arguments.q")

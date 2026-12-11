@@ -29,6 +29,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway: the pre-auth audit budget groups IPv6 peers by /64 and adds a gateway-wide cap and a bounded peer table, so rotating source addresses cannot fill the audit log.
 - Audit log: built-in secret and PII rules also run on the raw text, so a trailing superscript, fullwidth digit or zero-width character no longer leaves an AWS key ID, Google API key, SSN or card number in clear. `agentsec audit verify` rejects a lone CR as a record terminator.
 - `scan-config` pins hook scripts on their exact bytes, so a CRLF-only change is reported.
+- ToolGuard, the Claude Code hook, the gateway and LiteLLM no longer resolve a model-chosen URL host for a call they deny (taint, DLP, call limits, policy hook, approval, argument check), so the DNS query cannot carry data to an attacker's name server. The lookup runs last, only for a call everything else allows; `check_url` skips it once the scheme or allowlist check failed. The Claude Code hook does not resolve a call it asks about, and its prompt says the address was not checked.
+- Audit log: JSON numbers are redacted as their decimal text, so a card number passed as a number no longer reaches the log or SIEM in clear.
+- Fuzzer: the Markdown table printed to the terminal strips control characters from target output, and `HttpTarget` rejects tool-call arguments that are not an object.
 
 ## [0.19.0] - 2026-12-10
 

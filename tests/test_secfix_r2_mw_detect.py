@@ -157,4 +157,5 @@ def test_destination_reads_stay_linear(text):
     start = time.process_time()
     _md_images(text)
     _linked_urls(text)
-    assert time.process_time() - start < 1.0
+    # linear runs take ~1s on a slow CI runner; a quadratic read of these inputs takes minutes
+    assert time.process_time() - start < 5.0

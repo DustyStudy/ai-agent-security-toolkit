@@ -42,6 +42,7 @@ from typing import Any
 from agentsec.middleware.audit import AuditLogger, FileSink
 from agentsec.sandbox import Policy, Session, ToolGuard
 from agentsec.sandbox.guard import Decision, Verdict
+from agentsec.sandbox.policy import dns_check_enabled
 from agentsec.sandbox.validators import Resolver, _default_resolver, check_arg
 from agentsec.types import ToolCall
 
@@ -177,15 +178,25 @@ def handle(
         raise ValueError("hook input lacks tool_name or session_id")
     state_dir = Path(state_dir)
     path = _state_file(state_dir, session_id)
-    resolver = _resolve_urls(policy, name, event.get("tool_input", {}))
+    call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
+    resolver = _resolve_urls(policy, name, None)  # replays no answers: any lookup fails
+    if event_name == "PreToolUse":
+        # Resolve only a call nothing else blocks or asks about: a lookup of
+        # <data>.attacker.example is itself exfiltration, so a call that taint, DLP or a limit
+        # refuses, or that the person may decline, must not reach a name server.
+        with _locked(state_dir / ".lock"):
+            early = ToolGuard(policy)._evaluate(call, load_session(path, session_id))
+        if early.verdict == Verdict.ALLOW:
+            resolver = _resolve_urls(policy, name, call.arguments)
     with _locked(state_dir / ".lock"):
         logger = AuditLogger(FileSink(audit), actor="claude-code") if audit else None
         guard = ToolGuard(policy, audit=logger, resolver=resolver)
         session = load_session(path, session_id)
-        call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
         guard._audit("tool_request", session, tool=name, arguments=guard.logged_arguments(call))
         if event_name == "PreToolUse":
-            decision = guard.evaluate(call, session)
+            decision = guard._evaluate(call, session)
+            if decision.verdict == Verdict.ALLOW:
+                decision = guard._dns_checked(call, decision)  # replays the answers above
         else:
             reason = f"hook event {event_name!r} is not PreToolUse"
             decision = Decision(Verdict.DENY, name, (reason,))
@@ -207,10 +218,17 @@ def handle(
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"call": name, "untrusted": untrusted}) + "\n")
     if decision.verdict == Verdict.APPROVE:
+        reason = f"agentsec policy: {decision.message()}"
+        if any(
+            a.type == "url" and k in call.arguments and dns_check_enabled(a)
+            for k, a in policy.tools[name].args.items()
+        ):
+            # Not looked up before the person answers (see SANDBOX.md), so say what was skipped.
+            reason += "; URL address not checked (it may resolve to a private or metadata host)"
         output = {
             "hookEventName": "PreToolUse",
             "permissionDecision": "ask",
-            "permissionDecisionReason": f"agentsec policy: {decision.message()}",
+            "permissionDecisionReason": reason,
         }
         return HookResult(stdout=json.dumps({"hookSpecificOutput": output}))
     return HookResult()

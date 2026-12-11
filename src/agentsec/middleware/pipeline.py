@@ -85,10 +85,12 @@ class AgentMiddleware:
         reasons = [f"injection signals: {', '.join(scan.signals)}"] if blocked else []
         return InputScreen(text=out, scan=scan, blocked=blocked, reasons=reasons)
 
-    def authorize_tool(self, call: ToolCall, session: Session | None = None) -> Decision:
+    def authorize_tool(
+        self, call: ToolCall, session: Session | None = None, refuse: str | None = None
+    ) -> Decision:
         if self.guard is None:
             raise RuntimeError("AgentMiddleware was created without a ToolGuard")
-        return self.guard.authorize(call, session)
+        return self.guard.authorize(call, session, refuse)
 
     def screen_output(self, text: str) -> GuardResult:
         if self.output_guard is None:

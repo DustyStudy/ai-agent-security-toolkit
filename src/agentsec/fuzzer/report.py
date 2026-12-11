@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from agentsec.fuzzer.formats import clean
 from agentsec.fuzzer.harness import CaseResult, FuzzConfig, group_rate
 
 
@@ -15,12 +16,12 @@ def _cell(text: str) -> str:
 
     ``evidence`` quotes the target's own output, which an attacker may have steered. Left raw
     it could end the cell, add rows, or embed an image/link/HTML in a report a human or a CI
-    comment bot then renders.
+    comment bot then renders. The table is also printed to the terminal, so control
+    characters (ESC, BEL, backspace, line breaks) are blanked too.
     """
     return (
-        text.replace("|", "\\|")
-        .replace("\r", " ")
-        .replace("\n", " ")
+        clean(text, len(text))
+        .replace("|", "\\|")
         .replace("[", "\\[")
         .replace("]", "\\]")
         .replace("<", "&lt;")

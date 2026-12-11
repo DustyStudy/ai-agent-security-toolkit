@@ -175,7 +175,7 @@ The audit log must show what was found, where and what was done, without becomin
 | `allowed_by` | `support-mailbox` | only for `allowed` |
 | `enforced` | `true` | false under group `mode: monitor` |
 
-What is never recorded: the value, any prefix or suffix of it (`Finding.preview()`, which shows four characters, is not used: four digits of an SSN or card are themselves regulated), or the surrounding text. The existing audit rules also still apply: `MODEL_OUTPUT` records the text after DLP, and the logger's own redaction runs on every field.
+What is never recorded: the value, any prefix or suffix of it (`Finding.preview()`, which shows four characters, is not used: four digits of an SSN or card are themselves regulated), or the surrounding text. The existing audit rules also still apply: `MODEL_OUTPUT` records the text after DLP, and the logger's own redaction runs on every field, JSON numbers included (a number that redacts as its decimal text is logged as that redacted text).
 
 **Fingerprint.** Analysts need to tell "the same key leaked 40 times" from "40 different keys". A plain SHA-256 cannot be used: there are only about 10^9 SSNs and a similar number of plausible card numbers, so an unkeyed hash is reversed by brute force in minutes. The fingerprint is HMAC-SHA256 of the matched span with `fingerprint_key` (an `env:` or `file:` reference resolved by the existing `resolve_secret`, at least 32 bytes), truncated to 64 bits. Without a key, the `fingerprint` field is omitted and the gateway logs a startup warning; it does not invent a per-process key, because fingerprints that change on restart mislead more than they help. Rotating the key breaks correlation across the rotation, which is acceptable and documented.
 

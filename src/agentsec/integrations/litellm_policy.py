@@ -2507,17 +2507,15 @@ class Checker:
             c.log.log("litellm_tool_call_malformed", tool=call.name, reason=refusal)
             c.guard.authorize(parsed, c.session)  # denied; called so the attempt is audited
             return False
-        if not c.mw.authorize_tool(parsed, c.session).allowed:
-            return False
+        # Before the guard, whose URL rule may resolve the host: a lookup of
+        # <secret>.attacker.example would deliver the secret to that name server.
         result = self.config.argument_guard.process(argument_text(raw, parsed.arguments))
+        refuse = None
         if result.violations:
-            c.log.log(
-                "litellm_tool_call_output_violation",
-                tool=call.name,
-                validators=sorted({v.validator for v in result.violations}),
-            )
-            return False
-        return True
+            validators = sorted({v.validator for v in result.violations})
+            c.log.log("litellm_tool_call_output_violation", tool=call.name, validators=validators)
+            refuse = f"argument check: {', '.join(validators)}"
+        return c.mw.authorize_tool(parsed, c.session, refuse).allowed
 
     def check_stream(
         self, views: Sequence[Any], data: Mapping[str, Any], who: Mapping[str, Any]

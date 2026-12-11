@@ -499,6 +499,12 @@ class AuditLogger:
             return [self._clean(v, keep) for v in value]
         if isinstance(value, float) and not math.isfinite(value):
             return repr(value)  # "nan", "inf": NaN/Infinity are not JSON other parsers accept
+        if self._redact and isinstance(value, int | float) and not isinstance(value, bool):
+            # DLP scans a JSON number as its decimal text, so redaction does too: a card
+            # number sent as {"card": 4111111111111111} must not reach the log in clear.
+            text = json.dumps(value)
+            if self._redact_data(redact_text(text, raw=True)[0]) != text:
+                return self._clean_str(text, keep)
         if isinstance(value, int | float | bool) or value is None:
             return value
         return self._clean_str(repr(value), keep)

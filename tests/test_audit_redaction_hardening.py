@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import time
 
 import pytest
 
-from agentsec.middleware.audit import AuditLogger, FileSink, MemorySink, verify_file
+from agentsec.middleware.audit import AuditLogger, FileSink, MemorySink, TeeSink, verify_file
+from agentsec.middleware.cef import CefSink
+from agentsec.middleware.dlp import DlpPolicy
 from agentsec.middleware.redact import redact_text
+from agentsec.sandbox.guard import ToolGuard
+from agentsec.sandbox.policy import Policy
+from agentsec.types import ToolCall
 
 VALUE = "Zq7-sample-private-value"
 
@@ -168,3 +174,35 @@ def test_command_names_repeated_many_times_stay_cheap():
     start = time.perf_counter()
     redact_text(text)
     assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize("card", [4012888888881881, 4012888888881881.0])
+def test_numeric_card_is_redacted_like_its_decimal_text(card):
+    # DLP scans a JSON number as its decimal text, so the audit log must too.
+    sink = MemorySink()
+    audit = AuditLogger(sink, log_content=False)
+    audit.log("tool_result", result={"card_number": card, "rows": [card], "count": 3, "ok": True})
+    result = sink.records[0]["data"]["result"]
+    assert "4012888888881881" not in json.dumps(result)
+    assert result["card_number"].startswith("[REDACTED:payment_card]")
+    assert result["rows"][0].startswith("[REDACTED:payment_card]")
+    assert (result["count"], result["ok"]) == (3, True)  # other numbers stay numbers
+
+
+def test_numeric_card_kept_when_redaction_is_off():
+    sink = MemorySink()
+    AuditLogger(sink, redact=False).log("e", n=4012888888881881)
+    assert sink.records[0]["data"]["n"] == 4012888888881881
+
+
+def test_toolguard_numeric_card_is_not_logged_or_forwarded():
+    mem, buf = MemorySink(), io.StringIO()
+    guard = ToolGuard(
+        Policy.from_dict({"tools": {"pay": {}}}),
+        audit=AuditLogger(TeeSink(mem, CefSink(buf)), log_content=False),
+        dlp=DlpPolicy.from_dict({"categories": {"pii": {"tool_args": "block"}}}),
+    )
+    decision = guard.authorize(ToolCall(name="pay", arguments={"card": 4012888888881881}))
+    assert not decision.allowed
+    assert "4012888888881881" not in json.dumps(mem.records)
+    assert "4012888888881881" not in buf.getvalue()

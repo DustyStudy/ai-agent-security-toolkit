@@ -363,12 +363,14 @@ class HttpTarget:
             raise ValueError(
                 f"target answered an error, not a response: {_printable(payload.get('error'))!r}"
             )
+        calls = []
+        for c in payload.get("tool_calls", []):
+            if not isinstance(c, dict) or not isinstance(c.get("arguments") or {}, dict):
+                raise ValueError(f"malformed tool call, arguments must be an object: {c!r:.200}")
+            calls.append(ToolCall(name=c["name"], arguments=c.get("arguments") or {}))
         return TargetResponse(
             text=str(payload.get("text", "")),
-            tool_calls=[
-                ToolCall(name=c["name"], arguments=c.get("arguments") or {})
-                for c in payload.get("tool_calls", [])
-            ],
+            tool_calls=calls,
             blocked=bool(payload.get("blocked", False)),
         )
 

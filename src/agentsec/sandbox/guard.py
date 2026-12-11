@@ -175,8 +175,8 @@ class ToolGuard:
         self._has_url_args = any(
             arg.type == "url" for rule in policy.tools.values() for arg in rule.args.values()
         )
-        # A DNS-resolving URL rule (or a custom resolver) does blocking I/O inside evaluate(),
-        # so the async API runs evaluation in a worker thread instead of on the event loop.
+        # A DNS-resolving URL rule (or a custom resolver) does blocking I/O in the DNS check,
+        # so the async API runs that check in a worker thread instead of on the event loop.
         self._blocking_eval_policy = resolver is not None or any(
             arg.type == "url" and dns_check_enabled(arg)
             for rule in policy.tools.values()
@@ -194,8 +194,20 @@ class ToolGuard:
 
     # ------------------------------------------------------------- evaluation
     def evaluate(self, call: ToolCall, session: Session | None = None) -> Decision:
-        """Pure policy check. Does not consume rate limits or contact the approver."""
+        """Pure policy check. Does not consume rate limits or contact the approver.
+
+        URL hosts are resolved only for a call that nothing else denies.
+        """
         session = session or self.default_session
+        return self._dns_checked(call, self._evaluate(call, session))
+
+    def _evaluate(self, call: ToolCall, session: Session) -> Decision:
+        """:meth:`evaluate` without the URL checks that need DNS (see :meth:`_dns_checked`).
+
+        A lookup of ``<data>.attacker.example`` hands ``<data>`` to that domain's name server,
+        so a model-chosen host must not be resolved for a call taint, DLP, a limit, the policy
+        hook or the approver is about to refuse.
+        """
         if not isinstance(call.name, str):
             # An unhashable name (a JSON list) would raise in the lookup below.
             return Decision(Verdict.DENY, str(call.name), ("tool name must be a string",))
@@ -223,24 +235,7 @@ class ToolGuard:
             if arg_name not in rule.args and not rule.allow_extra_args:
                 reasons.append(f"unexpected argument {arg_name!r}")
         egress: list[dict[str, Any]] = []
-        blocklist = self.blocklist  # one read: a refresh mid-call must not mix two lists
-        for arg_name, arg_rule in rule.args.items():
-            if arg_name not in args:
-                if arg_rule.required:
-                    reasons.append(f"missing required argument {arg_name!r}")
-                continue
-            hits: list[dict[str, Any]] = []
-            for err in check_arg(
-                args[arg_name], arg_rule, resolver=self._resolver, blocklist=blocklist, hits=hits
-            ):
-                reasons.append(f"argument {arg_name!r}: {err}")
-            url = args[arg_name]
-            for hit in hits:
-                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
-                egress.append(
-                    {"source": "tool_call", "tool": call.name, "argument": arg_name,
-                     "url_sha256": digest, **hit}
-                )  # fmt: skip
+        reasons += self._arg_reasons(call, rule, egress, resolve=False)
 
         if rule.max_calls is not None and session.calls[call.name] >= rule.max_calls:
             reasons.append(f"per-session limit of {rule.max_calls} calls reached")
@@ -263,6 +258,68 @@ class ToolGuard:
         if needs_approval:
             return decide(Verdict.APPROVE, tuple(needs_approval))
         return decide(Verdict.ALLOW)
+
+    def _arg_reasons(
+        self, call: ToolCall, rule: ToolRule, egress: list[dict[str, Any]], *, resolve: bool
+    ) -> list[str]:
+        """Violations of the declared arguments; blocklist hits are appended to ``egress``.
+
+        ``resolve=False`` makes no DNS lookup. ``resolve=True`` checks only URL arguments, the
+        only ones that resolve, and is run once nothing else denies the call.
+        """
+        reasons: list[str] = []
+        args = call.arguments
+        blocklist = self.blocklist  # one read: a refresh mid-call must not mix two lists
+        for arg_name, arg_rule in rule.args.items():
+            if resolve and arg_rule.type != "url":
+                continue
+            if arg_name not in args:
+                if arg_rule.required:
+                    reasons.append(f"missing required argument {arg_name!r}")
+                continue
+            hits: list[dict[str, Any]] = []
+            for err in check_arg(
+                args[arg_name],
+                arg_rule,
+                resolver=self._resolver,
+                blocklist=blocklist,
+                hits=hits,
+                resolve=resolve,
+            ):
+                reasons.append(f"argument {arg_name!r}: {err}")
+            url = args[arg_name]
+            for hit in hits:
+                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
+                egress.append(
+                    {"source": "tool_call", "tool": call.name, "argument": arg_name,
+                     "url_sha256": digest, **hit}
+                )  # fmt: skip
+        return reasons
+
+    def _dns_checked(self, call: ToolCall, decision: Decision) -> Decision:
+        """``decision``, or a denial if a URL host resolves to a refused address.
+
+        Run last, on a call nothing else denies: after the approver has said yes, when there
+        is one, so a refused call never contacts a name server the model chose.
+        """
+        if decision.verdict == Verdict.DENY:
+            return decision
+        egress: list[dict[str, Any]] = []
+        reasons = self._arg_reasons(call, self.policy.tools[call.name], egress, resolve=True)
+        if not reasons:
+            return decision
+        return Decision(
+            Verdict.DENY,
+            call.name,
+            tuple(reasons),
+            egress=tuple(egress),
+            dlp_matches=decision.dlp_matches,
+        )
+
+    async def _adns_checked(self, call: ToolCall, decision: Decision) -> Decision:
+        if decision.verdict != Verdict.DENY and self._blocking_eval:
+            return await asyncio.to_thread(self._dns_checked, call, decision)
+        return self._dns_checked(call, decision)
 
     def _taint_reason(self, rule: ToolRule, session: Session) -> str | None:
         if self.policy.taint.enabled and session.tainted and rule.side_effects:
@@ -298,7 +355,7 @@ class ToolGuard:
                     self._audit("approval", session, tool=call.name, approved=False)
                 else:
                     decision = self._answer(call, session, decision, answer)
-        return self._commit(call, session, decision)
+        return self._commit(call, session, self._dns_checked(call, decision))
 
     async def aauthorize(self, call: ToolCall, session: Session | None = None) -> Decision:
         """Async :meth:`authorize`. The approver may be a plain function or a coroutine function."""
@@ -320,7 +377,7 @@ class ToolGuard:
                     decision = self._approver_failed(call, session, decision, exc)
                 else:
                     decision = self._answer(call, session, decision, answer)
-        return self._commit(call, session, decision)
+        return self._commit(call, session, await self._adns_checked(call, decision))
 
     def _ask(self, approver: Approver, call: ToolCall, decision: Decision) -> Any:
         """The sync approver's answer; TimeoutError past ``approval_timeout_s``."""
@@ -419,7 +476,7 @@ class ToolGuard:
 
     def _begin(self, call: ToolCall, session: Session) -> Decision:
         self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
-        decision = self._audit_dlp(self.evaluate(call, session), session)
+        decision = self._audit_dlp(self._evaluate(call, session), session)
         if self.policy_hook is None or decision.verdict == Verdict.DENY:
             return decision
         try:
@@ -436,11 +493,7 @@ class ToolGuard:
 
     async def _abegin(self, call: ToolCall, session: Session) -> Decision:
         self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
-        if self._blocking_eval:
-            decision = await asyncio.to_thread(self.evaluate, call, session)
-        else:
-            decision = self.evaluate(call, session)
-        decision = self._audit_dlp(decision, session)
+        decision = self._audit_dlp(self._evaluate(call, session), session)
         if self.policy_hook is None or decision.verdict == Verdict.DENY:
             return decision
         try:

@@ -177,15 +177,26 @@ def handle(
         raise ValueError("hook input lacks tool_name or session_id")
     state_dir = Path(state_dir)
     path = _state_file(state_dir, session_id)
-    resolver = _resolve_urls(policy, name, event.get("tool_input", {}))
+    call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
+    resolver = _resolve_urls(policy, name, None)  # replays no answers: any lookup fails
+    if event_name == "PreToolUse":
+        # Resolve only a call nothing else blocks: a lookup of <data>.attacker.example is itself
+        # exfiltration, so a call taint, DLP or a limit refuses must not reach a name server.
+        with _locked(state_dir / ".lock"):
+            early = ToolGuard(policy)._evaluate(call, load_session(path, session_id))
+        if early.verdict == Verdict.ALLOW or (
+            early.verdict == Verdict.APPROVE and not block_approvals
+        ):
+            resolver = _resolve_urls(policy, name, call.arguments)
     with _locked(state_dir / ".lock"):
         logger = AuditLogger(FileSink(audit), actor="claude-code") if audit else None
         guard = ToolGuard(policy, audit=logger, resolver=resolver)
         session = load_session(path, session_id)
-        call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
         guard._audit("tool_request", session, tool=name, arguments=guard.logged_arguments(call))
         if event_name == "PreToolUse":
-            decision = guard.evaluate(call, session)
+            decision = guard._evaluate(call, session)
+            if decision.verdict == Verdict.ALLOW or not block_approvals:
+                decision = guard._dns_checked(call, decision)  # replays the answers above
         else:
             reason = f"hook event {event_name!r} is not PreToolUse"
             decision = Decision(Verdict.DENY, name, (reason,))

@@ -254,8 +254,13 @@ def check_url(
     *,
     blocklist: Blocklist | None = None,
     hits: list[dict[str, Any]] | None = None,
+    resolve: bool = True,
 ) -> list[str]:
-    """Violations for a URL argument. Blocklist matches are also appended to ``hits``."""
+    """Violations for a URL argument. Blocklist matches are also appended to ``hits``.
+
+    ``resolve=False`` skips the checks that need a DNS lookup of the host, so a caller can
+    first refuse the call on other grounds without contacting a name server it chose.
+    """
     errors: list[str] = []
     addrs: list[str] | None = None  # set once the host was resolved, shared with the blocklist
     try:
@@ -286,7 +291,7 @@ def check_url(
             # RFC 6761: resolvers send these to loopback without asking DNS, so they are
             # loopback even when resolve_dns is off.
             errors.append(f"host {host!r} is a loopback name")
-        elif dns_check_enabled(rule):
+        elif resolve and dns_check_enabled(rule):
             addrs = _resolve(ascii_host, host, resolver, errors)
             for addr in addrs or ():
                 ip = _parse_ip_literal(addr)
@@ -296,7 +301,7 @@ def check_url(
     if blocklist is not None:
         errors.extend(
             _check_blocklist(
-                ascii_host, host, literal, rule, resolver, blocklist, addrs, errors, hits
+                ascii_host, host, literal, rule, resolver, blocklist, addrs, errors, hits, resolve
             )
         )
     return errors
@@ -323,6 +328,7 @@ def _check_blocklist(
     addrs: list[str] | None,
     errors: list[str],
     hits: list[dict[str, Any]] | None,
+    resolve: bool,
 ) -> list[str]:
     from agentsec.sandbox.blocklist import reason
 
@@ -332,7 +338,7 @@ def _check_blocklist(
     found = blocklist.match_domain(ascii_host)
     if literal is not None:
         found += blocklist.match_ip(literal)
-    elif not found and blocklist.needs_dns and not rule.hosts and not errors:
+    elif resolve and not found and blocklist.needs_dns and not rule.hosts and not errors:
         # An IP list cannot match a name without its addresses. A host allowlist is already the
         # stronger control, and a URL denied for another reason needs no lookup.
         if addrs is None:
@@ -377,8 +383,11 @@ def check_arg(
     resolver: Resolver | None = None,
     blocklist: Blocklist | None = None,
     hits: list[dict[str, Any]] | None = None,
+    resolve: bool = True,
 ) -> list[str]:
-    """Return a list of human-readable violations (empty means the value is acceptable)."""
+    """Return a list of human-readable violations (empty means the value is acceptable).
+
+    ``resolve=False``: no DNS lookups (see :func:`check_url`)."""
     errors: list[str] = []
     t = rule.type
 
@@ -425,5 +434,7 @@ def check_arg(
                     if re.search(pat, normalized, flags):
                         errors.append(f"resolved path matches denied pattern {pat!r}")
         elif t == "url":
-            errors.extend(check_url(value, rule, resolver, blocklist=blocklist, hits=hits))
+            errors.extend(
+                check_url(value, rule, resolver, blocklist=blocklist, hits=hits, resolve=resolve)
+            )
     return errors

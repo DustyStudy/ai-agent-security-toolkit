@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-11
+
 ### Upgrade notes
 - With `saml.require_mfa` on and `identity.oidc.require_mfa` off, `POST /tokens` is now refused with 403 `mfa_required`, so trusted-header and non-MFA OIDC sign-ins can no longer mint tokens there. Users mint tokens through `/saml/login`. Existing `agt_` tokens minted without MFA are refused on use and need a new sign-in through `/saml/login`.
 - Gateway SAML: when `user_attribute` is not set, the NameID Format must now equal `saml.name_id_format` (default `urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress`). If your IdP sends another format, or none, every sign-in is refused until you set `saml.name_id_format` to its format or set `user_attribute`.
@@ -12,9 +14,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway `trusted_header` auth: the user and groups headers are decoded as UTF-8 (they were read as Latin-1), and a header that is not valid UTF-8 gets a 401. Configure the proxy to send these headers as UTF-8.
 - LiteLLM plugin: a chat stream chunk with more than one entry in `choices`, or tool calls under more than one choice index in one stream, now blocks the stream (`stream_blocked`). OpenAI sends one choice per chunk; text-only `n` > 1 streams are unaffected.
 - `SafeCommandRunner` on Windows: with argument rules set, arguments containing CR, LF, `(`, `)` or `]` are refused too.
-- DLP tool-argument scan: a value under a credential key (`password`, `secret`, `auth`, a credential header name, or a `[name, value]` pair in a list of pairs) is now scanned with its key name, so with the default `credentials` `tool_args: block` a tool call carrying e.g. `{"password": "..."}` or `{"headers": {"Authorization": "Basic ..."}}` is denied by ToolGuard.
+- DLP tool-argument scan: a value under a credential key (`password`, `secret`, `auth`, a credential header name, or a `[name, value]` pair in a list of pairs) is now scanned with its key name, so with the default `credentials` `tool_args: block` a tool call carrying e.g. `{"password": "..."}` or `{"headers": {"Authorization": "Basic ..."}}` is denied by ToolGuard. Any string of four or more characters under such a key blocks, not only one that looks like a credential (`{"auth": "none"}` and `{"secret": "prod/db/creds"}` block too); paging cursors (`NextToken`, `pageToken`, `ContinuationToken`) and numbers under token or secret keys do not.
 - LiteLLM plugin: a streamed Responses answer with more than one terminal event (`response.completed`, `response.incomplete`, `response.failed`), or with events after it, is now blocked (`stream_blocked`).
 - Sandbox path checks (`ToolGuard` path rules, Claude Code hook, `open_within_roots`, `SafeCommandRunner` cwd): a path that reaches a root only through a symlink outside the roots is now refused; a path is first compared with each root lexically, before it is resolved.
+- LiteLLM plugin: a chat stream that repeats a tool call's `name` (or sends a different `id`) in a later chunk of the same call is now blocked. OpenAI sends the name once; a provider path that repeats it on every delta would have its streams blocked (not checked against every LiteLLM adapter).
 
 ### Security
 - Gateway: `saml.require_mfa` now applies when an access token is used, as `oidc.require_mfa` already did. Before, an `agt_` token minted without an MFA sign-in (before the rule was turned on, or by `POST /tokens` from a trusted-header or non-MFA OIDC sign-in) was accepted; now it gets 403 `mfa_required` and `gateway_mfa_required`. With `saml.require_mfa` on and `oidc.require_mfa` off, `POST /tokens` is refused with the same 403, because that sign-in was not checked for MFA.
@@ -97,6 +100,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - LiteLLM plugin: a streamed Responses delta event carrying a decoy `item` object hid its `item_id` from the item/index check, so deltas were joined under one item while the OpenAI SDK applied them to another (a split secret, exfil text or tool-argument splice). An event whose `item` names a different item than its `item_id` now blocks the stream.
 - Model-link exfil checks: a `data:` URL stylesheet (`<link rel=stylesheet href="data:text/css,...">`) hid a zero-click `@import` or `url()` fetch from `ExfilLinkValidator` and `OutputGuard.default()`. The sheet is now decoded and checked, also as Shift_JIS, GB18030 and Big5, whose trail bytes can swallow a backslash.
 - Sandbox path checks: a model-chosen absolute path was resolved (`realpath`/`lstat`) before the roots check, so an autofs path such as `/net/<host>/x` sent DNS and NFS traffic even for a denied call. A path lexically outside every root is now refused before it is resolved.
+- DLP tool-argument scan (release review): paging cursors under token keys (`NextToken`, `pageToken`, `ContinuationToken`, `StartingToken`) and numbers under token or secret keys blocked tool calls; they are scanned like any other value again.
 
 ## [0.19.0] - 2026-12-10
 
@@ -623,7 +627,9 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.19.0...v0.20.0
+[0.19.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.16.2...v0.17.0

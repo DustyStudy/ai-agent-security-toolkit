@@ -66,6 +66,10 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
+### 0.20.0: security fixes from the Dec 11 review rounds
+
+0.20.0 fixes 99 bypasses found in 22 rounds of security review of 0.19.0, each kept by at least two of three independent verifiers: credential redaction in DLP, OutputGuard and the audit log (typed declarations, YAML, lists, escaped JSON, header forms); OutputGuard's Markdown, HTML and CSS exfiltration checks; the LiteLLM plugin's checks on streamed Chat and Responses answers; gateway identity (SAML MFA and NameID, trusted headers, offboarding); and the sandbox's path, URL and command checks. Several fixes refuse input that 0.19.0 accepted: read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading, especially for gateways that use SAML or trusted-header auth and for `SafeCommandRunner` on Windows.
+
 ### 0.19.0: security fixes from the Dec 10 review
 
 0.19.0 fixes the bypasses found in a security review of the toolkit and in Codex and Opus reviews of those fixes: OutputGuard's Markdown, HTML and CSS exfiltration checks; DLP overlaps where a low-severity match hid a secret; gateway SCIM, holdback and outbound DLP; audit-log key redaction; and fuzzer credential handling. A SCIM reactivation now lifts only the disable a SCIM deactivation set, so `/sessions/revoke` and offboarding hold until `agentsec token enable`. Read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading a gateway that uses SCIM.

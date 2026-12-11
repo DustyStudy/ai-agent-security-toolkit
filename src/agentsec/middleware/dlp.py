@@ -23,7 +23,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from agentsec.middleware.audit import _credential_key
+from agentsec.middleware.audit import _KEY_WORDS, _credential_key
 from agentsec.middleware.redact import (
     _EMAIL,
     _RULES,
@@ -579,6 +579,9 @@ def _strings(
                 yield from _strings(v, f"{path}[{i}]", extra, depth + 1)
 
 
+_PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})
+
+
 def _keyed(
     key: str, value: Any, path: str, extra: tuple[_Rule, ...], depth: int
 ) -> Iterator[tuple[str, str]]:
@@ -586,6 +589,14 @@ def _keyed(
     logger's rule) every scalar, nested or not, is scanned with its name: {"password": x} is
     "password: x", so the assignment and header rules, which need the name, see it."""
     kind = _credential_key(key[-200:])
+    words = _KEY_WORDS.findall(key[-200:])
+    if (
+        kind == "secret_assignment"
+        and len(words) > 1
+        and words[-1].lower() == "token"
+        and words[-2].lower() in _PAGING
+    ):
+        kind = None  # a paging cursor (NextToken, pageToken, ContinuationToken), not a secret
     if kind is None:
         yield from _strings(value, path, extra, depth)
         return
@@ -615,8 +626,13 @@ def _named(
     elif isinstance(value, list | tuple):
         for i, v in enumerate(value):
             yield from _named(name, v, f"{path}[{i}]", extra, depth + 1)
-    elif isinstance(value, str | int | float) and not isinstance(value, bool):
-        yield path, f"{name}: {value if isinstance(value, str) else json.dumps(value)}"
+    elif isinstance(value, str):
+        yield path, f"{name}: {value}"
+    elif isinstance(value, int | float) and not isinstance(value, bool):
+        # As text redaction: a number under a token or secret key is not a secret (a TTL, a
+        # count); under a password key it is still scanned.
+        if name != "secret":
+            yield path, f"{name}: {json.dumps(value)}"
 
 
 def _safe_key(key: str, extra: tuple[_Rule, ...] = ()) -> str:

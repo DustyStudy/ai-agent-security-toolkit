@@ -33,3 +33,8 @@ f1a28f307b2293de1d4ecb95c4138b31e3c7e6fc:tests/test_secfix_r16_mw_detect.py:gene
 f1a28f307b2293de1d4ecb95c4138b31e3c7e6fc:tests/test_secfix_r16_mw_detect.py:generic-api-key:30
 # Fake password in a credential-expression redaction test (review round 20), since split like the other fixtures.
 abe01dc2ebfdb4db7344cae2884ac03830988f73:tests/test_secfix_r20_mw_detect.py:generic-api-key:69
+# Fake cursor and token values in the 0.20.0 release-review DLP test, since split like the other fixtures.
+a37dd58caadd116923b24947cf0cb8672900267a:tests/test_release_020_dlp_cursors.py:generic-api-key:22
+a37dd58caadd116923b24947cf0cb8672900267a:tests/test_release_020_dlp_cursors.py:generic-api-key:34
+a37dd58caadd116923b24947cf0cb8672900267a:tests/test_release_020_dlp_cursors.py:generic-api-key:37
+a37dd58caadd116923b24947cf0cb8672900267a:tests/test_release_020_dlp_cursors.py:generic-api-key:38

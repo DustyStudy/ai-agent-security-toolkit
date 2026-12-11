@@ -101,8 +101,9 @@ def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs
     The guard's check and the tool's ``open()`` are two lookups, so a directory on the path
     could be replaced with a symlink in between. Here, on POSIX, the file is reached from the
     root's descriptor one component at a time with ``O_NOFOLLOW`` (``openat``), so any symlink
-    put on the path fails the open instead of being followed. Elsewhere the opened file must be
-    the same file (device and inode) that the checked path names. Only regular files open.
+    put on the path fails the open instead of being followed. On Windows the open handle's own
+    final path must be the checked path; elsewhere the opened file must be the same file (device
+    and inode) that the checked path names. Only regular files open.
     Raises :class:`PermissionError` outside the roots and :class:`OSError` on a symlink.
 
     Not covered: a hard link inside a root to a file outside it (the same file either way), and,
@@ -125,10 +126,7 @@ def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs
         # Truncate only once the file is known to be the checked one.
         fd = os.open(resolved, flags & ~getattr(os, "O_TRUNC", 0), 0o666)
         try:
-            # Now symlink-free and naming the opened file: then what was opened is in the root.
-            if os.path.realpath(resolved) != resolved or not os.path.samestat(
-                os.fstat(fd), os.stat(resolved)
-            ):
+            if not _opened_at(fd, resolved):
                 raise OSError(f"{path!r} changed while it was opened")
             if flags & getattr(os, "O_TRUNC", 0):
                 os.ftruncate(fd, 0)
@@ -148,6 +146,34 @@ def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs
     except BaseException:  # a bad keyword ("rb" with encoding=) would leak the descriptor
         os.close(fd)
         raise
+
+
+def _opened_at(fd: int, resolved: str) -> bool:
+    """True if open file ``fd`` is the file at ``resolved``, a symlink-free path in a root."""
+    if sys.platform == "win32":
+        # Ask Windows where the handle itself leads. Re-resolving the path string would be a
+        # second lookup, which a junction flipped back and forth around it can satisfy.
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        get_final = ctypes.WinDLL("kernel32").GetFinalPathNameByHandleW
+        get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+        get_final.restype = wintypes.DWORD
+        buf = ctypes.create_unicode_buffer(32768)
+        n = get_final(msvcrt.get_osfhandle(fd), buf, len(buf), 0)  # 0: normalized, DOS volume
+        if not n or n >= len(buf):
+            return False
+        final = buf.value
+        if final.startswith("\\\\?\\UNC\\"):
+            final = "\\\\" + final[8:]
+        elif final.startswith("\\\\?\\"):
+            final = final[4:]
+        return os.path.normcase(final) == os.path.normcase(resolved)
+    # Symlink-free and naming the opened file: then what was opened is in the root.
+    return os.path.realpath(resolved) == resolved and os.path.samestat(
+        os.fstat(fd), os.stat(resolved)
+    )
 
 
 def _open_nofollow(resolved: str, roots: Sequence[str], flags: int) -> int:
@@ -377,6 +403,29 @@ def _same_value(a: Any, b: Any) -> bool:
         return False
 
 
+def check_path(value: str, rule: ArgRule) -> tuple[list[str], str]:
+    """Resolve ``value`` once and check that one result against roots, files_roots and the
+    deny patterns. Returns ``(errors, resolved)``: hand a tool ``resolved``, not ``value``.
+
+    Every check runs on the same string, so a symlink retargeted between two lookups cannot
+    pass one check with one target and another check with another.
+    """
+    ok, resolved = path_within_roots(value, rule.roots)
+    if not ok:
+        return ["path escapes allowed roots"], resolved
+    if rule.files_roots:
+        # Resolving the already resolved path must give it back, so the string itself is checked.
+        in_files, again = path_within_roots(resolved, rule.files_roots)
+        if not in_files or again != resolved:
+            return ["path escapes the policy's files roots"], resolved
+    normalized = PurePosixPath(resolved.replace("\\", "/")).as_posix()
+    return [
+        f"resolved path matches denied pattern {pat!r}"
+        for pat in rule.deny_patterns
+        if re.search(pat, normalized, re.IGNORECASE)  # case-insensitive: see check_arg
+    ], resolved
+
+
 def check_arg(
     value: Any,
     rule: ArgRule,
@@ -424,16 +473,7 @@ def check_arg(
             if re.search(pat, value, flags):
                 errors.append(f"matches denied pattern {pat!r}")
         if t == "path":
-            ok, resolved = path_within_roots(value, rule.roots)
-            if not ok:
-                errors.append("path escapes allowed roots")
-            elif rule.files_roots and not path_within_roots(value, rule.files_roots)[0]:
-                errors.append("path escapes the policy's files roots")
-            else:
-                normalized = PurePosixPath(resolved.replace("\\", "/")).as_posix()
-                for pat in rule.deny_patterns:
-                    if re.search(pat, normalized, flags):
-                        errors.append(f"resolved path matches denied pattern {pat!r}")
+            errors.extend(check_path(value, rule)[0])
         elif t == "url":
             errors.extend(
                 check_url(value, rule, resolver, blocklist=blocklist, hits=hits, resolve=resolve)

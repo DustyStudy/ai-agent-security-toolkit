@@ -293,6 +293,18 @@ _SPLIT_VALUE = (
     r"(?![^\s\"'`]{0,64}?[&,;][\w.-]{1,64}[=:])"
     r"((?=[^\s\"'`]{0,64}?[^\s\"'`&,;=:]{4})[^\s\"'`]{4,})"
 )
+# A value that is a call or a fallback expression carries its literal later on the line:
+# os.environ.get("X", "lit"), getenv("X") or "lit", process.env.X || "lit", new String("lit"),
+# ConvertTo-SecureString "lit". The value runs to the last literal before ";" or the line end
+# (fail closed: a later field on the line goes too), or through a literal cut off at the end.
+# Also from a quoted first argument whose call the typed operator took (x: str = getenv("X", ...
+_QUOTED = r"\"(?:[^\"\\\n]|\\.){0,4096}\"|'(?:[^'\\\n]|\\.){0,4096}'|`[^`\n]{0,4096}`"
+_EXPR_VALUE = (
+    r"((?:(?:new[ \t]+)?[A-Za-z_$][\w$.:\[\]-]{0,128}"
+    r"(?=[(\[]|[ \t]*(?:\|\||\?\?|or\b)|[ \t]+[rRbBuUfF]{0,2}[\"'`])"
+    r"|(?<=\()(?=(?:" + _QUOTED + r")[ \t]*(?:,|\)[ \t]*(?:\|\||\?\?|or\b))))"
+    r"(?:[^\r\n;\"'`]|" + _QUOTED + r"){0,256}(?:(?<=[\"'`])|[\"'`][^\r\n]*))"
+)
 
 # Each node property must end at a blank, so a run of "!" has one reading (no exponential
 # split). Blank lines inside the block are part of it.
@@ -363,6 +375,7 @@ _RULES: tuple[_Rule, ...] = (
         for start, op, value in (
             (_LINE_START, _LINE_OP, _LINE_VALUE),
             ("", _ASSIGN_OP, _SPLIT_VALUE),
+            ("", _ASSIGN_OP, _EXPR_VALUE),
         )
     ),
     # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;

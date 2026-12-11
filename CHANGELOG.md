@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Upgrade notes
+- With `saml.require_mfa` on and `identity.oidc.require_mfa` off, `POST /tokens` is now refused with 403 `mfa_required`, so trusted-header and non-MFA OIDC sign-ins can no longer mint tokens there. Users mint tokens through `/saml/login`. Existing `agt_` tokens minted without MFA are refused on use and need a new sign-in through `/saml/login`.
+
+### Security
+- Gateway: `saml.require_mfa` now applies when an access token is used, as `oidc.require_mfa` already did. Before, an `agt_` token minted without an MFA sign-in (before the rule was turned on, or by `POST /tokens` from a trusted-header or non-MFA OIDC sign-in) was accepted; now it gets 403 `mfa_required` and `gateway_mfa_required`. With `saml.require_mfa` on and `oidc.require_mfa` off, `POST /tokens` is refused with the same 403, because that sign-in was not checked for MFA.
+
 ## [0.19.0] - 2026-12-10
 
 ### Upgrade notes

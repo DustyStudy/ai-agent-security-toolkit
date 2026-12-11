@@ -244,6 +244,9 @@ FINAL_MAX_CHARS = 8 * 1024 * 1024  # text the final-body check scans before it r
 # have injection signals too weak to flag. The final-body gate screens them apart wherever a
 # provider mapper joined them (in-process only: never logged or sent).
 SCREENED = "_agentsec_weak_screened"
+# Attribute on the same object: the identity of the key the request hook authenticated, for the
+# gate's team policy and records (the metadata it could read instead may be the client's).
+CALLER = "_agentsec_caller"
 _JSON_DEPTH = 4  # JSON inside JSON strings, decoded this deep
 
 
@@ -536,6 +539,21 @@ def identity(
         "end_user": _text(end_user_id),
         "role": _text(user_role),
     }
+
+
+def stamped(data: Mapping[str, Any], call_type: str) -> dict[str, Any]:
+    """Identity from the key fields the proxy stamps into its own metadata bucket (replacing any
+    client value there), for a call the request hook did not see. On call types whose
+    ``metadata`` is the client's, the proxy's bucket is ``litellm_metadata``: the other bucket
+    is never read when the proxy's is there."""
+    order = ("litellm_metadata", "metadata") if call_type in _CLIENT_METADATA else _BUCKETS
+    meta: Mapping[str, Any] = next((data[k] for k in order if isinstance(data.get(k), Mapping)), {})
+    return identity(
+        user_id=meta.get("user_api_key_user_id"),
+        team_id=meta.get("user_api_key_team_id"),
+        key_alias=meta.get("user_api_key_alias"),
+        api_key=meta.get("user_api_key_hash"),
+    )
 
 
 def _sha256(value: str) -> str:
@@ -1861,8 +1879,11 @@ class Checker:
         self, data: dict[str, Any], call_type: str, who: Mapping[str, Any]
     ) -> tuple[list[Edit], _Mark]:
         """Check the client request. Returns the edits to apply (none in monitor mode) and the
-        mark to :func:`remember`. Reads ``data``, never changes it (it notes :data:`SCREENED`
-        on the call's LiteLLM logging object)."""
+        mark to :func:`remember`. Reads ``data``, never changes it (it notes :data:`CALLER`
+        and :data:`SCREENED` on the call's LiteLLM logging object)."""
+        call = data.get("litellm_logging_obj")
+        if call is not None:
+            setattr(call, CALLER, dict(who))
         c = self._ctx(data, who)
         c.log.log(
             "litellm_request",
@@ -1947,7 +1968,6 @@ class Checker:
             ]
             weak = self._screen(c, [*texts, *views])
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
-            call = data.get("litellm_logging_obj")
             if weak and call is not None:
                 setattr(call, SCREENED, (*getattr(call, SCREENED, ()), *weak))
         self._attachments(c, found)

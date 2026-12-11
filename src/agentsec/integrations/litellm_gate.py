@@ -36,9 +36,11 @@ from litellm.llms.ollama.completion import handler as ollama
 from litellm.llms.replicate.chat import handler as replicate
 
 from agentsec.integrations.litellm_policy import (
+    CALLER,
     SCREENED,
     AgentsecConfigError,
     check_runtime,
+    stamped,
 )
 from agentsec.middleware.injection import SIGNALS
 
@@ -232,8 +234,6 @@ def _gate(
 def _decide(logging_obj: Any, input: Any, additional_args: Any, caller: FrameType) -> bool:  # noqa: A002
     """Whether to refuse. Every agentsec guardrail registered with LiteLLM applies to every
     call (agentsec requires default_on and ignores opt-outs); none registered: not applied."""
-    from agentsec.integrations.litellm import _stamped
-
     details = logging_obj.model_call_details
     module = caller.f_globals.get("__name__")
     # A proxy-side failure logged as a call: nothing is sent. Trusted only from the LiteLLM
@@ -258,10 +258,13 @@ def _decide(logging_obj: Any, input: Any, additional_args: Any, caller: FrameTyp
         body = _untemplated({"prompt": input, "parameters": body})
     elif _templated(input, body):
         body = _untemplated(body, _texts(input))
-    params = details.get("litellm_params")
-    who = _stamped(params if isinstance(params, Mapping) else {})
     call_id = getattr(logging_obj, "litellm_call_id", None) or details.get("litellm_call_id")
     call_type = getattr(logging_obj, "call_type", None)
+    # The request hook's authenticated key; else (a call it did not see) the proxy's stamp.
+    who = getattr(logging_obj, CALLER, None)
+    if not isinstance(who, Mapping):
+        params = details.get("litellm_params")
+        who = stamped(params if isinstance(params, Mapping) else {}, str(call_type or ""))
     screened = getattr(logging_obj, SCREENED, ())
     refuse = False
     for guard in guards:

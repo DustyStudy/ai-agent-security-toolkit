@@ -13,6 +13,7 @@ from unittest.mock import ANY
 import pytest
 
 from agentsec.integrations.litellm_policy import (
+    CALLER,
     REMOVE,
     SCREENED,
     TAINT_KEY,
@@ -30,6 +31,7 @@ from agentsec.integrations.litellm_policy import (
     assemble,
     identity,
     remember,
+    stamped,
     tool_calls,
 )
 from agentsec.middleware import verify_file
@@ -989,6 +991,30 @@ def test_team_policy_is_chosen_by_the_key_team_only(setup, tmp_path):
     answer = _answer(content=None, tool_calls=[_tc("shell")])
     assert checker.check_answer(answer, data, team_b) == []
     _blocked("tool_call_withheld", checker.check_answer, answer, data, WHO)
+
+
+def test_request_hook_carries_the_key_identity_to_the_gate(setup):
+    call = SimpleNamespace()
+    _request(setup(), _chat("hi", litellm_logging_obj=call))
+    assert getattr(call, CALLER) == WHO
+
+
+@pytest.mark.parametrize("call_type", ["anthropic_messages", "aresponses", "responses"])
+def test_stamped_identity_never_reads_the_clients_metadata(call_type):
+    proxy = {"user_api_key_user_id": "alice", "user_api_key_team_id": "team-a"}
+    client = {
+        "user_api_key_user_id": "mallory",
+        "user_api_key_team_id": "team-b",
+        "user_api_key_alias": "x",
+        "user_api_key_hash": "cd" * 32,
+    }
+    who = stamped({"metadata": client, "litellm_metadata": proxy}, call_type)
+    assert who == identity(user_id="alice", team_id="team-a")
+    # Chat call types: `metadata` is the proxy's own.
+    who = stamped({"metadata": proxy, "litellm_metadata": client}, "acompletion")
+    assert who == identity(user_id="alice", team_id="team-a")
+    assert stamped({"metadata": proxy}, call_type)["team"] == "team-a"
+    assert stamped({}, call_type)["actor"] == "anonymous"
 
 
 # ---------------------------------------------------------------------- answers
@@ -2003,7 +2029,7 @@ def test_known_request_keys_pass(setup):
         "user": "u1",
         "proxy_server_request": {"body": {}},
         "secret_fields": {"raw_headers": {}},
-        "litellm_logging_obj": object(),
+        "litellm_logging_obj": SimpleNamespace(),
         "_litellm_stream_usage_injected": True,
         "fallbacks": ["backup", {"model": "backup"}],
         "router_settings_override": {"fallbacks": [{"primary": ["backup"]}], "num_retries": 1},

@@ -220,7 +220,8 @@ def _responses_stream(body: dict[str, Any], p: dict[str, Any]) -> list[tuple[str
     ]
     for i, item in enumerate(done["output"]):
         ev.append(("response.output_item.added", {"type": "response.output_item.added", "output_index": i,
-                                                  "item": {**item, "status": "in_progress"}}))  # fmt: skip
+                                                  "item": {**item, "status": "in_progress",
+                                                           **({"content": []} if item["type"] == "message" else {})}}))  # fmt: skip
         if item["type"] == "message":
             t = item["content"][0]["text"]
             ev.append(("response.output_text.delta", {"type": "response.output_text.delta", "item_id": item["id"],

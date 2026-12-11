@@ -1649,6 +1649,11 @@ def _responses(
         if call is None or any(v != call.arguments for v in seen):
             raise _Bad("streamed tool-call arguments differ from the final response")
     groups: dict[tuple[Any, ...], str] = {}
+    if _seeded(events):
+        # The SDK starts a part's text from its seed and appends deltas and later parts by
+        # position, not stream order: no join here matches it. Normal providers (OpenAI, LiteLLM's
+        # chat bridge) seed parts empty, as tool_use start input; anything else is refused.
+        raise _Bad("non-empty seeded part text")
     extra: list[_Call] = []
     for ev in events:
         kind = ev["type"]
@@ -1675,6 +1680,30 @@ def _responses(
         delta = ("delta",) if kind.endswith(".delta") else None
         _join(groups, ev, skip, at=where, part=delta, across=(kind,))
     return answer, list(groups.values()), extra
+
+
+def _seeded(events: Sequence[dict[str, Any]]) -> bool:
+    """Whether a Responses stream starts a part with non-empty text or refusal, where the
+    OpenAI SDK snapshot reads seeds: response.created's output, output_item.added's item, a
+    ``*part.added`` part (content or summary)."""
+    for ev in events:
+        kind = ev["type"]
+        if kind == "response.created":
+            created = ev.get("response")
+            items = created.get("output") if isinstance(created, dict) else None
+        elif kind == "response.output_item.added":
+            items = [ev.get("item")]
+        elif kind.endswith("part.added"):
+            items = [{"content": [ev.get("part")]}]
+        else:
+            continue
+        for item in items if isinstance(items, list) else []:
+            for where in ("content", "summary"):
+                parts = item.get(where) if isinstance(item, dict) else None
+                for p in parts if isinstance(parts, list) else []:
+                    if isinstance(p, dict) and any(p.get(f) for f in ("text", "refusal")):
+                        return True
+    return False
 
 
 # ---------------------------------------------------------------------------- final body

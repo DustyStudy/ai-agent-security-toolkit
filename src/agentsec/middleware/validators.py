@@ -256,6 +256,11 @@ _MD_DEST_LOOSE = re.compile(
     r"(?:\\[^\x00-\x20\x7f\[\]]|[^)\x00-\x20\x7f\[\]\\])*))"
 )
 _MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
+# A backslash escape or a character reference, decoded together in one pass as CommonMark does.
+# No CommonMark digit limits: markdown-it also decodes zero-padded refs such as "&#00000064;".
+_MD_UNESCAPE = re.compile(
+    r"\\([!-/:-@\[-`{-~])|&(?:#[xX][0-9a-fA-F]{1,30}|#[0-9]{1,31}|[A-Za-z][A-Za-z0-9]{1,31});"
+)
 # A label holds no unescaped bracket; an escaped one ("[a\\]b]") is allowed, as in CommonMark.
 _MD_LABEL = re.compile(r"\[((?:\\[\s\S]|[^\[\]\\]){0,999})\]")
 _MD_BRACKET = re.compile(r"\\.|!?\[|\]", re.DOTALL)
@@ -361,12 +366,15 @@ def _md_dest(m: re.Match[str]) -> str:
 
 
 def _md_urls(dest: str | None) -> list[str]:
-    """A markdown destination as written and, if it has backslash escapes, as a renderer
-    reads it ("https\\://evil" is "https://evil"). Both are checked, which fails closed."""
+    """A markdown destination as written, with backslash escapes removed ("https\\://evil" is
+    "https://evil"), and as a renderer reads it: escapes and character references decoded in
+    one pass, so "\\&sol;" stays the text "&sol;" while "&#64;" is "@". All are checked, which
+    fails closed (_fetch_hosts also decodes each one fully)."""
     if not dest:
         return []
     plain = _MD_ESCAPE.sub(r"\1", dest)
-    return [dest, plain] if plain != dest else [dest]
+    rendered = _MD_UNESCAPE.sub(lambda m: m[1] or html.unescape(m[0]), dest)
+    return list(dict.fromkeys((dest, plain, rendered)))
 
 
 def _fetched_urls(text: str) -> list[str]:

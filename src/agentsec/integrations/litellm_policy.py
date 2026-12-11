@@ -1639,7 +1639,12 @@ def _responses(
         if ev["type"] == "response.output_item.added":
             by_index.setdefault(index, item_id)
             by_id.setdefault(item_id, index)
-        if by_index.get(index, item_id) != item_id or by_id.get(item_id, index) != index:
+        if (
+            by_index.get(index, item_id) != item_id
+            or by_id.get(item_id, index) != index
+            # Later checks key on the event's own item_id: an `item` naming another one is a decoy.
+            or ev.get("item_id", item_id) != item_id
+        ):
             raise _Bad("stream event does not match the item at its output_index")
         if ev["type"] == _ITEM_DONE:
             done[index] = item

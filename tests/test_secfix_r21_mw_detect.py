@@ -1,0 +1,127 @@
+"""Regressions for the round-21 middleware detection review: a header or credential value given
+as a JSON/JS list, and a header key closed by a backslash-escaped quote (JSON inside a string)."""
+
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+from agentsec.middleware import AuditLogger, MemorySink
+from agentsec.middleware.dlp import DEFAULT_DLP
+from agentsec.middleware.redact import redact_text
+from agentsec.middleware.validators import DlpValidator, OutputGuard
+
+_B64 = "YWRtaW46UzNjcjN0UGFzcw=="
+_SID = "q8x2k9fj3l"
+
+
+def _assert_hidden(text: str, *secrets: str) -> None:
+    for raw in (False, True):
+        redacted, findings = redact_text(text, raw=raw)
+        assert findings, text
+        for s in secrets:
+            assert s not in redacted, redacted
+    for surface in ("output", "tool_results"):
+        scanned = DEFAULT_DLP.scan(text, surface).text
+        for s in secrets:
+            assert s not in scanned, (surface, scanned)
+    assert DEFAULT_DLP.scan(text, "upstream").action == "monitor"  # its default mode
+    result = OutputGuard.default().process(text)
+    for s in secrets:
+        assert s not in result.text, result.text
+    sink = MemorySink()
+    AuditLogger(sink).log("tool_result", result=text)
+    for s in secrets:
+        assert s not in str(sink.records), sink.records
+
+
+@pytest.mark.parametrize(
+    ("text", "secrets"),
+    [
+        # Go's json.Marshal(http.Header)
+        (f'{{"Authorization":["Basic {_B64}"],"Cookie":["sessionid={_SID}"]}}', (_B64, _SID)),
+        ('{"password":["hunter2abc"],"api_key":["zz9QxkLmw2"]}', ("hunter2abc", "zz9QxkLmw2")),
+        # Node's console.log(res.headers), one line and wrapped, with several values.
+        (f"{{ 'set-cookie': [ 'sessionid={_SID}; Path=/' ] }}", (_SID,)),
+        (
+            f"{{\n  'set-cookie': [\n    'sessionid={_SID}; Path=/; HttpOnly',\n"
+            "    'csrftoken=zq81mnb4xk; Path=/'\n  ]\n}",
+            (_SID, "zq81mnb4xk"),
+        ),
+        (f'{{"Authorization":["Bearer abc12", "Basic {_B64}"]}}', ("abc12", _B64)),
+        (f'{{"Proxy-Authorization": ["Digest response=\\"{_SID}\\""]}}', (_SID,)),
+        ('{"password": ["it\'s-qx\\"zv9k"]}', ("it's-qx", "zv9k")),
+        # The list inside a JSON string.
+        (f'{{"m":"{{\\"Cookie\\":[\\"sessionid={_SID}\\"]}}"}}', (_SID,)),
+        # Escaped header keys (JSON in a JSON string): round 21, finding 2.
+        (
+            f'{{"message":"{{\\"headers\\":{{\\"Authorization\\":\\"Basic {_B64}\\",'
+            f'\\"Cookie\\":\\"sessionid={_SID}\\"}}}}"}}',
+            (_B64, _SID),
+        ),
+        ('{\\"Authorization\\":\\"Bearer abcdefghij12345\\"}', ("abcdefghij12345",)),
+        ('{\\"Authorization\\":\\"Token abc123\\"}', ("abc123",)),
+        ('{\\"Authorization\\":\\"abcdefghij12345xyz\\"}', ("abcdefghij12345xyz",)),
+        ('{\\"Authentication-Info\\":\\"rspauth=d2f3a1\\"}', ("d2f3a1",)),
+        ('{\\"Set-Cookie\\":\\"sessionid=q8x2k9fj3l; Path=/\\"}', (_SID,)),
+        ('"cmd": "curl -H \\"Authorization: Bearer abc12\\" https://x"', ("abc12",)),
+        (f'headers["Authorization"] = "Basic {_B64}"', (_B64,)),
+    ],
+)
+def test_list_values_and_escaped_header_keys_are_caught(text, secrets):
+    _assert_hidden(text, *secrets)
+
+
+def test_gateway_mcp_screen_input_is_caught():
+    # mcp.py _screen scans the result's strings joined plus json.dumps of the dump.
+    dump = {
+        "structuredContent": {
+            "request": {
+                "headers": {"Authorization": [f"Basic {_B64}"], "Cookie": [f"sessionid={_SID}"]}
+            }
+        }
+    }
+    text = f"Authorization\nBasic {_B64}\nCookie\nsessionid={_SID}\n" + json.dumps(dump)
+    result = OutputGuard([DlpValidator(DEFAULT_DLP, "tool_results")]).process(text)
+    assert result.violations
+    assert _B64 not in result.text.split("\n", 4)[4]
+    assert _SID not in result.text.split("\n", 4)[4]
+
+
+def test_list_redaction_keeps_the_brackets_and_is_idempotent():
+    text = '{"Cookie":["sid=abc123def", "csrf=zz9QxkLmw2"], "user": ["app"]}'
+    redacted, _ = redact_text(text)
+    assert redacted == '{"Cookie":["[REDACTED:cookie_header]"], "user": ["app"]}'
+    assert redact_text(redacted) == (redacted, [])
+    redacted, _ = redact_text('{"password": ["hunter2abc"]}')
+    assert redacted == '{"password": ["[REDACTED:password_assignment]"]}'
+    assert redact_text(redacted) == (redacted, [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"authorization": ["read", "write"]}',  # a role list, not a credential
+        '{"Cookie": ["oatmeal"]}',
+        '{"passwords": ["a"]}',
+        "Authorization: [REDACTED:basic_auth]",
+        '{"token": [1, 2, 3]}',
+    ],
+)
+def test_lists_that_are_not_credentials_stay(text):
+    assert redact_text(text) == (text, [])
+
+
+def test_list_values_stay_fast():
+    for text in (
+        'password=["' * 20_000,
+        "password=['x " * 20_000,
+        '"Cookie":["a=' + "b" * 200_000,
+        '"Authorization":["Basic x", "' * 20_000,
+        '\\"Authorization\\":\\"' * 20_000,
+    ):
+        start = time.perf_counter()
+        redact_text(text, max_scan_chars=len(text), raw=True)
+        assert time.perf_counter() - start < 5, text[:40]

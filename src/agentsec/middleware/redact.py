@@ -233,6 +233,35 @@ _CURL_USER = r"\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ \t]*"
 # A cut-off quoted value runs to the line end.
 _AUTH_PARAM = r"[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\\n]|\\.)*\"?|[^\s,\"']+)"
 _AUTH_PARAMS = _AUTH_PARAM + r"(?:[ \t]*,[ \t]*" + _AUTH_PARAM + r")*"
+# A header name's separator and the value's opening quote, either plain or backslash-escaped
+# (\"Authorization\":\"Basic ...\" is JSON inside a JSON string).
+_HDR_SEP = _ESC_QUOTE + r"\s*[=:]\s*(?:\\{0,7}[\"'])?"
+
+
+def _list_rule(kind: str, key: str, first: str = "") -> _Rule:
+    """A value given as a JSON or JS list after ``key``: Go's json.Marshal(http.Header) writes
+    {"Authorization":["Basic ..."]}, Node's res.headers 'set-cookie': [ 'sid=...' ].
+
+    Every element is taken, from the first one's text to the last one's, so later values
+    (a second Set-Cookie) go too. An element ends at the quote that opened it, plain or
+    escaped the same way. ``first``: a lookahead the first element must pass.
+    """
+    elem = r"(?:(?!\1\2)(?:[^\n\\]|\\.)){1,4096}"
+    return _Rule(
+        kind,
+        "secret",
+        re.compile(
+            key
+            + r"\[\s{0,64}(\\{0,7})([\"'])(?!\[REDACTED:)"
+            + first
+            + "("
+            + elem
+            + r"(?:\1\2\s{0,64},\s{0,64}\1\2"
+            + elem
+            + "){0,64})"
+        ),
+        group=3,
+    )
 
 
 def _assignment_rules(kind: str, key: str) -> tuple[_Rule, ...]:
@@ -279,6 +308,7 @@ def _assignment_rules(kind: str, key: str) -> tuple[_Rule, ...]:
             ),
             group=1,
         ),
+        _list_rule(kind, key),
     )
 
 
@@ -439,8 +469,10 @@ _RULES: tuple[_Rule, ...] = (
         "secret",
         # -H "Authorization: Bearer X" with a token shorter than the general rules accept.
         re.compile(
-            r"(?:-H|--header)[ \t]*[\"']?(?i:(?:proxy-)?authorization):[ \t]*"
-            r"(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?+(?!\[REDACTED:)(" + _AUTH_PARAMS + r"|[^\s\"']+)"
+            r"(?:-H|--header)[ \t]*(?:\\{0,7}[\"'])?(?i:(?:proxy-)?authorization):[ \t]*"
+            r"(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?+(?!\[REDACTED:)("
+            + _AUTH_PARAMS
+            + r"|(?:[^\s\"'\\]|\\(?!\\{0,6}[\"']))+)"
         ),
         group=1,
     ),
@@ -449,7 +481,7 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "basic_auth",
         "secret",
-        re.compile(r"(?i)\bauthorization[\"']?\s*[=:]\s*[\"']?basic\s+([A-Za-z0-9+/]{8,}={0,2})"),
+        re.compile(r"(?i)\bauthorization" + _HDR_SEP + r"basic\s+([A-Za-z0-9+/]{8,}={0,2})"),
         group=1,
     ),
     _Rule(
@@ -458,9 +490,12 @@ _RULES: tuple[_Rule, ...] = (
         # A known scheme marks what follows as the credential, however short it is:
         # "Authorization: Bearer abc.def" was left whole by the 12-character rule below.
         re.compile(
-            r"(?i)\b(?:proxy-)?authorization[\"']?\s*[=:]\s*[\"']?"
-            r"(?:bearer|token|apikey|api-key|key|dpop|digest|hmac|negotiate|ntlm|sso-key)\s+"
-            r"(?!\[REDACTED:)(" + _AUTH_PARAMS + r"|[A-Za-z0-9._~+/=:-]+)"
+            r"(?i)\b(?:proxy-)?authorization"
+            + _HDR_SEP
+            + r"(?:bearer|token|apikey|api-key|key|dpop|digest|hmac|negotiate|ntlm|sso-key)\s+"
+            + r"(?!\[REDACTED:)("
+            + _AUTH_PARAMS
+            + r"|[A-Za-z0-9._~+/=:-]+)"
         ),
         group=1,
     ),
@@ -469,8 +504,11 @@ _RULES: tuple[_Rule, ...] = (
         "secret",
         # Any other scheme ("Token", "ApiKey", custom) and a bare credential with no scheme.
         re.compile(
-            r"(?i)\bauthorization[\"']?\s*[=:]\s*[\"']?(?:[a-z][a-z0-9-]*\s+)?"
-            r"(?!\[REDACTED:)(" + _AUTH_PARAMS + r"|[A-Za-z0-9._~+/=:-]{12,})"
+            r"(?i)\bauthorization"
+            + _HDR_SEP
+            + r"(?:[a-z][a-z0-9-]*\s+)?(?!\[REDACTED:)("
+            + _AUTH_PARAMS
+            + r"|[A-Za-z0-9._~+/=:-]{12,})"
         ),
         group=1,
     ),
@@ -480,10 +518,20 @@ _RULES: tuple[_Rule, ...] = (
         # A Digest server's rspauth (curl -v "< Authentication-Info:") is derived from the
         # password like the request's response, so it allows the same offline guessing.
         re.compile(
-            r"(?i)\b(?:proxy-)?authentication-info[\"']?\s*[=:]\s*[\"']?"
-            r"(?!\[REDACTED:)(" + _AUTH_PARAMS + r")"
+            r"(?i)\b(?:proxy-)?authentication-info"
+            + _HDR_SEP
+            + r"(?!\[REDACTED:)("
+            + _AUTH_PARAMS
+            + r")"
         ),
         group=1,
+    ),
+    # A list of them: the first must look like a credential (a scheme and a value, a long
+    # token or auth-params), so a role list such as "authorization": ["read"] stays.
+    _list_rule(
+        "authorization_header",
+        r"(?i)\b(?:proxy-)?(?:authorization|authentication-info)" + _ESC_QUOTE + r"\s*[=:]\s*",
+        r"(?=[a-z][a-z0-9-]*[ \t]+[^\s\"'\\]|[A-Za-z0-9._~+/=:-]{12,}|" + _AUTH_PARAM + ")",
     ),
     _Rule("gateway_access_token", "secret", re.compile(r"agt_[A-Za-z0-9_-]{43}")),
     _Rule("github_token", "secret", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
@@ -549,10 +597,15 @@ _RULES: tuple[_Rule, ...] = (
         # Cookie: sid=...; csrftoken=... and Set-Cookie: sid=...: session cookies are bearer
         # credentials. Only name=value lists match, so prose such as "Cookie: oatmeal" stays.
         re.compile(
-            r"(?i)\b(?:set-)?cookie[\"']?[ \t]*:[ \t]*[\"']?(?!\[REDACTED:)"
-            r"([^\s=;,\"']{1,256}=[^\r\n\"']{0,4096})"
+            r"(?i)\b(?:set-)?cookie" + _ESC_QUOTE + r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?(?!\[REDACTED:)"
+            r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
         ),
         group=1,
+    ),
+    _list_rule(
+        "cookie_header",
+        r"(?i)\b(?:set-)?cookie" + _ESC_QUOTE + r"[ \t]*:[ \t]*",
+        r"(?=[^\s=;,\"'\\]{1,256}=)",
     ),
     _Rule(
         "us_ssn",

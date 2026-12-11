@@ -145,16 +145,19 @@ class _Rule:
     group: int = 0
 
 
+# The key starts a word or a camelCase part of one (adminPassword, DBPassword, apiToken), not
+# the middle of a word (bypass, compass). Case-sensitive, so the case change can be seen.
+_KEY_START = r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))"
 # PGPASSWORD / SSHPASS / MYSQL_PWD: the tool-specific prefix is part of the word, so the
 # lookbehind alone would skip them.
 _PW_KEY = (
-    r"(?i)(?<![a-z])(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd|pass|pw)"
+    _KEY_START + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd|pass|pw))"
     r"[\"']?\s*[=:]\s*"
 )
 # api_key=..., client_secret: ..., "access_token": "...", AccountKey=... (Azure). The key must
 # sit right before the separator, so max_tokens: 1024 or secretary=x do not match.
 _CREDENTIAL_FIELD = (
-    r"(?i)(?<![a-z])(?:api[_-]?key|client[_-]?secret|secret|(?:access|auth|refresh)?[_-]?token"
+    _KEY_START + r"(?i:api[_-]?key|client[_-]?secret|secret|(?:access|auth|refresh)?[_-]?token"
     r"|account[_-]?key|shared[_-]?access[_-]?key|sig"  # sig=: Azure SAS
     # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key ...
     r"|(?:private|secret|signing|encryption|master|(?:secret[_-]?)?access)[_-]?key"
@@ -224,8 +227,12 @@ _RULES: tuple[_Rule, ...] = (
         # keep the rest for context. The scheme is bounded: unbounded, "a.a.a.a..." retries
         # from every "." (quadratic). Skipping our own placeholder keeps redaction idempotent,
         # so OutputGuard's recheck does not mistake a redacted value for a leftover secret.
+        # URL parsers end the userinfo at the last "@" before the path (P@ssw0rd@db), so the
+        # password runs on through later "@"s, but not past a quote that ends the URL.
         re.compile(
-            r"\b[a-z][a-z0-9+.-]{0,31}://[^\s:/@]*:(?!\[REDACTED:)([^\s/@]+)@", re.IGNORECASE
+            r"\b[a-z][a-z0-9+.-]{0,31}://[^\s:/@]*:(?!\[REDACTED:)"
+            r"([^\s/@]+(?:@[^\s/?#@\"'<>`]+)*)@",
+            re.IGNORECASE,
         ),
         group=1,
     ),

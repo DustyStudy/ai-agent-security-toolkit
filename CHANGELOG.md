@@ -14,6 +14,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `SafeCommandRunner` on Windows: with argument rules set, arguments containing CR, LF, `(`, `)` or `]` are refused too.
 - DLP tool-argument scan: a value under a credential key (`password`, `secret`, `auth`, a credential header name, or a `[name, value]` pair in a list of pairs) is now scanned with its key name, so with the default `credentials` `tool_args: block` a tool call carrying e.g. `{"password": "..."}` or `{"headers": {"Authorization": "Basic ..."}}` is denied by ToolGuard.
 - LiteLLM plugin: a streamed Responses answer with more than one terminal event (`response.completed`, `response.incomplete`, `response.failed`), or with events after it, is now blocked (`stream_blocked`).
+- Sandbox path checks (`ToolGuard` path rules, Claude Code hook, `open_within_roots`, `SafeCommandRunner` cwd): a path that reaches a root only through a symlink outside the roots is now refused; a path is first compared with each root lexically, before it is resolved.
 
 ### Security
 - Gateway: `saml.require_mfa` now applies when an access token is used, as `oidc.require_mfa` already did. Before, an `agt_` token minted without an MFA sign-in (before the rule was turned on, or by `POST /tokens` from a trusted-header or non-MFA OIDC sign-in) was accepted; now it gets 403 `mfa_required` and `gateway_mfa_required`. With `saml.require_mfa` on and `oidc.require_mfa` off, `POST /tokens` is refused with the same 403, because that sign-in was not checked for MFA.
@@ -93,6 +94,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway: concurrent `agentsec token offboard` runs could drop an offboarding event, because the inbox read and delete were not one transaction. The inbox is now read and cleared under a write lock.
 - LiteLLM plugin: the `name` on a streamed Responses `function_call_arguments.done` event was never compared with the final call or authorized. An argument event whose name differs from the final call, or is not a string, now blocks the stream.
 - Sandbox URL checks (`block_private`): IPv6 site-local addresses (`fec0::/10`) passed, both as literals and as DNS answers.
+- LiteLLM plugin: a streamed Responses delta event carrying a decoy `item` object hid its `item_id` from the item/index check, so deltas were joined under one item while the OpenAI SDK applied them to another (a split secret, exfil text or tool-argument splice). An event whose `item` names a different item than its `item_id` now blocks the stream.
+- Model-link exfil checks: a `data:` URL stylesheet (`<link rel=stylesheet href="data:text/css,...">`) hid a zero-click `@import` or `url()` fetch from `ExfilLinkValidator` and `OutputGuard.default()`. The sheet is now decoded and checked, also as Shift_JIS, GB18030 and Big5, whose trail bytes can swallow a backslash.
+- Sandbox path checks: a model-chosen absolute path was resolved (`realpath`/`lstat`) before the roots check, so an autofs path such as `/net/<host>/x` sent DNS and NFS traffic even for a denied call. A path lexically outside every root is now refused before it is resolved.
 
 ## [0.19.0] - 2026-12-10
 

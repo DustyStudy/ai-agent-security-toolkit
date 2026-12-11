@@ -2906,7 +2906,8 @@ def _added(item_id: str, index: int, kind: str) -> dict[str, Any]:
     return {"type": f"response.output_item.{kind}", "output_index": index, "item": item}
 
 
-@pytest.mark.parametrize("third", [("m9", 0), ("m1", 7)])
+# The last case names m2 by item_id but carries a decoy item naming m1, the item at index 0.
+@pytest.mark.parametrize("third", [("m9", 0), ("m1", 7), ("m2", 0, {"id": "m1"})])
 def test_responses_delta_must_match_the_item_at_its_output_index(setup, third):
     key = fake_aws_key()
     checker = setup()
@@ -2915,7 +2916,9 @@ def test_responses_delta_must_match_the_item_at_its_output_index(setup, third):
     deltas = [
         _resp_delta(delta=key[:4]),
         _resp_delta(item_id="m2", output_index=1, delta="--"),
-        _resp_delta(item_id=third[0], output_index=third[1], delta=key[4:]),
+        _resp_delta(item_id=third[0], output_index=third[1], delta=key[4:], item=third[2])
+        if len(third) > 2
+        else _resp_delta(item_id=third[0], output_index=third[1], delta=key[4:]),
     ]
     events[1:1] = [_added("m1", 0, "added"), _added("m2", 1, "added"), *deltas]
     _blocked("stream_blocked", checker.check_stream, events, data, WHO)

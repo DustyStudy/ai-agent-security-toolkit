@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -519,3 +520,21 @@ def test_an_image_with_no_valid_destination_is_held_as_a_reference_image(definit
     # The final check reads it as cmark does: an image fetching the definition's URL.
     found = OutputGuard([ExfilLinkValidator(["ok.com"])]).process(text).violations
     assert [v.message for v in found] == ["external image URL (evil.com)"]
+
+
+def test_a_long_space_run_in_a_link_does_not_backtrack():
+    # Ambiguous whitespace made a failed link match polynomial in the space run, paid again on
+    # every streamed chunk while holding the GIL (a gateway-wide stall).
+    start = time.perf_counter()
+    text = "[a](" + " " * 2000 + "x y)"
+    assert unclosed(text, False) == len(text)
+    held = Holdback(OutputGuard.default(), 256)
+    text = "Sure. [a](" + " " * 1500 + "x y) more words here"
+    for i in range(0, len(text), 4):
+        held.feed(text[i : i + 4])
+    assert time.perf_counter() - start < 2.0
+
+
+@pytest.mark.parametrize("dest", ['( x "t" )', '(\n x\n "t"\n)', "(x)", "( )", "(\r\n<x y>\r\n)"])
+def test_links_with_whitespace_around_the_destination_still_close(dest):
+    assert unclosed(f"![a]{dest} after", False) == len(f"![a]{dest} after")

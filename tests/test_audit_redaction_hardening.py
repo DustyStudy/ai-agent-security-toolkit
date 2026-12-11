@@ -206,3 +206,81 @@ def test_toolguard_numeric_card_is_not_logged_or_forwarded():
     assert not decision.allowed
     assert "4012888888881881" not in json.dumps(mem.records)
     assert "4012888888881881" not in buf.getvalue()
+
+
+class _Opaque:
+    """An object the logger knows nothing about, so it is logged as its repr."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __repr__(self) -> str:
+        return f"_Opaque(text={self.text!r})"
+
+
+SECRETS = (
+    "# prod\npassword=Sup3rS3cretXyz!\ntoken: abcdEFGH12345678\tapi_key="
+    + "sk_"
+    + "abcdef1234567890"
+)
+
+
+def test_mcp_tool_result_model_is_redacted_as_text():
+    # repr() of a CallToolResult escapes newlines as "\n" text; the key after it then has
+    # no word boundary and the assignment rules missed it.
+    from mcp.types import CallToolResult, TextContent
+
+    sink = MemorySink()
+    AuditLogger(sink).log(
+        "tool_result",
+        result=CallToolResult(
+            content=[TextContent(type="text", text=SECRETS)],
+            structuredContent={"password": "Sup3rS3cretXyz!"},
+        ),
+    )
+    logged = json.dumps(sink.records)
+    for secret in ("Sup3rS3cretXyz", "abcdEFGH12345678", "sk_abcdef1234567890"):
+        assert secret not in logged
+
+
+@pytest.mark.parametrize("sep", ["\n", "\t", "\r", "\x0b", "\u2028"])
+def test_repr_fallback_redacts_after_escaped_whitespace(sep):
+    sink = MemorySink()
+    AuditLogger(sink).log("tool_result", result=_Opaque(f"x{sep}password=Sup3rS3cretXyz!"))
+    assert "Sup3rS3cretXyz" not in json.dumps(sink.records)
+
+
+def test_mcp_json_text_result_is_redacted():
+    # The MCP SDK sends a tool's dict result as to_json(indent=2) text, where a newline
+    # inside a value is the two characters "\n".
+    import pydantic_core
+    from mcp.types import CallToolResult, TextContent
+
+    payload = {"content": SECRETS}
+    text = pydantic_core.to_json(payload, indent=2).decode()
+    sink = MemorySink()
+    logger = AuditLogger(sink)
+    logger.log("tool_result", result=CallToolResult(content=[TextContent(type="text", text=text)]))
+    logger.log("tool_result", result=text)
+    logged = json.dumps(sink.records)
+    for secret in ("Sup3rS3cretXyz", "abcdEFGH12345678", "sk_abcdef1234567890"):
+        assert secret not in logged
+
+
+def test_json_text_without_secrets_is_logged_unchanged():
+    sink = MemorySink()
+    text = '{"path": "C:\\\\new\\\\tmp", "note": "a\\nb"}'
+    AuditLogger(sink, log_content=True).log("tool_result", result=text)
+    assert sink.records[-1]["data"]["result"] == text
+
+
+def test_repr_with_invalid_unicode_escape_does_not_raise():
+    class _Raw:
+        def __repr__(self) -> str:
+            return "<x \\U00110000 password=Sup3rS3cretXyz!>"
+
+    sink = MemorySink()
+    AuditLogger(sink).log("tool_result", result=_Raw())
+    logged = json.dumps(sink.records)
+    assert "\\\\U00110000" in logged
+    assert "Sup3rS3cretXyz" not in logged

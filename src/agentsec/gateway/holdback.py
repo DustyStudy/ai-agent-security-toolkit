@@ -87,7 +87,9 @@ def _held(text: str, openers: list[int], cut: int) -> int:
 
 
 _BRACKET = re.compile(r"!?\[|\]")
-_WS = r"[ \t]*(?:\r\n|\r|\n)?[ \t]*"  # cmark: spaces and tabs, with at most one line end
+# cmark: spaces and tabs, with at most one line end. Possessive, so a failed match cannot
+# retry each split of a long space run (polynomial backtracking, on every streamed chunk).
+_WS = r"[ \t]*+(?:(?:\r\n|\r|\n)[ \t]*+)?+"
 # A pointy destination ("<...>", escapes skipped), unclosed if group 1 did not match.
 _POINTY = re.compile(rf"\({_WS}<(?:\\.|[^\\>])*(>)?", re.DOTALL)
 # "(destination title)" as cmark accepts it for an inline link. A title over a line end is

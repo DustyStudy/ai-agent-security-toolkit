@@ -3552,6 +3552,84 @@ def test_hosted_tool_result_in_the_same_answer_taints_it(setup, answer):
     assert checker.check_answer(plain, data, WHO) == []
 
 
+_PLAIN_SEND = {"content": None, "tool_calls": [_tc("send_email", '{"to": "a@corp.example"}')]}
+
+
+@pytest.mark.parametrize(
+    ("extra", "policy"),
+    [
+        ({"web_search_options": {}}, ""),
+        ({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}, "web_search_20250305"),
+        ({"tools": [{"type": "web_fetch_20250910"}]}, "web_fetch_20250910"),
+        ({"tools": [{"type": "web_search_preview"}]}, "web_search_preview"),
+        ({"tools": [{"type": "file_search", "vector_store_ids": ["v"]}]}, "file_search"),
+        ({"tools": [{"type": "mcp", "server_url": "https://mcp.example/x"}]}, "mcp"),
+        ({"mcp_servers": [{"type": "url", "url": "https://mcp.example/x"}]}, "mcp_servers"),
+        # Not on a list of known retrieval tools: any provider tool not known to be benign.
+        ({"tools": [{"type": "browser_search"}]}, "browser_search"),
+        ({"tools": [{"type": "x_search"}]}, "x_search"),
+        ({"tools": [{"type": "collections_search"}]}, "collections_search"),
+        ({"tools": [{"type": "document_library"}]}, "document_library"),
+        ({"tools": [{"type": "shell"}]}, "shell"),
+    ],
+)
+def test_request_with_a_retrieval_tool_taints_its_answer(setup, extra, policy):
+    # Gemini grounding (googleSearch from web_search_options) may leave no trace in the answer
+    # view (LiteLLM keeps it in _hidden_params): the request itself marks the answer untrusted.
+    checker = setup(POLICY + (f"  {policy}: {{}}\n" if policy else ""))
+    tools = [_tool("send_email"), *extra.pop("tools", [])]
+    data = _request(checker, _chat("find the vpn notice", tools=tools, **extra))
+    _blocked("tool_call_withheld", checker.check_answer, _answer(**_PLAIN_SEND), data, WHO)
+
+
+@pytest.mark.parametrize(
+    ("tool", "policy"),
+    [
+        ({"type": "code_interpreter", "container": {"type": "auto"}}, "code_interpreter"),
+        ({"type": "code_execution_20250825"}, "code_execution_20250825"),
+        ({"type": "image_generation"}, "image_generation"),
+    ],
+)
+def test_request_without_a_retrieval_tool_stays_trusted(setup, tool, policy):
+    checker = setup(POLICY + f"  {policy}: {{}}\n")
+    data = _request(checker, _chat("find the vpn notice", tools=[_tool("send_email"), tool]))
+    assert checker.check_answer(_answer(**_PLAIN_SEND), data, WHO) == []
+
+
+@pytest.mark.parametrize(
+    "tool", [{"systemTool": {"name": "nova_grounding"}}, {"systemTool": {"name": "x", "y": 1}}]
+)
+def test_bedrock_system_tool_taints_whatever_its_shape(tool):
+    from agentsec.integrations.litellm_policy import _taint
+
+    for key in ("toolConfig", "tool_config"):
+        assert any(s.startswith("hosted:") for s in _taint({key: {"tools": [tool]}}))
+    assert _taint({"toolConfig": {"tools": [{"toolSpec": {"name": "f"}}]}}) == []
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "vertex_ai_grounding_metadata",
+        "vertex_ai_url_context_metadata",
+        "citations",
+        "search_results",
+    ],
+)
+def test_retrieval_metadata_in_the_answer_taints_it(setup, key):
+    checker = setup()
+    data = _request(checker, _chat("find the vpn notice", tools=[_tool("send_email")]))
+    evidence = [{"groundingChunks": [{"web": {"uri": "https://x.example", "title": _INJ}}]}]
+    answer = {**_answer(**_PLAIN_SEND), key: evidence}
+    _blocked("tool_call_withheld", checker.check_answer, answer, data, WHO)
+    # Only in LiteLLM's hidden params (not in the response's model_dump): the same.
+    plain = _answer(**_PLAIN_SEND)
+    _blocked(
+        "tool_call_withheld", checker.check_answer, plain, data, WHO, hidden_params={key: evidence}
+    )
+    assert checker.check_answer(plain, data, WHO, hidden_params={key: []}) == []
+
+
 def _anth_frames(delta: dict[str, Any], start_usage: Any = None, **event: Any) -> list[bytes]:
     msg: dict[str, Any] = {"id": "m", "type": "message", "role": "assistant", "content": []}
     if start_usage is not None:

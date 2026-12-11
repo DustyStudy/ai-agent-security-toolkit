@@ -176,7 +176,8 @@ def test_many_handlers_in_one_tag_sanitize_in_linear_time():
     tag = "<img " + " ".join(f"on{chr(97 + i % 26)}x=" for i in range(40_000)) + ">"
     start = time.process_time()
     out = OutputGuard.default().process(tag)
-    assert time.process_time() - start < 1.0
+    # linear runs take ~1s on a slow CI runner; a quadratic read of 40k handlers takes minutes
+    assert time.process_time() - start < 5.0
     assert not out.allowed
 
 

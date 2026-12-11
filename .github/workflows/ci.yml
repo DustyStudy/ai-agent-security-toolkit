@@ -56,7 +56,17 @@ jobs:
       - name: Mypy
         run: mypy src
 
+      # Ubuntu 24.04's AppArmor blocks unprivileged user namespaces, which would skip the
+      # network="none" isolation tests. The runner VM is ephemeral.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
       - name: Pytest
+        env:
+          AGENTSEC_REQUIRE_NETNS: "1"  # fail, not skip, the isolation tests if setup is missing
         run: >
           pytest -v --cov=agentsec --cov-report=term-missing --cov-fail-under=90
           --junitxml=reports/junit.xml --cov-report=xml:reports/coverage.xml

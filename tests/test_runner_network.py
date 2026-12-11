@@ -29,8 +29,10 @@ except OSError as e:
 """
 
 isolation = runner_mod._no_network_prefix()
+# CI sets AGENTSEC_REQUIRE_NETNS so a runner that lost namespace support fails instead of skipping.
 needs_isolation = pytest.mark.skipif(
-    isolation is None, reason="no unprivileged network namespaces on this host"
+    isolation is None and not os.environ.get("AGENTSEC_REQUIRE_NETNS"),
+    reason="no unprivileged network namespaces on this host",
 )
 
 
@@ -69,34 +71,94 @@ print("umount ok" if libc.umount2(b"/run", 2) == 0 else "umount refused")
 """
 
 
-@needs_isolation
-def test_no_network_hides_host_unix_sockets_under_run(tmp_path):
-    # A network namespace does not scope pathname Unix sockets. systemd-resolved's varlink
-    # socket and nscd live under /run, so nss-resolve or nscd would resolve
-    # <data>.attacker.example in the host namespace and leak data over DNS.
+@pytest.fixture
+def run_socket():
+    """A listening Unix socket in a writable directory under /run or /var/run."""
     import socket
     import tempfile
 
-    run_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    if not run_dir.startswith("/run/") or not os.access(run_dir, os.W_OK):
-        pytest.skip("no writable directory under /run")
-    sock_dir = tempfile.mkdtemp(dir=run_dir)
+    # /run/lock is world-writable on Debian and Ubuntu; WSL has no /run/user/<uid>.
+    candidates = [
+        os.environ.get("XDG_RUNTIME_DIR", ""),
+        f"/run/user/{os.getuid()}",
+        "/run/lock",
+        "/var/run/lock",
+        "/var/run",
+    ]
+    run_dir = next(
+        (
+            d
+            for d in candidates
+            if os.path.realpath(d).startswith(("/run/", "/var/run/"))
+            and os.access(d, os.W_OK | os.X_OK)
+        ),
+        None,
+    )
+    if run_dir is None:
+        pytest.skip("no writable directory under /run or /var/run")
+    sock_dir = os.path.realpath(tempfile.mkdtemp(dir=run_dir))
     path = os.path.join(sock_dir, "s")
     listener = socket.socket(socket.AF_UNIX)
     try:
         listener.bind(path)
         listener.listen()
-        script = tmp_path / "unix.py"
-        script.write_text(_UNIX_PROBE)
-        out = _runner(tmp_path, network="none").run("py", [str(script), path, str(os.getpid())])
-        assert out.returncode == 0, out.stderr
-        assert "unix refused" in out.stdout
-        assert "host proc hidden" in out.stdout
-        assert "umount refused" in out.stdout  # the command cannot peel the mask off
+        yield sock_dir, path
     finally:
         listener.close()
         os.unlink(path)
         os.rmdir(sock_dir)
+
+
+@needs_isolation
+def test_no_network_hides_host_unix_sockets_under_run(tmp_path, run_socket):
+    # A network namespace does not scope pathname Unix sockets. systemd-resolved's varlink
+    # socket and nscd live under /run, so nss-resolve or nscd would resolve
+    # <data>.attacker.example in the host namespace and leak data over DNS.
+    _, path = run_socket
+    script = tmp_path / "unix.py"
+    script.write_text(_UNIX_PROBE)
+    out = _runner(tmp_path, network="none").run("py", [str(script), path, str(os.getpid())])
+    assert out.returncode == 0, out.stderr
+    assert "unix refused" in out.stdout
+    assert "host proc hidden" in out.stdout
+    assert "umount refused" in out.stdout  # the command cannot peel the mask off
+
+
+@needs_isolation
+def test_no_network_refuses_a_workdir_under_run(tmp_path, run_socket):
+    # The cwd Popen sets is a handle on the host's /run, so "s" relative to it would reach the
+    # host socket under the mask. The prefix re-enters the workdir by path and fails instead.
+    sock_dir, _ = run_socket
+    script = tmp_path / "unix.py"
+    script.write_text(_UNIX_PROBE)
+    r = SafeCommandRunner(
+        {"py": ExecRule(executable=sys.executable)},
+        cwd_roots=[sock_dir],
+        timeout=10,
+        network="none",
+    )
+    out = r.run("py", [str(script), "s", str(os.getpid())])
+    assert out.returncode == 125, (out.stdout, out.stderr)
+    assert "unix ok" not in out.stdout
+
+
+@needs_isolation
+def test_no_network_timeout_kills_a_command_that_left_its_session(tmp_path):
+    # PID 1 of the namespace is not a group leader, so it can setsid() out of the group the
+    # timeout kills; --kill-child takes it (and the namespace) down with unshare.
+    import time
+
+    marker = tmp_path / "survived"
+    script = tmp_path / "s.py"
+    script.write_text(
+        "import os, sys, time\nos.setsid()\ntime.sleep(2)\nopen(sys.argv[1], 'w').close()\n"
+    )
+    r = _runner(tmp_path, network="none")
+    r.timeout = 0.5
+    out = r.run("py", [str(script), str(marker)])
+    assert out.timed_out
+    time.sleep(3)
+    assert not marker.exists()
 
 
 @needs_isolation

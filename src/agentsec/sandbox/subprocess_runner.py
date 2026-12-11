@@ -135,6 +135,13 @@ def _no_network_prefix() -> list[str] | None:
     nested user namespace, where those mounts are locked and cannot be unmounted. Sockets
     elsewhere (``/tmp``, the home directory, ``cwd_roots``) stay reachable. Probed once with
     ``true``.
+
+    The first argument after the prefix is the working directory. The script changes into it
+    by absolute path after mounting: the directory Popen set still points into the host mount,
+    so a workdir under ``/run`` would reach every host socket there by relative path. It fails
+    (exit 125) instead. ``--kill-child`` makes the namespace's PID 1 die with ``unshare``, so
+    killing the process group on timeout takes the whole namespace down even if the command
+    called ``setsid()``.
     """
     if not sys.platform.startswith("linux"):
         return None
@@ -146,16 +153,17 @@ def _no_network_prefix() -> list[str] | None:
     script = (
         'for d in /run /var/run; do [ -d "$d" ] && [ ! -L "$d" ] || continue; '
         f'{shlex.quote(mount)} -t tmpfs -o nosuid,nodev,mode=755 agentsec "$d" || exit 125; '
-        f'done; exec {shlex.quote(unshare)} --user --mount --map-current-user -- "$@"'
+        'done; cd "$1" || exit 125; shift; '
+        f'exec {shlex.quote(unshare)} --user --mount --map-current-user -- "$@"'
     )
     # Mounting needs uid 0 in the outer namespace; the nested one locks the mounts.
     prefix = [
-        unshare, "--net", "--mount", "--pid", "--fork", "--mount-proc", "--map-root-user",
-        "--", sh, "-c", script, "sh",
+        unshare, "--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc",
+        "--map-root-user", "--", sh, "-c", script, "sh",
     ]  # fmt: skip
     try:
         ok = subprocess.run(  # noqa: S603 - fixed argv, no shell
-            [*prefix, probe], env={}, stdin=subprocess.DEVNULL, capture_output=True,
+            [*prefix, "/", probe], env={}, stdin=subprocess.DEVNULL, capture_output=True,
             timeout=5, check=False,
         ).returncode == 0  # fmt: skip
     except (OSError, subprocess.SubprocessError):
@@ -486,7 +494,8 @@ class SafeCommandRunner:
             raise CommandDenied("working directory escapes allowed roots")
 
         argv = [exe, *args]
-        out, err, code, timed_out, overflow = self._run_bounded([*self._prefix, *argv], workdir)
+        isolate = [*self._prefix, workdir] if self._prefix else []  # the prefix cds to workdir
+        out, err, code, timed_out, overflow = self._run_bounded([*isolate, *argv], workdir)
 
         limit = self.max_output_bytes
         truncated = overflow or len(out) > limit or len(err) > limit

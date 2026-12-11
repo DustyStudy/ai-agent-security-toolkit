@@ -460,6 +460,13 @@ def _scan_file(
         scan.findings.append(ConfigFinding(rel, "unparsed", f"not valid: {type(exc).__name__}"))
 
 
+def _reads_through(context: tuple[str, ...], parts: tuple[str, ...]) -> bool:
+    """Would an agent read settings through this directory: an agent directory, one under it,
+    ``.vscode``, ``.github/hooks`` or ``.github`` (whose ``hooks`` it reads)."""
+    path = (*context, *parts)
+    return any(_classify((*path, *probe)) for probe in (("settings.json",), ("hooks", "x.json")))
+
+
 def _item_path(path: Path, root: Path) -> str:
     # "#" starts the entry key in an id, so it is escaped in a path: a file named
     # "settings.json#hooks.X" would otherwise take over the id, and the pin, of that entry.
@@ -471,9 +478,9 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
 
     Item ids use paths relative to ``root`` with forward slashes, so a pin file made on one
     machine checks out on another. Only ``.git`` is skipped: an ``AGENTS.md`` inside
-    ``node_modules`` steers an agent that works there. Each symlinked directory is listed as
-    an item, fingerprinted by its target. One that is, or is under, an agent directory is also
-    followed, because the agent reads through it; any other is not.
+    ``node_modules`` steers an agent that works there. Each symlinked directory, and each
+    dangling link, is listed as an item, fingerprinted by its target. One an agent reads
+    settings through (see :func:`_reads_through`) is also followed; any other is not.
     """
     scanner = scanner or InjectionScanner()
     root = Path(root)
@@ -508,15 +515,25 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
                 # target is scanned under the link's name. Each target is followed once, or a
                 # link to its own parent would never end.
                 real = os.path.realpath(link)
-                in_agent_dir = _classify((*context, *link.relative_to(root).parts, "x"))
-                if in_agent_dir and real not in followed:
+                if _reads_through(context, link.relative_to(root).parts) and real not in followed:
                     followed.add(real)
                     pending.append(link)
             for name in sorted(names):
                 path = Path(directory, name)
-                kind = _classify((*context, *path.relative_to(root).parts))
+                parts = path.relative_to(root).parts
+                rel = _item_path(path, root)
+                kind = _classify((*context, *parts))
+                if (path.is_symlink() or _isjunction(path)) and not path.exists():
+                    # On POSIX os.walk lists a dangling link to a directory as a name. Its
+                    # target may appear later (a package installed after the scan), so it is
+                    # listed like a symlinked directory, and flagged if an agent would read
+                    # settings through it. A dangling file link fails in _scan_file instead.
+                    target = os.readlink(path)
+                    scan._add(ConfigItem(rel, "symlink", _sha256(target.encode()), show(target)))
+                    if not kind and _reads_through(context, parts):
+                        scan.findings.append(ConfigFinding(rel, "unparsed", "link target missing"))
                 if kind:
-                    _scan_file(scan, path, _item_path(path, root), kind, scanner)
+                    _scan_file(scan, path, rel, kind, scanner)
     return scan
 
 

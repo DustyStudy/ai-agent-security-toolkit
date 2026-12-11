@@ -12,11 +12,12 @@ import html
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import jsonschema
 
@@ -533,8 +534,10 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
                 end = t.end()
                 # ![alt] and ![alt][] use the alt text as the label. A label has no brackets
                 # and at most 999 characters, which also keeps nested alts from costing N^2.
+                # So does ![alt](...) when cmark finds no valid destination in the "(...)"
+                # ("![r](not a link)"): the label is added after any "(", which fails closed.
                 if (
-                    not _md_target(text, end, dests, refs)
+                    (not _md_target(text, end, dests, refs) or text.startswith("(", end))
                     and t.start() - start <= 999
                     and _MD_LABEL.fullmatch(text, start - 1, end)
                 ):
@@ -652,6 +655,62 @@ class ExfilLinkValidator:
         return text
 
 
+# Code points UTS-46 maps to nothing: soft hyphen, zero-width space, word joiner, BOM, the
+# combining grapheme joiner and variation selectors. "a\u00adb.example" is a.b... to a browser.
+_UTS46_IGNORED = frozenset(
+    [0xAD, 0x34F, *range(0x180B, 0x180E), 0x180F, 0x200B, 0x2060, 0x2064, *range(0xFE00, 0xFE10)]
+    + [0xFEFF, *range(0x1BCA0, 0x1BCA4), *range(0xE0100, 0xE01F0)]
+)  # code point sets, not a regex class: CodeQL misreads non-BMP ranges in a class
+# Every Default_Ignorable_Code_Point. Those not dropped above (the Hangul fillers, U+17B4/5) are
+# ignored only by newer UTS-46 tables, so such a host is refused rather than guessed at.
+_DEFAULT_IGNORABLE = frozenset(
+    [0xAD, 0x34F, 0x61C, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810)]
+    + [*range(0x200B, 0x2010), *range(0x202A, 0x202F), *range(0x2060, 0x2070), 0x3164]
+    + [*range(0xFE00, 0xFE10), 0xFEFF, 0xFFA0, *range(0xFFF0, 0xFFF9), *range(0x1BCA0, 0x1BCA4)]
+    + [*range(0x1D173, 0x1D17B), *range(0xE0000, 0xE1000)]
+)
+
+_UTS46_DEVIATIONS = {"\u00df": "\u00df", "\u03c2": "\u03c2", "\u1e9e": "\u00df"}
+
+
+def _browser_host(raw: str) -> str | None:
+    """A urlsplit hostname as a WHATWG browser connects to it, or None if it cannot be read.
+
+    Browsers percent-decode the host and apply UTS-46 (non-transitional) mapping, so
+    "a%2Db.example", "\uff41-b.example" and "a-b\u3002example" all reach a-b.example. The
+    mapping here is NFKC plus case folding with ignored code points dropped, keeping "\u00df"
+    and "\u03c2" as browsers do. Other format characters (joiners, bidi controls), other
+    default-ignorable code points and code points Python's Unicode tables do not know are
+    refused: a newer browser may map them to ASCII ("\U0001ccd6" is "a" in Unicode 16).
+    """
+    from agentsec.sandbox.validators import _ascii_host
+
+    try:
+        host = "".join(c for c in unquote(raw, errors="strict") if ord(c) not in _UTS46_IGNORED)
+    except UnicodeDecodeError:
+        return None
+    if not host.isascii():
+        if any(ord(c) in _DEFAULT_IGNORABLE for c in host) or any(
+            ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cn", "Co", "Cs"}
+            for ch in host
+        ):
+            return None
+        # UTS-46 case-folds (Cherokee, sigma) but keeps the deviations sharp s and final sigma when
+        # typed as such; capital sharp s maps to sharp s. Per-character NFKC, then the whole host.
+        host = "".join(
+            _UTS46_DEVIATIONS.get(ch) or unicodedata.normalize("NFKC", ch).casefold() for ch in host
+        )
+        host = unicodedata.normalize("NFKC", host).replace("\u3002", ".")
+        try:
+            host = ".".join(
+                label if label.isascii() else "xn--" + label.encode("punycode").decode()
+                for label in host.split(".")
+            )
+        except UnicodeError:
+            return None
+    return _ascii_host(host)
+
+
 class BlocklistLinkValidator(ExfilLinkValidator):
     """Redacts links and images whose host is on an egress blocklist (docs/design/EGRESS_BLOCKLIST.md).
 
@@ -671,13 +730,19 @@ class BlocklistLinkValidator(ExfilLinkValidator):
         self._on_hit = on_hit
         self._reported: set[str] = set()  # holdback rescans the same text; audit each host once
 
-    def _hits(self, url: str) -> list[Any]:
-        from agentsec.sandbox.validators import _ascii_host, _parse_ip_literal
+    def _hits(self, url: str) -> list[Any] | None:
+        """Blocklist hits for the URL's host, or None for an http(s) URL whose host is unreadable."""
+        from agentsec.sandbox.validators import _parse_ip_literal
 
         is_http, raw = self._fetch_host(url)
-        host = _ascii_host(raw) if is_http and raw else None
-        if host is None or self.blocklist.excepted(host):
-            return []  # unreadable hosts are ExfilLinkValidator's to refuse
+        if not is_http:
+            return []
+        # Fail closed: ExfilLinkValidator passes such a host under a wildcard or links_action=warn.
+        host = _browser_host(raw) if raw else None
+        if host is None:
+            return None
+        if self.blocklist.excepted(host):
+            return []
         hits = self.blocklist.match_domain(host)
         literal = _parse_ip_literal(host)
         if not hits and literal is not None:
@@ -693,12 +758,17 @@ class BlocklistLinkValidator(ExfilLinkValidator):
         return hits
 
     def _is_external(self, url: str) -> bool:
-        return bool(self._hits(url))
+        hits = self._hits(url)
+        return hits is None or bool(hits)
 
     def check(self, text: str) -> list[Violation]:
         images, links = self._external_urls(text)
         return [
-            Violation(self.name, f"blocklisted URL ({self._fetch_host(u)[1]})", self.action)
+            Violation(
+                self.name,
+                f"blocklisted URL ({self._fetch_host(u)[1] or 'unparseable host'})",
+                self.action,
+            )
             for u in images + links
         ]
 

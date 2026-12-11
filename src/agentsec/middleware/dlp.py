@@ -87,6 +87,7 @@ MAX_ALLOW_DAYS = 180
 EXPIRY_WARN_DAYS = 14  # warn this far ahead of an allowlist entry's expiry
 MAX_UNIT_CHARS = 1_000_000  # all strings in one tool call
 MAX_UNIT_STRINGS = 10_000
+MAX_ARG_DEPTH = 64  # nesting in one tool call; deeper fails closed
 MAX_MATCH_RECORDS = 50  # per unit; the rest are counted, not described
 MAX_PATTERN_CHARS = 512  # custom detector pattern
 REDOS_PROBE_CHARS = 64 * 1024
@@ -311,16 +312,19 @@ class DlpPolicy:
         """Every string (keys included) in a tool call's arguments. Never rewrites them."""
         matches: list[DlpMatch] = []
         total = count = 0
-        for path, text in _strings(arguments, "arguments", self.detectors):
-            total += len(text)
-            count += 1
-            if (
-                total > MAX_UNIT_CHARS
-                or count > MAX_UNIT_STRINGS
-                or len(text) > DEFAULT_MAX_SCAN_CHARS
-            ):
-                return self._too_big("tool_args", "", tool, total)
-            matches += self._matches(text, "tool_args", tool, path)
+        try:
+            for path, text in _strings(arguments, "arguments", self.detectors):
+                total += len(text)
+                count += 1
+                if (
+                    total > MAX_UNIT_CHARS
+                    or count > MAX_UNIT_STRINGS
+                    or len(text) > DEFAULT_MAX_SCAN_CHARS
+                ):
+                    return self._too_big("tool_args", "", tool, total)
+                matches += self._matches(text, "tool_args", tool, path)
+        except _TooDeep:
+            return self._too_big("tool_args", "", tool, total)
         return DlpResult("", _strictest(matches), *_cap(matches))
 
     # ------------------------------------------------------------------ internals
@@ -540,13 +544,18 @@ def _builtin(value: str, kind: str) -> bool:
     return value in _BUILTIN_VALUES
 
 
+class _TooDeep(Exception):
+    """Arguments nested past ``MAX_ARG_DEPTH``: not scanned, so the call fails closed."""
+
+
 def _strings(
     value: Any, path: str, extra: tuple[_Rule, ...] = (), depth: int = 0
 ) -> Iterator[tuple[str, str]]:
-    """(path, string) for every string and key, depth-first. Deep nesting is scanned as text."""
-    if depth > 64:
-        yield path, repr(value)
-    elif isinstance(value, str):
+    """(path, string) for every string and key, depth-first. Raises ``_TooDeep`` past
+    ``MAX_ARG_DEPTH``: a repr() of the subtree escapes "\\n" to text that hides a token."""
+    if depth > MAX_ARG_DEPTH:
+        raise _TooDeep
+    if isinstance(value, str):
         yield path, value
     elif isinstance(value, int | float) and not isinstance(value, bool):
         yield path, json.dumps(value)  # a JSON number, as its decimal text (as LiteLLM's path)

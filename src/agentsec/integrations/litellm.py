@@ -110,21 +110,6 @@ def _who(user_api_key_dict: Any) -> dict[str, Any]:
     return identity(**{n: get(n) for n in names})
 
 
-def _stamped(data: Any) -> dict[str, Any]:
-    """Identity from the key fields the proxy stamps into the request metadata (overwriting any
-    client value), for records written before the hooks get the key object."""
-    meta: dict[str, Any] = {}
-    for key in ("metadata", "litellm_metadata"):
-        if isinstance(data.get(key), dict):
-            meta = {**data[key], **meta}
-    return identity(
-        user_id=meta.get("user_api_key_user_id"),
-        team_id=meta.get("user_api_key_team_id"),
-        key_alias=meta.get("user_api_key_alias"),
-        api_key=meta.get("user_api_key_hash"),
-    )
-
-
 def _pipelined(data: Any, name: Any) -> bool:
     """Whether a LiteLLM policy pipeline runs this guardrail (any doubt counts as yes)."""
     for key in ("metadata", "litellm_metadata"):
@@ -225,23 +210,10 @@ class AgentsecGuardrail(CustomGuardrail):
         super().apply_stream_scope(stream_scope)
 
     def should_run_guardrail(self, data: Any, event_type: Any) -> bool:
-        """Always run on requests and answers: a key or team opt-out does not turn it off."""
+        """Always run on requests and answers: a key or team opt-out does not turn it off (the
+        request hook audits it)."""
         if str(getattr(event_type, "value", event_type)) not in _REQUIRED_HOOKS:
             return bool(super().should_run_guardrail(data, event_type))
-        if str(getattr(event_type, "value", event_type)) == "pre_call":
-            try:
-                opted_out = self.get_disable_global_guardrail(data) is True or (
-                    self.guardrail_name in self.get_opted_out_global_guardrails_from_metadata(data)
-                )
-                if opted_out:
-                    who, call_id = _stamped(data), data.get("litellm_call_id")
-                    self._off_loop(
-                        lambda: self._checker.record(
-                            "litellm_opt_out_ignored", data, who, litellm_call_id=call_id
-                        )
-                    )
-            except Exception:  # noqa: BLE001, S110 - the hook itself fails closed on audit
-                pass
         return True
 
     # ------------------------------------------------------------------ hooks
@@ -250,6 +222,19 @@ class AgentsecGuardrail(CustomGuardrail):
     ) -> dict[str, Any]:
         who = _who(user_api_key_dict)
         kind = str(getattr(call_type, "value", call_type))
+        try:
+            opted_out = self.get_disable_global_guardrail(data) is True or (
+                self.guardrail_name in self.get_opted_out_global_guardrails_from_metadata(data)
+            )
+            if opted_out:
+                call_id = data.get("litellm_call_id")
+                self._off_loop(
+                    lambda: self._checker.record(
+                        "litellm_opt_out_ignored", data, who, litellm_call_id=call_id
+                    )
+                )
+        except Exception:  # noqa: BLE001, S110 - the hook itself fails closed on audit
+            pass
 
         async def work() -> None:
             if _pipelined(data, self.guardrail_name):

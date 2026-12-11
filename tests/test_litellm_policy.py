@@ -13,6 +13,7 @@ from unittest.mock import ANY
 import pytest
 
 from agentsec.integrations.litellm_policy import (
+    CALLER,
     REMOVE,
     SCREENED,
     TAINT_KEY,
@@ -30,6 +31,7 @@ from agentsec.integrations.litellm_policy import (
     assemble,
     identity,
     remember,
+    stamped,
     tool_calls,
 )
 from agentsec.middleware import verify_file
@@ -991,6 +993,30 @@ def test_team_policy_is_chosen_by_the_key_team_only(setup, tmp_path):
     _blocked("tool_call_withheld", checker.check_answer, answer, data, WHO)
 
 
+def test_request_hook_carries_the_key_identity_to_the_gate(setup):
+    call = SimpleNamespace()
+    _request(setup(), _chat("hi", litellm_logging_obj=call))
+    assert getattr(call, CALLER) == WHO
+
+
+@pytest.mark.parametrize("call_type", ["anthropic_messages", "aresponses", "responses"])
+def test_stamped_identity_never_reads_the_clients_metadata(call_type):
+    proxy = {"user_api_key_user_id": "alice", "user_api_key_team_id": "team-a"}
+    client = {
+        "user_api_key_user_id": "mallory",
+        "user_api_key_team_id": "team-b",
+        "user_api_key_alias": "x",
+        "user_api_key_hash": "cd" * 32,
+    }
+    who = stamped({"metadata": client, "litellm_metadata": proxy}, call_type)
+    assert who == identity(user_id="alice", team_id="team-a")
+    # Chat call types: `metadata` is the proxy's own.
+    who = stamped({"metadata": proxy, "litellm_metadata": client}, "acompletion")
+    assert who == identity(user_id="alice", team_id="team-a")
+    assert stamped({"metadata": proxy}, call_type)["team"] == "team-a"
+    assert stamped({}, call_type)["actor"] == "anonymous"
+
+
 # ---------------------------------------------------------------------- answers
 def test_clean_answer_passes(setup, tmp_path):
     checker = setup()
@@ -1854,8 +1880,10 @@ def test_record_call_end_reads_only_the_logging_summary(setup, tmp_path):
             "call_type": "acompletion",
             "total_tokens": 7,
             "response_time": 0.25,
-            "metadata": {"user_api_key_user_id": "alice", "user_api_key_hash": "cd" * 32},
             "guardrail_information": [{"guardrail_status": "success"}],
+        },
+        "litellm_params": {
+            "metadata": {"user_api_key_user_id": "alice", "user_api_key_hash": "cd" * 32}
         },
     }
     checker.record_call_end(kwargs, "success")
@@ -1865,6 +1893,23 @@ def test_record_call_end_reads_only_the_logging_summary(setup, tmp_path):
     assert first["data"]["duration_ms"] == 250 and first["data"]["guardrail_status"] == ["success"]
     assert second["data"]["status"] == "failure"
     assert fake_aws_key() not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+
+
+def test_record_call_end_identity_is_not_the_clients_metadata(setup, tmp_path):
+    """On /v1/messages the body ``metadata`` is the client's and LiteLLM's logging payload lets
+    it win over the proxy's ``litellm_metadata``: the call end is filed under the key."""
+    checker = setup()
+    spoof = {"user_api_key_user_id": "bob", "user_api_key_hash": "ef" * 32}
+    real = {"user_api_key_user_id": "alice", "user_api_key_hash": "cd" * 32}
+    slo = {"litellm_call_id": "c", "call_type": "anthropic_messages", "metadata": spoof}
+    params = {"metadata": spoof, "litellm_metadata": real}
+    checker.record_call_end({"standard_logging_object": slo, "litellm_params": params}, "success")
+    call = SimpleNamespace(**{CALLER: identity(user_id="carol", api_key="ab" * 32)})
+    kwargs = {"standard_logging_object": slo, "litellm_params": params, "litellm_logging_obj": call}
+    checker.record_call_end(kwargs, "success")
+    stamped_end, hooked_end = _records(tmp_path, "litellm_call_end")
+    assert stamped_end["actor"] == "alice"
+    assert hooked_end["actor"] == "carol"
 
 
 def test_audit_chain_verifies_and_holds_no_secret(setup, tmp_path):
@@ -1917,8 +1962,10 @@ def test_session_id_is_not_chosen_by_the_client(setup, tmp_path):
     assert "victim-call" not in (mine["session_id"], theirs["session_id"])
     assert mine["data"]["litellm_call_id"] == "victim-call"  # still joins LiteLLM's logs
     meta = {"user_api_key_user_id": "alice", "user_api_key_hash": "ab" * 32}
-    slo = {"litellm_call_id": "victim-call", "metadata": meta}
-    checker.record_call_end({"standard_logging_object": slo}, "success")
+    slo = {"litellm_call_id": "victim-call"}
+    checker.record_call_end(
+        {"standard_logging_object": slo, "litellm_params": {"metadata": meta}}, "success"
+    )
     (end,) = _records(tmp_path, "litellm_call_end")
     assert end["session_id"] == mine["session_id"]  # the same key's records still correlate
 
@@ -2003,7 +2050,7 @@ def test_known_request_keys_pass(setup):
         "user": "u1",
         "proxy_server_request": {"body": {}},
         "secret_fields": {"raw_headers": {}},
-        "litellm_logging_obj": object(),
+        "litellm_logging_obj": SimpleNamespace(),
         "_litellm_stream_usage_injected": True,
         "fallbacks": ["backup", {"model": "backup"}],
         "router_settings_override": {"fallbacks": [{"primary": ["backup"]}], "num_retries": 1},

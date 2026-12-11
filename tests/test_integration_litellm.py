@@ -206,17 +206,20 @@ def test_key_and_team_opt_outs_are_ignored_and_audited(guard, tmp_path: Path) ->
         data = _chat("hi", metadata={"user_api_key_metadata": meta})
         assert g.should_run_guardrail(data, GuardrailEventHooks.pre_call) is True
         assert g.should_run_guardrail(data, GuardrailEventHooks.post_call) is True
+        _pre(g, data)
     recs = _errors(tmp_path, 2, "litellm_opt_out_ignored")
     assert [r["data"]["litellm_call_id"] for r in recs] == ["call-1", "call-1"]
-    # Filed under the key the proxy stamped, in the same session as the request's records.
-    stamped = {"user_api_key_hash": "ab" * 32, "user_api_key_user_id": "alice"}
-    data = _chat("hi", metadata={"disable_global_guardrails": True, **stamped})
+    # Filed under the authenticated key, in the same session as the request's records, whatever
+    # key fields the client puts in its own metadata (/v1/messages, /v1/responses).
+    spoof = {"user_api_key_hash": "cd" * 32, "user_api_key_user_id": "mallory"}
+    data = _chat("hi", metadata={"disable_global_guardrails": True, **spoof})
     data["metadata"]["user_api_key_metadata"] = {"disable_global_guardrails": True}
     g.should_run_guardrail(data, GuardrailEventHooks.pre_call)
     _pre(g, data)
-    opt = _records(tmp_path, "litellm_opt_out_ignored")[-1]
+    opts = _errors(tmp_path, 3, "litellm_opt_out_ignored")
     req = _records(tmp_path, "litellm_request")[-1]
-    assert opt["session_id"] == req["session_id"] and opt["actor"] == "alice"
+    assert opts[-1]["session_id"] == req["session_id"]
+    assert {r["actor"] for r in opts} == {"alice"}
     # Events outside the mode keep LiteLLM's own rule (not run).
     assert g.should_run_guardrail(_chat("hi"), GuardrailEventHooks.during_call) is False
 
@@ -808,6 +811,29 @@ def test_gate_install_is_idempotent_and_verified(guard, monkeypatch) -> None:
     monkeypatch.setattr(litellm_gate, "Logging", Frozen)
     with pytest.raises(AgentsecConfigError, match="could not be installed"):
         litellm_gate.install()
+
+
+def test_gate_team_policy_is_the_request_hook_key_not_client_metadata(gated, tmp_path) -> None:
+    import litellm
+
+    team = tmp_path / "team.yaml"
+    team.write_text("version: 1\ntools:\n  code_execution: {}\n", encoding="utf-8")
+    g = gated(agentsec_team_policies={"team-a": str(team)})
+    body = {"tools": [{"type": "code_execution_20250522", "name": "code_execution"}]}
+    # On /v1/messages and /v1/responses `metadata` is the client's: it names another team.
+    client = {"user_api_key_team_id": "team-b", "user_api_key_user_id": "mallory"}
+    proxy = {"user_api_key_team_id": "team-a"}
+    obj = _logging_obj(litellm_params={"metadata": client, "litellm_metadata": proxy})
+    _pre(g, _chat("hi", litellm_logging_obj=obj))  # KEY is in team-a
+    _send(obj, body)
+    assert obj.model_call_details[CHECKED] == PASSED
+    # A key in another team: refused and filed under that key, whatever the metadata says.
+    obj = _logging_obj(litellm_params={"metadata": proxy, "litellm_metadata": proxy})
+    _pre(g, _chat("hi", litellm_logging_obj=obj), key=UserAPIKeyAuth(user_id="bob", team_id="t"))
+    with pytest.raises(litellm.BadRequestError):
+        _send(obj, body)
+    (rec,) = _gate_records(tmp_path, "litellm_final_body_blocked")
+    assert rec["actor"] == "bob" and rec["data"]["reason"] == "hosted_tool"
 
 
 def test_gate_refuses_untested_litellm_and_rust_gateway_at_start(guard, monkeypatch) -> None:

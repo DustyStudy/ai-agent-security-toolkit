@@ -32,6 +32,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - ToolGuard, the Claude Code hook, the gateway and LiteLLM no longer resolve a model-chosen URL host for a call they deny (taint, DLP, call limits, policy hook, approval, argument check), so the DNS query cannot carry data to an attacker's name server. The lookup runs last, only for a call everything else allows; `check_url` skips it once the scheme or allowlist check failed. The Claude Code hook does not resolve a call it asks about, and its prompt says the address was not checked.
 - Audit log: JSON numbers are redacted as their decimal text, so a card number passed as a number no longer reaches the log or SIEM in clear.
 - Fuzzer: the Markdown table printed to the terminal strips control characters from target output, and `HttpTarget` rejects tool-call arguments that are not an object.
+- Gateway holdback: a Markdown link or image is held until its own closing paren, so a destination with balanced parentheses (`](https://ok.com/(a)…@evil.com/x)`) is no longer released before its host is known. An image whose parentheses are not a valid CommonMark inline destination (for example `![r](not a link)`) is held to the final check as a reference image, and the final check adds its label as a reference.
+- LiteLLM plugin: the final-body gate, the opt-out record and `litellm_call_end` take the team, actor and key from the authenticated key, not from the client's `metadata` on `/v1/messages` and `/v1/responses`, which LiteLLM merges over its own.
+- Model-link egress blocklist: hosts are read as a browser reads them (percent-decoding and UTS-46 mapping) before the blocklist check, so a listed subdomain written with percent escapes, fullwidth letters or ideographic dots under an allowed wildcard is caught. A host with characters Python's Unicode tables cannot judge is refused. Known limit: a real IDN host in a script newer than Unicode 15.0 is redacted.
+- ToolGuard: tool arguments nested deeper than the DLP depth limit (64) are blocked like oversized arguments, unless every category is monitor-only, so a secret nested deeper is no longer missed.
+- `agentsec scan-config`: a dangling symlink named like an agent directory (or a `.github` link) is listed, pinned and flagged instead of skipped.
 
 ## [0.19.0] - 2026-12-10
 

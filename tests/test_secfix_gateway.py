@@ -127,6 +127,7 @@ def test_unclosed_long_runs_are_linear():
     assert unclosed("<" * 50_000 + ">", False) == 0  # nested "<": held, found in one pass
     assert unclosed("<a>" * 20_000, False) == 60_000
     assert unclosed("[" * 50_000 + "]x", False) == 50_002
+    assert unclosed("[]x" * 20_000, False) == 60_000
     assert time.process_time() - start < 1.0
 
 

@@ -1325,15 +1325,15 @@ def test_tool_call_split_across_chunks_is_assembled(setup):
         "index": 0,
         "id": "c1",
         "type": "function",
-        "function": {"name": "sea", "arguments": '{"q":'},
+        "function": {"name": "search", "arguments": '{"q":'},
     }
-    rest = {"index": 0, "function": {"name": "rch", "arguments": ' "vpn"}'}}
+    rest = {"index": 0, "function": {"name": "", "arguments": ' "vpn"}'}}
     chunks = [_chunk(None, tool_calls=[first]), _chunk(None, tool_calls=[rest])]
     _stream(setup(), chunks)
     answer, _, _ = assemble(chunks)
     (call,) = tool_calls(answer)
     assert (call.name, call.arguments) == ("search", '{"q": "vpn"}')
-    bad = json.loads(json.dumps(chunks).replace("sea", "shell_").replace('"rch"', '"x"'))
+    bad = json.loads(json.dumps(chunks).replace('"search"', '"shell"'))
     _blocked("tool_call_withheld", _stream, setup(), bad)
 
 
@@ -3797,6 +3797,29 @@ def test_stream_tool_calls_by_position_still_pass(setup):
     assert [c["function"]["arguments"] for c in calls] == ['{"q": "x"}', '{"q": "y"}']
     checker = setup()
     _stream(checker, chunks, _request(checker, _chat("hi", tools=[_tool("search")])))
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        # the Vercel AI SDK reads a name at a known index as a new call `se`, not `search`
+        [_tool_chunk(_frag(0, '{"q": "x"}', "se", "a")), _tool_chunk(_frag(0, "", "arch"))],
+        [_tool_chunk(_frag(0, '{"q": "x"}', "search", "a")), _tool_chunk(_frag(0, "", "search"))],
+        [_tool_chunk(_frag(0, '{"q":', "search", "a")), _tool_chunk(_frag(0, ' "x"}', "", "b"))],
+        [
+            _tool_chunk({"index": 0, "id": "a", "type": "custom", "custom": {"name": "se"}}),
+            _tool_chunk({"index": 0, "custom": {"name": "arch", "input": "x"}}),
+        ],
+        [
+            _chunk(None, function_call={"name": "se", "arguments": '{"q": "x"}'}),
+            _chunk(None, function_call={"name": "arch", "arguments": ""}),
+        ],
+    ],
+)
+def test_stream_tool_call_name_or_id_in_a_later_chunk_blocks(setup, chunks):
+    checker = setup()
+    data = _request(checker, _chat("hi", tools=[_tool("search")]))
+    _blocked("stream_blocked", _stream, checker, chunks, data)
 
 
 def test_preflight_refuses_env_references_in_guardrail_names_ids_and_policies(

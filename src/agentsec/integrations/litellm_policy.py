@@ -1373,6 +1373,8 @@ def _merge(acc: dict[str, Any], new: Mapping[str, Any]) -> None:
         elif isinstance(old, str) and isinstance(v, str):
             acc[k] = old + v
         elif isinstance(old, dict) and isinstance(v, dict):
+            if k == "function_call" and old:
+                _continues(old, {k: v})
             _merge(old, v)
         elif isinstance(old, list) and isinstance(v, list):
             for part in v:
@@ -1388,6 +1390,7 @@ def _merge(acc: dict[str, Any], new: Mapping[str, Any]) -> None:
                     old.append({})
                     _merge(old[-1], part)
                 elif isinstance(old[at], dict) and old[at].get("index") == at:
+                    _continues(old[at], part)
                     _merge(old[at], part)
                 else:
                     raise _Bad("stream list index is not a position")
@@ -1396,6 +1399,16 @@ def _merge(acc: dict[str, Any], new: Mapping[str, Any]) -> None:
             raise _Bad("stream field changes type")
         else:
             acc[k] = v
+
+
+def _continues(old: Mapping[str, Any], part: Mapping[str, Any]) -> None:
+    """A later chunk of a tool call may only extend it. The OpenAI SDK joins a name delta (and
+    keeps the first id); the Vercel AI SDK reads a name or id at a known index as a new call."""
+    if part.get("id") not in (None, "") and part["id"] != old.get("id"):
+        raise _Bad("stream tool call changes id")
+    for k in ("function", "custom", "function_call"):
+        if isinstance(part.get(k), dict) and part[k].get("name") not in (None, ""):
+            raise _Bad("stream tool call name in a later chunk")
 
 
 def _indexed(part: Any) -> bool:

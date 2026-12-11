@@ -133,7 +133,7 @@ def test_a_cancelled_scim_write_holds_the_lock_until_its_effect_finishes(tmp_pat
 def test_unclosed_many_openers_on_one_long_link_is_linear():
     text = "[" * 150_000 + "](" + "a" * 150_000 + ")"
     start = time.process_time()
-    assert unclosed(text, False) == 0  # the "](" closes the last "[" only: the rest are open
+    assert unclosed(text, False) == len(text)
     assert time.process_time() - start < 0.5
 
 

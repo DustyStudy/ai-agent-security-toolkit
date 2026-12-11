@@ -533,8 +533,10 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
                 end = t.end()
                 # ![alt] and ![alt][] use the alt text as the label. A label has no brackets
                 # and at most 999 characters, which also keeps nested alts from costing N^2.
+                # So does ![alt](...) when cmark finds no valid destination in the "(...)"
+                # ("![r](not a link)"): the label is added after any "(", which fails closed.
                 if (
-                    not _md_target(text, end, dests, refs)
+                    (not _md_target(text, end, dests, refs) or text.startswith("(", end))
                     and t.start() - start <= 999
                     and _MD_LABEL.fullmatch(text, start - 1, end)
                 ):

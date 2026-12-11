@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 
-from agentsec.middleware.validators import OutputGuard, css_decoded
+from agentsec.middleware.validators import OutputGuard, _parens, css_decoded
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
@@ -60,18 +60,39 @@ def unclosed(text: str, fence_open: bool) -> int:
             end = _dest_end(text, pos, cut)
             if end == -1:  # held from the earliest "[" still open (the "]" if none)
                 return openers[0] if openers else (opener if opener != -1 else m.start())
+            # cmark reads "(not a link)" as no destination at all, so "![r](not a link)" is
+            # a reference image: held like one. A "![" inside such a link's "(...)" may be.
+            if not _INLINE.fullmatch(text, pos, end + 1) and (image or "![" in text[pos:end]):
+                return _held(text, openers, opener if image else text.index("![", pos))
             pos = end + 1  # a "[" or "]" in the destination is not a bracket
         # A reference image (![a] or ![a][b]) fetches a URL defined anywhere in the answer,
         # before or after it, which no window can see: held to the final check. A "]" at
         # the end may still get its "(".
         elif opener != -1 and (image or pos == len(text)):
-            return openers[0] if openers else opener
-    return openers[0] if openers else cut
+            return _held(text, openers, opener)
+    return _held(text, openers, cut)
+
+
+def _held(text: str, openers: list[int], cut: int) -> int:
+    """The earliest open image, or plain "[" with no "]" after it, else ``cut``. A plain "["
+    with a later "]" (a stray one in code, say) is released: a "](" is held from its "]"."""
+    last = text.rfind("]")
+    return next((o for o in openers if o > last or text[o] == "!"), cut)
 
 
 _BRACKET = re.compile(r"!?\[|\]")
+_WS = r"[ \t]*(?:\r\n|\r|\n)?[ \t]*"  # cmark: spaces and tabs, with at most one line end
 # A pointy destination ("<...>", escapes skipped), unclosed if group 1 did not match.
-_POINTY = re.compile(r"\(\s*<(?:\\.|[^\\>])*(>)?", re.DOTALL)
+_POINTY = re.compile(rf"\({_WS}<(?:\\.|[^\\>])*(>)?", re.DOTALL)
+# "(destination title)" as cmark accepts it for an inline link. A title over a line end is
+# refused (cmark takes one if no line is blank), which only holds more.
+_INLINE = re.compile(
+    rf"\({_WS}(?:(?:<(?:\\.|[^<>\\\r\n])*>|(?!<)"
+    + _parens(r"\\[^\x00-\x20\x7f]|[^()\\\x00-\x20\x7f]")
+    + rf")(?:(?=[ \t\r\n]){_WS}"
+    + r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\((?:\\.|[^()\\\r\n])*\)))?)?"""
+    + rf"{_WS}\)"
+)
 _PAREN = re.compile(r"\\.|[()]", re.DOTALL)
 
 

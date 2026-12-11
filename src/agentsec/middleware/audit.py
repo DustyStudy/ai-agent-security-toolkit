@@ -540,9 +540,7 @@ class AuditLogger:
     def _clean_data_key(self, key: Any, keep: bool = False) -> str:
         # Custom detectors apply to data, not to the actor, session id or event name: an
         # employee-ID pattern must not erase who did what.
-        text = self._clean_key(key)
-        if self._redact:
-            text = self._redact_data(text)
+        text = self._redact_escaped(str(key)) if self._redact else str(key)
         # A key carries content as easily as a value, so it gets the same length policy. The
         # hash stays in the key, so two long keys cannot collapse into one. A literal
         # "sha256:..." key is hashed too, so it cannot pose as another key's hash.

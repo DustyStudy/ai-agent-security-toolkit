@@ -328,7 +328,7 @@ def test_escaped_quotes_after_an_escaped_newline_are_redacted():
 
 
 def test_backslash_escaped_quotes_in_a_dict_key_are_redacted():
-    # Keys skip _clean_str's decode pass, so the rules themselves must read \".
+    # Keys go through the same decode-first pass as values, so \" does not end the value.
     sink = MemorySink()
     AuditLogger(sink).log("tool_result", result={'{\\"password\\": \\"Zx9Qm2Lk8Pq4Rt6V\\"}': 1})
     assert "Zx9Qm2Lk8Pq4Rt6V" not in json.dumps(sink.records)
@@ -343,10 +343,11 @@ def test_backslash_escaped_quotes_in_a_dict_key_are_redacted():
         ("Authorization: Bearer abcDEF123\\u002Bxyz789secretTail", "secretTail"),
     ],
 )
-def test_unicode_escaped_quotes_are_decoded_before_redaction(text, tail):
+@pytest.mark.parametrize("as_key", [False, True])
+def test_unicode_escaped_quotes_are_decoded_before_redaction(text, tail, as_key):
     # The raw pass would redact only the first word and drop the key, leaving the rest.
     sink = MemorySink()
-    AuditLogger(sink).log("tool_result", result=text)
+    AuditLogger(sink).log("tool_result", result={text: 1} if as_key else text)
     assert tail not in json.dumps(sink.records)
 
 

@@ -378,3 +378,43 @@ def test_slash_escaped_json_is_decoded_before_redaction(obj, tail, as_key):
     sink = MemorySink()
     AuditLogger(sink).log("tool_result", result={text: 1} if as_key else text)
     assert tail not in json.dumps(sink.records)
+
+
+_DIGEST = (
+    'Digest username="bob", realm="api", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", '
+    'uri="/x", qop=auth, nc=00000001, cnonce="0a4f113b", '
+    'response="6629fae49393a05397450978507c4ef1"'
+)
+_DIGEST_PARTS = ("bob", "dcd98b71", "0a4f113b", "6629fae4", "00000001")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"> Authorization: {_DIGEST}",  # curl -v trace
+        f"curl --digest -H 'Authorization: {_DIGEST}' https://example.test",
+        f"curl --header 'Proxy-Authorization: {_DIGEST}' https://example.test",
+        f"Proxy-Authorization: {_DIGEST}",
+        # OAuth 1.0, and any other scheme written as auth-params.
+        'Authorization: OAuth oauth_consumer_key="ck", oauth_signature="Zq7sig%3D"',
+        'Authorization: username="bob", response="6629fae49393a05397450978507c4ef1"',
+        'Authorization: Digest username="bob", response="6629fae4',  # cut off mid-value
+    ],
+)
+def test_auth_param_credentials_are_redacted_whole(text):
+    # The credential class stopped at the first quote: only "username=" was redacted.
+    redacted, findings = redact_text(text)
+    assert findings
+    assert not any(part in redacted for part in (*_DIGEST_PARTS, "Zq7sig"))
+    assert redact_text(redacted)[0] == redacted  # idempotent
+
+
+def test_digest_header_in_a_logged_command_is_redacted():
+    sink = MemorySink()
+    command = f"curl --digest -H 'Authorization: {_DIGEST}' https://example.test"
+    AuditLogger(sink).log("tool_request", arguments={"command": command})
+    trace = json.dumps({"stdout": f"> Authorization: {_DIGEST}\n< HTTP/1.1 200 OK"})
+    AuditLogger(sink).log("tool_result", result=trace)
+    logged = json.dumps(sink.records)
+    assert not any(part in logged for part in _DIGEST_PARTS)
+    assert "200 OK" in logged  # the header value ends at the line, not the record

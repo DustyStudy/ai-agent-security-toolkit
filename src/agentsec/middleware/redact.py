@@ -197,6 +197,10 @@ _CLI_FLAG = (
 )
 # curl -u user:PASSWORD - the user name stays for context.
 _CURL_USER = r"\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ \t]*"
+# An Authorization credential written as auth-params (Digest, OAuth 1.0): name=value or
+# name="value", comma separated on one line. A cut-off quoted value runs to the line end.
+_AUTH_PARAM = r"[A-Za-z0-9_-]+=(?:\"(?:[^\"\\\n]|\\.)*\"?|[^\s,\"']+)"
+_AUTH_PARAMS = _AUTH_PARAM + r"(?:[ \t]*,[ \t]*" + _AUTH_PARAM + r")*"
 
 
 def _assignment_rules(kind: str, key: str) -> tuple[_Rule, ...]:
@@ -336,7 +340,7 @@ _RULES: tuple[_Rule, ...] = (
         # -H "Authorization: Bearer X" with a token shorter than the general rules accept.
         re.compile(
             r"(?:-H|--header)[ \t]*[\"']?(?i:(?:proxy-)?authorization):[ \t]*"
-            r"(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?+(?!\[REDACTED:)([^\s\"']+)"
+            r"(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?+(?!\[REDACTED:)(" + _AUTH_PARAMS + r"|[^\s\"']+)"
         ),
         group=1,
     ),
@@ -356,7 +360,7 @@ _RULES: tuple[_Rule, ...] = (
         re.compile(
             r"(?i)\b(?:proxy-)?authorization[\"']?\s*[=:]\s*[\"']?"
             r"(?:bearer|token|apikey|api-key|key|dpop|digest|hmac|negotiate|ntlm|sso-key)\s+"
-            r"(?!\[REDACTED:)([A-Za-z0-9._~+/=:-]+)"
+            r"(?!\[REDACTED:)(" + _AUTH_PARAMS + r"|[A-Za-z0-9._~+/=:-]+)"
         ),
         group=1,
     ),
@@ -366,7 +370,7 @@ _RULES: tuple[_Rule, ...] = (
         # Any other scheme ("Token", "ApiKey", custom) and a bare credential with no scheme.
         re.compile(
             r"(?i)\bauthorization[\"']?\s*[=:]\s*[\"']?(?:[a-z][a-z0-9-]*\s+)?"
-            r"(?!\[REDACTED:)([A-Za-z0-9._~+/=:-]{12,})"
+            r"(?!\[REDACTED:)(" + _AUTH_PARAMS + r"|[A-Za-z0-9._~+/=:-]{12,})"
         ),
         group=1,
     ),

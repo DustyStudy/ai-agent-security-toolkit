@@ -2566,6 +2566,41 @@ def test_responses_item_text_split_across_parts_is_joined_per_item(setup, index,
     _stream(checker, _two_items([("m1", 0, "he"), ("m1", 1, "llo"), ("m2", 0, "x")], index), data)
 
 
+def test_responses_snapshot_text_split_across_parts_is_checked_joined(setup):
+    # A client may render output_text (all output_text parts joined) of any response snapshot
+    # or finished item it receives, not only of the final response.
+    checker = setup()
+    data = _request(checker, _data(input="hi"), "aresponses")
+    token = fake_github_token()
+
+    def msg(*texts: str, item: str = "m1") -> dict[str, Any]:
+        content = [{"type": "output_text", "text": t, "annotations": []} for t in texts]
+        return {"type": "message", "id": item, "role": "assistant", "content": content}
+
+    final = {"type": "response.completed", "response": {"id": "r", "output": [msg("ok")]}}
+    split = msg(token[:10], token[10:])
+    for kind in ("response.completed", "response.incomplete", "response.in_progress"):
+        early = {"type": kind, "response": {"id": "r", "output": [split]}}
+        _blocked("stream_blocked", _stream, checker, [early, final], data)
+    done = {"type": "response.output_item.done", "output_index": 0, "item": split}
+    _blocked("stream_blocked", _stream, checker, [done, final], data)
+    # Split across two finished items, which a client rebuilding the output joins.
+    items = [msg(token[:10]), msg(token[10:], item="m2")]
+    dones = [{"type": "response.output_item.done", "output_index": i, "item": it}
+             for i, it in enumerate(items)]  # fmt: skip
+    _blocked("stream_blocked", _stream, checker, [*dones, final], data)
+    # A second terminal event, or one before other events, is refused outright.
+    clean = {"type": "response.completed", "response": {"id": "r", "output": [msg("hi")]}}
+    _blocked("stream_blocked", _stream, checker, [clean, final], data)
+    progress = {"type": "response.in_progress", "response": {"id": "r", "output": []}}
+    _blocked("stream_blocked", _stream, checker, [final, progress], data)
+    # Usual shape: clean split text in snapshots and finished items passes.
+    ok = msg("he", "llo")
+    progress = {"type": "response.in_progress", "response": {"id": "r", "output": [ok]}}
+    done = {"type": "response.output_item.done", "output_index": 0, "item": ok}
+    _stream(checker, [progress, done, final], data)
+
+
 def test_answer_text_split_across_parts_is_checked_joined(setup):
     key = fake_aws_key()
     checker = setup()

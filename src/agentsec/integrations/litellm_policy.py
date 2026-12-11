@@ -1605,6 +1605,9 @@ def _responses(
     terminal = next((e for e in reversed(events) if e["type"] in _TERMINAL), None)
     if terminal is None or not isinstance(terminal.get("response"), dict):
         raise _Bad("stream ended without a final response event")
+    if terminal is not events[-1] or sum(e["type"] in _TERMINAL for e in events) > 1:
+        # A client may stop at, or render, an earlier one: only one answer, the last event.
+        raise _Bad("more than one final response event, or events after it")
     answer: dict[str, Any] = terminal["response"]
     # The OpenAI SDK reads a content event by its output_index alone and LiteLLM's polling
     # state by its item_id: refuse an event where the two name different items.
@@ -1711,7 +1714,26 @@ def _responses(
             last[item] = pos
         # Joined per part, per item (as the AI SDK joins) and across the stream (a printing loop).
         _join(groups, ev, skip, at=(*item, *at_part), part=delta, across=[(kind,), item])
+    # A client may render output_text of any response snapshot (response.created, in_progress)
+    # or of the finished items: their text parts joined as check_answer joins the answer's.
+    snapshots = [e.get("response") for e in events if e is not terminal]
+    snapshots.append({"output": [done[i] for i in sorted(done)]})
+    for snap in snapshots:
+        if isinstance(snap, dict):
+            _parts(groups, snap, [(k,) for k in _echoed(snap, request)])
     return answer, list(groups.values()), extra
+
+
+def _parts(groups: dict[tuple[Any, ...], str], node: Any, skip: Any) -> None:
+    """The ``text``/``output_text`` parts of ``node`` joined across message items and parts."""
+    parts: dict[tuple[Any, ...], str] = {}
+    for s in strings(node, answer=True, skip=skip):
+        if s.kind == "text" and s.path[-1] == "text" and isinstance(s.holder, dict):
+            if s.holder.get("type") in ("text", "output_text"):
+                key = tuple(p for p in s.path if not isinstance(p, int))
+                parts[key] = parts.get(key, "") + s.text
+    for key, text in parts.items():
+        groups[("parts", len(groups), key)] = text
 
 
 def _seeded(events: Sequence[dict[str, Any]]) -> bool:

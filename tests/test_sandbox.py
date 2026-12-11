@@ -83,6 +83,39 @@ def test_symlink_escape_blocked(tmp_path):
     assert not path_within_roots(str(link / "file"), [str(root)])[0]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="UNC and device paths are Windows-only")
+@pytest.mark.parametrize(
+    "value",
+    [
+        r"\\192.0.2.7\share\x.txt",
+        "//192.0.2.7/share/x.txt",
+        r"\/192.0.2.7\share\x.txt",
+        r"\\?\UNC\192.0.2.7\share\x.txt",
+        r"\\?\C:\Users\x.txt",
+        r"\\.\pipe\x",
+    ],
+)
+def test_unc_and_device_paths_refused_before_realpath(value, monkeypatch):
+    # realpath opens the path, so a UNC value would make the host connect (and send NTLM) to
+    # the named server even though the call is denied afterwards.
+    def no_realpath(p, *a, **k):
+        if os.path.normcase(p).startswith("\\\\"):
+            raise AssertionError(f"realpath called on {p!r}")
+        return p
+
+    monkeypatch.setattr(os.path, "realpath", no_realpath)
+    assert not path_within_roots(value, ["C:/Users"])[0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="UNC paths are Windows-only")
+def test_unc_path_allowed_when_root_is_on_that_share(monkeypatch):
+    monkeypatch.setattr(os.path, "realpath", lambda p, *a, **k: os.path.abspath(p))
+    root = r"\\fileserver\team\ws"
+    assert path_within_roots(r"\\fileserver\team\ws\a.txt", [root])[0]
+    assert path_within_roots("//FILESERVER/team/ws/a.txt", [root])[0]
+    assert not path_within_roots(r"\\fileserver\team\other.txt", [root])[0]
+
+
 @pytest.mark.parametrize(
     "url",
     [

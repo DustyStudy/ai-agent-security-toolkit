@@ -583,6 +583,13 @@ class AuditLogger:
         if self._redact:
             # Data only: the actor (often an address) goes through _clean_key and stays.
             text = self._redact_data(redact_text(text, raw=True)[0])
+            if "\\" in text:
+                # JSON text (an MCP tool's dict result) writes a newline as "\n": the key
+                # after it has no word boundary, so the rules also see the escapes decoded.
+                decoded = _REPR_ESCAPE.sub(_unescape, text)
+                cleaned = self._redact_data(redact_text(decoded, raw=True)[0])
+                if cleaned != decoded:
+                    text = cleaned
         if not self._log_content and not keep and len(text) > self._preview_chars:
             return {"sha256": _sha256(text), "length": len(text)}
         if len(text) > self._max_field_chars:
@@ -599,7 +606,10 @@ _REPR_ESCAPE = re.compile(r"\\(?:[\\ntr]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})
 
 
 def _unescape(match: re.Match[str]) -> str:
-    char = match[0].encode("ascii").decode("unicode_escape")
+    try:
+        char = match[0].encode("ascii").decode("unicode_escape")
+    except (UnicodeDecodeError, ValueError):  # \U00110000 is past the last code point
+        return match[0]
     return match[0] if "\ud800" <= char <= "\udfff" else char  # a lone surrogate stays escaped
 
 

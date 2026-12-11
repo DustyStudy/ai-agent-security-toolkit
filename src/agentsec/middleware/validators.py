@@ -12,11 +12,12 @@ import html
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import jsonschema
 
@@ -654,6 +655,42 @@ class ExfilLinkValidator:
         return text
 
 
+# Code points UTS-46 maps to nothing: soft hyphen, zero-width space, word joiner, BOM, the
+# combining grapheme joiner and variation selectors. "a\u00adb.example" is a.b... to a browser.
+_UTS46_IGNORED = re.compile(
+    "[\u00ad\u034f\u180b-\u180d\u180f\u200b\u2060\u2064\ufe00-\ufe0f\ufeff"
+    "\U0001bca0-\U0001bca3\U000e0100-\U000e01ef]"
+)
+
+
+def _browser_host(raw: str) -> str | None:
+    """A urlsplit hostname as a WHATWG browser connects to it, or None if it cannot be read.
+
+    Browsers percent-decode the host and apply UTS-46 (non-transitional) mapping, so
+    "a%2Db.example", "\uff41-b.example" and "a-b\u3002example" all reach a-b.example. The
+    mapping here is NFKC plus lowercase with ignored code points dropped, which keeps "\u00df"
+    as browsers do. Other format characters (joiners, bidi controls) are refused.
+    """
+    from agentsec.sandbox.validators import _ascii_host
+
+    try:
+        host = _UTS46_IGNORED.sub("", unquote(raw, errors="strict"))
+    except UnicodeDecodeError:
+        return None
+    if not host.isascii():
+        if any(ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf"} for ch in host):
+            return None
+        host = unicodedata.normalize("NFKC", host).lower().replace("\u3002", ".")
+        try:
+            host = ".".join(
+                label if label.isascii() else "xn--" + label.encode("punycode").decode()
+                for label in host.split(".")
+            )
+        except UnicodeError:
+            return None
+    return _ascii_host(host)
+
+
 class BlocklistLinkValidator(ExfilLinkValidator):
     """Redacts links and images whose host is on an egress blocklist (docs/design/EGRESS_BLOCKLIST.md).
 
@@ -673,13 +710,19 @@ class BlocklistLinkValidator(ExfilLinkValidator):
         self._on_hit = on_hit
         self._reported: set[str] = set()  # holdback rescans the same text; audit each host once
 
-    def _hits(self, url: str) -> list[Any]:
-        from agentsec.sandbox.validators import _ascii_host, _parse_ip_literal
+    def _hits(self, url: str) -> list[Any] | None:
+        """Blocklist hits for the URL's host, or None for an http(s) URL whose host is unreadable."""
+        from agentsec.sandbox.validators import _parse_ip_literal
 
         is_http, raw = self._fetch_host(url)
-        host = _ascii_host(raw) if is_http and raw else None
-        if host is None or self.blocklist.excepted(host):
-            return []  # unreadable hosts are ExfilLinkValidator's to refuse
+        if not is_http:
+            return []
+        # Fail closed: ExfilLinkValidator passes such a host under a wildcard or links_action=warn.
+        host = _browser_host(raw) if raw else None
+        if host is None:
+            return None
+        if self.blocklist.excepted(host):
+            return []
         hits = self.blocklist.match_domain(host)
         literal = _parse_ip_literal(host)
         if not hits and literal is not None:
@@ -695,12 +738,17 @@ class BlocklistLinkValidator(ExfilLinkValidator):
         return hits
 
     def _is_external(self, url: str) -> bool:
-        return bool(self._hits(url))
+        hits = self._hits(url)
+        return hits is None or bool(hits)
 
     def check(self, text: str) -> list[Violation]:
         images, links = self._external_urls(text)
         return [
-            Violation(self.name, f"blocklisted URL ({self._fetch_host(u)[1]})", self.action)
+            Violation(
+                self.name,
+                f"blocklisted URL ({self._fetch_host(u)[1] or 'unparseable host'})",
+                self.action,
+            )
             for u in images + links
         ]
 

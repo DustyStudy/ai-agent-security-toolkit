@@ -37,7 +37,9 @@ tools:
         type: string
         required: true
         max_length: 500
-        deny_patterns: ['^[\\/~]', '^[A-Za-z]:', '(^|[\\/])\.\.([\\/]|$)']   # stay under path
+        # Stay under path. Braces are refused: brace expansion builds "../" or "/etc" after
+        # this text check ("{..,x}/*"), so search each alternative on its own.
+        deny_patterns: ['^[\\/~]', '^[A-Za-z]:', '(^|[\\/])\.\.([\\/]|$)', '[{}]']
       path: {type: path, required: true}
 
   Grep:
@@ -46,12 +48,13 @@ tools:
       pattern: {type: string, required: true, max_length: 1000}
       path: {type: path, required: true}
       # A ripgrep glob overrides .gitignore and its `*` matches a leading dot, so a free glob
-      # reaches a git-ignored .env. Allowed: "*.ext" with a source extension, under optional
-      # folders (`type` covers several). Add the ones you need, never one a secret file ends in.
+      # reaches a git-ignored .env, and "*.yaml" a git-ignored .env.yaml. Allowed: "[!.]*.ext"
+      # with a source extension, under optional folders, so the file name never starts with a
+      # dot (`type` covers several). Add the extensions you need.
       glob:
         type: string
         max_length: 500
-        pattern: '([\w.*-]+/)*\*\.(py|pyi|ipynb|js|jsx|mjs|cjs|ts|tsx|go|rs|java|kt|scala|rb|php|c|h|cc|cpp|hpp|cs|swift|lua|sh|ps1|sql|md|mdx|rst|txt|json|jsonc|yaml|yml|toml|ini|cfg|xml|html|css|scss|vue|svelte|tf|hcl|proto|graphql)'
+        pattern: '([\w.*-]+/)*\[!\.\]\*\.(py|pyi|ipynb|js|jsx|mjs|cjs|ts|tsx|go|rs|java|kt|scala|rb|php|c|h|cc|cpp|hpp|cs|swift|lua|sh|ps1|sql|md|mdx|rst|txt|json|jsonc|yaml|yml|toml|ini|cfg|xml|html|css|scss|vue|svelte|tf|hcl|proto|graphql)'
       type: {type: string, max_length: 50}
       output_mode: {type: string, enum: [content, files_with_matches, count]}
       head_limit: {type: integer, minimum: 0}

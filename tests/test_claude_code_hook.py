@@ -161,17 +161,22 @@ def test_grep_and_glob_cannot_reach_the_files_read_is_denied(workspace, state):
     for glob in (
         ".env", ".ENV", ".env.local", "*.local", "*", "**/*", ".*", "*.pem", "*.{py,pem}",
         "id_rsa", "**/.ssh/id_*", "*.py,.env", "*.py .env", "!*.py", "*.py\n.env",
+        # "*" matches a leading dot, so these reach a git-ignored .env.yaml or .env.json.
+        "*.yaml", "**/*.json", "src/*.toml", "[!.]*.{py,pem}", "[!.]*.pem",
     ):  # fmt: skip
         result = handle(pre("Grep", pattern=".", path=proj, glob=glob), guard, state)
         assert result.exit_code == BLOCK, glob
     # Without a path the tool searches the working directory, and no roots check runs.
     assert handle(pre("Grep", pattern="."), guard, state).exit_code == BLOCK
     assert handle(pre("Glob", pattern="**/*.py"), guard, state).exit_code == BLOCK
-    for pattern in ("/etc/*", "../**", "~/.ssh/*", "C:/Users/*", "src/../../*"):
+    for pattern in (
+        "/etc/*", "../**", "~/.ssh/*", "C:/Users/*", "src/../../*",
+        "{..,x}/*", "{/etc,x}/*",  # brace expansion builds ../ and /etc after the check
+    ):  # fmt: skip
         result = handle(pre("Glob", pattern=pattern, path=proj), guard, state)
         assert result.exit_code == BLOCK, pattern
     # Ordinary searches still run.
-    for glob in ("*.py", "**/*.tsx", "src/**/*.md", ".github/workflows/*.yml"):
+    for glob in ("[!.]*.py", "**/[!.]*.tsx", "src/**/[!.]*.md", ".github/workflows/[!.]*.yml"):
         result = handle(pre("Grep", pattern="x", path=proj, glob=glob), guard, state)
         assert result.exit_code == 0, glob
     assert handle(pre("Grep", pattern="x", path=proj, type="py"), guard, state).exit_code == 0

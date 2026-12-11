@@ -3,7 +3,7 @@
 Text is released when it is more than ``hold`` characters behind the newest text, and only if
 the output guard finds nothing in the window around it (the released tail plus everything
 not yet released). Everything after an unclosed ``[``, ``![``, ``<`` or code fence is held,
-so a link or a fenced block is checked whole.
+so a link or a fenced block is checked whole. A link closes at its own ``)``, as in cmark.
 
 Once the window is not clean, holds a CSS fetch (``url(``, ``@import``, ``image-set(``) or
 a ``<style`` tag, or the held text grows past ``8 * hold``, nothing more is
@@ -44,29 +44,55 @@ def unclosed(text: str, fence_open: bool) -> int:
         # Resume after this tag: a "<" inside it is part of it, and rescanning each one is
         # quadratic in a run of "<" (CPU on every streamed chunk).
         i = text.find("<", end + 1)
-    i = text.find("[")
-    close, paren = -1, -2  # -2: no ")" search yet
-    while i != -1 and i < cut:
-        if close < i:  # a later "[" before the same "]" shares it (and its ")"): no rescan
-            close = text.find("]", i)
-            # Reuse the last ")" lookup when it still holds (none left, or one past this "]"):
-            # rescanning per "]" is quadratic in a run of "[] ".
-            if close != -1 and (paren == -2 or -1 < paren < close):
-                paren = text.find(")", close)
-        link = close != -1 and text.startswith("(", close + 1)
-        image = i > 0 and text[i - 1] == "!"
-        if (
-            close == -1
-            or close + 1 == len(text)
-            or (link and paren == -1)
-            # A reference image (![a] or ![a][b]) fetches a URL defined anywhere in the
-            # answer, before or after it, which no window can see: held to the final check.
-            or (image and not link)
-        ):
-            cut = i - 1 if image else i
-            break
-        i = text.find("[", i + 1)
-    return cut
+    # Brackets pair as in cmark: an image inside alt text is still an image, so the outer
+    # "![" of "![![b](c)](d" is open until its own destination closes. Escaped and code-span
+    # brackets count here too, which can only hold more.
+    openers: list[int] = []  # cut index of each unmatched "[" ("!" for an image)
+    pos = 0
+    while (m := _BRACKET.search(text, pos, cut)) is not None:
+        pos = m.end()
+        if m[0] != "]":
+            openers.append(m.start())
+            continue
+        opener = openers.pop() if openers else -1
+        image = opener != -1 and text[opener] == "!"
+        if text.startswith("(", pos):
+            end = _dest_end(text, pos, cut)
+            if end == -1:  # held from the earliest "[" still open (the "]" if none)
+                return openers[0] if openers else (opener if opener != -1 else m.start())
+            pos = end + 1  # a "[" or "]" in the destination is not a bracket
+        # A reference image (![a] or ![a][b]) fetches a URL defined anywhere in the answer,
+        # before or after it, which no window can see: held to the final check. A "]" at
+        # the end may still get its "(".
+        elif opener != -1 and (image or pos == len(text)):
+            return openers[0] if openers else opener
+    return openers[0] if openers else cut
+
+
+_BRACKET = re.compile(r"!?\[|\]")
+# A pointy destination ("<...>", escapes skipped), unclosed if group 1 did not match.
+_POINTY = re.compile(r"\(\s*<(?:\\.|[^\\>])*(>)?", re.DOTALL)
+_PAREN = re.compile(r"\\.|[()]", re.DOTALL)
+
+
+def _dest_end(text: str, start: int, stop: int) -> int:
+    """Index of the ")" that ends the inline link whose "(" is at ``start``, as cmark reads
+    it: parentheses nest and escaped ones do not count (as in _MD_DEST), nor do any in a
+    pointy destination. -1 while it is still open before ``stop``."""
+    pos = start + 1
+    if m := _POINTY.match(text, start, stop):
+        if m[1] is None:
+            return -1
+        pos = m.end()
+    depth = 0
+    for m in _PAREN.finditer(text, pos, stop):
+        if m[0] == "(":
+            depth += 1
+        elif m[0] == ")":
+            if not depth:
+                return m.start()
+            depth -= 1
+    return -1
 
 
 # A tag as the HTML tokenizer reads it: a quote opens a value only right after "=" (elsewhere

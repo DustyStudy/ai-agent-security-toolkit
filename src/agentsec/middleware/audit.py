@@ -13,11 +13,13 @@ Logs with a restricted resource policy) and periodically anchor
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import copy
 import functools
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import math
@@ -29,11 +31,11 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Any, Protocol
+from typing import IO, Any, Protocol, TypeVar
 
 from agentsec.middleware.redact import (
     _EMAIL,
@@ -45,6 +47,7 @@ from agentsec.middleware.redact import (
 )
 
 _LOG = logging.getLogger("agentsec.audit")
+_T = TypeVar("_T")
 
 GENESIS_HASH = "0" * 64
 
@@ -315,6 +318,35 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
+def _argv_only(
+    parts: Sequence[str], find: Callable[[str], Iterable[tuple[int, int, _T]]]
+) -> list[tuple[int, int, _T]]:
+    """Spans ``find`` reports in ``parts`` read as one command line (joined with spaces) and
+    not in the part they lie in read alone: ["mysql", "--password", x] is "mysql --password x",
+    where the flag's value is the next element. Past the scan limit the line is read in
+    windows overlapping by half. Each part a span lies in is scanned again only when needed."""
+    text = " ".join(parts)
+    starts = list(itertools.accumulate((len(p) + 1 for p in parts), initial=0))
+    own: dict[int, set[tuple[int, int]]] = {}
+    seen: set[tuple[int, int]] = set()
+    out: list[tuple[int, int, _T]] = []
+    step = DEFAULT_MAX_SCAN_CHARS // 2
+    for lo in range(0, max(len(text) - step, 1), step):
+        for start, end, item in find(text[lo : lo + DEFAULT_MAX_SCAN_CHARS]):
+            a, b = lo + start, lo + end
+            i = bisect.bisect_right(starts, a) - 1
+            if (a, b) in seen:
+                continue
+            seen.add((a, b))
+            if b <= starts[i] + len(parts[i]):  # inside one part: is it the part's own?
+                if i not in own:
+                    own[i] = {(s, e) for s, e, _ in find(parts[i])}
+                if (a - starts[i], b - starts[i]) in own[i]:
+                    continue
+            out.append((a, b, item))
+    return out
+
+
 def _unique_keys(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
     """A dict that keeps every entry when two keys clean to the same text.
 
@@ -503,6 +535,13 @@ class AuditLogger:
             # A (name, value) pair, as in httpx/aiohttp header lists:
             # [("Authorization", "Bearer x")] is the assignment Authorization=...
             return [self._clean(value[0], keep), self._clean_item(value[0], value[1], keep)]
+        if (
+            self._redact
+            and isinstance(value, list | tuple)
+            and len(value) > 1
+            and all(isinstance(v, str) for v in value)
+        ):
+            value = self._argv(value)
         if isinstance(value, list | tuple | set | frozenset):
             return [self._clean(v, keep) for v in value]
         if isinstance(value, float) and not math.isfinite(value):
@@ -523,6 +562,35 @@ class AuditLogger:
         # repr() writes a newline as the text "\n": the key after it then has no word
         # boundary, so the rules see the repr with its escapes decoded.
         return self._clean_str(_REPR_ESCAPE.sub(_unescape, repr(value)), keep)
+
+    def _argv(self, parts: Sequence[str]) -> list[str]:
+        """``parts`` with what only their command line shows redacted in the parts it lies in
+        (["--password", x] as argv); each part's own findings are left to its cleaning."""
+
+        def find(text: str) -> list[tuple[int, int, str]]:
+            found = find_sensitive(text, max_scan_chars=len(text), raw=True)
+            if self.detectors:
+                found += find_sensitive(
+                    text, max_scan_chars=len(text), extra=self.detectors, builtin=False
+                )
+            return [(f.start, f.end, f.kind) for f in found]
+
+        merged: list[list[Any]] = []
+        for a, b, kind in sorted(_argv_only(parts, find)):
+            if merged and a < merged[-1][1]:
+                merged[-1][1] = max(b, merged[-1][1])
+            else:
+                merged.append([a, b, kind])
+        out = list(parts)
+        starts = list(itertools.accumulate((len(p) + 1 for p in parts), initial=0))
+        # Right to left, so an earlier span's offsets still hold after a later one is replaced.
+        for a, b, kind in reversed(merged):
+            first, last = (bisect.bisect_right(starts, x) - 1 for x in (a, b - 1))
+            for i in range(last, first - 1, -1):
+                lo, hi = max(a - starts[i], 0), min(b - starts[i], len(parts[i]))
+                if lo < hi:  # a span may start or end on the space between two parts
+                    out[i] = out[i][:lo] + f"[REDACTED:{kind}]" + out[i][hi:]
+        return out
 
     def _clean_item(self, key: Any, value: Any, keep: bool) -> Any:
         if self._redact and value is not None:

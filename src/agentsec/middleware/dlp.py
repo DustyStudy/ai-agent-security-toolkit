@@ -17,13 +17,13 @@ import os
 import re
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
 import sys
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from agentsec.middleware.audit import _KEY_WORDS, _credential_key, _ssn_key
+from agentsec.middleware.audit import _KEY_WORDS, _argv_only, _credential_key, _ssn_key
 from agentsec.middleware.redact import (
     _EMAIL,
     _RULES,
@@ -323,6 +323,9 @@ class DlpPolicy:
         total = count = 0
         try:
             for path, text in _strings(arguments, "arguments", self.detectors):
+                if isinstance(text, _Argv):  # its parts were counted and scanned already
+                    matches += self._argv(text, path, tool)
+                    continue
                 total += len(text)
                 count += 1
                 if (
@@ -340,11 +343,25 @@ class DlpPolicy:
         """Every string :meth:`scan_args` scans in ``value``: each scalar under a credential key
         with the key's name ("password: x"). None past ``MAX_ARG_DEPTH`` (fail closed)."""
         try:
-            return [text for _, text in _strings(value, "", self.detectors)]
+            return [
+                text
+                for _, text in _strings(value, "", self.detectors)
+                if not isinstance(text, _Argv)
+            ]
         except _TooDeep:
             return None
 
     # ------------------------------------------------------------------ internals
+    def _argv(self, argv: _Argv, path: str, tool: str | None) -> list[DlpMatch]:
+        """Matches only the command line of an argv list shows (a flag's value in the next
+        element), at offsets in the line joined with spaces."""
+
+        def find(text: str) -> list[tuple[int, int, DlpMatch]]:
+            found = self._matches(text, "tool_args", tool, path)
+            return [(m.offset, m.offset + m.length, m) for m in found]
+
+        return [replace(m, offset=a) for a, _, m in _argv_only(argv.parts, find)]
+
     def _matches(
         self, text: str, surface: str, tool: str | None, location: str | None
     ) -> Iterator[DlpMatch]:
@@ -568,6 +585,18 @@ class _TooDeep(Exception):
     """Arguments nested past ``MAX_ARG_DEPTH``: not scanned, so the call fails closed."""
 
 
+class _Argv(str):
+    """A list of strings read as one command line (joined with spaces), as the audit logger
+    reads it: in ["mysql", "--password", x] the flag's value is the next element."""
+
+    parts: tuple[str, ...]
+
+    def __new__(cls, parts: Sequence[str]) -> _Argv:
+        self = super().__new__(cls, " ".join(parts))
+        self.parts = tuple(parts)
+        return self
+
+
 def _strings(
     value: Any, path: str, extra: tuple[_Rule, ...] = (), depth: int = 0
 ) -> Iterator[tuple[str, str]]:
@@ -596,6 +625,8 @@ def _strings(
                 yield from _keyed(v[0], v[1], f"{path}[{i}][1]", extra, depth + 2)
             else:
                 yield from _strings(v, f"{path}[{i}]", extra, depth + 1)
+        if not pairs and len(value) > 1 and all(isinstance(v, str) for v in value):
+            yield f"{path}.(joined)", _Argv(value)
 
 
 _PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})

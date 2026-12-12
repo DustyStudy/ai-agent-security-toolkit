@@ -219,15 +219,32 @@ _CREDENTIAL_FIELD = _CREDENTIAL_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL + 
 # on: --password X, sshpass -p X, mysql -pX, docker login -p X. "-p" stays case-sensitive
 # (mysql -P is the port), and a following "-" is the next flag, not a value. The gap after
 # the command name is bounded so a long run of command names cannot go quadratic.
+# The same command as a JSON array in a string ("--password", "X") or a Python list repr
+# ('--password', 'X') has a quote and a comma between its words. _ARGV_GAP takes both quotes.
+# _ARGV_SEP leaves the value's opening quote to the value rules: a quoted value, not the next
+# flag (an unquoted one is code: ["--password", pw]).
+_ARGV_END = r"\\{0,7}[\"'][ \t]*,"
+_ARGV_GAP = r"(?:[ \t]+|" + _ARGV_END + r"[ \t]*\\{0,7}[\"'])"
+_ARGV_SEP = _ARGV_END + r"[ \t]*(?=\\{0,7}[\"'])(?!\\{0,7}[\"']-)"
+# -p then the value: a JSON item after it, or attached or after blanks (but not the item's end).
+_P_VALUE = r"-p(?:" + _ARGV_SEP + r"|[ \t]*(?!" + _ARGV_END + r"))"
 _CLI_FLAG = (
-    r"(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|token|secret|api[-_]?key))[ \t]+"
-    r"|\bsshpass[ \t]+-p[ \t]*"
-    r"|\bmysql(?:dump|admin)?\b[^\n]{0,200}?\s-p[ \t]*"
-    r"|\bdocker[ \t]+login\b[^\n]{0,200}?\s-p[ \t]+"
+    r"(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|token|secret|api[-_]?key))"
+    r"(?:[ \t]+|" + _ARGV_SEP + r")"
+    r"|\bsshpass"
+    + _ARGV_GAP
+    + _P_VALUE
+    + r"|\bmysql(?:dump|admin)?\b[^\n]{0,200}?[\s\"']"
+    + _P_VALUE
+    + r"|\bdocker"
+    + _ARGV_GAP
+    + r"login\b[^\n]{0,200}?[\s\"']-p(?:[ \t]+|"
+    + _ARGV_SEP
+    + r")"
     r")(?!-)"
 )
 # curl -u user:PASSWORD - the user name stays for context.
-_CURL_USER = r"\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ \t]*"
+_CURL_USER = r"\bcurl\b[^\n]{0,200}?[\s\"'](?:-u|--user)(?:" + _ARGV_SEP + r"|[ \t]*)"
 # An Authorization credential written as auth-params (Digest, OAuth 1.0): name=value or
 # name="value", comma separated on one line, with optional blanks around "=" (RFC 7235 BWS).
 # A quoted value may be in backslash-escaped quotes (JSON inside a JSON string). A cut-off quoted
@@ -476,6 +493,15 @@ _RULES: tuple[_Rule, ...] = (
         "cli_credential",
         "secret",
         re.compile(_CURL_USER + r"'[^':\n]*:(?!\[REDACTED:)([^'\n]+)"),
+        group=1,
+    ),
+    _Rule(
+        "cli_credential",
+        "secret",
+        # In backslash-escaped quotes (a JSON argv array inside a JSON string).
+        re.compile(
+            _CURL_USER + r"\\{1,7}\"[^\"\\\n:]*:(?!\[REDACTED:)((?:[^\"\\\n]|\\(?!\\{0,6}\"))+)"
+        ),
         group=1,
     ),
     _Rule(

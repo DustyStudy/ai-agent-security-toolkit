@@ -76,6 +76,7 @@ from agentsec.gateway.tokens import (
     TokenStore,
     looks_like_token,
 )
+from agentsec.integrations.litellm_policy import audit_parts
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
 from agentsec.middleware.cef import CefSink
@@ -2362,9 +2363,15 @@ class Gateway:
             if not texts:
                 continue
             out = []
-            for text in texts:
+            # Model servers join the parts with no separator; each is logged on its own.
+            logged = audit_parts(texts, getattr(mw.audit, "detectors", ()))
+            for text, audit_text in zip(texts, logged, strict=True):
                 screen = mw.screen_input(
-                    text, source=f"{m['role']}[{i}]", untrusted=untrusted, session=session
+                    text,
+                    source=f"{m['role']}[{i}]",
+                    untrusted=untrusted,
+                    session=session,
+                    audit_text=audit_text,
                 )
                 out.append(screen.text)
                 if screen.blocked:

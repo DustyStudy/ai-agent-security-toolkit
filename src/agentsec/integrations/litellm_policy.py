@@ -892,24 +892,37 @@ def _windows(parts: Sequence[str], reach: int = 1024) -> list[tuple[int, int]]:
 
 
 def _audit_text(c: _Ctx, parts: Sequence[str]) -> str:
-    """Strings joined with newlines for an audit record. LiteLLM and clients join them with no
-    separator, so a secret split across them is cut out first: the record's own redactor only
-    sees the parts apart."""
-    joined = "".join(parts)
-    if len(parts) < 2 or len(joined) > DEFAULT_MAX_SCAN_CHARS:
+    """Strings joined with newlines for an audit record, with what their no-separator join
+    shows cut out first (see ``audit_parts``)."""
+    if sum(map(len, parts)) > DEFAULT_MAX_SCAN_CHARS:
         return "\n".join(parts)  # longer still with newlines: the logger withholds it whole
+    return "\n".join(audit_parts(parts, getattr(c.log, "detectors", ())))
+
+
+def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
+    """``parts`` with every sensitive span found in their no-separator join (as LiteLLM,
+    clients and model servers join them) replaced where it falls. An audit record's own
+    redactor sees the parts apart: a secret split across them matches in none, and a value
+    wholly inside one part (``pw='`` + ``S3cr3t'``) needs the key in the part before it.
+    ``raw``: a trailing superscript or zero-width-joined letter breaks a folded match."""
+    if len(parts) < 2:
+        return list(parts)
+    joined = "".join(parts)
     starts = [0, *itertools.accumulate(len(p) for p in parts)]
-    extra = getattr(c.log, "detectors", ())
     spans: dict[int, list[tuple[int, int, str]]] = {}
     for lo, hi in _windows(parts):
         text = joined[lo:hi]
-        for f in find_sensitive(text, include_email=True, extra=extra, max_scan_chars=len(text)):
+        found = find_sensitive(
+            text, include_email=True, extra=extra, max_scan_chars=len(text), raw=True
+        )
+        for f in found:
             start, stop = f.start + lo, f.end + lo
             first = bisect.bisect_right(starts, start) - 1
             last = bisect.bisect_right(starts, stop - 1) - 1
-            for i in range(first, last + 1) if first != last else ():
+            for i in range(first, last + 1):
                 cut = (max(start, starts[i]) - starts[i], min(stop, starts[i + 1]) - starts[i])
-                spans.setdefault(i, []).append((*cut, f.kind))
+                if cut[0] < cut[1]:
+                    spans.setdefault(i, []).append((*cut, f.kind))
     out = list(parts)
     for i, cuts in spans.items():
         merged: list[list[Any]] = []
@@ -920,7 +933,7 @@ def _audit_text(c: _Ctx, parts: Sequence[str]) -> str:
                 merged.append([a, b, kind])
         for a, b, kind in reversed(merged):
             out[i] = f"{out[i][:a]}[REDACTED:{kind}]{out[i][b:]}"
-    return "\n".join(out)
+    return out
 
 
 def _upstream_joins(body: Mapping[str, Any], red: Mapping[Path_, str]) -> list[Any]:

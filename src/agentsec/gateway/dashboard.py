@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 from datetime import UTC, datetime, timedelta
 from html import escape
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from agentsec.gateway.policyset import PolicySet
+from agentsec.sandbox.validators import open_within_roots
 
 _LOG = logging.getLogger("agentsec.gateway")
 
@@ -52,10 +54,12 @@ def load_fuzz_summary(path: str | None) -> dict[str, Any] | None:
     if path is None:
         return None
     try:
-        p = Path(path)
-        if p.stat().st_size > MAX_REPORT_BYTES:
+        # One bounded read, not stat-then-read: the file can grow (or be /dev/zero) in between.
+        with Path(path).open("rb") as f:
+            raw = f.read(MAX_REPORT_BYTES + 1)
+        if len(raw) > MAX_REPORT_BYTES:
             return {"error": "report too large"}
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError) as e:
         # The file may be mid-write or missing; the page says so instead of failing.
         _LOG.warning("dashboard: cannot read fuzz report: %s", type(e).__name__)
@@ -105,11 +109,19 @@ def read_evidence(root: str | None, path: str) -> tuple[bytes, bytes] | None:
     if root is None or len(parts) != 2 or not _servable(Path(root), *parts):
         return None
     try:
-        return EVIDENCE_TYPES[Path(parts[1]).suffix], (
-            Path(root) / parts[0] / parts[1]
-        ).read_bytes()
+        # Open the resolved path once, with no symlink followed on the way (a link swapped in
+        # after the check fails the open), then check and read that open file, bounded.
+        base = Path(root).resolve(strict=True)
+        f = (base / parts[0] / parts[1]).resolve(strict=True)
+        if not f.is_relative_to(base):
+            return None
+        with open_within_roots(str(f), [str(base)], "rb") as fh:
+            if os.fstat(fh.fileno()).st_size > MAX_REPORT_BYTES:
+                return None
+            body = fh.read(MAX_REPORT_BYTES + 1)
     except OSError:
         return None
+    return (EVIDENCE_TYPES[Path(parts[1]).suffix], body) if len(body) <= MAX_REPORT_BYTES else None
 
 
 def _servable(root: Path, release: str, name: str) -> bool:

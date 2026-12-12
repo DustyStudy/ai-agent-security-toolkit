@@ -19,7 +19,9 @@ Requires the ``mcp`` extra (``pip install "ai-agent-security-toolkit[gateway,mcp
 from __future__ import annotations
 
 import asyncio
+import bisect
 import contextlib
+import itertools
 import json
 import logging
 import time
@@ -519,7 +521,8 @@ class McpGateway:
         # strings.
         guard = gp.result_guard
         try:
-            text, as_json, binary = _scannable(result)
+            parts, as_json, binary = _scannable(result)
+            text = "\n".join(parts)
             scan = self._scanner.scan(text)
             why = ["binary resource cannot be scanned"] if binary else []
             found: list[Violation] = []
@@ -532,13 +535,17 @@ class McpGateway:
                 why.append(f"injection signals: {', '.join(scan.signals)}")
             if any(v.action == Action.BLOCK for v in found):
                 why.append("output policy")
+            if _split_match(found, parts):
+                why.append("secret split across content blocks")
             out = result
             if not (why and enforce):
                 redact = enforce and any(v.action == Action.REDACT for v in found)
                 out = self._rewritten(result, guard if redact else None, gp.spotlight_tool_results)
                 clean, clean_json, _ = _scannable(out)
                 # A secret where nothing is rewritten (a key, a URI, _meta) is still there.
-                left = guard.process(clean + "\n" + clean_json).violations if redact else []
+                left = (
+                    guard.process("\n".join(clean) + "\n" + clean_json).violations if redact else []
+                )
                 if any(v.action != Action.WARN for v in left):
                     why.append("could not be fully redacted")
         except Exception as e:  # noqa: BLE001 - fail closed, in monitor mode too: nothing was checked
@@ -625,7 +632,7 @@ def require_sdk(installed: str | None = None) -> None:
         )
 
 
-def _scannable(result: Any) -> tuple[str, str, bool]:
+def _scannable(result: Any) -> tuple[list[str], str, bool]:
     """A result's strings (text, resource text, structuredContent, _meta, keys), the same as
     JSON, and whether it embeds a binary resource, which nothing here can read."""
     dump = result.model_dump(mode="json", exclude_none=True)
@@ -636,7 +643,24 @@ def _scannable(result: Any) -> tuple[str, str, bool]:
         elif "blob" in block.get("resource", {}):
             del block["resource"]["blob"]
             binary = True
-    return "\n".join(_strings(dump)), json.dumps(dump, ensure_ascii=False), binary
+    return list(_strings(dump)), json.dumps(dump, ensure_ascii=False), binary
+
+
+def _split_match(found: list[Violation], parts: list[str]) -> bool:
+    """Whether a redact match in ``parts`` joined with "\n" runs from one string into the next.
+    Each block is redacted on its own, so such a match cannot be redacted in place: with a key
+    block's header alone in one block, the key material in the next matches nothing."""
+    # Offsets just past each joining "\n" (not the one before the JSON copy of the result).
+    starts = list(itertools.accumulate(len(p) + 1 for p in parts[:-1]))
+    for v in found:
+        d = v.detail or {}
+        if v.action != Action.REDACT or "offset" not in d:
+            continue
+        lo, hi = int(d["offset"]), int(d["offset"]) + int(d["length"])
+        i = bisect.bisect_right(starts, lo + 1)  # the first string that starts after lo's own
+        if i < len(starts) and starts[i] < hi:
+            return True
+    return False
 
 
 def _header(scope: Any, name: bytes) -> str | None:

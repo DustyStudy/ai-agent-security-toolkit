@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import json
 from typing import Any
 
 from agentsec.integrations.litellm_policy import _windows
@@ -90,8 +91,9 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
 
 
 def screen(value: Any, path: str, policy: DlpPolicy, hits: list[DlpMatch]) -> Any:
-    """Copy of ``value`` with every string scanned on the ``upstream`` surface and redacted
-    where its mode says so; ``hits`` gets each match with its request path, never the value.
+    """Copy of ``value`` with every string and number scanned on the ``upstream`` surface and
+    redacted where its mode says so (a number or key cannot be, so it blocks); ``hits`` gets
+    each match with its request path, never the value.
 
     Walks the whole request: all roles, history, tool_calls arguments, tool results, tool
     definitions.
@@ -122,4 +124,13 @@ def screen(value: Any, path: str, policy: DlpPolicy, hits: list[DlpMatch]) -> An
                 ]
             out[k] = screen(v, f"{path}.{label}", policy, hits)
         return out
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        # A JSON number, as its decimal text (as dlp.scan_args and LiteLLM's path). It cannot
+        # be rewritten in place, so redact becomes block (as for keys).
+        hits += [
+            dataclasses.replace(
+                m, location=path, action="block" if m.action == "redact" else m.action
+            )
+            for m in policy.scan(json.dumps(value), "upstream").matches
+        ]
     return value

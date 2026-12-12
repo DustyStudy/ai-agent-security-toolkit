@@ -140,7 +140,7 @@ agentsec scan-config --pins agent-pins.json --update-pins   # after review: reco
 agentsec scan-config --pins agent-pins.json                 # in CI: exit 1 on anything added, changed or removed
 ```
 
-It reads `.mcp.json`, `.claude.json`, `opencode.json`, `opencode.jsonc` (pinned whole), `.vscode/mcp.json`, and the settings, hook, MCP and YAML (`.yaml`, `.yml`) files under the agent directories (`.claude`, `.cursor`, `.codex`, `.gemini`, `.windsurf`, `.clinerules`, `.amazonq`, `.kiro`, `.continue`, `.roo`, `.opencode`, `.agents`, `.claude-plugin`). Instruction files are `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules`, `.windsurfrules`, `copilot-instructions.md`, `*.instructions.md`, `*.prompt.md`, and Markdown under an agent directory.
+It reads `.mcp.json`, `.claude.json`, `opencode.json`, `opencode.jsonc` (pinned whole), `.vscode/mcp.json`, and the settings, hook, MCP and YAML (`.yaml`, `.yml`) files under the agent directories (`.claude`, `.cursor`, `.codex`, `.gemini`, `.windsurf`, `.clinerules`, `.amazonq`, `.kiro`, `.continue`, `.roo`, `.opencode`, `.agents`, `.claude-plugin`, `.amp`, `.augment`, `.junie`, `.kilocode`, `.qwen`, `.trae`, `.zed`). Instruction files are `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `GEMINI.md`, `QWEN.md`, `SKILL.md`, `.cursorrules`, `.windsurfrules`, `.rules` (Zed), `.augment-guidelines`, `copilot-instructions.md`, `*.instructions.md`, `*.prompt.md`, and Markdown under an agent directory.
 
 What gets its own pinned entry:
 

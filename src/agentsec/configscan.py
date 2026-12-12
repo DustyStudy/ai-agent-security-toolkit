@@ -50,11 +50,14 @@ AGENT_DIRS = frozenset(
         ".codex",
         ".continue",
         ".cursor",
+        ".factory",
         ".gemini",
         ".junie",
         ".kilocode",
         ".kiro",
         ".opencode",
+        # OpenHands runs .openhands/setup.sh when it starts on the repository.
+        ".openhands",
         ".qwen",
         ".roo",
         ".trae",
@@ -76,6 +79,11 @@ _INSTRUCTION_NAMES = frozenset(
         # Zed's and Augment's project-root instruction files.
         ".rules",
         ".augment-guidelines",
+        # Goose, Crush, Warp and OpenHands (its older repository file).
+        ".goosehints",
+        "crush.md",
+        "warp.md",
+        ".openhands_instructions",
         ".cursorrules",
         ".windsurfrules",
         ".clinerules",
@@ -85,7 +93,10 @@ _INSTRUCTION_NAMES = frozenset(
     }
 )
 _INSTRUCTION_SUFFIXES = (".instructions.md", ".prompt.md", ".chatmode.md", ".agent.md")
-_CONFIG_ANYWHERE = frozenset({".mcp.json", ".claude.json", "opencode.json", ".aider.conf.yml"})
+# Crush starts the commands under the mcp and lsp keys of crush.json.
+_CONFIG_ANYWHERE = frozenset(
+    {".mcp.json", ".claude.json", "opencode.json", ".aider.conf.yml", "crush.json", ".crush.json"}
+)
 # settings.json can point the agent at other instruction files and auto-approve its tools;
 # tasks.json can run a command when the folder opens.
 _CONFIG_IN_VSCODE = frozenset({"mcp.json", "settings.json", "tasks.json"})

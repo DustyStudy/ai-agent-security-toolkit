@@ -47,7 +47,8 @@ UNTRUSTED_EVENTS = frozenset(
 )
 # Agent actions and command-line agents, by the name that appears in ``uses:`` or ``run:``.
 _AGENT = re.compile(
-    r"\b(aider|claude|cline|codex|copilot|cursor-agent|gemini|opencode|openhands)\b", re.IGNORECASE
+    r"\b(aider|claude|cline|codex|copilot|crush|cursor-agent|gemini|goose|opencode|openhands)\b",
+    re.IGNORECASE,
 )
 # An ``if:`` that looks at who wrote the event. Presence only: whether it is strict enough
 # (``!= 'NONE'`` is not) is for a human to read.

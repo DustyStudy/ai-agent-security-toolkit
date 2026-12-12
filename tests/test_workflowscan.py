@@ -80,6 +80,8 @@ def test_every_spelling_of_an_untrusted_trigger_counts(tmp_path, trigger):
         "run: |\n          npm i -g @anthropic-ai/claude-code\n          claude -p 'triage'",
         "run: aider --yes --message 'fix'",
         "uses: Some-Org/OpenHands-resolver@main",
+        "run: goose run --text 'triage'",
+        "run: crush run 'review'",
     ],
 )
 def test_agents_are_recognised_in_uses_and_run(tmp_path, step):

@@ -94,11 +94,27 @@ def _dotdot_pops_a_symlink(value: str) -> bool:
                 return True
             continue
         parent = stack[-1][0] if stack else ""
-        # lstat of a prefix past PATH_MAX fails, and realpath takes it as no link; stop building
-        # those so a deep value stays linear.
+        # Past PATH_MAX lstat fails on the text; stop building those so a deep value stays linear.
         prefix = None if parent is None or len(parent) > 4096 else parent + os.sep + part
-        stack.append((prefix, prefix is not None and os.path.islink(prefix)))
+        stack.append((prefix, _may_be_a_link(prefix)))
     return False
+
+
+def _may_be_a_link(prefix: str | None) -> bool:
+    """False only if lstat shows ``prefix`` is not a symlink, or that it does not exist.
+
+    realpath resolves one component at a time and caches the links it followed, so it gets
+    past a prefix whose own lookup fails (ELOOP after 40 links such as S -> ".", or a text past
+    PATH_MAX) and climbs a later ".." from what the prefix really resolves to.
+    """
+    if prefix is None:
+        return True
+    try:
+        return stat.S_ISLNK(os.lstat(prefix).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
 
 
 def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:

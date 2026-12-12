@@ -49,6 +49,30 @@ def _lexically_under(path: str, root: str) -> bool:
         return False
 
 
+def _walk_stays_on_roots(value: str, bases: Sequence[str]) -> bool:
+    """True if every prefix of ``value`` (".." collapsed so far) is under a base or above one."""
+
+    def split(p: str) -> tuple[str, list[str]]:
+        drive, rest = os.path.splitdrive(os.path.normcase(p))
+        return drive, [c for c in rest.split(os.path.sep) if c]  # normcase made "/" "\\" on nt
+
+    trees = [split(b) for b in bases]
+    drive, parts = split(value)
+    walked: list[str] = []
+    for part in parts:
+        if part == "..":
+            if walked:
+                walked.pop()
+            continue
+        if part == ".":
+            continue
+        walked.append(part)
+        # Compare at most a base's depth, so a long value stays linear.
+        if not any(d == drive and walked[: len(t)] == t[: len(walked)] for d, t in trees):
+            return False
+    return True
+
+
 def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
     """Resolve ``value`` (following symlinks) and require it to live under a root.
 
@@ -88,11 +112,12 @@ def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
     # (/net/<host>, /afs/<cell>) makes the host resolve and contact the name it holds. So only
     # a path whose lexical form already sits under a root is resolved; a symlink inside a root
     # is still followed.
-    if not any(
-        _lexically_under(os.path.abspath(value), f(r))
-        for r in roots
-        for f in (os.path.abspath, os.path.realpath)
-    ):
+    bases = [f(r) for r in roots for f in (os.path.abspath, os.path.realpath)]
+    if not any(_lexically_under(os.path.abspath(value), b) for b in bases):
+        return False, value
+    # POSIX realpath walks the raw components and only pops at a "..", so root/../../net/h/..
+    # looks up /net/h even when the whole collapses into a root.
+    if not _walk_stays_on_roots(value, bases):
         return False, value
     resolved = os.path.realpath(value)
     if any(_lexically_under(resolved, os.path.realpath(r)) for r in roots):

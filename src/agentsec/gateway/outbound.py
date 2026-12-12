@@ -6,7 +6,7 @@ import dataclasses
 import json
 from typing import Any
 
-from agentsec.integrations.litellm_policy import _cross_matches, _fmt
+from agentsec.integrations.litellm_policy import _cross_matches, _fmt, _keyed
 from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_late
 
 MODES = ("off", "block", "redact")
@@ -85,6 +85,26 @@ def labelled(req: Any, policy: DlpPolicy) -> list[DlpMatch]:
     return [
         dataclasses.replace(m, location=f"request.{_fmt(path)}", action="block")
         for path, m in ssn_late(policy, req)
+    ]
+
+
+def keyed(clean: Any, policy: DlpPolicy) -> list[DlpMatch]:
+    """Matches in each scalar under a credential key read with the key's name ("password: x",
+    as LiteLLM's ``_keyed``, with its schema-word handling), as blocks: screen() scans a dict
+    value without its key, and a value found only with its key cannot be redacted in place.
+    Pass screen()'s copy, so a value it already redacted is not found again. Nesting past
+    ``MAX_ARG_DEPTH`` blocks unless the policy only monitors (fail closed)."""
+    texts = _keyed(policy, clean)
+    if texts is None:
+        if policy.strictest("upstream") == "monitor":
+            return []
+        return [DlpMatch("scan_limit", "credentials", "upstream", 0, 0, "block")]
+    return [
+        dataclasses.replace(
+            m, location="request.(keyed)", action="block" if m.action == "redact" else m.action
+        )
+        for text in dict.fromkeys(texts)
+        for m in policy.scan(text, "upstream").matches
     ]
 
 

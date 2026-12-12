@@ -259,3 +259,68 @@ def test_joined_scan_of_many_parts_full_of_keys_stays_linear():
     hits = joined([{"role": "user", "content": parts}], policy)
     assert time.perf_counter() - start < 8
     assert hits and {h.action for h in hits} == {"block"}
+
+
+PASSWORD = "Tr0ub4dor" + "&3horse"  # only its key name marks it as a credential
+
+
+def _keyed_bodies():
+    user = {"role": "user", "content": "hi"}
+    tool = {"type": "function", "function": {"name": "search", "parameters": {}}}
+    prop = {"type": "string", "default": PASSWORD}
+    tool["function"]["parameters"] = {"type": "object", "properties": {"password": prop}}
+    schema = {"type": "object", "properties": {"api_token": {"const": PASSWORD}}}
+    fmt = {"type": "json_schema", "json_schema": {"name": "r", "schema": schema}}
+    history = [
+        {"role": "assistant", "content": None, "tool_calls": [_tool_call({"auth": PASSWORD})]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        user,
+    ]
+    return {
+        "tool_call_args_object": {"messages": history},
+        "tool_schema_default": {"messages": [user], "tools": [tool]},
+        "response_format_const": {"messages": [user], "response_format": fmt},
+    }
+
+
+@pytest.mark.parametrize("mode", ["block", "redact"])
+@pytest.mark.parametrize("case", sorted(_keyed_bodies()))
+def test_a_password_under_a_credential_key_in_an_object_is_blocked(tmp_path, mode, case):
+    # screen() scanned each dict value without its key, so a password only its key name marks
+    # went upstream when it sat in a JSON object (it was caught as JSON text).
+    app, up, sink = app_for(tmp_path, mode)
+    status, _ = call(app, body={"model": "local", **_keyed_bodies()[case]})
+    assert status == 400 and up.requests == []
+    assert [r for r in sink.records if r["event"] == "gateway_outbound_blocked"]
+
+
+def test_a_key_redacted_in_place_under_a_credential_key_is_not_blocked(tmp_path):
+    args = {"api_key": SECRET, "q": "x"}
+    history = [{"role": "assistant", "content": None, "tool_calls": [_tool_call(args)]}]
+    app, up, _ = app_for(tmp_path, "redact")
+    status, _ = call(
+        app, body={"model": "local", "messages": [*history, {"role": "user", "content": "b"}]}
+    )
+    assert status == 200 and len(up.requests) == 1
+    assert SECRET not in json.dumps(up.requests)
+
+
+def test_nesting_too_deep_for_the_keyed_scan_is_blocked(tmp_path):
+    args: dict = {"password": PASSWORD}
+    for _ in range(80):
+        args = {"a": args}
+    history = [{"role": "assistant", "content": None, "tool_calls": [_tool_call(args)]}]
+    app, up, _ = app_for(tmp_path, "redact")
+    status, _ = call(
+        app, body={"model": "local", "messages": [*history, {"role": "user", "content": "b"}]}
+    )
+    assert status == 400 and up.requests == []
+
+
+def test_a_schema_with_a_password_property_is_no_credential(tmp_path):
+    prop = {"type": "string", "description": "the user's password"}
+    tool = {"type": "function", "function": {"name": "search", "parameters": {}}}
+    tool["function"]["parameters"] = {"type": "object", "properties": {"password": prop}}
+    body = {"model": "local", "messages": [{"role": "user", "content": "hi"}], "tools": [tool]}
+    app, up, _ = app_for(tmp_path, "block")
+    assert call(app, body=body)[0] == 200 and len(up.requests) == 1

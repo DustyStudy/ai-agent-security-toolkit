@@ -148,6 +148,24 @@ def test_a_secret_split_across_text_parts_is_blocked(tmp_path, mode, role):
     rec = [r for r in sink.records if r["event"] == "gateway_outbound_blocked"]
     assert rec and "request.messages[2].content.(joined)" in rec[0]["data"]["locations"]
     assert SECRET not in json.dumps(sink.records)
+    assert SECRET[:10] not in json.dumps(sink.records)
+    assert SECRET[10:] not in json.dumps(sink.records)
+
+
+@pytest.mark.parametrize("mode", ["block", "redact", None])
+@pytest.mark.parametrize(
+    "parts",
+    [[SECRET[:10], SECRET[10:]], ['{"password": "', 'Hunter2Secret!x9"}'], ["pw='", "S3cr3t!x'"]],
+)
+def test_prompt_records_cut_a_secret_split_across_text_parts(tmp_path, mode, parts):
+    # Each part was logged in its own prompt record, redacted alone: the halves sat in clear in
+    # adjacent records, before outbound DLP blocked (and in off mode, passed) the request.
+    app, _, sink = app_for(tmp_path, mode)
+    content = [{"type": "text", "text": p} for p in parts]
+    call(app, body={"model": "local", "messages": [{"role": "user", "content": content}]})
+    logged = json.dumps([r for r in sink.records if r["event"] == "prompt"])
+    assert "[REDACTED:" in logged
+    assert parts[1].strip("'\"}")[2:] not in logged
 
 
 def test_parts_that_are_clean_when_joined_pass(tmp_path):

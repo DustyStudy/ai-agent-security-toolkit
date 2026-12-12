@@ -57,7 +57,10 @@ class AgentMiddleware:
         source: str = "user",
         untrusted: bool = False,
         session: Session | None = None,
+        audit_text: str | None = None,
     ) -> InputScreen:
+        """``audit_text``: what the audit record holds instead of ``text`` (one part of a
+        message, with what the joined parts show cut out)."""
         scan = self.scanner.scan(text) if self.scanner else ScanResult(score=0.0)
         if untrusted:
             # ToolGuard falls back to its default session when none is passed, so taint must
@@ -68,7 +71,11 @@ class AgentMiddleware:
                 target = self.guard.default_session
             if target is not None:
                 target.mark_untrusted(source)
-        self._log(ev.UNTRUSTED_INPUT if untrusted else ev.PROMPT, source=source, text=text)
+        self._log(
+            ev.UNTRUSTED_INPUT if untrusted else ev.PROMPT,
+            source=source,
+            text=text if audit_text is None else audit_text,
+        )
         blocked = bool(scan.flagged and self.block_on_injection)
         if scan.signals or scan.truncated:
             # Logged even with no signals when truncated: an oversized input is worth seeing

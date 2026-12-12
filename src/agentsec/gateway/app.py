@@ -76,6 +76,7 @@ from agentsec.gateway.tokens import (
     TokenStore,
     looks_like_token,
 )
+from agentsec.integrations.litellm_policy import audit_parts
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
 from agentsec.middleware.cef import CefSink
@@ -107,6 +108,9 @@ _ROLES = {"system", "developer", "user", "assistant", "tool"}
 _FINISH = {"stop", "length", "tool_calls", "content_filter"}
 WITHHELD_NOTICE = "A tool call was withheld by policy."
 MAX_CONCURRENT_AUTH = 8  # token verifications in flight, across all clients
+# Each extra content part in a message costs two ~2,000-char boundary scans (audit and
+# outbound) however short it is; this many keeps that under a full-size body's own scan cost.
+MAX_EXTRA_PARTS = 1024
 # Model calls in flight, across all users (limits.concurrent_requests is per user). Each holds a
 # thread for up to twice upstream_timeout_s, so they get their own pool and a 503 when it is full.
 MAX_CONCURRENT_UPSTREAM = 32
@@ -2278,7 +2282,7 @@ class Gateway:
         messages = data.get("messages")
         if not isinstance(messages, list) or not messages:
             raise HttpError(400, "messages must be a non-empty list", "bad_request")
-        clean = []
+        clean, extra = [], 0
         for m in messages:
             if not isinstance(m, dict) or m.get("role") not in _ROLES:
                 raise HttpError(400, "each message needs a valid role", "bad_request")
@@ -2287,7 +2291,10 @@ class Gateway:
             m = {k: v for k, v in m.items() if k in _MESSAGE_FIELDS}
             if isinstance(m.get("content"), list):
                 m["content"] = [_content_part(p) for p in m["content"]]
+                extra += max(len(m["content"]) - 1, 0)
             clean.append(m)
+        if extra > MAX_EXTRA_PARTS:
+            raise HttpError(400, "too many message content parts", "bad_request")
         req = {k: v for k, v in data.items() if k in _REQUEST_FIELDS}
         req["messages"] = clean
         max_tokens = data.get("max_tokens", self.config.max_tokens_cap)
@@ -2383,9 +2390,15 @@ class Gateway:
             if not texts:
                 continue
             out = []
-            for text in texts:
+            # Model servers join the parts with no separator; each is logged on its own.
+            logged = audit_parts(texts, getattr(mw.audit, "detectors", ()))
+            for text, audit_text in zip(texts, logged, strict=True):
                 screen = mw.screen_input(
-                    text, source=f"{m['role']}[{i}]", untrusted=untrusted, session=session
+                    text,
+                    source=f"{m['role']}[{i}]",
+                    untrusted=untrusted,
+                    session=session,
+                    audit_text=audit_text,
                 )
                 out.append(screen.text)
                 if screen.blocked:

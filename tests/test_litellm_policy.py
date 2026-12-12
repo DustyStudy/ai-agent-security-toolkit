@@ -4080,9 +4080,38 @@ def test_audit_text_cuts_a_secret_split_over_several_parts():
     parts = ["x " + key[:4], key[4:12], key[12:], "Next", f"whole {key}"]
     text = _audit_text(c, parts)
     cut = "[REDACTED:aws_access_key_id]"
-    assert text.split("\n") == [f"x {cut}", cut, cut, "Next", f"whole {key}"]
-    # A key whole in one part is left to the logger's own redactor.
+    assert text.split("\n") == [f"x {cut}", cut, cut, "Next", f"whole {cut}"]
     assert _audit_text(c, ["a", "b"]) == "a\nb"
+
+
+@pytest.mark.parametrize(
+    ("head", "value", "tail"),
+    [
+        ("pw='", "S3cr3t!x", "'"),
+        ('{"password": "', "Hunter2Secret!x9", '"}'),
+        ("password = '", "Hunter2Secret9", "'"),
+        ('password: "', "Hunter2Secret9", '"'),
+        ("curl -u admin:", "Hunter2Secret9", " http://x"),
+        ("--password ", "Hunter2Secret9", ""),
+        ("mysql -p", "Hunter2Secret9", ""),
+        ("pass", "word=Hunter2Secret9", ""),
+        ("postgres://admin:", "Hunter2Secret9", "@host"),
+        (fake_aws_key()[:10], fake_aws_key()[10:], "\u00b2"),
+        (fake_aws_key()[:10], fake_aws_key()[10:], "\u200bX"),
+        ("AK", fake_aws_key()[2:], "\u00b2"),
+    ],
+)
+def test_audit_record_cuts_a_value_whose_key_is_in_an_earlier_part(head, value, tail):
+    # The key or flag in one part made the next part's value a secret only the join shows; the
+    # logger sees the parts apart, so a value wholly inside one part was logged in clear.
+    from agentsec.integrations.litellm_policy import _audit_text
+    from agentsec.middleware.audit import AuditLogger, MemorySink
+
+    secret = value.removeprefix("word=")
+    sink = MemorySink()
+    log = AuditLogger(sink=sink, log_content=True)
+    log.log("prompt", text=_audit_text(SimpleNamespace(log=log), [head, value + tail]))
+    assert secret[2:] not in json.dumps(sink.records, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------- clean-review round 4

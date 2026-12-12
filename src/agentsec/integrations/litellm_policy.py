@@ -954,25 +954,32 @@ def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
     return out
 
 
+def _is_tool_result(part: Any) -> bool:
+    return isinstance(part, dict) and part.get("type") == "tool_result"
+
+
 def _upstream_joins(body: Mapping[str, Any]) -> list[Any]:
     """The strings LiteLLM joins with no separator across items, in its order: a prompt list
     (Ollama's text path), and every message's content then its ``search_results`` texts
     (get_str_from_messages / convert_content_list_to_str), the system prompt or instructions
     first (the bridges make them the first message). Tool output is content too: the bridges
     make a Responses item's ``output`` and an Anthropic ``tool_result`` block's own ``content``
-    tool messages."""
+    tool messages, the latter ahead of the rest of its message."""
 
     def text(value: Any) -> list[str]:
         return [value] if isinstance(value, str) else []
 
-    def content(value: Any) -> list[str]:
+    def content(value: Any, nested: bool = False) -> list[str]:
         if not isinstance(value, list):
             return text(value)
         out: list[str] = []
-        for part in value:
+        # The /v1/messages bridge sends a message's tool_result blocks first, as tool messages.
+        for part in sorted(value, key=lambda p: not _is_tool_result(p)):
             if isinstance(part, dict):
                 t = part.get("text")
-                out += text(t) if isinstance(t, str) else content(part.get("content"))
+                out += text(t) if isinstance(t, str) else content(part.get("content"), True)
+            elif nested:  # the bridge reads a bare string in a tool_result's content as text
+                out += text(part)
         return out
 
     joins: list[Any] = []

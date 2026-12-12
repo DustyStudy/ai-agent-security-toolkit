@@ -4974,6 +4974,24 @@ _SPLIT = ("DB_PASSWORD=" + _PW[:4], _PW[4:] + " end")
                 ]
             ),
         ),
+        (  # the bridge sends tool_result blocks before the message's text, whatever the order
+            "anthropic_messages",
+            _chat(
+                [
+                    {"type": "text", "text": _SPLIT[1]},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": _SPLIT[0]},
+                ]
+            ),
+        ),
+        (  # a bare string in a tool_result's content list is text to the bridge
+            "anthropic_messages",
+            _chat(
+                [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [_SPLIT[0]]},
+                    {"type": "text", "text": _SPLIT[1]},
+                ]
+            ),
+        ),
     ],
 )
 def test_split_secret_after_a_tool_output_is_refused(setup, call_type, body):

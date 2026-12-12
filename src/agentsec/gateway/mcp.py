@@ -41,6 +41,7 @@ _LOG = logging.getLogger("agentsec.gateway.mcp")
 SCOPE_KEY = "agentsec.mcp"  # where the gateway puts the caller's identity in the ASGI scope
 MAX_STATES = 1000  # users with MCP state kept; the least recently used go first
 MAX_SESSIONS = 10000  # open MCP sessions, across all users
+MAX_USER_SESSIONS = 32  # open MCP sessions one user may hold, so no one fills MAX_SESSIONS
 MAX_TOOLS = 1000  # tools one upstream may list, across pages
 MAX_PAGES = 20  # tools/list pages fetched from one upstream
 
@@ -231,6 +232,7 @@ class McpGateway:
         from mcp import types
         from mcp.server.lowlevel import Server
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+        from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
 
         self._types = types
         self._config = config
@@ -247,6 +249,9 @@ class McpGateway:
         self._owners: dict[str, tuple[str, float]] = {}
         self._inflight: dict[str, int] = {}  # session id -> requests being served
         self._ended: dict[str, float] = {}  # session id -> when an admin revoked it
+        self._opening: dict[str, int] = {}  # user -> requests that may open a session
+        # The SDK opens a session only for these versions (or none); others are sessionless.
+        self._handshake = frozenset(HANDSHAKE_PROTOCOL_VERSIONS)
         server = Server(
             "agentsec-gateway",
             on_list_tools=self._list_tools,
@@ -283,11 +288,17 @@ class McpGateway:
         if scope["method"] == "GET":
             await _plain(send, 405, b"server-initiated streams are not offered")
             return
+        version = _header(scope, b"mcp-protocol-version")
+        opening = session_id is None and (version is None or version in self._handshake)
+        if opening and self._open_sessions(caller.user) >= MAX_USER_SESSIONS:
+            await _plain(send, 429, b"too many open MCP sessions: end one with DELETE")
+            return
         method = scope["method"]
         scope = dict(scope)
         scope[SCOPE_KEY] = caller
 
         async def recording_send(message: MutableMapping[str, Any]) -> None:
+            nonlocal opening
             if message["type"] == "http.response.start":
                 status = message.get("status", 0)
                 if method == "DELETE" and session_id is not None and 200 <= status < 300:
@@ -295,19 +306,31 @@ class McpGateway:
                 opened = _header({"headers": message.get("headers", [])}, b"mcp-session-id")
                 if opened is not None and session_id is None and 200 <= status < 300:
                     self._owners.setdefault(opened, (caller.user, self._clock()))
+                    if opening:  # counted as owned from here on, not as opening
+                        _decrement(self._opening, caller.user)
+                        opening = False
             await send(message)
 
         if session_id is not None:
             self._inflight[session_id] = self._inflight.get(session_id, 0) + 1
+        if opening:
+            self._opening[caller.user] = self._opening.get(caller.user, 0) + 1
         try:
             await self._manager.handle_request(scope, receive, recording_send)
         finally:
+            if opening:
+                _decrement(self._opening, caller.user)
             if session_id is not None:
-                left = self._inflight.pop(session_id) - 1
-                if left:
-                    self._inflight[session_id] = left
+                _decrement(self._inflight, session_id)
                 if session_id in self._owners:
                     self._owners[session_id] = (caller.user, self._clock())
+
+    def _open_sessions(self, user: str) -> int:
+        """Sessions ``user`` holds or is opening. Revoked ones are left out: an admin ended them."""
+        held = sum(
+            1 for sid, (o, _) in self._owners.items() if o == user and sid not in self._ended
+        )
+        return held + self._opening.get(user, 0)
 
     def end_sessions(self, user: str) -> int:
         """Refuse every MCP session ``user`` holds from now on. Returns how many."""
@@ -617,6 +640,12 @@ def _header(scope: Any, name: bytes) -> str | None:
         if k.lower() == name:
             return v.decode("latin-1")
     return None
+
+
+def _decrement(counts: dict[str, int], key: str) -> None:
+    left = counts.pop(key) - 1
+    if left:
+        counts[key] = left
 
 
 def _reason(e: BaseException) -> str:

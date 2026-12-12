@@ -368,6 +368,37 @@ def test_a_session_belongs_to_the_user_who_opened_it(gateway):
     assert run(main()).status_code == 404
 
 
+def test_one_user_cannot_fill_the_session_pool(tmp_path, monkeypatch):
+    monkeypatch.setattr(gwmcp, "MAX_SESSIONS", 3)  # read when the gateway is built
+    monkeypatch.setattr(gwmcp, "MAX_USER_SESSIONS", 2)
+    ups = Upstreams(docs=docs_server(), mail=mail_server())
+    app = Gateway(write_config(tmp_path), sink=MemorySink(), mcp_connector=ups.connect)
+    accept = {"Accept": "application/json, text/event-stream"}
+
+    async def main():
+        async with httpx2.AsyncClient(headers=headers("mallory"), timeout=10) as mallory:
+            # Sent together: sessions still opening count against the cap too.
+            opened = await asyncio.gather(*(raw_initialize(mallory, url) for _ in range(3)))
+            first = next(sid for sid in opened if sid)
+            ended = await mallory.delete(
+                url, headers={"Mcp-Session-Id": first, "MCP-Protocol-Version": "2025-11-25"}
+            )
+            again = await raw_initialize(mallory, url)  # a DELETE frees the slot
+            modern = await mallory.post(  # a 2026 request opens no session: not capped
+                url,
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                headers={**accept, "MCP-Protocol-Version": "2026-07-28"},
+            )
+        async with httpx2.AsyncClient(headers=headers("alice"), timeout=10) as alice:
+            mine = await raw_initialize(alice, url)
+        return opened, ended.status_code, again, modern.status_code, mine
+
+    with serving(app) as url:
+        opened, ended, again, modern, mine = run(main())
+    assert sorted(map(bool, opened)) == [False, True, True]
+    assert ended == 200 and again and modern != 429 and mine
+
+
 def test_http_rules(gateway):
     url, _, _, _ = gateway
 

@@ -413,6 +413,7 @@ Limits:
 | No group policy matches the user | 403 |
 | Bundle expired | 503 |
 | Rate or concurrency limit | 429 |
+| A user with 32 open MCP sessions opens another | 429 (plain text); `DELETE` a session or let one idle out |
 | User over `limits.tokens_per_user_per_day` | 429 `budget_exceeded` with `Retry-After` (seconds until enough of the oldest spending leaves the 24-hour window); audited as `gateway_budget_exceeded`; nothing is forwarded |
 | More than `limits.max_connections` (default 1000) connections and requests open | 503 from the HTTP server: plain text, not audited or counted in `/metrics` |
 | More than 8 token verifications in flight (`oidc` mode) | 503 |
@@ -552,6 +553,7 @@ Then send requests to `http://127.0.0.1:8443/v1` with `X-Auth-Request-User: <you
 ## Limits in this version
 
 - MCP taint is per user and lasts until the user has been idle for `limits.mcp_session_idle_s` (default 1 hour): one tainted session taints that user's other MCP sessions too.
+- MCP sessions: the gateway holds at most 10,000 open sessions in all, and one user at most 32, so one account cannot fill the pool and lock other users out of `/mcp`. A user at 32 gets 429 on a request that would open a new session (one without `Mcp-Session-Id`, in a handshake protocol version) until they end one with `DELETE` or one stays idle for `limits.mcp_session_idle_s`. Sessions an admin ended through `POST /sessions/revoke` or deprovisioning do not count. A client that opens a new session per task and never sends `DELETE` can reach the limit; the per-user limit, times the number of users, can still exceed the global one.
 - Holdback cannot take back text it released: a secret or protected string longer than `holdback_chars`, or a rule that needs the whole answer, is only caught by the final check, which then cuts the stream short.
 - `/readyz` does not probe the upstreams. It checks that the audit file can be opened for append, not that the disk has room; a failed write shows as 503 responses, `agentsec_gateway_audit_write_failures_total` and stopped event counters.
 - Without `bundle.state_file`, rollback protection across restarts relies on `min_revision` and `expires`.

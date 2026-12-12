@@ -1932,51 +1932,71 @@ def _call_args(node: Mapping[str, Any], key: Any, k: Any) -> bool:
     return k == "args" and key in ("functionCall", "function_call")
 
 
-# Keys whose scalar values the keyed scan skips (their text is still scanned as is): JSON Schema
-# words that describe a field, not hold its value ({"password": {"type": "string"}} is a
-# password field's schema, not "password: string"), and OpenAI's prompt_cache_key, an id
-# despite its name. A dict under one is still read: {"description": {"password": x}} is data.
+# Keys whose scalar values the keyed scan skips in a schema (their text is still scanned as
+# is): JSON Schema words that describe a field, not hold its value ({"password": {"type":
+# "string"}} is a password field's schema, not "password: string"). Only in a tool or response
+# schema: elsewhere (tool-call inputs, history, metadata) and under a value keyword such a key is
+# data, and a dict under one is always read ({"description": {"password": x}} is data).
 _UNKEYED = frozenset(
     {"type", "description", "title", "format", "pattern", "$ref", "$schema", "$id", "$comment"}
     | {"required", "nullable", "minLength", "maxLength", "minimum", "maximum", "propertyOrdering"}
     | {"contentEncoding", "contentMediaType", "multipleOf", "exclusiveMinimum"}
     | {"exclusiveMaximum", "minItems", "maxItems", "minProperties", "maxProperties"}
     | {"uniqueItems", "readOnly", "writeOnly", "deprecated", "$anchor", "$dynamicRef"}
-    | {"prompt_cache_key"}
 )
+# Top-level keys holding tool or response schemas (request and provider bodies).
+_SCHEMA_ROOTS = frozenset(
+    {"tools", "functions", "toolConfig", "tool_config", "response_format", "text", "format"}
+    | {"output_format", "output_config", "generationConfig", "generation_config"}
+)
+_SCHEMA_VALUES = frozenset({"default", "const", "enum", "examples", "input_examples"})
+# Schema keys whose own keys are field names (a property named "default" or "type"), not words.
+_FIELD_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
 
 
 def _keyed(dlp: DlpPolicy, node: Any) -> list[str] | None:
     """:meth:`DlpPolicy.keyed_texts` of ``node`` (a whole body) without the scalars under
-    :data:`_UNKEYED`, so a tool or response schema with a ``password`` property is no
-    credential; its ``default``, ``const``, ``enum`` and ``examples`` still are. A JSON string
-    (OpenAI ``function.arguments``) is read decoded, its keys labelling its values. Only texts
-    a key labelled: a plain string scanned in place may still be redacted there. None: too
-    deep (fail closed)."""
+    :data:`_UNKEYED` in its tool and response schemas, so a schema with a ``password``
+    property is no credential; its ``default``, ``const``, ``enum`` and ``examples`` still
+    are. A top-level ``prompt_cache_key`` is an id despite its name. A JSON string (OpenAI
+    ``function.arguments``) is read decoded, its keys labelling its values. Only texts a key
+    labelled: a plain string scanned in place may still be redacted there. None: too deep
+    (fail closed)."""
     plain: set[str] = set()
 
-    def drop(v: Any, depth: int, json_depth: int = 0) -> Any:
+    def drop(v: Any, depth: int, schema: bool, names: bool = False, json_depth: int = 0) -> Any:
+        # names: v's keys are field names (v is a schema's properties map), so a field named
+        # default or title is neither a value keyword nor a dropped word.
         if depth > MAX_ARG_DEPTH:  # keyed_texts refuses past this anyway
             return v
         if isinstance(v, Mapping):
             plain.update(map(str, v))
+            if names:
+                return {k: drop(x, depth + 1, schema, json_depth=json_depth) for k, x in v.items()}
             return {
-                k: drop(x, depth + 1, json_depth)
+                k: drop(
+                    x,
+                    depth + 1,
+                    (schema or (depth == 0 and k in _SCHEMA_ROOTS)) and k not in _SCHEMA_VALUES,
+                    schema and k in _FIELD_MAPS,
+                    json_depth,
+                )
                 for k, x in v.items()
-                if not (k in _UNKEYED and _scalars(x))
+                if not (schema and k in _UNKEYED and _scalars(x))
+                and not (depth == 0 and k == "prompt_cache_key")
             }
         if isinstance(v, list):
-            return [drop(x, depth + 1, json_depth) for x in v]
+            return [drop(x, depth + 1, schema, json_depth=json_depth) for x in v]
         if isinstance(v, str) and json_depth < _JSON_DEPTH and v.lstrip()[:1] in ("{", "["):
             with contextlib.suppress(ValueError, RecursionError):
-                return drop(json.loads(v), depth + 1, json_depth + 1)
+                return drop(json.loads(v), depth + 1, schema, json_depth=json_depth + 1)
         if isinstance(v, str):
             plain.add(v)
         elif isinstance(v, int | float) and not isinstance(v, bool):
             plain.add(json.dumps(v))
         return v
 
-    texts = dlp.keyed_texts(drop(node, 0))
+    texts = dlp.keyed_texts(drop(node, 0, False))
     return None if texts is None else [t for t in texts if t not in plain]
 
 

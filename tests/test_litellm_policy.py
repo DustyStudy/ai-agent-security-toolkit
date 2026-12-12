@@ -4422,7 +4422,9 @@ def test_schema_words_and_cache_key_are_no_credential(setup) -> None:
         "description": "The password to use",
         "minLength": 12,
     }
-    props = {"password": pw, "api_key": {"type": "string"}, "Authorization": {"enum": ["Bearer"]}}
+    # A credential-named property's schema words pass; an enum under it is data, and any value
+    # of 4+ characters under a credential key is refused, so a bare "Bearer" enum would be too.
+    props = {"password": pw, "api_key": {"type": "string"}, "Authorization": {"type": "string", "description": "Bearer token"}}  # fmt: skip
     schema = {"type": "object", "properties": props, "required": ["password", "api_key"]}
     fn = {"name": "search", "parameters": schema}
     for body, call_type in [
@@ -4436,6 +4438,64 @@ def test_schema_words_and_cache_key_are_no_credential(setup) -> None:
     body = {"messages": hi, "tools": [{"type": "function", "function": fn}]}
     _blocked("dlp_input", checker.check_request, _data(**body), "acompletion", WHO)
     assert _final(checker, body) == ("dlp", ANY)
+
+
+def test_schema_word_keys_do_not_hide_a_credential(setup) -> None:
+    """Schema words are left out only as a schema's own scalar values: a data key named title
+    or format, a property so named, or a schema word in a tool call's input still has its
+    credential keys read."""
+    checker = setup(dlp=BLOCK_CREDS)
+    hi = [{"role": "user", "content": "hi"}]
+    pw = "red fox ate pie"
+    inputs = [
+        {"title": {"password": pw}},
+        {"format": {"password": pw}},
+        {"password": {"description": pw}},
+        {"password": {"type": pw}},
+        {"api_key": {"title": "-".join(["Tr0ub4dor", "and", "3"])}},
+    ]
+    for args in inputs:
+        _blocked("dlp_input", checker.check_request, _history(args), "anthropic_messages", WHO)
+        body = {k: v for k, v in _history(args).items() if k == "messages"}
+        assert _final(checker, body, "anthropic_messages") == ("dlp", ANY), args
+        gemini = {"contents": [{"role": "model", "parts": [{"functionCall": {"name": "f", "args": args}}]}]}  # fmt: skip
+        assert _final(checker, gemini) == ("dlp", ANY), args
+
+    def schema(name: str, value: dict[str, Any]) -> dict[str, Any]:
+        inner = {"type": "object", "properties": {"password": {"type": "string", **value}}}
+        return {"type": "object", "properties": {name: inner}}
+
+    for name, value in [
+        ("title", {"default": pw}),
+        ("description", {"enum": [pw]}),
+        ("type", {"const": pw}),
+        ("q", {"default": {"password": {"description": pw}}}),
+        ("default", {"default": pw}),
+        ("examples", {"const": pw}),
+    ]:
+        s = schema(name, value)
+        fn = {"name": "search", "parameters": s}
+        for body, call_type in [
+            ({"messages": hi, "tools": [{"type": "function", "function": fn}]}, "acompletion"),
+            ({"messages": hi, "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": s}}}, "acompletion"),
+            ({"input": "hi", "text": {"format": {"type": "json_schema", "name": "r", "schema": s}}}, "aresponses"),
+        ]:  # fmt: skip
+            _blocked("dlp_input", checker.check_request, _data(**body), call_type, WHO)
+            assert _final(checker, body, call_type) == ("dlp", ANY), body
+    # The same schemas with no secret value pass, also under a property (or $defs entry) named
+    # like a value keyword: a properties map's keys are field names.
+    plain = {"description": "The password", "format": "password"}
+    for s in [
+        schema("title", plain),
+        *(schema(n, plain) for n in ("default", "enum", "const", "examples", "input_examples")),
+        {"$defs": {"default": schema("x", plain)["properties"]["x"]}, "$ref": "#/$defs/default"},
+    ]:
+        for body, call_type in [
+            ({"messages": hi, "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": s}}}, "acompletion"),
+            ({"input": "hi", "text": {"format": {"type": "json_schema", "name": "r", "schema": s}}}, "aresponses"),
+        ]:  # fmt: skip
+            _request(checker, _data(**body), call_type)
+            assert _final(checker, body, call_type) is None, body
 
 
 def test_final_body_decoded_json_values_may_start_with_a_system_heading(setup) -> None:
@@ -4806,6 +4866,18 @@ def test_schema_content_words_are_no_credential(setup) -> None:
     body = {"messages": hi, "tools": [{"name": "s", "input_schema": schema}]}
     _request(checker, _data(**body), "anthropic_messages")
     assert _final(checker, body, "anthropic_messages") is None
+
+
+def test_passphrase_under_a_schema_word_in_a_tool_input_is_refused(setup) -> None:
+    # Schema words are skipped only in tool and response schemas: in a tool_use input,
+    # {"password": {"type": x}} is data, refused by the request hook and the final-body gate.
+    checker = setup(dlp=BLOCK_CREDS)
+    phrase = " ".join(["red", "fox", "ate", "pie"])
+    for word in ("type", "title", "description", "format"):
+        data = _history({"password": {word: phrase}})
+        _blocked("dlp_input", checker.check_request, data, "anthropic_messages", WHO)
+        body = {k: v for k, v in data.items() if k == "messages"}
+        assert _final(checker, body, "anthropic_messages") == ("dlp", ANY), word
 
 
 def test_multipart_prompt_record_keeps_the_email_fingerprint(setup, tmp_path, monkeypatch):

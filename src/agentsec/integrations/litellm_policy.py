@@ -967,7 +967,8 @@ def _item(item: Any, path: Path_, sources: list[str]) -> None:
 def _windows(parts: Sequence[str], reach: int = 1024) -> list[tuple[int, int]]:
     """Where to scan the no-separator join of ``parts``: all of it (past the detectors' scan
     limit, in windows of that size overlapping by half, so a match up to half of it long is
-    whole in one), and, at each join inside a word (no word boundary there for a detector),
+    whole in one), and, at each join with no whitespace on either side (the character before
+    can defeat a key's boundary guard: ``abcd1234_`` + ``Authorization``, ``4`` + ``--password``),
     the parts ending and the parts starting there, as each part alone ends or starts with a
     boundary.
     shortcut: about ``reach`` chars of whole parts each way; raise it for longer split secrets."""
@@ -978,7 +979,7 @@ def _windows(parts: Sequence[str], reach: int = 1024) -> list[tuple[int, int]]:
     for k in range(1, len(parts)):
         e = starts[k]
         _live()
-        if 0 < e < len(joined) and joined[e - 1 : e + 1].isalnum():
+        if 0 < e < len(joined) and not (joined[e - 1].isspace() or joined[e].isspace()):
             lo = min(starts[bisect.bisect_left(starts, e - reach)], starts[k - 1])
             hi = max(starts[bisect.bisect_right(starts, e + reach) - 1], starts[k + 1])
             out |= {(lo, e), (e, hi)}

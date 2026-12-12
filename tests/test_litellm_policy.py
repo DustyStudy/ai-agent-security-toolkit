@@ -4126,6 +4126,13 @@ _BASIC = "dXNlcjpwYXNz" + "d29yZA=="
         ("deploy key sk-" + "a1B2" * 8, "--password hunter2xyz", "hunter2xyz"),
         ("slack xox" + "b-123456789012", "--token abcdef123456", "abcdef123456"),
         ("export API_TOKEN=abcd1234_", "sshpass -p hunter2xyz ssh x", "hunter2xyz"),
+        # The value in a third part, with no key of its own.
+        ("export API_TOKEN=abcd1234_", ["Author" + "ization: Basic ", _BASIC], _BASIC),
+        ("export API_TOKEN=abcd1234_", ["Author" + "ization:", " Basic " + _BASIC], _BASIC),
+        ("export API_TOKEN=abcd1234", ["--password ", "hunter2xyz"], "hunter2xyz"),
+        ("export API_TOKEN=abcd1234", ["--password", " hunter2xyz"], "hunter2xyz"),
+        ("export API_TOKEN=abcd1234", ["--pass", "word hunter2xyz"], "hunter2xyz"),
+        ("export API_TOKEN=abcd1234", ["-", "-password hunter2xyz"], "hunter2xyz"),
     ],
 )
 def test_audit_record_join_cut_over_a_key_keeps_its_value_redacted(head, tail, secret):
@@ -4136,7 +4143,8 @@ def test_audit_record_join_cut_over_a_key_keeps_its_value_redacted(head, tail, s
 
     sink = MemorySink()
     log = AuditLogger(sink=sink, log_content=True)
-    log.log("prompt", text=_audit_text(SimpleNamespace(log=log), [head, tail]))
+    tail = tail if isinstance(tail, list) else [tail]
+    log.log("prompt", text=_audit_text(SimpleNamespace(log=log), [head, *tail]))
     assert secret not in json.dumps(sink.records, ensure_ascii=False)
 
 

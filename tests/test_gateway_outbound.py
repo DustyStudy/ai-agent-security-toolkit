@@ -177,6 +177,8 @@ _BASIC = "dXNlcjpwYXNz" + "d29yZA=="
     [
         (["export API_TOKEN=abcd1234", "--password hunter2xyz"], "hunter2xyz"),
         (["export API_TOKEN=abcd1234_", "Author" + "ization: Basic " + _BASIC], _BASIC),
+        (["export API_TOKEN=abcd1234_", "Author" + "ization: Basic ", _BASIC], _BASIC),
+        (["export API_TOKEN=abcd1234", "--password ", "hunter2xyz"], "hunter2xyz"),
     ],
 )
 def test_prompt_record_join_cut_over_a_key_keeps_its_value_redacted(tmp_path, mode, parts, secret):
@@ -186,6 +188,18 @@ def test_prompt_record_join_cut_over_a_key_keeps_its_value_redacted(tmp_path, mo
     content = [{"type": "text", "text": p} for p in parts]
     call(app, body={"model": "local", "messages": [{"role": "user", "content": content}]})
     assert secret not in json.dumps(sink.records)
+
+
+def test_joined_parts_block_a_flag_whose_boundary_the_previous_part_defeats(tmp_path):
+    # In the join "abcd1234--password" has no boundary before the flag; per part, the flag has
+    # no value and the value no flag. A window starting at the part boundary sees both.
+    app, up, _ = app_for(tmp_path, "block")
+    parts = ["export API_TOKEN=abcd1234", "--password ", "hunter2xyz"]
+    content = [{"type": "text", "text": p} for p in parts]
+    status, _ = call(
+        app, body={"model": "local", "messages": [{"role": "user", "content": content}]}
+    )
+    assert status == 400 and up.requests == []
 
 
 def test_parts_that_are_clean_when_joined_pass(tmp_path):

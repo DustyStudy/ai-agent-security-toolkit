@@ -4311,8 +4311,18 @@ _KEYED = [
 
 
 def _call_objects(args: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
-    """A decoded tool-call argument object in each provider shape, and the client metadata."""
+    """A decoded tool-call argument object in each provider shape, the client metadata, and
+    other dicts that go upstream: tool and response schemas, an extra message key."""
+    hi = [{"role": "user", "content": "hi"}]
+    schema = {"type": "object", "properties": {}, **args}
+    fn = {"name": "search", "parameters": schema}
     return [
+        ({"input": [{"type": "function_call", "call_id": "c", "name": "f", "arguments": args}]}, "aresponses"),
+        ({"input": [{"type": "function_call_output", "call_id": "c", "output": args}]}, "aresponses"),
+        ({"messages": [{**hi[0], **args}]}, "acompletion"),
+        ({"messages": hi, "tools": [{"type": "function", "function": fn}]}, "acompletion"),
+        ({"messages": hi, "tools": [{"name": "search", "input_schema": schema}]}, "anthropic_messages"),
+        ({"messages": hi, "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": schema}}}, "acompletion"),
         (_history(args), "anthropic_messages"),
         ({"messages": [{"role": "assistant", "content": [{"toolUse": {"name": "f", "input": args}}]}]}, "acompletion"),
         ({"contents": [{"role": "model", "parts": [{"functionCall": {"name": "f", "args": args}}]}]}, "acompletion"),
@@ -4346,6 +4356,33 @@ def test_credential_under_its_key_in_a_call_object_is_refused(setup, args) -> No
         if "contents" not in body:
             _request(checker, _data(**body), call_type)
         assert _final(checker, body, call_type) is None, body
+
+
+def test_schema_words_and_cache_key_are_no_credential(setup) -> None:
+    """A schema's password property is a field, not "password: string"; its default is a value.
+    prompt_cache_key is an id despite its name."""
+    checker = setup(dlp=BLOCK_CREDS)
+    hi = [{"role": "user", "content": "hi"}]
+    pw = {
+        "type": "string",
+        "title": "Password",
+        "description": "The password to use",
+        "minLength": 12,
+    }
+    props = {"password": pw, "api_key": {"type": "string"}, "Authorization": {"enum": ["Bearer"]}}
+    schema = {"type": "object", "properties": props, "required": ["password", "api_key"]}
+    fn = {"name": "search", "parameters": schema}
+    for body, call_type in [
+        ({"messages": hi, "tools": [{"type": "function", "function": fn}]}, "acompletion"),
+        ({"messages": hi, "tools": [{"name": "search", "input_schema": schema}]}, "anthropic_messages"),
+        ({"messages": hi, "prompt_cache_key": "tenant_42:thread_9f8e7d6c5b4a"}, "acompletion"),
+    ]:  # fmt: skip
+        _request(checker, _data(**body), call_type)
+        assert _final(checker, body, call_type) is None, body
+    props["password"] = {**pw, "default": "Tr0ub4dor-and-3"}
+    body = {"messages": hi, "tools": [{"type": "function", "function": fn}]}
+    _blocked("dlp_input", checker.check_request, _data(**body), "acompletion", WHO)
+    assert _final(checker, body) == ("dlp", ANY)
 
 
 def test_final_body_decoded_json_values_may_start_with_a_system_heading(setup) -> None:

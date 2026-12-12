@@ -37,7 +37,13 @@ from typing import Any, NamedTuple
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
-from agentsec.middleware.dlp import DEFAULT_DLP, MAX_MATCH_RECORDS, DlpMatch, DlpPolicy
+from agentsec.middleware.dlp import (
+    DEFAULT_DLP,
+    MAX_ARG_DEPTH,
+    MAX_MATCH_RECORDS,
+    DlpMatch,
+    DlpPolicy,
+)
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive
@@ -1806,7 +1812,6 @@ class _Walk:
     lists: list[tuple[Path_, list[Any]]] = dataclasses.field(default_factory=list)
     texts: list[tuple[Path_, str, int]] = dataclasses.field(default_factory=list)  # with depth
     fixed: list[str] = dataclasses.field(default_factory=list)
-    args: list[tuple[Path_, Any]] = dataclasses.field(default_factory=list)  # see _call_args
     media: list[Path_] = dataclasses.field(default_factory=list)
     size: int = 0
 
@@ -1825,7 +1830,6 @@ class _Walk:
                 self.fixed.append(str(k))
                 if depth == 0 and _call_args(node, key, k):
                     # Decoded by the mapper (json.loads): text only, as while a JSON string.
-                    self.args.append(((*path, k), v))
                     self.walk(v, (*path, k), depth + 1, k)
                 else:  # redacted_thinking data is opaque model state, not media (as strings())
                     opaque = node.get("type") == "redacted_thinking"
@@ -1878,17 +1882,31 @@ def _call_args(node: Mapping[str, Any], key: Any, k: Any) -> bool:
     return k == "args" and key in ("functionCall", "function_call")
 
 
-def _arg_objects(node: Any, path: Path_ = (), key: Any = None) -> Iterator[tuple[Path_, Any]]:
-    """Every tool call's decoded arguments or result in ``node`` (see :func:`_call_args`)."""
-    if isinstance(node, Mapping):
-        for k, v in node.items():
-            if _call_args(node, key, k):
-                yield (*path, k), v
-            else:
-                yield from _arg_objects(v, (*path, k), k)
-    elif isinstance(node, list):
-        for i, v in enumerate(node):
-            yield from _arg_objects(v, (*path, i), key)
+# Keys the keyed scan skips (their text is still scanned as is): JSON Schema words that describe
+# a field, not hold its value ({"password": {"type": "string"}} is a password field's schema,
+# not "password: string"), and OpenAI's prompt_cache_key, an id despite its name.
+_UNKEYED = frozenset(
+    {"type", "description", "title", "format", "pattern", "$ref", "$schema", "$id", "$comment"}
+    | {"required", "nullable", "minLength", "maxLength", "minimum", "maximum", "propertyOrdering"}
+    | {"prompt_cache_key"}
+)
+
+
+def _keyed(dlp: DlpPolicy, node: Any) -> list[str] | None:
+    """:meth:`DlpPolicy.keyed_texts` of ``node`` (a whole body) without :data:`_UNKEYED`, so
+    a tool or response schema with a ``password`` property is no credential; its ``default``,
+    ``const``, ``enum`` and ``examples`` still are. None: too deep (fail closed)."""
+
+    def drop(v: Any, depth: int) -> Any:
+        if depth > MAX_ARG_DEPTH:  # keyed_texts refuses past this anyway
+            return v
+        if isinstance(v, Mapping):
+            return {k: drop(x, depth + 1) for k, x in v.items() if k not in _UNKEYED}
+        if isinstance(v, list):
+            return [drop(x, depth + 1) for x in v]
+        return v
+
+    return dlp.keyed_texts(drop(node, 0))
 
 
 def _media(key: Any, value: str) -> bool:
@@ -2168,13 +2186,14 @@ class Checker:
         ]
         if any(_token_ids(v) for v in (data.get("input"), data.get("prompt"), *contents)):
             self._token_input(c, call_type)
-        # Decoded tool-call objects and the client's metadata keep a value apart from its key:
-        # also DLP-checked with a credential key's name, as tool_args is. Not rewritable.
+        # A dict keeps a value apart from its key (tool-call objects, tool schemas, metadata,
+        # extra message keys): the body, the tool settings and the client's metadata are also
+        # DLP-checked with a credential key's name, as tool_args is. Not rewritable.
         dlp = self.config.dlp
         scanned = {s.text for s in texts}
-        meta = [body.get("metadata"), *(sent_ctl[k]["req"] for k in owned if k in sent_ctl)]
-        for path, obj in [*_arg_objects(body), *((("metadata",), m) for m in meta if m)]:
-            keyed = dlp.keyed_texts(obj)
+        meta = [sent_ctl[k]["req"] for k in owned if k in sent_ctl]
+        for path, obj in [((), body), (("(tool settings)",), sent), (("metadata",), meta)]:
+            keyed = _keyed(dlp, obj)
             if keyed is None:
                 if dlp.strictest("upstream") != "monitor":
                     msg = "request blocked by outbound policy"
@@ -2494,19 +2513,18 @@ class Checker:
                 ):
                     return "injection", _fmt(path)
         if dlp_acts:
-            # Decoded tool-call objects and the client's metadata (Vertex labels) keep a value
-            # apart from its key: scanned with a credential key's name, as tool_args is.
+            # A dict keeps a value apart from its key (tool-call objects, tool schemas, metadata,
+            # extra message keys): the whole body is also scanned with a credential key's name,
+            # as tool_args is.
             seen = {t for _, t, _ in w.texts} | set(w.fixed)  # scanned above
-            meta = [((k,), body[k]) for k in ("metadata", "labels") if k in body]
-            for path, obj in [*w.args, *meta]:
-                keyed = dlp.keyed_texts(obj)
-                if keyed is None:
-                    return "dlp", _fmt(path)
-                for text in keyed:
-                    w.tick()
-                    found = [] if text in seen else dlp.scan(text, "upstream").matches
-                    if any(m.action in ("redact", "block") for m in found):
-                        return "dlp", _fmt(path)
+            keyed = _keyed(dlp, body)
+            if keyed is None:
+                return "dlp", "(nesting)"
+            for text in keyed:
+                w.tick()
+                found = [] if text in seen else dlp.scan(text, "upstream").matches
+                if any(m.action in ("redact", "block") for m in found):
+                    return "dlp", "(keyed)"
         # Text runs a provider or the model reads as one: content parts, and LiteLLM's joins.
         groups = [*_upstream_joins(body, {})]
         for path, items in w.lists:

@@ -399,6 +399,34 @@ def test_one_user_cannot_fill_the_session_pool(tmp_path, monkeypatch):
     assert ended == 200 and again and modern != 429 and mine
 
 
+def test_a_session_the_sdk_dropped_frees_its_slot(tmp_path, monkeypatch):
+    monkeypatch.setattr(gwmcp, "MAX_USER_SESSIONS", 1)
+    ups = Upstreams(docs=docs_server(), mail=mail_server())
+    app = Gateway(write_config(tmp_path), sink=MemorySink(), mcp_connector=ups.connect)
+    dead = {
+        "Accept": "application/json, text/event-stream",
+        "Mcp-Session-Id": "gone",
+        "MCP-Protocol-Version": "2025-11-25",
+    }
+    body = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+
+    async def main():
+        async with httpx2.AsyncClient(headers=headers("alice"), timeout=10) as alice:
+            await raw_initialize(alice, url)  # starts the SDK manager
+            # An id the gateway still owns but the SDK has dropped (crash, expiry, cancel).
+            app._mcp._owners.clear()
+            app._mcp._owners["gone"] = ("alice", app._mcp._clock())
+            capped = await raw_initialize(alice, url)
+            missing = await alice.post(url, json=body, headers=dead)
+            again = await raw_initialize(alice, url)
+        return capped, missing.status_code, again
+
+    with serving(app) as url:
+        capped, missing, again = run(main())
+    assert capped is None and missing == 404 and again
+    assert "gone" not in app._mcp._owners
+
+
 def test_http_rules(gateway):
     url, _, _, _ = gateway
 

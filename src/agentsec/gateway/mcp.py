@@ -303,6 +303,10 @@ class McpGateway:
                 status = message.get("status", 0)
                 if method == "DELETE" and session_id is not None and 200 <= status < 300:
                     self._owners.pop(session_id, None)  # only once the SDK ended it
+                if session_id is not None and status == 404:
+                    # The SDK no longer has it: free the user's slot. Its ids are uuid4, so
+                    # a forgotten id is never handed to a live session of someone else.
+                    self._owners.pop(session_id, None)
                 opened = _header({"headers": message.get("headers", [])}, b"mcp-session-id")
                 if opened is not None and session_id is None and 200 <= status < 300:
                     self._owners.setdefault(opened, (caller.user, self._clock()))

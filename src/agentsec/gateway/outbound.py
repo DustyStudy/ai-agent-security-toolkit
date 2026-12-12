@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import json
 from typing import Any
 
-from agentsec.integrations.litellm_policy import _windows
-from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy
+from agentsec.integrations.litellm_policy import _fmt, _windows
+from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_late
 
 MODES = ("off", "block", "redact")
 
@@ -89,9 +90,19 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
     return hits
 
 
+def labelled(req: Any, policy: DlpPolicy) -> list[DlpMatch]:
+    """Redact or block matches in values under an SSN label key ({"ssn": 123456789}) that
+    only their label shows, as blocks: screen() cannot redact them. 123-45-6789 is its own."""
+    return [
+        dataclasses.replace(m, location=f"request.{_fmt(path)}", action="block")
+        for path, m in ssn_late(policy, req)
+    ]
+
+
 def screen(value: Any, path: str, policy: DlpPolicy, hits: list[DlpMatch]) -> Any:
-    """Copy of ``value`` with every string scanned on the ``upstream`` surface and redacted
-    where its mode says so; ``hits`` gets each match with its request path, never the value.
+    """Copy of ``value`` with every string and number scanned on the ``upstream`` surface and
+    redacted where its mode says so (a number or key cannot be, so it blocks); ``hits`` gets
+    each match with its request path, never the value.
 
     Walks the whole request: all roles, history, tool_calls arguments, tool results, tool
     definitions.
@@ -122,4 +133,13 @@ def screen(value: Any, path: str, policy: DlpPolicy, hits: list[DlpMatch]) -> An
                 ]
             out[k] = screen(v, f"{path}.{label}", policy, hits)
         return out
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        # A JSON number, as its decimal text (as dlp.scan_args and LiteLLM's path). It cannot
+        # be rewritten in place, so redact becomes block (as for keys).
+        hits += [
+            dataclasses.replace(
+                m, location=path, action="block" if m.action == "redact" else m.action
+            )
+            for m in policy.scan(json.dumps(value), "upstream").matches
+        ]
     return value

@@ -67,7 +67,7 @@ from agentsec.gateway.feeds import FeedSet
 from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.metrics import CountingSink, Metrics
 from agentsec.gateway.oidc import MfaRequired, OidcVerifier, TokenRejected, fetch_jwks
-from agentsec.gateway.outbound import attachments, joined, screen, upstream_policy
+from agentsec.gateway.outbound import attachments, joined, labelled, screen, upstream_policy
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.gateway.tokens import (
     SessionRevoked,
@@ -76,6 +76,7 @@ from agentsec.gateway.tokens import (
     TokenStore,
     looks_like_token,
 )
+from agentsec.integrations.litellm_policy import audit_parts
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
 from agentsec.middleware.cef import CefSink
@@ -107,6 +108,9 @@ _ROLES = {"system", "developer", "user", "assistant", "tool"}
 _FINISH = {"stop", "length", "tool_calls", "content_filter"}
 WITHHELD_NOTICE = "A tool call was withheld by policy."
 MAX_CONCURRENT_AUTH = 8  # token verifications in flight, across all clients
+# Each extra content part in a message costs two ~2,000-char boundary scans (audit and
+# outbound) however short it is; this many keeps that under a full-size body's own scan cost.
+MAX_EXTRA_PARTS = 1024
 # Model calls in flight, across all users (limits.concurrent_requests is per user). Each holds a
 # thread for up to twice upstream_timeout_s, so they get their own pool and a 503 when it is full.
 MAX_CONCURRENT_UPSTREAM = 32
@@ -576,11 +580,18 @@ def _tokens_used(usage: Any, max_tokens: int) -> int:
 
 
 class _AuditBudget:
-    """Per-peer token bucket for audit records written before authentication.
+    """Per-peer token bucket for audit records an outsider can cause: failed sign-ins (keyed by
+    peer) and refused identities (keyed by user).
 
-    Without it a peer looping bad tokens fills the audit volume, and a full volume fails every
-    user's request closed. Suppressed records are counted in a log line instead. A gateway-wide
-    bucket caps the total, since one attacker can hold many /64s.
+    Without it a peer looping bad tokens, or an identity the IdP signs but the gateway refuses,
+    fills the audit volume, and a full volume fails every user's request closed. Suppressed
+    records are counted in a log line instead. A gateway-wide bucket caps the total, since one
+    attacker can hold many /64s or accounts.
+
+    With ``first_bypasses_total`` a key with a full bucket (its first record in a refill window)
+    is written even when the total is spent, so a flood from some identities cannot hide another
+    identity's refusal. That volume is bounded by the identities the attacker holds; it stays off
+    for peers, since /64s are cheap.
     """
 
     def __init__(
@@ -591,12 +602,15 @@ class _AuditBudget:
         total_burst: int = PREAUTH_AUDIT_TOTAL_BURST,
         total_per_min: float = PREAUTH_AUDIT_TOTAL_PER_MIN,
         max_peers: int = PREAUTH_AUDIT_MAX_PEERS,
+        what: str = "pre-auth",
+        first_bypasses_total: bool = False,
     ) -> None:
-        self._burst, self._rate, self._clock = burst, per_min / 60, clock
+        self._burst, self._rate, self._clock, self._what = burst, per_min / 60, clock, what
         self._peers: dict[str, list[float]] = {}  # peer -> [tokens, last refill, suppressed]
         self._total = [float(total_burst), clock()]  # all peers together: [tokens, last refill]
         self._total_burst, self._total_rate = total_burst, total_per_min / 60
         self._max_peers = max_peers
+        self._first_bypasses_total = first_bypasses_total
         self._lock = threading.Lock()
         self._swept = clock()
 
@@ -618,18 +632,18 @@ class _AuditBudget:
             total = self._total
             total[0] = min(self._total_burst, total[0] + (now - total[1]) * self._total_rate)
             total[1] = now
-            if bucket[0] < 1 or total[0] < 1:
+            first = self._first_bypasses_total and bucket[0] >= self._burst
+            if bucket[0] < 1 or (total[0] < 1 and not first):
                 bucket[2] += 1
                 return False
             bucket[0] -= 1
-            total[0] -= 1
+            total[0] = max(0.0, total[0] - 1)
             self._summary(peer, bucket)
             return True
 
-    @staticmethod
-    def _summary(peer: str, bucket: list[float]) -> None:
+    def _summary(self, peer: str, bucket: list[float]) -> None:
         if bucket[2]:
-            _LOG.warning("suppressed %d pre-auth audit records from peer %r", int(bucket[2]), peer)
+            _LOG.warning("suppressed %d %s audit records from %r", int(bucket[2]), self._what, peer)
             bucket[2] = 0
 
 
@@ -782,6 +796,13 @@ class Gateway:
             else _TokenBudget(config.tokens_per_user_per_day, clock)
         )
         self._preauth_audit = _AuditBudget(PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_PER_MIN, clock)
+        self._refused_audit = _AuditBudget(
+            PREAUTH_AUDIT_BURST,
+            PREAUTH_AUDIT_PER_MIN,
+            clock,
+            what="refused-identity",
+            first_bypasses_total=True,
+        )
         # Two pools, so slow generations cannot starve auth and policy lookups of threads. A
         # request holds at most one upstream thread, and _upstream_active (event loop only) keeps
         # requests within the pool, so nothing queues there.
@@ -1382,9 +1403,10 @@ class Gateway:
         return info.user, info.groups, info.id
 
     def _mfa_refused(self, user: str, request_id: str, reason: str) -> NoReturn:
-        self._audit.bind(actor=user).log(
-            "gateway_mfa_required", request_id=request_id, reason=reason
-        )
+        if self._refused_audit.allow(user):
+            self._audit.bind(actor=user).log(
+                "gateway_mfa_required", request_id=request_id, reason=reason
+            )
         raise HttpError(403, "multi-factor sign-in required", "mfa_required", audited=True)
 
     async def _serve_mcp(
@@ -1816,13 +1838,16 @@ class Gateway:
         )
         if e is None and refusal is not None:
             # Also refuses an access token minted before the rule was turned on.
-            self._audit.bind(actor=user).log(
-                "gateway_account_refused", request_id=request_id, reason=refusal
-            )
             e = HttpError(403, "account not allowed", "account_not_allowed", audited=True)
         if e is not None:
-            # Audited here, where the user is known: the caller only sees the error.
-            self._log_rejection(e, request_id, user, peer)
+            # Audited here, where the user is known: the caller only sees the error. Budgeted per
+            # user, since these run before the per-user limiter and the user may be an outsider.
+            if self._refused_audit.allow(user):
+                if e.code == "account_not_allowed":
+                    self._audit.bind(actor=user).log(
+                        "gateway_account_refused", request_id=request_id, reason=refusal
+                    )
+                self._log_rejection(e, request_id, user, peer)
             raise e
 
     def _from_token(
@@ -2257,7 +2282,7 @@ class Gateway:
         messages = data.get("messages")
         if not isinstance(messages, list) or not messages:
             raise HttpError(400, "messages must be a non-empty list", "bad_request")
-        clean = []
+        clean, extra = [], 0
         for m in messages:
             if not isinstance(m, dict) or m.get("role") not in _ROLES:
                 raise HttpError(400, "each message needs a valid role", "bad_request")
@@ -2266,7 +2291,10 @@ class Gateway:
             m = {k: v for k, v in m.items() if k in _MESSAGE_FIELDS}
             if isinstance(m.get("content"), list):
                 m["content"] = [_content_part(p) for p in m["content"]]
+                extra += max(len(m["content"]) - 1, 0)
             clean.append(m)
+        if extra > MAX_EXTRA_PARTS:
+            raise HttpError(400, "too many message content parts", "bad_request")
         req = {k: v for k, v in data.items() if k in _REQUEST_FIELDS}
         req["messages"] = clean
         max_tokens = data.get("max_tokens", self.config.max_tokens_cap)
@@ -2362,9 +2390,15 @@ class Gateway:
             if not texts:
                 continue
             out = []
-            for text in texts:
+            # Model servers join the parts with no separator; each is logged on its own.
+            logged = audit_parts(texts, getattr(mw.audit, "detectors", ()))
+            for text, audit_text in zip(texts, logged, strict=True):
                 screen = mw.screen_input(
-                    text, source=f"{m['role']}[{i}]", untrusted=untrusted, session=session
+                    text,
+                    source=f"{m['role']}[{i}]",
+                    untrusted=untrusted,
+                    session=session,
+                    audit_text=audit_text,
                 )
                 out.append(screen.text)
                 if screen.blocked:
@@ -2383,7 +2417,7 @@ class Gateway:
         policy = upstream_policy(gp.dlp, upstream.outbound_on_secret, upstream.outbound_on_pii)
         hits: list[DlpMatch] = []
         clean = screen(req, "request", policy, hits)
-        hits += joined(req["messages"], policy)
+        hits += joined(req["messages"], policy) + labelled(req, policy)
         for m in hits[:MAX_MATCH_RECORDS]:
             log.log("dlp_match", upstream=upstream.name, **m.audit())
         acted = [m for m in hits if m.action in ("redact", "block")]

@@ -164,11 +164,57 @@ def test_on_pii_overrides_the_group_for_one_upstream(tmp_path):
     assert EMAIL not in json.dumps(sink.records)
 
 
+def test_a_card_sent_as_a_json_number_is_screened_too(tmp_path):
+    # Regression: screen() returned numbers unscanned, so a card under on_pii: block reached
+    # the upstream as a response_format const or a number in replayed tool_calls arguments.
+    card = 4532015112830366
+    schema = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"const": card}}}
+    call_ = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": {"n": card}}}
+    replay = {"role": "assistant", "content": None, "tool_calls": [call_]}
+    for body in (
+        {**chat_with("hi"), "response_format": schema},
+        {"model": "local", "messages": [replay, {"role": "user", "content": "go"}]},
+    ):
+        app, up, sink = app_with(tmp_path, outbound="{on_pii: block}")
+        status, _ = call(app, body=body)
+        assert status == 400 and up.requests == [], body
+        assert str(card) not in json.dumps(sink.records)
+    # redact cannot rewrite a number in place, so it blocks as well
+    app, up, _ = app_with(tmp_path, "dlp: {categories: {pii: {upstream: redact}}}\n")
+    status, _ = call(app, body={**chat_with("hi"), "response_format": schema})
+    assert status == 400 and up.requests == []
+
+
 def test_on_pii_is_validated(tmp_path):
     from agentsec.gateway import ConfigError
 
     with pytest.raises(ConfigError, match="on_pii"):
         app_with(tmp_path, outbound="{on_pii: maybe}")
+
+
+def _schema_body(ssn):
+    schema = {"type": "object", "properties": {"ssn": {"type": "string", "const": ssn}}}
+    return {
+        "model": "local",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_schema", "json_schema": {"schema": schema}},
+    }
+
+
+@pytest.mark.parametrize("ssn", ["123456789", 123456789])
+@pytest.mark.parametrize("mode", ["block", "redact"])
+def test_an_ssn_under_a_label_key_is_blocked_before_the_provider(tmp_path, ssn, mode):
+    # A native-dict body: the bare 9 digits are only an SSN after their label.
+    app, up, sink = app_with(tmp_path, outbound=f"{{on_pii: {mode}}}")
+    status, _ = call(app, body=_schema_body(ssn))
+    assert status == 400 and up.requests == []
+    assert "123456789" not in json.dumps(sink.records)
+
+
+def test_a_label_key_without_an_ssn_passes(tmp_path):
+    app, up, _ = app_with(tmp_path, outbound="{on_pii: block}")
+    status, _ = call(app, body=_schema_body("pending"))
+    assert status == 200 and len(up.requests) == 1
 
 
 def test_outbound_validation_leaves_the_tls_key_unset():

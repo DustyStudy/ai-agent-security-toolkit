@@ -71,7 +71,11 @@ _INSTRUCTION_NAMES = frozenset(
         "claude.md",
         "claude.local.md",
         "gemini.md",
+        "qwen.md",
         "skill.md",
+        # Zed's and Augment's project-root instruction files.
+        ".rules",
+        ".augment-guidelines",
         ".cursorrules",
         ".windsurfrules",
         ".clinerules",

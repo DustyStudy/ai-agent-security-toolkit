@@ -11,7 +11,8 @@ import pytest
 from agentsec.gateway import ConfigError, Gateway, UpstreamError
 from agentsec.gateway.holdback import Holdback, unclosed
 from agentsec.middleware.audit import MemorySink
-from agentsec.middleware.validators import ExfilLinkValidator, OutputGuard
+from agentsec.middleware.redact import fold
+from agentsec.middleware.validators import ExfilLinkValidator, OutputGuard, ProtectedStringValidator
 from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
 
 HOLDBACK = "output:\n  stream_mode: holdback\n  holdback_chars: 32\n"
@@ -412,6 +413,68 @@ def test_whitespace_cannot_split_a_protected_string_out_of_the_window():
     assert released_by(guard, "A" + " " * 100 + "B" + " " * 100) == ""
     released = released_by(guard, "A" + " " * 100 + "B" + " x" * 100)
     assert "A" not in released
+    # Nor do invisible characters between the spaces.
+    assert "A" not in released_by(guard, "A" + " \u200b" * 100 + "B" + " x" * 100)
+
+
+@pytest.mark.parametrize("pad", ["\u200b", "\u2060", "\ufe0f", "\U000e0041"])
+@pytest.mark.parametrize(
+    "guard, first, second",
+    [
+        (OutputGuard([ProtectedStringValidator(["CANARY-7f3a9b2c"])]), "CANARY-7f", "3a9b2c"),
+        (OutputGuard.default(), "ghp_Zk3Q9vLm", "Xp2Rt8Wn4Yb6Hc1Jd5Kf7Gs0Mq3Lr"),
+    ],
+)
+def test_invisible_characters_cannot_split_a_value_out_of_the_window(guard, first, second, pad):
+    # Validators read text folded (invisible characters dropped), so the window counts it so too.
+    text = "hello " + first + pad * 2000 + second + " and more text" * 60
+    assert guard.process(text).violations or guard.process(text).text != text
+    held = Holdback(guard, 256)
+    released = fold("".join(held.feed(p) for p in chunks(text, 7)))
+    assert first + second not in released
+
+
+@pytest.mark.parametrize(
+    "pad", ["&#8203;" * 200, "&ZeroWidthSpace;" * 50, "&#x200b;&#32;" * 200, "&shy" * 300]
+)
+def test_character_references_cannot_split_a_value_out_of_the_window(pad):
+    # A client shows each as nothing or a space, but here each counts as several characters.
+    guard = OutputGuard([ProtectedStringValidator(["CANARY-7f3a9b2c"])])
+    text = "hello CANARY-7f" + pad + "3a9b2c" + " and more text" * 60
+    held = Holdback(guard, 256)
+    released = "".join(held.feed(p) for p in chunks(text, 7))
+    assert "3a9b2c" not in released and held.buffering
+
+
+@pytest.mark.parametrize("zeros", [300, 5000])
+def test_a_reference_padded_with_zeros_cannot_split_a_value(zeros):
+    # "&#000...51;" is "3": one character on screen, any number here.
+    guard = OutputGuard([ProtectedStringValidator(["CANARY-7f3a9b2c"])])
+    text = "hello CANARY-7f&#" + "0" * zeros + "51;a9b2c" + " and more text" * 60
+    held = Holdback(guard, 256)
+    released = "".join(held.feed(p) for p in chunks(text, 7))
+    assert "a9b2c" not in released and held.buffering
+    assert not guard.process(text).allowed
+
+
+def test_references_that_show_as_text_are_released():
+    held = Holdback(OutputGuard([ProtectedStringValidator(["CANARY-7f3a9b2c"])]), 32)
+    text = "the query a=1&b=2&amp;c=3 &lt;b&gt; &#65; for the docs, then more words " * 3
+    assert "a=1&b=2" in "".join(held.feed(p) for p in chunks(text)) and not held.buffering
+
+
+@pytest.mark.parametrize("pad", ["\u200b", " "])
+@pytest.mark.parametrize("head", ["x", "[x"])
+def test_padding_streamed_a_character_at_a_time_is_not_rescanned(pad, head):
+    # Padding does not count toward the window, so each chunk of it used to rescan the whole
+    # pending text: quadratic CPU (minutes at the largest window) that the model can be steered
+    # into.
+    held = Holdback(OutputGuard.default(), 4096)
+    start = time.perf_counter()
+    for ch in head + "y" * 4097 + pad * (7 * 4096 - 10):
+        held.feed(ch)
+    assert time.perf_counter() - start < 2.0
+    assert not held.buffering
 
 
 @pytest.mark.parametrize("eol", ["\n", "\r", "\r\n"])

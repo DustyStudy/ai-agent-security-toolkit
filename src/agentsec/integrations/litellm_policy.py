@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import base64
 import bisect
+import contextlib
 import contextvars
 import dataclasses
+import functools
 import hashlib
 import itertools
 import json
@@ -37,7 +39,14 @@ from typing import Any, NamedTuple
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
-from agentsec.middleware.dlp import DEFAULT_DLP, MAX_MATCH_RECORDS, DlpMatch, DlpPolicy
+from agentsec.middleware.dlp import (
+    DEFAULT_DLP,
+    MAX_ARG_DEPTH,
+    MAX_MATCH_RECORDS,
+    DlpMatch,
+    DlpPolicy,
+    ssn_late,
+)
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive
@@ -892,24 +901,46 @@ def _windows(parts: Sequence[str], reach: int = 1024) -> list[tuple[int, int]]:
 
 
 def _audit_text(c: _Ctx, parts: Sequence[str]) -> str:
-    """Strings joined with newlines for an audit record. LiteLLM and clients join them with no
-    separator, so a secret split across them is cut out first: the record's own redactor only
-    sees the parts apart."""
-    joined = "".join(parts)
-    if len(parts) < 2 or len(joined) > DEFAULT_MAX_SCAN_CHARS:
+    """Strings joined with newlines for an audit record, with what their no-separator join
+    shows cut out first (see ``audit_parts``)."""
+    if sum(map(len, parts)) > DEFAULT_MAX_SCAN_CHARS:
         return "\n".join(parts)  # longer still with newlines: the logger withholds it whole
+    return "\n".join(audit_parts(parts, getattr(c.log, "detectors", ())))
+
+
+def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
+    """``parts`` with every sensitive span found in their no-separator join (as LiteLLM,
+    clients and model servers join them) replaced where it falls. An audit record's own
+    redactor sees the parts apart: a secret split across them matches in none, and a value
+    wholly inside one part (``pw='`` + ``S3cr3t'``) needs the key in the part before it.
+    ``raw``: a trailing superscript or zero-width-joined letter breaks a folded match."""
+    if len(parts) < 2:
+        return list(parts)
+    joined = "".join(parts)
     starts = [0, *itertools.accumulate(len(p) for p in parts)]
-    extra = getattr(c.log, "detectors", ())
     spans: dict[int, list[tuple[int, int, str]]] = {}
+
+    @functools.cache
+    def emails(i: int) -> frozenset[int]:
+        found = find_sensitive(parts[i], include_email=True, max_scan_chars=len(parts[i]))
+        return frozenset(f.start for f in found if f.kind == "email")
+
     for lo, hi in _windows(parts):
         text = joined[lo:hi]
-        for f in find_sensitive(text, include_email=True, extra=extra, max_scan_chars=len(text)):
+        found = find_sensitive(
+            text, include_email=True, extra=extra, max_scan_chars=len(text), raw=True
+        )
+        for f in found:
             start, stop = f.start + lo, f.end + lo
             first = bisect.bisect_right(starts, start) - 1
             last = bisect.bisect_right(starts, stop - 1) - 1
-            for i in range(first, last + 1) if first != last else ():
+            # An address the logger finds in its own part needs no key: left to it, it keeps
+            # its HMAC fingerprint (the join may glue the next part to its TLD: that is cut).
+            own = f.kind == "email" and start - starts[first] in emails(first)
+            for i in range(first + own, last + 1):
                 cut = (max(start, starts[i]) - starts[i], min(stop, starts[i + 1]) - starts[i])
-                spans.setdefault(i, []).append((*cut, f.kind))
+                if cut[0] < cut[1]:
+                    spans.setdefault(i, []).append((*cut, f.kind))
     out = list(parts)
     for i, cuts in spans.items():
         merged: list[list[Any]] = []
@@ -920,7 +951,7 @@ def _audit_text(c: _Ctx, parts: Sequence[str]) -> str:
                 merged.append([a, b, kind])
         for a, b, kind in reversed(merged):
             out[i] = f"{out[i][:a]}[REDACTED:{kind}]{out[i][b:]}"
-    return "\n".join(out)
+    return out
 
 
 def _upstream_joins(body: Mapping[str, Any], red: Mapping[Path_, str]) -> list[Any]:
@@ -1876,6 +1907,61 @@ def _call_args(node: Mapping[str, Any], key: Any, k: Any) -> bool:
     return k == "args" and key in ("functionCall", "function_call")
 
 
+# Keys whose scalar values the keyed scan skips (their text is still scanned as is): JSON Schema
+# words that describe a field, not hold its value ({"password": {"type": "string"}} is a
+# password field's schema, not "password: string"), and OpenAI's prompt_cache_key, an id
+# despite its name. A dict under one is still read: {"description": {"password": x}} is data.
+_UNKEYED = frozenset(
+    {"type", "description", "title", "format", "pattern", "$ref", "$schema", "$id", "$comment"}
+    | {"required", "nullable", "minLength", "maxLength", "minimum", "maximum", "propertyOrdering"}
+    | {"contentEncoding", "contentMediaType", "multipleOf", "exclusiveMinimum"}
+    | {"exclusiveMaximum", "minItems", "maxItems", "minProperties", "maxProperties"}
+    | {"uniqueItems", "readOnly", "writeOnly", "deprecated", "$anchor", "$dynamicRef"}
+    | {"prompt_cache_key"}
+)
+
+
+def _keyed(dlp: DlpPolicy, node: Any) -> list[str] | None:
+    """:meth:`DlpPolicy.keyed_texts` of ``node`` (a whole body) without the scalars under
+    :data:`_UNKEYED`, so a tool or response schema with a ``password`` property is no
+    credential; its ``default``, ``const``, ``enum`` and ``examples`` still are. A JSON string
+    (OpenAI ``function.arguments``) is read decoded, its keys labelling its values. Only texts
+    a key labelled: a plain string scanned in place may still be redacted there. None: too
+    deep (fail closed)."""
+    plain: set[str] = set()
+
+    def drop(v: Any, depth: int, json_depth: int = 0) -> Any:
+        if depth > MAX_ARG_DEPTH:  # keyed_texts refuses past this anyway
+            return v
+        if isinstance(v, Mapping):
+            plain.update(map(str, v))
+            return {
+                k: drop(x, depth + 1, json_depth)
+                for k, x in v.items()
+                if not (k in _UNKEYED and _scalars(x))
+            }
+        if isinstance(v, list):
+            return [drop(x, depth + 1, json_depth) for x in v]
+        if isinstance(v, str) and json_depth < _JSON_DEPTH and v.lstrip()[:1] in ("{", "["):
+            with contextlib.suppress(ValueError, RecursionError):
+                return drop(json.loads(v), depth + 1, json_depth + 1)
+        if isinstance(v, str):
+            plain.add(v)
+        elif isinstance(v, int | float) and not isinstance(v, bool):
+            plain.add(json.dumps(v))
+        return v
+
+    texts = dlp.keyed_texts(drop(node, 0))
+    return None if texts is None else [t for t in texts if t not in plain]
+
+
+def _scalars(v: Any) -> bool:
+    """A scalar, or a list of them (``"type": ["string", "null"]``, ``"required": [...]``)."""
+    return not isinstance(v, Mapping) and not (
+        isinstance(v, list) and any(isinstance(x, Mapping | list) for x in v)
+    )
+
+
 def _media(key: Any, value: str) -> bool:
     """Inline media: a data URI, or a long base64 run under a media key (shorter: scanned)."""
     return bool(_DATA_URI.match(value)) or (
@@ -2153,6 +2239,24 @@ class Checker:
         ]
         if any(_token_ids(v) for v in (data.get("input"), data.get("prompt"), *contents)):
             self._token_input(c, call_type)
+        # A dict keeps a value apart from its key (tool-call objects, tool schemas, metadata,
+        # extra message keys): the body, the tool settings and the client's metadata are also
+        # DLP-checked with a credential key's name, as tool_args is. Not rewritable.
+        dlp = self.config.dlp
+        scanned = {s.text for s in texts}
+        meta = [sent_ctl[k]["req"] for k in owned if k in sent_ctl]
+        for path, obj in [((), body), (("(tool settings)",), sent), (("metadata",), meta)]:
+            keyed = _keyed(dlp, obj)
+            if keyed is None:
+                if dlp.strictest("upstream") != "monitor":
+                    msg = "request blocked by outbound policy"
+                    self._block(c, "dlp_input", msg, reasons=["scan_limit"])
+                continue
+            texts += [
+                _Str("fixed", (*path, "(keyed)"), t, None)
+                for t in dict.fromkeys(keyed)
+                if t not in scanned
+            ]
         self._outbound(c, texts, edits, body)
         return (edits if self.enforce else []), _Mark((call_type, *_taint(data)))
 
@@ -2180,7 +2284,20 @@ class Checker:
                 reasons.append(f"{where}: injection signals: {', '.join(scan.signals)}")
         # Forwarded headers and ids are not prompt text, and their names (by which the audit
         # logger redacts credentials) are gone once joined: kept out of the record.
-        prompt = [s.text for s in texts if s.path != ("(forwarded keys)",)]
+        # A value under a credential key ({"password": "red fox ate pie"}) is redacted by its
+        # key, as the logger would a dict: flattened, the key name is gone.
+        prompt = [
+            next(
+                (
+                    f"[REDACTED:{kind}]"
+                    for k in s.path
+                    if isinstance(k, str) and (kind := _ev._credential_key(k[-200:]))
+                ),
+                s.text,
+            )
+            for s in texts
+            if s.path != ("(forwarded keys)",)
+        ]
         c.log.log(_ev.PROMPT, source="request", strings=len(texts), text=_audit_text(c, prompt))
         if flagged:
             c.log.log(
@@ -2367,6 +2484,10 @@ class Checker:
                     or s.kind == "fixed"  # dict keys and ids cannot be rewritten in place
                     or (isinstance(s.holder, dict) and bool(s.holder.get("signature")))
                 )
+        for path, m in ssn_late(dlp, body):
+            # {"ssn": 123456789} in a tool_use input: read after its label, not in place.
+            hits.append(dataclasses.replace(m, location=_fmt(path)))
+            broken = True
         for where, group in [*parts.items(), *_upstream_joins(body, red)]:
             if len(group) > 1:
                 text = "".join(group)
@@ -2461,6 +2582,21 @@ class Checker:
                     self.scanner, text, depth, scan.signals, screened, w
                 ):
                     return "injection", _fmt(path)
+        for path, _m in ssn_late(dlp, body):  # as _outbound
+            return "dlp", _fmt(path)
+        if dlp_acts:
+            # A dict keeps a value apart from its key (tool-call objects, tool schemas, metadata,
+            # extra message keys): the whole body is also scanned with a credential key's name,
+            # as tool_args is.
+            seen = {t for _, t, _ in w.texts} | set(w.fixed)  # scanned above
+            keyed = _keyed(dlp, body)
+            if keyed is None:
+                return "dlp", "(nesting)"
+            for text in keyed:
+                w.tick()
+                found = [] if text in seen else dlp.scan(text, "upstream").matches
+                if any(m.action in ("redact", "block") for m in found):
+                    return "dlp", "(keyed)"
         # Text runs a provider or the model reads as one: content parts, and LiteLLM's joins.
         groups = [*_upstream_joins(body, {})]
         for path, items in w.lists:

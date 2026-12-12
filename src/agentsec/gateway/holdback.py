@@ -15,8 +15,11 @@ by that final check; the gateway then ends the stream with an error (see app.py)
 from __future__ import annotations
 
 import re
+import unicodedata
+from bisect import bisect_left
 
-from agentsec.middleware.validators import OutputGuard, _parens, css_decoded
+from agentsec.middleware.redact import _INVISIBLE_NON_CF, _fold_char
+from agentsec.middleware.validators import OutputGuard, _parens, _unescape, css_decoded
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
@@ -139,19 +142,32 @@ def _tag_end(text: str, start: int) -> int:
     return end if end < len(text) else -1
 
 
-def _behind(text: str, hold: int) -> int:
-    """The index in ``text`` with ``hold`` non-whitespace characters after it.
+def _unseen(ch: str) -> bool:
+    """Whitespace, or a character fold() drops (zero-width, variation selector, tag).
 
-    Counted without whitespace because ProtectedStringValidator ignores it: "A" and "B"
-    100 spaces apart still match "AB", so spaces must not push "A" out of the window.
+    Counted as the validators read text: ProtectedStringValidator ignores whitespace and the
+    detectors run on fold(), so "A" and "B" 100 spaces or zero-width spaces apart still match
+    "AB", and that padding must not push "A" out of the window.
     """
-    seen = 0
-    for j in range(len(text) - 1, -1, -1):
-        if not text[j].isspace():
-            seen += 1
-            if seen > hold:
-                return j + 1
-    return 0
+    return ch.isspace() or (
+        not ch.isascii() and (unicodedata.category(ch) == "Cf" or ch in _INVISIBLE_NON_CF)
+    )
+
+
+# A character reference as html.unescape() reads it.
+_CHAR_REF = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
+
+
+def _ref_padding(text: str) -> bool:
+    """Whether ``text`` has a character reference a client shows as nothing or whitespace
+    ("&#8203;", "&nbsp;"), or one padded with zeros ("&#000...51;" is "3"). Each counts as
+    several visible characters here but one or none on screen, so a run of them could push
+    the start of a secret out of the window."""
+    return "&" in text and any(
+        (ref.startswith("&#") and len(ref) > len("&#1114111;"))
+        or all(map(_unseen, _unescape(ref)))  # unchanged (not a reference): keeps its "&"
+        for ref in _CHAR_REF.findall(text)
+    )
 
 
 class Holdback:
@@ -162,6 +178,11 @@ class Holdback:
         self._sent: list[str] = []
         self._tail = ""  # the end of the released text: context for the window check
         self._pending = ""  # received, not released, bounded by the cap
+        # Where each visible character of the stream is (absolute index), and where _pending
+        # starts: kept as text arrives, so invisible padding is not rescanned on every feed.
+        self._seen: list[int] = []
+        self._base = 0
+        self._stalled = True  # the last feed released nothing
         self._overflow: list[str] = []  # once buffering: everything else, unjoined
         self._fence_open = False  # whether the released text ends inside a code fence
         self.buffering = False
@@ -171,13 +192,22 @@ class Holdback:
         if self.buffering:
             self._overflow.append(piece)
             return ""
+        start = self._base + len(self._pending)
         self._pending += piece
         if len(self._pending) > self._cap:
             self.buffering = True
             return ""
-        limit = min(_behind(self._pending, self._hold), unclosed(self._pending, self._fence_open))
+        new = [start + i for i, ch in enumerate(piece) if not _unseen(ch)]
+        self._seen += new
+        # Nothing visible since a feed that released nothing: holding on is always safe, and
+        # rescanning the pending text for each chunk of padding is quadratic CPU.
+        if (self._stalled and not new) or len(self._seen) <= self._hold:
+            return ""
+        behind = self._seen[-self._hold - 1] + 1 - self._base  # hold visible characters after it
+        limit = min(behind, unclosed(self._pending, self._fence_open))
         while limit > 0 and self._pending[limit - 1] == "`":
             limit -= 1  # never split a fence, so fence parity stays countable
+        self._stalled = limit <= 0
         if limit <= 0:
             return ""
         window = self._tail + self._pending
@@ -187,15 +217,22 @@ class Holdback:
             or checked.violations
             or checked.text != window
             or _CSS_FETCH.search(css_decoded(window))
+            or _ref_padding(window)
         ):
             self.buffering = True  # something to redact or block: the final check decides
             return ""
         out, self._pending = self._pending[:limit], self._pending[limit:]
+        self._base += limit
+        del self._seen[: bisect_left(self._seen, self._base)]
         self._sent.append(out)
-        # Whitespace runs collapsed: 2 * hold characters then hold at least hold non-space ones.
-        # A run with a line break ("\n" or a lone "\r") stays "\n", so ^-anchored rules (reference definitions)
-        # see the same line starts as the final check.
-        self._tail = _SPACES.sub(_one_space, self._tail + out)[-2 * self._hold :]
+        # Invisible characters dropped and whitespace runs collapsed: 2 * hold characters then
+        # hold at least hold visible ones. A run with a line break ("\n" or a lone "\r") stays
+        # "\n", so ^-anchored rules (reference definitions) see the same line starts as the
+        # final check.
+        tail = self._tail + out
+        if not tail.isascii():
+            tail = "".join(ch for ch in tail if ch.isspace() or _fold_char(ch))
+        self._tail = _SPACES.sub(_one_space, tail)[-2 * self._hold :]
         self._fence_open ^= out.count(FENCE) % 2 == 1
         return out
 

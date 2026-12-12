@@ -582,7 +582,9 @@ _RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}"),
     ),
-    _Rule("google_api_key", "secret", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    # A key may end in "-": \b alone then needed a word character after it, so a key at the
+    # end of the text or before a quote, space or "." was missed.
+    _Rule("google_api_key", "secret", re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?:\b|(?<=-))")),
     _Rule(
         "private_key_block",
         "secret",

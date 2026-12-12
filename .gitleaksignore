@@ -38,3 +38,6 @@ a37dd58caadd116923b24947cf0cb8672900267a:tests/test_release_020_dlp_cursors.py:g
 a37dd58caadd116923b24947cf0cb8672900267a:tests/test_release_020_dlp_cursors.py:generic-api-key:34
 a37dd58caadd116923b24947cf0cb8672900267a:tests/test_release_020_dlp_cursors.py:generic-api-key:37
 a37dd58caadd116923b24947cf0cb8672900267a:tests/test_release_020_dlp_cursors.py:generic-api-key:38
+# Synthetic "Tr0ub4dor-and-3" passwords in the keyed-credential test fixtures (review round 23). Reviewed: not secrets.
+95a6f5a519297b3a1ed20d9419fb225dd79f6c97:tests/test_litellm_policy.py:generic-api-key:4306
+95a6f5a519297b3a1ed20d9419fb225dd79f6c97:tests/test_litellm_policy.py:generic-api-key:4307

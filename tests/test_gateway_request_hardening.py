@@ -68,6 +68,20 @@ def test_accepted_parts_are_rebuilt_without_extra_keys(tmp_path):
     ]
 
 
+def test_content_parts_beyond_the_cap_are_refused_across_messages(tmp_path):
+    # Each extra part costs boundary scans whatever its length: split over messages too.
+    upstream = FakeUpstream()
+    app, _ = gateway(tmp_path, upstream)
+    part = {"type": "text", "text": "a"}
+    half = gw.MAX_EXTRA_PARTS // 2
+    msgs = [{"role": "user", "content": [part] * (half + 1)} for _ in range(2)]
+    assert call(app, body={"model": "local", "messages": msgs})[0] == 200
+    msgs[1]["content"].append(part)
+    status, out = call(app, body={"model": "local", "messages": msgs})
+    assert status == 400 and out["error"]["code"] == "bad_request"
+    assert len(upstream.requests) == 1
+
+
 # ------------------------------------------------------------------ G2: thread pools
 
 
@@ -252,6 +266,54 @@ def test_pre_auth_records_are_budgeted_per_peer_and_summarized(tmp_path, caplog)
     assert "suppressed 5 pre-auth audit records" in caplog.text
 
 
+def test_refused_identities_are_budgeted_per_user(tmp_path, caplog):
+    # An identity the IdP signs but the gateway refuses (here a personal mailbox) is an
+    # outsider: its refusals must not write audit records at line rate.
+    clock, sink = Clock(), MemorySink()
+    extra = "identity:\n  trusted_proxies: [127.0.0.1/32]\n  block_personal_domains: true\n"
+    app = Gateway(write_config(tmp_path, extra), transport=FakeUpstream(), sink=sink, clock=clock)
+
+    def as_(user):
+        return [(b"x-auth-request-user", user.encode()), (b"x-auth-request-groups", b"eng")]
+
+    for _ in range(gw.PREAUTH_AUDIT_BURST + 5):
+        assert call(app, body=chat(), headers=as_("eve@gmail.com"))[0] == 403
+    refused = records(sink, "gateway_account_refused")
+    assert len(refused) == gw.PREAUTH_AUDIT_BURST == len(records(sink, "gateway_rejected"))
+    assert refused[0]["actor"] == "eve@gmail.com"
+    # Another user has its own budget.
+    assert call(app, body=chat(), headers=as_("mallory@gmail.com"))[0] == 403
+    assert len(records(sink, "gateway_account_refused")) == gw.PREAUTH_AUDIT_BURST + 1
+    clock.now += 60 / gw.PREAUTH_AUDIT_PER_MIN
+    with caplog.at_level(logging.WARNING, logger="agentsec.gateway"):
+        assert call(app, body=chat(), headers=as_("eve@gmail.com"))[0] == 403
+    assert len(records(sink, "gateway_account_refused")) == gw.PREAUTH_AUDIT_BURST + 2
+    assert "suppressed 5 refused-identity audit records from 'eve@gmail.com'" in caplog.text
+
+
+def test_a_refusal_flood_cannot_hide_another_users_first_refusal(tmp_path):
+    # Enough outsider identities to spend the gateway-wide total must not suppress a different
+    # user's first refusal: that record may be an insider's (disabled, MFA) evidence.
+    clock, sink = Clock(), MemorySink()
+    extra = "identity:\n  trusted_proxies: [127.0.0.1/32]\n  block_personal_domains: true\n"
+    app = Gateway(write_config(tmp_path, extra), transport=FakeUpstream(), sink=sink, clock=clock)
+
+    def as_(user):
+        return [(b"x-auth-request-user", user.encode()), (b"x-auth-request-groups", b"eng")]
+
+    flooders = gw.PREAUTH_AUDIT_TOTAL_BURST // gw.PREAUTH_AUDIT_BURST + 2
+    for i in range(flooders):
+        for _ in range(gw.PREAUTH_AUDIT_BURST):
+            assert call(app, body=chat(), headers=as_(f"eve{i}@gmail.com"))[0] == 403
+    spent = len(records(sink, "gateway_account_refused"))
+    # Past the total, each flooder still gets its first record and nothing more.
+    assert spent == gw.PREAUTH_AUDIT_TOTAL_BURST + 2
+    for _ in range(3):
+        assert call(app, body=chat(), headers=as_("bob@gmail.com"))[0] == 403
+    refused = records(sink, "gateway_account_refused")
+    assert len(refused) == spent + 1 and refused[-1]["actor"] == "bob@gmail.com"
+
+
 def test_the_audit_budget_forgets_idle_peers(caplog):
     clock = Clock()
     budget = gw._AuditBudget(1, 6, clock)
@@ -288,7 +350,7 @@ def test_the_audit_budget_caps_all_peers_together(caplog):
     with caplog.at_level(logging.WARNING, logger="agentsec.gateway"):
         clock.now += 1
         assert budget.allow(peers[5])
-    assert "suppressed 2 pre-auth audit records from peer '(other peers)'" in caplog.text
+    assert "suppressed 2 pre-auth audit records from '(other peers)'" in caplog.text
 
 
 def test_an_oidc_failure_reason_does_not_echo_the_token(tmp_path):

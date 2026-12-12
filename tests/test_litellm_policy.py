@@ -779,6 +779,30 @@ def test_injection_in_dict_keys_is_blocked(setup, data, call_type):
 
 
 @pytest.mark.parametrize(
+    "tool_input",
+    [
+        {"ssn": "123456789"},
+        {"ssn": 123456789},
+        {"customer": {"ssn_number": ["123456789"]}},
+        {"note": "ssn 123456789"},
+    ],
+)
+def test_ssn_under_a_label_key_in_history_is_blocked(setup, tool_input):
+    # A bare 9-digit SSN is only found after its label; keys and values are scanned apart.
+    checker = setup(dlp="categories:\n  pii: {upstream: block}\n")
+    data = _history(tool_input)
+    _blocked("dlp_input", checker.check_request, data, "anthropic_messages", WHO)
+    assert _final(checker, data, "anthropic_messages")[0] == "dlp"
+
+
+def test_nine_digits_under_other_keys_in_history_pass(setup):
+    checker = setup(dlp="categories:\n  pii: {upstream: block}\n")
+    data = _history({"order_id": 123456789})
+    checker.check_request(data, "anthropic_messages", WHO)
+    assert _final(checker, data, "anthropic_messages") is None
+
+
+@pytest.mark.parametrize(
     ("data", "call_type"),
     [
         (_history({fake_aws_key(): 1}), "anthropic_messages"),
@@ -4056,9 +4080,38 @@ def test_audit_text_cuts_a_secret_split_over_several_parts():
     parts = ["x " + key[:4], key[4:12], key[12:], "Next", f"whole {key}"]
     text = _audit_text(c, parts)
     cut = "[REDACTED:aws_access_key_id]"
-    assert text.split("\n") == [f"x {cut}", cut, cut, "Next", f"whole {key}"]
-    # A key whole in one part is left to the logger's own redactor.
+    assert text.split("\n") == [f"x {cut}", cut, cut, "Next", f"whole {cut}"]
     assert _audit_text(c, ["a", "b"]) == "a\nb"
+
+
+@pytest.mark.parametrize(
+    ("head", "value", "tail"),
+    [
+        ("pw='", "S3cr3t!x", "'"),
+        ('{"password": "', "Hunter2Secret!x9", '"}'),
+        ("password = '", "Hunter2Secret9", "'"),
+        ('password: "', "Hunter2Secret9", '"'),
+        ("curl -u admin:", "Hunter2Secret9", " http://x"),
+        ("--password ", "Hunter2Secret9", ""),
+        ("mysql -p", "Hunter2Secret9", ""),
+        ("pass", "word=Hunter2Secret9", ""),
+        ("postgres://admin:", "Hunter2Secret9", "@host"),
+        (fake_aws_key()[:10], fake_aws_key()[10:], "\u00b2"),
+        (fake_aws_key()[:10], fake_aws_key()[10:], "\u200bX"),
+        ("AK", fake_aws_key()[2:], "\u00b2"),
+    ],
+)
+def test_audit_record_cuts_a_value_whose_key_is_in_an_earlier_part(head, value, tail):
+    # The key or flag in one part made the next part's value a secret only the join shows; the
+    # logger sees the parts apart, so a value wholly inside one part was logged in clear.
+    from agentsec.integrations.litellm_policy import _audit_text
+    from agentsec.middleware.audit import AuditLogger, MemorySink
+
+    secret = value.removeprefix("word=")
+    sink = MemorySink()
+    log = AuditLogger(sink=sink, log_content=True)
+    log.log("prompt", text=_audit_text(SimpleNamespace(log=log), [head, value + tail]))
+    assert secret[2:] not in json.dumps(sink.records, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------- clean-review round 4
@@ -4298,6 +4351,91 @@ def test_final_body_refuses_secrets_however_the_mapper_shaped_them(setup) -> Non
     }  # fmt: skip
     for name, (body, where) in cases.items():
         assert _final(checker, body) == ("dlp", _fmt(where)), name
+
+
+BLOCK_CREDS = "categories:\n  credentials: {upstream: block}\n  nhi: {upstream: block}\n"
+# Credentials only a key-name rule finds: a value apart from its key matches nothing.
+_KEYED = [
+    {"password": "Tr0ub4dor-and-3"},
+    {"client_secret": "Tr0ub4dor-and-3"},
+    {"headers": {"Authorization": "Basic YWRtaW46VHIwdWI0ZG9yLWFuZC0z"}},
+    {"auth": ["admin", "Tr0ub4dor-and-3"]},
+]
+
+
+def _call_objects(args: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
+    """A decoded tool-call argument object in each provider shape, the client metadata, and
+    other dicts that go upstream: tool and response schemas, an extra message key."""
+    hi = [{"role": "user", "content": "hi"}]
+    schema = {"type": "object", "properties": {}, **args}
+    fn = {"name": "search", "parameters": schema}
+    return [
+        ({"input": [{"type": "function_call", "call_id": "c", "name": "f", "arguments": args}]}, "aresponses"),
+        ({"input": [{"type": "function_call_output", "call_id": "c", "output": args}]}, "aresponses"),
+        ({"messages": [{**hi[0], **args}]}, "acompletion"),
+        ({"messages": hi, "tools": [{"type": "function", "function": fn}]}, "acompletion"),
+        ({"messages": hi, "tools": [{"name": "search", "input_schema": schema}]}, "anthropic_messages"),
+        ({"messages": hi, "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": schema}}}, "acompletion"),
+        (_history(args), "anthropic_messages"),
+        ({"messages": [{"role": "assistant", "content": [{"toolUse": {"name": "f", "input": args}}]}]}, "acompletion"),
+        ({"contents": [{"role": "model", "parts": [{"functionCall": {"name": "f", "args": args}}]}]}, "acompletion"),
+        ({"contents": [{"role": "user", "parts": [{"function_response": {"name": "f", "response": args}}]}]}, "acompletion"),
+        ({"messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": args}}]}]}, "acompletion"),
+        ({"messages": [{"role": "user", "content": "hi"}], "metadata": args}, "anthropic_messages"),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("args", _KEYED)
+def test_credential_under_its_key_in_a_call_object_is_refused(setup, args) -> None:
+    """A tool call's object arguments (and the client metadata) are scanned with each key's
+    name, as ToolGuard's tool_args scan: {"password": x} is "password: x"."""
+    for dlp in (BLOCK_CREDS, REDACT_DLP):  # a redact cannot rewrite it in place: refused too
+        checker = setup(dlp=dlp)
+        for body, call_type in _call_objects(args):
+            if "contents" not in body:  # Gemini's shapes come only from a mapper: the gate
+                _blocked("dlp_input", checker.check_request, _data(**body), call_type, WHO)
+            assert _final(checker, body, call_type) == ("dlp", ANY), body
+    # Nesting past what the keyed scan reads fails closed.
+    deep: dict[str, Any] = {"q": "x"}
+    for _ in range(70):
+        deep = {"a": deep}
+    checker = setup(dlp=BLOCK_CREDS)
+    _blocked("dlp_input", checker.check_request, _history(deep), "anthropic_messages", WHO)
+    assert _final(checker, _history(deep), "anthropic_messages") == ("dlp", ANY)
+    # The same text with no credential key passes, and a value apart from its key is redacted
+    # in place as before.
+    plain = {"q": "Tr0ub4dor-and-3", "note": ["admin", "Tr0ub4dor-and-3"]}
+    for body, call_type in _call_objects(plain):
+        if "contents" not in body:
+            _request(checker, _data(**body), call_type)
+        assert _final(checker, body, call_type) is None, body
+
+
+def test_schema_words_and_cache_key_are_no_credential(setup) -> None:
+    """A schema's password property is a field, not "password: string"; its default is a value.
+    prompt_cache_key is an id despite its name."""
+    checker = setup(dlp=BLOCK_CREDS)
+    hi = [{"role": "user", "content": "hi"}]
+    pw = {
+        "type": "string",
+        "title": "Password",
+        "description": "The password to use",
+        "minLength": 12,
+    }
+    props = {"password": pw, "api_key": {"type": "string"}, "Authorization": {"enum": ["Bearer"]}}
+    schema = {"type": "object", "properties": props, "required": ["password", "api_key"]}
+    fn = {"name": "search", "parameters": schema}
+    for body, call_type in [
+        ({"messages": hi, "tools": [{"type": "function", "function": fn}]}, "acompletion"),
+        ({"messages": hi, "tools": [{"name": "search", "input_schema": schema}]}, "anthropic_messages"),
+        ({"messages": hi, "prompt_cache_key": "tenant_42:thread_9f8e7d6c5b4a"}, "acompletion"),
+    ]:  # fmt: skip
+        _request(checker, _data(**body), call_type)
+        assert _final(checker, body, call_type) is None, body
+    props["password"] = {**pw, "default": "Tr0ub4dor-and-3"}
+    body = {"messages": hi, "tools": [{"type": "function", "function": fn}]}
+    _blocked("dlp_input", checker.check_request, _data(**body), "acompletion", WHO)
+    assert _final(checker, body) == ("dlp", ANY)
 
 
 def test_final_body_decoded_json_values_may_start_with_a_system_heading(setup) -> None:
@@ -4628,3 +4766,53 @@ def test_check_runtime_refuses_untested_litellm_and_its_rust_gateway() -> None:
     for name in ("LITELLM_RUST_FIRST", "_LITELLM_GATEWAY_SUPERVISED"):
         with pytest.raises(AgentsecConfigError, match=name):
             check_runtime("1.113.0", {name: "0"})
+
+
+# ---------------------------------------------------------------------- review round 23 (Codex)
+def test_keyed_passphrase_is_not_in_the_prompt_record(setup, tmp_path) -> None:
+    # The prompt record is written before the keyed check refuses: its flattened strings lost
+    # the key name the logger redacts by.
+    checker = setup(dlp=BLOCK_CREDS, agentsec_log_content=True)
+    for tool_input in ({"password": "red fox ate pie"}, {"auth": ["admin", "red fox ate pie"]}):
+        data = _history(tool_input)
+        _blocked("dlp_input", checker.check_request, data, "anthropic_messages", WHO)
+    assert "red fox ate pie" not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("word", ["description", "type", "format", "title", "required"])
+def test_credential_under_a_schema_word_key_is_refused(setup, word) -> None:
+    checker = setup(dlp=BLOCK_CREDS)
+    data = _history({word: {"password": "red fox ate pie"}})
+    _blocked("dlp_input", checker.check_request, data, "anthropic_messages", WHO)
+    assert _final(checker, data, "anthropic_messages") == ("dlp", ANY)
+
+
+@pytest.mark.parametrize("args", [{"taxpayer_id": "123456789"}, {"password": "red fox ate pie"}])
+def test_labelled_value_in_json_string_arguments_is_refused(setup, args) -> None:
+    # OpenAI history arguments are a JSON string: its keys label its values all the same.
+    checker = setup(dlp=BLOCK_CREDS + "  pii: {upstream: block}\n")
+    tc = _tc("search", json.dumps(args))
+    hi = {"role": "user", "content": "hi"}
+    body = {"messages": [hi, {"role": "assistant", "tool_calls": [tc]}]}
+    _blocked("dlp_input", checker.check_request, _data(**body), "acompletion", WHO)
+    assert _final(checker, body) == ("dlp", ANY)
+
+
+def test_schema_content_words_are_no_credential(setup) -> None:
+    checker = setup(dlp=BLOCK_CREDS)
+    pw = {"type": "string", "contentEncoding": "base64", "contentMediaType": "text/plain"}
+    schema = {"type": "object", "properties": {"password": pw}}
+    hi = [{"role": "user", "content": "hi"}]
+    body = {"messages": hi, "tools": [{"name": "s", "input_schema": schema}]}
+    _request(checker, _data(**body), "anthropic_messages")
+    assert _final(checker, body, "anthropic_messages") is None
+
+
+def test_multipart_prompt_record_keeps_the_email_fingerprint(setup, tmp_path, monkeypatch):
+    monkeypatch.setenv("DLP_TEST_KEY", "k" * 32)
+    checker = setup(dlp="fingerprint_key: env:DLP_TEST_KEY\n", agentsec_log_content=True)
+    parts = [{"type": "text", "text": "mail"}, {"type": "text", "text": "to alice@corp.example"}]
+    _request(checker, _chat(parts))
+    prompt = _records(tmp_path, "prompt")[-1]["data"]["text"]
+    assert "[EMAIL:hmac-sha256:" in prompt
+    assert "alice@corp.example" not in prompt

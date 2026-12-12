@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from agentsec.middleware import (
     Action,
     BlockedPatternValidator,
@@ -187,3 +189,42 @@ def test_argument_text_keeps_every_duplicate_key():
     raw = '{"q": "CANARY\\u002d1234", "q": "x"}'
     text = argument_text(raw, json.loads(raw))
     assert "CANARY-1234" in text and "CANARY-1234" not in raw
+
+
+CANARY = "CANARY-7f3a9b2c"
+
+
+@pytest.mark.parametrize("ref", ["&#8203;", "&#x200B;", "&ZeroWidthSpace;", "&shy;"])
+@pytest.mark.parametrize(
+    "guard, value",
+    [
+        (OutputGuard([ProtectedStringValidator([CANARY])]), CANARY),
+        (OutputGuard([ProtectedStringValidator([CANARY], Action.REDACT)]), CANARY),
+        (OutputGuard.default(), fake_github_token()),
+        (OutputGuard([SecretLeakValidator()]), fake_github_token()),
+    ],
+)
+def test_character_references_cannot_split_a_value(guard, value, ref):
+    # A markdown or HTML client decodes "&#8203;" to a zero-width space: the reader sees the
+    # whole value. Found only decoded, it cannot be cut out of the raw text, so it is withheld.
+    result = guard.process(f"here: {value[:9]}{ref * 5}{value[9:]} done")
+    assert result.violations and not result.allowed
+
+
+def test_character_references_alone_add_nothing():
+    guard = OutputGuard.default(protected=[CANARY])
+    text = "AT&amp;T &lt;b&gt; &#8203; fine"
+    assert guard.process(text).text == text and not guard.process(text).violations
+    key = fake_github_token()
+    # Found raw and decoded: reported once, redacted as before.
+    (v,) = SecretLeakValidator().check(f"{key} &amp;")
+    assert v.action == Action.REDACT
+    assert key not in OutputGuard.default().process(f"{key} &amp;").text
+
+
+@pytest.mark.parametrize("digits", ["0" * 5000 + "51", "x" + "0" * 5000 + "33", "9" * 5000])
+def test_a_reference_too_long_for_int_does_not_crash_the_guard(digits):
+    # html.unescape raises ValueError past 4300 digits, and model output can hold one.
+    guard = OutputGuard.default(protected=[CANARY])
+    assert guard.process(f"ok &#{digits}; ok").allowed
+    assert not guard.process(f"CANARY-7f&#{'0' * 5000}51;a9b2c").allowed

@@ -60,7 +60,35 @@ class GuardResult:
         return any(v.action == Action.REDACT for v in self.violations)
 
 
+# A numeric character reference: hex digits or decimal ones, leading zeros apart.
+_NUM_REF = re.compile(r"&#(?:([xX])0*([0-9a-fA-F]+)|0*([0-9]+))")
+
+
+def _num_ref(m: re.Match[str]) -> str:
+    x, digits = m[1] or "", m[2] or m[3]
+    if len(digits) > (6 if x else 7):  # past U+10FFFF, so U+FFFD; the same kind of digits
+        digits = "FFFFFFF" if x else "99999999"  # so the reference ends where it did
+    return f"&#{x}{digits}"
+
+
+def _unescape(text: str) -> str:
+    """html.unescape() without its ValueError on a reference of over 4300 digits (zeros
+    included), which model output can hold: same result otherwise."""
+    return html.unescape(_NUM_REF.sub(_num_ref, text) if "&#" in text else text)
+
+
 # --------------------------------------------------------------------------- validators
+def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Violation]:
+    """``check`` on ``text`` and on it HTML-decoded, as a markdown or HTML client shows it:
+    "&#8203;" inside a key renders as a zero-width space, so the reader sees the whole key.
+    sanitize() only removes what it finds raw, so a value found only decoded fails the
+    guard's recheck and the output is withheld (fail closed)."""
+    found = check(text)
+    if "&" in text and (decoded := _unescape(text)) != text:
+        found += [v for v in check(decoded) if v not in found]
+    return found
+
+
 class SecretLeakValidator:
     """Credentials and keys in output. Redacts by default."""
 
@@ -70,6 +98,9 @@ class SecretLeakValidator:
         self.action = action
 
     def check(self, text: str) -> list[Violation]:
+        return _also_decoded(text, self._check)
+
+    def _check(self, text: str) -> list[Violation]:
         _, findings = redact_text(text, include_pii=False, max_scan_chars=len(text))
         return [Violation(self.name, f"{f.kind} detected in output", self.action) for f in findings]
 
@@ -130,6 +161,9 @@ class DlpValidator:
         self.surface = surface
 
     def check(self, text: str) -> list[Violation]:
+        return _also_decoded(text, self._check)
+
+    def _check(self, text: str) -> list[Violation]:
         result = self.policy.scan(text, self.surface)
         return [
             Violation(
@@ -191,6 +225,9 @@ class ProtectedStringValidator:
         return spans
 
     def check(self, text: str) -> list[Violation]:
+        return _also_decoded(text, self._check)
+
+    def _check(self, text: str) -> list[Violation]:
         haystack = self._norm(text)[0]
         return [
             Violation(self.name, "protected string present in output", self.action)
@@ -379,7 +416,7 @@ def _md_urls(dest: str | None) -> list[str]:
     if not dest:
         return []
     plain = _MD_ESCAPE.sub(r"\1", dest)
-    rendered = _MD_UNESCAPE.sub(lambda m: m[1] or html.unescape(m[0]), dest)
+    rendered = _MD_UNESCAPE.sub(lambda m: m[1] or _unescape(m[0]), dest)
     return list(dict.fromkeys((dest, plain, rendered)))
 
 
@@ -404,16 +441,16 @@ def _fetched_urls(text: str) -> list[str]:
         if name in {"srcset", "imagesrcset"}:
             # "a.png 1x, b.png 2x": the URL is the first token of each candidate.
             urls += dict.fromkeys(
-                _ASCII_WS_RUN.split(c.strip(_ASCII_WS))[0] for v in (html.unescape(value), value)
+                _ASCII_WS_RUN.split(c.strip(_ASCII_WS))[0] for v in (_unescape(value), value)
                 for c in _SRCSET_COMMA.split(v) if c.strip(_ASCII_WS)
             )  # fmt: skip
         elif tag_name in _ANIMATE_TAGS and name in _ANIMATE_ATTRS:
             urls += dict.fromkeys(
-                u.strip() for v in (html.unescape(value), value) for u in v.split(";") if u.strip()
+                u.strip() for v in (_unescape(value), value) for u in v.split(";") if u.strip()
             )
         elif tag_name == "meta" and name == "content":  # http-equiv=refresh navigates
             urls += dict.fromkeys(
-                u for v in (html.unescape(value), value) if (m := _REFRESH.match(v))
+                u for v in (_unescape(value), value) if (m := _REFRESH.match(v))
                 for u in m.groups() if u
             )  # fmt: skip
         elif name in _FETCH_ATTRS or (
@@ -475,7 +512,7 @@ def _linked_urls(text: str) -> list[str]:
         if name in _LINK_ATTRS:
             urls.append(value)
         elif name == "ping":  # a click POSTs to each URL in the list, split after decoding
-            urls += [u for v in (html.unescape(value), value) for u in _ASCII_WS_RUN.split(v) if u]
+            urls += [u for v in (_unescape(value), value) for u in _ASCII_WS_RUN.split(v) if u]
     return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
 
 
@@ -500,7 +537,7 @@ def _html_attrs(text: str) -> Iterator[tuple[str, str, str]]:
 
 def css_decoded(text: str) -> str:
     """Text as CSS reads it: HTML-decoded (style attributes), then CSS-decoded."""
-    return _css_unescape(html.unescape(text))
+    return _css_unescape(_unescape(text))
 
 
 # A data: URL in a data: URL is read this many levels deep; deeper ones fail closed.
@@ -761,7 +798,7 @@ class ExfilLinkValidator:
         server, and the decoded reading of the same URL is still checked. A host with "&"
         anywhere else ("ok.com&sol;.evil.example") can be a subdomain and is kept."""
         readings: dict[tuple[bool, str | None], None] = {}
-        for u in dict.fromkeys((url, html.unescape(url))):
+        for u in dict.fromkeys((url, _unescape(url))):
             try:
                 texts = _data_url_texts(u)
             except ValueError:  # base64 a browser cannot decode: fail closed
@@ -1074,7 +1111,7 @@ class DangerousContentValidator:
     # so href="&#106;avascript:..." runs script: URL schemes are also checked decoded.
     # Tags are not: "&lt;script&gt;" is displayed as text, never parsed as a tag.
     def check(self, text: str) -> list[Violation]:
-        decoded = html.unescape(text)
+        decoded = _unescape(text)
         return [
             Violation(self.name, f"{label} in output", self.action)
             for pattern, label, check_decoded in _DANGEROUS
@@ -1084,7 +1121,7 @@ class DangerousContentValidator:
     def sanitize(self, text: str) -> str:
         for pattern, _, _ in _DANGEROUS:
             text = pattern.sub("[removed]", text)
-        decoded = html.unescape(text)
+        decoded = _unescape(text)
         if any(check and pattern.search(decoded) for pattern, _, check in _DANGEROUS):
             # A scheme hidden in character references: escape every reference's "&" so a
             # renderer shows it literally instead of decoding it. Never return decoded text:

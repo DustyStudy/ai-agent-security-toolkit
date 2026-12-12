@@ -364,12 +364,11 @@ _MD_LABEL = re.compile(r"\[((?:\\[\s\S]|[^\[\]\\]){0,999})\]")
 _MD_BRACKET = re.compile(r"\\.|!?\[|\]", re.DOTALL)
 # The first line end cannot be a bare "\r" before "\n": one CRLF is not a blank line.
 _BLANK_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)")
-# Where a code span cannot continue: a blank line, a line that may end a paragraph (a fence,
-# heading, setext or thematic line, quote or list item; a superset, which only drops spans
-# and so fails closed) and a "|" that may split GFM table cells.
-_SPAN_BREAK = re.compile(
-    r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:(?:\r\n|\r|\n)|(?=[>#=_~+*-]|```|\d{1,9}[.)]))|\|"
-)
+# Where a paragraph may end before a blank line (a fence, heading, setext or thematic line,
+# quote, list item or HTML block start), and a "|" that may split GFM table cells. A superset:
+# splitting at one that is not real re-pairs the backtick runs after it, so _code_spans never
+# splits here; a paragraph with a pair across one gets no spans, which fails closed.
+_SPAN_BREAK = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?=[<>#=_~+*-]|```|\d{1,9}[.)])|\|")
 # A definition can sit inside blockquotes and list items ("> [r]: ...", "- [r]: ...") and its
 # destination can start on the next line. Any indent is accepted: a superset (indented code
 # too), which fails closed. A lone "\r" is a line end too (CommonMark), not only "\n".
@@ -670,8 +669,9 @@ def _css_unescape(text: str) -> str:
 
 def _code_spans(text: str) -> list[tuple[int, int]]:
     """CommonMark code spans: a backtick run closes at the next run of the same length in the
-    same paragraph. A span never crosses a blank line, or a line or "|" in _SPAN_BREAK: a stray
-    backtick in another block or table cell must not hide the image between them.
+    same paragraph. A span never crosses a blank line: a stray backtick two paragraphs apart
+    must not hide the image between them. A paragraph where a pair crosses a line or "|" that
+    may end a block or table cell (_SPAN_BREAK) gets no code spans: it fails closed.
 
     Other syntax can take a backtick before a span does: autolinks and raw HTML
     (``<https://ok/`>``), a backslash escape (``\\` ``), and a link destination, title or
@@ -682,7 +682,8 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     found = list(re.finditer(r"(?<!\\)(\\*)(`+)", text))  # linear: starts a backslash run
     runs = [m.span(2) for m in found]
     escaped = [len(m[1]) % 2 == 1 for m in found]
-    breaks = [m.start() for m in _SPAN_BREAK.finditer(text)]
+    breaks = [m.start() for m in _BLANK_LINE.finditer(text)]
+    maybe = [m.start() for m in _SPAN_BREAK.finditer(text)]
     opens = [m.start() for m in re.finditer("<", text)]
     closes = [m.start() for m in re.finditer(">", text)]
     links = [m.start() for m in re.finditer(r"\][(\[:]", text)]
@@ -716,7 +717,9 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
         else:
             here = paragraphs[k]
             # Only an opener is checked here: "`![a](//x)`" closes after a "](" of its own.
-            if between(links, breaks[here - 1] if here else 0, runs[k][0]):
+            if between(links, breaks[here - 1] if here else 0, runs[k][0]) or between(
+                maybe, runs[k][1], runs[j][0]
+            ):
                 unsure.add(here)
             found_spans.append((here, runs[k][0], runs[j][1]))
             k = j + 1

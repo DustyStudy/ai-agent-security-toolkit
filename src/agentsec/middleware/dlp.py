@@ -670,11 +670,7 @@ def _keyed(
         if _ssn_key(key[-200:]):
             # {"ssn": "123456789"}: a bare 9-digit SSN is only found after its label. Its
             # leaves are read both ways: a credential key under it keeps its own name too.
-            yield from (
-                (p, t)
-                for p, t in _named("ssn", value, path, extra, depth)
-                if not p.endswith(".<key>")
-            )
+            yield from _ssn_leaves(value, path, extra, depth)
         return
     # A header keeps its name (Authorization, Cookie). Any other key gets the word its kind
     # is named for: the text rules miss names (auth, sessionToken) the audit logger decides.
@@ -706,14 +702,20 @@ def _named(
             yield f"{path}.<key>", key
             yield from _named(name, v, sub, extra, depth + 1)
             if name != "ssn" and _ssn_key(key[-200:]):  # {"auth": {"ssn": 123456789}}
-                yield from (
-                    (p, t)
-                    for p, t in _named("ssn", v, sub, extra, depth + 1)
-                    if not p.endswith(".<key>")
-                )
+                yield from _ssn_leaves(v, sub, extra, depth + 1)
     elif isinstance(value, list | tuple):
         for i, v in enumerate(value):
             yield from _named(name, v, f"{path}[{i}]", extra, depth + 1)
+            # A (name, value) pair, as _strings reads one: {"auth": [["ssn", 123456789]]}.
+            # Any pair, not only in a list of pairs: a superset, which fails closed.
+            if (
+                name != "ssn"
+                and isinstance(v, list | tuple)
+                and len(v) == 2
+                and isinstance(v[0], str)
+                and _ssn_key(v[0][-200:])
+            ):
+                yield from _ssn_leaves(v[1], f"{path}[{i}][1]", extra, depth + 2)
     elif isinstance(value, str):
         text = f"{name}: {value}"
         if (
@@ -736,6 +738,13 @@ def _named(
         # count), so it is scanned bare, as _strings does (card and SSN rules still see it);
         # under a password key it is scanned with its name.
         yield path, json.dumps(value) if name == "secret" else f"{name}: {json.dumps(value)}"
+
+
+def _ssn_leaves(
+    value: Any, path: str, extra: tuple[_Rule, ...], depth: int
+) -> Iterator[tuple[str, str]]:
+    """The leaves under an SSN label, as "ssn: x": a bare 9-digit SSN is found only after it."""
+    return ((p, t) for p, t in _named("ssn", value, path, extra, depth) if not p.endswith(".<key>"))
 
 
 def _is_reference(text: str, f: Finding) -> bool:

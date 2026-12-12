@@ -1237,6 +1237,17 @@ class Gateway:
         if path == "/saml/login":
             if method != "GET":
                 raise HttpError(405, "method not allowed", "method_not_allowed")
+            # A cross-site page could start sign-ins on its own (re-navigating a popup) and,
+            # with a live IdP session, mint unseen tokens up to max_per_user: the user clicks
+            # through first. The page cannot be framed, so that page cannot click it.
+            site = [v for k, v in scope.get("headers", []) if k.lower() == b"sec-fetch-site"]
+            if site and site != [b"none"] and site != [b"same-origin"]:
+                await send({"type": "http.response.start", "status": 200, "headers": [
+                    (b"content-type", b"text/html; charset=utf-8"),
+                    (b"x-request-id", request_id.encode()), *DASHBOARD_HEADERS,
+                ]})  # fmt: skip
+                await send({"type": "http.response.body", "body": _SAML_CONFIRM_PAGE})
+                return
             try:
                 url, rid = saml.login_redirect()
             except SamlRejected:
@@ -2691,6 +2702,13 @@ def _int(query: dict[str, list[str]], key: str, default: int) -> int:
 
 
 _SAML_COOKIE = "agentsec_saml"
+_SAML_CONFIRM_PAGE = b"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Gateway sign-in</title>
+<style>body{font:16px system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}</style>
+</head><body><h1>Sign in to the gateway</h1>
+<p>Another site sent you here. Continue only if you meant to get a new access token.</p>
+<p><a href="/saml/login">Continue to sign in</a></p></body></html>
+"""
 _SAML_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Gateway access token</title>
 <style>body{{font:16px system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}}

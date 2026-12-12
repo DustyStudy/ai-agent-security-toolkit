@@ -4353,6 +4353,91 @@ def test_final_body_refuses_secrets_however_the_mapper_shaped_them(setup) -> Non
         assert _final(checker, body) == ("dlp", _fmt(where)), name
 
 
+BLOCK_CREDS = "categories:\n  credentials: {upstream: block}\n  nhi: {upstream: block}\n"
+# Credentials only a key-name rule finds: a value apart from its key matches nothing.
+_KEYED = [
+    {"password": "Tr0ub4dor-and-3"},
+    {"client_secret": "Tr0ub4dor-and-3"},
+    {"headers": {"Authorization": "Basic YWRtaW46VHIwdWI0ZG9yLWFuZC0z"}},
+    {"auth": ["admin", "Tr0ub4dor-and-3"]},
+]
+
+
+def _call_objects(args: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
+    """A decoded tool-call argument object in each provider shape, the client metadata, and
+    other dicts that go upstream: tool and response schemas, an extra message key."""
+    hi = [{"role": "user", "content": "hi"}]
+    schema = {"type": "object", "properties": {}, **args}
+    fn = {"name": "search", "parameters": schema}
+    return [
+        ({"input": [{"type": "function_call", "call_id": "c", "name": "f", "arguments": args}]}, "aresponses"),
+        ({"input": [{"type": "function_call_output", "call_id": "c", "output": args}]}, "aresponses"),
+        ({"messages": [{**hi[0], **args}]}, "acompletion"),
+        ({"messages": hi, "tools": [{"type": "function", "function": fn}]}, "acompletion"),
+        ({"messages": hi, "tools": [{"name": "search", "input_schema": schema}]}, "anthropic_messages"),
+        ({"messages": hi, "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": schema}}}, "acompletion"),
+        (_history(args), "anthropic_messages"),
+        ({"messages": [{"role": "assistant", "content": [{"toolUse": {"name": "f", "input": args}}]}]}, "acompletion"),
+        ({"contents": [{"role": "model", "parts": [{"functionCall": {"name": "f", "args": args}}]}]}, "acompletion"),
+        ({"contents": [{"role": "user", "parts": [{"function_response": {"name": "f", "response": args}}]}]}, "acompletion"),
+        ({"messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": args}}]}]}, "acompletion"),
+        ({"messages": [{"role": "user", "content": "hi"}], "metadata": args}, "anthropic_messages"),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("args", _KEYED)
+def test_credential_under_its_key_in_a_call_object_is_refused(setup, args) -> None:
+    """A tool call's object arguments (and the client metadata) are scanned with each key's
+    name, as ToolGuard's tool_args scan: {"password": x} is "password: x"."""
+    for dlp in (BLOCK_CREDS, REDACT_DLP):  # a redact cannot rewrite it in place: refused too
+        checker = setup(dlp=dlp)
+        for body, call_type in _call_objects(args):
+            if "contents" not in body:  # Gemini's shapes come only from a mapper: the gate
+                _blocked("dlp_input", checker.check_request, _data(**body), call_type, WHO)
+            assert _final(checker, body, call_type) == ("dlp", ANY), body
+    # Nesting past what the keyed scan reads fails closed.
+    deep: dict[str, Any] = {"q": "x"}
+    for _ in range(70):
+        deep = {"a": deep}
+    checker = setup(dlp=BLOCK_CREDS)
+    _blocked("dlp_input", checker.check_request, _history(deep), "anthropic_messages", WHO)
+    assert _final(checker, _history(deep), "anthropic_messages") == ("dlp", ANY)
+    # The same text with no credential key passes, and a value apart from its key is redacted
+    # in place as before.
+    plain = {"q": "Tr0ub4dor-and-3", "note": ["admin", "Tr0ub4dor-and-3"]}
+    for body, call_type in _call_objects(plain):
+        if "contents" not in body:
+            _request(checker, _data(**body), call_type)
+        assert _final(checker, body, call_type) is None, body
+
+
+def test_schema_words_and_cache_key_are_no_credential(setup) -> None:
+    """A schema's password property is a field, not "password: string"; its default is a value.
+    prompt_cache_key is an id despite its name."""
+    checker = setup(dlp=BLOCK_CREDS)
+    hi = [{"role": "user", "content": "hi"}]
+    pw = {
+        "type": "string",
+        "title": "Password",
+        "description": "The password to use",
+        "minLength": 12,
+    }
+    props = {"password": pw, "api_key": {"type": "string"}, "Authorization": {"enum": ["Bearer"]}}
+    schema = {"type": "object", "properties": props, "required": ["password", "api_key"]}
+    fn = {"name": "search", "parameters": schema}
+    for body, call_type in [
+        ({"messages": hi, "tools": [{"type": "function", "function": fn}]}, "acompletion"),
+        ({"messages": hi, "tools": [{"name": "search", "input_schema": schema}]}, "anthropic_messages"),
+        ({"messages": hi, "prompt_cache_key": "tenant_42:thread_9f8e7d6c5b4a"}, "acompletion"),
+    ]:  # fmt: skip
+        _request(checker, _data(**body), call_type)
+        assert _final(checker, body, call_type) is None, body
+    props["password"] = {**pw, "default": "Tr0ub4dor-and-3"}
+    body = {"messages": hi, "tools": [{"type": "function", "function": fn}]}
+    _blocked("dlp_input", checker.check_request, _data(**body), "acompletion", WHO)
+    assert _final(checker, body) == ("dlp", ANY)
+
+
 def test_final_body_decoded_json_values_may_start_with_a_system_heading(setup) -> None:
     """A JSON value (a tool result or argument a mapper decodes) never starts the text the model
     reads, so a Markdown "## System ..." heading at its start is no fake delimiter."""

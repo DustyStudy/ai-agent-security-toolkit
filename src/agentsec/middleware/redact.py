@@ -397,11 +397,15 @@ _EXPR_VALUE = (
     + r")[ \t]*(?:,|\)[ \t]*(?:\|\||\?\?|or\b))))"
     # Atomic: a bracket closed later is never re-read as an unclosed one when the match
     # backtracks. An unclosed bracket is one character and the value stays on its line.
-    r"(?:[^\r\n;\"'`(\[\\]|\\(?:\r?\n|(?![\r\n]))|"
+    # 16 elements: a run of up to 64 plain characters, a closing ")" or "]", a quoted string or
+    # a whole bracket is one. Every failed start reads the full count, so 256 single
+    # characters cost seconds on 200K characters of "pw=a[[" repeated. A run holds no closer,
+    # so the value can still end after any ")" or "]".
+    r"(?:[^\r\n;\"'`()\[\]\\]{1,64}+|[)\]]|\\(?:\r?\n|(?![\r\n]))|"
     + _QUOTED
     + r"|(?>"
     + _BRACKETED
-    + r"|[(\[])){0,256}"
+    + r"|[(\[])){0,16}"
     r"(?:(?<=[\"'`)\]])|[\"'`][^\r\n]*))"
 )
 
@@ -413,13 +417,18 @@ _YAML_BLOCK = (
     r"(\S[^\r\n]*(?:(?:\r?\n[ \t]*(?=\r?\n))*\r?\n\1[^\r\n]*){0,256})"
 )
 
+# Token edges: not \b, which counts "_" as a word character, so Markdown _KEY_ / __KEY__
+# (rendered as the bare key) and MY_ghp_... had no boundary and every token rule missed them.
+_EDGE_START = r"(?<![A-Za-z0-9])"
+_EDGE_END = r"(?![A-Za-z0-9])"
+
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
 
 _RULES: tuple[_Rule, ...] = (
     _Rule(
         "aws_access_key_id",
         "secret",
-        re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[A-Z0-9]{16}\b"),
+        re.compile(_EDGE_START + r"(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[A-Z0-9]{16}" + _EDGE_END),
     ),
     _Rule(
         "aws_secret_access_key",
@@ -443,7 +452,7 @@ _RULES: tuple[_Rule, ...] = (
         # password runs on through later "@"s. A quote, "<", ">" or "`" is part of it unless it
         # ends the URL (a JSON string close: '","email":"a@b'), so the match stays in its field.
         re.compile(
-            r"\b[a-z][a-z0-9+.-]{0,31}://[^\s:/@]*:(?!\[REDACTED:)"
+            _EDGE_START + r"[a-z][a-z0-9+.-]{0,31}://[^\s:/@]*:(?!\[REDACTED:)"
             r"((?:[^\s/@\"'<>`]|" + _URL_QUOTE + r")+"
             r"(?:@(?:[^\s/?#@\"'<>`]|" + _URL_QUOTE + r")+)*)@",
             re.IGNORECASE,
@@ -526,7 +535,11 @@ _RULES: tuple[_Rule, ...] = (
         group=1,
     ),
     # Stripe secret/restricted keys use "_", which the OpenAI-style sk- rule does not cover.
-    _Rule("stripe_api_key", "secret", re.compile(r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}")),
+    _Rule(
+        "stripe_api_key",
+        "secret",
+        re.compile(_EDGE_START + r"[rs]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+    ),
     _Rule(
         "basic_auth",
         "secret",
@@ -583,23 +596,55 @@ _RULES: tuple[_Rule, ...] = (
         r"(?=[a-z][a-z0-9-]*[ \t]+[^\s\"'\\]|[A-Za-z0-9._~+/=:-]{12,}|" + _AUTH_PARAM + ")",
     ),
     _Rule("gateway_access_token", "secret", re.compile(r"agt_[A-Za-z0-9_-]{43}")),
-    _Rule("github_token", "secret", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    _Rule(
+        "github_token",
+        "secret",
+        re.compile(_EDGE_START + r"gh[pousr]_[A-Za-z0-9]{36,}" + _EDGE_END),
+    ),
     # Personal access, runner, deploy and feed tokens.
-    _Rule("gitlab_token", "secret", re.compile(r"\bgl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}")),
+    _Rule(
+        "gitlab_token",
+        "secret",
+        re.compile(_EDGE_START + r"gl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}"),
+    ),
     _Rule(
         "sendgrid_api_key",
         "secret",
-        re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"),
+        re.compile(_EDGE_START + r"SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"),
     ),
-    _Rule("digitalocean_token", "secret", re.compile(r"\bdo[opr]_v1_[a-f0-9]{64}\b")),
-    _Rule("shopify_token", "secret", re.compile(r"\bshp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}\b")),
-    _Rule("databricks_token", "secret", re.compile(r"\bdapi[a-f0-9]{32}(?:-\d)?\b")),
-    _Rule("npm_token", "secret", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
-    _Rule("huggingface_token", "secret", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b")),
-    _Rule("github_fine_grained_pat", "secret", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
+    _Rule(
+        "digitalocean_token",
+        "secret",
+        re.compile(_EDGE_START + r"do[opr]_v1_[a-f0-9]{64}" + _EDGE_END),
+    ),
+    _Rule(
+        "shopify_token",
+        "secret",
+        re.compile(_EDGE_START + r"shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}" + _EDGE_END),
+    ),
+    _Rule(
+        "databricks_token",
+        "secret",
+        re.compile(_EDGE_START + r"dapi[a-f0-9]{32}(?:-\d)?" + _EDGE_END),
+    ),
+    _Rule("npm_token", "secret", re.compile(_EDGE_START + r"npm_[A-Za-z0-9]{36}" + _EDGE_END)),
+    _Rule(
+        "huggingface_token",
+        "secret",
+        re.compile(_EDGE_START + r"hf_[A-Za-z0-9]{30,}" + _EDGE_END),
+    ),
+    _Rule(
+        "github_fine_grained_pat",
+        "secret",
+        re.compile(_EDGE_START + r"github_pat_[A-Za-z0-9_]{22,}" + _EDGE_END),
+    ),
     # xoxe-: refresh tokens, xapp-: app-level tokens. Possessive, not \b: a token ending in
     # "-" kept its last character in the output.
-    _Rule("slack_token", "secret", re.compile(r"\b(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}+")),
+    _Rule(
+        "slack_token",
+        "secret",
+        re.compile(_EDGE_START + r"(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}+"),
+    ),
     # The path of an incoming webhook is its credential: anyone holding it can post.
     _Rule(
         "slack_webhook",
@@ -609,17 +654,21 @@ _RULES: tuple[_Rule, ...] = (
         ),
         group=1,
     ),
-    _Rule("anthropic_api_key", "secret", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}+")),
-    _Rule("google_oauth_token", "secret", re.compile(r"\bya29\.[A-Za-z0-9_-]{20,}+")),
+    _Rule("anthropic_api_key", "secret", re.compile(_EDGE_START + r"sk-ant-[A-Za-z0-9_-]{20,}+")),
+    _Rule("google_oauth_token", "secret", re.compile(_EDGE_START + r"ya29\.[A-Za-z0-9_-]{20,}+")),
     # Current OpenAI keys are sk-proj-/sk-svcacct-/sk-admin- with "-" and "_" in the body.
     _Rule(
         "openai_style_api_key",
         "secret",
-        re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}"),
+        re.compile(_EDGE_START + r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}"),
     ),
     # A key may end in "-": \b alone then needed a word character after it, so a key at the
     # end of the text or before a quote, space or "." was missed.
-    _Rule("google_api_key", "secret", re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?:\b|(?<=-))")),
+    _Rule(
+        "google_api_key",
+        "secret",
+        re.compile(_EDGE_START + r"AIza[0-9A-Za-z_-]{35}(?:" + _EDGE_END + r"|(?<=-))"),
+    ),
     _Rule(
         "private_key_block",
         "secret",
@@ -641,7 +690,11 @@ _RULES: tuple[_Rule, ...] = (
             r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+"
         ),
     ),
-    _Rule("bearer_token", "secret", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}")),
+    _Rule(
+        "bearer_token",
+        "secret",
+        re.compile(r"(?i)" + _EDGE_START + r"bearer\s+[A-Za-z0-9._~+/=-]{20,}"),
+    ),
     _Rule(
         "cookie_header",
         "secret",
@@ -771,17 +824,23 @@ def find_sensitive(
     if rank is None:
         rank = _secret_first
     merged: list[Finding] = []
+    # The rank of the finding whose kind merged[-1] keeps, worked out once: ranking the grown
+    # span again for every overlap (DLP folds it) cost findings x span length.
+    best: int | None = None
     for f in found:
         if merged and f.start < merged[-1].end:
             previous = merged[-1]
+            if best is None:
+                best = rank(previous)
             # The stricter kind wins: the password in "scheme://user:pw@host", or the SSN in
             # "123-45-6789@corp.io", also reads as part of a (monitor-only) email.
             kind, category = previous.kind, previous.category
-            if rank(f) > rank(previous):
-                kind, category = f.kind, f.category
+            if (score := rank(f)) > best:
+                kind, category, best = f.kind, f.category, score
             merged[-1] = Finding(kind, previous.start, max(f.end, previous.end), category)
             continue
         merged.append(f)
+        best = None
     return merged
 
 

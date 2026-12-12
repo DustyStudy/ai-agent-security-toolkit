@@ -368,7 +368,7 @@ _BLANK_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)")
 # quote, list item or HTML block start), and a "|" that may split GFM table cells. A superset:
 # splitting at one that is not real re-pairs the backtick runs after it, so _code_spans never
 # splits here; a paragraph with a pair across one gets no spans, which fails closed.
-_SPAN_BREAK = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?=[<>#=_~+*-]|```|\d{1,9}[.)])|\|")
+_SPAN_BREAK = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?=[<>#=_~+*-]|```|\d{1,9}[.)]|\[\^)|\|")
 # A definition can sit inside blockquotes and list items ("> [r]: ...", "- [r]: ...") and its
 # destination can start on the next line. Any indent is accepted: a superset (indented code
 # too), which fails closed. A lone "\r" is a line end too (CommonMark), not only "\n".

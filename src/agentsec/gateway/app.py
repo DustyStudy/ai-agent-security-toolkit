@@ -1239,7 +1239,8 @@ class Gateway:
                 raise HttpError(405, "method not allowed", "method_not_allowed")
             # A cross-site page could start sign-ins on its own (re-navigating a popup) and,
             # with a live IdP session, mint unseen tokens up to max_per_user: the user clicks
-            # through first. The page cannot be framed, so that page cannot click it.
+            # through once per sign-in. Framing is blocked, but a lured click (a placed popup,
+            # double-clickjacking) still gets through: max_authn_age_s is the full fix.
             site = [v for k, v in scope.get("headers", []) if k.lower() == b"sec-fetch-site"]
             if site and site != [b"none"] and site != [b"same-origin"]:
                 await send({"type": "http.response.start", "status": 200, "headers": [

@@ -461,8 +461,39 @@ def test_invisible_characters_cannot_split_a_value_out_of_the_window(guard, firs
     assert first + second not in released
 
 
+@pytest.mark.parametrize("pad", ["´" * 900, "‾" * 900, "¨" * 900, " " + "́" * 900, "˝" * 900])
+def test_accents_on_a_space_cannot_split_a_protected_string_out_of_the_window(pad):
+    # The protected-string check drops a space and the marks on it, and "´" folds to a
+    # space plus U+0301: none of it counts toward the window.
+    secret = "internal-db7.corp.example"
+    guard = OutputGuard.default(protected=[secret])
+    text = "internal-db7" + pad + ".corp.example" + " and more text" * 60
+    assert not guard.process(text).allowed
+    held = Holdback(guard, 256)
+    released = "".join(held.feed(p) for p in chunks(text, 16))
+    assert ".corp.example" not in released and held.buffering
+
+
+def test_accent_padding_through_the_gateway_is_not_delivered(tmp_path):
+    secret = "internal-db7.corp.example"
+    extra = f"output:\n  stream_mode: holdback\n  holdback_chars: 256\n  protected: [{secret}]\n"
+    text = "internal-db7" + "´" * 900 + ".corp.example" + " and more text" * 60
+    app, sink = app_for(tmp_path, FakeStream(pieces=chunks(text, 16)), extra=extra)
+    status, body = call(app, body=chat(stream=True))
+    assert ".corp.example" not in content(sse(body)[0])
+    assert not any(r["event"] == "gateway_output_violation_after_delivery" for r in sink.records)
+
+
+def test_marks_after_a_letter_still_count_toward_the_window():
+    held = Holdback(OutputGuard.default(protected=["CANARY-7f3a9b2c"]), 32)
+    text = "café and résumé words, then more words " * 6
+    assert "café" in "".join(held.feed(p) for p in chunks(text)) and not held.buffering
+
+
 @pytest.mark.parametrize(
-    "pad", ["&#8203;" * 200, "&ZeroWidthSpace;" * 50, "&#x200b;&#32;" * 200, "&shy" * 300]
+    "pad",
+    ["&#8203;" * 200, "&ZeroWidthSpace;" * 50, "&#x200b;&#32;" * 200, "&shy" * 300]
+    + ["&acute;" * 200, "&#180;" * 200, " " + "&#769;" * 200, "&oline;" * 200],
 )
 def test_character_references_cannot_split_a_value_out_of_the_window(pad):
     # A client shows each as nothing or a space, but here each counts as several characters.

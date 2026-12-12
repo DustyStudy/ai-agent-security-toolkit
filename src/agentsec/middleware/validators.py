@@ -196,6 +196,15 @@ def _continues(ch: str) -> bool:
     )
 
 
+def _skips(ch: str, gap: bool) -> tuple[bool, bool]:
+    """Whether ProtectedStringValidator ignores folded character ``ch`` (whitespace, or a mark
+    on whitespace), and whether the next one follows whitespace. ``gap``: whether ``ch`` does.
+    Holdback counts the window with this too, so padding the check ignores cannot fill it."""
+    if ch.isspace() or (gap and _continues(ch)):
+        return True, True
+    return False, False
+
+
 def _find(haystack: str, needle: str) -> Iterator[int]:
     """Starts of ``needle`` in ``haystack`` (both from ``_norm``), except where the marks or
     jamo after a match compose (NFC) with its last character into another one: "jose" is not
@@ -246,15 +255,12 @@ class ProtectedStringValidator:
         index: list[int] = []
         gap = False
         for i, ch in enumerate(folded):
-            if ch.isspace():
-                gap = True
-                continue
             # A mark on a space is not part of the word before it; dropping it keeps
             # "canary \u0301" a match (see _find, which rejects a match whose last letter
             # the text composes into another).
-            if gap and _continues(ch):
+            skip, gap = _skips(ch, gap)
+            if skip:
                 continue
-            gap = False
             low = ch.casefold()
             if not low.isascii():
                 low = unicodedata.normalize("NFD", unicodedata.normalize("NFD", ch).casefold())

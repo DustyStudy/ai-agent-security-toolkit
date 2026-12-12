@@ -903,7 +903,9 @@ def _audit_text(c: _Ctx, parts: Sequence[str]) -> str:
     spans: dict[int, list[tuple[int, int, str]]] = {}
     for lo, hi in _windows(parts):
         text = joined[lo:hi]
-        for f in find_sensitive(text, include_email=True, extra=extra, max_scan_chars=len(text)):
+        for f in find_sensitive(
+            text, include_email=True, extra=extra, max_scan_chars=len(text), raw=True
+        ):
             start, stop = f.start + lo, f.end + lo
             first = bisect.bisect_right(starts, start) - 1
             last = bisect.bisect_right(starts, stop - 1) - 1

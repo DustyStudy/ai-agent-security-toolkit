@@ -531,6 +531,16 @@ class AuditLogger:
                 # {"password": "x"} is the assignment password=x: the whole value goes,
                 # whatever it looks like (short, spaced, or starting like something else).
                 return f"[REDACTED:{kind}]"
+            if (
+                _ssn_key(str(key)[-200:])
+                and isinstance(value, str | int)
+                and not isinstance(value, bool)
+            ):
+                # {"ssn": "123456789"}: the value is read after its label, as in text.
+                text = value if isinstance(value, str) else json.dumps(value)
+                labelled = redact_text(f"ssn: {text}", raw=True)[0]
+                if labelled.startswith("ssn: ") and labelled != f"ssn: {text}":
+                    return self._clean_str(labelled[5:], keep)
         return self._clean(value, keep)
 
     def _clean_key(self, key: Any) -> str:
@@ -735,6 +745,17 @@ def _credential_key(key: str) -> str | None:
     if (words[-1] in _SECRET_WORDS and not plain_key) or "".join(words) in _SECRET_NAMES:
         return "secret_assignment"
     return None
+
+
+_SSN_NAMES = ("socialsecurity", "socialsecuritynumber", "socialsecurityno", "taxpayerid")
+
+
+@functools.lru_cache(maxsize=1024)
+def _ssn_key(key: str) -> bool:
+    """``key`` labels an SSN or TIN ({"ssn": ...}, customerSSN, taxpayer_id): the us_ssn rule
+    takes a bare 9-digit value only after such a label, and a dict key is scanned apart."""
+    words = [w.lower() for w in _KEY_WORDS.findall(key)]
+    return bool(words) and (words[-1] in ("ssn", "tin") or "".join(words[-3:]).endswith(_SSN_NAMES))
 
 
 @dataclass

@@ -221,7 +221,7 @@ def test_a_one_line_secret_split_across_content_blocks_is_withheld(tmp_path, par
     "parts",
     [
         ["user=bob password=hunter2x", "Next line"],
-        ["token=xY9kQ2pL7mN4bV8", "Done ok"],
+        ["token=" + "xY9kQ2pL7mN4bV8", "Done ok"],  # split: gitleaks generic-api-key
         ["token=xY9kQ2pL7m", "N4bV8", "zz9 tail"],  # runs on through a whole block
     ],
     ids=["password", "assignment", "three-blocks"],

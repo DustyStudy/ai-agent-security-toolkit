@@ -164,6 +164,27 @@ def test_on_pii_overrides_the_group_for_one_upstream(tmp_path):
     assert EMAIL not in json.dumps(sink.records)
 
 
+def test_a_card_sent_as_a_json_number_is_screened_too(tmp_path):
+    # Regression: screen() returned numbers unscanned, so a card under on_pii: block reached
+    # the upstream as a response_format const or a number in replayed tool_calls arguments.
+    card = 4532015112830366
+    schema = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"const": card}}}
+    call_ = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": {"n": card}}}
+    replay = {"role": "assistant", "content": None, "tool_calls": [call_]}
+    for body in (
+        {**chat_with("hi"), "response_format": schema},
+        {"model": "local", "messages": [replay, {"role": "user", "content": "go"}]},
+    ):
+        app, up, sink = app_with(tmp_path, outbound="{on_pii: block}")
+        status, _ = call(app, body=body)
+        assert status == 400 and up.requests == [], body
+        assert str(card) not in json.dumps(sink.records)
+    # redact cannot rewrite a number in place, so it blocks as well
+    app, up, _ = app_with(tmp_path, "dlp: {categories: {pii: {upstream: redact}}}\n")
+    status, _ = call(app, body={**chat_with("hi"), "response_format": schema})
+    assert status == 400 and up.requests == []
+
+
 def test_on_pii_is_validated(tmp_path):
     from agentsec.gateway import ConfigError
 

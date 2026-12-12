@@ -277,7 +277,46 @@ def _ascii_host(host: str) -> str | None:
             ipaddress.ip_address(ascii_form)  # IPv6 literal
         except ValueError:
             return None
+    # WHATWG fetchers read a host whose last label is numeric as IPv4 and refuse it if that
+    # fails ("1.2.3.4.5", "a.0x"). Judging it as a DNS name would guess at another parser.
+    elif (
+        _NUMERIC_LABEL.fullmatch(ascii_form.rsplit(".", 1)[-1]) and _parse_ipv4(ascii_form) is None
+    ):
+        return None
     return ascii_form
+
+
+# One part of a WHATWG IPv4 host: hex (a bare "0x" is 0), octal (leading 0), or decimal.
+_IPV4_PART = re.compile(r"0x([0-9a-f]*)|0([0-7]*)|([1-9][0-9]*)", re.IGNORECASE)
+# WHATWG "ends in a number": a host whose last label is this is IPv4 or an invalid URL.
+_NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*", re.IGNORECASE)
+
+
+def _parse_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """The WHATWG URL IPv4 parser (also glibc inet_aton): 2130706433, 0x7f.1, 127.0x.0x.1."""
+    parts = host.split(".")
+    if len(parts) > 4:
+        return None
+    nums = []
+    for part in parts:
+        m = _IPV4_PART.fullmatch(part)
+        if m is None:
+            return None
+        hex_digits, oct_digits, dec_digits = m.groups()
+        if dec_digits is not None:
+            if len(dec_digits) > 10:  # > 2**32, and int() refuses very long decimal strings
+                return None
+            nums.append(int(dec_digits))
+        elif hex_digits is not None:
+            nums.append(int(hex_digits or "0", 16))
+        else:
+            nums.append(int(oct_digits or "0", 8))
+    if any(n > 255 for n in nums[:-1]) or nums[-1] >= 256 ** (5 - len(nums)):
+        return None
+    value = nums[-1]
+    for i, n in enumerate(nums[:-1]):
+        value += n << (8 * (3 - i))
+    return ipaddress.IPv4Address(value)
 
 
 def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -286,12 +325,7 @@ def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
     except ValueError:
         pass
     # Legacy forms like 2130706433, 0x7f000001, 0177.0.0.1 that URL fetchers accept.
-    if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}", host, re.IGNORECASE):
-        try:
-            return ipaddress.IPv4Address(socket.inet_aton(host))
-        except OSError:
-            return None
-    return None
+    return _parse_ipv4(host)
 
 
 def check_url(

@@ -493,7 +493,7 @@ def test_marks_after_a_letter_still_count_toward_the_window():
 @pytest.mark.parametrize(
     "pad",
     ["&#8203;" * 200, "&ZeroWidthSpace;" * 50, "&#x200b;&#32;" * 200, "&shy" * 300]
-    + ["&acute;" * 200, "&#180;" * 200, " " + "&#769;" * 200, "&oline;" * 200],
+    + ["&acute;" * 200, "&oline;" * 200],
 )
 def test_character_references_cannot_split_a_value_out_of_the_window(pad):
     # A client shows each as nothing or a space, but here each counts as several characters.
@@ -501,6 +501,17 @@ def test_character_references_cannot_split_a_value_out_of_the_window(pad):
     text = "hello CANARY-7f" + pad + "3a9b2c" + " and more text" * 60
     held = Holdback(guard, 256)
     released = "".join(held.feed(p) for p in chunks(text, 7))
+    assert "3a9b2c" not in released and held.buffering
+
+
+@pytest.mark.parametrize("ref", ["&#180;", "&#769;", "&#x301;"])
+def test_whole_character_references_cannot_split_a_value_out_of_the_window(ref):
+    # Fed one whole reference per piece, so no partial reference sits at the end of the pending
+    # text (a partial decodes to nothing and is held anyway, which would hide a regression).
+    guard = OutputGuard([ProtectedStringValidator(["CANARY-7f3a9b2c"])])
+    pieces = ["hello CANARY-7f "] + [ref] * 200 + ["3a9b2c"] + [" and more text"] * 60
+    held = Holdback(guard, 256)
+    released = "".join(held.feed(p) for p in pieces)
     assert "3a9b2c" not in released and held.buffering
 
 

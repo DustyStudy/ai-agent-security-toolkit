@@ -2231,6 +2231,18 @@ class Gateway:
         self, send: Send, events: Generator[dict[str, Any], None, None], request_id: str
     ) -> None:
         """Send holdback chunks. Before the first one an error is a normal HTTP error."""
+        loop = asyncio.get_running_loop()
+        # send waits with no timeout while a client does not read; this request holds an upstream
+        # slot and the user's slot until it returns, so the whole stream gets one deadline.
+        end = loop.time() + 2 * self.config.upstream_timeout_s
+
+        async def put(message: dict[str, Any]) -> None:
+            try:
+                await asyncio.wait_for(send(message), max(0.0, end - loop.time()))
+            except TimeoutError:
+                _LOG.warning("holdback stream %s: client not reading, stream closed", request_id)
+                raise OSError("client stopped reading") from None
+
         started = False
         try:
             while True:
@@ -2248,12 +2260,12 @@ class Gateway:
                     }
                     # No [DONE]: a client must not mistake a cut-off stream for a whole answer.
                     body = f"data: {json.dumps(error)}\n\n".encode()
-                    await send({"type": "http.response.body", "body": body})
+                    await put({"type": "http.response.body", "body": body})
                     return
                 if event is None:
                     break
                 if not started:
-                    await send(
+                    await put(
                         {
                             "type": "http.response.start",
                             "status": 200,
@@ -2266,12 +2278,13 @@ class Gateway:
                     )
                     started = True
                 data = f"data: {json.dumps(event)}\n\n".encode()
-                await send({"type": "http.response.body", "body": data, "more_body": True})
-            await send({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
+                await put({"type": "http.response.body", "body": data, "more_body": True})
+            await put({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
         except OSError:
             if not started:
                 raise
-            # The client went away mid-stream: no second response; finally stops the upstream.
+            # The client went away or stopped reading: no second response; finally stops the
+            # upstream and audits the disconnect.
         finally:
             try:
                 events.close()  # also audits the disconnect when the stream was cut short

@@ -943,14 +943,19 @@ def _taint(data: Mapping[str, Any]) -> list[str]:
 def _tool_refs(tool: Mapping[str, Any]) -> list[_Str]:
     """Files and URLs a provider tool's settings hand the provider, which the check never reads:
     a ``file_id`` or media URL (an image_generation ``input_image_mask``), a code_interpreter
-    container's ``file_ids`` or an existing container's id. None for a function tool (its
-    schema is not read by the provider) or an MCP tool's own server address."""
+    container's ``file_ids`` or an existing container's id (``container``, or a hosted shell's
+    ``environment.container_id``). None for a function tool (its schema is not read by the
+    provider) or an MCP tool's own server address."""
     if not _hosted(tool):
         return []
     skip = [("server_url",)] if tool.get("type") == "mcp" else []
     out = []
     for s in strings(tool, answer=False, skip=skip):
-        if s.kind == "text" and (s.path == ("container",) or s.path[-2:-1] == ("file_ids",)):
+        if s.kind == "text" and (
+            s.path == ("container",)
+            or s.path[-1] == "container_id"
+            or s.path[-2:-1] == ("file_ids",)
+        ):
             s = dataclasses.replace(s, kind="file")
         if s.kind in ("file", "remote", "inline"):
             out.append(s)
@@ -2180,15 +2185,12 @@ def _hosted(tool: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 def _file_ref(node: Mapping[str, Any]) -> bool:
-    """A provider-side file the check cannot read (OpenAI and Anthropic file ids, a
-    code_interpreter container's file ids or an existing container's id, Anthropic container
-    uploads, Gemini file data: one with a file URI, not a schema property so named)."""
+    """A provider-side file the check cannot read (OpenAI and Anthropic file ids, Anthropic
+    container uploads, Gemini file data: one with a file URI, not a schema property so named).
+    Container ids and ``file_ids`` count only in a hosted tool's settings (_tool_refs)."""
     gemini = (node.get(k) for k in ("fileData", "file_data"))
-    ids = node.get("file_ids")
     return (
         isinstance(node.get("file_id"), str)
-        or isinstance(node.get("container"), str)
-        or (isinstance(ids, list) and any(isinstance(x, str) for x in ids))
         or node.get("type") == "container_upload"
         or any(isinstance(v, Mapping) and {"fileUri", "file_uri"} & v.keys() for v in gemini)
     )
@@ -2751,7 +2753,9 @@ class Checker:
                 names = (*names, *(a for n in names for a in _RENAMED.get(n, ())))
                 if names and not any(n in rules and rules[n].allow for n in names):
                     return "hosted_tool", _fmt(path)
-            if dlp_acts and _file_ref(node):  # as the request hook's unscannable_file
+            # As the request hook's unscannable_file, which reads a tool's settings the same way.
+            tool_file = _tool_entry(path) and any(s.kind == "file" for s in _tool_refs(node))
+            if dlp_acts and (_file_ref(node) or tool_file):
                 return "file_reference", _fmt(path)
         if dlp_acts and w.media:  # as the request hook's attachment rule
             return "media", _fmt(w.media[0])

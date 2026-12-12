@@ -711,7 +711,9 @@ def test_file_references_refused_while_upstream_dlp_acts(setup, part):
     setup().check_request(_chat([part]), "aresponses", WHO)
 
 
-HOSTED_POLICY = POLICY + "  code_interpreter: {}\n  image_generation: {}\n  mcp: {}\n"
+HOSTED_POLICY = POLICY + "  code_interpreter: {}\n  image_generation: {}\n  mcp: {}\n  shell: {}\n"
+# An existing container, by OpenAI's hosted shell.
+SHELL_CONTAINER = {"type": "container_reference", "container_id": "cntr_abc123"}
 
 
 @pytest.mark.parametrize(
@@ -720,6 +722,7 @@ HOSTED_POLICY = POLICY + "  code_interpreter: {}\n  image_generation: {}\n  mcp:
         ({"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["file-1"]}},
          "unscannable_file"),
         ({"type": "code_interpreter", "container": "cntr_abc123"}, "unscannable_file"),
+        ({"type": "shell", "environment": SHELL_CONTAINER}, "unscannable_file"),
         ({"type": "image_generation", "input_image_mask": {"file_id": "file-1"}},
          "unscannable_file"),
         ({"type": "image_generation", "input_image_mask": {"image_url": "data:image/png;base64,AA"}},
@@ -4789,9 +4792,11 @@ def test_final_body_file_references_and_media_follow_upstream_dlp(setup) -> None
         "gemini": ({"contents": [{"parts": [{"fileData": {"fileUri": "files/abc"}}]}]},
                    "file_reference", "contents[0].parts[0]"),
         "file_ids": ({"tools": [{"type": "code_interpreter", "container": {"file_ids": ["f"]}}]},
-                     "file_reference", "tools[0].container"),
+                     "file_reference", "tools[0]"),
         "container_id": ({"tools": [{"type": "code_interpreter", "container": "cntr_1"}]},
                          "file_reference", "tools[0]"),
+        "shell": ({"tools": [{"type": "shell", "environment": SHELL_CONTAINER}]},
+                  "file_reference", "tools[0]"),
         "base64": ({"messages": [{"content": [{"type": "image", "source": {"data": image}}]}]},
                    "media", "messages[0].content[0].source.data"),
         "data_uri": ({"messages": [{"content": [{"image_url": {"url": "data:image/png;base64,AA"}}]}]},
@@ -4803,6 +4808,22 @@ def test_final_body_file_references_and_media_follow_upstream_dlp(setup) -> None
         assert _final(monitoring, body) is None, name
     # A short base64-looking value under a media key is ordinary text, scanned as such.
     assert _final(acting, {"messages": [{"content": [{"input": {"data": "hello"}}]}]}) is None
+
+
+def test_final_body_container_words_outside_hosted_tools_pass(setup) -> None:
+    # Only a hosted tool's settings name containers and file_ids: metadata and schemas are data.
+    example = {"container": "web-1", "file_ids": ["a"]}
+    schema = {"type": "object", "properties": {}, "examples": [example]}
+    fn = {"type": "function", "name": "search", "parameters": schema}
+    fmt = {"format": {"type": "json_schema", "name": "out", "schema": schema}}
+    acting = setup(HOSTED_POLICY, dlp=REDACT_DLP)
+    for body in (
+        {"input": "hi", "metadata": example},
+        {"input": "hi", "tools": [fn]},
+        {"input": "hi", "text": fmt},
+    ):
+        assert _final(acting, body, "aresponses") is None, body
+        acting.check_request(_data(**body), "aresponses", WHO)
 
 
 def test_final_body_text_that_starts_like_a_data_uri_is_still_screened(setup) -> None:

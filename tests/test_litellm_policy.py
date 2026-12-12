@@ -4115,6 +4115,31 @@ def test_audit_record_cuts_a_value_whose_key_is_in_an_earlier_part(head, value, 
     assert secret[2:] not in json.dumps(sink.records, ensure_ascii=False)
 
 
+_BASIC = "dXNlcjpwYXNz" + "d29yZA=="
+
+
+@pytest.mark.parametrize(
+    ("head", "tail", "secret"),
+    [
+        ("export API_TOKEN=abcd1234", "--password hunter2xyz", "hunter2xyz"),
+        ("export API_TOKEN=abcd1234_", "Author" + "ization: Basic " + _BASIC, _BASIC),
+        ("deploy key sk-" + "a1B2" * 8, "--password hunter2xyz", "hunter2xyz"),
+        ("slack xox" + "b-123456789012", "--token abcdef123456", "abcdef123456"),
+        ("export API_TOKEN=abcd1234_", "sshpass -p hunter2xyz ssh x", "hunter2xyz"),
+    ],
+)
+def test_audit_record_join_cut_over_a_key_keeps_its_value_redacted(head, tail, secret):
+    # A join match ran from one part over the next part's key or flag: the cut erased the key,
+    # and the value after it (no key boundary in the join) went to the logger in clear.
+    from agentsec.integrations.litellm_policy import _audit_text
+    from agentsec.middleware.audit import AuditLogger, MemorySink
+
+    sink = MemorySink()
+    log = AuditLogger(sink=sink, log_content=True)
+    log.log("prompt", text=_audit_text(SimpleNamespace(log=log), [head, tail]))
+    assert secret not in json.dumps(sink.records, ensure_ascii=False)
+
+
 # ---------------------------------------------------------------------- clean-review round 4
 _FILE_PART = {"type": "file", "file": {"file_id": "file_011CNha8iCJcU1wXNR6q4V8w"}}
 

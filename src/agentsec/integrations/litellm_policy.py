@@ -1028,6 +1028,16 @@ def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
                     spans.setdefault(i, []).append((*cut, f.kind))
     out = list(parts)
     for i, cuts in spans.items():
+        # A join cut can erase this part's key (`--password`, `Authorization`) whose value the
+        # join never matched (no key boundary after the previous part): cut what the part shows
+        # alone too. Its own addresses the cuts leave whole stay with the logger (fingerprint).
+        cuts += [
+            (f.start, f.end, f.kind)
+            for f in find_sensitive(
+                parts[i], include_email=True, extra=extra, max_scan_chars=len(parts[i]), raw=True
+            )
+            if f.kind != "email" or any(a < f.end and f.start < b for a, b, _ in cuts)
+        ]
         merged: list[list[Any]] = []
         for a, b, kind in sorted(cuts):
             if merged and a <= merged[-1][1]:

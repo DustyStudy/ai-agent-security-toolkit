@@ -88,12 +88,18 @@ _INSTRUCTION_NAMES = frozenset(
         ".cursorrules",
         ".windsurfrules",
         ".clinerules",
-        # Roo's custom modes are prompt text in YAML or JSON: scanned whole, like instructions.
+        # Roo Code reads .roorules when .roo/rules/ is empty; Kilo Code, its fork, .kilocoderules.
+        ".roorules",
+        ".kilocoderules",
+        # Roo's and Kilo's custom modes are prompt text in YAML or JSON: scanned whole.
         ".roomodes",
+        ".kilocodemodes",
         "copilot-instructions.md",
     }
 )
 _INSTRUCTION_SUFFIXES = (".instructions.md", ".prompt.md", ".chatmode.md", ".agent.md")
+# Per-mode root rules: .roorules-code, and the legacy .clinerules-code Roo still reads.
+_INSTRUCTION_PREFIXES = (".roorules-", ".clinerules-", ".kilocoderules-")
 # Crush starts the commands under the mcp and lsp keys of crush.json.
 _CONFIG_ANYWHERE = frozenset(
     {".mcp.json", ".claude.json", "opencode.json", ".aider.conf.yml", "crush.json", ".crush.json"}
@@ -195,6 +201,7 @@ def _classify(parts: tuple[str, ...]) -> str | None:
     if (
         name in _INSTRUCTION_NAMES
         or name.endswith(_INSTRUCTION_SUFFIXES)
+        or name.startswith(_INSTRUCTION_PREFIXES)
         or (in_agent_dir and name.endswith((".md", ".mdc")))
     ):
         return "instructions"

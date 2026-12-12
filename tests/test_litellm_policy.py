@@ -4816,3 +4816,37 @@ def test_multipart_prompt_record_keeps_the_email_fingerprint(setup, tmp_path, mo
     prompt = _records(tmp_path, "prompt")[-1]["data"]["text"]
     assert "[EMAIL:hmac-sha256:" in prompt
     assert "alice@corp.example" not in prompt
+
+
+# ---------------------------------------------------------------------- security round 24
+_PW = "Hunt" + "er2Super" + "SecretValue"
+_ANT = "sk-" + "ant-" + "api03-" + "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z" * 3 + "-AA"
+_JWT_HEAD = "ey" + "JhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+_JWT_REST = "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+
+
+@pytest.mark.parametrize(
+    ("first", "rest"),
+    [
+        ("DB_PASSWORD=" + _PW[:4], _PW[4:] + " end"),
+        ("key " + _ANT[:33], _ANT[33:]),
+        ("Authorization: Bearer " + _JWT_HEAD, _JWT_REST),
+    ],
+)
+def test_split_secret_whose_first_part_is_redacted_alone_is_refused(setup, first, rest):
+    # Redacting the first half in its part must not hide the joined match from the rest.
+    parts = [{"type": "text", "text": first}, {"type": "text", "text": rest}]
+    _blocked("dlp_input", setup(dlp=REDACT_DLP).check_request, _chat(parts), "acompletion", WHO)
+    # The same across messages and prompt items, which LiteLLM joins too.
+    two = [{"role": "user", "content": first}, {"role": "user", "content": rest}]
+    _blocked(
+        "dlp_input", setup(dlp=REDACT_DLP).check_request, _data(messages=two), "acompletion", WHO
+    )
+    prompt = _data(prompt=[first, rest])
+    _blocked("dlp_input", setup(dlp=REDACT_DLP).check_request, prompt, "atext_completion", WHO)
+
+
+def test_whole_secret_in_one_part_is_still_redacted_in_place(setup):
+    parts = [{"type": "text", "text": "pw: DB_PASSWORD=" + _PW}, {"type": "text", "text": " end"}]
+    out = _request(setup(dlp=REDACT_DLP), _chat(parts))
+    assert _PW not in json.dumps(out) and out["messages"][0]["content"][1]["text"] == " end"

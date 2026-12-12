@@ -627,6 +627,11 @@ def _keyed(
     yield from _named(name, value, path, extra, depth)
 
 
+# A bare scheme name ({"Authorization": {"enum": ["Bearer"]}} in a tool schema) carries no
+# credential.
+_AUTH_SCHEMES = frozenset({"bearer", "basic", "digest", "token", "negotiate", "ntlm"})
+
+
 def _named(
     name: str, value: Any, path: str, extra: tuple[_Rule, ...], depth: int
 ) -> Iterator[tuple[str, str]]:
@@ -647,6 +652,7 @@ def _named(
             name != "ssn"
             and len(value.strip()) >= 4
             and not _REFERENCE.fullmatch(fold(value.strip()))
+            and fold(value.strip()).lower() not in _AUTH_SCHEMES
             and not find_sensitive(
                 text, include_pii=False, raw=True, skip=lambda f: _is_reference(text, f)
             )

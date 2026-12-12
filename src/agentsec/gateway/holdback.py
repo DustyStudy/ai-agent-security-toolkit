@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 
+from agentsec.middleware.redact import _fold_char
 from agentsec.middleware.validators import OutputGuard, _parens, css_decoded
 
 FENCE = "```"
@@ -139,15 +140,21 @@ def _tag_end(text: str, start: int) -> int:
     return end if end < len(text) else -1
 
 
-def _behind(text: str, hold: int) -> int:
-    """The index in ``text`` with ``hold`` non-whitespace characters after it.
+def _unseen(ch: str) -> bool:
+    """Whitespace, or a character fold() drops (zero-width, variation selector, tag)."""
+    return ch.isspace() or (not ch.isascii() and not _fold_char(ch))
 
-    Counted without whitespace because ProtectedStringValidator ignores it: "A" and "B"
-    100 spaces apart still match "AB", so spaces must not push "A" out of the window.
+
+def _behind(text: str, hold: int) -> int:
+    """The index in ``text`` with ``hold`` visible, non-whitespace characters after it.
+
+    Counted as the validators read text: ProtectedStringValidator ignores whitespace and the
+    detectors run on fold(), so "A" and "B" 100 spaces or zero-width spaces apart still match
+    "AB", and that padding must not push "A" out of the window.
     """
     seen = 0
     for j in range(len(text) - 1, -1, -1):
-        if not text[j].isspace():
+        if not _unseen(text[j]):
             seen += 1
             if seen > hold:
                 return j + 1
@@ -192,10 +199,14 @@ class Holdback:
             return ""
         out, self._pending = self._pending[:limit], self._pending[limit:]
         self._sent.append(out)
-        # Whitespace runs collapsed: 2 * hold characters then hold at least hold non-space ones.
-        # A run with a line break ("\n" or a lone "\r") stays "\n", so ^-anchored rules (reference definitions)
-        # see the same line starts as the final check.
-        self._tail = _SPACES.sub(_one_space, self._tail + out)[-2 * self._hold :]
+        # Invisible characters dropped and whitespace runs collapsed: 2 * hold characters then
+        # hold at least hold visible ones. A run with a line break ("\n" or a lone "\r") stays
+        # "\n", so ^-anchored rules (reference definitions) see the same line starts as the
+        # final check.
+        tail = self._tail + out
+        if not tail.isascii():
+            tail = "".join(ch for ch in tail if ch.isspace() or _fold_char(ch))
+        self._tail = _SPACES.sub(_one_space, tail)[-2 * self._hold :]
         self._fence_open ^= out.count(FENCE) % 2 == 1
         return out
 

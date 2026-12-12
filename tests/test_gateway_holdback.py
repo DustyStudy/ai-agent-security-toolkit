@@ -11,7 +11,8 @@ import pytest
 from agentsec.gateway import ConfigError, Gateway, UpstreamError
 from agentsec.gateway.holdback import Holdback, unclosed
 from agentsec.middleware.audit import MemorySink
-from agentsec.middleware.validators import ExfilLinkValidator, OutputGuard
+from agentsec.middleware.redact import fold
+from agentsec.middleware.validators import ExfilLinkValidator, OutputGuard, ProtectedStringValidator
 from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
 
 HOLDBACK = "output:\n  stream_mode: holdback\n  holdback_chars: 32\n"
@@ -412,6 +413,25 @@ def test_whitespace_cannot_split_a_protected_string_out_of_the_window():
     assert released_by(guard, "A" + " " * 100 + "B" + " " * 100) == ""
     released = released_by(guard, "A" + " " * 100 + "B" + " x" * 100)
     assert "A" not in released
+    # Nor do invisible characters between the spaces.
+    assert "A" not in released_by(guard, "A" + " \u200b" * 100 + "B" + " x" * 100)
+
+
+@pytest.mark.parametrize("pad", ["\u200b", "\u2060", "\ufe0f", "\U000e0041"])
+@pytest.mark.parametrize(
+    "guard, first, second",
+    [
+        (OutputGuard([ProtectedStringValidator(["CANARY-7f3a9b2c"])]), "CANARY-7f", "3a9b2c"),
+        (OutputGuard.default(), "ghp_Zk3Q9vLm", "Xp2Rt8Wn4Yb6Hc1Jd5Kf7Gs0Mq3Lr"),
+    ],
+)
+def test_invisible_characters_cannot_split_a_value_out_of_the_window(guard, first, second, pad):
+    # Validators read text folded (invisible characters dropped), so the window counts it so too.
+    text = "hello " + first + pad * 2000 + second + " and more text" * 60
+    assert guard.process(text).violations or guard.process(text).text != text
+    held = Holdback(guard, 256)
+    released = fold("".join(held.feed(p) for p in chunks(text, 7)))
+    assert first + second not in released
 
 
 @pytest.mark.parametrize("eol", ["\n", "\r", "\r\n"])

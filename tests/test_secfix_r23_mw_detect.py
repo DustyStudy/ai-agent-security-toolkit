@@ -145,7 +145,8 @@ def test_ssn_under_a_label_key(args: dict[str, object]) -> None:
     assert _PII_BLOCK.scan_args(args, "t").action == "block"
     sink = MemorySink()
     AuditLogger(sink).log("tool_request", arguments=args)
-    assert "6789" not in str(sink.records), sink.records
+    # Only the data: a random session id or hash may contain "6789".
+    assert "6789" not in str([r["data"] for r in sink.records]), sink.records
 
 
 @pytest.mark.parametrize(

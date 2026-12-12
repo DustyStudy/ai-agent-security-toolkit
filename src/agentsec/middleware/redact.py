@@ -222,15 +222,24 @@ _CREDENTIAL_FIELD = _CREDENTIAL_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL + 
 # The same command as a JSON array in a string ("--password", "X") or a Python list repr
 # ('--password', 'X') has a quote and a comma between its words. _ARGV_GAP takes both quotes.
 # _ARGV_SEP leaves the value's opening quote to the value rules: a quoted value, not the next
-# flag (an unquoted one is code: ["--password", pw]).
-_ARGV_END = r"\\{0,7}[\"'][ \t]*,"
-_ARGV_GAP = r"(?:[ \t]+|" + _ARGV_END + r"[ \t]*\\{0,7}[\"'])"
-_ARGV_SEP = _ARGV_END + r"[ \t]*(?=\\{0,7}[\"'])(?!\\{0,7}[\"']-)"
+# flag (an unquoted one is code: ["--password", pw]). Pretty-printed JSON breaks lines there.
+_ARGV_END = r"\\{0,7}[\"']\s*,"
+_ARGV_GAP = r"(?:[ \t]+|" + _ARGV_END + r"\s*\\{0,7}[\"'])"
+_ARGV_SEP = _ARGV_END + r"\s*(?=\\{0,7}[\"'])(?!\\{0,7}[\"']-)"
+# A --flag's quoted value counts only as an array item: "]" or another quoted item follows it.
+# Code that names a flag has a parameter or env var name there: @click.option("--password",
+# "password", hide_input=True), ("--client-secret", "CLIENT_SECRET").
+# shortcut: a value holding a quote ("it's") is missed here; match the value's own quote if
+# such secrets turn up.
+_ARGV_ITEM = (
+    r"(?=\\{0,7}[\"'](?:[^\"'\\\n]|\\(?!\\{0,6}[\"'])){0,4096}\\{0,7}[\"']"
+    r"\s*(?:\]|,\s*\\{0,7}[\"']))"
+)
 # -p then the value: a JSON item after it, or attached or after blanks (but not the item's end).
 _P_VALUE = r"-p(?:" + _ARGV_SEP + r"|[ \t]*(?!" + _ARGV_END + r"))"
 _CLI_FLAG = (
     r"(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|token|secret|api[-_]?key))"
-    r"(?:[ \t]+|" + _ARGV_SEP + r")"
+    r"(?:[ \t]+|" + _ARGV_SEP + _ARGV_ITEM + r")"
     r"|\bsshpass"
     + _ARGV_GAP
     + _P_VALUE

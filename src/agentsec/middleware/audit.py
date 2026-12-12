@@ -347,6 +347,21 @@ def _argv_only(
     return out
 
 
+def _argv_runs(items: Sequence[Any]) -> list[list[tuple[int, str]]]:
+    """Runs of two or more consecutive scalars in ``items`` that hold a string, as (index,
+    text), each read as a command line: numbers as their JSON text (["-P", 3306, "--password",
+    x]). Anything else (None, a dict, a list, a bool) ends a run."""
+    runs: list[list[tuple[int, str]]] = [[]]
+    for i, v in enumerate(items):
+        if isinstance(v, str):
+            runs[-1].append((i, v))
+        elif isinstance(v, int | float) and not isinstance(v, bool):
+            runs[-1].append((i, json.dumps(v)))
+        elif runs[-1]:
+            runs.append([])
+    return [r for r in runs if len(r) > 1 and any(isinstance(items[i], str) for i, _ in r)]
+
+
 def _unique_keys(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
     """A dict that keeps every entry when two keys clean to the same text.
 
@@ -535,13 +550,14 @@ class AuditLogger:
             # A (name, value) pair, as in httpx/aiohttp header lists:
             # [("Authorization", "Bearer x")] is the assignment Authorization=...
             return [self._clean(value[0], keep), self._clean_item(value[0], value[1], keep)]
-        if (
-            self._redact
-            and isinstance(value, list | tuple)
-            and len(value) > 1
-            and all(isinstance(v, str) for v in value)
-        ):
-            value = self._argv(value)
+        if self._redact and isinstance(value, list | tuple):
+            runs = _argv_runs(value)
+            if runs:
+                value = list(value)
+                for run in runs:
+                    for (i, text), new in zip(run, self._argv([t for _, t in run]), strict=True):
+                        if new != text:
+                            value[i] = new
         if isinstance(value, list | tuple | set | frozenset):
             return [self._clean(v, keep) for v in value]
         if isinstance(value, float) and not math.isfinite(value):

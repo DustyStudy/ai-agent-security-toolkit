@@ -156,3 +156,94 @@ def test_json_argv_rules_stay_linear(text: str) -> None:
     start = time.perf_counter()
     redact_text(text[:200_000], raw=True)
     assert time.perf_counter() - start < 5
+
+
+# Review of the fix: code naming a flag is no argv, a non-string element must not hide the rest
+# of the list, the LiteLLM keyed scan reads argv too, and pretty-printed JSON is still an array.
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        '@click.option("--password", "password", hide_input=True)',
+        "@click.option('--token', 'auth_token')",
+        '@click.option("--api-key", "api_key", envvar="API_KEY")',
+        'opts = ("--client-secret", "CLIENT_SECRET")',
+        '{"flag": "--password", "value": "x"}',
+    ],
+)
+def test_code_naming_a_credential_flag_is_unchanged(code: str) -> None:
+    assert redact_text(code, raw=True)[0] == code
+    assert DlpPolicy().scan_args({"content": code}, "write_file").action is None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-h", "db", "-P", 3306, "--password", _PW],
+        ["mysql", None, "--password", _PW],
+        [{"a": 1}, "--password", _PW],
+        ["mysql", "--password", _PW, 2.5, True],
+    ],
+)
+def test_argv_with_non_string_elements(argv: list[object]) -> None:
+    assert _PW not in _logged(argv)
+    assert DlpPolicy().scan_args({"args": argv}, "run").action == "block"
+
+
+def test_argv_keeps_untouched_numbers() -> None:
+    sink = MemorySink()
+    AuditLogger(sink).log("x", args=["-P", 3306, "--password", _PW])
+    assert sink.records[-1]["data"]["args"] == [
+        "-P",
+        3306,
+        "--password",
+        "[REDACTED:cli_credential]",
+    ]
+
+
+def test_tool_guard_blocks_argv_with_a_port_number() -> None:
+    pol = Policy.from_dict(
+        {"tools": {"run": {"args": {"alias": {"type": "string"}, "args": {"type": "any"}}}}}
+    )
+    sink = MemorySink()
+    guard = ToolGuard(pol, audit=AuditLogger(sink))
+    args = ["-h", "db", "-P", 3306, "--password", _PW]
+    decision = guard.authorize(ToolCall(name="run", arguments={"alias": "mysql", "args": args}))
+    assert decision.verdict == "deny", decision
+    assert _PW not in json.dumps(sink.records)
+
+
+def test_keyed_texts_read_argv_without_the_parts_own_matches() -> None:
+    from agentsec.integrations.litellm_policy import _keyed
+
+    dlp = DlpPolicy()
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    body = {"content": [{"type": "tool_use", "input": {"args": ["-u", "root", "--password", _PW]}}]}
+    keyed = _keyed(dlp, body)
+    assert keyed is not None
+    assert [m.kind for t in keyed for m in dlp.scan(t, "upstream").matches] == ["cli_credential"]
+    # A part's own finding is scanned in place, not again from the line.
+    assert dlp.keyed_texts({"args": ["aws", "--key", key]}) == ["args", "aws", "--key", key]
+
+
+def test_pretty_printed_json_argv_is_redacted() -> None:
+    text = json.dumps({"args": ["-u", "root", "--password", _PW]}, indent=2)
+    assert _PW not in redact_text(text, raw=True)[0]
+    assert _PW not in _logged(text)
+    assert DlpPolicy().scan_args({"a": text}, "run").action == "block"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"--password",\n ' * 20_000,
+        ('"--password", "' + "a" * 50) * 4_000,
+        '"--password", "\\\\' * 15_000,
+        '\\"--password\\", \\"a\\\\' * 10_000,
+    ],
+)
+def test_argv_item_check_stays_linear(text: str) -> None:
+    start = time.perf_counter()
+    redact_text(text[:200_000], raw=True)
+    assert time.perf_counter() - start < 5

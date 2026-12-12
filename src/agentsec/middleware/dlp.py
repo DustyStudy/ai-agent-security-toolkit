@@ -23,7 +23,13 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from agentsec.middleware.audit import _KEY_WORDS, _argv_only, _credential_key, _ssn_key
+from agentsec.middleware.audit import (
+    _KEY_WORDS,
+    _argv_only,
+    _argv_runs,
+    _credential_key,
+    _ssn_key,
+)
 from agentsec.middleware.redact import (
     _EMAIL,
     _RULES,
@@ -343,13 +349,25 @@ class DlpPolicy:
         """Every string :meth:`scan_args` scans in ``value``: each scalar under a credential key
         with the key's name ("password: x"). None past ``MAX_ARG_DEPTH`` (fail closed)."""
         try:
-            return [
-                text
+            texts = [
+                self._argv_text(text) if isinstance(text, _Argv) else text
                 for _, text in _strings(value, "", self.detectors)
-                if not isinstance(text, _Argv)
             ]
         except _TooDeep:
             return None
+        return [t for t in texts if t is not None]
+
+    def _argv_text(self, argv: _Argv) -> str | None:
+        """An argv list's command line with each part's own matches masked, so a scan of it finds
+        only what the line shows (the caller scanned the parts already). None: nothing there."""
+        if not self._argv(argv, "", None):
+            return None
+        parts = []
+        for part in argv.parts:
+            for m in sorted(self._matches(part, "tool_args", None, None), key=lambda m: -m.offset):
+                part = f"{part[: m.offset]}[REDACTED:{m.kind}]{part[m.offset + m.length :]}"
+            parts.append(part)
+        return " ".join(parts)
 
     # ------------------------------------------------------------------ internals
     def _argv(self, argv: _Argv, path: str, tool: str | None) -> list[DlpMatch]:
@@ -625,8 +643,8 @@ def _strings(
                 yield from _keyed(v[0], v[1], f"{path}[{i}][1]", extra, depth + 2)
             else:
                 yield from _strings(v, f"{path}[{i}]", extra, depth + 1)
-        if not pairs and len(value) > 1 and all(isinstance(v, str) for v in value):
-            yield f"{path}.(joined)", _Argv(value)
+        for run in [] if pairs else _argv_runs(value):
+            yield f"{path}.(joined)", _Argv([t for _, t in run])
 
 
 _PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})

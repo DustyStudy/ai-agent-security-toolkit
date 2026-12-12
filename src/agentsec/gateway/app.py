@@ -576,11 +576,13 @@ def _tokens_used(usage: Any, max_tokens: int) -> int:
 
 
 class _AuditBudget:
-    """Per-peer token bucket for audit records written before authentication.
+    """Per-peer token bucket for audit records an outsider can cause: failed sign-ins (keyed by
+    peer) and refused identities (keyed by user).
 
-    Without it a peer looping bad tokens fills the audit volume, and a full volume fails every
-    user's request closed. Suppressed records are counted in a log line instead. A gateway-wide
-    bucket caps the total, since one attacker can hold many /64s.
+    Without it a peer looping bad tokens, or an identity the IdP signs but the gateway refuses,
+    fills the audit volume, and a full volume fails every user's request closed. Suppressed
+    records are counted in a log line instead. A gateway-wide bucket caps the total, since one
+    attacker can hold many /64s or accounts.
     """
 
     def __init__(
@@ -591,8 +593,9 @@ class _AuditBudget:
         total_burst: int = PREAUTH_AUDIT_TOTAL_BURST,
         total_per_min: float = PREAUTH_AUDIT_TOTAL_PER_MIN,
         max_peers: int = PREAUTH_AUDIT_MAX_PEERS,
+        what: str = "pre-auth",
     ) -> None:
-        self._burst, self._rate, self._clock = burst, per_min / 60, clock
+        self._burst, self._rate, self._clock, self._what = burst, per_min / 60, clock, what
         self._peers: dict[str, list[float]] = {}  # peer -> [tokens, last refill, suppressed]
         self._total = [float(total_burst), clock()]  # all peers together: [tokens, last refill]
         self._total_burst, self._total_rate = total_burst, total_per_min / 60
@@ -626,10 +629,9 @@ class _AuditBudget:
             self._summary(peer, bucket)
             return True
 
-    @staticmethod
-    def _summary(peer: str, bucket: list[float]) -> None:
+    def _summary(self, peer: str, bucket: list[float]) -> None:
         if bucket[2]:
-            _LOG.warning("suppressed %d pre-auth audit records from peer %r", int(bucket[2]), peer)
+            _LOG.warning("suppressed %d %s audit records from %r", int(bucket[2]), self._what, peer)
             bucket[2] = 0
 
 
@@ -782,6 +784,9 @@ class Gateway:
             else _TokenBudget(config.tokens_per_user_per_day, clock)
         )
         self._preauth_audit = _AuditBudget(PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_PER_MIN, clock)
+        self._refused_audit = _AuditBudget(
+            PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_PER_MIN, clock, what="refused-identity"
+        )
         # Two pools, so slow generations cannot starve auth and policy lookups of threads. A
         # request holds at most one upstream thread, and _upstream_active (event loop only) keeps
         # requests within the pool, so nothing queues there.
@@ -1382,9 +1387,10 @@ class Gateway:
         return info.user, info.groups, info.id
 
     def _mfa_refused(self, user: str, request_id: str, reason: str) -> NoReturn:
-        self._audit.bind(actor=user).log(
-            "gateway_mfa_required", request_id=request_id, reason=reason
-        )
+        if self._refused_audit.allow(user):
+            self._audit.bind(actor=user).log(
+                "gateway_mfa_required", request_id=request_id, reason=reason
+            )
         raise HttpError(403, "multi-factor sign-in required", "mfa_required", audited=True)
 
     async def _serve_mcp(
@@ -1816,13 +1822,16 @@ class Gateway:
         )
         if e is None and refusal is not None:
             # Also refuses an access token minted before the rule was turned on.
-            self._audit.bind(actor=user).log(
-                "gateway_account_refused", request_id=request_id, reason=refusal
-            )
             e = HttpError(403, "account not allowed", "account_not_allowed", audited=True)
         if e is not None:
-            # Audited here, where the user is known: the caller only sees the error.
-            self._log_rejection(e, request_id, user, peer)
+            # Audited here, where the user is known: the caller only sees the error. Budgeted per
+            # user, since these run before the per-user limiter and the user may be an outsider.
+            if self._refused_audit.allow(user):
+                if e.code == "account_not_allowed":
+                    self._audit.bind(actor=user).log(
+                        "gateway_account_refused", request_id=request_id, reason=refusal
+                    )
+                self._log_rejection(e, request_id, user, peer)
             raise e
 
     def _from_token(

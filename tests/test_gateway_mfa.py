@@ -65,6 +65,16 @@ def test_gateway_refuses_a_single_factor_sign_in_with_403_and_an_audit_record(tm
     assert call(app, body=chat(), headers=bearer(token(amr=["mfa"])[:-4] + "AAAA"))[0] == 401
 
 
+def test_mfa_refusals_are_budgeted_per_user(tmp_path):
+    from agentsec.gateway import app as gw
+
+    app, sink = mfa_gateway(tmp_path)
+    for _ in range(gw.PREAUTH_AUDIT_BURST + 5):
+        assert call(app, body=chat(), headers=bearer(token(amr=["pwd"])))[0] == 403
+    refused = [r for r in sink.records if r["event"] == "gateway_mfa_required"]
+    assert len(refused) == gw.PREAUTH_AUDIT_BURST
+
+
 def test_access_tokens_need_an_mfa_sign_in_even_if_minted_earlier(tmp_path):
     tokens = "tokens:\n  store: tokens.db\n  max_ttl_days: 10\n  max_per_user: 3\n"
     # Minted while require_mfa was off: the store records it as issued without MFA.

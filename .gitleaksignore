@@ -45,3 +45,5 @@ e247351138d862aae8b97c3b1353956de35145a0:tests/test_litellm_policy.py:generic-ap
 e247351138d862aae8b97c3b1353956de35145a0:tests/test_litellm_policy.py:generic-api-key:4360
 # Synthetic token in an MCP split-across-blocks test (review round 25); later split in source. Reviewed: not a secret.
 2e6e02b5f6bea6ab16b3a18ad12a587b492bcab3:tests/test_gateway_mcp_results.py:generic-api-key:224
+# Fake X-Api-Key in a prompt-record redaction test (9d6f4cf), since split at runtime like the other fixtures.
+9d6f4cf09952807b7412d12c0fd52a1e96d18098:tests/test_litellm_policy.py:generic-api-key:4867

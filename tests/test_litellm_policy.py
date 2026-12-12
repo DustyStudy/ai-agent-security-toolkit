@@ -4864,7 +4864,7 @@ def test_keyed_passphrase_is_not_in_the_prompt_record(setup, tmp_path) -> None:
         ({"token_ids": [["ssn", "123456789"]]}, "123456789"),
         ({"taxpayer_id": "123456789"}, "123456789"),
         ({"form": [["ssn", "123456789"]]}, "123456789"),
-        ({"headers": [["X-Api-Key", "Tr0ub4dor-and-3"]]}, "Tr0ub4dor-and-3"),
+        ({"headers": [["X-Api-Key", (key := "Tr0ub4" + "dor-and-3")]]}, key),
         ({"headers": [["Authorization", "Basic " + (b64 := "YWRtaW46" + "VHIwdWI0ZG9y")]]}, b64),
         ({"form": [["password", "red fox ate pie"]]}, "red fox ate pie"),
         ({"form": [["password", {"v": ["red fox ate pie"]}]]}, "red fox ate pie"),
@@ -4898,6 +4898,42 @@ def test_decoded_arguments_are_not_in_the_prompt_record(setup, tmp_path, argumen
     ]
     with contextlib.suppress(Blocked):
         checker.check_request(_data(messages=msgs), "acompletion", WHO)
+    assert secret not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+
+
+_FOX = " ".join(["red", "fox", "ate", "pie"])
+_HDR_KEY = "Tr0ub4" + "dor-and-3"
+
+
+@pytest.mark.parametrize("place", ["arguments", "tool_result"])
+@pytest.mark.parametrize(
+    ("value", "secret"),
+    ids=["pw-pair", "taxpayer", "pw-id", "key-pair", "key-type", "secret-key"],
+    argvalues=[
+        ({"f": [["password", _FOX]]}, _FOX),
+        ({"taxpayer_id": "123456789"}, "123456789"),
+        ({"password": {"id": _FOX}}, _FOX),
+        ({"headers": [["X-Api-Key", _HDR_KEY]]}, _HDR_KEY),
+        ({"api_key": {"type": _FOX}}, _FOX),
+        ({"secret": {_FOX: 1}}, _FOX),
+    ],
+)
+def test_labelled_value_in_a_json_string_is_not_in_the_prompt_record(
+    setup, tmp_path, place, value, secret
+):
+    # OpenAI tool-call arguments and tool results are JSON strings: the record redacts their
+    # decoded form by its labels, as it does the object form, and never logs the raw string.
+    checker = setup(agentsec_log_content=True)
+    text = json.dumps(value)
+    args, result = (text, "ok") if place == "arguments" else ("{}", text)
+    msgs = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": None, "tool_calls": [_tc("search", args)]},
+        {"role": "tool", "tool_call_id": "c1", "content": result},
+    ]
+    with contextlib.suppress(Blocked):
+        checker.check_request(_data(messages=msgs), "acompletion", WHO)
+    assert _records(tmp_path, "prompt")  # the record was written
     assert secret not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
 
 

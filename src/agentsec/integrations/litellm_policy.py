@@ -806,7 +806,13 @@ class _Labels:
             return hit
         cred, ssn, parent = self._at(path[:-1])
         k, name, node = path[-1], None, None
-        if isinstance(parent, dict) and k in parent:
+        if isinstance(parent, str) and k == "(json)":
+            # The walk's step into a JSON string (OpenAI arguments, tool results): decoded the
+            # same bounded way, so its keys and [name, value] pairs label what is under them.
+            if path.count("(json)") <= _JSON_DEPTH and parent.lstrip()[:1] in ("{", "["):
+                with contextlib.suppress(ValueError, RecursionError):
+                    node = json.loads(parent)
+        elif isinstance(parent, dict) and k in parent:
             name, node = str(k), parent[k]
         elif isinstance(parent, list) and isinstance(k, int) and 0 <= k < len(parent):
             node = parent[k]
@@ -823,6 +829,17 @@ class _Labels:
         return hit
 
     def __call__(self, path: Path_, text: str) -> str:
+        if self._at(path)[0] is None and isinstance(
+            tree := self._at(inner := (*path, "(json)"))[2], dict | list
+        ):
+            # Never the raw string: its decoded form, redacted as the object form would be.
+            try:
+                return json.dumps(self._tree(inner, tree), ensure_ascii=False)
+            except RecursionError:
+                return "[REDACTED:json]"
+        return self._label(path, text)
+
+    def _label(self, path: Path_, text: str) -> str:
         cred, ssn, _ = self._at(path)
         if cred is not None:
             return f"[REDACTED:{cred}]"
@@ -830,6 +847,20 @@ class _Labels:
             shown: str = _ev._ssn_relabel(text)
             return shown
         return text
+
+    def _tree(self, path: Path_, node: Any) -> Any:
+        cred, ssn, _ = self._at(path)
+        if cred is not None:
+            return f"[REDACTED:{cred}]"
+        if isinstance(node, dict):
+            return {self._label(path, str(k)): self._tree((*path, k), v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [self._tree((*path, i), v) for i, v in enumerate(node)]
+        if isinstance(node, str):
+            return self(path, node)
+        if ssn and isinstance(node, int | float) and not isinstance(node, bool):
+            return _ev._ssn_relabel(json.dumps(node))
+        return node
 
 
 def _fixed_shown(node: Any) -> dict[str, str]:

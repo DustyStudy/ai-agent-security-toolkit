@@ -973,7 +973,15 @@ class Gateway:
                 identified_at = min(identified_at, issued_at)
             _TOKEN_ID.set(token_id)  # recorded on this request's audit records
             # A reload reads and verifies files: off the event loop.
-            policies, gp = await self._off_loop(self._control_pool, self._group_policy, groups)
+            try:
+                policies, gp = await self._off_loop(self._control_pool, self._group_policy, groups)
+            except HttpError as e:
+                # A user no entry covers, or an expired bundle, is refused before the limiter:
+                # budgeted per user, like _admit's refusals.
+                if self._refused_audit.allow(user):
+                    self._log_rejection(e, request_id, user, peer)
+                e.audited = True
+                raise
             # Every identified route takes a slot: each writes an audit record, so each counts
             # against the user's limits. The slot covers the chat body read, so stalled uploads
             # count too.

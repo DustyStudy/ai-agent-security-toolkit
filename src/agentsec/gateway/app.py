@@ -803,6 +803,15 @@ class Gateway:
             what="refused-identity",
             first_bypasses_total=True,
         )
+        # A 429 is the one rejection the limiter cannot bound: a user looping past it would write
+        # a record per request. Its own buckets, so a flood cannot spend the refusal budget.
+        self._limited_audit = _AuditBudget(
+            PREAUTH_AUDIT_BURST,
+            PREAUTH_AUDIT_PER_MIN,
+            clock,
+            what="rate-limited",
+            first_bypasses_total=True,
+        )
         # Two pools, so slow generations cannot starve auth and policy lookups of threads. A
         # request holds at most one upstream thread, and _upstream_active (event loop only) keeps
         # requests within the pool, so nothing queues there.
@@ -965,36 +974,38 @@ class Gateway:
             _TOKEN_ID.set(token_id)  # recorded on this request's audit records
             # A reload reads and verifies files: off the event loop.
             policies, gp = await self._off_loop(self._control_pool, self._group_policy, groups)
-            if path == "/v1/models" and method == "GET":
-                self._log_request("gateway_models_listed", user, groups, policies, gp, request_id)
-                data = [
-                    {"id": n, "object": "model", "owned_by": "agentsec"}
-                    for n in self.config.upstreams
-                    if gp.models is None or n in gp.models
-                ]
-                await self._json(send, 200, {"object": "list", "data": data}, request_id)
-                return
-            if self._tokens is not None and (path == "/tokens" or path.startswith("/tokens/")):
-                with self._limiter.slot(user):
+            # Every identified route takes a slot: each writes an audit record, so each counts
+            # against the user's limits. The slot covers the chat body read, so stalled uploads
+            # count too.
+            with self._limiter.slot(user):
+                if path == "/v1/models" and method == "GET":
+                    self._log_request(
+                        "gateway_models_listed", user, groups, policies, gp, request_id
+                    )
+                    data = [
+                        {"id": n, "object": "model", "owned_by": "agentsec"}
+                        for n in self.config.upstreams
+                        if gp.models is None or n in gp.models
+                    ]
+                    await self._json(send, 200, {"object": "list", "data": data}, request_id)
+                    return
+                if self._tokens is not None and (path == "/tokens" or path.startswith("/tokens/")):
                     await self._serve_tokens(
                         scope, receive, send, user, groups, token_id, request_id, policies, gp,
                         identified_at,
                     )  # fmt: skip
-                return
-            if path == "/mcp" and self._mcp is not None:
-                if method not in {"POST", "GET", "DELETE"}:
-                    raise HttpError(405, "method not allowed", "method_not_allowed")
-                with self._limiter.slot(user):
+                    return
+                if path == "/mcp" and self._mcp is not None:
+                    if method not in {"POST", "GET", "DELETE"}:
+                        raise HttpError(405, "method not allowed", "method_not_allowed")
                     await self._serve_mcp(
                         scope, receive, send, user, groups, policies, gp, request_id
                     )
-                return
-            if path != "/v1/chat/completions":
-                raise HttpError(404, "not found", "not_found")
-            if method != "POST":
-                raise HttpError(405, "method not allowed", "method_not_allowed")
-            # The slot covers the body read, so stalled uploads count against the user's limits.
-            with self._limiter.slot(user):
+                    return
+                if path != "/v1/chat/completions":
+                    raise HttpError(404, "not found", "not_found")
+                if method != "POST":
+                    raise HttpError(405, "method not allowed", "method_not_allowed")
                 try:
                     body = await asyncio.wait_for(
                         self._read_body(receive), self.config.body_timeout_s
@@ -1751,8 +1762,11 @@ class Gateway:
     def _log_rejection(
         self, e: HttpError, request_id: str, user: str | None, peer: str | None
     ) -> None:
-        # A refused user is always recorded; an unidentified peer only within its budget.
+        # A refused user is recorded (a 429 within its budget); an unidentified peer only within
+        # its budget.
         if user is None and not self._preauth_audit.allow(peer or ""):
+            return
+        if e.code == "rate_limited" and user is not None and not self._limited_audit.allow(user):
             return
         try:
             self._audit.bind(actor=user).log(

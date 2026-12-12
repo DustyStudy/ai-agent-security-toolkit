@@ -277,6 +277,29 @@ def test_refused_identities_are_budgeted_per_user(tmp_path, caplog):
     assert "suppressed 5 refused-identity audit records from 'eve@gmail.com'" in caplog.text
 
 
+def test_a_refusal_flood_cannot_hide_another_users_first_refusal(tmp_path):
+    # Enough outsider identities to spend the gateway-wide total must not suppress a different
+    # user's first refusal: that record may be an insider's (disabled, MFA) evidence.
+    clock, sink = Clock(), MemorySink()
+    extra = "identity:\n  trusted_proxies: [127.0.0.1/32]\n  block_personal_domains: true\n"
+    app = Gateway(write_config(tmp_path, extra), transport=FakeUpstream(), sink=sink, clock=clock)
+
+    def as_(user):
+        return [(b"x-auth-request-user", user.encode()), (b"x-auth-request-groups", b"eng")]
+
+    flooders = gw.PREAUTH_AUDIT_TOTAL_BURST // gw.PREAUTH_AUDIT_BURST + 2
+    for i in range(flooders):
+        for _ in range(gw.PREAUTH_AUDIT_BURST):
+            assert call(app, body=chat(), headers=as_(f"eve{i}@gmail.com"))[0] == 403
+    spent = len(records(sink, "gateway_account_refused"))
+    # Past the total, each flooder still gets its first record and nothing more.
+    assert spent == gw.PREAUTH_AUDIT_TOTAL_BURST + 2
+    for _ in range(3):
+        assert call(app, body=chat(), headers=as_("bob@gmail.com"))[0] == 403
+    refused = records(sink, "gateway_account_refused")
+    assert len(refused) == spent + 1 and refused[-1]["actor"] == "bob@gmail.com"
+
+
 def test_the_audit_budget_forgets_idle_peers(caplog):
     clock = Clock()
     budget = gw._AuditBudget(1, 6, clock)

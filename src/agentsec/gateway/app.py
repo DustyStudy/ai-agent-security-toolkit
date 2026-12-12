@@ -583,6 +583,11 @@ class _AuditBudget:
     fills the audit volume, and a full volume fails every user's request closed. Suppressed
     records are counted in a log line instead. A gateway-wide bucket caps the total, since one
     attacker can hold many /64s or accounts.
+
+    With ``first_bypasses_total`` a key with a full bucket (its first record in a refill window)
+    is written even when the total is spent, so a flood from some identities cannot hide another
+    identity's refusal. That volume is bounded by the identities the attacker holds; it stays off
+    for peers, since /64s are cheap.
     """
 
     def __init__(
@@ -594,12 +599,14 @@ class _AuditBudget:
         total_per_min: float = PREAUTH_AUDIT_TOTAL_PER_MIN,
         max_peers: int = PREAUTH_AUDIT_MAX_PEERS,
         what: str = "pre-auth",
+        first_bypasses_total: bool = False,
     ) -> None:
         self._burst, self._rate, self._clock, self._what = burst, per_min / 60, clock, what
         self._peers: dict[str, list[float]] = {}  # peer -> [tokens, last refill, suppressed]
         self._total = [float(total_burst), clock()]  # all peers together: [tokens, last refill]
         self._total_burst, self._total_rate = total_burst, total_per_min / 60
         self._max_peers = max_peers
+        self._first_bypasses_total = first_bypasses_total
         self._lock = threading.Lock()
         self._swept = clock()
 
@@ -621,11 +628,12 @@ class _AuditBudget:
             total = self._total
             total[0] = min(self._total_burst, total[0] + (now - total[1]) * self._total_rate)
             total[1] = now
-            if bucket[0] < 1 or total[0] < 1:
+            first = self._first_bypasses_total and bucket[0] >= self._burst
+            if bucket[0] < 1 or (total[0] < 1 and not first):
                 bucket[2] += 1
                 return False
             bucket[0] -= 1
-            total[0] -= 1
+            total[0] = max(0.0, total[0] - 1)
             self._summary(peer, bucket)
             return True
 
@@ -785,7 +793,11 @@ class Gateway:
         )
         self._preauth_audit = _AuditBudget(PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_PER_MIN, clock)
         self._refused_audit = _AuditBudget(
-            PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_PER_MIN, clock, what="refused-identity"
+            PREAUTH_AUDIT_BURST,
+            PREAUTH_AUDIT_PER_MIN,
+            clock,
+            what="refused-identity",
+            first_bypasses_total=True,
         )
         # Two pools, so slow generations cannot starve auth and policy lookups of threads. A
         # request holds at most one upstream thread, and _upstream_active (event loop only) keeps

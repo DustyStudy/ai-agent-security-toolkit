@@ -101,11 +101,11 @@ class SecretLeakValidator:
         return _also_decoded(text, self._check)
 
     def _check(self, text: str) -> list[Violation]:
-        _, findings = redact_text(text, include_pii=False, max_scan_chars=len(text))
+        _, findings = redact_text(text, include_pii=False, max_scan_chars=len(text), raw=True)
         return [Violation(self.name, f"{f.kind} detected in output", self.action) for f in findings]
 
     def sanitize(self, text: str) -> str:
-        return redact_text(text, include_pii=False, max_scan_chars=len(text))[0]
+        return redact_text(text, include_pii=False, max_scan_chars=len(text), raw=True)[0]
 
 
 class PIIValidator:
@@ -117,7 +117,7 @@ class PIIValidator:
         self.action = action
 
     def check(self, text: str) -> list[Violation]:
-        _, findings = redact_text(text, max_scan_chars=len(text))
+        _, findings = redact_text(text, max_scan_chars=len(text), raw=True)
         return [
             Violation(self.name, f"{f.kind} detected in output", self.action)
             for f in findings
@@ -127,7 +127,7 @@ class PIIValidator:
     def sanitize(self, text: str) -> str:
         # Redact only PII here; secrets are handled by SecretLeakValidator.
         out: list[str] = []
-        _, findings = redact_text(text, max_scan_chars=len(text))
+        _, findings = redact_text(text, max_scan_chars=len(text), raw=True)
         cursor = 0
         for f in findings:
             if f.category != "pii":

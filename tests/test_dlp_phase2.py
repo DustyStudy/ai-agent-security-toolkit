@@ -171,6 +171,31 @@ def test_on_pii_is_validated(tmp_path):
         app_with(tmp_path, outbound="{on_pii: maybe}")
 
 
+def _schema_body(ssn):
+    schema = {"type": "object", "properties": {"ssn": {"type": "string", "const": ssn}}}
+    return {
+        "model": "local",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_schema", "json_schema": {"schema": schema}},
+    }
+
+
+@pytest.mark.parametrize("ssn", ["123456789", 123456789])
+@pytest.mark.parametrize("mode", ["block", "redact"])
+def test_an_ssn_under_a_label_key_is_blocked_before_the_provider(tmp_path, ssn, mode):
+    # A native-dict body: the bare 9 digits are only an SSN after their label.
+    app, up, sink = app_with(tmp_path, outbound=f"{{on_pii: {mode}}}")
+    status, _ = call(app, body=_schema_body(ssn))
+    assert status == 400 and up.requests == []
+    assert "123456789" not in json.dumps(sink.records)
+
+
+def test_a_label_key_without_an_ssn_passes(tmp_path):
+    app, up, _ = app_with(tmp_path, outbound="{on_pii: block}")
+    status, _ = call(app, body=_schema_body("pending"))
+    assert status == 200 and len(up.requests) == 1
+
+
 def test_outbound_validation_leaves_the_tls_key_unset():
     # Regression: the validation loop once reused `key` and set the TLS key file to "on_pii".
     config = load_config("examples/gateway.container.yaml")

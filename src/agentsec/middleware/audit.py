@@ -531,6 +531,9 @@ class AuditLogger:
                 # {"password": "x"} is the assignment password=x: the whole value goes,
                 # whatever it looks like (short, spaced, or starting like something else).
                 return f"[REDACTED:{kind}]"
+            if _ssn_key(str(key)[-200:]):
+                # {"ssn": "123456789"}: every value under it is read after its label, as DLP.
+                return _ssn_relabel(self._clean(value, keep))
         return self._clean(value, keep)
 
     def _clean_key(self, key: Any) -> str:
@@ -735,6 +738,45 @@ def _credential_key(key: str) -> str | None:
     if (words[-1] in _SECRET_WORDS and not plain_key) or "".join(words) in _SECRET_NAMES:
         return "secret_assignment"
     return None
+
+
+# Whole words (syntax_id is not a tax id); the long names may also be written glued.
+_SSN_WORDS = frozenset({"ssn", "tin", "taxid", "taxidentification"})
+_SSN_NAMES = (
+    "socialsecurity",
+    "socialsecuritynumber",
+    "socialsecurityno",
+    "taxpayerid",
+    "taxpayeridentification",
+)
+_NUMBER_WORDS = frozenset({"number", "no", "num", "nbr", "nr"})
+
+
+@functools.lru_cache(maxsize=1024)
+def _ssn_key(key: str) -> bool:
+    """``key`` labels an SSN or TIN ({"ssn": ...}, customerSSN, ssn_number, tax_id,
+    taxpayer_id): the us_ssn rule takes a bare 9-digit value only after such a label, and a
+    dict key is scanned apart."""
+    words = [w.lower() for w in _KEY_WORDS.findall(key)]
+    if len(words) > 1 and words[-1] in _NUMBER_WORDS:
+        words.pop()  # "SSN Number", ssn_no, TIN No
+    tails = ["".join(words[-n:]) for n in (1, 2, 3)]
+    return bool(words) and (any(t in _SSN_WORDS for t in tails) or tails[2].endswith(_SSN_NAMES))
+
+
+def _ssn_relabel(value: Any) -> Any:
+    """``value`` (already cleaned) with a 9-digit SSN in any string or number redacted, as the
+    us_ssn rule reads it after its label."""
+    if isinstance(value, dict):
+        return {k: _ssn_relabel(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_ssn_relabel(v) for v in value]
+    if isinstance(value, str | int | float) and not isinstance(value, bool):
+        text = value if isinstance(value, str) else json.dumps(value)
+        labelled = redact_text(f"ssn: {text}", raw=True)[0]
+        if labelled.startswith("ssn: ") and labelled != f"ssn: {text}":
+            return labelled[5:]
+    return value
 
 
 @dataclass

@@ -779,6 +779,30 @@ def test_injection_in_dict_keys_is_blocked(setup, data, call_type):
 
 
 @pytest.mark.parametrize(
+    "tool_input",
+    [
+        {"ssn": "123456789"},
+        {"ssn": 123456789},
+        {"customer": {"ssn_number": ["123456789"]}},
+        {"note": "ssn 123456789"},
+    ],
+)
+def test_ssn_under_a_label_key_in_history_is_blocked(setup, tool_input):
+    # A bare 9-digit SSN is only found after its label; keys and values are scanned apart.
+    checker = setup(dlp="categories:\n  pii: {upstream: block}\n")
+    data = _history(tool_input)
+    _blocked("dlp_input", checker.check_request, data, "anthropic_messages", WHO)
+    assert _final(checker, data, "anthropic_messages")[0] == "dlp"
+
+
+def test_nine_digits_under_other_keys_in_history_pass(setup):
+    checker = setup(dlp="categories:\n  pii: {upstream: block}\n")
+    data = _history({"order_id": 123456789})
+    checker.check_request(data, "anthropic_messages", WHO)
+    assert _final(checker, data, "anthropic_messages") is None
+
+
+@pytest.mark.parametrize(
     ("data", "call_type"),
     [
         (_history({fake_aws_key(): 1}), "anthropic_messages"),

@@ -328,6 +328,14 @@ class DlpPolicy:
             return self._too_big("tool_args", "", tool, total)
         return DlpResult("", _strictest(matches), *_cap(matches))
 
+    def keyed_texts(self, value: Any) -> list[str] | None:
+        """Every string :meth:`scan_args` scans in ``value``: each scalar under a credential key
+        with the key's name ("password: x"). None past ``MAX_ARG_DEPTH`` (fail closed)."""
+        try:
+            return [text for _, text in _strings(value, "", self.detectors)]
+        except _TooDeep:
+            return None
+
     # ------------------------------------------------------------------ internals
     def _matches(
         self, text: str, surface: str, tool: str | None, location: str | None

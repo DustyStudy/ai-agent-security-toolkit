@@ -4300,6 +4300,54 @@ def test_final_body_refuses_secrets_however_the_mapper_shaped_them(setup) -> Non
         assert _final(checker, body) == ("dlp", _fmt(where)), name
 
 
+BLOCK_CREDS = "categories:\n  credentials: {upstream: block}\n  nhi: {upstream: block}\n"
+# Credentials only a key-name rule finds: a value apart from its key matches nothing.
+_KEYED = [
+    {"password": "Tr0ub4dor-and-3"},
+    {"client_secret": "Tr0ub4dor-and-3"},
+    {"headers": {"Authorization": "Basic YWRtaW46VHIwdWI0ZG9yLWFuZC0z"}},
+    {"auth": ["admin", "Tr0ub4dor-and-3"]},
+]
+
+
+def _call_objects(args: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
+    """A decoded tool-call argument object in each provider shape, and the client metadata."""
+    return [
+        (_history(args), "anthropic_messages"),
+        ({"messages": [{"role": "assistant", "content": [{"toolUse": {"name": "f", "input": args}}]}]}, "acompletion"),
+        ({"contents": [{"role": "model", "parts": [{"functionCall": {"name": "f", "args": args}}]}]}, "acompletion"),
+        ({"contents": [{"role": "user", "parts": [{"function_response": {"name": "f", "response": args}}]}]}, "acompletion"),
+        ({"messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": args}}]}]}, "acompletion"),
+        ({"messages": [{"role": "user", "content": "hi"}], "metadata": args}, "anthropic_messages"),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("args", _KEYED)
+def test_credential_under_its_key_in_a_call_object_is_refused(setup, args) -> None:
+    """A tool call's object arguments (and the client metadata) are scanned with each key's
+    name, as ToolGuard's tool_args scan: {"password": x} is "password: x"."""
+    for dlp in (BLOCK_CREDS, REDACT_DLP):  # a redact cannot rewrite it in place: refused too
+        checker = setup(dlp=dlp)
+        for body, call_type in _call_objects(args):
+            if "contents" not in body:  # Gemini's shapes come only from a mapper: the gate
+                _blocked("dlp_input", checker.check_request, _data(**body), call_type, WHO)
+            assert _final(checker, body, call_type) == ("dlp", ANY), body
+    # Nesting past what the keyed scan reads fails closed.
+    deep: dict[str, Any] = {"q": "x"}
+    for _ in range(70):
+        deep = {"a": deep}
+    checker = setup(dlp=BLOCK_CREDS)
+    _blocked("dlp_input", checker.check_request, _history(deep), "anthropic_messages", WHO)
+    assert _final(checker, _history(deep), "anthropic_messages") == ("dlp", ANY)
+    # The same text with no credential key passes, and a value apart from its key is redacted
+    # in place as before.
+    plain = {"q": "Tr0ub4dor-and-3", "note": ["admin", "Tr0ub4dor-and-3"]}
+    for body, call_type in _call_objects(plain):
+        if "contents" not in body:
+            _request(checker, _data(**body), call_type)
+        assert _final(checker, body, call_type) is None, body
+
+
 def test_final_body_decoded_json_values_may_start_with_a_system_heading(setup) -> None:
     """A JSON value (a tool result or argument a mapper decodes) never starts the text the model
     reads, so a Markdown "## System ..." heading at its start is no fake delimiter."""

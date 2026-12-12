@@ -68,6 +68,20 @@ def test_accepted_parts_are_rebuilt_without_extra_keys(tmp_path):
     ]
 
 
+def test_content_parts_beyond_the_cap_are_refused_across_messages(tmp_path):
+    # Each extra part costs boundary scans whatever its length: split over messages too.
+    upstream = FakeUpstream()
+    app, _ = gateway(tmp_path, upstream)
+    part = {"type": "text", "text": "a"}
+    half = gw.MAX_EXTRA_PARTS // 2
+    msgs = [{"role": "user", "content": [part] * (half + 1)} for _ in range(2)]
+    assert call(app, body={"model": "local", "messages": msgs})[0] == 200
+    msgs[1]["content"].append(part)
+    status, out = call(app, body={"model": "local", "messages": msgs})
+    assert status == 400 and out["error"]["code"] == "bad_request"
+    assert len(upstream.requests) == 1
+
+
 # ------------------------------------------------------------------ G2: thread pools
 
 

@@ -6,8 +6,8 @@ import dataclasses
 import itertools
 from typing import Any
 
-from agentsec.integrations.litellm_policy import _windows
-from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy
+from agentsec.integrations.litellm_policy import _fmt, _windows
+from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_labelled
 
 MODES = ("off", "block", "redact")
 
@@ -87,6 +87,17 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
             and not any(a <= lo + f.offset and lo + f.offset + f.length <= b for a, b in seen)
         ]
     return hits
+
+
+def labelled(req: Any, policy: DlpPolicy) -> list[DlpMatch]:
+    """Redact or block matches in values under an SSN label key ({"ssn": 123456789}), read
+    after their label as the us_ssn rule needs; as blocks, since screen() cannot redact them."""
+    return [
+        dataclasses.replace(m, location=f"request.{_fmt(path)}", action="block")
+        for path, text in ssn_labelled(req)
+        for m in policy.scan(text, "upstream").matches
+        if m.action in ("redact", "block")
+    ]
 
 
 def screen(value: Any, path: str, policy: DlpPolicy, hits: list[DlpMatch]) -> Any:

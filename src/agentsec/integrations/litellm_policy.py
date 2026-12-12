@@ -37,7 +37,13 @@ from typing import Any, NamedTuple
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
-from agentsec.middleware.dlp import DEFAULT_DLP, MAX_MATCH_RECORDS, DlpMatch, DlpPolicy
+from agentsec.middleware.dlp import (
+    DEFAULT_DLP,
+    MAX_MATCH_RECORDS,
+    DlpMatch,
+    DlpPolicy,
+    ssn_labelled,
+)
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive
@@ -2369,6 +2375,13 @@ class Checker:
                     or s.kind == "fixed"  # dict keys and ids cannot be rewritten in place
                     or (isinstance(s.holder, dict) and bool(s.holder.get("signature")))
                 )
+        for path, text in ssn_labelled(body):
+            # {"ssn": 123456789} in a tool_use input: read after its label, not in place.
+            late = [
+                m for m in dlp.scan(text, "upstream").matches if m.action in ("redact", "block")
+            ]
+            hits += [dataclasses.replace(m, location=_fmt(path)) for m in late]
+            broken |= bool(late)
         for where, group in [*parts.items(), *_upstream_joins(body, red)]:
             if len(group) > 1:
                 text = "".join(group)
@@ -2463,6 +2476,10 @@ class Checker:
                     self.scanner, text, depth, scan.signals, screened, w
                 ):
                     return "injection", _fmt(path)
+        for path, text in ssn_labelled(body):  # as _outbound
+            w.tick()
+            if any(m.action in ("redact", "block") for m in dlp.scan(text, "upstream").matches):
+                return "dlp", _fmt(path)
         # Text runs a provider or the model reads as one: content parts, and LiteLLM's joins.
         groups = [*_upstream_joins(body, {})]
         for path, items in w.lists:

@@ -17,7 +17,7 @@ import os
 import re
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -343,7 +343,7 @@ class DlpPolicy:
             rank=lambda f: self._rank(text, f, surface, tool, today),
             # Per finding, before the merge: "token=$ghp_..." is a reference-shaped assignment
             # around a real token, and the token must survive it.
-            skip=lambda f: bool(_REFERENCE.fullmatch(fold(text[f.start : f.end]))),
+            skip=lambda f: _is_reference(text, f),
             # The unfolded text too: folding glues a key to a letter after a zero-width space,
             # or turns a trailing superscript into a digit, and the value's end guard fails.
             raw=True,
@@ -638,10 +638,14 @@ def _named(
         if (
             name != "ssn"
             and len(value.strip()) >= 4
-            and not find_sensitive(text, include_pii=False, raw=True)
+            and not _REFERENCE.fullmatch(fold(value.strip()))
+            and not find_sensitive(
+                text, include_pii=False, raw=True, skip=lambda f: _is_reference(text, f)
+            )
         ):
             # No rule takes it unquoted ("red fox ate pie" has no 4-character run, a bare
             # "Authorization: none" no scheme): quoted, the assignment rule takes it whole.
+            # References are skipped as DLP skips them: "$HOME my pass" is not a reference.
             label = "password" if name == "password" else "secret"
             text = f"{label}: {json.dumps(value, ensure_ascii=False)}"
         yield path, text
@@ -650,6 +654,27 @@ def _named(
         # count); under a password key it is still scanned.
         if name != "secret":
             yield path, f"{name}: {json.dumps(value)}"
+
+
+def _is_reference(text: str, f: Finding) -> bool:
+    return bool(_REFERENCE.fullmatch(fold(text[f.start : f.end])))
+
+
+def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
+    """Every string or number under an SSN label key ({"ssn": 123456789} in a tool_use input)
+    anywhere in ``node``, as "ssn: <value>" with its path: the us_ssn rule takes a bare 9-digit
+    value only after its label, and a body walk scans keys and values apart."""
+    stack: list[tuple[tuple[Any, ...], Any, bool]] = [((), node, False)]
+    while stack:
+        path, value, under = stack.pop()
+        if isinstance(value, Mapping):
+            stack += [((*path, k), v, under or _ssn_key(str(k)[-200:])) for k, v in value.items()]
+        elif isinstance(value, list | tuple):
+            stack += [((*path, i), v, under) for i, v in enumerate(value)]
+        elif under and isinstance(value, str):
+            yield path, f"ssn: {value}"
+        elif under and isinstance(value, int | float) and not isinstance(value, bool):
+            yield path, f"ssn: {json.dumps(value)}"
 
 
 def _safe_key(key: str, extra: tuple[_Rule, ...] = ()) -> str:

@@ -60,6 +60,23 @@ def test_host_ending_in_a_number_that_is_not_ipv4_is_refused(host: str) -> None:
     assert check_url(f"https://{host}/", rule, resolver=_no_dns)
 
 
+@pytest.mark.parametrize("resolve_dns", [True, False])
+@pytest.mark.parametrize("host", ["8.8.0x.8", "8.8.8.0X", "0x.8.8.8"])
+def test_bare_0x_part_is_refused_even_if_it_resolves_public(host: str, resolve_dns: bool) -> None:
+    # curl and glibc inet_aton resolve these as DNS names, WHATWG reads 0x as 0: refuse both.
+    rule = ArgRule(type="url", resolve_dns=resolve_dns)
+    assert check_url(f"https://{host}/", rule, resolver=lambda h: ["8.8.8.8"])
+
+
+def test_bare_0x_part_is_refused_without_block_private() -> None:
+    rule = ArgRule(type="url", block_private=False)
+    feed = Blocklist.from_entries(networks=["10.0.0.0/8"])
+    assert check_url("https://8.8.0x.8/", rule, resolver=lambda h: ["10.0.0.1"], blocklist=feed)
+    assert BlocklistLinkValidator(Blocklist.from_entries(domains=["evil.example"])).check(
+        "[c](https://8.8.0x.8/login)"
+    )
+
+
 def test_ordinary_names_still_pass() -> None:
     rule = ArgRule(type="url", resolve_dns=False)
     for host in ["example.com", "0x.example", "1.example", "0xg.example.com"]:

@@ -279,8 +279,10 @@ def _ascii_host(host: str) -> str | None:
             return None
     # WHATWG fetchers read a host whose last label is numeric as IPv4 and refuse it if that
     # fails ("1.2.3.4.5", "a.0x"). Judging it as a DNS name would guess at another parser.
-    elif (
-        _NUMERIC_LABEL.fullmatch(ascii_form.rsplit(".", 1)[-1]) and _parse_ipv4(ascii_form) is None
+    # A bare "0x" part is 0 to WHATWG but makes curl and glibc inet_aton resolve the host as a
+    # DNS name ("8.8.0x.8"), so parsers disagree on it: refuse rather than pick one.
+    elif _NUMERIC_LABEL.fullmatch(ascii_form.rsplit(".", 1)[-1]) and (
+        _parse_ipv4(ascii_form) is None or "0x" in ascii_form.split(".")
     ):
         return None
     return ascii_form

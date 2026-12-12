@@ -116,7 +116,9 @@ def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs
     root's descriptor one component at a time with ``O_NOFOLLOW`` (``openat``), so any symlink
     put on the path fails the open instead of being followed. On Windows the open handle's own
     final path must be the checked path; elsewhere the opened file must be the same file (device
-    and inode) that the checked path names. Only regular files open.
+    and inode) that the checked path names. ``path`` must be symlink-free below its root (as the
+    guard's pinned path is): it is never re-resolved, so a link already on it is refused rather
+    than followed to another file in the root. Only regular files open.
     Raises :class:`PermissionError` outside the roots and :class:`OSError` on a symlink.
 
     Not covered: a hard link inside a root to a file outside it (the same file either way), and,
@@ -126,6 +128,10 @@ def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs
     ok, resolved = path_within_roots(path, roots)
     if not ok:
         raise PermissionError(f"path escapes allowed roots: {path!r}")
+    # Open only the path as given, never what it resolves to now: a link swapped in after the
+    # guard pinned it would lead to a file the guard's deny patterns or narrower roots refused.
+    if not _link_free_below_root(path, resolved, roots):
+        raise OSError(f"{path!r} has a symlink or junction below its root")
     base = mode.replace("b", "").replace("t", "")
     if base.rstrip("+") not in _MODE_FLAGS or base.count("+") > 1:
         raise ValueError(f"unsupported mode {mode!r}")
@@ -159,6 +165,19 @@ def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs
     except BaseException:  # a bad keyword ("rb" with encoding=) would leak the descriptor
         os.close(fd)
         raise
+
+
+def _link_free_below_root(path: str, resolved: str, roots: Sequence[str]) -> bool:
+    """True if ``resolved`` is ``path`` itself: no link below a root (the root may be one)."""
+    lexical = os.path.normpath(os.path.abspath(path))
+    for r in roots:
+        for base in (os.path.abspath(r), os.path.realpath(r)):
+            if _lexically_under(lexical, base):
+                rest = os.path.relpath(lexical, base)
+                expected = os.path.normpath(os.path.join(os.path.realpath(r), rest))
+                if os.path.normcase(expected) == os.path.normcase(resolved):
+                    return True
+    return False
 
 
 def _opened_at(fd: int, resolved: str) -> bool:

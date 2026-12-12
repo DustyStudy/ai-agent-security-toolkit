@@ -75,7 +75,7 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
         seen = [
             (start + f.offset, start + f.offset + f.length)
             for start, part in zip(starts, parts, strict=False)
-            for f in policy.scan(part, "upstream").matches
+            for f in policy.scan(part, "upstream", cap=False).matches
             if f.action in ("redact", "block")
         ]
         hits += [
@@ -83,7 +83,7 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
                 f, location=f"request.messages[{i}].content.(joined)", action="block"
             )
             for lo, hi in _windows(parts)
-            for f in policy.scan(text[lo:hi], "upstream").matches
+            for f in policy.scan(text[lo:hi], "upstream", cap=False).matches
             if f.action in ("redact", "block")
             and not any(a <= lo + f.offset and lo + f.offset + f.length <= b for a, b in seen)
         ]

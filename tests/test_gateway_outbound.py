@@ -228,3 +228,17 @@ def test_a_secret_a_scan_window_edge_cuts_inside_one_part_is_still_redacted(tmp_
     assert status == 200 and len(up.requests) == 1
     assert value not in json.dumps(up.requests)
     assert [r for r in sink.records if r["event"] == "gateway_outbound_redacted"]
+
+
+def test_a_split_key_behind_fifty_redacted_keys_is_blocked_under_redact(tmp_path):
+    # The joined scan kept only MAX_MATCH_RECORDS (50) matches, so 50 whole keys in front cut
+    # the cross-part match: the padding was redacted and both halves went upstream.
+    pad = " ".join("AKIA" + f"{i:04d}" + "QWERTYUIOPZX" for i in range(60))
+    parts = [
+        {"type": "text", "text": f"{pad} {SECRET[:10]}"},
+        {"type": "text", "text": SECRET[10:]},
+    ]
+    app, up, sink = app_for(tmp_path, "redact")
+    status, _ = call(app, body={"model": "local", "messages": [{"role": "user", "content": parts}]})
+    assert status == 400 and up.requests == []
+    assert [r for r in sink.records if r["event"] == "gateway_outbound_blocked"]

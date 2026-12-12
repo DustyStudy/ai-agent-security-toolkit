@@ -711,6 +711,53 @@ def test_file_references_refused_while_upstream_dlp_acts(setup, part):
     setup().check_request(_chat([part]), "aresponses", WHO)
 
 
+HOSTED_POLICY = POLICY + "  code_interpreter: {}\n  image_generation: {}\n  mcp: {}\n"
+
+
+@pytest.mark.parametrize(
+    ("tool", "code"),
+    [
+        ({"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["file-1"]}},
+         "unscannable_file"),
+        ({"type": "code_interpreter", "container": "cntr_abc123"}, "unscannable_file"),
+        ({"type": "image_generation", "input_image_mask": {"file_id": "file-1"}},
+         "unscannable_file"),
+        ({"type": "image_generation", "input_image_mask": {"image_url": "data:image/png;base64,AA"}},
+         "attachment"),
+    ],
+)  # fmt: skip
+def test_file_references_in_tool_settings_follow_upstream_dlp(setup, tmp_path, tool, code):
+    from agentsec.integrations.litellm_policy import _taint
+
+    # Provider-side files a hosted tool reads, which the check never sees: as an input_file.
+    data = _data(input="summarize the attached file", tools=[tool])
+    acting = setup(HOSTED_POLICY, dlp=REDACT_DLP)
+    _blocked(code, acting.check_request, data, "aresponses", WHO)
+    setup(HOSTED_POLICY).check_request(data, "aresponses", WHO)
+    assert _records(tmp_path, "litellm_input_unscanned")
+    # The model reads what the check never did: the request is untrusted.
+    assert _taint(data) == [f"hosted:{tool['type']}"]
+
+
+def test_remote_urls_in_tool_settings_are_refused(setup):
+    tool = {"type": "image_generation", "input_image_mask": {"image_url": "http://10.0.0.1/m"}}
+    data = _data(input="edit it", tools=[tool])
+    _blocked("attachment", setup(HOSTED_POLICY).check_request, data, "aresponses", WHO)
+
+
+def test_tool_settings_without_file_references_pass(setup):
+    from agentsec.integrations.litellm_policy import _taint
+
+    tools = [
+        {"type": "code_interpreter", "container": {"type": "auto"}},
+        {"type": "mcp", "server_label": "x", "server_url": "https://mcp.example/sse"},
+        _tool("search"),
+    ]
+    data = _data(input="hello", tools=tools)
+    setup(HOSTED_POLICY, dlp=REDACT_DLP).check_request(data, "aresponses", WHO)
+    assert _taint({"tools": tools[:1]}) == []
+
+
 def test_signatures_and_redacted_thinking_are_not_attachments(setup):
     content = [
         {"type": "thinking", "thinking": "hmm", "signature": "c2lnbmF0dXJl"},
@@ -4741,12 +4788,16 @@ def test_final_body_file_references_and_media_follow_upstream_dlp(setup) -> None
                       "file_reference", "messages[0].content[0]"),
         "gemini": ({"contents": [{"parts": [{"fileData": {"fileUri": "files/abc"}}]}]},
                    "file_reference", "contents[0].parts[0]"),
+        "file_ids": ({"tools": [{"type": "code_interpreter", "container": {"file_ids": ["f"]}}]},
+                     "file_reference", "tools[0].container"),
+        "container_id": ({"tools": [{"type": "code_interpreter", "container": "cntr_1"}]},
+                         "file_reference", "tools[0]"),
         "base64": ({"messages": [{"content": [{"type": "image", "source": {"data": image}}]}]},
                    "media", "messages[0].content[0].source.data"),
         "data_uri": ({"messages": [{"content": [{"image_url": {"url": "data:image/png;base64,AA"}}]}]},
                      "media", "messages[0].content[0].image_url.url"),
     }  # fmt: skip
-    acting, monitoring = setup(dlp=REDACT_DLP), setup()
+    acting, monitoring = setup(HOSTED_POLICY, dlp=REDACT_DLP), setup(HOSTED_POLICY)
     for name, (body, reason, where) in bodies.items():
         assert _final(acting, body) == (reason, where), name
         assert _final(monitoring, body) is None, name

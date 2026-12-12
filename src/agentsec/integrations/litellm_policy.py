@@ -934,9 +934,27 @@ def _taint(data: Mapping[str, Any]) -> list[str]:
     ]
     for tool in (t for tools in lists if isinstance(tools, list) for t in tools):
         names = _hosted(tool) if isinstance(tool, dict) else ()
-        if names and names[-1] not in _NO_RETRIEVAL:
+        # Files in its settings (a code_interpreter container's) are outside content too.
+        if names and (names[-1] not in _NO_RETRIEVAL or _tool_refs(tool)):
             sources.append(f"hosted:{names[-1]}")
     return sources
+
+
+def _tool_refs(tool: Mapping[str, Any]) -> list[_Str]:
+    """Files and URLs a provider tool's settings hand the provider, which the check never reads:
+    a ``file_id`` or media URL (an image_generation ``input_image_mask``), a code_interpreter
+    container's ``file_ids`` or an existing container's id. None for a function tool (its
+    schema is not read by the provider) or an MCP tool's own server address."""
+    if not _hosted(tool):
+        return []
+    skip = [("server_url",)] if tool.get("type") == "mcp" else []
+    out = []
+    for s in strings(tool, answer=False, skip=skip):
+        if s.kind == "text" and (s.path == ("container",) or s.path[-2:-1] == ("file_ids",)):
+            s = dataclasses.replace(s, kind="file")
+        if s.kind in ("file", "remote", "inline"):
+            out.append(s)
+    return out
 
 
 def _items(node: Any, path: Path_, sources: list[str]) -> None:
@@ -2162,11 +2180,15 @@ def _hosted(tool: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 def _file_ref(node: Mapping[str, Any]) -> bool:
-    """A provider-side file the check cannot read (OpenAI and Anthropic file ids, Anthropic
-    container uploads, Gemini file data: one with a file URI, not a schema property so named)."""
+    """A provider-side file the check cannot read (OpenAI and Anthropic file ids, a
+    code_interpreter container's file ids or an existing container's id, Anthropic container
+    uploads, Gemini file data: one with a file URI, not a schema property so named)."""
     gemini = (node.get(k) for k in ("fileData", "file_data"))
+    ids = node.get("file_ids")
     return (
         isinstance(node.get("file_id"), str)
+        or isinstance(node.get("container"), str)
+        or (isinstance(ids, list) and any(isinstance(x, str) for x in ids))
         or node.get("type") == "container_upload"
         or any(isinstance(v, Mapping) and {"fileUri", "file_uri"} & v.keys() for v in gemini)
     )
@@ -2401,7 +2423,14 @@ class Checker:
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
             if weak and call is not None:
                 setattr(call, SCREENED, (*getattr(call, SCREENED, ()), *weak))
-        self._attachments(c, found)
+        tools = sent.get("tools")
+        refs = [
+            dataclasses.replace(s, path=("tools", i, *s.path))
+            for i, t in enumerate(tools if isinstance(tools, list) else ())
+            if isinstance(t, dict)
+            for s in _tool_refs(t)
+        ]
+        self._attachments(c, [*found, *refs])
         rules = c.guard.policy.tools
         if (
             any(s.kind == "file" for s in found)

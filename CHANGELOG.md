@@ -5,6 +5,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ## [Unreleased]
 
 ### Upgrade notes
+- Redaction, DLP and audit: token, URL-credential, SSN, card, cookie, Basic/Authorization header, Azure storage, Slack webhook and command-line rules now match with a `_` next to the value (Markdown `_x_`, `__x__`, `MY_ghp_...`), which they skipped before.
+- The password/secret assignment expression rule reads at most 16 elements; past that it takes the rest of the line up to `;` (or the line end once a quote opens), so a long expression is redacted to its end.
+- Sandbox path checks: a path prefix `lstat` cannot check (ELOOP from a symlink loop, or too long) is refused at a following `..`.
+- LiteLLM plugin: a hosted tool's `code_interpreter` container `file_ids`, an existing container id, a hosted shell `environment.container_id`, and an `image_generation` mask's `file_id` or URL count as file references (unscannable-file / remote-attachment rules, final-body `file_reference`, taint). `file_search` `vector_store_ids` stay allowed and taint the request.
+- `agentsec scan-config` now inventories Firebase Studio `.idx` (`airules.md`, `mcp.json`) and JetBrains AI Assistant `.aiassistant` files; re-pin after upgrading.
 - Gateway: `GET /v1/models` and 404/405 responses for a signed-in user now count against `limits.requests_per_min`.
 - Gateway holdback streaming: a client that stops reading is cut off after 2 x `upstream_timeout_s` from the start of the stream, freeing its upstream slot.
 - Gateway MCP: a tool result whose secret spans content blocks (a private key's BEGIN line in one block, its body in the next, or a token split between adjacent text blocks, which clients read joined with no separator) is withheld.
@@ -34,6 +39,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - LiteLLM plugin: the `prompt` audit record (`log_content`) redacts values by their labels as the audit logger does: a credential key or `[name, value]` pair name hides the whole value (tool settings, numbers and ids included), and an SSN label redacts a 9-digit SSN under it. A string that decodes as JSON (OpenAI `function.arguments`, a tool result's content) is recorded as its decoded form, redacted by the same labels and re-serialized, never as the raw string; the separate decoded copy of an escaped JSON string is no longer recorded.
 
 ### Security
+- Redaction and DLP: a `_` before or after a secret, SSN or card (Markdown `_KEY_` / `__KEY__`) hid it from output redaction, tool-argument blocking, upstream DLP and audit redaction.
+- Redaction and DLP: the overlap merge re-ranked the growing merged span for every overlapping finding (quadratic CPU, minutes on one 200K string); the password expression rule cost seconds per pass on adversarial 200K text.
+- Audit and gateway outbound DLP: a no-separator join match could erase a later content part's key (`Authorization`, `--password`) and leave its value in clear in the prompt record, or let the outbound joined-parts check forward it.
+- Sandbox: a symlink loop in a root made `lstat` fail with ELOOP, skipping the check for `..` after a symlink, so `realpath` still looked up `/net/<host>`.
+- LiteLLM plugin: `code_interpreter` container `file_ids` and container ids bypassed the unscannable-file rule in the request hook and the final-body gate, and did not taint the request.
+- `scan-config`: Firebase Studio and JetBrains AI Assistant rule and MCP files were not pinned or scanned.
 - Gateway: `GET /v1/models`, 404/405 responses and policy refusals before the limiter skipped the per-user rate limiter and wrote an audit record per request.
 - Gateway holdback streaming: a client that stopped reading held one of the 32 global upstream slots indefinitely, so a few accounts could make every user get 503.
 - Gateway MCP: a private key whose BEGIN line was in a separate content block, or a token, AWS key or password split between adjacent text blocks, passed tool-result redaction.

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from agentsec.gateway import Gateway
+from agentsec.gateway import Gateway, dashboard
 from tests.test_gateway import USER, FakeUpstream, MemorySink, call, chat, gateway, write_config
 
 CANARY = "CANARY-7f3a9c"
@@ -204,6 +205,60 @@ def test_evidence_is_get_only_and_off_without_config(tmp_path):
     app, _ = gateway(tmp_path)
     assert admin(app, "/evidence/v0.12.0/tests.html")[0] == 404
     assert "admin.evidence_dir" in admin(app)[2]
+
+
+def swap_after_check(monkeypatch, swap):
+    """Run ``swap`` right after the /evidence check passes: the check-then-read window."""
+    check = dashboard._servable
+
+    def checked_then_swapped(*args):
+        ok = check(*args)
+        swap()
+        return ok
+
+    monkeypatch.setattr(dashboard, "_servable", checked_then_swapped)
+
+
+def test_evidence_swapped_for_a_large_file_after_the_check_is_not_served(tmp_path, monkeypatch):
+    page = tmp_path / "v1" / "a.html"
+    page.parent.mkdir()
+    page.write_bytes(b"small")
+    monkeypatch.setattr(dashboard, "MAX_REPORT_BYTES", 100)
+    swap_after_check(monkeypatch, lambda: page.write_bytes(b"X" * 1000))
+    assert dashboard.read_evidence(str(tmp_path), "/evidence/v1/a.html") is None
+
+
+def test_evidence_swapped_for_a_symlink_after_the_check_is_not_served(tmp_path, monkeypatch):
+    root = tmp_path / "evidence"
+    page = root / "v1" / "a.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("ok")
+    (tmp_path / "secret.html").write_text(CANARY)
+
+    def to_link():
+        page.unlink()
+        page.symlink_to(tmp_path / "secret.html")
+
+    try:
+        (tmp_path / "probe").symlink_to(tmp_path / "secret.html")
+    except OSError:  # Windows without the symlink privilege; CI's runners have it
+        pytest.skip("cannot create symlinks here")
+    swap_after_check(monkeypatch, to_link)
+    assert dashboard.read_evidence(str(root), "/evidence/v1/a.html") is None
+
+
+def test_fuzz_report_grown_after_the_size_check_is_refused(tmp_path, monkeypatch):
+    path = tmp_path / "fuzz.json"
+    path.write_text(json.dumps({"total": 1, "pad": "X" * 1000}))
+    monkeypatch.setattr(dashboard, "MAX_REPORT_BYTES", 100)
+    # A device like /dev/zero reports size 0, as does a file that grows after it is checked.
+    real_stat = dashboard.Path.stat
+    monkeypatch.setattr(
+        dashboard.Path,
+        "stat",
+        lambda p, **kw: os.stat_result((0,) * 10) if p == path else real_stat(p, **kw),
+    )
+    assert dashboard.load_fuzz_summary(str(path)) == {"error": "report too large"}
 
 
 def test_dashboard_shows_dlp_findings_per_category_without_values(tmp_path):

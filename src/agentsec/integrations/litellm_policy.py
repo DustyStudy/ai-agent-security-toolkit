@@ -772,21 +772,106 @@ def _decoded(text: str) -> str | None:
     return "\n".join(out) or None
 
 
-def _fixed(node: Any) -> Iterator[str]:
+def _fixed(node: Any, path: Path_ = ()) -> Iterator[tuple[Path_, str]]:
     """Dict keys, identifier values and JSON numbers (as their decimal text, which DLP sees as
-    it would a string): sent upstream, but not rewritable in place."""
+    it would a string), with their paths (a key's is its dict's): sent upstream, but not
+    rewritable in place."""
     if isinstance(node, int | float) and not isinstance(node, bool):
-        yield json.dumps(node)
+        yield path, json.dumps(node)
     elif isinstance(node, list):
-        for v in node:
-            yield from _fixed(v)
+        for i, v in enumerate(node):
+            yield from _fixed(v, (*path, i))
     elif isinstance(node, dict):
         for k, v in node.items():
-            yield str(k)
+            yield path, str(k)
             if k in _STRUCTURAL and isinstance(v, str):
-                yield v
+                yield (*path, k), v
             else:
-                yield from _fixed(v)
+                yield from _fixed(v, (*path, k))
+
+
+class _Labels:
+    """The prompt audit record's form of a string at a path in ``root``, redacted by the labels
+    on that path as AuditLogger._clean redacts a dict or a [name, value] pair: flattened, the
+    labels are gone. A credential label anywhere hides the whole value; an SSN label
+    ({"ssn": x}, taxpayer_id, [["ssn", x]]) redacts a 9-digit SSN in it."""
+
+    def __init__(self, root: Any) -> None:
+        # path -> (credential kind, under an SSN label, node there or None past a gap)
+        self.memo: dict[Path_, tuple[str | None, bool, Any]] = {(): (None, False, root)}
+        self.kinds: dict[str, tuple[str | None, bool]] = {}
+
+    def _at(self, path: Path_) -> tuple[str | None, bool, Any]:
+        if (hit := self.memo.get(path)) is not None:
+            return hit
+        cred, ssn, parent = self._at(path[:-1])
+        k, name, node = path[-1], None, None
+        if isinstance(parent, str) and k == "(json)":
+            # The walk's step into a JSON string (OpenAI arguments, tool results): decoded the
+            # same bounded way, so its keys and [name, value] pairs label what is under them.
+            if path.count("(json)") <= _JSON_DEPTH and parent.lstrip()[:1] in ("{", "["):
+                with contextlib.suppress(ValueError, RecursionError):
+                    node = json.loads(parent)
+        elif isinstance(parent, dict) and k in parent:
+            name, node = str(k), parent[k]
+        elif isinstance(parent, list) and isinstance(k, int) and 0 <= k < len(parent):
+            node = parent[k]
+            if k == 1 and len(parent) == 2 and isinstance(parent[0], str):
+                name = parent[0]  # a [name, value] pair, as in header lists
+        elif isinstance(k, str):
+            name = k  # a step the walk added (not in ``root``) still labels what is under it
+        if name is not None and cred is None:
+            if (kind := self.kinds.get(name := name[-200:])) is None:
+                _live()  # a body of many unique keys: the check timeout can stop this walk
+                kind = self.kinds[name] = (_ev._credential_key(name), _ev._ssn_key(name))
+            cred, ssn = kind[0], ssn or kind[1]
+        self.memo[path] = hit = (cred, ssn, node)
+        return hit
+
+    def __call__(self, path: Path_, text: str) -> str:
+        if self._at(path)[0] is None and isinstance(
+            tree := self._at(inner := (*path, "(json)"))[2], dict | list
+        ):
+            # Never the raw string: its decoded form, redacted as the object form would be.
+            try:
+                return json.dumps(self._tree(inner, tree), ensure_ascii=False)
+            except RecursionError:
+                return "[REDACTED:json]"
+        return self._label(path, text)
+
+    def _label(self, path: Path_, text: str) -> str:
+        cred, ssn, _ = self._at(path)
+        if cred is not None:
+            return f"[REDACTED:{cred}]"
+        if ssn:
+            shown: str = _ev._ssn_relabel(text)
+            return shown
+        return text
+
+    def _tree(self, path: Path_, node: Any) -> Any:
+        cred, ssn, _ = self._at(path)
+        if cred is not None:
+            return f"[REDACTED:{cred}]"
+        if isinstance(node, dict):
+            return {self._label(path, str(k)): self._tree((*path, k), v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [self._tree((*path, i), v) for i, v in enumerate(node)]
+        if isinstance(node, str):
+            return self(path, node)
+        if ssn and isinstance(node, int | float) and not isinstance(node, bool):
+            return _ev._ssn_relabel(json.dumps(node))
+        return node
+
+
+def _fixed_shown(node: Any) -> dict[str, str]:
+    """Each non-empty text of ``_fixed(node)`` (screened as is), deduplicated in order, mapped
+    to its prompt-record form: redacted if any of its occurrences is (see ``_Labels``)."""
+    labels = _Labels(node)
+    out: dict[str, str] = {}
+    for path, raw in _fixed(node):
+        if raw and out.get(raw, raw) == raw:
+            out[raw] = labels(path, raw)
+    return out
 
 
 def _credential(path: Path_) -> bool:
@@ -2256,19 +2341,28 @@ class Checker:
         ]
         texts += [
             _Str("fixed", ("(forwarded keys)",), t, None)
-            for t in dict.fromkeys([*forwarded, *_fixed(sent_ctl)])
+            for t in dict.fromkeys([*forwarded, *(t for _, t in _fixed(sent_ctl))])
             if t
         ]
-        fixed = "\n".join(dict.fromkeys(s for s in _fixed(body) if s))
+        # Screened unhidden; the prompt record gets a copy with labelled values hidden (an
+        # injection under {"secret": {"type": ...}} must still be screened).
+        shown = _fixed_shown(body)
+        fixed = "\n".join(shown)
+        fixed_record = "\n".join(shown.values())
         if fixed:
             texts.append(_Str("fixed", ("(keys and ids)",), fixed, None))
         # Tool settings that go upstream: every string whatever its key (in a JSON Schema
         # `signature` or `logprobs` is an ordinary keyword), screened and DLP-checked. They are
-        # not rewritten in place, so a DLP redact or block there refuses.
-        settings = [s.text for s in strings(sent, answer=False, every=True)] + list(_fixed(sent))
-        texts += [
-            _Str("fixed", ("(tool settings)",), t, None) for t in dict.fromkeys(settings) if t
+        # not rewritten in place, so a DLP redact or block there refuses. Each keeps its path:
+        # the prompt record redacts a value under a credential key (an MCP token) by it.
+        settings = [
+            _Str("fixed", ("(tool settings)", *s.path), s.text, None)
+            for s in strings(sent, answer=False, every=True)
+            if s.text
         ]
+        named = {s.text for s in settings}
+        settings_shown = {t: m for t, m in _fixed_shown(sent).items() if t not in named}
+        texts += settings + [_Str("fixed", ("(tool settings)",), t, None) for t in settings_shown]
         if call_type not in _EMBEDDINGS:
             # Embeddings are not acted on, and documents that quote an injection would fail.
             views = [
@@ -2276,7 +2370,23 @@ class Checker:
                 for s in texts
                 if (d := _decoded(s.text))
             ]
-            weak = self._screen(c, [*texts, *views])
+            # The prompt record: each string redacted by the labels on its path (see _Labels).
+            # Forwarded headers and ids are not prompt text, and their names (by which the
+            # audit logger redacts credentials) are gone once joined: kept out of it. A decoded
+            # view (all keys, then all values) is a scan aid whose raw text is in it already.
+            body_labels, sent_labels = _Labels(body), _Labels(sent)
+            record = [
+                fixed_record
+                if s.path == ("(keys and ids)",)
+                else settings_shown[s.text]
+                if s.path == ("(tool settings)",)
+                else sent_labels(s.path[1:], s.text)
+                if s.path[:1] == ("(tool settings)",)
+                else body_labels(s.path, s.text)
+                for s in texts
+                if s.path != ("(forwarded keys)",)
+            ]
+            weak = self._screen(c, [*texts, *views], record)
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
             if weak and call is not None:
                 setattr(call, SCREENED, (*getattr(call, SCREENED, ()), *weak))
@@ -2322,10 +2432,11 @@ class Checker:
         self._outbound(c, texts, edits, body)
         return (edits if self.enforce else []), _Mark((call_type, *_taint(data)))
 
-    def _screen(self, c: _Ctx, texts: Sequence[_Str]) -> list[str]:
+    def _screen(self, c: _Ctx, texts: Sequence[_Str], record: Sequence[str]) -> list[str]:
         """Injection scan of every string, audited as one record per request (not per string,
         which let a request of many short strings write many times its size to the log).
-        Returns the strings with signals too weak to flag (for the final-body gate)."""
+        Returns the strings with signals too weak to flag (for the final-body gate). ``record``:
+        the prompt-record form of the strings, credentials and SSNs hidden."""
         flagged: list[dict[str, Any]] = []
         reasons: list[str] = []
         cut = []
@@ -2344,23 +2455,7 @@ class Checker:
                 )
             if scan.flagged and self.config.block_on_injection:
                 reasons.append(f"{where}: injection signals: {', '.join(scan.signals)}")
-        # Forwarded headers and ids are not prompt text, and their names (by which the audit
-        # logger redacts credentials) are gone once joined: kept out of the record.
-        # A value under a credential key ({"password": "red fox ate pie"}) is redacted by its
-        # key, as the logger would a dict: flattened, the key name is gone.
-        prompt = [
-            next(
-                (
-                    f"[REDACTED:{kind}]"
-                    for k in s.path
-                    if isinstance(k, str) and (kind := _ev._credential_key(k[-200:]))
-                ),
-                s.text,
-            )
-            for s in texts
-            if s.path != ("(forwarded keys)",)
-        ]
-        c.log.log(_ev.PROMPT, source="request", strings=len(texts), text=_audit_text(c, prompt))
+        c.log.log(_ev.PROMPT, source="request", strings=len(texts), text=_audit_text(c, record))
         if flagged:
             c.log.log(
                 _ev.INJECTION_SIGNAL,

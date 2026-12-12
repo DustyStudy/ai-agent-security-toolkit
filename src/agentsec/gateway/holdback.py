@@ -15,11 +15,10 @@ by that final check; the gateway then ends the stream with an error (see app.py)
 from __future__ import annotations
 
 import re
-import unicodedata
 from bisect import bisect_left
 
-from agentsec.middleware.redact import _INVISIBLE_NON_CF, _fold_char
-from agentsec.middleware.validators import OutputGuard, _parens, _unescape, css_decoded
+from agentsec.middleware.redact import _fold_char
+from agentsec.middleware.validators import OutputGuard, _parens, _skips, _unescape, css_decoded
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
@@ -142,16 +141,42 @@ def _tag_end(text: str, start: int) -> int:
     return end if end < len(text) else -1
 
 
-def _unseen(ch: str) -> bool:
-    """Whitespace, or a character fold() drops (zero-width, variation selector, tag).
+def _unseen(ch: str, gap: bool) -> tuple[bool, bool]:
+    """Whether ``ch`` folds to nothing the validators read, and whether what follows it comes
+    after whitespace (``gap``: whether ``ch`` does). That is whitespace, a character fold()
+    drops (zero-width, variation selector, tag), a combining mark on whitespace, or a spacing
+    accent that folds to a space plus a mark ("´", "‾").
 
     Counted as the validators read text: ProtectedStringValidator ignores whitespace and the
-    detectors run on fold(), so "A" and "B" 100 spaces or zero-width spaces apart still match
-    "AB", and that padding must not push "A" out of the window.
+    marks on it, and the detectors run on fold(), so "A" and "B" 100 spaces, zero-width spaces
+    or acute accents apart still match "AB", and that padding must not push "A" out of the
+    window.
     """
-    return ch.isspace() or (
-        not ch.isascii() and (unicodedata.category(ch) == "Cf" or ch in _INVISIBLE_NON_CF)
-    )
+    seen = False
+    for f in ch if ch.isascii() else _fold_char(ch):
+        skip, gap = _skips(f, gap)
+        seen = seen or not skip
+    return not seen, gap
+
+
+def _all_unseen(text: str) -> bool:
+    gap = True  # where a reference sits is not tracked: a mark counts as on whitespace
+    for ch in text:
+        unseen, gap = _unseen(ch, gap)
+        if not unseen:
+            return False
+    return True
+
+
+def _visible(text: str) -> str:
+    """``text`` with what _unseen skips dropped; whitespace kept, and a space for a character
+    that ends on whitespace ("´"), so runs still collapse."""
+    out = []
+    gap = False
+    for ch in text:
+        unseen, gap = _unseen(ch, gap)
+        out.append(ch if not unseen or ch.isspace() else " " if gap else "")
+    return "".join(out)
 
 
 # A character reference as html.unescape() reads it.
@@ -165,7 +190,7 @@ def _ref_padding(text: str) -> bool:
     the start of a secret out of the window."""
     return "&" in text and any(
         (ref.startswith("&#") and len(ref) > len("&#1114111;"))
-        or all(map(_unseen, _unescape(ref)))  # unchanged (not a reference): keeps its "&"
+        or _all_unseen(_unescape(ref))  # unchanged (not a reference): keeps its "&"
         for ref in _CHAR_REF.findall(text)
     )
 
@@ -182,6 +207,7 @@ class Holdback:
         # starts: kept as text arrives, so invisible padding is not rescanned on every feed.
         self._seen: list[int] = []
         self._base = 0
+        self._gap = False  # the text so far ends on whitespace (see _unseen)
         self._stalled = True  # the last feed released nothing
         self._overflow: list[str] = []  # once buffering: everything else, unjoined
         self._fence_open = False  # whether the released text ends inside a code fence
@@ -197,7 +223,11 @@ class Holdback:
         if len(self._pending) > self._cap:
             self.buffering = True
             return ""
-        new = [start + i for i, ch in enumerate(piece) if not _unseen(ch)]
+        new = []
+        for i, ch in enumerate(piece):
+            unseen, self._gap = _unseen(ch, self._gap)
+            if not unseen:
+                new.append(start + i)
         self._seen += new
         # Nothing visible since a feed that released nothing: holding on is always safe, and
         # rescanning the pending text for each chunk of padding is quadratic CPU.
@@ -231,7 +261,7 @@ class Holdback:
         # final check.
         tail = self._tail + out
         if not tail.isascii():
-            tail = "".join(ch for ch in tail if ch.isspace() or _fold_char(ch))
+            tail = _visible(tail)
         self._tail = _SPACES.sub(_one_space, tail)[-2 * self._hold :]
         self._fence_open ^= out.count(FENCE) % 2 == 1
         return out

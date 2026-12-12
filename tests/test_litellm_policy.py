@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -4839,6 +4840,103 @@ def test_keyed_passphrase_is_not_in_the_prompt_record(setup, tmp_path) -> None:
     assert "red fox ate pie" not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("dlp", [None, BLOCK_CREDS], ids=["default", "block"])
+@pytest.mark.parametrize(
+    ("tool_input", "secret"),
+    # Ids, not the values: the audit file records the tmp_path the test id is part of.
+    ids=[
+        *["ssn", "ssn-num", "ssn-pair-num", "pw-num", "pw-pair-num"],
+        *["ssn-id", "pw-id", "pw-pair-type", "side-pw-pair", "side-ssn-pair"],
+        *["taxpayer", "ssn-pair", "key-pair", "basic-pair", "pw-pair", "pw-pair-nested"],
+    ],
+    argvalues=[
+        ({"ssn": "123456789"}, "123456789"),
+        # A JSON number, or an id under a label, goes in the record's keys-and-ids text.
+        ({"ssn": 123456789}, "123456789"),
+        ({"f": [["ssn", 123456789]]}, "123456789"),
+        ({"password": 98765432}, "98765432"),
+        ({"f": [["password", 98765432]]}, "98765432"),
+        ({"ssn": {"id": "123456789"}}, "123456789"),
+        ({"password": {"id": "red fox ate pie"}}, "red fox ate pie"),
+        ({"f": [["password", {"type": "red fox ate pie"}]]}, "red fox ate pie"),
+        # Only the every-string walk finds a pair under a side key (logprobs, token_ids).
+        ({"logprobs": [["password", "red fox ate pie"]]}, "red fox ate pie"),
+        ({"token_ids": [["ssn", "123456789"]]}, "123456789"),
+        ({"taxpayer_id": "123456789"}, "123456789"),
+        ({"form": [["ssn", "123456789"]]}, "123456789"),
+        ({"headers": [["X-Api-Key", (key := "Tr0ub4" + "dor-and-3")]]}, key),
+        ({"headers": [["Authorization", "Basic " + (b64 := "YWRtaW46" + "VHIwdWI0ZG9y")]]}, b64),
+        ({"form": [["password", "red fox ate pie"]]}, "red fox ate pie"),
+        ({"form": [["password", {"v": ["red fox ate pie"]}]]}, "red fox ate pie"),
+    ],
+)
+def test_labelled_value_is_not_in_the_prompt_record(setup, tmp_path, dlp, tool_input, secret):
+    # An SSN label and a [name, value] pair's name label a value as a credential key does;
+    # flattened, both are gone, so the record redacts by them as the logger would.
+    checker = setup(dlp=dlp, agentsec_log_content=True)
+    with contextlib.suppress(Blocked):
+        checker.check_request(_history(tool_input), "anthropic_messages", WHO)
+    assert secret not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("arguments", "secret"),
+    ids=["ssn", "password"],
+    argvalues=[
+        ('{"ssn": "123456789", "n": "a\\nb"}', "123456789"),
+        ('{"password": "red fox ate pie", "n": "a\\nb"}', "red fox ate pie"),
+    ],
+)
+def test_decoded_arguments_are_not_in_the_prompt_record(setup, tmp_path, arguments, secret):
+    # An escape makes the gate screen the decoded JSON too; flattened, its keys no longer
+    # label its values, so the decoded view stays out of the record (the raw string is in it).
+    checker = setup(agentsec_log_content=True)
+    msgs = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": None, "tool_calls": [_tc("search", arguments)]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    with contextlib.suppress(Blocked):
+        checker.check_request(_data(messages=msgs), "acompletion", WHO)
+    assert secret not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+
+
+_FOX = " ".join(["red", "fox", "ate", "pie"])
+_HDR_KEY = "Tr0ub4" + "dor-and-3"
+
+
+@pytest.mark.parametrize("place", ["arguments", "tool_result"])
+@pytest.mark.parametrize(
+    ("value", "secret"),
+    ids=["pw-pair", "taxpayer", "pw-id", "key-pair", "key-type", "secret-key"],
+    argvalues=[
+        ({"f": [["password", _FOX]]}, _FOX),
+        ({"taxpayer_id": "123456789"}, "123456789"),
+        ({"password": {"id": _FOX}}, _FOX),
+        ({"headers": [["X-Api-Key", _HDR_KEY]]}, _HDR_KEY),
+        ({"api_key": {"type": _FOX}}, _FOX),
+        ({"secret": {_FOX: 1}}, _FOX),
+    ],
+)
+def test_labelled_value_in_a_json_string_is_not_in_the_prompt_record(
+    setup, tmp_path, place, value, secret
+):
+    # OpenAI tool-call arguments and tool results are JSON strings: the record redacts their
+    # decoded form by its labels, as it does the object form, and never logs the raw string.
+    checker = setup(agentsec_log_content=True)
+    text = json.dumps(value)
+    args, result = (text, "ok") if place == "arguments" else ("{}", text)
+    msgs = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": None, "tool_calls": [_tc("search", args)]},
+        {"role": "tool", "tool_call_id": "c1", "content": result},
+    ]
+    with contextlib.suppress(Blocked):
+        checker.check_request(_data(messages=msgs), "acompletion", WHO)
+    assert _records(tmp_path, "prompt")  # the record was written
+    assert secret not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("word", ["description", "type", "format", "title", "required"])
 def test_credential_under_a_schema_word_key_is_refused(setup, word) -> None:
     checker = setup(dlp=BLOCK_CREDS)
@@ -5037,3 +5135,119 @@ def test_part_with_over_fifty_matches_is_still_redacted_in_place(setup):
     out = _request(setup(dlp=REDACT_DLP), _chat(parts))
     assert "Zq000xVb7Lm2" not in json.dumps(out)
     assert out["messages"][0]["content"][1]["text"] == " end"
+
+
+# ---------------------------------------------------------------------- review round 26
+@pytest.mark.parametrize(
+    "msg",
+    [
+        # Escaped JSON arguments: the decoded copy put every key before every value.
+        {
+            "role": "assistant",
+            "tool_calls": [_tc("search", json.dumps({"password": "red fox ate pie", "n": "café"}))],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": '{"api_key": "red fox ate pie", "m": "a\\nb"}',
+        },
+    ],
+)
+def test_decoded_json_view_keeps_a_keyed_value_out_of_the_prompt_record(
+    setup, tmp_path, msg
+) -> None:
+    checker = setup(agentsec_log_content=True)
+    body = {"messages": [{"role": "user", "content": "log me in"}, msg]}
+    checker.check_request(_data(**body), "acompletion", WHO)
+    assert "red fox ate pie" not in json.dumps(_records(tmp_path, "prompt"))
+
+
+@pytest.mark.parametrize(
+    ("call_type", "extra"),
+    [
+        (
+            "aresponses",
+            {
+                "input": "hi",
+                "tools": [
+                    {"type": "mcp", "server_label": "s", "authorization": "Zx81LmQ0pR7vW2yT"}
+                ],
+            },
+        ),
+        (
+            "anthropic_messages",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "mcp_servers": [
+                    {
+                        "type": "url",
+                        "url": "https://mcp.example",
+                        "name": "s",
+                        "authorization_token": "Zx81LmQ0pR7vW2yT",
+                    }
+                ],
+            },
+        ),
+    ],
+)
+def test_tool_settings_credential_is_not_in_the_prompt_record(
+    setup, tmp_path, call_type, extra
+) -> None:
+    checker = setup("version: 1\ntools:\n  mcp: {}\n  mcp_servers: {}\n", agentsec_log_content=True)
+    checker.check_request(_data(**extra), call_type, WHO)
+    assert "Zx81LmQ0pR7vW2yT" not in json.dumps(_records(tmp_path, "prompt"))
+
+
+def test_tool_schema_credential_default_is_not_in_the_prompt_record(setup, tmp_path) -> None:
+    checker = setup(agentsec_log_content=True)
+    params = {
+        "type": "object",
+        "properties": {"password": {"type": "string", "default": "red fox ate pie"}},
+    }
+    tool = {"type": "function", "function": {"name": "search", "parameters": params}}
+    checker.check_request(_chat("hi", tools=[tool]), "acompletion", WHO)
+    assert "red fox ate pie" not in json.dumps(_records(tmp_path, "prompt"))
+
+
+def test_numeric_credential_is_not_in_the_prompt_record(setup, tmp_path) -> None:
+    # JSON numbers go into the keys-and-ids text without their key.
+    checker = setup(agentsec_log_content=True)
+    checker.check_request(_history({"password": 73914682}), "anthropic_messages", WHO)
+    assert "73914682" not in json.dumps(_records(tmp_path, "prompt"))
+    # Still DLP-checked, by the keyed scan.
+    data = _history({"password": 73914682})
+    _blocked("dlp_input", setup(dlp=BLOCK_CREDS).check_request, data, "anthropic_messages", WHO)
+
+
+@pytest.mark.parametrize(
+    "inp",
+    [
+        {"secret": {"type": INJECTION}},
+        {"password": {"role": INJECTION}},
+        {"api_key": [{"id": INJECTION}]},
+    ],
+)
+def test_structural_value_under_a_credential_key_is_still_screened(setup, tmp_path, inp) -> None:
+    # The prompt record hides it; the request hook's scan must not.
+    checker = setup(agentsec_log_content=True, agentsec_block_on_injection=False)
+    checker.check_request(_history(inp), "anthropic_messages", WHO)
+    assert _records(tmp_path, "injection_signal")
+    assert INJECTION not in json.dumps(_records(tmp_path, "prompt"))
+    _blocked("injection", setup().check_request, _history(inp), "anthropic_messages", WHO)
+
+
+def test_hiding_credential_values_stops_when_the_check_is_cancelled() -> None:
+    import threading
+
+    from agentsec.integrations.litellm_policy import CANCEL, Cancelled, _fixed, _fixed_shown
+
+    stop = threading.Event()
+    stop.set()
+    token = CANCEL.set(stop)
+    try:
+        # The screened copy needs no key check.
+        assert [t for _, t in _fixed({"k": 1})] == ["k", "1"]
+        with pytest.raises(Cancelled):
+            _fixed_shown({"k": 1})
+    finally:
+        CANCEL.reset(token)

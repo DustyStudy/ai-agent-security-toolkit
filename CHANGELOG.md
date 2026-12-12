@@ -26,6 +26,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - DLP `tool_args` and audit: a list of strings (argv) and a JSON array or Python list repr in a string are also read as one command line, so `["mysql", "--password", x]` is redacted in audit records and blocked like the same command as one string. Numbers under token or secret keys are scanned.
 - Sandbox path checks refuse a `..` that steps outside the roots or back over a symlink before the path is resolved, even when the final path is inside a root.
 - Gateway MCP: embedded resource text is read joined with the text blocks around it, and that join is also checked for protected strings and block-mode secrets. A value that runs on from the end of one block into the next (a one-block-per-line log) withholds the result rather than being redacted in part.
+- Gateway SAML: a cross-site or same-site navigation to `/saml/login` (`Sec-Fetch-Site`) now gets an unframeable page with a link to continue instead of signing in; opening the URL directly still signs in at once. Set `max_authn_age_s` so a lured click cannot mint a token without a fresh IdP sign-in.
+- Gateway holdback streaming: combining marks after whitespace, spacing accents (U+00B4, U+00A8, U+203E, U+02D8-U+02DD) and character references that decode to them no longer count toward the window, as the protected-string check drops them; such padding is held back longer.
+- Dashboard: `/evidence` resolves the path, then opens that resolved file once through `open_within_roots`: a symlink that points inside the evidence folder is still served, but one that leads out of it is refused, and so is any link swapped in after the path was resolved. Files and the fuzz report over 50 MiB are refused.
+- `agentsec scan-config` now inventories Roo Code `.roorules`, `.roorules-<mode>`, `.roomodes` and legacy `.clinerules-<mode>`, and Kilo Code `.kilocoderules`, `.kilocoderules-<mode>` and `.kilocodemodes`; re-pin after upgrading.
+- Gateway outbound DLP: every value under a credential key is also scanned with the key's name, so any value of 4 or more characters under one (`{"auth": "none"}`, a schema's `"token": {"default": "auto"}`) blocks under `on_secret: block` or `redact`, and keeps blocking while it is in the history; nesting deeper than 64 levels blocks too. Rename such setting parameters (`auth_mode`, `token_type`).
+- LiteLLM plugin: the `prompt` audit record (`log_content`) redacts values by their labels as the audit logger does: a credential key or `[name, value]` pair name hides the whole value (tool settings, numbers and ids included), and an SSN label redacts a 9-digit SSN under it. A string that decodes as JSON (OpenAI `function.arguments`, a tool result's content) is recorded as its decoded form, redacted by the same labels and re-serialized, never as the raw string; the separate decoded copy of an escaped JSON string is no longer recorded.
 
 ### Security
 - Gateway: `GET /v1/models`, 404/405 responses and policy refusals before the limiter skipped the per-user rate limiter and wrote an audit record per request.
@@ -59,6 +65,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Output checks: code spans paired across block boundaries, so a span could hide a live image in a later block.
 - Audit and DLP `tool_args`: a CLI credential flag and its value in separate argv elements were logged in clear and not blocked.
 - Gateway MCP: a one-line credential split between a text block and an embedded resource, or a protected string split between blocks, passed tool-result redaction.
+- Gateway SAML: a cross-site page could re-navigate a popup to `/saml/login` and, with a live IdP session, mint an unseen token per round until `tokens.max_per_user` was full and the user's own sign-in got 409.
+- Gateway holdback streaming: padding with characters `ProtectedStringValidator` drops (combining marks after a space, spacing accents such as U+00B4 and U+203E, and character references to them) still counted toward the window, so both halves of a protected string were released before the final check.
+- Dashboard: `/evidence` checked the resolved path, then read the name again with no size limit, so a symlink to a file outside the evidence folder, or a large file, swapped in between was served; the fuzz report read was unbounded too.
+- LiteLLM plugin: the `prompt` audit record wrote decoded JSON views (whose keys no longer sat beside their values) and tool-settings strings (MCP authorization tokens, credential schema values) in clear, and numbers and ids under credential keys too.
+- LiteLLM plugin: the `prompt` audit record wrote values under SSN labels (`ssn`, `taxpayer_id`) and the values of credential or SSN `[name, value]` pairs in clear, and every labelled value inside a JSON-string tool-call argument or tool result (`json.dumps({"f": [["password", x]]})`).
+- `scan-config`: Roo Code `.roorules` and `.roorules-<mode>` files and Kilo Code rule and mode files were not listed, pinned or scanned.
+- Gateway outbound DLP: object values were scanned without their key names, so a password only its key marks (tool-call arguments sent as an object, a schema's `default`/`const`/`enum`) reached the upstream under `on_secret: block`.
 
 ## [0.20.0] - 2026-12-11
 

@@ -282,6 +282,19 @@ def test_the_answer_must_reach_the_browser_that_started_and_only_once(tmp_path):
     assert acs(app, answer, cookie)[0] == 401  # replay
 
 
+def test_a_cross_site_page_cannot_force_sign_ins_until_the_token_cap(tmp_path):
+    """A page re-navigating a popup to /saml/login used to mint an unseen token per round
+    (with a live IdP session) until max_per_user was full and the user's sign-in got 409."""
+    app, _ = saml_gateway(tmp_path)
+    xsite = [(b"sec-fetch-site", b"cross-site"), (b"sec-fetch-mode", b"navigate")]
+    for _ in range(21):
+        status, headers, _ = raw_call(app, "/saml/login", headers=xsite)
+        assert status == 200 and b"set-cookie" not in headers  # a page to confirm, no sign-in
+    assert app._tokens.list(user="alice@corp.example") == []
+    rid, cookie = login(app)
+    assert acs(app, response(rid), cookie)[0] == 200
+
+
 def test_an_assertion_issued_before_a_session_revoke_mints_nothing(tmp_path):
     app, _ = saml_gateway(tmp_path)
     rid, cookie = login(app)

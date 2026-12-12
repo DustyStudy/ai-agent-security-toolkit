@@ -67,7 +67,7 @@ from agentsec.gateway.feeds import FeedSet
 from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.metrics import CountingSink, Metrics
 from agentsec.gateway.oidc import MfaRequired, OidcVerifier, TokenRejected, fetch_jwks
-from agentsec.gateway.outbound import attachments, joined, labelled, screen, upstream_policy
+from agentsec.gateway.outbound import attachments, joined, keyed, labelled, screen, upstream_policy
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.gateway.tokens import (
     SessionRevoked,
@@ -1237,6 +1237,18 @@ class Gateway:
         if path == "/saml/login":
             if method != "GET":
                 raise HttpError(405, "method not allowed", "method_not_allowed")
+            # A cross-site page could start sign-ins on its own (re-navigating a popup) and,
+            # with a live IdP session, mint unseen tokens up to max_per_user: the user clicks
+            # through once per sign-in. Framing is blocked, but a lured click (a placed popup,
+            # double-clickjacking) still gets through: max_authn_age_s is the full fix.
+            site = [v for k, v in scope.get("headers", []) if k.lower() == b"sec-fetch-site"]
+            if site and site != [b"none"] and site != [b"same-origin"]:
+                await send({"type": "http.response.start", "status": 200, "headers": [
+                    (b"content-type", b"text/html; charset=utf-8"),
+                    (b"x-request-id", request_id.encode()), *DASHBOARD_HEADERS,
+                ]})  # fmt: skip
+                await send({"type": "http.response.body", "body": _SAML_CONFIRM_PAGE})
+                return
             try:
                 url, rid = saml.login_redirect()
             except SamlRejected:
@@ -2451,8 +2463,9 @@ class Gateway:
         ``outbound`` overrides. Independent of monitor/enforce: it is a data-handling setting."""
         policy = upstream_policy(gp.dlp, upstream.outbound_on_secret, upstream.outbound_on_pii)
         hits: list[DlpMatch] = []
-        clean = screen(req, "request", policy, hits)
-        hits += joined(req["messages"], policy) + labelled(req, policy)
+        seen: set[tuple[str, str, str]] = set()
+        clean = screen(req, "request", policy, hits, seen)
+        hits += joined(req["messages"], policy) + labelled(req, policy) + keyed(clean, policy, seen)
         for m in hits[:MAX_MATCH_RECORDS]:
             log.log("dlp_match", upstream=upstream.name, **m.audit())
         acted = [m for m in hits if m.action in ("redact", "block")]
@@ -2690,6 +2703,13 @@ def _int(query: dict[str, list[str]], key: str, default: int) -> int:
 
 
 _SAML_COOKIE = "agentsec_saml"
+_SAML_CONFIRM_PAGE = b"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Gateway sign-in</title>
+<style>body{font:16px system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}</style>
+</head><body><h1>Sign in to the gateway</h1>
+<p>Another site sent you here. Continue only if you meant to get a new access token.</p>
+<p><a href="/saml/login">Continue to sign in</a></p></body></html>
+"""
 _SAML_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Gateway access token</title>
 <style>body{{font:16px system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}}

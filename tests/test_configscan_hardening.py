@@ -67,7 +67,21 @@ def test_roomodes_and_a_gemini_command_are_scanned(tmp_path):
     }
 
 
-@pytest.mark.parametrize("name", [".rules", "QWEN.md", ".augment-guidelines"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".rules",
+        "QWEN.md",
+        ".augment-guidelines",
+        # Roo Code's root rules (its fallback when .roo/rules/ is empty) and Kilo Code's.
+        ".roorules",
+        ".roorules-code",
+        ".clinerules-architect",
+        ".kilocoderules",
+        ".kilocoderules-code",
+        ".kilocodemodes",
+    ],
+)
 def test_root_instruction_files_of_zed_qwen_and_augment_are_pinned_and_scanned(tmp_path, name):
     # Zed loads .rules, Qwen Code QWEN.md and Augment .augment-guidelines from the project root.
     write(tmp_path, ".zed/settings.json", {"theme": "One Dark"})

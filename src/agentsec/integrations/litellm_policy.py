@@ -958,7 +958,9 @@ def _upstream_joins(body: Mapping[str, Any]) -> list[Any]:
     """The strings LiteLLM joins with no separator across items, in its order: a prompt list
     (Ollama's text path), and every message's content then its ``search_results`` texts
     (get_str_from_messages / convert_content_list_to_str), the system prompt or instructions
-    first (the bridges make them the first message)."""
+    first (the bridges make them the first message). Tool output is content too: the bridges
+    make a Responses item's ``output`` and an Anthropic ``tool_result`` block's own ``content``
+    tool messages."""
 
     def text(value: Any) -> list[str]:
         return [value] if isinstance(value, str) else []
@@ -966,7 +968,12 @@ def _upstream_joins(body: Mapping[str, Any]) -> list[Any]:
     def content(value: Any) -> list[str]:
         if not isinstance(value, list):
             return text(value)
-        return [t for part in value if isinstance(part, dict) for t in text(part.get("text"))]
+        out: list[str] = []
+        for part in value:
+            if isinstance(part, dict):
+                t = part.get("text")
+                out += text(t) if isinstance(t, str) else content(part.get("content"))
+        return out
 
     joins: list[Any] = []
     prompt = body.get("prompt")
@@ -982,7 +989,7 @@ def _upstream_joins(body: Mapping[str, Any]) -> list[Any]:
         for m in items:
             if not isinstance(m, dict):
                 continue
-            group += content(m.get("content"))
+            group += content(m.get("content")) + content(m.get("output"))
             results = m.get("search_results")
             for r in results if isinstance(results, list) else []:
                 if not isinstance(r, dict):

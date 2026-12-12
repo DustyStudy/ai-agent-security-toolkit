@@ -711,6 +711,56 @@ def test_file_references_refused_while_upstream_dlp_acts(setup, part):
     setup().check_request(_chat([part]), "aresponses", WHO)
 
 
+HOSTED_POLICY = POLICY + "  code_interpreter: {}\n  image_generation: {}\n  mcp: {}\n  shell: {}\n"
+# An existing container, by OpenAI's hosted shell.
+SHELL_CONTAINER = {"type": "container_reference", "container_id": "cntr_abc123"}
+
+
+@pytest.mark.parametrize(
+    ("tool", "code"),
+    [
+        ({"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["file-1"]}},
+         "unscannable_file"),
+        ({"type": "code_interpreter", "container": "cntr_abc123"}, "unscannable_file"),
+        ({"type": "shell", "environment": SHELL_CONTAINER}, "unscannable_file"),
+        ({"type": "image_generation", "input_image_mask": {"file_id": "file-1"}},
+         "unscannable_file"),
+        ({"type": "image_generation", "input_image_mask": {"image_url": "data:image/png;base64,AA"}},
+         "attachment"),
+    ],
+)  # fmt: skip
+def test_file_references_in_tool_settings_follow_upstream_dlp(setup, tmp_path, tool, code):
+    from agentsec.integrations.litellm_policy import _taint
+
+    # Provider-side files a hosted tool reads, which the check never sees: as an input_file.
+    data = _data(input="summarize the attached file", tools=[tool])
+    acting = setup(HOSTED_POLICY, dlp=REDACT_DLP)
+    _blocked(code, acting.check_request, data, "aresponses", WHO)
+    setup(HOSTED_POLICY).check_request(data, "aresponses", WHO)
+    assert _records(tmp_path, "litellm_input_unscanned")
+    # The model reads what the check never did: the request is untrusted.
+    assert _taint(data) == [f"hosted:{tool['type']}"]
+
+
+def test_remote_urls_in_tool_settings_are_refused(setup):
+    tool = {"type": "image_generation", "input_image_mask": {"image_url": "http://10.0.0.1/m"}}
+    data = _data(input="edit it", tools=[tool])
+    _blocked("attachment", setup(HOSTED_POLICY).check_request, data, "aresponses", WHO)
+
+
+def test_tool_settings_without_file_references_pass(setup):
+    from agentsec.integrations.litellm_policy import _taint
+
+    tools = [
+        {"type": "code_interpreter", "container": {"type": "auto"}},
+        {"type": "mcp", "server_label": "x", "server_url": "https://mcp.example/sse"},
+        _tool("search"),
+    ]
+    data = _data(input="hello", tools=tools)
+    setup(HOSTED_POLICY, dlp=REDACT_DLP).check_request(data, "aresponses", WHO)
+    assert _taint({"tools": tools[:1]}) == []
+
+
 def test_signatures_and_redacted_thinking_are_not_attachments(setup):
     content = [
         {"type": "thinking", "thinking": "hmm", "signature": "c2lnbmF0dXJl"},
@@ -4115,6 +4165,39 @@ def test_audit_record_cuts_a_value_whose_key_is_in_an_earlier_part(head, value, 
     assert secret[2:] not in json.dumps(sink.records, ensure_ascii=False)
 
 
+_BASIC = "dXNlcjpwYXNz" + "d29yZA=="
+
+
+@pytest.mark.parametrize(
+    ("head", "tail", "secret"),
+    [
+        ("export API_TOKEN=abcd1234", "--password hunter2xyz", "hunter2xyz"),
+        ("export API_TOKEN=abcd1234_", "Author" + "ization: Basic " + _BASIC, _BASIC),
+        ("deploy key sk-" + "a1B2" * 8, "--password hunter2xyz", "hunter2xyz"),
+        ("slack xox" + "b-123456789012", "--token " + "abcdef123456", "abcdef123456"),
+        ("export API_TOKEN=abcd1234_", "sshpass -p hunter2xyz ssh x", "hunter2xyz"),
+        # The value in a third part, with no key of its own.
+        ("export API_TOKEN=abcd1234_", ["Author" + "ization: Basic ", _BASIC], _BASIC),
+        ("export API_TOKEN=abcd1234_", ["Author" + "ization:", " Basic " + _BASIC], _BASIC),
+        ("export API_TOKEN=abcd1234", ["--password ", "hunter2xyz"], "hunter2xyz"),
+        ("export API_TOKEN=abcd1234", ["--password", " hunter2xyz"], "hunter2xyz"),
+        ("export API_TOKEN=abcd1234", ["--pass", "word hunter2xyz"], "hunter2xyz"),
+        ("export API_TOKEN=abcd1234", ["-", "-password hunter2xyz"], "hunter2xyz"),
+    ],
+)
+def test_audit_record_join_cut_over_a_key_keeps_its_value_redacted(head, tail, secret):
+    # A join match ran from one part over the next part's key or flag: the cut erased the key,
+    # and the value after it (no key boundary in the join) went to the logger in clear.
+    from agentsec.integrations.litellm_policy import _audit_text
+    from agentsec.middleware.audit import AuditLogger, MemorySink
+
+    sink = MemorySink()
+    log = AuditLogger(sink=sink, log_content=True)
+    tail = tail if isinstance(tail, list) else [tail]
+    log.log("prompt", text=_audit_text(SimpleNamespace(log=log), [head, *tail]))
+    assert secret not in json.dumps(sink.records, ensure_ascii=False)
+
+
 # ---------------------------------------------------------------------- clean-review round 4
 _FILE_PART = {"type": "file", "file": {"file_id": "file_011CNha8iCJcU1wXNR6q4V8w"}}
 
@@ -4708,17 +4791,39 @@ def test_final_body_file_references_and_media_follow_upstream_dlp(setup) -> None
                       "file_reference", "messages[0].content[0]"),
         "gemini": ({"contents": [{"parts": [{"fileData": {"fileUri": "files/abc"}}]}]},
                    "file_reference", "contents[0].parts[0]"),
+        "file_ids": ({"tools": [{"type": "code_interpreter", "container": {"file_ids": ["f"]}}]},
+                     "file_reference", "tools[0]"),
+        "container_id": ({"tools": [{"type": "code_interpreter", "container": "cntr_1"}]},
+                         "file_reference", "tools[0]"),
+        "shell": ({"tools": [{"type": "shell", "environment": SHELL_CONTAINER}]},
+                  "file_reference", "tools[0]"),
         "base64": ({"messages": [{"content": [{"type": "image", "source": {"data": image}}]}]},
                    "media", "messages[0].content[0].source.data"),
         "data_uri": ({"messages": [{"content": [{"image_url": {"url": "data:image/png;base64,AA"}}]}]},
                      "media", "messages[0].content[0].image_url.url"),
     }  # fmt: skip
-    acting, monitoring = setup(dlp=REDACT_DLP), setup()
+    acting, monitoring = setup(HOSTED_POLICY, dlp=REDACT_DLP), setup(HOSTED_POLICY)
     for name, (body, reason, where) in bodies.items():
         assert _final(acting, body) == (reason, where), name
         assert _final(monitoring, body) is None, name
     # A short base64-looking value under a media key is ordinary text, scanned as such.
     assert _final(acting, {"messages": [{"content": [{"input": {"data": "hello"}}]}]}) is None
+
+
+def test_final_body_container_words_outside_hosted_tools_pass(setup) -> None:
+    # Only a hosted tool's settings name containers and file_ids: metadata and schemas are data.
+    example = {"container": "web-1", "file_ids": ["a"]}
+    schema = {"type": "object", "properties": {}, "examples": [example]}
+    fn = {"type": "function", "name": "search", "parameters": schema}
+    fmt = {"format": {"type": "json_schema", "name": "out", "schema": schema}}
+    acting = setup(HOSTED_POLICY, dlp=REDACT_DLP)
+    for body in (
+        {"input": "hi", "metadata": example},
+        {"input": "hi", "tools": [fn]},
+        {"input": "hi", "text": fmt},
+    ):
+        assert _final(acting, body, "aresponses") is None, body
+        acting.check_request(_data(**body), "aresponses", WHO)
 
 
 def test_final_body_text_that_starts_like_a_data_uri_is_still_screened(setup) -> None:

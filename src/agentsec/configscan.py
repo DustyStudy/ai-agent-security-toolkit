@@ -41,6 +41,8 @@ MAX_FILE_BYTES = 5_000_000
 AGENT_DIRS = frozenset(
     {
         ".agents",
+        # JetBrains AI Assistant's project rules (.aiassistant/rules/*.md).
+        ".aiassistant",
         ".amazonq",
         ".amp",
         ".augment",
@@ -52,6 +54,8 @@ AGENT_DIRS = frozenset(
         ".cursor",
         ".factory",
         ".gemini",
+        # Firebase Studio: airules.md instructions, mcp.json servers, dev.nix start-up hooks.
+        ".idx",
         ".junie",
         ".kilocode",
         ".kiro",

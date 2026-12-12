@@ -189,7 +189,9 @@ def test_a_secret_split_between_adjacent_text_blocks_is_withheld(tmp_path, parts
 
 
 def test_whole_secrets_in_adjacent_blocks_are_redacted_not_withheld(tmp_path):
-    out, record = screened(tmp_path, _texts("token " + fake_github_token(), "DB_PASSWORD=x"))
+    # The line break keeps the token's end in its block: glued to "DB" it reads, joined as
+    # the client shows it, as one longer token running into the next block, and is withheld.
+    out, record = screened(tmp_path, _texts("token " + fake_github_token() + "\n", "DB_PASSWORD=x"))
     assert not out.is_error and record["withheld"] is False
     assert fake_github_token() not in out.model_dump_json()
 

@@ -109,7 +109,14 @@ def test_dotdot_back_over_a_symlink_is_caught(monkeypatch):
     sep = os.sep
     link = sep + sep.join(["srv", "repo", ".venv", "bin", "python"])
     seen: list[str] = []
-    monkeypatch.setattr(os.path, "islink", lambda p: seen.append(p) or p == link)
+
+    def lstat(p):
+        seen.append(p)
+        if p != link:
+            raise FileNotFoundError(p)
+        return os.stat_result((0o120777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+    monkeypatch.setattr(os, "lstat", lstat)
     detour = sep.join([link, "..", "..", "..", "net", HOST, "x"])
     assert validators._dotdot_pops_a_symlink(detour)
     assert not any("net" in p for p in seen)  # stops at the "..", before /net is named

@@ -934,9 +934,32 @@ def _taint(data: Mapping[str, Any]) -> list[str]:
     ]
     for tool in (t for tools in lists if isinstance(tools, list) for t in tools):
         names = _hosted(tool) if isinstance(tool, dict) else ()
-        if names and names[-1] not in _NO_RETRIEVAL:
+        # Files in its settings (a code_interpreter container's) are outside content too.
+        if names and (names[-1] not in _NO_RETRIEVAL or _tool_refs(tool)):
             sources.append(f"hosted:{names[-1]}")
     return sources
+
+
+def _tool_refs(tool: Mapping[str, Any]) -> list[_Str]:
+    """Files and URLs a provider tool's settings hand the provider, which the check never reads:
+    a ``file_id`` or media URL (an image_generation ``input_image_mask``), a code_interpreter
+    container's ``file_ids`` or an existing container's id (``container``, or a hosted shell's
+    ``environment.container_id``). None for a function tool (its schema is not read by the
+    provider) or an MCP tool's own server address."""
+    if not _hosted(tool):
+        return []
+    skip = [("server_url",)] if tool.get("type") == "mcp" else []
+    out = []
+    for s in strings(tool, answer=False, skip=skip):
+        if s.kind == "text" and (
+            s.path == ("container",)
+            or s.path[-1] == "container_id"
+            or s.path[-2:-1] == ("file_ids",)
+        ):
+            s = dataclasses.replace(s, kind="file")
+        if s.kind in ("file", "remote", "inline"):
+            out.append(s)
+    return out
 
 
 def _items(node: Any, path: Path_, sources: list[str]) -> None:
@@ -967,7 +990,8 @@ def _item(item: Any, path: Path_, sources: list[str]) -> None:
 def _windows(parts: Sequence[str], reach: int = 1024) -> list[tuple[int, int]]:
     """Where to scan the no-separator join of ``parts``: all of it (past the detectors' scan
     limit, in windows of that size overlapping by half, so a match up to half of it long is
-    whole in one), and, at each join inside a word (no word boundary there for a detector),
+    whole in one), and, at each join with no whitespace on either side (the character before
+    can defeat a key's boundary guard: ``abcd1234_`` + ``Authorization``, ``4`` + ``--password``),
     the parts ending and the parts starting there, as each part alone ends or starts with a
     boundary.
     shortcut: about ``reach`` chars of whole parts each way; raise it for longer split secrets."""
@@ -978,7 +1002,7 @@ def _windows(parts: Sequence[str], reach: int = 1024) -> list[tuple[int, int]]:
     for k in range(1, len(parts)):
         e = starts[k]
         _live()
-        if 0 < e < len(joined) and joined[e - 1 : e + 1].isalnum():
+        if 0 < e < len(joined) and not (joined[e - 1].isspace() or joined[e].isspace()):
             lo = min(starts[bisect.bisect_left(starts, e - reach)], starts[k - 1])
             hi = max(starts[bisect.bisect_right(starts, e + reach) - 1], starts[k + 1])
             out |= {(lo, e), (e, hi)}
@@ -1028,6 +1052,16 @@ def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
                     spans.setdefault(i, []).append((*cut, f.kind))
     out = list(parts)
     for i, cuts in spans.items():
+        # A join cut can erase this part's key (`--password`, `Authorization`) whose value the
+        # join never matched (no key boundary after the previous part): cut what the part shows
+        # alone too. Its own addresses the cuts leave whole stay with the logger (fingerprint).
+        cuts += [
+            (f.start, f.end, f.kind)
+            for f in find_sensitive(
+                parts[i], include_email=True, extra=extra, max_scan_chars=len(parts[i]), raw=True
+            )
+            if f.kind != "email" or any(a < f.end and f.start < b for a, b, _ in cuts)
+        ]
         merged: list[list[Any]] = []
         for a, b, kind in sorted(cuts):
             if merged and a <= merged[-1][1]:
@@ -2152,7 +2186,8 @@ def _hosted(tool: Mapping[str, Any]) -> tuple[str, ...]:
 
 def _file_ref(node: Mapping[str, Any]) -> bool:
     """A provider-side file the check cannot read (OpenAI and Anthropic file ids, Anthropic
-    container uploads, Gemini file data: one with a file URI, not a schema property so named)."""
+    container uploads, Gemini file data: one with a file URI, not a schema property so named).
+    Container ids and ``file_ids`` count only in a hosted tool's settings (_tool_refs)."""
     gemini = (node.get(k) for k in ("fileData", "file_data"))
     return (
         isinstance(node.get("file_id"), str)
@@ -2390,7 +2425,14 @@ class Checker:
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
             if weak and call is not None:
                 setattr(call, SCREENED, (*getattr(call, SCREENED, ()), *weak))
-        self._attachments(c, found)
+        tools = sent.get("tools")
+        refs = [
+            dataclasses.replace(s, path=("tools", i, *s.path))
+            for i, t in enumerate(tools if isinstance(tools, list) else ())
+            if isinstance(t, dict)
+            for s in _tool_refs(t)
+        ]
+        self._attachments(c, [*found, *refs])
         rules = c.guard.policy.tools
         if (
             any(s.kind == "file" for s in found)
@@ -2711,7 +2753,9 @@ class Checker:
                 names = (*names, *(a for n in names for a in _RENAMED.get(n, ())))
                 if names and not any(n in rules and rules[n].allow for n in names):
                     return "hosted_tool", _fmt(path)
-            if dlp_acts and _file_ref(node):  # as the request hook's unscannable_file
+            # As the request hook's unscannable_file, which reads a tool's settings the same way.
+            tool_file = _tool_entry(path) and any(s.kind == "file" for s in _tool_refs(node))
+            if dlp_acts and (_file_ref(node) or tool_file):
                 return "file_reference", _fmt(path)
         if dlp_acts and w.media:  # as the request hook's attachment rule
             return "media", _fmt(w.media[0])

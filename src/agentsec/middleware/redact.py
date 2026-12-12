@@ -215,6 +215,12 @@ _CREDENTIAL_NAME = (
 _NOT_NUMBER = r"(?!-?\d+(?:\.\d+)?[,}\]])"
 _CREDENTIAL_FIELD = _CREDENTIAL_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL + _NOT_NUMBER
 
+# Edges for tokens, SSNs, cards and header/command names: not \b, which counts "_" as a word
+# character, so Markdown _KEY_ / __KEY__ (rendered as the bare key), MY_ghp_..., _123-45-6789_
+# and __Cookie: ...__ had no boundary and those rules missed them.
+_EDGE_START = r"(?<![A-Za-z0-9])"
+_EDGE_END = r"(?![A-Za-z0-9])"
+
 # Command lines give the secret after a space, with no "=" or ":" for the rules above to key
 # on: --password X, sshpass -p X, mysql -pX, docker login -p X. "-p" stays case-sensitive
 # (mysql -P is the port), and a following "-" is the next flag, not a value. The gap after
@@ -239,13 +245,22 @@ _ARGV_ITEM = (
 _P_VALUE = r"-p(?:" + _ARGV_SEP + r"|[ \t]*(?!" + _ARGV_END + r"))"
 _CLI_FLAG = (
     r"(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|token|secret|api[-_]?key))"
-    r"(?:[ \t]+|" + _ARGV_SEP + _ARGV_ITEM + r")"
-    r"|\bsshpass"
+    r"(?:[ \t]+|"
+    + _ARGV_SEP
+    + _ARGV_ITEM
+    + r")"
+    + r"|"
+    + _EDGE_START
+    + r"sshpass"
     + _ARGV_GAP
     + _P_VALUE
-    + r"|\bmysql(?:dump|admin)?\b[^\n]{0,200}?[\s\"']"
+    + r"|"
+    + _EDGE_START
+    + r"mysql(?:dump|admin)?\b[^\n]{0,200}?[\s\"']"
     + _P_VALUE
-    + r"|\bdocker"
+    + r"|"
+    + _EDGE_START
+    + r"docker"
     + _ARGV_GAP
     + r"login\b[^\n]{0,200}?[\s\"']-p(?:[ \t]+|"
     + _ARGV_SEP
@@ -253,7 +268,7 @@ _CLI_FLAG = (
     r")(?!-)"
 )
 # curl -u user:PASSWORD - the user name stays for context.
-_CURL_USER = r"\bcurl\b[^\n]{0,200}?[\s\"'](?:-u|--user)(?:" + _ARGV_SEP + r"|[ \t]*)"
+_CURL_USER = _EDGE_START + r"curl\b[^\n]{0,200}?[\s\"'](?:-u|--user)(?:" + _ARGV_SEP + r"|[ \t]*)"
 # An Authorization credential written as auth-params (Digest, OAuth 1.0): name=value or
 # name="value", comma separated on one line, with optional blanks around "=" (RFC 7235 BWS).
 # A quoted value may be in backslash-escaped quotes (JSON inside a JSON string). A cut-off quoted
@@ -387,6 +402,19 @@ _EXPR_HEAD = (
     r"(?:(?:new|await|yield|typeof|not)[ \t]+){0,2}[A-Za-z_$][\w$.:\[\]-]{0,128}"
     r"(?=[ \t]*[(\[]|[ \t]*(?:\|\||\?\?|or\b)|[ \t]+[rRbBuUfF]{0,2}[\"'`])"
 )
+# Atomic: a bracket closed later is never re-read as an unclosed one when the match
+# backtracks. An unclosed bracket is one character and the value stays on its line.
+# One element: a run of up to 64 plain characters, a closing ")" or "]", a quoted string or
+# a whole bracket. Every failed start reads up to the cap, so 256 single characters cost
+# seconds on 200K characters of "pw=a[[" repeated. A run holds no closer, so the value can
+# still end after any ")" or "]".
+_EXPR_ELEM = (
+    r"[^\r\n;\"'`()\[\]\\]{1,64}+|[)\]]|\\(?:\r?\n|(?![\r\n]))|"
+    + _QUOTED
+    + r"|(?>"
+    + _BRACKETED
+    + r"|[(\[])"
+)
 _EXPR_VALUE = (
     r"((?:(?=[(\[]\s{0,64}"
     + _EXPR_HEAD
@@ -395,14 +423,11 @@ _EXPR_VALUE = (
     + r"|(?<=\()(?=(?:"
     + _QUOTED
     + r")[ \t]*(?:,|\)[ \t]*(?:\|\||\?\?|or\b))))"
-    # Atomic: a bracket closed later is never re-read as an unclosed one when the match
-    # backtracks. An unclosed bracket is one character and the value stays on its line.
-    r"(?:[^\r\n;\"'`(\[\\]|\\(?:\r?\n|(?![\r\n]))|"
-    + _QUOTED
-    + r"|(?>"
-    + _BRACKETED
-    + r"|[(\[])){0,256}"
-    r"(?:(?<=[\"'`)\]])|[\"'`][^\r\n]*))"
+    # 16 elements, then the rest of the line up to ";" (or past it once a quote opens): a
+    # longer expression fails closed rather than ending at an earlier ")" with a literal after
+    # it. Under 16, the value ends at its last closer or quote.
+    r"(?:(?:" + _EXPR_ELEM + r"){16}[^\r\n;\"'`]*+(?:[\"'`][^\r\n]*)?"
+    r"|(?:" + _EXPR_ELEM + r"){0,15}(?:(?<=[\"'`)\]])|[\"'`][^\r\n]*)))"
 )
 
 # Each node property must end at a blank, so a run of "!" has one reading (no exponential
@@ -419,7 +444,7 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "aws_access_key_id",
         "secret",
-        re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[A-Z0-9]{16}\b"),
+        re.compile(_EDGE_START + r"(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[A-Z0-9]{16}" + _EDGE_END),
     ),
     _Rule(
         "aws_secret_access_key",
@@ -443,7 +468,7 @@ _RULES: tuple[_Rule, ...] = (
         # password runs on through later "@"s. A quote, "<", ">" or "`" is part of it unless it
         # ends the URL (a JSON string close: '","email":"a@b'), so the match stays in its field.
         re.compile(
-            r"\b[a-z][a-z0-9+.-]{0,31}://[^\s:/@]*:(?!\[REDACTED:)"
+            _EDGE_START + r"[a-z][a-z0-9+.-]{0,31}://[^\s:/@]*:(?!\[REDACTED:)"
             r"((?:[^\s/@\"'<>`]|" + _URL_QUOTE + r")+"
             r"(?:@(?:[^\s/?#@\"'<>`]|" + _URL_QUOTE + r")+)*)@",
             re.IGNORECASE,
@@ -455,7 +480,9 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "azure_storage_key",
         "secret",
-        re.compile(r"(?i)\bAccountKey\s*=\s*([A-Za-z0-9+/]{86}==)(?![A-Za-z0-9+/=])"),
+        re.compile(
+            r"(?i)" + _EDGE_START + r"AccountKey\s*=\s*([A-Za-z0-9+/]{86}==)(?![A-Za-z0-9+/=])"
+        ),
         group=1,
     ),
     # password=..., DB_PASSWORD=..., PWD: ..., "password": "..." (JSON/YAML/env/connection
@@ -526,11 +553,21 @@ _RULES: tuple[_Rule, ...] = (
         group=1,
     ),
     # Stripe secret/restricted keys use "_", which the OpenAI-style sk- rule does not cover.
-    _Rule("stripe_api_key", "secret", re.compile(r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}")),
+    _Rule(
+        "stripe_api_key",
+        "secret",
+        re.compile(_EDGE_START + r"[rs]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+    ),
     _Rule(
         "basic_auth",
         "secret",
-        re.compile(r"(?i)\bauthorization" + _HDR_SEP + r"basic\s+([A-Za-z0-9+/]{8,}={0,2})"),
+        re.compile(
+            r"(?i)"
+            + _EDGE_START
+            + r"authorization"
+            + _HDR_SEP
+            + r"basic\s+([A-Za-z0-9+/]{8,}={0,2})"
+        ),
         group=1,
     ),
     _Rule(
@@ -539,7 +576,9 @@ _RULES: tuple[_Rule, ...] = (
         # A known scheme marks what follows as the credential, however short it is:
         # "Authorization: Bearer abc.def" was left whole by the 12-character rule below.
         re.compile(
-            r"(?i)\b(?:proxy-)?authorization"
+            r"(?i)"
+            + _EDGE_START
+            + r"(?:proxy-)?authorization"
             + _HDR_SEP
             + r"(?:bearer|token|apikey|api-key|key|dpop|digest|hmac|negotiate|ntlm|sso-key)\s+"
             + r"(?!\[REDACTED:)("
@@ -553,7 +592,9 @@ _RULES: tuple[_Rule, ...] = (
         "secret",
         # Any other scheme ("Token", "ApiKey", custom) and a bare credential with no scheme.
         re.compile(
-            r"(?i)\bauthorization"
+            r"(?i)"
+            + _EDGE_START
+            + r"authorization"
             + _HDR_SEP
             + r"(?:[a-z][a-z0-9-]*\s+)?(?!\[REDACTED:)("
             + _AUTH_PARAMS
@@ -567,7 +608,9 @@ _RULES: tuple[_Rule, ...] = (
         # A Digest server's rspauth (curl -v "< Authentication-Info:") is derived from the
         # password like the request's response, so it allows the same offline guessing.
         re.compile(
-            r"(?i)\b(?:proxy-)?authentication-info"
+            r"(?i)"
+            + _EDGE_START
+            + r"(?:proxy-)?authentication-info"
             + _HDR_SEP
             + r"(?!\[REDACTED:)("
             + _AUTH_PARAMS
@@ -579,47 +622,88 @@ _RULES: tuple[_Rule, ...] = (
     # token or auth-params), so a role list such as "authorization": ["read"] stays.
     _list_rule(
         "authorization_header",
-        r"(?i)\b(?:proxy-)?(?:authorization|authentication-info)" + _ESC_QUOTE + r"\s*[=:]\s*",
+        r"(?i)"
+        + _EDGE_START
+        + r"(?:proxy-)?(?:authorization|authentication-info)"
+        + _ESC_QUOTE
+        + r"\s*[=:]\s*",
         r"(?=[a-z][a-z0-9-]*[ \t]+[^\s\"'\\]|[A-Za-z0-9._~+/=:-]{12,}|" + _AUTH_PARAM + ")",
     ),
     _Rule("gateway_access_token", "secret", re.compile(r"agt_[A-Za-z0-9_-]{43}")),
-    _Rule("github_token", "secret", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    _Rule(
+        "github_token",
+        "secret",
+        re.compile(_EDGE_START + r"gh[pousr]_[A-Za-z0-9]{36,}" + _EDGE_END),
+    ),
     # Personal access, runner, deploy and feed tokens.
-    _Rule("gitlab_token", "secret", re.compile(r"\bgl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}")),
+    _Rule(
+        "gitlab_token",
+        "secret",
+        re.compile(_EDGE_START + r"gl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}"),
+    ),
     _Rule(
         "sendgrid_api_key",
         "secret",
-        re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"),
+        re.compile(_EDGE_START + r"SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"),
     ),
-    _Rule("digitalocean_token", "secret", re.compile(r"\bdo[opr]_v1_[a-f0-9]{64}\b")),
-    _Rule("shopify_token", "secret", re.compile(r"\bshp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}\b")),
-    _Rule("databricks_token", "secret", re.compile(r"\bdapi[a-f0-9]{32}(?:-\d)?\b")),
-    _Rule("npm_token", "secret", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
-    _Rule("huggingface_token", "secret", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b")),
-    _Rule("github_fine_grained_pat", "secret", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
+    _Rule(
+        "digitalocean_token",
+        "secret",
+        re.compile(_EDGE_START + r"do[opr]_v1_[a-f0-9]{64}" + _EDGE_END),
+    ),
+    _Rule(
+        "shopify_token",
+        "secret",
+        re.compile(_EDGE_START + r"shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}" + _EDGE_END),
+    ),
+    _Rule(
+        "databricks_token",
+        "secret",
+        re.compile(_EDGE_START + r"dapi[a-f0-9]{32}(?:-\d)?" + _EDGE_END),
+    ),
+    _Rule("npm_token", "secret", re.compile(_EDGE_START + r"npm_[A-Za-z0-9]{36}" + _EDGE_END)),
+    _Rule(
+        "huggingface_token",
+        "secret",
+        re.compile(_EDGE_START + r"hf_[A-Za-z0-9]{30,}" + _EDGE_END),
+    ),
+    _Rule(
+        "github_fine_grained_pat",
+        "secret",
+        re.compile(_EDGE_START + r"github_pat_[A-Za-z0-9_]{22,}" + _EDGE_END),
+    ),
     # xoxe-: refresh tokens, xapp-: app-level tokens. Possessive, not \b: a token ending in
     # "-" kept its last character in the output.
-    _Rule("slack_token", "secret", re.compile(r"\b(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}+")),
+    _Rule(
+        "slack_token",
+        "secret",
+        re.compile(_EDGE_START + r"(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}+"),
+    ),
     # The path of an incoming webhook is its credential: anyone holding it can post.
     _Rule(
         "slack_webhook",
         "secret",
         re.compile(
-            r"\bhooks\.slack(?:-gov)?\.com/((?:services|workflows|triggers)/[A-Za-z0-9/_-]+)"
+            _EDGE_START
+            + r"hooks\.slack(?:-gov)?\.com/((?:services|workflows|triggers)/[A-Za-z0-9/_-]+)"
         ),
         group=1,
     ),
-    _Rule("anthropic_api_key", "secret", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}+")),
-    _Rule("google_oauth_token", "secret", re.compile(r"\bya29\.[A-Za-z0-9_-]{20,}+")),
+    _Rule("anthropic_api_key", "secret", re.compile(_EDGE_START + r"sk-ant-[A-Za-z0-9_-]{20,}+")),
+    _Rule("google_oauth_token", "secret", re.compile(_EDGE_START + r"ya29\.[A-Za-z0-9_-]{20,}+")),
     # Current OpenAI keys are sk-proj-/sk-svcacct-/sk-admin- with "-" and "_" in the body.
     _Rule(
         "openai_style_api_key",
         "secret",
-        re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}"),
+        re.compile(_EDGE_START + r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}"),
     ),
     # A key may end in "-": \b alone then needed a word character after it, so a key at the
     # end of the text or before a quote, space or "." was missed.
-    _Rule("google_api_key", "secret", re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?:\b|(?<=-))")),
+    _Rule(
+        "google_api_key",
+        "secret",
+        re.compile(_EDGE_START + r"AIza[0-9A-Za-z_-]{35}(?:" + _EDGE_END + r"|(?<=-))"),
+    ),
     _Rule(
         "private_key_block",
         "secret",
@@ -641,35 +725,49 @@ _RULES: tuple[_Rule, ...] = (
             r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+"
         ),
     ),
-    _Rule("bearer_token", "secret", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}")),
+    _Rule(
+        "bearer_token",
+        "secret",
+        re.compile(r"(?i)" + _EDGE_START + r"bearer\s+[A-Za-z0-9._~+/=-]{20,}"),
+    ),
     _Rule(
         "cookie_header",
         "secret",
         # Cookie: sid=...; csrftoken=... and Set-Cookie: sid=...: session cookies are bearer
         # credentials. Only name=value lists match, so prose such as "Cookie: oatmeal" stays.
         re.compile(
-            r"(?i)\b(?:set-)?cookie" + _ESC_QUOTE + r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?(?!\[REDACTED:)"
+            r"(?i)"
+            + _EDGE_START
+            + r"(?:set-)?cookie"
+            + _ESC_QUOTE
+            + r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?(?!\[REDACTED:)"
             r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
         ),
         group=1,
     ),
     _list_rule(
         "cookie_header",
-        r"(?i)\b(?:set-)?cookie" + _ESC_QUOTE + r"[ \t]*:[ \t]*",
+        r"(?i)" + _EDGE_START + r"(?:set-)?cookie" + _ESC_QUOTE + r"[ \t]*:[ \t]*",
         r"(?=[^\s=;,\"'\\]{1,256}=)",
     ),
     _Rule(
         "us_ssn",
         "pii",
         # 123-45-6789 or 123 45 6789, with the same separator twice.
-        re.compile(r"\b(?!000|666|9\d\d)\d{3}([- ])(?!00)\d{2}\1(?!0000)\d{4}\b"),
+        re.compile(
+            _EDGE_START + r"(?!000|666|9\d\d)\d{3}([- ])(?!00)\d{2}\1(?!0000)\d{4}" + _EDGE_END
+        ),
     ),
     _Rule(
         "us_ssn",
         "pii",
         # A bare 9-digit run only right after a label: bare 9-digit numbers are everywhere.
         re.compile(
-            r"(?i)\b(?:ssn|social security(?: number| no\.?)?|tin)\b[^\d\n]{0,20}?"
+            r"(?i)"
+            + _EDGE_START
+            + r"(?:ssn|social security(?: number| no\.?)?|tin)"
+            + _EDGE_END
+            + r"[^\d\n]{0,20}?"
             r"(?<!\d)((?!000|666|9\d\d)\d{3}(?!00)\d{2}(?!0000)\d{4})(?!\d)"
         ),
         group=1,
@@ -681,7 +779,7 @@ _RULES: tuple[_Rule, ...] = (
         # card ("<card> 2 items") does not make one too-long candidate.
         # shortcut: a 19-digit card written in groups is read as its first 16 digits; widen
         # the search if 19-digit cards in 4-4-4-4-3 form show up in practice.
-        re.compile(r"\b(?:\d[ -]?){12,18}?\d\b"),
+        re.compile(_EDGE_START + r"(?:\d[ -]?){12,18}?\d" + _EDGE_END),
         check=_card_ok,
     ),
 )
@@ -771,17 +869,23 @@ def find_sensitive(
     if rank is None:
         rank = _secret_first
     merged: list[Finding] = []
+    # The rank of the finding whose kind merged[-1] keeps, worked out once: ranking the grown
+    # span again for every overlap (DLP folds it) cost findings x span length.
+    best: int | None = None
     for f in found:
         if merged and f.start < merged[-1].end:
             previous = merged[-1]
+            if best is None:
+                best = rank(previous)
             # The stricter kind wins: the password in "scheme://user:pw@host", or the SSN in
             # "123-45-6789@corp.io", also reads as part of a (monitor-only) email.
             kind, category = previous.kind, previous.category
-            if rank(f) > rank(previous):
-                kind, category = f.kind, f.category
+            if (score := rank(f)) > best:
+                kind, category, best = f.kind, f.category, score
             merged[-1] = Finding(kind, previous.start, max(f.end, previous.end), category)
             continue
         merged.append(f)
+        best = None
     return merged
 
 

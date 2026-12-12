@@ -231,6 +231,33 @@ def test_a_client_disconnect_stops_the_upstream(tmp_path):
     assert any(r["event"] == "gateway_client_disconnected" for r in sink.records)
 
 
+def test_a_client_that_stops_reading_releases_the_upstream_slot(tmp_path):
+    # uvicorn's send waits on a full socket buffer with no timeout: a client that never reads
+    # must not hold one of the gateway-wide upstream slots (and its own) for good.
+    stream = FakeStream(pieces=words(80))
+    app, sink = app_for(tmp_path, stream, HOLDBACK + "limits:\n  upstream_timeout_s: 0.2\n")
+    scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions"}
+    scope |= {"headers": USER, "client": ("127.0.0.1", 1)}
+    body = json.dumps(chat(stream=True)).encode()
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        if message["type"] == "http.response.body" and sent:
+            await asyncio.Event().wait()  # the write buffer is full and stays full
+        sent.append(message)
+
+    async def run():
+        await asyncio.wait_for(app(scope, receive, send), 5)
+
+    asyncio.run(run())
+    assert app._upstream_active == 0
+    assert stream.closed
+    assert any(r["event"] == "gateway_client_disconnected" for r in sink.records)
+
+
 def test_monitor_mode_delivers_the_original_text(tmp_path):
     pieces = ["key: ", SECRET, " end" * 20]
     app, _ = app_for(tmp_path, FakeStream(pieces=pieces), mode="monitor")

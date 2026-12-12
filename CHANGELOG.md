@@ -5,6 +5,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ## [Unreleased]
 
 ### Upgrade notes
+- Gateway: `GET /v1/models` and 404/405 responses for a signed-in user now count against `limits.requests_per_min`.
+- Gateway holdback streaming: a client that stops reading is cut off after 2 x `upstream_timeout_s` from the start of the stream, freeing its upstream slot.
+- Gateway MCP: a tool result whose secret spans content blocks (a private key's BEGIN line in one block, its body in the next, or a token split between adjacent text blocks, which clients read joined with no separator) is withheld.
+- Output checks read text with Markdown backslash escapes removed, as a client renders it; a secret or protected string found only that way withholds the answer. Protected strings are matched in any normalization form; a match is skipped only where a following combining mark composes with its last letter into another letter (`jose` in `josé`), and kept under any other mark.
+- `open_within_roots` refuses a symlink or junction below a root instead of re-resolving it, and a root that was swapped for a link.
+- `agentsec scan-config` now inventories OpenHands, Goose, Crush, Warp and Factory config; re-pin after upgrading.
+- LiteLLM plugin: request DLP checks texts LiteLLM joins (content parts, messages, prompt items) unredacted, so a secret split across them is refused even when one part alone would be redacted. The keyed read skips JSON Schema words' scalar values only inside tool and response schemas; elsewhere (tool-call inputs, history, metadata) such keys are data.
 - Gateway: a request whose messages carry more than 1,024 content parts beyond each message's first is refused with a 400.
 - Gateway MCP: one user may hold at most 32 open MCP sessions (10,000 in all); a request that would open a 33rd gets 429 until the user ends one with `DELETE` or one idles out.
 - Gateway outbound DLP: JSON numbers are scanned as their decimal text; a finding in a number is blocked even under `redact`. A labelled SSN the value shows by itself (`{"ssn": "123-45-6789"}`) is redacted under `redact`; only one the label alone reveals is blocked.
@@ -14,6 +21,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec scan-config` now inventories Zed `.rules`, Qwen Code `QWEN.md` and Augment `.augment-guidelines`; re-pin after upgrading.
 
 ### Security
+- Gateway: `GET /v1/models`, 404/405 responses and policy refusals before the limiter skipped the per-user rate limiter and wrote an audit record per request.
+- Gateway holdback streaming: a client that stopped reading held one of the 32 global upstream slots indefinitely, so a few accounts could make every user get 503.
+- Gateway MCP: a private key whose BEGIN line was in a separate content block, or a token, AWS key or password split between adjacent text blocks, passed tool-result redaction.
+- LiteLLM plugin: the keyed DLP read skipped values under JSON Schema words (`title`, `description`, `type`, ...) anywhere, so credential values nested under them in tool-call inputs reached the provider.
+- LiteLLM plugin: joined-parts DLP ran on already-redacted parts, so redacting the first half of a split secret let the second half through (request hook and final-body gate).
+- Output checks: Markdown backslash escapes (`ghp\_...`) hid secrets and protected strings that the rendered answer shows; a protected string in another Unicode normalization form (NFD) was missed.
+- Sandbox: `open_within_roots` re-resolved its input, so a symlink or junction swapped in after the guard check was followed to a denied file.
+- `scan-config`: OpenHands, Goose and Crush config (auto-run setup scripts, instruction files) was not pinned.
 - Gateway: audit records of refused identities (`account_not_allowed`, `forbidden`, disabled, deprovisioned, `mfa_required`) were unbudgeted, so an identity the IdP signs could fill the audit volume. They are now budgeted per user; a user's first refusal in a window is always written.
 - Gateway holdback streaming: zero-width and other invisible characters counted toward the window, so padding could push half a secret or protected string out before any check saw it whole; one-character padding was also quadratic CPU. HTML character references (`&#8203;` inside a key) are now decoded for the secret, DLP and protected-string checks.
 - Gateway MCP: one user could fill the global session pool and lock others out of `/mcp`.

@@ -978,7 +978,8 @@ def test_new_markup_and_credential_patterns_stay_linear(text):
     start = time.perf_counter()
     DangerousContentValidator().sanitize(text)
     redact_text(text)
-    assert time.perf_counter() - start < 2.0
+    # Minutes when quadratic; ~1.2s locally, and shared CI runners are slower.
+    assert time.perf_counter() - start < 5.0
 
 
 # ---------------------------------------------------------------- review follow-ups

@@ -106,17 +106,20 @@ _MODE_FLAGS = {"r": os.O_RDONLY, "w": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_DIRSEARCH = getattr(os, "O_PATH", os.O_RDONLY)
 
 
 def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs: Any) -> IO[Any]:
     """``open(path, mode)`` for a tool, with no window to swap in a symlink.
 
     The guard's check and the tool's ``open()`` are two lookups, so a directory on the path
-    could be replaced with a symlink in between. Here, on POSIX, the file is reached from the
-    root's descriptor one component at a time with ``O_NOFOLLOW`` (``openat``), so any symlink
-    put on the path fails the open instead of being followed. On Windows the open handle's own
-    final path must be the checked path; elsewhere the opened file must be the same file (device
-    and inode) that the checked path names. Only regular files open.
+    could be replaced with a symlink in between. Here, on POSIX, the file is reached from ``/``
+    one component at a time with ``O_NOFOLLOW`` (``openat``), so any symlink put on the path,
+    the root's own path included, fails the open instead of being followed. On Windows the open
+    handle's own final path must be the checked path; elsewhere the opened file must be the same
+    file (device and inode) that the checked path names. ``path`` must be fully resolved (as the guard's
+    pinned path is): it is never re-resolved, so a link on it, or a root swapped for a link,
+    is refused rather than followed to another file. Only regular files open.
     Raises :class:`PermissionError` outside the roots and :class:`OSError` on a symlink.
 
     Not covered: a hard link inside a root to a file outside it (the same file either way), and,
@@ -126,6 +129,12 @@ def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs
     ok, resolved = path_within_roots(path, roots)
     if not ok:
         raise PermissionError(f"path escapes allowed roots: {path!r}")
+    # Open only the path as given, never what it resolves to now: a link swapped in after the
+    # guard pinned it would lead to a file the guard's deny patterns or narrower roots refused.
+    # Only the resolved form of a root counts, so a root itself swapped for a link (by anyone
+    # who can write in its parent) changes what path resolves to and is refused too.
+    if os.path.normcase(os.path.normpath(os.path.abspath(path))) != os.path.normcase(resolved):
+        raise OSError(f"{path!r} has a symlink or junction on it")
     base = mode.replace("b", "").replace("t", "")
     if base.rstrip("+") not in _MODE_FLAGS or base.count("+") > 1:
         raise ValueError(f"unsupported mode {mode!r}")
@@ -134,7 +143,7 @@ def open_within_roots(path: str, roots: Sequence[str], mode: str = "r", **kwargs
         flags = (flags & ~os.O_WRONLY) | os.O_RDWR
     flags |= _NOFOLLOW | _NONBLOCK | getattr(os, "O_BINARY", 0)  # no hang on a FIFO
     if _NOFOLLOW and os.open in os.supports_dir_fd:
-        fd = _open_nofollow(resolved, roots, flags)
+        fd = _open_nofollow(resolved, flags)
     else:
         # Truncate only once the file is known to be the checked one.
         fd = os.open(resolved, flags & ~getattr(os, "O_TRUNC", 0), 0o666)
@@ -189,18 +198,16 @@ def _opened_at(fd: int, resolved: str) -> bool:
     )
 
 
-def _open_nofollow(resolved: str, roots: Sequence[str], flags: int) -> int:
-    for root in roots:
-        real_root = os.path.realpath(root)
-        if os.path.commonpath([resolved, real_root]) == real_root:
-            break
-    parts = [p for p in os.path.relpath(resolved, real_root).split(os.sep) if p != "."]
-    if not parts or ".." in parts:
-        raise PermissionError(f"not a file under a root: {resolved!r}")
-    fd = os.open(real_root, os.O_RDONLY | _DIRECTORY)
+def _open_nofollow(resolved: str, flags: int) -> int:
+    # Walk from "/", not from realpath(root): a root swapped for a link after the check would
+    # be followed by that second lookup. O_PATH (Linux) needs only search permission.
+    parts = [p for p in resolved.split(os.sep) if p]
+    if not os.path.isabs(resolved) or not parts or ".." in parts:
+        raise PermissionError(f"not a resolved file path: {resolved!r}")
+    fd = os.open(os.sep, _DIRSEARCH | _DIRECTORY)
     try:
         for part in parts[:-1]:
-            nxt = os.open(part, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd)
+            nxt = os.open(part, _DIRSEARCH | _DIRECTORY | _NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = nxt
         return os.open(parts[-1], flags, 0o666, dir_fd=fd)

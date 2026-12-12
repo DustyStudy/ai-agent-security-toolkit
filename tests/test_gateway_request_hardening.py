@@ -314,6 +314,31 @@ def test_a_refusal_flood_cannot_hide_another_users_first_refusal(tmp_path):
     assert len(refused) == spent + 1 and refused[-1]["actor"] == "bob@gmail.com"
 
 
+def test_every_identified_route_is_rate_limited_and_429_records_are_budgeted(tmp_path, caplog):
+    # /v1/models and unknown paths write a record each: they must count against the user's
+    # limit, and the 429s past it must not write one record per request either.
+    clock, sink = Clock(), MemorySink()
+    cfg = write_config(tmp_path, "limits:\n  requests_per_min: 2\n")
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, clock=clock)
+    assert [call(app, "/v1/models", method="GET")[0] for _ in range(3)] == [200, 200, 429]
+    clock.now += 60
+    assert [call(app, "/nope", method="GET")[0] for _ in range(3)] == [404, 404, 429]
+    clock.now += 60
+    assert [call(app, method="GET")[0] for _ in range(3)] == [405, 405, 429]
+    assert len(records(sink, "gateway_models_listed")) == 2
+    clock.now += 60
+    flood = gw.PREAUTH_AUDIT_BURST + 50
+    with caplog.at_level(logging.WARNING, logger="agentsec.gateway"):
+        statuses = [call(app, "/v1/models", method="GET")[0] for _ in range(flood)]
+        clock.now += 60
+        assert [call(app, "/v1/models", method="GET")[0] for _ in range(3)] == [200, 200, 429]
+    assert statuses.count(200) == 2 and statuses.count(429) == flood - 2
+    limited = [r for r in records(sink, "gateway_rejected") if r["data"]["code"] == "rate_limited"]
+    # One per round (the bucket refills between them), a burst for the flood, then nothing.
+    assert len(limited) == 3 + gw.PREAUTH_AUDIT_BURST + 1
+    assert f"suppressed {flood - 2 - gw.PREAUTH_AUDIT_BURST} rate-limited" in caplog.text
+
+
 def test_the_audit_budget_forgets_idle_peers(caplog):
     clock = Clock()
     budget = gw._AuditBudget(1, 6, clock)

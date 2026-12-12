@@ -954,57 +954,85 @@ def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
     return out
 
 
-def _upstream_joins(body: Mapping[str, Any], red: Mapping[Path_, str]) -> list[Any]:
-    """The strings LiteLLM joins with no separator across items, in its order (after per-string
-    redaction): a prompt list (Ollama's text path), and every message's content then its
-    ``search_results`` texts (get_str_from_messages / convert_content_list_to_str), the system
-    prompt or instructions first (the bridges make them the first message)."""
+def _upstream_joins(body: Mapping[str, Any]) -> list[Any]:
+    """The strings LiteLLM joins with no separator across items, in its order: a prompt list
+    (Ollama's text path), and every message's content then its ``search_results`` texts
+    (get_str_from_messages / convert_content_list_to_str), the system prompt or instructions
+    first (the bridges make them the first message)."""
 
-    def text(path: Path_, value: Any) -> list[str]:
-        return [red.get(path, value)] if isinstance(value, str) else []
+    def text(value: Any) -> list[str]:
+        return [value] if isinstance(value, str) else []
 
-    def content(path: Path_, value: Any) -> list[str]:
+    def content(value: Any) -> list[str]:
         if not isinstance(value, list):
-            return text(path, value)
-        out: list[str] = []
-        for i, part in enumerate(value):
-            if isinstance(part, dict):
-                out += text((*path, i, "text"), part.get("text"))
-        return out
+            return text(value)
+        return [t for part in value if isinstance(part, dict) for t in text(part.get("text"))]
 
     joins: list[Any] = []
     prompt = body.get("prompt")
     if isinstance(prompt, list):
-        joins.append(
-            (
-                ("prompt",),
-                [red.get(("prompt", i), p) for i, p in enumerate(prompt) if isinstance(p, str)],
-            )
-        )
+        joins.append((("prompt",), [p for p in prompt if isinstance(p, str)]))
     for key in ("messages", "input"):
         items = body.get(key)
         if not isinstance(items, list):
             continue
         group: list[str] = []
         for head in ("system", "instructions"):
-            group += content((head,), body.get(head))
-        for i, m in enumerate(items):
+            group += content(body.get(head))
+        for m in items:
             if not isinstance(m, dict):
                 continue
-            group += content((key, i, "content"), m.get("content"))
+            group += content(m.get("content"))
             results = m.get("search_results")
-            for j, r in enumerate(results if isinstance(results, list) else []):
+            for r in results if isinstance(results, list) else []:
                 if not isinstance(r, dict):
                     continue
-                at: Path_ = (key, i, "search_results", j)
-                group += text((*at, "source"), r.get("source"))
-                group += text((*at, "title"), r.get("title"))
-                group += content(
-                    (*at, "content"),
-                    r.get("content") if isinstance(r.get("content"), list) else None,
-                )
+                group += text(r.get("source")) + text(r.get("title"))
+                group += content(r.get("content") if isinstance(r.get("content"), list) else None)
         joins.append(((key,), group))
     return joins
+
+
+def _acted_spans(matches: Sequence[DlpMatch]) -> list[tuple[int, int]]:
+    """Where a string's own DLP scan redacts or blocks, as (start, stop) in that string."""
+    return [(m.offset, m.offset + m.length) for m in matches if m.action in ("redact", "block")]
+
+
+def _cross_matches(
+    dlp: DlpPolicy,
+    parts: Sequence[str],
+    known: Mapping[str, list[tuple[int, int]]],
+    surface: str = "upstream",
+) -> list[DlpMatch]:
+    """Redact or block matches in the no-separator join of the unredacted ``parts`` that no
+    part's own scan acts on at that span: one across a part boundary, or one whose context
+    (``password = ``) is in an earlier part. Unredacted, since redacting one part can hide the
+    rest of a match (``DB_PASSWORD=Hunt`` then ``er2...``). A match within a span a part's own
+    scan acts on is skipped: it is redacted whole in its part (or, where two parts' spans
+    meet, in both). ``known``: each part's acted spans, by text, where already scanned."""
+    text = "".join(parts)
+    starts = itertools.accumulate((len(p) for p in parts), initial=0)
+    covered: list[list[int]] = []  # the acted spans in the joined text, merged, in order
+    for start, p in zip(starts, parts, strict=False):
+        own = known[p] if p in known else _acted_spans(dlp.scan(p, surface, cap=False).matches)
+        for a, b in own:
+            if covered and start + a <= covered[-1][1]:
+                covered[-1][1] = max(covered[-1][1], start + b)
+            else:
+                covered.append([start + a, start + b])
+    lows = [a for a, _ in covered]
+
+    def redacted(lo: int, hi: int) -> bool:
+        i = bisect.bisect_right(lows, lo) - 1
+        return i >= 0 and hi <= covered[i][1]
+
+    return [
+        m
+        for lo, hi in _windows(parts)
+        # Uncapped: 50 covered matches in front must not push a crossing one out of the records.
+        for m in dlp.scan(text[lo:hi], surface, cap=False).matches
+        if m.action in ("redact", "block") and not redacted(lo + m.offset, lo + m.offset + m.length)
+    ]
 
 
 def _answer_taint(view: Any) -> list[str]:
@@ -1907,51 +1935,71 @@ def _call_args(node: Mapping[str, Any], key: Any, k: Any) -> bool:
     return k == "args" and key in ("functionCall", "function_call")
 
 
-# Keys whose scalar values the keyed scan skips (their text is still scanned as is): JSON Schema
-# words that describe a field, not hold its value ({"password": {"type": "string"}} is a
-# password field's schema, not "password: string"), and OpenAI's prompt_cache_key, an id
-# despite its name. A dict under one is still read: {"description": {"password": x}} is data.
+# Keys whose scalar values the keyed scan skips in a schema (their text is still scanned as
+# is): JSON Schema words that describe a field, not hold its value ({"password": {"type":
+# "string"}} is a password field's schema, not "password: string"). Only in a tool or response
+# schema: elsewhere (tool-call inputs, history, metadata) and under a value keyword such a key is
+# data, and a dict under one is always read ({"description": {"password": x}} is data).
 _UNKEYED = frozenset(
     {"type", "description", "title", "format", "pattern", "$ref", "$schema", "$id", "$comment"}
     | {"required", "nullable", "minLength", "maxLength", "minimum", "maximum", "propertyOrdering"}
     | {"contentEncoding", "contentMediaType", "multipleOf", "exclusiveMinimum"}
     | {"exclusiveMaximum", "minItems", "maxItems", "minProperties", "maxProperties"}
     | {"uniqueItems", "readOnly", "writeOnly", "deprecated", "$anchor", "$dynamicRef"}
-    | {"prompt_cache_key"}
 )
+# Top-level keys holding tool or response schemas (request and provider bodies).
+_SCHEMA_ROOTS = frozenset(
+    {"tools", "functions", "toolConfig", "tool_config", "response_format", "text", "format"}
+    | {"output_format", "output_config", "generationConfig", "generation_config"}
+)
+_SCHEMA_VALUES = frozenset({"default", "const", "enum", "examples", "input_examples"})
+# Schema keys whose own keys are field names (a property named "default" or "type"), not words.
+_FIELD_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
 
 
 def _keyed(dlp: DlpPolicy, node: Any) -> list[str] | None:
     """:meth:`DlpPolicy.keyed_texts` of ``node`` (a whole body) without the scalars under
-    :data:`_UNKEYED`, so a tool or response schema with a ``password`` property is no
-    credential; its ``default``, ``const``, ``enum`` and ``examples`` still are. A JSON string
-    (OpenAI ``function.arguments``) is read decoded, its keys labelling its values. Only texts
-    a key labelled: a plain string scanned in place may still be redacted there. None: too
-    deep (fail closed)."""
+    :data:`_UNKEYED` in its tool and response schemas, so a schema with a ``password``
+    property is no credential; its ``default``, ``const``, ``enum`` and ``examples`` still
+    are. A top-level ``prompt_cache_key`` is an id despite its name. A JSON string (OpenAI
+    ``function.arguments``) is read decoded, its keys labelling its values. Only texts a key
+    labelled: a plain string scanned in place may still be redacted there. None: too deep
+    (fail closed)."""
     plain: set[str] = set()
 
-    def drop(v: Any, depth: int, json_depth: int = 0) -> Any:
+    def drop(v: Any, depth: int, schema: bool, names: bool = False, json_depth: int = 0) -> Any:
+        # names: v's keys are field names (v is a schema's properties map), so a field named
+        # default or title is neither a value keyword nor a dropped word.
         if depth > MAX_ARG_DEPTH:  # keyed_texts refuses past this anyway
             return v
         if isinstance(v, Mapping):
             plain.update(map(str, v))
+            if names:
+                return {k: drop(x, depth + 1, schema, json_depth=json_depth) for k, x in v.items()}
             return {
-                k: drop(x, depth + 1, json_depth)
+                k: drop(
+                    x,
+                    depth + 1,
+                    (schema or (depth == 0 and k in _SCHEMA_ROOTS)) and k not in _SCHEMA_VALUES,
+                    schema and k in _FIELD_MAPS,
+                    json_depth,
+                )
                 for k, x in v.items()
-                if not (k in _UNKEYED and _scalars(x))
+                if not (schema and k in _UNKEYED and _scalars(x))
+                and not (depth == 0 and k == "prompt_cache_key")
             }
         if isinstance(v, list):
-            return [drop(x, depth + 1, json_depth) for x in v]
+            return [drop(x, depth + 1, schema, json_depth=json_depth) for x in v]
         if isinstance(v, str) and json_depth < _JSON_DEPTH and v.lstrip()[:1] in ("{", "["):
             with contextlib.suppress(ValueError, RecursionError):
-                return drop(json.loads(v), depth + 1, json_depth + 1)
+                return drop(json.loads(v), depth + 1, schema, json_depth=json_depth + 1)
         if isinstance(v, str):
             plain.add(v)
         elif isinstance(v, int | float) and not isinstance(v, bool):
             plain.add(json.dumps(v))
         return v
 
-    texts = dlp.keyed_texts(drop(node, 0))
+    texts = dlp.keyed_texts(drop(node, 0, False))
     return None if texts is None else [t for t in texts if t not in plain]
 
 
@@ -2454,16 +2502,17 @@ class Checker:
         changes: list[Edit] = []
         broken = False
         # LiteLLM's mappers (DeepSeek, Mistral, Ollama, the text-completion bridge) join a
-        # content list's texts into one upstream string: checked joined, after per-part changes.
+        # content list's texts into one upstream string: checked joined, unredacted.
         parts: dict[Path_, list[str]] = {}
-        red: dict[Path_, str] = {}
+        spans: dict[str, list[tuple[int, int]]] = {}
         for s in texts:
             _live()
             r = dlp.scan(s.text, "upstream")
-            red[s.path] = r.text
+            if not r.overflow:  # capped records miss spans: _cross_matches rescans it uncapped
+                spans[s.text] = _acted_spans(r.matches)
             hits += [dataclasses.replace(m, location=_fmt(s.path)) for m in r.matches]
             if len(s.path) > 2 and s.path[-1] == "text" and isinstance(s.path[-2], int):
-                parts.setdefault(s.path[:-2], []).append(r.text)
+                parts.setdefault(s.path[:-2], []).append(s.text)
             if (d := _decoded(r.text)) is not None:
                 # What the redacted text still holds once a mapper decodes it: an escaped
                 # secret cannot be redacted in place.
@@ -2488,15 +2537,9 @@ class Checker:
             # {"ssn": 123456789} in a tool_use input: read after its label, not in place.
             hits.append(dataclasses.replace(m, location=_fmt(path)))
             broken = True
-        for where, group in [*parts.items(), *_upstream_joins(body, red)]:
+        for where, group in [*parts.items(), *_upstream_joins(body)]:
             if len(group) > 1:
-                text = "".join(group)
-                joined = [
-                    m
-                    for lo, hi in _windows(group)
-                    for m in dlp.scan(text[lo:hi], "upstream").matches
-                    if m.action in ("redact", "block")
-                ]
+                joined = _cross_matches(dlp, group, spans)
                 at = _fmt((*where, "(joined)"))
                 hits += [dataclasses.replace(m, location=at) for m in joined]
                 broken |= bool(joined)  # a match across parts cannot be redacted in place
@@ -2598,7 +2641,7 @@ class Checker:
                 if any(m.action in ("redact", "block") for m in found):
                     return "dlp", "(keyed)"
         # Text runs a provider or the model reads as one: content parts, and LiteLLM's joins.
-        groups = [*_upstream_joins(body, {})]
+        groups = [*_upstream_joins(body)]
         for path, items in w.lists:
             parts = [x.get("text") for x in items if isinstance(x, Mapping)]
             groups.append((path, [p for p in parts if isinstance(p, str)]))

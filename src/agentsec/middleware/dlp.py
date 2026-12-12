@@ -301,13 +301,21 @@ class DlpPolicy:
         kinds = (*CATEGORY_OF, *self.custom_categories)
         return max((self.mode(k, surface) for k in kinds), key=_RANK.__getitem__)
 
-    def scan(self, text: str, surface: str, *, tool: str | None = None) -> DlpResult:
-        """Find, decide and (for ``redact``) rewrite. One pass over the detectors."""
+    def scan(
+        self, text: str, surface: str, *, tool: str | None = None, cap: bool = True
+    ) -> DlpResult:
+        """Find, decide and (for ``redact``) rewrite. One pass over the detectors. ``cap=False``
+        keeps every match record (for callers that need every acted span, not an audit)."""
         if surface not in SURFACES:
             raise ValueError(f"unknown surface {surface!r}")
         if len(text) > DEFAULT_MAX_SCAN_CHARS:
             return self._too_big(surface, text, tool)
-        return self._result(text, list(self._matches(text, surface, tool, None)))
+        return self._result(text, list(self._matches(text, surface, tool, None)), cap)
+
+    def find(self, text: str, surface: str) -> list[DlpMatch]:
+        """Every match :meth:`scan` decides in ``text``, without the MAX_MATCH_RECORDS cap.
+        The caller bounds ``text`` (scan() refuses past DEFAULT_MAX_SCAN_CHARS)."""
+        return list(self._matches(text, surface, None, None))
 
     def scan_args(self, arguments: Any, tool: str | None) -> DlpResult:
         """Every string (keys included) in a tool call's arguments. Never rewrites them."""
@@ -404,7 +412,7 @@ class DlpPolicy:
         match = DlpMatch("scan_limit", "unscanned", surface, 0, size, action, tool=tool)
         return DlpResult("[REDACTED:scan_limit]" if action == "block" else text, action, (match,))
 
-    def _result(self, text: str, matches: list[DlpMatch]) -> DlpResult:
+    def _result(self, text: str, matches: list[DlpMatch], cap: bool = True) -> DlpResult:
         action = _strictest(matches)
         out: list[str] = []
         cursor = 0
@@ -415,7 +423,7 @@ class DlpPolicy:
             out.append(f"[REDACTED:{m.kind}]")
             cursor = m.offset + m.length
         out.append(text[cursor:])
-        return DlpResult("".join(out), action, *_cap(matches))
+        return DlpResult("".join(out), action, *(_cap(matches) if cap else (tuple(matches), 0)))
 
 
 # ---------------------------------------------------------------------- helpers

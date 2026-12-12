@@ -19,7 +19,9 @@ Requires the ``mcp`` extra (``pip install "ai-agent-security-toolkit[gateway,mcp
 from __future__ import annotations
 
 import asyncio
+import bisect
 import contextlib
+import itertools
 import json
 import logging
 import time
@@ -29,10 +31,11 @@ from typing import Any
 
 from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
+from agentsec.integrations.litellm_policy import _cross_matches
 from agentsec.integrations.mcp import GuardedMCPClient, ToolPins, _strings
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.injection import InjectionScanner, spotlight
-from agentsec.middleware.validators import Action, OutputGuard, Violation
+from agentsec.middleware.validators import Action, DlpValidator, OutputGuard, Violation
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
 
@@ -519,7 +522,8 @@ class McpGateway:
         # strings.
         guard = gp.result_guard
         try:
-            text, as_json, binary = _scannable(result)
+            parts, as_json, binary = _scannable(result)
+            text = "\n".join(parts)
             scan = self._scanner.scan(text)
             why = ["binary resource cannot be scanned"] if binary else []
             found: list[Violation] = []
@@ -531,14 +535,18 @@ class McpGateway:
             if scan.flagged and gp.block_on_injection:
                 why.append(f"injection signals: {', '.join(scan.signals)}")
             if any(v.action == Action.BLOCK for v in found):
-                why.append("output policy")
+                why.append("output policy")  # an oversized text is a block: never rescanned
+            elif not scan.truncated and _split_match(guard, parts, _block_texts(result)):
+                why.append("secret split across content blocks")
             out = result
             if not (why and enforce):
                 redact = enforce and any(v.action == Action.REDACT for v in found)
                 out = self._rewritten(result, guard if redact else None, gp.spotlight_tool_results)
                 clean, clean_json, _ = _scannable(out)
                 # A secret where nothing is rewritten (a key, a URI, _meta) is still there.
-                left = guard.process(clean + "\n" + clean_json).violations if redact else []
+                left = (
+                    guard.process("\n".join(clean) + "\n" + clean_json).violations if redact else []
+                )
                 if any(v.action != Action.WARN for v in left):
                     why.append("could not be fully redacted")
         except Exception as e:  # noqa: BLE001 - fail closed, in monitor mode too: nothing was checked
@@ -625,7 +633,7 @@ def require_sdk(installed: str | None = None) -> None:
         )
 
 
-def _scannable(result: Any) -> tuple[str, str, bool]:
+def _scannable(result: Any) -> tuple[list[str], str, bool]:
     """A result's strings (text, resource text, structuredContent, _meta, keys), the same as
     JSON, and whether it embeds a binary resource, which nothing here can read."""
     dump = result.model_dump(mode="json", exclude_none=True)
@@ -636,7 +644,37 @@ def _scannable(result: Any) -> tuple[str, str, bool]:
         elif "blob" in block.get("resource", {}):
             del block["resource"]["blob"]
             binary = True
-    return "\n".join(_strings(dump)), json.dumps(dump, ensure_ascii=False), binary
+    return list(_strings(dump)), json.dumps(dump, ensure_ascii=False), binary
+
+
+def _block_texts(result: Any) -> list[str]:
+    """The text content blocks' texts, in order: what a client or model reads joined with no
+    separator."""
+    return [b.text for b in result.content if getattr(b, "type", None) == "text"]
+
+
+def _split_match(guard: OutputGuard, parts: list[str], texts: list[str]) -> bool:
+    """Whether a redact or block match runs from one string into the next, so it cannot be
+    redacted in place (each block is redacted on its own). Two joins: ``parts`` (every
+    string) with "\n", where a key block's header alone in one block anchors the key material
+    in the next, and the text blocks' ``texts`` with no separator, as a client reads them
+    ("token ghp_..." then the token's rest). Rescanned uncapped: the guard's violations keep
+    MAX_MATCH_RECORDS, and 50 secrets in front would push the split match out of them."""
+    text = "\n".join(parts)
+    # Offsets just past each joining "\n".
+    starts = list(itertools.accumulate(len(p) + 1 for p in parts[:-1]))
+    for val in guard.validators:
+        if not isinstance(val, DlpValidator):
+            continue
+        if len(texts) > 1 and _cross_matches(val.policy, texts, {}, val.surface):
+            return True
+        for m in val.policy.find(text, val.surface):
+            if m.action != "redact":
+                continue
+            i = bisect.bisect_right(starts, m.offset + 1)  # the first string after m's own
+            if i < len(starts) and starts[i] < m.offset + m.length:
+                return True
+    return False
 
 
 def _header(scope: Any, name: bytes) -> str | None:

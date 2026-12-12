@@ -248,6 +248,28 @@ def test_an_expired_bundle_stops_service(tmp_path):
     assert status == 503 and body["error"]["code"] == "policy_expired"
 
 
+@pytest.mark.parametrize("expired", [False, True], ids=["no-matching-group", "expired-bundle"])
+def test_policy_refusals_before_the_limiter_are_budgeted_per_user(tmp_path, expired):
+    # These run before the per-user limiter: a flood must not write one record per request.
+    from agentsec.gateway import app as gw
+
+    app, sink, clock = gateway(tmp_path, make_bundle(tmp_path / "b"))
+    if expired:
+        p = app._policies
+        app._policies = PolicySet(p.revision, p.groups, datetime.now(UTC) - timedelta(1), 1)
+    flood = gw.PREAUTH_AUDIT_BURST + 50
+    statuses = {
+        call(app, "/v1/models", method="GET", headers=who("sales"))[0] for _ in range(flood)
+    }
+    assert statuses == {503 if expired else 403}
+    rejected = [r for r in sink.records if r["event"] == "gateway_rejected"]
+    assert len(rejected) == gw.PREAUTH_AUDIT_BURST and rejected[0]["actor"] == "alice"
+    clock.t += 60 / gw.PREAUTH_AUDIT_PER_MIN  # one token back
+    call(app, "/v1/models", method="GET", headers=who("sales"))
+    rejected = [r for r in sink.records if r["event"] == "gateway_rejected"]
+    assert len(rejected) == gw.PREAUTH_AUDIT_BURST + 1
+
+
 @pytest.mark.parametrize(
     ("extra", "top", "match"),
     [

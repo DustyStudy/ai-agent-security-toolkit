@@ -79,13 +79,22 @@ def _unescape(text: str) -> str:
 
 # --------------------------------------------------------------------------- validators
 def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Violation]:
-    """``check`` on ``text`` and on it HTML-decoded, as a markdown or HTML client shows it:
-    "&#8203;" inside a key renders as a zero-width space, so the reader sees the whole key.
-    sanitize() only removes what it finds raw, so a value found only decoded fails the
-    guard's recheck and the output is withheld (fail closed)."""
+    """``check`` on ``text`` and on it decoded as a markdown or HTML client shows it:
+    "&#8203;" inside a key renders as a zero-width space and "ghp\\_" as "ghp_", so the
+    reader sees the whole key. HTML-decoded, backslash escapes removed, and both decoded in
+    one pass as CommonMark does. sanitize() only removes what it finds raw, so a value found
+    only decoded fails the guard's recheck and the output is withheld (fail closed)."""
     found = check(text)
-    if "&" in text and (decoded := _unescape(text)) != text:
-        found += [v for v in check(decoded) if v not in found]
+    decoded: list[str] = []
+    if "&" in text:
+        decoded.append(_unescape(text))
+    if "\\" in text:
+        decoded.append(_MD_ESCAPE.sub(r"\1", text))
+        if "&" in text:
+            decoded.append(_MD_UNESCAPE.sub(lambda m: m[1] or _unescape(m[0]), text))
+    for variant in dict.fromkeys(decoded):
+        if variant != text:
+            found += [v for v in check(variant) if v not in found]
     return found
 
 
@@ -179,13 +188,44 @@ class DlpValidator:
         return self.policy.scan(text, self.surface).text
 
 
+def _continues(ch: str) -> bool:
+    """A combining mark, or a Hangul vowel or final-consonant jamo: in decomposed text it
+    belongs to the character (or syllable) before it."""
+    return (
+        bool(unicodedata.combining(ch)) or "\u1160" <= ch <= "\u11ff" or "\ud7b0" <= ch <= "\ud7ff"
+    )
+
+
+def _find(haystack: str, needle: str) -> Iterator[int]:
+    """Starts of ``needle`` in ``haystack`` (both from ``_norm``), except where the marks or
+    jamo after a match compose (NFC) with its last character into another one: "jose" is not
+    in "josé" (NFD "jose" + U+0301), nor "드" in "든". A mark with no precomposed form
+    ("1" + U+0332) leaves the match: it fails closed."""
+    end = len(needle)
+    last = end - 1
+    while last > 0 and _continues(needle[last]):
+        last -= 1
+    tail = needle[last:]
+    whole = unicodedata.normalize("NFC", tail)
+    at = haystack.find(needle)
+    while at != -1:
+        j = stop = at + end
+        # shortcut: 32 chars of the run after a match keep this linear; a mark past them that
+        # would compose leaves the match (fail closed). Raise if that ever misfires.
+        while stop < len(haystack) and stop - j < 32 and _continues(haystack[stop]):
+            stop += 1
+        if unicodedata.normalize("NFC", tail + haystack[j:stop]).startswith(whole):
+            yield at
+        at = haystack.find(needle, at + 1)
+
+
 class ProtectedStringValidator:
     """Blocks output containing strings that must never leave the system.
 
-    Register system-prompt fragments, internal hostnames, canary tokens. The
-    match is case-insensitive and whitespace-insensitive. It will not catch a
-    model that re-encodes the secret (base64, spaced-out characters, etc.);
-    treat it as a tripwire, not a guarantee.
+    Register system-prompt fragments, internal hostnames, canary tokens. The match ignores
+    case, whitespace, invisible characters and Unicode normalization form (NFC or NFD,
+    fullwidth or plain). It will not catch a model that re-encodes the secret (base64,
+    ROT13, etc.); treat it as a tripwire, not a guarantee.
     """
 
     name = "protected_string"
@@ -197,18 +237,39 @@ class ProtectedStringValidator:
     @staticmethod
     def _norm(text: str) -> tuple[str, list[int]]:
         """``text`` folded (invisible characters dropped, fullwidth and other compatibility
-        forms made plain), without whitespace and case-folded, plus, for each character, the
-        index in ``text`` it came from. A zero-width space or a fullwidth letter inside a
-        canary hid it from a plain comparison but not from whoever reads the output."""
+        forms made plain), without whitespace, case-folded and canonically decomposed (NFD,
+        combining marks in canonical order), plus, for each character, the index in ``text``
+        it came from. A zero-width space, a fullwidth letter or "e" + U+0301 for U+00E9 inside
+        a canary hid it from a plain comparison but not from whoever reads the output."""
         folded, origin = _folded(text)
         chars: list[str] = []
         index: list[int] = []
+        gap = False
         for i, ch in enumerate(folded):
             if ch.isspace():
+                gap = True
                 continue
+            # A mark on a space is not part of the word before it; dropping it keeps
+            # "canary \u0301" a match (see _find, which rejects a match whose last letter
+            # the text composes into another).
+            if gap and _continues(ch):
+                continue
+            gap = False
             low = ch.casefold()
-            chars.append(low)
+            if not low.isascii():
+                low = unicodedata.normalize("NFD", unicodedata.normalize("NFD", ch).casefold())
+            chars += low
             index += [origin[i] if origin is not None else i] * len(low)
+        # Canonical ordering: a run of combining marks sorted by combining class (stable), each
+        # mapped to the run's last index so a match ending inside the run covers all of it.
+        run = 0
+        for j in range(len(chars) + 1):
+            if j < len(chars) and unicodedata.combining(chars[j]):
+                continue
+            if j - run > 1:
+                chars[run:j] = sorted(chars[run:j], key=unicodedata.combining)
+                index[run:j] = [max(index[run:j])] * (j - run)
+            run = j + 1
         return "".join(chars), index
 
     def _spans(self, text: str) -> list[tuple[int, int]]:
@@ -218,10 +279,9 @@ class ProtectedStringValidator:
             needle = self._norm(p)[0]
             if not needle:
                 continue
-            at = haystack.find(needle)
-            while at != -1:
-                spans.append((index[at], index[at + len(needle) - 1] + 1))
-                at = haystack.find(needle, at + 1)
+            spans += [
+                (index[at], index[at + len(needle) - 1] + 1) for at in _find(haystack, needle)
+            ]
         return spans
 
     def check(self, text: str) -> list[Violation]:
@@ -232,7 +292,7 @@ class ProtectedStringValidator:
         return [
             Violation(self.name, "protected string present in output", self.action)
             for p in self._protected
-            if (needle := self._norm(p)[0]) and needle in haystack
+            if (needle := self._norm(p)[0]) and next(_find(haystack, needle), None) is not None
         ]
 
     def sanitize(self, text: str) -> str:

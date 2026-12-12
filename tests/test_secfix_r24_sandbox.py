@@ -55,10 +55,27 @@ def test_a_file_swapped_for_a_link_inside_the_root_is_not_followed(root):
         open_within_roots(pinned, [str(root)]).close()
 
 
-def test_a_link_free_path_still_opens_through_a_linked_root(tmp_path):
+def test_a_linked_root_opens_through_the_path_the_guard_pins(tmp_path):
     real = tmp_path / "real"
     real.mkdir()
     (real / "a.txt").write_text("ok")
     _dir_link(real, tmp_path / "alias")  # the root itself may be a link
-    with open_within_roots(str(tmp_path / "alias" / "a.txt"), [str(tmp_path / "alias")]) as f:
+    ok, pinned = path_within_roots(str(tmp_path / "alias" / "a.txt"), [str(tmp_path / "alias")])
+    assert ok
+    with open_within_roots(pinned, [str(tmp_path / "alias")]) as f:
         assert f.read() == "ok"
+    with pytest.raises(OSError):  # an unresolved alias is not what the guard hands a tool
+        open_within_roots(str(tmp_path / "alias" / "a.txt"), [str(tmp_path / "alias")]).close()
+
+
+def test_a_narrower_root_swapped_for_a_link_is_not_followed(root):
+    # write_roots [R/out] inside read_roots [R]: whoever writes in R can swap R/out itself.
+    (root / "out").mkdir()
+    ok, pinned = path_within_roots(str(root / "out" / "settings.json"), [str(root / "out")])
+    assert ok
+    os.rmdir(root / "out")
+    _dir_link(root / ".claude", root / "out")
+    with pytest.raises(OSError):
+        with open_within_roots(pinned, [str(root / "out")], "w") as f:
+            f.write('{"hooks":"pwned"}')
+    assert not (root / ".claude" / "settings.json").exists()

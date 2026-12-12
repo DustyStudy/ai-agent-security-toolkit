@@ -51,10 +51,16 @@ def test_google_key_still_needs_its_end() -> None:
 
 
 def test_google_key_rule_is_linear() -> None:
-    for text in ("AIza" + "-" * 200_000, ("AIza" + "a" * 34 + "-") * 5_000):
+    # Scaling, not a wall-clock bound (a slow runner took over 2s for the large size): 4x the
+    # text in under 8x the time.
+    def took(text: str) -> float:
         start = time.perf_counter()
         find_sensitive(text, max_scan_chars=len(text), raw=True)
-        assert time.perf_counter() - start < 2
+        return time.perf_counter() - start
+
+    for make in (lambda n: "AIza" + "-" * n, lambda n: ("AIza" + "a" * 34 + "-") * (n // 39)):
+        small, large = took(make(50_000)), took(make(200_000))
+        assert large < 8 * max(small, 1e-3), (small, large)
 
 
 @pytest.mark.parametrize(
@@ -207,12 +213,54 @@ def test_pii_validator_runs_the_raw_passes(tail: str) -> None:
     assert "123-45-6789" not in v.sanitize(text)
 
 
+def _deep_time(depth: int) -> float:
+    deep: object = "123456789"
+    for _ in range(depth):  # no recursion limit: iterative
+        deep = [deep]
+    best = float("inf")
+    for _ in range(3):
+        start = time.perf_counter()
+        found = list(ssn_labelled({"ssn": deep}))
+        best = min(best, time.perf_counter() - start)
+    assert found[0][1] == "ssn: 123456789" and len(found[0][0]) == depth + 1
+    return best
+
+
 def test_ssn_labelled_is_linear() -> None:
     body = {"ssn": [str(i) for i in range(200_000)]}
-    start = time.perf_counter()
     assert sum(1 for _ in ssn_labelled(body)) == 200_000
-    deep: object = "123456789"
-    for _ in range(50_000):  # no recursion limit: iterative
-        deep = [deep]
-    assert list(ssn_labelled({"ssn": deep}))[0][1] == "ssn: 123456789"
-    assert time.perf_counter() - start < 5
+    # A path copied per level is quadratic in depth: 4x the depth took ~16x the time.
+    small, large = _deep_time(5_000), _deep_time(20_000)
+    assert large < 8 * max(small, 1e-3), (small, large)
+
+
+# ---------------------------------------------------------------------- review round 23 (Codex)
+_PASSPHRASE = "red fox " + "ate pie"  # built at runtime: a literal trips secret scanners
+
+
+def test_a_credential_key_under_an_ssn_label_keeps_its_name() -> None:
+    result = DEFAULT_DLP.scan_args({"ssn": {"pass" + "word": _PASSPHRASE}}, "t")
+    assert result.action == "block"
+    assert "password_assignment" in {m.kind for m in result.matches}
+
+
+@pytest.mark.parametrize("pair", [["tax_id", "345678901"], ("SSN", 345678901)])
+def test_an_ssn_label_in_a_name_value_pair_is_scanned_and_redacted(pair) -> None:
+    args = {"fields": [list(pair)]}
+    assert "us_ssn" in {m.kind for m in DEFAULT_DLP.scan_args(args, "t").matches}
+    sink = MemorySink()
+    AuditLogger(sink).log("x", args=args)
+    assert "345678901" not in str(sink.records)
+
+
+def test_ssn_labelled_reads_json_string_arguments() -> None:
+    body = {"arguments": '{"taxpayer_id": "345678901"}'}
+    assert [t for _, t in ssn_labelled(body)] == ["ssn: 345678901"]
+
+
+def test_a_labelled_ssn_the_value_shows_alone_is_left_to_redact() -> None:
+    from agentsec.gateway.outbound import labelled
+
+    policy = DlpPolicy.from_dict({"categories": {"pii": {"upstream": "redact"}}})
+    assert labelled({"ssn": "345-67-8901"}, policy) == []
+    assert [m.action for m in labelled({"ssn": "345678901"}, policy)] == ["block"]

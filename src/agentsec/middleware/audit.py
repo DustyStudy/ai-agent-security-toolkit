@@ -498,7 +498,7 @@ class AuditLogger:
             and len(value) == 2
             and isinstance(value[0], str)
             and value[1] is not None
-            and _credential_key(value[0][-200:]) is not None
+            and (_credential_key(value[0][-200:]) is not None or _ssn_key(value[0][-200:]))
         ):
             # A (name, value) pair, as in httpx/aiohttp header lists:
             # [("Authorization", "Bearer x")] is the assignment Authorization=...

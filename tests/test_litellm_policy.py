@@ -4766,3 +4766,53 @@ def test_check_runtime_refuses_untested_litellm_and_its_rust_gateway() -> None:
     for name in ("LITELLM_RUST_FIRST", "_LITELLM_GATEWAY_SUPERVISED"):
         with pytest.raises(AgentsecConfigError, match=name):
             check_runtime("1.113.0", {name: "0"})
+
+
+# ---------------------------------------------------------------------- review round 23 (Codex)
+def test_keyed_passphrase_is_not_in_the_prompt_record(setup, tmp_path) -> None:
+    # The prompt record is written before the keyed check refuses: its flattened strings lost
+    # the key name the logger redacts by.
+    checker = setup(dlp=BLOCK_CREDS, agentsec_log_content=True)
+    for tool_input in ({"password": "red fox ate pie"}, {"auth": ["admin", "red fox ate pie"]}):
+        data = _history(tool_input)
+        _blocked("dlp_input", checker.check_request, data, "anthropic_messages", WHO)
+    assert "red fox ate pie" not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("word", ["description", "type", "format", "title", "required"])
+def test_credential_under_a_schema_word_key_is_refused(setup, word) -> None:
+    checker = setup(dlp=BLOCK_CREDS)
+    data = _history({word: {"password": "red fox ate pie"}})
+    _blocked("dlp_input", checker.check_request, data, "anthropic_messages", WHO)
+    assert _final(checker, data, "anthropic_messages") == ("dlp", ANY)
+
+
+@pytest.mark.parametrize("args", [{"taxpayer_id": "123456789"}, {"password": "red fox ate pie"}])
+def test_labelled_value_in_json_string_arguments_is_refused(setup, args) -> None:
+    # OpenAI history arguments are a JSON string: its keys label its values all the same.
+    checker = setup(dlp=BLOCK_CREDS + "  pii: {upstream: block}\n")
+    tc = _tc("search", json.dumps(args))
+    hi = {"role": "user", "content": "hi"}
+    body = {"messages": [hi, {"role": "assistant", "tool_calls": [tc]}]}
+    _blocked("dlp_input", checker.check_request, _data(**body), "acompletion", WHO)
+    assert _final(checker, body) == ("dlp", ANY)
+
+
+def test_schema_content_words_are_no_credential(setup) -> None:
+    checker = setup(dlp=BLOCK_CREDS)
+    pw = {"type": "string", "contentEncoding": "base64", "contentMediaType": "text/plain"}
+    schema = {"type": "object", "properties": {"password": pw}}
+    hi = [{"role": "user", "content": "hi"}]
+    body = {"messages": hi, "tools": [{"name": "s", "input_schema": schema}]}
+    _request(checker, _data(**body), "anthropic_messages")
+    assert _final(checker, body, "anthropic_messages") is None
+
+
+def test_multipart_prompt_record_keeps_the_email_fingerprint(setup, tmp_path, monkeypatch):
+    monkeypatch.setenv("DLP_TEST_KEY", "k" * 32)
+    checker = setup(dlp="fingerprint_key: env:DLP_TEST_KEY\n", agentsec_log_content=True)
+    parts = [{"type": "text", "text": "mail"}, {"type": "text", "text": "to alice@corp.example"}]
+    _request(checker, _chat(parts))
+    prompt = _records(tmp_path, "prompt")[-1]["data"]["text"]
+    assert "[EMAIL:hmac-sha256:" in prompt
+    assert "alice@corp.example" not in prompt

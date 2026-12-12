@@ -583,7 +583,7 @@ def _strings(
             isinstance(v, list | tuple) and len(v) == 2 and isinstance(v[0], str) for v in value
         )
         for i, v in enumerate(value):
-            if pairs and _credential_key(v[0][-200:]) is not None:
+            if pairs:  # keyed by its name: a credential or an SSN label
                 yield from _strings(v[0], f"{path}[{i}][0]", extra, depth + 2)
                 yield from _keyed(v[0], v[1], f"{path}[{i}][1]", extra, depth + 2)
             else:
@@ -609,11 +609,15 @@ def _keyed(
     ):
         kind = None  # a paging cursor (NextToken, pageToken, ContinuationToken), not a secret
     if kind is None:
+        yield from _strings(value, path, extra, depth)
         if _ssn_key(key[-200:]):
-            # {"ssn": "123456789"}: a bare 9-digit SSN is only found after its label.
-            yield from _named("ssn", value, path, extra, depth)
-        else:
-            yield from _strings(value, path, extra, depth)
+            # {"ssn": "123456789"}: a bare 9-digit SSN is only found after its label. Its
+            # leaves are read both ways: a credential key under it keeps its own name too.
+            yield from (
+                (p, t)
+                for p, t in _named("ssn", value, path, extra, depth)
+                if not p.endswith(".<key>")
+            )
         return
     # A header keeps its name (Authorization, Cookie). Any other key gets the word its kind
     # is named for: the text rules miss names (auth, sessionToken) the audit logger decides.
@@ -677,18 +681,63 @@ def _is_reference(text: str, f: Finding) -> bool:
 def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
     """Every string or number under an SSN label key ({"ssn": 123456789} in a tool_use input)
     anywhere in ``node``, as "ssn: <value>" with its path: the us_ssn rule takes a bare 9-digit
-    value only after its label, and a body walk scans keys and values apart."""
-    stack: list[tuple[tuple[Any, ...], Any, bool]] = [((), node, False)]
+    value only after its label, and a body walk scans keys and values apart. A JSON string
+    (OpenAI ``function.arguments``) is read decoded, up to ``_JSON_DEPTH`` strings deep."""
+
+    def full(link: Any) -> tuple[Any, ...]:
+        keys = []
+        while link is not None:
+            link, key = link
+            keys.append(key)
+        return tuple(reversed(keys))
+
+    # The path as a parent link, built only for a yield: a copy per level is quadratic in depth.
+    stack: list[tuple[Any, Any, bool, int]] = [(None, node, False, 0)]
     while stack:
-        path, value, under = stack.pop()
+        link, value, under, inside = stack.pop()
         if isinstance(value, Mapping):
-            stack += [((*path, k), v, under or _ssn_key(str(k)[-200:])) for k, v in value.items()]
+            stack += [
+                ((link, k), v, under or _ssn_key(str(k)[-200:]), inside) for k, v in value.items()
+            ]
         elif isinstance(value, list | tuple):
-            stack += [((*path, i), v, under) for i, v in enumerate(value)]
-        elif under and isinstance(value, str):
-            yield path, f"ssn: {value}"
+            stack += [((link, i), v, under, inside) for i, v in enumerate(value)]
+        elif isinstance(value, str):
+            if inside < _JSON_DEPTH and value.lstrip()[:1] in ("{", "["):
+                try:
+                    stack.append(((link, "(json)"), json.loads(value), under, inside + 1))
+                except (ValueError, RecursionError):
+                    pass
+                else:
+                    continue
+            if under:
+                yield full(link), f"ssn: {value}"
         elif under and isinstance(value, int | float) and not isinstance(value, bool):
-            yield path, f"ssn: {json.dumps(value)}"
+            yield full(link), f"ssn: {json.dumps(value)}"
+
+
+_JSON_DEPTH = 4  # JSON inside JSON strings, decoded this deep (as the LiteLLM final-body gate)
+
+
+def ssn_late(policy: DlpPolicy, node: Any) -> Iterator[tuple[tuple[Any, ...], DlpMatch]]:
+    """Redact or block matches :func:`ssn_labelled` texts show that their value alone does not
+    (a bare 123456789): those only the label finds, which a per-string scan cannot redact in
+    place. One the value shows by itself (123-45-6789) is left to that scan's own mode."""
+    for path, text in ssn_labelled(node):
+        found = [m for m in policy.scan(text, "upstream").matches if m.action in _ACTS]
+        if not found:
+            continue
+        cut = len("ssn: ")
+        seen = [
+            (m.offset + cut, m.offset + cut + m.length)
+            for m in policy.scan(text[cut:], "upstream").matches
+            if m.action in _ACTS
+        ]
+        for m in found:
+            if not any(a <= m.offset and m.offset + m.length <= b for a, b in seen):
+                yield path, m
+
+
+_ACTS = ("redact", "block")
 
 
 def _safe_key(key: str, extra: tuple[_Rule, ...] = ()) -> str:

@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import base64
 import bisect
+import contextlib
 import contextvars
 import dataclasses
+import functools
 import hashlib
 import itertools
 import json
@@ -43,7 +45,7 @@ from agentsec.middleware.dlp import (
     MAX_MATCH_RECORDS,
     DlpMatch,
     DlpPolicy,
-    ssn_labelled,
+    ssn_late,
 )
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.pipeline import AgentMiddleware
@@ -917,6 +919,12 @@ def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
     joined = "".join(parts)
     starts = [0, *itertools.accumulate(len(p) for p in parts)]
     spans: dict[int, list[tuple[int, int, str]]] = {}
+
+    @functools.cache
+    def emails(i: int) -> frozenset[int]:
+        found = find_sensitive(parts[i], include_email=True, max_scan_chars=len(parts[i]))
+        return frozenset(f.start for f in found if f.kind == "email")
+
     for lo, hi in _windows(parts):
         text = joined[lo:hi]
         found = find_sensitive(
@@ -926,7 +934,10 @@ def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
             start, stop = f.start + lo, f.end + lo
             first = bisect.bisect_right(starts, start) - 1
             last = bisect.bisect_right(starts, stop - 1) - 1
-            for i in range(first, last + 1):
+            # An address the logger finds in its own part needs no key: left to it, it keeps
+            # its HMAC fingerprint (the join may glue the next part to its TLD: that is cut).
+            own = f.kind == "email" and start - starts[first] in emails(first)
+            for i in range(first + own, last + 1):
                 cut = (max(start, starts[i]) - starts[i], min(stop, starts[i + 1]) - starts[i])
                 if cut[0] < cut[1]:
                     spans.setdefault(i, []).append((*cut, f.kind))
@@ -1896,31 +1907,59 @@ def _call_args(node: Mapping[str, Any], key: Any, k: Any) -> bool:
     return k == "args" and key in ("functionCall", "function_call")
 
 
-# Keys the keyed scan skips (their text is still scanned as is): JSON Schema words that describe
-# a field, not hold its value ({"password": {"type": "string"}} is a password field's schema,
-# not "password: string"), and OpenAI's prompt_cache_key, an id despite its name.
+# Keys whose scalar values the keyed scan skips (their text is still scanned as is): JSON Schema
+# words that describe a field, not hold its value ({"password": {"type": "string"}} is a
+# password field's schema, not "password: string"), and OpenAI's prompt_cache_key, an id
+# despite its name. A dict under one is still read: {"description": {"password": x}} is data.
 _UNKEYED = frozenset(
     {"type", "description", "title", "format", "pattern", "$ref", "$schema", "$id", "$comment"}
     | {"required", "nullable", "minLength", "maxLength", "minimum", "maximum", "propertyOrdering"}
+    | {"contentEncoding", "contentMediaType", "multipleOf", "exclusiveMinimum"}
+    | {"exclusiveMaximum", "minItems", "maxItems", "minProperties", "maxProperties"}
+    | {"uniqueItems", "readOnly", "writeOnly", "deprecated", "$anchor", "$dynamicRef"}
     | {"prompt_cache_key"}
 )
 
 
 def _keyed(dlp: DlpPolicy, node: Any) -> list[str] | None:
-    """:meth:`DlpPolicy.keyed_texts` of ``node`` (a whole body) without :data:`_UNKEYED`, so
-    a tool or response schema with a ``password`` property is no credential; its ``default``,
-    ``const``, ``enum`` and ``examples`` still are. None: too deep (fail closed)."""
+    """:meth:`DlpPolicy.keyed_texts` of ``node`` (a whole body) without the scalars under
+    :data:`_UNKEYED`, so a tool or response schema with a ``password`` property is no
+    credential; its ``default``, ``const``, ``enum`` and ``examples`` still are. A JSON string
+    (OpenAI ``function.arguments``) is read decoded, its keys labelling its values. Only texts
+    a key labelled: a plain string scanned in place may still be redacted there. None: too
+    deep (fail closed)."""
+    plain: set[str] = set()
 
-    def drop(v: Any, depth: int) -> Any:
+    def drop(v: Any, depth: int, json_depth: int = 0) -> Any:
         if depth > MAX_ARG_DEPTH:  # keyed_texts refuses past this anyway
             return v
         if isinstance(v, Mapping):
-            return {k: drop(x, depth + 1) for k, x in v.items() if k not in _UNKEYED}
+            plain.update(map(str, v))
+            return {
+                k: drop(x, depth + 1, json_depth)
+                for k, x in v.items()
+                if not (k in _UNKEYED and _scalars(x))
+            }
         if isinstance(v, list):
-            return [drop(x, depth + 1) for x in v]
+            return [drop(x, depth + 1, json_depth) for x in v]
+        if isinstance(v, str) and json_depth < _JSON_DEPTH and v.lstrip()[:1] in ("{", "["):
+            with contextlib.suppress(ValueError, RecursionError):
+                return drop(json.loads(v), depth + 1, json_depth + 1)
+        if isinstance(v, str):
+            plain.add(v)
+        elif isinstance(v, int | float) and not isinstance(v, bool):
+            plain.add(json.dumps(v))
         return v
 
-    return dlp.keyed_texts(drop(node, 0))
+    texts = dlp.keyed_texts(drop(node, 0))
+    return None if texts is None else [t for t in texts if t not in plain]
+
+
+def _scalars(v: Any) -> bool:
+    """A scalar, or a list of them (``"type": ["string", "null"]``, ``"required": [...]``)."""
+    return not isinstance(v, Mapping) and not (
+        isinstance(v, list) and any(isinstance(x, Mapping | list) for x in v)
+    )
 
 
 def _media(key: Any, value: str) -> bool:
@@ -2245,7 +2284,20 @@ class Checker:
                 reasons.append(f"{where}: injection signals: {', '.join(scan.signals)}")
         # Forwarded headers and ids are not prompt text, and their names (by which the audit
         # logger redacts credentials) are gone once joined: kept out of the record.
-        prompt = [s.text for s in texts if s.path != ("(forwarded keys)",)]
+        # A value under a credential key ({"password": "red fox ate pie"}) is redacted by its
+        # key, as the logger would a dict: flattened, the key name is gone.
+        prompt = [
+            next(
+                (
+                    f"[REDACTED:{kind}]"
+                    for k in s.path
+                    if isinstance(k, str) and (kind := _ev._credential_key(k[-200:]))
+                ),
+                s.text,
+            )
+            for s in texts
+            if s.path != ("(forwarded keys)",)
+        ]
         c.log.log(_ev.PROMPT, source="request", strings=len(texts), text=_audit_text(c, prompt))
         if flagged:
             c.log.log(
@@ -2432,13 +2484,10 @@ class Checker:
                     or s.kind == "fixed"  # dict keys and ids cannot be rewritten in place
                     or (isinstance(s.holder, dict) and bool(s.holder.get("signature")))
                 )
-        for path, text in ssn_labelled(body):
+        for path, m in ssn_late(dlp, body):
             # {"ssn": 123456789} in a tool_use input: read after its label, not in place.
-            late = [
-                m for m in dlp.scan(text, "upstream").matches if m.action in ("redact", "block")
-            ]
-            hits += [dataclasses.replace(m, location=_fmt(path)) for m in late]
-            broken |= bool(late)
+            hits.append(dataclasses.replace(m, location=_fmt(path)))
+            broken = True
         for where, group in [*parts.items(), *_upstream_joins(body, red)]:
             if len(group) > 1:
                 text = "".join(group)
@@ -2533,10 +2582,8 @@ class Checker:
                     self.scanner, text, depth, scan.signals, screened, w
                 ):
                     return "injection", _fmt(path)
-        for path, text in ssn_labelled(body):  # as _outbound
-            w.tick()
-            if any(m.action in ("redact", "block") for m in dlp.scan(text, "upstream").matches):
-                return "dlp", _fmt(path)
+        for path, _m in ssn_late(dlp, body):  # as _outbound
+            return "dlp", _fmt(path)
         if dlp_acts:
             # A dict keeps a value apart from its key (tool-call objects, tool schemas, metadata,
             # extra message keys): the whole body is also scanned with a credential key's name,

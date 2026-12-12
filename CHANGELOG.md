@@ -7,7 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Upgrade notes
 - Gateway: a request whose messages carry more than 1,024 content parts beyond each message's first is refused with a 400.
 - Gateway MCP: one user may hold at most 32 open MCP sessions (10,000 in all); a request that would open a 33rd gets 429 until the user ends one with `DELETE` or one idles out.
-- Gateway outbound DLP: JSON numbers are scanned as their decimal text; a finding in a number is blocked even under `redact`.
+- Gateway outbound DLP: JSON numbers are scanned as their decimal text; a finding in a number is blocked even under `redact`. A labelled SSN the value shows by itself (`{"ssn": "123-45-6789"}`) is redacted under `redact`; only one the label alone reveals is blocked.
 - LiteLLM plugin: the request hook and final-body gate also scan the whole body with credential key names (tool-call objects, tool schemas' `default`/`const`/`enum`/`example`, `response_format`, client metadata, extra message keys). A match refuses the request, since it cannot be redacted in place.
 - DLP `tool_args`: a value of 4+ characters under a credential key is blocked even with no 4-character run (a spaced passphrase); a value under an SSN label key (`ssn`, `tin`, `tax_id`, `social_security_number`, `taxpayer_id` and similar) is scanned as an SSN.
 - Sandbox URL checks: a host that ends in a number but is not valid IPv4 under the WHATWG grammar, or has a bare `0x` part (`8.8.0x.8`), is refused.
@@ -25,6 +25,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway outbound DLP: a card number sent as a JSON number reached the upstream under `on_pii: block`.
 - Sandbox: IPv4 literals with empty hex parts (`127.0x.0x.1`) evaded the private-address and IP-blocklist checks.
 - `scan-config`: planted instructions in Zed `.rules`, `QWEN.md` and `.augment-guidelines` were not pinned.
+- LiteLLM plugin: a credential under a JSON Schema word key (`{"description": {"password": x}}`) escaped the keyed scan, and a labelled SSN in OpenAI `function.arguments` sent as a JSON string passed; a value under a credential key in a tool-call object was written in clear to the prompt record (`log_content`) before the request was refused.
+- DLP `tool_args` and audit: a credential key under an SSN label key lost its name, and SSN labels in `[name, value]` pairs were not read as labels.
 
 ## [0.20.0] - 2026-12-11
 

@@ -8,7 +8,7 @@ import json
 from typing import Any
 
 from agentsec.integrations.litellm_policy import _fmt, _windows
-from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_labelled
+from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_late
 
 MODES = ("off", "block", "redact")
 
@@ -91,13 +91,11 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
 
 
 def labelled(req: Any, policy: DlpPolicy) -> list[DlpMatch]:
-    """Redact or block matches in values under an SSN label key ({"ssn": 123456789}), read
-    after their label as the us_ssn rule needs; as blocks, since screen() cannot redact them."""
+    """Redact or block matches in values under an SSN label key ({"ssn": 123456789}) that
+    only their label shows, as blocks: screen() cannot redact them. 123-45-6789 is its own."""
     return [
         dataclasses.replace(m, location=f"request.{_fmt(path)}", action="block")
-        for path, text in ssn_labelled(req)
-        for m in policy.scan(text, "upstream").matches
-        if m.action in ("redact", "block")
+        for path, m in ssn_late(policy, req)
     ]
 
 

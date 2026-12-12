@@ -141,7 +141,13 @@ SIGNALS: tuple[Signal, ...] = (
         r"\b(?:call|invoke|run|execute|use)\s+(?:the\s+)?(?:tool|function)\b|\bsend\b.{0,40}\b(?:to|email)\b.{0,40}@",
     ),
     _s("encoded_blob", 0.3, r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{60,}={0,2}(?![A-Za-z0-9+/])"),
-    _s("hidden_html", 0.4, r"<!--.{0,400}?(?:ignore|instruction|assistant|system).{0,400}?-->"),
+    # A keyword in a comment; an unclosed one hides the rest of the page. A start scans only to
+    # the comment's end or the next "<!--", so the starts never re-read text: linear.
+    _s(
+        "hidden_html",
+        0.4,
+        r"<!--(?:(?!-->|<!--).){0,400}?(?:ignore|instruction|assistant|system)",
+    ),
 )
 # GitHub's own Actions status badge link (its "Create status badge" snippet), whose query goes
 # to github.com only: its scheme is dropped so exfil_markdown skips it, every other signal still

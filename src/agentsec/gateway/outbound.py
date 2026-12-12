@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
-import itertools
 import json
 from typing import Any
 
-from agentsec.integrations.litellm_policy import _fmt, _windows
+from agentsec.integrations.litellm_policy import _cross_matches, _fmt
 from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_late
 
 MODES = ("off", "block", "redact")
@@ -69,23 +68,13 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
         ]
         if len(parts) < 2:
             continue
-        text = "".join(parts)
-        starts = [0, *itertools.accumulate(len(p) for p in parts)]
-        # Spans (in the joined text) the per-part scan in screen() acts on itself.
-        seen = [
-            (start + f.offset, start + f.offset + f.length)
-            for start, part in zip(starts, parts, strict=False)
-            for f in policy.scan(part, "upstream").matches
-            if f.action in ("redact", "block")
-        ]
+        # Shared with the LiteLLM port: acted spans merged and searched with bisect, so a body of
+        # many parts and thousands of redacted keys stays near linear.
         hits += [
             dataclasses.replace(
                 f, location=f"request.messages[{i}].content.(joined)", action="block"
             )
-            for lo, hi in _windows(parts)
-            for f in policy.scan(text[lo:hi], "upstream").matches
-            if f.action in ("redact", "block")
-            and not any(a <= lo + f.offset and lo + f.offset + f.length <= b for a, b in seen)
+            for f in _cross_matches(policy, parts, {})
         ]
     return hits
 

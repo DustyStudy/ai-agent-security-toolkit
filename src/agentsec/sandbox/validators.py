@@ -49,6 +49,58 @@ def _lexically_under(path: str, root: str) -> bool:
         return False
 
 
+def _walk_stays_on_roots(value: str, bases: Sequence[str]) -> bool:
+    """True if every prefix of ``value`` (".." collapsed so far) is under a base or above one."""
+
+    def split(p: str) -> tuple[str, list[str]]:
+        drive, rest = os.path.splitdrive(os.path.normcase(p))
+        return drive, [c for c in rest.split(os.path.sep) if c]  # normcase made "/" "\\" on nt
+
+    trees = [split(b) for b in bases]
+    drive, parts = split(value)
+    walked: list[str] = []
+    for part in parts:
+        if part == "..":
+            if walked:
+                walked.pop()
+            continue
+        if part == ".":
+            continue
+        walked.append(part)
+        # Compare at most a base's depth, so a long value stays linear.
+        if not any(d == drive and walked[: len(t)] == t[: len(walked)] for d, t in trees):
+            return False
+    return True
+
+
+def _dotdot_pops_a_symlink(value: str) -> bool:
+    """True if a ".." in ``value`` steps back over a symlink.
+
+    POSIX realpath applies ".." to the resolved prefix, so after an existing link in a root
+    (<root>/.venv/bin/python -> /usr/bin/python3) "../../../net/<host>" climbs from the link's
+    target, not from the text the roots walk checked. Call only once that walk has passed: it
+    lstat()s the prefixes before the last "..", the ones realpath would look up first anyway.
+    """
+    parts = value.split(os.sep)
+    if ".." not in parts:
+        return False
+    last = len(parts) - 1 - parts[::-1].index("..")
+    stack: list[tuple[str | None, bool]] = []  # (prefix, is a symlink)
+    for part in parts[: last + 1]:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if stack and stack.pop()[1]:
+                return True
+            continue
+        parent = stack[-1][0] if stack else ""
+        # lstat of a prefix past PATH_MAX fails, and realpath takes it as no link; stop building
+        # those so a deep value stays linear.
+        prefix = None if parent is None or len(parent) > 4096 else parent + os.sep + part
+        stack.append((prefix, prefix is not None and os.path.islink(prefix)))
+    return False
+
+
 def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
     """Resolve ``value`` (following symlinks) and require it to live under a root.
 
@@ -88,11 +140,15 @@ def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
     # (/net/<host>, /afs/<cell>) makes the host resolve and contact the name it holds. So only
     # a path whose lexical form already sits under a root is resolved; a symlink inside a root
     # is still followed.
-    if not any(
-        _lexically_under(os.path.abspath(value), f(r))
-        for r in roots
-        for f in (os.path.abspath, os.path.realpath)
-    ):
+    bases = [f(r) for r in roots for f in (os.path.abspath, os.path.realpath)]
+    if not any(_lexically_under(os.path.abspath(value), b) for b in bases):
+        return False, value
+    # POSIX realpath walks the raw components and only pops at a "..", so root/../../net/h/..
+    # looks up /net/h even when the whole collapses into a root.
+    if not _walk_stays_on_roots(value, bases):
+        return False, value
+    # ntpath.realpath collapses ".." on the text first, so only POSIX can climb out of a link.
+    if os.name != "nt" and _dotdot_pops_a_symlink(value):
         return False, value
     resolved = os.path.realpath(value)
     if any(_lexically_under(resolved, os.path.realpath(r)) for r in roots):

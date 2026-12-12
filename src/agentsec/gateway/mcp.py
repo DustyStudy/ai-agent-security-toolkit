@@ -523,6 +523,7 @@ class McpGateway:
         guard = gp.result_guard
         try:
             parts, as_json, binary = _scannable(result)
+            texts = _block_texts(result)
             text = "\n".join(parts)
             scan = self._scanner.scan(text)
             why = ["binary resource cannot be scanned"] if binary else []
@@ -530,13 +531,15 @@ class McpGateway:
             if scan.truncated:
                 why.append("result too large to scan")
             else:
-                found = guard.process(text + "\n" + as_json).violations
+                # The blocks joined as a client reads them: a protected string or block-mode
+                # secret split between two blocks is whole only there.
+                found = guard.process(text + "\n" + as_json + "\n" + "".join(texts)).violations
                 self._log_dlp(found, len(text), name, log, enforce)
             if scan.flagged and gp.block_on_injection:
                 why.append(f"injection signals: {', '.join(scan.signals)}")
             if any(v.action == Action.BLOCK for v in found):
                 why.append("output policy")  # an oversized text is a block: never rescanned
-            elif not scan.truncated and _split_match(guard, parts, _block_texts(result)):
+            elif not scan.truncated and _split_match(guard, parts, texts):
                 why.append("secret split across content blocks")
             out = result
             if not (why and enforce):
@@ -545,7 +548,11 @@ class McpGateway:
                 clean, clean_json, _ = _scannable(out)
                 # A secret where nothing is rewritten (a key, a URI, _meta) is still there.
                 left = (
-                    guard.process("\n".join(clean) + "\n" + clean_json).violations if redact else []
+                    guard.process(
+                        "\n".join(clean) + "\n" + clean_json + "\n" + "".join(_block_texts(out))
+                    ).violations
+                    if redact
+                    else []
                 )
                 if any(v.action != Action.WARN for v in left):
                     why.append("could not be fully redacted")
@@ -648,9 +655,15 @@ def _scannable(result: Any) -> tuple[list[str], str, bool]:
 
 
 def _block_texts(result: Any) -> list[str]:
-    """The text content blocks' texts, in order: what a client or model reads joined with no
-    separator."""
-    return [b.text for b in result.content if getattr(b, "type", None) == "text"]
+    """The text blocks' and embedded text resources' texts, in order: what a client or model
+    reads joined with no separator."""
+    texts = (
+        b.text
+        if getattr(b, "type", None) == "text"
+        else getattr(getattr(b, "resource", None), "text", None)
+        for b in result.content
+    )
+    return [x for x in texts if isinstance(x, str)]
 
 
 def _split_match(guard: OutputGuard, parts: list[str], texts: list[str]) -> bool:

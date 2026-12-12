@@ -43,3 +43,5 @@ a37dd58caadd116923b24947cf0cb8672900267a:tests/test_release_020_dlp_cursors.py:g
 95a6f5a519297b3a1ed20d9419fb225dd79f6c97:tests/test_litellm_policy.py:generic-api-key:4307
 e247351138d862aae8b97c3b1353956de35145a0:tests/test_litellm_policy.py:generic-api-key:4359
 e247351138d862aae8b97c3b1353956de35145a0:tests/test_litellm_policy.py:generic-api-key:4360
+# Synthetic token in an MCP split-across-blocks test (review round 25); later split in source. Reviewed: not a secret.
+2e6e02b5f6bea6ab16b3a18ad12a587b492bcab3:tests/test_gateway_mcp_results.py:generic-api-key:224

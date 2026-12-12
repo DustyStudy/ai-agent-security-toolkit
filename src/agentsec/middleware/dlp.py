@@ -17,13 +17,19 @@ import os
 import re
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
 import sys
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from agentsec.middleware.audit import _KEY_WORDS, _credential_key, _ssn_key
+from agentsec.middleware.audit import (
+    _KEY_WORDS,
+    _argv_only,
+    _argv_runs,
+    _credential_key,
+    _ssn_key,
+)
 from agentsec.middleware.redact import (
     _EMAIL,
     _RULES,
@@ -323,6 +329,9 @@ class DlpPolicy:
         total = count = 0
         try:
             for path, text in _strings(arguments, "arguments", self.detectors):
+                if isinstance(text, _Argv):  # its parts were counted and scanned already
+                    matches += self._argv(text, path, tool)
+                    continue
                 total += len(text)
                 count += 1
                 if (
@@ -340,11 +349,37 @@ class DlpPolicy:
         """Every string :meth:`scan_args` scans in ``value``: each scalar under a credential key
         with the key's name ("password: x"). None past ``MAX_ARG_DEPTH`` (fail closed)."""
         try:
-            return [text for _, text in _strings(value, "", self.detectors)]
+            texts = [
+                self._argv_text(text) if isinstance(text, _Argv) else text
+                for _, text in _strings(value, "", self.detectors)
+            ]
         except _TooDeep:
             return None
+        return [t for t in texts if t is not None]
+
+    def _argv_text(self, argv: _Argv) -> str | None:
+        """An argv list's command line with each part's own matches masked, so a scan of it finds
+        only what the line shows (the caller scanned the parts already). None: nothing there."""
+        if not self._argv(argv, "", None):
+            return None
+        parts = []
+        for part in argv.parts:
+            for m in sorted(self._matches(part, "tool_args", None, None), key=lambda m: -m.offset):
+                part = f"{part[: m.offset]}[REDACTED:{m.kind}]{part[m.offset + m.length :]}"
+            parts.append(part)
+        return " ".join(parts)
 
     # ------------------------------------------------------------------ internals
+    def _argv(self, argv: _Argv, path: str, tool: str | None) -> list[DlpMatch]:
+        """Matches only the command line of an argv list shows (a flag's value in the next
+        element), at offsets in the line joined with spaces."""
+
+        def find(text: str) -> list[tuple[int, int, DlpMatch]]:
+            found = self._matches(text, "tool_args", tool, path)
+            return [(m.offset, m.offset + m.length, m) for m in found]
+
+        return [replace(m, offset=a) for a, _, m in _argv_only(argv.parts, find)]
+
     def _matches(
         self, text: str, surface: str, tool: str | None, location: str | None
     ) -> Iterator[DlpMatch]:
@@ -568,6 +603,18 @@ class _TooDeep(Exception):
     """Arguments nested past ``MAX_ARG_DEPTH``: not scanned, so the call fails closed."""
 
 
+class _Argv(str):
+    """A list of strings read as one command line (joined with spaces), as the audit logger
+    reads it: in ["mysql", "--password", x] the flag's value is the next element."""
+
+    parts: tuple[str, ...]
+
+    def __new__(cls, parts: Sequence[str]) -> _Argv:
+        self = super().__new__(cls, " ".join(parts))
+        self.parts = tuple(parts)
+        return self
+
+
 def _strings(
     value: Any, path: str, extra: tuple[_Rule, ...] = (), depth: int = 0
 ) -> Iterator[tuple[str, str]]:
@@ -596,6 +643,8 @@ def _strings(
                 yield from _keyed(v[0], v[1], f"{path}[{i}][1]", extra, depth + 2)
             else:
                 yield from _strings(v, f"{path}[{i}]", extra, depth + 1)
+        for run in [] if pairs else _argv_runs(value):
+            yield f"{path}.(joined)", _Argv([t for _, t in run])
 
 
 _PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})
@@ -621,11 +670,7 @@ def _keyed(
         if _ssn_key(key[-200:]):
             # {"ssn": "123456789"}: a bare 9-digit SSN is only found after its label. Its
             # leaves are read both ways: a credential key under it keeps its own name too.
-            yield from (
-                (p, t)
-                for p, t in _named("ssn", value, path, extra, depth)
-                if not p.endswith(".<key>")
-            )
+            yield from _ssn_leaves(value, path, extra, depth)
         return
     # A header keeps its name (Authorization, Cookie). Any other key gets the word its kind
     # is named for: the text rules miss names (auth, sessionToken) the audit logger decides.
@@ -653,11 +698,24 @@ def _named(
         raise _TooDeep
     if isinstance(value, dict):
         for k, v in value.items():
-            yield f"{path}.<key>", str(k)
-            yield from _named(name, v, f"{path}.{_safe_key(str(k), extra)}", extra, depth + 1)
+            key, sub = str(k), f"{path}.{_safe_key(str(k), extra)}"
+            yield f"{path}.<key>", key
+            yield from _named(name, v, sub, extra, depth + 1)
+            if name != "ssn" and _ssn_key(key[-200:]):  # {"auth": {"ssn": 123456789}}
+                yield from _ssn_leaves(v, sub, extra, depth + 1)
     elif isinstance(value, list | tuple):
         for i, v in enumerate(value):
             yield from _named(name, v, f"{path}[{i}]", extra, depth + 1)
+            # A (name, value) pair, as _strings reads one: {"auth": [["ssn", 123456789]]}.
+            # Any pair, not only in a list of pairs: a superset, which fails closed.
+            if (
+                name != "ssn"
+                and isinstance(v, list | tuple)
+                and len(v) == 2
+                and isinstance(v[0], str)
+                and _ssn_key(v[0][-200:])
+            ):
+                yield from _ssn_leaves(v[1], f"{path}[{i}][1]", extra, depth + 2)
     elif isinstance(value, str):
         text = f"{name}: {value}"
         if (
@@ -677,9 +735,16 @@ def _named(
         yield path, text
     elif isinstance(value, int | float) and not isinstance(value, bool):
         # As text redaction: a number under a token or secret key is not a secret (a TTL, a
-        # count); under a password key it is still scanned.
-        if name != "secret":
-            yield path, f"{name}: {json.dumps(value)}"
+        # count), so it is scanned bare, as _strings does (card and SSN rules still see it);
+        # under a password key it is scanned with its name.
+        yield path, json.dumps(value) if name == "secret" else f"{name}: {json.dumps(value)}"
+
+
+def _ssn_leaves(
+    value: Any, path: str, extra: tuple[_Rule, ...], depth: int
+) -> Iterator[tuple[str, str]]:
+    """The leaves under an SSN label, as "ssn: x": a bare 9-digit SSN is found only after it."""
+    return ((p, t) for p, t in _named("ssn", value, path, extra, depth) if not p.endswith(".<key>"))
 
 
 def _is_reference(text: str, f: Finding) -> bool:

@@ -4918,6 +4918,87 @@ def test_split_secret_whose_first_part_is_redacted_alone_is_refused(setup, first
     _blocked("dlp_input", setup(dlp=REDACT_DLP).check_request, prompt, "atext_completion", WHO)
 
 
+_SPLIT = ("DB_PASSWORD=" + _PW[:4], _PW[4:] + " end")
+
+
+@pytest.mark.parametrize(
+    ("call_type", "body"),
+    [
+        (  # Responses: a tool output keeps its text under `output`
+            "aresponses",
+            _data(
+                input=[
+                    {"type": "function_call", "call_id": "c1", "name": "x", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1", "output": _SPLIT[0]},
+                    {"role": "user", "content": [{"type": "input_text", "text": _SPLIT[1]}]},
+                ]
+            ),
+        ),
+        (
+            "aresponses",
+            _data(
+                input=[
+                    {
+                        "type": "function_call_output",
+                        "call_id": "c1",
+                        "output": [{"type": "input_text", "text": _SPLIT[0]}],
+                    },
+                    {"role": "user", "content": _SPLIT[1]},
+                ]
+            ),
+        ),
+        (  # Anthropic: a tool_result keeps its text under the block's own `content`
+            "anthropic_messages",
+            _chat(
+                [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": _SPLIT[0]},
+                    {"type": "text", "text": _SPLIT[1]},
+                ]
+            ),
+        ),
+        (
+            "anthropic_messages",
+            _data(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t1",
+                                "content": [{"type": "text", "text": _SPLIT[0]}],
+                            }
+                        ],
+                    },
+                    {"role": "assistant", "content": _SPLIT[1]},
+                ]
+            ),
+        ),
+        (  # the bridge sends tool_result blocks before the message's text, whatever the order
+            "anthropic_messages",
+            _chat(
+                [
+                    {"type": "text", "text": _SPLIT[1]},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": _SPLIT[0]},
+                ]
+            ),
+        ),
+        (  # a bare string in a tool_result's content list is text to the bridge
+            "anthropic_messages",
+            _chat(
+                [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [_SPLIT[0]]},
+                    {"type": "text", "text": _SPLIT[1]},
+                ]
+            ),
+        ),
+    ],
+)
+def test_split_secret_after_a_tool_output_is_refused(setup, call_type, body):
+    # LiteLLM's bridges make these tool messages and join them with the next item's text.
+    _blocked("dlp_input", setup(dlp=REDACT_DLP).check_request, body, call_type, WHO)
+
+
 def test_whole_secret_in_one_part_is_still_redacted_in_place(setup):
     parts = [{"type": "text", "text": "pw: DB_PASSWORD=" + _PW}, {"type": "text", "text": " end"}]
     out = _request(setup(dlp=REDACT_DLP), _chat(parts))

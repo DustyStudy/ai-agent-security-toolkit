@@ -15,6 +15,13 @@ from mcp import types as t  # noqa: E402
 
 from agentsec.gateway import mcp as gwmcp  # noqa: E402
 from agentsec.middleware.audit import MemorySink  # noqa: E402
+from agentsec.middleware.dlp import DEFAULT_DLP  # noqa: E402
+from agentsec.middleware.validators import (  # noqa: E402
+    Action,
+    DlpValidator,
+    OutputGuard,
+    ProtectedStringValidator,
+)
 from tests.conftest import (  # noqa: E402
     fake_aws_key,
     fake_github_token,
@@ -185,6 +192,71 @@ def test_whole_secrets_in_adjacent_blocks_are_redacted_not_withheld(tmp_path):
     out, record = screened(tmp_path, _texts("token " + fake_github_token(), "DB_PASSWORD=x"))
     assert not out.is_error and record["withheld"] is False
     assert fake_github_token() not in out.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [fake_github_token()[:20], fake_github_token()[20:]],
+        [fake_aws_key()[:10], fake_aws_key()[10:]],
+        ["token=xY9", "kQ2pL7mN4bV8"],
+    ],
+    ids=["github", "aws-key-id", "assignment"],
+)
+@pytest.mark.parametrize("resource_block", [False, True], ids=["text", "resource"])
+def test_a_one_line_secret_split_across_content_blocks_is_withheld(tmp_path, parts, resource_block):
+    # An embedded resource's text is read joined onto the text blocks around it, like theirs.
+    blocks = [t.TextContent(type="text", text=parts[0])]
+    blocks.append(
+        resource(text=parts[1]) if resource_block else t.TextContent(type="text", text=parts[1])
+    )
+    out, record = screened(tmp_path, t.CallToolResult(content=blocks))
+    assert out.is_error and record["withheld"] is True
+    assert "secret split across content blocks" in record["reasons"]
+    assert record["validators"] == ["secret_leak"]
+    assert parts[1] not in out.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ["user=bob password=hunter2x", "Next line"],
+        ["token=" + "xY9kQ2pL7mN4bV8", "Done ok"],  # split: gitleaks generic-api-key
+        ["token=xY9kQ2pL7m", "N4bV8", "zz9 tail"],  # runs on through a whole block
+    ],
+    ids=["password", "assignment", "three-blocks"],
+)
+def test_a_secret_ending_a_block_that_runs_into_the_next_is_withheld(tmp_path, parts):
+    # One block per line with no newline (a log reader): read joined, the rule runs on into the
+    # next block, so redacting each block alone would leave the value's joined end in clear.
+    # Withheld (fail closed) rather than cutting the next block's start.
+    out, record = screened(tmp_path, _texts(*parts))
+    assert out.is_error and record["reasons"] == ["secret split across content blocks"]
+    dumped = out.model_dump_json()
+    for secret in ("hunter2x", "xY9kQ2pL7m", "N4bV8", "zz9"):
+        assert secret not in dumped
+
+
+@pytest.mark.parametrize("action", ["block", "redact"])
+@pytest.mark.parametrize("resource_block", [False, True], ids=["text", "resource"])
+def test_a_protected_string_split_across_content_blocks_is_withheld(
+    tmp_path, action, resource_block
+):
+    guard = OutputGuard(
+        [
+            DlpValidator(DEFAULT_DLP, "tool_results"),
+            ProtectedStringValidator(["Zephyr-77"], Action(action)),
+        ]
+    )
+    tail = "yr-77 ships"
+    blocks = [
+        t.TextContent(type="text", text="codename Zeph"),
+        resource(text=tail) if resource_block else t.TextContent(type="text", text=tail),
+    ]
+    out, record = screened(tmp_path, t.CallToolResult(content=blocks), result_guard=guard)
+    assert out.is_error and record["withheld"] is True
+    assert "protected_string" in record["validators"]
+    assert "yr-77" not in out.model_dump_json()
 
 
 def test_a_secret_where_nothing_is_rewritten_withholds_the_result(tmp_path):

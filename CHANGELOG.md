@@ -19,6 +19,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - DLP `tool_args`: a value of 4+ characters under a credential key is blocked even with no 4-character run (a spaced passphrase); a value under an SSN label key (`ssn`, `tin`, `tax_id`, `social_security_number`, `taxpayer_id` and similar) is scanned as an SSN.
 - Sandbox URL checks: a host that ends in a number but is not valid IPv4 under the WHATWG grammar, or has a bare `0x` part (`8.8.0x.8`), is refused.
 - `agentsec scan-config` now inventories Zed `.rules`, Qwen Code `QWEN.md` and Augment `.augment-guidelines`; re-pin after upgrading.
+- Gateway outbound DLP: the joined-parts scan is uncapped and shares the LiteLLM plugin's merged-span check, so it stays linear in the number of parts.
+- LiteLLM plugin: request DLP also joins tool output across items (Responses `function_call_output`, Anthropic `tool_result` content, with a message's `tool_result` blocks first and bare strings read as text), as LiteLLM's bridges do; a secret split there refuses the request.
+- Exfil-link and blocklist checks read a backslash kept in a URL as `%5C`, as a Markdown renderer writes it, and bare or `www.` URLs read userinfo past `)`, `]`, `'` and `"` up to the first `/`, `?` or `#`, as GFM autolinks do; links that passed may now be refused.
+- Code spans no longer pair across possible block breaks (headings, fences, quotes, list items, setext or thematic lines, table cells, HTML block starts, footnote definitions); a paragraph with backtick runs across such a line is read as having no code spans, so images and links in it are checked.
+- DLP `tool_args` and audit: a list of strings (argv) and a JSON array or Python list repr in a string are also read as one command line, so `["mysql", "--password", x]` is redacted in audit records and blocked like the same command as one string. Numbers under token or secret keys are scanned.
+- Sandbox path checks refuse a `..` that steps outside the roots or back over a symlink before the path is resolved, even when the final path is inside a root.
+- Gateway MCP: embedded resource text is read joined with the text blocks around it, and that join is also checked for protected strings and block-mode secrets. A value that runs on from the end of one block into the next (a one-block-per-line log) withholds the result rather than being redacted in part.
 
 ### Security
 - Gateway: `GET /v1/models`, 404/405 responses and policy refusals before the limiter skipped the per-user rate limiter and wrote an audit record per request.
@@ -38,10 +45,20 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Audit: a credential whose key name and value sat in different content parts was logged in clear (LiteLLM and gateway prompt records), including with a trailing superscript or zero-width character.
 - LiteLLM plugin: credentials in structured tool-call objects (Anthropic `tool_use.input` and similar) and other keyed body fields passed request DLP and the final-body gate.
 - Gateway outbound DLP: a card number sent as a JSON number reached the upstream under `on_pii: block`.
+- Sandbox path checks: a `..` detour out of the roots (`root/../../net/<host>/x/../../../root/f`), or a `..` after an existing symlink in a root (`root/.venv/bin/python/../../../net/<host>/x`), made realpath look up `/net/<host>` and trigger the automounter before the call was denied. Both are now refused before the path is resolved.
 - Sandbox: IPv4 literals with empty hex parts (`127.0x.0x.1`) evaded the private-address and IP-blocklist checks.
 - `scan-config`: planted instructions in Zed `.rules`, `QWEN.md` and `.augment-guidelines` were not pinned.
 - LiteLLM plugin: a credential under a JSON Schema word key (`{"description": {"password": x}}`) escaped the keyed scan, and a labelled SSN in OpenAI `function.arguments` sent as a JSON string passed; a value under a credential key in a tool-call object was written in clear to the prompt record (`log_content`) before the request was refused.
 - DLP `tool_args` and audit: a credential key under an SSN label key lost its name, and SSN labels in `[name, value]` pairs were not read as labels.
+- Gateway outbound DLP: the joined-parts scan kept only the first 50 matches, so 50 redacted values in front hid a secret split across parts.
+- LiteLLM plugin: the cross-message join left out Responses `function_call_output` and Anthropic `tool_result` text, so a secret split between a tool output and the next item had its tail sent upstream in clear.
+- Exfil links: `ExfilLinkValidator` read a backslash as `/`, but renderers percent-encode it, so `https://ok.com\a@evil.com` was checked as `ok.com`.
+- Bare and `www.` URLs were cut at `)`, `]`, `'` or `"`, so a userinfo prefix hid the real host from the link checks.
+- Injection scanner: the `hidden_html` regex held the GIL for about 3.5 s on a 200 KB input.
+- DLP `tool_args`: numbers under credential keys (a card number or SSN as a JSON number) were never scanned.
+- Output checks: code spans paired across block boundaries, so a span could hide a live image in a later block.
+- Audit and DLP `tool_args`: a CLI credential flag and its value in separate argv elements were logged in clear and not blocked.
+- Gateway MCP: a one-line credential split between a text block and an embedded resource, or a protected string split between blocks, passed tool-result redaction.
 
 ## [0.20.0] - 2026-12-11
 

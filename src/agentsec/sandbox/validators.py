@@ -73,6 +73,34 @@ def _walk_stays_on_roots(value: str, bases: Sequence[str]) -> bool:
     return True
 
 
+def _dotdot_pops_a_symlink(value: str) -> bool:
+    """True if a ".." in ``value`` steps back over a symlink.
+
+    POSIX realpath applies ".." to the resolved prefix, so after an existing link in a root
+    (<root>/.venv/bin/python -> /usr/bin/python3) "../../../net/<host>" climbs from the link's
+    target, not from the text the roots walk checked. Call only once that walk has passed: it
+    lstat()s the prefixes before the last "..", the ones realpath would look up first anyway.
+    """
+    parts = value.split(os.sep)
+    if ".." not in parts:
+        return False
+    last = len(parts) - 1 - parts[::-1].index("..")
+    stack: list[tuple[str | None, bool]] = []  # (prefix, is a symlink)
+    for part in parts[: last + 1]:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if stack and stack.pop()[1]:
+                return True
+            continue
+        parent = stack[-1][0] if stack else ""
+        # lstat of a prefix past PATH_MAX fails, and realpath takes it as no link; stop building
+        # those so a deep value stays linear.
+        prefix = None if parent is None or len(parent) > 4096 else parent + os.sep + part
+        stack.append((prefix, prefix is not None and os.path.islink(prefix)))
+    return False
+
+
 def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
     """Resolve ``value`` (following symlinks) and require it to live under a root.
 
@@ -118,6 +146,9 @@ def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
     # POSIX realpath walks the raw components and only pops at a "..", so root/../../net/h/..
     # looks up /net/h even when the whole collapses into a root.
     if not _walk_stays_on_roots(value, bases):
+        return False, value
+    # ntpath.realpath collapses ".." on the text first, so only POSIX can climb out of a link.
+    if os.name != "nt" and _dotdot_pops_a_symlink(value):
         return False, value
     resolved = os.path.realpath(value)
     if any(_lexically_under(resolved, os.path.realpath(r)) for r in roots):

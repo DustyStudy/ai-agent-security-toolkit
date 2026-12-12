@@ -100,3 +100,35 @@ def test_runner_cwd_detour_is_refused(tmp_path, monkeypatch):
     with pytest.raises(CommandDenied, match="escapes allowed roots"):
         runner.run("py", ["-c", "pass"], cwd=cwd)
     assert not any("attacker" in p for p in seen)
+
+
+def test_dotdot_back_over_a_symlink_is_caught(monkeypatch):
+    """<root>/.venv/bin/python -> /usr/bin/python3: realpath climbs ".." from the link target."""
+    from agentsec.sandbox import validators
+
+    sep = os.sep
+    link = sep + sep.join(["srv", "repo", ".venv", "bin", "python"])
+    seen: list[str] = []
+    monkeypatch.setattr(os.path, "islink", lambda p: seen.append(p) or p == link)
+    detour = sep.join([link, "..", "..", "..", "net", HOST, "x"])
+    assert validators._dotdot_pops_a_symlink(detour)
+    assert not any("net" in p for p in seen)  # stops at the "..", before /net is named
+    # A ".." that pops only plain directories, or stays below the link, is fine.
+    assert not validators._dotdot_pops_a_symlink(sep.join([link[:-7], "lib", "..", "f"]))
+    assert not validators._dotdot_pops_a_symlink(sep.join([link, "x", "..", "y"]))
+    assert not validators._dotdot_pops_a_symlink(link)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="ntpath.realpath collapses '..' before any lookup")
+def test_in_root_symlink_pivot_is_not_resolved(tmp_path, looked_up):
+    root = tmp_path / "repo"
+    (root / ".venv" / "bin").mkdir(parents=True)
+    (root / ".venv" / "bin" / "python").symlink_to(sys.executable)  # an existing outside link
+    (root / "tmp").symlink_to(tmp_path)  # a directory link out of the root
+    for value in (
+        os.path.join(str(root), ".venv", "bin", "python", "..", "..", "..", "net", HOST, "x"),
+        os.path.join(str(root), "tmp", "..", "net", HOST, "x"),
+    ):
+        assert os.path.normpath(value).startswith(str(root))
+        assert path_within_roots(value, [str(root)]) == (False, value)
+    assert not any(HOST in p for p in looked_up)

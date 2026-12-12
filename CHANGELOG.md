@@ -38,6 +38,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Audit: a credential whose key name and value sat in different content parts was logged in clear (LiteLLM and gateway prompt records), including with a trailing superscript or zero-width character.
 - LiteLLM plugin: credentials in structured tool-call objects (Anthropic `tool_use.input` and similar) and other keyed body fields passed request DLP and the final-body gate.
 - Gateway outbound DLP: a card number sent as a JSON number reached the upstream under `on_pii: block`.
+- Sandbox path checks: a `..` detour out of the roots (`root/../../net/<host>/x/../../../root/f`), or a `..` after an existing symlink in a root (`root/.venv/bin/python/../../../net/<host>/x`), made realpath look up `/net/<host>` and trigger the automounter before the call was denied. Both are now refused before the path is resolved.
 - Sandbox: IPv4 literals with empty hex parts (`127.0x.0x.1`) evaded the private-address and IP-blocklist checks.
 - `scan-config`: planted instructions in Zed `.rules`, `QWEN.md` and `.augment-guidelines` were not pinned.
 - LiteLLM plugin: a credential under a JSON Schema word key (`{"description": {"password": x}}`) escaped the keyed scan, and a labelled SSN in OpenAI `function.arguments` sent as a JSON string passed; a value under a credential key in a tool-call object was written in clear to the prompt record (`log_content`) before the request was refused.

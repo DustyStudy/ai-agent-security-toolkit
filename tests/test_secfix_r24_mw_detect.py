@@ -90,3 +90,36 @@ def test_protected_string_combining_marks_in_any_order() -> None:
 
 def test_protected_string_marks_stay_distinct() -> None:
     assert not ProtectedStringValidator(["résumé"]).check("resume")
+
+
+@pytest.mark.parametrize(
+    ("protected", "text"),
+    [
+        ("Jose", "José"),  # NFC: last letter carries an extra mark
+        ("Jose", "José"),  # NFD, same word
+        ("cafe", "x café y"),
+        ("비밀 코드", "비밀 코든"),  # extra final consonant on the last syllable
+        ("나", "난"),
+        ("café", "café̂"),  # needle ends in a mark; the text adds another
+    ],
+)
+def test_protected_string_needs_whole_last_character(protected: str, text: str) -> None:
+    validator = ProtectedStringValidator([protected])
+    assert not validator.check(text)
+    assert validator.sanitize(text) == text
+    assert OutputGuard.default(protected=[protected]).process(text).allowed
+
+
+def test_protected_string_mark_on_following_space_still_matches() -> None:
+    # A mark after whitespace sits on the space, not the canary's last letter.
+    validator = ProtectedStringValidator(["Project Phoenix"])
+    assert validator.check("Project Phoenix \u0301 y")
+    assert validator.check("Project Phoenix\t\u0301\u0302")
+    assert validator.sanitize("Project Phoenix \u0301 y") == "[REDACTED:protected] \u0301 y"
+
+
+def test_protected_string_later_whole_copy_found_after_rejected_one() -> None:
+    validator = ProtectedStringValidator(["Project Phoenix"])
+    text = "Project Phoenix\u0301 and Project Phoenix."
+    assert validator.check(text)
+    assert validator.sanitize(text) == "Project Phoenix\u0301 and [REDACTED:protected]."

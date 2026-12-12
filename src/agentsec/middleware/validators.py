@@ -188,6 +188,25 @@ class DlpValidator:
         return self.policy.scan(text, self.surface).text
 
 
+def _continues(ch: str) -> bool:
+    """A combining mark, or a Hangul vowel or final-consonant jamo: in decomposed text it
+    belongs to the character (or syllable) before it."""
+    return (
+        bool(unicodedata.combining(ch)) or "\u1160" <= ch <= "\u11ff" or "\ud7b0" <= ch <= "\ud7ff"
+    )
+
+
+def _find(haystack: str, needle: str) -> Iterator[int]:
+    """Starts of ``needle`` in ``haystack`` (both from ``_norm``) that end on a whole
+    character: "jose" is not in "josé" (NFD "jose" + U+0301), nor "드" in "든"."""
+    end = len(needle)
+    at = haystack.find(needle)
+    while at != -1:
+        if at + end == len(haystack) or not _continues(haystack[at + end]):
+            yield at
+        at = haystack.find(needle, at + 1)
+
+
 class ProtectedStringValidator:
     """Blocks output containing strings that must never leave the system.
 
@@ -213,9 +232,17 @@ class ProtectedStringValidator:
         folded, origin = _folded(text)
         chars: list[str] = []
         index: list[int] = []
+        gap = False
         for i, ch in enumerate(folded):
             if ch.isspace():
+                gap = True
                 continue
+            # A mark on a space is not part of the word before it; dropping it keeps
+            # "canary \u0301" a match (see _find, which rejects a match whose last letter
+            # the text continues).
+            if gap and _continues(ch):
+                continue
+            gap = False
             low = ch.casefold()
             if not low.isascii():
                 low = unicodedata.normalize("NFD", unicodedata.normalize("NFD", ch).casefold())
@@ -240,10 +267,9 @@ class ProtectedStringValidator:
             needle = self._norm(p)[0]
             if not needle:
                 continue
-            at = haystack.find(needle)
-            while at != -1:
-                spans.append((index[at], index[at + len(needle) - 1] + 1))
-                at = haystack.find(needle, at + 1)
+            spans += [
+                (index[at], index[at + len(needle) - 1] + 1) for at in _find(haystack, needle)
+            ]
         return spans
 
     def check(self, text: str) -> list[Violation]:
@@ -254,7 +280,7 @@ class ProtectedStringValidator:
         return [
             Violation(self.name, "protected string present in output", self.action)
             for p in self._protected
-            if (needle := self._norm(p)[0]) and needle in haystack
+            if (needle := self._norm(p)[0]) and next(_find(haystack, needle), None) is not None
         ]
 
     def sanitize(self, text: str) -> str:

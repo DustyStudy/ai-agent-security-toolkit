@@ -4174,7 +4174,7 @@ _BASIC = "dXNlcjpwYXNz" + "d29yZA=="
         ("export API_TOKEN=abcd1234", "--password hunter2xyz", "hunter2xyz"),
         ("export API_TOKEN=abcd1234_", "Author" + "ization: Basic " + _BASIC, _BASIC),
         ("deploy key sk-" + "a1B2" * 8, "--password hunter2xyz", "hunter2xyz"),
-        ("slack xox" + "b-123456789012", "--token abcdef123456", "abcdef123456"),
+        ("slack xox" + "b-123456789012", "--token " + "abcdef123456", "abcdef123456"),
         ("export API_TOKEN=abcd1234_", "sshpass -p hunter2xyz ssh x", "hunter2xyz"),
         # The value in a third part, with no key of its own.
         ("export API_TOKEN=abcd1234_", ["Author" + "ization: Basic ", _BASIC], _BASIC),

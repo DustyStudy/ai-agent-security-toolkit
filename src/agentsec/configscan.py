@@ -82,6 +82,7 @@ _INSTRUCTION_NAMES = frozenset(
         # Goose, Crush, Warp and OpenHands (its older repository file).
         ".goosehints",
         "crush.md",
+        "crush.local.md",
         "warp.md",
         ".openhands_instructions",
         ".cursorrules",

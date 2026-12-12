@@ -81,12 +81,27 @@ def test_every_spelling_of_an_untrusted_trigger_counts(tmp_path, trigger):
         "run: aider --yes --message 'fix'",
         "uses: Some-Org/OpenHands-resolver@main",
         "run: goose run --text 'triage'",
+        "run: goose session --name triage",
+        "uses: block/goose-action@v1",
         "run: crush run 'review'",
     ],
 )
 def test_agents_are_recognised_in_uses_and_run(tmp_path, step):
     text = f"on: issues\njobs:\n  a:\n    steps:\n      - {step}\n"
     assert len(scan_workflows(workflow(tmp_path, text))) == 1
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        'run: goose -dir migrations postgres "$DATABASE_URL" up',
+        "run: go install github.com/pressly/goose/v3/cmd/goose@latest",
+        "uses: mscno/setup-goose@v1",
+    ],
+)
+def test_the_goose_migration_tool_is_not_an_agent(tmp_path, step):
+    text = f"on: workflow_run\njobs:\n  a:\n    steps:\n      - {step}\n"
+    assert scan_workflows(workflow(tmp_path, text)) == []
 
 
 def test_trusted_triggers_and_jobs_without_an_agent_are_not_reported(tmp_path):

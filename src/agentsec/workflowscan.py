@@ -46,8 +46,11 @@ UNTRUSTED_EVENTS = frozenset(
     }
 )
 # Agent actions and command-line agents, by the name that appears in ``uses:`` or ``run:``.
+# Goose only by its agent subcommands or block/goose: a bare goose is usually pressly's
+# database migration tool.
 _AGENT = re.compile(
-    r"\b(aider|claude|cline|codex|copilot|crush|cursor-agent|gemini|goose|opencode|openhands)\b",
+    r"\b(aider|claude|cline|codex|copilot|crush|cursor-agent|gemini|opencode|openhands"
+    r"|goose\s+(?:run|session)|block/goose)\b",
     re.IGNORECASE,
 )
 # An ``if:`` that looks at who wrote the event. Presence only: whether it is strict enough

@@ -772,21 +772,24 @@ def _decoded(text: str) -> str | None:
     return "\n".join(out) or None
 
 
-def _fixed(node: Any) -> Iterator[str]:
+def _fixed(node: Any, hide: bool = True, cred: str | None = None) -> Iterator[str]:
     """Dict keys, identifier values and JSON numbers (as their decimal text, which DLP sees as
-    it would a string): sent upstream, but not rewritable in place."""
+    it would a string): sent upstream, but not rewritable in place. ``hide``: a value under a
+    credential key is its redaction marker, as these texts go to the prompt audit record
+    without their keys (the keyed scan reads the value with its key's name)."""
     if isinstance(node, int | float) and not isinstance(node, bool):
-        yield json.dumps(node)
+        yield f"[REDACTED:{cred}]" if cred else json.dumps(node)
     elif isinstance(node, list):
         for v in node:
-            yield from _fixed(v)
+            yield from _fixed(v, hide, cred)
     elif isinstance(node, dict):
         for k, v in node.items():
             yield str(k)
+            under = cred or (_ev._credential_key(str(k)[-200:]) if hide else None)
             if k in _STRUCTURAL and isinstance(v, str):
-                yield v
+                yield f"[REDACTED:{under}]" if under else v
             else:
-                yield from _fixed(v)
+                yield from _fixed(v, hide, under)
 
 
 def _credential(path: Path_) -> bool:
@@ -2256,7 +2259,7 @@ class Checker:
         ]
         texts += [
             _Str("fixed", ("(forwarded keys)",), t, None)
-            for t in dict.fromkeys([*forwarded, *_fixed(sent_ctl)])
+            for t in dict.fromkeys([*forwarded, *_fixed(sent_ctl, hide=False)])
             if t
         ]
         fixed = "\n".join(dict.fromkeys(s for s in _fixed(body) if s))
@@ -2264,10 +2267,18 @@ class Checker:
             texts.append(_Str("fixed", ("(keys and ids)",), fixed, None))
         # Tool settings that go upstream: every string whatever its key (in a JSON Schema
         # `signature` or `logprobs` is an ordinary keyword), screened and DLP-checked. They are
-        # not rewritten in place, so a DLP redact or block there refuses.
-        settings = [s.text for s in strings(sent, answer=False, every=True)] + list(_fixed(sent))
-        texts += [
-            _Str("fixed", ("(tool settings)",), t, None) for t in dict.fromkeys(settings) if t
+        # not rewritten in place, so a DLP redact or block there refuses. Each keeps its path:
+        # the prompt record redacts a value under a credential key (an MCP token) by it.
+        settings = [
+            _Str("fixed", ("(tool settings)", *s.path), s.text, None)
+            for s in strings(sent, answer=False, every=True)
+            if s.text
+        ]
+        named = {s.text for s in settings}
+        texts += settings + [
+            _Str("fixed", ("(tool settings)",), t, None)
+            for t in dict.fromkeys(_fixed(sent))
+            if t and t not in named
         ]
         if call_type not in _EMBEDDINGS:
             # Embeddings are not acted on, and documents that quote an injection would fail.
@@ -2347,7 +2358,8 @@ class Checker:
         # Forwarded headers and ids are not prompt text, and their names (by which the audit
         # logger redacts credentials) are gone once joined: kept out of the record.
         # A value under a credential key ({"password": "red fox ate pie"}) is redacted by its
-        # key, as the logger would a dict: flattened, the key name is gone.
+        # key, as the logger would a dict: flattened, the key name is gone. A decoded JSON view
+        # (all keys, then all values) is a scan aid whose raw text is already in the record.
         prompt = [
             next(
                 (
@@ -2358,7 +2370,7 @@ class Checker:
                 s.text,
             )
             for s in texts
-            if s.path != ("(forwarded keys)",)
+            if s.path != ("(forwarded keys)",) and s.path[-1:] != ("(decoded)",)
         ]
         c.log.log(_ev.PROMPT, source="request", strings=len(texts), text=_audit_text(c, prompt))
         if flagged:

@@ -5037,3 +5037,85 @@ def test_part_with_over_fifty_matches_is_still_redacted_in_place(setup):
     out = _request(setup(dlp=REDACT_DLP), _chat(parts))
     assert "Zq000xVb7Lm2" not in json.dumps(out)
     assert out["messages"][0]["content"][1]["text"] == " end"
+
+
+# ---------------------------------------------------------------------- review round 26
+@pytest.mark.parametrize(
+    "msg",
+    [
+        # Escaped JSON arguments: the decoded copy put every key before every value.
+        {
+            "role": "assistant",
+            "tool_calls": [_tc("search", json.dumps({"password": "red fox ate pie", "n": "café"}))],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": '{"api_key": "red fox ate pie", "m": "a\\nb"}',
+        },
+    ],
+)
+def test_decoded_json_view_keeps_a_keyed_value_out_of_the_prompt_record(
+    setup, tmp_path, msg
+) -> None:
+    checker = setup(agentsec_log_content=True)
+    body = {"messages": [{"role": "user", "content": "log me in"}, msg]}
+    checker.check_request(_data(**body), "acompletion", WHO)
+    assert "red fox ate pie" not in json.dumps(_records(tmp_path, "prompt"))
+
+
+@pytest.mark.parametrize(
+    ("call_type", "extra"),
+    [
+        (
+            "aresponses",
+            {
+                "input": "hi",
+                "tools": [
+                    {"type": "mcp", "server_label": "s", "authorization": "Zx81LmQ0pR7vW2yT"}
+                ],
+            },
+        ),
+        (
+            "anthropic_messages",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "mcp_servers": [
+                    {
+                        "type": "url",
+                        "url": "https://mcp.example",
+                        "name": "s",
+                        "authorization_token": "Zx81LmQ0pR7vW2yT",
+                    }
+                ],
+            },
+        ),
+    ],
+)
+def test_tool_settings_credential_is_not_in_the_prompt_record(
+    setup, tmp_path, call_type, extra
+) -> None:
+    checker = setup("version: 1\ntools:\n  mcp: {}\n  mcp_servers: {}\n", agentsec_log_content=True)
+    checker.check_request(_data(**extra), call_type, WHO)
+    assert "Zx81LmQ0pR7vW2yT" not in json.dumps(_records(tmp_path, "prompt"))
+
+
+def test_tool_schema_credential_default_is_not_in_the_prompt_record(setup, tmp_path) -> None:
+    checker = setup(agentsec_log_content=True)
+    params = {
+        "type": "object",
+        "properties": {"password": {"type": "string", "default": "red fox ate pie"}},
+    }
+    tool = {"type": "function", "function": {"name": "search", "parameters": params}}
+    checker.check_request(_chat("hi", tools=[tool]), "acompletion", WHO)
+    assert "red fox ate pie" not in json.dumps(_records(tmp_path, "prompt"))
+
+
+def test_numeric_credential_is_not_in_the_prompt_record(setup, tmp_path) -> None:
+    # JSON numbers go into the keys-and-ids text without their key.
+    checker = setup(agentsec_log_content=True)
+    checker.check_request(_history({"password": 73914682}), "anthropic_messages", WHO)
+    assert "73914682" not in json.dumps(_records(tmp_path, "prompt"))
+    # Still DLP-checked, by the keyed scan.
+    data = _history({"password": 73914682})
+    _blocked("dlp_input", setup(dlp=BLOCK_CREDS).check_request, data, "anthropic_messages", WHO)

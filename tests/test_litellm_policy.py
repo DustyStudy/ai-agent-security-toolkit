@@ -4850,3 +4850,37 @@ def test_whole_secret_in_one_part_is_still_redacted_in_place(setup):
     parts = [{"type": "text", "text": "pw: DB_PASSWORD=" + _PW}, {"type": "text", "text": " end"}]
     out = _request(setup(dlp=REDACT_DLP), _chat(parts))
     assert _PW not in json.dumps(out) and out["messages"][0]["content"][1]["text"] == " end"
+
+
+_DECOYS = "kN API_KEY=" + "Zq000xVb7Lm2" + "Pw9Rt ; "
+_DECOYS *= 50  # 50 ordinary redact matches: DlpResult.matches keeps only 50 records
+
+
+@pytest.mark.parametrize(
+    ("first", "rest"),
+    [
+        ("DB_PASSWORD=" + _PW[:4], _PW[4:] + " end"),
+        ("DB_PASSWORD=", _PW + " end"),
+        ("Authorization: Bearer " + _JWT_HEAD, _JWT_REST),
+    ],
+)
+def test_split_secret_behind_fifty_redacted_decoys_is_refused(setup, first, rest):
+    # Covered matches in front must not push the crossing match out of the capped records.
+    parts = [{"type": "text", "text": _DECOYS + first}, {"type": "text", "text": rest}]
+    _blocked("dlp_input", setup(dlp=REDACT_DLP).check_request, _chat(parts), "acompletion", WHO)
+    three = [
+        {"role": "user", "content": _DECOYS},
+        {"role": "user", "content": first},
+        {"role": "user", "content": rest},
+    ]
+    _blocked(
+        "dlp_input", setup(dlp=REDACT_DLP).check_request, _data(messages=three), "acompletion", WHO
+    )
+
+
+def test_part_with_over_fifty_matches_is_still_redacted_in_place(setup):
+    # Its spans past the 50th record still count as covered: no false refusal.
+    parts = [{"type": "text", "text": _DECOYS * 2}, {"type": "text", "text": " end"}]
+    out = _request(setup(dlp=REDACT_DLP), _chat(parts))
+    assert "Zq000xVb7Lm2" not in json.dumps(out)
+    assert out["messages"][0]["content"][1]["text"] == " end"

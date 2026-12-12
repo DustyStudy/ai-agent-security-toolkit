@@ -1011,7 +1011,8 @@ def _cross_matches(
     starts = itertools.accumulate((len(p) for p in parts), initial=0)
     covered: list[list[int]] = []  # the acted spans in the joined text, merged, in order
     for start, p in zip(starts, parts, strict=False):
-        for a, b in known[p] if p in known else _acted_spans(dlp.scan(p, "upstream").matches):
+        own = known[p] if p in known else _acted_spans(dlp.scan(p, "upstream", cap=False).matches)
+        for a, b in own:
             if covered and start + a <= covered[-1][1]:
                 covered[-1][1] = max(covered[-1][1], start + b)
             else:
@@ -1025,7 +1026,8 @@ def _cross_matches(
     return [
         m
         for lo, hi in _windows(parts)
-        for m in dlp.scan(text[lo:hi], "upstream").matches
+        # Uncapped: 50 covered matches in front must not push a crossing one out of the records.
+        for m in dlp.scan(text[lo:hi], "upstream", cap=False).matches
         if m.action in ("redact", "block") and not redacted(lo + m.offset, lo + m.offset + m.length)
     ]
 
@@ -2483,7 +2485,8 @@ class Checker:
         for s in texts:
             _live()
             r = dlp.scan(s.text, "upstream")
-            spans[s.text] = _acted_spans(r.matches)
+            if not r.overflow:  # capped records miss spans: _cross_matches rescans it uncapped
+                spans[s.text] = _acted_spans(r.matches)
             hits += [dataclasses.replace(m, location=_fmt(s.path)) for m in r.matches]
             if len(s.path) > 2 and s.path[-1] == "text" and isinstance(s.path[-2], int):
                 parts.setdefault(s.path[:-2], []).append(s.text)

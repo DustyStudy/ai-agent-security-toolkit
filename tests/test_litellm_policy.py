@@ -5119,3 +5119,36 @@ def test_numeric_credential_is_not_in_the_prompt_record(setup, tmp_path) -> None
     # Still DLP-checked, by the keyed scan.
     data = _history({"password": 73914682})
     _blocked("dlp_input", setup(dlp=BLOCK_CREDS).check_request, data, "anthropic_messages", WHO)
+
+
+@pytest.mark.parametrize(
+    "inp",
+    [
+        {"secret": {"type": INJECTION}},
+        {"password": {"role": INJECTION}},
+        {"api_key": [{"id": INJECTION}]},
+    ],
+)
+def test_structural_value_under_a_credential_key_is_still_screened(setup, tmp_path, inp) -> None:
+    # The prompt record hides it; the request hook's scan must not.
+    checker = setup(agentsec_log_content=True, agentsec_block_on_injection=False)
+    checker.check_request(_history(inp), "anthropic_messages", WHO)
+    assert _records(tmp_path, "injection_signal")
+    assert INJECTION not in json.dumps(_records(tmp_path, "prompt"))
+    _blocked("injection", setup().check_request, _history(inp), "anthropic_messages", WHO)
+
+
+def test_hiding_credential_values_stops_when_the_check_is_cancelled() -> None:
+    import threading
+
+    from agentsec.integrations.litellm_policy import CANCEL, Cancelled, _fixed
+
+    stop = threading.Event()
+    stop.set()
+    token = CANCEL.set(stop)
+    try:
+        assert list(_fixed({"k": 1})) == ["k", "1"]  # the screened copy needs no key check
+        with pytest.raises(Cancelled):
+            list(_fixed({"k": 1}, hide=True))
+    finally:
+        CANCEL.reset(token)

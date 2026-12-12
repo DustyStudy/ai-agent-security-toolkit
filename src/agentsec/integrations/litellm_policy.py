@@ -772,11 +772,11 @@ def _decoded(text: str) -> str | None:
     return "\n".join(out) or None
 
 
-def _fixed(node: Any, hide: bool = True, cred: str | None = None) -> Iterator[str]:
+def _fixed(node: Any, hide: bool = False, cred: str | None = None) -> Iterator[str]:
     """Dict keys, identifier values and JSON numbers (as their decimal text, which DLP sees as
     it would a string): sent upstream, but not rewritable in place. ``hide``: a value under a
-    credential key is its redaction marker, as these texts go to the prompt audit record
-    without their keys (the keyed scan reads the value with its key's name)."""
+    credential key is its redaction marker, for the prompt audit record only (these texts
+    lose their keys there); the screened copy is always unhidden. Same sequence either way."""
     if isinstance(node, int | float) and not isinstance(node, bool):
         yield f"[REDACTED:{cred}]" if cred else json.dumps(node)
     elif isinstance(node, list):
@@ -785,11 +785,25 @@ def _fixed(node: Any, hide: bool = True, cred: str | None = None) -> Iterator[st
     elif isinstance(node, dict):
         for k, v in node.items():
             yield str(k)
-            under = cred or (_ev._credential_key(str(k)[-200:]) if hide else None)
+            under = cred
+            # Only a value _fixed yields can be hidden: a number, a structural string, a container.
+            if hide and not cred and not (isinstance(v, str) and k not in _STRUCTURAL):
+                _live()  # a body of many unique keys: the check timeout can stop this walk
+                under = _ev._credential_key(str(k)[-200:])
             if k in _STRUCTURAL and isinstance(v, str):
                 yield f"[REDACTED:{under}]" if under else v
             else:
                 yield from _fixed(v, hide, under)
+
+
+def _fixed_shown(node: Any) -> dict[str, str]:
+    """Each non-empty text of ``_fixed(node)`` (screened as is), deduplicated in order, mapped
+    to its prompt-record form: hidden if any of its occurrences sits under a credential key."""
+    out: dict[str, str] = {}
+    for raw, shown in zip(_fixed(node), _fixed(node, hide=True), strict=True):
+        if raw and out.get(raw, raw) == raw:
+            out[raw] = shown
+    return out
 
 
 def _credential(path: Path_) -> bool:
@@ -2259,10 +2273,14 @@ class Checker:
         ]
         texts += [
             _Str("fixed", ("(forwarded keys)",), t, None)
-            for t in dict.fromkeys([*forwarded, *_fixed(sent_ctl, hide=False)])
+            for t in dict.fromkeys([*forwarded, *_fixed(sent_ctl)])
             if t
         ]
-        fixed = "\n".join(dict.fromkeys(s for s in _fixed(body) if s))
+        # Screened unhidden; ``masked`` gives the prompt record a copy with credential-keyed
+        # values hidden (an injection under {"secret": {"type": ...}} must still be screened).
+        shown = _fixed_shown(body)
+        fixed = "\n".join(shown)
+        masked = {fixed: "\n".join(shown.values())}
         if fixed:
             texts.append(_Str("fixed", ("(keys and ids)",), fixed, None))
         # Tool settings that go upstream: every string whatever its key (in a JSON Schema
@@ -2275,11 +2293,9 @@ class Checker:
             if s.text
         ]
         named = {s.text for s in settings}
-        texts += settings + [
-            _Str("fixed", ("(tool settings)",), t, None)
-            for t in dict.fromkeys(_fixed(sent))
-            if t and t not in named
-        ]
+        shown = {t: m for t, m in _fixed_shown(sent).items() if t not in named}
+        texts += settings + [_Str("fixed", ("(tool settings)",), t, None) for t in shown]
+        masked.update(shown)
         if call_type not in _EMBEDDINGS:
             # Embeddings are not acted on, and documents that quote an injection would fail.
             views = [
@@ -2287,7 +2303,7 @@ class Checker:
                 for s in texts
                 if (d := _decoded(s.text))
             ]
-            weak = self._screen(c, [*texts, *views])
+            weak = self._screen(c, [*texts, *views], masked)
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
             if weak and call is not None:
                 setattr(call, SCREENED, (*getattr(call, SCREENED, ()), *weak))
@@ -2333,10 +2349,11 @@ class Checker:
         self._outbound(c, texts, edits, body)
         return (edits if self.enforce else []), _Mark((call_type, *_taint(data)))
 
-    def _screen(self, c: _Ctx, texts: Sequence[_Str]) -> list[str]:
+    def _screen(self, c: _Ctx, texts: Sequence[_Str], masked: dict[str, str]) -> list[str]:
         """Injection scan of every string, audited as one record per request (not per string,
         which let a request of many short strings write many times its size to the log).
-        Returns the strings with signals too weak to flag (for the final-body gate)."""
+        Returns the strings with signals too weak to flag (for the final-body gate). ``masked``:
+        the prompt-record form of a keys-and-ids or tool-settings text (credentials hidden)."""
         flagged: list[dict[str, Any]] = []
         reasons: list[str] = []
         cut = []
@@ -2367,7 +2384,9 @@ class Checker:
                     for k in s.path
                     if isinstance(k, str) and (kind := _ev._credential_key(k[-200:]))
                 ),
-                s.text,
+                masked.get(s.text, s.text)
+                if s.path in (("(keys and ids)",), ("(tool settings)",))
+                else s.text,
             )
             for s in texts
             if s.path != ("(forwarded keys)",) and s.path[-1:] != ("(decoded)",)

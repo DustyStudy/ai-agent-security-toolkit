@@ -324,3 +324,31 @@ def test_a_schema_with_a_password_property_is_no_credential(tmp_path):
     body = {"model": "local", "messages": [{"role": "user", "content": "hi"}], "tools": [tool]}
     app, up, _ = app_for(tmp_path, "block")
     assert call(app, body=body)[0] == 200 and len(up.requests) == 1
+
+
+@pytest.mark.parametrize("mode", [None, "block"])
+def test_a_key_under_a_credential_key_is_recorded_once(tmp_path, mode):
+    # screen() reports it at its path; the keyed pass finds the same value again as
+    # "secret: <key>" and must not add a second dlp_match.
+    history = [
+        {"role": "assistant", "content": None, "tool_calls": [_tool_call({"api_key": SECRET})]}
+    ]
+    app, up, sink = app_for(tmp_path, mode)
+    status, _ = call(
+        app, body={"model": "local", "messages": [*history, {"role": "user", "content": "b"}]}
+    )
+    found = [r for r in sink.records if r["event"] == "dlp_match"]
+    assert len(found) == 1 and found[0]["data"]["location"].endswith(".api_key")
+    assert status == (400 if mode else 200)
+
+
+@pytest.mark.parametrize("args", [{"auth": "none"}, {"auth_mode": "none"}, {"token_type": "auto"}])
+def test_a_benign_value_is_blocked_only_under_a_credential_key(tmp_path, args):
+    # Documented trade-off: only the key marks a password like "sunshine", so any value of 4 or
+    # more characters under a credential key blocks; a setting named otherwise passes.
+    history = [{"role": "assistant", "content": None, "tool_calls": [_tool_call(args)]}]
+    app, up, _ = app_for(tmp_path, "block")
+    status, _ = call(
+        app, body={"model": "local", "messages": [*history, {"role": "user", "content": "b"}]}
+    )
+    assert status == (400 if "auth" in args else 200)

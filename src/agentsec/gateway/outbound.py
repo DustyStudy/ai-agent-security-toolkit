@@ -88,30 +88,39 @@ def labelled(req: Any, policy: DlpPolicy) -> list[DlpMatch]:
     ]
 
 
-def keyed(clean: Any, policy: DlpPolicy) -> list[DlpMatch]:
+def keyed(clean: Any, policy: DlpPolicy, seen: set[tuple[str, str, str]]) -> list[DlpMatch]:
     """Matches in each scalar under a credential key read with the key's name ("password: x",
     as LiteLLM's ``_keyed``, with its schema-word handling), as blocks: screen() scans a dict
     value without its key, and a value found only with its key cannot be redacted in place.
-    Pass screen()'s copy, so a value it already redacted is not found again. Nesting past
-    ``MAX_ARG_DEPTH`` blocks unless the policy only monitors (fail closed)."""
+    Pass screen()'s copy, so a value it already redacted is not found again, and its ``seen``,
+    so a match it already reported (same kind, action and matched text) is not counted twice.
+    Nesting past ``MAX_ARG_DEPTH`` blocks unless the policy only monitors (fail closed)."""
     texts = _keyed(policy, clean)
     if texts is None:
         if policy.strictest("upstream") == "monitor":
             return []
         return [DlpMatch("scan_limit", "credentials", "upstream", 0, 0, "block")]
-    return [
-        dataclasses.replace(
-            m, location="request.(keyed)", action="block" if m.action == "redact" else m.action
-        )
-        for text in dict.fromkeys(texts)
-        for m in policy.scan(text, "upstream").matches
-    ]
+    hits = []
+    for text in dict.fromkeys(texts):
+        for m in policy.scan(text, "upstream").matches:
+            action = "block" if m.action == "redact" else m.action
+            # Same action as screen()'s record, so dropping this copy cannot change the decision.
+            if (m.kind, action, text[m.offset : m.offset + m.length]) not in seen:
+                hits.append(dataclasses.replace(m, location="request.(keyed)", action=action))
+    return hits
 
 
-def screen(value: Any, path: str, policy: DlpPolicy, hits: list[DlpMatch]) -> Any:
+def screen(
+    value: Any,
+    path: str,
+    policy: DlpPolicy,
+    hits: list[DlpMatch],
+    seen: set[tuple[str, str, str]] | None = None,
+) -> Any:
     """Copy of ``value`` with every string and number scanned on the ``upstream`` surface and
     redacted where its mode says so (a number or key cannot be, so it blocks); ``hits`` gets
-    each match with its request path, never the value.
+    each match with its request path, never the value. ``seen`` gets each string match's kind,
+    action and matched text, for :func:`keyed`.
 
     Walks the whole request: all roles, history, tool_calls arguments, tool results, tool
     definitions.
@@ -119,9 +128,13 @@ def screen(value: Any, path: str, policy: DlpPolicy, hits: list[DlpMatch]) -> An
     if isinstance(value, str):
         result = policy.scan(value, "upstream")
         hits += [dataclasses.replace(m, location=path) for m in result.matches]
+        if seen is not None:
+            seen.update(
+                (m.kind, m.action, value[m.offset : m.offset + m.length]) for m in result.matches
+            )
         return result.text
     if isinstance(value, list):
-        return [screen(v, f"{path}[{i}]", policy, hits) for i, v in enumerate(value)]
+        return [screen(v, f"{path}[{i}]", policy, hits, seen) for i, v in enumerate(value)]
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
@@ -140,7 +153,7 @@ def screen(value: Any, path: str, policy: DlpPolicy, hits: list[DlpMatch]) -> An
                     )
                     for m in found
                 ]
-            out[k] = screen(v, f"{path}.{label}", policy, hits)
+            out[k] = screen(v, f"{path}.{label}", policy, hits, seen)
         return out
     if isinstance(value, int | float) and not isinstance(value, bool):
         # A JSON number, as its decimal text (as dlp.scan_args and LiteLLM's path). It cannot

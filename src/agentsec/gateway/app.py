@@ -2451,8 +2451,9 @@ class Gateway:
         ``outbound`` overrides. Independent of monitor/enforce: it is a data-handling setting."""
         policy = upstream_policy(gp.dlp, upstream.outbound_on_secret, upstream.outbound_on_pii)
         hits: list[DlpMatch] = []
-        clean = screen(req, "request", policy, hits)
-        hits += joined(req["messages"], policy) + labelled(req, policy) + keyed(clean, policy)
+        seen: set[tuple[str, str, str]] = set()
+        clean = screen(req, "request", policy, hits, seen)
+        hits += joined(req["messages"], policy) + labelled(req, policy) + keyed(clean, policy, seen)
         for m in hits[:MAX_MATCH_RECORDS]:
             log.log("dlp_match", upstream=upstream.name, **m.audit())
         acted = [m for m in hits if m.action in ("redact", "block")]

@@ -242,3 +242,20 @@ def test_a_split_key_behind_fifty_redacted_keys_is_blocked_under_redact(tmp_path
     status, _ = call(app, body={"model": "local", "messages": [{"role": "user", "content": parts}]})
     assert status == 400 and up.requests == []
     assert [r for r in sink.records if r["event"] == "gateway_outbound_blocked"]
+
+
+def test_joined_scan_of_many_parts_full_of_keys_stays_linear():
+    # Every part's redacted spans were checked one by one against every joined match, so 40
+    # parts of 240 keys (each ending in half a key) took ~16 s; merged spans + bisect ~2.5 s.
+    import time
+
+    from agentsec.gateway.outbound import joined, upstream_policy
+    from agentsec.middleware.dlp import DlpPolicy
+
+    pad = " ".join("AKIA" + f"{i:06d}" + "QWERTYUIOP" for i in range(240))
+    parts = [{"type": "text", "text": f"{SECRET[10:]} {pad} {SECRET[:10]}"} for _ in range(40)]
+    policy = upstream_policy(DlpPolicy(), "redact", "off")
+    start = time.perf_counter()
+    hits = joined([{"role": "user", "content": parts}], policy)
+    assert time.perf_counter() - start < 8
+    assert hits and {h.action for h in hits} == {"block"}

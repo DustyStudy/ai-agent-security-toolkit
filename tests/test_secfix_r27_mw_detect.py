@@ -102,3 +102,72 @@ def test_token_boundary_still_needs_a_non_alphanumeric_neighbour():
     # A longer alphanumeric run is not the key: the anchors still reject letters and digits.
     assert redact_text("xAKIA" + "Z7QW3RTY5UIO8PLK")[1] == []
     assert redact_text("AKIA" + "Z7QW3RTY5UIO8PLK9")[1] == []
+
+
+# Labelled values: the SSN, card, cookie and Authorization rules were \b-anchored too.
+_VALUES = {
+    "ssn": ("SSN: {}", "123-45-6789"),
+    "card": ("card: {}", "4111 1111 1111 1111"),
+    "cookie": ("{}", "Cookie: session=Zq8vNw3kLp0aXy"),
+    "basic": ("{}", "Authorization: Basic dXNlcjpTdXAzclMzY3JldA=="),
+}
+
+
+def _value_cases():
+    return [
+        (name, line.format(wrap.format(value)), value.split()[-1])
+        for name, (line, value) in _VALUES.items()
+        for wrap in _WRAPS
+    ]
+
+
+@pytest.mark.parametrize(("name", "text", "secret"), _value_cases())
+def test_underscore_next_to_labelled_value_is_redacted(name, text, secret):
+    out, findings = redact_text(text)
+    assert secret not in out, out
+    assert findings
+    # The same as the bare value (the default OutputGuard leaves a card alone).
+    guard = OutputGuard.default()
+    bare = _VALUES[name][0].format(_VALUES[name][1])
+    leaked = secret in guard.process("Here: " + text + " ok").text
+    assert leaked == (secret in guard.process("Here: " + bare + " ok").text)
+
+
+@pytest.mark.parametrize("surface", ["tool_args", "output"])
+@pytest.mark.parametrize(("name", "text", "secret"), _value_cases())
+def test_underscore_next_to_labelled_value_is_caught_by_dlp(name, text, secret, surface):
+    bare = DEFAULT_DLP.scan(_VALUES[name][0].format(_VALUES[name][1]), surface)
+    result = DEFAULT_DLP.scan(text, surface)
+    assert result.matches
+    assert result.action == bare.action
+
+
+def test_underscore_next_to_ssn_label():
+    assert "123456789" not in redact_text("__SSN__ 123456789")[0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'password = a(b) + c(d) + e(f) + g(h) + i(j) + k(l) + m(n) + o(p) + q(r) + "lit"',
+        "password = f" + "".join(f"({i})" for i in range(1, 19)) + ' or "lit"',
+        "password = f(a) " + ")" * 30 + ' "lit"',
+        "password = f" + "(x) + " * 40 + '"lit;more"',
+    ],
+)
+def test_long_password_expression_fails_closed(text):
+    out, _ = redact_text(text)
+    assert "lit" not in out, out
+
+
+def test_long_password_expression_stops_at_semicolon():
+    text = "password = f" + "(x)" * 20 + "; user = bob"
+    assert redact_text(text)[0].endswith(" user = bob")
+
+
+@pytest.mark.parametrize("unit", ["pw=a(b)", "pw=f(", "_123-45-6789", "Cookie: _", "SSN _"])
+def test_new_anchors_and_cap_stay_linear(unit):
+    text = (unit * (200_000 // len(unit) + 1))[:200_000]
+    start = time.perf_counter()
+    OutputGuard.default().process(text)
+    assert time.perf_counter() - start < 15

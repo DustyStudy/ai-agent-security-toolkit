@@ -364,6 +364,12 @@ _MD_LABEL = re.compile(r"\[((?:\\[\s\S]|[^\[\]\\]){0,999})\]")
 _MD_BRACKET = re.compile(r"\\.|!?\[|\]", re.DOTALL)
 # The first line end cannot be a bare "\r" before "\n": one CRLF is not a blank line.
 _BLANK_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)")
+# Where a code span cannot continue: a blank line, a line that may end a paragraph (a fence,
+# heading, setext or thematic line, quote or list item; a superset, which only drops spans
+# and so fails closed) and a "|" that may split GFM table cells.
+_SPAN_BREAK = re.compile(
+    r"(?:\r\n|\r(?!\n)|\n)[ \t]*(?:(?:\r\n|\r|\n)|(?=[>#=_~+*-]|```|\d{1,9}[.)]))|\|"
+)
 # A definition can sit inside blockquotes and list items ("> [r]: ...", "- [r]: ...") and its
 # destination can start on the next line. Any indent is accepted: a superset (indented code
 # too), which fails closed. A lone "\r" is a line end too (CommonMark), not only "\n".
@@ -447,6 +453,13 @@ _AUTOLINK = re.compile(r"<([a-z][a-z0-9+.-]{1,31}:[^\x00-\x20<>]*)>", re.IGNOREC
 _LINK_ATTRS = {"href", "xlink:href", "action", "formaction"}
 # GFM extended autolinks: "www." text becomes an http link with no scheme written.
 _WWW = re.compile(r"(?<![\w.@/-])www\.[^\x00-\x20<>\"')\]]+", re.IGNORECASE)
+# GFM runs a bare URL on past ")", "]" and quotes, so before the first "/", "?" or "#" they are
+# userinfo: "https://ok.com)@evil.com/" goes to evil.com. Group 1 is that authority. A match
+# consumes its authority, and the next "https://" holds a "/", so the scan stays linear.
+_BARE_AUTHORITY = re.compile(
+    r"(?:https?://|(?<![\w.@/-])www\.)([^\x00-\x20<>/?#]*)(?:[/?#][^\x00-\x20<>\"')\]]*)?",
+    re.IGNORECASE,
+)
 
 
 def _labels(text: str) -> set[str]:
@@ -573,6 +586,7 @@ def _linked_urls(text: str) -> list[str]:
             urls.append(value)
         elif name == "ping":  # a click POSTs to each URL in the list, split after decoding
             urls += [u for v in (_unescape(value), value) for u in _ASCII_WS_RUN.split(v) if u]
+    urls += [m[0] for m in _BARE_AUTHORITY.finditer(text) if "@" in m[1]]
     return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
 
 
@@ -656,8 +670,8 @@ def _css_unescape(text: str) -> str:
 
 def _code_spans(text: str) -> list[tuple[int, int]]:
     """CommonMark code spans: a backtick run closes at the next run of the same length in the
-    same paragraph. A span never crosses a blank line: a stray backtick two paragraphs apart
-    must not hide the image between them.
+    same paragraph. A span never crosses a blank line, or a line or "|" in _SPAN_BREAK: a stray
+    backtick in another block or table cell must not hide the image between them.
 
     Other syntax can take a backtick before a span does: autolinks and raw HTML
     (``<https://ok/`>``), a backslash escape (``\\` ``), and a link destination, title or
@@ -668,7 +682,7 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     found = list(re.finditer(r"(?<!\\)(\\*)(`+)", text))  # linear: starts a backslash run
     runs = [m.span(2) for m in found]
     escaped = [len(m[1]) % 2 == 1 for m in found]
-    breaks = [m.start() for m in _BLANK_LINE.finditer(text)]
+    breaks = [m.start() for m in _SPAN_BREAK.finditer(text)]
     opens = [m.start() for m in re.finditer("<", text)]
     closes = [m.start() for m in re.finditer(">", text)]
     links = [m.start() for m in re.finditer(r"\][(\[:]", text)]
@@ -865,6 +879,13 @@ class ExfilLinkValidator:
                 texts = []
             if texts is None:
                 readings[ExfilLinkValidator._fetch_host(u)] = None
+                # A markdown renderer percent-encodes a "\" it keeps ("ok.com\a@evil" is
+                # "ok.com%5Ca@evil", host evil). A host still holding "%5C" fails to parse in
+                # a browser and reaches no server, so only a reading past it counts.
+                if "\\" in u:
+                    pct = ExfilLinkValidator._fetch_host(u.replace("\\", "%5C"))
+                    if "%5c" not in (pct[1] or "").lower():
+                        readings[pct] = None
             elif not texts or depth >= _DATA_URL_DEPTH:
                 readings[(True, None)] = None  # unreadable: an http(s) URL with no host
             else:
@@ -891,7 +912,8 @@ class ExfilLinkValidator:
         urlsplit disagrees with browsers (the WHATWG URL parser) in ways that hide the
         real host, so normalise first:
         - tabs/newlines are dropped and "\\" is read as "/", so "https://evil\\@ok/"
-          goes to evil, not ok;
+          goes to evil, not ok (_fetch_hosts also reads "\\" as a markdown renderer
+          writes it, "%5C");
         - "//host/x" is a network-path reference fetched from ``host`` with the page's
           scheme;
         - for http(s), any number of slashes after the scheme is accepted, so

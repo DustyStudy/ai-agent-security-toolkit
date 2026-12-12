@@ -702,8 +702,15 @@ def _named(
         raise _TooDeep
     if isinstance(value, dict):
         for k, v in value.items():
-            yield f"{path}.<key>", str(k)
-            yield from _named(name, v, f"{path}.{_safe_key(str(k), extra)}", extra, depth + 1)
+            key, sub = str(k), f"{path}.{_safe_key(str(k), extra)}"
+            yield f"{path}.<key>", key
+            yield from _named(name, v, sub, extra, depth + 1)
+            if name != "ssn" and _ssn_key(key[-200:]):  # {"auth": {"ssn": 123456789}}
+                yield from (
+                    (p, t)
+                    for p, t in _named("ssn", v, sub, extra, depth + 1)
+                    if not p.endswith(".<key>")
+                )
     elif isinstance(value, list | tuple):
         for i, v in enumerate(value):
             yield from _named(name, v, f"{path}[{i}]", extra, depth + 1)
@@ -726,9 +733,9 @@ def _named(
         yield path, text
     elif isinstance(value, int | float) and not isinstance(value, bool):
         # As text redaction: a number under a token or secret key is not a secret (a TTL, a
-        # count); under a password key it is still scanned.
-        if name != "secret":
-            yield path, f"{name}: {json.dumps(value)}"
+        # count), so it is scanned bare, as _strings does (card and SSN rules still see it);
+        # under a password key it is scanned with its name.
+        yield path, json.dumps(value) if name == "secret" else f"{name}: {json.dumps(value)}"
 
 
 def _is_reference(text: str, f: Finding) -> bool:

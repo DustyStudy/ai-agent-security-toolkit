@@ -999,7 +999,10 @@ def _acted_spans(matches: Sequence[DlpMatch]) -> list[tuple[int, int]]:
 
 
 def _cross_matches(
-    dlp: DlpPolicy, parts: Sequence[str], known: Mapping[str, list[tuple[int, int]]]
+    dlp: DlpPolicy,
+    parts: Sequence[str],
+    known: Mapping[str, list[tuple[int, int]]],
+    surface: str = "upstream",
 ) -> list[DlpMatch]:
     """Redact or block matches in the no-separator join of the unredacted ``parts`` that no
     part's own scan acts on at that span: one across a part boundary, or one whose context
@@ -1011,7 +1014,7 @@ def _cross_matches(
     starts = itertools.accumulate((len(p) for p in parts), initial=0)
     covered: list[list[int]] = []  # the acted spans in the joined text, merged, in order
     for start, p in zip(starts, parts, strict=False):
-        own = known[p] if p in known else _acted_spans(dlp.scan(p, "upstream", cap=False).matches)
+        own = known[p] if p in known else _acted_spans(dlp.scan(p, surface, cap=False).matches)
         for a, b in own:
             if covered and start + a <= covered[-1][1]:
                 covered[-1][1] = max(covered[-1][1], start + b)
@@ -1027,7 +1030,7 @@ def _cross_matches(
         m
         for lo, hi in _windows(parts)
         # Uncapped: 50 covered matches in front must not push a crossing one out of the records.
-        for m in dlp.scan(text[lo:hi], "upstream", cap=False).matches
+        for m in dlp.scan(text[lo:hi], surface, cap=False).matches
         if m.action in ("redact", "block") and not redacted(lo + m.offset, lo + m.offset + m.length)
     ]
 

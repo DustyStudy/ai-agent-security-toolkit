@@ -31,6 +31,7 @@ from typing import Any
 
 from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
+from agentsec.integrations.litellm_policy import _cross_matches
 from agentsec.integrations.mcp import GuardedMCPClient, ToolPins, _strings
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.injection import InjectionScanner, spotlight
@@ -535,7 +536,7 @@ class McpGateway:
                 why.append(f"injection signals: {', '.join(scan.signals)}")
             if any(v.action == Action.BLOCK for v in found):
                 why.append("output policy")  # an oversized text is a block: never rescanned
-            elif not scan.truncated and _split_match(guard, parts):
+            elif not scan.truncated and _split_match(guard, parts, _block_texts(result)):
                 why.append("secret split across content blocks")
             out = result
             if not (why and enforce):
@@ -646,18 +647,27 @@ def _scannable(result: Any) -> tuple[list[str], str, bool]:
     return list(_strings(dump)), json.dumps(dump, ensure_ascii=False), binary
 
 
-def _split_match(guard: OutputGuard, parts: list[str]) -> bool:
-    """Whether a redact match in ``parts`` joined with "\n" runs from one string into the next.
-    Each block is redacted on its own, so such a match cannot be redacted in place: with a key
-    block's header alone in one block, the key material in the next matches nothing. Rescanned
-    uncapped: the guard's violations keep MAX_MATCH_RECORDS, and 50 secrets in front would
-    push the split match out of them."""
+def _block_texts(result: Any) -> list[str]:
+    """The text content blocks' texts, in order: what a client or model reads joined with no
+    separator."""
+    return [b.text for b in result.content if getattr(b, "type", None) == "text"]
+
+
+def _split_match(guard: OutputGuard, parts: list[str], texts: list[str]) -> bool:
+    """Whether a redact or block match runs from one string into the next, so it cannot be
+    redacted in place (each block is redacted on its own). Two joins: ``parts`` (every
+    string) with "\n", where a key block's header alone in one block anchors the key material
+    in the next, and the text blocks' ``texts`` with no separator, as a client reads them
+    ("token ghp_..." then the token's rest). Rescanned uncapped: the guard's violations keep
+    MAX_MATCH_RECORDS, and 50 secrets in front would push the split match out of them."""
     text = "\n".join(parts)
     # Offsets just past each joining "\n".
     starts = list(itertools.accumulate(len(p) + 1 for p in parts[:-1]))
     for val in guard.validators:
         if not isinstance(val, DlpValidator):
             continue
+        if len(texts) > 1 and _cross_matches(val.policy, texts, {}, val.surface):
+            return True
         for m in val.policy.find(text, val.surface):
             if m.action != "redact":
                 continue

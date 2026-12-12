@@ -197,12 +197,24 @@ def _continues(ch: str) -> bool:
 
 
 def _find(haystack: str, needle: str) -> Iterator[int]:
-    """Starts of ``needle`` in ``haystack`` (both from ``_norm``) that end on a whole
-    character: "jose" is not in "josé" (NFD "jose" + U+0301), nor "드" in "든"."""
+    """Starts of ``needle`` in ``haystack`` (both from ``_norm``), except where the marks or
+    jamo after a match compose (NFC) with its last character into another one: "jose" is not
+    in "josé" (NFD "jose" + U+0301), nor "드" in "든". A mark with no precomposed form
+    ("1" + U+0332) leaves the match: it fails closed."""
     end = len(needle)
+    last = end - 1
+    while last > 0 and _continues(needle[last]):
+        last -= 1
+    tail = needle[last:]
+    whole = unicodedata.normalize("NFC", tail)
     at = haystack.find(needle)
     while at != -1:
-        if at + end == len(haystack) or not _continues(haystack[at + end]):
+        j = stop = at + end
+        # shortcut: 32 chars of the run after a match keep this linear; a mark past them that
+        # would compose leaves the match (fail closed). Raise if that ever misfires.
+        while stop < len(haystack) and stop - j < 32 and _continues(haystack[stop]):
+            stop += 1
+        if unicodedata.normalize("NFC", tail + haystack[j:stop]).startswith(whole):
             yield at
         at = haystack.find(needle, at + 1)
 
@@ -239,7 +251,7 @@ class ProtectedStringValidator:
                 continue
             # A mark on a space is not part of the word before it; dropping it keeps
             # "canary \u0301" a match (see _find, which rejects a match whose last letter
-            # the text continues).
+            # the text composes into another).
             if gap and _continues(ch):
                 continue
             gap = False

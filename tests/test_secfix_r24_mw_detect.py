@@ -100,7 +100,8 @@ def test_protected_string_marks_stay_distinct() -> None:
         ("cafe", "x café y"),
         ("비밀 코드", "비밀 코든"),  # extra final consonant on the last syllable
         ("나", "난"),
-        ("café", "café̂"),  # needle ends in a mark; the text adds another
+        ("bat", "ba\u0323t"),  # a + U+0323 composes to U+1EA1 before the match ends
+        ("ba", "ba\u0332\u0301"),  # U+0301 still composes with "a" past U+0332
     ],
 )
 def test_protected_string_needs_whole_last_character(protected: str, text: str) -> None:
@@ -119,7 +120,34 @@ def test_protected_string_mark_on_following_space_still_matches() -> None:
 
 
 def test_protected_string_later_whole_copy_found_after_rejected_one() -> None:
-    validator = ProtectedStringValidator(["Project Phoenix"])
-    text = "Project Phoenix\u0301 and Project Phoenix."
+    validator = ProtectedStringValidator(["Project Phoenixe"])
+    text = "Project Phoenixe\u0301 and Project Phoenixe."
     assert validator.check(text)
-    assert validator.sanitize(text) == "Project Phoenix\u0301 and [REDACTED:protected]."
+    assert validator.sanitize(text) == "Project Phoenixe\u0301 and [REDACTED:protected]."
+
+
+@pytest.mark.parametrize(
+    "mark",
+    ["\u0332", "\u0323", "\u05b0", "\u0301", "\u0332\u0301", "\u0301\u0302"],
+)
+def test_protected_string_followed_by_a_mark_that_composes_with_nothing_is_found(
+    mark: str,
+) -> None:
+    # "1" + mark has no precomposed form: the canary is still there, fail closed.
+    validator = ProtectedStringValidator(["CANARY-7f3a91"])
+    text = f"leak CANARY-7f3a91{mark} x"
+    assert validator.check(text)
+    assert validator.sanitize(text) == f"leak [REDACTED:protected]{mark} x"
+
+
+def test_protected_string_ending_in_a_mark_followed_by_another_is_found() -> None:
+    # "\u00e9" + U+0302 has no precomposed form (U+0302 is blocked by U+0301).
+    assert ProtectedStringValidator(["caf\u00e9"]).check("cafe\u0301\u0302")
+
+
+@pytest.mark.parametrize("protected", ["CANARY-7f3a91", "e", "\u0301"])
+def test_protected_string_long_runs_of_marks_stay_linear(protected: str) -> None:
+    text = "CANARY-7f3a91" + "e\u0301" * 50_000 + "\u0332" * 100_000
+    start = time.perf_counter()
+    ProtectedStringValidator([protected]).sanitize(text)
+    assert time.perf_counter() - start < 5

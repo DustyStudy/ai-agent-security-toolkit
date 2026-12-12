@@ -139,6 +139,18 @@ def test_a_key_block_split_across_content_blocks_is_withheld(tmp_path, split):
         assert record["reasons"] == ["secret split across content blocks"]
 
 
+def test_a_split_key_behind_the_match_record_cap_is_withheld(tmp_path):
+    # 50 redactable keys in front fill the guard's MAX_MATCH_RECORDS, which keep the earliest
+    # among equal ranks: the split check must not read the capped records.
+    head = fake_private_key_header()
+    body = "MIIEowIBAAKCAQEA" + "q7Zx" * 40 + "\n-----END " + "RSA PRIVATE KEY-----"
+    pad = " ".join([fake_aws_key()] * 50)
+    blocks = [t.TextContent(type="text", text=x) for x in (pad, head, body)]
+    out, record = screened(tmp_path, t.CallToolResult(content=blocks))
+    assert "q7Zx" not in out.model_dump_json()
+    assert out.is_error and record["reasons"] == ["secret split across content blocks"]
+
+
 def test_a_secret_where_nothing_is_rewritten_withholds_the_result(tmp_path):
     result = text_result("ok", _meta={"trace": fake_aws_key()})
     out, record = screened(tmp_path, result)

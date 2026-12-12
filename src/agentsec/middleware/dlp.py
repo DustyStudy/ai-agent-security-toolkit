@@ -309,6 +309,11 @@ class DlpPolicy:
             return self._too_big(surface, text, tool)
         return self._result(text, list(self._matches(text, surface, tool, None)))
 
+    def find(self, text: str, surface: str) -> list[DlpMatch]:
+        """Every match :meth:`scan` decides in ``text``, without the MAX_MATCH_RECORDS cap.
+        The caller bounds ``text`` (scan() refuses past DEFAULT_MAX_SCAN_CHARS)."""
+        return list(self._matches(text, surface, None, None))
+
     def scan_args(self, arguments: Any, tool: str | None) -> DlpResult:
         """Every string (keys included) in a tool call's arguments. Never rewrites them."""
         matches: list[DlpMatch] = []

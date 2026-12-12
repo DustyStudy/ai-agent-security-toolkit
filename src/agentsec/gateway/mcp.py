@@ -34,7 +34,7 @@ from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.integrations.mcp import GuardedMCPClient, ToolPins, _strings
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.injection import InjectionScanner, spotlight
-from agentsec.middleware.validators import Action, OutputGuard, Violation
+from agentsec.middleware.validators import Action, DlpValidator, OutputGuard, Violation
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
 
@@ -534,8 +534,8 @@ class McpGateway:
             if scan.flagged and gp.block_on_injection:
                 why.append(f"injection signals: {', '.join(scan.signals)}")
             if any(v.action == Action.BLOCK for v in found):
-                why.append("output policy")
-            if _split_match(found, parts):
+                why.append("output policy")  # an oversized text is a block: never rescanned
+            elif not scan.truncated and _split_match(guard, parts):
                 why.append("secret split across content blocks")
             out = result
             if not (why and enforce):
@@ -646,20 +646,24 @@ def _scannable(result: Any) -> tuple[list[str], str, bool]:
     return list(_strings(dump)), json.dumps(dump, ensure_ascii=False), binary
 
 
-def _split_match(found: list[Violation], parts: list[str]) -> bool:
+def _split_match(guard: OutputGuard, parts: list[str]) -> bool:
     """Whether a redact match in ``parts`` joined with "\n" runs from one string into the next.
     Each block is redacted on its own, so such a match cannot be redacted in place: with a key
-    block's header alone in one block, the key material in the next matches nothing."""
-    # Offsets just past each joining "\n" (not the one before the JSON copy of the result).
+    block's header alone in one block, the key material in the next matches nothing. Rescanned
+    uncapped: the guard's violations keep MAX_MATCH_RECORDS, and 50 secrets in front would
+    push the split match out of them."""
+    text = "\n".join(parts)
+    # Offsets just past each joining "\n".
     starts = list(itertools.accumulate(len(p) + 1 for p in parts[:-1]))
-    for v in found:
-        d = v.detail or {}
-        if v.action != Action.REDACT or "offset" not in d:
+    for val in guard.validators:
+        if not isinstance(val, DlpValidator):
             continue
-        lo, hi = int(d["offset"]), int(d["offset"]) + int(d["length"])
-        i = bisect.bisect_right(starts, lo + 1)  # the first string that starts after lo's own
-        if i < len(starts) and starts[i] < hi:
-            return True
+        for m in val.policy.find(text, val.surface):
+            if m.action != "redact":
+                continue
+            i = bisect.bisect_right(starts, m.offset + 1)  # the first string after m's own
+            if i < len(starts) and starts[i] < m.offset + m.length:
+                return True
     return False
 
 

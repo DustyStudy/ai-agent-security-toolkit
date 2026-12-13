@@ -23,7 +23,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -141,9 +141,21 @@ _EXPANDED = {
 # shortcut: only a handler whose own command line names `agentsec hook` is recognised, not a
 # wrapper script that runs it. Upgrade if wrappers turn out to be how people register it.
 _AGENTSEC_HOOK = re.compile(r"agentsec\S*\s+hook\b")
-# After the invocation, anything that lets a later command decide the exit status. Quoted
-# arguments are not parsed, so a ";" inside one is flagged too.
-_AFTER_HOOK = re.compile(r"[;&|\n]|\bexit\b")
+# Anywhere in the command line, anything that lets another command decide the exit status or
+# the output (`|| true`, `exit 0;` first, `#` before the hook, a redirect, a substitution).
+# Quoted arguments are not parsed, so a ";" inside one is flagged too.
+_SHELL = re.compile(r"[;&|\n\r#<>`]|\$\(|\bexit\b")
+# The hook must be the program the line starts: `agentsec` from PATH or by an absolute path.
+# `python -m agentsec.cli` puts the working directory (the repository) first on sys.path, so
+# a json.py there replaces the hook; a relative path, a launcher (uvx, env) or a command
+# before it (echo, true ||) likewise lets the repository or the agent decide what runs.
+# Not a UNC path (another host), and a quoted "~/" is not expanded: it names a folder "~" in
+# the working directory. Only a space or tab separates words for the shell, not Unicode spaces.
+_ABS = r"(?:/(?![/\\])|[A-Za-z]:[/\\](?![/\\]))"
+_HOOK_COMMAND = re.compile(
+    rf"""[ \t]*(?:"(?:{_ABS}(?:[^"]*[/\\])?)?agentsec(?:\.exe)?"|'(?:{_ABS}(?:[^']*[/\\])?)?"""
+    rf"""agentsec(?:\.exe)?'|(?:(?:{_ABS}|~/)(?:\S*[/\\])?)?agentsec(?:\.exe)?)[ \t]+hook\b"""
+)
 # Claude Code runs a hook group on every tool when its matcher is omitted, "" or "*".
 _MATCH_ALL = ("", "*", ".*")
 # Claude Code and Gemini CLI load the file named by an `@path` import in these files, and in
@@ -303,6 +315,10 @@ class _YamlLoader(yaml.SafeLoader):
 
 
 def _load_yaml(text: str) -> dict[str, Any]:
+    if any(c in text for c in "\x85\u2028\u2029"):
+        # YAML 1.1 (PyYAML) ends a line at NEL, LS and PS; YAML 1.2 keeps them in the text, so
+        # "rule\u2028# hidden" is a comment here and part of the rule to the agent.
+        raise ValueError("line separator that YAML 1.1 and 1.2 read differently")
     loader = _YamlLoader(text)
     try:
         data = loader.get_single_data()
@@ -343,14 +359,15 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
     """Flag an ``agentsec hook`` registration, in Claude Code's settings format, that leaves
     tool calls ungated: a matcher or ``if`` filter narrower than every tool, or no
     ``"onFailure": "block"``, without which a hook that times out or crashes lets the call run,
-    or a command line that goes on after the hook, or an ``async``/``asyncRewake`` handler, which
+    or a command line that does more than start the ``agentsec`` program (shell syntax anywhere,
+    ``python -m``, a relative path, a launcher), or an ``async``/``asyncRewake`` handler, which
     runs in the background and cannot block, or ``"disableAllHooks": true`` beside it.
     A file that does not register the hook has nothing to check: it may be registered elsewhere.
     """
     hooks = data.get("hooks") if isinstance(data, Mapping) else None
     groups = hooks.get("PreToolUse") if isinstance(hooks, Mapping) else None
     narrow: list[str] = []
-    covered = failopen = chained = background = registered = False
+    covered = failopen = chained = launched = background = registered = False
     for group in groups if isinstance(groups, list) else []:
         handlers = group.get("hooks") if isinstance(group, Mapping) else None
         for handler in handlers if isinstance(handlers, list) else []:
@@ -362,9 +379,13 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
             if not found:
                 continue
             registered = True
-            if _AFTER_HOOK.search(line, found.end()):
-                # `agentsec hook ... || true` turns the blocking exit status 2 into 0.
+            if _SHELL.search(line):
+                # `agentsec hook ... || true` turns the blocking exit status 2 into 0, and
+                # `true || agentsec hook` never runs it.
                 chained = True
+                continue
+            if not _HOOK_COMMAND.match(line):
+                launched = True
                 continue
             if any(handler.get(k) not in (None, False) for k in ("async", "asyncRewake")):
                 # Claude Code runs an async hook in the background: it never blocks the call.
@@ -389,8 +410,13 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
         detail = 'agentsec hook lacks "onFailure": "block": a timeout or crash lets the call run'
         scan.findings.append(ConfigFinding(item, "failopen", detail))
     if chained:
-        detail = "agentsec hook is followed by another command (||, ;, &&, |, exit): its "
-        detail += "blocking exit status can be replaced"
+        detail = "agentsec hook shares its command line with shell syntax (||, ;, &&, |, #, "
+        detail += "exit, a redirect): its blocking exit status can be replaced"
+        scan.findings.append(ConfigFinding(item, "failopen", detail))
+    if launched:
+        detail = "agentsec hook is not the program the command starts (python -m, a relative "
+        detail += "path, a launcher or a command before it): files in the repository can "
+        detail += "replace it. Run the agentsec program from PATH or by an absolute path"
         scan.findings.append(ConfigFinding(item, "failopen", detail))
     if background:
         detail = 'agentsec hook is "async" or "asyncRewake": a background hook cannot block a call'
@@ -529,6 +555,17 @@ def _imports(text: str) -> set[str]:
     return {p for p in out if 0 < len(p) <= 4096}
 
 
+def _remote(path: str) -> bool:
+    """A UNC or device path (``\\\\host\\share``, ``//host/share``, ``\\\\?\\``): Windows opens it
+    over the network, so stat-ing it sends the user's credentials to the host it names."""
+    return PureWindowsPath(path).drive.startswith("\\\\")
+
+
+def _join(base: Path, ref: str) -> Path:
+    """``base / ref``, but a UNC ref stays one on every platform, as a Windows agent reads it."""
+    return Path(PureWindowsPath(ref).as_posix()) if _remote(ref) else base / ref
+
+
 def _settings_refs(parts: tuple[str, ...], path: Path, data: Any) -> tuple[list[Path], set[str]]:
     """What a settings file makes an agent read as instructions: files that Copilot's
     ``*.instructions`` lists in ``.vscode/settings.json`` name, relative to the workspace, and the
@@ -538,7 +575,7 @@ def _settings_refs(parts: tuple[str, ...], path: Path, data: Any) -> tuple[list[
     folder = parts[-2].casefold()
     if folder == ".vscode":
         files = [
-            path.parent.parent / member["file"]
+            _join(path.parent.parent, member["file"])
             for key, value in data.items()
             if str(key).casefold().endswith("instructions") and isinstance(value, list)
             for member in value
@@ -565,13 +602,12 @@ def _follow(
     scan: ConfigScan,
     root: Path,
     queue: list[tuple[Path, str]],
-    scanned: set[str],
     scanner: InjectionScanner,
 ) -> None:
     """Scan, as instructions under its own path, each file an agent loads because another file
     names it: an ``@path`` import, followed through every file it reaches, or a file in settings.
 
-    ``queue`` holds (file, id of the item that names it); ``scanned`` the ids already scanned.
+    ``queue`` holds (file, id of the item that names it).
     A missing file is skipped: the agent loads nothing, and if it appears the next scan lists it
     as new. One outside ``root`` cannot be pinned, so it is reported.
     """
@@ -584,22 +620,30 @@ def _follow(
         if key in done:
             continue
         done.add(key)
-        if not os.path.isfile(full):
-            continue
         try:
             inside = os.path.commonpath([os.path.normcase(top), key]) == os.path.normcase(top)
+            local = not _remote(full)
         except ValueError:  # another drive
-            inside = False
+            inside = local = False
         if not inside:
-            detail = f"loads {show(full)}, outside the scanned root: not pinned or scanned"
-            scan.findings.append(ConfigFinding(origin, "unparsed", detail))
+            # Decided before any lookup: stat-ing a UNC path, or another drive that may be a
+            # network share, connects to the host it names. A local one is reported if it exists.
+            if not local or os.path.isfile(full):
+                detail = f"loads {show(full)}, outside the scanned root: not pinned or scanned"
+                scan.findings.append(ConfigFinding(origin, "unparsed", detail))
+            continue
+        if not os.path.isfile(full):
             continue
         rel = _item_path(Path(full), Path(top))
-        # A file already scanned is read again only for its imports.
-        text = _scan_file(
-            ConfigScan() if rel in scanned else scan, Path(full), rel, "instructions", scanner
-        )
-        scanned.add(rel)
+        prior = scan.items.get(rel)
+        if prior and prior.kind in ("instructions", "file"):  # read again only for its imports
+            text = _scan_file(ConfigScan(), Path(full), rel, "instructions", scanner)
+        else:
+            # Not yet pinned whole. A config file is pinned per parsed entry, so its comments,
+            # which the agent imports with the rest of the text, would go unpinned and unscanned.
+            # Only an empty one has an item under its own id.
+            item = rel if prior is None else rel + "#import"
+            text = _scan_file(scan, Path(full), item, "instructions", scanner)
         if not isinstance(text, str):
             continue
         refs = _imports(text)
@@ -607,7 +651,7 @@ def _follow(
             detail = f"over {MAX_IMPORTS} @ references: imports not followed"
             scan.findings.append(ConfigFinding(rel, "unparsed", detail))
             continue
-        queue += [(Path(full).parent / ref, rel) for ref in sorted(refs)]
+        queue += [(_join(Path(full).parent, ref), rel) for ref in sorted(refs)]
 
 
 def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> ConfigScan:
@@ -633,7 +677,7 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
             queue = [(f, rel) for f in refs]
             if root.name.casefold() in _IMPORTING_NAMES:
                 queue.append((root, rel))
-            _follow(scan, root.parent, queue, {rel}, scanner)
+            _follow(scan, root.parent, queue, scanner)
         return scan
 
     def unreadable(exc: OSError) -> None:
@@ -645,7 +689,6 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
     files: list[Path] = []  # every file listed, for the context file names settings add
     loads: list[tuple[Path, str]] = []
     importing = set(_IMPORTING_NAMES)
-    scanned: set[str] = set()
     pending = [root]
     while pending:
         for directory, subdirs, names in os.walk(pending.pop(), onerror=unreadable):
@@ -691,7 +734,6 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
                 files.append(path)
                 if kind:
                     got = _scan_file(scan, path, rel, kind, scanner)
-                    scanned.add(rel)
                     refs, context_names = _settings_refs((*context, *parts), path, got)
                     loads += [(f, rel) for f in refs]
                     importing |= context_names
@@ -701,7 +743,7 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
                         # Claude Code may read imports in its rules and agent files too.
                         loads.append((path, rel))
     queue = [(p, _item_path(p, root)) for p in files if p.name.casefold() in importing]
-    _follow(scan, root, queue + loads, scanned, scanner)
+    _follow(scan, root, queue + loads, scanner)
     return scan
 
 

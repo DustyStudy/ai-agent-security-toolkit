@@ -110,8 +110,8 @@ def test_both_gaps_are_reported_and_the_matcher_is_escaped(tmp_path):
     "handler",
     [
         {"command": "agentsec", "args": ["hook", "--policy", "p.yaml", "--state-dir", "s"]},
-        {"command": "python -m agentsec.cli hook --policy p.yaml --state-dir s"},
         {"command": "/opt/venv/bin/agentsec.exe  hook --policy p.yaml --state-dir s"},
+        {"command": "C:\\venv\\Scripts\\agentsec.exe hook --policy p.yaml --state-dir s"},
     ],
 )
 def test_other_spellings_of_the_command_are_recognised(tmp_path, handler):

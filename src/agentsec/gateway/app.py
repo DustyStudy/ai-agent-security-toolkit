@@ -2518,7 +2518,7 @@ class Gateway:
                 check("response_format", text)
         for k, (where, group) in enumerate(runs):
             # An instruction split across parts or messages the model reads as one text.
-            joined_scan = None if k in cut else _join_signals(scanner, group, _live)
+            joined_scan = None if k in cut else _join_signals(scanner, group, _live, budget=False)
             if joined_scan is not None:
                 at = f"{where}(joined)"
                 flagged.append(

@@ -1507,6 +1507,7 @@ def _join_signals(
     parts: Sequence[str],
     tick: Callable[[], None],
     tool: Collection[str] = (),
+    budget: bool = True,
 ) -> ScanResult | None:
     """Injection signals in the join of ``parts`` (one run the model reads) that no
     part has alone, when with one part's own they flag: an instruction split across the parts.
@@ -1545,7 +1546,8 @@ def _join_signals(
     for spaced in (parts, [*(f"{p} " for p in parts[:-1]), parts[-1]]):
         text = "".join(spaced)
         starts = [0, *itertools.accumulate(map(len, spaced))]
-        for lo, hi in _windows(spaced, budget=True):  # only the LiteLLM hooks call this
+        # budget: the LiteLLM hooks have no part cap; the gateway caps parts and passes False
+        for lo, hi in _windows(spaced, budget=budget):
             tick()
             found = set(scanner.scan(text[lo:hi] if lo == 0 else f" {text[lo:hi]}").signals)
             found.discard("hidden_characters")  # a count of invisible characters (emoji joiners)

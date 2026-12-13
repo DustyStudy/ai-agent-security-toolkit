@@ -156,6 +156,8 @@ def test_benign_images_untouched() -> None:
     ],
 )
 def test_adversarial_inputs_stay_fast(text: str) -> None:
-    start = time.perf_counter()
+    # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+    # quadratic cost at this size still takes far longer.
+    start = time.thread_time()
     guard().process(text)
-    assert time.perf_counter() - start < 6
+    assert time.thread_time() - start < 6

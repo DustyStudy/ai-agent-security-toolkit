@@ -252,8 +252,10 @@ def test_non_label_object_and_later_fields_are_kept():
     ],
 )
 def test_relabel_and_decode_stay_linear(text):
-    start = time.perf_counter()
+    # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+    # quadratic cost at this size still takes far longer.
+    start = time.thread_time()
     audit._relabel_json(text)
     audit._text_relabelled(text)
     audit._REPR_ESCAPE.sub(audit._unescape, text)
-    assert time.perf_counter() - start < 2.0
+    assert time.thread_time() - start < 2.0

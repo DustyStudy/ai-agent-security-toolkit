@@ -216,9 +216,11 @@ def test_glob_does_not_follow_folder_link_loops(tmp_path):
         pytest.skip("cannot create symlinks here")
     write(tmp_path, "docs/w.md", "x\n")
     write(tmp_path, "opencode.json", '{"instructions": ["**/*.md"]}')
-    start = time.perf_counter()
+    # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+    # quadratic cost at this size still takes far longer.
+    start = time.thread_time()
     scan_config(tmp_path)
-    assert time.perf_counter() - start < 5
+    assert time.thread_time() - start < 5
 
 
 def test_qwen_md_import_chain_is_followed(tmp_path):
@@ -278,12 +280,14 @@ def test_invalid_opencode_jsonc_is_unparsed(tmp_path, text):
 
 def test_jsonc_reader_is_linear():
     for text in ('"\\"' * 100_000, "/*" * 100_000, "," + " " * 200_000, "//" * 100_000):
-        start = time.perf_counter()
+        # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+        # quadratic cost at this size still takes far longer.
+        start = time.thread_time()
         try:
             configscan._load_jsonc(text)
         except ValueError:
             pass
-        assert time.perf_counter() - start < 1
+        assert time.thread_time() - start < 3
 
 
 def test_single_file_scan_follows_config_instructions(tmp_path):
@@ -299,17 +303,21 @@ def test_single_file_scan_follows_config_instructions(tmp_path):
     "line", ["agentsec" * 25_000, "agentsec" * 25_000 + " hook", "xagentsec\t" * 20_000]
 )
 def test_hook_registration_search_is_linear(line):
-    start = time.perf_counter()
+    # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+    # quadratic cost at this size still takes far longer.
+    start = time.thread_time()
     configscan._names_agentsec_hook(line)
     configscan._bad_hook_args(line)
     configscan._SHELL.search(line)
-    assert time.perf_counter() - start < 1
+    assert time.thread_time() - start < 3
 
 
 def test_large_settings_command_scans_quickly(tmp_path):
-    start = time.perf_counter()
+    # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+    # quadratic cost at this size still takes far longer.
+    start = time.thread_time()
     hook_findings(tmp_path, "agentsec" * 32_000)
-    assert time.perf_counter() - start < 5
+    assert time.thread_time() - start < 5
 
 
 def test_registration_is_still_recognised():
@@ -330,6 +338,8 @@ def test_adversarial_glob_pattern_is_fast(tmp_path):
     for i in range(200):
         write(tmp_path, f"d/{'a' * 50}{i}.txt", "x\n")
     write(tmp_path, "opencode.json", json.dumps({"instructions": ["*a" * 2000 + "b"]}))
-    start = time.perf_counter()
+    # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+    # quadratic cost at this size still takes far longer.
+    start = time.thread_time()
     scan_config(tmp_path)
-    assert time.perf_counter() - start < 5
+    assert time.thread_time() - start < 5

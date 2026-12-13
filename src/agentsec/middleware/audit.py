@@ -1058,7 +1058,8 @@ def _credential_key(key: str) -> str | None:
             return f.kind
     # The probe only sees what the text rules find in an 8-character value, so it misses
     # SecretAccessKey, sessionToken, private_key and the like. Decide those by name.
-    words = [w.lower() for w in _KEY_WORDS.findall(key)]
+    # Folded first: a fullwidth or zero-width-split name (ａｕｔｈ, a<ZWSP>uth) is the same name.
+    words = [w.lower() for w in _KEY_WORDS.findall(fold(key))]
     if not words:
         return None
     if words[-1] in _PASSWORD_WORDS:

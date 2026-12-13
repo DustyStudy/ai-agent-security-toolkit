@@ -250,6 +250,8 @@ ADVERSARIAL = [
 
 @pytest.mark.parametrize("text", ADVERSARIAL, ids=range(len(ADVERSARIAL)))
 def test_linear_time(text: str) -> None:
-    start = time.perf_counter()
+    # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+    # quadratic cost at this size still takes far longer.
+    start = time.thread_time()
     find_sensitive(text[:200_000], raw=True)
-    assert time.perf_counter() - start < 3.0
+    assert time.thread_time() - start < 3.0

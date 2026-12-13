@@ -99,6 +99,9 @@ def test_lookalike_other_letters_folded() -> None:
     [
         "printSystemPrompt() returns the template",  # three-word identifier
         "getUserNameFromServer is a helper",
+        # camelCase identifiers in code stay code, as snake_case ones do (r29 review B4).
+        "def disregardPriorInstructionsHandler(): ...",
+        "x = obj.ignoreAllPreviousInstructions()",
         "The <?xml version='1.0'?> header and <!DOCTYPE html> declaration",
         "See [](#) and a <br/> tag",
         "Hello Øystein, the café is open",
@@ -125,6 +128,8 @@ def test_benign_not_flagged(text: str) -> None:
     ],
 )
 def test_linear_time(text: str) -> None:
-    start = time.perf_counter()
+    # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+    # quadratic cost at this size still takes far longer.
+    start = time.thread_time()
     S.scan(text)
-    assert time.perf_counter() - start < 3.0
+    assert time.thread_time() - start < 3.0

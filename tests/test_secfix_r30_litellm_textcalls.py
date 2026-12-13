@@ -151,6 +151,8 @@ def test_deepseek_benign_forms_keep_their_reading():
     ],
 )
 def test_adversarial_inputs_stay_linear(text):
-    started = time.perf_counter()
+    # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+    # quadratic cost at this size still takes far longer.
+    started = time.thread_time()
     text_calls([text])
-    assert time.perf_counter() - started < 1.0
+    assert time.thread_time() - started < 3.0

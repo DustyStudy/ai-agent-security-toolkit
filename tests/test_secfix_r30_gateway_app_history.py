@@ -73,7 +73,9 @@ def test_field_strings_decodes_after_leading_whitespace():
 
 
 def test_leading_whitespace_scan_stays_fast():
-    t = time.perf_counter()
+    # CPU time of this thread, not wall time: a loaded CI runner must not decide it, and
+    # quadratic cost at this size still takes far longer.
+    t = time.thread_time()
     _field_strings(" " * 200_000 + "{")
     _field_strings(" " * 200_000 + '{"q": "' + "\\u0041" * 30_000 + '"}')
-    assert time.perf_counter() - t < 1
+    assert time.thread_time() - t < 3

@@ -47,14 +47,9 @@ tools:
     args:
       pattern: {type: string, required: true, max_length: 1000}
       path: {type: path, required: true}
-      # A ripgrep glob overrides .gitignore and its `*` matches a leading dot, so a free glob
-      # reaches a git-ignored .env, and "*.yaml" a git-ignored .env.yaml. Allowed: "[!.]*.ext"
-      # with a source extension, under optional folders, so the file name never starts with a
-      # dot (`type` covers several). Add the extensions you need.
-      glob:
-        type: string
-        max_length: 500
-        pattern: '([\w.*-]+/)*\[!\.\]\*\.(py|pyi|ipynb|js|jsx|mjs|cjs|ts|tsx|go|rs|java|kt|scala|rb|php|c|h|cc|cpp|hpp|cs|swift|lua|sh|ps1|sql|md|mdx|rst|txt|json|jsonc|yaml|yml|toml|ini|cfg|xml|html|css|scss|vue|svelte|tf|hcl|proto|graphql)'
+      # No `glob`: any ripgrep glob that matches a file overrides .gitignore for it, so even
+      # "[!.]*.json" reaches a git-ignored service-account.json that Read is denied. Filter
+      # by `type` ("py", "json"), for which ripgrep still skips git-ignored files.
       type: {type: string, max_length: 50}
       output_mode: {type: string, enum: [content, files_with_matches, count]}
       head_limit: {type: integer, minimum: 0}

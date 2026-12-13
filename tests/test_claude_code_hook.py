@@ -163,6 +163,8 @@ def test_grep_and_glob_cannot_reach_the_files_read_is_denied(workspace, state):
         "id_rsa", "**/.ssh/id_*", "*.py,.env", "*.py .env", "!*.py", "*.py\n.env",
         # "*" matches a leading dot, so these reach a git-ignored .env.yaml or .env.json.
         "*.yaml", "**/*.json", "src/*.toml", "[!.]*.{py,pem}", "[!.]*.pem",
+        # Any glob that matches overrides .gitignore, so no glob is allowed at all.
+        "[!.]*.py", "**/[!.]*.tsx", "src/**/[!.]*.md", "[!.]*.json",
     ):  # fmt: skip
         result = handle(pre("Grep", pattern=".", path=proj, glob=glob), guard, state)
         assert result.exit_code == BLOCK, glob
@@ -175,10 +177,7 @@ def test_grep_and_glob_cannot_reach_the_files_read_is_denied(workspace, state):
     ):  # fmt: skip
         result = handle(pre("Glob", pattern=pattern, path=proj), guard, state)
         assert result.exit_code == BLOCK, pattern
-    # Ordinary searches still run.
-    for glob in ("[!.]*.py", "**/[!.]*.tsx", "src/**/[!.]*.md", ".github/workflows/[!.]*.yml"):
-        result = handle(pre("Grep", pattern="x", path=proj, glob=glob), guard, state)
-        assert result.exit_code == 0, glob
+    # Ordinary searches still run; `type` does not override .gitignore.
     assert handle(pre("Grep", pattern="x", path=proj, type="py"), guard, state).exit_code == 0
     assert handle(pre("Glob", pattern="**/*.py", path=proj), guard, state).exit_code == 0
 

@@ -311,3 +311,88 @@ def test_new_rules_stay_linear() -> None:
         start = time.perf_counter()
         AuditLogger(MemorySink()).log("prompt", text=text)
         assert time.perf_counter() - start < 3.0, text[:40]
+
+
+# Pre-merge review of r29: blank runs that the blank-separated rule, the HTML table rule and
+# the Markdown delimiter row split quadratically.
+@pytest.mark.parametrize(
+    "shape",
+    [
+        lambda n: "password" + " " * n + "=x\n",
+        lambda n: "password\t" + " \t" * (n // 2) + "=x\n",
+        lambda n: "password" + "\t" * n + "x",
+        lambda n: "<td>password" + " " * n + "x",
+        lambda n: "a|b\n" + " " * n + "|x\n",
+        lambda n: "a|b\n" + " \t" * (n // 2) + "|x\n",
+    ],
+)
+def test_blank_runs_stay_linear(shape: Any) -> None:
+    def cost(n: int) -> float:
+        text = shape(n)
+        start = time.perf_counter()
+        redact_text(text, max_scan_chars=len(text), raw=True)
+        return time.perf_counter() - start
+
+    small, big = cost(50_000), cost(200_000)
+    # 4x the input: linear is ~4x the time, quadratic ~16x.
+    assert big < 8 * small + 0.3, (small, big)
+    assert big < 3.0, big
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # CLI help listings and prose after two blanks
+        "  --token       API token to use",
+        "   password    The password to set on the account",
+        "Password  must be at least 12 characters long.",
+        "  -password    " + PW,
+        # header-row tables under a word-list column
+        "| Token | ID |\n|---|---|\n| hello | 1234 |",
+        "token,count\nthe,523",
+        "secret,count\nwhat,5",
+        "sig,count\nabc,523",
+        # auth and psk settings
+        "auth: basic",
+        "auth: ldap",
+        "auth: required",
+        "auth: authenticate",
+        "auth = kerberos",
+        json.dumps({"auth": "oauth2", "type": "bearer"}),
+        "psk: none",
+        "psk=disabled",
+        # adjacent literals with blanks in the second
+        "logger.info('token', 'refreshed ok now')",
+        "_('Password', 'Mot de passe')",
+    ],
+)
+def test_review_false_positives_unchanged(text: str) -> None:
+    assert redact_text(text, raw=True)[0] == text
+
+
+def test_cli_help_listing_not_read_as_blank_pair() -> None:
+    # The older --flag rule still takes the first word; the blank-pair rule must not take the line.
+    out = redact_text("  --password    Password for the admin user", raw=True)[0]
+    assert "password_assignment" not in out and out.endswith(" for the admin user"), out
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        (f"password    {PW}   \n", PW),
+        (f"password    {PW} # rotated", PW),
+        (f'password    "a b {PW}"', PW),
+        (f"db_password\t{PW}\r\nx\ty", PW),
+        (f"ENV DB_PASSWORD  {PW} more", PW),
+        (f"| user | Access Token |\n|---|---|\n| bob | {PW} |", PW),
+        (f"id,client_secret\nx,{PW}", PW),
+        (f"| user | password |\n   |---|---|   \n| bob | {PW} |", PW),
+        ("auth: " + base64.b64encode(b"admin:admin").decode(), "YWRtaW46YWRtaW4="),
+        ('psk="corpwifi2026"', "corpwifi2026"),
+        ("psk=changeme", "changeme"),
+        ('h.Set("Authorization", "Bearer abc.def.ghi123")', "abc.def.ghi123"),
+        (f"_('Password', '{PW}')", PW),
+    ],
+)
+def test_narrowed_rules_still_redact(text: str, secret: str) -> None:
+    assert secret not in redact_text(text, raw=True)[0]

@@ -233,6 +233,8 @@ _LINE_OP = r"(?:=(?=>)|" + _ASSIGN_OP + ")"
 # lookbehind alone would skip them.
 _PW_NAME = _KEY_START + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd|pass|pw))"
 _PW_KEY = _PW_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL
+# The separator after auth/psk up to the value, for the value-shape lookaheads below.
+_AUTH_SEP = r"\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*\\{0,7}[\"']?"
 # api_key=..., client_secret: ..., "access_token": "...", AccountKey=... (Azure). The key must
 # sit right before the separator, so max_tokens: 1024 or secretary=x do not match.
 _CREDENTIAL_NAME = (
@@ -244,9 +246,16 @@ _CREDENTIAL_NAME = (
     # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key,
     # WordPress AUTH_KEY ...
     r"|(?:private|secret|signing|encryption|master|auth|(?:secret[_-]?)?access)[_-]?key"
-    # Secrets Manager's SecretString/SecretBinary hold the secret itself; a Docker
-    # config.json "auth" and npm's _auth are base64 user:password; wpa_supplicant's psk.
-    r"|secret[_-]?(?:string|binary)|_?auth|psk"
+    # Secrets Manager's SecretString/SecretBinary hold the secret itself.
+    r"|secret[_-]?(?:string|binary)"
+    # A Docker config.json "auth" and npm's _auth hold padded base64 user:password, so only
+    # such a value counts (auth: basic, auth: required, auth: authenticate are settings): a
+    # length that is a multiple of 4, at least 12, and not one lowercase or Capitalized word.
+    # wpa_supplicant's psk is 8-63 characters, so a short word or a flag (psk: none) is not one.
+    r"|_?auth(?=" + _AUTH_SEP + r"(?![A-Z]?[a-z]*+(?![\w+/=]))"
+    r"(?:[A-Za-z0-9+/]{4}){3,}+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![\w+/=]))"
+    r"|psk(?=" + _AUTH_SEP + r"(?!(?i:none|true|false|enabled|disabled|required|optional)\b)"
+    r"[^\s\"',;]{8})"
     r")"
 )
 # A JSON number ({"maxToken": 1024}); a bare number ending a line (PIN=1234) still counts.
@@ -673,7 +682,8 @@ _YAML_GAP = r"(?:[ \t]*(?:#[^\r\n]*|(?!-[ \t])[\w-]{1,32}:(?:[ \t][^\r\n]{0,256}
 _QUALIFIER = r"(?:[ \t]*\([^()|<>\n]{0,48}\))?"
 # Inline HTML tags around a table cell's text: <td><b>Password</b></td>, <td><code>x</code>.
 _OPEN_TAGS = r"(?:\s{0,64}<[A-Za-z][^<>\n]{0,64}>){0,4}\s*"
-_CLOSE_TAGS = r"(?:\s{0,64}</[A-Za-z][A-Za-z0-9]{0,9}>){0,4}?\s*"
+# Possessive end: a "<" must follow, and a backtracking \s* split a blank run quadratically.
+_CLOSE_TAGS = r"(?:\s{0,64}</[A-Za-z][A-Za-z0-9]{0,9}>){0,4}?\s*+"
 
 _RULES: tuple[_Rule, ...] = (
     _Rule(
@@ -905,7 +915,10 @@ _RULES: tuple[_Rule, ...] = (
                     + name
                     + r"\1\s*,\s*(\\{0,7}[\"'])"
                     + _REDACTED
-                    + r"((?:(?!\2)(?:[^\\\n]|\\.)){1,4096})\2"
+                    # No blanks but after an auth scheme: logger.info('token', 'refreshed ok')
+                    # and _('Password', 'Mot de passe') are not credentials.
+                    + r"((?:(?i:basic|bearer|token|digest|negotiate)[ \t]+)?"
+                    r"(?:(?!\2)(?:[^\\\s]|\\.)){1,4096})\2"
                 ),
                 3,
             ),
@@ -959,7 +972,7 @@ _RULES: tuple[_Rule, ...] = (
                 re.compile(
                     name
                     + _QUALIFIER
-                    + r"[ \t]*:?"
+                    + r"[ \t]*+:?"
                     + _CLOSE_TAGS
                     + r"(?i:</t[dh]>)\s*(?i:<td)(?:\s[^<>]{0,256})?>"
                     + _OPEN_TAGS
@@ -1019,16 +1032,19 @@ _RULES: tuple[_Rule, ...] = (
     # Key and value split by blanks only: vault kv get's table (password    x), a TSV line,
     # Dockerfile ENV NAME value, setx NAME value, redis.conf requirepass/masterauth. Line
     # anchored, and two blanks or a tab unless a keyword leads, so prose is not read as one.
+    # Without a keyword the value is one token or a quoted string, and a leading "-" is a CLI
+    # help listing (--password    Password for the admin user), not a key.
     *(
         _Rule(
             kind,
             "secret",
             re.compile(
-                r"(?m:^)[ \t]*(?:(?i:ENV|setx)[ \t]+[\w.-]{0,64}?"
+                r"(?m:^)[ \t]*+(?:(?i:ENV|setx)[ \t]+[\w.-]{0,64}?"
                 + name
-                + r"[ \t]+|[\w.-]{0,64}?"
+                + r"[ \t]+|(?!-)[\w.-]{0,64}?"
                 + name
-                + r"(?:\t|[ \t]{2,})[ \t]*"
+                # Possessive: the blanks before a "=" otherwise split quadratically.
+                + r"(?:\t|[ \t]{2})[ \t]*+(?=[\"']|[^\s\"']++[ \t]*+(?:\r?\n|\Z|#))"
                 + (r"|(?i:requirepass|masterauth)[ \t]+" if kind == "password_assignment" else "")
                 + r")"
                 + _REDACTED
@@ -1380,7 +1396,19 @@ _RAW_RULES = tuple(
 _TABLE_LABEL = re.compile(
     r"[^|,\t]{0,64}?(?:(" + _PW_NAME + r")|" + _CREDENTIAL_NAME + r")" + _QUALIFIER
 )
-_DELIM_ROW = re.compile(r"[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*")
+# Matched on the stripped line: blanks at both ends split quadratically.
+_DELIM_ROW = re.compile(r"\|?[ \t]*+:?-+:?[ \t]*+(?:\|[ \t]*+:?-+:?[ \t]*+)*\|?")
+# A header column holds credentials only under an unambiguous name: a bare token, secret,
+# key or sig column is often a word list (| Token | ID |, CSV "token,count").
+_HEADER_LABEL = re.compile(
+    r"[^|,\t]{0,64}?(?:("
+    + _KEY_START
+    + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd)))|"
+    + _KEY_START
+    + r"(?i:api[_ -]?key|client[_ -]?secret|(?:access|auth|refresh|id|identity|bearer)[_ -]?token"
+    r"|(?:private|secret|signing|encryption|account|shared[_ -]?access|secret[_ -]?access)"
+    r"[_ -]?key))" + _QUALIFIER
+)
 _CSV_HEADER_CELL = re.compile(r"[ \t]*(?:\"[\w .-]{1,64}\"|[\w.-]{1,64})[ \t]*")
 _CSV_CELL = re.compile(r"(?:^|,)[ \t]*(\"(?:[^\"\n]|\"\"){0,4096}\"|[^,\n]*)")
 # A type, flag or masked cell, not a value.
@@ -1433,7 +1461,7 @@ def _table_findings(text: str) -> Iterator[tuple[int, int, str]]:
         line = lines[i]
         kind = None
         if "|" in line and i + 1 < len(lines) and "|" in lines[i + 1]:
-            if _DELIM_ROW.fullmatch(lines[i + 1].rstrip("\r")):
+            if _DELIM_ROW.fullmatch(lines[i + 1].strip()):
                 kind = "md"
         elif "\t" in line or "," in line:
             sep = "\t" if "\t" in line else ","
@@ -1446,7 +1474,7 @@ def _table_findings(text: str) -> Iterator[tuple[int, int, str]]:
         header = _table_cells(line, kind)
         columns = {}
         for col, (a, b) in enumerate(header):
-            if (m := _TABLE_LABEL.fullmatch(line, a, b)) is not None:
+            if (m := _HEADER_LABEL.fullmatch(line, a, b)) is not None:
                 columns[col] = "password_assignment" if m.group(1) else "secret_assignment"
         j = i + (2 if kind == "md" else 1)
         while j < len(lines) and lines[j].strip():

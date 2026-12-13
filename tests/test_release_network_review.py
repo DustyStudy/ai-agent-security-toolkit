@@ -141,12 +141,13 @@ def test_siem_a_record_the_collector_rejects_does_not_block_the_feed():
         bg.write({"seq": 1, "event": "x", "data": {"q": "poison"}})
         bg.write({"seq": 2, "event": "x", "data": {"q": "fine"}})
         assert bg.drain(3)
-        assert bg.dropped == 1
+        assert bg.dropped == 0  # since r28 the refused record goes as a stub instead
     finally:
         bg.close()
         rx.close()
-    delivered = [json.loads(b)["seq"] for _, _, b in rx.seen if b"poison" not in b]
-    assert delivered == [2]
+    delivered = [json.loads(b) for _, _, b in rx.seen if b"poison" not in b]
+    assert [d["seq"] for d in delivered] == [1, 2]
+    assert delivered[0]["data"]["siem_stub"] is True
 
 
 def test_siem_auth_failures_are_still_retried():

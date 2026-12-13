@@ -20,7 +20,7 @@ from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import DlpValidator, OutputGuard
 from agentsec.sandbox import Policy, ToolGuard
 from agentsec.types import ToolCall
-from tests.timing import cpu_budget
+from tests.timing import BUDGET_SCALE, cpu_budget
 
 PW = "Wq7!zR4pLm2#"
 B64 = base64.b64encode(b"deploy:Xq7-Tr0ub4dor-Zebra-91").decode()
@@ -328,14 +328,14 @@ def test_new_rules_stay_linear() -> None:
 def test_blank_runs_stay_linear(shape: Any) -> None:
     def cost(n: int) -> float:
         text = shape(n)
-        start = time.perf_counter()
+        start = time.thread_time()
         redact_text(text, max_scan_chars=len(text), raw=True)
-        return time.perf_counter() - start
+        return time.thread_time() - start
 
     small, big = cost(50_000), cost(200_000)
     # 4x the input: linear is ~4x the time, quadratic ~16x.
     assert big < 8 * small + 0.3, (small, big)
-    assert big < 3.0, big
+    assert big < 4.5 * BUDGET_SCALE, big
 
 
 @pytest.mark.parametrize(

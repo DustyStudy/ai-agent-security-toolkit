@@ -25,6 +25,7 @@ object cannot be used to reach an unguarded ``call_tool``.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -40,6 +41,8 @@ from agentsec.types import ToolCall
 PIN_FILE_VERSION = 1
 DEFAULT_MAX_DESCRIPTION_CHARS = 2000
 MAX_SCANNED_CHARS = 50_000
+MAX_RESULT_BLOCKS = 1024  # content blocks in one tool result the audit copy is built for
+MAX_FINDINGS = 1000  # findings kept in GuardedMCPClient.findings (the audit log keeps all)
 
 FindingKind = Literal["changed", "new", "removed", "injection", "oversized"]
 
@@ -147,28 +150,33 @@ def scan_tool_definitions(
         text = "\n".join(_strings(definition))
         # The scanner truncates too, so a caller's smaller scanner limit is the real one.
         limit = min(MAX_SCANNED_CHARS, scanner.max_scan_chars)
+        oversized: list[ToolFinding] = []
         if len(text) > limit:
             # Padding could push an injection past the scanned prefix, so refuse the whole tool.
-            findings.append(
+            oversized.append(
                 ToolFinding(
                     name, "oversized", f"definition text is {len(text)} chars (max {limit})"
                 )
             )
-            text = text[:limit]
+        description = definition["description"]
+        if isinstance(description, str) and len(description) > max_description_chars:
+            oversized.append(
+                ToolFinding(
+                    name,
+                    "oversized",
+                    f"description is {len(description)} chars (max {max_description_chars})",
+                )
+            )
+        if oversized:
+            # Refused whatever the scan says, so it is not scanned: that is where a hostile
+            # listing's cost is.
+            findings += oversized
+            continue
         result = scanner.scan(text)
         if result.flagged:
             findings.append(
                 ToolFinding(
                     name, "injection", f"score {result.score:.2f}: {', '.join(result.signals)}"
-                )
-            )
-        description = definition["description"]
-        if isinstance(description, str) and len(description) > max_description_chars:
-            findings.append(
-                ToolFinding(
-                    name,
-                    "oversized",
-                    f"description is {len(description)} chars (max {max_description_chars})",
                 )
             )
     return findings
@@ -301,15 +309,18 @@ class GuardedMCPClient:
         # A cursor means more pages exist, so do not call unseen pinned tools "removed".
         paged = bool(_get(listing, "nextCursor", "next_cursor")) or bool(kwargs.get("cursor"))
 
-        found = scan_tool_definitions(tools, self._scanner)
+        # Off the event loop: a hostile listing must not stall every other request.
+        found = await asyncio.to_thread(scan_tool_definitions, tools, self._scanner)
         suspicious = {f.tool for f in found}
         if self._pins is not None:
             found += self._pins_findings(tools, suspicious, complete=not paged)
         # "removed" is informational: there is no listed tool to hide or refuse.
         blocking = [f for f in found if f.kind != "removed"]
         for f in found:
-            self.findings.append(f)
             self._audit("mcp_tool_finding", tool=f.tool, kind=f.kind, detail=f.detail)
+        # Bounded: a long-lived client listed again and again must not grow without end.
+        self.findings.extend(found)
+        del self.findings[:-MAX_FINDINGS]
         # Recompute the block list from this listing so a tool that is fixed is usable again.
         # Done before raising: a caller that catches ToolManifestError must still be unable
         # to call the tool that changed.
@@ -389,8 +400,11 @@ class GuardedMCPClient:
                 self._session.mark_untrusted(f"mcp:{name}")
             result = await self._client.call_tool(name, args, **kwargs)
             # The guard's tool_result record gets this copy; the caller gets the result itself.
+            # Built off the event loop, and not at all past the limits: a hostile result must
+            # not stall every other request while only its audit record is redacted.
             detectors = getattr(self._guard.audit, "detectors", ())
-            return _audit_view(result, detectors)
+            limit = self._scanner.max_scan_chars
+            return await asyncio.to_thread(_audit_copy, result, detectors, limit)
 
         await self._guard.aexecute(
             ToolCall(name=name, arguments=dict(arguments or {})), invoke, self._session, refuse
@@ -400,6 +414,17 @@ class GuardedMCPClient:
     def _audit(self, event: str, **data: Any) -> None:
         if self._guard.audit is not None:
             self._guard.audit.log(event, tool_session=self._session.id, **data)
+
+
+def _audit_copy(result: Any, detectors: tuple[Any, ...], max_chars: int) -> Any:
+    """:func:`_audit_view`, or a size summary for a result over ``MAX_RESULT_BLOCKS`` blocks or
+    ``max_chars`` characters of strings: redacting those for the record costs seconds per MB."""
+    blocks = _get(result, "content", default=None)
+    count = len(blocks) if isinstance(blocks, list) else 0
+    chars = sum(map(len, _strings(_plain(result))))
+    if count > MAX_RESULT_BLOCKS or chars > max_chars:
+        return {"unaudited": "tool result over the audit limit", "blocks": count, "chars": chars}
+    return _audit_view(result, detectors)
 
 
 def _audit_view(result: Any, detectors: tuple[Any, ...] = ()) -> Any:

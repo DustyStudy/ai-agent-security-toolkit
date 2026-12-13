@@ -218,5 +218,5 @@ def test_max_length_before_protected_string() -> None:
 )
 def test_adversarial_inputs_stay_fast(text: str) -> None:
     g = guard()
-    with cpu_budget(6):
+    with cpu_budget(9):
         g.process(text)

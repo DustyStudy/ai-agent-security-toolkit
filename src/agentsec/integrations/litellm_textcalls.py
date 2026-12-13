@@ -25,7 +25,7 @@ _NAME = r"[\w.-]{1,128}"
 _DS_SEP = f"<{_FW}tool{_SP}sep{_FW}>"
 _OPENERS = re.compile(
     "|".join(
-        re.escape(o)
+        o if o.startswith("<\\|open") else re.escape(o)
         for o in (
             "<tool_call>",  # hermes JSON, GLM, and Qwen3-Coder's wrapper
             "<function=",  # Qwen3-Coder XML, Llama 3.1 custom tools
@@ -33,7 +33,7 @@ _OPENERS = re.compile(
             "<|python_tag|>",  # Llama 3
             "to=functions.",  # gpt-oss harmony
             "<|tool_call_begin|>",  # Kimi K2
-            "<|open|>call",  # Kimi K3
+            r"<\|open\|>\s*call",  # Kimi K3 (vLLM's parser allows the space)
             f"<{_FW}tool{_SP}call{_SP}begin{_FW}>",  # DeepSeek R1 / V3.1
             f"<{_FW}DSML{_FW}invoke",  # DeepSeek V3.2
         )
@@ -53,13 +53,21 @@ _PARAM = re.compile(
 )
 _MISTRAL = re.compile(rf"({_NAME})(?:\[CALL_ID\][\w-]*)?\[ARGS\]")
 _KIMI = re.compile(rf"\s*(?:functions\.)?({_NAME}?)(?::\d+)?\s*<\|tool_call_argument_begin\|>")
-_KIMI3 = re.compile(rf'\s+tool="({_NAME})"[^<]*<\|sep\|>')
-_KIMI3_JSON = re.compile(r'\s*<\|open\|>json type="object"<\|sep\|>')
+# Kimi K3 as vLLM's parser reads it: attributes in any order, space inside the markers, and an
+# argument with no type a string. The header runs to the first <|sep|>; markup there or in the
+# body that does not read so is refused, not read as no call or no arguments.
+_ATTR = re.compile(r'(\w+)="([^"]*)"')
+_KIMI3_OPEN = re.compile(r"<\|open\|>")
+_KIMI3_END = re.compile(r"<\|close\|>\s*call")
+_KIMI3_JSON = re.compile(r"\s*<\|open\|>\s*json\b[^<]*<\|sep\|>")
 _KIMI3_ARG = (
-    re.compile(r'<\|open\|>argument key="([^"]*)" type="([^"]*)"<\|sep\|>'),
-    "<|close|>argument",
+    re.compile(r"<\|open\|>\s*argument\b([^<]*)<\|sep\|>"),
+    re.compile(r"<\|close\|>\s*argument"),
 )
-_DEEPSEEK = re.compile(rf"\s*(?:function{_DS_SEP}({_NAME})\s*(?:```(?:json)?)?|({_NAME}){_DS_SEP})")
+# DeepSeek R1 / V3 (type<sep>NAME, then a ```json block; vLLM takes any type text) and V3.1
+# (NAME<sep>{json}), on the opener's line.
+_DS_NAME = re.compile(rf"\s*({_NAME})\s*(?:```(?:json)?\s*)?")
+_DS_FENCE = re.compile(r"\s*(?:```(?:json)?)?")
 _DSML = re.compile(rf'\s+name="({_NAME})">')
 _DSML_ARG = (
     re.compile(rf'<{_FW}DSML{_FW}parameter name="([^"]*)" string="(true|false)">'),
@@ -225,15 +233,8 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
     if opener == "<|tool_call_begin|>":
         m = _KIMI.match(text, i)
         return _named(m.group(1), text, m.end(), "<|tool_call_end|>") if m else []
-    if opener == "<|open|>call":
-        m = _KIMI3.match(text, i)
-        if m is None:
-            return []
-        if (js := _KIMI3_JSON.match(text, m.end())) is not None:
-            return _named(m.group(1), text, js.end(), "<|close|>call")
-        body = _until(text, m.end(), "<|close|>call")
-        found = _tagged(body, *_KIMI3_ARG)
-        return [(m.group(1), _pairs((k, v if t == "string" else _loose(v)) for k, t, v in found))]
+    if opener.startswith("<|open|>"):
+        return _kimi3(text, i)
     if opener.endswith("invoke"):  # DeepSeek V3.2 DSML
         m = _DSML.match(text, i)
         if m is None:
@@ -241,10 +242,73 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
         body = _until(text, m.end(), f"</{_FW}DSML{_FW}invoke>")
         found = _tagged(body, *_DSML_ARG)
         return [(m.group(1), _pairs((k, v if s == "true" else _loose(v)) for k, s, v in found))]
-    # DeepSeek R1 / V3.1
-    m = _DEEPSEEK.match(text, i)
+    return _deepseek(text, i)
+
+
+def _attrs(text: str) -> dict[str, str] | None:
+    """``k="v"`` attributes in any order; ``None`` if one repeats (readers differ on which)."""
+    pairs = _ATTR.findall(text)
+    out = dict(pairs)
+    return out if len(out) == len(pairs) else None
+
+
+def _kimi3(text: str, i: int) -> list[tuple[str, Any]]:
+    sep = text.find("<|sep|>", i)
+    if sep < 0:
+        return []  # prose naming the format: no header any reader takes
+    head = _attrs(text[i:sep]) if sep - i <= _WINDOW else None  # a padded header: refused
+    name = head.get("tool", "") if head else ""
+    if not re.fullmatch(_NAME, name):
+        return [("?tool_markup", _UNPARSED)]
+    j = sep + len("<|sep|>")
+    close = _KIMI3_END.search(text, j)
+    body = text[j:] if close is None else text[j : close.start()]
+    heads = len(_KIMI3_OPEN.findall(body))
+    if (js := _KIMI3_JSON.match(body)) is not None:
+        call = _named(name, text, j + js.end(), "<|close|>")
+        # Argument markup next to the JSON: a reader may take either.
+        return [(n, _UNPARSED) for n, _ in call] if heads > 1 else call
+    found = _tagged(body, *_KIMI3_ARG)
+    pairs = []
+    for attrs, value in found:
+        a = _attrs(attrs)
+        if a is None or "key" not in a:
+            return [(name, _UNPARSED)]
+        pairs.append((a["key"], value if a.get("type", "string") == "string" else _loose(value)))
+    # Every marker read as an argument, or the last one cut off (one view of a split answer).
+    unread = heads - len(found)
+    if unread > (0 if close else 1) or close and not found and body.strip():
+        return [(name, _UNPARSED)]
+    if unread and not _KIMI3_ARG[0].match(body, body.rfind("<|open|>")):
+        return [(name, _UNPARSED)]  # the last marker is not an argument either
+    return [(name, _pairs(pairs))]
+
+
+def _deepseek(text: str, i: int) -> list[tuple[str, Any]]:
+    """DeepSeek R1 / V3 (``type<sep>NAME``, any type text as vLLM's parser takes it) and V3.1
+    (``NAME<sep>{json}``) on the opener's line: both readings where both fit, and a separator
+    that neither reads is refused, not read as no call."""
     end = f"<{_FW}tool{_SP}call{_SP}end{_FW}>"
-    return _named(m.group(1) or m.group(2), text, m.end(), end) if m else []
+    j = _ws(text, i)
+    eol = text.find("\n", j)
+    eol = len(text) if eol < 0 else eol
+    first, last = text.find(_DS_SEP, j, eol), text.rfind(_DS_SEP, j, eol)
+    if first < 0:
+        # A separator on a later line of the call: no vLLM reading, but markup, so refused.
+        stop = text.find(end, j, j + _WINDOW)
+        sep = text.find(_DS_SEP, j, j + _WINDOW if stop < 0 else stop)
+        return [] if sep < 0 else [("?tool_markup", _UNPARSED)]
+    out: list[tuple[str, Any]] = []
+    head = text[j:first].strip()
+    v31 = head != "function" and re.fullmatch(_NAME, head) is not None
+    if (m := _DS_NAME.fullmatch(text, last + len(_DS_SEP), eol)) is not None:
+        args = _DS_FENCE.match(text, m.end(1)).end()  # type: ignore[union-attr]
+        out += _named(m.group(1), text, args, end)
+    elif not v31:
+        return [("?tool_markup", _UNPARSED)]
+    if v31:
+        out += _named(head, text, first + len(_DS_SEP), end)
+    return out
 
 
 def _named(name: str, text: str, i: int, closer: str = "") -> list[tuple[str, Any]]:

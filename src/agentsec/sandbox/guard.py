@@ -653,7 +653,8 @@ class ToolGuard:
             result = await asyncio.to_thread(fn, **call.arguments)
             if inspect.isawaitable(result):
                 result = await result
-        self._audit("tool_result", session, tool=call.name, result=result)
+        # Off the event loop: redacting a large result for the record takes seconds.
+        await asyncio.to_thread(self._audit, "tool_result", session, tool=call.name, result=result)
         return result
 
     def _pin_paths(self, call: ToolCall, rule: ToolRule, session: Session) -> ToolCall:

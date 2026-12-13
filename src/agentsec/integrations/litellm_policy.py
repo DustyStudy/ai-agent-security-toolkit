@@ -35,6 +35,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
@@ -309,10 +310,11 @@ _BASE64 = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
 # reads (past the detectors' scan limit, in overlapping windows) before it refuses it unread.
 FINAL_MAX_CHARS = 8 * 1024 * 1024
 # A check's time limit: agentsec_check_timeout_s plus this per character of the request or
-# answer (about 75 s more per million: real source code scans at up to ~55 us a character on a
-# laptop, about twice that on a shared CI runner), never past MAX_CHECK_S. Raise it when the
-# detectors grow: round 28's 21 credential rules made each scan about 40% slower.
-CHECK_S_PER_CHAR = 75e-6
+# answer (about 100 s more per million: real source code scans at up to ~35 us a character on
+# a laptop, about 2.5x that on a shared CI runner), never past MAX_CHECK_S. Raise it when the
+# detectors grow: round 28's 21 credential rules made each scan about 40% slower, round 30's
+# text rules about 20% more.
+CHECK_S_PER_CHAR = 100e-6
 MAX_CHECK_S = 120.0
 # Characters one text run's part joins may add to its scans (see _windows): one full-size scan,
 # or this many times the run's own size, whichever is more (messages of about 9 characters add
@@ -1226,6 +1228,12 @@ _EVIDENCE = (
     "citations",
     "search_results",
 )
+# Message keys LiteLLM fills with what a provider-run search read, as items with no type: Bedrock
+# Nova web grounding's provider_specific_fields.citationsContent (cited page text).
+_NESTED_EVIDENCE = frozenset({"citationsContent"})
+# Roles (or none) whose text is the client's or the model's own; any other (tool, function,
+# ipython, ...) is outside content. A tuple: a client's role may be unhashable.
+_OWN_ROLES = (None, "system", "developer", "user", "assistant")
 
 
 def _taint(data: Mapping[str, Any]) -> list[str]:
@@ -1288,16 +1296,22 @@ def _items(node: Any, path: Path_, sources: list[str]) -> None:
 def _item(item: Any, path: Path_, sources: list[str]) -> None:
     if not isinstance(item, dict):
         return
-    kind = item.get("type")
-    if item.get("role") in ("tool", "function") or ("type" in item and kind not in _BENIGN):
+    kind, role = item.get("type"), item.get("role")
+    # A role not known to be the client's or the model's own (Llama's "ipython" tool output,
+    # any custom role a chat template renders) fails closed, as an unknown item type does.
+    if role not in _OWN_ROLES or ("type" in item and kind not in _BENIGN):
         sources.append(_fmt(path))
     for k, v in item.items():
         if k in _ARG_KEYS:
             continue  # the assistant's own call arguments: data, not items
+        if k in _NESTED_EVIDENCE and v:
+            sources.append(_fmt((*path, k)))
         if isinstance(v, list):
             _items(v, (*path, k), sources)
         elif isinstance(v, dict):
             for k2, v2 in v.items():  # e.g. provider_specific_fields.web_search_results
+                if k2 in _NESTED_EVIDENCE and v2:
+                    sources.append(_fmt((*path, k, k2)))
                 if isinstance(v2, list):
                     _items(v2, (*path, k, k2), sources)
 
@@ -2917,6 +2931,18 @@ class Checker:
         # Its action and records only: the windows' spans can overlap, so nothing is rewritten.
         return dataclasses.replace(dlp._result("", matches, False), text=text)
 
+    def _escaped(self, text: str, path: str, found: set[tuple[str, str, str]]) -> list[DlpMatch]:
+        """The gateway's :func:`~agentsec.gateway.outbound.escaped` (string escapes decoded
+        anywhere in ``text``, level by level, as blocks) read through :meth:`_upstream`, so a long
+        text is scanned in windows as it is raw, not refused for its size."""
+        if "\\" not in text:
+            return []
+        from agentsec.gateway.outbound import escaped  # imports this module: not at the top
+
+        dlp = self.config.dlp
+        scan = SimpleNamespace(scan=lambda t, _s: self._upstream(t), strictest=dlp.strictest)
+        return escaped(text, path, scan, found)  # type: ignore[arg-type]
+
     @property
     def enforce(self) -> bool:
         return self.config.mode == "enforce"
@@ -3403,6 +3429,7 @@ class Checker:
         # LiteLLM's mappers (DeepSeek, Mistral, Ollama, the text-completion bridge) join a
         # content list's texts into one upstream string: checked joined, unredacted.
         parts: dict[Path_, list[str]] = {}
+        redacted: dict[Path_, list[str]] = {}  # parts as redacted, for the escaped join
         spans: dict[str, list[tuple[int, int]]] = {}
         for s in texts:
             _live()
@@ -3414,13 +3441,14 @@ class Checker:
             hits += [dataclasses.replace(m, location=_fmt(s.path)) for m in r.matches]
             if len(s.path) > 2 and s.path[-1] == "text" and isinstance(s.path[-2], int):
                 parts.setdefault(s.path[:-2], []).append(s.text)
-            if (d := _decoded(r.text)) is not None:
-                # What the redacted text still holds once a mapper decodes it: an escaped
-                # secret cannot be redacted in place.
-                late = [m for m in self._upstream(d).matches if m.action in ("redact", "block")]
-                at = _fmt((*s.path, "(decoded)"))
-                hits += [dataclasses.replace(m, location=at) for m in late]
-                broken |= bool(late)
+                redacted.setdefault(s.path[:-2], []).append(r.text)
+            # What the redacted text still holds once its escapes are decoded (a mapper or
+            # model server json-decodes tool results, also JSON Lines, JSON with text after
+            # it, JSON in JSON): an escaped secret cannot be redacted in place.
+            raw = {(m.kind, m.action, s.text[m.offset : m.offset + m.length]) for m in r.matches}
+            late = self._escaped(r.text, _fmt(s.path), raw)
+            hits += late
+            broken |= any(m.action in ("redact", "block") for m in late)
             if r.text != s.text:
                 changes.append(Edit(s.path, s.text, r.text))
                 # A redaction that breaks JSON arguments or a signed block cannot be delivered.
@@ -3442,6 +3470,11 @@ class Checker:
                 at = _fmt((*where, "(joined)"))
                 hits += [dataclasses.replace(m, location=at) for m in joined]
                 broken |= bool(joined)  # a match across parts cannot be redacted in place
+        for where, group in redacted.items():  # an escape split across parts, decoded joined
+            if len(group) > 1 and any("\\" in t for t in group):
+                late = self._escaped("".join(group), _fmt((*where, "(joined)")), set())
+                hits += late
+                broken |= any(m.action in ("redact", "block") for m in late)
         for m in hits[:MAX_MATCH_RECORDS]:
             c.log.log("dlp_match", **m.audit())
         acted = [m for m in hits if m.action in ("redact", "block")]
@@ -3546,6 +3579,12 @@ class Checker:
                     return "injection", _fmt(path)
                 if _TOOL_ONLY.keys() & set(scan.signals) and _in_tool_result(body, path):
                     return "injection", _fmt(path)
+        # Each text with its string escapes decoded anywhere, as _outbound (not only whole JSON):
+        # after the raw pass, so a JSON string's decoded value keeps its own path.
+        for path, text, _depth in w.texts:
+            w.tick()
+            if any(m.action in ("redact", "block") for m in self._escaped(text, "", set())):
+                return "dlp", _fmt((*path, "(decoded)"))
         for path, _m in ssn_late(dlp, body):  # as _outbound
             return "dlp", _fmt(path)
         if dlp_acts:
@@ -3563,10 +3602,11 @@ class Checker:
                     return "dlp", "(keyed)"
         # Text runs a provider or the model reads as one: content parts, and LiteLLM's joins.
         groups = [*_upstream_joins(body)]
+        content = len(groups)
         for path, items in w.lists:
             parts = [x.get("text") for x in items if isinstance(x, Mapping)]
             groups.append((path, [p for p in parts if isinstance(p, str)]))
-        for where, group in groups:
+        for i, (where, group) in enumerate(groups):
             if len(group) < 2:
                 continue
             text = "".join(group)
@@ -3575,6 +3615,10 @@ class Checker:
                 found = self._upstream(text[lo:hi]).matches
                 if any(m.action in ("redact", "block") for m in found):
                     return "dlp", _fmt((*where, "(joined)"))
+            # Content parts, as _outbound: an escape split across them, decoded joined.
+            late = self._escaped(text, "", set()) if i >= content else []
+            if any(m.action in ("redact", "block") for m in late):
+                return "dlp", _fmt((*where, "(joined)"))
         tool = {t for t in screened if isinstance(t, _ToolText)}
         for where, group in _upstream_joins(body, turns=True) if screen else ():
             if _join_signals(self.scanner, group, w.tick, tool) is not None:

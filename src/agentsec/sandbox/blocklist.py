@@ -18,6 +18,7 @@ IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 KINDS = ("ip", "domain")
 _DOMAIN = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
 _COMMENT = re.compile(r"\s[;#]")
+_MAX_HOST = 253  # longest DNS name in text form (RFC 1035): a longer entry or suffix never resolves
 
 
 @dataclass(frozen=True)
@@ -128,8 +129,10 @@ class Blocklist:
 
     def match_domain(self, host: str) -> list[Hit]:
         """``host`` must be normalised (lowercase, ASCII, no trailing dot)."""
-        labels = host.split(".")
-        suffixes = [".".join(labels[i:]) for i in range(len(labels))]
+        # Only suffixes a DNS name can be (253 characters): every suffix of an attacker-sized host
+        # was quadratic in its label count. A longer host is still matched on its last labels.
+        first = max(0, len(host) - _MAX_HOST)
+        suffixes = [host[i:] for i in range(first, len(host)) if i == 0 or host[i - 1] == "."]
         for f in self.feeds:
             for s in suffixes:
                 if f.kind == "domain" and s in f.domains:

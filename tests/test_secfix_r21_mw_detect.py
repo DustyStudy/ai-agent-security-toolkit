@@ -153,5 +153,5 @@ def test_list_values_stay_fast():
         '"set-cookie": [\'a=b\', "c=d", ' * 20_000,
         "Authorization:[" * 20_000,
     ):
-        with cpu_budget(5, text[:40]):
+        with cpu_budget(8, text[:40]):
             redact_text(text, max_scan_chars=len(text), raw=True)

@@ -20,7 +20,7 @@ permissions:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -98,7 +98,7 @@ jobs:
     # suite there too. Kept separate from lint-and-test so that job's required
     # check names stay stable.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

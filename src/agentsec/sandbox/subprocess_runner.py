@@ -187,6 +187,9 @@ def _no_network_prefix() -> list[str] | None:
     Linux only, through util-linux ``unshare`` and an unprivileged user namespace. Inside, the
     only interface is a loopback that is down, so the command cannot open a TCP or UDP
     connection or send a DNS query itself (the channel DNS-tunnelling exfiltration uses).
+    Socket families a network namespace does not scope stay open: ``AF_VSOCK`` reaches
+    services on the VM host (WSL2, Firecracker, Kata, Nitro parents) and ``AF_BLUETOOTH``
+    local radios. Nothing here filters them; that needs seccomp (docs/SANDBOX.md).
 
     A network namespace does not scope pathname Unix sockets, and host daemons behind them
     resolve names and connect for the caller: systemd-resolved (nss-resolve) and nscd, D-Bus,
@@ -403,12 +406,12 @@ class SafeCommandRunner:
         git on Windows that fail without them. Names are explicit: nothing is inherited by
         default, so secrets in this process's environment never reach the command.
 
-        ``network="none"`` runs every command with no network at all, DNS included (Linux,
-        unprivileged user namespaces), and hides the host's ``/run``, where resolver and other
-        daemon sockets live. Unix sockets elsewhere stay reachable (docs/SANDBOX.md). Where
-        that cannot be set up, the constructor raises rather than run commands with the
-        network on. ``"inherit"`` (the default) leaves the
-        host's network, so put egress rules on the host (docs/SANDBOX.md)."""
+        ``network="none"`` runs every command with no TCP, UDP or DNS (Linux, unprivileged
+        user namespaces), and hides the host's ``/run``, where resolver and other daemon
+        sockets live. Unix sockets elsewhere, and ``AF_VSOCK`` to a VM host, stay reachable
+        (docs/SANDBOX.md). Where that cannot be set up, the constructor raises rather than run
+        commands with the network on. ``"inherit"`` (the default) leaves the host's network,
+        so put egress rules on the host (docs/SANDBOX.md)."""
         if not cwd_roots:
             raise ValueError("cwd_roots must not be empty")
         if network not in ("inherit", "none"):
@@ -462,19 +465,6 @@ class SafeCommandRunner:
             # is unrestricted). Only the directory is resolved, so it does not lead into /run,
             # which network="none" hides.
             argv0 = _keep_name(found)
-            # Under network="none" unshare starts argv0 by path, following every link again, so
-            # no link on the way may sit where the agent can replace it. (Without the prefix
-            # Popen runs the checked realpath.)
-            bad = None
-            if self._prefix and os.name == "posix":
-                bad = _lookup_dir_in_roots(argv0, cwd_roots)
-            elif self._prefix and path_within_roots(os.path.dirname(argv0), cwd_roots)[0]:
-                bad = os.path.dirname(argv0)  # only tests patch a prefix in off Linux
-            if bad is not None:
-                raise ValueError(
-                    f"executable {rule.executable!r} for {alias!r} is found at {argv0}, and "
-                    f"starting it looks up a link in {bad}, inside cwd_roots"
-                )
             if os.name == "nt" and os.path.splitext(path)[1].lower() in {".bat", ".cmd"}:
                 # Windows runs batch files through cmd.exe even with shell=False, which
                 # re-parses the arguments ("BatBadBut"): `x&ver` would run `ver`.
@@ -496,6 +486,21 @@ class SafeCommandRunner:
                 raise ValueError(
                     f"executable {rule.executable!r} for {alias!r} resolves to {path}, "
                     "which is inside cwd_roots"
+                )
+            # No link on argv0's way may sit where the agent can replace it, in every network
+            # mode. Under network="none" unshare starts argv0 by path, following every link
+            # again. Without the prefix Popen execs the checked realpath, but an interpreter
+            # resolves argv0 itself: CPython follows its links to find its prefix, stdlib,
+            # sitecustomize and pyvenv.cfg, so a swapped middle link loads the agent's code.
+            bad = None
+            if os.name == "posix":
+                bad = _lookup_dir_in_roots(argv0, cwd_roots)
+            elif path_within_roots(os.path.dirname(argv0), cwd_roots)[0]:
+                bad = os.path.dirname(argv0)
+            if bad is not None:
+                raise ValueError(
+                    f"executable {rule.executable!r} for {alias!r} is found at {argv0}, and "
+                    f"starting it looks up a link in {bad}, inside cwd_roots"
                 )
             if rule.allowed_options is not None and not all(
                 isinstance(o, str) and _is_option_like(o) and "=" not in o

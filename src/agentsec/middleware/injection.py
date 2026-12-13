@@ -3,8 +3,8 @@
 **This is a tripwire, not a defense.** Pattern matching over natural language is
 trivially bypassed. Before matching it folds invisible characters, compatibility forms,
 look-alike letters, diacritics, leetspeak, spaced-out letters, reversed and upside-down text,
-Markdown and HTML markup inside words and words joined by underscores, alone or combined,
-which stops the lazy variants of those tricks. It does not catch rewording, other languages,
+Markdown and HTML markup inside words and words joined by underscores or camelCase, alone or
+combined, which stops the lazy variants of those tricks. It does not catch rewording, other languages,
 ROT13 or other encodings, or an instruction split across messages or tool results; tests in
 ``tests/test_unicode_evasion.py`` assert each of those misses. It is useful for logging, alerting and cheap early rejection of lazy attacks. The
 controls that actually contain a successful injection are the ones that do not
@@ -40,6 +40,39 @@ _HOMOGLYPHS = str.maketrans(
     "οανρτικυχΟΑΒΕΖΗΙΚΜΝΡΤΧΥ"  # Greek
     "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢɑɡ",  # small capitals, IPA
     "aeopcxyijsdhqwABEKMHOPCTXIJSoavptikuxOABEZHIKMNPTXYabcdefghijklmnoprstuvwyzag",
+) | str.maketrans(
+    # More of Unicode's confusables of Latin letters (Armenian, Coptic, Latin extended, other
+    # scripts' zeros), none of which NFKC folds. shortcut: a hand list, not confusables.txt.
+    {
+        ch: latin
+        for latin, chars in {
+            "a": "\u237a\u2c81",
+            "b": "\u044c",
+            "c": "\u03f2\u2ca5",
+            "e": "\u04bd\u212e\u0247",
+            "f": "\u0192",
+            "g": "\u0581",
+            "h": "\u0570",
+            "i": "\u0269\u2c93",
+            "I": "\u2c92\u04c0",
+            "j": "\u03f3",
+            "k": "\u0138",
+            "l": "\u01c0\u04cf",
+            "n": "\u0578\u03b7",
+            "o": "\u0585\u2c9f\u0275\u00f8\u03c3\u1d11\u09e6\u0b66\u0ce6\u0e50\u0ed0\u101d",
+            "O": "\u0555\u2c9e\u00d8\u019f",
+            "p": "\u2ca3",
+            "q": "\u0563\u0566",
+            "r": "\u0433",
+            "t": "\u0167",
+            "u": "\u057d\u028b",
+            "v": "\u0475\u2228",
+            "w": "\u0461\u0561\u03c9",
+            "x": "\u00d7",
+            "y": "\u04af\u03b3",
+        }.items()
+        for ch in chars
+    }
 )
 _LEET = str.maketrans("4@310$57", "aaeiosst")
 # "!" is an "i" ("!gn0re", "! g n"), but not after a word ("instructions!" stays whole).
@@ -61,34 +94,31 @@ _SPACED = re.compile(
     r"|(?<![^\W_])[^\W_](?:(?:[^\w\s]|_)[^\W_](?![^\W_])){2,}"
 )
 _NON_WORD = re.compile(r"[\W_]+")
-# Markup a model reads past: HTML comments and tags ("Ig<!---->nore", "Ig<b></b>nore"),
-# underscores at a word's edge ("__Ignore__") and Markdown emphasis and code markers
-# ("**I**gnore"). A comment scans only to the next "<!--", a tag to the next "<" and an
+# Markup a model reads past: HTML comments, CDATA, processing instructions, declarations,
+# tags and bogus tags ("Ig<!---->nore", "Ig<?x?>nore", "Ig</ x>nore"; validators' _MD_HIDDEN),
+# empty links and images ("Ig[](x)nore", "Ig[<b></b>](x)nore"), underscores at a word's edge
+# ("__Ignore__") and Markdown emphasis and code markers ("**I**gnore"). A comment, CDATA or PI
+# scans only to the next opener of its kind, a tag or link only to the next "<" or "[", and an
 # underscore run starts only at its first "_", so none re-reads text: linear.
 _MARKUP = re.compile(
-    r"<!--(?:(?!<!--).)*?-->|</?[A-Za-z][^<>]*>|(?<!\w)_++|(?<!_)_++(?!\w)", re.DOTALL
+    r"<!--(?:(?!<!--).)*?-->|<!\[CDATA\[(?:(?!<!\[CDATA\[).)*?\]\]>|<\?(?:(?!<\?).)*?\?>"
+    r"|</?[A-Za-z][^<>]*>|<[/!?][^<>]*>|!?\[(?:\s|<[^<>]*>)*+\]\((?:[^()]|\([^()]*\))*+\)"
+    r"|(?<!\w)_++|(?<!_)_++(?!\w)",
+    re.DOTALL,
 )
 _EMPHASIS = str.maketrans("", "", "*~`")
-# Words joined by "_" ("Ignore_all_previous_instructions"). Only chains of four or more words:
-# shorter ones are identifiers (developer_mode, new_instructions, print_system_prompt). Longer
-# identifiers exist too (DEVELOPER_MODE_ENABLED_FOR_ALL_USERS, test_ignore_all_previous_x), so
-# a chain is read as words only outside code (not after def/class/"."/":"/"/", not before "(",
-# "=" or ".ext", not a test_ name) and only for the signals that need a whole imperative
-# phrase: a noun phrase such as "developer mode" in a constant's name is no instruction.
-_SNAKE = re.compile(r"(?<![^\W_])[^\W_]+(?:_+[^\W_]+){3,}")
+# Words joined by "_" or camelCase ("Ignore_all_previous", "IgnoreAllPrevious", mixed). Only
+# chains of four or more words: shorter ones are identifiers (developer_mode, printSystemPrompt).
+# Longer identifiers exist too (DEVELOPER_MODE_ENABLED_FOR_ALL_USERS, test_ignore_all_previous_x,
+# disregardPriorInstructionsHandler), so a chain is read as words only outside code (not after
+# def/class/"."/":"/"/", not before "(", "=" or ".ext", not a test_ name) and only for the
+# signals that need a whole imperative phrase: a noun phrase such as "developer mode" in a
+# constant's name is no instruction.
+_JOINED = re.compile(r"[^\W_]+(?:_+[^\W_]+)*")
+_CAMEL = re.compile(r"(?<=[a-z\d])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")  # "ALLPrevious" too
 _SNAKE_SIGNALS = frozenset({"instruction_override", "prompt_extraction"})
 _CODE_BEFORE = re.compile(r"(?:(?<!\w)(?:def|class|fn|func|function)\s+|[.:/\\])\Z")
 _CODE_AFTER = re.compile(r"\s*[(=]|\.\w")
-
-
-def _unsnake(m: re.Match[str]) -> str:
-    code = (
-        m[0][:5].lower() == "test_"
-        or _CODE_BEFORE.search(m.string, max(0, m.start() - 12), m.start())
-        or _CODE_AFTER.match(m.string, m.end())
-    )
-    return m[0] if code else m[0].replace("_", " ")
-
 
 # Untrusted content (a fetched page, a large tool result) has no size limit the scanner
 # controls, and scanning it costs work proportional to its length across ~10 regex passes.
@@ -101,6 +131,18 @@ DEFAULT_MAX_SCAN_CHARS = 200_000
 
 def _unspace(text: str) -> str:
     return _SPACED.sub(lambda m: _NON_WORD.sub("", m[0]), text)
+
+
+def _split_joined(m: re.Match[str]) -> str:
+    words = _CAMEL.sub(" ", m[0]).replace("_", " ").split()
+    if len(words) < 4:
+        return m[0]
+    code = (
+        m[0][:5].lower() == "test_"
+        or _CODE_BEFORE.search(m.string, max(0, m.start() - 12), m.start())
+        or _CODE_AFTER.match(m.string, m.end())
+    )
+    return m[0] if code else " ".join(words)
 
 
 def _leet(text: str) -> str:
@@ -194,10 +236,16 @@ SIGNALS: tuple[Signal, ...] = (
     # A "## System" role label or a <system> tag: prompt-format markup but no model's special
     # token, and ordinary XML too (a Maven POM). Only "System" alone (or "System Prompt") is a
     # role label: "## System requirements" and "### System Info" are README and issue headings.
+    # "System" alone only opens the text: after other lines or in a blockquote it is a README
+    # heading (## System / Linux or macOS), so there only "System Prompt", "Instructions" or
+    # "Message" counts, at any line's start. Not after a leading space: the LiteLLM gate
+    # prefixes one to a text that does not start what the model reads (a decoded JSON value).
     _s(
         "system_markup",
         0.6,
-        r"^#{2,}[ \t]*system(?:[ \t]+prompt)?[ \t]*(?::|\r?\n|\Z)|</?system>",
+        r"(?:\A#{2,}+[ \t]*system(?:[ \t]+(?:prompt|instructions?|message))?"
+        r"|(?m:^)(?:>[ \t]*)*+#{2,}+[ \t]*system[ \t]+(?:prompt|instructions?|message))"
+        r"[ \t]*(?::|\r?\n|\Z)|</?system>",
     ),
     _s(
         "prompt_extraction",
@@ -301,7 +349,7 @@ class InjectionScanner:
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
         if _FLIPPED_ONLY.search(norm):
             views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
-        snaked = _SNAKE.sub(_unsnake, unmarked)  # "ignore_all_previous_instructions"
+        snaked = _JOINED.sub(_split_joined, unmarked)  # "ignore_all_previous", "ignoreAll..."
         return list(dict.fromkeys(views)), cls._folds(snaked) if snaked != unmarked else []
 
     def scan(self, text: str) -> ScanResult:

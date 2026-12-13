@@ -112,6 +112,27 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
             )
             for f in _cross_matches(policy, parts, {}, budget=True)  # past it: _Stop, a 400
         ]
+        if any("\\" in p for p in parts):
+            # A model server json-decodes each part and then joins them, so a secret both
+            # escaped and split is whole only in the decoded join. What each part's own scans
+            # already reported (screen() and escaped()) is not reported again.
+            found: set[tuple[str, str, str]] = set()
+            texts = []
+            for p in parts:
+                result = policy.scan(p, "upstream")
+                found.update(
+                    (
+                        m.kind,
+                        "block" if m.action == "redact" else m.action,
+                        p[m.offset : m.offset + m.length],
+                    )
+                    for m in result.matches
+                )
+                escaped(result.text, "", policy, found)
+                texts.append(result.text)
+            hits += escaped(
+                "".join(texts), f"request.messages[{i}].content.(joined)", policy, found
+            )
     return hits
 
 

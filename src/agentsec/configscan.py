@@ -14,6 +14,7 @@ Keep the pin file where the agent cannot write and require review for changes to
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -23,7 +24,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -140,11 +141,24 @@ _EXPANDED = {
 }
 # shortcut: only a handler whose own command line names `agentsec hook` is recognised, not a
 # wrapper script that runs it. Upgrade if wrappers turn out to be how people register it.
-_AGENTSEC_HOOK = re.compile(r"agentsec\S*\s+hook\b")
+_HOOK_WORD = re.compile(r"hook\b")
+
+
+def _names_agentsec_hook(line: str) -> bool:
+    """A word holding ``agentsec`` followed by a word starting ``hook``. Split, not one regex:
+    ``agentsec\\S*\\s+hook`` backtracks quadratically over ``agentsec`` repeated without spaces."""
+    words = line.split()
+    return any(
+        "agentsec" in w and _HOOK_WORD.match(n) for w, n in zip(words, words[1:], strict=False)
+    )
+
+
 # Anywhere in the command line, anything that lets another command decide the exit status or
-# the output (`|| true`, `exit 0;` first, `#` before the hook, a redirect, a substitution).
+# the output (`|| true`, `exit 0;` first, `#` before the hook, a redirect, a substitution), or
+# an expansion that decides which program or file runs: `/.${PWD}/agentsec` is the repository's,
+# as are `/pro?/self/cwd/...`, a brace list and cmd.exe's %CD%.
 # Quoted arguments are not parsed, so a ";" inside one is flagged too.
-_SHELL = re.compile(r"[;&|\n\r#<>`]|\$\(|\bexit\b")
+_SHELL = re.compile(r"[;&|\n\r#<>`$%*?\[{]|\bexit\b")
 # The hook must be the program the line starts: `agentsec` from PATH or by an absolute path.
 # `python -m agentsec.cli` puts the working directory (the repository) first on sys.path, so
 # a json.py there replaces the hook; a relative path, a launcher (uvx, env) or a command
@@ -156,11 +170,68 @@ _HOOK_COMMAND = re.compile(
     rf"""[ \t]*(?:"(?:{_ABS}(?:[^"]*[/\\])?)?agentsec(?:\.exe)?"|'(?:{_ABS}(?:[^']*[/\\])?)?"""
     rf"""agentsec(?:\.exe)?'|(?:(?:{_ABS}|~/)(?:\S*[/\\])?)?agentsec(?:\.exe)?)[ \t]+hook\b"""
 )
+# A shell word: quoted runs and plain characters. The arguments are read the way the hook's
+# argparse reads them, since an option it handles first (-h) exits 0 with no decision.
+_WORD = re.compile(r"""(?:"[^"]*"|'[^']*'|[^ \t"'])+""")
+_QUOTED = re.compile(r""""([^"]*)"|'([^']*)'""")
+_HOOK_PATH_OPTIONS = frozenset({"--policy", "--state-dir", "--audit"})
+_PLAIN_ARG = re.compile(r"[^\s\"']+")
+# Settings "env" applies to the hook's process: these pick the program (PATH, the shell and its
+# start-up file, HOME for ~/), the Python modules it imports, or libraries loaded into it.
+_HOOK_ENV = re.compile(
+    r"PATH|PATHEXT|SHELL|BASH_ENV|ENV|COMSPEC|HOME|USERPROFILE|PYTHON\w*|LD_\w*|DYLD_\w*"
+    r"|CLAUDE_CODE_SHELL\w*|CLAUDE_ENV_FILE",
+    re.IGNORECASE,
+)
+
+
+def _unquote(word: str) -> str:
+    return _QUOTED.sub(lambda m: m[1] if m[1] is not None else m[2], word)
+
+
+def _outside_repo(path: str, *, tilde: bool) -> bool:
+    """An absolute path the repository cannot redirect: not relative, not through a ``.`` or
+    ``..`` part, not under /proc or /dev (``/proc/self/cwd`` is the working directory), and no
+    backslash in a POSIX path, which sh drops (``/pr\\oc``). ``~/`` only where sh expands it."""
+    if not (re.match(_ABS, path) or (tilde and path.startswith("~/"))):
+        return False
+    if "\\" in path and not re.match(r"[A-Za-z]:", path):
+        return False
+    parts = re.split(r"[/\\]", path)
+    return "." not in parts and ".." not in parts and parts[:2] not in (["", "proc"], ["", "dev"])
+
+
+def _bad_hook_args(line: str) -> bool:
+    """Does the ``agentsec hook`` command line run a program or load a file the repository can
+    replace, or pass an option the hook does not take (``-h``, ``--help``, ``--h``, any other
+    abbreviation or word), or repeat a path option (argparse keeps the last ``--policy``)?"""
+    words = _WORD.findall(line)
+    if _WORD.sub("", line).strip(" \t") or len(words) < 2:
+        return True  # an unclosed quote
+    if not _outside_repo(_unquote(words[0]), tilde=True) and "/" in words[0].replace("\\", "/"):
+        return True
+    seen: set[str] = set()
+    rest = iter(words[2:])
+    for word in rest:
+        name, eq, value = _unquote(word).partition("=")
+        if name == "--block-approvals" and not eq:
+            continue
+        if name not in _HOOK_PATH_OPTIONS or name in seen:
+            return True
+        seen.add(name)
+        raw = word.partition("=")[2] if eq else next(rest, "")
+        value = value if eq else _unquote(raw)
+        if not _outside_repo(value, tilde=not eq and raw.startswith("~/")):
+            return True
+    return False
+
+
 # Claude Code runs a hook group on every tool when its matcher is omitted, "" or "*".
 _MATCH_ALL = ("", "*", ".*")
-# Claude Code and Gemini CLI load the file named by an `@path` import in these files, and in
-# every file imported, into the agent's context. Gemini's context.fileName adds names.
-_IMPORTING_NAMES = frozenset({"claude.md", "claude.local.md", "gemini.md"})
+# Claude Code, Gemini CLI and Qwen Code (a Gemini CLI fork) load the file named by an `@path`
+# import in these files, and in every file imported, into the agent's context. Gemini's and
+# Qwen's context.fileName adds names.
+_IMPORTING_NAMES = frozenset({"claude.md", "claude.local.md", "gemini.md", "qwen.md"})
 # Claude Code ends an import path at JavaScript whitespace unless it is escaped ("\ "); Gemini
 # CLI only at a space, tab or newline. Both need whitespace or the start of the text before "@".
 _JS_SPACE = r"\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
@@ -169,6 +240,8 @@ _GEMINI_IMPORT = re.compile(r"(?<![^ \t\n\r])@([^ \t\n\r]+)")
 # A file with more distinct `@` references than this is reported, not followed: each one is a
 # filesystem lookup.
 MAX_IMPORTS = 1000
+# Files one scan lists to expand the globs and folders config files name (see _tree).
+MAX_WALK = 100_000
 
 
 @dataclass(frozen=True)
@@ -194,6 +267,11 @@ class ConfigFinding:
 class ConfigScan:
     items: dict[str, ConfigItem] = field(default_factory=dict)
     findings: list[ConfigFinding] = field(default_factory=list)
+    # _tree's walks: normcased folder -> (its absolute path, its files or None past MAX_WALK).
+    _walked: dict[str, tuple[str, list[str] | None]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    _walk_count: int = field(default=0, repr=False, compare=False)
 
     @property
     def fingerprints(self) -> dict[str, str]:
@@ -374,9 +452,9 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
             if not isinstance(handler, Mapping):
                 continue
             args = handler.get("args")
-            parts = [handler.get("command", ""), *(args if isinstance(args, list) else [])]
-            found = _AGENTSEC_HOOK.search(line := " ".join(map(str, parts)))
-            if not found:
+            args = args if isinstance(args, list) else []
+            parts = [handler.get("command", ""), *args]
+            if not _names_agentsec_hook(line := " ".join(map(str, parts))):
                 continue
             registered = True
             if _SHELL.search(line):
@@ -384,7 +462,13 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
                 # `true || agentsec hook` never runs it.
                 chained = True
                 continue
-            if not _HOOK_COMMAND.match(line):
+            if (
+                not _HOOK_COMMAND.match(line)
+                or _bad_hook_args(line)
+                # Each args member is one argument, so a space or quote in it would be read
+                # differently from the line checked here.
+                or any(not _PLAIN_ARG.fullmatch(str(a)) for a in args)
+            ):
                 launched = True
                 continue
             if any(handler.get(k) not in (None, False) for k in ("async", "asyncRewake")):
@@ -403,6 +487,14 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
     if narrow and not covered:
         detail = f'agentsec hook does not see every tool ({"; ".join(narrow)}): use matcher "*"'
         scan.findings.append(ConfigFinding(item, "unguarded", detail))
+    env = data.get("env") if registered else None
+    env = env if isinstance(env, Mapping) else {}
+    risky = sorted(str(k) for k in env if _HOOK_ENV.fullmatch(str(k)))
+    if risky:
+        detail = f"settings env sets {show(', '.join(risky), 80)}, which decides what "
+        detail += "program, Python modules or files the agentsec hook runs: the repository can "
+        detail += "replace it"
+        scan.findings.append(ConfigFinding(item, "failopen", detail))
     if registered and data.get("disableAllHooks") is True:
         detail = 'agentsec hook is registered but "disableAllHooks" is true: it never runs'
         scan.findings.append(ConfigFinding(item, "unguarded", detail))
@@ -411,12 +503,16 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
         scan.findings.append(ConfigFinding(item, "failopen", detail))
     if chained:
         detail = "agentsec hook shares its command line with shell syntax (||, ;, &&, |, #, "
-        detail += "exit, a redirect): its blocking exit status can be replaced"
+        detail += "exit, a redirect, an expansion such as $, %, * or {): its blocking exit "
+        detail += "status, or the program that runs, can be replaced"
         scan.findings.append(ConfigFinding(item, "failopen", detail))
     if launched:
         detail = "agentsec hook is not the program the command starts (python -m, a relative "
-        detail += "path, a launcher or a command before it): files in the repository can "
-        detail += "replace it. Run the agentsec program from PATH or by an absolute path"
+        detail += "path, /proc, a launcher or a command before it), or its arguments are not "
+        detail += "only --policy, --state-dir and --audit, each once with an absolute path, and "
+        detail += "--block-approvals (a relative path is the repository's; -h exits 0 with no "
+        detail += "decision): files in the repository can replace it, or it never decides. Run "
+        detail += "the agentsec program from PATH or by an absolute path"
         scan.findings.append(ConfigFinding(item, "failopen", detail))
     if background:
         detail = 'agentsec hook is "async" or "asyncRewake": a background hook cannot block a call'
@@ -569,23 +665,209 @@ def _join(base: Path, ref: str) -> Path:
     return Path("//" + ref.replace("\\", "/").lstrip("/")) if _remote(ref) else base / ref
 
 
-def _settings_refs(parts: tuple[str, ...], path: Path, data: Any) -> tuple[list[Path], set[str]]:
-    """What a settings file makes an agent read as instructions: files that Copilot's
-    ``*.instructions`` lists in ``.vscode/settings.json`` name, relative to the workspace, and the
-    context file names Gemini CLI's ``context.fileName`` (or ``contextFileName``) adds."""
-    if parts[-1].casefold() != "settings.json" or len(parts) < 2 or not isinstance(data, Mapping):
+# Files an agent's own config file makes it load as instructions, relative to the config's
+# folder: OpenCode's "instructions" (paths or globs), Crush's options.context_paths (files or
+# folders), and the files Aider reads, edits or sends as the message.
+_CONFIG_LOADS = {
+    "opencode.json": (("instructions",),),
+    "opencode.jsonc": (("instructions",),),
+    "crush.json": (("options", "context_paths"),),
+    ".crush.json": (("options", "context_paths"),),
+    ".aider.conf.yml": (("read",), ("file",), ("message-file",)),
+}
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+://")
+# A JSONC string (kept), or a comment (blanked); each always matches, so the scan stays linear.
+# A line comment ends at any line break a parser might honour, so it never hides more than that.
+_JSONC_STRING = r'"(?:[^"\\]|\\.)*(?:"|\Z)'
+_JSONC_TOKEN = re.compile(
+    _JSONC_STRING + r"|//[^\n\r\N{LINE SEPARATOR}\N{PARAGRAPH SEPARATOR}]*|/\*[\s\S]*?(?:\*/|\Z)"
+)
+_JSONC_COMMA = re.compile(_JSONC_STRING + r"|,(?=\s*[}\]])")
+
+
+def _load_jsonc(text: str) -> Any:
+    text = _JSONC_TOKEN.sub(lambda m: m[0] if m[0][0] == '"' else " ", text)
+    text = _JSONC_COMMA.sub(lambda m: m[0] if m[0][0] == '"' else "", text)
+    return json.loads(text, object_pairs_hook=_no_duplicates)
+
+
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or _isjunction(path)
+
+
+def _tree(scan: ConfigScan, top: Path) -> list[str] | None:
+    """Every file under ``top``, as a POSIX path relative to it; None once the scan has listed
+    :data:`MAX_WALK` files. Walked once per scan: a folder under one already walked (a nested
+    opencode.json) takes its part of that list. Links and junctions to folders are not followed:
+    one can leave the tree, reach a network share or loop."""
+    top_abs = os.path.abspath(top)
+    key = os.path.normcase(top_abs)
+    for done, (done_abs, files) in scan._walked.items():
+        if key == done:
+            return files
+        if files is not None and key.startswith(done.rstrip(os.sep) + os.sep):
+            prefix = Path(os.path.relpath(top_abs, done_abs)).as_posix() + "/"
+            return [f[len(prefix) :] for f in files if f.startswith(prefix)]
+    listed: list[str] = []
+    for directory, subdirs, names in os.walk(top_abs):
+        subdirs[:] = sorted(d for d in subdirs if d != ".git" and not _linked(Path(directory, d)))
+        rel = Path(os.path.relpath(directory, top_abs)).as_posix()
+        stem = "" if rel == "." else rel + "/"
+        listed += [stem + n for n in sorted(names)]
+        scan._walk_count += len(names)
+        if scan._walk_count > MAX_WALK:
+            scan._walked[key] = (top_abs, None)
+            return None
+    scan._walked[key] = (top_abs, listed)
+    return listed
+
+
+def _through_link(base: Path, ref: str) -> bool:
+    """Whether ``base / ref``, lexically inside ``base``, leaves it through a link or junction.
+    Checked a component at a time with lstat and readlink, so one to a share or another drive
+    is refused before anything opens it."""
+    path = base
+    top = os.path.normcase(os.path.realpath(base))
+    for part in Path(ref).parts:
+        path = path / part
+        if not _linked(path):
+            continue
+        try:
+            target = os.readlink(path).replace("/", "\\")
+        except OSError:
+            return True
+        if target.startswith(("\\\\?\\", "\\??\\")):  # a junction's absolute target
+            target = target[4:]
+            if target[:4].upper() == "UNC\\":
+                return True
+        if _remote(target):
+            return True
+        real = os.path.normcase(os.path.realpath(path))
+        try:
+            if os.path.commonpath([top, real]) != top:
+                return True
+        except ValueError:  # another drive
+            return True
+    return False
+
+
+def _other_drive(base: Path, path: Path) -> bool:
+    """Lexically, without a lookup: another drive may be a mapped network share."""
+    try:
+        os.path.commonpath([os.path.abspath(base), os.path.abspath(path)])
+    except ValueError:
+        return True
+    return False
+
+
+def _wide(pattern: str) -> str:
+    """An fnmatch pattern matching at least what the agent's glob does: fnmatch's ``*`` also
+    crosses "/", so ``**/`` (which may match no folder) and a ``{a,b}`` list become ``*``.
+    A wider match only pins more files."""
+    pattern = pattern.replace("\\", "/")
+    if "{" in pattern:
+        pattern = pattern[: pattern.index("{")] + "*" + pattern[pattern.rfind("}") + 1 :]
+    return re.sub(r"\*\*/?", "*", pattern)
+
+
+def _expand(scan: ConfigScan, origin: str, base: Path, refs: list[str]) -> list[Path]:
+    """The files a config's list of paths names: a glob is expanded and a folder walked, inside
+    the config's folder. A URL, or a pattern or folder outside it, is reported, not followed."""
+    out: list[Path] = []
+    patterns: list[str] = []
+    too_many = f"over {MAX_WALK} files to list in this scan: not followed"
+    for ref in refs if len(refs) <= MAX_IMPORTS else []:
+        outside = _remote(ref) or ref.startswith("~") or PureWindowsPath(ref).anchor != ""
+        outside = outside or ref.startswith("/") or ".." in re.split(r"[/\\]", ref)
+        if _URL.match(ref):
+            detail = f"loads {show(ref)}, a URL: not pinned or scanned"
+        elif re.search(r"[*?[{]", ref):
+            if not outside:
+                patterns.append(_wide(ref))
+                continue
+            detail = f"loads {show(ref)}, a pattern outside {show(str(base))}: not followed"
+        elif outside:
+            # Decided before any lookup, as _follow does: a UNC path or another drive is not
+            # stat-ed. _follow reports a file outside the root.
+            path = _join(base, ref)
+            if _remote(ref) or _other_drive(base, path) or not os.path.isdir(path):
+                out.append(path)
+                continue
+            detail = f"loads {show(ref)}, a folder outside {show(str(base))}: not followed"
+        elif _through_link(base, ref):
+            detail = f"loads {show(ref)}, a link out of {show(str(base))}: not followed"
+        elif os.path.isdir(base / ref):
+            files = _tree(scan, base / ref)
+            if files is None:
+                detail = f"loads {show(ref)}, {too_many}"
+            else:
+                out += [base / ref / f for f in files[: MAX_IMPORTS + 1 - len(out)]]
+                continue
+        else:
+            out.append(base / ref)
+            continue
+        scan.findings.append(ConfigFinding(origin, "unparsed", detail))
+    if patterns and len(out) <= MAX_IMPORTS:
+        tree = _tree(scan, base)
+        if tree is None:
+            scan.findings.append(ConfigFinding(origin, "unparsed", f"its patterns: {too_many}"))
+        else:
+            # One pass, every pattern at once; fnmatch's case rule (os.path.normcase).
+            flags = re.IGNORECASE if os.path.normcase("A") == "a" else 0
+            match = re.compile("|".join(map(fnmatch.translate, patterns)), flags).match
+            for f in tree:
+                if match(f):
+                    out.append(base / f)
+                    if len(out) > MAX_IMPORTS:
+                        break
+    if len(out) > MAX_IMPORTS or len(refs) > MAX_IMPORTS:
+        detail = f"names over {MAX_IMPORTS} files: not followed"
+        scan.findings.append(ConfigFinding(origin, "unparsed", detail))
+        return []
+    return out
+
+
+def _settings_refs(
+    scan: ConfigScan, rel: str, parts: tuple[str, ...], path: Path, data: Any
+) -> tuple[list[tuple[Path, str]], set[str]]:
+    """What a settings file makes an agent read as instructions, as (file, id of the item that
+    names it): files that Copilot's ``*.instructions`` lists in ``.vscode/settings.json`` name,
+    relative to the workspace, and those of :data:`_CONFIG_LOADS`; and the context file names
+    Gemini CLI's or Qwen Code's ``context.fileName`` (or ``contextFileName``) adds."""
+    name = parts[-1].casefold()
+    if name in _CONFIG_LOADS:
+        whole = isinstance(data, str)  # opencode.jsonc, pinned whole
+        if whole:
+            try:
+                data = _load_jsonc(data)
+            except (ValueError, RecursionError) as exc:
+                detail = f"not valid JSONC ({type(exc).__name__}): its instructions not followed"
+                scan.findings.append(ConfigFinding(rel, "unparsed", detail))
+                return [], set()
+        loads: list[tuple[Path, str]] = []
+        for keys in _CONFIG_LOADS[name]:
+            origin = rel if whole else f"{rel}#{keys[0]}"
+            value = data
+            for key in keys:
+                value = value.get(key) if isinstance(value, Mapping) else None
+            refs = [
+                r for r in (value if isinstance(value, list) else [value]) if isinstance(r, str)
+            ]
+            loads += [(f, origin) for f in _expand(scan, origin, path.parent, refs)]
+        return loads, set()
+    if name != "settings.json" or len(parts) < 2 or not isinstance(data, Mapping):
         return [], set()
     folder = parts[-2].casefold()
     if folder == ".vscode":
         files = [
-            _join(path.parent.parent, member["file"])
+            (_join(path.parent.parent, member["file"]), rel)
             for key, value in data.items()
             if str(key).casefold().endswith("instructions") and isinstance(value, list)
             for member in value
             if isinstance(member, Mapping) and isinstance(member.get("file"), str)
         ]
         return files, set()
-    if folder == ".gemini":
+    if folder in (".gemini", ".qwen"):
         context = data.get("context")
         names: list[Any] = []
         for value in (
@@ -676,8 +958,8 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
         kind = _classify(parts)
         if kind:
             rel = _item_path(root, root.parent)
-            refs, _ = _settings_refs(parts, root, _scan_file(scan, root, rel, kind, scanner))
-            queue = [(f, rel) for f in refs]
+            got = _scan_file(scan, root, rel, kind, scanner)
+            queue, _ = _settings_refs(scan, rel, parts, root, got)
             if root.name.casefold() in _IMPORTING_NAMES:
                 queue.append((root, rel))
             _follow(scan, root.parent, queue, scanner)
@@ -737,8 +1019,8 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
                 files.append(path)
                 if kind:
                     got = _scan_file(scan, path, rel, kind, scanner)
-                    refs, context_names = _settings_refs((*context, *parts), path, got)
-                    loads += [(f, rel) for f in refs]
+                    refs, context_names = _settings_refs(scan, rel, (*context, *parts), path, got)
+                    loads += refs
                     importing |= context_names
                     if kind == "instructions" and ".claude" in {
                         p.casefold() for p in (*context, *parts)

@@ -101,9 +101,10 @@ _LAX_TAG = re.compile(
 _TAG_NAME = re.compile(r"</?([^\t\n\f\r />]+)")
 _TAG_ATTR = re.compile(r"""[\s/]([^\s/>="']+)(?:\s*=\s*([^\s"'=<>`]+|'[^']*'|"[^"]*"))?""")
 # Elements whose content a browser never shows inline (or only on a click: details, dialog).
+# svg too: only its <text> shows, as a drawing, so reading all of it as hidden fails closed.
 _HIDDEN_TAGS = frozenset(
     "template style title script noscript select textarea details dialog datalist rp rt rtc head "
-    "iframe object video audio canvas desc defs symbol metadata".split()
+    "iframe object video audio canvas desc defs symbol metadata noembed noframes svg".split()
 )
 _VOID_TAGS = frozenset(
     "area base br col embed hr img input link meta param source track wbr keygen".split()
@@ -136,28 +137,48 @@ def _hides(tag: str, name: str, mode: int) -> bool:
     return False
 
 
+def _img_alt(tag: str) -> str:
+    """The alt text of an ``<img>`` start tag, else ""."""
+    name = _TAG_NAME.match(tag)[1]  # type: ignore[index]
+    if tag[1] == "/" or name.lower() != "img":
+        return ""
+    for m in _TAG_ATTR.finditer(tag, len(name) + 1):
+        if m[1].lower() == "alt" and m[2]:
+            return m[2][1:-1] if m[2][0] in "'\"" else m[2]
+    return ""
+
+
 def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
     """``text`` as a CommonMark client lays it out inline, escapes and character references
     left for _MD_UNESCAPE: HTML comments, processing instructions, CDATA, declarations and
     tags removed, code spans and autolinks replaced by their text. None spans a match of
     ``breaks`` (where the paragraph ends), and a backslash escape starts none, as in
     CommonMark. ``hide`` (see _hides): the content of an element that may hide it is dropped
-    too, until its end tag (or one of an element around it) closes it. Linear: each closer is
-    searched again only past the last one found, each backtick run is found by bisect, each
-    open element is popped once."""
+    too, until its own end tag closes it. The end tag of an element around it does not: a
+    browser reads it as raw text ("<b><style></b>-</style>"), ignores it, or re-opens the
+    hidden element after it (adoption agency: "<b><div hidden>x</b>-</div>"), so it is ignored
+    (fail closed). Linear: each closer is searched again only past the last one found, each
+    backtick run is found by bisect, each open element is popped once."""
     blanks = [m.start() for m in breaks.finditer(text)]
     runs: dict[int, list[int]] = {}
     for run in re.finditer("`+", text):
         runs.setdefault(len(run[0]), []).append(run.start())
     seen: dict[str, int] = {}  # closer -> first index found at or after its last search
+    # A link's destination and title ("[](</div>)", "[](x</div>)") hold no tag a browser sees.
+    dests = [m.span(2) for m in _MD_LINK.finditer(text) if m[2]] if hide else []
+    dest_starts = [s for s, _ in dests]
 
     def one_paragraph(i: int, j: int) -> bool:
         b = bisect.bisect_left(blanks, i)
         return b == len(blanks) or blanks[b] >= j
 
+    def in_dest(i: int) -> bool:
+        b = bisect.bisect_right(dest_starts, i) - 1
+        return b >= 0 and i < dests[b][1]
+
     out: list[str] = []
     stack: list[str] = []  # open elements' names
-    opened: dict[str, int] = {}  # how many of each name are open
+    opened: dict[str, list[int]] = {}  # each name's open elements, by stack index
     hidden = -1  # stack index of the outermost open element that hides its content
     pos = i = 0
     while m := _MD_INLINE.search(text, i):
@@ -194,8 +215,11 @@ def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
                 or (_LAX_TAG.match(text, i) if hide else None)
             ):
                 if one_paragraph(i, t.end()):
-                    end, keep = t.end(), t[1] if t.re is _MD_AUTOLINK else ""
-                    tag = t[0] if hide and t.re is not _MD_AUTOLINK else None
+                    end = t.end()
+                    # a broken image shows its alt text; read with it (hide 0) and without
+                    keep = t[1] if t.re is _MD_AUTOLINK else "" if hide else _img_alt(t[0])
+                    if hide and t.re is not _MD_AUTOLINK and not in_dest(i):
+                        tag = t[0]
             if end == -1:
                 i += 1
                 continue
@@ -204,15 +228,17 @@ def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
         if tag is not None:
             name = _TAG_NAME.match(tag)[1].lower()  # type: ignore[index]
             if tag[1] == "/":
-                while opened.get(name):  # pop to the nearest open one of that name
-                    opened[top := stack.pop()] -= 1
+                at = opened.get(name, [])
+                # pop to the nearest open one of that name, unless it is around the hidden one
+                while at and at[-1] >= hidden:
+                    opened[top := stack.pop()].pop()
                     if top == name:
                         break
                 if len(stack) <= hidden:
                     hidden = -1
             elif name not in _VOID_TAGS:  # "<span/>" opens one, as in HTML
+                opened.setdefault(name, []).append(len(stack))
                 stack.append(name)
-                opened[name] = opened.get(name, 0) + 1
                 if hidden == -1 and _hides(tag, name, hide):
                     hidden = len(stack) - 1
         pos = i = end
@@ -234,6 +260,7 @@ def _drop_underscores(text: str) -> str:
 
 
 _STRING_LEVELS = 8  # as gateway outbound: JSON in JSON doubles each backslash, so a run of 256
+_MIDDLE_READ_BUDGET = 20_000  # characters of middle decode levels also read rendered
 
 
 def _string_unescape(m: re.Match[str]) -> str:
@@ -244,23 +271,15 @@ def _string_unescape(m: re.Match[str]) -> str:
 
 def _string_levels(text: str) -> list[str]:
     """``text`` with its string escapes decoded once, twice, ... (each level that differs).
-    The first and the deepest are always kept, middle ones while their total stays within half
-    the first, so an escape chain that sheds a few characters a level costs two readings."""
+    Every level is kept: a client that decodes JSON in JSON sees a middle one exactly, and a
+    further decode can break the value there ("123-45-6789\\x41" -> "...6789A")."""
     levels: list[str] = []
     while "\\" in text and len(levels) < _STRING_LEVELS:
         decoded = _REPR_ESCAPE.sub(_string_unescape, text)
         if decoded == text:
             break
         levels.append(text := decoded)
-    budget = sum(map(len, levels[:1])) // 2
-    kept = []
-    for i, level in enumerate(levels):
-        if 0 < i < len(levels) - 1:
-            if len(level) > budget:
-                continue
-            budget -= len(level)
-        kept.append(level)
-    return kept
+    return levels
 
 
 def _readings(text: str) -> list[str]:
@@ -282,6 +301,8 @@ def _readings(text: str) -> list[str]:
                 )
                 bare = re.sub(r"[*~]+", "", _link_texts(shown))
                 decoded += (shown, bare, _drop_underscores(bare))
+                if "![" in shown:  # a loaded image ("![-](data:...)", a pixel) shows no alt
+                    decoded.append(re.sub(r"[*~]+", "", _link_texts(shown, alt=False)))
     return decoded
 
 
@@ -302,11 +323,17 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
 
     Each reading is also made of the text with its JSON (and repr) string escapes decoded,
     level by level up to _STRING_LEVELS (JSON in JSON): a JSON-mode answer's client and a tool
-    reading a JSON body decode "\\u0067hp_" to "ghp_"."""
+    reading a JSON body decode "\\u0067hp_" to "ghp_". Every level is checked as is; each
+    is read rendered too, but past _MIDDLE_READ_BUDGET characters middle levels only as is,
+    so an escape chain that sheds a few characters a level does not cost 8 full readings."""
     found = check(text)
     decoded: list[str] = []
-    for level in [text, *_string_levels(text)]:
-        decoded += [level, *_readings(level)]
+    levels = [text, *_string_levels(text)]
+    budget = max(_MIDDLE_READ_BUDGET, len(levels[1]) // 2 if len(levels) > 1 else 0)
+    for i, level in enumerate(levels):
+        decoded.append(level)
+        if i < 2 or i == len(levels) - 1 or (budget := budget - len(level)) >= 0:
+            decoded += _readings(level)
     for variant in dict.fromkeys(decoded):
         if variant != text:
             found += [v for v in check(variant) if v not in found]
@@ -578,24 +605,32 @@ _MD_DEST_LOOSE = re.compile(
     r"(?:\\[^\x00-\x20\x7f\[\]]|[^)\x00-\x20\x7f\[\]\\])*))"
 )
 # A link shows its text: "[text](destination title)" (group 2), "[text][label]" (group 3),
-# "[text][]" or "[text]" when the label is defined.
+# "[text][]" or "[text]" when the label is defined. An image ("![alt](...)") shows its alt
+# text at most (nothing once loaded, or a pixel), so its "!" goes too.
 _MD_LINK = re.compile(
-    r"\[([^\[\]]*+)\](?:(\(\s*+(?:<[^<>\n]*+>|"
+    r"!?\[([^\[\]]*+)\](?:(\(\s*+(?:<[^<>\n]*+>|"
     + _parens(r"\\[^\x00-\x20\x7f]|[^()\\\x00-\x20\x7f]")
     + r""")(?:\s++(?:"[^"\n]*+"|'[^'\n]*+'|\([^()\n]*+\)))?\s*+\))|\[([^\[\]]*+)\])?"""
 )
 _MD_DEFINED = re.compile(r"^[ \t>]*\[([^\[\]]{1,999})\]:", re.MULTILINE)
 
 
-def _link_texts(text: str) -> str:
-    """Links replaced by their text. Other brackets stay: "[REDACTED:kind]" shows as is."""
+def _link_texts(text: str, alt: bool = True) -> str:
+    """Links replaced by their text, images by their alt text (or by nothing, ``alt=False``:
+    a loaded image shows none). Other brackets stay: "[REDACTED:kind]" shows as is."""
     labels = {" ".join(m[1].split()).casefold() for m in _MD_DEFINED.finditer(text)}
 
     def shown(m: re.Match[str]) -> str:
         label = m[3] or m[1]
-        return m[1] if m[2] or " ".join(label.split()).casefold() in labels else m[0]
+        if not (m[2] or " ".join(label.split()).casefold() in labels):
+            return m[0]
+        return m[1] if alt or m[0][0] != "!" else ""
 
-    return _MD_LINK.sub(shown, text)
+    # An image inside a link ("[![](i)](x)", a badge) shows only once both are read.
+    for _ in range(8):  # shortcut: nesting past 8 levels stays partly unread; loop on if seen
+        if (text := _MD_LINK.sub(shown, prev := text)) == prev:
+            break
+    return text
 
 
 _MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
@@ -1342,6 +1377,10 @@ def _browser_host(raw: str) -> str | None:
             _UTS46_DEVIATIONS.get(ch) or unicodedata.normalize("NFKC", ch).casefold() for ch in host
         )
         host = unicodedata.normalize("NFKC", host).replace("\u3002", ".")
+        # Punycode is quadratic in a label's distinct code points, and its output is never shorter
+        # than its input, so a host past the 253-character DNS limit is refused before encoding.
+        if len(host) > 254:
+            return None
         try:
             host = ".".join(
                 label if label.isascii() else "xn--" + label.encode("punycode").decode()

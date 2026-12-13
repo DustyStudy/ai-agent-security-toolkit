@@ -855,6 +855,9 @@ def build_parser() -> argparse.ArgumentParser:
     hk = sub.add_parser(
         "hook",
         help="Claude Code PreToolUse hook: apply a tool policy and taint tracking (reads stdin).",
+        # -h/--help (or --h) would print usage and exit 0 before any policy runs, which Claude
+        # Code reads as "no decision": an unknown option exits 2 and blocks instead.
+        add_help=False,
     )
     hk.add_argument("--policy", required=True, help="Tool policy (YAML).")
     hk.add_argument(

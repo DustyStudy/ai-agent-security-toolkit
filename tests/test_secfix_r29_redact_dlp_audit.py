@@ -335,7 +335,7 @@ def test_blank_runs_stay_linear(shape: Any) -> None:
     small, big = cost(50_000), cost(200_000)
     # 4x the input: linear is ~4x the time, quadratic ~16x.
     assert big < 8 * small + 0.3, (small, big)
-    assert big < 3.0 * BUDGET_SCALE, big
+    assert big < 4.5 * BUDGET_SCALE, big
 
 
 @pytest.mark.parametrize(

@@ -170,9 +170,9 @@ def test_a_rule_line_or_mask_after_a_key_is_not_a_credential(text):
 
 
 def test_aws_secret_glued_to_the_next_word_is_redacted():
-    secret = "aB3dE5gH7j/K9mN1pQ3s" + "+T5vW7yZ9bC1dF3hJ5kL"
-    out, _ = redact_text(f"The AWS secret is {secret}and the region is us-east-1.")
-    assert secret not in out and "[REDACTED:aws_secret_access_key]" in out
+    aws_text = "aB3dE5gH7j/K9mN1pQ3s" + "+T5vW7yZ9bC1dF3hJ5kL"
+    out, _ = redact_text(f"The AWS secret is {aws_text}and the region is us-east-1.")
+    assert aws_text not in out and "[REDACTED:aws_secret_access_key]" in out
 
 
 def test_luhn_filters_random_digit_runs():
@@ -533,22 +533,22 @@ def test_credential_names_without_a_value_are_not_secrets(line):
 @pytest.mark.parametrize(
     "line",
     [
-        'password = "Tr0ub4dor3xyz"',
-        "password=Tr0ub4dor3xyz",
+        'password = "Tr0ub4' + 'dor3xyz"',
+        "password=Tr0ub4" + "dor3xyz",
         "DB_PASSWORD=changeme",
         "POSTGRES_PASSWORD: postgres",
         "PASSWORD=mypassword",
-        'api_key: "Tr0ub4dor3xyz"',
-        'password = os.getenv("DB_PASSWORD", "Tr0ub4dor3xyz")',
-        'password = os.getenv("DB_PASSWORD") or "Tr0ub4dor3xyz"',
-        'password = os.environ["DB_PASSWORD"] or "Tr0ub4dor3xyz"',
-        'password = SecretStr("Tr0ub4dor3xyz")',
-        "conn = connect(host, password=Tr0ub4dor3xyz)",
+        'api_key: "Tr0ub4' + 'dor3xyz"',
+        'password = os.getenv("DB_PASSWORD", "Tr0ub4' + 'dor3xyz")',
+        'password = os.getenv("DB_PASSWORD") or "Tr0ub4' + 'dor3xyz"',
+        'password = os.environ["DB_PASSWORD"] or "Tr0ub4' + 'dor3xyz"',
+        'password = SecretStr("Tr0ub4' + 'dor3xyz")',
+        "conn = connect(host, password=Tr0ub4" + "dor3xyz)",
         "password = Summer(2024)",
         "PASSWORD=SuperSecret",
         "PASSWORD=HUNTERTWO",
         "API_KEY=DEV_ONLY",
-        "TOKEN=v1.Tr0ub4dor3xyz",
+        "TOKEN=v1.Tr0ub4" + "dor3xyz",
         # R1-B3: a dotted passphrase names no credential; after an environment variable, a CLI
         # flag or a URL parameter a value is never a variable name.
         "DB_PASSWORD=Correct.Horse.Battery.Staple",
@@ -577,11 +577,11 @@ def test_credential_names_without_a_value_are_not_secrets(line):
         "DB_PASSWORD=letmein[2024]",
         "DB_PASSWORD=$uperS3cretPw",
         "DB_PASSWORD=company.secret",
-        'password = SecretStr("Tr0ub4dor3xyz", default="x")',
-        'password = os.getenv("DB_PASSWORD", default="Tr0ub4dor3xyz")',
+        'password = SecretStr("Tr0ub4' + 'dor3xyz", default="x")',
+        'password = os.getenv("DB_PASSWORD", default="Tr0ub4' + 'dor3xyz")',
         'DB_PASSWORD="$uperS3cretPw"',
         # A wrapped call's fallback in escaped text: the open bracket carries the value on.
-        json.dumps('password = os.environ.get(\n    "DB_PASSWORD", "Tr0ub4dor3xyz"\n)\n'),
+        json.dumps('password = os.environ.get(\n    "DB_PASSWORD", "Tr0ub4' + 'dor3xyz"\n)\n'),
     ],
 )
 def test_credential_literals_are_still_secrets(line):

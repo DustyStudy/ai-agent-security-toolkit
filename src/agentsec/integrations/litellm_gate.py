@@ -178,7 +178,7 @@ def install() -> None:
             setattr(module, name, _sends_nothing(getattr(module, name), local))
     for counter in _COUNTERS:
         if not getattr(counter.handle_count_tokens_request, _MARK, False):
-            counter.handle_count_tokens_request = _count_checked(  # type: ignore[method-assign]
+            counter.handle_count_tokens_request = _count_checked(  # type: ignore[method-assign,unused-ignore]
                 counter.handle_count_tokens_request
             )
     runtime = BedrockCountTokensHandler.transform_bedrock_response_to_anthropic

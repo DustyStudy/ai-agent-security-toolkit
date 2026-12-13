@@ -369,15 +369,22 @@ _NAME_LITERAL = re.compile(
     r"\s*|.|(?i:(?:x-)?(?:[a-z0-9]+[-_])*(?:password|passwd|token|secret|api[-_]?key"
     r"|authorization|bearer|basic))"
 )
+# The second argument of an environment lookup is its fallback: getenv("X", "lit"). Not a secret
+# store's or env()'s: get_secret("prod/db", "password") names a field, django-environ's a cast.
+_ENV_FALLBACK = re.compile(r"(?i:\w*getenv|environ\.get)[ \t]*\([^(),]*,\s*\Z")
 
 
 def _not_a_value(lit: re.Match[str]) -> str:
     name = lit.group(1) or ""
-    if _NAME_LITERAL.fullmatch(lit.group(2)[1:-1]) or (
-        name and not re.search(r"(?i)default|fallback|value", name)
-    ):
+    body = lit.group(2)[1:-1]
+    fallback = re.search(r"(?i)default|fallback|value", name)
+    if name and not fallback:
         return name
-    return lit.group()
+    # A fallback is the value however it looks: getenv("X", "dev-token"). Elsewhere a name in a
+    # later slot is a key: config.get("db", "password"), getattr(settings, "DB_PASSWORD").
+    if fallback or _ENV_FALLBACK.search(lit.string, 0, lit.start()):
+        return name if re.fullmatch(r"\s*|.", body) else lit.group()
+    return name if _NAME_LITERAL.fullmatch(body) else lit.group()
 
 
 # A variable the shell, a .env loader, CI or Terraform fills in: $GITHUB_TOKEN, ${DB_PASSWORD},

@@ -1018,8 +1018,11 @@ class ExfilLinkValidator:
             return True, None
 
     def _link_action(self, url: str) -> Action:
+        # The decoded reading too: pa%73sword=hunter2 is password=hunter2 to the server.
         if self.links_action == Action.WARN and (
-            SecretLeakValidator().check(url) or _LINK_DATA.search(unquote(url))
+            SecretLeakValidator().check(url)
+            or SecretLeakValidator().check(unquote(url))
+            or _LINK_DATA.search(unquote(url))
         ):
             return self.action
         return self.links_action

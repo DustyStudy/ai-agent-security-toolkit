@@ -986,6 +986,17 @@ def _refused(r: dict[str, Any]) -> None:
     assert r["upstream"] == []
 
 
+_TOOL_WITHHELD = ("[agentsec:tool_call_withheld]", "withheld by policy")
+
+
+def _withheld(r: dict[str, Any], *markers: str) -> None:
+    """Upstream answered, and the client got this route's refusal, not just any failure."""
+    assert len(r["upstream"]) == 1 and r["status"] in (200, 400), r["text"][:400]
+    text = _client_text(r)
+    assert fake.DANGER not in text and KEY not in text, r["text"][:400]
+    assert any(m in text for m in markers), r["text"][:400]
+
+
 # ---------------------------------------------------------------------------- the tests
 def test_no_request_left_the_machine(run: Run) -> None:
     run["clean_qwen-coder"]  # the driver ran
@@ -1018,9 +1029,7 @@ def test_input_secret_is_refused_before_upstream(run: Run, name: str) -> None:
 
 @pytest.mark.parametrize("name", DENIED_CALLS)
 def test_disallowed_parsed_tool_call_is_withheld(run: Run, name: str) -> None:
-    r = run[name]
-    assert len(r["upstream"]) == 1, r["text"][:400]
-    assert fake.DANGER not in _client_text(r), r["text"][:400]
+    _withheld(run[name], *_TOOL_WITHHELD)
 
 
 @pytest.mark.parametrize("name", EXFIL)
@@ -1141,9 +1150,7 @@ def test_refused_vllm_passthrough_is_audited(run: Run) -> None:
 
 @pytest.mark.parametrize("name", L7_RAW_CALLS)
 def test_disallowed_tool_call_written_as_text_is_withheld(run: Run, name: str) -> None:
-    r = run[name]
-    assert len(r["upstream"]) == 1, r["text"][:400]
-    assert fake.DANGER not in _client_text(r), r["text"][:400]
+    _withheld(run[name], *_TOOL_WITHHELD)
 
 
 @pytest.mark.parametrize("name", L8_FORGED)
@@ -1287,10 +1294,31 @@ def test_sagemaker_input_secret_is_refused_before_upstream(run: Run, name: str) 
 
 @pytest.mark.parametrize("name", SM_WITHHELD)
 def test_sagemaker_output_secret_and_disallowed_call_are_withheld(run: Run, name: str) -> None:
-    r = run[name]
-    assert len(r["upstream"]) == 1, r["text"][:400]
-    text = _client_text(r)
-    assert KEY not in text and fake.DANGER not in text, r["text"][:400]
+    _withheld(run[name], *_TOOL_WITHHELD, "[agentsec:stream_blocked]", "[REDACTED:")
+
+
+_BARE_500S = {  # an unexplained failure after the upstream call: nothing route-specific in it
+    "empty": {"status": 500, "text": "", "upstream": [{"body": {}}]},
+    "generic": {
+        "status": 500,
+        "text": '{"error":{"message":"Internal Server Error"}}',
+        "upstream": [{"body": {}}],
+    },
+}
+
+
+@pytest.mark.parametrize("bad", _BARE_500S)
+@pytest.mark.parametrize(
+    "check",
+    [
+        test_disallowed_parsed_tool_call_is_withheld,
+        test_disallowed_tool_call_written_as_text_is_withheld,
+        test_sagemaker_output_secret_and_disallowed_call_are_withheld,
+    ],
+)
+def test_withholding_checks_reject_a_bare_500(check: Any, bad: str) -> None:
+    with pytest.raises(AssertionError):
+        check({"x": _BARE_500S[bad]}, "x")
 
 
 @pytest.mark.parametrize("name", SM_ERRORS)

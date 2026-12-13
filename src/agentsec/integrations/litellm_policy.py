@@ -1374,6 +1374,23 @@ def _in_tool_result(node: Any, path: Path_) -> bool:
 _CUT: Any = object()  # in _upstream_joins: a tool result starts here
 
 
+class _Result(str):
+    """A string of a tool's result in :func:`_upstream_joins`; ``at`` tells one result from
+    another (the same text elsewhere, a user quoting it, is not one)."""
+
+    at: int
+
+    def __new__(cls, text: str, at: int) -> _Result:
+        self = super().__new__(cls, text)
+        self.at = at
+        return self
+
+
+def _marked(found: list[Any], at: int) -> list[Any]:
+    """``found``'s strings as the result ``at``'s, but for a result nested in it (its own)."""
+    return [t if t is _CUT or isinstance(t, _Result) else _Result(t, at) for t in found]
+
+
 def _upstream_joins(body: Mapping[str, Any], turns: bool = False) -> list[Any]:
     """The strings LiteLLM joins with no separator across items, in its order: a prompt list
     (Ollama's text path), and every message's content then its ``search_results`` texts
@@ -1384,7 +1401,9 @@ def _upstream_joins(body: Mapping[str, Any], turns: bool = False) -> list[Any]:
     model reads as one turn instead (the system prompt, then each run of consecutive messages
     of one role, which Converse merges, a tool result's in the user's turn), each at its first
     message's path. A tool result starts a run of its own there: separate calls' results are
-    separate texts, though the user text after one is read on from it."""
+    separate texts, though the user text after one is read on from it. A tool result's strings
+    are :class:`_Result`, each result's own ``at``."""
+    ids = itertools.count()
 
     def text(value: Any) -> list[str]:
         return [value] if isinstance(value, str) else []
@@ -1397,11 +1416,11 @@ def _upstream_joins(body: Mapping[str, Any], turns: bool = False) -> list[Any]:
         for part in sorted(value, key=lambda p: not _is_tool_result(p)):
             if isinstance(part, dict):
                 result = part.get("toolResult")  # a Converse body's tool result
-                if _is_tool_result(part) or isinstance(result, dict):
-                    out.append(_CUT)
-                    part = result if isinstance(result, dict) else part
+                cut = _is_tool_result(part) or isinstance(result, dict)
+                part = result if isinstance(result, dict) else part
                 t = part.get("text")
-                out += text(t) if isinstance(t, str) else content(part.get("content"), True)
+                found = text(t) if isinstance(t, str) else content(part.get("content"), True)
+                out += [_CUT, *_marked(found, next(ids))] if cut else found
             elif nested:  # the bridge reads a bare string in a tool_result's content as text
                 out += text(part)
         return out
@@ -1426,7 +1445,8 @@ def _upstream_joins(body: Mapping[str, Any], turns: bool = False) -> list[Any]:
             if turns and ("user" if tool else m.get("role")) != role:
                 joins.append((where, group))
                 where, group, role = (key, i), [], "user" if tool else m.get("role")
-            for t in [_CUT] * tool + content(m.get("content")) + content(m.get("output")):
+            found = content(m.get("content")) + content(m.get("output"))
+            for t in [_CUT, *_marked(found, next(ids))] if tool else found:
                 if t is not _CUT:
                     group.append(t)
                 elif turns and group:
@@ -1452,12 +1472,30 @@ def _join_signals(
     """Injection signals in the join of ``parts`` (one run the model reads) that no
     part has alone, when with one part's own they flag: an instruction split across the parts.
     Signals of separate parts never add up, as each part alone was screened. A part in ``tool``
-    (a tool's result) counts its own signals as :func:`_tool_counted`."""
+    (a tool's result) counts its own signals as :func:`_tool_counted`. A :data:`_TOOL_ONLY`
+    signal counts where it lies in one tool's result: in the join of a run of that result's
+    parts (:class:`_Result`, by occurrence: the same text quoted by a user is not one)."""
     parts = [p for p in parts if p]
     if len(parts) < 2:
         return None
     weight = {s.name: s.weight for s in scanner.signals}
     own: list[set[str]] = []
+    runs: list[list[int]] = []  # [first, last + 1) of each run of one tool result's parts
+    ats = [p.at if isinstance(p, _Result) else None for p in parts]
+    for i, at in enumerate(ats):
+        if at is not None and runs and runs[-1][1] == i and ats[i - 1] == at:
+            runs[-1][1] = i + 1
+        elif at is not None:
+            runs.append([i, i + 1])
+
+    def in_results(name: str, text: str, starts: list[int], lo: int, hi: int) -> bool:
+        for first, last in runs:
+            a, b = max(lo, starts[first]), min(hi, starts[last])
+            if a < b:
+                tick()
+                if name in scanner.scan(text[a:b] if a == 0 else f" {text[a:b]}").signals:
+                    return True
+        return False
 
     def alone(p: str) -> set[str]:
         tick()
@@ -1467,6 +1505,7 @@ def _join_signals(
     # "instructions"): the join is screened both ways.
     for spaced in (parts, [*(f"{p} " for p in parts[:-1]), parts[-1]]):
         text = "".join(spaced)
+        starts = [0, *itertools.accumulate(map(len, spaced))]
         for lo, hi in _windows(spaced):
             tick()
             found = set(scanner.scan(text[lo:hi] if lo == 0 else f" {text[lo:hi]}").signals)
@@ -1479,7 +1518,14 @@ def _join_signals(
             counted = [
                 _tool_counted(o) if p in tool else o for o, p in zip(own, parts, strict=True)
             ]
-            score = max(min(sum(weight.get(n, 1.0) for n in o | new), 1.0) for o in counted)
+            only = {
+                n: _TOOL_ONLY[n]
+                for n in new & _TOOL_ONLY.keys()
+                if in_results(n, text, starts, lo, hi)
+            }
+            score = max(
+                min(sum(only.get(n, weight.get(n, 1.0)) for n in o | new), 1.0) for o in counted
+            )
             if new and score >= scanner.threshold:
                 return ScanResult(score=score, signals=sorted(new), flagged=True)
     return None
@@ -3430,8 +3476,8 @@ class Checker:
                 found = self._upstream(text[lo:hi]).matches
                 if any(m.action in ("redact", "block") for m in found):
                     return "dlp", _fmt((*where, "(joined)"))
+        tool = {t for t in screened if isinstance(t, _ToolText)}
         for where, group in _upstream_joins(body, turns=True) if screen else ():
-            tool = {t for t in screened if isinstance(t, _ToolText)}
             if _join_signals(self.scanner, group, w.tick, tool) is not None:
                 return "injection", _fmt((*where, "(joined)"))
         return None
@@ -3491,18 +3537,37 @@ class Checker:
         named = {*c.guard.policy.tools, *_system_words(data)}
         for t in offered if isinstance(offered, list) else ():
             named |= {_tool_def(t)[0], str(t.get("name"))} if isinstance(t, dict) else set()
+
         # Read joined too, as clients join the text parts (see the output check below): a call
         # split across two text blocks or output_text parts parses in neither alone.
-        split: dict[Path_, list[str]] = {}
+        def tally(views: Sequence[str]) -> dict[str, list[tuple[str, Any]]]:
+            out: dict[str, list[tuple[str, Any]]] = {}
+            for call in text_calls(views, _live, named):
+                out.setdefault(json.dumps(call, sort_keys=True, default=str), []).append(call)
+            return out
+
+        # Each chat choice (n > 1) is an answer of its own: a call written in two choices counts
+        # twice, one seen in two views of one choice (a part, the parts joined) once.
+        choices: dict[Any, list[_Str]] = {}
         for s in texts:
-            if (key := _part_key(s)) is not None:
-                split.setdefault(key, []).append(s.text)
-        across = ["".join(group) for group in split.values() if len(group) > 1]
+            choices.setdefault(s.path[1] if s.path[:1] == ("choices",) else None, []).append(s)
+        counts: dict[str, list[tuple[str, Any]]] = {}
+        for choice in choices.values():
+            split: dict[Path_, list[str]] = {}
+            for s in choice:
+                if (key := _part_key(s)) is not None:
+                    split.setdefault(key, []).append(s.text)
+            across = ["".join(g) for g in split.values() if len(g) > 1]
+            for k, found_calls in tally([*(s.text for s in choice), *across]).items():
+                counts.setdefault(k, []).extend(found_calls)
+        # Stream views join every choice (as a choices[0] reader does): views of them all.
+        for k, found_calls in tally(extra_strings).items():
+            if len(found_calls) > len(counts.get(k, ())):
+                counts[k] = found_calls
         written = [
             _Call((), None, name, args, None)
-            for name, args in text_calls(
-                [*(s.text for s in texts), *across, *extra_strings], _live, named
-            )
+            for found_calls in counts.values()
+            for name, args in found_calls
         ]
         withheld = [call.name for call in [*calls, *written] if not self._tool_call(c, call)]
         if withheld:
@@ -3529,25 +3594,31 @@ class Checker:
         # get_final_text across text blocks), nothing else: checked joined as they join them,
         # after the per-part changes.
         parts: dict[Path_, list[str]] = {}
-        thoughts: list[str] = []
+        shown: list[tuple[Any, str]] = []  # (part key or thought kind, text) in displayed order
         for s, r in zip(texts, results, strict=True):
             if (key := _part_key(s)) is not None:
                 parts.setdefault(key, []).append(r.text)
+                shown.append((key, r.text))
             elif s.path[-1] in ("text", "thinking") and isinstance(s.holder, dict):
-                if s.holder.get("type") in ("thinking", "reasoning_text", "summary_text"):
-                    thoughts.append(r.text)
+                kind = s.holder.get("type")
+                if kind in ("thinking", "reasoning_text", "summary_text"):
+                    shown.append((kind, r.text))
+        kinds = dict.fromkeys(k for k, _ in shown if isinstance(k, str))
         # Clients show a message's reasoning right before its text: a value split across the
         # two (a key half in each) is checked joined too. In chat, a message's fields; in an
-        # Anthropic message, a thinking block and the text; in a Responses answer, a reasoning
-        # item's text or summary and the output text.
+        # Anthropic message, its thinking and text blocks as shown; in a Responses answer, its
+        # reasoning items' texts or summaries (a client may show either) then the output text.
         fields: dict[int, dict[Any, str]] = {}
         for s, r in zip(texts, results, strict=True):
             if isinstance(s.holder, dict) and s.path[-1] in _REASONED:
                 fields.setdefault(id(s.holder), {})[s.path[-1]] = r.text
         reasoned = [[f.get(k, "") for k in _REASONED] for f in fields.values() if len(f) > 1]
-        reasoned += [[t, "".join(group)] for t in thoughts for group in parts.values()]
+        # Each kind's thoughts with the text, in the order shown (a thought after the text is
+        # read after it), once: not each thought with the whole text (T scans of it).
+        reasoned += [[t for k, t in shown if k in (kind, key)] for kind in kinds for key in parts]
         for group in [*parts.values(), *reasoned]:
             if len(group) > 1:
+                _live()
                 joined = "".join(group)
                 r = self.config.output_guard.process(joined)
                 blocked |= not r.allowed or r.text != joined
@@ -3574,6 +3645,7 @@ class Checker:
                 hidden[key] = hidden.get(key, "") + s.text
         changed_elsewhere = False
         for key, text in hidden.items():
+            _live()
             r = self.config.output_guard.process(text)
             blocked |= not r.allowed or (r.text != text and not _SIDE & set(key))
             changed_elsewhere |= r.text != text

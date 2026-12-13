@@ -18,7 +18,7 @@ import re
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from agentsec.middleware.validators import _outside_fences
+from agentsec.middleware.validators import _outside_fences, _unique_keys
 
 _FW, _SP = "｜", "▁"  # DeepSeek's full-width bar and its space mark
 _NAME = r"[\w.-]{1,128}"
@@ -67,7 +67,8 @@ _HARMONY_END = ("<|call|>", "<|end|>", "<|start|>", "<|return|>")
 _SPACE = re.compile(r"\s*")
 _LLAMA_END = re.compile(r"<\|eo[mt]_id\|>|\n")
 _LLAMA4 = re.compile(r"<\|python_(?:start|end)\|>|<\|eot(?:_id)?\|>|<\|eom(?:_id)?\|>")
-_DECODER = json.JSONDecoder()
+_DECODER = json.JSONDecoder(object_pairs_hook=_unique_keys)  # a repeated key raises
+_LAST_WINS = json.JSONDecoder()
 _FENCE_LINE = re.compile(r"^[ \t]*(?:`{3,}|~{3,}).*$", re.M)
 # A code span on one line. Bounded, so an unclosed one reads no further than that.
 _SPAN = re.compile(r"(?<!`)(`{1,2})(?!`)[^\n]{1,1024}?(?<!`)\1(?!`)")
@@ -79,18 +80,26 @@ def text_calls(
     tick: Callable[[], None] = lambda: None,
     known: Iterable[str] | None = None,
 ) -> list[tuple[str, Any]]:
-    """Every tool call written in ``texts`` as ``(name, arguments)``; each distinct call once.
-    Arguments are a dict, or the JSON text a client would parse (XML formats keep duplicate keys,
-    so the plugin's duplicate-key check still refuses them). ``tick`` runs before each opener is
-    parsed (the plugin's check timeout stops the parse there). With ``known``, a call in a
-    fenced code block or a code span of a text with more than code counts only if it names one
-    of them."""
+    """Every tool call written in ``texts`` as ``(name, arguments)``. ``texts`` may be views of
+    one answer (a part, the parts joined, a stream view): a call is returned as many times as the
+    view holding it most often does, so one call seen in two views counts once and a call written
+    twice counts twice. Arguments are a dict, or the JSON text a client would parse (a repeated
+    key stays in it, at any depth, so the plugin's duplicate-key check still refuses it).
+    ``tick`` runs before each opener is parsed (the plugin's check timeout stops the parse
+    there). With ``known``, a call in a fenced code block or a code span of a text with more
+    than code counts only if it names one of them."""
     names = None if known is None else frozenset(known)
-    out: dict[tuple[str, str], tuple[str, Any]] = {}
+    out: dict[tuple[str, str], list[tuple[str, Any]]] = {}
     for text in dict.fromkeys(texts):
+        seen: dict[tuple[str, str], list[tuple[str, Any]]] = {}
         for name, args in _calls(text, tick, names):
-            out.setdefault((name, json.dumps(args, sort_keys=True, default=str)), (name, args))
-    return list(out.values())
+            args = args.raw if isinstance(args, _Dup) else args
+            key = (name, json.dumps(args, sort_keys=True, default=str))
+            seen.setdefault(key, []).append((name, args))
+        for key, calls in seen.items():
+            if len(calls) > len(out.get(key, ())):
+                out[key] = calls
+    return [call for calls in out.values() for call in calls]
 
 
 def _calls(
@@ -116,7 +125,8 @@ def _calls(
             return [*found, ("?tool_markup", {})]
         calls = _at(text, m.group(), m.end())
         if known is not None and prose and code[m.start()] != text[m.start()]:
-            calls = [c for c in calls if c[0] in known]  # an example in a code block
+            # An example in a code block, unless it carries a repeated key (refused anywhere).
+            calls = [c for c in calls if c[0] in known or isinstance(c[1], _Dup)]
         found += calls
     return found
 
@@ -224,18 +234,45 @@ def _tagged(body: str, opener: re.Pattern[str], *closers: re.Pattern[str] | str)
     return out
 
 
+class _Dup(dict[str, Any]):
+    """A JSON object with a repeated key somewhere in it, as the last value wins; ``raw`` is the
+    text a client parses (one that keeps the first value acts on what the guard never saw)."""
+
+    def __init__(self, value: dict[str, Any], raw: str) -> None:
+        super().__init__(value)
+        self.raw = raw
+
+
 def _json(text: str, i: int) -> tuple[Any, int]:
-    """The JSON value at ``i`` (after whitespace) and its end, or ``(None, i)``."""
+    """The JSON value at ``i`` (after whitespace) and its end, or ``(None, i)``. A value with a
+    repeated key comes back as :class:`_Dup` (each object of a list), which a call keeps."""
+    j = _ws(text, i)
     try:
-        return _DECODER.raw_decode(text, _ws(text, i))
+        return _DECODER.raw_decode(text, j)
+    except json.JSONDecodeError:
+        return None, i
+    except ValueError:  # a repeated key (_unique_keys)
+        pass
+    except RecursionError:
+        return None, i
+    try:
+        value, end = _LAST_WINS.raw_decode(text, j)
     except (ValueError, RecursionError):
         return None, i
+    raw = text[j:end]  # one copy, shared by each object of a list
+    items = value if isinstance(value, list) else [value]
+    dups = [_Dup(v, raw) if isinstance(v, dict) else v for v in items]
+    return (dups if isinstance(value, list) else dups[0]), end
 
 
 def _loose(value: str) -> Any:
     try:
-        return json.loads(value)
-    except (ValueError, RecursionError):
+        return _DECODER.decode(value)
+    except json.JSONDecodeError:
+        return value
+    except ValueError:  # a repeated key: kept as JSON text in the call (see _pairs)
+        return _Dup({}, value)
+    except RecursionError:
         return value
 
 
@@ -245,18 +282,29 @@ def _json_calls(text: str, i: int, bare: bool = False) -> list[tuple[str, Any]]:
     out: list[tuple[str, Any]] = []
     while True:
         value, end = _json(text, i)
+        raw_sent = False
         items = value if isinstance(value, list) else [value]
         for v in items:
-            if not isinstance(v, dict) or not isinstance(v.get("name"), str):
+            # A repeated key (even "name" itself) is refused whatever the last value is: a
+            # client keeping the first value may read a call there.
+            dup = isinstance(v, _Dup)
+            if not isinstance(v, dict) or not (
+                dup and "name" in v or isinstance(v.get("name"), str)
+            ):
                 return out
             args = v.get("arguments", v.get("parameters", {}))
             if bare and not (
                 {"parameters", "arguments"} & v.keys()
                 and v.keys() <= _BARE_KEYS
-                and isinstance(args, dict)  # Llama 3's are an object: {"arguments": ["-x"]} is data
+                # Llama 3's are an object: {"arguments": ["-x"]} is data
+                and (dup or isinstance(args, dict))
             ):
                 return out  # a JSON answer (or a tool definition), not a call
-            out.append((v["name"], args))
+            name = v["name"] if isinstance(v["name"], str) else "?tool_markup"
+            # One call carries the raw text of a list (refused for its repeated key): each
+            # carrying it would cost the guard calls x list length.
+            out.append((name, v if dup and not raw_sent else args))
+            raw_sent = raw_sent or dup
         if not bare:
             return out
         i = _ws(text, end)
@@ -304,5 +352,8 @@ def _jsonable(value: Any) -> Any:
 
 def _pairs(pairs: Iterable[tuple[str, Any]]) -> str:
     # JSON text, not a dict: a repeated key stays visible to the duplicate-key refusal.
-    items = [f"{json.dumps(k)}: {json.dumps(v, default=str)}" for k, v in pairs]
+    items = [
+        f"{json.dumps(k)}: {v.raw if isinstance(v, _Dup) else json.dumps(v, default=str)}"
+        for k, v in pairs
+    ]
     return "{" + ", ".join(items) + "}"

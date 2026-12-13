@@ -712,6 +712,8 @@ The plugin does not write checkpoints. To detect truncation, make your own: at r
 
 The chain verifies across a proxy restart.
 
+On AWS, [`examples/litellm/aws`](../examples/litellm/aws/README.md) ships these files to CloudWatch Logs and S3 (Object Lock) and writes the checkpoints for you. For a POC rollout, see [the version-pin plan](litellm-poc/VERSION_PINS.md) and [the monitor-then-enforce runbook](litellm-poc/ROLLOUT_RUNBOOK.md).
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

@@ -295,12 +295,31 @@ class _Dup(dict[str, Any]):
         self.raw = raw
 
 
+# Nesting past this is read as too deep on every platform: CPython's C JSON decoder reads far
+# deeper on Linux than on Windows, and later recursive walks (audit) would fail on it.
+_MAX_DEPTH = 256
+
+
+def _too_deep(value: Any) -> bool:
+    stack = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > _MAX_DEPTH:
+            return True
+        if isinstance(node, dict):
+            stack += [(v, depth + 1) for v in node.values()]
+        elif isinstance(node, list):
+            stack += [(v, depth + 1) for v in node]
+    return False
+
+
 def _json(text: str, i: int) -> tuple[Any, int]:
     """The JSON value at ``i`` (after whitespace) and its end, or ``(None, i)``. A value with a
     repeated key comes back as :class:`_Dup` (each object of a list), which a call keeps."""
     j = _ws(text, i)
     try:
-        return _DECODER.raw_decode(text, j)
+        value, end = _DECODER.raw_decode(text, j)
+        return (_DEEP, i) if _too_deep(value) else (value, end)
     except json.JSONDecodeError as e:
         # Cut off by the end of the text (one view of a split answer): no client runs it.
         cut = e.msg.startswith("Unterminated string") or e.pos >= len(text.rstrip())
@@ -315,6 +334,8 @@ def _json(text: str, i: int) -> tuple[Any, int]:
         return _DEEP, i
     except ValueError:
         return None, i
+    if _too_deep(value):
+        return _DEEP, i
     raw = text[j:end]  # one copy, shared by each object of a list
     items = value if isinstance(value, list) else [value]
     dups = [_Dup(v, raw) if isinstance(v, dict) else v for v in items]
@@ -323,7 +344,8 @@ def _json(text: str, i: int) -> tuple[Any, int]:
 
 def _loose(value: str) -> Any:
     try:
-        return _DECODER.decode(value)
+        out = _DECODER.decode(value)
+        return value if _too_deep(out) else out
     except json.JSONDecodeError:
         return value
     except ValueError:  # a repeated key: kept as JSON text in the call (see _pairs)

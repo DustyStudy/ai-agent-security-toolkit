@@ -179,3 +179,34 @@ def test_call_split_across_views_before_its_name_counts_once():
     assert text_calls([call[:20], call[20:], call]) == [("search", {"q": "vpn"})]
     named = '<function=search>{"q": "vpn"}</function>'
     assert text_calls([named[:24], named[24:], named]) == [("search", {"q": "vpn"})]
+
+
+# Linux CPython 3.12+ decodes 5000-deep JSON that Windows cannot: depth past 256 is read as
+# too deep everywhere, so these hold on every platform (and the audit never walks it).
+MID_DEEP = "[" * 300 + "]" * 300
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<tool_call>{"name": "shell", "arguments": {"x": ' + MID_DEEP + "}}</tool_call>",
+        '{"name": "shell", "parameters": {"x": ' + MID_DEEP + "}}",
+        '{"a": ' + MID_DEEP + "}",
+    ],
+)
+def test_json_deeper_than_the_cap_is_read_as_too_deep(setup, text):  # noqa: F811
+    assert text_calls([text])
+    _withheld(setup(), text)
+
+
+def test_audit_logs_a_too_deep_value_as_a_placeholder():
+    from agentsec.middleware.audit import AuditLogger, MemorySink
+
+    deep: list = []
+    node = deep
+    for _ in range(100_000):
+        node.append([])
+        node = node[0]
+    record = AuditLogger(MemorySink()).log("tool_request", arguments={"x": deep}, tool="t")
+    assert record["data"]["arguments"] == "[REDACTED:too_deep]"
+    assert record["data"]["tool"] == "t"

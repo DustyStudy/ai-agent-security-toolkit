@@ -484,8 +484,7 @@ class AuditLogger:
                 "actor": self._clean_key(self.actor),
                 "event": self._clean_key(event),
                 "data": _unique_keys(
-                    (self._clean_data_key(k), self._clean_item(k, v, keep=k in self._keep_fields))
-                    for k, v in data.items()
+                    (self._clean_data_key(k), self._clean_field(k, v)) for k, v in data.items()
                 ),
                 "prev_hash": head.prev_hash,
             }
@@ -494,6 +493,12 @@ class AuditLogger:
             head.seq += 1
             head.prev_hash = record["hash"]
             return record
+
+    def _clean_field(self, key: str, value: Any) -> Any:
+        try:
+            return self._clean_item(key, value, keep=key in self._keep_fields)
+        except RecursionError:  # nesting too deep to walk: never logged raw, never lost silently
+            return "[REDACTED:too_deep]"
 
     def bind(
         self,

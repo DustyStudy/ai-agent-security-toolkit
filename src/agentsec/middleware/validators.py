@@ -77,13 +77,106 @@ def _unescape(text: str) -> str:
     return html.unescape(_NUM_REF.sub(_num_ref, text) if "&#" in text else text)
 
 
+_MD_INLINE = re.compile(r"\\|`+|<")
+# Raw HTML a client shows as nothing, opener and closer: comment ("<!-->" included),
+# processing instruction, CDATA, declaration (an ASCII letter after "<!").
+_MD_HIDDEN = (("<!--", "-->", 2), ("<?", "?>", 2), ("<![CDATA[", "]]>", 9), ("<!", ">", 2))
+# A tag as CommonMark reads one (a quoted attribute value may hold ">"; a stray character
+# makes it text, shown) and an autolink (shown as its text).
+_MD_TAG = re.compile(
+    r"""<[A-Za-z][A-Za-z0-9-]*+(?:\s++[A-Za-z_:][A-Za-z0-9_.:-]*+"""
+    r"""(?:\s*+=\s*+(?:[^\s"'=<>`]++|'[^']*+'|"[^"]*+"))?+)*+\s*+/?>"""
+    r"|</[A-Za-z][A-Za-z0-9-]*+\s*+>"
+)
+_MD_AUTOLINK = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*+|[^\s<>@]++@[^\s<>@]++)>")
+
+
+def _rendered(text: str, breaks: re.Pattern[str]) -> str:
+    """``text`` as a CommonMark client lays it out inline, escapes and character references
+    left for _MD_UNESCAPE: HTML comments, processing instructions, CDATA, declarations and
+    tags removed, code spans and autolinks replaced by their text. None spans a match of
+    ``breaks`` (where the paragraph ends), and a backslash escape starts none, as in
+    CommonMark. Linear: each closer is searched again only past the last one found, each
+    backtick run is found by bisect."""
+    blanks = [m.start() for m in breaks.finditer(text)]
+    runs: dict[int, list[int]] = {}
+    for run in re.finditer("`+", text):
+        runs.setdefault(len(run[0]), []).append(run.start())
+    seen: dict[str, int] = {}  # closer -> first index found at or after its last search
+
+    def one_paragraph(i: int, j: int) -> bool:
+        b = bisect.bisect_left(blanks, i)
+        return b == len(blanks) or blanks[b] >= j
+
+    out: list[str] = []
+    pos = i = 0
+    while m := _MD_INLINE.search(text, i):
+        i, end, keep = m.start(), -1, ""
+        if text[i] == "\\":
+            i += 2  # an escaped "`" or "<" is text
+            continue
+        if text[i] == "`":
+            k = len(m[0])
+            starts = runs.get(k, [])
+            b = bisect.bisect_right(starts, i)
+            if b < len(starts) and one_paragraph(i, starts[b]):
+                code = re.sub(r"\r\n|\r|\n", " ", text[i + k : starts[b]])
+                keep = code[1:-1] if code[:1] == code[-1:] == " " and code.strip(" ") else code
+                end = starts[b] + k
+            else:
+                i += k
+                continue
+        else:
+            for opener, closer, skip in _MD_HIDDEN:
+                if not text.startswith(opener, i) or (
+                    opener == "<!" and not ("A" <= text[i + 2 : i + 3].upper() <= "Z")
+                ):
+                    continue
+                j = seen.get(closer, -2)
+                if j != -1 and j < i + skip:
+                    j = seen[closer] = text.find(closer, i + skip)
+                if j != -1 and one_paragraph(i, j):
+                    end = j + len(closer)
+                break
+            if end == -1 and (t := _MD_TAG.match(text, i) or _MD_AUTOLINK.match(text, i)):
+                if one_paragraph(i, t.end()):
+                    end, keep = t.end(), t[1] if t.re is _MD_AUTOLINK else ""
+            if end == -1:
+                i += 1
+                continue
+        out += (text[pos:i], keep)
+        pos = i = end
+    return "".join(out) + text[pos:]
+
+
+def _drop_underscores(text: str) -> str:
+    """Underscore runs that may be emphasis: all but those between two letters or digits
+    (intraword, as in "ghp_", "_" never emphasises)."""
+    return re.sub(
+        "_+",
+        lambda m: (
+            m[0]
+            if text[m.start() - 1 : m.start()].isalnum() and text[m.end() : m.end() + 1].isalnum()
+            else ""
+        ),
+        text,
+    )
+
+
 # --------------------------------------------------------------------------- validators
 def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Violation]:
     """``check`` on ``text`` and on it decoded as a markdown or HTML client shows it:
     "&#8203;" inside a key renders as a zero-width space and "ghp\\_" as "ghp_", so the
     reader sees the whole key. HTML-decoded, backslash escapes removed, and both decoded in
-    one pass as CommonMark does. sanitize() only removes what it finds raw, so a value found
-    only decoded fails the guard's recheck and the output is withheld (fail closed)."""
+    one pass as CommonMark does. Then as rendered: markup that shows as nothing or only
+    restyles ("<!---->", "<wbr>", "<b></b>", a code span, "**", "~~", "_", a link) splits no
+    value ("ghp_ab**cd**ef" shows the whole key). Rendered three ways, so a value holding a
+    literal "*" or "_" still matches one: HTML and code spans read; then links, "*" and "~"
+    runs dropped too; then underscores that may be emphasis. Each with paragraphs ending only
+    at blank lines, and again at any line that may end one (a list item, heading or HTML
+    line breaks a comment or tag that spans it, so its text shows). sanitize() only removes what it
+    finds raw, so a value found only decoded fails the guard's recheck and the output is
+    withheld (fail closed)."""
     found = check(text)
     decoded: list[str] = []
     if "&" in text:
@@ -92,6 +185,11 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
         decoded.append(_MD_ESCAPE.sub(r"\1", text))
         if "&" in text:
             decoded.append(_MD_UNESCAPE.sub(lambda m: m[1] or _unescape(m[0]), text))
+    if any(c in text for c in "<`*~_["):
+        for breaks in (_BLANK_LINE, _SPAN_BREAK):
+            shown = _MD_UNESCAPE.sub(lambda m: m[1] or _unescape(m[0]), _rendered(text, breaks))
+            bare = re.sub(r"[*~]+", "", _link_texts(shown))
+            decoded += (shown, bare, _drop_underscores(bare))
     for variant in dict.fromkeys(decoded):
         if variant != text:
             found += [v for v in check(variant) if v not in found]
@@ -126,6 +224,9 @@ class PIIValidator:
         self.action = action
 
     def check(self, text: str) -> list[Violation]:
+        return _also_decoded(text, self._check)
+
+    def _check(self, text: str) -> list[Violation]:
         _, findings = redact_text(text, max_scan_chars=len(text), raw=True)
         return [
             Violation(self.name, f"{f.kind} detected in output", self.action)
@@ -359,6 +460,27 @@ _MD_DEST_LOOSE = re.compile(
     r"(?:/+(?:\\[^\x00-\x20\x7f]|[^/?#)\x00-\x20\x7f\\])*)?"
     r"(?:\\[^\x00-\x20\x7f\[\]]|[^)\x00-\x20\x7f\[\]\\])*))"
 )
+# A link shows its text: "[text](destination title)" (group 2), "[text][label]" (group 3),
+# "[text][]" or "[text]" when the label is defined.
+_MD_LINK = re.compile(
+    r"\[([^\[\]]*+)\](?:(\(\s*+(?:<[^<>\n]*+>|"
+    + _parens(r"\\[^\x00-\x20\x7f]|[^()\\\x00-\x20\x7f]")
+    + r""")(?:\s++(?:"[^"\n]*+"|'[^'\n]*+'|\([^()\n]*+\)))?\s*+\))|\[([^\[\]]*+)\])?"""
+)
+_MD_DEFINED = re.compile(r"^[ \t>]*\[([^\[\]]{1,999})\]:", re.MULTILINE)
+
+
+def _link_texts(text: str) -> str:
+    """Links replaced by their text. Other brackets stay: "[REDACTED:kind]" shows as is."""
+    labels = {" ".join(m[1].split()).casefold() for m in _MD_DEFINED.finditer(text)}
+
+    def shown(m: re.Match[str]) -> str:
+        label = m[3] or m[1]
+        return m[1] if m[2] or " ".join(label.split()).casefold() in labels else m[0]
+
+    return _MD_LINK.sub(shown, text)
+
+
 _MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 # A backslash escape or a character reference, decoded together in one pass as CommonMark does.
 # No CommonMark digit limits: markdown-it also decodes zero-padded refs such as "&#00000064;".
@@ -849,13 +971,17 @@ def _outside_fences(text: str) -> str:
             if line.strip(" \t"):
                 lead = len(line) - len(line.lstrip(" "))
                 run = line.strip(" \t")
+                tab = "\t" in line[: len(line) - len(line.lstrip(" \t"))]
                 if lead < indent:
                     break
-                if run == opener and lead <= max(indent, 3):
+                if run == opener and lead <= max(indent, 3) and not tab:
                     out += (text[pos:start], re.sub(r"[^\r\n]", " ", text[start : m.start()]))
                     pos, opener = m.start(), ""
-                elif run.startswith(opener) and lead <= max(indent, 3):
-                    break  # a longer run closes it in CommonMark, not in every renderer
+                elif run.startswith(opener) and (tab or lead <= indent + 3):
+                    # A longer run closes it in CommonMark, not in every renderer. So may one
+                    # indented up to 3 past the list item the block may be in (its content
+                    # starts at or before the opener's indent), or one after a tab.
+                    break
         elif (
             (f := _FENCE_OPEN.match(line))
             and (len(f[1]) <= 3 or not prev.strip(" \t"))

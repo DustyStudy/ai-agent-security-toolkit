@@ -3,8 +3,6 @@ url() values cut short at whitespace (or escapes) that a renderer keeps."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware.validators import (
@@ -14,6 +12,7 @@ from agentsec.middleware.validators import (
     _linked_urls,
     _md_images,
 )
+from tests.timing import cpu_budget
 
 # A renderer keeps all of these whole: a pointy destination may hold spaces, a bare one ends
 # only at an ASCII space or control, and a backslash escape is decoded, not an end.
@@ -154,8 +153,7 @@ def test_allowed_urls_with_spaces_or_escapes_stay_allowed(text):
          "open-parens-authority", "balanced-parens", "bare-url-parens"],
 )  # fmt: skip
 def test_destination_reads_stay_linear(text):
-    start = time.process_time()
-    _md_images(text)
-    _linked_urls(text)
-    # linear runs take ~1s on a slow CI runner; a quadratic read of these inputs takes minutes
-    assert time.process_time() - start < 5.0
+    with cpu_budget(5.0):
+        _md_images(text)
+        _linked_urls(text)
+        # linear runs take ~1s on a slow CI runner; a quadratic read of these inputs takes minutes

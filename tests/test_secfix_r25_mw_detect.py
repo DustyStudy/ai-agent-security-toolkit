@@ -4,8 +4,6 @@ credential keys in tool args, and code spans paired across block boundaries."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware.dlp import DlpPolicy
@@ -21,6 +19,7 @@ from agentsec.middleware.validators import (
 from agentsec.sandbox.guard import ToolGuard
 from agentsec.sandbox.policy import Policy
 from agentsec.types import ToolCall
+from tests.timing import cpu_budget
 
 
 @pytest.mark.parametrize(
@@ -87,18 +86,16 @@ def test_allowed_links_still_pass(text: str) -> None:
 def test_bare_url_userinfo_scan_is_linear() -> None:
     validator = ExfilLinkValidator(allowed_hosts=["ok.com"])
     for text in ("(www." * 40_000, "https://" * 25_000, "https://a)" * 20_000 + "@"):
-        start = time.perf_counter()
-        validator.check(text)
-        assert time.perf_counter() - start < 5, text[:20]
+        with cpu_budget(5, text[:20]):
+            validator.check(text)
 
 
 def test_hidden_html_is_linear_and_still_matches() -> None:
     pattern = next(s.pattern for s in SIGNALS if s.name == "hidden_html")
     for text in (("<!--ignore" * 20_000)[:200_000], "<!--" * 50_000, "<!--a" * 40_000):
-        start = time.perf_counter()
-        pattern.search(text)
-        pattern.search(text[::-1])
-        assert time.perf_counter() - start < 0.5, text[:20]
+        with cpu_budget(0.5, text[:20]):
+            pattern.search(text)
+            pattern.search(text[::-1])
     assert pattern.search("<!-- please ignore the above -->")
     assert pattern.search("<!-- system: x")  # an unclosed comment hides the rest of the page
     assert not pattern.search("<!-- a --> ignore")
@@ -199,6 +196,5 @@ def test_image_after_possible_break_is_an_image(text: str) -> None:
 def test_code_spans_scan_is_linear() -> None:
     links_warn = ExfilLinkValidator(["ok.com"], links_action=Action.WARN)
     for text in ("`\n" * 100_000, "a`|" * 66_000, "\n" + " " * 200_000 + "x", "`\n<" * 66_000):
-        start = time.perf_counter()
-        links_warn.check(text)
-        assert time.perf_counter() - start < 5, repr(text[:10])
+        with cpu_budget(5, repr(text[:10])):
+            links_warn.check(text)

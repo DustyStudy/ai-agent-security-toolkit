@@ -72,7 +72,8 @@ def test_content_parts_beyond_the_cap_are_refused_across_messages(tmp_path):
     # Each extra part costs boundary scans whatever its length: split over messages too.
     upstream = FakeUpstream()
     app, _ = gateway(tmp_path, upstream)
-    part = {"type": "text", "text": "a"}
+    # Ending in a space: no join to check, as 1,024 joins of tiny parts are refused for cost.
+    part = {"type": "text", "text": "a "}
     half = gw.MAX_EXTRA_PARTS // 2
     # Two user messages: the second, read joined with the first, counts as one more part.
     msgs = [{"role": "user", "content": [part] * n} for n in (half, half + 1)]

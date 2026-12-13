@@ -5,7 +5,6 @@ is 203.0.113.7; both must be judged as the address they reach, without DNS."""
 from __future__ import annotations
 
 import ipaddress
-import time
 
 import pytest
 
@@ -13,6 +12,7 @@ from agentsec.middleware.validators import BlocklistLinkValidator
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.policy import ArgRule
 from agentsec.sandbox.validators import _parse_ip_literal, check_url
+from tests.timing import cpu_budget
 
 
 def _no_dns(host: str) -> list[str]:
@@ -99,7 +99,6 @@ def test_empty_hex_parts_match_ip_feed_in_model_links(text: str) -> None:
 
 def test_ipv4_parse_is_linear() -> None:
     for host in ["0x" + "0" * 200_000, "1" * 200_000, ("0x." * 70_000)[:-1], "0" * 200_000]:
-        start = time.perf_counter()
-        _parse_ip_literal(host)
-        check_url(f"https://{host}/", ArgRule(type="url", resolve_dns=False), resolver=_no_dns)
-        assert time.perf_counter() - start < 1.0
+        with cpu_budget(1.0):
+            _parse_ip_literal(host)
+            check_url(f"https://{host}/", ArgRule(type="url", resolve_dns=False), resolver=_no_dns)

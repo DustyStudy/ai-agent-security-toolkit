@@ -30,8 +30,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
+from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
-from agentsec.integrations.litellm_policy import _cross_matches
+from agentsec.integrations.litellm_policy import _cross_matches, _Stop
 from agentsec.integrations.mcp import GuardedMCPClient, ToolPins, _strings
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.injection import InjectionScanner, ScanResult, spotlight
@@ -299,7 +300,10 @@ class McpGateway:
             await _plain(send, 405, b"server-initiated streams are not offered")
             return
         version = _header(scope, b"mcp-protocol-version")
-        opening = session_id is None and (version is None or version in self._handshake)
+        # The SDK reads Mcp-Session-Id only on this path; others are sessionless and answer 404
+        # for an unknown method, which says nothing about the session.
+        legacy = version is None or version in self._handshake
+        opening = session_id is None and legacy
         if opening and self._open_sessions(caller.user) >= MAX_USER_SESSIONS:
             await _plain(send, 429, b"too many open MCP sessions: end one with DELETE")
             return
@@ -313,7 +317,7 @@ class McpGateway:
                 status = message.get("status", 0)
                 if method == "DELETE" and session_id is not None and 200 <= status < 300:
                     self._owners.pop(session_id, None)  # only once the SDK ended it
-                if session_id is not None and status == 404:
+                if session_id is not None and status == 404 and legacy:
                     # The SDK no longer has it: free the user's slot. Its ids are uuid4, so
                     # a forgotten id is never handed to a live session of someone else.
                     self._owners.pop(session_id, None)
@@ -556,6 +560,7 @@ class McpGateway:
                 return self._error(f"tool result withheld by policy: {why[0]}")
             parts, as_json, binary = _scannable(result)
             texts = _block_texts(result)
+            join_budget(texts)  # _Stop: withheld below
             text = "\n".join(parts)
             # Also the blocks as a client reads them (no separator, or one per block): an
             # instruction split across blocks is whole only there.
@@ -590,6 +595,12 @@ class McpGateway:
                 )
                 if any(v.action != Action.WARN for v in left):
                     why.append("could not be fully redacted")
+        except _Stop:
+            # Many tiny blocks: their joins cost far more to scan than their size. Withheld
+            # unscanned, in monitor mode too, as for more than MAX_BLOCKS blocks.
+            why = ["too many content blocks to screen"]
+            log.log("gateway_mcp_result", tool=name, withheld=True, reasons=why, enforced=True)
+            return self._error(f"tool result withheld by policy: {why[0]}")
         except Exception as e:  # noqa: BLE001 - fail closed, in monitor mode too: nothing was checked
             log.log("gateway_mcp_result", tool=name, withheld=True, error=_reason(e), enforced=True)
             return self._error("tool result withheld: it could not be scanned")
@@ -731,7 +742,8 @@ def _split_match(guard: OutputGuard, parts: list[str], texts: list[str]) -> bool
     for val in guard.validators:
         if not isinstance(val, DlpValidator):
             continue
-        if len(texts) > 1 and _cross_matches(val.policy, texts, {}, val.surface):
+        # Past the join budget: _Stop, and the caller withholds the result.
+        if len(texts) > 1 and _cross_matches(val.policy, texts, {}, val.surface, budget=True):
             return True
         for m in val.policy.find(text, val.surface):
             if m.action != "redact":

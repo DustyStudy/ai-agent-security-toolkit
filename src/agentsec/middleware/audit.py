@@ -539,9 +539,14 @@ class AuditLogger:
         if isinstance(value, str):
             return self._clean_str(value, keep)
         if isinstance(value, dict):
+            # {"name": "DB_PASSWORD", "value": x} is the assignment DB_PASSWORD=x, as DLP reads it.
+            label = _nv_label(value.items()) if self._redact else None
             # Keys are redacted too: an agent can put a secret in a key as easily as a value.
             return _unique_keys(
-                (self._clean_data_key(k, keep), self._clean_item(k, v, keep))
+                (
+                    self._clean_data_key(k, keep),
+                    self._clean_item(label if _nv_value_key(k, label) else k, v, keep),
+                )
                 for k, v in value.items()
             )
         if (
@@ -631,8 +636,9 @@ class AuditLogger:
 
     def _clean_data_key(self, key: Any, keep: bool = False) -> str:
         # Custom detectors apply to data, not to the actor, session id or event name: an
-        # employee-ID pattern must not erase who did what.
-        text = self._redact_escaped(str(key)) if self._redact else str(key)
+        # employee-ID pattern must not erase who did what. A key is read like a value: JSON or
+        # repr text in it keeps its labels.
+        text = self._redact_escaped(_relabel_json(str(key))) if self._redact else str(key)
         # A key carries content as easily as a value, so it gets the same length policy. The
         # hash stays in the key, so two long keys cannot collapse into one. A literal
         # "sha256:..." key is hashed too, so it cannot pose as another key's hash.
@@ -761,7 +767,7 @@ _JSON_OPEN = re.compile(r'"|\{(?=\s*["}])|\[(?=\s*[-0-9"\[{\]tfn])')
 # Every name _credential_key or _ssn_key takes holds one of these (a test checks); a \u escape
 # may spell one. Text with none has no label to lose, so it is not decoded at all.
 _LABEL_HINT = re.compile(
-    r"(?i:pass|pw|token|secret|key|cred|private|auth|cookie|sig|ssn|tin|tax|social)|\\u"
+    r"(?i:pass|pw|token|secret|key|cred|priv|auth|cookie|sig|ssn|tin|tax|social|psk)|\\u"
 )
 
 
@@ -770,7 +776,30 @@ def _parse_int(digits: str) -> int | str:
     return int(digits) if len(digits) < 4000 else digits
 
 
-_JSON = json.JSONDecoder(parse_int=_parse_int)
+class _Pairs(list[Any]):
+    """A decoded JSON object as its (key, value) pairs: a repeated key keeps every value, so
+    {"tax_id": "123456789", "tax_id": null} cannot hide the first behind the last."""
+
+
+def _dump(node: Any) -> str:
+    if isinstance(node, _Pairs):
+        return "{" + ", ".join(f"{_dump(str(k))}: {_dump(v)}" for k, v in node) + "}"
+    if isinstance(node, list):
+        return "[" + ", ".join(_dump(v) for v in node) + "]"
+    return json.dumps(node, ensure_ascii=False)
+
+
+_JSON = json.JSONDecoder(parse_int=_parse_int, object_pairs_hook=_Pairs)
+# A label and its scalar in text that is not strict JSON (a trailing comma, cut off, Python
+# repr "{'tax_id': '219099999'}", a repr's keyword tax_id='...'), where the decode fails.
+_TEXT_LABEL = re.compile(
+    r"(?:([\"'])([^\"'\\\n]{1,200})\1[ \t]*:[ \t]*|(?<=[(,])[ \t]*([A-Za-z_]\w{0,199})[ \t]*=[ \t]*)"
+    r"(?:([\"'])((?:(?!\4)[^\\\n]|\\.){1,4096})\4|([\[(][^\[\]()\n]{0,1024}[\])])"
+    # Unquoted, only a number ({"tax_id": 219099999,}): a bare word is code (os.environ).
+    r"|(-?\d{1,64})(?![\w.]))"
+)
+# Cheap test before the label checks, which run every text rule on the name.
+_MAYBE_LABEL = re.compile(r"(?i)pass|pw|token|secret|key|auth|cred|priv|ssn|tin|tax|social|psk")
 
 
 def _relabel_json(text: str) -> str:
@@ -802,7 +831,7 @@ def _relabel_json(text: str) -> str:
                 continue
             new = _relabel(value)
             if new != value:
-                out += [text[cursor:pos], json.dumps(new, ensure_ascii=False)]
+                out += [text[cursor:pos], _dump(new)]
                 cursor = end
             pos = end
         else:
@@ -814,12 +843,38 @@ def _relabel_json(text: str) -> str:
     tail = text[pos:]
     if _LABEL_HINT.search(tail):
         tail = "[REDACTED:json]"
-    if not out and tail == text[pos:]:
-        return text
-    return "".join([*out, text[cursor:pos], tail])
+    if out or tail != text[pos:]:
+        text = "".join([*out, text[cursor:pos], tail])
+    return _TEXT_LABEL.sub(_text_labelled, text)
+
+
+def _text_labelled(m: re.Match[str]) -> str:
+    name = m[2] or m[3]
+    group = next(g for g in (5, 6, 7) if m[g] is not None)
+    value = m[group]
+    if not _MAYBE_LABEL.search(name) or value.startswith("[REDACTED:"):
+        return m[0]
+    if (kind := _credential_key(name[-200:])) is not None:
+        new = f"[REDACTED:{kind}]"
+    elif _ssn_key(name[-200:]):
+        new = _ssn_relabel(value)
+    else:
+        return m[0]
+    a, b = m.start(group) - m.start(), m.end(group) - m.start()
+    return m[0][:a] + new + m[0][b:]
+
+
+def _nv_value_key(key: Any, label: str | None) -> bool:
+    return label is not None and isinstance(key, str) and key.lower() in _NV_VALUE_KEYS
 
 
 def _relabel(node: Any) -> Any:
+    if isinstance(node, _Pairs):
+        label = _nv_label(node)
+        return _Pairs(
+            (k, _labelled(label if _nv_value_key(k, label) else str(k), v))  # type: ignore[arg-type]
+            for k, v in node
+        )
     if isinstance(node, dict):
         return {k: _labelled(str(k), v) for k, v in node.items()}
     if isinstance(node, list):
@@ -882,8 +937,28 @@ _SECRET_NAMES = frozenset(
         "apitoken",
         "idtoken",
         "bearertoken",
+        "secretstring",  # Secrets Manager get-secret-value: the secret itself
+        "secretbinary",
     }
 )
+
+
+# {name, value} objects (HAR and Postman headers, k8s/ECS env, SSM Name/Value, CloudFormation
+# ParameterKey/ParameterValue, 1Password label/value): the field naming the entry, and the
+# field holding its value. Shared with DLP's structural walk so the two read the same pairs.
+_NV_LABEL_KEYS = frozenset(
+    {"name", "key", "label", "parameterkey", "parametername", "optionname", "variable"}
+)
+_NV_VALUE_KEYS = frozenset({"value", "parametervalue"})
+
+
+def _nv_label(pairs: Iterable[tuple[Any, Any]]) -> str | None:
+    """The credential or SSN name a {name, value} object gives its value field, else None."""
+    for k, v in pairs:
+        if isinstance(k, str) and k.lower() in _NV_LABEL_KEYS and isinstance(v, str):
+            if _credential_key(v[-200:]) is not None or _ssn_key(v[-200:]):
+                return v
+    return None
 
 
 @functools.lru_cache(maxsize=1024)
@@ -939,6 +1014,8 @@ def _ssn_key(key: str) -> bool:
 def _ssn_relabel(value: Any) -> Any:
     """``value`` (already cleaned) with a 9-digit SSN in any string or number redacted, as the
     us_ssn rule reads it after its label."""
+    if isinstance(value, _Pairs):
+        return _Pairs((k, _ssn_relabel(v)) for k, v in value)
     if isinstance(value, dict):
         return {k: _ssn_relabel(v) for k, v in value.items()}
     if isinstance(value, list):

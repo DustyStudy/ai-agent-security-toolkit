@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import subprocess  # noqa: S404 - only its error type
-import time
 
 import pytest
 
@@ -16,6 +15,7 @@ from agentsec.middleware.redact import redact_text
 from agentsec.sandbox.guard import ToolGuard
 from agentsec.sandbox.policy import Policy
 from agentsec.types import ToolCall
+from tests.timing import cpu_budget
 
 _PW = "Hunter" + "2Secret9"  # built at runtime: a literal trips secret scanners
 
@@ -153,9 +153,8 @@ def test_long_argv_is_scanned_in_windows() -> None:
     ],
 )
 def test_json_argv_rules_stay_linear(text: str) -> None:
-    start = time.perf_counter()
-    redact_text(text[:200_000], raw=True)
-    assert time.perf_counter() - start < 5
+    with cpu_budget(5):
+        redact_text(text[:200_000], raw=True)
 
 
 # Review of the fix: code naming a flag is no argv, a non-string element must not hide the rest
@@ -244,6 +243,5 @@ def test_pretty_printed_json_argv_is_redacted() -> None:
     ],
 )
 def test_argv_item_check_stays_linear(text: str) -> None:
-    start = time.perf_counter()
-    redact_text(text[:200_000], raw=True)
-    assert time.perf_counter() - start < 5
+    with cpu_budget(5):
+        redact_text(text[:200_000], raw=True)

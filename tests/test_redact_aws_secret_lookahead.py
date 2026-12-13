@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-import time
 
 from agentsec.middleware.redact import _RULES, redact_text
+from tests.timing import cpu_budget
 
 _RULE = next(r for r in _RULES if r.kind == "aws_secret_access_key")
 # The lookahead before the fix: same matches, quadratic on a long run of key characters.
@@ -44,9 +44,8 @@ def test_detector_is_linear_on_a_long_run() -> None:
     # One run of key characters full of key prefixes, just under the scan limit: the old
     # lookahead rescanned the rest of the run after each one (minutes; under a second now).
     text = "awssk=" * 33_333
-    start = time.perf_counter()
-    assert redact_text(text) == (text, [])
-    assert time.perf_counter() - start < 2.0
+    with cpu_budget(2.0):
+        assert redact_text(text) == (text, [])
 
 
 def test_lookup_fallback_keyword_literal_is_a_value() -> None:

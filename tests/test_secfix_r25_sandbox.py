@@ -14,6 +14,7 @@ from agentsec.sandbox.guard import Session, ToolGuard, Verdict
 from agentsec.sandbox.policy import Policy
 from agentsec.sandbox.validators import path_within_roots
 from agentsec.types import ToolCall
+from tests.timing import cpu_budget
 
 HOST = "AKIAIOSFODNN7EXAMPLE.attacker.example"
 
@@ -60,15 +61,12 @@ def test_dotdot_back_into_a_root_is_still_allowed(tmp_path):
 
 
 def test_long_value_is_linear():
-    import time
-
-    start = time.perf_counter()
-    root = os.path.abspath(os.sep + "srv")
-    assert path_within_roots(os.path.join(root, *(["a", ".."] * 50_000), "f"), [root])[0] in (
-        True,
-        False,
-    )
-    assert time.perf_counter() - start < 2
+    with cpu_budget(2):
+        root = os.path.abspath(os.sep + "srv")
+        assert path_within_roots(os.path.join(root, *(["a", ".."] * 50_000), "f"), [root])[0] in (
+            True,
+            False,
+        )
 
 
 def test_guard_does_not_resolve_a_detour(tmp_path, looked_up):

@@ -95,9 +95,13 @@ tools:
         # Files that run code or steer the agent later: keep them out of the agent's reach
         # and pin them with `agentsec scan-config`. Denied even when the session is clean,
         # because a planted CLAUDE.md steers the next session, which starts untainted.
+        # A `.git` file ("gitdir: <path>", as in worktrees and submodules) and a bare-repo HEAD
+        # each make git load a config the agent wrote (core.fsmonitor runs on `git status`).
+        # `:` stops an NTFS stream name (`.git::$DATA`) from slipping past `$`.
         deny_patterns:
-          - '[\\/]\.git[\\/]'
-          - '[\\/]\.github[\\/]workflows[\\/]'
+          - '(^|[\\/])\.git([\\/:]|$)'
+          - '(^|[\\/])HEAD(:|$)'
+          - '[\\/]\.github[\\/](workflows|actions)[\\/]'
           - '[\\/]\.(claude|cursor|codex|gemini|vscode|husky)[\\/]'
           - '(^|[\\/])\.mcp\.json$'
           - '(^|[\\/])(CLAUDE(\.local)?|AGENTS|GEMINI)\.md$'

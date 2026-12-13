@@ -1,10 +1,9 @@
 """Regressions: comments hiding event handlers, and image-set candidates after url()."""
 
-import time
-
 import pytest
 
 from agentsec.middleware.validators import DangerousContentValidator, ExfilLinkValidator
+from tests.timing import cpu_budget
 
 HIDDEN_BY_COMMENT = [
     '<!-- <a title=" --><img src=x onerror=alert(1)>" -->',
@@ -55,9 +54,8 @@ def test_handler_after_comment_opener_fails_closed(text):
 def test_comment_scan_stays_linear():
     v = DangerousContentValidator()
     for chunk in ("<!--", "<!x", "<a<!--", "<!-- <a "):
-        start = time.perf_counter()
-        v.check(chunk * 20000)
-        assert time.perf_counter() - start < 2, chunk
+        with cpu_budget(2, chunk):
+            v.check(chunk * 20000)
 
 
 IMAGE_SET = [
@@ -75,6 +73,5 @@ def test_image_set_candidate_after_url_is_flagged_as_image(text):
 
 def test_image_set_scan_stays_linear():
     v = ExfilLinkValidator(allowed_hosts=["ok.com"])
-    start = time.perf_counter()
-    v.check("<p style='image-set(url(" * 20000)
-    assert time.perf_counter() - start < 2
+    with cpu_budget(2):
+        v.check("<p style='image-set(url(" * 20000)

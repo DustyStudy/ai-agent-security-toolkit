@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 
 import pytest
 
@@ -23,6 +22,7 @@ from tests.test_gateway_scim import (  # noqa: F401 - _secret is an autouse fixt
     scim,
     scim_gateway,
 )
+from tests.timing import cpu_budget
 
 EMAIL = "jane.doe@corp-example.com"
 
@@ -101,10 +101,9 @@ def test_unclosed_is_unchanged_on_ordinary_constructs():
 
 def test_holdback_poc_stream_is_not_quadratic():
     held = Holdback(OutputGuard.default(), 256)
-    start = time.process_time()
-    out = "".join(held.feed(POC[i : i + 4]) for i in range(0, len(POC), 4))
-    assert out == ""  # the unclosed "[" still holds everything
-    assert time.process_time() - start < 2.0  # was about 4-5 s before the fix
+    with cpu_budget(2.0):  # was about 4-5 s before the fix
+        out = "".join(held.feed(POC[i : i + 4]) for i in range(0, len(POC), 4))
+        assert out == ""  # the unclosed "[" still holds everything
 
 
 @pytest.mark.parametrize("chunk", [4, 8])
@@ -123,12 +122,11 @@ def test_fake_tag_cannot_swallow_the_start_of_a_real_image(chunk):
 
 
 def test_unclosed_long_runs_are_linear():
-    start = time.process_time()
-    assert unclosed("<" * 50_000 + ">", False) == 0  # nested "<": held, found in one pass
-    assert unclosed("<a>" * 20_000, False) == 60_000
-    assert unclosed("[" * 50_000 + "]x", False) == 50_002
-    assert unclosed("[]x" * 20_000, False) == 60_000
-    assert time.process_time() - start < 1.0
+    with cpu_budget(1.0):
+        assert unclosed("<" * 50_000 + ">", False) == 0  # nested "<": held, found in one pass
+        assert unclosed("<a>" * 20_000, False) == 60_000
+        assert unclosed("[" * 50_000 + "]x", False) == 50_002
+        assert unclosed("[]x" * 20_000, False) == 60_000
 
 
 # 3. Outbound DLP scans dict keys (response_format, tool parameter schemas).

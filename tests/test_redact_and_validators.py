@@ -411,7 +411,8 @@ def test_argument_text_adds_every_decoded_string_and_key():
     text = argument_text(raw, args)
     assert text.startswith(raw) and "Größe" not in raw
     guard = OutputGuard([ProtectedStringValidator(["CANARY-1234", "Größe"])])
-    assert not guard.process(raw).violations
+    # Since r29 the guard reads JSON string escapes itself, so the raw text is caught too.
+    assert len(guard.process(raw).violations) == 2
     assert len(guard.process(text).violations) == 2
 
 

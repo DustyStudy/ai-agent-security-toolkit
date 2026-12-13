@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 
 # Same rationale as agentsec.middleware.injection.DEFAULT_MAX_SCAN_CHARS: this runs over
@@ -232,16 +233,29 @@ _LINE_OP = r"(?:=(?=>)|" + _ASSIGN_OP + ")"
 # lookbehind alone would skip them.
 _PW_NAME = _KEY_START + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd|pass|pw))"
 _PW_KEY = _PW_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL
+# The separator after auth/psk up to the value, for the value-shape lookaheads below.
+_AUTH_SEP = r"\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*\\{0,7}[\"']?"
 # api_key=..., client_secret: ..., "access_token": "...", AccountKey=... (Azure). The key must
 # sit right before the separator, so max_tokens: 1024 or secretary=x do not match.
 _CREDENTIAL_NAME = (
     _KEY_START
-    + r"(?i:api[_-]?key|client[_-]?secret|secret|(?:access|auth|refresh)?[_-]?"
+    + r"(?i:api[_-]?key|client[_-]?secret|secret|(?:access|auth|refresh|identity)?[_-]?"
     + _NOT_PAGING
     + "token"
     r"|account[_-]?key|shared[_-]?access[_-]?key|sig"  # sig=: Azure SAS
-    # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key ...
-    r"|(?:private|secret|signing|encryption|master|(?:secret[_-]?)?access)[_-]?key"
+    # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key,
+    # WordPress AUTH_KEY ...
+    r"|(?:private|secret|signing|encryption|master|auth|(?:secret[_-]?)?access)[_-]?key"
+    # Secrets Manager's SecretString/SecretBinary hold the secret itself.
+    r"|secret[_-]?(?:string|binary)"
+    # A Docker config.json "auth" and npm's _auth hold padded base64 user:password, so only
+    # such a value counts (auth: basic, auth: required, auth: authenticate are settings): a
+    # length that is a multiple of 4, at least 12, and not one lowercase or Capitalized word.
+    # wpa_supplicant's psk is 8-63 characters, so a short word or a flag (psk: none) is not one.
+    r"|_?auth(?=" + _AUTH_SEP + r"(?![A-Z]?[a-z]*+(?![\w+/=]))"
+    r"(?:[A-Za-z0-9+/]{4}){3,}+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![\w+/=]))"
+    r"|psk(?=" + _AUTH_SEP + r"(?!(?i:none|true|false|enabled|disabled|required|optional)\b)"
+    r"[^\s\"',;]{8})"
     r")"
 )
 # A JSON number ({"maxToken": 1024}); a bare number ending a line (PIN=1234) still counts.
@@ -296,6 +310,14 @@ _CLI_FLAG = (
     + r"docker"
     + _ARGV_GAP
     + r"login\b[^\n]{0,200}?[\s\"']-p(?:[ \t]+|"
+    + _ARGV_SEP
+    + r")"
+    # keytool -storepass/-keypass (and -srcstorepass, -destkeypass ...), redis-cli -a.
+    + r"|(?<![\w-])-(?:src|dest|new)?(?:store|key)pass(?:[ \t]+|"
+    + _ARGV_SEP
+    + r")|"
+    + _EDGE_START
+    + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:[ \t]+|"
     + _ARGV_SEP
     + r")"
     r")(?!-)"
@@ -577,7 +599,12 @@ _QUOTED = r"\"(?:[^\"\\\n]|\\.){0,4096}\"|'(?:[^'\\\n]|\\.){0,4096}'|`[^`\n]{0,4
 
 
 def _not_scheme_reference(group: int) -> Callable[[re.Match[str]], bool]:
-    return lambda m: not _SCHEME_REFERENCE.fullmatch(m.group(group))
+    # Adjacent literals (group 3) that are both names are a lookup or a rename:
+    # replace("password", "token").
+    return lambda m: (
+        not _SCHEME_REFERENCE.fullmatch(m.group(group))
+        and (group != 3 or not _NAME_LITERAL.fullmatch(m.group(group)))
+    )
 
 
 def _brackets(inner: str) -> str:
@@ -633,7 +660,30 @@ _YAML_BLOCK = (
 
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
 # A field list's flag word under a credential label (Password:\n- required), not a value.
-_NOT_A_CELL_VALUE = r"(?!(?i:required|optional|yes|no|none|n/a)[ \t]*(?:<|\r?\n|\Z))"
+_NOT_A_FLAG_WORD = r"(?!(?i:required|optional|yes|no|none|n/a)[ \t]*(?:<|\r?\n|\Z))"
+
+# {name, value} objects: the field that names the entry and the one that holds its value
+# (HAR, k8s/ECS env, SSM Name/Value, CloudFormation ParameterKey/ParameterValue, 1Password
+# label/value, Beanstalk OptionName/Value).
+_NV_LABEL = r"(?i:name|key|label|parameter_?(?:key|name)|option_?name|variable)"
+_NV_VALUE = r"(?i:value|parameter_?value)"
+# Other fields of the same object between the two, field by field (so the scan never leaves
+# the object): a string, number or literal, or a flat object or array ("tags": {}). Group 1 is
+# the quote. Up to 16 fields, lazily; each field has one parse, so a failed scan is linear.
+_NV_FIELD = (
+    r"\1[^\"'\\\n]{1,64}\1[ \t]*:\s*(?:\1(?:(?!\1)(?:[^\\\n]|\\.)){0,4096}\1"
+    r"|\{[^{}]{0,1024}\}|\[[^\[\]]{0,1024}\]|[\w.+-]{1,64})"
+)
+_NV_GAP = r"(?:\s*,\s*" + _NV_FIELD + r"){0,16}?\s*"
+# YAML lines between "- name: X" and "value: y": comments, blank lines and other keys of the
+# same entry, not a new list item.
+_YAML_GAP = r"(?:[ \t]*(?:#[^\r\n]*|(?!-[ \t])[\w-]{1,32}:(?:[ \t][^\r\n]{0,256})?)?\r?\n){0,4}?"
+# A short qualifier after a table label: | Admin password (default) | x |.
+_QUALIFIER = r"(?:[ \t]*\([^()|<>\n]{0,48}\))?"
+# Inline HTML tags around a table cell's text: <td><b>Password</b></td>, <td><code>x</code>.
+_OPEN_TAGS = r"(?:\s{0,64}<[A-Za-z][^<>\n]{0,64}>){0,4}\s*"
+# Possessive end: a "<" must follow, and a backtracking \s* split a blank run quadratically.
+_CLOSE_TAGS = r"(?:\s{0,64}</[A-Za-z][A-Za-z0-9]{0,9}>){0,4}?\s*+"
 
 _RULES: tuple[_Rule, ...] = (
     _Rule(
@@ -731,7 +781,9 @@ _RULES: tuple[_Rule, ...] = (
                 r"^[ \t]*(?:\|[^|\n]{0,256}){0,8}?\|[^|\n]{0,64}?"
                 + name
                 + _MARKUP
-                + r"?[ \t]*:?[ \t]*\|[ \t]*"
+                + r"?"
+                + _QUALIFIER
+                + r"[ \t]*:?[ \t]*\|[ \t]*"
                 r"(?:[*_`]{1,3})?"
                 + _REDACTED
                 + r"(?!(?i:required|optional|yes|no|none|n/a)(?:[*_`]{1,3})?[ \t]*(?:\||$))"
@@ -748,13 +800,15 @@ _RULES: tuple[_Rule, ...] = (
     ),
     # {"name": "Authorization", "value": "..."} in JSON (escaped too) or a Python repr, and
     # "- name: DB_PASSWORD\n  value: x" in YAML: HAR and Postman headers, k8s and ECS env
-    # entries, SSM parameters (a few fields may sit in between).
+    # entries, SSM parameters (other fields may sit in between, in either order); a credential
+    # key holding an object with a "value" (terraform output -json); <name>/<value> XML; and a
+    # name and value as adjacent call arguments.
     *(
         _Rule(
             kind,
             "secret",
             pattern,
-            # A reference, or one after a scheme ("Bearer $TOKEN").
+            # A reference, or one after a scheme ("Bearer $TOKEN"), or a name literal (above).
             check=_not_scheme_reference(group),
             group=group,
         )
@@ -767,9 +821,46 @@ _RULES: tuple[_Rule, ...] = (
         for pattern, group in (
             (
                 re.compile(
-                    r"(\\{0,7}[\"'])(?i:name|key)\1[ \t]*:\s*\1[^\"'\n]{0,128}?" + name + r"\1"
-                    r"(?:\s*,\s*\1[\w-]{1,32}\1[ \t]*:[ \t]*(?:\1[^\"'\n]{0,256}\1|[\w.-]{1,32}))"
-                    r"{0,4}\s*,\s*\1(?i:value)\1[ \t]*:\s*\1"
+                    r"(\\{0,7}[\"'])"
+                    + _NV_LABEL
+                    + r"\1[ \t]*:\s*\1[^\"'\n]{0,128}?"
+                    + name
+                    + r"\1"
+                    + _NV_GAP
+                    + r",\s*\1"
+                    + _NV_VALUE
+                    + r"\1[ \t]*:\s*\1"
+                    + _REDACTED
+                    + r"((?:(?!\1)(?:[^\\\n]|\\.)){1,4096})\1"
+                ),
+                2,
+            ),
+            (  # The value first: JSON key order means nothing.
+                re.compile(
+                    r"(\\{0,7}[\"'])"
+                    + _NV_VALUE
+                    + r"\1[ \t]*:\s*\1"
+                    + _REDACTED
+                    + r"((?:(?!\1)(?:[^\\\n]|\\.)){1,4096})\1(?="
+                    + _NV_GAP
+                    + r",\s*\1"
+                    + _NV_LABEL
+                    + r"\1[ \t]*:\s*\1[^\"'\n]{0,128}?"
+                    + name
+                    + r"\1)"
+                ),
+                2,
+            ),
+            (  # terraform output -json, Azure DevOps variables: "db_password": {..., "value": x}
+                re.compile(
+                    r"(\\{0,7}[\"'])[\w.-]{0,64}?"
+                    + name
+                    + r"\1[ \t]*:\s*\{\s*(?:"
+                    + _NV_FIELD
+                    + _NV_GAP
+                    + r",\s*)?\1"
+                    + _NV_VALUE
+                    + r"\1[ \t]*:\s*\1"
                     + _REDACTED
                     + r"((?:(?!\1)(?:[^\\\n]|\\.)){1,4096})\1"
                 ),
@@ -777,13 +868,59 @@ _RULES: tuple[_Rule, ...] = (
             ),
             (
                 re.compile(
-                    r"(?m:^)[ \t]*(?:-[ \t]+)?(?i:name|key):[ \t]*[\"']?[^\s\"']{0,128}?"
+                    r"(?m:^)[ \t]*(?:-[ \t]+)?"
+                    + _NV_LABEL
+                    + r":[ \t]*[\"']?[^\s\"']{0,128}?"
                     + name
-                    + r"[\"']?[ \t]*\r?\n[ \t]*(?i:value):[ \t]+"
+                    + r"[\"']?[ \t]*(?:#[^\r\n]*)?\r?\n"
+                    + _YAML_GAP
+                    + r"[ \t]*"
+                    + _NV_VALUE
+                    + r":[ \t]+"
                     + _REDACTED
                     + r"(\S[^\r\n]{0,4095})"
                 ),
                 1,
+            ),
+            (
+                re.compile(
+                    r"(?m:^)[ \t]*(?:-[ \t]+)?"
+                    + _NV_VALUE
+                    + r":[ \t]+"
+                    + _REDACTED
+                    + r"(\S[^\r\n]{0,4095})\r?\n(?="
+                    + _YAML_GAP
+                    + r"[ \t]*"
+                    + _NV_LABEL
+                    + r":[ \t]*[\"']?[^\s\"']{0,128}?"
+                    + name
+                    + r"[\"']?[ \t]*(?:#|\r?\n|\Z))"
+                ),
+                1,
+            ),
+            (  # Hadoop/Hive *-site.xml: <property><name>x.password</name><value>v</value>
+                re.compile(
+                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?"
+                    + name
+                    + r"[ \t]*(?i:</name>)\s*(?:(?i:<description>)[^<]{0,1024}"
+                    r"(?i:</description>)\s*)?(?i:<value>)[ \t]*"
+                    + _REDACTED
+                    + r"([^<\s](?:[^<\n]{0,4094}[^<\s])?)[ \t]*(?i:</value>)"
+                ),
+                1,
+            ),
+            (  # Adjacent literals in a call: define('DB_PASSWORD', 'x'), Header.Set("Authorization", "x")
+                re.compile(
+                    r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)[\w.:/-]{0,64}?"
+                    + name
+                    + r"\1\s*,\s*(\\{0,7}[\"'])"
+                    + _REDACTED
+                    # No blanks but after an auth scheme: logger.info('token', 'refreshed ok')
+                    # and _('Password', 'Mot de passe') are not credentials.
+                    + r"((?:(?i:basic|bearer|token|digest|negotiate)[ \t]+)?"
+                    r"(?:(?!\2)(?:[^\\\s]|\\.)){1,4096})\2"
+                ),
+                3,
             ),
         )
     ),
@@ -812,7 +949,7 @@ _RULES: tuple[_Rule, ...] = (
                     name + _ESC_QUOTE + r"[ \t]*:[ \t]*(?:#[^\n]{0,256})?\r?\n(?:[ \t]*\r?\n)*"
                     r"[ \t]*-[ \t]+"
                     + _REDACTED
-                    + _NOT_A_CELL_VALUE
+                    + _NOT_A_FLAG_WORD
                     + r"(\"[^\"\r\n]{4,256}\"|'[^'\r\n]{4,256}'|\S{4,256})"
                     r"(?:[ \t]+#[^\n]{0,256})?[ \t]*(?=\r?\n|\Z)"
                 ),
@@ -831,13 +968,20 @@ _RULES: tuple[_Rule, ...] = (
                 2,
                 lambda m: not _REFERENCE.fullmatch(m.group(2)),
             ),
-            (  # An HTML table: <td>Password</td><td>x</td>.
+            (  # An HTML table: <td>Password</td><td>x</td>, any case, tags or line breaks.
                 re.compile(
-                    name + r"[ \t]*:?[ \t]*(?i:</t[dh]>\s*<td(?:[ \t][^<>\n]{0,256})?>)[ \t]*"
-                    r"(?:<[A-Za-z][A-Za-z0-9]{0,9}>)?"  # <code>, <b>, <span> around the value
+                    name
+                    + _QUALIFIER
+                    + r"[ \t]*+:?"
+                    + _CLOSE_TAGS
+                    + r"(?i:</t[dh]>)\s*(?i:<td)(?:\s[^<>]{0,256})?>"
+                    + _OPEN_TAGS
                     + _REDACTED
-                    + _NOT_A_CELL_VALUE
-                    + r"([^\s<]{4,4095})(?:</[A-Za-z][A-Za-z0-9]{0,9}>)?[ \t]*(?i:</td>)"
+                    + _NOT_A_FLAG_WORD
+                    # One token only: "<td>Must be 12 chars</td>" is prose, not a value.
+                    + r"([^\s<]{4,4095})"
+                    + _CLOSE_TAGS
+                    + r"(?i:</td>)"
                 ),
                 1,
                 _holds_value,
@@ -880,7 +1024,55 @@ _RULES: tuple[_Rule, ...] = (
             r"(?i:identified[ \t]+(?:with[ \t]+\S{1,64}[ \t]+)?by[ \t]+(?:password[ \t]+)?)",
             r"(?i:(?<![\w-])(?:create|alter)[ \t]+(?:user|role|login)[ \t][^;\n]{0,256}?"
             r"(?<![\w-])password[ \t]+)",
+            # MySQL SET PASSWORD FOR 'u'@'%' = 'x' (or = PASSWORD('x')).
+            r"(?i:(?<![\w-])set[ \t]+password[ \t]+for[ \t][^=;\n]{0,256}=[ \t]*"
+            r"(?:password[ \t]*\([ \t]*)?)",
         )
+    ),
+    # Key and value split by blanks only: vault kv get's table (password    x), a TSV line,
+    # Dockerfile ENV NAME value, setx NAME value, redis.conf requirepass/masterauth. Line
+    # anchored, and two blanks or a tab unless a keyword leads, so prose is not read as one.
+    # Without a keyword the value is one token or a quoted string, and a leading "-" is a CLI
+    # help listing (--password    Password for the admin user), not a key.
+    *(
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                r"(?m:^)[ \t]*+(?:(?i:ENV|setx)[ \t]+[\w.-]{0,64}?"
+                + name
+                + r"[ \t]+|(?!-)[\w.-]{0,64}?"
+                + name
+                # Possessive: the blanks before a "=" otherwise split quadratically.
+                + r"(?:\t|[ \t]{2})[ \t]*+(?=[\"']|[^\s\"']++[ \t]*+(?:\r?\n|\Z|#))"
+                + (r"|(?i:requirepass|masterauth)[ \t]+" if kind == "password_assignment" else "")
+                + r")"
+                + _REDACTED
+                # Not an aligned operator (password    = x): the assignment rules take that.
+                # The value runs to the line end, blanks inside included (ENV takes it so).
+                + r"(?![=:]|<-)"
+                r"(\"[^\"\n]{1,4096}\"|'[^'\n]{1,4096}'|[^\s\"'][^\r\n]{2,4093}\S)[ \t]*(?=\r?\n|\Z)"
+            ),
+            check=_holds_value,
+            group=1,
+        )
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+    ),
+    # smbclient -U user%password.
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(
+            _EDGE_START
+            + r"smbclient\b[^\n]{0,200}?[\s\"'](?:-U|--user)(?:=|[ \t]+)[\"']?[^\s%\"']{1,256}%"
+            + _REDACTED
+            + r"([^\s\"']+)"
+        ),
+        check=_not_a_reference,
+        group=1,
     ),
     _Rule(
         "password_assignment",
@@ -1198,6 +1390,119 @@ _RAW_RULES = tuple(
 )
 
 
+# Tables the row rules cannot read: a credential column named in the header row (| user |
+# password |, CSV/TSV "username,password") holds the values of the rows below it, and a GFM
+# row may have no outer pipes (Password | x). Both need the table's other lines.
+_TABLE_LABEL = re.compile(
+    r"[^|,\t]{0,64}?(?:(" + _PW_NAME + r")|" + _CREDENTIAL_NAME + r")" + _QUALIFIER
+)
+# Matched on the stripped line: blanks at both ends split quadratically.
+_DELIM_ROW = re.compile(r"\|?[ \t]*+:?-+:?[ \t]*+(?:\|[ \t]*+:?-+:?[ \t]*+)*\|?")
+# A header column holds credentials only under an unambiguous name: a bare token, secret,
+# key or sig column is often a word list (| Token | ID |, CSV "token,count").
+_HEADER_LABEL = re.compile(
+    r"[^|,\t]{0,64}?(?:("
+    + _KEY_START
+    + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd)))|"
+    + _KEY_START
+    + r"(?i:api[_ -]?key|client[_ -]?secret|(?:access|auth|refresh|id|identity|bearer)[_ -]?token"
+    r"|(?:private|secret|signing|encryption|account|shared[_ -]?access|secret[_ -]?access)"
+    r"[_ -]?key))" + _QUALIFIER
+)
+_CSV_HEADER_CELL = re.compile(r"[ \t]*(?:\"[\w .-]{1,64}\"|[\w.-]{1,64})[ \t]*")
+_CSV_CELL = re.compile(r"(?:^|,)[ \t]*(\"(?:[^\"\n]|\"\"){0,4096}\"|[^,\n]*)")
+# A type, flag or masked cell, not a value.
+_NOT_A_CELL_VALUE = re.compile(
+    r"[^\w]*|\[REDACTED:[a-z0-9_]+\]|"
+    + _PLACEHOLDER
+    + r"|(?i:required|optional|yes|no|none|n/a|null|nil|true|false|string|str|int|integer"
+    r"|bool|boolean|number|text|secret|password|sensitive|hidden|masked|redacted|empty|unset)"
+)
+
+
+def _table_cells(line: str, kind: str) -> list[tuple[int, int]]:
+    """Each cell's text span (blanks, quotes and Markdown marks trimmed) in one table line."""
+    spans: list[tuple[int, int]] = []
+    if kind == "md":
+        bars = [m.start() for m in re.finditer(r"(?<!\\)\|", line)]
+        edges = [-1, *bars, len(line)]
+        spans = [(a + 1, b) for a, b in itertools.pairwise(edges)]
+        if bars and not line[: bars[0]].strip():
+            spans = spans[1:]  # the outer pipe opens the row
+        if spans and bars and line[bars[-1] + 1 :].strip() == "":
+            spans = spans[:-1]
+    elif kind == "tsv":
+        edges = [-1, *(i for i, c in enumerate(line) if c == "\t"), len(line)]
+        spans = [(a + 1, b) for a, b in itertools.pairwise(edges)]
+    else:
+        spans = [m.span(1) for m in _CSV_CELL.finditer(line)]
+    out = []
+    for a, b in spans:
+        while a < b and line[a] in " \t*_`":
+            a += 1
+        while b > a and line[b - 1] in " \t*_`\r":
+            b -= 1
+        if kind == "csv" and b - a >= 2 and line[a] == line[b - 1] == '"':
+            a, b = a + 1, b - 1
+        out.append((a, b))
+    return out
+
+
+def _value_cell(text: str, a: int, b: int) -> bool:
+    value = text[a:b]
+    return not _NOT_A_CELL_VALUE.fullmatch(value) and not _REFERENCE.fullmatch(value)
+
+
+def _table_findings(text: str) -> Iterator[tuple[int, int, str]]:
+    lines = text.split("\n")
+    starts = list(itertools.accumulate((len(x) + 1 for x in lines), initial=0))
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        kind = None
+        if "|" in line and i + 1 < len(lines) and "|" in lines[i + 1]:
+            if _DELIM_ROW.fullmatch(lines[i + 1].strip()):
+                kind = "md"
+        elif "\t" in line or "," in line:
+            sep = "\t" if "\t" in line else ","
+            parts = line.rstrip("\r").split(sep)
+            if all(_CSV_HEADER_CELL.fullmatch(c) for c in parts):
+                kind = "tsv" if sep == "\t" else "csv"
+        if kind is None:
+            i += 1
+            continue
+        header = _table_cells(line, kind)
+        columns = {}
+        for col, (a, b) in enumerate(header):
+            if (m := _HEADER_LABEL.fullmatch(line, a, b)) is not None:
+                columns[col] = "password_assignment" if m.group(1) else "secret_assignment"
+        j = i + (2 if kind == "md" else 1)
+        while j < len(lines) and lines[j].strip():
+            row = lines[j]
+            if kind == "md" and "|" not in row:
+                break
+            cells = _table_cells(row, kind)
+            if kind != "md" and len(cells) != len(header):
+                break
+            base = starts[j]
+            for col, (a, b) in enumerate(cells):
+                if col in columns and a < b and _value_cell(row, a, b):
+                    yield base + a, base + b, columns[col]
+                # A label cell then its value (a pipe-less row the row rule cannot anchor):
+                # one token, as the row rule takes.
+                if (
+                    kind == "md"
+                    and col + 1 < len(cells)
+                    and (m := _TABLE_LABEL.fullmatch(row, a, b)) is not None
+                ):
+                    c, d = cells[col + 1]
+                    if d - c >= 4 and not re.search(r"\s", row[c:d]) and _value_cell(row, c, d):
+                        kind_ = "password_assignment" if m.group(1) else "secret_assignment"
+                        yield base + c, base + d, kind_
+            j += 1
+        i = j
+
+
 def _secret_first(f: Finding) -> int:
     return f.category != "pii"
 
@@ -1261,6 +1566,13 @@ def find_sensitive(
                 if skip is None or not skip(f):
                     found.append(f)
                 pos = max(m.end(), m.start() + 1)
+        if builtin:  # the built-in rules read tables too
+            for start, end, kind in _table_findings(scanned):
+                if origin is not None:
+                    start, end = origin[start], origin[end - 1] + 1
+                f = Finding(kind, start, end, "secret")
+                if skip is None or not skip(f):
+                    found.append(f)
     found.sort(key=lambda f: (f.start, -(f.end - f.start)))
     if rank is None:
         rank = _secret_first

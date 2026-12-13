@@ -28,6 +28,8 @@ from agentsec.middleware.audit import (
     _argv_only,
     _argv_runs,
     _credential_key,
+    _nv_label,
+    _nv_value_key,
     _ssn_key,
 )
 from agentsec.middleware.redact import (
@@ -337,7 +339,7 @@ class DlpPolicy:
         matches: list[DlpMatch] = []
         total = count = 0
         try:
-            for path, text in _strings(arguments, "arguments", self.detectors):
+            for path, text in _json_strings(arguments, "arguments", self.detectors):
                 if isinstance(text, _Argv):  # its parts were counted and scanned already
                     matches += self._argv(text, path, tool)
                     continue
@@ -641,14 +643,13 @@ def _strings(
             yield f"{path}.<key>", key
             yield from _keyed(key, v, f"{path}.{_safe_key(key, extra)}", extra, depth + 1)
         # {"name": "Authorization", "value": ...}: HAR and Postman headers, k8s and ECS env
-        # entries, SSM parameters. The value is read under its name too, as a pair's is.
-        label = next(
-            (value[n] for n in ("name", "Name", "key", "Key") if isinstance(value.get(n), str)), ""
-        )
-        if _credential_key(label[-200:]) or _ssn_key(label[-200:]):
-            for n in ("value", "Value"):
-                if n in value:
-                    yield from _keyed(label, value[n], f"{path}.{n}", extra, depth + 1)
+        # entries, SSM parameters. The value is read under its name too, as a pair's is, and
+        # as the audit logger reads it (one helper, so the two cannot drift).
+        label = _nv_label(value.items())
+        if label is not None:
+            for k, v in value.items():
+                if _nv_value_key(k, label):
+                    yield from _keyed(label, v, f"{path}.{k}", extra, depth + 1)
     elif isinstance(value, list | tuple):
         # A list of (name, value) pairs, as in httpx/aiohttp header lists. Only a list of
         # pairs: a bare ["password", "email"] is two column names, not an assignment.
@@ -666,6 +667,39 @@ def _strings(
 
 
 _PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})
+
+
+def _json_strings(value: Any, path: str, extra: tuple[_Rule, ...]) -> Iterator[tuple[str, str]]:
+    """:func:`_strings`, plus every string and key of each string that is JSON (a body or
+    payload argument), ``_JSON_DEPTH`` strings deep: the API that gets it decodes it,
+    "\\u0067hp_" to "ghp_". Those are read as text, not under their keys' names, as the
+    string itself was."""
+    for p, text in _strings(value, path, extra):
+        yield p, text
+        if not isinstance(text, _Argv):
+            yield from _json_leaves(text, p, 0)
+
+
+def _json_leaves(text: str, path: str, inside: int) -> Iterator[tuple[str, str]]:
+    if inside >= _JSON_DEPTH or text.lstrip()[:1] not in ("{", "["):
+        return
+    try:
+        decoded = json.loads(text)
+    except (ValueError, RecursionError):
+        return
+    stack: list[tuple[Any, int]] = [(decoded, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_ARG_DEPTH:
+            raise _TooDeep
+        if isinstance(node, str):
+            yield f"{path}.(json)", node
+            yield from _json_leaves(node, f"{path}.(json)", inside + 1)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                stack += [(str(k), depth), (v, depth + 1)]
+        elif isinstance(node, list):
+            stack += [(v, depth + 1) for v in node]
 
 
 def _keyed(

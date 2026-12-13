@@ -40,6 +40,8 @@ _OPENERS = re.compile(
     )
 )
 _GLM = re.compile(rf"\s*({_NAME})\s*(?=<arg_key>|</tool_call>)")
+# vLLM's glm4_moe parser takes the first line as the name and pairs anywhere after it.
+_GLM_LINE = re.compile(rf"\s*({_NAME})[ \t]*\r?\n")
 # Argument formats as (opener, closers...): each value runs to its closer (see _tagged).
 _GLM_ARG = (re.compile("<arg_key>"), re.compile(r"</arg_key>\s*<arg_value>"), "</arg_value>")
 _FUNCTION = re.compile(rf"({_NAME})\s*>\s*")
@@ -80,6 +82,13 @@ _UNPARSED = "<unparsed>"
 _NAME_KEY = re.compile(rf"""\bname\b["']?\s*:\s*["']?({_NAME})""")
 _ARGS_KEY = re.compile(r"""\b(?:parameters|arguments)\b["']?\s*:""")
 _WINDOW = 65536
+# JSON5 strings (kept) and comments (blanked, so a comment next to the name key hides nothing).
+# Linear: a string stops at its newline, an unclosed comment runs to the end once. A BOM is
+# JSON5 whitespace (blanked too); a line comment ends at any JSON5 line terminator.
+_JS5 = re.compile(
+    r"""("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|/\*(?:.*?\*/|.*)|//[^\n\r\u2028\u2029]*|\ufeff""",
+    re.S,
+)
 _DEEP = object()  # JSON too deep for Python's decoder (valid for other parsers): refused
 _CUT = object()  # JSON cut off by the end of the text
 # ast.parse holds the GIL (no tick) at about 2 us a character: a longer pythonic text is refused.
@@ -164,13 +173,17 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
                 return _malformed(text, j, "</tool_call>")
             return _json_calls(text, j, "</tool_call>")
         m = _GLM.match(text, i)
+        lenient: list[tuple[str, Any]] = []
         if m is None:
-            # Qwen-Agent's regex fallback runs a JSON name in any closed body ('call: {...}').
-            k = text.find("</tool_call>", j, j + _WINDOW)
-            name = _NAME_KEY.search(text, j, k) if k >= 0 else None
-            return [(name.group(1), _UNPARSED)] if name else []
+            # Qwen-Agent's regex fallback runs a JSON name in any closed body ('call: {...}'),
+            # and vLLM's GLM parser a first-line name with stray text before its arguments.
+            if text.find("</tool_call>", j, j + _WINDOW) >= 0:
+                lenient = _malformed(text, j, "</tool_call>")
+            m = _GLM_LINE.match(text, i)
+            if m is None or text.find("</tool_call>", m.end()) < 0:
+                return lenient
         body = _until(text, m.end(), "</tool_call>")
-        return [(m.group(1), _pairs(_tagged(body, *_GLM_ARG)))]
+        return [(m.group(1), _pairs(_tagged(body, *_GLM_ARG))), *lenient]
     if opener == "<function=":
         m = _FUNCTION.match(text, i)
         if m is None:
@@ -182,7 +195,13 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
         for p in _PARAM.finditer(body):
             params.append((p.group(1), p.group(2).removeprefix("\n").removesuffix("\n")))
         if not params and body.strip():
-            return []
+            # vLLM's qwen3coder parser runs a closed or <tool_call>-wrapped function with {}
+            # whatever its body holds; a lenient reader may read more: unreadable, so denied.
+            start = i - len(opener)
+            k = text.rfind("<tool_call>", 0, start)
+            inside = k >= 0 and text.find("</tool_call>", k, start) < 0
+            closed = text.find("</function>", m.end()) >= 0
+            return [(m.group(1), _UNPARSED)] if closed or inside else []
         return [(m.group(1), _pairs(params))]
     if opener == "[TOOL_CALLS]":
         j = _ws(text, i)
@@ -248,7 +267,8 @@ def _malformed(text: str, i: int, stop: str, deep: bool = False) -> list[tuple[s
     # Past the window with no stop: the name may be further on (after a long filler).
     long = end < 0 and len(text) > i + _WINDOW
     end = i + _WINDOW if end < 0 else end
-    if m := _NAME_KEY.search(text, i, end):
+    window = _JS5.sub(lambda t: t.group() if t.group(1) else " " * len(t.group()), text[i:end])
+    if m := _NAME_KEY.search(window):
         return [(m.group(1), _UNPARSED)]
     refuse = deep or long or text.find("\\", i, end) >= 0
     return [("?tool_markup", _UNPARSED)] if refuse else []
@@ -369,6 +389,11 @@ def _json_calls(text: str, i: int, stop: str = "", bare: bool = False) -> list[t
             # client keeping the first value may read a call there.
             dup = isinstance(v, _Dup)
             args = v.get("arguments", v.get("parameters", {})) if isinstance(v, dict) else None
+            # Both keys, differing: clients read one or the other (vLLM "arguments", Meta's
+            # llama-models "parameters"), so neither alone is what runs: refused as ambiguous.
+            both = isinstance(v, dict) and {"arguments", "parameters"} <= v.keys()
+            if both and _canon(v["arguments"]) != _canon(v["parameters"]):
+                args = _UNPARSED
             if (
                 not isinstance(v, dict)
                 or not (dup and "name" in v or isinstance(v.get("name"), str))
@@ -383,8 +408,12 @@ def _json_calls(text: str, i: int, stop: str = "", bare: bool = False) -> list[t
                         or isinstance(v, _Dup)
                         and _first_name_is_str(v.raw)
                     )
-                    # Llama 3's are an object: {"arguments": ["-x"]} is data
-                    and (dup or isinstance(args, dict))
+                    # Llama 3's are an object (either key): {"arguments": ["-x"]} is data
+                    and (
+                        dup
+                        or isinstance(v.get("arguments"), dict)
+                        or isinstance(v.get("parameters"), dict)
+                    )
                 )
             ):
                 if not bare:
@@ -408,6 +437,10 @@ def _json_calls(text: str, i: int, stop: str = "", bare: bool = False) -> list[t
         if not text.startswith(";", i):
             return out
         i += 1
+
+
+def _canon(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, default=str)  # 1, 1.0 and true differ
 
 
 def _first_name_is_str(raw: str) -> bool:

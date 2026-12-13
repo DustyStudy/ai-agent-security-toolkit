@@ -6,8 +6,6 @@ one more key ("id") was read as data (#26)."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.integrations.litellm_textcalls import MAX_OPENERS, text_calls
@@ -21,6 +19,7 @@ from tests.test_litellm_policy import (
     _request,
     setup,  # noqa: F401  (fixture)
 )
+from tests.timing import cpu_budget
 
 DEEP = "[" * 5000 + "]" * 5000
 
@@ -50,14 +49,12 @@ def test_calls_per_text_are_bounded_in_every_form(setup, tmp_path, text):  # noq
 
 def test_long_pythonic_answer_is_refused_without_parsing_it():
     text = "[" + ",".join(["a(b=1)"] * 200_000) + "]"  # 1.4 MB; ast.parse alone ~3 s
-    started = time.perf_counter()
-    assert text_calls([text]) == [("?tool_markup", "<unparsed>")]
-    assert time.perf_counter() - started < 1
+    with cpu_budget(1):
+        assert text_calls([text]) == [("?tool_markup", "<unparsed>")]
     # A long bracketed answer that is no call list (JSON data, citations) is not parsed.
     for data in ("[" + "1," * 100_000 + "1]", "[1] see " + "x " * 50_000 + "[2]"):
-        started = time.perf_counter()
-        assert text_calls([data]) == []
-        assert time.perf_counter() - started < 1
+        with cpu_budget(1):
+            assert text_calls([data]) == []
 
 
 def test_head_regex_is_linear_on_adversarial_input():
@@ -68,9 +65,8 @@ def test_head_regex_is_linear_on_adversarial_input():
         "[a#" + "#" * 200_000 + "]",
         "[a" + "#x\n" * 70_000 + "]",
     ):
-        started = time.perf_counter()
-        text_calls([text])
-        assert time.perf_counter() - started < 1
+        with cpu_budget(1):
+            text_calls([text])
 
 
 @pytest.mark.parametrize(
@@ -84,9 +80,8 @@ def test_long_pythonic_list_with_an_odd_start_is_still_refused(head):
 def test_name_search_is_bounded_on_adversarial_input():
     filler = "name " * 40_000 + "\\"  # no colon: never a name, read once per opener
     for opener in ("<tool_call>{", "[TOOL_CALLS][", "<|python_tag|>{"):
-        started = time.perf_counter()
-        text_calls([(opener + filler) * 70])
-        assert time.perf_counter() - started < 2
+        with cpu_budget(2):
+            text_calls([(opener + filler) * 70])
 
 
 # ------------------------------------------------------------------ #2 / #33 / #26: fail closed

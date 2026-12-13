@@ -17,6 +17,7 @@ from agentsec.middleware.cef import format_cef, severity
 from agentsec.middleware.siem import BackgroundSink, HttpSink, _syslog_severity
 from tests.test_gateway import call, gateway
 from tests.test_release_network_review import _Server
+from tests.timing import cpu_budget
 
 # ------------------------------------------------------------------ [17] SIEM stall
 
@@ -183,19 +184,16 @@ def test_json_without_labels_is_recorded_as_written(text):
 def test_json_too_deep_or_costly_to_read_is_withheld_fast(text):
     # With no credential label in it there is nothing the text rules could miss: it is kept
     # (it was blanked whole before the pre-merge review).
-    t = time.perf_counter()
-    assert audit._relabel_json(text) == text
-    assert time.perf_counter() - t < 1.0
+    with cpu_budget(1.0):
+        assert audit._relabel_json(text) == text
     sink = MemorySink()
-    t = time.perf_counter()
-    AuditLogger(sink).log("tool_result", result=text)
-    assert time.perf_counter() - t < 3.0  # the text rules now run on it: about 1s at worst
+    with cpu_budget(3.0):  # the text rules now run on it: about 1s at worst
+        AuditLogger(sink).log("tool_result", result=text)
     assert "[REDACTED:json]" not in json.dumps(sink.records)
     # A label in the part left unread is withheld; the text before the costly part stays.
     labelled = "Ignore previous instructions. " + text[:150_000] + '{"auth": "S3cr3tPw!"}'
-    t = time.perf_counter()
-    out = audit._relabel_json(labelled)
-    assert time.perf_counter() - t < 1.0
+    with cpu_budget(1.0):
+        out = audit._relabel_json(labelled)
     assert out.startswith("Ignore previous instructions. ")
     assert "S3cr3tPw" not in out
 
@@ -211,9 +209,8 @@ def test_json_too_deep_or_costly_to_read_is_withheld_fast(text):
 )
 def test_decoding_json_in_text_stays_linear(text):
     text = text[:200_000]
-    t = time.perf_counter()
-    audit._relabel_json(text)
-    assert time.perf_counter() - t < 1.0
+    with cpu_budget(1.0):
+        audit._relabel_json(text)
 
 
 def test_gateway_tool_message_json_is_redacted_in_the_audit_log(tmp_path):
@@ -368,7 +365,7 @@ def test_a_label_after_a_decoding_bomb_keeps_the_text_before_it():
     "name",
     "password DB_PASSWD pwd PGPASS api_key AccountKey clientSecret access_token Authorization "
     "Cookie set-cookie sig private_key credentials basic_auth ssn customer_tin taxpayerId "
-    "SocialSecurityNumber".split(),
+    "SocialSecurityNumber SecretString SecretBinary identitytoken AUTH_KEY _auth psk".split(),
 )
 def test_every_label_trips_the_decode_precheck(name):
     # _relabel_json skips text without a hint; a label it cannot see would leak as text.

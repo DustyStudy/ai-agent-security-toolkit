@@ -137,20 +137,20 @@ class Blocklist:
         return []
 
     def match_ip(self, ip: IPAddress) -> list[Hit]:
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        value = int(ip)
-        for f in self.feeds:
-            if f.kind != "ip":
-                continue
-            for (version, plen), nets in f.networks.items():
-                if version != ip.version:
+        """Match ``ip`` and every IPv4 address an IPv6 form embeds (mapped, NAT64, 6to4, ...)."""
+        for cand in _candidates(ip):
+            value = int(cand)
+            for f in self.feeds:
+                if f.kind != "ip":
                     continue
-                shift = ip.max_prefixlen - plen
-                if value >> shift in nets:
-                    cls = ipaddress.IPv4Network if version == 4 else ipaddress.IPv6Network
-                    entry = cls(((value >> shift) << shift, plen))
-                    return [Hit(f, "ip", str(ip), str(entry))]
+                for (version, plen), nets in f.networks.items():
+                    if version != cand.version:
+                        continue
+                    shift = cand.max_prefixlen - plen
+                    if value >> shift in nets:
+                        cls = ipaddress.IPv4Network if version == 4 else ipaddress.IPv6Network
+                        entry = cls(((value >> shift) << shift, plen))
+                        return [Hit(f, "ip", str(cand), str(entry))]
         return []
 
     def stale_errors(self) -> list[str]:
@@ -175,6 +175,29 @@ class Blocklist:
             "list_age_s": None if age is None else int(age),
             "resolved": list(resolved) if resolved is not None else None,
         }
+
+
+# NAT64 well-known prefix (RFC 6052) and the local-use NAT64 prefix (RFC 8215, /96 form).
+_NAT64 = (ipaddress.IPv6Network("64:ff9b::/96"), ipaddress.IPv6Network("64:ff9b:1::/48"))
+# deprecated IPv4-compatible ::a.b.c.d, and SIIT IPv4-translated ::ffff:0:a.b.c.d (RFC 2765)
+_COMPAT = (ipaddress.IPv6Network("::/96"), ipaddress.IPv6Network("::ffff:0:0:0/96"))
+
+
+def _candidates(ip: IPAddress) -> list[IPAddress]:
+    """Each IPv4 address an IPv6 ``ip`` routes to (checked as IPv4), then ``ip`` itself."""
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return [ip]
+    out: list[IPAddress] = []
+    if ip.ipv4_mapped:
+        out.append(ip.ipv4_mapped)
+    if ip.sixtofour:
+        out.append(ip.sixtofour)
+    if ip.teredo:
+        out.extend(ip.teredo)  # (server, client)
+    if any(ip in n for n in (*_NAT64, *_COMPAT)):
+        out.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    # IPv4 first, so a mapped address keeps reporting its IPv4 form as before.
+    return [*out, ip]
 
 
 def reason(hit: Hit, host: str) -> str:

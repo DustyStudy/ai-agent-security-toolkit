@@ -8,13 +8,13 @@ between a credential label and its value; [13] {"name": ..., "value": ...} crede
 from __future__ import annotations
 
 import json
-import time
 
 import pytest
 
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import find_sensitive, redact_text
 from agentsec.middleware.validators import OutputGuard
+from tests.timing import cpu_budget
 
 PW = "Sup3rS3cretPw"
 HEX = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"
@@ -210,10 +210,9 @@ def test_redaction_is_idempotent(text: str) -> None:
     ],
 )
 def test_new_rules_stay_linear(text: str) -> None:
-    start = time.perf_counter()
-    find_sensitive(text, max_scan_chars=len(text))
-    # The whole rule set (about 1s on 200K adversarial characters before this round).
-    assert time.perf_counter() - start < 6.0
+    with cpu_budget(6.0):
+        find_sensitive(text, max_scan_chars=len(text))
+        # The whole rule set (about 1s on 200K adversarial characters before this round).
 
 
 # Pre-merge review B1: a comment after the key was rescanned per key (quadratic).
@@ -232,9 +231,8 @@ def test_new_rules_stay_linear(text: str) -> None:
 )
 def test_yaml_list_and_table_rules_stay_linear(text):
     text = text[:200_000]
-    start = time.perf_counter()
-    find_sensitive(text, max_scan_chars=len(text))
-    assert time.perf_counter() - start < 3.0  # about 0.9s; 21-34s before the fix
+    with cpu_budget(3.0):  # about 0.9s; 21-34s before the fix
+        find_sensitive(text, max_scan_chars=len(text))
 
 
 # Pre-merge review B2: prose under a credential label is not a value.

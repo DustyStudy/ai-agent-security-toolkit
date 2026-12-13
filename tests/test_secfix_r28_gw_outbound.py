@@ -124,19 +124,28 @@ def test_raw_block_match_is_not_counted_twice():
 
 
 @pytest.mark.parametrize(
-    "text",
+    "make",
     [
-        "\\u005c" + "u005c" * 40_000,  # one escape decoded per level
-        "\\" * 200_000,  # halves each level
-        "\\/" * 100_000,
-        ("\\u0067hp_" + "a" * 30 + " ") * 5_000,
+        lambda n: "\\u005c" + "u005c" * (n // 5),  # one escape decoded per level
+        lambda n: "\\" * n,  # halves each level
+        lambda n: "\\/" * (n // 2),
+        lambda n: ("\\u0067hp_" + "a" * 30 + " ") * (n // 41),
     ],
 )
-def test_adversarial_escapes_stay_fast(text):
+def test_adversarial_escapes_stay_fast(make):
+    # Linear: 4x the text costs about 4x (quadratic would be about 16x). A wall-clock bound
+    # alone failed on loaded CI runners; the ratio holds on any machine.
     policy = DlpPolicy()
-    start = time.perf_counter()
-    escaped(text, "p", policy, set())
-    assert time.perf_counter() - start < 2.5  # one raw 200k scan takes ~1s here
+
+    def cost(chars):
+        text = make(chars)
+        start = time.perf_counter()
+        escaped(text, "p", policy, set())
+        return time.perf_counter() - start
+
+    small, big = cost(50_000), cost(200_000)
+    assert big < 8 * small + 0.5, (small, big)
+    assert big < 15  # about 1 s here; a pathological slowdown still fails
 
 
 def test_escaped_secret_in_a_key_blocks():

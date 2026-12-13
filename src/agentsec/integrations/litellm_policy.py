@@ -577,9 +577,15 @@ class WriteBackError(RuntimeError):
 
 class _Mark(tuple[str, ...]):
     """``(call_type, *taint sources)`` of one request, kept in its metadata for the answer
-    check. A client can put JSON in the request metadata but cannot create this type."""
+    check. A client can put JSON in the request metadata but cannot create this type.
+    ``offered``: the tool names the client declared, before the policy removed any."""
 
-    __slots__ = ()
+    offered: frozenset[str] = frozenset()
+
+    def __new__(cls, items: Iterable[str], offered: Iterable[str] = ()) -> _Mark:
+        mark = super().__new__(cls, items)
+        mark.offered = frozenset(offered)
+        return mark
 
     @property
     def call_type(self) -> str:
@@ -1020,6 +1026,30 @@ def _embedded(s: _Str) -> _Str:
     if _DATA_URL.match(s.text) or (len(s.path) > 2 and s.path[-1] != "text"):
         return dataclasses.replace(s, kind="inline")
     return s
+
+
+_JSON_ESCAPE = re.compile(r'\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))')
+_ESCAPED = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _unescaped(text: str) -> str | None:
+    """``text`` with its JSON string escapes decoded wherever they are (whole JSON, JSON in
+    prose or a code fence, invalid JSON), again for JSON inside JSON strings up to
+    :data:`_JSON_DEPTH`. None when nothing decodes. Linear: one regex pass per level."""
+    out = text
+    for _ in range(_JSON_DEPTH):
+        if "\\" not in out:
+            break
+        new = _JSON_ESCAPE.sub(
+            lambda m: chr(int(m[1], 16)) if m[1] else _ESCAPED.get(m[2], m[2]), out
+        )
+        if new == out:
+            break
+        out = new
+    if out == text:
+        return None
+    # Escaped surrogate pairs (an emoji) joined; a lone one replaced, never passed on.
+    return out.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 def _decoded(text: str) -> str | None:
@@ -1846,6 +1876,14 @@ _FN_TOOL_KEYS = frozenset(
 
 
 _NATIVE_FORBIDDEN = frozenset({"function", "custom", "parameters", "input_schema"})
+
+
+def _tool_names(tools: Any) -> set[str]:
+    """The names a client's ``tools`` list declares (as a client-side parser knows them)."""
+    named: set[str] = set()
+    for t in tools if isinstance(tools, list) else ():
+        named |= {_tool_def(t)[0], str(t.get("name"))} if isinstance(t, dict) else set()
+    return named
 
 
 def _tool_def(tool: Any) -> tuple[str, Mapping[str, Any] | None]:
@@ -3121,7 +3159,8 @@ class Checker:
                 if t not in scanned
             ]
         self._outbound(c, texts, edits, body)
-        return (edits if self.enforce else []), _Mark((call_type, *_taint(data)))
+        mark = _Mark((call_type, *_taint(data)), _tool_names(data.get("tools")))
+        return (edits if self.enforce else []), mark
 
     def _file_text(self, s: _Str, by_path: Mapping[Path_, str]) -> bool:
         """Whether user text ``s`` reads as a file: a tool's result a client sent as user text
@@ -3593,10 +3632,10 @@ class Checker:
         # block of a longer answer counts if it names a tool the request offers, the policy
         # names or the system prompt writes (a client that parses prompted calls describes its
         # tools there): any other is an example (a coding answer showing a format).
-        offered = data.get("tools")
-        named = {*c.guard.policy.tools, *_system_words(data)}
-        for t in offered if isinstance(offered, list) else ():
-            named |= {_tool_def(t)[0], str(t.get("name"))} if isinstance(t, dict) else set()
+        # Offered as the client sent them: the request hook removes tools the policy denies,
+        # and a client that declared one still runs a call to it (read from the mark).
+        named = {*c.guard.policy.tools, *_system_words(data), *_tool_names(data.get("tools"))}
+        named |= mark.offered if mark is not None else set()
 
         # Read joined too, as clients join the text parts (see the output check below): a call
         # split across two text blocks or output_text parts parses in neither alone.
@@ -3676,14 +3715,23 @@ class Checker:
         # Each kind's thoughts with the text, in the order shown (a thought after the text is
         # read after it), once: not each thought with the whole text (T scans of it).
         reasoned += [[t for k, t in shown if k in (kind, key)] for kind in kinds for key in parts]
-        for group in [*parts.values(), *reasoned]:
+        # Any other list a client may show item after item (chat thinking_blocks, Converse
+        # reasoningContentBlocks): joined per field within a choice, as LiteLLM joins them
+        # into reasoning_content. Signed blocks cannot be edited, so a match there refuses.
+        listed: dict[tuple[Path_, Path_], list[str]] = {}
+        for s, r in zip(texts, results, strict=True):
+            at = 2 if s.path[:1] == ("choices",) else 0
+            if _part_key(s) is None and any(isinstance(p, int) for p in s.path[at:]):
+                field = tuple(p for p in s.path[at:] if not isinstance(p, int))
+                listed.setdefault((s.path[:at], field), []).append(r.text)
+        for group in [*parts.values(), *reasoned, *listed.values()]:
             if len(group) > 1:
                 _live()
                 joined = "".join(group)
                 r = self.config.output_guard.process(joined)
-                blocked |= not r.allowed or r.text != joined
+                blocked |= not r.allowed or r.text != joined or self._escaped_fails(r.text)
         for s, r in zip(texts, results, strict=True):
-            blocked |= not r.allowed
+            blocked |= not r.allowed or self._escaped_fails(r.text)
             if not r.allowed or r.text == s.text:
                 continue
             if not (isinstance(s.holder, dict) and s.holder.get("signature")):
@@ -3708,6 +3756,7 @@ class Checker:
             _live()
             r = self.config.output_guard.process(text)
             blocked |= not r.allowed or (r.text != text and not _SIDE & set(key))
+            blocked |= self._escaped_fails(r.text)
             changed_elsewhere |= r.text != text
         # Dict keys reach the client too (a Responses metadata key, say) and cannot be rewritten.
         keys = "\n".join(dict.fromkeys(_keys(view, frozenset(skip))))
@@ -3738,7 +3787,7 @@ class Checker:
         known = {s.text: r for s, r in zip(texts, results, strict=True)}
         for text in dict.fromkeys(extra_strings):
             r = known.get(text) or self.config.output_guard.process(text)
-            blocked |= not r.allowed
+            blocked |= not r.allowed or self._escaped_fails(r.text)
             changed_elsewhere |= r.text != text
         if blocked:
             c.log.log("litellm_output_blocked", enforced=self.enforce, streamed=streamed)
@@ -3763,6 +3812,17 @@ class Checker:
             enforced=self.enforce,
         )
         return edits if self.enforce else []
+
+    def _escaped_fails(self, text: str) -> bool:
+        """Whether answer text, once a client decodes its JSON escapes (a JSON-mode answer the
+        SDK json.loads), fails the output check: one escaped letter hides a key from the raw
+        scan. Read on the already-checked text, and refused: an escape cannot be redacted in
+        place (as :meth:`_outbound` refuses a late match)."""
+        if (d := _unescaped(text)) is None:
+            return False
+        _live()
+        r = self.config.output_guard.process(d)
+        return not r.allowed or r.text != d
 
     def _screen_output(self, c: _Ctx, texts: Sequence[str]) -> list[GuardResult]:
         """OutputGuard on every answer string, audited once per answer (as :meth:`_screen`)."""

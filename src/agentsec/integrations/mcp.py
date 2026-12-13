@@ -414,7 +414,8 @@ def _audit_view(result: Any, detectors: tuple[Any, ...] = ()) -> Any:
     blocks = _get(result, "content", default=None)
     if not isinstance(blocks, list) or not hasattr(result, "model_copy"):
         return result
-    where = {}  # block index -> what holds its text: the block, or its embedded resource
+    # block index -> what holds its text: the block, or its embedded resource
+    where: dict[int, Any] = {}
     for i, b in enumerate(blocks):
         resource = getattr(b, "resource", None)
         for holder in (b, resource):

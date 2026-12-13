@@ -776,7 +776,7 @@ def _parse_int(digits: str) -> int | str:
     return int(digits) if len(digits) < 4000 else digits
 
 
-class _Pairs(list):  # type: ignore[type-arg]
+class _Pairs(list[Any]):
     """A decoded JSON object as its (key, value) pairs: a repeated key keeps every value, so
     {"tax_id": "123456789", "tax_id": null} cannot hide the first behind the last."""
 

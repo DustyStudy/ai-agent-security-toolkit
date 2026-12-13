@@ -592,8 +592,9 @@ _QUOTED = r"\"(?:[^\"\\\n]|\\.){0,4096}\"|'(?:[^'\\\n]|\\.){0,4096}'|`[^`\n]{0,4
 def _not_scheme_reference(group: int) -> Callable[[re.Match[str]], bool]:
     # Adjacent literals (group 3) that are both names are a lookup or a rename:
     # replace("password", "token").
-    return lambda m: not _SCHEME_REFERENCE.fullmatch(m.group(group)) and (
-        group != 3 or not _NAME_LITERAL.fullmatch(m.group(group))
+    return lambda m: (
+        not _SCHEME_REFERENCE.fullmatch(m.group(group))
+        and (group != 3 or not _NAME_LITERAL.fullmatch(m.group(group)))
     )
 
 
@@ -1436,8 +1437,8 @@ def _table_findings(text: str) -> Iterator[tuple[int, int, str]]:
                 kind = "md"
         elif "\t" in line or "," in line:
             sep = "\t" if "\t" in line else ","
-            cells = line.rstrip("\r").split(sep)
-            if all(_CSV_HEADER_CELL.fullmatch(c) for c in cells):
+            parts = line.rstrip("\r").split(sep)
+            if all(_CSV_HEADER_CELL.fullmatch(c) for c in parts):
                 kind = "tsv" if sep == "\t" else "csv"
         if kind is None:
             i += 1

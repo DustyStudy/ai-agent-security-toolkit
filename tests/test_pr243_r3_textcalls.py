@@ -9,7 +9,7 @@ import tracemalloc
 
 import pytest
 
-from agentsec.integrations.litellm_textcalls import text_calls
+from agentsec.integrations.litellm_textcalls import MAX_OPENERS, text_calls
 from agentsec.middleware.validators import _unique_keys
 from tests.test_litellm_policy import (
     WHO,
@@ -48,7 +48,7 @@ def test_repeated_key_in_a_long_list_costs_linear_memory():
     finally:
         tracemalloc.stop()
     assert time.perf_counter() - started < 30  # tracemalloc slows it; ~2 s before the fix
-    assert len(calls) == 5000
+    assert len(calls) == MAX_OPENERS + 1 and calls[-1][0] == "?tool_markup"  # bounded (R28)
     carriers = [args for _, args in calls if isinstance(args, str)]
     assert len(carriers) == 1  # the list's text once, refused for its repeated key
     with pytest.raises(ValueError):

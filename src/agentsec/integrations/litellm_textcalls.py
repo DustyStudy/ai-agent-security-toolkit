@@ -42,7 +42,7 @@ _OPENERS = re.compile(
 _GLM = re.compile(rf"\s*({_NAME})\s*(?=<arg_key>|</tool_call>)")
 # Argument formats as (opener, closers...): each value runs to its closer (see _tagged).
 _GLM_ARG = (re.compile("<arg_key>"), re.compile(r"</arg_key>\s*<arg_value>"), "</arg_value>")
-_FUNCTION = re.compile(rf"({_NAME})>\s*")
+_FUNCTION = re.compile(rf"({_NAME})\s*>\s*")
 # vLLM's qwen3 parser ends a value at its closer, the next parameter, the function end or EOF.
 # Run by finditer, so no leading \s*: from every position of a whitespace run it would read the
 # rest of the run again (quadratic in one C call). The patterns that open with \s* are .match only.
@@ -72,7 +72,22 @@ _LAST_WINS = json.JSONDecoder()
 _FENCE_LINE = re.compile(r"^[ \t]*(?:`{3,}|~{3,}).*$", re.M)
 # A code span on one line. Bounded, so an unclosed one reads no further than that.
 _SPAN = re.compile(r"(?<!`)(`{1,2})(?!`)[^\n]{1,1024}?(?<!`)\1(?!`)")
-MAX_OPENERS = 64  # format openers parsed per text; past it the answer is refused
+MAX_OPENERS = 64  # format openers parsed, and calls read, per text; past it the answer is refused
+# Arguments of a call whose markup does not parse: no parser reads them, so the guard denies it.
+_UNPARSED = "<unparsed>"
+# A name in markup strict JSON cannot read (JSON5, a fenced body, too deep): Qwen-Agent's
+# fallback still finds it. Searched in a bounded window (.search with endpos).
+_NAME_KEY = re.compile(rf"""\bname\b["']?\s*:\s*["']?({_NAME})""")
+_ARGS_KEY = re.compile(r"""\b(?:parameters|arguments)\b["']?\s*:""")
+_WINDOW = 65536
+_DEEP = object()  # JSON too deep for Python's decoder (valid for other parsers): refused
+_CUT = object()  # JSON cut off by the end of the text
+# ast.parse holds the GIL (no tick) at about 2 us a character: a longer pythonic text is refused.
+_PY_MAX = 65536
+# The start of a pythonic call list ([fn(, [ (a.b) (, comments): a longer bracketed answer that
+# does not start so (a JSON array, "[1] ... [2]") is not one, so it is not parsed. Linear: '#'
+# is in no class and a comment ends at its newline.
+_PY_HEAD = re.compile(r"\[(?:\s|\\\n|\(|#[^\n]*\n)*[^\W\d](?:[\w.\s\\)]|#[^\n]*\n)*\(")
 
 
 def text_calls(
@@ -110,7 +125,11 @@ def _calls(
     if stripped.startswith("{"):  # Llama 3 JSON: the whole answer is the call
         found += _json_calls(text, text.index("{"), bare=True)
     pythonic = _LLAMA4.sub("", stripped).strip()
-    if pythonic.startswith("[") and pythonic.endswith("]"):  # Llama 4: [fn(a=1), g(b="x")]
+    if (  # Llama 4: [fn(a=1), g(b="x")]
+        pythonic.startswith("[")
+        and pythonic.endswith("]")
+        and (len(pythonic) <= _PY_MAX or _PY_HEAD.match(pythonic))
+    ):
         found += _pythonic(pythonic) or []
     code = text
     if known is not None and _OPENERS.search(text):
@@ -120,24 +139,36 @@ def _calls(
     prose = _FENCE_LINE.sub("", code).strip()
     for n, m in enumerate(_OPENERS.finditer(text)):
         tick()
-        if n == MAX_OPENERS:
-            # Each opener may read to the end of the text: bounded, and refused past the bound.
-            return [*found, ("?tool_markup", {})]
+        if n == MAX_OPENERS or len(found) > MAX_OPENERS:
+            break
         calls = _at(text, m.group(), m.end())
         if known is not None and prose and code[m.start()] != text[m.start()]:
             # An example in a code block, unless it carries a repeated key (refused anywhere).
             calls = [c for c in calls if c[0] in known or isinstance(c[1], _Dup)]
         found += calls
-    return found
+    else:
+        if len(found) <= MAX_OPENERS:
+            return found
+    # Each opener may read to the end of the text, and a list (or a whole-answer form) holds
+    # any number of calls, each a guard decision and two audit records: refused past the bound.
+    return [*found[:MAX_OPENERS], ("?tool_markup", {})]
 
 
 def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
     if opener == "<tool_call>":
-        if text.startswith("{", _ws(text, i)):
-            return _json_calls(text, i)
+        j = _ws(text, i)
+        if text.startswith(("{", "[", "```", "~~~"), j):
+            # Hermes JSON. Qwen-Agent also runs a body json5 reads, or its regex fallback finds
+            # a name in (a fenced body): what strict JSON cannot read as calls is _malformed.
+            if text[j] in "`~":
+                return _malformed(text, j, "</tool_call>")
+            return _json_calls(text, j, "</tool_call>")
         m = _GLM.match(text, i)
         if m is None:
-            return []
+            # Qwen-Agent's regex fallback runs a JSON name in any closed body ('call: {...}').
+            k = text.find("</tool_call>", j, j + _WINDOW)
+            name = _NAME_KEY.search(text, j, k) if k >= 0 else None
+            return [(name.group(1), _UNPARSED)] if name else []
         body = _until(text, m.end(), "</tool_call>")
         return [(m.group(1), _pairs(_tagged(body, *_GLM_ARG)))]
     if opener == "<function=":
@@ -145,8 +176,7 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
         if m is None:
             return []
         if text.startswith("{", m.end()):  # Llama 3.1: <function=NAME>{json}</function>
-            args = _json(text, m.end())[0]
-            return [(m.group(1), args)] if isinstance(args, dict) else []
+            return _named(m.group(1), text, m.end(), "</function>")
         body = _until(text, m.end(), "</function>")
         params = []
         for p in _PARAM.finditer(body):
@@ -159,11 +189,10 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
         if text.startswith(("[", "{"), j):  # [TOOL_CALLS][{"name": .., "arguments": ..}]
             return _json_calls(text, j)
         m = _MISTRAL.match(text, j)
-        args = _json(text, m.end())[0] if m else None
-        return [(m.group(1), args)] if m and isinstance(args, dict) else []
+        return _named(m.group(1), text, m.end()) if m else []
     if opener == "<|python_tag|>":
-        if text.startswith("{", _ws(text, i)):
-            return _json_calls(text, i)
+        if text.startswith("{", j := _ws(text, i)):
+            return _json_calls(text, j)
         # Built-in tools: <|python_tag|>brave_search.call(query="...")
         src = _LLAMA_END.split(text[i:], maxsplit=1)[0].strip()
         calls = _pythonic(src) or []
@@ -173,19 +202,16 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
         k = text.find("<|message|>", i, i + 256) if m else -1
         if m is None or k < 0 or any(e in text[i:k] for e in _HARMONY_END):
             return []
-        args = _json(text, k + len("<|message|>"))[0]
-        return [(m.group(), args)] if isinstance(args, dict) else []
+        return _named(m.group(), text, k + len("<|message|>"), "<|call|>")
     if opener == "<|tool_call_begin|>":
         m = _KIMI.match(text, i)
-        args = _json(text, m.end())[0] if m else None
-        return [(m.group(1), args)] if m and isinstance(args, dict) else []
+        return _named(m.group(1), text, m.end(), "<|tool_call_end|>") if m else []
     if opener == "<|open|>call":
         m = _KIMI3.match(text, i)
         if m is None:
             return []
         if (js := _KIMI3_JSON.match(text, m.end())) is not None:
-            args = _json(text, js.end())[0]
-            return [(m.group(1), args)] if isinstance(args, dict) else []
+            return _named(m.group(1), text, js.end(), "<|close|>call")
         body = _until(text, m.end(), "<|close|>call")
         found = _tagged(body, *_KIMI3_ARG)
         return [(m.group(1), _pairs((k, v if t == "string" else _loose(v)) for k, t, v in found))]
@@ -198,8 +224,34 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
         return [(m.group(1), _pairs((k, v if s == "true" else _loose(v)) for k, s, v in found))]
     # DeepSeek R1 / V3.1
     m = _DEEPSEEK.match(text, i)
-    args = _json(text, m.end())[0] if m else None
-    return [(m.group(1) or m.group(2), args)] if m and isinstance(args, dict) else []
+    end = f"<{_FW}tool{_SP}call{_SP}end{_FW}>"
+    return _named(m.group(1) or m.group(2), text, m.end(), end) if m else []
+
+
+def _named(name: str, text: str, i: int, closer: str = "") -> list[tuple[str, Any]]:
+    """The call ``name`` with the JSON object at ``i`` as its arguments. One that does not
+    parse as an object (JSON5, too deep for Python) is a call a lenient client still runs, so
+    its arguments are kept unreadable (denied); one cut off by the end of the text (one view
+    of a split answer, with no ``closer`` after it) is not a call."""
+    args = _json(text, i)[0]
+    if args is _CUT and not (closer and text.find(closer, i) >= 0):
+        return []
+    return [(name, args if isinstance(args, dict) else _UNPARSED)]
+
+
+def _malformed(text: str, i: int, stop: str, deep: bool = False) -> list[tuple[str, Any]]:
+    """A call whose JSON at ``i`` (up to ``stop``) strict JSON does not read: by the name a
+    lenient parser (json5, Qwen-Agent's regex fallback) finds in it, else refused if it is too
+    deep or escaped (a json5 name such as 'na\\u006de'); else prose naming a format, or a call
+    cut off before its name."""
+    end = text.find(stop, i, i + _WINDOW) if stop else -1
+    # Past the window with no stop: the name may be further on (after a long filler).
+    long = end < 0 and len(text) > i + _WINDOW
+    end = i + _WINDOW if end < 0 else end
+    if m := _NAME_KEY.search(text, i, end):
+        return [(m.group(1), _UNPARSED)]
+    refuse = deep or long or text.find("\\", i, end) >= 0
+    return [("?tool_markup", _UNPARSED)] if refuse else []
 
 
 def _ws(text: str, i: int) -> int:
@@ -249,15 +301,19 @@ def _json(text: str, i: int) -> tuple[Any, int]:
     j = _ws(text, i)
     try:
         return _DECODER.raw_decode(text, j)
-    except json.JSONDecodeError:
-        return None, i
+    except json.JSONDecodeError as e:
+        # Cut off by the end of the text (one view of a split answer): no client runs it.
+        cut = e.msg.startswith("Unterminated string") or e.pos >= len(text.rstrip())
+        return (_CUT if cut else None), i
     except ValueError:  # a repeated key (_unique_keys)
         pass
     except RecursionError:
-        return None, i
+        return _DEEP, i
     try:
         value, end = _LAST_WINS.raw_decode(text, j)
-    except (ValueError, RecursionError):
+    except RecursionError:
+        return _DEEP, i
+    except ValueError:
         return None, i
     raw = text[j:end]  # one copy, shared by each object of a list
     items = value if isinstance(value, list) else [value]
@@ -276,9 +332,11 @@ def _loose(value: str) -> Any:
         return value
 
 
-def _json_calls(text: str, i: int, bare: bool = False) -> list[tuple[str, Any]]:
+def _json_calls(text: str, i: int, stop: str = "", bare: bool = False) -> list[tuple[str, Any]]:
     """Hermes / Mistral / Llama 3 JSON calls from ``i``: one object, a list, or (Llama 3)
-    objects joined by ``;``."""
+    objects joined by ``;``. JSON there that is not only calls is :func:`_malformed` (up to
+    ``stop``); for ``bare`` (the whole answer) only when it names a call's keys, else it is a
+    JSON answer."""
     out: list[tuple[str, Any]] = []
     while True:
         value, end = _json(text, i)
@@ -288,23 +346,40 @@ def _json_calls(text: str, i: int, bare: bool = False) -> list[tuple[str, Any]]:
             # A repeated key (even "name" itself) is refused whatever the last value is: a
             # client keeping the first value may read a call there.
             dup = isinstance(v, _Dup)
-            if not isinstance(v, dict) or not (
-                dup and "name" in v or isinstance(v.get("name"), str)
+            args = v.get("arguments", v.get("parameters", {})) if isinstance(v, dict) else None
+            if (
+                not isinstance(v, dict)
+                or not (dup and "name" in v or isinstance(v.get("name"), str))
+                or bare
+                and not (
+                    {"parameters", "arguments"} & v.keys()
+                    # vLLM's llama3_json reads past any other key ("id"); a tool definition
+                    # (with a description) is an answer, as is a name no reading makes a string.
+                    and "description" not in v
+                    and (
+                        isinstance(v["name"], str)
+                        or isinstance(v, _Dup)
+                        and _first_name_is_str(v.raw)
+                    )
+                    # Llama 3's are an object: {"arguments": ["-x"]} is data
+                    and (dup or isinstance(args, dict))
+                )
             ):
-                return out
-            args = v.get("arguments", v.get("parameters", {}))
-            if bare and not (
-                {"parameters", "arguments"} & v.keys()
-                and v.keys() <= _BARE_KEYS
-                # Llama 3's are an object: {"arguments": ["-x"]} is data
-                and (dup or isinstance(args, dict))
-            ):
+                if not bare:
+                    return _malformed(text, i, stop, value is _DEEP)
+                lenient = (value is None or value is _CUT) and _ARGS_KEY.search(
+                    text, i, i + _WINDOW
+                )
+                if out or value is _DEEP or lenient:
+                    return [*out, *_malformed(text, i, stop, value is _DEEP)]
                 return out  # a JSON answer (or a tool definition), not a call
             name = v["name"] if isinstance(v["name"], str) else "?tool_markup"
             # One call carries the raw text of a list (refused for its repeated key): each
             # carrying it would cost the guard calls x list length.
             out.append((name, v if dup and not raw_sent else args))
             raw_sent = raw_sent or dup
+            if len(out) > MAX_OPENERS:
+                return out  # refused by the caller
         if not bare:
             return out
         i = _ws(text, end)
@@ -313,10 +388,18 @@ def _json_calls(text: str, i: int, bare: bool = False) -> list[tuple[str, Any]]:
         i += 1
 
 
-_BARE_KEYS = frozenset({"name", "parameters", "arguments", "type"})
+def _first_name_is_str(raw: str) -> bool:
+    """Whether a client keeping a repeated key's first value reads a string ``name``."""
+    try:
+        first = json.loads(raw, object_pairs_hook=lambda pairs: dict(reversed(pairs)))
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(first, dict) and isinstance(first.get("name"), str)
 
 
 def _pythonic(src: str) -> list[tuple[str, Any]] | None:
+    if len(src) > _PY_MAX:
+        return [("?tool_markup", _UNPARSED)]
     try:
         node = ast.parse(src, mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -335,6 +418,8 @@ def _pythonic(src: str) -> list[tuple[str, Any]] | None:
         except (ValueError, TypeError, SyntaxError, RecursionError):
             return None
         out.append((ast.unparse(call.func), args))
+        if len(out) > MAX_OPENERS:
+            break  # refused by the caller
     return out or None
 
 

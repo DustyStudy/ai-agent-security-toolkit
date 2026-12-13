@@ -49,3 +49,11 @@ e247351138d862aae8b97c3b1353956de35145a0:tests/test_litellm_policy.py:generic-ap
 9d6f4cf09952807b7412d12c0fd52a1e96d18098:tests/test_litellm_policy.py:generic-api-key:4867
 # Synthetic --token value in a cross-part audit test (review round 27); later split in source. Reviewed: not a secret.
 973edbcec616d3046cc10f8951a064626cbfe7cd:tests/test_litellm_policy.py:generic-api-key:4127
+# Synthetic fixture passwords and a fake AWS key in DLP tests (PR 243, f53165f), since split like the other fixtures.
+f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:generic-api-key:173
+f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:generic-api-key:536
+f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:generic-api-key:537
+f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:generic-api-key:541
+f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:generic-api-key:542
+f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:generic-api-key:551
+f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:generic-api-key:584

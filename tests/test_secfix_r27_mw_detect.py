@@ -99,9 +99,11 @@ def test_underscore_next_to_url_password_is_redacted():
 
 
 def test_token_boundary_still_needs_a_non_alphanumeric_neighbour():
-    # A longer alphanumeric run is not the key: the anchors still reject letters and digits.
-    assert redact_text("xAKIA" + "Z7QW3RTY5UIO8PLK")[1] == []
-    assert redact_text("AKIA" + "Z7QW3RTY5UIO8PLK9")[1] == []
+    # IAM unique ids (21 characters) keep both edges: a longer run is not an id. Access key
+    # ids and prefixed tokens match glued to a word instead (Converse text blocks joined):
+    # test_prefixed_token_glued_to_the_previous_word_is_redacted.
+    assert redact_text("xAIDA" + "Z7QW3RTY5UIO8PLK")[1] == []
+    assert redact_text("AIDA" + "Z7QW3RTY5UIO8PLK9")[1] == []
 
 
 # Labelled values: the SSN, card, cookie and Authorization rules were \b-anchored too.

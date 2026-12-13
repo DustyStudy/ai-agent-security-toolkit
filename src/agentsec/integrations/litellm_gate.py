@@ -6,10 +6,13 @@ that sees the final body and can refuse it. So this wraps ``Logging.pre_call`` o
 which every Python provider handler calls after the body is built and signed and before it
 is sent (``llm_http_handler.py``, ``openai.py``, the Rust Messages bridge), and refuses the
 call there with a 400, before the original method's own exception-swallowing ``try``. Ollama
-embeddings and Replicate chat send without ``pre_call``: they are wrapped to call it on the
-same body. Petals, vLLM and Vertex AI's non-Gemini handlers pass ``pre_call`` the sampling
-parameters only: their prompt (``pre_call``'s ``input``) is checked with them. Cache hits and
-the Messages and Responses mocks, which send nothing, are marked for the tripwire.
+embeddings, Replicate chat and SageMaker TGI streams send without ``pre_call``: they are
+wrapped to call it on the same body. Petals, vLLM and Vertex AI's non-Gemini handlers pass
+``pre_call`` the sampling parameters only: their prompt (``pre_call``'s ``input``) is checked
+with them; SageMaker TGI passes it no messages: the gate reads them from its caller. Cache
+hits and the Messages and Responses mocks, which send nothing, are marked for the tripwire.
+Bedrock CountTokens, which no guardrail hook sees, is checked by its handlers before they send,
+and its error text after.
 
 Allow or refuse only: edits and redaction stay in the request hook. Pinned to the LiteLLM
 versions in :data:`~agentsec.integrations.litellm_policy.TESTED_LITELLM`.
@@ -17,28 +20,44 @@ versions in :data:`~agentsec.integrations.litellm_policy.TESTED_LITELLM`.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import importlib
 import inspect
 import os
+import re
 import sys
 from collections.abc import Callable, Mapping
 from types import FrameType
 from typing import Any
 
+import httpx
 import litellm
+from fastapi import HTTPException
 from litellm._version import version as LITELLM_VERSION
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.constants import LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.classifier_logging import classifier_input_snapshot
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.prompt_templates.common_utils import extract_search_results_text
+from litellm.llms.bedrock.common_utils import BedrockError, BedrockModelInfo
+from litellm.llms.bedrock.count_tokens.handler import (
+    BedrockCountTokensCredentialsError,
+    BedrockCountTokensHandler,
+    BedrockCountTokensRequestError,
+)
+from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountTokensHandler
 from litellm.llms.ollama.completion import handler as ollama
 from litellm.llms.replicate.chat import handler as replicate
+from litellm.llms.sagemaker.completion import handler as sagemaker
 
 from agentsec.integrations.litellm_policy import (
     CALLER,
+    PASSTHROUGH,
     SCREENED,
     AgentsecConfigError,
+    _fmt,
     check_runtime,
     stamped,
 )
@@ -56,12 +75,23 @@ NO_UPSTREAM = _Checked("no_upstream")  # for a call that sends nothing (a mock, 
 CACHE_HIT = _Checked("cache_hit")  # for an answer from LiteLLM's cache
 # The one LiteLLM function that sets LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL before its pre_call.
 _PROXY_FAILURE = ("_handle_logging_proxy_only_error", "litellm.proxy.utils")
+# The native Responses WebSocket's connect (openai/, azure/): it then forwards every frame but
+# response.create to the provider with no hook or pre_call, so the connection itself is refused.
+_NATIVE_SOCKET = ("async_responses_websocket", "litellm.llms.custom_httpx.llm_http_handler")
 MESSAGE = "[agentsec:final_body] request refused by policy"
+COUNT_MESSAGE = "[agentsec:unscannable_output] token count reply withheld by policy"
+ROUTE = "unsupported_route"
+ROUTE_MESSAGE = "[agentsec:unsupported_route] this provider route is not covered by agentsec"
+# Bedrock Agents and AgentCore runtimes run tools at AWS (action groups, knowledge bases, runtime
+# code) that ToolGuard never sees, and LiteLLM drops their trace and returnControl events.
+_AGENT_ROUTES = frozenset({"agent", "agentcore"})
 _MARK = "_agentsec_final_body_gate"
 # Marks an agentsec guardrail class. Not isinstance: LiteLLM loads the class from a file next to
 # config.yaml when one is there, a second class the gate's import never sees.
 GUARD = "_agentsec_final_body_guard"
 _OLLAMA = ("ollama_aembeddings", "ollama_embeddings")
+# SageMaker's TGI (sagemaker/) stream senders, called with the signed body and no pre_call.
+_SAGEMAKER_SENDS = ("make_async_call", "make_sync_call")
 # LiteLLM's mocks for /v1/responses and /v1/messages, which answer with no pre_call, with the
 # name of their caller's logging object. import_module: ``litellm.responses`` is also a function.
 _MOCKS = (
@@ -81,6 +111,10 @@ _MOCKS = (
         "logger",
     ),
 )
+# Bedrock CountTokens senders: /v1/messages/count_tokens, /v1/responses/input_tokens,
+# /utils/token_counter?call_endpoint=true and the /bedrock count pass-through reach them with no
+# guardrail hook and no pre_call.
+_COUNTERS = (BedrockCountTokensHandler, BedrockMantleCountTokensHandler)
 # Handlers whose pre_call gets the sampling parameters as complete_input_dict and its input (the
 # prompt, built with a chat template) apart: they send both.
 _PROMPT_APART = frozenset(
@@ -91,10 +125,20 @@ _PROMPT_APART = frozenset(
         "litellm.llms.vertex_ai.image_generation.image_generation_handler",
     }
 )
-# A chat template's own delimiters ([INST], <|im_start|>, ### System): the injection screen would
-# flag every templated prompt. shortcut: a delimiter split across two content parts goes
-# unscreened in a templated prompt; screen delimiters in the request instead if one is ever needed.
-_DELIMITER = next(s.pattern for s in SIGNALS if s.name == "fake_delimiter")
+# A chat template's own delimiters ([INST], <|im_start|>, <|eot_id|>, ### System):
+# the injection screen would flag every templated prompt. A delimiter split across two messages
+# is the request hook's: it screens a run of one role's messages joined.
+_DELIMITER = re.compile(
+    "|".join(s.pattern.pattern for s in SIGNALS if s.name in ("fake_delimiter", "system_markup"))
+    # Template text glues an opening token to a closing one ([/SYSTEM_PROMPT][INST]), which
+    # fake_delimiter reads as a subscript in a message and skips: its own tokens all the same.
+    + r"|\[(?:system|inst)\]|(?-i:\[(?:AVAILABLE_TOOLS|TOOL_RESULTS|SYSTEM_PROMPT|TOOL_CALLS"
+    r"|TOOL_CONTENT)\])",
+    re.IGNORECASE | re.DOTALL,
+)
+# Titan's turn labels and system wrapper as its template writes them. Transcripts, few-shot
+# prompts and XML on every other model, so not fake_delimiter signals: screened in Titan only.
+_TITAN_TURN = re.compile(r"\n\n(?:User|Bot):|(?i:</?admin>)")
 
 
 def install() -> None:
@@ -121,21 +165,37 @@ def install() -> None:
     for name in _OLLAMA:
         if not getattr(getattr(ollama, name), _MARK, False):
             setattr(ollama, name, _with_pre_call(getattr(ollama, name)))
+    for name in _SAGEMAKER_SENDS:
+        if not getattr(getattr(sagemaker.SagemakerLLM, name), _MARK, False):
+            setattr(
+                sagemaker.SagemakerLLM, name, _sends_checked(getattr(sagemaker.SagemakerLLM, name))
+            )
     config = replicate.replicate_config  # its handler's own instance, used there only
     if not getattr(config.transform_request, _MARK, False):
         setattr(config, "transform_request", _then_pre_call(config.transform_request))  # noqa: B010
     for module, name, local in _MOCKS:
         if not getattr(getattr(module, name), _MARK, False):
             setattr(module, name, _sends_nothing(getattr(module, name), local))
+    for counter in _COUNTERS:
+        if not getattr(counter.handle_count_tokens_request, _MARK, False):
+            counter.handle_count_tokens_request = _count_checked(  # type: ignore[method-assign,unused-ignore]
+                counter.handle_count_tokens_request
+            )
+    runtime = BedrockCountTokensHandler.transform_bedrock_response_to_anthropic
+    if not getattr(runtime, _MARK, False):
+        setattr(BedrockCountTokensHandler, runtime.__name__, _count_read(runtime))
     convert = LLMCachingHandler._convert_cached_result_to_model_response
     if not getattr(convert, _MARK, False):
         setattr(LLMCachingHandler, convert.__name__, _cache_hit(convert))
     wrapped = [
         Logging.pre_call,
         *(getattr(ollama, name) for name in _OLLAMA),
+        *(getattr(sagemaker.SagemakerLLM, name) for name in _SAGEMAKER_SENDS),
         config.transform_request,
         *(getattr(module, name) for module, name, _ in _MOCKS),
         LLMCachingHandler._convert_cached_result_to_model_response,
+        *(counter.handle_count_tokens_request for counter in _COUNTERS),
+        BedrockCountTokensHandler.transform_bedrock_response_to_anthropic,
     ]
     if not all(getattr(f, _MARK, False) for f in wrapped):
         raise AgentsecConfigError("agentsec: the final-body gate could not be installed")
@@ -155,6 +215,24 @@ def _with_pre_call(send: Callable[..., Any]) -> Callable[..., Any]:
             input=a["prompts"],
             api_key="",
             additional_args={"complete_input_dict": body, "api_base": a["api_base"]},
+        )
+        return send(*args, **kwargs)  # the async one returns its coroutine
+
+    setattr(checked, _MARK, True)
+    return checked
+
+
+def _sends_checked(send: Callable[..., Any]) -> Callable[..., Any]:
+    """A SageMaker TGI stream sender that calls ``pre_call`` (so the gate) on the signed body it
+    sends, with the messages its caller (the stream handler) wrote the prompt from."""
+    signature = inspect.signature(send)
+
+    def checked(*args: Any, **kwargs: Any) -> Any:
+        a = signature.bind(*args, **kwargs).arguments
+        a["logging_obj"].pre_call(
+            input=sys._getframe(1).f_locals.get("messages"),
+            api_key="",
+            additional_args={"complete_input_dict": a["data"], "api_base": a["api_base"]},
         )
         return send(*args, **kwargs)  # the async one returns its coroutine
 
@@ -207,6 +285,118 @@ def _cache_hit(convert: Callable[..., Any]) -> Callable[..., Any]:
     return converted
 
 
+def _count_checked(count: Callable[..., Any]) -> Callable[..., Any]:
+    """A Bedrock CountTokens handler that checks its request first. Its ``request_data`` is all
+    it builds the body from: the InvokeModel form sends it base64-encoded, unreadable as sent."""
+
+    async def checked(
+        self: Any,
+        request_data: Any,
+        litellm_params: Any,
+        resolved_model: Any,
+        client: Any = None,
+    ) -> Any:
+        try:
+            refuse = _count_refused(request_data, litellm_params)
+        except Exception:  # noqa: BLE001 - any doubt refuses
+            refuse = True
+        if refuse:  # LiteLLM's own invalid-count error: a 400 on every count route
+            raise BedrockCountTokensRequestError(MESSAGE)
+        try:
+            answer = await count(self, request_data, litellm_params, resolved_model, client)
+        except BedrockError as error:
+            # No failure hook runs on the count routes: the provider's error text is checked
+            # here. A withheld one comes back with agentsec's text written over it.
+            for guard in _guards():
+                with contextlib.suppress(HTTPException):
+                    await guard.async_post_call_failure_hook({}, error, None)
+            if isinstance(
+                error, (BedrockCountTokensRequestError, BedrockCountTokensCredentialsError)
+            ):
+                raise  # LiteLLM's own, built from a status and a message only
+            if not _count_enforced("error", litellm_params):
+                raise  # monitor mode: audited, sent as is
+            # The /bedrock pass-through forwards the upstream's response headers to the client
+            # (llm_provider-*), which no check reads: only the checked text and status go on.
+            raise BedrockError(status_code=error.status_code, message=error.message) from None
+        return _count_reply(answer, litellm_params)
+
+    setattr(checked, _MARK, True)
+    return checked
+
+
+class _NoCount(dict[str, Any]):
+    """Runtime's reply to an upstream answer whose inputTokens is no int: LiteLLM writes a
+    missing one as 0."""
+
+
+def _count_read(transform: Callable[..., Any]) -> Callable[..., Any]:
+    """Runtime's reply transform, marking a reply built from no count in the upstream's."""
+
+    def read(self: Any, bedrock_response: Any) -> Any:
+        answer = transform(self, bedrock_response)
+        raw = bedrock_response.get("inputTokens") if isinstance(bedrock_response, Mapping) else None
+        return _NoCount(answer) if type(raw) is not int and isinstance(answer, dict) else answer
+
+    setattr(read, _MARK, True)
+    return read
+
+
+def _count_enforced(part: str, litellm_params: Any) -> bool:
+    """Whether a count reply or error ``part`` is withheld: audited by every agentsec guardrail,
+    withheld if one enforces (monitor mode sends it as is, as the rest of the gate does)."""
+    try:
+        guards = _guards()
+        enforced = not guards  # none registered: withheld, as before monitor mode applied here
+        params = litellm_params if isinstance(litellm_params, Mapping) else {}
+        who = stamped(params, "anthropic_messages")
+        for guard in guards:
+            checker = guard._checker
+            enforced |= checker.enforce
+            record = functools.partial(checker.record, "litellm_count_withheld", {}, who)
+            guard._off_loop(functools.partial(record, part=part, enforced=checker.enforce))
+    except Exception:  # noqa: BLE001 - any doubt withholds
+        return True
+    return enforced
+
+
+def _count_reply(answer: Any, litellm_params: Any = None) -> Any:
+    """Only a count goes back. Mantle's reply is the upstream's JSON as is and Runtime's copies
+    its inputTokens unchecked, and the count routes return both with no guardrail hook."""
+    tokens = answer.get("input_tokens") if isinstance(answer, Mapping) else None
+    if isinstance(answer, _NoCount) or type(tokens) is not int or tokens < 0:
+        if _count_enforced("reply", litellm_params):
+            raise BedrockError(status_code=502, message=COUNT_MESSAGE)
+        return dict(answer) if isinstance(answer, _NoCount) else answer
+    reply: dict[str, Any] = {"input_tokens": tokens}
+    # Anthropic's context_management count, which /v1/messages/count_tokens passes on as is.
+    managed = answer.get("context_management")
+    if isinstance(managed, Mapping) and managed.keys() == {"original_input_tokens"}:
+        original = managed["original_input_tokens"]
+        if type(original) is int and original >= 0:
+            reply["context_management"] = {"original_input_tokens": original}
+    return reply
+
+
+def _count_refused(request_data: Any, litellm_params: Any) -> bool:
+    guards = _guards()
+    if not guards:
+        return False
+    body = classifier_input_snapshot(request_data)  # tuples become lists; not JSON: refused
+    # The pass-through stamps its caller into litellm_params. The count routes pass none: their
+    # counts get the default policy, which decides only hosted tools here.
+    params = litellm_params if isinstance(litellm_params, Mapping) else {}
+    who = stamped(params, "anthropic_messages")
+    refuse = False
+    for guard in guards:
+        refuse |= guard.final_body(body, who, None, "anthropic_messages")
+    return refuse
+
+
+def _guards() -> list[Any]:
+    return [cb for cb in litellm.callbacks if getattr(cb, GUARD, False) is True]
+
+
 def _mark(logging_obj: Any, value: str) -> None:
     """Mark a call that sent nothing, unless the gate already passed it."""
     details = getattr(logging_obj, "model_call_details", None)
@@ -222,18 +412,30 @@ def _gate(
     caller: FrameType,
 ) -> None:
     try:
-        refuse = _decide(logging_obj, input, additional_args, caller)
+        refuse = _decide(logging_obj, input, additional_args, caller, model)
     except Exception:  # noqa: BLE001 - any doubt refuses
         refuse = True
+    if refuse == ROUTE:  # a 403 like the request hook's; LiteLLM's router cools no deployment
+        forbidden = httpx.Response(403, request=httpx.Request("POST", "https://agentsec.invalid"))
+        raise litellm.PermissionDeniedError(
+            ROUTE_MESSAGE, llm_provider="agentsec", model=str(model or ""), response=forbidden
+        )
     if refuse:
         raise litellm.BadRequestError(
             message=MESSAGE, model=str(model or ""), llm_provider="agentsec"
         )
 
 
-def _decide(logging_obj: Any, input: Any, additional_args: Any, caller: FrameType) -> bool:  # noqa: A002
-    """Whether to refuse. Every agentsec guardrail registered with LiteLLM applies to every
-    call (agentsec requires default_on and ignores opt-outs); none registered: not applied."""
+def _decide(
+    logging_obj: Any,
+    input: Any,  # noqa: A002 - pre_call's
+    additional_args: Any,
+    caller: FrameType,
+    model: object = None,
+) -> bool | str:
+    """Whether to refuse (:data:`ROUTE` for the provider route). Every agentsec guardrail
+    registered with LiteLLM applies to every call (agentsec requires default_on and ignores
+    opt-outs); none registered: not applied."""
     details = logging_obj.model_call_details
     module = caller.f_globals.get("__name__")
     # A proxy-side failure logged as a call: nothing is sent. Trusted only from the LiteLLM
@@ -246,16 +448,21 @@ def _decide(logging_obj: Any, input: Any, additional_args: Any, caller: FrameTyp
         # LiteLLM's mock_completion answers mock_response and sends nothing (no body either).
         details[CHECKED] = NO_UPSTREAM
         return False
-    guards: list[Any] = [cb for cb in litellm.callbacks if getattr(cb, GUARD, False) is True]
+    guards = _guards()
     if not guards:
         return False
+    if module == sagemaker.__name__ and not input:
+        # Its TGI pre_call gets no messages: the ones its chat template wrote the prompt from.
+        input = caller.f_locals.get("messages")  # noqa: A001 - pre_call's
     args = additional_args if isinstance(additional_args, Mapping) else {}
     body: Any = classifier_input_snapshot(
         args.get("complete_input_dict"), openai_sdk=args.get("openai_sdk") is True
     )
     body = _without_sent_token(body, args.get("headers"))
     if module in _PROMPT_APART:
-        body = _untemplated({"prompt": input, "parameters": body})
+        # Their handlers template the prompt from the local `messages`: split per message.
+        messages = _texts(caller.f_locals.get("messages"))
+        body = _untemplated({"prompt": input, "parameters": body}, messages)
     elif _templated(input, body):
         body = _untemplated(body, _texts(input))
     call_id = getattr(logging_obj, "litellm_call_id", None) or details.get("litellm_call_id")
@@ -266,12 +473,46 @@ def _decide(logging_obj: Any, input: Any, additional_args: Any, caller: FrameTyp
         params = details.get("litellm_params")
         who = stamped(params if isinstance(params, Mapping) else {}, str(call_type or ""))
     screened = getattr(logging_obj, SCREENED, ())
+    route = _agent_route(details) or (caller.f_code.co_name, module) == _NATIVE_SOCKET
+    found = (ROUTE, "") if route else _titan_turn(details, input)
     refuse = False
+    # Whose family's tokens count: the model, and the provider and host that serve it.
+    params = details.get("litellm_params")
+    model = {
+        "model": model or getattr(logging_obj, "model", None),
+        "custom_llm_provider": details.get("custom_llm_provider"),
+        "api_base": args.get("api_base")
+        or (params.get("api_base") if isinstance(params, Mapping) else None),
+    }
     for guard in guards:
-        refuse |= guard.final_body(body, who, call_id, str(call_type or ""), screened)
+        refuse |= guard.final_body(body, who, call_id, str(call_type or ""), screened, found, model)
     if not refuse:
         details[CHECKED] = PASSED
-    return refuse
+    return ROUTE if refuse and (route or call_type in PASSTHROUGH) else refuse
+
+
+def _agent_route(details: Mapping[str, Any]) -> str | None:
+    """The Bedrock Agents or AgentCore route of the deployment LiteLLM picked (a wildcard's
+    model included), by LiteLLM's own route choice."""
+    if details.get("custom_llm_provider") != "bedrock":
+        return None
+    route = BedrockModelInfo.get_bedrock_route(str(details.get("model") or ""))
+    return route if route in _AGENT_ROUTES else None
+
+
+def _titan_turn(details: Mapping[str, Any], messages: Any) -> tuple[str, str] | None:
+    """``("injection", path)`` for a message that forges a turn in LiteLLM's Titan template
+    (amazon_titan_pt, which LiteLLM applies to bedrock ``amazon.titan-text`` models), else None."""
+    model = str(details.get("model") or "")
+    if details.get("custom_llm_provider") != "bedrock" or "amazon.titan-text" not in model:
+        return None
+    for i, m in enumerate(messages if isinstance(messages, list) else ()):
+        content = m.get("content") if isinstance(m, Mapping) else None
+        parts = content if isinstance(content, list) else [content]
+        texts = [p.get("text") if isinstance(p, Mapping) else p for p in parts]
+        if _TITAN_TURN.search("".join(t for t in texts if isinstance(t, str))):
+            return "injection", _fmt(("messages", i, "content"))
+    return None
 
 
 def _without_sent_token(body: Any, headers: Any) -> Any:
@@ -319,15 +560,20 @@ def _has_role(node: Any) -> bool:
 
 
 def _texts(messages: Any) -> list[str]:
-    """Each message's text, in order, as a chat template writes it (text parts joined)."""
+    """Each message's text, in order, as a chat template writes it (text parts joined, then its
+    search_results text, as LiteLLM's convert_content_list_to_str writes AgentCore's prompt)."""
     out: list[str] = []
     for m in messages if isinstance(messages, list) else ():
-        content = m.get("content") if isinstance(m, Mapping) else None
+        if not isinstance(m, Mapping):
+            continue
+        content = m.get("content")
         if isinstance(content, list):
             parts = [p.get("text") for p in content if isinstance(p, Mapping)]
             content = "".join(p for p in parts if isinstance(p, str))
-        if isinstance(content, str) and content.strip():
-            out.append(content.strip())
+        text = content if isinstance(content, str) else ""
+        text += extract_search_results_text(m.get("search_results"))
+        if text.strip():
+            out.append(text.strip())
     return out
 
 

@@ -3,9 +3,22 @@ secret-shaped string ever appears in the repository (keeps secret scanners quiet
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 
 from agentsec.sandbox import Policy
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def child_pythonpath() -> str:
+    """A child process's PYTHONPATH: agentsec from this checkout's src (installed or not) and
+    the checkout itself (the tests package)."""
+    return os.pathsep.join(
+        filter(None, (str(ROOT / "src"), str(ROOT), os.environ.get("PYTHONPATH")))
+    )
 
 
 def fake_aws_key() -> str:

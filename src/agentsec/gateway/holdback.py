@@ -240,7 +240,10 @@ class Holdback:
         self._stalled = limit <= 0
         if limit <= 0:
             return ""
-        window = self._tail + self._pending
+        # A window can start inside a code fence, and the tail's spaces are collapsed, so its
+        # fences are not the client's: the "<" line first makes the output checks read every
+        # fence body as text (validators._outside_fences). The final check reads them.
+        window = "<\n" + self._tail + self._pending
         checked = self._guard.process(window)
         if (
             not checked.allowed

@@ -43,9 +43,10 @@ def test_google_key_ending_in_dash_is_found(text: str) -> None:
     assert _GOOGLE[:-1] not in OutputGuard.default().process(text).text
 
 
-def test_google_key_still_needs_its_end() -> None:
-    # A longer run of key characters is not a key.
-    assert not find_sensitive("AI" + "za" + "x" * 40)
+def test_google_key_is_bounded_by_its_length() -> None:
+    # The key glued to the next word (LiteLLM joins Converse text blocks with no separator):
+    # its prefix and fixed length bound it, so a longer run of key characters starts one.
+    assert [f.kind for f in find_sensitive("AI" + "za" + "x" * 40)] == ["google_api_key"]
     word_end = _GOOGLE[:-1] + "x"
     assert [f.kind for f in find_sensitive(f"k {word_end} k")] == ["google_api_key"]
 

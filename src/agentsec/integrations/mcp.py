@@ -351,9 +351,17 @@ class GuardedMCPClient:
 
     # ------------------------------------------------------------------- calling
     async def call_tool(
-        self, name: str, arguments: dict[str, Any] | None = None, **kwargs: Any
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        refuse: str | None = None,
+        **kwargs: Any,
     ) -> Any:
-        """Call an MCP tool through the guard. Raises :class:`ToolDenied` when refused."""
+        """Call an MCP tool through the guard. Raises :class:`ToolDenied` when refused.
+
+        ``refuse``: the caller's own reason to deny the call (see :meth:`ToolGuard.authorize`).
+        """
         if name in self._blocked:
             reason = f"tool definition failed a check ({self._blocked[name]})"
             self._audit("mcp_tool_blocked", tool=name, reason=reason)
@@ -379,7 +387,7 @@ class GuardedMCPClient:
             return await self._client.call_tool(name, args, **kwargs)
 
         return await self._guard.aexecute(
-            ToolCall(name=name, arguments=dict(arguments or {})), invoke, self._session
+            ToolCall(name=name, arguments=dict(arguments or {})), invoke, self._session, refuse
         )
 
     def _audit(self, event: str, **data: Any) -> None:

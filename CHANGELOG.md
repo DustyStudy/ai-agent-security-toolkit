@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Upgrade notes
 - Round 30 changes users may notice:
+  - LiteLLM checks get 100 s per million characters on top of `agentsec_check_timeout_s` (was 75 s): the round-30 text rules made each scan about 20% slower, and a long clean coding context timed out (500 `internal_error`) on a CI runner.
   - LiteLLM: a request with a custom message role (Llama's `ipython`, any other) is now tainted, and an answer with Nova grounding citations is tainted, so tool calls after them follow the tainted-context rules.
   - LiteLLM: a Kimi K3 or DeepSeek text call whose markup does not read is now denied or refused as `?tool_markup`, even for allowed tools.
   - Redaction finds more: spaced credential labels (`API Key: x`), PowerShell `-Password x` arguments, psql/MySQL/sqlite3/HTML tables and unquoted name/value pairs are now redacted in logs, DLP and answers.

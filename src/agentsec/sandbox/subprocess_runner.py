@@ -140,6 +140,33 @@ def _uses_cygwin_runtime(path: str) -> bool:
 _WINDOWS_REPARSED = re.compile(r"""[*?\[\]{}()'"\r\n]|^[@~]""")
 
 
+def _ansi_lookalike(arg: str) -> bool:
+    """True if ``arg``, converted to the Windows ANSI code page with best-fit mapping (as a
+    program with an ANSI main() receives it), could carry ASCII syntax the checks never saw."""
+    try:
+        arg.encode("mbcs")  # strict: no best-fit, no default character
+        return False
+    except UnicodeEncodeError:
+        pass
+    glob = False
+    for ch in arg:
+        try:
+            ch.encode("mbcs")
+        except UnicodeEncodeError:
+            # "replace" is Windows' own lossy conversion: best-fit, then the default char '?'.
+            lossy = ch.encode("mbcs", "replace")
+            # A look-alike ('－' -> '-', '　' -> ' ', Greek alpha -> 'a'); a non-ASCII
+            # result is a character the program reads as text, not syntax.
+            if lossy.isascii() and lossy != b"?":
+                return True
+            glob = glob or lossy == b"?"
+    # The rest became '?' (CJK on code page 1252). A program that globs its arguments (MinGW
+    # built with wildcard expansion) matches it against files the agent can create, so a
+    # leading '?' could arrive as '-o' or '@file', as could one after a leading '-', '/', '\'
+    # (glob strips escapes) or '~'. A fixed ordinary first character can only match file names.
+    return glob and arg.encode("mbcs", "replace")[:1] in (b"?", b"-", b"/", b"\\", b"@", b"~")
+
+
 # Helpers _no_network_prefix runs before the command; the constructor refuses any in cwd_roots.
 _ISOLATION_HELPERS = ("unshare", "sh", "mount", "true")
 
@@ -607,16 +634,12 @@ class SafeCommandRunner:
             for a in args:
                 # A program with an ANSI main() gets the command line converted to the ANSI code
                 # page with best-fit mapping: U+FF0D becomes '-', U+FF02 '"', U+3000 ' ', U+FF20 '@'.
-                # Strict "mbcs" refuses best-fit and unmappable characters, so what passes arrives
-                # unchanged.
-                try:
-                    a.encode("mbcs")
-                except UnicodeEncodeError:
+                if _ansi_lookalike(a):
                     raise CommandDenied(
                         f"argument {a!r} has a character the Windows ANSI code page cannot hold "
                         "exactly; a program reading its arguments in that code page would get a "
-                        "look-alike ('\\uff0d' as '-') that was not checked"
-                    ) from None
+                        "look-alike ('\\uff0d' as '-') or a leading glob '?' that was not checked"
+                    )
                 if _WINDOWS_REPARSED.search(a):
                     raise CommandDenied(
                         f"argument {a!r} has a wildcard, bracket, brace, parenthesis, quote, line break or leading @/~ that a "

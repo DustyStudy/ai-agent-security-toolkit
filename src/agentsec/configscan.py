@@ -240,6 +240,8 @@ _GEMINI_IMPORT = re.compile(r"(?<![^ \t\n\r])@([^ \t\n\r]+)")
 # A file with more distinct `@` references than this is reported, not followed: each one is a
 # filesystem lookup.
 MAX_IMPORTS = 1000
+# Files one scan lists to expand the globs and folders config files name (see _tree).
+MAX_WALK = 100_000
 
 
 @dataclass(frozen=True)
@@ -265,6 +267,11 @@ class ConfigFinding:
 class ConfigScan:
     items: dict[str, ConfigItem] = field(default_factory=dict)
     findings: list[ConfigFinding] = field(default_factory=list)
+    # _tree's walks: normcased folder -> (its absolute path, its files or None past MAX_WALK).
+    _walked: dict[str, tuple[str, list[str] | None]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    _walk_count: int = field(default=0, repr=False, compare=False)
 
     @property
     def fingerprints(self) -> dict[str, str]:
@@ -684,17 +691,73 @@ def _load_jsonc(text: str) -> Any:
     return json.loads(text, object_pairs_hook=_no_duplicates)
 
 
-def _walk(top: Path) -> list[Path]:
-    """Every file under ``top``. Links to folders are not followed: a loop would never end."""
-    out: list[Path] = []
-    for directory, subdirs, names in os.walk(top):
-        subdirs[:] = sorted(d for d in subdirs if d != ".git")
-        out += [Path(directory, n) for n in sorted(names)]
-    return out
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or _isjunction(path)
 
 
-def _rel_posix(path: Path, base: Path) -> str:
-    return path.relative_to(base).as_posix()
+def _tree(scan: ConfigScan, top: Path) -> list[str] | None:
+    """Every file under ``top``, as a POSIX path relative to it; None once the scan has listed
+    :data:`MAX_WALK` files. Walked once per scan: a folder under one already walked (a nested
+    opencode.json) takes its part of that list. Links and junctions to folders are not followed:
+    one can leave the tree, reach a network share or loop."""
+    top_abs = os.path.abspath(top)
+    key = os.path.normcase(top_abs)
+    for done, (done_abs, files) in scan._walked.items():
+        if key == done:
+            return files
+        if files is not None and key.startswith(done.rstrip(os.sep) + os.sep):
+            prefix = Path(os.path.relpath(top_abs, done_abs)).as_posix() + "/"
+            return [f[len(prefix) :] for f in files if f.startswith(prefix)]
+    listed: list[str] = []
+    for directory, subdirs, names in os.walk(top_abs):
+        subdirs[:] = sorted(d for d in subdirs if d != ".git" and not _linked(Path(directory, d)))
+        rel = Path(os.path.relpath(directory, top_abs)).as_posix()
+        stem = "" if rel == "." else rel + "/"
+        listed += [stem + n for n in sorted(names)]
+        scan._walk_count += len(names)
+        if scan._walk_count > MAX_WALK:
+            scan._walked[key] = (top_abs, None)
+            return None
+    scan._walked[key] = (top_abs, listed)
+    return listed
+
+
+def _through_link(base: Path, ref: str) -> bool:
+    """Whether ``base / ref``, lexically inside ``base``, leaves it through a link or junction.
+    Checked a component at a time with lstat and readlink, so one to a share or another drive
+    is refused before anything opens it."""
+    path = base
+    top = os.path.normcase(os.path.realpath(base))
+    for part in Path(ref).parts:
+        path = path / part
+        if not _linked(path):
+            continue
+        try:
+            target = os.readlink(path).replace("/", "\\")
+        except OSError:
+            return True
+        if target.startswith(("\\\\?\\", "\\??\\")):  # a junction's absolute target
+            target = target[4:]
+            if target[:4].upper() == "UNC\\":
+                return True
+        if _remote(target):
+            return True
+        real = os.path.normcase(os.path.realpath(path))
+        try:
+            if os.path.commonpath([top, real]) != top:
+                return True
+        except ValueError:  # another drive
+            return True
+    return False
+
+
+def _other_drive(base: Path, path: Path) -> bool:
+    """Lexically, without a lookup: another drive may be a mapped network share."""
+    try:
+        os.path.commonpath([os.path.abspath(base), os.path.abspath(path)])
+    except ValueError:
+        return True
+    return False
 
 
 def _wide(pattern: str) -> str:
@@ -711,7 +774,8 @@ def _expand(scan: ConfigScan, origin: str, base: Path, refs: list[str]) -> list[
     """The files a config's list of paths names: a glob is expanded and a folder walked, inside
     the config's folder. A URL, or a pattern or folder outside it, is reported, not followed."""
     out: list[Path] = []
-    tree: list[Path] | None = None  # the config folder's files, walked once for every pattern
+    patterns: list[str] = []
+    too_many = f"over {MAX_WALK} files to list in this scan: not followed"
     for ref in refs if len(refs) <= MAX_IMPORTS else []:
         outside = _remote(ref) or ref.startswith("~") or PureWindowsPath(ref).anchor != ""
         outside = outside or ref.startswith("/") or ".." in re.split(r"[/\\]", ref)
@@ -719,20 +783,43 @@ def _expand(scan: ConfigScan, origin: str, base: Path, refs: list[str]) -> list[
             detail = f"loads {show(ref)}, a URL: not pinned or scanned"
         elif re.search(r"[*?[{]", ref):
             if not outside:
-                tree = _walk(base) if tree is None else tree
-                pattern = _wide(ref)
-                out += [f for f in tree if fnmatch.fnmatch(_rel_posix(f, base), pattern)]
+                patterns.append(_wide(ref))
                 continue
             detail = f"loads {show(ref)}, a pattern outside {show(str(base))}: not followed"
-        elif not outside and os.path.isdir(base / ref):
-            out += _walk(base / ref)
-            continue
-        elif _remote(ref) or not os.path.isdir(_join(base, ref)):
-            out.append(_join(base, ref))  # _follow reports a file outside the root
-            continue
-        else:
+        elif outside:
+            # Decided before any lookup, as _follow does: a UNC path or another drive is not
+            # stat-ed. _follow reports a file outside the root.
+            path = _join(base, ref)
+            if _remote(ref) or _other_drive(base, path) or not os.path.isdir(path):
+                out.append(path)
+                continue
             detail = f"loads {show(ref)}, a folder outside {show(str(base))}: not followed"
+        elif _through_link(base, ref):
+            detail = f"loads {show(ref)}, a link out of {show(str(base))}: not followed"
+        elif os.path.isdir(base / ref):
+            files = _tree(scan, base / ref)
+            if files is None:
+                detail = f"loads {show(ref)}, {too_many}"
+            else:
+                out += [base / ref / f for f in files[: MAX_IMPORTS + 1 - len(out)]]
+                continue
+        else:
+            out.append(base / ref)
+            continue
         scan.findings.append(ConfigFinding(origin, "unparsed", detail))
+    if patterns and len(out) <= MAX_IMPORTS:
+        tree = _tree(scan, base)
+        if tree is None:
+            scan.findings.append(ConfigFinding(origin, "unparsed", f"its patterns: {too_many}"))
+        else:
+            # One pass, every pattern at once; fnmatch's case rule (os.path.normcase).
+            flags = re.IGNORECASE if os.path.normcase("A") == "a" else 0
+            match = re.compile("|".join(map(fnmatch.translate, patterns)), flags).match
+            for f in tree:
+                if match(f):
+                    out.append(base / f)
+                    if len(out) > MAX_IMPORTS:
+                        break
     if len(out) > MAX_IMPORTS or len(refs) > MAX_IMPORTS:
         detail = f"names over {MAX_IMPORTS} files: not followed"
         scan.findings.append(ConfigFinding(origin, "unparsed", detail))

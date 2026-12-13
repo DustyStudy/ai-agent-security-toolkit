@@ -53,7 +53,7 @@ jobs:
         # release that has already been tagged: the harden-runner log names what was blocked.
         # The Alpine CDN serves the Dockerfile's apk upgrade (since 0.16.2; 0.16.1's image failed without it).
         # Docker Hub can also serve blobs from its S3 host (0.16.2's first image attempt timed out on it).
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >

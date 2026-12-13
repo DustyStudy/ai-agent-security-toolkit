@@ -14,7 +14,6 @@ Logs with a restricted resource policy) and periodically anchor
 from __future__ import annotations
 
 import bisect
-import contextlib
 import copy
 import functools
 import hashlib
@@ -583,8 +582,16 @@ class AuditLogger:
         if hasattr(value, "model_dump") and not isinstance(value, type):
             # A pydantic model (an MCP CallToolResult, say) is logged as its data, so
             # credential keys and multi-line text are redacted like any other dict.
-            with contextlib.suppress(Exception):  # an unserializable model falls back to repr
-                return self._clean(value.model_dump(mode="json"), keep)
+            # Never its repr: that keeps nested labelled values in clear. JSON mode refuses past
+            # about 100 levels (a hostile MCP result can nest deeper) and an unknown field type,
+            # so Python mode is tried next. A walk too deep raises RecursionError: too_deep.
+            for mode in ("json", "python"):
+                try:
+                    data = value.model_dump(mode=mode)
+                except Exception:  # noqa: S112
+                    continue
+                return self._clean(data, keep)
+            return "[REDACTED:unserializable]"
         # repr() writes a newline as the text "\n": the key after it then has no word
         # boundary, so the rules see the repr with its escapes decoded.
         return self._clean_str(_REPR_ESCAPE.sub(_unescape, repr(value)), keep)
@@ -760,7 +767,11 @@ class AuditLogger:
 # The escapes repr() and JSON write inside a str: \\ \" \' \n \t \r \xhh \uhhhh \Uhhhhhhhh,
 # and JSON's \/ \b \f (PHP's json_encode writes every slash as \/).
 # JSON allows uppercase hex, and .NET writes it (a plus sign as backslash-u002B).
-_REPR_ESCAPE = re.compile(r"\\(?:[\\\"'ntr/bf]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
+# A UTF-16 surrogate pair (json.dumps writes U+1D400 as two \u escapes) is one escape.
+_REPR_ESCAPE = re.compile(
+    r"\\(?:[\\\"'ntr/bf]|x[0-9a-fA-F]{2}|u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+    r"|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})"
+)
 # Where a JSON value _relabel_json tries to decode may start: a string, or an object or array
 # whose next character could follow (so prose and code brackets are rarely tried).
 _JSON_OPEN = re.compile(r'"|\{(?=\s*["}])|\[(?=\s*[-0-9"\[{\]tfn])')
@@ -796,10 +807,25 @@ _TEXT_LABEL = re.compile(
     r"(?:([\"'])([^\"'\\\n]{1,200})\1[ \t]*:[ \t]*|(?<=[(,])[ \t]*([A-Za-z_]\w{0,199})[ \t]*=[ \t]*)"
     r"(?:([\"'])((?:(?!\4)[^\\\n]|\\.){1,4096})\4|([\[(][^\[\]()\n]{0,1024}[\])])"
     # Unquoted, only a number ({"tax_id": 219099999,}): a bare word is code (os.environ).
-    r"|(-?\d{1,64})(?![\w.]))"
+    r"|(-?\d{1,64})(?![\w.])"
+    # An object, a nested list or a call (a repr's Inner(...)): only its opening bracket here
+    # (_object_end finds where it closes), so labels inside it still match.
+    r"|([{\[(]|[A-Za-z_][\w.]{0,199}\())"
 )
+# Brackets, and the strings that may hold one; an unclosed string runs to the end (never fails).
+_BRACKET_TOKEN = re.compile(r"""(?s)[{}\[\]()]|"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?""")
+# A run of digits, maybe spaced or hyphenated (219-09-9999).
+_DIGIT_RUN = re.compile(r"\d(?:[ -]?\d)*")
 # Cheap test before the label checks, which run every text rule on the name.
 _MAYBE_LABEL = re.compile(r"(?i)pass|pw|token|secret|key|auth|cred|priv|ssn|tin|tax|social|psk")
+_NON_LETTER = re.compile(r"[^A-Za-z\\]+")
+
+
+def _hinted(pattern: re.Pattern[str], text: str) -> bool:
+    """``pattern`` (a label hint) in ``text``, or in its folded letters alone: the label checks
+    split a name at any non-letter and fold it, so t<ZWSP>axpayerId, apps-ecret and fullwidth
+    auth all name one that the raw text does not spell."""
+    return bool(pattern.search(text) or pattern.search(_NON_LETTER.sub("", fold(text))))
 
 
 def _relabel_json(text: str) -> str:
@@ -808,7 +834,7 @@ def _relabel_json(text: str) -> str:
     redacted, as AuditLogger._clean redacts the dict or [name, value] form. As text the label is
     lost: no rule reads taxpayerId, auth or ["Authorization", x] as naming the value after it.
     A value with no such label stays as written; the text rules then run on the result."""
-    if len(text) > DEFAULT_MAX_SCAN_CHARS or not _LABEL_HINT.search(text):
+    if len(text) > DEFAULT_MAX_SCAN_CHARS or not _hinted(_LABEL_HINT, text):
         return text  # past the scan limit the text rules withhold it whole; no label to lose
     out: list[str] = []
     cursor = pos = 0
@@ -841,18 +867,76 @@ def _relabel_json(text: str) -> str:
     # The text before ``pos`` was read; the rest is withheld only if it could hold a label the
     # text rules cannot see (an attacker's prefix cannot blank the record of what came before).
     tail = text[pos:]
-    if _LABEL_HINT.search(tail):
+    if _hinted(_LABEL_HINT, tail):
         tail = "[REDACTED:json]"
     if out or tail != text[pos:]:
         text = "".join([*out, text[cursor:pos], tail])
-    return _TEXT_LABEL.sub(_text_labelled, text)
+    return _text_relabelled(text)
+
+
+def _text_relabelled(text: str) -> str:
+    """``text`` with each value under a credential or SSN label (_TEXT_LABEL) redacted. An
+    object, nested list or call under a credential label is withheld to its closing bracket (to
+    the end if it has none); in one under an SSN label every number is read as labelled, as
+    the dict form is."""
+    text = _ssn_objects(text)
+    out: list[str] = []
+    cursor = 0
+    for m in _TEXT_LABEL.finditer(text):
+        if m.start() < cursor:
+            continue  # inside an object already withheld
+        name = m[2] or m[3]
+        if m[8] is None:
+            new = _text_labelled(m)
+            if new != m[0]:
+                out += [text[cursor : m.start()], new]
+                cursor = m.end()
+        elif _hinted(_MAYBE_LABEL, name) and (kind := _credential_key(name[-200:])) is not None:
+            out += [text[cursor : m.start(8)], f"[REDACTED:{kind}]"]
+            cursor = _object_end(text, m.end(8) - 1)
+    return "".join([*out, text[cursor:]]) if out else text
+
+
+def _ssn_objects(text: str) -> str:
+    """``text`` with each number in an object, nested list or call under an SSN label read
+    after the label (``{'tax_id': {'v': '219099999'}}``)."""
+    out: list[str] = []
+    cursor = 0
+    for m in _TEXT_LABEL.finditer(text):
+        name = m[2] or m[3]
+        if (
+            m[8] is None
+            or m.start() < cursor  # inside one already read
+            or not _hinted(_MAYBE_LABEL, name)
+            or _credential_key(name[-200:]) is not None
+            or not _ssn_key(name[-200:])
+        ):
+            continue
+        end = _object_end(text, m.end(8) - 1)
+        inner = _DIGIT_RUN.sub(lambda d: str(_ssn_relabel(d[0])), text[m.end(8) : end])
+        out += [text[cursor : m.end(8)], inner]
+        cursor = end
+    return "".join([*out, text[cursor:]]) if out else text
+
+
+def _object_end(text: str, start: int) -> int:
+    """Where the bracket opening at ``start`` closes, or the end of ``text`` (cut off)."""
+    depth = 0
+    for t in _BRACKET_TOKEN.finditer(text, start):
+        if t[0] in "{[(":
+            depth += 1
+        elif t[0] in "}])":
+            depth -= 1
+            if depth == 0:
+                return t.end()
+    return len(text)
 
 
 def _text_labelled(m: re.Match[str]) -> str:
     name = m[2] or m[3]
     group = next(g for g in (5, 6, 7) if m[g] is not None)
     value = m[group]
-    if not _MAYBE_LABEL.search(name) or value.startswith("[REDACTED:"):
+    if not _hinted(_MAYBE_LABEL, name) or value.startswith("[REDACTED:"):
         return m[0]
     if (kind := _credential_key(name[-200:])) is not None:
         new = f"[REDACTED:{kind}]"
@@ -916,7 +1000,9 @@ def _unescape(match: re.Match[str]) -> str:
         char = match[0].encode("ascii").decode("unicode_escape")
     except (UnicodeDecodeError, ValueError):  # \U00110000 is past the last code point
         return match[0]
-    return match[0] if "\ud800" <= char <= "\udfff" else char  # a lone surrogate stays escaped
+    if len(char) == 2:  # a surrogate pair: the one character it encodes
+        char = char.encode("utf-16", "surrogatepass").decode("utf-16")
+    return match[0] if "\ud800" <= char[0] <= "\udfff" else char  # a lone surrogate stays escaped
 
 
 # camelCase, snake_case, kebab-case and dotted names all split into the same words.

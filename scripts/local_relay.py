@@ -6,8 +6,11 @@ from the gateway image itself, so the gateway sees a loopback upstream:
     python /relay/local_relay.py 127.0.0.1:11434=host.docker.internal:11434 0.0.0.0:9091=127.0.0.1:9090
 
 Each argument is ``listen_host:port=target_host:port``. Local trials only: it carries plain
-HTTP off the container and exposes the unauthenticated admin listener. In production use an
-HTTPS upstream (see docs/GATEWAY.md, "Upstream TLS").
+HTTP off the container, and ``0.0.0.0:9091=127.0.0.1:9090`` puts the unauthenticated admin
+listener, which the gateway keeps on loopback, within reach of every other container on the
+gateway's network (it must listen there for the published port to reach it). Keep that network
+to the gateway alone, or leave that argument out. In production use an HTTPS upstream (see
+docs/GATEWAY.md, "Upstream TLS").
 """
 
 from __future__ import annotations

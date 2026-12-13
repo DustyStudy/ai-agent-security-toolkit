@@ -8,8 +8,10 @@ GW_IMAGE=${GW_IMAGE:-agentsec-stg:0.15.0}            # e.g. ghcr.io/dustystudy/a
 HELPER_IMAGE=${HELPER_IMAGE:-$GW_IMAGE}             # any image with the gateway extras (python, mcp, uvicorn)
 PROXY_PORT=${PROXY_PORT:-8080}
 if [ "$MODE" = aws ]; then
+  # Publish only on the host's private address (the one security groups govern), never 0.0.0.0.
+  BIND_ADDR=${BIND_ADDR:-$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}' || true)}
   PORT_MODEL_A=9441; PORT_MODEL_B=9442; PORT_ROGUE=9443; PORT_MCP=9444; PORT_SIEM=9445
 else
   PORT_MODEL_A=8443; PORT_MODEL_B=8443; PORT_ROGUE=8443; PORT_MCP=8443; PORT_SIEM=8443
 fi
-export KIT WORK MODE GW_IMAGE HELPER_IMAGE PROXY_PORT PORT_MODEL_A PORT_MODEL_B PORT_ROGUE PORT_MCP PORT_SIEM
+export BIND_ADDR KIT WORK MODE GW_IMAGE HELPER_IMAGE PROXY_PORT PORT_MODEL_A PORT_MODEL_B PORT_ROGUE PORT_MCP PORT_SIEM

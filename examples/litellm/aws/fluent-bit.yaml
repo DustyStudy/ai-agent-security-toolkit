@@ -1,0 +1,70 @@
+# Ships the agentsec LiteLLM audit files to CloudWatch Logs and S3 (README.md in this folder).
+# Each line goes out unchanged: the tail input keeps it in the "log" key, both outputs send only
+# that key. The audit volume is mounted read-only; nothing here writes to it.
+#
+# Environment: AWS_REGION, AUDIT_BUCKET, AUDIT_SOURCE_ID (host name or ECS task id, unique per
+# audit volume). Credentials come from the standard AWS chain (ECS task role, instance profile).
+service:
+  flush: 5
+  # Seconds to keep sending after SIGTERM (default 5). Keep it under the container stop timeout.
+  grace: 30
+  log_level: info
+  # Read-but-unsent records are kept on disk, so a restart does not lose them.
+  storage.path: /fluent-bit/state/chunks
+  storage.sync: full
+
+pipeline:
+  inputs:
+    - name: tail
+      # One file per LiteLLM worker; a restarted worker with a new pid starts a new file.
+      path: /var/log/agentsec/litellm-*.jsonl
+      # The * becomes the file path, so the tag is audit.var.log.agentsec.litellm-<pid>.jsonl.
+      tag: audit.*
+      # File offsets. On its own writable volume: a restart resumes where it stopped instead of
+      # shipping everything again or skipping what was written while it was down.
+      db: /fluent-bit/state/tail.db
+      db.locking: true
+      read_from_head: true
+      refresh_interval: 10
+      # A record longer than buffer_max_size stops shipping of that file (logged by Fluent Bit);
+      # skip_long_lines would drop the record instead, and the copy would no longer verify.
+      buffer_chunk_size: 64k
+      buffer_max_size: 1M
+      skip_long_lines: false
+      storage.type: filesystem
+
+  outputs:
+    - name: cloudwatch_logs
+      match: audit.*
+      region: ${AWS_REGION}
+      log_group_name: /agentsec/litellm/audit
+      # Stream name: prefix + tag, so one stream per audit file.
+      log_stream_prefix: ${AUDIT_SOURCE_ID}.
+      log_key: log
+      # The group is created beforehand, with its KMS key and retention (README.md).
+      auto_create_group: false
+      retry_limit: no_limits
+      # In GovCloud the regional endpoint (logs.us-gov-west-1.amazonaws.com) is the FIPS one;
+      # no endpoint setting is needed.
+
+    - name: s3
+      match: audit.*
+      region: ${AWS_REGION}
+      bucket: ${AUDIT_BUCKET}
+      # $TAG[4] is litellm-<pid>. The time is that of the first record in the object.
+      s3_key_format: /agentsec/litellm/audit/${AUDIT_SOURCE_ID}/$TAG[4]/%Y/%m/%d/%Y%m%dT%H%M%SZ-$UUID.jsonl
+      log_key: log
+      json_date_key: false
+      content_type: application/x-ndjson
+      use_put_object: true
+      # Object Lock buckets reject uploads without a checksum.
+      send_content_md5: true
+      total_file_size: 1M
+      upload_timeout: 1m
+      store_dir: /fluent-bit/state/s3
+      # The S3 plugin caps no_limits to 5 retries, then quarantines the chunk: a gap in the copy
+      # you verify. A large number keeps retrying (wait 2 s more after each failure), so an
+      # outage backs up on shipper-state instead.
+      retry_limit: 100000
+      # GovCloud: uncomment for the FIPS endpoint (us-gov-east-1: s3-fips.us-gov-east-1...).
+      # endpoint: https://s3-fips.us-gov-west-1.amazonaws.com

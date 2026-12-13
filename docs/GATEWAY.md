@@ -546,6 +546,8 @@ docker run -d --name agentsec-relay --network container:agentsec-gateway \
   /relay/local_relay.py 127.0.0.1:11434=host.docker.internal:11434 0.0.0.0:9091=127.0.0.1:9090
 ```
 
+The relay's `0.0.0.0:9091` listener is what the published admin port reaches, so it has to listen on the container's network interface, not loopback. That puts the unauthenticated admin listener, which the gateway itself keeps on loopback, within reach of every other container on `agentsec-local`. Attach nothing else to that network, and do not use this recipe on a shared Docker host. To leave the admin listener off the network, drop the `0.0.0.0:9091=127.0.0.1:9090` argument and the `-p 127.0.0.1:9090:9091` publish, and reach it with `docker exec agentsec-gateway` instead.
+
 Then send requests to `http://127.0.0.1:8443/v1` with `X-Auth-Request-User: <you>`, open `http://127.0.0.1:9090/dashboard`, or fuzz through the gateway (see "Testing the gateway with the fuzzer") with `openai-compat:http://127.0.0.1:8443/v1#model=llama3.1:8b&header=X-Auth-Request-User:fuzz`. A plain-HTTP upstream is a lab setup: nothing on the path to the model is encrypted.
 
 - **Linux.** Docker Desktop (Windows, macOS) routes `host.docker.internal` to the host's loopback, where Ollama listens by default. On Docker Engine for Linux it is the bridge address, so the relay's connection is refused unless Ollama also listens there (`OLLAMA_HOST=172.17.0.1:11434`, the `docker0` address). `OLLAMA_HOST=0.0.0.0` works too, but exposes Ollama to your network.

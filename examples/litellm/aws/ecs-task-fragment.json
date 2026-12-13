@@ -1,0 +1,82 @@
+{
+  "taskRoleArn": "arn:<partition>:iam::<account-id>:role/<litellm-task-role>",
+  "containerDefinitions": [
+    {
+      "name": "litellm",
+      "image": "<registry>/agentsec-litellm@sha256:<digest>",
+      "essential": true,
+      "user": "65532:65532",
+      "readonlyRootFilesystem": true,
+      "linuxParameters": {"capabilities": {"drop": ["ALL"]}},
+      "mountPoints": [
+        {"sourceVolume": "audit", "containerPath": "/var/log/agentsec"}
+      ],
+      "dependsOn": [
+        {"containerName": "audit-shipper", "condition": "START"},
+        {"containerName": "audit-checkpoint", "condition": "START"}
+      ]
+    },
+    {
+      "name": "audit-shipper",
+      "image": "<registry>/agentsec-audit-shipper@sha256:<digest>",
+      "essential": false,
+      "entryPoint": ["/bin/sh", "-c"],
+      "command": [
+        "AUDIT_SOURCE_ID=$(curl -fsS \"$ECS_CONTAINER_METADATA_URI_V4/task\" | sed -n 's|.*\"TaskARN\": *\"[^\"]*/\\([^\"/]*\\)\".*|\\1|p') && [ -n \"$AUDIT_SOURCE_ID\" ] && export AUDIT_SOURCE_ID && exec /fluent-bit/bin/fluent-bit -c /fluent-bit/etc/agentsec.yaml"
+      ],
+      "environment": [
+        {"name": "AWS_REGION", "value": "<region>"},
+        {"name": "AUDIT_BUCKET", "value": "<audit-bucket>"}
+      ],
+      "readonlyRootFilesystem": true,
+      "linuxParameters": {"capabilities": {"drop": ["ALL"]}},
+      "mountPoints": [
+        {"sourceVolume": "audit", "containerPath": "/var/log/agentsec", "readOnly": true},
+        {"sourceVolume": "shipper-state", "containerPath": "/fluent-bit/state"}
+      ],
+      "restartPolicy": {"enabled": true, "restartAttemptPeriod": 60},
+      "stopTimeout": 120,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "<ecs-container-log-group>",
+          "awslogs-region": "<region>",
+          "awslogs-stream-prefix": "audit-shipper"
+        }
+      }
+    },
+    {
+      "name": "audit-checkpoint",
+      "image": "<registry>/agentsec-audit-checkpoint@sha256:<digest>",
+      "essential": false,
+      "entryPoint": ["/bin/sh", "/usr/local/bin/checkpoint.sh"],
+      "environment": [
+        {"name": "AWS_REGION", "value": "<region>"},
+        {"name": "AUDIT_BUCKET", "value": "<audit-bucket>"},
+        {"name": "CHECKPOINT_INTERVAL", "value": "300"},
+        {"name": "HOME", "value": "/tmp"}
+      ],
+      "readonlyRootFilesystem": true,
+      "linuxParameters": {"capabilities": {"drop": ["ALL"]}},
+      "mountPoints": [
+        {"sourceVolume": "audit", "containerPath": "/var/log/agentsec", "readOnly": true},
+        {"sourceVolume": "checkpoint-tmp", "containerPath": "/tmp"}
+      ],
+      "restartPolicy": {"enabled": true, "restartAttemptPeriod": 60},
+      "stopTimeout": 120,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "<ecs-container-log-group>",
+          "awslogs-region": "<region>",
+          "awslogs-stream-prefix": "audit-checkpoint"
+        }
+      }
+    }
+  ],
+  "volumes": [
+    {"name": "audit"},
+    {"name": "shipper-state"},
+    {"name": "checkpoint-tmp"}
+  ]
+}

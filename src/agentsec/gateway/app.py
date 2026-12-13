@@ -2474,7 +2474,7 @@ class Gateway:
                 return scan.truncated
             if scan.flagged:
                 reasons.append(f"{where}: injection signals: {', '.join(scan.signals)}")
-            elif scan.truncated:
+            if scan.truncated:
                 # Only a prefix was screened: padding would hide a payload past it.
                 reasons.append(f"{where}: too large to scan")
             return scan.truncated

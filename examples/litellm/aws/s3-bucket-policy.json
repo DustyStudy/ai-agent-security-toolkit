@@ -1,0 +1,34 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:<partition>:s3:::<audit-bucket>",
+        "arn:<partition>:s3:::<audit-bucket>/*"
+      ],
+      "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+    },
+    {
+      "Sid": "DenyAuditDeletes",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+      "Resource": [
+        "arn:<partition>:s3:::<audit-bucket>/agentsec/litellm/audit/*",
+        "arn:<partition>:s3:::<audit-bucket>/agentsec/litellm/checkpoints/*"
+      ]
+    },
+    {
+      "Sid": "DenyCheckpointOverwrites",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:PutObject",
+      "Resource": "arn:<partition>:s3:::<audit-bucket>/agentsec/litellm/checkpoints/*",
+      "Condition": {"Null": {"s3:if-none-match": "true"}}
+    }
+  ]
+}

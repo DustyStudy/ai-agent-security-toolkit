@@ -76,7 +76,8 @@ class AgentMiddleware:
             source=source,
             text=text if audit_text is None else audit_text,
         )
-        blocked = bool(scan.flagged and self.block_on_injection)
+        # Truncated fails closed: only a prefix was screened, so padding would hide a payload.
+        blocked = bool((scan.flagged or scan.truncated) and self.block_on_injection)
         if scan.signals or scan.truncated:
             # Logged even with no signals when truncated: an oversized input is worth seeing
             # in the audit trail on its own, since only a prefix of it was ever screened.
@@ -89,7 +90,11 @@ class AgentMiddleware:
                 truncated=scan.truncated,
             )
         out = spotlight(text, source=source) if untrusted and self.spotlight_untrusted else text
-        reasons = [f"injection signals: {', '.join(scan.signals)}"] if blocked else []
+        reasons = []
+        if blocked and scan.flagged:
+            reasons.append(f"injection signals: {', '.join(scan.signals)}")
+        if blocked and scan.truncated:
+            reasons.append("too large to scan")
         return InputScreen(text=out, scan=scan, blocked=blocked, reasons=reasons)
 
     def authorize_tool(

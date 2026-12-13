@@ -29,10 +29,23 @@ _INVISIBLE_NON_CF = frozenset(
 MAX_FOLD_CHARS = 6
 
 
+# Separators NFKC leaves as they are but a reader takes for ":" or "=" (password, U+A789, x),
+# and the double hyphens that look like "=". Every other dash (U+2011 in an SSN, U+2013,
+# the U+2212 minus) reads as "-", so the SSN, card and flag rules see it.
+_LOOKALIKE = {
+    **dict.fromkeys("\ua789\u2236\u02d0\u02f8\u0589\u05c3\u205a\u1361", ":"),
+    **dict.fromkeys("\ua78a\u30a0\u2e40", "="),
+}
+
+
 def _fold_char(ch: str) -> str:
     if unicodedata.category(ch) == "Cf" or ch in _INVISIBLE_NON_CF:
         return ""
+    if ch in _LOOKALIKE:
+        return _LOOKALIKE[ch]
     folded = unicodedata.normalize("NFKC", ch)
+    if len(folded) == 1 and (folded == "\u2212" or unicodedata.category(folded) == "Pd"):
+        return "-"
     return folded if len(folded) <= MAX_FOLD_CHARS else ch
 
 
@@ -231,21 +244,22 @@ _ASSIGN_OP = (
 _LINE_OP = r"(?:=(?=>)|" + _ASSIGN_OP + ")"
 # PGPASSWORD / SSHPASS / MYSQL_PWD: the tool-specific prefix is part of the word, so the
 # lookbehind alone would skip them.
-_PW_NAME = _KEY_START + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd|pass|pw))"
+_PW_NAME = _KEY_START + r"(?i:(?:pg|ssh|mysql_?)?(?:password|pass[ \t]?phrase|passwd|pwd|pass|pw))"
 _PW_KEY = _PW_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL
 # The separator after auth/psk up to the value, for the value-shape lookaheads below.
 _AUTH_SEP = r"\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*\\{0,7}[\"']?"
 # api_key=..., client_secret: ..., "access_token": "...", AccountKey=... (Azure). The key must
-# sit right before the separator, so max_tokens: 1024 or secretary=x do not match.
+# sit right before the separator, so max_tokens: 1024 or secretary=x do not match. A "key"
+# name may be written as words (API Key, the AWS console's "Secret access key").
 _CREDENTIAL_NAME = (
     _KEY_START
-    + r"(?i:api[_-]?key|client[_-]?secret|secret|(?:access|auth|refresh|identity)?[_-]?"
+    + r"(?i:api[ \t_-]?key|client[_-]?secret|secret|(?:access|auth|refresh|identity)?[_-]?"
     + _NOT_PAGING
     + "token"
-    r"|account[_-]?key|shared[_-]?access[_-]?key|sig"  # sig=: Azure SAS
+    r"|account[ \t_-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
     # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key,
     # WordPress AUTH_KEY ...
-    r"|(?:private|secret|signing|encryption|master|auth|(?:secret[_-]?)?access)[_-]?key"
+    r"|(?:private|secret|signing|encryption|master|auth|(?:secret[ \t_-]?)?access)[ \t_-]?key"
     # Secrets Manager's SecretString/SecretBinary hold the secret itself.
     r"|secret[_-]?(?:string|binary)"
     # A Docker config.json "auth" and npm's _auth hold padded base64 user:password, so only
@@ -290,11 +304,44 @@ _ARGV_ITEM = (
 )
 # -p then the value: a JSON item after it, or attached or after blanks (but not the item's end).
 _P_VALUE = r"-p(?:" + _ARGV_SEP + r"|[ \t]*(?!" + _ARGV_END + r"))"
+# A blank, or "=" (--value=x), before a value.
+_FLAG_GAP = r"(?:=|[ \t]+|" + _ARGV_SEP + r")"
+# A secret store's entry named like a credential, then its value, in either order: aws ssm
+# put-parameter --name /prod/db/password --value x, az keyvault secret set --name db-password.
+_CRED_ENTRY = r"[\"']?[^\s\"']{0,128}?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + r")[\"']?(?=\s|\Z)"
+_VALUE_FLAG = r"--(?:value|body|secret-string)"
+_OTHER_ARGS = r"(?:[ \t]+\S{1,256}+){0,8}?[ \t]+"
 _CLI_FLAG = (
-    r"(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|token|secret|api[-_]?key))"
+    r"(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
+    r"|secret[-_]string|(?:secret|access)[-_]key|api[-_]?key))"
     r"(?:[ \t]+|"
     + _ARGV_SEP
     + _ARGV_ITEM
+    + r")"
+    + r"|(?<![\w-])--name(?:=|[ \t]+)"
+    + _CRED_ENTRY
+    + _OTHER_ARGS
+    + _VALUE_FLAG
+    + _FLAG_GAP
+    + r"|(?<![\w-])"
+    + _VALUE_FLAG
+    + r"(?:=|[ \t]+)(?=(?:\"[^\"\n]{0,4096}\"|'[^'\n]{0,4096}'|\S{1,4096}+)"
+    + _OTHER_ARGS
+    + r"--name(?:=|[ \t]+)"
+    + _CRED_ENTRY
+    + r")"
+    # gh secret set NAME --body x and az keyvault secret set ... --value x hold a secret
+    # whatever it is named.
+    + r"|"
+    + _EDGE_START
+    + r"(?:gh[ \t]+secret[ \t]+set\b[^\n]{0,200}?[ \t](?:--body|-b)"
+    + r"|az[ \t]+keyvault[ \t]+secret[ \t]+set\b[^\n]{0,200}?[ \t]--value)"
+    + _FLAG_GAP
+    # sqlcmd, bcp: -P is the password.
+    + r"|"
+    + _EDGE_START
+    + r"(?:sqlcmd|bcp|osql|isql)\b[^\n]{0,200}?[\s\"']-P(?:[ \t]+|"
+    + _ARGV_SEP
     + r")"
     + r"|"
     + _EDGE_START
@@ -307,7 +354,9 @@ _CLI_FLAG = (
     + _P_VALUE
     + r"|"
     + _EDGE_START
-    + r"docker"
+    + r"(?:docker|podman|buildah|nerdctl|skopeo|oc|az|helm"
+    + _ARGV_GAP
+    + r"registry)"
     + _ARGV_GAP
     + r"login\b[^\n]{0,200}?[\s\"']-p(?:[ \t]+|"
     + _ARGV_SEP
@@ -322,6 +371,25 @@ _CLI_FLAG = (
     + r")"
     r")(?!-)"
 )
+# PowerShell's (and Go flag's) single-dash parameters, any case: -Password x, -AccountPassword
+# (...), -NuGetApiKey x, -Token:x; and the plain text ConvertTo-SecureString turns into one.
+_PS_PARAM = (
+    r"(?<![\w-])-(?i:\w{0,32}?(?:password|passphrase|api[-_]?key|token|secret))(?::|[ \t]+)(?!-)"
+)
+_PS_SECURE = r"(?<![\w-])(?i:ConvertTo-SecureString)[ \t]+(?:-(?i:String)(?::|[ \t]+))?"
+
+
+def _ps_literal(m: re.Match[str]) -> bool:
+    """An unquoted PowerShell argument is a literal unless it is a variable, a splat or a
+    subexpression: $cred, @args, (ConvertTo-SecureString ...) (whose literal has its rule).
+    A flag that opens a line, then a tab or two blanks, is a help listing (  -password    x)."""
+    line_start = m.string.rfind("\n", 0, m.start()) + 1
+    gap = m.string[m.start(1) - 2 : m.start(1)]
+    if not m.string[line_start : m.start()].strip(" \t") and ("\t" in gap or gap == "  "):
+        return False
+    return not re.match(r"[$@(]", m.group(1))
+
+
 # curl -u user:PASSWORD - the user name stays for context.
 _CURL_USER = _EDGE_START + r"curl\b[^\n]{0,200}?[\s\"'](?:-u|--user)(?:" + _ARGV_SEP + r"|[ \t]*)"
 # An Authorization credential written as auth-params (Digest, OAuth 1.0): name=value or
@@ -470,12 +538,57 @@ _CONFIG_END = re.compile(r"[ \t]*(?:[#;][^\n]*)?(?:\r?\n|\Z)")
 _TEMPLATE = re.compile(r"[fF]?([\"'`])(?:(?i:bearer|basic|token)[ \t]+)?(?:\$?\{[^{}\"'`\n]*\})+\1")
 
 
+# A whole call or subscript chain: get_secret(name), config.get(name)[0], os.environ[] (its
+# lookup key dropped). A value that ends a config line ends there, so every bracket closes.
+_CALL_ARG = r"(?:" + _IDENT + r"(?:\." + _IDENT + r")*+|\d++|[ \t,=*])"
+_CALL_ARGS = r"(?:" + _CALL_ARG + r"|\(" + _CALL_ARG + r"*+\)|\[" + _CALL_ARG + r"*+\])*+"
+_CALL = re.compile(
+    r"(?:(?:new|await)[ \t]+)?"
+    + _IDENT
+    + r"(?:\."
+    + _IDENT
+    + r"|\("
+    + _CALL_ARGS
+    + r"\)|\["
+    + _CALL_ARGS
+    + r"\])*+"
+)
+
+
+def _brackets_ok(code: str) -> bool:
+    """Brackets that code could hold: every closer closes the bracket open before it, and no
+    name or number is glued after one (xK9-mP2(q!)Lz and a7)Kp are not code). An opener may
+    stay open: the value may end inside a call that a later line closes."""
+    stack: list[str] = []
+    for i, ch in enumerate(code):
+        if ch in "([":
+            stack.append(ch)
+        elif ch in ")]":
+            if not stack or stack.pop() != "(["[ch == "]"]:
+                return False
+            if i + 1 < len(code) and (code[i + 1].isalnum() or code[i + 1] in "_$"):
+                return False
+    return True
+
+
+def _config_line(m: re.Match[str], start: int) -> bool:
+    """Whether the value at ``start`` is a config file line's (see _CONFIG_KEY): the key
+    opens the line and the value ends it."""
+    return bool(
+        _CONFIG_KEY.search(m.string, max(start - 200, 0), start)
+        and _CONFIG_END.match(m.string, m.end(1))
+    )
+
+
 def _holds_value(m: re.Match[str]) -> bool:
     """Whether the value in group 1 of an assignment match holds a value (see _NO_VALUE)."""
     value = m.group(1)
     # One mark repeated is a rule line or a mask: "token" ending a line, then a setext
     # underline or pytest's "=====" banner (two texts joined), or password=********.
     if re.fullmatch(r"([^\w\s])\1*", value):
+        return False
+    # A closing tag after the label (<dt>Password:</dt>, the value on the next line) is markup.
+    if re.fullmatch(r"</[A-Za-z][A-Za-z0-9]{0,9}>", value):
         return False
     # In escaped text (a file in a JSON string) the line ends at an escaped line break, if no
     # bracket or quote is open there; else the value runs on, as the brackets do (fail closed).
@@ -498,9 +611,13 @@ def _holds_value(m: re.Match[str]) -> bool:
     start = m.start(1)
     if _LITERAL_KEY.search(m.string, max(start - 80, 0), start):
         return not _NAMED.fullmatch(code.rstrip(",;!"))
-    code = _ARG_LITERAL.sub(_not_a_value, code).rstrip(")]};,:!\"'")  # "!": TypeScript's non-null
-    if _NO_VALUE.fullmatch(code):
-        return False
+    called = _ARG_LITERAL.sub(_not_a_value, code)
+    code = called.rstrip(")]};,:!\"'")  # "!": TypeScript's non-null
+    if _NO_VALUE.fullmatch(code) and _brackets_ok(code):
+        # On a config file's line (password: x, password=x) brackets make a value code only in
+        # the shape of a whole call or subscript: a7)Kp[2x9Qm and r8[Tq.9!zW] are passwords.
+        bracketed = "(" in code or "[" in code
+        return bracketed and _config_line(m, start) and not _CALL.fullmatch(called.rstrip(";,!"))
     if not re.fullmatch(_CREDENTIAL_VAR, code):
         return True
     return bool(
@@ -668,16 +785,68 @@ _NOT_A_FLAG_WORD = r"(?!(?i:required|optional|yes|no|none|n/a)[ \t]*(?:<|\r?\n|\
 _NV_LABEL = r"(?i:name|key|label|parameter_?(?:key|name)|option_?name|variable)"
 _NV_VALUE = r"(?i:value|parameter_?value)"
 # Other fields of the same object between the two, field by field (so the scan never leaves
-# the object): a string, number or literal, or a flat object or array ("tags": {}). Group 1 is
-# the quote. Up to 16 fields, lazily; each field has one parse, so a failed scan is linear.
+# the object): a string, number or literal, or an object or array ("tags": {}) nested up to 3
+# deep ("meta": {"a": {"b": 1}}). Group 1 is the quote. Lazily, and each field has one parse
+# (a run of plain characters is possessive), so a failed scan is linear.
+_NEST_RUN = r"[^{}\[\]]{1,1024}+"
+
+
+def _nest(inner: str) -> str:
+    return r"\{(?:" + inner + r"){0,64}\}|\[(?:" + inner + r"){0,64}\]"
+
+
+_NESTED = _nest(_NEST_RUN + "|" + _nest(_NEST_RUN + "|" + _nest(_NEST_RUN)))
 _NV_FIELD = (
-    r"\1[^\"'\\\n]{1,64}\1[ \t]*:\s*(?:\1(?:(?!\1)(?:[^\\\n]|\\.)){0,4096}\1"
-    r"|\{[^{}]{0,1024}\}|\[[^\[\]]{0,1024}\]|[\w.+-]{1,64})"
+    r"\1[^\"'\\\n]{1,64}\1[ \t]*:\s*(?:\1(?:(?!\1)(?:[^\\\n]|\\.)){0,4096}\1|"
+    + _NESTED
+    + r"|[\w.+-]{1,64})"
 )
-_NV_GAP = r"(?:\s*,\s*" + _NV_FIELD + r"){0,16}?\s*"
+# shortcut: up to 32 fields between them (a scan per "name"/"value" key reads that many);
+# raise it if real objects carry more.
+_NV_GAP = r"(?:\s*+,\s*+" + _NV_FIELD + r"){0,32}?\s*"
 # YAML lines between "- name: X" and "value: y": comments, blank lines and other keys of the
 # same entry, not a new list item.
-_YAML_GAP = r"(?:[ \t]*(?:#[^\r\n]*|(?!-[ \t])[\w-]{1,32}:(?:[ \t][^\r\n]{0,256})?)?\r?\n){0,4}?"
+_YAML_GAP = r"(?:[ \t]*(?:#[^\r\n]*|(?!-[ \t])[\w-]{1,32}:(?:[ \t][^\r\n]{0,256})?)?\r?\n){0,16}?"
+# The same pair with "=" or ":" after unquoted keys: Terraform HCL (env { name = "X" ... }),
+# TOML, YAML flow mappings ({name: X, value: y}), CloudFormation shorthand
+# (ParameterKey=X,ParameterValue=y) and helm --set (env[0].name=X,env[0].value=y). Fields of
+# the same entry may sit between, but not another entry's name.
+_KEY_PATH = r"(?:[\w\[\]-]{1,32}\.){0,4}"
+_NVU_SEP = r"\s*+[,;]?\s*+"
+_NVU_FIELD = (
+    r"(?!"
+    + _KEY_PATH
+    + _NV_LABEL
+    + r"[ \t]*[:=])"
+    + _KEY_PATH
+    + r"[\w-]{1,64}+[ \t]*[:=][ \t]*(?:\"[^\"\n]{0,1024}\"|'[^'\n]{0,1024}'|"
+    + _NESTED
+    + r"|[^\s,;{}\[\]\"']{1,256}+)"
+)
+
+
+_NVU_GAP = r"(?:" + _NVU_SEP + _NVU_FIELD + r"){0,16}?" + _NVU_SEP
+# The value key's path (env[0].value) only after a gap: a match that starts there would try
+# the path at every word character.
+_NVU_VALUE_KEY = r"(?<![\w-])" + _NV_VALUE + r"[ \t]*[:=][ \t]*" + _REDACTED
+
+
+def _nvu_name(name: str) -> str:
+    return (
+        r"(?<![\w-])"
+        + _NV_LABEL
+        + r"[ \t]*[:=][ \t]*(?:\"[^\"\n]{0,128}?"
+        + name
+        + r"\"|'[^'\n]{0,128}?"
+        + name
+        + r"'|[^\s\"',;{}]{0,128}?"
+        + name
+        + r")(?=[\s,;}\]]|\Z)"
+    )
+
+
+# A character of a Markdown cell's value: an escaped pipe (x7\|y) does not end the cell.
+_MD_CELL_CHAR = r"[^\s|\\]|\\[^\s]|\\(?=\s|$)"
 # A short qualifier after a table label: | Admin password (default) | x |.
 _QUALIFIER = r"(?:[ \t]*\([^()|<>\n]{0,48}\))?"
 # Inline HTML tags around a table cell's text: <td><b>Password</b></td>, <td><code>x</code>.
@@ -709,7 +878,7 @@ _RULES: tuple[_Rule, ...] = (
         # or "=" in it (a file path) is not a key. The lookahead stops at the first of those:
         # scanning the whole run made each key prefix in one long run rescan it (quadratic).
         re.compile(
-            r"(?i)(?:aws.{0,30}?(?:secret|sk)|secret_?access_?key).{0,20}?[\"'=:\s]+"
+            r"(?i)(?:aws.{0,30}?(?:secret|sk)|secret[ \t_-]?access[ \t_-]?key).{0,20}?[\"'=:\s]+"
             r"([A-Za-z0-9/+=]{40})(?![A-Za-z0-9]*[/+=])"
         ),
         group=1,
@@ -750,6 +919,20 @@ _RULES: tuple[_Rule, ...] = (
     *_assignment_rules("password_assignment", _PW_KEY, _holds_value),
     *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD, _holds_value),
     *_assignment_rules("cli_credential", _CLI_FLAG, None),
+    *_assignment_rules("cli_credential", _PS_PARAM, _ps_literal),
+    *_assignment_rules("cli_credential", _PS_SECURE, _ps_literal),
+    # "x" | ConvertTo-SecureString -AsPlainText
+    *(
+        _Rule(
+            "cli_credential",
+            "secret",
+            re.compile(
+                q + r"([^" + q + r"\n]{1,4096})" + q + r"[ \t]*\|[ \t]*(?i:ConvertTo-SecureString)"
+            ),
+            group=1,
+        )
+        for q in "\"'"
+    ),
     # A key that starts a line (.env, export, compose "- KEY=...", YAML) has no fields after it:
     # the value runs to whitespace, '&', ',' and ';' included (DB_PASSWORD=xY;9kQ2...).
     *(
@@ -787,7 +970,9 @@ _RULES: tuple[_Rule, ...] = (
                 r"(?:[*_`]{1,3})?"
                 + _REDACTED
                 + r"(?!(?i:required|optional|yes|no|none|n/a)(?:[*_`]{1,3})?[ \t]*(?:\||$))"
-                r"([^\s|]{4,}?)(?:[*_`]{1,3})?[ \t]*(?:\||$)",
+                # An escaped pipe (\|) is part of the cell.
+                r"(?=(?:" + _MD_CELL_CHAR + r"){4})((?:" + _MD_CELL_CHAR + r")+?)"
+                r"(?:[*_`]{1,3})?[ \t]*(?:\||$)",
                 re.MULTILINE,
             ),
             check=_holds_value,
@@ -924,6 +1109,25 @@ _RULES: tuple[_Rule, ...] = (
             ),
         )
     ),
+    # The same pairs with unquoted keys and "=" (see _NVU_FIELD), in either order.
+    *(
+        _Rule(kind, "secret", re.compile(pattern), check=check, group=1)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+            ("authorization_header", r"(?i:(?:proxy-)?authorization)"),
+            ("cookie_header", r"(?i:(?:set-)?cookie)"),
+        )
+        for value, check in (
+            (r"\"((?:[^\"\\\n]|\\.){1,4096})\"", _not_scheme_reference(1)),
+            (r"'((?:[^'\\\n]|\\.){1,4096})'", _not_scheme_reference(1)),
+            (r"(?![\"'])([^\s,;}\]\"']{1,4096}+)", _holds_value),
+        )
+        for pattern in (
+            _nvu_name(name) + _NVU_GAP + _KEY_PATH + _NVU_VALUE_KEY + value,
+            _NVU_VALUE_KEY + value + r"(?=" + _NVU_GAP + _nvu_name(name) + ")",
+        )
+    ),
     # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;
     # the value runs while lines keep the first line's indent.
     *(
@@ -974,14 +1178,15 @@ _RULES: tuple[_Rule, ...] = (
                     + _QUALIFIER
                     + r"[ \t]*+:?"
                     + _CLOSE_TAGS
-                    + r"(?i:</t[dh]>)\s*(?i:<td)(?:\s[^<>]{0,256})?>"
+                    # A definition list (<dt>Password</dt><dd>x</dd>) renders the same pair.
+                    + r"(?i:</t[dh]>\s*<td|</dt>\s*<dd)(?:\s[^<>]{0,256})?>"
                     + _OPEN_TAGS
                     + _REDACTED
                     + _NOT_A_FLAG_WORD
                     # One token only: "<td>Must be 12 chars</td>" is prose, not a value.
                     + r"([^\s<]{4,4095})"
                     + _CLOSE_TAGS
-                    + r"(?i:</td>)"
+                    + r"(?i:</td>|</dd>)"
                 ),
                 1,
                 _holds_value,
@@ -1396,21 +1601,35 @@ _RAW_RULES = tuple(
 _TABLE_LABEL = re.compile(
     r"[^|,\t]{0,64}?(?:(" + _PW_NAME + r")|" + _CREDENTIAL_NAME + r")" + _QUALIFIER
 )
-# Matched on the stripped line: blanks at both ends split quadratically.
-_DELIM_ROW = re.compile(r"\|?[ \t]*+:?-+:?[ \t]*+(?:\|[ \t]*+:?-+:?[ \t]*+)*\|?")
+# GFM's delimiter row, psql's (----+----) and a MySQL border (+----+----+). Matched on the
+# stripped line: blanks at both ends split quadratically.
+_DELIM_ROW = re.compile(r"[|+]?[ \t]*+:?-+:?[ \t]*+(?:[|+][ \t]*+:?-+:?[ \t]*+)*[|+]?")
 # A header column holds credentials only under an unambiguous name: a bare token, secret,
 # key or sig column is often a word list (| Token | ID |, CSV "token,count").
 _HEADER_LABEL = re.compile(
     r"[^|,\t]{0,64}?(?:("
     + _KEY_START
-    + r"(?i:(?:pg|ssh|mysql_?)?(?:password|passphrase|passwd|pwd)))|"
+    + r"(?i:(?:pg|ssh|mysql_?)?(?:password|pass[ \t]?phrase|passwd|pwd)))|"
     + _KEY_START
     + r"(?i:api[_ -]?key|client[_ -]?secret|(?:access|auth|refresh|id|identity|bearer)[_ -]?token"
     r"|(?:private|secret|signing|encryption|account|shared[_ -]?access|secret[_ -]?access)"
     r"[_ -]?key))" + _QUALIFIER
 )
-_CSV_HEADER_CELL = re.compile(r"[ \t]*(?:\"[\w .-]{1,64}\"|[\w.-]{1,64})[ \t]*")
-_CSV_CELL = re.compile(r"(?:^|,)[ \t]*(\"(?:[^\"\n]|\"\"){0,4096}\"|[^,\n]*)")
+# A header cell: one name, or up to 4 plain words right after the separator (the AWS console
+# CSV's "Secret access key"). Prose after a comma has a blank first ("a token, not a key").
+_HEADER_WORD = r"[A-Za-z][\w()/-]{0,63}+"
+_CSV_HEADER_CELL = re.compile(
+    r"[ \t]*(?:\"[\w .()/#-]{1,64}\"|[\w.()/#-]{1,64})[ \t]*"
+    r"|" + _HEADER_WORD + r"(?: " + _HEADER_WORD + r"){1,3}"
+)
+# sqlite3's a|b|c header, with no delimiter row: one-word cells only, so a shell pipe is not one.
+_PSV_HEADER_CELL = re.compile(r"[ \t]*[\w.-]{1,64}[ \t]*")
+_CSV_CELL = {
+    sep: re.compile(r"(?:^|" + sep + r")[ \t]*(\"(?:[^\"\n]|\"\"){0,4096}\"|[^" + sep + r"\n]*)")
+    for sep in ",;"
+}
+_HTML_TABLE_TAG = re.compile(r"<(/?)(table|tr|t[dh])(?:\s[^<>]{0,256})?>", re.IGNORECASE)
+_HTML_CELL_TEXT = re.compile(r"(?:\s|<[^<>]{0,256}>)*+")
 # A type, flag or masked cell, not a value.
 _NOT_A_CELL_VALUE = re.compile(
     r"[^\w]*|\[REDACTED:[a-z0-9_]+\]|"
@@ -1423,7 +1642,7 @@ _NOT_A_CELL_VALUE = re.compile(
 def _table_cells(line: str, kind: str) -> list[tuple[int, int]]:
     """Each cell's text span (blanks, quotes and Markdown marks trimmed) in one table line."""
     spans: list[tuple[int, int]] = []
-    if kind == "md":
+    if kind in ("md", "psv"):
         bars = [m.start() for m in re.finditer(r"(?<!\\)\|", line)]
         edges = [-1, *bars, len(line)]
         spans = [(a + 1, b) for a, b in itertools.pairwise(edges)]
@@ -1435,14 +1654,14 @@ def _table_cells(line: str, kind: str) -> list[tuple[int, int]]:
         edges = [-1, *(i for i, c in enumerate(line) if c == "\t"), len(line)]
         spans = [(a + 1, b) for a, b in itertools.pairwise(edges)]
     else:
-        spans = [m.span(1) for m in _CSV_CELL.finditer(line)]
+        spans = [m.span(1) for m in _CSV_CELL[kind].finditer(line)]
     out = []
     for a, b in spans:
         while a < b and line[a] in " \t*_`":
             a += 1
         while b > a and line[b - 1] in " \t*_`\r":
             b -= 1
-        if kind == "csv" and b - a >= 2 and line[a] == line[b - 1] == '"':
+        if kind in ",;" and b - a >= 2 and line[a] == line[b - 1] == '"':
             a, b = a + 1, b - 1
         out.append((a, b))
     return out
@@ -1460,14 +1679,20 @@ def _table_findings(text: str) -> Iterator[tuple[int, int, str]]:
     while i < len(lines):
         line = lines[i]
         kind = None
-        if "|" in line and i + 1 < len(lines) and "|" in lines[i + 1]:
-            if _DELIM_ROW.fullmatch(lines[i + 1].strip()):
+        bare = line.rstrip("\r")
+        if "|" in line:
+            if i + 1 < len(lines) and _DELIM_ROW.fullmatch(lines[i + 1].strip()):
                 kind = "md"
-        elif "\t" in line or "," in line:
-            sep = "\t" if "\t" in line else ","
-            parts = line.rstrip("\r").split(sep)
-            if all(_CSV_HEADER_CELL.fullmatch(c) for c in parts):
-                kind = "tsv" if sep == "\t" else "csv"
+            elif all(_PSV_HEADER_CELL.fullmatch(c) for c in bare.strip(" \t|").split("|")):
+                kind = "psv"
+        elif "\t" in line or "," in line or ";" in line:
+            sep = "\t" if "\t" in line else "," if "," in line else ";"
+            parts = bare.split(sep)
+            if parts[-1].strip() == "" and len(parts) > 1:
+                parts.pop()  # a trailing separator
+            # Two columns at least: "api_key," alone is a line of a Python list or import.
+            if len(parts) > 1 and all(_CSV_HEADER_CELL.fullmatch(c) for c in parts):
+                kind = "tsv" if sep == "\t" else sep
         if kind is None:
             i += 1
             continue
@@ -1476,18 +1701,27 @@ def _table_findings(text: str) -> Iterator[tuple[int, int, str]]:
         for col, (a, b) in enumerate(header):
             if (m := _HEADER_LABEL.fullmatch(line, a, b)) is not None:
                 columns[col] = "password_assignment" if m.group(1) else "secret_assignment"
+        if not columns and kind != "md":  # prose with commas: its next line may be a header
+            i += 1
+            continue
         j = i + (2 if kind == "md" else 1)
         while j < len(lines) and lines[j].strip():
             row = lines[j]
             if kind == "md" and "|" not in row:
                 break
             cells = _table_cells(row, kind)
-            if kind != "md" and len(cells) != len(header):
+            # Unquoted separators inside a value add cells: a credential column then reads
+            # every cell it may have moved to (fail closed). Fewer cells end the table.
+            extra = len(cells) - len(header)
+            if kind != "md" and (extra < -1 or (extra == -1 and header[-1][0] < header[-1][1])):
                 break
+            extra = max(extra, 0) if kind != "md" else 0
             base = starts[j]
             for col, (a, b) in enumerate(cells):
-                if col in columns and a < b and _value_cell(row, a, b):
-                    yield base + a, base + b, columns[col]
+                if col in columns and a < b:
+                    end = cells[min(col + extra, len(cells) - 1)][1]
+                    if _value_cell(row, a, end):
+                        yield base + a, base + end, columns[col]
                 # A label cell then its value (a pipe-less row the row rule cannot anchor):
                 # one token, as the row rule takes.
                 if (
@@ -1501,6 +1735,60 @@ def _table_findings(text: str) -> Iterator[tuple[int, int, str]]:
                         yield base + c, base + d, kind_
             j += 1
         i = j
+    if "<" in text:
+        yield from _html_table_findings(text)
+
+
+def _html_cell(text: str, a: int, b: int) -> tuple[int, int]:
+    """A cell's text span, the blanks and inline tags around it trimmed."""
+    a = _HTML_CELL_TEXT.match(text, a, b).end()  # type: ignore[union-attr]
+    while b > a:
+        if text[b - 1].isspace():
+            b -= 1
+        elif text[b - 1] == ">" and (k := text.rfind("<", max(a, b - 258), b)) >= 0:
+            b = k
+        else:
+            break
+    return a, b
+
+
+def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
+    """An HTML table whose <th> header row names a credential column: the <td> cells under
+    it in the rows below hold the values."""
+    columns: dict[int, str] = {}
+    row: list[tuple[int, int]] = []
+    header_row = True
+    opened: int | None = None
+    for m in _HTML_TABLE_TAG.finditer(text):
+        tag = m.group(2).lower()
+        if opened is not None:  # any table tag ends the open cell
+            row.append(_html_cell(text, opened, m.start()))
+            opened = None
+        if tag in ("td", "th"):
+            if not m.group(1):
+                opened = m.end()
+                header_row = header_row and tag == "th"
+            continue
+        # A row ends at <tr>, </tr>, <table> or </table>.
+        if row and header_row:
+            columns = {}
+            for col, (a, b) in enumerate(row):
+                if (label := _HEADER_LABEL.fullmatch(text, a, b)) is not None:
+                    columns[col] = "password_assignment" if label.group(1) else "secret_assignment"
+        elif row:
+            for col, kind in columns.items():
+                if col < len(row) and (span := row[col])[0] < span[1]:
+                    if _value_cell(text, *span):
+                        yield span[0], span[1], kind
+        row, header_row = [], True
+        if tag == "table":
+            columns = {}
+    if opened is not None:
+        row.append(_html_cell(text, opened, len(text)))
+    if row and not header_row:
+        for col, kind in columns.items():
+            if col < len(row) and row[col][0] < row[col][1] and _value_cell(text, *row[col]):
+                yield row[col][0], row[col][1], kind
 
 
 def _secret_first(f: Finding) -> int:

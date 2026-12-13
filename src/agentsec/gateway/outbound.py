@@ -4,9 +4,18 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sys
+from collections.abc import Sequence
 from typing import Any
 
-from agentsec.integrations.litellm_policy import _cross_matches, _fmt, _keyed
+from agentsec.integrations.litellm_policy import (
+    JOIN_SCAN_CHARS,
+    _cross_matches,
+    _fmt,
+    _keyed,
+    _Stop,
+    _windows,
+)
 from agentsec.middleware.audit import _REPR_ESCAPE, _unescape
 from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_late
 
@@ -14,6 +23,29 @@ MODES = ("off", "block", "redact")
 # Decode levels read past the raw text: JSON in JSON doubles each backslash, so 8 levels is a
 # run of 256. An escape still left after them blocks (fail closed) unless the policy monitors.
 MAX_DECODE_LEVELS = 8
+# A middle level is scanned this far each way around each escape its decode wrote, in all at
+# most this many times the first level's length (past it: a scan_limit block).
+ESCAPE_MARGIN = 4096
+MIDDLE_LEVEL_SCANS = 4
+
+# Join windows allowed per char of text, past JOIN_SCAN_CHARS. Parts of 1024 chars or more cost
+# about 2; each join of short parts with no whitespace costs about 2 x 1024 however short they
+# are. LiteLLM's hooks allow 192 (_windows' budget); the gateway scans each join up to three
+# times (DLP, audit, injection) under the GIL, so it holds them to near a plain body's cost.
+JOIN_RATIO = 4
+
+
+def join_budget(parts: Sequence[str]) -> None:
+    """Raise ``_Stop("too_many_parts")`` when checking the joins of ``parts`` (each ending and
+    starting with a boundary, see ``_windows``) would scan more than :data:`JOIN_RATIO` times
+    their text, past :data:`JOIN_SCAN_CHARS`. Arithmetic only: nothing is scanned."""
+    size = sum(map(len, parts))
+    if len(parts) < 2 or size == 0:
+        return
+    # One whole-text window (size=maxsize), so what is left is the join windows alone.
+    joins = sum(hi - lo for lo, hi in _windows(parts, size=sys.maxsize)) - size
+    if joins > max(JOIN_SCAN_CHARS, JOIN_RATIO * size):
+        raise _Stop("too_many_parts")
 
 
 def attachments(messages: list[dict[str, Any]]) -> list[str]:
@@ -78,7 +110,7 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
             dataclasses.replace(
                 f, location=f"request.messages[{i}].content.(joined)", action="block"
             )
-            for f in _cross_matches(policy, parts, {})
+            for f in _cross_matches(policy, parts, {}, budget=True)  # past it: _Stop, a 400
         ]
     return hits
 
@@ -191,32 +223,66 @@ def escaped(
     server json-decodes tool results and arguments before the model reads them. Pass the
     redacted text, so a value already redacted is not found again, and ``found`` (each match's
     kind, action and text), which gets every new match too, so none is counted twice."""
+    limit = DlpMatch("scan_limit", "credentials", "upstream", 0, 0, "block", location=path)
+    monitor = policy.strictest("upstream") == "monitor"
     hits: list[DlpMatch] = []
-    levels: list[str] = []
+    levels: list[tuple[str, list[int]]] = []  # each level, and where its decode wrote
     while "\\" in text:
-        decoded = _REPR_ESCAPE.sub(_unescape, text)
-        if decoded == text:
+        decoded, at = _decode(text)
+        if not at:
             break
         if len(levels) == MAX_DECODE_LEVELS:
-            if policy.strictest("upstream") != "monitor":
-                hits.append(
-                    DlpMatch("scan_limit", "credentials", "upstream", 0, 0, "block", location=path)
-                )
+            hits += [] if monitor else [limit]
             break
-        levels.append(text := decoded)
-    # The first and the deepest level are always scanned; middle ones while the scanned total
-    # stays within half the first level, so an escape chain that sheds a few chars a level costs
-    # two scans, not one per level.
-    budget = sum(map(len, levels[:1])) // 2
-    for i, level in enumerate(levels):
+        levels.append((text := decoded, at))
+    # The first and the deepest level are scanned whole. A middle one is scanned around what its
+    # decode wrote, as elsewhere it reads as the level before: a secret can be whole only on a
+    # middle level (decoding again rewrites a backslash inside it), so none is skipped.
+    budget = len(levels[0][0]) * MIDDLE_LEVEL_SCANS if levels else 0
+    for i, (level, at) in enumerate(levels):
+        texts = [level]
         if 0 < i < len(levels) - 1:
-            if len(level) > budget:
-                continue
-            budget -= len(level)
-        for m in policy.scan(level, "upstream").matches:
-            action = "block" if m.action == "redact" else m.action
-            key = (m.kind, action, level[m.offset : m.offset + m.length])
-            if key not in found:
-                found.add(key)
-                hits.append(dataclasses.replace(m, location=f"{path}.(decoded)", action=action))
+            texts = [level[lo:hi] for lo, hi in _around(at, len(level))]
+            budget -= sum(map(len, texts))
+            if budget < 0:  # dense escapes on many levels: refused rather than scanned
+                hits += [] if monitor or limit in hits else [limit]
+                continue  # the deepest level is still scanned
+        for part in texts:
+            for m in policy.scan(part, "upstream").matches:
+                action = "block" if m.action == "redact" else m.action
+                key = (m.kind, action, part[m.offset : m.offset + m.length])
+                if key not in found:
+                    found.add(key)
+                    hits.append(dataclasses.replace(m, location=f"{path}.(decoded)", action=action))
     return hits
+
+
+def _decode(text: str) -> tuple[str, list[int]]:
+    """``text`` with one level of string escapes decoded, and where in it each decoded escape
+    landed (none: nothing changed)."""
+    out, at, pos, size = [], [], 0, 0
+    for m in _REPR_ESCAPE.finditer(text):
+        char = _unescape(m)
+        if char == m[0]:  # kept as written (a lone surrogate)
+            continue
+        out += [text[pos : m.start()], char]
+        size += m.start() - pos
+        at.append(size)
+        size += len(char)
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out), at
+
+
+def _around(at: list[int], size: int) -> list[tuple[int, int]]:
+    """Windows of ESCAPE_MARGIN chars each way of each offset in ``at`` (ascending), merged: a
+    match up to that long (a URL with a 1,500-char user name) that a decode changed is whole in
+    one. shortcut: a longer match changed only at one end is missed; raise the margin if seen."""
+    spans: list[list[int]] = []
+    for p in at:
+        lo, hi = max(p - ESCAPE_MARGIN, 0), min(p + 1 + ESCAPE_MARGIN, size)
+        if spans and lo <= spans[-1][1]:
+            spans[-1][1] = hi
+        else:
+            spans.append([lo, hi])
+    return [(lo, hi) for lo, hi in spans]

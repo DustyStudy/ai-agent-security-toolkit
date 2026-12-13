@@ -377,22 +377,65 @@ class GuardedMCPClient:
             # values: redaction cannot see a {"password": ...} pair as one assignment.
             self._audit("mcp_call_options", tool=name, options=sorted(kwargs))
 
+        result: Any = None
+
         async def invoke(**args: Any) -> Any:
+            nonlocal result
             # Taint before the request goes out, as the guard does for returns_untrusted tools,
             # not after the result is back: a side-effecting call authorized while this one is
             # in flight would otherwise pass, and so would one that follows a call that raised
             # or was cancelled after the server sent content. A refused call never gets here.
             if self._taint:
                 self._session.mark_untrusted(f"mcp:{name}")
-            return await self._client.call_tool(name, args, **kwargs)
+            result = await self._client.call_tool(name, args, **kwargs)
+            # The guard's tool_result record gets this copy; the caller gets the result itself.
+            detectors = getattr(self._guard.audit, "detectors", ())
+            return _audit_view(result, detectors)
 
-        return await self._guard.aexecute(
+        await self._guard.aexecute(
             ToolCall(name=name, arguments=dict(arguments or {})), invoke, self._session, refuse
         )
+        return result
 
     def _audit(self, event: str, **data: Any) -> None:
         if self._guard.audit is not None:
             self._guard.audit.log(event, tool_session=self._session.id, **data)
+
+
+def _audit_view(result: Any, detectors: tuple[Any, ...] = ()) -> Any:
+    """``result`` as its audit record shows it: the text of its blocks (and embedded text
+    resources) with what their no-separator join shows cut out, as a client reads them joined.
+    The record's redactor sees each string apart, so a secret split across two blocks matches in
+    neither (``DB_PASSWORD=`` then the value). Results that are not SDK models pass unchanged."""
+    # Imported here: both import this module.
+    from agentsec.gateway.outbound import join_budget
+    from agentsec.integrations.litellm_policy import _Stop, audit_parts
+
+    blocks = _get(result, "content", default=None)
+    if not isinstance(blocks, list) or not hasattr(result, "model_copy"):
+        return result
+    where = {}  # block index -> what holds its text: the block, or its embedded resource
+    for i, b in enumerate(blocks):
+        resource = getattr(b, "resource", None)
+        for holder in (b, resource):
+            if isinstance(getattr(holder, "text", None), str) and hasattr(holder, "model_copy"):
+                where[i] = holder
+                break
+    if len(where) < 2:
+        return result
+    texts = [h.text for h in where.values()]
+    try:
+        join_budget(texts)  # many tiny blocks: too costly to check their joins, so withheld
+        cleaned = audit_parts(texts, detectors, budget=True)
+    except _Stop:
+        cleaned = ["[REDACTED:scan_limit]"] * len(texts)
+    content = list(blocks)
+    for (i, holder), text in zip(where.items(), cleaned, strict=True):
+        if text == holder.text:
+            continue
+        new = holder.model_copy(update={"text": text})
+        content[i] = new if holder is blocks[i] else blocks[i].model_copy(update={"resource": new})
+    return result.model_copy(update={"content": content})
 
 
 def _with_tools(listing: Any, tools: list[Any]) -> Any:

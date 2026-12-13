@@ -249,6 +249,15 @@ class TokenStore:
                 ).fetchone()[0]
                 if live >= max_per_user:
                     raise TokenError(f"at most {max_per_user} live tokens per user; revoke one")
+                # Only live tokens count above: the user's expired or revoked rows past their
+                # newest max_per_user go now, or tokens of a tiny TTL (or issue-and-revoke)
+                # grow the table, every listing and every revoke for the 7 days before pruning.
+                self._db.execute(
+                    "DELETE FROM tokens WHERE id IN (SELECT id FROM tokens WHERE user = ? "
+                    "AND (revoked IS NOT NULL OR expires <= ?) "
+                    "ORDER BY created DESC LIMIT -1 OFFSET ?)",
+                    (user, now, max_per_user),
+                )
                 self._db.execute(
                     "INSERT INTO tokens (id, user, groups, hash, name, created, expires, mfa) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

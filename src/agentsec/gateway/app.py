@@ -68,7 +68,15 @@ from agentsec.gateway.feeds import FeedSet
 from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.metrics import CountingSink, Metrics
 from agentsec.gateway.oidc import MfaRequired, OidcVerifier, TokenRejected, fetch_jwks
-from agentsec.gateway.outbound import attachments, joined, keyed, labelled, screen, upstream_policy
+from agentsec.gateway.outbound import (
+    attachments,
+    join_budget,
+    joined,
+    keyed,
+    labelled,
+    screen,
+    upstream_policy,
+)
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.gateway.tokens import (
     SessionRevoked,
@@ -77,7 +85,13 @@ from agentsec.gateway.tokens import (
     TokenStore,
     looks_like_token,
 )
-from agentsec.integrations.litellm_policy import _MAX_LISTED, _join_signals, _live, audit_parts
+from agentsec.integrations.litellm_policy import (
+    _MAX_LISTED,
+    _join_signals,
+    _live,
+    _Stop,
+    audit_parts,
+)
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
@@ -753,6 +767,16 @@ def _scannable(tool: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tool_fields(tool: dict[str, Any]) -> dict[str, Any]:
+    """An OpenAI function tool rebuilt from the fields upstreams read. Any other key would reach
+    the model unscanned: chat templates render each tool as JSON (``tool | tojson``)."""
+    fn = tool["function"]
+    out = {k: fn[k] for k in ("name", "description", "parameters") if k in fn}
+    if isinstance(fn.get("strict"), bool):
+        out["strict"] = fn["strict"]
+    return {"type": "function", "function": out}
+
+
 class Gateway:
     """ASGI app. ``transport`` is replaceable so tests can stand in for the upstream."""
 
@@ -782,6 +806,7 @@ class Gateway:
             if config.cef_file:
                 # The hash-chained file is the record; CEF is a copy for the SIEM, and TeeSink
                 # carries on (and logs) if that copy fails.
+                os.close(os.open(config.cef_file, os.O_CREAT | os.O_WRONLY, 0o600))
                 cef = open(config.cef_file, "a", encoding="utf-8")  # noqa: SIM115 - lives with the app
                 delivery.append(RetrySink(CefSink(cef)))
             # Network feeds deliver from a worker thread: a slow SIEM never holds a request.
@@ -2034,12 +2059,19 @@ class Gateway:
         session = Session(id=request_id)  # taint is per request: the history is resent each turn
 
         removed_tools = self._filter_tools(req, log, enforce, gp.policy)
-        blocked = self._screen_messages(req, mw, session)
-        if blocked:
-            log.log("gateway_input_blocked", reasons=blocked, enforced=enforce)
-            if enforce:
-                raise HttpError(400, "request blocked by input policy", "input_blocked")
-        self._screen_outbound(req, upstream, log, gp)
+        try:
+            blocked = self._screen_messages(req, mw, session)
+            if blocked:
+                log.log("gateway_input_blocked", reasons=blocked, enforced=enforce)
+                if enforce:
+                    raise HttpError(400, "request blocked by input policy", "input_blocked")
+            self._screen_outbound(req, upstream, log, gp)
+        except _Stop as stop:
+            # Joins of many short parts cost far more to check than their size (see _windows):
+            # refused unchecked, in monitor mode too, as LiteLLM's hooks refuse them.
+            msg = "request has too many text parts to check"
+            log.log("gateway_input_blocked", reasons=[msg], enforced=True)
+            raise HttpError(400, msg, stop.reason) from None
         if self._budget is not None:
             try:
                 self._budget.check(user)
@@ -2408,7 +2440,7 @@ class Gateway:
             if rule is None or not rule.allow:
                 removed.append(str(name))
                 continue
-            kept.append(t)
+            kept.append(_tool_fields(t))
         flagged = {f.tool for f in scan_tool_definitions([_scannable(t) for t in kept])}
         if flagged:
             log.log("gateway_tool_definition_flagged", tools=sorted(flagged))
@@ -2421,6 +2453,7 @@ class Gateway:
             fn = choice.get("function")
             if not isinstance(fn, dict) or fn.get("name") not in names:
                 raise HttpError(400, "tool_choice names a tool that is not offered", "bad_request")
+            choice = {"type": "function", "function": {"name": fn["name"]}}  # nothing else
         elif choice == "required" and not kept:
             raise HttpError(400, "tool_choice names a tool that is not offered", "bad_request")
         if kept:
@@ -2432,10 +2465,25 @@ class Gateway:
 
     def _monitor_tools(self, req: dict[str, Any], log: AuditLogger, policy: Policy) -> list[str]:
         """Monitor mode: record what enforce mode would remove, and remove nothing."""
+        choice = req.get("tool_choice")
+        if isinstance(choice, dict) and isinstance(choice.get("function"), dict):
+            req["tool_choice"] = {
+                "type": "function",
+                "function": {"name": choice["function"].get("name")},
+            }
         tools = req.get("tools")
         if not isinstance(tools, list):
             return []
         rules = policy.tools
+        # Rebuilt as in enforce mode (unknown keys dropped): monitor mode removes no tool.
+        tools = req["tools"] = [
+            _tool_fields(t)
+            if isinstance(t, dict)
+            and t.get("type") == "function"
+            and isinstance(t.get("function"), dict)
+            else t
+            for t in tools
+        ]
         named = [t for t in tools if isinstance(t, dict) and isinstance(t.get("function"), dict)]
         would = []
         for t in named:
@@ -2506,10 +2554,11 @@ class Gateway:
             runs[-1][1].extend(texts)
             if not texts:
                 continue
+            join_budget(texts)  # before any join of them is scanned (DLP, audit)
             if any([check(where, text) for text in texts]):
                 cut.add(len(runs) - 1)
             # Model servers join the parts with no separator: logged with what the join shows cut.
-            logged = audit_parts(texts, getattr(mw.audit, "detectors", ()))
+            logged = audit_parts(texts, getattr(mw.audit, "detectors", ()), budget=True)
             records[_ev.UNTRUSTED_INPUT if untrusted else _ev.PROMPT] += [t for t in logged if t]
             if untrusted and mw.spotlight_untrusted:
                 texts = [spotlight(t, source=f"tool[{i}]") for t in texts]
@@ -2519,6 +2568,7 @@ class Gateway:
                 check("response_format", text)
         for k, (where, group) in enumerate(runs):
             # An instruction split across parts or messages the model reads as one text.
+            join_budget(group)
             joined_scan = None if k in cut else _join_signals(scanner, group, _live, budget=False)
             if joined_scan is not None:
                 at = f"{where}(joined)"

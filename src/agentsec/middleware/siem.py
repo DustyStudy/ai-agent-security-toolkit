@@ -60,6 +60,32 @@ class RecordRejected(OSError):
     """The collector refused this record itself (400, 413, 422); it is dropped, not retried."""
 
 
+# Under the 1 MB request cap common to HTTP collectors (Azure Monitor Logs Ingestion, others).
+MAX_BODY_BYTES = 512 * 1024
+# Stub data keeps scalars that rank or explain the event, never caller text such as tool names.
+_STUB_TEXT_KEYS = frozenset({"verdict", "kind", "action", "code"})
+
+
+def _seq(record: dict[str, Any]) -> str:
+    return _token(record.get("seq"))
+
+
+def _stub(record: dict[str, Any], size: int) -> dict[str, Any]:
+    """``record`` without its content: its chain fields, event and the scalars that set its
+    severity, so a SIEM can find the whole record in the audit file by ``seq`` and ``hash``."""
+    data = record.get("data")
+    kept = {
+        k: v if not isinstance(v, str) else v[:64]
+        for k, v in (data.items() if isinstance(data, dict) else ())
+        if isinstance(k, str)
+        and len(k) <= 64
+        and (isinstance(v, bool | int | float) or (isinstance(v, str) and k in _STUB_TEXT_KEYS))
+    }
+    stub = {k: v[:256] if isinstance(v, str) else v for k, v in record.items() if k != "data"}
+    stub["data"] = {**dict(list(kept.items())[:32]), "siem_stub": True, "record_bytes": size}
+    return stub
+
+
 def _render(record: dict[str, Any], fmt: str) -> str:
     if fmt == "cef":
         return format_cef(record)
@@ -193,7 +219,9 @@ class HttpSink:
         headers: Mapping[str, str] | None = None,
         timeout_s: float = 5.0,
         ssl_context: ssl.SSLContext | None = None,
+        max_body_bytes: int = MAX_BODY_BYTES,
     ) -> None:
+        self._max_body = max_body_bytes
         parts = urlsplit(url)
         if parts.scheme != "https" and not (
             parts.scheme == "http" and _is_loopback_ip(parts.hostname or "")
@@ -218,6 +246,22 @@ class HttpSink:
 
     def write(self, record: dict[str, Any]) -> None:
         body = _render(record, self._format).encode("utf-8", "backslashreplace")
+        if len(body) <= self._max_body:
+            try:
+                return self._post(body)
+            except RecordRejected as e:
+                _LOG.warning(
+                    "SIEM endpoint refused record %s (%s); sending its stub", _seq(record), e
+                )
+        else:
+            _LOG.warning("SIEM record %s is %d bytes; sending its stub", _seq(record), len(body))
+        # A record's size and content are the caller's to choose (a request's tool names, say),
+        # so one the collector cannot take goes as a stub of fixed shape: it still reaches the
+        # SIEM, ranked by its severity, and the audit file has it whole.
+        stub = _render(_stub(record, len(body)), self._format).encode("utf-8", "backslashreplace")
+        self._post(stub)
+
+    def _post(self, body: bytes) -> None:
         request = urllib.request.Request(  # noqa: S310 - scheme checked in __init__
             self.url, data=body, headers=self._headers, method="POST"
         )

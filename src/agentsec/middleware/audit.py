@@ -734,7 +734,7 @@ class AuditLogger:
     def _clean_str(self, text: str, keep: bool = False) -> Any:
         if self._redact:
             # Data only: the actor (often an address) goes through _clean_key and stays.
-            text = self._redact_escaped(text)
+            text = self._redact_escaped(_relabel_json(text))
         if not self._log_content and not keep and len(text) > self._preview_chars:
             return {"sha256": _sha256(text), "length": len(text)}
         if len(text) > self._max_field_chars:
@@ -750,6 +750,78 @@ class AuditLogger:
 # and JSON's \/ \b \f (PHP's json_encode writes every slash as \/).
 # JSON allows uppercase hex, and .NET writes it (a plus sign as backslash-u002B).
 _REPR_ESCAPE = re.compile(r"\\(?:[\\\"'ntr/bf]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
+# Where a JSON value _relabel_json tries to decode may start: a string, or an object or array
+# whose next character could follow (so prose and code brackets are rarely tried).
+_JSON_OPEN = re.compile(r'"|\{(?=\s*["}])|\[(?=\s*[-0-9"\[{\]tfn])')
+
+
+def _parse_int(digits: str) -> int | str:
+    # Past Python's 4300-digit limit int() raises, which would leave the whole text undecoded.
+    return int(digits) if len(digits) < 4000 else digits
+
+
+_JSON = json.JSONDecoder(parse_int=_parse_int)
+
+
+def _relabel_json(text: str) -> str:
+    """``text`` with each JSON object, array or string in it (the whole text, JSON Lines, or
+    JSON after a prefix) re-serialized with every value under a credential or SSN label
+    redacted, as AuditLogger._clean redacts the dict or [name, value] form. As text the label is
+    lost: no rule reads taxpayerId, auth or ["Authorization", x] as naming the value after it.
+    A value with no such label stays as written; the text rules then run on the result."""
+    if len(text) > DEFAULT_MAX_SCAN_CHARS:
+        return text  # past the scan limit the text rules withhold it whole
+    out: list[str] = []
+    cursor = pos = 0
+    # What failed decodes may cost, so the scan stays near linear: the chars each read, and the
+    # prefix each error counts lines in (JSONDecodeError does, up to where it failed).
+    budget = 4 * len(text) + 1024
+    prefix = 1000 * len(text) + 1_000_000
+    try:
+        while (m := _JSON_OPEN.search(text, pos)) is not None:
+            pos = m.start()
+            try:
+                value, end = _JSON.raw_decode(text, pos)
+            except ValueError as e:
+                at = getattr(e, "pos", len(text))
+                budget -= at - pos + 1
+                prefix -= at
+                if budget < 0 or prefix < 0:
+                    return "[REDACTED:json]"  # crafted to make decoding quadratic: fail closed
+                pos += 1
+                continue
+            new = _relabel(value)
+            if new != value:
+                out += [text[cursor:pos], json.dumps(new, ensure_ascii=False)]
+                cursor = end
+            pos = end
+    except RecursionError:
+        return "[REDACTED:json]"  # too deep to read its labels: fail closed
+    if not out:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _relabel(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {k: _labelled(str(k), v) for k, v in node.items()}
+    if isinstance(node, list):
+        if len(node) == 2 and isinstance(node[0], str):  # a [name, value] pair
+            return [_relabel(node[0]), _labelled(node[0], node[1])]
+        return [_relabel(v) for v in node]
+    if isinstance(node, str):
+        return _relabel_json(node)  # JSON inside a JSON string
+    return node
+
+
+def _labelled(name: str, value: Any) -> Any:
+    if value is not None:
+        if (kind := _credential_key(name[-200:])) is not None:
+            return f"[REDACTED:{kind}]"
+        if _ssn_key(name[-200:]):
+            return _ssn_relabel(_relabel(value))
+    return _relabel(value)
 
 
 def _decode_map(text: str) -> list[int]:
@@ -857,6 +929,8 @@ def _ssn_relabel(value: Any) -> Any:
         return [_ssn_relabel(v) for v in value]
     if isinstance(value, str | int | float) and not isinstance(value, bool):
         text = value if isinstance(value, str) else json.dumps(value)
+        if sum(map(str.isdigit, text)) < 9:  # an SSN has nine digits: skip the scan
+            return value
         labelled = redact_text(f"ssn: {text}", raw=True)[0]
         if labelled.startswith("ssn: ") and labelled != f"ssn: {text}":
             return labelled[5:]

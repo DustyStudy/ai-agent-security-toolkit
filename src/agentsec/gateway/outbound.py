@@ -7,9 +7,13 @@ import json
 from typing import Any
 
 from agentsec.integrations.litellm_policy import _cross_matches, _fmt, _keyed
+from agentsec.middleware.audit import _REPR_ESCAPE, _unescape
 from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_late
 
 MODES = ("off", "block", "redact")
+# Decode levels read past the raw text: JSON in JSON doubles each backslash, so 8 levels is a
+# run of 256. An escape still left after them blocks (fail closed) unless the policy monitors.
+MAX_DECODE_LEVELS = 8
 
 
 def attachments(messages: list[dict[str, Any]]) -> list[str]:
@@ -128,10 +132,10 @@ def screen(
     if isinstance(value, str):
         result = policy.scan(value, "upstream")
         hits += [dataclasses.replace(m, location=path) for m in result.matches]
+        found = {(m.kind, m.action, value[m.offset : m.offset + m.length]) for m in result.matches}
+        hits += escaped(result.text, path, policy, found)
         if seen is not None:
-            seen.update(
-                (m.kind, m.action, value[m.offset : m.offset + m.length]) for m in result.matches
-            )
+            seen.update(found)
         return result.text
     if isinstance(value, list):
         return [screen(v, f"{path}[{i}]", policy, hits, seen) for i, v in enumerate(value)]
@@ -153,6 +157,17 @@ def screen(
                     )
                     for m in found
                 ]
+            if isinstance(k, str):
+                # A key is not redacted, so its raw matches (as blocks) must not count twice.
+                acted = {
+                    (
+                        m.kind,
+                        "block" if m.action == "redact" else m.action,
+                        k[m.offset : m.offset + m.length],
+                    )
+                    for m in found
+                }
+                hits += escaped(k, f"{path}.<key>", policy, acted)
             out[k] = screen(v, f"{path}.{label}", policy, hits, seen)
         return out
     if isinstance(value, int | float) and not isinstance(value, bool):
@@ -165,3 +180,43 @@ def screen(
             for m in policy.scan(json.dumps(value), "upstream").matches
         ]
     return value
+
+
+def escaped(
+    text: str, path: str, policy: DlpPolicy, found: set[tuple[str, str, str]]
+) -> list[DlpMatch]:
+    """Matches in ``text`` read with its string escapes decoded, level by level (JSON in JSON),
+    as blocks: they cannot be redacted in place. A serializer escapes what detectors anchor on
+    (PHP writes every "/" as a backslash-slash, .NET "+" as a backslash-u002B), and a model
+    server json-decodes tool results and arguments before the model reads them. Pass the
+    redacted text, so a value already redacted is not found again, and ``found`` (each match's
+    kind, action and text), which gets every new match too, so none is counted twice."""
+    hits: list[DlpMatch] = []
+    levels: list[str] = []
+    while "\\" in text:
+        decoded = _REPR_ESCAPE.sub(_unescape, text)
+        if decoded == text:
+            break
+        if len(levels) == MAX_DECODE_LEVELS:
+            if policy.strictest("upstream") != "monitor":
+                hits.append(
+                    DlpMatch("scan_limit", "credentials", "upstream", 0, 0, "block", location=path)
+                )
+            break
+        levels.append(text := decoded)
+    # The first and the deepest level are always scanned; middle ones while the scanned total
+    # stays within half the first level, so an escape chain that sheds a few chars a level costs
+    # two scans, not one per level.
+    budget = sum(map(len, levels[:1])) // 2
+    for i, level in enumerate(levels):
+        if 0 < i < len(levels) - 1:
+            if len(level) > budget:
+                continue
+            budget -= len(level)
+        for m in policy.scan(level, "upstream").matches:
+            action = "block" if m.action == "redact" else m.action
+            key = (m.kind, action, level[m.offset : m.offset + m.length])
+            if key not in found:
+                found.add(key)
+                hits.append(dataclasses.replace(m, location=f"{path}.(decoded)", action=action))
+    return hits

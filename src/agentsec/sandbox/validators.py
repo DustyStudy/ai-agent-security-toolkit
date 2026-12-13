@@ -539,6 +539,32 @@ def _same_value(a: Any, b: Any) -> bool:
         return False
 
 
+def _below(path: str, base: str) -> str | None:
+    """The text of ``path`` after ``base`` (both normcased), or None if it does not start there."""
+    base = base.rstrip(os.sep)
+    if path == base:
+        return ""
+    return path[len(base) + 1 :] if path.startswith(base + os.sep) else None
+
+
+def _raw_is_resolved(value: str, resolved: str, roots: Sequence[str]) -> bool:
+    """True if the raw text below a root is, character for character, the resolved text below it.
+
+    A symlink, ".", "..", "//" or 8.3 short name below the root makes them differ. The root's own
+    prefix may differ (macOS /tmp -> /private/tmp, a short name in TEMP): the policy owns it.
+    """
+    raw, res = os.path.normcase(value), os.path.normcase(resolved)
+    for r in roots:
+        real = os.path.normcase(os.path.realpath(r))
+        tail = _below(res, real)
+        if tail is None:
+            continue
+        for base in {os.path.normcase(os.path.abspath(r)), real}:
+            if _below(raw, base) == tail:
+                return True
+    return False
+
+
 def check_path(value: str, rule: ArgRule) -> tuple[list[str], str]:
     """Resolve ``value`` once and check that one result against roots, files_roots and the
     deny patterns. Returns ``(errors, resolved)``: hand a tool ``resolved``, not ``value``.
@@ -554,6 +580,11 @@ def check_path(value: str, rule: ArgRule) -> tuple[list[str], str]:
         in_files, again = path_within_roots(resolved, rule.files_roots)
         if not in_files or again != resolved:
             return ["path escapes the policy's files roots"], resolved
+    # pattern and enum run on the raw text, so that text must name the path the tool is handed.
+    if (rule.pattern is not None or rule.enum is not None) and not _raw_is_resolved(
+        value, resolved, rule.roots
+    ):
+        return ["path has a symlink, '.' or '..' below its root (pattern/enum)"], resolved
     normalized = PurePosixPath(resolved.replace("\\", "/")).as_posix()
     return [
         f"resolved path matches denied pattern {pat!r}"

@@ -34,8 +34,14 @@ from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.integrations.litellm_policy import _cross_matches
 from agentsec.integrations.mcp import GuardedMCPClient, ToolPins, _strings
 from agentsec.middleware.audit import AuditLogger
-from agentsec.middleware.injection import InjectionScanner, spotlight
-from agentsec.middleware.validators import Action, DlpValidator, OutputGuard, Violation
+from agentsec.middleware.injection import InjectionScanner, ScanResult, spotlight
+from agentsec.middleware.validators import (
+    Action,
+    DlpValidator,
+    OutputGuard,
+    Violation,
+    argument_text,
+)
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
 
@@ -47,6 +53,7 @@ MAX_SESSIONS = 10000  # open MCP sessions, across all users
 MAX_USER_SESSIONS = 32  # open MCP sessions one user may hold, so no one fills MAX_SESSIONS
 MAX_TOOLS = 1000  # tools one upstream may list, across pages
 MAX_PAGES = 20  # tools/list pages fetched from one upstream
+MAX_BLOCKS = 1024  # content blocks in one tool result, as MAX_EXTRA_PARTS on the model path
 
 Connector = Callable[[McpUpstream, float, int], contextlib.AbstractAsyncContextManager[Any]]
 
@@ -483,11 +490,29 @@ class McpGateway:
         if upstream not in self._reachable(caller):
             state.audit.log("gateway_mcp_call", tool=name, allowed=False, reason="no such tool")
             return self._error(f"unknown tool {name!r}")
+        arguments = dict(params.arguments or {})
+        # As on the model path: a secret (also markdown- or HTML-escaped) or protected string
+        # must not ride out in an argument. Handed to the guard as a refusal, so neither DNS
+        # (a URL rule's lookup of <secret>.attacker.example) nor the upstream is reached. The
+        # /mcp guard denies in monitor mode too, so this does as well.
+        arg_check = await asyncio.to_thread(
+            caller.gp.argument_guard.process, argument_text(json.dumps(arguments), arguments)
+        )
+        refuse = None
+        if arg_check.violations:
+            validators = sorted({v.validator for v in arg_check.violations})
+            state.audit.log(
+                "gateway_tool_call_output_violation",
+                tool=name,
+                validators=validators,
+                enforced=True,
+            )
+            refuse = f"argument check: {', '.join(validators)}"
         try:
             client = await self._client(caller, state, rev, upstream)
             client.guard.blocklist = self._blocklist()  # cached clients see refreshed feeds
             result = await asyncio.wait_for(
-                client.call_tool(name, dict(params.arguments or {})),
+                client.call_tool(name, arguments, refuse=refuse),
                 self._config.upstream_timeout_s,
             )
         except ToolDenied as e:
@@ -507,7 +532,8 @@ class McpGateway:
         log = state.audit.bind(
             email_key=caller.gp.dlp.fingerprint_key, detectors=caller.gp.dlp.detectors
         )
-        return self._screen(result, caller.gp, name, log)
+        # Off the event loop: a hostile result must not stall every other user's request.
+        return await asyncio.to_thread(self._screen, result, caller.gp, name, log)
 
     def _screen(self, result: Any, gp: GroupPolicy, name: str, log: AuditLogger) -> Any:
         """What the client gets for an upstream result: scanned, redacted, or withheld.
@@ -522,10 +548,18 @@ class McpGateway:
         # strings.
         guard = gp.result_guard
         try:
+            if len(result.content) > MAX_BLOCKS:
+                # Screening cost grows with the joins between blocks; withheld unscanned, in
+                # monitor mode too, as the model path refuses over MAX_EXTRA_PARTS content parts.
+                why = [f"more than {MAX_BLOCKS} content blocks"]
+                log.log("gateway_mcp_result", tool=name, withheld=True, reasons=why, enforced=True)
+                return self._error(f"tool result withheld by policy: {why[0]}")
             parts, as_json, binary = _scannable(result)
             texts = _block_texts(result)
             text = "\n".join(parts)
-            scan = self._scanner.scan(text)
+            # Also the blocks as a client reads them (no separator, or one per block): an
+            # instruction split across blocks is whole only there.
+            scan = self._scan(text, "".join(texts), "\n".join(texts))
             why = ["binary resource cannot be scanned"] if binary else []
             found: list[Violation] = []
             if scan.truncated:
@@ -573,6 +607,24 @@ class McpGateway:
         if why and enforce:
             return self._error(f"tool result withheld by policy: {'; '.join(why)}")
         return out
+
+    def _scan(self, text: str, *views: str) -> ScanResult:
+        """One verdict over several readings of a result: ``text`` plus each of ``views``.
+        A signal seen in any reading counts once, so two halves found in different readings
+        still add up. ``views`` are never longer than ``text``, so truncation is as before."""
+        base = self._scanner.scan(text)
+        scans = [base] + [self._scanner.scan(v) for v in views]
+        signals = list(dict.fromkeys(s for r in scans for s in r.signals))
+        weights = {s.name: s.weight for s in self._scanner.signals}
+        # A signal with no known weight (hidden_characters) counts as enough alone: fail closed.
+        extra = sum(weights.get(s, 1.0) for s in signals if s not in base.signals)
+        score = min(base.score + extra, 1.0)
+        return ScanResult(
+            score=score,
+            signals=signals,
+            flagged=score >= self._scanner.threshold or any(r.flagged for r in scans),
+            truncated=any(r.truncated for r in scans),
+        )
 
     @staticmethod
     def _log_dlp(

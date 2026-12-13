@@ -628,16 +628,21 @@ class ToolGuard:
         return result
 
     async def aexecute(
-        self, call: ToolCall, fn: Callable[..., Any], session: Session | None = None
+        self,
+        call: ToolCall,
+        fn: Callable[..., Any],
+        session: Session | None = None,
+        refuse: str | None = None,
     ) -> Any:
         """Async :meth:`execute`.
 
         ``fn`` may be a coroutine function or an ordinary function. Ordinary functions run in
-        a worker thread so a blocking tool cannot stall the event loop.
+        a worker thread so a blocking tool cannot stall the event loop. ``refuse``: as for
+        :meth:`authorize`.
         """
         session = session or self.default_session
         call = self._snapshot(call)
-        decision = await self.aauthorize(call, session)
+        decision = await self.aauthorize(call, session, refuse)
         if not decision.allowed:
             raise ToolDenied(decision)
         rule = self.policy.tools[call.name]

@@ -11,6 +11,7 @@ Firecracker / seccomp boundary and treat this as an additional layer inside it.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import mmap
 import os
 import re
@@ -140,9 +141,18 @@ def _uses_cygwin_runtime(path: str) -> bool:
 _WINDOWS_REPARSED = re.compile(r"""[*?\[\]{}()'"\r\n]|^[@~]""")
 
 
+try:
+    codecs.lookup("mbcs")
+    _HAS_MBCS = True
+except LookupError:
+    _HAS_MBCS = False
+
+
 def _ansi_lookalike(arg: str) -> bool:
     """True if ``arg``, converted to the Windows ANSI code page with best-fit mapping (as a
     program with an ANSI main() receives it), could carry ASCII syntax the checks never saw."""
+    if not _HAS_MBCS:  # no ANSI conversion off Windows (tests that only set os.name to "nt")
+        return False
     try:
         arg.encode("mbcs")  # strict: no best-fit, no default character
         return False

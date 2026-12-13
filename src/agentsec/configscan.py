@@ -23,7 +23,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -558,12 +558,15 @@ def _imports(text: str) -> set[str]:
 def _remote(path: str) -> bool:
     """A UNC or device path (``\\\\host\\share``, ``//host/share``, ``\\\\?\\``): Windows opens it
     over the network, so stat-ing it sends the user's credentials to the host it names."""
-    return PureWindowsPath(path).drive.startswith("\\\\")
+    # Any two leading separators, as Windows reads them: pathlib's drive parsing differs
+    # between Python versions for "//host" (no share) and mixed separators ("/\\/host").
+    return path.replace("/", "\\").startswith("\\\\")
 
 
 def _join(base: Path, ref: str) -> Path:
     """``base / ref``, but a UNC ref stays one on every platform, as a Windows agent reads it."""
-    return Path(PureWindowsPath(ref).as_posix()) if _remote(ref) else base / ref
+    # POSIX keeps exactly two leading slashes ("///host" would collapse to "/host", local).
+    return Path("//" + ref.replace("\\", "/").lstrip("/")) if _remote(ref) else base / ref
 
 
 def _settings_refs(parts: tuple[str, ...], path: Path, data: Any) -> tuple[list[Path], set[str]]:

@@ -13,6 +13,7 @@ import pytest
 from agentsec.middleware import audit
 from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.middleware.validators import OutputGuard
+from tests.timing import BUDGET_SCALE
 
 from .test_gateway import call
 from .test_gateway_outbound import app_for
@@ -258,4 +259,4 @@ def test_relabel_and_decode_stay_linear(text):
     audit._relabel_json(text)
     audit._text_relabelled(text)
     audit._REPR_ESCAPE.sub(audit._unescape, text)
-    assert time.thread_time() - start < 2.0
+    assert time.thread_time() - start < 2.0 * BUDGET_SCALE

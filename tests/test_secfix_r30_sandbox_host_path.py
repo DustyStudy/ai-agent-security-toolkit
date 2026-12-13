@@ -17,6 +17,7 @@ from agentsec.middleware.validators import BlocklistLinkValidator
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.policy import ArgRule
 from agentsec.sandbox.validators import _ascii_host, check_arg, check_url, path_within_roots
+from tests.timing import BUDGET_SCALE
 
 HOST = "attacker.example"
 BL = Blocklist.from_entries(domains=["evil.example"])
@@ -37,11 +38,11 @@ def test_match_domain_is_linear_in_labels():
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    assert hits == [] and spent < 1.0
+    assert hits == [] and spent < 1.0 * BUDGET_SCALE
     assert peak < 20 * len(host)  # was ~225 MB of suffix strings for this 30 KB host
     # A listed suffix is still found at the end of a long host.
     hits, spent = _cpu(lambda: BL.match_domain("a." * 15_000 + "x.evil.example"))
-    assert [h.entry for h in hits] == ["evil.example"] and spent < 1.0
+    assert [h.entry for h in hits] == ["evil.example"] and spent < 1.0 * BUDGET_SCALE
 
 
 @pytest.mark.parametrize(
@@ -64,13 +65,13 @@ def test_check_url_refuses_long_host_fast(n):
     rule = ArgRule(type="url", resolve_dns=False)
     url = "https://" + "a." * n + "example.com/"
     errors, spent = _cpu(lambda: check_url(url, rule, blocklist=BL))
-    assert any("not a valid hostname" in e for e in errors) and spent < 1.0
+    assert any("not a valid hostname" in e for e in errors) and spent < 1.0 * BUDGET_SCALE
 
 
 def test_link_validator_redacts_long_host_fast():
     text = "See https://" + "a." * 15_000 + "example.com/ for details."
     findings, spent = _cpu(lambda: BlocklistLinkValidator(BL).check(text))
-    assert findings and spent < 1.0  # an unreadable host fails closed
+    assert findings and spent < 1.0 * BUDGET_SCALE  # an unreadable host fails closed
     assert not BlocklistLinkValidator(BL).check("See https://docs.example.com/ ok.")
     assert BlocklistLinkValidator(BL).check("See https://x.evil.example/ now.")
 
@@ -81,7 +82,7 @@ def test_link_validator_long_unicode_host_skips_punycode():
     findings, spent = _cpu(
         lambda: BlocklistLinkValidator(BL).check(f"See https://{label}.example/")
     )
-    assert findings and spent < 1.0
+    assert findings and spent < 1.0 * BUDGET_SCALE
     # A real IDN still maps and matches.
     feed = Blocklist.from_entries(domains=["xn--bcher-kva.example"])
     assert BlocklistLinkValidator(feed).check("See https://Bücher.example/ now.")
@@ -98,7 +99,7 @@ def test_deep_path_refused_before_realpath(tmp_path):
         root + "/." * 300 + "/f",  # "." components count too
     ):
         errors, spent = _cpu(lambda v=value: check_arg(v, rule))
-        assert errors == ["path escapes allowed roots"] and spent < 1.0
+        assert errors == ["path escapes allowed roots"] and spent < 1.0 * BUDGET_SCALE
         assert path_within_roots(value, [root]) == (False, value)
 
 

@@ -7,6 +7,7 @@ import time
 import pytest
 
 from agentsec.gateway.app import _field_strings
+from tests.timing import BUDGET_SCALE
 
 from .test_gateway import FakeUpstream, call, gateway
 
@@ -78,4 +79,4 @@ def test_leading_whitespace_scan_stays_fast():
     t = time.thread_time()
     _field_strings(" " * 200_000 + "{")
     _field_strings(" " * 200_000 + '{"q": "' + "\\u0041" * 30_000 + '"}')
-    assert time.thread_time() - t < 3
+    assert time.thread_time() - t < 3 * BUDGET_SCALE

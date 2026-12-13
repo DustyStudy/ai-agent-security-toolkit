@@ -11,6 +11,7 @@ import pytest
 
 from agentsec.middleware import InjectionScanner
 from agentsec.middleware.redact import redact_text
+from tests.timing import BUDGET_SCALE
 
 S = InjectionScanner()
 
@@ -105,11 +106,11 @@ def test_system_markup_linear_on_many_headings() -> None:
     text = "intro\n" + "> ## System Promp\n" * 20000
     start = time.thread_time()
     S.scan(text)
-    assert time.thread_time() - start < 2.0
+    assert time.thread_time() - start < 2.0 * BUDGET_SCALE
 
 
 def test_ps_param_linear_on_many_flags() -> None:
     text = "x -token flag " * 20000
     start = time.thread_time()
     redact_text(text)
-    assert time.thread_time() - start < 5.0
+    assert time.thread_time() - start < 5.0 * BUDGET_SCALE

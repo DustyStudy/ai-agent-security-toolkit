@@ -16,6 +16,7 @@ from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import find_sensitive, redact_text
 from agentsec.middleware.validators import OutputGuard
+from tests.timing import BUDGET_SCALE
 
 PW = "Sup3rS3cretPw"
 HEX = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"
@@ -254,4 +255,4 @@ def test_linear_time(text: str) -> None:
     # quadratic cost at this size still takes far longer.
     start = time.thread_time()
     find_sensitive(text[:200_000], raw=True)
-    assert time.thread_time() - start < 3.0
+    assert time.thread_time() - start < 3.0 * BUDGET_SCALE

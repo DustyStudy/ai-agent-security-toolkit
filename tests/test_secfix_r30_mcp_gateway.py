@@ -12,6 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.timing import BUDGET_SCALE
+
 pytest.importorskip("mcp")
 pytest.importorskip("uvicorn")  # tests.test_gateway_mcp needs it at import
 
@@ -116,14 +118,14 @@ def call_with_ticker(tmp_path, result):
 def test_a_large_tool_result_does_not_stall_the_event_loop(tmp_path, result):
     out, records, stall = call_with_ticker(tmp_path, result)
     assert out.is_error  # withheld: too large or too many blocks
-    assert stall < 1.0, f"event loop stalled {stall:.1f}s"
+    assert stall < 1.0 * BUDGET_SCALE, f"event loop stalled {stall:.1f}s"
     (audit,) = [r["data"] for r in records if r["event"] == "tool_result"]
     assert audit["result"]["unaudited"] == "tool result over the audit limit"
 
 
 def test_a_result_under_the_limits_is_audited_off_the_event_loop(tmp_path):
     out, records, stall = call_with_ticker(tmp_path, blocks(DIGITS * (195_000 // len(DIGITS))))
-    assert stall < 1.0, f"event loop stalled {stall:.1f}s"
+    assert stall < 1.0 * BUDGET_SCALE, f"event loop stalled {stall:.1f}s"
     (audit,) = [r["data"] for r in records if r["event"] == "tool_result"]
     assert "unaudited" not in str(audit["result"])
 
@@ -231,7 +233,7 @@ def test_a_listing_of_oversized_tools_does_not_stall_the_event_loop(tmp_path):
         return out
 
     assert asyncio.run(main()).tools == []
-    assert ticker.stall < 1.0, f"event loop stalled {ticker.stall:.1f}s"
+    assert ticker.stall < 1.0 * BUDGET_SCALE, f"event loop stalled {ticker.stall:.1f}s"
 
 
 class CountingScanner(InjectionScanner):

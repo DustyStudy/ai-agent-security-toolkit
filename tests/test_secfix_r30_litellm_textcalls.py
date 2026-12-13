@@ -6,6 +6,7 @@ import time
 import pytest
 
 from agentsec.integrations.litellm_textcalls import _UNPARSED, text_calls
+from tests.timing import BUDGET_SCALE
 
 _FW, _SP = "｜", "▁"
 B, S, E = (
@@ -155,4 +156,4 @@ def test_adversarial_inputs_stay_linear(text):
     # quadratic cost at this size still takes far longer.
     started = time.thread_time()
     text_calls([text])
-    assert time.thread_time() - started < 3.0
+    assert time.thread_time() - started < 3.0 * BUDGET_SCALE

@@ -14,6 +14,7 @@ import pytest
 
 from agentsec import configscan
 from agentsec.configscan import scan_config
+from tests.timing import BUDGET_SCALE
 
 ORIGIN = "opencode.json#instructions"
 
@@ -48,7 +49,7 @@ def test_many_patterns_over_many_files_are_fast(tmp_path):
     write(tmp_path, "opencode.json", json.dumps({"instructions": refs}))
     start = time.thread_time()
     scan = scan_config(tmp_path)
-    assert time.thread_time() - start < 10
+    assert time.thread_time() - start < 10 * BUDGET_SCALE
     assert not scan.findings
 
 
@@ -136,7 +137,7 @@ def test_glob_does_not_descend_a_link_loop(tmp_path):
     link_dir(tmp_path, tmp_path / "sub" / "loop")
     start = time.thread_time()
     scan_config(tmp_path)
-    assert time.thread_time() - start < 5
+    assert time.thread_time() - start < 5 * BUDGET_SCALE
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="drive letters")

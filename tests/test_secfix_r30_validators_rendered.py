@@ -10,6 +10,7 @@ import time
 import pytest
 
 from agentsec.middleware.validators import OutputGuard
+from tests.timing import BUDGET_SCALE
 
 TOKEN = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 CANARY = "canary-7f3a9c"
@@ -160,4 +161,4 @@ def test_adversarial_inputs_stay_fast(text: str) -> None:
     # quadratic cost at this size still takes far longer.
     start = time.thread_time()
     guard().process(text)
-    assert time.thread_time() - start < 6
+    assert time.thread_time() - start < 6 * BUDGET_SCALE

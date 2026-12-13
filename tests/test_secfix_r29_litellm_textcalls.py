@@ -108,9 +108,9 @@ COMMENTED = {
     # A comment marker in a string is text, not a comment: the name after it is still read.
     "marker_in_string": "<tool_call>{x: '/*', name: 'shell', y: '*/'}</tool_call>",
     "quoted_key": '<tool_call>{"name"/**/:"shell", arguments: {}}</tool_call>',
-    "bom_whitespace": "<tool_call>{name﻿: 'shell'}</tool_call>",
+    "bom_whitespace": "<tool_call>{name\ufeff: 'shell'}</tool_call>",
     # A line comment ends at any JSON5 line terminator, not only a newline.
-    "line_separator": "<tool_call>{x: 1 // c  name: 'shell'}</tool_call>",
+    "line_separator": "<tool_call>{x: 1 // c\u2028 name: 'shell'}</tool_call>",
     "carriage_return": "<tool_call>{x: 1 // c\r name: 'shell'}</tool_call>",
 }
 

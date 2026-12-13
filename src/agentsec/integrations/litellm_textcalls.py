@@ -86,7 +86,7 @@ _WINDOW = 65536
 # Linear: a string stops at its newline, an unclosed comment runs to the end once. A BOM is
 # JSON5 whitespace (blanked too); a line comment ends at any JSON5 line terminator.
 _JS5 = re.compile(
-    r"""("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|/\*(?:.*?\*/|.*)|//[^\n\r  ]*|﻿""",
+    r"""("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|/\*(?:.*?\*/|.*)|//[^\n\r\u2028\u2029]*|\ufeff""",
     re.S,
 )
 _DEEP = object()  # JSON too deep for Python's decoder (valid for other parsers): refused

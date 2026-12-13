@@ -45,7 +45,8 @@ class ExecRule:
     # means every argument that starts with "-" must be one of these flags, either
     # exactly or as "--flag=value". Include "--" to let a caller end option parsing;
     # arguments after it are positional and are not checked as options, unless the "--"
-    # comes right after an option (it may then be that option's value).
+    # comes right after an option (it may then be that option's value). A rule that checks its
+    # arguments also refuses any that start with "@" (a response file of unchecked arguments).
     allowed_options: list[str] | None = None
     # Whole-command allowlist. A list means the argument list must equal one of these, token
     # for token. Use it when the only safe form of a command is one exact spelling, such as an
@@ -585,14 +586,24 @@ class SafeCommandRunner:
             if rule.arg_pattern is not None and not re.fullmatch(rule.arg_pattern, a):
                 raise CommandDenied(f"argument {a!r} does not match allowed pattern")
         check_options(args, rule)
+        # The operator's own exact_args are trusted; other arguments a rule checks are not.
+        checks_args = rule.exact_args is None and (
+            rule.allowed_options is not None or bool(rule.deny_args) or rule.arg_pattern is not None
+        )
+        if checks_args:
+            for a in args:
+                # gcc/clang, binutils, java/javac and rustc expand "@file" into arguments, on every
+                # platform and even after "--". The agent can write that file inside cwd_roots, so
+                # it would bring in options the checks above never saw (gcc -wrapper runs a command).
+                if a.startswith("@"):
+                    raise CommandDenied(
+                        f"argument {a!r} starts with '@': many programs re-parse it as a response "
+                        "file of further arguments that were not checked"
+                    )
         # A native launcher or shim (Git's bin\bash.exe, scoop and chocolatey shims) can pass its
         # raw command line to a Cygwin/MSYS program the constructor never sees, which re-parses
-        # the arguments checked above. The operator's own exact_args are trusted.
-        if (
-            os.name == "nt"
-            and rule.exact_args is None
-            and (rule.allowed_options is not None or rule.deny_args or rule.arg_pattern is not None)
-        ):
+        # the arguments checked above.
+        if checks_args and os.name == "nt":
             for a in args:
                 if _WINDOWS_REPARSED.search(a):
                     raise CommandDenied(

@@ -112,6 +112,13 @@ _BUILTIN_VALUES = frozenset(
     {
         "AKIA" + "IOSFODNN7EXAMPLE",  # AWS documentation access key id
         "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY",  # its documented secret key
+        # The api_key an OpenAI client needs for a local server that checks none, as vLLM,
+        # Ollama, llama.cpp and LM Studio document it.
+        "EMPTY",
+        "ollama",
+        "not-needed",
+        "sk-no-key-required",
+        "lm-studio",
         # Card networks' and processors' published test numbers.
         "4242424242424242",
         "4000056655665556",

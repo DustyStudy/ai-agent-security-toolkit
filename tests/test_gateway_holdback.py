@@ -384,6 +384,16 @@ def test_a_quoted_angle_bracket_does_not_close_a_tag():
     assert unclosed('<a title="x>y" href=z', fence_open=False) == 0
 
 
+def test_a_window_never_reads_a_fence_as_code():
+    # Released text ends inside the first block, so the next window starts there and its
+    # closer reads as an opener: the image after it would look like code.
+    held = Holdback(OutputGuard.default(), 256)
+    first = held.feed("```\n" + "code\n" * 240 + "```\n")
+    assert first and held._fence_open
+    released = held.feed("<img src=//evil.example/x>\n```\n" + " end" * 100)
+    assert "evil.example" not in released
+
+
 @pytest.mark.parametrize(
     "text",
     [

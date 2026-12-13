@@ -61,11 +61,22 @@ def _folded(
         return text, None
     out: list[str] = []
     origin: list[int] = []
-    for i, ch in enumerate(text):
-        folded = fold_char(ch)
-        out.append(folded)
-        origin += [i] * len(folded)
+    cursor = 0
+    # ASCII folds to itself: only the other characters go through fold_char, one at a time.
+    for m in _NON_ASCII.finditer(text):
+        out.append(text[cursor : m.start()])
+        origin.extend(range(cursor, m.start()))
+        for i in range(m.start(), m.end()):
+            folded = fold_char(text[i])
+            out.append(folded)
+            origin += [i] * len(folded)
+        cursor = m.end()
+    out.append(text[cursor:])
+    origin.extend(range(cursor, len(text)))
     return "".join(out), origin
+
+
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
 
 
 @dataclass(frozen=True)
@@ -141,7 +152,7 @@ class _Rule:
     kind: str
     category: str
     pattern: re.Pattern[str]
-    check: Callable[[str], bool] | None = None
+    check: Callable[[re.Match[str]], bool] | None = None  # vets a match before it counts
     group: int = 0
 
 
@@ -150,9 +161,23 @@ class _Rule:
 _KEY_START = r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))"
 # An unquoted true/false/null is a flag about the credential (hasPassword: false), not one.
 _NOT_LITERAL = r"(?!(?i:true|false|null)(?:[\s,;&}\])]|$))"
-# Paging cursors (NextToken, nextPageToken, ContinuationToken, next_token) are not credentials.
+# Paging cursors (NextToken, nextPageToken, ContinuationToken, next_token) are not credentials,
+# nor are a tokenizer's special tokens (tok.pad_token = "<|endoftext|>", "eos_token": "</s>").
 _NOT_PAGING = "".join(
-    f"(?<!(?i:{p}{sep}))" for p in ("next", "page", "pagination", "continuation") for sep in "_-"
+    f"(?<!(?i:{p}{sep}))"
+    for p in (
+        "next",
+        "page",
+        "pagination",
+        "continuation",
+        "pad",
+        "eos",
+        "bos",
+        "unk",
+        "sep",
+        "cls",
+    )
+    for sep in "_-"
 ) + "".join(f"(?<!(?i:{p}))" for p in ("next", "page", "pagination", "continuation"))
 # The key's closing quote, plain or backslash-escaped: JSON text inside a string or a shell
 # command (curl -d "{\"password\": ...}") writes it as \", or \\\" one level deeper. A "]"
@@ -319,28 +344,168 @@ def _list_rule(kind: str, key: str, first: str = "") -> _Rule:
     )
 
 
-def _assignment_rules(kind: str, key: str) -> tuple[_Rule, ...]:
+# An unquoted value that is code naming a credential, not holding one: a variable that is
+# itself a credential name (password=password, self.token = token), a type (password: str),
+# an attribute naming one (settings.SECRET_KEY), a call or subscript whose only literals are
+# lookup keys or empty (os.getenv("DB_PASSWORD"), headers.get("Authorization", ""), getpass(),
+# kwargs.pop("password", None)), a variable reference (${DB_PASSWORD}), a template that only
+# interpolates one (f"Bearer {token}") or a placeholder (your-api-key-here, <password>).
+# A literal anywhere else is the value: getenv("X", "lit"), getenv("X") or "lit", SecretStr("lit").
+# Rust's expect("OPENAI_API_KEY must be set") is a message.
+_LOOKUP_KEY = re.compile(
+    r"((?:(?<![\w$])(?i:get\w*|\w*env|fetch|var|input|prompt|pop|expect)[ \t]*\("
+    r"(?:[ \t]*(?!(?i:\w*(?:default|fallback|value)))\w+[ \t]*=)?"  # a fallback's is a value
+    r"|[\w$)\]]\[)\s*)"
+    r"(?:\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`)"
+)
+_IDENT = r"[A-Za-z_$][\w$]*+"
+# Nor is a literal in a call that is a keyword argument's other than a fallback's
+# (algorithm='HS256', name="X-API-Key"; a credential-named one has its own match), a separator
+# (split(" ")), or a credential's or header's name (FormValue("password"), token_type="bearer").
+_ARG_LITERAL = re.compile(
+    r"(?<![\w$])(\w+[ \t]*=[ \t]*)?(\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`)"
+)
+_NAME_LITERAL = re.compile(
+    r"\s*|.|(?i:(?:x-)?(?:[a-z0-9]+[-_])*(?:password|passwd|token|secret|api[-_]?key"
+    r"|authorization|bearer|basic))"
+)
+
+
+def _not_a_value(lit: re.Match[str]) -> str:
+    name = lit.group(1) or ""
+    if _NAME_LITERAL.fullmatch(lit.group(2)[1:-1]) or (
+        name and not re.search(r"(?i)default|fallback|value", name)
+    ):
+        return name
+    return lit.group()
+
+
+# A variable the shell, a .env loader, CI or Terraform fills in: $GITHUB_TOKEN, ${DB_PASSWORD},
+# ${{ secrets.X }}, ${var.db_password}, $(cat /run/secrets/db). Not $uperS3cret: environment
+# variables are upper case, and many passwords start with "$". ${X:-fallback} holds one.
+_REFERENCE = re.compile(
+    r"\$(?:\{\{[ \t]*[\w.]+[ \t]*\}\}|\{[A-Za-z_][\w.]*\}|[A-Z_][A-Z0-9_]*+|\([^()\n]{0,256}\)?)"
+)
+_PLACEHOLDER = r"%[A-Za-z_]\w*+%|(?i:your[-_][a-z_-]*+)|<[\w -]{1,64}>"
+# A name for a credential: lowercase or camelCase (db_password, apiKey), or a constant with an
+# underscore before the word (OPENAI_API_KEY). A password can look like a name (SuperSecret).
+_CREDENTIAL_VAR = (
+    r"(?:(?=[a-z_$])[\w$]*?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + ")"
+    r"|[A-Z][A-Z0-9_]*?_(?:PASSWORD|PASSWD|PWD|PASS|SECRET|TOKEN|KEY))(?![\w$])"
+)
+_NO_VALUE = re.compile(
+    # A call or subscript: code that computes the value. Numbers only in a function's or a
+    # method's (secrets.token_hex(32)): Summer(2024) is a password.
+    r"(?:(?:new|await)\s+)?(?=[^(\[]*[(\[])(?:(?=[a-z_$]|[^(\[]*\.)"
+    + _IDENT
+    + r"(?:[\s()\[\],.=?:|&!+*/%-]|"
+    + _IDENT
+    + r"|\d++)*+|[A-Za-z_$]++(?:[\s()\[\],.=?:|&!]|"
+    + _IDENT
+    + r")*+)"
+    # An attribute chain naming a credential. A passphrase (Correct.Horse.Battery.Staple) or a
+    # token (v1.abc123, pk.eyJ1...) names none.
+    r"|(?:" + _IDENT + r"\.)+" + _CREDENTIAL_VAR + r"(?:\." + _IDENT + r")*+"
+    r"|" + _CREDENTIAL_VAR + r"(?:\." + _IDENT + r")++"
+    r"|\$\{?[A-Za-z_]\w*+\}?|" + _PLACEHOLDER + "|"
+    r"None|nil|undefined|str|bytes|string|String|object|Any|SecretStr|SecretBytes|await"
+)
+# Where the key is an environment variable, a CLI flag or a URL parameter (DB_PASSWORD=x,
+# --password=x, ?token=x), a value is never code, whatever it looks like (Hunter(two),
+# company.secret): only a reference (see _REFERENCE), a placeholder or an upper-case setting
+# (process.env.API_KEY in a JS object) holds none.
+_LITERAL_KEY = re.compile(r"(?:(?<![\w$.-])[A-Z][A-Z0-9_]*|--[\w-]+|[?&][\w.-]+)(?:=|:[ \t]+)\Z")
+_NAMED = re.compile(
+    _REFERENCE.pattern + "|" + _PLACEHOLDER + "|(?:" + _IDENT + r"\.)+[A-Z][A-Z0-9_]*+"
+)
+# A config file's line (.properties, INI, my.cnf: key=value with no blanks; YAML key: value)
+# that the value ends: a bare lowercase name there is the value. With blanks around "=" it is
+# a Python or Ruby assignment (password = db_password), and a trailing "," a keyword argument.
+_CONFIG_KEY = re.compile(r"(?m:^)[ \t]*(?:-[ \t]+)?[\w.-]+(?:=|:[ \t]+)\Z")
+_CONFIG_END = re.compile(r"[ \t]*(?:[#;][^\n]*)?(?:\r?\n|\Z)")
+_TEMPLATE = re.compile(r"[fF]?([\"'`])(?:(?i:bearer|basic|token)[ \t]+)?(?:\$?\{[^{}\"'`\n]*\})+\1")
+
+
+def _holds_value(m: re.Match[str]) -> bool:
+    """Whether the value in group 1 of an assignment match holds a value (see _NO_VALUE)."""
+    value = m.group(1)
+    # One mark repeated is a rule line or a mask: "token" ending a line, then a setext
+    # underline or pytest's "=====" banner (two texts joined), or password=********.
+    if re.fullmatch(r"([^\w\s])\1*", value):
+        return False
+    # In escaped text (a file in a JSON string) the line ends at an escaped line break, if no
+    # bracket or quote is open there; else the value runs on, as the brackets do (fail closed).
+    head = re.split(r"\\[rn]", value, maxsplit=1)[0]
+    shut = all(head.count(a) == head.count(b) for a, b in ("()", "[]"))
+    if head != value and shut and not (head.count('"') % 2 or head.count("'") % 2):
+        value = head
+    if value.count('"') % 2 or value.count("'") % 2:
+        # Cut at a blank inside a literal (password = input("Password: ")): read to the line end.
+        end = m.string.find("\n", m.end(1))
+        value += m.string[m.end(1) : end if end >= 0 else len(m.string)].rstrip()
+    # A rejected match is retried from the next character, so only a short value may be
+    # cleared: a long one is kept (fail closed), or a long line would be rescanned per key.
+    if len(value) > 256:
+        return True
+    if _TEMPLATE.fullmatch(value.rstrip(")]};,")):
+        return False
+    # Escaped quotes are code inside a JSON string; a trailing quote closes that string.
+    code = _LOOKUP_KEY.sub(r"\1", re.sub(r"\\+(?=[\"'`]|$)", "", value))
+    start = m.start(1)
+    if _LITERAL_KEY.search(m.string, max(start - 80, 0), start):
+        return not _NAMED.fullmatch(code.rstrip(",;!"))
+    code = _ARG_LITERAL.sub(_not_a_value, code).rstrip(")]};,:!\"'")  # "!": TypeScript's non-null
+    if _NO_VALUE.fullmatch(code):
+        return False
+    if not re.fullmatch(_CREDENTIAL_VAR, code):
+        return True
+    return bool(
+        re.fullmatch(r"[a-z0-9_]+", code)
+        and _CONFIG_KEY.search(m.string, max(start - 200, 0), start)
+        and _CONFIG_END.match(m.string, start + len(code))
+    )
+
+
+def _not_a_closer(m: re.Match[str]) -> bool:
+    """A quoted value holds one, unless its "quote" closed the key's string, or it is a
+    reference (see _REFERENCE: "$GITHUB_TOKEN", "${var.db_password}")."""
+    value = m.group(1)
+    return re.fullmatch(r"[\s)\]};,]*", value) is None and not _REFERENCE.fullmatch(value)
+
+
+def _not_a_reference(m: re.Match[str]) -> bool:
+    return not _REFERENCE.fullmatch(m.group(1))
+
+
+def _assignment_rules(
+    kind: str, key: str, check: Callable[[re.Match[str]], bool] | None
+) -> tuple[_Rule, ...]:
     """Unquoted, double-quoted and single-quoted values after ``key``.
 
-    Quoted values may hold spaces and escapes, so they get their own rules.
+    Quoted values may hold spaces and escapes, so they get their own rules. ``check`` vets
+    the unquoted value only: a quoted one is a literal, unless its "quote" closed the string
+    the key is in (input("Password: ") leaves ")").
     """
     return (
         _Rule(
             kind,
             "secret",
             re.compile(key + r"(?!\\{0,7}[\"'])(?!\[REDACTED:)([^\s\"'&,;]{4,})"),
+            check=check,
             group=1,
         ),
         _Rule(
             kind,
             "secret",
             re.compile(key + r"\"(?!\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|\\.){1,4096})\"?"),
+            check=_not_a_closer,
             group=1,
         ),
         _Rule(
             kind,
             "secret",
             re.compile(key + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|\\.){1,4096})'?"),
+            check=_not_a_closer,
             group=1,
         ),
         # Python triple quotes ("""x""", '''x'''), which may span lines.
@@ -444,16 +609,28 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "aws_access_key_id",
         "secret",
-        re.compile(_EDGE_START + r"(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[A-Z0-9]{16}" + _EDGE_END),
+        # Access key ids (AKIA, ASIA) have no edges: the prefix and the fixed length bound them.
+        # LiteLLM joins Converse text blocks with no separator, so any letter or digit can sit
+        # on either side ("...KEY" + "AND ...", "Access key ID" + "KEY ..."). The other
+        # prefixes start IAM unique ids, 21 characters long: edges keep those out.
+        re.compile(
+            r"(?:AKIA|ASIA)[A-Z0-9]{16}|"
+            + _EDGE_START
+            + r"(?:AGPA|AIDA|AROA|ANPA)[A-Z0-9]{16}"
+            + _EDGE_END
+        ),
     ),
     _Rule(
         "aws_secret_access_key",
         "secret",
         # Also keyed on the STS/boto field names, which have no "aws" before them. The end
         # is a lookahead, not \b: a key ending in "/" or "+" has no word boundary after it.
+        # A word glued on (Converse text blocks joined) may follow; a longer run with "/", "+"
+        # or "=" in it (a file path) is not a key. The lookahead stops at the first of those:
+        # scanning the whole run made each key prefix in one long run rescan it (quadratic).
         re.compile(
             r"(?i)(?:aws.{0,30}?(?:secret|sk)|secret_?access_?key).{0,20}?[\"'=:\s]+"
-            r"([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])"
+            r"([A-Za-z0-9/+=]{40})(?![A-Za-z0-9]*[/+=])"
         ),
         group=1,
     ),
@@ -473,6 +650,7 @@ _RULES: tuple[_Rule, ...] = (
             r"(?:@(?:[^\s/?#@\"'<>`]|" + _URL_QUOTE + r")+)*)@",
             re.IGNORECASE,
         ),
+        check=_not_a_reference,  # postgresql://app:${DB_PASSWORD}@db
         group=1,
     ),
     # Azure storage connection strings. Before the assignment rules, which match the same span
@@ -480,20 +658,24 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "azure_storage_key",
         "secret",
-        re.compile(
-            r"(?i)" + _EDGE_START + r"AccountKey\s*=\s*([A-Za-z0-9+/]{86}==)(?![A-Za-z0-9+/=])"
-        ),
+        re.compile(r"(?i)" + _EDGE_START + r"AccountKey\s*=\s*([A-Za-z0-9+/]{86}==)"),
         group=1,
     ),
     # password=..., DB_PASSWORD=..., PWD: ..., "password": "..." (JSON/YAML/env/connection
     # strings). A lookbehind, not \b: "_" before PASSWORD is a word character.
-    *_assignment_rules("password_assignment", _PW_KEY),
-    *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD),
-    *_assignment_rules("cli_credential", _CLI_FLAG),
+    *_assignment_rules("password_assignment", _PW_KEY, _holds_value),
+    *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD, _holds_value),
+    *_assignment_rules("cli_credential", _CLI_FLAG, None),
     # A key that starts a line (.env, export, compose "- KEY=...", YAML) has no fields after it:
     # the value runs to whitespace, '&', ',' and ';' included (DB_PASSWORD=xY;9kQ2...).
     *(
-        _Rule(kind, "secret", re.compile(start + name + _ESC_QUOTE + op + tail + value), group=1)
+        _Rule(
+            kind,
+            "secret",
+            re.compile(start + name + _ESC_QUOTE + op + tail + value),
+            check=_holds_value,
+            group=1,
+        )
         for kind, name, tail in (
             ("password_assignment", _PW_NAME, _NOT_LITERAL),
             ("secret_assignment", _CREDENTIAL_NAME, _NOT_LITERAL + _NOT_NUMBER),
@@ -550,6 +732,7 @@ _RULES: tuple[_Rule, ...] = (
             + _AUTH_PARAMS
             + r"|(?:[^\s\"'\\]|\\(?!\\{0,6}[\"']))+)"
         ),
+        check=_not_a_reference,  # -H "Authorization: Bearer $GITHUB_TOKEN"
         group=1,
     ),
     # Stripe secret/restricted keys use "_", which the OpenAI-style sk- rule does not cover.
@@ -633,51 +816,51 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "github_token",
         "secret",
-        re.compile(_EDGE_START + r"gh[pousr]_[A-Za-z0-9]{36,}" + _EDGE_END),
+        re.compile(r"gh[pousr]_[A-Za-z0-9]{36,}" + _EDGE_END),
     ),
     # Personal access, runner, deploy and feed tokens.
     _Rule(
         "gitlab_token",
         "secret",
-        re.compile(_EDGE_START + r"gl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}"),
+        re.compile(r"gl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}"),
     ),
     _Rule(
         "sendgrid_api_key",
         "secret",
-        re.compile(_EDGE_START + r"SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"),
+        re.compile(r"SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}"),
     ),
     _Rule(
         "digitalocean_token",
         "secret",
-        re.compile(_EDGE_START + r"do[opr]_v1_[a-f0-9]{64}" + _EDGE_END),
+        re.compile(r"do[opr]_v1_[a-f0-9]{64}"),
     ),
     _Rule(
         "shopify_token",
         "secret",
-        re.compile(_EDGE_START + r"shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}" + _EDGE_END),
+        re.compile(r"shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}"),
     ),
     _Rule(
         "databricks_token",
         "secret",
-        re.compile(_EDGE_START + r"dapi[a-f0-9]{32}(?:-\d)?" + _EDGE_END),
+        re.compile(r"dapi[a-f0-9]{32}(?:-\d)?"),
     ),
-    _Rule("npm_token", "secret", re.compile(_EDGE_START + r"npm_[A-Za-z0-9]{36}" + _EDGE_END)),
+    _Rule("npm_token", "secret", re.compile(r"npm_[A-Za-z0-9]{36}")),
     _Rule(
         "huggingface_token",
         "secret",
-        re.compile(_EDGE_START + r"hf_[A-Za-z0-9]{30,}" + _EDGE_END),
+        re.compile(r"hf_[A-Za-z0-9]{30,}" + _EDGE_END),
     ),
     _Rule(
         "github_fine_grained_pat",
         "secret",
-        re.compile(_EDGE_START + r"github_pat_[A-Za-z0-9_]{22,}" + _EDGE_END),
+        re.compile(r"github_pat_[A-Za-z0-9_]{22,}" + _EDGE_END),
     ),
     # xoxe-: refresh tokens, xapp-: app-level tokens. Possessive, not \b: a token ending in
     # "-" kept its last character in the output.
     _Rule(
         "slack_token",
         "secret",
-        re.compile(_EDGE_START + r"(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}+"),
+        re.compile(r"(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}+"),
     ),
     # The path of an incoming webhook is its credential: anyone holding it can post.
     _Rule(
@@ -689,20 +872,26 @@ _RULES: tuple[_Rule, ...] = (
         ),
         group=1,
     ),
-    _Rule("anthropic_api_key", "secret", re.compile(_EDGE_START + r"sk-ant-[A-Za-z0-9_-]{20,}+")),
-    _Rule("google_oauth_token", "secret", re.compile(_EDGE_START + r"ya29\.[A-Za-z0-9_-]{20,}+")),
+    _Rule("anthropic_api_key", "secret", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}+")),
+    _Rule("google_oauth_token", "secret", re.compile(r"ya29\.[A-Za-z0-9_-]{20,}+")),
     # Current OpenAI keys are sk-proj-/sk-svcacct-/sk-admin- with "-" and "_" in the body.
     _Rule(
         "openai_style_api_key",
         "secret",
-        re.compile(_EDGE_START + r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}"),
+        # Glued to a word ("token" + key) only with the base64 "OpenAI" marker every current
+        # key carries: "sk-" ends many words (task-, disk-, flask-).
+        re.compile(
+            _EDGE_START
+            + r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}"
+            + r"|sk-[A-Za-z0-9_-]{20,80}?T3BlbkFJ[A-Za-z0-9_-]{20,}"
+        ),
     ),
     # A key may end in "-": \b alone then needed a word character after it, so a key at the
     # end of the text or before a quote, space or "." was missed.
     _Rule(
         "google_api_key",
         "secret",
-        re.compile(_EDGE_START + r"AIza[0-9A-Za-z_-]{35}(?:" + _EDGE_END + r"|(?<=-))"),
+        re.compile(r"AIza[0-9A-Za-z_-]{35}"),
     ),
     _Rule(
         "private_key_block",
@@ -780,7 +969,7 @@ _RULES: tuple[_Rule, ...] = (
         # shortcut: a 19-digit card written in groups is read as its first 16 digits; widen
         # the search if 19-digit cards in 4-4-4-4-3 form show up in practice.
         re.compile(_EDGE_START + r"(?:\d[ -]?){12,18}?\d" + _EDGE_END),
-        check=_card_ok,
+        check=lambda m: _card_ok(m.group()),
     ),
 )
 
@@ -846,14 +1035,16 @@ def find_sensitive(
     passes = [(scanned, origin, rules)]
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, _RAW_RULES))
-        passes.append((*_folded(prefix, _strip_char), _RAW_RULES))
+        stripped = _folded(prefix, _strip_char)
+        if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
+            passes.append((*stripped, _RAW_RULES))
     for scanned, origin, rules in passes:
         for rule in rules:
             if rule.category == "pii" and not include_pii:
                 continue
             pos = 0
             while (m := rule.pattern.search(scanned, pos)) is not None:
-                if rule.check and not rule.check(m.group(rule.group)):
+                if rule.check and not rule.check(m):
                     # Retry from the next start, not past the rejected span: "ref 12 <card>"
                     # would otherwise hide the card inside a longer candidate that fails.
                     pos = m.start() + 1

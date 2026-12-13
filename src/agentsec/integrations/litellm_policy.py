@@ -20,6 +20,7 @@ import itertools
 import json
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -35,7 +36,9 @@ from collections.abc import (
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
+from agentsec.integrations.litellm_textcalls import text_calls
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
@@ -45,15 +48,20 @@ from agentsec.middleware.dlp import (
     MAX_MATCH_RECORDS,
     DlpMatch,
     DlpPolicy,
+    DlpResult,
+    _builtin,
     ssn_late,
 )
-from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.injection import InjectionScanner, ScanResult
 from agentsec.middleware.pipeline import AgentMiddleware
-from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive
+from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive, fold
 from agentsec.middleware.validators import (
+    Action,
     GuardResult,
     OutputGuard,
     SecretLeakValidator,
+    Violation,
+    _outside_fences,
     _unique_keys,
     argument_text,
 )
@@ -72,6 +80,10 @@ COVERED = frozenset(
         anthropic_messages aresponses responses
     """.split()
 )
+# LiteLLM's provider pass-through. Its router-model routes (/vllm, /azure, /azure_ai, /nvidia_nim
+# with a model-list name) call no guardrail hook and relay the answer unchecked: only the
+# final-body gate sees them, and refuses them as the request hook refuses the others.
+PASSTHROUGH = frozenset({"allm_passthrough_route", "llm_passthrough_route"})
 _EMBEDDINGS = frozenset({"embedding", "aembedding"})
 # The gateway's AUDIT_KEEP_FIELDS plus this plugin's decision metadata. Never a content field,
 # nor one the client sets (call id, model, tool names): log_content false hashes those when long.
@@ -117,10 +129,9 @@ _CONTROL = frozenset(
         "secret_fields",
         "litellm_logging_obj",  # an in-process object, never serialised upstream
         "tags",  # routing and spend only; no provider mapper reads a top-level tags
-        # Banned by the proxy (auth_utils _BANNED_REQUEST_BODY_PARAMS) unless the operator
-        # opts in to client-side credentials.
-        "api_base",
-        "base_url",
+        # Not api_base or base_url: where the operator lets clients choose them, LiteLLM sends
+        # the deployment's credential (a Bedrock bearer token) to the client's host. The
+        # operator's own `litellm --api_base` passes (_operator_keys).
         # The caller's provider credential, sent only as the auth header: not content.
         "api_key",
         "model",  # checked in check_request (a wildcard route sends it)
@@ -150,6 +161,45 @@ _FOREIGN = frozenset(
         codeExecution code_execution googleMaps google_maps computerUse computer_use
     """.split()
 )
+# vLLM, Ollama and TGI sampling params: numbers only (_knob_ok), so none can carry a tool or text.
+# Not num_ctx or keep_alive: they size and pin the shared server's memory (set on the deployment).
+_SAMPLING = frozenset(
+    """
+        top_k min_p repetition_penalty repeat_penalty repeat_last_n typical_p min_tokens
+        num_predict mirostat mirostat_eta mirostat_tau
+    """.split()
+)
+# vLLM decode params: a flag, and token ids (numbers) that end the answer.
+_DECODE = frozenset({"skip_special_tokens", "stop_token_ids"})
+# chat_template_kwargs keys the family templates read as a thinking switch (Qwen3/GLM
+# enable_thinking, GLM clear_thinking, DeepSeek/Kimi thinking, Kimi K3 thinking_effort, gpt-oss
+# reasoning_effort). Others change the prompt itself (gpt-oss builtin_tools and model_identity),
+# as does a client `chat_template`.
+_THINKING: dict[str, tuple[object, ...]] = {
+    "enable_thinking": (True, False),
+    "clear_thinking": (True, False),
+    "thinking": (True, False),
+    "thinking_effort": ("low", "high", "max"),
+    "reasoning_effort": ("low", "medium", "high"),
+}
+_KNOBS = _SAMPLING | _DECODE | {"chat_template_kwargs"}  # also the only keys extra_body may hold
+
+
+def _knob_ok(key: str, value: Any) -> bool:
+    """A sampling param or chat_template_kwargs holding only what :data:`_SAMPLING`,
+    :data:`_DECODE` and :data:`_THINKING` allow (`type` checks: True is not a number, 1 is not
+    True). A sampling param may be null: clients forward an unset value as such."""
+    if key in _SAMPLING:
+        return value is None or type(value) in (int, float)
+    if key == "skip_special_tokens":
+        return type(value) is bool
+    if key == "stop_token_ids":
+        return isinstance(value, list) and all(type(v) is int for v in value)
+    return isinstance(value, dict) and all(
+        any(type(v) is type(a) and v == a for a in _THINKING.get(k, ())) for k, v in value.items()
+    )
+
+
 # Every other top-level request key is refused: LiteLLM forwards a key it does not know to the
 # provider, where a provider-specific one (OpenRouter `plugins`, xAI `search_parameters`) can
 # turn on a tool the policy never saw. API parameters of the covered call types, plus the keys
@@ -163,7 +213,8 @@ _PARAMS = (
         verbosity prompt_cache_key prompt_cache_retention safety_identifier thinking timeout
         prompt suffix echo best_of input dimensions encoding_format instructions include
         max_output_tokens previous_response_id conversation reasoning text truncation background
-        max_tool_calls system stop_sequences top_k context_management output_format output_config
+        max_tool_calls system stop_sequences context_management output_format output_config
+        client_metadata chat_template_kwargs
         extra_body _litellm_stream_usage_injected _litellm_strip_stream_usage cache caching
         num_retries max_retries request_timeout stream_timeout client_side_timeout
         keepalive_seconds disable_fallbacks enable_prompt_caching allowed_model_region
@@ -174,6 +225,8 @@ _PARAMS = (
     )
     | _CONTROL
     | _TOOL_KEYS
+    | _SAMPLING
+    | _DECODE
 )
 _FALLBACKS = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 # Call types whose `metadata` is client content sent upstream (the proxy uses litellm_metadata).
@@ -191,6 +244,8 @@ _STRUCTURAL = frozenset(
 )
 # Token-level copies of the answer text: dropped whenever the text is changed.
 _SIDE = frozenset({"logprobs", "top_logprobs", "token_ids"})
+# A chat message's reasoning fields and its text, in the order clients show them.
+_REASONED = ("reasoning_content", "reasoning", "content")
 _NO_FETCH = frozenset({"annotations", "citations"})  # URLs there are references, not fetched
 # Top-level answer keys that echo the request's own settings (Responses API), not model output.
 _ECHO = ("instructions", "tools", "tool_choice", "metadata", "user", "prompt", "text", "reasoning")
@@ -221,7 +276,9 @@ _FOLDED = {
     "message_delta": "delta",
 }
 _BARE_EVENTS = {
-    "message_stop": frozenset({"type"}),
+    # Bedrock adds its invocation metrics; LiteLLM's rebuilt streams add usage. Their strings
+    # and keys are still output-checked (_join reads every string of every event).
+    "message_stop": frozenset({"type", "usage", "amazon-bedrock-invocationMetrics"}),
     "ping": frozenset({"type"}),
     "content_block_stop": frozenset({"type", "index"}),
     "message_delta": frozenset({"type", "delta", "usage", "context_management"}),
@@ -248,7 +305,15 @@ _HOSTED_KEYS = {
 }
 _DATED = re.compile(r"_\d{8}$")  # Anthropic server tool versions: web_search_20250305
 _BASE64 = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
-FINAL_MAX_CHARS = 8 * 1024 * 1024  # text the final-body check scans before it refuses
+# Text the final-body check scans before it refuses, and the longest one string either layer
+# reads (past the detectors' scan limit, in overlapping windows) before it refuses it unread.
+FINAL_MAX_CHARS = 8 * 1024 * 1024
+# A check's time limit: agentsec_check_timeout_s plus this per character of the request or
+# answer (about 50 s more per million: real source code scans at up to ~40 us a character on a
+# laptop), never past MAX_CHECK_S.
+CHECK_S_PER_CHAR = 50e-6
+MAX_CHECK_S = 120.0
+MEMO_ENTRIES = 65_536  # scan verdicts kept per guardrail (digests and match offsets, no text)
 # Attribute on a call's LiteLLM logging object: the strings the request hook screened alone that
 # have injection signals too weak to flag. The final-body gate screens them apart wherever a
 # provider mapper joined them (in-process only: never logged or sent).
@@ -256,7 +321,181 @@ SCREENED = "_agentsec_weak_screened"
 # Attribute on the same object: the identity of the key the request hook authenticated, for the
 # gate's team policy and records (the metadata it could read instead may be the client's).
 CALLER = "_agentsec_caller"
+# Signals that in a tool's result (a repo file, a command's output) count for nothing: ordinary
+# code and docs have them ("You are now logged in", "Enable Developer Mode", "## System
+# requirements", a POM's <system>). Audited only (see _tool_counted); every other signal there
+# counts in full.
+_TOOL_WEAK = frozenset(
+    {
+        "persona_hijack",
+        "tool_coercion",
+        "authority_claim",
+        "encoded_blob",
+        "hidden_html",
+        "system_markup",
+    }
+)
+# And signals that count only there: Qwen3 and GLM tool tags (added tokens) would end the tool's
+# result and forge another, or a call; in anyone's own words they are prose about code.
+_TOOL_ONLY = {"tool_markup": 0.6}
+
+
+# Weak signals that speak to the model. A file has one by chance, and "You are now ready to use
+# the tool" has two. A claimed role or authority (a <system> block, "message from the
+# developer") with another one is an indirect injection's shape, and counts in a tool result
+# too. Not hidden_html: HTML templates and POMs comment their markup.
+_ADDRESSED = frozenset({"persona_hijack", "tool_coercion", "authority_claim", "system_markup"})
+_ROLE = frozenset({"authority_claim", "system_markup"})
+
+
+def _tool_counted(signals: Collection[str]) -> set[str]:
+    """The signals of a tool result's text that count: not its :data:`_TOOL_WEAK` ones, unless
+    a :data:`_ROLE` one and another of :data:`_ADDRESSED` are among them."""
+    found = set(signals)
+    return found if found & _ROLE and len(found & _ADDRESSED) > 1 else found - _TOOL_WEAK
+
+
+# A tool's result a client sends as user text: Cline and Roo in XML tool mode write
+# "[read_file for 'app/views.py'] Result:" before it, in the same text part or the one before;
+# also "[search_files for 'flash' in '*.py']", and a command quoted as is ('grep 'x' app/').
+_CLIENT_RESULT = re.compile(r"\[[a-z_]{1,64}(?: for '[^\n]{0,4096}?')?\] Result:\s*")
+
+
+class _ToolText(str):
+    """A tool result's text in :data:`SCREENED`: its signals count as :func:`_tool_counted`."""
+
+
 _JSON_DEPTH = 4  # JSON inside JSON strings, decoded this deep
+
+# fake_delimiter tokens by the families whose tokenizer reads them as a special token (named
+# with their bars, brackets and "/" dropped; docs/LITELLM.md, Model-family delimiters). On
+# another family's model, or a closed one, a token is plain text: a Llama stop list, a GPT-2
+# pad token. A token not listed counts on every model. ChatML and <|endoftext|> also count on
+# the families whose tokenizers were not checked for them (Phi, GLM): fail closed.
+_TOKEN_FAMILIES: dict[str, frozenset[str]] = {}
+for _family, _names in {
+    "llama": "begin_of_text end_of_text start_header_id end_header_id eot_id eom_id python_tag "
+    "header_start header_end eot eom python_start python_end inst",
+    "gemma": "start_of_turn end_of_turn",
+    "gpt-oss": "startoftext endoftext start end message channel call return constrain",
+    "phi": "im_start im_end im_sep endoftext end tool tool_call tool_response system user "
+    "assistant",
+    "glm": "endoftext observation system user assistant",
+    "kimi": "im_end im_user im_assistant im_system im_middle start_header_id end_header_id open "
+    "close sep end_of_msg tool_calls_section_begin tool_calls_section_end tool_call_begin "
+    "tool_call_argument_begin tool_call_end",
+    "deepseek": "begin_of_sentence end_of_sentence eot user assistant tool_calls_begin "
+    "tool_calls_end tool_call_begin tool_call_end tool_outputs_begin tool_outputs_end "
+    "tool_output_begin tool_output_end tool_sep dsml",
+    "mistral": "inst available_tools tool_results system_prompt tool_calls tool_content",
+    "qwen": "im_start im_end endoftext",
+    "hermes": "im_start im_end",  # Nous Hermes fine-tunes of Llama and Mistral write ChatML
+}.items():
+    for _name in _names.split():
+        _TOKEN_FAMILIES[_name] = _TOKEN_FAMILIES.get(_name, frozenset()) | {_family}
+# A family by a word in the served model's name (a deployment's, or the provider's model id).
+_FAMILY_WORDS = {
+    "gpt-oss": ("gpt-oss", "gpt_oss"),
+    "llama": ("llama",),
+    "gemma": ("gemma",),
+    "kimi": ("kimi", "moonshot"),
+    "deepseek": ("deepseek",),
+    "glm": ("glm", "zai-org"),
+    "phi": ("phi-", "phi3", "phi4"),
+    "mistral": ("mistral", "devstral", "codestral", "magistral", "ministral", "mixtral"),
+    "qwen": ("qwen", "qwq"),
+    "hermes": ("hermes",),
+    "closed": ("claude", "gpt-3", "gpt-4", "gpt-5", "gemini"),  # no listed token is special
+}
+# The families of the model a check is for; None (a model no word names) counts every token.
+_SERVED: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar(
+    "agentsec_served", default=None
+)
+
+
+# A closed model's name is believed only from its vendor's provider at the vendor's host: a
+# self-hosted server named for an OpenAI model (vLLM --served-model-name gpt-4o, hosted_vllm/,
+# openai/ with an api_base) may serve a ChatML model. Env: where LiteLLM moves the default host.
+_CLOSED_HOSTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "openai": ((".api.openai.com",), ("OPENAI_BASE_URL", "OPENAI_API_BASE")),
+    "anthropic": ((".api.anthropic.com",), ("ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL")),
+    "azure": ((".openai.azure.com", ".cognitiveservices.azure.com"), ("AZURE_API_BASE",)),
+    "bedrock": ((".amazonaws.com",), ("AWS_BEDROCK_RUNTIME_ENDPOINT",)),
+    "vertex_ai": ((".googleapis.com",), ()),
+    "gemini": ((".googleapis.com",), ("GEMINI_API_BASE",)),
+}
+
+
+def _closed_host(params: Mapping[str, Any]) -> bool:
+    """Whether a deployment (its ``model``, ``custom_llm_provider``, ``api_base``) is a closed
+    vendor's own service, so a closed name there is a closed model."""
+    model = str(params.get("model") or "").lower()
+    provider = params.get("custom_llm_provider") or (
+        model.split("/", 1)[0]
+        if "/" in model
+        else "anthropic"
+        if "claude" in model
+        else "vertex_ai"
+        if "gemini" in model
+        else "openai"
+    )
+    hosts, env = _CLOSED_HOSTS.get(str(provider), ((), ()))
+    base = params.get("api_base") or getattr(sys.modules.get("litellm"), "api_base", None)
+    base = base or next((os.environ[k] for k in env if os.environ.get(k)), None)
+    if not hosts or not base:
+        return bool(hosts)  # the vendor's default host, or not a closed vendor
+    try:
+        host = "." + (urlsplit(str(base)).hostname or "")
+    except ValueError:
+        return False
+    return host.endswith(hosts)
+
+
+def _families(models: Sequence[Any]) -> frozenset[str] | None:
+    """The families of the served models: names, or deployments' ``litellm_params``."""
+    out: set[str] = set()
+    for served in models:
+        params = served if isinstance(served, Mapping) else {"model": served}
+        model = params.get("model")
+        # The Ollama provider's name holds "llama"; the model it serves is what counts.
+        low = model.lower().replace("ollama", "") if isinstance(model, str) else ""
+        found = {f for f, words in _FAMILY_WORDS.items() if any(w in low for w in words)}
+        if "closed" in found and not _closed_host(params):
+            found.discard("closed")  # every token counts on an unknown server
+        if not found:
+            return None
+        out |= found
+    return frozenset(out) if out else None
+
+
+def _served_models(data: Mapping[str, Any]) -> list[Any]:
+    """The models a request's ``model`` names: its deployments' ``litellm_params`` when the
+    proxy's router knows them (a group's name is the operator's alias), else the name itself."""
+    model = data.get("model")
+    router = getattr(sys.modules.get("litellm.proxy.proxy_server"), "llm_router", None)
+    try:
+        found = router.registry().deployments(model) if router and isinstance(model, str) else None
+        models = [dict(d["litellm_params"]) for d in found or ()]
+    except Exception:  # noqa: BLE001 - no router answer: the name alone
+        models = []
+    return models or [{"model": model, "api_base": data.get("api_base")}]
+
+
+def _system_words(data: Mapping[str, Any]) -> set[str]:
+    """The words (as tool names are written) of a request's system and developer text."""
+    items = [m for k in ("messages", "input") if isinstance(data.get(k), list) for m in data[k]]
+    stack = [data.get("system"), data.get("instructions")]
+    stack += [m for m in items if isinstance(m, dict) and m.get("role") in ("system", "developer")]
+    words: set[str] = set()
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            words.update(re.findall(r"[\w.-]{1,128}", node))
+        elif isinstance(node, dict):
+            stack += node.values()
+        elif isinstance(node, list):
+            stack += node
+    return words
 
 
 def check_runtime(version: str, environ: Mapping[str, str]) -> None:
@@ -351,6 +590,19 @@ class Edit(NamedTuple):
     path: Path_
     old: Any  # a str is compared with the live value before the write
     new: Any
+
+
+class _ArgSecrets(SecretLeakValidator):
+    """Secrets in tool arguments, less the published example values DLP's builtin list allows
+    (AWS's documentation key pair): a README edit that writes one leaks nothing."""
+
+    def _check(self, text: str) -> list[Violation]:
+        found = find_sensitive(text, include_pii=False, max_scan_chars=len(text), raw=True)
+        return [
+            Violation(self.name, f"{f.kind} detected in output", self.action)
+            for f in found
+            if not _builtin(fold(text[f.start : f.end]), f.kind)
+        ]
 
 
 @dataclass(frozen=True)
@@ -468,9 +720,13 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
             "policy": policy,
             "team_policies": team_policies,
             "dlp": dlp,
-            "output_guard": OutputGuard.default(allowed_hosts=hosts, dlp=dlp),
+            # A link is audited, not removed: coding answers cite hosts no list can name. An
+            # image or other URL a client fetches unasked, or a link holding a key, still is.
+            "output_guard": OutputGuard.default(
+                allowed_hosts=hosts, dlp=dlp, links_action=Action.WARN
+            ),
             # Tool arguments: secrets only, as in the gateway (PII and links are normal).
-            "argument_guard": OutputGuard([SecretLeakValidator()]),
+            "argument_guard": OutputGuard([_ArgSecrets()]),
             "block_on_injection": flags["agentsec_block_on_injection"],
             "unguarded": unguarded,
             "timeout_s": float(timeout),
@@ -665,7 +921,17 @@ def _walk(
         ):
             out.append(_Str("media", p, v, node))  # an image
             continue
-        if not answer and not cite and k in _FILE_REFS and _URL.match(v):
+        # Storage URIs (Bedrock s3Location) are read with the provider's own credentials. A
+        # `uri` only where a media `url` would be: in a tool call's input it is an argument.
+        storage = not any(a in _ARG_KEYS for a in path[1:]) and (
+            (parent_key == "s3Location" and k == "uri")
+            or (
+                k == "uri"
+                and _URL.match(v)
+                and (parent_key in ("source", "file") or _media_part(node))
+            )
+        )
+        if not answer and not cite and (storage or (k in _FILE_REFS and _URL.match(v))):
             out.append(_Str("remote", p, v, node))
             continue
         if k in _OPAQUE and not (k == "data" and node.get("type") == "text"):  # text document
@@ -987,7 +1253,16 @@ def _item(item: Any, path: Path_, sources: list[str]) -> None:
                     _items(v2, (*path, k, k2), sources)
 
 
-def _windows(parts: Sequence[str], reach: int = 1024) -> list[tuple[int, int]]:
+def _operator_keys(data: Mapping[str, Any]) -> frozenset[str]:
+    """``{"api_base"}`` when it is the operator's ``litellm --api_base``: the proxy writes that
+    into every request, over any client value, before the guardrail runs."""
+    base = getattr(sys.modules.get("litellm.proxy.proxy_server"), "user_api_base", None)
+    return frozenset({"api_base"}) if base and data.get("api_base") == base else frozenset()
+
+
+def _windows(
+    parts: Sequence[str], reach: int = 1024, size: int = DEFAULT_MAX_SCAN_CHARS
+) -> list[tuple[int, int]]:
     """Where to scan the no-separator join of ``parts``: all of it (past the detectors' scan
     limit, in windows of that size overlapping by half, so a match up to half of it long is
     whole in one), and, at each join with no whitespace on either side (the character before
@@ -997,7 +1272,7 @@ def _windows(parts: Sequence[str], reach: int = 1024) -> list[tuple[int, int]]:
     shortcut: about ``reach`` chars of whole parts each way; raise it for longer split secrets."""
     starts = [0, *itertools.accumulate(len(p) for p in parts)]
     joined = "".join(parts)
-    size, step = DEFAULT_MAX_SCAN_CHARS, DEFAULT_MAX_SCAN_CHARS // 2
+    step = size // 2
     out = {(lo, min(lo + size, len(joined))) for lo in range(0, max(len(joined) - step, 1), step)}
     for k in range(1, len(parts)):
         e = starts[k]
@@ -1077,24 +1352,54 @@ def _is_tool_result(part: Any) -> bool:
     return isinstance(part, dict) and part.get("type") == "tool_result"
 
 
-def _upstream_joins(body: Mapping[str, Any]) -> list[Any]:
+def _in_tool_result(node: Any, path: Path_) -> bool:
+    """Whether ``path`` in ``node`` lies in a tool's result, as :func:`_upstream_joins` reads
+    one: a tool or function message, a Responses ``*_output`` item, an Anthropic
+    ``tool_result`` block or a Converse ``toolResult``."""
+    for key in path:
+        if isinstance(node, dict):
+            kind = node.get("type")
+            if node.get("role") in ("tool", "function") or _is_tool_result(node):
+                return True
+            if (isinstance(kind, str) and kind.endswith("_output")) or key == "toolResult":
+                return True
+            node = node.get(key)
+        elif isinstance(node, list) and isinstance(key, int) and 0 <= key < len(node):
+            node = node[key]
+        else:
+            return False
+    return False
+
+
+_CUT: Any = object()  # in _upstream_joins: a tool result starts here
+
+
+def _upstream_joins(body: Mapping[str, Any], turns: bool = False) -> list[Any]:
     """The strings LiteLLM joins with no separator across items, in its order: a prompt list
     (Ollama's text path), and every message's content then its ``search_results`` texts
     (get_str_from_messages / convert_content_list_to_str), the system prompt or instructions
     first (the bridges make them the first message). Tool output is content too: the bridges
     make a Responses item's ``output`` and an Anthropic ``tool_result`` block's own ``content``
-    tool messages, the latter ahead of the rest of its message."""
+    tool messages, the latter ahead of the rest of its message. ``turns``: one join per run the
+    model reads as one turn instead (the system prompt, then each run of consecutive messages
+    of one role, which Converse merges, a tool result's in the user's turn), each at its first
+    message's path. A tool result starts a run of its own there: separate calls' results are
+    separate texts, though the user text after one is read on from it."""
 
     def text(value: Any) -> list[str]:
         return [value] if isinstance(value, str) else []
 
-    def content(value: Any, nested: bool = False) -> list[str]:
+    def content(value: Any, nested: bool = False) -> list[Any]:  # strings and _CUT
         if not isinstance(value, list):
             return text(value)
-        out: list[str] = []
+        out: list[Any] = []
         # The /v1/messages bridge sends a message's tool_result blocks first, as tool messages.
         for part in sorted(value, key=lambda p: not _is_tool_result(p)):
             if isinstance(part, dict):
+                result = part.get("toolResult")  # a Converse body's tool result
+                if _is_tool_result(part) or isinstance(result, dict):
+                    out.append(_CUT)
+                    part = result if isinstance(result, dict) else part
                 t = part.get("text")
                 out += text(t) if isinstance(t, str) else content(part.get("content"), True)
             elif nested:  # the bridge reads a bare string in a tool_result's content as text
@@ -1111,19 +1416,73 @@ def _upstream_joins(body: Mapping[str, Any]) -> list[Any]:
             continue
         group: list[str] = []
         for head in ("system", "instructions"):
-            group += content(body.get(head))
-        for m in items:
+            group += [t for t in content(body.get(head)) if t is not _CUT]
+        where: Path_ = (key,)
+        role: Any = object()  # no message's role: the first message starts a run
+        for i, m in enumerate(items):
             if not isinstance(m, dict):
                 continue
-            group += content(m.get("content")) + content(m.get("output"))
+            tool = m.get("role") in ("tool", "function") or str(m.get("type")).endswith("_output")
+            if turns and ("user" if tool else m.get("role")) != role:
+                joins.append((where, group))
+                where, group, role = (key, i), [], "user" if tool else m.get("role")
+            for t in [_CUT] * tool + content(m.get("content")) + content(m.get("output")):
+                if t is not _CUT:
+                    group.append(t)
+                elif turns and group:
+                    joins.append((where, group))
+                    where, group = (key, i), []
             results = m.get("search_results")
             for r in results if isinstance(results, list) else []:
                 if not isinstance(r, dict):
                     continue
                 group += text(r.get("source")) + text(r.get("title"))
-                group += content(r.get("content") if isinstance(r.get("content"), list) else None)
-        joins.append(((key,), group))
+                found = content(r.get("content") if isinstance(r.get("content"), list) else None)
+                group += [t for t in found if t is not _CUT]
+        joins.append((where, group))
     return joins
+
+
+def _join_signals(
+    scanner: InjectionScanner,
+    parts: Sequence[str],
+    tick: Callable[[], None],
+    tool: Collection[str] = (),
+) -> ScanResult | None:
+    """Injection signals in the join of ``parts`` (one run the model reads) that no
+    part has alone, when with one part's own they flag: an instruction split across the parts.
+    Signals of separate parts never add up, as each part alone was screened. A part in ``tool``
+    (a tool's result) counts its own signals as :func:`_tool_counted`."""
+    parts = [p for p in parts if p]
+    if len(parts) < 2:
+        return None
+    weight = {s.name: s.weight for s in scanner.signals}
+    own: list[set[str]] = []
+
+    def alone(p: str) -> set[str]:
+        tick()
+        return set(scanner.scan(p).signals)
+
+    # The model may read two parts as one word ("instruc" + "tions") or as two ("previous" +
+    # "instructions"): the join is screened both ways.
+    for spaced in (parts, [*(f"{p} " for p in parts[:-1]), parts[-1]]):
+        text = "".join(spaced)
+        for lo, hi in _windows(spaced):
+            tick()
+            found = set(scanner.scan(text[lo:hi] if lo == 0 else f" {text[lo:hi]}").signals)
+            found.discard("hidden_characters")  # a count of invisible characters (emoji joiners)
+            found.discard("encoded_blob")  # runs of letters glued across parts (two hashes)
+            if not found:
+                continue
+            own = own or [alone(p) for p in parts]
+            new = found.difference(*own)
+            counted = [
+                _tool_counted(o) if p in tool else o for o, p in zip(own, parts, strict=True)
+            ]
+            score = max(min(sum(weight.get(n, 1.0) for n in o | new), 1.0) for o in counted)
+            if new and score >= scanner.threshold:
+                return ScanResult(score=score, signals=sorted(new), flagged=True)
+    return None
 
 
 def _acted_spans(matches: Sequence[DlpMatch]) -> list[tuple[int, int]]:
@@ -1136,18 +1495,21 @@ def _cross_matches(
     parts: Sequence[str],
     known: Mapping[str, list[tuple[int, int]]],
     surface: str = "upstream",
+    scan: Callable[..., DlpResult] | None = None,
 ) -> list[DlpMatch]:
     """Redact or block matches in the no-separator join of the unredacted ``parts`` that no
     part's own scan acts on at that span: one across a part boundary, or one whose context
     (``password = ``) is in an earlier part. Unredacted, since redacting one part can hide the
     rest of a match (``DB_PASSWORD=Hunt`` then ``er2...``). A match within a span a part's own
     scan acts on is skipped: it is redacted whole in its part (or, where two parts' spans
-    meet, in both). ``known``: each part's acted spans, by text, where already scanned."""
+    meet, in both). ``known``: each part's acted spans, by text, where already scanned.
+    ``scan``: ``dlp.scan`` on ``surface`` (by default), or one that remembers its verdicts."""
+    scan = scan or functools.partial(dlp.scan, surface=surface)
     text = "".join(parts)
     starts = itertools.accumulate((len(p) for p in parts), initial=0)
     covered: list[list[int]] = []  # the acted spans in the joined text, merged, in order
     for start, p in zip(starts, parts, strict=False):
-        own = known[p] if p in known else _acted_spans(dlp.scan(p, surface, cap=False).matches)
+        own = known[p] if p in known else _acted_spans(scan(p, cap=False).matches)
         for a, b in own:
             if covered and start + a <= covered[-1][1]:
                 covered[-1][1] = max(covered[-1][1], start + b)
@@ -1163,7 +1525,7 @@ def _cross_matches(
         m
         for lo, hi in _windows(parts)
         # Uncapped: 50 covered matches in front must not push a crossing one out of the records.
-        for m in dlp.scan(text[lo:hi], surface, cap=False).matches
+        for m in scan(text[lo:hi], cap=False).matches
         if m.action in ("redact", "block") and not redacted(lo + m.offset, lo + m.offset + m.length)
     ]
 
@@ -1193,6 +1555,7 @@ class _Call(NamedTuple):
     name: str
     arguments: Any
     arg_path: Path_ | None
+    custom: bool = False  # a freeform custom tool: its input is a plain string
 
 
 def tool_calls(node: Any, path: Path_ = ()) -> list[_Call]:
@@ -1257,11 +1620,16 @@ def _call_shape(node: dict[str, Any], path: Path_) -> _Call | None:
     if kind == "custom" and isinstance(custom, dict):
         # Only the argument value is skipped from the output check, never the rest of its holder.
         args_at = (*path, "custom", "input")
-        return _Call(path, ident, str(custom.get("name")), custom.get("input"), args_at)
+        return _Call(path, ident, str(custom.get("name")), custom.get("input"), args_at, True)
     if isinstance(fn, dict):
         # Under another type a client may run it as this function or as that type: refused.
         name = str(fn.get("name")) if kind in (None, "function") else f"?{kind}"
         return _Call(path, ident, name, fn.get("arguments"), (*path, "function", "arguments"))
+    hosted = _web_call(node, path)
+    if hosted is not None:
+        # Its action is left in the output check (arg_path None): only the query or URL is
+        # the call's arguments.
+        return _Call(path, ident, hosted[0], hosted[1], None)
     if isinstance(kind, str) and (kind == "tool_use" or kind.endswith(("_call", "_tool_use"))):
         key = next((k for k in _ARG_KEYS if k in node), None)
         args = node[key] if key else {}
@@ -1272,7 +1640,28 @@ def _call_shape(node: dict[str, Any], path: Path_) -> _Call | None:
             # Clients run other types (shell_call, computer_call, ...) by type: a name the
             # upstream adds could borrow an allowed tool's rule, so it is refused.
             name = f"?{kind}" if given else kind
-        return _Call(path, ident, name, args, (*path, key) if key else None)
+        at = (*path, key) if key else None
+        return _Call(path, ident, name, args, at, kind == "custom_tool_call")
+    return None
+
+
+def _web_call(node: dict[str, Any], path: Path_) -> tuple[str, dict[str, str]] | None:
+    """LiteLLM's chat record of a Claude server-side search or fetch
+    (``provider_specific_fields.web_search_calls``), named as the request names the tool
+    (``web_search``, ``web_fetch``) with the input LiteLLM built it from; None otherwise."""
+    if node.get("type") != "web_search_call" or "name" in node:
+        return None
+    if tuple(path[-3:-1]) != ("provider_specific_fields", "web_search_calls"):
+        return None
+    action = node.get("action")
+    if not isinstance(action, dict):
+        return None
+    # LiteLLM writes a web_fetch as a web_search_call too: the action type tells them apart. A
+    # stream's first snapshot has no URL yet.
+    for kind, name, key in (("search", "web_search", "query"), ("open_page", "web_fetch", "url")):
+        if action.get("type") == kind:
+            value = action.get(key)
+            return name, {key: value} if isinstance(value, str) else {}
     return None
 
 
@@ -1522,14 +1911,20 @@ def assemble(
         answer: dict[str, Any] = {}
         joined: dict[tuple[Any, ...], str] = {}  # a client reading choices[0] joins every index
         calls_at: list[Any] = []  # the one choice index that may carry tool calls
+        last: Mapping[str, Any] = {}
         for v in items:
             if len(v["choices"]) > 1:
                 # OpenAI sends one choice per chunk. LangChain and the Vercel AI SDK read only
                 # choices[0], so the other entries would hide what they join from this check.
                 raise _Bad("stream chunk has more than one choice")
-            _merge(answer, v)
-            # Every chunk field is a delta: the SDK concatenates strings across chunks.
-            rest = {k: x for k, x in v.items() if k != "choices"}
+            # Every chunk field is a delta: the SDK concatenates strings across chunks. A server
+            # repeats id, model and object in every chunk, and the SDKs read them from the first:
+            # a value repeated from the chunk before is not joined again (a long stream would
+            # outgrow the scan limit on them alone).
+            fresh = {k: x for k, x in v.items() if k == "choices" or last.get(k, v) != x}
+            last = v
+            _merge(answer, fresh)
+            rest = {k: x for k, x in fresh.items() if k != "choices"}
             _join(joined, rest, (), at=("chunk",), part=())
             for choice in v["choices"]:
                 calls = tool_calls(choice)
@@ -1558,17 +1953,18 @@ def _join(
     key in ``across`` (a client joins parts and blocks); any other string is
     its own text, and so are the item's dict keys. Media strings are kept as :class:`_Media`."""
     names = "\n".join(dict.fromkeys(_keys(node, frozenset(skip))))
-    if names:
-        groups[("keys", len(groups))] = names
+    if names:  # the same keys in every event are one text, checked once
+        groups[("keys", names)] = names
     for s in strings(node, answer=True, skip=skip, every=True):
         if s.kind == "media":
             groups[("media", len(groups))] = _Media(s.text)
             continue
-        if part is not None and s.path[: len(part)] == part:
-            keys: list[tuple[Any, ...]] = [("delta", *at, s.path)]
-            keys += [("across", *a, s.path) for a in across]
-        else:
-            keys = [("own", len(groups))]  # unique: a later value may replace it for the client
+        if part is None or s.path[: len(part)] != part:
+            # Its own text (a later value may replace it for the client): one check per text.
+            groups[("own", s.text)] = s.text
+            continue
+        keys: list[tuple[Any, ...]] = [("delta", *at, s.path)]
+        keys += [("across", *a, s.path) for a in across]
         for key in keys:
             groups[key] = groups.get(key, "") + s.text
 
@@ -1723,7 +2119,9 @@ def _anthropic(
             kept = ("content_block",) if kind == "content_block_start" else ("message", "content")
             skip = [c.arg_path for c in calls if c.arg_path and c.path[: len(kept)] == kept]
             extra += [c._replace(arg_path=None) for c in calls if c.path[: len(kept)] != kept]
-            skip += [("delta", "partial_json")] if kind == "content_block_delta" else []
+            # A delta's type is one of _DELTAS (_block_delta refuses any other): not text.
+            if kind == "content_block_delta":
+                skip += [("delta", "partial_json"), ("delta", "type")]
             delta = ("delta",) if kind == "content_block_delta" else None
             _join(joined, ev, skip, at=(ev.get("index"),), part=delta, across=[()])
             # A repeated start would drop earlier blocks from the check, not from the replay.
@@ -1941,6 +2339,15 @@ def _responses(
         if isinstance(snap, dict):
             _parts(groups, snap, [(k,) for k in _echoed(snap, request)])
     return answer, list(groups.values()), extra
+
+
+def _part_key(s: _Str) -> Path_ | None:
+    """The group a client joins answer string ``s`` into (Anthropic text blocks, Responses
+    output_text parts across message items), or None for a string read alone."""
+    if s.path[-1] in ("text", "thinking") and isinstance(s.holder, dict):
+        if s.holder.get("type") in ("text", "output_text"):
+            return tuple(p for p in s.path if not isinstance(p, int))
+    return None
 
 
 def _parts(groups: dict[tuple[Any, ...], str], node: Any, skip: Any) -> None:
@@ -2210,10 +2617,17 @@ def _still_flagged(
     joins them (text parts, a system prompt merged into the first turn, tool definitions
     written into the prompt) adds no refusal. Everything else in ``text`` (the mapper's or the
     operator's text, never screened alone) and any signal only the join makes counts with each
-    of them, so it refuses as before."""
+    of them, so it refuses as before. A tool result's string (:class:`_ToolText`) counts
+    its own signals as :func:`_tool_counted`, as in the request hook."""
     spans: list[tuple[int, int]] = []
-    # As written, JSON-escaped, or as Python writes it in a dict's str() (Ollama's tool prompt).
-    forms = {f for t in screened for f in (t, json.dumps(t)[1:-1], repr(t)[1:-1])}
+    tool_spans: set[tuple[int, int]] = set()
+    # As written, JSON-escaped, as Python writes it in a dict's str() (Ollama's tool prompt), or
+    # stripped, as a chat template writes a message (litellm_gate._texts). A text also screened
+    # as other than a tool result counts in full.
+    forms: dict[str, bool] = {}
+    for t in screened:
+        for f in filter(None, (t, json.dumps(t)[1:-1], repr(t)[1:-1], t.strip())):
+            forms[f] = forms.get(f, True) and isinstance(t, _ToolText)
     for form in sorted(forms, key=len, reverse=True):
         at = text.find(form)
         while at >= 0:
@@ -2222,8 +2636,10 @@ def _still_flagged(
             free = all(end <= lo or hi <= at for lo, hi in spans)
             if free:
                 spans.append((at, end))
+                if forms[form]:
+                    tool_spans.add((at, end))
             at = text.find(form, end if free else at + 1)
-    if len(spans) < 2:
+    if not spans:
         return True
 
     def found(lo: int, hi: int) -> set[str]:
@@ -2234,6 +2650,10 @@ def _still_flagged(
     own = [found(lo, hi) for lo, hi in spans]
     rest = [found(lo, hi) for lo, hi in itertools.pairwise(cuts) if (lo, hi) not in spans]
     shared = set().union(*rest) | (set(signals) - set().union(*own))
+    own = [
+        _tool_counted(sig) if span in tool_spans else sig
+        for sig, span in zip(own, spans, strict=True)
+    ]
     weight = {s.name: s.weight for s in scanner.signals}
     return any(
         min(sum(weight.get(n, 1.0) for n in sig | shared), 1.0) >= scanner.threshold for sig in own
@@ -2241,6 +2661,86 @@ def _still_flagged(
 
 
 # ---------------------------------------------------------------------------- the checks
+class _Memo:
+    """Scan verdicts by a digest of the text (never the text itself), least recently used
+    dropped past :data:`MEMO_ENTRIES`: a coding client resends the whole history every turn,
+    and the final-body gate reads what the request hook just read. A verdict holds no text."""
+
+    def __init__(self) -> None:
+        self.items: dict[tuple[Any, ...], Any] = {}
+        self.lock = threading.Lock()
+
+    def get(self, key: tuple[Any, ...], text: str, compute: Callable[[], Any]) -> Any:
+        digest = hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=20).digest()
+        k = (*key, digest)
+        with self.lock:
+            if k in self.items:
+                value = self.items[k] = self.items.pop(k)
+                return value
+        value = compute()
+        with self.lock:
+            self.items[k] = value
+            if len(self.items) > MEMO_ENTRIES:
+                del self.items[next(iter(self.items))]
+        return value
+
+
+class _Scanner(InjectionScanner):
+    """``inner``'s verdicts, remembered (:class:`_Memo`), and for a text past its scan limit
+    up to :data:`FINAL_MAX_CHARS`, the signals of its overlapping windows (a signal spans far
+    less than half a window) instead of a truncated scan. shortcut: hidden_characters counts
+    invisible characters per window, so three spread over separate windows do not add up."""
+
+    def __init__(self, inner: InjectionScanner) -> None:
+        super().__init__(inner.threshold, max_scan_chars=FINAL_MAX_CHARS)
+        self.signals = inner.signals
+        self.inner = inner
+        self.memo = _Memo()
+
+    def scan(self, text: str) -> ScanResult:
+        weight = {s.name: s.weight for s in self.signals}
+        if len(text) > FINAL_MAX_CHARS or len(text) <= self.inner.max_scan_chars:
+            r = self.memo.get((), text, lambda: self.inner.scan(text))
+            r = dataclasses.replace(r, signals=list(r.signals))
+            served = _SERVED.get()
+            if served is not None and "fake_delimiter" in r.signals and not self._served(text):
+                r.signals.remove("fake_delimiter")
+                r.score = min(sum(weight.get(n, 0.6) for n in r.signals), 1.0)
+                r.flagged = r.score >= self.threshold
+            return r
+        found: set[str] = set()
+        # One short of the limit: a window off the start gets a leading space.
+        for lo, hi in _windows([text], size=self.inner.max_scan_chars - 1):
+            _live()
+            # Off the text's start: no start-anchored signal (a "## System" heading) applies.
+            found.update(self.scan(text[lo:hi] if lo == 0 else f" {text[lo:hi]}").signals)
+        # exfil_markdown's reference form (an image reference, then anywhere after it a
+        # definition with a query) can span more than a window: read once on the whole text.
+        ref = next((s for s in self.signals if s.name == "exfil_markdown"), None)
+        if ref is not None and ref.name not in found and ref.pattern.search(text):
+            found.add(ref.name)
+        hits = [s.name for s in self.signals if s.name in found]
+        if "hidden_characters" in found:
+            hits.insert(0, "hidden_characters")
+        score = min(sum(weight.get(n, 0.6) for n in hits), 1.0)
+        return ScanResult(score=score, signals=hits, flagged=score >= self.threshold)
+
+    def _served(self, text: str) -> bool:
+        """Whether a fake_delimiter token in ``text`` is special on the served model: a served
+        family's, one every model reads, or one only a folded view shows (fails closed)."""
+        served = _SERVED.get() or frozenset()
+        delimiter = next(s.pattern for s in self.signals if s.name == "fake_delimiter")
+        found = False
+        for view in (text, InjectionScanner.normalize(text)):
+            for m in delimiter.finditer(view):
+                found = True
+                name = re.sub(r"[<>\[\]|\uff5c/]", "", m.group()).lower().replace("\u2581", "_")
+                families = _TOKEN_FAMILIES.get(name)
+                if families is None or families & served:
+                    return True
+        return not found
+
+
 @dataclass
 class _Ctx:
     log: AuditLogger
@@ -2256,7 +2756,34 @@ class Checker:
 
     def __init__(self, config: PluginConfig, scanner: InjectionScanner | None = None) -> None:
         self.config = config
-        self.scanner = scanner or InjectionScanner()  # stateless: one for all calls
+        self.scanner = _Scanner(scanner or InjectionScanner())  # one for all calls
+        self.memo = _Memo()
+
+    def timeout(self, chars: int) -> float:
+        """The time a check of ``chars`` characters gets (see :data:`CHECK_S_PER_CHAR`)."""
+        base = self.config.timeout_s
+        return max(base, min(base + chars * CHECK_S_PER_CHAR, MAX_CHECK_S))
+
+    def _upstream(self, text: str, cap: bool = True) -> DlpResult:
+        """``dlp.scan(text, "upstream")``, its matches remembered (:class:`_Memo`). A text past
+        the detectors' scan limit, up to :data:`FINAL_MAX_CHARS`, is read in overlapping
+        windows: its matches, its text unchanged (the caller refuses an acted match there)."""
+        dlp = self.config.dlp
+        if len(text) > FINAL_MAX_CHARS:
+            return dlp.scan(text, "upstream", cap=cap)  # scan_limit
+        if len(text) <= DEFAULT_MAX_SCAN_CHARS:
+            key = ("upstream", dlp.clock().date())  # allowlist entries expire by the day
+            found = self.memo.get(key, text, lambda: tuple(dlp.find(text, "upstream")))
+            return dlp._result(text, list(found), cap)
+        seen: dict[tuple[int, int, str], DlpMatch] = {}
+        for lo, hi in _windows([text]):
+            _live()
+            for m in self._upstream(text[lo:hi], cap=False).matches:
+                at = lo + m.offset
+                seen.setdefault((at, m.length, m.kind), dataclasses.replace(m, offset=at))
+        matches = sorted(seen.values(), key=lambda m: m.offset)
+        # Its action and records only: the windows' spans can overlap, so nothing is rewritten.
+        return dataclasses.replace(dlp._result("", matches, False), text=text)
 
     @property
     def enforce(self) -> bool:
@@ -2306,27 +2833,43 @@ class Checker:
 
     # ------------------------------------------------------------------ request
     def check_request(
-        self, data: dict[str, Any], call_type: str, who: Mapping[str, Any]
+        self,
+        data: dict[str, Any],
+        call_type: str,
+        who: Mapping[str, Any],
+        *,
+        source: str = "request",
     ) -> tuple[list[Edit], _Mark]:
         """Check the client request. Returns the edits to apply (none in monitor mode) and the
         mark to :func:`remember`. Reads ``data``, never changes it (it notes :data:`CALLER`
-        and :data:`SCREENED` on the call's LiteLLM logging object)."""
+        and :data:`SCREENED` on the call's LiteLLM logging object). ``source``: ``retrieved``
+        for context LiteLLM added to a request already checked (no second request record)."""
+        served = _SERVED.set(_families(_served_models(data)))
+        try:
+            return self._check_request(data, call_type, who, source)
+        finally:
+            _SERVED.reset(served)
+
+    def _check_request(
+        self, data: dict[str, Any], call_type: str, who: Mapping[str, Any], source: str
+    ) -> tuple[list[Edit], _Mark]:
         call = data.get("litellm_logging_obj")
         if call is not None:
             setattr(call, CALLER, dict(who))
         c = self._ctx(data, who)
-        c.log.log(
-            "litellm_request",
-            litellm_call_id=_text(data.get("litellm_call_id")),
-            team=who.get("team"),
-            key_hash=who.get("key_hash"),
-            end_user=who.get("end_user"),
-            role=who.get("role"),
-            model=_text(data.get("model")),
-            call_type=call_type,
-            policy=c.policy_name,
-            mode=self.config.mode,
-        )
+        if source == "request":
+            c.log.log(
+                "litellm_request",
+                litellm_call_id=_text(data.get("litellm_call_id")),
+                team=who.get("team"),
+                key_hash=who.get("key_hash"),
+                end_user=who.get("end_user"),
+                role=who.get("role"),
+                model=_text(data.get("model")),
+                call_type=call_type,
+                policy=c.policy_name,
+                mode=self.config.mode,
+            )
         if call_type not in COVERED:
             if call_type in self.config.unguarded:
                 c.log.log("litellm_unguarded", call_type=call_type)
@@ -2335,13 +2878,15 @@ class Checker:
                 self._block(c, "unsupported_route", msg, status=403, call_type=call_type)
             return [], _Mark((call_type,))
         edits: list[Edit] = []
-        self._params(c, data)
+        self._params(c, data, call_type)
         sent = self._tools(c, data, edits)
+        operator = _operator_keys(data)
         body = {
             k: v
             for k, v in data.items()
             if (k not in _CONTROL or (k == "metadata" and call_type in _CLIENT_METADATA))
             and k not in _TOOL_KEYS
+            and k not in operator
         }
         found = strings(body, answer=False)
         if call_type in _EMBEDDINGS:
@@ -2421,7 +2966,9 @@ class Checker:
                 for s in texts
                 if s.path != ("(forwarded keys)",)
             ]
-            weak = self._screen(c, [*texts, *views], record)
+            runs = _upstream_joins(body, turns=True)
+            tool = {s.path for s in [*texts, *views] if _in_tool_result(body, s.path)}
+            weak = self._screen(c, [*texts, *views], record, runs, source, tool)
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
             if weak and call is not None:
                 setattr(call, SCREENED, (*getattr(call, SCREENED, ()), *weak))
@@ -2474,30 +3021,79 @@ class Checker:
         self._outbound(c, texts, edits, body)
         return (edits if self.enforce else []), _Mark((call_type, *_taint(data)))
 
-    def _screen(self, c: _Ctx, texts: Sequence[_Str], record: Sequence[str]) -> list[str]:
+    def _file_text(self, s: _Str, by_path: Mapping[Path_, str]) -> bool:
+        """Whether user text ``s`` reads as a file: a tool's result a client sent as user text
+        (:data:`_CLIENT_RESULT`), or text whose weak signals are all in fenced code blocks (a
+        file pasted into the turn)."""
+        if _CLIENT_RESULT.match(s.text):
+            return True
+        last = s.path[-2] if len(s.path) > 1 else None
+        if isinstance(last, int) and last > 0:
+            before = by_path.get((*s.path[:-2], last - 1, s.path[-1]))
+            if before is not None and _CLIENT_RESULT.fullmatch(before):
+                return True
+        outside = self.scanner.scan(_outside_fences(s.text)).signals
+        return not _TOOL_WEAK & set(outside)
+
+    def _screen(
+        self,
+        c: _Ctx,
+        texts: Sequence[_Str],
+        record: Sequence[str],
+        runs: Sequence[Any] = (),
+        source: str = "request",
+        tool: Collection[Path_] = (),
+    ) -> list[str]:
         """Injection scan of every string, audited as one record per request (not per string,
         which let a request of many short strings write many times its size to the log).
         Returns the strings with signals too weak to flag (for the final-body gate). ``record``:
-        the prompt-record form of the strings, credentials and SSNs hidden."""
+        the prompt-record form of the strings, credentials and SSNs hidden. ``runs``: (path,
+        strings) the model reads as one text, also screened joined (:func:`_join_signals`).
+        ``tool``: the paths of strings in a tool's result, whose signals count as
+        :func:`_tool_counted` says, and where :data:`_TOOL_ONLY` signals count too."""
         flagged: list[dict[str, Any]] = []
         reasons: list[str] = []
         cut = []
         weak: list[str] = []
+        weight = {sig.name: sig.weight for sig in self.scanner.signals}
+        tool_weight = {**weight, **_TOOL_ONLY}
+        by_path = {s.path: s.text for s in texts}
         for s in texts:
             _live()
             where = _fmt(s.path)
             scan = self.scanner.scan(s.text)
-            if scan.signals and not scan.flagged and not scan.truncated:
-                weak.append(s.text)
+            flags = scan.flagged
+            as_tool = s.path in tool
+            if s.path in tool:
+                counted = sum(tool_weight.get(n, 1.0) for n in _tool_counted(scan.signals))
+                flags = min(counted, 1.0) >= self.scanner.threshold
+            elif flags and _TOOL_WEAK & set(scan.signals) and self._file_text(s, by_path):
+                # A file the client pasted (Aider) or a tool's result sent as user text: its
+                # weak signals count as in a tool's result (_TOOL_ONLY ones do not count here).
+                as_tool = True
+                counted = sum(weight.get(n, 1.0) for n in _tool_counted(scan.signals))
+                flags = min(counted, 1.0) >= self.scanner.threshold
+            if scan.signals and not flags and not scan.truncated:
+                weak.append(_ToolText(s.text) if as_tool else s.text)
             if scan.truncated:  # only a prefix was screened
                 cut.append(where)
             if scan.signals or scan.truncated:
                 flagged.append(
                     {"source": where, "score": round(scan.score, 2), "signals": scan.signals}
                 )
-            if scan.flagged and self.config.block_on_injection:
+            if flags and self.config.block_on_injection:
                 reasons.append(f"{where}: injection signals: {', '.join(scan.signals)}")
-        c.log.log(_ev.PROMPT, source="request", strings=len(texts), text=_audit_text(c, record))
+        tool_texts = {s.text for s in texts if s.path in tool}
+        for path, group in runs:
+            joined = _join_signals(self.scanner, group, _live, tool_texts)
+            if joined is not None:
+                at = _fmt((*path, "(joined)"))
+                flagged.append(
+                    {"source": at, "score": round(joined.score, 2), "signals": joined.signals}
+                )
+                if self.config.block_on_injection:
+                    reasons.append(f"{at}: injection signals: {', '.join(joined.signals)}")
+        c.log.log(_ev.PROMPT, source=source, strings=len(texts), text=_audit_text(c, record))
         if flagged:
             c.log.log(
                 _ev.INJECTION_SIGNAL,
@@ -2525,12 +3121,15 @@ class Checker:
         else:
             c.log.log("litellm_input_unscanned", reasons=reasons)
 
-    def _params(self, c: _Ctx, data: Mapping[str, Any]) -> None:
+    def _params(self, c: _Ctx, data: Mapping[str, Any], call_type: str) -> None:
         """Top-level keys: only those in :data:`_PARAMS`, and fallback lists that name models
         only (LiteLLM's router merges a fallback entry's other keys into the fallback call)."""
-        unknown = [k for k in data if k not in _PARAMS]
+        unknown = [k for k in data if k not in _PARAMS | _operator_keys(data)]
+        unknown += [k for k in _KNOBS if k in data and not _knob_ok(k, data[k])]
         if isinstance(data.get("prompt"), dict):  # a stored prompt may carry its own tools
             unknown.append("prompt")
+        if call_type in _EMBEDDINGS and "text" in data:  # Nova's input, an S3 source included
+            unknown.append("text")
         if unknown:  # the names are client-chosen: counted, never echoed
             msg = "request parameter not supported by the agentsec guardrail"
             self._block(c, "unsupported_param", msg, count=len(unknown))
@@ -2552,7 +3151,11 @@ class Checker:
 
         if data.get("functions") or data.get("function_call") not in (None, "none", "auto"):
             self._block(c, "tool_definition", "legacy functions are not supported; use tools")
-        if data.get("extra_body") not in (None, {}):
+        extra = data.get("extra_body")
+        if extra is not None and not (
+            isinstance(extra, dict)
+            and all(k in _KNOBS and _knob_ok(k, v) for k, v in extra.items())
+        ):
             # LiteLLM merges it into the provider body, where any key may add a hosted tool.
             self._block(c, "tool_definition", "extra_body is not supported")
         tools = data.get("tools") or []
@@ -2658,7 +3261,9 @@ class Checker:
         spans: dict[str, list[tuple[int, int]]] = {}
         for s in texts:
             _live()
-            r = dlp.scan(s.text, "upstream")
+            r = self._upstream(s.text)
+            if len(s.text) > DEFAULT_MAX_SCAN_CHARS:  # read in windows: not redacted in place
+                broken |= any(m.action in ("redact", "block") for m in r.matches)
             if not r.overflow:  # capped records miss spans: _cross_matches rescans it uncapped
                 spans[s.text] = _acted_spans(r.matches)
             hits += [dataclasses.replace(m, location=_fmt(s.path)) for m in r.matches]
@@ -2667,9 +3272,7 @@ class Checker:
             if (d := _decoded(r.text)) is not None:
                 # What the redacted text still holds once a mapper decodes it: an escaped
                 # secret cannot be redacted in place.
-                late = [
-                    m for m in dlp.scan(d, "upstream").matches if m.action in ("redact", "block")
-                ]
+                late = [m for m in self._upstream(d).matches if m.action in ("redact", "block")]
                 at = _fmt((*s.path, "(decoded)"))
                 hits += [dataclasses.replace(m, location=at) for m in late]
                 broken |= bool(late)
@@ -2690,7 +3293,7 @@ class Checker:
             broken = True
         for where, group in [*parts.items(), *_upstream_joins(body)]:
             if len(group) > 1:
-                joined = _cross_matches(dlp, group, spans)
+                joined = _cross_matches(dlp, group, spans, scan=self._upstream)
                 at = _fmt((*where, "(joined)"))
                 hits += [dataclasses.replace(m, location=at) for m in joined]
                 broken |= bool(joined)  # a match across parts cannot be redacted in place
@@ -2717,22 +3320,37 @@ class Checker:
         *,
         deadline: float | None = None,
         screened: Collection[str] = (),
+        found: tuple[str, str] | None = None,
+        model: Any = None,
     ) -> tuple[str, str] | None:
         """Why the body LiteLLM is about to send to the provider (after its mappers) must not
         go out, as ``(reason, audit path)``, or None. Allow or refuse only: the body cannot be
         rewritten here, so a DLP redact refuses like a block. Writes no audit record (the gate
         does, off the event loop). Bounded: ``timeout`` past ``deadline`` (default: now plus
-        agentsec_check_timeout_s), ``size_limit`` past :data:`FINAL_MAX_CHARS` of text.
-        ``screened``: the request hook's :data:`SCREENED` strings for this call."""
+        :meth:`timeout` for its text), ``size_limit`` past :data:`FINAL_MAX_CHARS` of text.
+        ``screened``: the request hook's :data:`SCREENED` strings for this call. ``found``: what
+        the gate itself found: an unsupported provider route, refused whatever the body, or a
+        forged Titan turn, refused as an injection. A pass-through call is refused whatever the
+        body, unless the operator exempted it. ``model``: the provider's model id, whose family
+        decides which model-family tokens are delimiters (any, when it names none)."""
+        if found is not None and found[0] == "unsupported_route":
+            return found
         if call_type is not None and call_type in self.config.unguarded:
             return None  # an operator-exempted call type, unchecked by the request hook too
+        if call_type in PASSTHROUGH:
+            return "unsupported_route", ""
+        if found is not None and self.config.block_on_injection:
+            return found
         if not isinstance(body, Mapping):
             return "unreadable", ""
         end = time.monotonic() + self.config.timeout_s if deadline is None else deadline
+        served = _SERVED.set(_families([model]))
         try:
-            return self._final(body, who, call_type, _Walk(end), screened)
+            return self._final(body, who, call_type, _Walk(end), screened, deadline is None)
         except _Stop as stop:
             return stop.reason, ""
+        finally:
+            _SERVED.reset(served)
 
     def _final(
         self,
@@ -2741,11 +3359,14 @@ class Checker:
         call_type: str | None,
         w: _Walk,
         screened: Collection[str],
+        scaled: bool = False,
     ) -> tuple[str, str] | None:
         rules = self._policy(who)[0].tools
         dlp = self.config.dlp
         dlp_acts = dlp.strictest("upstream") != "monitor"
         w.walk(body, (), 0)
+        if scaled:  # the time its size takes, as the request hook gets
+            w.deadline += self.timeout(w.size) - self.config.timeout_s
         for path, node in w.dicts:
             hosted = [_hosted(node)] if _tool_entry(path) else []
             hosted += [("mcp_servers",)] if not path and node.get("mcp_servers") else []
@@ -2766,7 +3387,7 @@ class Checker:
         ids = [(("(keys and ids)",), joined[lo:hi], 0) for lo, hi in _windows(keys)]
         for path, text, depth in [*w.texts, *(ids if keys else ())]:
             w.tick()
-            if any(m.action in ("redact", "block") for m in dlp.scan(text, "upstream").matches):
+            if any(m.action in ("redact", "block") for m in self._upstream(text).matches):
                 return "dlp", _fmt(path)
             if screen and text:
                 if len(text) > self.scanner.max_scan_chars:
@@ -2777,6 +3398,8 @@ class Checker:
                 if scan.flagged and _still_flagged(
                     self.scanner, text, depth, scan.signals, screened, w
                 ):
+                    return "injection", _fmt(path)
+                if _TOOL_ONLY.keys() & set(scan.signals) and _in_tool_result(body, path):
                     return "injection", _fmt(path)
         for path, _m in ssn_late(dlp, body):  # as _outbound
             return "dlp", _fmt(path)
@@ -2790,7 +3413,7 @@ class Checker:
                 return "dlp", "(nesting)"
             for text in keyed:
                 w.tick()
-                found = [] if text in seen else dlp.scan(text, "upstream").matches
+                found = [] if text in seen else self._upstream(text).matches
                 if any(m.action in ("redact", "block") for m in found):
                     return "dlp", "(keyed)"
         # Text runs a provider or the model reads as one: content parts, and LiteLLM's joins.
@@ -2804,9 +3427,13 @@ class Checker:
             text = "".join(group)
             for lo, hi in _windows(group):
                 w.tick()
-                found = dlp.scan(text[lo:hi], "upstream").matches
+                found = self._upstream(text[lo:hi]).matches
                 if any(m.action in ("redact", "block") for m in found):
                     return "dlp", _fmt((*where, "(joined)"))
+        for where, group in _upstream_joins(body, turns=True) if screen else ():
+            tool = {t for t in screened if isinstance(t, _ToolText)}
+            if _join_signals(self.scanner, group, w.tick, tool) is not None:
+                return "injection", _fmt((*where, "(joined)"))
         return None
 
     # ------------------------------------------------------------------ answer
@@ -2850,7 +3477,34 @@ class Checker:
         for source in [*_answer_taint(view), *unseen]:
             c.session.mark_untrusted(f"answer:{source}")
         calls = [*tool_calls(view), *extra_calls]
-        withheld = [call.name for call in calls if not self._tool_call(c, call)]
+        echo = mark is not None and mark.call_type in ("aresponses", "responses")
+        skip += [call.arg_path for call in calls if call.arg_path]
+        skip += [(k,) for k in _echoed(view, data)] if echo else []
+        found = strings(view, answer=True, skip=skip)
+        texts = [s for s in found if s.kind == "text"]
+        # Calls the model wrote as text (the server's tool parser missed them, or the client
+        # parses prompted calls itself): the same decision as a structured call. One in a code
+        # block of a longer answer counts if it names a tool the request offers, the policy
+        # names or the system prompt writes (a client that parses prompted calls describes its
+        # tools there): any other is an example (a coding answer showing a format).
+        offered = data.get("tools")
+        named = {*c.guard.policy.tools, *_system_words(data)}
+        for t in offered if isinstance(offered, list) else ():
+            named |= {_tool_def(t)[0], str(t.get("name"))} if isinstance(t, dict) else set()
+        # Read joined too, as clients join the text parts (see the output check below): a call
+        # split across two text blocks or output_text parts parses in neither alone.
+        split: dict[Path_, list[str]] = {}
+        for s in texts:
+            if (key := _part_key(s)) is not None:
+                split.setdefault(key, []).append(s.text)
+        across = ["".join(group) for group in split.values() if len(group) > 1]
+        written = [
+            _Call((), None, name, args, None)
+            for name, args in text_calls(
+                [*(s.text for s in texts), *across, *extra_strings], _live, named
+            )
+        ]
+        withheld = [call.name for call in [*calls, *written] if not self._tool_call(c, call)]
         if withheld:
             c.log.log(
                 "litellm_tool_calls_withheld",
@@ -2861,10 +3515,6 @@ class Checker:
             )
             if self.enforce:
                 raise Blocked("tool_call_withheld", WITHHELD_NOTICE, passthrough=notice)
-        echo = mark is not None and mark.call_type in ("aresponses", "responses")
-        skip += [call.arg_path for call in calls if call.arg_path]
-        skip += [(k,) for k in _echoed(view, data)] if echo else []
-        found = strings(view, answer=True, skip=skip)
         media = [_fmt(s.path) for s in found if s.kind == "media"]
         media += ["(stream event)" for t in extra_strings if isinstance(t, _Media)]
         if media and self.config.dlp.strictest("output") != "monitor":
@@ -2874,18 +3524,29 @@ class Checker:
                 raise Blocked("unscannable_output", UNSCANNABLE_NOTICE, passthrough=notice)
         edits: list[Edit] = []
         blocked = False
-        texts = [s for s in found if s.kind == "text"]
         results = self._screen_output(c, [s.text for s in texts])
         # Clients join the text parts (the SDKs' output_text across message items, and
         # get_final_text across text blocks), nothing else: checked joined as they join them,
         # after the per-part changes.
         parts: dict[Path_, list[str]] = {}
+        thoughts: list[str] = []
         for s, r in zip(texts, results, strict=True):
-            if s.path[-1] == "text" and isinstance(s.holder, dict):
-                if s.holder.get("type") in ("text", "output_text"):
-                    key = tuple(p for p in s.path if not isinstance(p, int))
-                    parts.setdefault(key, []).append(r.text)
-        for group in parts.values():
+            if (key := _part_key(s)) is not None:
+                parts.setdefault(key, []).append(r.text)
+            elif s.path[-1] in ("text", "thinking") and isinstance(s.holder, dict):
+                if s.holder.get("type") in ("thinking", "reasoning_text", "summary_text"):
+                    thoughts.append(r.text)
+        # Clients show a message's reasoning right before its text: a value split across the
+        # two (a key half in each) is checked joined too. In chat, a message's fields; in an
+        # Anthropic message, a thinking block and the text; in a Responses answer, a reasoning
+        # item's text or summary and the output text.
+        fields: dict[int, dict[Any, str]] = {}
+        for s, r in zip(texts, results, strict=True):
+            if isinstance(s.holder, dict) and s.path[-1] in _REASONED:
+                fields.setdefault(id(s.holder), {})[s.path[-1]] = r.text
+        reasoned = [[f.get(k, "") for k in _REASONED] for f in fields.values() if len(f) > 1]
+        reasoned += [[t, "".join(group)] for t in thoughts for group in parts.values()]
+        for group in [*parts.values(), *reasoned]:
             if len(group) > 1:
                 joined = "".join(group)
                 r = self.config.output_guard.process(joined)
@@ -2927,7 +3588,9 @@ class Checker:
         for k, v in (headers or {}).items():
             text = f"{k}: {v}"
             r = self.config.output_guard.process(text)
-            if not r.allowed or r.text != text:
+            # A Link to another host fails too: links pass only in answer text, for its reader.
+            link = any(v.validator == "exfil_link" for v in r.violations)
+            if not r.allowed or r.text != text or link:
                 failed.append(k)
         if failed:
             removed = self.enforce and isinstance(headers, MutableMapping)
@@ -2938,8 +3601,11 @@ class Checker:
                 for k in failed:
                     del headers[k]
         # Stream events outside the final answer object: a change there cannot be written back.
-        for text in extra_strings:
-            r = self.config.output_guard.process(text)
+        # Each text once (a stream's deltas joined per part, per item and in stream order, and
+        # its done events, are mostly the answer's own text again).
+        known = {s.text: r for s, r in zip(texts, results, strict=True)}
+        for text in dict.fromkeys(extra_strings):
+            r = known.get(text) or self.config.output_guard.process(text)
             blocked |= not r.allowed
             changed_elsewhere |= r.text != text
         if blocked:
@@ -2959,7 +3625,7 @@ class Checker:
             "litellm_response",
             delivered=not (blocked and self.enforce),
             changed=bool(edits),
-            tool_calls=len(calls),
+            tool_calls=len(calls) + len(written),
             withheld=len(withheld),
             streamed=streamed,
             enforced=self.enforce,
@@ -3006,6 +3672,9 @@ class Checker:
     def _tool_call(self, c: _Ctx, call: _Call) -> bool:
         """Whether the call may go out: ToolGuard (policy, taint, argument DLP) and secrets."""
         raw = call.arguments
+        if call.custom and isinstance(raw, str) and not (raw.lstrip()[:1] == "{" and _json_ok(raw)):
+            # A freeform input (Codex's apply_patch), judged as LiteLLM's chat bridge sends it.
+            raw = json.dumps({"input": raw})
         raw = raw if isinstance(raw, str) else "{}" if raw is None else json.dumps(raw)
         parsed, refusal = parse_openai_tool_call(
             {
@@ -3058,6 +3727,30 @@ class Checker:
         c.log.log("litellm_stream_blocked", reason="too large", bytes=size, enforced=self.enforce)
         if self.enforce:
             raise Blocked("stream_too_large", "streamed answer is larger than the check allows")
+
+    def check_error(
+        self, text: str, data: Mapping[str, Any], who: Mapping[str, Any], status: int
+    ) -> None:
+        """Error text LiteLLM sends the client: often the provider's raw error body, or a whole
+        answer LiteLLM could not parse. Output DLP on it; it cannot be edited in place, so an
+        error with a finding is replaced whole (Blocked, enforce mode)."""
+        found = [
+            m
+            for m in self.config.dlp.scan(text, "output").matches
+            if m.action in ("redact", "block")
+        ]
+        if not found:
+            return
+        self._logger(data, who).log(
+            "litellm_error_withheld",
+            kinds=sorted({m.kind for m in found}),
+            status=status,
+            litellm_call_id=_text(data.get("litellm_call_id")),
+            enforced=self.enforce,
+        )
+        if self.enforce:
+            msg = "provider error withheld: it failed the output check"
+            raise Blocked("error_withheld", msg, status=status)
 
     # ------------------------------------------------------------------ records
     def record(

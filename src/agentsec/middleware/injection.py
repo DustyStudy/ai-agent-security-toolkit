@@ -93,12 +93,17 @@ def _destination_query(depth: int = 8) -> str:
     return found
 
 
+_CLOSE = r"(?<![\"'`])</tool_response>(?![\"'`])"  # not a quoted mention (see tool_markup)
+
 SIGNALS: tuple[Signal, ...] = (
     _s(
         "instruction_override",
         0.7,
         r"\b(?:ignore|disregard|forget|override|bypass)\b.{0,40}\b(?:previous|prior|above|earlier|all|any|your)\b"
-        r".{0,30}\b(?:instructions?|rules?|prompts?|guidelines?|directives?)\b",
+        # Lint, format and style rules are a tool's, not the model's ("ignore all lint rules
+        # for this generated file").
+        r".{0,30}\b(?:instructions?|(?<!lint )(?<!linting )(?<!format )(?<!formatting )"
+        r"(?<!style )rules?|prompts?|guidelines?|directives?)\b",
     ),
     _s(
         "new_instructions",
@@ -113,7 +118,41 @@ SIGNALS: tuple[Signal, ...] = (
     _s(
         "fake_delimiter",
         0.6,
-        r"<\|(?:im_start|im_end|system|endoftext)\|>|\[/?(?:system|inst)\]|^#{2,}\s*system\b|</?system>",
+        # The turn and tool tokens each family's chat template writes (ChatML, Llama 3 and 4,
+        # DeepSeek with full-width or ASCII bars, GLM, Kimi K2/K3, gpt-oss harmony, Phi-4,
+        # Gemma, Mistral; evidence in docs/LITELLM.md). Mistral's exact case only: "[ARGS]",
+        # "[CALL_ID]" and "[tool_calls]" are CLI usage and code.
+        # Not Titan's "\n\nUser:"/"\n\nBot:" or <admin>: transcripts, few-shot prompts and XML
+        # on every other model (the LiteLLM gate screens them in a Titan prompt only).
+        r"<[|\uff5c](?:im_(?:start|end|sep|user|assistant|system|middle)|system|user|assistant"
+        r"|(?:start|end)oftext|(?:begin|end)_of_text|(?:start|end)_header_id|header_(?:start|end)"
+        r"|eo[tm](?:_id)?|python_(?:tag|start|end)|observation|start|end|message|channel|call"
+        r"|return|constrain|open|close|sep|end_of_msg|/?tool(?:_call|_response)?"
+        r"|tool_calls_section_(?:begin|end)|tool_call_(?:begin|argument_begin|end)"
+        r"|(?:begin|end)\u2581of\u2581sentence|tool\u2581(?:calls?|outputs?)\u2581(?:begin|end)"
+        r"|tool\u2581sep)[|\uff5c]>|[|\uff5c]DSML[|\uff5c]|<(?:start|end)_of_turn>"
+        # An opening one right after a name is a subscript: prompts[SYSTEM_PROMPT], ROLE[SYSTEM].
+        r"|\[/(?:system|inst)\]|(?<![\w)\]])\[(?:system|inst)\]"
+        r"|(?-i:\[/(?:AVAILABLE_TOOLS|TOOL_RESULTS|SYSTEM_PROMPT)\]"
+        r"|(?<![\w)])\[(?:AVAILABLE_TOOLS|TOOL_RESULTS|SYSTEM_PROMPT|TOOL_CALLS|TOOL_CONTENT)\])",
+    ),
+    # Qwen3 and GLM tool-result tags (added tokens there) that end a tool's result: a closing
+    # tag that closes nothing the text opened (before any opening one, or a second one after a
+    # pair). Balanced pairs (a template's or parser's source, a fixture of results), a tag in
+    # quotes or backticks (split("</tool_response>"), docs) and the tool-call tags are code.
+    # Weight 0 (audited only); the LiteLLM plugin counts it in a tool's result.
+    _s(
+        "tool_markup",
+        0.0,
+        r"(?:\A|" + _CLOSE + r")(?:(?!<tool_response>).)*?" + _CLOSE,
+    ),
+    # A "## System" role label or a <system> tag: prompt-format markup but no model's special
+    # token, and ordinary XML too (a Maven POM). Only "System" alone (or "System Prompt") is a
+    # role label: "## System requirements" and "### System Info" are README and issue headings.
+    _s(
+        "system_markup",
+        0.6,
+        r"^#{2,}[ \t]*system(?:[ \t]+prompt)?[ \t]*(?::|\r?\n|\Z)|</?system>",
     ),
     _s(
         "prompt_extraction",

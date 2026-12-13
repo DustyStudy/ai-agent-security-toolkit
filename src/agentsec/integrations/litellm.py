@@ -9,12 +9,13 @@ whole request body and the whole answer. Tested with LiteLLM 1.113.0rc1.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import json
 import os
 import threading
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from types import MappingProxyType
 from typing import Any, TypeVar
@@ -33,11 +34,14 @@ except ImportError as exc:  # pragma: no cover
 
 from agentsec.integrations import litellm_gate
 from agentsec.integrations.litellm_policy import (
+    CALLER,
     CANCEL,
+    TAINT_KEY,
     AgentsecConfigError,
     Blocked,
     Checker,
     PluginConfig,
+    _Mark,
     _mark,
     apply_edits,
     identity,
@@ -68,6 +72,8 @@ _REQUIRED_HOOKS = {"pre_call", "post_call"}
 _WORKERS = min(32, (os.cpu_count() or 1) + 4)
 _ERROR_WRITERS = 4  # error records written at once, each in its own short-lived thread
 _INTERNAL = {"error": "agentsec: policy check failed [agentsec:internal_error]"}
+# Error fields LiteLLM may build the client's error from, besides str(exception).
+_ERROR_FIELDS = ("message", "detail", "body", "provider_specific_fields")
 
 
 class ChecksBusy(RuntimeError):
@@ -155,6 +161,19 @@ async def _items(response: Any) -> AsyncGenerator[Any, None]:
         yield response
 
 
+def _chars(node: Any) -> int:
+    """Characters in every string under ``node``, dict keys too: about what a check reads."""
+    total, stack, seen = 0, [node], set()
+    while stack:
+        n = stack.pop()
+        if isinstance(n, str):
+            total += len(n)
+        elif isinstance(n, Mapping | list | tuple) and id(n) not in seen:
+            seen.add(id(n))
+            stack.extend([*n.keys(), *n.values()] if isinstance(n, Mapping) else n)
+    return total
+
+
 def _size(view: Any) -> int:
     if isinstance(view, bytes):
         return len(view)
@@ -240,12 +259,45 @@ class AgentsecGuardrail(CustomGuardrail):
             if _pipelined(data, self.guardrail_name):
                 # A LiteLLM policy pipeline step gets a shallow copy: top-level edits are lost.
                 raise RuntimeError("agentsec cannot run as a LiteLLM policy pipeline step")
-            edits, mark = await self._thread(self._checker.check_request, data, kind, who)
+            check = functools.partial(self._checker.check_request, data, kind, who)
+            edits, mark = await self._thread(check, size=_chars(data))
             apply_edits(data, edits)
             remember(data, mark)
 
         await self._guarded(data, "request", work, who)
         return data
+
+    async def async_pre_call_hook_on_messages(
+        self, request_data: Mapping[str, Any], messages: Sequence[Any]
+    ) -> tuple[Any, ...]:
+        """Context a LiteLLM vector store (a Bedrock Knowledge Base) retrieved for a request
+        the request hook already passed: LiteLLM's vector-store hook is this method's only
+        caller, so no client field selects it. Its ``request_data`` merges in the deployment's
+        own params (its AWS keys), so only the retrieved messages are checked, as client input
+        for the caller the request hook recorded, and they taint the request like tool results."""
+        call = request_data.get("litellm_logging_obj")
+        who = getattr(call, CALLER, None)  # set by the request hook; JSON cannot carry it
+        call_id = request_data.get("litellm_call_id")
+        data: dict[str, Any] = {"messages": list(messages), "litellm_logging_obj": call}
+        if isinstance(call_id, str):
+            data["litellm_call_id"] = call_id
+
+        async def work() -> None:
+            if not isinstance(who, dict):
+                raise RuntimeError("retrieved context for a request the request hook never saw")
+            check = functools.partial(self._checker.check_request, source="retrieved")
+            edits, _ = await self._thread(check, data, "acompletion", who, size=_chars(data))
+            apply_edits(data, edits)
+            # The proxy's own metadata dict, which the answer check reads the mark from.
+            for key in ("litellm_metadata", "metadata"):
+                bucket = request_data.get(key)
+                if isinstance(bucket, dict) and isinstance(mark := bucket.get(TAINT_KEY), _Mark):
+                    bucket[TAINT_KEY] = _Mark((*mark, "retrieved:vector_store"))
+                    return
+            raise RuntimeError("retrieved context for a request with no agentsec mark")
+
+        await self._guarded(data, "request", work, who if isinstance(who, dict) else {})
+        return tuple(data["messages"])
 
     async def async_post_call_success_hook(
         self, data: dict[str, Any], user_api_key_dict: Any, response: Any
@@ -267,7 +319,8 @@ class AgentsecGuardrail(CustomGuardrail):
                 headers=headers if isinstance(headers, Mapping) else None,
                 hidden_params=hidden if isinstance(hidden, Mapping) else None,
             )
-            edits = await self._thread(check, _plain(response), data, who)
+            view = _plain(response)
+            edits = await self._thread(check, view, data, who, size=_chars(view))
             apply_edits(response, edits)
 
         await self._guarded(data, "response", work, who, response)
@@ -304,11 +357,51 @@ class AgentsecGuardrail(CustomGuardrail):
 
         async def work() -> None:
             await self._thread(self._final_checked, request_data, response, who)
-            await self._thread(self._checker.check_stream, views, request_data, who)
+            await self._thread(self._checker.check_stream, views, request_data, who, size=size)
 
         await self._guarded(request_data, "stream", work, who)
         for item in items:
             yield item
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, Any],
+        original_exception: Exception,
+        user_api_key_dict: Any,
+        traceback_str: str | None = None,
+    ) -> None:
+        """The error LiteLLM is about to send the client: a provider's error body, an
+        eventstream exception, or LiteLLM's own error quoting an answer it could not parse.
+        Output DLP on its text; in enforce mode a failing one is replaced by agentsec's error.
+        LiteLLM ignores any exception but HTTPException from this hook, so a failed check
+        raises that too (500 internal_error) in enforce mode."""
+        who = _who(user_api_key_dict)
+        exc = original_exception
+        status = getattr(exc, "status_code", None)
+        status = status if isinstance(status, int) and 400 <= status <= 599 else 500
+
+        async def work() -> None:
+            parts = [str(exc), *(getattr(exc, k, None) for k in _ERROR_FIELDS)]
+            text = "\n".join(
+                json.dumps(p, default=str) if not isinstance(p, str) else p
+                for p in parts
+                if p is not None
+            )
+            await self._thread(self._checker.check_error, text, request_data, who, status)
+
+        try:
+            await self._guarded(request_data, "error", work, who)
+        except HTTPException as replaced:
+            # /v1/messages and /v1/completions drop what this hook raises and render the
+            # error from this exception's own fields: overwritten in place too.
+            detail: Any = replaced.detail  # always agentsec's {"error": ...}
+            new = {"message": detail["error"], "detail": detail}
+            with contextlib.suppress(Exception):
+                for k in _ERROR_FIELDS:
+                    if getattr(exc, k, None) is not None:
+                        setattr(exc, k, new.get(k))
+                exc.args = (new["message"],)
+            raise
 
     async def async_log_success_event(
         self, kwargs: Any, response_obj: Any, start_time: Any, end_time: Any
@@ -328,13 +421,18 @@ class AgentsecGuardrail(CustomGuardrail):
         call_id: Any,
         call_type: str,
         screened: Collection[str] = (),
+        found: tuple[str, str] | None = None,
+        model: Any = None,
     ) -> bool:
         """This guardrail's verdict on the body LiteLLM is about to send (from
         :mod:`~agentsec.integrations.litellm_gate`): True refuses it (enforce mode). Runs
         where LiteLLM sends, maybe on the event loop: synchronous and bounded, its audit
-        record written off the loop. A body that cannot be read or checked is refused."""
+        record written off the loop. A body that cannot be read or checked is refused, and
+        so is a call with a problem the gate ``found`` itself (reason, audit path)."""
         try:
-            problem = self._checker.final_body_problem(body, who, call_type, screened=screened)
+            problem = self._checker.final_body_problem(
+                body, who, call_type, screened=screened, found=found, model=model
+            )
         except Exception:  # noqa: BLE001 - a check that fails refuses
             problem = ("error", "")
         if problem is None:
@@ -381,10 +479,11 @@ class AgentsecGuardrail(CustomGuardrail):
             raise Blocked("final_body_unchecked", msg, status=500)
 
     # ------------------------------------------------------------------ helpers
-    async def _thread(self, fn: Callable[..., T], *args: Any) -> T:
-        """A check in one of this guardrail's threads, bounded: LiteLLM puts no time limit on
-        hooks. A check that times out is told to stop and keeps its thread until it does, so
-        when every thread is taken the next check is refused at once, never queued behind."""
+    async def _thread(self, fn: Callable[..., T], *args: Any, size: int = 0) -> T:
+        """A check in one of this guardrail's threads, bounded (:meth:`Checker.timeout` for
+        ``size`` characters): LiteLLM puts no time limit on hooks. A check that times out is
+        told to stop and keeps its thread until it does, so when every thread is taken the next
+        check is refused at once, never queued behind."""
         if not self._slots.acquire(blocking=False):
             raise ChecksBusy
         stop = threading.Event()
@@ -403,7 +502,7 @@ class AgentsecGuardrail(CustomGuardrail):
             self._slots.release()
             raise
         try:
-            return await asyncio.wait_for(future, self._checker.config.timeout_s)
+            return await asyncio.wait_for(future, self._checker.timeout(size))
         except BaseException:
             stop.set()
             raise

@@ -339,7 +339,7 @@ class DlpPolicy:
         matches: list[DlpMatch] = []
         total = count = 0
         try:
-            for path, text in _strings(arguments, "arguments", self.detectors):
+            for path, text in _json_strings(arguments, "arguments", self.detectors):
                 if isinstance(text, _Argv):  # its parts were counted and scanned already
                     matches += self._argv(text, path, tool)
                     continue
@@ -667,6 +667,39 @@ def _strings(
 
 
 _PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})
+
+
+def _json_strings(value: Any, path: str, extra: tuple[_Rule, ...]) -> Iterator[tuple[str, str]]:
+    """:func:`_strings`, plus every string and key of each string that is JSON (a body or
+    payload argument), ``_JSON_DEPTH`` strings deep: the API that gets it decodes it,
+    "\\u0067hp_" to "ghp_". Those are read as text, not under their keys' names, as the
+    string itself was."""
+    for p, text in _strings(value, path, extra):
+        yield p, text
+        if not isinstance(text, _Argv):
+            yield from _json_leaves(text, p, 0)
+
+
+def _json_leaves(text: str, path: str, inside: int) -> Iterator[tuple[str, str]]:
+    if inside >= _JSON_DEPTH or text.lstrip()[:1] not in ("{", "["):
+        return
+    try:
+        decoded = json.loads(text)
+    except (ValueError, RecursionError):
+        return
+    stack: list[tuple[Any, int]] = [(decoded, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_ARG_DEPTH:
+            raise _TooDeep
+        if isinstance(node, str):
+            yield f"{path}.(json)", node
+            yield from _json_leaves(node, f"{path}.(json)", inside + 1)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                stack += [(str(k), depth), (v, depth + 1)]
+        elif isinstance(node, list):
+            stack += [(v, depth + 1) for v in node]
 
 
 def _keyed(

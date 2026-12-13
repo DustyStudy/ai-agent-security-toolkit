@@ -22,6 +22,8 @@ from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 import jsonschema
 
+from agentsec.middleware.audit import _REPR_ESCAPE
+from agentsec.middleware.audit import _unescape as _repr_unescape
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
 from agentsec.middleware.redact import _folded, redact_text
 
@@ -89,15 +91,60 @@ _MD_TAG = re.compile(
     r"|</[A-Za-z][A-Za-z0-9-]*+\s*+>"
 )
 _MD_AUTOLINK = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*+|[^\s<>@]++@[^\s<>@]++)>")
+# A tag as a browser reads one in an HTML block, where CommonMark's stricter rule does not
+# apply ('<span hidden=x"y>', "<span/hidden>"): its name, attributes split at whitespace or
+# "/", a quote opening a value only after "=". It never holds "<", so each try stops at the
+# next one (linear).
+_LAX_TAG = re.compile(
+    r"""</?[A-Za-z][^\t\n\f\r /<>]*+(?:[^<>=]++|=[\t\n\f\r ]*+(?:"[^"<]*+"|'[^'<]*+')?+)*+>"""
+)
+_TAG_NAME = re.compile(r"</?([^\t\n\f\r />]+)")
+_TAG_ATTR = re.compile(r"""[\s/]([^\s/>="']+)(?:\s*=\s*([^\s"'=<>`]+|'[^']*'|"[^"]*"))?""")
+# Elements whose content a browser never shows inline (or only on a click: details, dialog).
+_HIDDEN_TAGS = frozenset(
+    "template style title script noscript select textarea details dialog datalist rp rt rtc head "
+    "iframe object video audio canvas desc defs symbol metadata".split()
+)
+_VOID_TAGS = frozenset(
+    "area base br col embed hr img input link meta param source track wbr keygen".split()
+)
+# A declaration that can hide an element's text (on the style with whitespace and comments
+# removed, lowercased): a size or opacity under 1, display/visibility, or moving it away.
+_HIDING_STYLE = re.compile(
+    r"(?:^|;)(?:display:none|visibility:(?:hidden|collapse)|content-visibility:hidden"
+    r"|(?:font-size|opacity|zoom|scale|(?:max-)?(?:width|height)):\+?(?:0*\.|0+(?![\d.]))"
+    r"|color:transparent|position:(?:absolute|fixed)|clip|transform|text-indent:-"
+    r"|(?:left|right|top|bottom|inset|margin[a-z-]*):-)"
+)
 
 
-def _rendered(text: str, breaks: re.Pattern[str]) -> str:
+def _hides(tag: str, name: str, mode: int) -> bool:
+    """Whether an element opened by ``tag`` may hide its content: by its name, a ``hidden``
+    or ``popover`` attribute or a hiding style (mode 1); or any attribute at all (mode 2: a
+    class can hide it under the page's CSS, as can a style no list names)."""
+    if name in _HIDDEN_TAGS:
+        return True
+    for m in _TAG_ATTR.finditer(tag, len(name) + 1):
+        attr = m[1].lower()
+        if mode == 2 or attr in ("hidden", "popover"):
+            return True
+        if attr == "style" and m[2]:
+            value = m[2][1:-1] if m[2][0] in "'\"" else m[2]
+            style = re.sub(r"\s+", "", re.sub(_CSS_COMMENT, "", css_decoded(value))).lower()
+            if _HIDING_STYLE.search(style):
+                return True
+    return False
+
+
+def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
     """``text`` as a CommonMark client lays it out inline, escapes and character references
     left for _MD_UNESCAPE: HTML comments, processing instructions, CDATA, declarations and
     tags removed, code spans and autolinks replaced by their text. None spans a match of
     ``breaks`` (where the paragraph ends), and a backslash escape starts none, as in
-    CommonMark. Linear: each closer is searched again only past the last one found, each
-    backtick run is found by bisect."""
+    CommonMark. ``hide`` (see _hides): the content of an element that may hide it is dropped
+    too, until its end tag (or one of an element around it) closes it. Linear: each closer is
+    searched again only past the last one found, each backtick run is found by bisect, each
+    open element is popped once."""
     blanks = [m.start() for m in breaks.finditer(text)]
     runs: dict[int, list[int]] = {}
     for run in re.finditer("`+", text):
@@ -109,9 +156,12 @@ def _rendered(text: str, breaks: re.Pattern[str]) -> str:
         return b == len(blanks) or blanks[b] >= j
 
     out: list[str] = []
+    stack: list[str] = []  # open elements' names
+    opened: dict[str, int] = {}  # how many of each name are open
+    hidden = -1  # stack index of the outermost open element that hides its content
     pos = i = 0
     while m := _MD_INLINE.search(text, i):
-        i, end, keep = m.start(), -1, ""
+        i, end, keep, tag = m.start(), -1, "", None
         if text[i] == "\\":
             i += 2  # an escaped "`" or "<" is text
             continue
@@ -138,15 +188,35 @@ def _rendered(text: str, breaks: re.Pattern[str]) -> str:
                 if j != -1 and one_paragraph(i, j):
                     end = j + len(closer)
                 break
-            if end == -1 and (t := _MD_TAG.match(text, i) or _MD_AUTOLINK.match(text, i)):
+            if end == -1 and (
+                t := _MD_TAG.match(text, i)
+                or _MD_AUTOLINK.match(text, i)
+                or (_LAX_TAG.match(text, i) if hide else None)
+            ):
                 if one_paragraph(i, t.end()):
                     end, keep = t.end(), t[1] if t.re is _MD_AUTOLINK else ""
+                    tag = t[0] if hide and t.re is not _MD_AUTOLINK else None
             if end == -1:
                 i += 1
                 continue
-        out += (text[pos:i], keep)
+        if hidden == -1:
+            out += (text[pos:i], keep)
+        if tag is not None:
+            name = _TAG_NAME.match(tag)[1].lower()  # type: ignore[index]
+            if tag[1] == "/":
+                while opened.get(name):  # pop to the nearest open one of that name
+                    opened[top := stack.pop()] -= 1
+                    if top == name:
+                        break
+                if len(stack) <= hidden:
+                    hidden = -1
+            elif name not in _VOID_TAGS:  # "<span/>" opens one, as in HTML
+                stack.append(name)
+                opened[name] = opened.get(name, 0) + 1
+                if hidden == -1 and _hides(tag, name, hide):
+                    hidden = len(stack) - 1
         pos = i = end
-    return "".join(out) + text[pos:]
+    return "".join(out) + ("" if hidden != -1 else text[pos:])
 
 
 def _drop_underscores(text: str) -> str:
@@ -163,6 +233,58 @@ def _drop_underscores(text: str) -> str:
     )
 
 
+_STRING_LEVELS = 8  # as gateway outbound: JSON in JSON doubles each backslash, so a run of 256
+
+
+def _string_unescape(m: re.Match[str]) -> str:
+    # A whitespace escape reads as a space, not a line break: the JSON around a value stays in
+    # this reading, and at a line start "key = value"} would read as an assignment.
+    return " " if m[0] in ("\\n", "\\r", "\\t", "\\b", "\\f") else _repr_unescape(m)
+
+
+def _string_levels(text: str) -> list[str]:
+    """``text`` with its string escapes decoded once, twice, ... (each level that differs).
+    The first and the deepest are always kept, middle ones while their total stays within half
+    the first, so an escape chain that sheds a few characters a level costs two readings."""
+    levels: list[str] = []
+    while "\\" in text and len(levels) < _STRING_LEVELS:
+        decoded = _REPR_ESCAPE.sub(_string_unescape, text)
+        if decoded == text:
+            break
+        levels.append(text := decoded)
+    budget = sum(map(len, levels[:1])) // 2
+    kept = []
+    for i, level in enumerate(levels):
+        if 0 < i < len(levels) - 1:
+            if len(level) > budget:
+                continue
+            budget -= len(level)
+        kept.append(level)
+    return kept
+
+
+def _readings(text: str) -> list[str]:
+    """The decoded and rendered readings of ``text`` (see _also_decoded)."""
+    decoded: list[str] = []
+    if "&" in text:
+        decoded.append(_unescape(text))
+    if "\\" in text:
+        decoded.append(_MD_ESCAPE.sub(r"\1", text))
+        if "&" in text:
+            decoded.append(_MD_UNESCAPE.sub(lambda m: m[1] or _unescape(m[0]), text))
+    if any(c in text for c in "<`*~_["):
+        for breaks in (_BLANK_LINE, _SPAN_BREAK):
+            # Hidden HTML ("<span hidden>", display:none, <template>) inside a value is not
+            # shown, so it splits nothing: read with what may hide dropped, two ways.
+            for hide in (0, 1, 2) if "<" in text else (0,):
+                shown = _MD_UNESCAPE.sub(
+                    lambda m: m[1] or _unescape(m[0]), _rendered(text, breaks, hide)
+                )
+                bare = re.sub(r"[*~]+", "", _link_texts(shown))
+                decoded += (shown, bare, _drop_underscores(bare))
+    return decoded
+
+
 # --------------------------------------------------------------------------- validators
 def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Violation]:
     """``check`` on ``text`` and on it decoded as a markdown or HTML client shows it:
@@ -176,20 +298,15 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
     at blank lines, and again at any line that may end one (a list item, heading or HTML
     line breaks a comment or tag that spans it, so its text shows). sanitize() only removes what it
     finds raw, so a value found only decoded fails the guard's recheck and the output is
-    withheld (fail closed)."""
+    withheld (fail closed).
+
+    Each reading is also made of the text with its JSON (and repr) string escapes decoded,
+    level by level up to _STRING_LEVELS (JSON in JSON): a JSON-mode answer's client and a tool
+    reading a JSON body decode "\\u0067hp_" to "ghp_"."""
     found = check(text)
     decoded: list[str] = []
-    if "&" in text:
-        decoded.append(_unescape(text))
-    if "\\" in text:
-        decoded.append(_MD_ESCAPE.sub(r"\1", text))
-        if "&" in text:
-            decoded.append(_MD_UNESCAPE.sub(lambda m: m[1] or _unescape(m[0]), text))
-    if any(c in text for c in "<`*~_["):
-        for breaks in (_BLANK_LINE, _SPAN_BREAK):
-            shown = _MD_UNESCAPE.sub(lambda m: m[1] or _unescape(m[0]), _rendered(text, breaks))
-            bare = re.sub(r"[*~]+", "", _link_texts(shown))
-            decoded += (shown, bare, _drop_underscores(bare))
+    for level in [text, *_string_levels(text)]:
+        decoded += [level, *_readings(level)]
     for variant in dict.fromkeys(decoded):
         if variant != text:
             found += [v for v in check(variant) if v not in found]
@@ -1609,7 +1726,10 @@ class OutputGuard:
         violations: list[Violation] = []
         current = text
         blocked = False
-        for v in self.validators:
+        # Truncation last, whatever the order given: a cut inside a secret leaves a value no
+        # detector matches (35 of a key's 36 characters), so every detector reads it uncut.
+        ordered = sorted(self.validators, key=lambda v: isinstance(v, MaxLengthValidator))
+        for v in ordered:
             found = v.check(current)
             if not found:
                 continue
@@ -1633,8 +1753,8 @@ class OutputGuard:
             # A redaction that only cuts the end (max_length after a longer placeholder) builds
             # nothing: it is applied and every validator rechecks the shorter text from the start.
             i = 0
-            while i < len(self.validators):
-                v = self.validators[i]
+            while i < len(ordered):
+                v = ordered[i]
                 i += 1
                 found = [x for x in v.check(current) if x.action != Action.WARN]
                 if not found:
@@ -1659,19 +1779,27 @@ def argument_text(raw: str, arguments: Any) -> str:
     """Tool-call arguments as a guard should read them: ``raw`` (the JSON text the client gets)
     plus every decoded string and key. JSON escaping turns a newline into ``\\n`` and other
     characters into ``\\uXXXX``, which hides a value from a guard that reads only the JSON."""
-    parts, stack = [raw], [arguments]
-    try:
-        # Every pair, duplicates too: ``arguments`` keeps only the last, a client may keep the first.
-        stack.append(json.loads(raw, object_pairs_hook=lambda pairs: pairs))
-    except (ValueError, RecursionError):
-        pass  # not JSON: ``raw`` itself is still scanned
+    parts: list[str] = [raw]
+    stack: list[tuple[Any, int]] = [(arguments, 0), (raw, 0)]
     while stack:
-        node = stack.pop()
+        node, depth = stack.pop()
         if isinstance(node, str):
-            parts.append(node)
+            if node is not raw:
+                parts.append(node)
+            # JSON in a string (a body or payload argument) is decoded by whoever gets it.
+            if depth <= _ARG_JSON_DEPTH and (node is raw or node.lstrip()[:1] in ("{", "[")):
+                try:
+                    # Every pair, duplicates too: a dict keeps only the last, a client may
+                    # keep the first.
+                    stack.append((json.loads(node, object_pairs_hook=lambda p: p), depth + 1))
+                except (ValueError, RecursionError):
+                    pass  # not JSON: the string itself is still scanned
         elif isinstance(node, dict):
             parts.extend(str(k) for k in node)
-            stack.extend(node.values())
+            stack.extend((v, depth) for v in node.values())
         elif isinstance(node, list | tuple):
-            stack.extend(node)
+            stack.extend((v, depth) for v in node)
     return "\n".join(parts)
+
+
+_ARG_JSON_DEPTH = 4  # JSON inside JSON strings, decoded this deep (as dlp.scan_args)

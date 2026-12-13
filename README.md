@@ -66,6 +66,10 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
+### 0.21.0: security fixes from the Dec 11-13 review rounds
+
+0.21.0 fixes 163 bypasses found in 8 rounds of security review of 0.20.0 and of the new LiteLLM model coverage (Dec 11-13), each confirmed by independent verifiers, plus 4 findings from a separate Dec 13 review: credential redaction in DLP, OutputGuard and the audit log (spaced labels, tables, PowerShell and command-line forms, escaped JSON, values split across parts or blocks); the LiteLLM plugin's upstream DLP, taint and text tool-call checks, with new coverage for Amazon Bedrock and self-hosted open models; the injection scanner; gateway MCP results, outbound DLP and SAML; and the sandbox's path, URL and command checks. Several fixes refuse input that 0.20.0 accepted: read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading, especially the LiteLLM check time budget (`agentsec_check_timeout_s` plus 100 s per million characters, at most 120 s), `SafeCommandRunner` now refusing an argv[0] whose link chain passes through `cwd_roots` in every network mode, the example Claude Code policy's Grep rule dropping `glob`, and the extra redaction in logs, DLP and answers.
+
 ### 0.20.0: security fixes from the Dec 11 review rounds
 
 0.20.0 fixes 99 bypasses found in 22 rounds of security review of 0.19.0, each kept by at least two of three independent verifiers: credential redaction in DLP, OutputGuard and the audit log (typed declarations, YAML, lists, escaped JSON, header forms); OutputGuard's Markdown, HTML and CSS exfiltration checks; the LiteLLM plugin's checks on streamed Chat and Responses answers; gateway identity (SAML MFA and NameID, trusted headers, offboarding); and the sandbox's path, URL and command checks. Several fixes refuse input that 0.19.0 accepted: read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading, especially for gateways that use SAML or trusted-header auth and for `SafeCommandRunner` on Windows.

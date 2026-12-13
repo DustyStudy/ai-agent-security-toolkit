@@ -214,3 +214,55 @@ def test_new_rules_stay_linear(text: str) -> None:
     find_sensitive(text, max_scan_chars=len(text))
     # The whole rule set (about 1s on 200K adversarial characters before this round).
     assert time.perf_counter() - start < 6.0
+
+
+# Pre-merge review B1: a comment after the key was rescanned per key (quadratic).
+@pytest.mark.parametrize(
+    "text",
+    [
+        "password: #" * 18_181,
+        "token: #" * 25_000,
+        "password:#" * 20_000,
+        "password: | #" * 15_000,
+        "password:\n- " * 16_000,
+        "password: #" + "a" * 200_000,
+        "Password</td><td>" * 12_000,
+        "<td>Password</td><td>" + "a" * 200_000,
+    ],
+)
+def test_yaml_list_and_table_rules_stay_linear(text):
+    text = text[:200_000]
+    start = time.perf_counter()
+    find_sensitive(text, max_scan_chars=len(text))
+    assert time.perf_counter() - start < 3.0  # about 0.9s; 21-34s before the fix
+
+
+# Pre-merge review B2: prose under a credential label is not a value.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Password:\n- at least 12 characters\n- one digit",
+        "Token:\n- expires after 1 hour\n- refresh with /auth",
+        "<td>Password</td><td>Must be 12 chars</td>",
+        "Password:\n- required\n- hashed",
+        "<td>Password</td><td>optional</td>",
+        "password:\n  - " + D + "{DB_PASSWORD}",
+    ],
+)
+def test_prose_under_a_credential_label_is_kept(text):
+    assert redact_text(text, raw=True)[0] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "password:\n  - s3cr3tValue",
+        "password: # prod\n  - s3cr3tValue  # rotate",
+        "<td>Password</td><td>s3cr3tValue</td>",
+        "<th>API token</th>\n<td class='v'>s3cr3tValue</td>",
+        "<TD>Password</TD><TD><code>s3cr3tValue</code></TD>",
+        "password:\n  - 's3cr3tValue and more'",
+    ],
+)
+def test_one_token_value_under_a_credential_label_is_redacted(text):
+    assert "s3cr3tValue" not in redact_text(text, raw=True)[0]

@@ -753,6 +753,11 @@ _REPR_ESCAPE = re.compile(r"\\(?:[\\\"'ntr/bf]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U
 # Where a JSON value _relabel_json tries to decode may start: a string, or an object or array
 # whose next character could follow (so prose and code brackets are rarely tried).
 _JSON_OPEN = re.compile(r'"|\{(?=\s*["}])|\[(?=\s*[-0-9"\[{\]tfn])')
+# Every name _credential_key or _ssn_key takes holds one of these (a test checks); a \u escape
+# may spell one. Text with none has no label to lose, so it is not decoded at all.
+_LABEL_HINT = re.compile(
+    r"(?i:pass|pw|token|secret|key|cred|private|auth|cookie|sig|ssn|tin|tax|social)|\\u"
+)
 
 
 def _parse_int(digits: str) -> int | str:
@@ -769,8 +774,8 @@ def _relabel_json(text: str) -> str:
     redacted, as AuditLogger._clean redacts the dict or [name, value] form. As text the label is
     lost: no rule reads taxpayerId, auth or ["Authorization", x] as naming the value after it.
     A value with no such label stays as written; the text rules then run on the result."""
-    if len(text) > DEFAULT_MAX_SCAN_CHARS:
-        return text  # past the scan limit the text rules withhold it whole
+    if len(text) > DEFAULT_MAX_SCAN_CHARS or not _LABEL_HINT.search(text):
+        return text  # past the scan limit the text rules withhold it whole; no label to lose
     out: list[str] = []
     cursor = pos = 0
     # What failed decodes may cost, so the scan stays near linear: the chars each read, and the
@@ -787,7 +792,7 @@ def _relabel_json(text: str) -> str:
                 budget -= at - pos + 1
                 prefix -= at
                 if budget < 0 or prefix < 0:
-                    return "[REDACTED:json]"  # crafted to make decoding quadratic: fail closed
+                    break  # crafted to make decoding quadratic: stop decoding here
                 pos += 1
                 continue
             new = _relabel(value)
@@ -795,12 +800,18 @@ def _relabel_json(text: str) -> str:
                 out += [text[cursor:pos], json.dumps(new, ensure_ascii=False)]
                 cursor = end
             pos = end
+        else:
+            pos = len(text)
     except RecursionError:
-        return "[REDACTED:json]"  # too deep to read its labels: fail closed
-    if not out:
+        pass  # too deep to read its labels: stop decoding at this value
+    # The text before ``pos`` was read; the rest is withheld only if it could hold a label the
+    # text rules cannot see (an attacker's prefix cannot blank the record of what came before).
+    tail = text[pos:]
+    if _LABEL_HINT.search(tail):
+        tail = "[REDACTED:json]"
+    if not out and tail == text[pos:]:
         return text
-    out.append(text[cursor:])
-    return "".join(out)
+    return "".join([*out, text[cursor:pos], tail])
 
 
 def _relabel(node: Any) -> Any:

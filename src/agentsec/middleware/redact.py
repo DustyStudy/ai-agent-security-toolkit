@@ -622,12 +622,14 @@ _EXPR_VALUE = (
 # split). Blank lines inside the block are part of it.
 _YAML_BLOCK = (
     r"[ \t]*:(?:[ \t]*(?:!\S{0,64}|&\S{1,64})(?=[ \t])){0,4}[ \t]*[|>][1-9+-]{0,2}[ \t]*"
-    r"(?:#[^\n]*)?\r?\n(?:[ \t]*\r?\n)*([ \t]+)"
+    r"(?:#[^\n]{0,256})?\r?\n(?:[ \t]*\r?\n)*([ \t]+)"
     + _REDACTED
     + r"(\S[^\r\n]*(?:(?:\r?\n[ \t]*(?=\r?\n))*\r?\n\1[^\r\n]*){0,256})"
 )
 
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
+# A field list's flag word under a credential label (Password:\n- required), not a value.
+_NOT_A_CELL_VALUE = r"(?!(?i:required|optional|yes|no|none|n/a)[ \t]*(?:<|\r?\n|\Z))"
 
 _RULES: tuple[_Rule, ...] = (
     _Rule(
@@ -791,28 +793,27 @@ _RULES: tuple[_Rule, ...] = (
         )
     ),
     # Plain on-disk credential formats with no "=" or ":" after the key: a YAML list under the
-    # key, an XML element (Maven settings.xml <password>x</password>), a .netrc entry.
+    # key, an XML element (Maven settings.xml <password>x</password>), a .netrc entry. The list
+    # and table forms take a one-token value only: "Password:\n- at least 12 characters" is prose.
     *(
-        _Rule(
-            kind,
-            "secret",
-            pattern,
-            check=lambda m, g=group: not _REFERENCE.fullmatch(m.group(g)),
-            group=group,
-        )
+        _Rule(kind, "secret", pattern, check=check, group=group)
         for kind, name in (
             ("password_assignment", _PW_NAME),
             ("secret_assignment", _CREDENTIAL_NAME),
         )
-        for pattern, group in (
+        for pattern, group, check in (
             (
                 re.compile(
-                    name + _ESC_QUOTE + r"[ \t]*:[ \t]*(?:#[^\n]*)?\r?\n(?:[ \t]*\r?\n)*"
+                    # Comments are bounded: an unbounded one rescans the line per key (quadratic).
+                    name + _ESC_QUOTE + r"[ \t]*:[ \t]*(?:#[^\n]{0,256})?\r?\n(?:[ \t]*\r?\n)*"
                     r"[ \t]*-[ \t]+"
                     + _REDACTED
-                    + r"(\S[^\r\n]*(?:\r?\n[ \t]*-[ \t]+[^\r\n]*){0,256})"
+                    + _NOT_A_CELL_VALUE
+                    + r"(\"[^\"\r\n]{4,256}\"|'[^'\r\n]{4,256}'|\S{4,256})"
+                    r"(?:[ \t]+#[^\n]{0,256})?[ \t]*(?=\r?\n|\Z)"
                 ),
                 1,
+                _holds_value,
             ),
             (
                 re.compile(
@@ -824,15 +825,18 @@ _RULES: tuple[_Rule, ...] = (
                     + r"(<!\[CDATA\[[^\]]{1,4096}\]\]>|[^<\s][^<\n]{3,4095}?)[ \t]*</\1>"
                 ),
                 2,
+                lambda m: not _REFERENCE.fullmatch(m.group(2)),
             ),
             (  # An HTML table: <td>Password</td><td>x</td>.
                 re.compile(
-                    name
-                    + r"[ \t]*:?[ \t]*</t[dh]>\s*<td(?:[ \t][^<>\n]{0,256})?>[ \t]*"
+                    name + r"[ \t]*:?[ \t]*(?i:</t[dh]>\s*<td(?:[ \t][^<>\n]{0,256})?>)[ \t]*"
+                    r"(?:<[A-Za-z][A-Za-z0-9]{0,9}>)?"  # <code>, <b>, <span> around the value
                     + _REDACTED
-                    + r"([^<\s][^<\n]{3,4095}?)[ \t]*</td>"
+                    + _NOT_A_CELL_VALUE
+                    + r"([^\s<]{4,4095})(?:</[A-Za-z][A-Za-z0-9]{0,9}>)?[ \t]*(?i:</td>)"
                 ),
                 1,
+                _holds_value,
             ),
         )
     ),

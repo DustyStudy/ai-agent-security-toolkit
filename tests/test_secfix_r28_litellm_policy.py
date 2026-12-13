@@ -219,6 +219,8 @@ def test_a_long_coding_context_fits_its_size_budget(make):
             {"role": "user", "content": "Go on."},
         ]
     )
-    start = time.perf_counter()
+    # CPU time of this thread, not wall time: other processes on a loaded runner must not
+    # decide it (the check runs in this thread here).
+    start = time.thread_time()
     checker.check_request(data, "acompletion", WHO)
-    assert time.perf_counter() - start < checker.timeout(len(code))
+    assert time.thread_time() - start < checker.timeout(len(code))

@@ -484,8 +484,7 @@ class AuditLogger:
                 "actor": self._clean_key(self.actor),
                 "event": self._clean_key(event),
                 "data": _unique_keys(
-                    (self._clean_data_key(k), self._clean_item(k, v, keep=k in self._keep_fields))
-                    for k, v in data.items()
+                    (self._clean_data_key(k), self._clean_field(k, v)) for k, v in data.items()
                 ),
                 "prev_hash": head.prev_hash,
             }
@@ -494,6 +493,12 @@ class AuditLogger:
             head.seq += 1
             head.prev_hash = record["hash"]
             return record
+
+    def _clean_field(self, key: str, value: Any) -> Any:
+        try:
+            return self._clean_item(key, value, keep=key in self._keep_fields)
+        except RecursionError:  # nesting too deep to walk: never logged raw, never lost silently
+            return "[REDACTED:too_deep]"
 
     def bind(
         self,
@@ -734,7 +739,7 @@ class AuditLogger:
     def _clean_str(self, text: str, keep: bool = False) -> Any:
         if self._redact:
             # Data only: the actor (often an address) goes through _clean_key and stays.
-            text = self._redact_escaped(text)
+            text = self._redact_escaped(_relabel_json(text))
         if not self._log_content and not keep and len(text) > self._preview_chars:
             return {"sha256": _sha256(text), "length": len(text)}
         if len(text) > self._max_field_chars:
@@ -750,6 +755,89 @@ class AuditLogger:
 # and JSON's \/ \b \f (PHP's json_encode writes every slash as \/).
 # JSON allows uppercase hex, and .NET writes it (a plus sign as backslash-u002B).
 _REPR_ESCAPE = re.compile(r"\\(?:[\\\"'ntr/bf]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
+# Where a JSON value _relabel_json tries to decode may start: a string, or an object or array
+# whose next character could follow (so prose and code brackets are rarely tried).
+_JSON_OPEN = re.compile(r'"|\{(?=\s*["}])|\[(?=\s*[-0-9"\[{\]tfn])')
+# Every name _credential_key or _ssn_key takes holds one of these (a test checks); a \u escape
+# may spell one. Text with none has no label to lose, so it is not decoded at all.
+_LABEL_HINT = re.compile(
+    r"(?i:pass|pw|token|secret|key|cred|private|auth|cookie|sig|ssn|tin|tax|social)|\\u"
+)
+
+
+def _parse_int(digits: str) -> int | str:
+    # Past Python's 4300-digit limit int() raises, which would leave the whole text undecoded.
+    return int(digits) if len(digits) < 4000 else digits
+
+
+_JSON = json.JSONDecoder(parse_int=_parse_int)
+
+
+def _relabel_json(text: str) -> str:
+    """``text`` with each JSON object, array or string in it (the whole text, JSON Lines, or
+    JSON after a prefix) re-serialized with every value under a credential or SSN label
+    redacted, as AuditLogger._clean redacts the dict or [name, value] form. As text the label is
+    lost: no rule reads taxpayerId, auth or ["Authorization", x] as naming the value after it.
+    A value with no such label stays as written; the text rules then run on the result."""
+    if len(text) > DEFAULT_MAX_SCAN_CHARS or not _LABEL_HINT.search(text):
+        return text  # past the scan limit the text rules withhold it whole; no label to lose
+    out: list[str] = []
+    cursor = pos = 0
+    # What failed decodes may cost, so the scan stays near linear: the chars each read, and the
+    # prefix each error counts lines in (JSONDecodeError does, up to where it failed).
+    budget = 4 * len(text) + 1024
+    prefix = 1000 * len(text) + 1_000_000
+    try:
+        while (m := _JSON_OPEN.search(text, pos)) is not None:
+            pos = m.start()
+            try:
+                value, end = _JSON.raw_decode(text, pos)
+            except ValueError as e:
+                at = getattr(e, "pos", len(text))
+                budget -= at - pos + 1
+                prefix -= at
+                if budget < 0 or prefix < 0:
+                    break  # crafted to make decoding quadratic: stop decoding here
+                pos += 1
+                continue
+            new = _relabel(value)
+            if new != value:
+                out += [text[cursor:pos], json.dumps(new, ensure_ascii=False)]
+                cursor = end
+            pos = end
+        else:
+            pos = len(text)
+    except RecursionError:
+        pass  # too deep to read its labels: stop decoding at this value
+    # The text before ``pos`` was read; the rest is withheld only if it could hold a label the
+    # text rules cannot see (an attacker's prefix cannot blank the record of what came before).
+    tail = text[pos:]
+    if _LABEL_HINT.search(tail):
+        tail = "[REDACTED:json]"
+    if not out and tail == text[pos:]:
+        return text
+    return "".join([*out, text[cursor:pos], tail])
+
+
+def _relabel(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {k: _labelled(str(k), v) for k, v in node.items()}
+    if isinstance(node, list):
+        if len(node) == 2 and isinstance(node[0], str):  # a [name, value] pair
+            return [_relabel(node[0]), _labelled(node[0], node[1])]
+        return [_relabel(v) for v in node]
+    if isinstance(node, str):
+        return _relabel_json(node)  # JSON inside a JSON string
+    return node
+
+
+def _labelled(name: str, value: Any) -> Any:
+    if value is not None:
+        if (kind := _credential_key(name[-200:])) is not None:
+            return f"[REDACTED:{kind}]"
+        if _ssn_key(name[-200:]):
+            return _ssn_relabel(_relabel(value))
+    return _relabel(value)
 
 
 def _decode_map(text: str) -> list[int]:
@@ -857,6 +945,8 @@ def _ssn_relabel(value: Any) -> Any:
         return [_ssn_relabel(v) for v in value]
     if isinstance(value, str | int | float) and not isinstance(value, bool):
         text = value if isinstance(value, str) else json.dumps(value)
+        if sum(map(str.isdigit, text)) < 9:  # an SSN has nine digits: skip the scan
+            return value
         labelled = redact_text(f"ssn: {text}", raw=True)[0]
         if labelled.startswith("ssn: ") and labelled != f"ssn: {text}":
             return labelled[5:]

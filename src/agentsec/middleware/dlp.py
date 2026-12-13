@@ -39,6 +39,7 @@ from agentsec.middleware.redact import (
     find_sensitive,
     fold,
 )
+from agentsec.middleware.redact import _REFERENCE as _TEXT_REFERENCE
 
 SURFACES = ("output", "tool_args", "tool_results", "upstream")
 CATEGORIES = ("credentials", "nhi", "pii")
@@ -103,8 +104,9 @@ REDOS_TIMEOUT_S = 10.0  # the whole check, then the child is killed
 _KIND_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _RESERVED_KINDS = frozenset({"scan_limit", "unscanned"})
 
-# $TOKEN, ${TOKEN}, %TOKEN%, {{ secrets.X }}: a reference to a secret, not the secret.
-_REFERENCE = re.compile(r"\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%|\{\{[^{}]{1,200}\}\}")
+# $TOKEN, ${TOKEN}, %TOKEN%, {{ secrets.X }}: a reference to a secret, not the secret. Upper
+# case only, as text redaction reads one: $uperS3cretPw and %Pa55word% are passwords.
+_REFERENCE = re.compile(_TEXT_REFERENCE.pattern + r"|%[A-Z_][A-Z0-9_]*+%|\{\{[^{}]{1,200}\}\}")
 
 # Published example values that are never real credentials or people. Matches are still
 # recorded (allowed_by="builtin"), so a real value next to an example one is still caught.
@@ -638,6 +640,15 @@ def _strings(
             key = str(k)
             yield f"{path}.<key>", key
             yield from _keyed(key, v, f"{path}.{_safe_key(key, extra)}", extra, depth + 1)
+        # {"name": "Authorization", "value": ...}: HAR and Postman headers, k8s and ECS env
+        # entries, SSM parameters. The value is read under its name too, as a pair's is.
+        label = next(
+            (value[n] for n in ("name", "Name", "key", "Key") if isinstance(value.get(n), str)), ""
+        )
+        if _credential_key(label[-200:]) or _ssn_key(label[-200:]):
+            for n in ("value", "Value"):
+                if n in value:
+                    yield from _keyed(label, value[n], f"{path}.{n}", extra, depth + 1)
     elif isinstance(value, list | tuple):
         # A list of (name, value) pairs, as in httpx/aiohttp header lists. Only a list of
         # pairs: a bare ["password", "email"] is two column names, not an assignment.

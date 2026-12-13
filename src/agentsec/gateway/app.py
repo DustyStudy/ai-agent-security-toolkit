@@ -9,6 +9,7 @@ and only then sent to the client as SSE chunks.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -76,12 +77,13 @@ from agentsec.gateway.tokens import (
     TokenStore,
     looks_like_token,
 )
-from agentsec.integrations.litellm_policy import audit_parts
+from agentsec.integrations.litellm_policy import _MAX_LISTED, _join_signals, _live, audit_parts
 from agentsec.integrations.mcp import scan_tool_definitions
+from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
 from agentsec.middleware.cef import CefSink
 from agentsec.middleware.dlp import MAX_MATCH_RECORDS, DlpMatch
-from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.injection import InjectionScanner, spotlight
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.siem import BackgroundSink
 from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard, argument_text
@@ -108,8 +110,9 @@ _ROLES = {"system", "developer", "user", "assistant", "tool"}
 _FINISH = {"stop", "length", "tool_calls", "content_filter"}
 WITHHELD_NOTICE = "A tool call was withheld by policy."
 MAX_CONCURRENT_AUTH = 8  # token verifications in flight, across all clients
-# Each extra content part in a message costs two ~2,000-char boundary scans (audit and
-# outbound) however short it is; this many keeps that under a full-size body's own scan cost.
+# Each extra content part in a message (or message after one of the same role) costs
+# ~2,000-char boundary scans (audit, outbound, injection join) however short it is; this many
+# keeps that under a full-size body's own scan cost.
 MAX_EXTRA_PARTS = 1024
 # Model calls in flight, across all users (limits.concurrent_requests is per user). Each holds a
 # thread for up to twice upstream_timeout_s, so they get their own pool and a 503 when it is full.
@@ -711,6 +714,33 @@ def _replace_texts(content: Any, new: list[str]) -> Any:
         {**p, "text": next(it)} if isinstance(p, dict) and isinstance(p.get("text"), str) else p
         for p in content
     ]
+
+
+def _turn(role: str) -> str:
+    """The turn a message's text is read in: templates that take no developer turn render it
+    as a system one, run together with the system messages next to it."""
+    return "system" if role == "developer" else role
+
+
+def _field_strings(value: Any) -> list[str]:
+    """What a chat template renders of a non-content field: every string and mapping key in
+    it, and the strings in a JSON-encoded string (tool call ``arguments``, whose escapes a model
+    reads through)."""
+    out: list[str] = []
+    stack = [value]
+    while stack:  # iterative: a deeply nested body must not hit the recursion limit
+        v = stack.pop()
+        if isinstance(v, dict):
+            out += [k for k in v if isinstance(k, str)]
+            stack += v.values()
+        elif isinstance(v, list):
+            stack += v
+        elif isinstance(v, str):
+            out.append(v)
+            if v[:1] in ("{", "[", '"'):
+                with contextlib.suppress(ValueError, RecursionError):
+                    stack.append(json.loads(v))
+    return out
 
 
 def _scannable(tool: dict[str, Any]) -> dict[str, Any]:
@@ -2329,7 +2359,8 @@ class Gateway:
         messages = data.get("messages")
         if not isinstance(messages, list) or not messages:
             raise HttpError(400, "messages must be a non-empty list", "bad_request")
-        clean, extra = [], 0
+        clean: list[dict[str, Any]] = []
+        extra = 0
         for m in messages:
             if not isinstance(m, dict) or m.get("role") not in _ROLES:
                 raise HttpError(400, "each message needs a valid role", "bad_request")
@@ -2339,6 +2370,8 @@ class Gateway:
             if isinstance(m.get("content"), list):
                 m["content"] = [_content_part(p) for p in m["content"]]
                 extra += max(len(m["content"]) - 1, 0)
+            # A message after one of its role is read joined with it, as one more part is.
+            extra += bool(clean) and _turn(clean[-1]["role"]) == _turn(m["role"])
             clean.append(m)
         if extra > MAX_EXTRA_PARTS:
             raise HttpError(400, "too many message content parts", "bad_request")
@@ -2418,10 +2451,39 @@ class Gateway:
     def _screen_messages(
         self, req: dict[str, Any], mw: AgentMiddleware, session: Session
     ) -> list[str]:
-        # shortcut: the whole history is rescanned (and audited) on every turn; add a scan cache
-        # keyed by message hash when long conversations make this measurable.
+        """Injection screen of every string the model reads: content parts, each run of a
+        role's text the model reads as one (a message's parts, consecutive same-role messages)
+        also joined, and the other fields a chat template renders (``name``, history
+        ``tool_calls``, ``response_format``). Audited as one ``prompt`` (and one
+        ``untrusted_input``) record per request, not per string: a request of many short
+        messages wrote many times its size to the log."""
+        # shortcut: the whole history is rescanned on every turn; add a scan cache keyed by
+        # message hash when long conversations make this measurable.
+        scanner = mw.scanner or InjectionScanner()
         reasons: list[str] = []
+        flagged: list[dict[str, Any]] = []
+        records: dict[str, list[str]] = {_ev.PROMPT: [], _ev.UNTRUSTED_INPUT: []}
+        runs: list[tuple[str, list[str]]] = []
+
+        def check(where: str, text: str) -> bool:
+            scan = scanner.scan(text)
+            if scan.signals or scan.truncated:
+                flagged.append(
+                    {"source": where, "score": round(scan.score, 2), "signals": scan.signals}
+                )
+            if not mw.block_on_injection:
+                return scan.truncated
+            if scan.flagged:
+                reasons.append(f"{where}: injection signals: {', '.join(scan.signals)}")
+            if scan.truncated:
+                # Only a prefix was screened: padding would hide a payload past it.
+                reasons.append(f"{where}: too large to scan")
+            return scan.truncated
+
+        cut: set[int] = set()  # runs with a part only a prefix of was screened
+        role = None
         for i, m in enumerate(req["messages"]):
+            where = f"{m['role']}[{i}]"
             untrusted = m["role"] == "tool"
             if untrusted:
                 # Taint whatever the content: an image or an empty list is still a tool result.
@@ -2432,25 +2494,55 @@ class Gateway:
                 if ref is not None and not (isinstance(url, str) and url.startswith("data:")):
                     # The model server would fetch it from its own network position (SSRF).
                     # shortcut: inline data: images only; add a host allowlist if remote ones are needed.
-                    reasons.append(f"{m['role']}[{i}]: remote image URL")
+                    reasons.append(f"{where}: remote image URL")
+            for text in _field_strings(
+                {k: v for k, v in m.items() if k not in ("role", "content")}
+            ):
+                check(f"{where}.fields", text)
             texts = _texts(m.get("content"))
+            if _turn(m["role"]) != role:
+                runs.append((where, []))
+                role = _turn(m["role"])
+            runs[-1][1].extend(texts)
             if not texts:
                 continue
-            out = []
-            # Model servers join the parts with no separator; each is logged on its own.
+            if any([check(where, text) for text in texts]):
+                cut.add(len(runs) - 1)
+            # Model servers join the parts with no separator: logged with what the join shows cut.
             logged = audit_parts(texts, getattr(mw.audit, "detectors", ()))
-            for text, audit_text in zip(texts, logged, strict=True):
-                screen = mw.screen_input(
-                    text,
-                    source=f"{m['role']}[{i}]",
-                    untrusted=untrusted,
-                    session=session,
-                    audit_text=audit_text,
+            records[_ev.UNTRUSTED_INPUT if untrusted else _ev.PROMPT] += [t for t in logged if t]
+            if untrusted and mw.spotlight_untrusted:
+                texts = [spotlight(t, source=f"tool[{i}]") for t in texts]
+            m["content"] = _replace_texts(m["content"], texts)
+        if "response_format" in req:
+            for text in _field_strings(req["response_format"]):
+                check("response_format", text)
+        for k, (where, group) in enumerate(runs):
+            # An instruction split across parts or messages the model reads as one text.
+            joined_scan = None if k in cut else _join_signals(scanner, group, _live, budget=False)
+            if joined_scan is not None:
+                at = f"{where}(joined)"
+                flagged.append(
+                    {
+                        "source": at,
+                        "score": round(joined_scan.score, 2),
+                        "signals": joined_scan.signals,
+                    }
                 )
-                out.append(screen.text)
-                if screen.blocked:  # truncated input blocks too ("too large to scan")
-                    reasons += [f"{m['role']}[{i}]: {r}" for r in screen.reasons]
-            m["content"] = _replace_texts(m["content"], out)
+                if mw.block_on_injection:
+                    reasons.append(f"{at}: injection signals: {', '.join(joined_scan.signals)}")
+        for event, texts in records.items():
+            if texts and mw.audit is not None:
+                mw.audit.log(event, source="request", strings=len(texts), text="\n".join(texts))
+        if flagged and mw.audit is not None:
+            mw.audit.log(
+                _ev.INJECTION_SIGNAL,
+                flagged=len(flagged),
+                sources=flagged[:_MAX_LISTED],
+                blocked=bool(reasons),
+            )
+        if len(reasons) > _MAX_LISTED:
+            reasons = [*reasons[:_MAX_LISTED], f"(+{len(reasons) - _MAX_LISTED} more)"]
         return reasons
 
     def _screen_outbound(

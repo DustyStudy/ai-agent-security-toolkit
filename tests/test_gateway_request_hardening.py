@@ -74,7 +74,8 @@ def test_content_parts_beyond_the_cap_are_refused_across_messages(tmp_path):
     app, _ = gateway(tmp_path, upstream)
     part = {"type": "text", "text": "a"}
     half = gw.MAX_EXTRA_PARTS // 2
-    msgs = [{"role": "user", "content": [part] * (half + 1)} for _ in range(2)]
+    # Two user messages: the second, read joined with the first, counts as one more part.
+    msgs = [{"role": "user", "content": [part] * n} for n in (half, half + 1)]
     assert call(app, body={"model": "local", "messages": msgs})[0] == 200
     msgs[1]["content"].append(part)
     status, out = call(app, body={"model": "local", "messages": msgs})

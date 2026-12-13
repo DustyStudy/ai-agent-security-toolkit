@@ -192,12 +192,13 @@ def handle(
         logger = AuditLogger(FileSink(audit), actor="claude-code") if audit else None
         guard = ToolGuard(policy, audit=logger, resolver=resolver)
         session = load_session(path, session_id)
-        guard._audit("tool_request", session, tool=name, arguments=guard.logged_arguments(call))
         if event_name == "PreToolUse":
-            decision = guard._evaluate(call, session)
+            # As ToolGuard does: audit the request, evaluate, and record each DLP finding.
+            decision = guard._first_check(call, session, None)
             if decision.verdict == Verdict.ALLOW:
                 decision = guard._dns_checked(call, decision)  # replays the answers above
         else:
+            guard._audit("tool_request", session, tool=name, arguments=guard.logged_arguments(call))
             reason = f"hook event {event_name!r} is not PreToolUse"
             decision = Decision(Verdict.DENY, name, (reason,))
         guard._audit(

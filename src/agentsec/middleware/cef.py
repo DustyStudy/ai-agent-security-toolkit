@@ -90,8 +90,80 @@ _EVENTS: dict[str, str] = {
 }
 
 
+# Severity of every other event the toolkit emits, by name with any ``gateway_`` or ``litellm_``
+# prefix removed (both front ends name the same finding alike). Routine activity is 1.
+_SEVERITY: dict[str, int] = {
+    # findings and refusals
+    "tool_definition_flagged": 8,
+    "output_violation_after_delivery": 8,
+    "input_blocked": 7,
+    "outbound_blocked": 7,
+    "output_blocked": 7,
+    "stream_blocked": 7,
+    "final_body_blocked": 7,
+    "egress_blocked": 7,
+    "tool_calls_withheld": 6,
+    "tool_call_output_violation": 6,
+    "output_withheld": 6,
+    "error_withheld": 6,
+    "bundle_rejected": 6,
+    "tools_removed": 5,
+    "outbound_redacted": 5,
+    "output_changed": 5,
+    "tool_call_malformed": 5,
+    "auth_failed": 5,
+    "account_refused": 5,
+    "input_unscanned": 5,
+    "final_body_unchecked": 5,
+    "unguarded": 5,
+    "opt_out_ignored": 5,
+    "count_withheld": 5,
+    "response_headers_failed": 5,
+    "blocklist_reload_failed": 5,
+    "blocklist_stale": 5,
+    "injection_signal": 4,
+    "upstream_error": 4,
+    "mcp_upstream_error": 4,
+    "budget_exceeded": 4,
+    "dlp_allow_expired": 4,
+    # administration
+    "dlp_allow_expiring": 3,
+    "mfa_required": 3,
+    "sessions_revoked": 3,
+    "token_issued": 3,
+    "token_revoked": 3,
+    "user_provisioned": 3,
+    "user_deprovisioned": 3,
+    "bundle_loaded": 3,
+    "blocklist_loaded": 3,
+    # routine
+    "prompt": 1,
+    "untrusted_input": 1,
+    "model_output": 1,
+    "tool_request": 1,
+    "tool_result": 1,
+    "mcp_call_options": 1,
+    "request": 1,
+    "response": 1,
+    "start": 1,
+    "call_end": 1,
+    "client_disconnected": 1,
+    "models_listed": 1,
+    "tokens_listed": 1,
+    "mcp_request": 1,
+    "mcp_list": 1,
+}
+
+
 def severity(event: str, data: dict[str, Any]) -> int:
     """CEF severity 0-10: denials and injection findings rank above routine activity."""
+    name = event.removeprefix("gateway_").removeprefix("litellm_")
+    if name == "rejected":  # refused at the door: auth failures rank above rate limits
+        return 5 if data.get("status") in (401, 403) else 3
+    if name == "mcp_call" or event == "policy_hook":
+        return 3 if data.get("allowed") is True else 6
+    if name == "mcp_result":
+        return 6 if data.get("withheld") else 1
     if event == "tool_decision":
         return {"deny": 6, "needs_approval": 5}.get(str(data.get("verdict")), 3)
     if event == "approval":
@@ -102,11 +174,11 @@ def severity(event: str, data: dict[str, Any]) -> int:
         return 6
     if event == "dlp_match":
         return {"block": 7, "redact": 5}.get(str(data.get("action")), 3)
-    if event in ("validation", "error"):
+    if name in ("validation", "error"):
         return 5
     if data.get("blocked") is True:
         return 7
-    return 1
+    return _SEVERITY.get(name, 1)
 
 
 def _epoch_ms(timestamp: Any) -> int | None:

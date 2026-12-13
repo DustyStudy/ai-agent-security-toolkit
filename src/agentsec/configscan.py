@@ -146,6 +146,17 @@ _AGENTSEC_HOOK = re.compile(r"agentsec\S*\s+hook\b")
 _AFTER_HOOK = re.compile(r"[;&|\n]|\bexit\b")
 # Claude Code runs a hook group on every tool when its matcher is omitted, "" or "*".
 _MATCH_ALL = ("", "*", ".*")
+# Claude Code and Gemini CLI load the file named by an `@path` import in these files, and in
+# every file imported, into the agent's context. Gemini's context.fileName adds names.
+_IMPORTING_NAMES = frozenset({"claude.md", "claude.local.md", "gemini.md"})
+# Claude Code ends an import path at JavaScript whitespace unless it is escaped ("\ "); Gemini
+# CLI only at a space, tab or newline. Both need whitespace or the start of the text before "@".
+_JS_SPACE = r"\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_CLAUDE_IMPORT = re.compile(rf"(?<![^{_JS_SPACE}])@((?:[^{_JS_SPACE}\\]|\\ )+)")
+_GEMINI_IMPORT = re.compile(r"(?<![^ \t\n\r])@([^ \t\n\r]+)")
+# A file with more distinct `@` references than this is reported, not followed: each one is a
+# filesystem lookup.
+MAX_IMPORTS = 1000
 
 
 @dataclass(frozen=True)
@@ -404,9 +415,8 @@ def _scan_text(
         scan.findings.append(ConfigFinding(item, "secret", f"plaintext {', '.join(kinds)}"))
 
 
-def _scan_file(
-    scan: ConfigScan, path: Path, rel: str, kind: str, scanner: InjectionScanner
-) -> None:
+def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: InjectionScanner) -> Any:
+    """Scan one file. Returns its decoded text, or for a config file its parsed data, or None."""
     try:
         # Opened once and checked on the descriptor, so the file cannot be swapped between the
         # check and the read. O_NONBLOCK: opening a FIFO would otherwise wait for a writer.
@@ -415,14 +425,14 @@ def _scan_file(
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 # A device or FIFO has no size: a link to /dev/zero would be read forever.
                 scan.findings.append(ConfigFinding(rel, "unparsed", "not a regular file"))
-                return
+                return None
             raw = handle.read(MAX_FILE_BYTES + 1)
     except OSError as exc:
         scan.findings.append(ConfigFinding(rel, "unparsed", f"cannot read: {type(exc).__name__}"))
-        return
+        return None
     if len(raw) > MAX_FILE_BYTES:
         scan.findings.append(ConfigFinding(rel, "oversized", f"over {MAX_FILE_BYTES} bytes"))
-        return
+        return None
     # Files are fingerprinted as bytes: two invalid UTF-8 sequences decode to the same
     # replacement. A script is pinned on its exact bytes, because to sh and the shebang loader
     # a CR is part of the last word on a line. Only text a model reads has its newlines
@@ -443,16 +453,16 @@ def _scan_file(
             # A hook script or a command file is text the agent reads or runs. What does not
             # decode (an image) is pinned only.
             _scan_text(scan, rel, decoded, scanner)
-        return
+        return decoded
     if kind == "instructions":
         if decoded is None:
             # Decoded with replacement, a UTF-16 file is noise to the scanners and still
             # instructions to an agent that detects the encoding.
             scan.findings.append(ConfigFinding(rel, "unparsed", "not valid: not UTF-8 text"))
-            return
+            return None
         scan._add(ConfigItem(rel, kind, whole, show(decoded.strip().partition("\n")[0])))
         _scan_text(scan, rel, decoded, scanner)
-        return
+        return decoded
     text = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
     # The raw text is checked for size and for secrets the parsed entries do not hold, such as
     # one in a TOML comment.
@@ -480,11 +490,13 @@ def _scan_file(
             # The entry is scanned decoded and with its names: "ghp_..." is a token only
             # after decoding, and a server can be named "ignore all previous instructions".
             _scan_text(scan, item_id, encoded + "\n" + "\n".join(_strings(keyed)), scanner)
+        return data
     except (ValueError, RecursionError, yaml.YAMLError) as exc:
         # Fails closed: a file the scanner cannot read is one nobody reviewed. That includes
         # JSON with comments, duplicate keys, invalid UTF-8, nesting too deep to walk, and YAML
         # with an alias, a custom tag or a top level that is not a mapping.
         scan.findings.append(ConfigFinding(rel, "unparsed", f"not valid: {type(exc).__name__}"))
+        return None
 
 
 def _reads_through(context: tuple[str, ...], parts: tuple[str, ...]) -> bool:
@@ -498,6 +510,104 @@ def _item_path(path: Path, root: Path) -> str:
     # "#" starts the entry key in an id, so it is escaped in a path: a file named
     # "settings.json#hooks.X" would otherwise take over the id, and the pin, of that entry.
     return path.relative_to(root).as_posix().replace("%", "%25").replace("#", "%23")
+
+
+def _imports(text: str) -> set[str]:
+    """Every path Claude Code or Gemini CLI could import from ``text`` with ``@path``.
+
+    Read wide on purpose, since a file wrongly taken for an import is only pinned: code spans and
+    blocks are not skipped (the two agents skip them by different Markdown rules), and each path
+    is also tried without a ``#fragment`` and without trailing punctuation. ``@~/x`` joins to a
+    ``~`` folder that is not there, so a file in the user's home is not followed.
+    """
+    found = {m[1].replace("\\ ", " ") for m in _CLAUDE_IMPORT.finditer(text)}
+    found |= {m[1] for m in _GEMINI_IMPORT.finditer(text)}
+    out: set[str] = set()
+    for path in found:
+        for p in (path, path.partition("#")[0]):
+            out |= {p, p.rstrip(".,;:!?)]}>'\"`*_")}
+    return {p for p in out if 0 < len(p) <= 4096}
+
+
+def _settings_refs(parts: tuple[str, ...], path: Path, data: Any) -> tuple[list[Path], set[str]]:
+    """What a settings file makes an agent read as instructions: files that Copilot's
+    ``*.instructions`` lists in ``.vscode/settings.json`` name, relative to the workspace, and the
+    context file names Gemini CLI's ``context.fileName`` (or ``contextFileName``) adds."""
+    if parts[-1].casefold() != "settings.json" or len(parts) < 2 or not isinstance(data, Mapping):
+        return [], set()
+    folder = parts[-2].casefold()
+    if folder == ".vscode":
+        files = [
+            path.parent.parent / member["file"]
+            for key, value in data.items()
+            if str(key).casefold().endswith("instructions") and isinstance(value, list)
+            for member in value
+            if isinstance(member, Mapping) and isinstance(member.get("file"), str)
+        ]
+        return files, set()
+    if folder == ".gemini":
+        context = data.get("context")
+        names: list[Any] = []
+        for value in (
+            context.get("fileName") if isinstance(context, Mapping) else None,
+            data.get("contextFileName"),
+        ):
+            names += value if isinstance(value, list) else [value]
+        return [], {
+            n.strip().replace("\\", "/").rpartition("/")[2].casefold()
+            for n in names
+            if isinstance(n, str)
+        }
+    return [], set()
+
+
+def _follow(
+    scan: ConfigScan,
+    root: Path,
+    queue: list[tuple[Path, str]],
+    scanned: set[str],
+    scanner: InjectionScanner,
+) -> None:
+    """Scan, as instructions under its own path, each file an agent loads because another file
+    names it: an ``@path`` import, followed through every file it reaches, or a file in settings.
+
+    ``queue`` holds (file, id of the item that names it); ``scanned`` the ids already scanned.
+    A missing file is skipped: the agent loads nothing, and if it appears the next scan lists it
+    as new. One outside ``root`` cannot be pinned, so it is reported.
+    """
+    top = os.path.abspath(root)
+    done: set[str] = set()
+    while queue:
+        path, origin = queue.pop()
+        full = os.path.abspath(path)  # lexical, as the agents resolve it
+        key = os.path.normcase(full)
+        if key in done:
+            continue
+        done.add(key)
+        if not os.path.isfile(full):
+            continue
+        try:
+            inside = os.path.commonpath([os.path.normcase(top), key]) == os.path.normcase(top)
+        except ValueError:  # another drive
+            inside = False
+        if not inside:
+            detail = f"loads {show(full)}, outside the scanned root: not pinned or scanned"
+            scan.findings.append(ConfigFinding(origin, "unparsed", detail))
+            continue
+        rel = _item_path(Path(full), Path(top))
+        # A file already scanned is read again only for its imports.
+        text = _scan_file(
+            ConfigScan() if rel in scanned else scan, Path(full), rel, "instructions", scanner
+        )
+        scanned.add(rel)
+        if not isinstance(text, str):
+            continue
+        refs = _imports(text)
+        if len(refs) > MAX_IMPORTS:
+            detail = f"over {MAX_IMPORTS} @ references: imports not followed"
+            scan.findings.append(ConfigFinding(rel, "unparsed", detail))
+            continue
+        queue += [(Path(full).parent / ref, rel) for ref in sorted(refs)]
 
 
 def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> ConfigScan:
@@ -515,9 +625,15 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
         raise FileNotFoundError(f"no such file or directory: {root}")
     scan = ConfigScan()
     if root.is_file():
-        kind = _classify((*_context(root.parent), root.name))
+        parts = (*_context(root.parent), root.name)
+        kind = _classify(parts)
         if kind:
-            _scan_file(scan, root, _item_path(root, root.parent), kind, scanner)
+            rel = _item_path(root, root.parent)
+            refs, _ = _settings_refs(parts, root, _scan_file(scan, root, rel, kind, scanner))
+            queue = [(f, rel) for f in refs]
+            if root.name.casefold() in _IMPORTING_NAMES:
+                queue.append((root, rel))
+            _follow(scan, root.parent, queue, {rel}, scanner)
         return scan
 
     def unreadable(exc: OSError) -> None:
@@ -526,6 +642,10 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
 
     context = _context(root)
     followed: set[tuple[str, str]] = set()
+    files: list[Path] = []  # every file listed, for the context file names settings add
+    loads: list[tuple[Path, str]] = []
+    importing = set(_IMPORTING_NAMES)
+    scanned: set[str] = set()
     pending = [root]
     while pending:
         for directory, subdirs, names in os.walk(pending.pop(), onerror=unreadable):
@@ -568,8 +688,20 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
                     scan._add(ConfigItem(rel, "symlink", _sha256(target.encode()), show(target)))
                     if not kind and _reads_through(context, parts):
                         scan.findings.append(ConfigFinding(rel, "unparsed", "link target missing"))
+                files.append(path)
                 if kind:
-                    _scan_file(scan, path, rel, kind, scanner)
+                    got = _scan_file(scan, path, rel, kind, scanner)
+                    scanned.add(rel)
+                    refs, context_names = _settings_refs((*context, *parts), path, got)
+                    loads += [(f, rel) for f in refs]
+                    importing |= context_names
+                    if kind == "instructions" and ".claude" in {
+                        p.casefold() for p in (*context, *parts)
+                    }:
+                        # Claude Code may read imports in its rules and agent files too.
+                        loads.append((path, rel))
+    queue = [(p, _item_path(p, root)) for p in files if p.name.casefold() in importing]
+    _follow(scan, root, queue + loads, scanned, scanner)
     return scan
 
 

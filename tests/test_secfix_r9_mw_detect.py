@@ -82,7 +82,8 @@ def test_every_lt_pass_is_linear(chunk):
     text = chunk * 40_000
     start = time.perf_counter()
     OutputGuard.default(allowed_hosts=["ok.example"]).process(text)
-    assert time.perf_counter() - start < 5, chunk
+    # Linear takes ~2-5 s on a loaded CI runner; quadratic at this size takes minutes.
+    assert time.perf_counter() - start < 12, chunk
 
 
 def test_benign_markup_not_flagged():

@@ -292,7 +292,7 @@ class AgentsecGuardrail(CustomGuardrail):
             for key in ("litellm_metadata", "metadata"):
                 bucket = request_data.get(key)
                 if isinstance(bucket, dict) and isinstance(mark := bucket.get(TAINT_KEY), _Mark):
-                    bucket[TAINT_KEY] = _Mark((*mark, "retrieved:vector_store"))
+                    bucket[TAINT_KEY] = _Mark((*mark, "retrieved:vector_store"), mark.offered)
                     return
             raise RuntimeError("retrieved context for a request with no agentsec mark")
 

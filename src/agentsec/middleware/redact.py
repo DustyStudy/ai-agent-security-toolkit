@@ -576,6 +576,10 @@ _SPLIT_VALUE = (
 _QUOTED = r"\"(?:[^\"\\\n]|\\.){0,4096}\"|'(?:[^'\\\n]|\\.){0,4096}'|`[^`\n]{0,4096}`"
 
 
+def _not_scheme_reference(group: int) -> Callable[[re.Match[str]], bool]:
+    return lambda m: not _SCHEME_REFERENCE.fullmatch(m.group(group))
+
+
 def _brackets(inner: str) -> str:
     return r"\((?:" + inner + r"){0,256}\)|\[(?:" + inner + r"){0,256}\]"
 
@@ -751,7 +755,7 @@ _RULES: tuple[_Rule, ...] = (
             "secret",
             pattern,
             # A reference, or one after a scheme ("Bearer $TOKEN").
-            check=lambda m, g=group: not _SCHEME_REFERENCE.fullmatch(m.group(g)),
+            check=_not_scheme_reference(group),
             group=group,
         )
         for kind, name in (

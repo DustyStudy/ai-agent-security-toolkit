@@ -2359,7 +2359,8 @@ class Gateway:
         messages = data.get("messages")
         if not isinstance(messages, list) or not messages:
             raise HttpError(400, "messages must be a non-empty list", "bad_request")
-        clean, extra = [], 0
+        clean: list[dict[str, Any]] = []
+        extra = 0
         for m in messages:
             if not isinstance(m, dict) or m.get("role") not in _ROLES:
                 raise HttpError(400, "each message needs a valid role", "bad_request")

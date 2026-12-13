@@ -629,8 +629,8 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
         kind = _classify(parts)
         if kind:
             rel = _item_path(root, root.parent)
-            files, _ = _settings_refs(parts, root, _scan_file(scan, root, rel, kind, scanner))
-            queue = [(f, rel) for f in files]
+            refs, _ = _settings_refs(parts, root, _scan_file(scan, root, rel, kind, scanner))
+            queue = [(f, rel) for f in refs]
             if root.name.casefold() in _IMPORTING_NAMES:
                 queue.append((root, rel))
             _follow(scan, root.parent, queue, {rel}, scanner)

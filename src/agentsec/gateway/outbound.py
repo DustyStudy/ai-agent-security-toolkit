@@ -143,19 +143,19 @@ def screen(
         out = {}
         for k, v in value.items():
             label = k
-            found = policy.scan(k, "upstream").matches if isinstance(k, str) else []
-            if found:
+            key_found = policy.scan(k, "upstream").matches if isinstance(k, str) else []
+            if key_found:
                 # A key cannot be redacted without changing what the request means (and two
                 # redacted keys could collide), so redact becomes block. Paths are audited:
                 # neither names the key itself (as dlp.scan_args does).
-                label = f"[REDACTED:{found[0].kind}]"
+                label = f"[REDACTED:{key_found[0].kind}]"
                 hits += [
                     dataclasses.replace(
                         m,
                         location=f"{path}.<key>",
                         action="block" if m.action == "redact" else m.action,
                     )
-                    for m in found
+                    for m in key_found
                 ]
             if isinstance(k, str):
                 # A key is not redacted, so its raw matches (as blocks) must not count twice.
@@ -165,7 +165,7 @@ def screen(
                         "block" if m.action == "redact" else m.action,
                         k[m.offset : m.offset + m.length],
                     )
-                    for m in found
+                    for m in key_found
                 }
                 hits += escaped(k, f"{path}.<key>", policy, acted)
             out[k] = screen(v, f"{path}.{label}", policy, hits, seen)

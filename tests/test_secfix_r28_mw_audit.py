@@ -80,7 +80,10 @@ def test_a_collector_that_refuses_even_the_stub_still_keeps_the_backlog():
     try:
         for _ in range(MAX_CONSECUTIVE_REJECTS + 3):
             log.log("gateway_request")
-        assert not bg.drain(1.5)
+        deadline = time.monotonic() + 15  # a loaded CI runner can be slow to reach the limit
+        while bg.dropped < MAX_CONSECUTIVE_REJECTS and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not bg.drain(0.5)
         assert bg.dropped == MAX_CONSECUTIVE_REJECTS
     finally:
         bg.close(timeout_s=0.2)

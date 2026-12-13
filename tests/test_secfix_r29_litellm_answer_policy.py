@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import copy
 import json
-import time
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +20,7 @@ from agentsec.integrations.litellm_policy import (
 )
 from tests.conftest import fake_aws_key, fake_github_token
 from tests.test_litellm_policy import WHO, _answer, _chat, _request, _tool
+from tests.timing import cpu_budget
 
 DLP = (Path(__file__).resolve().parents[1] / "examples" / "litellm" / "dlp.yaml").read_text(
     encoding="utf-8"
@@ -214,9 +214,8 @@ def test_plain_secret_beside_an_escape_is_still_redacted_not_withheld(setup):
 
 def test_unescaped_is_linear():
     for text in ("\\" * 200_000, "\\u" * 100_000, "\\\\u0041" * 30_000, "\\u12" * 70_000):
-        start = time.perf_counter()
-        _unescaped(text)
-        assert time.perf_counter() - start < 1.0
+        with cpu_budget(1.0):
+            _unescaped(text)
 
 
 # ------------------------------------------- [2] code-span calls to a policy-stripped tool

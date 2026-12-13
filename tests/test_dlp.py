@@ -10,7 +10,6 @@ import dataclasses
 import hashlib
 import hmac
 import json
-import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -25,6 +24,7 @@ from agentsec.middleware.dlp import (
 from agentsec.middleware.redact import _RULES, find_sensitive
 from agentsec.sandbox import Policy, ToolGuard
 from agentsec.types import ToolCall
+from tests.timing import cpu_budget
 
 AWS_KEY = "AKIA" + "Q" * 16
 GH_TOKEN = "ghp" + "_" + "a1B2" * 9
@@ -125,9 +125,8 @@ def test_azure_storage_key_is_named_not_generic():
     ["a@" * 50_000, "a." * 50_000 + "@", "4 " * 50_000, "SG." * 30_000, "ssn " * 25_000],
 )
 def test_new_rules_stay_linear(attack):
-    start = time.perf_counter()
-    find_sensitive(attack, include_email=True)
-    assert time.perf_counter() - start < 2.0
+    with cpu_budget(2.0):
+        find_sensitive(attack, include_email=True)
 
 
 # ---------------------------------------------------------------------------- modes

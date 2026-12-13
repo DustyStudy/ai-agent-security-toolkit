@@ -5,13 +5,12 @@ _italic_ / __bold__, MY_ghp_...) hid it from every \\b-anchored rule."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import find_sensitive, redact_text
 from agentsec.middleware.validators import OutputGuard
+from tests.timing import cpu_budget
 
 
 def test_overlap_merge_ranks_each_finding_once():
@@ -28,9 +27,8 @@ def test_overlap_merge_ranks_each_finding_once():
 @pytest.mark.parametrize("surface", ["output", "upstream", "tool_results"])
 def test_dlp_overlap_merge_is_not_quadratic(surface):
     text = ("pw=abcd&é" * 3000)[:20_000]
-    start = time.perf_counter()
-    result = DEFAULT_DLP.scan(text, surface)
-    assert time.perf_counter() - start < 5
+    with cpu_budget(5):
+        result = DEFAULT_DLP.scan(text, surface)
     assert [m.kind for m in result.matches] == ["password_assignment"]
 
 
@@ -42,9 +40,8 @@ def test_overlap_still_keeps_the_strictest_kind():
 
 def test_password_expression_rule_unclosed_brackets_is_fast():
     text = ("pw=a[[²" * 30_000)[:200_000]
-    start = time.perf_counter()
-    find_sensitive(text, raw=True)
-    assert time.perf_counter() - start < 6
+    with cpu_budget(6):
+        find_sensitive(text, raw=True)
 
 
 _KEYS = {
@@ -170,6 +167,5 @@ def test_long_password_expression_stops_at_semicolon():
 @pytest.mark.parametrize("unit", ["pw=a(b)", "pw=f(", "_123-45-6789", "Cookie: _", "SSN _"])
 def test_new_anchors_and_cap_stay_linear(unit):
     text = (unit * (200_000 // len(unit) + 1))[:200_000]
-    start = time.perf_counter()
-    OutputGuard.default().process(text)
-    assert time.perf_counter() - start < 15
+    with cpu_budget(15):
+        OutputGuard.default().process(text)

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
 from agentsec.middleware.validators import Action, ExfilLinkValidator, OutputGuard, _md_images
+from tests.timing import cpu_budget
 
 # -- markdown: a bracket hidden in raw HTML, an autolink or a comment inside image alt text ----
 
@@ -62,9 +61,8 @@ def test_image_destination_with_a_bracket_still_reads_the_host():
     ids=["empty-images", "orphan-closers", "nested-closers", "run-of-closers"],
 )
 def test_markdown_image_scan_is_linear(text):
-    start = time.process_time()
-    _md_images(text)
-    assert time.process_time() - start < 1.0
+    with cpu_budget(1.0):
+        _md_images(text)
 
 
 # -- DLP: a monitor-only match must not swallow a stricter one it overlaps --------------------
@@ -174,10 +172,9 @@ def test_allowlisted_email_does_not_hide_an_ssn_inside_it():
 
 def test_many_handlers_in_one_tag_sanitize_in_linear_time():
     tag = "<img " + " ".join(f"on{chr(97 + i % 26)}x=" for i in range(40_000)) + ">"
-    start = time.process_time()
-    out = OutputGuard.default().process(tag)
-    # linear runs take ~1s on a slow CI runner; a quadratic read of 40k handlers takes minutes
-    assert time.process_time() - start < 5.0
+    with cpu_budget(5.0):
+        out = OutputGuard.default().process(tag)
+        # linear runs take ~1s on a slow CI runner; a quadratic read of 40k handlers takes minutes
     assert not out.allowed
 
 
@@ -216,9 +213,8 @@ def test_hidden_open_bracket_reference_image_keeps_its_label():
     ids=["empty-images", "authorities", "userinfo-run"],
 )
 def test_destination_reads_stay_linear(text):
-    start = time.process_time()
-    _md_images(text)
-    assert time.process_time() - start < 1.0
+    with cpu_budget(1.0):
+        _md_images(text)
 
 
 def test_many_colliding_audit_keys_keep_every_entry():
@@ -233,9 +229,8 @@ def test_colliding_key_suffixes_are_linear():
     # Timed alone, not with the redaction around it: quadratic took ~28 s here, linear is ms.
     from agentsec.middleware.audit import _unique_keys
 
-    start = time.process_time()
-    out = _unique_keys(("[REDACTED:email]", i) for i in range(20_000))
-    assert time.process_time() - start < 1.0
+    with cpu_budget(1.0):
+        out = _unique_keys(("[REDACTED:email]", i) for i in range(20_000))
     assert len(out) == 20_000
 
 

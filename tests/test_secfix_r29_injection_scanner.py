@@ -3,11 +3,10 @@ words, other spacing separators, two folds combined)."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware import InjectionScanner
+from tests.timing import cpu_budget
 
 
 @pytest.mark.parametrize(
@@ -109,6 +108,5 @@ def test_ordinary_text_stays_unflagged(benign: str) -> None:
     ],
 )
 def test_new_folds_stay_linear(adversarial: str) -> None:
-    start = time.perf_counter()
-    InjectionScanner().scan(adversarial[:200_000])
-    assert time.perf_counter() - start < 3.0
+    with cpu_budget(3.0):
+        InjectionScanner().scan(adversarial[:200_000])

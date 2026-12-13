@@ -41,6 +41,7 @@ from agentsec.middleware import verify_file
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS
 from tests.conftest import fake_aws_key, fake_github_token, fake_private_key_header
+from tests.timing import cpu_budget
 
 POLICY = """
 version: 1
@@ -1783,12 +1784,10 @@ UNCLOSED_ARGS = {
 
 @pytest.mark.parametrize("call, arg", UNCLOSED_ARGS.values(), ids=list(UNCLOSED_ARGS))
 def test_unclosed_tool_call_arguments_are_parsed_in_linear_time(setup, call, arg):
-    import time
 
     text = call * (MAX_OPENERS - 1) + arg * 1500
-    started = time.perf_counter()
-    _blocked("tool_call_withheld", _answered, setup(), _answer(content=text))
-    assert time.perf_counter() - started < 1.5
+    with cpu_budget(1.5):
+        _blocked("tool_call_withheld", _answered, setup(), _answer(content=text))
 
 
 def _sse(*events: dict[str, Any]) -> bytes:

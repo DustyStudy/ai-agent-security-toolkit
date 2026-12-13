@@ -3,14 +3,13 @@ literal is a fallback or a later argument of a call or expression, not the first
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware import AuditLogger, MemorySink
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import OutputGuard
+from tests.timing import cpu_budget
 
 _PW = "Tr0ub4dor3xyz"
 
@@ -102,6 +101,5 @@ def test_long_expression_lines_stay_fast():
         "password = f(" + "(((x" * 50_000,
         "password = f(" + ('("x",' * 3 + ")" * 3) * 20_000,
     ):
-        start = time.perf_counter()
-        redact_text(text, max_scan_chars=len(text), raw=True)
-        assert time.perf_counter() - start < 5, text[:40]
+        with cpu_budget(5, text[:40]):
+            redact_text(text, max_scan_chars=len(text), raw=True)

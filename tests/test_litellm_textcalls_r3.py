@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import time
 from typing import Any
 
 import pytest
@@ -21,6 +20,7 @@ from tests.test_litellm_policy import (
     _stream,
     setup,  # noqa: F401  (fixture)
 )
+from tests.timing import cpu_budget
 
 # A <function=NAME> body that is mostly whitespace: a pattern opening with \s* run by finditer
 # re-reads the rest of the whitespace from every position (quadratic, in one C call).
@@ -35,13 +35,11 @@ WHITESPACE_BODIES = [
 @pytest.mark.parametrize("body", WHITESPACE_BODIES)
 def test_whitespace_body_is_parsed_in_linear_time(setup, body):  # noqa: F811
     # Before the fix: 40 s or more for the parser alone on the first body at 200k.
-    started = time.perf_counter()
-    text_calls([body(200_000)])
-    assert time.perf_counter() - started < 2
-    started = time.perf_counter()
-    with contextlib.suppress(Blocked):  # withheld or passed: only the time counts here
-        _answered(setup(), _answer(content=body(40_000)))
-    assert time.perf_counter() - started < 2
+    with cpu_budget(2):
+        text_calls([body(200_000)])
+    with cpu_budget(2):
+        with contextlib.suppress(Blocked):  # withheld or passed: only the time counts here
+            _answered(setup(), _answer(content=body(40_000)))
 
 
 def test_parameters_after_whitespace_still_parse():

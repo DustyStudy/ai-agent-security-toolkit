@@ -15,6 +15,7 @@ import pytest
 from agentsec.gateway import ConfigError, Gateway
 from agentsec.middleware.siem import BackgroundSink, HttpSink, SyslogSink, tls_context
 from tests.test_gateway import call, chat, write_config
+from tests.timing import BUDGET_SCALE
 
 REC = {"seq": 1, "ts": "2026-11-24T05:00:00+00:00", "event": "tool_decision", "actor": "alice",
        "data": {"tool": "rm", "verdict": "deny"}, "hash": "h1", "prev_hash": "h0"}  # fmt: skip
@@ -230,7 +231,7 @@ def test_background_write_never_blocks_and_the_backlog_is_bounded():
     start = time.monotonic()
     for i in range(10):
         bg.write({"seq": i})
-    assert time.monotonic() - start < 0.5
+    assert time.monotonic() - start < 0.5 * BUDGET_SCALE  # the sink is stuck 5 s
     assert bg.backlog <= 3 and bg.dropped >= 6
     gate.set()
     bg.close()

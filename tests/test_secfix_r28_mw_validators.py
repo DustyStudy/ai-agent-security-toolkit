@@ -6,8 +6,6 @@ after a tab), so the live HTML after it was blanked."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware.validators import (
@@ -23,6 +21,7 @@ from agentsec.middleware.validators import (
     _outside_fences,
     _rendered,
 )
+from tests.timing import cpu_budget
 
 TOKEN = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # built at runtime
 CANARY = "canary-7f3a9c"
@@ -175,10 +174,9 @@ def test_rendered_reading():
     ],
 )
 def test_rendered_reading_is_linear(payload):
-    start = time.perf_counter()
-    _rendered(payload, _BLANK_LINE)
-    _rendered(payload, _SPAN_BREAK)
-    assert time.perf_counter() - start < 3
+    with cpu_budget(3):
+        _rendered(payload, _BLANK_LINE)
+        _rendered(payload, _SPAN_BREAK)
 
 
 # --------------------------------------------------------------------------- fences

@@ -4,7 +4,6 @@ form (NFD vs NFC)."""
 
 from __future__ import annotations
 
-import time
 import unicodedata
 
 import pytest
@@ -15,6 +14,7 @@ from agentsec.middleware.validators import (
     ProtectedStringValidator,
     SecretLeakValidator,
 )
+from tests.timing import cpu_budget
 
 # Built at runtime: a key literal in the source trips secret scanners.
 _GHP = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -59,10 +59,9 @@ def test_decoding_is_linear() -> None:
     validator = ProtectedStringValidator([_CANARY, _PROTECTED])
     texts = ("\\_" * 100_000, "\\&#95;" * 33_000, "\\" * 200_000, "&\\" * 100_000)
     for text in (*texts, "\u0302\u0323" * 100_000, "\u00e9" * 200_000):
-        start = time.perf_counter()
-        validator.check(text)
-        validator.sanitize(text)
-        assert time.perf_counter() - start < 3, text[:8]
+        with cpu_budget(3, text[:8]):
+            validator.check(text)
+            validator.sanitize(text)
 
 
 _PROTECTED = "Café Résumé 한국어 비밀 코드"
@@ -148,6 +147,5 @@ def test_protected_string_ending_in_a_mark_followed_by_another_is_found() -> Non
 @pytest.mark.parametrize("protected", ["CANARY-7f3a91", "e", "\u0301"])
 def test_protected_string_long_runs_of_marks_stay_linear(protected: str) -> None:
     text = "CANARY-7f3a91" + "e\u0301" * 50_000 + "\u0332" * 100_000
-    start = time.perf_counter()
-    ProtectedStringValidator([protected]).sanitize(text)
-    assert time.perf_counter() - start < 5
+    with cpu_budget(5):
+        ProtectedStringValidator([protected]).sanitize(text)

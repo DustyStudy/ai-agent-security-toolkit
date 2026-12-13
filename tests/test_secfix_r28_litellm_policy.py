@@ -20,6 +20,7 @@ from agentsec.integrations.litellm_policy import (
     audit_parts,
     identity,
 )
+from tests.timing import cpu_budget
 
 WHO = identity(user_id="alice", team_id="team-a", api_key="ab" * 32)
 POLICY = "version: 1\ntools: {}\n"
@@ -106,9 +107,8 @@ def test_audit_parts_stops_once_cancelled_mid_scan(monkeypatch):
 )
 def test_many_tiny_parts_are_refused_quickly(make, tmp_path, call_type, body):
     checker = make()
-    start = time.monotonic()
-    _blocked("too_many_parts", checker.check_request, _data(**body), call_type, WHO)
-    assert time.monotonic() - start < 3.0
+    with cpu_budget(3.0):
+        _blocked("too_many_parts", checker.check_request, _data(**body), call_type, WHO)
     (rec,) = _records(tmp_path, "litellm_input_blocked")
     assert rec["data"]["code"] == "too_many_parts" and rec["data"]["enforced"] is True
 
@@ -151,9 +151,8 @@ def test_audit_parts_over_budget_withholds_every_part():
 def test_final_body_gate_refuses_many_tiny_parts_quickly(make):
     checker = make()
     body = {"model": "gpt-test", "messages": [{"role": "user", "content": _parts(4000)}]}
-    start = time.monotonic()
-    assert checker.final_body_problem(body, WHO, "acompletion") == ("too_many_parts", "")
-    assert time.monotonic() - start < 3.0
+    with cpu_budget(3.0):
+        assert checker.final_body_problem(body, WHO, "acompletion") == ("too_many_parts", "")
 
 
 # ------------------------------------------------------------------ Bedrock headers (finding 25)

@@ -21,6 +21,7 @@ from tests.test_gateway_scim import (  # noqa: F401 - _secret is an autouse fixt
     scim,
     scim_gateway,
 )
+from tests.timing import cpu_budget
 
 # 1. A SCIM write and its token-store effect are atomic against other SCIM writes.
 
@@ -132,9 +133,8 @@ def test_a_cancelled_scim_write_holds_the_lock_until_its_effect_finishes(tmp_pat
 
 def test_unclosed_many_openers_on_one_long_link_is_linear():
     text = "[" * 150_000 + "](" + "a" * 150_000 + ")"
-    start = time.process_time()
-    assert unclosed(text, False) == len(text)
-    assert time.process_time() - start < 0.5
+    with cpu_budget(0.5):
+        assert unclosed(text, False) == len(text)
 
 
 @pytest.mark.parametrize(
@@ -143,9 +143,8 @@ def test_unclosed_many_openers_on_one_long_link_is_linear():
     ids=["empty-brackets", "brackets-then-text"],
 )
 def test_unclosed_many_closers_without_a_paren_is_linear(text):
-    start = time.process_time()
-    unclosed(text, False)
-    assert time.process_time() - start < 0.5
+    with cpu_budget(0.5):
+        unclosed(text, False)
 
 
 # 3. on_secret beats a group's per-kind upstream override, as on_pii already does.

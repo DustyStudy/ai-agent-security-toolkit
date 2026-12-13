@@ -4,7 +4,6 @@ as a JSON/JS list, and a header key closed by a backslash-escaped quote (JSON in
 from __future__ import annotations
 
 import json
-import time
 
 import pytest
 
@@ -12,6 +11,7 @@ from agentsec.middleware import AuditLogger, MemorySink
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import DlpValidator, OutputGuard
+from tests.timing import cpu_budget
 
 _B64 = "YWRtaW46UzNjcjN0UGFzcw=="
 _SID = "q8x2k9fj3l"
@@ -153,6 +153,5 @@ def test_list_values_stay_fast():
         '"set-cookie": [\'a=b\', "c=d", ' * 20_000,
         "Authorization:[" * 20_000,
     ):
-        start = time.perf_counter()
-        redact_text(text, max_scan_chars=len(text), raw=True)
-        assert time.perf_counter() - start < 5, text[:40]
+        with cpu_budget(5, text[:40]):
+            redact_text(text, max_scan_chars=len(text), raw=True)

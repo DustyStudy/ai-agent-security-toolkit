@@ -7,8 +7,6 @@ parsers run it (#4)."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.integrations.litellm_textcalls import text_calls
@@ -21,6 +19,7 @@ from tests.test_litellm_policy import (
     _request,
     setup,  # noqa: F401  (fixture)
 )
+from tests.timing import cpu_budget
 
 DENY = (
     "version: 1\ntools:\n  search:\n    args:\n      q: {type: string}\n"
@@ -184,6 +183,5 @@ ADVERSARIAL = [
 
 @pytest.mark.parametrize("text", ADVERSARIAL)
 def test_new_reads_stay_linear(text):
-    started = time.perf_counter()
-    text_calls([text])
-    assert time.perf_counter() - started < 1
+    with cpu_budget(1):
+        text_calls([text])

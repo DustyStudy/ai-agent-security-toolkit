@@ -4,7 +4,6 @@ and reaches the guard whatever type the last value of the repeated key has (T2).
 from __future__ import annotations
 
 import json
-import time
 import tracemalloc
 
 import pytest
@@ -20,6 +19,7 @@ from tests.test_litellm_policy import (
     _request,
     setup,  # noqa: F401  (fixture)
 )
+from tests.timing import cpu_budget
 
 ONCE = """
 version: 1
@@ -41,13 +41,12 @@ def _mistral_list(n: int) -> str:
 def test_repeated_key_in_a_long_list_costs_linear_memory():
     text = _mistral_list(5000)  # ~250 KB; each call carrying the list held ~1.3 GB
     tracemalloc.start()
-    started = time.perf_counter()
-    try:
-        calls = text_calls([text])
-        retained, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    assert time.perf_counter() - started < 30  # tracemalloc slows it; ~2 s before the fix
+    with cpu_budget(30):  # tracemalloc slows it; ~2 s before the fix
+        try:
+            calls = text_calls([text])
+            retained, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
     assert len(calls) == MAX_OPENERS + 1 and calls[-1][0] == "?tool_markup"  # bounded (R28)
     carriers = [args for _, args in calls if isinstance(args, str)]
     assert len(carriers) == 1  # the list's text once, refused for its repeated key

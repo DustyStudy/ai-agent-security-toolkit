@@ -4,7 +4,6 @@ max_length truncation cannot cut a secret before it is detected."""
 from __future__ import annotations
 
 import json
-import time
 
 import pytest
 
@@ -18,6 +17,7 @@ from agentsec.middleware.validators import (
     SecretLeakValidator,
     argument_text,
 )
+from tests.timing import cpu_budget
 
 TOKEN = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 AWS_ID = "AK" + "IAQ3EGRCLRW7XYZ2AB"
@@ -218,6 +218,5 @@ def test_max_length_before_protected_string() -> None:
 )
 def test_adversarial_inputs_stay_fast(text: str) -> None:
     g = guard()
-    start = time.perf_counter()
-    g.process(text)
-    assert time.perf_counter() - start < 6
+    with cpu_budget(6):
+        g.process(text)

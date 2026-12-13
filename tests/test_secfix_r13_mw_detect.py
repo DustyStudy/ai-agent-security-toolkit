@@ -4,7 +4,6 @@ operators (=>, :=, ?=, +=) and line-oriented .env values that hold '&', ',' or '
 from __future__ import annotations
 
 import json
-import time
 
 import pytest
 
@@ -12,6 +11,7 @@ from agentsec.middleware import AuditLogger, MemorySink
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import OutputGuard
+from tests.timing import cpu_budget
 
 _PW = "Zq8!pLm2vX9r"
 
@@ -170,6 +170,5 @@ def test_compound_assignment_operators_are_caught(text):
 
 @pytest.mark.parametrize("attack", ["pw=a;!" * 20_000, ("token=a;" + "!" * 50) * 3_000])
 def test_fail_closed_fallback_stays_linear(attack):
-    start = time.perf_counter()
-    redact_text(attack)
-    assert time.perf_counter() - start < 2.0
+    with cpu_budget(2.0):
+        redact_text(attack)

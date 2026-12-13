@@ -20,6 +20,7 @@ from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import DlpValidator, OutputGuard
 from agentsec.sandbox import Policy, ToolGuard
 from agentsec.types import ToolCall
+from tests.timing import cpu_budget
 
 PW = "Wq7!zR4pLm2#"
 B64 = base64.b64encode(b"deploy:Xq7-Tr0ub4dor-Zebra-91").decode()
@@ -305,12 +306,10 @@ def test_new_rules_stay_linear() -> None:
     ]
     for text in inputs:
         text = text[:200_000]
-        start = time.perf_counter()
-        redact_text(text, max_scan_chars=len(text), raw=True)
-        assert time.perf_counter() - start < 3.0, text[:40]
-        start = time.perf_counter()
-        AuditLogger(MemorySink()).log("prompt", text=text)
-        assert time.perf_counter() - start < 3.0, text[:40]
+        with cpu_budget(3.0, text[:40]):
+            redact_text(text, max_scan_chars=len(text), raw=True)
+        with cpu_budget(3.0, text[:40]):
+            AuditLogger(MemorySink()).log("prompt", text=text)
 
 
 # Pre-merge review of r29: blank runs that the blank-separated rule, the HTML table rule and

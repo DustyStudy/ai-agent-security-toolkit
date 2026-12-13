@@ -3,14 +3,13 @@ declarations, triple-quoted strings, and YAML node properties and block scalars.
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware import AuditLogger, MemorySink
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import OutputGuard
+from tests.timing import cpu_budget
 
 _PW = "Tr0ub4dor3xyz"
 
@@ -129,9 +128,8 @@ def test_bang_or_ampersand_led_value_alone_is_still_the_value(text):
     ],
 )
 def test_new_forms_stay_linear(attack):
-    start = time.perf_counter()
-    redact_text(attack, max_scan_chars=len(attack))
-    assert time.perf_counter() - start < 5.0  # generous for slow CI runners
+    with cpu_budget(5.0):  # generous for slow CI runners
+        redact_text(attack, max_scan_chars=len(attack))
 
 
 # Round-17 follow-up review: the YAML property and typed-tail forms above.
@@ -152,11 +150,10 @@ def test_new_forms_stay_linear(attack):
     ],
 )
 def test_yaml_properties_and_typed_tails_stay_linear(attack):
-    start = time.perf_counter()
-    redact_text(attack, max_scan_chars=len(attack))
-    OutputGuard.default().process(attack)
-    # Generous for slow CI runners (macOS, Python 3.11 took 2.4 s); the quadratic form took ~50 s.
-    assert time.perf_counter() - start < 5.0
+    with cpu_budget(5.0):
+        redact_text(attack, max_scan_chars=len(attack))
+        OutputGuard.default().process(attack)
+        # Generous for slow CI runners (macOS, Python 3.11 took 2.4 s); the quadratic form took ~50 s.
 
 
 @pytest.mark.parametrize(

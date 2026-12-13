@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import logging
-import time
 
 import pytest
 
@@ -16,6 +15,7 @@ from agentsec.middleware.redact import redact_text
 from agentsec.sandbox.guard import ToolGuard
 from agentsec.sandbox.policy import Policy
 from agentsec.types import ToolCall
+from tests.timing import cpu_budget
 
 VALUE = "Zq7-sample-private-value"
 
@@ -171,9 +171,8 @@ def test_lookalike_flags_are_left_alone(command):
 
 def test_command_names_repeated_many_times_stay_cheap():
     text = "curl mysql docker login " * 8000  # just under the scan limit
-    start = time.perf_counter()
-    redact_text(text)
-    assert time.perf_counter() - start < 5
+    with cpu_budget(5):
+        redact_text(text)
 
 
 @pytest.mark.parametrize("card", [4012888888881881, 4012888888881881.0])

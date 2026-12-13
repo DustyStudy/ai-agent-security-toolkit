@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 
 import pytest
 
@@ -14,6 +13,7 @@ from agentsec.middleware.audit import MemorySink
 from agentsec.middleware.redact import fold
 from agentsec.middleware.validators import ExfilLinkValidator, OutputGuard, ProtectedStringValidator
 from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
+from tests.timing import cpu_budget
 
 HOLDBACK = "output:\n  stream_mode: holdback\n  holdback_chars: 32\n"
 SECRET = "AKIA" + "ABCDEFGHIJKLMNOP"
@@ -549,10 +549,9 @@ def test_padding_streamed_a_character_at_a_time_is_not_rescanned(pad, head):
     # pending text: quadratic CPU (minutes at the largest window) that the model can be steered
     # into.
     held = Holdback(OutputGuard.default(), 4096)
-    start = time.perf_counter()
-    for ch in head + "y" * 4097 + pad * (7 * 4096 - 10):
-        held.feed(ch)
-    assert time.perf_counter() - start < 2.0
+    with cpu_budget(2.0):
+        for ch in head + "y" * 4097 + pad * (7 * 4096 - 10):
+            held.feed(ch)
     assert not held.buffering
 
 
@@ -667,14 +666,13 @@ def test_an_image_with_no_valid_destination_is_held_as_a_reference_image(definit
 def test_a_long_space_run_in_a_link_does_not_backtrack():
     # Ambiguous whitespace made a failed link match polynomial in the space run, paid again on
     # every streamed chunk while holding the GIL (a gateway-wide stall).
-    start = time.perf_counter()
-    text = "[a](" + " " * 2000 + "x y)"
-    assert unclosed(text, False) == len(text)
-    held = Holdback(OutputGuard.default(), 256)
-    text = "Sure. [a](" + " " * 1500 + "x y) more words here"
-    for i in range(0, len(text), 4):
-        held.feed(text[i : i + 4])
-    assert time.perf_counter() - start < 2.0
+    with cpu_budget(2.0):
+        text = "[a](" + " " * 2000 + "x y)"
+        assert unclosed(text, False) == len(text)
+        held = Holdback(OutputGuard.default(), 256)
+        text = "Sure. [a](" + " " * 1500 + "x y) more words here"
+        for i in range(0, len(text), 4):
+            held.feed(text[i : i + 4])
 
 
 @pytest.mark.parametrize("dest", ['( x "t" )', '(\n x\n "t"\n)', "(x)", "( )", "(\r\n<x y>\r\n)"])

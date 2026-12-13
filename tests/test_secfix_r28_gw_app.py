@@ -7,6 +7,7 @@ import time
 import pytest
 
 from agentsec.gateway.app import MAX_EXTRA_PARTS
+from tests.timing import cpu_budget
 
 from .test_gateway import FakeUpstream, call, chat, gateway
 
@@ -194,10 +195,9 @@ def test_many_short_messages_write_one_prompt_record(tmp_path):
         msgs.append({"role": "user" if i % 2 == 0 else "assistant", "content": "a"})
     body = _msgs(*msgs)
     raw = json.dumps(body)
-    start = time.perf_counter()
-    status, up, sink = _run(tmp_path, body)
-    assert status == 200 and up.requests
-    assert time.perf_counter() - start < 10
+    with cpu_budget(10, clock=time.process_time):
+        status, up, sink = _run(tmp_path, body)
+        assert status == 200 and up.requests
     prompts = [r for r in sink.records if r["event"] in ("prompt", "untrusted_input")]
     assert len(prompts) == 1
     assert len(json.dumps(sink.records)) < len(raw)

@@ -18,6 +18,7 @@ from agentsec.gateway.tokens import TokenStore
 from agentsec.integrations.litellm_policy import _Stop
 from agentsec.middleware.audit import MemorySink
 from agentsec.middleware.dlp import DlpPolicy
+from tests.timing import cpu_budget
 
 from .test_gateway import FakeUpstream, call, chat, events, gateway, write_config
 from .test_gateway_outbound import app_for
@@ -56,17 +57,16 @@ def test_a_secret_whole_only_on_a_middle_decode_level_blocks(tmp_path, secret):
 def test_dense_escapes_on_many_levels_fail_closed_fast():
     policy = upstream_policy(DlpPolicy(), "block", "off")
     text = ("word " * 400 + BS * 128 + "q") * 70  # windows merge: every level scanned whole
-    started = time.perf_counter()
-    kinds = {m.kind for m in escaped(text, "p", policy, set())}
-    assert "scan_limit" in kinds and time.perf_counter() - started < 5
+    with cpu_budget(5):
+        kinds = {m.kind for m in escaped(text, "p", policy, set())}
+    assert "scan_limit" in kinds
 
 
 def test_one_escape_chain_costs_its_windows_not_whole_levels():
     policy = upstream_policy(DlpPolicy(), "block", "off")
     text = "word " * 30000 + BS * 128 + "q"
-    started = time.perf_counter()
-    assert escaped(text, "p", policy, set()) == []
-    assert time.perf_counter() - started < 2.5
+    with cpu_budget(2.5):
+        assert escaped(text, "p", policy, set()) == []
 
 
 def test_benign_nested_json_is_not_refused():
@@ -125,10 +125,10 @@ def _parts(n, width):
 def test_many_short_parts_are_refused_with_a_400_not_scanned(tmp_path, n, width, mode):
     up = FakeUpstream()
     app, sink = gateway(tmp_path, up, mode=mode)
-    started = time.perf_counter()
-    status, body = call(app, body=chat(_parts(n, width)))
-    assert status == 400 and body["error"]["code"] == "too_many_parts"
-    assert not up.requests and time.perf_counter() - started < 2
+    with cpu_budget(2, clock=time.process_time):
+        status, body = call(app, body=chat(_parts(n, width)))
+        assert status == 400 and body["error"]["code"] == "too_many_parts"
+    assert not up.requests
     assert "gateway_input_blocked" in events(sink)
 
 
@@ -319,9 +319,8 @@ def _blocks(*texts):
 @pytest.mark.parametrize("text", ["9-8-", "9-8-9-8-9", "1234" * 8])
 @pytest.mark.parametrize("mode", ["enforce", "monitor"])
 def test_a_result_of_many_tiny_blocks_is_withheld_fast(tmp_path, text, mode):
-    started = time.perf_counter()
-    out, records = _call(tmp_path, _blocks(*[text] * 1024), mode)
-    assert time.perf_counter() - started < 3
+    with cpu_budget(3, clock=time.process_time):
+        out, records = _call(tmp_path, _blocks(*[text] * 1024), mode)
     assert out.is_error and "too many content blocks to screen" in out.content[0].text
     (record,) = [r["data"] for r in records if r["event"] == "gateway_mcp_result"]
     assert record["withheld"] is True

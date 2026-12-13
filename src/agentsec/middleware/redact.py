@@ -387,7 +387,17 @@ def _ps_literal(m: re.Match[str]) -> bool:
     gap = m.string[m.start(1) - 2 : m.start(1)]
     if not m.string[line_start : m.start()].strip(" \t") and ("\t" in gap or gap == "  "):
         return False
+    # Help and prose name the value's type or the flag itself: -Password <SecureString>,
+    # -token string, the -secret option, -Password Required.
+    if _PS_NOT_A_VALUE.fullmatch(m.group(1)):
+        return False
     return not re.match(r"[$@(]", m.group(1))
+
+
+_PS_NOT_A_VALUE = re.compile(
+    r"\[?<[^<>\n]*>\]*|\[[^\[\]\n]*\][.,:;]?|(?i:string|int|bool|securestring|pscredential"
+    r"|flag|option|parameter|switch|argument|value|required|optional|none|is|to|for|the)[.,:;]?"
+)
 
 
 # curl -u user:PASSWORD - the user name stays for context.
@@ -1752,6 +1762,17 @@ def _html_cell(text: str, a: int, b: int) -> tuple[int, int]:
     return a, b
 
 
+def _html_value_cell(text: str, a: int, b: int) -> bool:
+    """One token, as the Markdown row rule takes, and no flag word in brackets: <td>see
+    vault</td> and <td>(hidden)</td> are notes, not values."""
+    value = text[a:b]
+    return (
+        not re.search(r"\s", value)
+        and _value_cell(text, a, b)
+        and not _NOT_A_CELL_VALUE.fullmatch(value.strip("()[]{}"))
+    )
+
+
 def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
     """An HTML table whose <th> header row names a credential column: the <td> cells under
     it in the rows below hold the values."""
@@ -1778,7 +1799,7 @@ def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
         elif row:
             for col, kind in columns.items():
                 if col < len(row) and (span := row[col])[0] < span[1]:
-                    if _value_cell(text, *span):
+                    if _html_value_cell(text, *span):
                         yield span[0], span[1], kind
         row, header_row = [], True
         if tag == "table":
@@ -1787,7 +1808,7 @@ def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
         row.append(_html_cell(text, opened, len(text)))
     if row and not header_row:
         for col, kind in columns.items():
-            if col < len(row) and row[col][0] < row[col][1] and _value_cell(text, *row[col]):
+            if col < len(row) and row[col][0] < row[col][1] and _html_value_cell(text, *row[col]):
                 yield row[col][0], row[col][1], kind
 
 

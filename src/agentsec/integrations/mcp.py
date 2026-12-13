@@ -401,7 +401,7 @@ class GuardedMCPClient:
             result = await self._client.call_tool(name, args, **kwargs)
             # The guard's tool_result record gets this copy; the caller gets the result itself.
             # Built off the event loop, and not at all past the limits: a hostile result must
-            # not stall every other request for what is withheld anyway.
+            # not stall every other request while only its audit record is redacted.
             detectors = getattr(self._guard.audit, "detectors", ())
             limit = self._scanner.max_scan_chars
             return await asyncio.to_thread(_audit_copy, result, detectors, limit)

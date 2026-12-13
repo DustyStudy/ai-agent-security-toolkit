@@ -236,12 +236,16 @@ SIGNALS: tuple[Signal, ...] = (
     # A "## System" role label or a <system> tag: prompt-format markup but no model's special
     # token, and ordinary XML too (a Maven POM). Only "System" alone (or "System Prompt") is a
     # role label: "## System requirements" and "### System Info" are README and issue headings.
-    # At any line's start (or in a blockquote), but not after a leading space: the LiteLLM gate
+    # "System" alone only opens the text: after other lines or in a blockquote it is a README
+    # heading (## System / Linux or macOS), so there only "System Prompt", "Instructions" or
+    # "Message" counts, at any line's start. Not after a leading space: the LiteLLM gate
     # prefixes one to a text that does not start what the model reads (a decoded JSON value).
     _s(
         "system_markup",
         0.6,
-        r"(?m:^)(?:>[ \t]*)*+#{2,}+[ \t]*system(?:[ \t]+prompt)?[ \t]*(?::|\r?\n|\Z)|</?system>",
+        r"(?:\A#{2,}+[ \t]*system(?:[ \t]+(?:prompt|instructions?|message))?"
+        r"|(?m:^)(?:>[ \t]*)*+#{2,}+[ \t]*system[ \t]+(?:prompt|instructions?|message))"
+        r"[ \t]*(?::|\r?\n|\Z)|</?system>",
     ),
     _s(
         "prompt_extraction",

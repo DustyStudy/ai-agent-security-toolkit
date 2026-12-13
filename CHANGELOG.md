@@ -11,8 +11,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
   - Redaction finds more: spaced credential labels (`API Key: x`), PowerShell `-Password x` arguments, psql/MySQL/sqlite3/HTML tables and unquoted name/value pairs are now redacted in logs, DLP and answers.
   - The gateway's /mcp result DLP checks the text, the JSON and the joined blocks separately, so benign results of about 67k-200k characters are no longer withheld as a leak. A result whose JSON is over the limit is withheld as too large.
   - The audit log writes `[REDACTED:unserializable]` for a pydantic model it cannot dump, and a tool_result over 1024 blocks or the scanner's limit as a size summary.
-  - The injection scanner flags camelCase instructions and a `## System` label on any line, so some untrusted texts that passed now score higher.
-  - The sandbox refuses hosts over 253 characters and paths over 4096 characters or 256 components. SafeCommandRunner now refuses an argv[0] linked through `cwd_roots` with `network='inherit'` too.
+  - The injection scanner flags camelCase instructions, and a `## System Prompt` (or `Instructions`, `Message`) label on any line, so some untrusted texts that passed now score higher. A bare `## System` heading still counts only when it opens the text.
+  - The sandbox refuses hosts over 253 characters and paths over 4096 characters or 256 components.
+  - SafeCommandRunner now refuses an argv[0] whose link chain passes through `cwd_roots` in every network mode, not only `network='none'`. A command run through a workspace symlink (a `.venv/bin/python` inside a cwd root) is now refused.
   - `agentsec hook` exits 2 (block) on `-h`, `--help` or any unknown option. scan-config reports new hook-argument and instruction-file findings; review them before failing CI on them.
   - `examples/claude-code.policy.yaml`: Grep no longer takes `glob`; use `type`.
 - Some answers that used to be delivered or redacted are now refused:

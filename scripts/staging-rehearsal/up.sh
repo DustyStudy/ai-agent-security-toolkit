@@ -6,8 +6,9 @@ set -euo pipefail
 BUNDLE=${1:-bundle-v1}; ONLY=${2:-}
 NAMES="models.stg.internal models-b.stg.internal rogue.stg.internal mcp.stg.internal siem.stg.internal"
 if [ "$MODE" = aws ]; then
+  [ -n "$BIND_ADDR" ] || { echo "MODE=aws: set BIND_ADDR to this host's private IP" >&2; exit 1; }
   docker network inspect stg-edge >/dev/null 2>&1 || docker network create --subnet 172.28.0.0/24 stg-edge >/dev/null
-  ADD_HOSTS=$(for n in $NAMES; do printf -- '--add-host %s:host-gateway ' $n; done)
+  ADD_HOSTS=$(for n in $NAMES; do printf -- '--add-host %s:%s ' $n "$BIND_ADDR"; done)
 else
   docker network inspect stg-edge >/dev/null 2>&1 || docker network create --internal --subnet 172.28.0.0/24 stg-edge >/dev/null
   docker network inspect stg-backend >/dev/null 2>&1 || docker network create --internal --subnet 172.29.0.0/24 stg-backend >/dev/null
@@ -15,7 +16,7 @@ else
 fi
 helper(){ name=$1; ip=$2; alias=$3; port=$4; shift 4
   docker rm -f $name >/dev/null 2>&1 || true
-  if [ "$MODE" = aws ]; then net="-p 0.0.0.0:$port:8443"; else net="--network stg-backend --ip $ip --network-alias $alias"; fi
+  if [ "$MODE" = aws ]; then net="-p $BIND_ADDR:$port:8443"; else net="--network stg-backend --ip $ip --network-alias $alias"; fi
   docker run -d --name $name $net --read-only --cap-drop ALL --label agentsec-staging=1 \
     -v "$KIT/helpers:/helpers:ro" -v "$WORK/pki:/pki:ro" -v "$WORK/log:/log" -e STUB_NAME=$name \
     -e MCP_HOST=mcp.stg.internal:$PORT_MCP --entrypoint python "$HELPER_IMAGE" "$@" >/dev/null; }
@@ -26,7 +27,7 @@ if [ "$ONLY" != gw-only ]; then
   helper stg-mcp 172.29.0.31 mcp.stg.internal $PORT_MCP /helpers/mcp_stub.py /pki/mcp.chain.crt /pki/mcp.key
   helper stg-siem 172.29.0.40 siem.stg.internal $PORT_SIEM /helpers/siem_stub.py /pki/siem.chain.crt /pki/siem.key
   docker rm -f stg-proxy >/dev/null 2>&1 || true
-  pub=""; [ "$MODE" = aws ] && pub="-p 0.0.0.0:$PROXY_PORT:8080"
+  pub=""; [ "$MODE" = aws ] && pub="-p $BIND_ADDR:$PROXY_PORT:8080"
   docker run -d --name stg-proxy --network stg-edge --ip 172.28.0.10 $pub --read-only --cap-drop ALL --label agentsec-staging=1 \
     -v "$KIT/helpers:/helpers:ro" -v "$WORK/idp:/idp:ro" --entrypoint python "$HELPER_IMAGE" /helpers/proxy.py >/dev/null
 fi

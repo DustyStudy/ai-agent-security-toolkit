@@ -1377,6 +1377,10 @@ def _browser_host(raw: str) -> str | None:
             _UTS46_DEVIATIONS.get(ch) or unicodedata.normalize("NFKC", ch).casefold() for ch in host
         )
         host = unicodedata.normalize("NFKC", host).replace("\u3002", ".")
+        # Punycode is quadratic in a label's distinct code points, and its output is never shorter
+        # than its input, so a host past the 253-character DNS limit is refused before encoding.
+        if len(host) > 254:
+            return None
         try:
             host = ".".join(
                 label if label.isascii() else "xn--" + label.encode("punycode").decode()

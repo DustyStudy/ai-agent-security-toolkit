@@ -117,6 +117,56 @@ def _may_be_a_link(prefix: str | None) -> bool:
         return True
 
 
+_MAX_PATH = 4096  # Linux PATH_MAX; Win32 allows 32767 but no tool argument needs that
+_MAX_PARTS = 256
+_MAX_LINKS = 40  # what Linux follows in one lookup before ELOOP
+
+
+def _lookups_stay_on_roots(value: str, bases: Sequence[str]) -> bool:
+    """True if resolving ``value`` looks up only names on the roots (or on the way to one).
+
+    Checks the text, then follows each symlink below a root by hand (lstat and readlink look up
+    nothing past the link) and checks its target plus the rest of the path the same way. So
+    realpath never follows a link in a root forward into /net/<host> or \\\\host\\share.
+    """
+    path = value
+    for _ in range(_MAX_LINKS + 1):
+        base = next((b for b in bases if _lexically_under(os.path.abspath(path), b)), None)
+        # POSIX realpath walks the raw components and only pops at a "..", so root/../../net/h/..
+        # looks up /net/h even when the whole collapses into a root.
+        if base is None or not _walk_stays_on_roots(path, bases):
+            return False
+        # ntpath.realpath collapses ".." on the text first, so only POSIX can climb out of a link.
+        if os.name != "nt" and _dotdot_pops_a_symlink(path):
+            return False
+        # No ".." pops a link now, so collapsing them on the text is what realpath does.
+        rel = os.path.relpath(os.path.abspath(path), base)
+        parts = [] if rel == os.path.curdir else rel.split(os.path.sep)
+        cur = os.path.realpath(base)  # the roots' own paths are the operator's, resolved already
+        for i, part in enumerate(parts):
+            cur = os.path.join(cur, part)
+            if not os.path.islink(cur):  # lstat: looks up nothing past cur itself
+                continue
+            try:
+                target = _win32_dos_path(os.readlink(cur))
+            except OSError:
+                return False
+            path = os.path.join(os.path.dirname(cur), target, *parts[i + 1 :])
+            break
+        else:
+            return True
+    return False
+
+
+def _win32_dos_path(path: str) -> str:
+    """``path`` without the ``\\\\?\\`` (or ``\\\\?\\UNC\\``) prefix Windows APIs return."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
 def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
     """Resolve ``value`` (following symlinks) and require it to live under a root.
 
@@ -127,6 +177,12 @@ def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
     if not roots:
         return False, value
     if "\x00" in value or not os.path.isabs(value):
+        return False, value
+    # Windows realpath strips a missing path one component at a time, each step a syscall on the
+    # whole remaining text, so a deep path costs quadratic CPU. No real path gets near these.
+    if len(value) > _MAX_PATH or len(re.split(r"[\\/]" if os.name == "nt" else "/", value)) > (
+        _MAX_PARTS
+    ):
         return False, value
     # Windows: "\x" (no drive) resolves against the current drive, so require a drive or UNC.
     drive = os.path.normcase(os.path.splitdrive(value)[0])
@@ -154,17 +210,9 @@ def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
         return False, value
     # realpath looks up every prefix of the path, and a lookup under an automount trigger
     # (/net/<host>, /afs/<cell>) makes the host resolve and contact the name it holds. So only
-    # a path whose lexical form already sits under a root is resolved; a symlink inside a root
-    # is still followed.
+    # a path that stays on the roots, through every symlink it meets, is resolved.
     bases = [f(r) for r in roots for f in (os.path.abspath, os.path.realpath)]
-    if not any(_lexically_under(os.path.abspath(value), b) for b in bases):
-        return False, value
-    # POSIX realpath walks the raw components and only pops at a "..", so root/../../net/h/..
-    # looks up /net/h even when the whole collapses into a root.
-    if not _walk_stays_on_roots(value, bases):
-        return False, value
-    # ntpath.realpath collapses ".." on the text first, so only POSIX can climb out of a link.
-    if os.name != "nt" and _dotdot_pops_a_symlink(value):
+    if not _lookups_stay_on_roots(value, bases):
         return False, value
     resolved = os.path.realpath(value)
     if any(_lexically_under(resolved, os.path.realpath(r)) for r in roots):
@@ -258,11 +306,7 @@ def _opened_at(fd: int, resolved: str) -> bool:
         n = get_final(msvcrt.get_osfhandle(fd), buf, len(buf), 0)  # 0: normalized, DOS volume
         if not n or n >= len(buf):
             return False
-        final = buf.value
-        if final.startswith("\\\\?\\UNC\\"):
-            final = "\\\\" + final[8:]
-        elif final.startswith("\\\\?\\"):
-            final = final[4:]
+        final = _win32_dos_path(buf.value)
         return os.path.normcase(final) == os.path.normcase(resolved)
     # Symlink-free and naming the opened file: then what was opened is in the root.
     return os.path.realpath(resolved) == resolved and os.path.samestat(
@@ -343,7 +387,9 @@ def _ascii_host(host: str) -> str | None:
     # One trailing dot marks an absolute name and is ignored by fetchers. More than one leaves an
     # empty DNS label, which fetchers reject, so refuse it rather than guess what they would do.
     ascii_form = ascii_form.removesuffix(".").lower()
-    if any(label == "" for label in ascii_form.split(".")):
+    # No DNS name is longer than 253 characters (127 labels), so nothing is lost by refusing one,
+    # and it keeps the per-label work here and in the blocklist bounded.
+    if len(ascii_form) > 253 or any(label == "" for label in ascii_form.split(".")):
         return None
     # urlsplit keeps "\" and "%XX" in the host, but WHATWG fetchers read "\" as "/" and
     # percent-decode the host, so they would connect somewhere other than what we checked.

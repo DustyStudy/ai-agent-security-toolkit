@@ -33,9 +33,10 @@ from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
 from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.integrations.litellm_policy import _cross_matches, _Stop
-from agentsec.integrations.mcp import GuardedMCPClient, ToolPins, _strings
+from agentsec.integrations.mcp import MAX_RESULT_BLOCKS, GuardedMCPClient, ToolPins, _strings
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.injection import InjectionScanner, ScanResult, spotlight
+from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS
 from agentsec.middleware.validators import (
     Action,
     DlpValidator,
@@ -54,7 +55,7 @@ MAX_SESSIONS = 10000  # open MCP sessions, across all users
 MAX_USER_SESSIONS = 32  # open MCP sessions one user may hold, so no one fills MAX_SESSIONS
 MAX_TOOLS = 1000  # tools one upstream may list, across pages
 MAX_PAGES = 20  # tools/list pages fetched from one upstream
-MAX_BLOCKS = 1024  # content blocks in one tool result, as MAX_EXTRA_PARTS on the model path
+MAX_BLOCKS = MAX_RESULT_BLOCKS  # content blocks in one tool result, as MAX_EXTRA_PARTS
 
 Connector = Callable[[McpUpstream, float, int], contextlib.AbstractAsyncContextManager[Any]]
 
@@ -567,18 +568,22 @@ class McpGateway:
             scan = self._scan(text, "".join(texts), "\n".join(texts))
             why = ["binary resource cannot be scanned"] if binary else []
             found: list[Violation] = []
-            if scan.truncated:
+            # The JSON escapes can make it longer than the text the scanner saw.
+            too_big = scan.truncated or len(as_json) > DEFAULT_MAX_SCAN_CHARS
+            if too_big:
                 why.append("result too large to scan")
             else:
-                # The blocks joined as a client reads them: a protected string or block-mode
-                # secret split between two blocks is whole only there.
-                found = guard.process(text + "\n" + as_json + "\n" + "".join(texts)).violations
-                self._log_dlp(found, len(text), name, log, enforce)
+                # Each reading on its own, so the DLP scan limit applies to the result, not to
+                # its copies joined. The blocks joined as a client reads them: a protected
+                # string or block-mode secret split between two blocks is whole only there.
+                in_text = guard.process(text).violations
+                found = in_text + _violations(guard, as_json, "".join(texts))
+                self._log_dlp(found, len(in_text), name, log, enforce)
             if scan.flagged and gp.block_on_injection:
                 why.append(f"injection signals: {', '.join(scan.signals)}")
             if any(v.action == Action.BLOCK for v in found):
                 why.append("output policy")  # an oversized text is a block: never rescanned
-            elif not scan.truncated and _split_match(guard, parts, texts):
+            elif not too_big and _split_match(guard, parts, texts):
                 why.append("secret split across content blocks")
             out = result
             if not (why and enforce):
@@ -587,9 +592,7 @@ class McpGateway:
                 clean, clean_json, _ = _scannable(out)
                 # A secret where nothing is rewritten (a key, a URI, _meta) is still there.
                 left = (
-                    guard.process(
-                        "\n".join(clean) + "\n" + clean_json + "\n" + "".join(_block_texts(out))
-                    ).violations
+                    _violations(guard, "\n".join(clean), clean_json, "".join(_block_texts(out)))
                     if redact
                     else []
                 )
@@ -639,18 +642,17 @@ class McpGateway:
 
     @staticmethod
     def _log_dlp(
-        found: list[Violation], text_len: int, tool: str, log: AuditLogger, enforce: bool
+        found: list[Violation], in_text: int, tool: str, log: AuditLogger, enforce: bool
     ) -> None:
-        """One dlp_match per finding. The scan covers the result's strings and then the same
-        result as JSON; a JSON-only finding (an assignment across a key) is kept, a repeat of
-        one already seen in the strings is not."""
+        """One dlp_match per finding. The first ``in_text`` are from the result's strings, the
+        rest from the same result as JSON and its blocks joined; a finding only there (an
+        assignment across a key) is kept, a repeat of a kind seen in the strings is not."""
         seen: set[str] = set()
-        for v in found:
+        for i, v in enumerate(found):
             d = v.detail
             if d is None or d.get("surface") is None:
                 continue
-            in_text = int(d.get("offset", 0)) < text_len
-            if not in_text and d.get("kind") in seen:
+            if i >= in_text and d.get("kind") in seen:
                 continue
             seen.add(str(d.get("kind")))
             log.log("dlp_match", **{**d, "tool": tool, "enforced": enforce})
@@ -715,6 +717,11 @@ def _scannable(result: Any) -> tuple[list[str], str, bool]:
             del block["resource"]["blob"]
             binary = True
     return list(_strings(dump)), json.dumps(dump, ensure_ascii=False), binary
+
+
+def _violations(guard: OutputGuard, *views: str) -> list[Violation]:
+    """``guard``'s findings in each of ``views``, each scanned on its own (and within its limit)."""
+    return [v for view in views for v in guard.process(view).violations]
 
 
 def _block_texts(result: Any) -> list[str]:

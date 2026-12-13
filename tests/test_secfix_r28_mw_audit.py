@@ -368,7 +368,7 @@ def test_a_label_after_a_decoding_bomb_keeps_the_text_before_it():
     "name",
     "password DB_PASSWD pwd PGPASS api_key AccountKey clientSecret access_token Authorization "
     "Cookie set-cookie sig private_key credentials basic_auth ssn customer_tin taxpayerId "
-    "SocialSecurityNumber".split(),
+    "SocialSecurityNumber SecretString SecretBinary identitytoken AUTH_KEY _auth psk".split(),
 )
 def test_every_label_trips_the_decode_precheck(name):
     # _relabel_json skips text without a hint; a label it cannot see would leak as text.

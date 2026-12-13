@@ -28,6 +28,8 @@ from agentsec.middleware.audit import (
     _argv_only,
     _argv_runs,
     _credential_key,
+    _nv_label,
+    _nv_value_key,
     _ssn_key,
 )
 from agentsec.middleware.redact import (
@@ -641,14 +643,13 @@ def _strings(
             yield f"{path}.<key>", key
             yield from _keyed(key, v, f"{path}.{_safe_key(key, extra)}", extra, depth + 1)
         # {"name": "Authorization", "value": ...}: HAR and Postman headers, k8s and ECS env
-        # entries, SSM parameters. The value is read under its name too, as a pair's is.
-        label = next(
-            (value[n] for n in ("name", "Name", "key", "Key") if isinstance(value.get(n), str)), ""
-        )
-        if _credential_key(label[-200:]) or _ssn_key(label[-200:]):
-            for n in ("value", "Value"):
-                if n in value:
-                    yield from _keyed(label, value[n], f"{path}.{n}", extra, depth + 1)
+        # entries, SSM parameters. The value is read under its name too, as a pair's is, and
+        # as the audit logger reads it (one helper, so the two cannot drift).
+        label = _nv_label(value.items())
+        if label is not None:
+            for k, v in value.items():
+                if _nv_value_key(k, label):
+                    yield from _keyed(label, v, f"{path}.{k}", extra, depth + 1)
     elif isinstance(value, list | tuple):
         # A list of (name, value) pairs, as in httpx/aiohttp header lists. Only a list of
         # pairs: a bare ["password", "email"] is two column names, not an assignment.

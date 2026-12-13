@@ -313,6 +313,12 @@ FINAL_MAX_CHARS = 8 * 1024 * 1024
 # laptop), never past MAX_CHECK_S.
 CHECK_S_PER_CHAR = 50e-6
 MAX_CHECK_S = 120.0
+# Characters one text run's part joins may add to its scans (see _windows): one full-size scan,
+# or this many times the run's own size, whichever is more (messages of about 9 characters add
+# about 120 times their size, of 4 about 230, of 2 about 510). Past that the run is refused
+# unscanned (its audit text withheld).
+JOIN_SCAN_CHARS = DEFAULT_MAX_SCAN_CHARS
+JOIN_SCAN_RATIO = 192
 MEMO_ENTRIES = 65_536  # scan verdicts kept per guardrail (digests and match offsets, no text)
 # Attribute on a call's LiteLLM logging object: the strings the request hook screened alone that
 # have injection signals too weak to flag. The final-body gate screens them apart wherever a
@@ -1156,6 +1162,18 @@ def _credential(path: Path_) -> bool:
 _HEADER_MAPS = frozenset(
     {("headers",), ("extra_headers",), ("provider_specific_header", "extra_headers")}
 )
+# Any spelling of an X-Amzn-Bedrock-* header name: case, and separators a proxy may rewrite.
+_BEDROCK_HEADER = re.compile(r"[\W_]*x[\W_]*amzn[\W_]*bedrock", re.IGNORECASE)
+
+
+def _header_names(data: Mapping[str, Any]) -> list[str]:
+    """The names in the header maps LiteLLM sends (see :data:`_HEADER_MAPS`)."""
+    maps = [data.get("headers"), data.get("extra_headers")]
+    specific = data.get("provider_specific_header")
+    for entry in specific if isinstance(specific, list) else [specific]:
+        if isinstance(entry, dict):
+            maps.append(entry.get("extra_headers"))
+    return [str(k) for m in maps if isinstance(m, dict) for k in m]
 
 
 # Provider tools known to read nothing from outside, by the last name _hosted gives them (the
@@ -1261,26 +1279,38 @@ def _operator_keys(data: Mapping[str, Any]) -> frozenset[str]:
 
 
 def _windows(
-    parts: Sequence[str], reach: int = 1024, size: int = DEFAULT_MAX_SCAN_CHARS
+    parts: Sequence[str],
+    reach: int = 1024,
+    size: int = DEFAULT_MAX_SCAN_CHARS,
+    budget: bool = False,
 ) -> list[tuple[int, int]]:
     """Where to scan the no-separator join of ``parts``: all of it (past the detectors' scan
     limit, in windows of that size overlapping by half, so a match up to half of it long is
     whole in one), and, at each join with no whitespace on either side (the character before
     can defeat a key's boundary guard: ``abcd1234_`` + ``Authorization``, ``4`` + ``--password``),
     the parts ending and the parts starting there, as each part alone ends or starts with a
-    boundary.
+    boundary. ``budget``: raise ``_Stop("too_many_parts")`` past :data:`JOIN_SCAN_CHARS` (the
+    LiteLLM hooks, which have no part cap; the gateway caps parts at MAX_EXTRA_PARTS).
     shortcut: about ``reach`` chars of whole parts each way; raise it for longer split secrets."""
     starts = [0, *itertools.accumulate(len(p) for p in parts)]
     joined = "".join(parts)
     step = size // 2
     out = {(lo, min(lo + size, len(joined))) for lo in range(0, max(len(joined) - step, 1), step)}
+    # Each join's windows are about 2 * reach however short its parts: thousands of tiny parts
+    # would cost about 1,000 times their size to scan. Past this budget, refuse to scan at all.
+    left = max(JOIN_SCAN_CHARS, JOIN_SCAN_RATIO * len(joined)) if budget else float("inf")
     for k in range(1, len(parts)):
         e = starts[k]
         _live()
         if 0 < e < len(joined) and not (joined[e - 1].isspace() or joined[e].isspace()):
             lo = min(starts[bisect.bisect_left(starts, e - reach)], starts[k - 1])
             hi = max(starts[bisect.bisect_right(starts, e + reach) - 1], starts[k + 1])
-            out |= {(lo, e), (e, hi)}
+            for win in ((lo, e), (e, hi)):
+                if win not in out:
+                    out.add(win)
+                    left -= win[1] - win[0]
+            if left < 0:
+                raise _Stop("too_many_parts")
     return sorted(out)
 
 
@@ -1289,15 +1319,18 @@ def _audit_text(c: _Ctx, parts: Sequence[str]) -> str:
     shows cut out first (see ``audit_parts``)."""
     if sum(map(len, parts)) > DEFAULT_MAX_SCAN_CHARS:
         return "\n".join(parts)  # longer still with newlines: the logger withholds it whole
-    return "\n".join(audit_parts(parts, getattr(c.log, "detectors", ())))
+    return "\n".join(audit_parts(parts, getattr(c.log, "detectors", ()), budget=True))
 
 
-def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
+def audit_parts(
+    parts: Sequence[str], extra: tuple[Any, ...] = (), budget: bool = False
+) -> list[str]:
     """``parts`` with every sensitive span found in their no-separator join (as LiteLLM,
     clients and model servers join them) replaced where it falls. An audit record's own
     redactor sees the parts apart: a secret split across them matches in none, and a value
     wholly inside one part (``pw='`` + ``S3cr3t'``) needs the key in the part before it.
-    ``raw``: a trailing superscript or zero-width-joined letter breaks a folded match."""
+    ``raw``: a trailing superscript or zero-width-joined letter breaks a folded match.
+    ``budget``: see :func:`_windows`; past it every part is withheld."""
     if len(parts) < 2:
         return list(parts)
     joined = "".join(parts)
@@ -1309,7 +1342,12 @@ def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
         found = find_sensitive(parts[i], include_email=True, max_scan_chars=len(parts[i]))
         return frozenset(f.start for f in found if f.kind == "email")
 
-    for lo, hi in _windows(parts):
+    try:
+        windows = _windows(parts, budget=budget)
+    except _Stop:  # too many joins to redact: withheld, as the logger withholds an unscanned text
+        return ["[REDACTED:scan_limit]"] * len(parts)
+    for lo, hi in windows:
+        _live()
         text = joined[lo:hi]
         found = find_sensitive(
             text, include_email=True, extra=extra, max_scan_chars=len(text), raw=True
@@ -1327,6 +1365,7 @@ def audit_parts(parts: Sequence[str], extra: tuple[Any, ...] = ()) -> list[str]:
                     spans.setdefault(i, []).append((*cut, f.kind))
     out = list(parts)
     for i, cuts in spans.items():
+        _live()
         # A join cut can erase this part's key (`--password`, `Authorization`) whose value the
         # join never matched (no key boundary after the previous part): cut what the part shows
         # alone too. Its own addresses the cuts leave whole stay with the logger (fingerprint).
@@ -1506,7 +1545,7 @@ def _join_signals(
     for spaced in (parts, [*(f"{p} " for p in parts[:-1]), parts[-1]]):
         text = "".join(spaced)
         starts = [0, *itertools.accumulate(map(len, spaced))]
-        for lo, hi in _windows(spaced):
+        for lo, hi in _windows(spaced, budget=True):  # only the LiteLLM hooks call this
             tick()
             found = set(scanner.scan(text[lo:hi] if lo == 0 else f" {text[lo:hi]}").signals)
             found.discard("hidden_characters")  # a count of invisible characters (emoji joiners)
@@ -1542,6 +1581,7 @@ def _cross_matches(
     known: Mapping[str, list[tuple[int, int]]],
     surface: str = "upstream",
     scan: Callable[..., DlpResult] | None = None,
+    budget: bool = False,
 ) -> list[DlpMatch]:
     """Redact or block matches in the no-separator join of the unredacted ``parts`` that no
     part's own scan acts on at that span: one across a part boundary, or one whose context
@@ -1549,6 +1589,7 @@ def _cross_matches(
     rest of a match (``DB_PASSWORD=Hunt`` then ``er2...``). A match within a span a part's own
     scan acts on is skipped: it is redacted whole in its part (or, where two parts' spans
     meet, in both). ``known``: each part's acted spans, by text, where already scanned.
+    ``budget``: see :func:`_windows`.
     ``scan``: ``dlp.scan`` on ``surface`` (by default), or one that remembers its verdicts."""
     scan = scan or functools.partial(dlp.scan, surface=surface)
     text = "".join(parts)
@@ -1567,13 +1608,17 @@ def _cross_matches(
         i = bisect.bisect_right(lows, lo) - 1
         return i >= 0 and hi <= covered[i][1]
 
-    return [
-        m
-        for lo, hi in _windows(parts)
+    out: list[DlpMatch] = []
+    for lo, hi in _windows(parts, budget=budget):
+        _live()
         # Uncapped: 50 covered matches in front must not push a crossing one out of the records.
-        for m in scan(text[lo:hi], cap=False).matches
-        if m.action in ("redact", "block") and not redacted(lo + m.offset, lo + m.offset + m.length)
-    ]
+        out += [
+            m
+            for m in scan(text[lo:hi], cap=False).matches
+            if m.action in ("redact", "block")
+            and not redacted(lo + m.offset, lo + m.offset + m.length)
+        ]
+    return out
 
 
 def _answer_taint(view: Any) -> list[str]:
@@ -2893,6 +2938,10 @@ class Checker:
         served = _SERVED.set(_families(_served_models(data)))
         try:
             return self._check_request(data, call_type, who, source)
+        except _Stop as stop:  # too_many_parts: a text run too costly to check (see _windows)
+            msg = "request has too many text parts to check"
+            self._block(self._ctx(data, who), stop.reason, msg)
+            raise  # monitor mode: a check that failed, recorded and let through
         finally:
             _SERVED.reset(served)
 
@@ -2934,6 +2983,10 @@ class Checker:
             and k not in _TOOL_KEYS
             and k not in operator
         }
+        # Every text run checked joined below is within one of these: one too costly to scan is
+        # refused before any is scanned (see _windows).
+        for _, group in _upstream_joins(body):
+            _windows(group, budget=True)
         found = strings(body, answer=False)
         if call_type in _EMBEDDINGS:
             found = [_embedded(s) for s in found]
@@ -3176,6 +3229,10 @@ class Checker:
             unknown.append("prompt")
         if call_type in _EMBEDDINGS and "text" in data:  # Nova's input, an S3 source included
             unknown.append("text")
+        # Bedrock settings sent as headers (LiteLLM moves the deployment's guardrailConfig into
+        # X-Amzn-Bedrock-GuardrailIdentifier on invoke routes, and a client's header wins), as
+        # the body fields guardrailConfig and performanceConfig are refused.
+        unknown += [n for n in _header_names(data) if _BEDROCK_HEADER.match(n)]
         if unknown:  # the names are client-chosen: counted, never echoed
             msg = "request parameter not supported by the agentsec guardrail"
             self._block(c, "unsupported_param", msg, count=len(unknown))
@@ -3339,7 +3396,7 @@ class Checker:
             broken = True
         for where, group in [*parts.items(), *_upstream_joins(body)]:
             if len(group) > 1:
-                joined = _cross_matches(dlp, group, spans, scan=self._upstream)
+                joined = _cross_matches(dlp, group, spans, scan=self._upstream, budget=True)
                 at = _fmt((*where, "(joined)"))
                 hits += [dataclasses.replace(m, location=at) for m in joined]
                 broken |= bool(joined)  # a match across parts cannot be redacted in place
@@ -3471,7 +3528,7 @@ class Checker:
             if len(group) < 2:
                 continue
             text = "".join(group)
-            for lo, hi in _windows(group):
+            for lo, hi in _windows(group, budget=True):
                 w.tick()
                 found = self._upstream(text[lo:hi]).matches
                 if any(m.action in ("redact", "block") for m in found):

@@ -195,3 +195,30 @@ def test_other_client_headers_still_pass(make):
         extra_headers={"X-Request-Id": "r1", "x-amzn-trace-id": "Root=1-abc"},
     )
     checker.check_request(data, "acompletion", WHO)
+
+
+def test_a_long_coding_context_fits_its_size_budget(make):
+    """The shipped detectors on a clean 75,000-character source file in a tool result, with a
+    0.1 s base: the check ends inside the per-character budget the hook gives it (sized here by
+    the file alone, a little less than the hook counts). Round 28's credential rules made each
+    scan about 40% slower, and with the old budget the LiteLLM run of this request timed out
+    on CI (500 internal_error)."""
+    from tests.conftest import ROOT
+
+    unit = "\n\ndef f_{0}(x: int) -> int:\n    return x * {0} + {1}\n"
+    code = "".join(unit.format(i, i % 7) for i in range(1600))[:75_000]
+    dlp = (ROOT / "examples" / "litellm" / "dlp.yaml").read_text(encoding="utf-8")
+    checker = make(dlp=dlp.replace("{upstream: redact,", "{upstream: block,"),
+                   agentsec_check_timeout_s=0.1)  # fmt: skip
+    call = {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+    data = _data(
+        messages=[
+            {"role": "user", "content": "Fix the failing test."},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": code},
+            {"role": "user", "content": "Go on."},
+        ]
+    )
+    start = time.perf_counter()
+    checker.check_request(data, "acompletion", WHO)
+    assert time.perf_counter() - start < checker.timeout(len(code))

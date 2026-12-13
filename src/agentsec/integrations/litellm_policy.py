@@ -309,9 +309,10 @@ _BASE64 = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
 # reads (past the detectors' scan limit, in overlapping windows) before it refuses it unread.
 FINAL_MAX_CHARS = 8 * 1024 * 1024
 # A check's time limit: agentsec_check_timeout_s plus this per character of the request or
-# answer (about 50 s more per million: real source code scans at up to ~40 us a character on a
-# laptop), never past MAX_CHECK_S.
-CHECK_S_PER_CHAR = 50e-6
+# answer (about 75 s more per million: real source code scans at up to ~55 us a character on a
+# laptop, about twice that on a shared CI runner), never past MAX_CHECK_S. Raise it when the
+# detectors grow: round 28's 21 credential rules made each scan about 40% slower.
+CHECK_S_PER_CHAR = 75e-6
 MAX_CHECK_S = 120.0
 # Characters one text run's part joins may add to its scans (see _windows): one full-size scan,
 # or this many times the run's own size, whichever is more (messages of about 9 characters add

@@ -182,7 +182,13 @@ _NOT_PAGING = "".join(
 # The key's closing quote, plain or backslash-escaped: JSON text inside a string or a shell
 # command (curl -d "{\"password\": ...}") writes it as \", or \\\" one level deeper. A "]"
 # after it is a subscript: ENV['DB_PASSWORD'] ||= ..., config["password"] = ...
-_ESC_QUOTE = r"(?:\\{0,7}[\"']\]?)?"
+# Markdown emphasis or a code span, or a closing inline HTML tag, around the key or after the
+# separator: **Password:** x, `DB_PASSWORD` = `x`, <b>Password:</b> x render as "Password: x".
+_MARKUP = r"(?:[*_`]{1,3}|</[A-Za-z][A-Za-z0-9]{0,9}>)"
+_ESC_QUOTE = r"(?:\\{0,7}[\"']\]?|" + _MARKUP + ")?"
+# Not our own placeholder (redaction stays idempotent), but only a whole one: the value
+# "[REDACTED:x]Sup3rS3cretPw" still holds the password after it.
+_REDACTED = r"(?!\[REDACTED:[a-z0-9_]+\][*_`]{0,3}(?:[\s\"'`&,;@)\]}\\|<>]|[.!?:]*(?:\s|$)))"
 # A type annotation before a string literal (password: str = "x", let pw: &'static str = "x",
 # TypeScript password?: string = `x`) belongs to the operator, so the value after "=" is the one
 # taken. Commas only inside brackets (Dict[str, str]), so def f(token: str, x="y") is not one.
@@ -216,7 +222,9 @@ _ASSIGN_OP = (
     + _TYPED_TAIL
     + ")"
     + _YAML_PROPS
-    + r")\s*)"
+    + r")\s*)(?:"
+    + _MARKUP
+    + r"[ \t]*(?:\r?\n[ \t]*)?)?"
 )
 # At the start of a line, KEY=>value (no space before the "=") is a value that starts with ">".
 _LINE_OP = r"(?:=(?=>)|" + _ASSIGN_OP + ")"
@@ -332,7 +340,8 @@ def _list_rule(kind: str, key: str, first: str = "") -> _Rule:
         "secret",
         re.compile(
             key
-            + r"\[\s{0,64}(\\{0,7})([\"'])(?!\[REDACTED:)"
+            + r"\[\s{0,64}(\\{0,7})([\"'])"
+            + _REDACTED
             + first
             + "("
             + elem(r"\2")
@@ -391,8 +400,11 @@ def _not_a_value(lit: re.Match[str]) -> str:
 # ${{ secrets.X }}, ${var.db_password}, $(cat /run/secrets/db). Not $uperS3cret: environment
 # variables are upper case, and many passwords start with "$". ${X:-fallback} holds one.
 _REFERENCE = re.compile(
-    r"\$(?:\{\{[ \t]*[\w.]+[ \t]*\}\}|\{[A-Za-z_][\w.]*\}|[A-Z_][A-Z0-9_]*+|\([^()\n]{0,256}\)?)"
+    r"\$(?:\{\{[ \t]*[\w.]+[ \t]*\}\}|\{[A-Za-z_][\w.]*\}|[A-Z_][A-Z0-9_]*+"
+    # Not $(echo x) or $(printf x): the literal there is the value.
+    r"|\((?![ \t]*(?:echo|printf)\b)[^()\n]{0,256}\)?)"
 )
+_SCHEME_REFERENCE = re.compile(r"(?:[A-Za-z][\w-]{0,31}[ \t]+)?(?:" + _REFERENCE.pattern + ")")
 _PLACEHOLDER = r"%[A-Za-z_]\w*+%|(?i:your[-_][a-z_-]*+)|<[\w -]{1,64}>"
 # A name for a credential: lowercase or camelCase (db_password, apiKey), or a constant with an
 # underscore before the word (OPENAI_API_KEY). A password can look like a name (SuperSecret).
@@ -402,7 +414,8 @@ _CREDENTIAL_VAR = (
 )
 _NO_VALUE = re.compile(
     # A call or subscript: code that computes the value. Numbers only in a function's or a
-    # method's (secrets.token_hex(32)): Summer(2024) is a password.
+    # method's (secrets.token_hex(32)): Summer(2024) is a password. Not $(echo x): a literal.
+    r"(?![ \t]*\$\([ \t]*(?:echo|printf)\b)"
     r"(?:(?:new|await)\s+)?(?=[^(\[]*[(\[])(?:(?=[a-z_$]|[^(\[]*\.)"
     + _IDENT
     + r"(?:[\s()\[\],.=?:|&!+*/%-]|"
@@ -414,7 +427,9 @@ _NO_VALUE = re.compile(
     # token (v1.abc123, pk.eyJ1...) names none.
     r"|(?:" + _IDENT + r"\.)+" + _CREDENTIAL_VAR + r"(?:\." + _IDENT + r")*+"
     r"|" + _CREDENTIAL_VAR + r"(?:\." + _IDENT + r")++"
-    r"|\$\{?[A-Za-z_]\w*+\}?|" + _PLACEHOLDER + "|"
+    # A reference as _REFERENCE reads one (its "}" may have been stripped): $Summer2024 and
+    # $uperS3cret are passwords.
+    r"|" + _REFERENCE.pattern + r"|\$\{[A-Za-z_][\w.]*+|" + _PLACEHOLDER + "|"
     r"None|nil|undefined|str|bytes|string|String|object|Any|SecretStr|SecretBytes|await"
 )
 # Where the key is an environment variable, a CLI flag or a URL parameter (DB_PASSWORD=x,
@@ -497,7 +512,7 @@ def _assignment_rules(
         _Rule(
             kind,
             "secret",
-            re.compile(key + r"(?!\\{0,7}[\"'])(?!\[REDACTED:)([^\s\"'&,;]{4,})"),
+            re.compile(key + r"(?!\\{0,7}[\"'])" + _REDACTED + r"([^\s\"'&,;]{4,})"),
             check=check,
             group=1,
         ),
@@ -540,13 +555,14 @@ def _assignment_rules(
 
 
 _LINE_START = r"(?m:^)[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?[\w.-]{0,64}?"
-_LINE_VALUE = r"(?!\\{0,7}[\"'])(?!\[REDACTED:)(\S{4,})"
+# The value runs to a blank, so after redaction only a blank or the end follows the placeholder.
+_LINE_VALUE = r"(?!\\{0,7}[\"'])(?!\[REDACTED:[a-z0-9_]+\](?:\s|$))(\S{4,})"
 # Anywhere else (ENV KEY=..., set KEY=..., -e "KEY=...", `KEY=...`), a '&', ',' or ';' in the
 # value's first 4 characters fails closed: the value runs to whitespace or a quote, unless the
 # separator starts the next field (Password=abc;Database=app) or no 4-character run follows
 # (token: str, x: int). The lookaheads are bounded: unbounded, "pw=a;!" repeated is quadratic.
 _SPLIT_VALUE = (
-    r"(?!\\{0,7}[\"'])(?!\[REDACTED:)(?![^\s\"'&,;]{4})"
+    r"(?!\\{0,7}[\"'])" + _REDACTED + r"(?![^\s\"'&,;]{4})"
     r"(?![^\s\"'`]{0,64}?[&,;][\w.-]{1,64}[=:])"
     r"((?=[^\s\"'`]{0,64}?[^\s\"'`&,;=:]{4})[^\s\"'`]{4,})"
 )
@@ -606,8 +622,9 @@ _EXPR_VALUE = (
 # split). Blank lines inside the block are part of it.
 _YAML_BLOCK = (
     r"[ \t]*:(?:[ \t]*(?:!\S{0,64}|&\S{1,64})(?=[ \t])){0,4}[ \t]*[|>][1-9+-]{0,2}[ \t]*"
-    r"(?:#[^\n]*)?\r?\n(?:[ \t]*\r?\n)*([ \t]+)(?!\[REDACTED:)"
-    r"(\S[^\r\n]*(?:(?:\r?\n[ \t]*(?=\r?\n))*\r?\n\1[^\r\n]*){0,256})"
+    r"(?:#[^\n]*)?\r?\n(?:[ \t]*\r?\n)*([ \t]+)"
+    + _REDACTED
+    + r"(\S[^\r\n]*(?:(?:\r?\n[ \t]*(?=\r?\n))*\r?\n\1[^\r\n]*){0,256})"
 )
 
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
@@ -652,8 +669,12 @@ _RULES: tuple[_Rule, ...] = (
         # password runs on through later "@"s. A quote, "<", ">" or "`" is part of it unless it
         # ends the URL (a JSON string close: '","email":"a@b'), so the match stays in its field.
         re.compile(
-            _EDGE_START + r"[a-z][a-z0-9+.-]{0,31}://[^\s:/@]*:(?!\[REDACTED:)"
-            r"((?:[^\s/@\"'<>`]|" + _URL_QUOTE + r")+"
+            _EDGE_START
+            + r"[a-z][a-z0-9+.-]{0,31}://[^\s:/@]*:"
+            + _REDACTED
+            + r"((?:[^\s/@\"'<>`]|"
+            + _URL_QUOTE
+            + r")+"
             r"(?:@(?:[^\s/?#@\"'<>`]|" + _URL_QUOTE + r")+)*)@",
             re.IGNORECASE,
         ),
@@ -693,6 +714,73 @@ _RULES: tuple[_Rule, ...] = (
             ("", _ASSIGN_OP, _EXPR_VALUE),
         )
     ),
+    # A Markdown table row: | DB password | x |. A one-word cell only, and not a field table's
+    # type or flag column (| password | string | required |).
+    *(
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                # A row starts its line: "grep password | head" is a pipe.
+                r"^[ \t]*(?:\|[^|\n]{0,256}){0,8}?\|[^|\n]{0,64}?"
+                + name
+                + _MARKUP
+                + r"?[ \t]*:?[ \t]*\|[ \t]*"
+                r"(?:[*_`]{1,3})?"
+                + _REDACTED
+                + r"(?!(?i:required|optional|yes|no|none|n/a)(?:[*_`]{1,3})?[ \t]*(?:\||$))"
+                r"([^\s|]{4,}?)(?:[*_`]{1,3})?[ \t]*(?:\||$)",
+                re.MULTILINE,
+            ),
+            check=_holds_value,
+            group=1,
+        )
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+    ),
+    # {"name": "Authorization", "value": "..."} in JSON (escaped too) or a Python repr, and
+    # "- name: DB_PASSWORD\n  value: x" in YAML: HAR and Postman headers, k8s and ECS env
+    # entries, SSM parameters (a few fields may sit in between).
+    *(
+        _Rule(
+            kind,
+            "secret",
+            pattern,
+            # A reference, or one after a scheme ("Bearer $TOKEN").
+            check=lambda m, g=group: not _SCHEME_REFERENCE.fullmatch(m.group(g)),
+            group=group,
+        )
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+            ("authorization_header", r"(?i:(?:proxy-)?authorization)"),
+            ("cookie_header", r"(?i:(?:set-)?cookie)"),
+        )
+        for pattern, group in (
+            (
+                re.compile(
+                    r"(\\{0,7}[\"'])(?i:name|key)\1[ \t]*:\s*\1[^\"'\n]{0,128}?" + name + r"\1"
+                    r"(?:\s*,\s*\1[\w-]{1,32}\1[ \t]*:[ \t]*(?:\1[^\"'\n]{0,256}\1|[\w.-]{1,32}))"
+                    r"{0,4}\s*,\s*\1(?i:value)\1[ \t]*:\s*\1"
+                    + _REDACTED
+                    + r"((?:(?!\1)(?:[^\\\n]|\\.)){1,4096})\1"
+                ),
+                2,
+            ),
+            (
+                re.compile(
+                    r"(?m:^)[ \t]*(?:-[ \t]+)?(?i:name|key):[ \t]*[\"']?[^\s\"']{0,128}?"
+                    + name
+                    + r"[\"']?[ \t]*\r?\n[ \t]*(?i:value):[ \t]+"
+                    + _REDACTED
+                    + r"(\S[^\r\n]{0,4095})"
+                ),
+                1,
+            ),
+        )
+    ),
     # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;
     # the value runs while lines keep the first line's indent.
     *(
@@ -702,22 +790,117 @@ _RULES: tuple[_Rule, ...] = (
             ("secret_assignment", _CREDENTIAL_NAME),
         )
     ),
+    # Plain on-disk credential formats with no "=" or ":" after the key: a YAML list under the
+    # key, an XML element (Maven settings.xml <password>x</password>), a .netrc entry.
+    *(
+        _Rule(
+            kind,
+            "secret",
+            pattern,
+            check=lambda m, g=group: not _REFERENCE.fullmatch(m.group(g)),
+            group=group,
+        )
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for pattern, group in (
+            (
+                re.compile(
+                    name + _ESC_QUOTE + r"[ \t]*:[ \t]*(?:#[^\n]*)?\r?\n(?:[ \t]*\r?\n)*"
+                    r"[ \t]*-[ \t]+"
+                    + _REDACTED
+                    + r"(\S[^\r\n]*(?:\r?\n[ \t]*-[ \t]+[^\r\n]*){0,256})"
+                ),
+                1,
+            ),
+            (
+                re.compile(
+                    r"<([\w.:-]{0,64}?"
+                    + name
+                    + r")(?:[ \t][^<>\n]{0,256})?>[ \t]*"
+                    + _NOT_LITERAL
+                    + _REDACTED
+                    + r"(<!\[CDATA\[[^\]]{1,4096}\]\]>|[^<\s][^<\n]{3,4095}?)[ \t]*</\1>"
+                ),
+                2,
+            ),
+            (  # An HTML table: <td>Password</td><td>x</td>.
+                re.compile(
+                    name
+                    + r"[ \t]*:?[ \t]*</t[dh]>\s*<td(?:[ \t][^<>\n]{0,256})?>[ \t]*"
+                    + _REDACTED
+                    + r"([^<\s][^<\n]{3,4095}?)[ \t]*</td>"
+                ),
+                1,
+            ),
+        )
+    ),
     _Rule(
-        "cli_credential",
+        "password_assignment",
         "secret",
-        re.compile(_CURL_USER + r"[^\s:\"']+:(?!\[REDACTED:)([^\s\"']+)"),
+        re.compile(
+            r"(?<![\w-])(?:machine[ \t]+\S{1,256}|default)"
+            r"(?:\s+(?:login|account|port)[ \t]+\S{1,256}){0,4}\s+password[ \t]+"
+            + _REDACTED
+            + r"(\S+)"
+        ),
+        group=1,
+    ),
+    # A .pgpass line: host:port:database:user:password.
+    _Rule(
+        "password_assignment",
+        "secret",
+        re.compile(
+            r"(?m:^)[ \t]*[^\s:#]{1,256}:(?:\d{1,5}|\*):[^\s:]{1,256}:[^\s:]{1,256}:"
+            + _REDACTED
+            + r"(\S[^\r\n]{0,4095})"
+        ),
+        group=1,
+    ),
+    # SQL: CREATE USER u IDENTIFIED BY 'x' (MySQL, Oracle), IDENTIFIED WITH plugin BY 'x',
+    # CREATE ROLE u WITH LOGIN PASSWORD 'x' and ALTER USER u PASSWORD 'x' (PostgreSQL).
+    *(
+        _Rule(
+            "password_assignment",
+            "secret",
+            re.compile(head + r"(['\"])" + _REDACTED + r"((?:(?!\1)[^\\\n]|\\.|\1\1){1,4096})\1"),
+            check=lambda m: not _REFERENCE.fullmatch(m.group(2)),
+            group=2,
+        )
+        for head in (
+            r"(?i:identified[ \t]+(?:with[ \t]+\S{1,64}[ \t]+)?by[ \t]+(?:password[ \t]+)?)",
+            r"(?i:(?<![\w-])(?:create|alter)[ \t]+(?:user|role|login)[ \t][^;\n]{0,256}?"
+            r"(?<![\w-])password[ \t]+)",
+        )
+    ),
+    _Rule(
+        "password_assignment",
+        "secret",
+        re.compile(
+            r"(?i:identified[ \t]+(?:with[ \t]+\S{1,64}[ \t]+)?by[ \t]+(?!values[ \t]))"
+            + _REDACTED
+            + r"([^\s'\";]{4,})"
+        ),
+        check=_not_a_reference,
         group=1,
     ),
     _Rule(
         "cli_credential",
         "secret",
-        re.compile(_CURL_USER + r"\"[^\":\n]*:(?!\[REDACTED:)((?:[^\"\\\n]|\\.)+)"),
+        re.compile(_CURL_USER + r"[^\s:\"']+:" + _REDACTED + r"([^\s\"']+)"),
         group=1,
     ),
     _Rule(
         "cli_credential",
         "secret",
-        re.compile(_CURL_USER + r"'[^':\n]*:(?!\[REDACTED:)([^'\n]+)"),
+        re.compile(_CURL_USER + r"\"[^\":\n]*:" + _REDACTED + r"((?:[^\"\\\n]|\\.)+)"),
+        group=1,
+    ),
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(_CURL_USER + r"'[^':\n]*:" + _REDACTED + r"([^'\n]+)"),
         group=1,
     ),
     _Rule(
@@ -725,7 +908,7 @@ _RULES: tuple[_Rule, ...] = (
         "secret",
         # In backslash-escaped quotes (a JSON argv array inside a JSON string).
         re.compile(
-            _CURL_USER + r"\\{1,7}\"[^\"\\\n:]*:(?!\[REDACTED:)((?:[^\"\\\n]|\\(?!\\{0,6}\"))+)"
+            _CURL_USER + r"\\{1,7}\"[^\"\\\n:]*:" + _REDACTED + r"((?:[^\"\\\n]|\\(?!\\{0,6}\"))+)"
         ),
         group=1,
     ),
@@ -735,7 +918,9 @@ _RULES: tuple[_Rule, ...] = (
         # -H "Authorization: Bearer X" with a token shorter than the general rules accept.
         re.compile(
             r"(?:-H|--header)[ \t]*(?:\\{0,7}[\"'])?(?i:(?:proxy-)?authorization):[ \t]*"
-            r"(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?+(?!\[REDACTED:)("
+            r"(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?+"
+            + _REDACTED
+            + r"("
             + _AUTH_PARAMS
             + r"|(?:[^\s\"'\\]|\\(?!\\{0,6}[\"']))+)"
         ),
@@ -771,7 +956,8 @@ _RULES: tuple[_Rule, ...] = (
             + r"(?:proxy-)?authorization"
             + _HDR_SEP
             + r"(?:bearer|token|apikey|api-key|key|dpop|digest|hmac|negotiate|ntlm|sso-key)\s+"
-            + r"(?!\[REDACTED:)("
+            + _REDACTED
+            + r"(?:\[REDACTED:[a-z0-9_]+\])*+("
             + _AUTH_PARAMS
             + r"|[A-Za-z0-9._~+/=:-]+)"
         ),
@@ -786,7 +972,9 @@ _RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"authorization"
             + _HDR_SEP
-            + r"(?:[a-z][a-z0-9-]*\s+)?(?!\[REDACTED:)("
+            + r"(?:[a-z][a-z0-9-]*\s+)?"
+            + _REDACTED
+            + r"(?:\[REDACTED:[a-z0-9_]+\])*+("
             + _AUTH_PARAMS
             + r"|[A-Za-z0-9._~+/=:-]{12,})"
         ),
@@ -802,7 +990,8 @@ _RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"(?:proxy-)?authentication-info"
             + _HDR_SEP
-            + r"(?!\[REDACTED:)("
+            + _REDACTED
+            + r"("
             + _AUTH_PARAMS
             + r")"
         ),
@@ -936,8 +1125,9 @@ _RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"(?:set-)?cookie"
             + _ESC_QUOTE
-            + r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?(?!\[REDACTED:)"
-            r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
+            + r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?"
+            + _REDACTED
+            + r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
         ),
         group=1,
     ),

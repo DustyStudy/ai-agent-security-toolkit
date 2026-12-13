@@ -751,7 +751,7 @@ def _field_strings(value: Any) -> list[str]:
             stack += v
         elif isinstance(v, str):
             out.append(v)
-            if v[:1] in ("{", "[", '"'):
+            if v.lstrip()[:1] in ("{", "[", '"'):  # JSON (and the upstream) skip leading space
                 with contextlib.suppress(ValueError, RecursionError):
                     stack.append(json.loads(v))
     return out

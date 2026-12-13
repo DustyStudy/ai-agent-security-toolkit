@@ -1,0 +1,55 @@
+# Adds audit-log shipping to the Docker stack in examples/litellm/docker (README.md here).
+# From examples/litellm/docker, with AWS_REGION, AUDIT_BUCKET and AUDIT_SOURCE_ID in .env:
+#
+#   docker compose -f compose.yaml -f ../aws/compose.aws.yaml up -d
+#
+# Paths below are relative to examples/litellm/docker (the first -f file). Both containers read
+# the audit volume read-only. Credentials come from the standard AWS chain (on EC2, the
+# instance profile); put none in .env.
+services:
+  # Compose stops dependents first: the proxy stops before the two below, so the shipper sends
+  # and the checkpoint anchors the final records.
+  litellm:
+    depends_on:
+      audit-shipper: {condition: service_started}
+      audit-checkpoint: {condition: service_started}
+
+  audit-shipper:
+    image: public.ecr.aws/aws-observability/aws-for-fluent-bit:3.5.12@sha256:6771a6d70440558d5f910e67a59e54c6a43a48e525b8bd4296bb334b1b8f6be2
+    entrypoint: ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/agentsec.yaml"]
+    environment:
+      AWS_REGION: ${AWS_REGION:?set AWS_REGION in .env}
+      AUDIT_BUCKET: ${AUDIT_BUCKET:?set AUDIT_BUCKET in .env}
+      AUDIT_SOURCE_ID: ${AUDIT_SOURCE_ID:?set AUDIT_SOURCE_ID in .env}
+    volumes:
+      - ../aws/fluent-bit.yaml:/fluent-bit/etc/agentsec.yaml:ro
+      - audit:/var/log/agentsec:ro
+      - shipper-state:/fluent-bit/state     # offsets, unsent records, S3 buffer
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 60s                  # above the 30 s grace in fluent-bit.yaml
+
+  audit-checkpoint:
+    image: public.ecr.aws/aws-cli/aws-cli:2.43.7@sha256:7c55c4b0a46756763006bc78766dcbcbb30f1642f26a5ec73b31af255bff12bd
+    entrypoint: ["/bin/sh", "/usr/local/bin/checkpoint.sh"]
+    environment:
+      AWS_REGION: ${AWS_REGION:?set AWS_REGION in .env}
+      AUDIT_BUCKET: ${AUDIT_BUCKET:?set AUDIT_BUCKET in .env}
+      AUDIT_SOURCE_ID: ${AUDIT_SOURCE_ID:?set AUDIT_SOURCE_ID in .env}
+      CHECKPOINT_INTERVAL: "300"
+      HOME: /tmp
+    volumes:
+      - ../aws/checkpoint.sh:/usr/local/bin/checkpoint.sh:ro
+      - audit:/var/log/agentsec:ro
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 60s                  # time for the last pass after SIGTERM
+
+volumes:
+  shipper-state: {}

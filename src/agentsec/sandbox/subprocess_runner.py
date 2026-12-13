@@ -605,6 +605,18 @@ class SafeCommandRunner:
         # the arguments checked above.
         if checks_args and os.name == "nt":
             for a in args:
+                # A program with an ANSI main() gets the command line converted to the ANSI code
+                # page with best-fit mapping: U+FF0D becomes '-', U+FF02 '"', U+3000 ' ', U+FF20 '@'.
+                # Strict "mbcs" refuses best-fit and unmappable characters, so what passes arrives
+                # unchanged.
+                try:
+                    a.encode("mbcs")
+                except UnicodeEncodeError:
+                    raise CommandDenied(
+                        f"argument {a!r} has a character the Windows ANSI code page cannot hold "
+                        "exactly; a program reading its arguments in that code page would get a "
+                        "look-alike ('\\uff0d' as '-') that was not checked"
+                    ) from None
                 if _WINDOWS_REPARSED.search(a):
                     raise CommandDenied(
                         f"argument {a!r} has a wildcard, bracket, brace, parenthesis, quote, line break or leading @/~ that a "

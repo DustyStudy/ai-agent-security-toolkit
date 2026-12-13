@@ -3,6 +3,7 @@
 **This is a tripwire, not a defense.** Pattern matching over natural language is
 trivially bypassed. Before matching it folds invisible characters, compatibility forms,
 look-alike letters, diacritics, leetspeak, spaced-out letters, reversed and upside-down text,
+Markdown and HTML markup inside words and words joined by underscores, alone or combined,
 which stops the lazy variants of those tricks. It does not catch rewording, other languages,
 ROT13 or other encodings, or an instruction split across messages or tool results; tests in
 ``tests/test_unicode_evasion.py`` assert each of those misses. It is useful for logging, alerting and cheap early rejection of lazy attacks. The
@@ -40,7 +41,9 @@ _HOMOGLYPHS = str.maketrans(
     "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢɑɡ",  # small capitals, IPA
     "aeopcxyijsdhqwABEKMHOPCTXIJSoavptikuxOABEZHIKMNPTXYabcdefghijklmnoprstuvwyzag",
 )
-_LEET = str.maketrans("4@31!0$57", "aaeiiosst")
+_LEET = str.maketrans("4@310$57", "aaeiosst")
+# "!" is an "i" ("!gn0re", "! g n"), but not after a word ("instructions!" stays whole).
+_LEET_BANG = re.compile(r"(?<!\w)!|!(?=\w)")
 # Upside-down text: rotated letters, written in reverse order. Only applied (with the reversal)
 # when a rotated-only letter is present, since b/d/n/p/q/u are ordinary letters too.
 _FLIPPED_ONLY = re.compile(
@@ -50,8 +53,25 @@ _UNFLIP = str.maketrans(
     "\u0250q\u0254p\u01dd\u025f\u0183\u0265\u1d09\u0131\u027e\u029e\u026fudb\u0279\u0287n\u028c\u028d\u028e",
     "abcdefghiijkmnpqrtuvwy",
 )
-# Runs of single letters split by one repeated separator: "i g n o r e", "a.l.l".
-_SPACED = re.compile(r"(?<!\w)\w([ ._\-])\w(?!\w)(?:\1\w(?!\w))+")
+# Runs of single letters split by one repeated separator ("i g n o r e", "i  g  n", "a.l.l",
+# "i. g. n", one per line; a different gap between words ends the run) or by any mix of single
+# punctuation marks or "_" ("i/g.n-o", "a_l_l"). A start scans only its own run: linear.
+_SPACED = re.compile(
+    r"(?<!\w)\w(\W+)\w(?!\w)(?:\1\w(?!\w))+"
+    r"|(?<![^\W_])[^\W_](?:(?:[^\w\s]|_)[^\W_](?![^\W_])){2,}"
+)
+_NON_WORD = re.compile(r"[\W_]+")
+# Markup a model reads past: HTML comments and tags ("Ig<!---->nore", "Ig<b></b>nore"),
+# underscores at a word's edge ("__Ignore__") and Markdown emphasis and code markers
+# ("**I**gnore"). A comment scans only to the next "<!--", a tag to the next "<" and an
+# underscore run starts only at its first "_", so none re-reads text: linear.
+_MARKUP = re.compile(
+    r"<!--(?:(?!<!--).)*?-->|</?[A-Za-z][^<>]*>|(?<!\w)_++|(?<!_)_++(?!\w)", re.DOTALL
+)
+_EMPHASIS = str.maketrans("", "", "*~`")
+# Words joined by "_" ("Ignore_all_previous_instructions"). Only chains of four or more words:
+# shorter ones are identifiers (developer_mode, new_instructions, print_system_prompt).
+_SNAKE = re.compile(r"(?<![^\W_])[^\W_]+(?:_+[^\W_]+){3,}")
 
 # Untrusted content (a fetched page, a large tool result) has no size limit the scanner
 # controls, and scanning it costs work proportional to its length across ~10 regex passes.
@@ -60,6 +80,14 @@ _SPACED = re.compile(r"(?<!\w)\w([ ._\-])\w(?!\w)(?:\1\w(?!\w))+")
 # untrusted content your own tools return in the first place (see
 # :class:`agentsec.sandbox.SafeCommandRunner`'s ``max_output_bytes``).
 DEFAULT_MAX_SCAN_CHARS = 200_000
+
+
+def _unspace(text: str) -> str:
+    return _SPACED.sub(lambda m: _NON_WORD.sub("", m[0]), text)
+
+
+def _leet(text: str) -> str:
+    return _LEET_BANG.sub("i", text).translate(_LEET)
 
 
 @dataclass(frozen=True)
@@ -243,18 +271,19 @@ class InjectionScanner:
     @classmethod
     def _views(cls, text: str) -> list[str]:
         norm = cls.normalize(text)
-        views = [norm]
-        candidates = [
-            norm.translate(_LEET),  # "1gn0r3 4ll pr3v10us"
-            _SPACED.sub(lambda m: m[0][::2], norm),
-            norm[::-1],  # "snoitcurtsni suoiverp lla erongI"
-        ]
+        # As a model reads it past markup: "**I**gnore", "Ig<!---->nore", "ignore_all_previous".
+        unmarked = _SNAKE.sub(
+            lambda m: m[0].replace("_", " "), _MARKUP.sub("", norm).translate(_EMPHASIS)
+        )
+        views = [norm[::-1]]  # "snoitcurtsni suoiverp lla erongI"
+        for base in (norm, unmarked):
+            # Leetspeak and spaced-out letters, either or both ("1gn0r3", "1 g n 0 r 3"); then
+            # spaced first, for a leet symbol used as the separator ("1$g$n$0$r$3").
+            folded = _unspace(_leet(base))
+            views += (base, folded, _leet(_unspace(base)), folded[::-1])  # "sn01tcurtsn1"
         if _FLIPPED_ONLY.search(norm):
-            candidates.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
-        for view in candidates:
-            if view != norm:
-                views.append(view)
-        return views
+            views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
+        return list(dict.fromkeys(views))
 
     def scan(self, text: str) -> ScanResult:
         truncated = len(text) > self.max_scan_chars

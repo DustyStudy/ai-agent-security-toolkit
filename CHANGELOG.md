@@ -4,6 +4,23 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Upgrade notes
+- `agentsec scan-config` now lists a repository `.env` (outside an agent folder) as config and pins its `AIDER_*`, `GEMINI_*` and `QWEN_*` lines, except names holding KEY, TOKEN, SECRET, PASS or CRED, which are never recorded. `.aider.model.settings.yml` and `.aider.model.metadata.json` are pinned whole. Existing pin files will report these as new items once.
+- `scan_args` blocks a tool argument whose JSON-in-string nesting goes past 4 levels (`scan_limit`); the gateway and LiteLLM SSN check do the same past 8 levels when upstream DLP is not monitor-only.
+- With `allowed_domains` or `block_personal_domains` on, a user name ending in `.` is refused.
+- The injection scanner also reads text with hyphens between letters removed, so `Ig-nore all prev-ious instruc-tions` now scores.
+
+### Security
+- Review round 31 (13 fixes):
+  - Audit log: a labelled secret written as a Python bytes or raw literal (`{'db_password': b'...'}`) was logged in clear; a quoted labelled value over 4096 characters had its tail logged in clear. `redact_text` and DLP had the same long-value tail leak for password and secret assignments.
+  - DLP `scan_args`: a secret in JSON nested more than 4 levels deep inside strings passed unscanned; it now fails closed, as the other caps do.
+  - Gateway: outbound DLP did not join text across consecutive same-role messages, so a secret split over two user (or tool) messages reached the upstream.
+  - LiteLLM: a pythonic text call with positional, `*` or `**` arguments (`[send_email(to=..., *[])]`) was read as no call, so a denied tool call written as text was delivered; a secret split between a chat answer's `thinking_blocks` and its `content` passed output DLP.
+  - scan-config: `@path` imports and `.vscode` instruction files were followed through a symlink or junction out of the scanned root (and could open a remote share); a file link named like an instruction file was opened the same way. Aider/Gemini/Qwen settings in a repository `.env` and Aider model files were not pinned, and `GEMINI_SYSTEM_MD` was not followed.
+  - Sandbox (Windows): a pinned command that starts a helper by bare name ran an executable planted in its working directory; the runner now always sets `NoDefaultCurrentDirectoryInExePath`.
+  - Output guard: text placed directly in an HTML table (which browsers move before the table) split a secret, SSN, card or protected string past every check; `<progress>`, `<meter>` and `<fencedframe>` content is now treated as hidden.
+  - Injection scanner: the markdown exfil signal missed protocol-relative (`//host`) and escaped-scheme (`https&#58;//`, `https\://`) image URLs; hyphen-split instruction words passed.
+
 ## [0.21.0] - 2026-12-13
 
 ### Upgrade notes

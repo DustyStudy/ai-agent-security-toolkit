@@ -3688,14 +3688,16 @@ class Checker:
         # tools there): any other is an example (a coding answer showing a format).
         # Offered as the client sent them: the request hook removes tools the policy denies,
         # and a client that declared one still runs a call to it (read from the mark).
-        declared = _tool_names(data.get("tools")) | (mark.offered if mark is not None else set())
-        named = {*c.guard.policy.tools, *_system_words(data), *declared}
+        offered = _tool_names(data.get("tools")) | (mark.offered if mark is not None else set())
+        named = {*c.guard.policy.tools, *_system_words(data), *offered}
+        # Without the mark the hook may have removed denied tools: read calls as before.
+        declared = mark is not None and bool(offered)
 
         # Read joined too, as clients join the text parts (see the output check below): a call
         # split across two text blocks or output_text parts parses in neither alone.
         def tally(views: Sequence[str]) -> dict[str, list[tuple[str, Any]]]:
             out: dict[str, list[tuple[str, Any]]] = {}
-            for call in text_calls(views, _live, named, bool(declared)):
+            for call in text_calls(views, _live, named, declared):
                 out.setdefault(json.dumps(call, sort_keys=True, default=str), []).append(call)
             return out
 

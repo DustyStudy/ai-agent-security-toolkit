@@ -3,6 +3,7 @@ the request declares tools, and prose naming the <tool_call> tags was read as a 
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -118,3 +119,48 @@ def test_policy_passes_data_list_and_withholds_declared_call(checker):
     ck.check_answer(_answer(PROSE), data, WHO)
     with pytest.raises(Blocked):
         ck.check_answer(_answer(CALL), data, WHO)
+
+
+# Review of the first fix: names a client normalises, a missing request mark, padded GLM names.
+SHELL = {"get_weather", "run_shell"}
+
+
+@pytest.mark.parametrize("name", [" run_shell", "run_shell ", "functions.run_shell", "RUN_SHELL"])
+def test_whole_answer_name_a_client_normalises_still_counts(name):
+    text = json.dumps([{"name": name, "parameters": {"cmd": "id"}}])
+    assert text_calls([text], known=SHELL, declared=True) == [(name, {"cmd": "id"})]
+
+
+@pytest.mark.parametrize("name", ["functions.run_shell", "RUN_SHELL", " Run_Shell "])
+def test_glm_bare_name_a_client_normalises_still_counts(name):
+    text = f"<tool_call>{name}</tool_call>"
+    assert text_calls([text], known=SHELL, declared=True) == [(name.strip(), "{}")]
+
+
+def test_padded_glm_name_in_known_counts_without_declared_tools():
+    text = "<tool_call> exec </tool_call>"
+    assert text_calls([text], known={"exec"}) == [("exec", "{}")]
+    assert text_calls([text], known={"other"}) == []
+    assert text_calls([PROSE], known={"other"}) == []
+
+
+def test_normalising_stays_linear():
+    with cpu_budget(2.0, "norm"):
+        text_calls(["<tool_call> " + "a." * 60 + "x </tool_call>" * 4000], known=SHELL)
+        big = '[{"name": " ' + "A." * 50_000 + 'x", "parameters": {}}]'
+        text_calls([big], known=SHELL, declared=True)
+
+
+def test_call_to_policy_stripped_tool_is_withheld(checker):
+    ck, data = checker
+    assert not data.get("tools")  # the policy denies get_weather: the request hook removed it
+    with pytest.raises(Blocked):
+        ck.check_answer(_answer(CALL), data, WHO)
+
+
+def test_missing_request_mark_reads_whole_answer_as_calls(checker):
+    ck, data = checker
+    data["litellm_metadata"] = {}  # no mark: fail closed, the data list is read as calls
+    data["tools"] = [{"type": "function", "function": {"name": "other", "parameters": {}}}]
+    with pytest.raises(Blocked):
+        ck.check_answer(_answer(DATA), data, WHO)

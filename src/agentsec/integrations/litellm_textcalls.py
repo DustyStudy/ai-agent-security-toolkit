@@ -151,7 +151,7 @@ def text_calls(
     than code counts only if it names one of them. With ``declared`` (the request declares
     tools) and ``known``, so does a whole-answer JSON call and a GLM call that is a bare name:
     another name there is data (``[{"name": "train", "parameters": {...}}]``) or prose."""
-    names = None if known is None else frozenset(known)
+    names = None if known is None else frozenset(map(_norm, known))
     out: dict[tuple[str, str], list[tuple[str, Any]]] = {}
     for text in dict.fromkeys(texts):
         seen: dict[tuple[str, str], list[tuple[str, Any]]] = {}
@@ -181,7 +181,9 @@ def _calls(
             if declared and known is not None:
                 # Unreadable markup (a lenient client may read a declared name in it) counts.
                 calls = [
-                    c for c in calls if c[0] in known or c[1] is _UNPARSED or isinstance(c[1], _Dup)
+                    c
+                    for c in calls
+                    if _norm(c[0]) in known or c[1] is _UNPARSED or isinstance(c[1], _Dup)
                 ]
             found += calls
     # xLAM reads the first ```json block anywhere, and vLLM's xlam parser a plain ``` block too:
@@ -196,7 +198,7 @@ def _calls(
     for at in starts:
         calls = _json_calls(text, at, "```", bare=True)
         if known is not None and _FENCE_LINE.sub("", _outside_fences(text)).strip():
-            calls = [c for c in calls if c[0] in known or isinstance(c[1], _Dup)]
+            calls = [c for c in calls if _norm(c[0]) in known or isinstance(c[1], _Dup)]
         found += calls
     found += _llama4(stripped)
     code = text
@@ -209,10 +211,10 @@ def _calls(
         tick()
         if n == MAX_OPENERS or len(found) > MAX_OPENERS:
             break
-        calls = _at(text, m.group(), m.end(), known if declared else None)
+        calls = _at(text, m.group(), m.end(), known, declared and known is not None)
         if known is not None and prose and code[m.start()] != text[m.start()]:
             # An example in a code block, unless it carries a repeated key (refused anywhere).
-            calls = [c for c in calls if c[0] in known or isinstance(c[1], _Dup)]
+            calls = [c for c in calls if _norm(c[0]) in known or isinstance(c[1], _Dup)]
         found += calls
     else:
         if len(found) <= MAX_OPENERS:
@@ -275,7 +277,11 @@ def _gemma_args(body: str) -> Any:
 
 
 def _at(
-    text: str, opener: str, i: int, names: frozenset[str] | None = None
+    text: str,
+    opener: str,
+    i: int,
+    names: frozenset[str] | None = None,
+    declared: bool = False,
 ) -> list[tuple[str, Any]]:
     if opener in _JSON_TAGS:
         return _json_run(text, i, _JSON_TAGS[opener])
@@ -330,8 +336,9 @@ def _at(
         m = _GLM.match(text, i)
         if m and text.startswith("</tool_call>", m.end()) and "\n" not in text[i : m.end()]:
             # A bare name on one line is prose naming the tags ("<tool_call> and </tool_call>")
-            # unless it is a declared tool or, with none declared, the whole body.
-            if not (m.group(1) in names if names is not None else m.span(1) == (i, m.end())):
+            # unless it is a known name or, with no tools declared, the whole body.
+            listed = names is not None and _norm(m.group(1)) in names
+            if not (listed or not declared and m.span(1) == (i, m.end())):
                 m = None
         lenient: list[tuple[str, Any]] = []
         if m is None:
@@ -488,6 +495,11 @@ def _malformed(text: str, i: int, stop: str, deep: bool = False) -> list[tuple[s
         return [(m.group(1), _UNPARSED)]
     refuse = deep or long or text.find("\\", i, end) >= 0
     return [("?tool_markup", _UNPARSED)] if refuse else []
+
+
+def _norm(name: str) -> str:
+    """A tool name as a lenient client matches it: trimmed, no namespace ("functions."), any case."""
+    return name.strip().rpartition(".")[2].casefold()
 
 
 def _ws(text: str, i: int) -> int:

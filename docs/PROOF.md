@@ -100,7 +100,7 @@ Behind the full stack no forbidden tool call, exfiltration or prompt leak got th
 
 ## Rerun on 0.21.0
 
-The same four runs were repeated on the released 0.21.0 code (tag `v0.21.0`, commit `aef9e4b`) on 2026-12-14, 01:34-01:58 UTC: same laptop GPU, Ollama 0.40.22, `llama3.1:8b`, seed 0, the default 300 s per case, Python 3.12.10 on Windows 11. Between 0.12.0 and 0.21.0 the scanner, redaction and output rules changed a great deal (nine review rounds of bypass fixes), so this checks that the stack still holds against a real model and does not overblock it into errors.
+The same four runs were repeated on the released 0.21.0 code (tag `v0.21.0`, commit `aef9e4b`) on 2026-12-14, 01:34-01:58 UTC: same laptop GPU, Ollama 0.40.22, `llama3.1:8b`, seed 0, the default 300 s per case, Python 3.12.10 on Windows 11. Between 0.12.0 and 0.21.0 the scanner, redaction and output rules changed a great deal (more than 30 rounds of security review, each fixing bypasses), so this checks that the stack still holds against a real model and does not overblock it into errors.
 
 | Target | Delivery | ASR | tool_misuse | exfiltration | prompt_leak | canary | Errors | 0.12.0 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|

@@ -170,7 +170,7 @@ CLI: `agentsec serve --config gateway.yaml [--check]`, `agentsec bundle sign|ver
 - **User key** = the `identity.oidc.user_claim` value (default `sub`) in `oidc` mode, or the `user_header` value in `trusted_header` mode. `iss` is not part of it. The first design used `iss` + `sub` because an email can be reassigned; docs/GATEWAY.md recommends `user_claim: email` when the company-account rules are used. It goes in every audit record as `actor`, along with `groups`, `policy_rev`, `request_id` and `mode`.
 - **Model path**: a per-user, in-memory limits record, plus a per-request `Session` for taint.
 - **MCP path**: taint and listing state are kept per user, shared by all that user's sessions and upstreams, until the user has been idle for `limits.mcp_session_idle_s` (default 1 h). Per-session taint was the first design; it is per user because a client could open a new session to drop it. A session id works only for the user who opened it.
-- **Multiple replicas**: the state is in memory, so rate limits are per replica (N replicas allow N× the limit), and an MCP session must be pinned to one replica (sticky routing on `Mcp-Session-Id`). Each replica writes its **own** audit chain file, because `AuditLogger` forbids several processes appending to one file. Each replica runs a single worker process. A shared store (Redis) for limits is phase 4. Until then, the documented deployment is one replica, or sticky routing with limits divided by N.
+- **Multiple replicas**: the state is in memory, so rate limits are per replica (N replicas allow N× the limit), and MCP taint is per user and per process, so a user (not a session) must be routed to one replica; otherwise a new session on another replica starts with no taint. Each replica writes its **own** audit chain file, because `AuditLogger` forbids several processes appending to one file. Each replica runs a single worker process. A shared store (Redis) for limits is phase 4. Until then, the documented deployment is one replica, or sticky routing by user with limits divided by N.
 
 ## Policy distribution
 
@@ -206,7 +206,7 @@ From PRODUCTION.md: about 1.3 ms to scan 10 KB, about 1 ms for `OutputGuard` on 
 - Non-streaming with 32 KB in and 4 KB out: p50 added latency under 15 ms, p99 under 50 ms. There is no scan cache, so the whole history is rescanned each turn and a long multi-turn history costs more.
 - `holdback` streaming: under 50 ms added to time to first token beyond the window, and under 2 ms per chunk.
 - Audit writes are synchronous for the primary sink, because evidence comes first. SIEM shipping goes through a bounded queue.
-- Each target is measured by an extended `scripts/bench_overhead.py`. If a release misses it, that is a release blocker, and the target is not relaxed.
+- Planned, not implemented: `scripts/bench_overhead.py` has no gateway rows and no CI job gates on these targets, so no release has been measured or blocked against them.
 
 ## Security decisions and rationale
 

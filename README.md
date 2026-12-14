@@ -134,7 +134,7 @@ The scanner and output checks are pattern-based and can miss variants. The libra
 
 - [Command and integration reference](docs/REFERENCE.md) for install options, configuration, and examples
 - [Framework crosswalk](docs/threat-model/frameworks.md) for OWASP and MITRE ATLAS mappings
-- [Test evidence](docs/evidence/) for the 0.12.0 live-model evaluation, with screenshots, and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for the checks run on each release
+- [Test evidence](docs/evidence/) for the live-model evaluations (0.21.0 and 0.12.0), with screenshots, and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for the checks run on each release
 - [Changelog](CHANGELOG.md) and [releases](https://github.com/DustyStudy/ai-agent-security-toolkit/releases)
 
 <a name="project-health"></a>

@@ -104,7 +104,8 @@ _TAG_ATTR = re.compile(r"""[\s/]([^\s/>="']+)(?:\s*=\s*([^\s"'=<>`]+|'[^']*'|"[^
 # svg too: only its <text> shows, as a drawing, so reading all of it as hidden fails closed.
 _HIDDEN_TAGS = frozenset(
     "template style title script noscript select textarea details dialog datalist rp rt rtc head "
-    "iframe object video audio canvas desc defs symbol metadata noembed noframes svg".split()
+    "iframe object video audio canvas desc defs symbol metadata noembed noframes svg progress meter "
+    "fencedframe".split()
 )
 _VOID_TAGS = frozenset(
     "area base br col embed hr img input link meta param source track wbr keygen".split()
@@ -245,6 +246,46 @@ def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
     return "".join(out) + ("" if hidden != -1 else text[pos:])
 
 
+_TABLE_PARTS = frozenset("table td th caption tr tbody thead tfoot colgroup col".split())
+
+
+def _fostered(text: str) -> str:
+    """``text`` as HTML foster parenting lays a table out: text sitting directly in a table
+    (outside td, th and caption) moves to just before it, so it reads right after the text
+    there, and cell content (nested tables included) is dropped. Table tags are removed, so a
+    second call changes nothing. Linear: one pass over the tags."""
+    out: list[str] = []
+    stack: list[str] = []  # "table" or "cell"
+    cells = pos = 0
+
+    def keep(seg: str) -> None:
+        # whitespace directly in a table stays there and shows nothing
+        if not stack or (cells == 0 and seg.strip()):
+            out.append(seg)
+
+    for m in _LAX_TAG.finditer(text):
+        name = _TAG_NAME.match(m[0])[1].lower()  # type: ignore[index]
+        if name not in _TABLE_PARTS:
+            continue
+        keep(text[pos : m.start()])
+        pos, end = m.end(), m[0][1] == "/"
+        if name == "table":
+            if end or (stack and stack[-1] == "table"):  # "<table>" in a table closes it
+                while stack and (top := stack.pop()) != "table":
+                    cells -= top == "cell"
+            if not end:
+                stack.append("table")
+            continue
+        if stack and stack[-1] == "cell":  # a row, section or new cell ends the cell
+            stack.pop()
+            cells -= 1
+        if stack and not end and name in ("td", "th", "caption"):
+            stack.append("cell")
+            cells += 1
+    keep(text[pos:])
+    return "".join(out)
+
+
 def _drop_underscores(text: str) -> str:
     """Underscore runs that may be emphasis: all but those between two letters or digits
     (intraword, as in "ghp_", "_" never emphasises)."""
@@ -285,6 +326,8 @@ def _string_levels(text: str) -> list[str]:
 def _readings(text: str) -> list[str]:
     """The decoded and rendered readings of ``text`` (see _also_decoded)."""
     decoded: list[str] = []
+    if "<" in text and (fostered := _fostered(text)) != text:
+        decoded += [fostered, *_readings(fostered)]  # "123-45-<table><td>x</td>6789</table>"
     if "&" in text:
         decoded.append(_unescape(text))
     if "\\" in text:

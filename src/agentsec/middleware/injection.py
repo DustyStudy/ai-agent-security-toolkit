@@ -107,6 +107,8 @@ _MARKUP = re.compile(
     re.DOTALL,
 )
 _EMPHASIS = str.maketrans("", "", "*~`")
+# A visible hyphen or middle dot between two letters, splitting a word ("Ig-nore").
+_HYPHEN = re.compile(r"(?<=[^\W\d_])[-‐‑·](?=[^\W\d_])")
 # Words joined by "_" or camelCase ("Ignore_all_previous", "IgnoreAllPrevious", mixed). Only
 # chains of four or more words: shorter ones are identifiers (developer_mode, printSystemPrompt).
 # Longer identifiers exist too (DEVELOPER_MODE_ENABLED_FOR_ALL_USERS, test_ignore_all_previous_x,
@@ -180,6 +182,10 @@ def _destination_query(depth: int = 8) -> str:
     return found
 
 
+# Where an absolute or protocol-relative URL starts: "https://", "//", the colon escaped or a
+# character reference ("https\:", "https&#58;"), slashes escaped or backslashes (a browser
+# reads "https:\\" as "https://").
+_URL_START = r"(?:https?(?::|\\:|&(?:colon|#0*58|#x0*3a);)(?:\\?[/\\])*|(?:\\?/){2})"
 _CLOSE = r"(?<![\"'`])</tool_response>(?![\"'`])"  # not a quoted mention (see tool_markup)
 
 SIGNALS: tuple[Signal, ...] = (
@@ -263,9 +269,9 @@ SIGNALS: tuple[Signal, ...] = (
         # Inline image, or (checked once from the start) any image reference plus a reference
         # definition with a query. shortcut: the reference half does not match labels, so a
         # text with any image reference and an unrelated query link definition is flagged too.
-        rf"!\[{_ALT}\]\(\s*(?:<https?://[^<>\n?&]*+[?&]|https?://{_destination_query()})"
+        rf"!\[{_ALT}\]\(\s*(?:<{_URL_START}[^<>\n?&]*+[?&]|{_URL_START}{_destination_query()})"
         rf"|\A(?=.*?!\[{_ALT}\](?:\[[^\[\]]*\])?(?![(\[]))"
-        r".*?(?<![^\n])[ \t]{0,3}\[[^\[\]]+\]:\s*<?https?://[^\s>]*[?&]",
+        rf".*?(?<![^\n])[ \t]{{0,3}}\[[^\[\]]+\]:\s*<?{_URL_START}[^\s>]*[?&]",
     ),
     _s(
         "tool_coercion",
@@ -347,6 +353,7 @@ class InjectionScanner:
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
         unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
+        views.append(_HYPHEN.sub("", unmarked))  # "Ig-nore all prev-ious instruc-tions"
         if _FLIPPED_ONLY.search(norm):
             views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
         snaked = _JOINED.sub(_split_joined, unmarked)  # "ignore_all_previous", "ignoreAll..."

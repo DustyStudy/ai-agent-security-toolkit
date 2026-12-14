@@ -300,6 +300,18 @@ def _absolute_dir(entry: str) -> bool:
     return os.path.isabs(entry)
 
 
+def _safe_path(value: str) -> str:
+    """``value`` (a PATH) with only its absolute entries; "" if none is left.
+
+    The caller must not pass "" on: an empty PATH is one empty entry, the cwd, to execvp.
+    """
+    entries = value.split(os.pathsep)
+    if os.name == "nt":
+        # Windows accepts "C:\Program Files\x" quoted in PATH; keep it, unquoted.
+        entries = [e.strip('"') for e in entries]
+    return os.pathsep.join(e for e in entries if _absolute_dir(e))
+
+
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
     """Kill ``proc`` and the processes it started, not just the direct child."""
     if sys.platform == "win32":
@@ -536,9 +548,7 @@ class SafeCommandRunner:
         # Relative and empty PATH entries resolve against the agent-writable cwd, so a child
         # that starts a helper by bare name would run one planted there. Keep absolute ones.
         for k in [k for k in self._env if k == "PATH" or (os.name == "nt" and k.upper() == "PATH")]:
-            self._env[k] = os.pathsep.join(
-                e for e in self._env[k].split(os.pathsep) if _absolute_dir(e)
-            )
+            self._env[k] = _safe_path(self._env[k]) or _safe_path(os.defpath)
         if os.name == "nt":
             # Windows searches the cwd (agent-writable) before PATH when the child starts a
             # program by bare name; this turns that off. Set last, any case, so callers can't drop it.

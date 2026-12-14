@@ -63,7 +63,8 @@ def test_child_path_any_case_and_windows_forms(tmp_path):
     a = str(tmp_path / "a")
     raw = ";".join([a, "C:relative", "\\rooted", '"' + a + '"', ".\\x"])
     runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path)], env={"Path": raw})
-    assert runner._env == {"Path": a, "NoDefaultCurrentDirectoryInExePath": "1"}
+    # The quoted copy of a is kept, unquoted (r32 review).
+    assert runner._env == {"Path": a + ";" + a, "NoDefaultCurrentDirectoryInExePath": "1"}
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows exe search order")
@@ -88,3 +89,32 @@ def test_relative_path_entry_does_not_run_planted_exe(tmp_path, prefix):
     out = SafeCommandRunner({"b": rule}, cwd_roots=[str(work)], env=env).run("b").stdout
     assert "\\" not in out  # whoami prints DOMAIN\user
     assert out.strip() == "notfound"
+
+
+def _safe_defpath():
+    return os.pathsep.join(e for e in os.defpath.split(os.pathsep) if os.path.isabs(e) and e)
+
+
+@pytest.mark.parametrize("raw", ["", ".", "bin", os.pathsep.join(["", ".", "bin", ""])])
+def test_child_path_with_no_absolute_entry_is_never_empty(tmp_path, raw):
+    # An empty PATH is one empty entry, which execvp reads as the cwd: the fix undone.
+    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path)], env={"PATH": raw})
+    path = runner._env["PATH"]
+    assert path and path == _safe_defpath()
+    assert all(e and os.path.isabs(e) for e in path.split(os.pathsep))
+
+
+def test_child_path_drops_empty_components_in_the_middle(tmp_path):
+    a = str(tmp_path / "a")
+    b = str(tmp_path / "b")
+    raw = os.pathsep.join([a, "", "", b])
+    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path)], env={"PATH": raw})
+    assert runner._env["PATH"] == os.pathsep.join([a, b])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows quoted PATH entries")
+def test_child_path_keeps_quoted_windows_entry_unquoted(tmp_path):
+    a = str(tmp_path / "Program Files" / "x" / "bin")
+    raw = ";".join(['"' + a + '"', '"relative dir"', '""'])
+    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path)], env={"PATH": raw})
+    assert runner._env["PATH"] == a

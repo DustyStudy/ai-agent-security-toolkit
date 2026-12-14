@@ -350,7 +350,18 @@ _ARGV_GAP = r"(?:[ \t]+|" + _ARGV_END + r"\s*\\{0,7}[\"'])"
 # The next flag: a dash word with no digits (-v, --verbose). Any other dash token (-Xq7v...)
 # is the value itself.
 _NEXT_FLAG = r"-{1,2}[A-Za-z][A-Za-z-]{0,23}(?![^\s\"',=])"
-_ARGV_SEP = _ARGV_END + r"\s*(?=\\{0,7}[\"'])(?!\\{0,7}[\"']" + _NEXT_FLAG + ")"
+# A dash word that does not look like a flag is the value after all: at the end of the command
+# line, an uppercase letter or one dash and 6+ letters (--Hunter-two, -abcdef); with more words
+# after it, one dash and 8+ letters or 6+ with a capital after a small letter (-abcdefgh db,
+# -abCdef db). One dash and up to 5 letters is a flag cluster wherever it is (-sBN, -vvvB).
+_DASH_VALUE = (
+    r"(?!-[A-Za-z]{1,5}(?![A-Za-z-]))"
+    r"(?:(?:-[A-Za-z]{4,24}|-{1,2}[A-Za-z-]{0,24}[A-Z][A-Za-z-]{0,24})[ \t]*(?:[\"'\r\n;|&]|\Z)"
+    r"|-(?:[A-Za-z]{8,24}|(?=[A-Za-z]{0,22}[a-z][A-Z])[A-Za-z]{6,24})(?![^\s\"',=]))"
+)
+# The next flag, quoted or not, rather than the value.
+_FLAG_NOT_VALUE = r"\\{0,7}[\"']?(?=" + _NEXT_FLAG + ")(?!" + _DASH_VALUE + ")"
+_ARGV_SEP = _ARGV_END + r"\s*(?=\\{0,7}[\"'])(?!" + _FLAG_NOT_VALUE + ")"
 # A --flag's quoted value counts only as an array item: "]" or another quoted item follows it.
 # Code that names a flag has a parameter or env var name there: @click.option("--password",
 # "password", hide_input=True), ("--client-secret", "CLIENT_SECRET").
@@ -369,19 +380,14 @@ _FLAG_GAP = r"(?:=|[ \t]+|" + _ARGV_SEP + r")"
 _CRED_ENTRY = r"[\"']?[^\s\"']{0,128}?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + r")[\"']?(?=\s|\Z)"
 _VALUE_FLAG = r"--(?:value|body|secret-string)"
 _OTHER_ARGS = r"(?:[ \t]+\S{1,256}+){0,8}?[ \t]+"
-# A dash word that ends the command line and does not look like a flag (an uppercase letter,
-# or one dash and 4+ letters: --Hunter-two, -abcdefgh) is the value after all.
-_LAST_DASH_WORD = (
-    r"(?:-[A-Za-z]{4,24}|-{1,2}[A-Za-z-]{0,24}[A-Z][A-Za-z-]{0,24})"
-    r"[ \t]*(?:[\"'\r\n;|&]|\Z)"
-)
 _CLI_FLAG = (
     r"(?:(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
     r"|secret[-_]string|(?:secret|access)[-_]key|api[-_]?key))"
+    # A blank, an argv item, or a shell-quoted flag and value ('--password' 'x').
     r"(?:[ \t]+|"
     + _ARGV_SEP
     + _ARGV_ITEM
-    + r")"
+    + r"|\\{0,7}[\"'][ \t]+(?=\\{0,7}[\"']))"
     + r"|(?<![\w-])--name(?:=|[ \t]+)"
     + _CRED_ENTRY
     + _OTHER_ARGS
@@ -433,11 +439,9 @@ _CLI_FLAG = (
     + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:[ \t]+|"
     + _ARGV_SEP
     + r")"
-    r")(?!(?="
-    + _NEXT_FLAG
-    + ")(?!"
-    + _LAST_DASH_WORD
-    + "))"
+    r")(?!"
+    + _FLAG_NOT_VALUE
+    + ")"
     # mysqladmin ... password NEW sets the new password, which may start with "-". An option
     # (or an argv array) must come first: prose naming mysqladmin and a password is not read.
     + r"|"
@@ -447,7 +451,18 @@ _CLI_FLAG = (
     + r")[^\n]{0,200}?[\s\"']password(?:[ \t]+|"
     + _ARGV_END
     + r"\s*(?=\\{0,7}[\"']))"
-    + r")"
+    # Bare mysqladmin password NEW: only a last word ("mysqladmin password x;", not a word
+    # ending a sentence) or a secret-shaped one (a digit, a capital after a small letter, a
+    # symbol inside), so "mysqladmin password changes require approval" stays prose.
+    + r"|"
+    + _EDGE_START
+    + r"mysqladmin"
+    + _ARGV_GAP
+    + r"password(?:[ \t]+|"
+    + _ARGV_END
+    + r"\s*)(?=\\{0,7}[\"']?(?:(?![A-Za-z]{1,64}[.!?:,][ \t]*(?:[\"'\r\n]|\Z))"
+    r"[^\s\"';|&]{1,256}+[ \t]*(?:[\"'\r\n;|&]|\Z)"
+    r"|[^\s\"']{0,255}?(?:\d|[a-z][A-Z]|\w[^\w\s\"']++\w)))" + r")"
 )
 # PowerShell's (and Go flag's) single-dash parameters, any case: -Password x, -AccountPassword
 # (...), -NuGetApiKey x, -Token:x; and the plain text ConvertTo-SecureString turns into one.
@@ -1015,8 +1030,12 @@ _NO_REST = re.compile("")
 
 @functools.lru_cache(maxsize=1024)
 def _deeper_lines(key_col: int) -> re.Pattern[str]:
+    # One token per line, not a comment: a line with blanks (a stack frame under
+    # "Password: expired") is not a secret's continuation. Block scalars have their own rule.
     return re.compile(
-        r"(?:[ \t]*+\r?\n[ \t]{" + str(key_col) + r"}[ \t]+\S(?:[^\r\n]*\S)?){0,256}+"
+        r"(?:[ \t]*+\r?\n[ \t]{"
+        + str(key_col)
+        + r"}[ \t]+[^\s#]\S*+(?=[ \t]*+(?:\r?\n|\Z))){0,256}+"
     )
 
 
@@ -1181,6 +1200,22 @@ _RULES: tuple[_Rule, ...] = (
     # strings). A lookbehind, not \b: "_" before PASSWORD is a word character.
     *_assignment_rules("password_assignment", _PW_KEY, _holds_value),
     *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD, _holds_value),
+    # credentials: include, S / include<TAB>S: the rule above takes the mode word only; what
+    # follows a blank or a comma is the rest of the value.
+    _Rule(
+        "secret_assignment",
+        "secret",
+        re.compile(
+            _KEY_START
+            + r"(?i:credentials)"
+            + _AUTH_SEP
+            + _FETCH_MODE
+            + r"[ \t]*+,?[ \t]*+(?<=[ \t,])"
+            + _REDACTED
+            + r"([^\s\"',;)\]}]{1,4096}+)(?<!:)"  # not the next key (include, mode: x)
+        ),
+        group=1,
+    ),
     *_assignment_rules("cli_credential", _CLI_FLAG, None),
     *_assignment_rules("cli_credential", _PS_PARAM, _ps_literal),
     *_assignment_rules("cli_credential", _PS_SECURE, _ps_literal),

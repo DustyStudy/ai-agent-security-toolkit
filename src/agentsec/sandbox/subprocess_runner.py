@@ -308,8 +308,8 @@ def _absolute_dir(entry: str) -> bool:
     return os.path.isabs(entry)
 
 
-def _safe_path(value: str) -> str:
-    """``value`` (a PATH) with only its absolute entries; "" if none is left.
+def _safe_path(value: str, roots: Sequence[str]) -> str:
+    """``value`` (a PATH) with only absolute entries outside ``roots``; "" if none is left.
 
     The caller must not pass "" on: an empty PATH is one empty entry, the cwd, to execvp.
     """
@@ -318,7 +318,15 @@ def _safe_path(value: str) -> str:
         # Windows accepts "C:\Program Files\x" quoted in PATH; keep it, unquoted. An odd quote
         # count means a ";" inside quotes split the entry: drop the pieces, don't reassemble.
         entries = [e.strip('"') for e in entries if e.count('"') % 2 == 0]
-    return os.pathsep.join(e for e in entries if _absolute_dir(e))
+    return os.pathsep.join(e for e in entries if _absolute_dir(e) and not _dir_in_roots(e, roots))
+
+
+def _dir_in_roots(entry: str, roots: Sequence[str]) -> bool:
+    """True if looking up a name in directory ``entry`` reaches a place the agent can write."""
+    if os.name == "posix":
+        # Also catches a link on the way that sits in a root, which the agent could repoint.
+        return _lookup_dir_in_roots(os.path.join(entry, "x"), roots) is not None
+    return path_within_roots(os.path.realpath(entry), roots)[0]
 
 
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
@@ -554,10 +562,19 @@ class SafeCommandRunner:
             raise TypeError("inherit_env must be a sequence of names, not a string")
         self._env = {k: os.environ[k] for k in inherit_env if k in os.environ}
         self._env.update(env or {})
-        # Relative and empty PATH entries resolve against the agent-writable cwd, so a child
-        # that starts a helper by bare name would run one planted there. Keep absolute ones.
+        # Relative and empty PATH entries resolve against the agent-writable cwd, and absolute
+        # ones may lie in cwd_roots, so a child that starts a helper by bare name would run one
+        # planted there. Keep absolute entries outside cwd_roots.
         for k in [k for k in self._env if k == "PATH" or (os.name == "nt" and k.upper() == "PATH")]:
-            self._env[k] = _safe_path(self._env[k]) or _safe_path(_fallback_path())
+            self._env[k] = (
+                _safe_path(self._env[k], cwd_roots)
+                or _safe_path(_fallback_path(), cwd_roots)
+                # "" would mean the cwd. No lookup succeeds under /dev/null, but Windows' "nul"
+                # is relative (a "<cwd>\nul\x.cmd" runs); System32 is not agent-writable by ACL.
+                or (_fallback_path() if os.name == "nt" else os.devnull)
+            )
+            if not all(_absolute_dir(e) for e in self._env[k].split(os.pathsep)):
+                raise ValueError(f"child PATH {self._env[k]!r} must have only absolute entries")
         if os.name == "nt":
             # Windows searches the cwd (agent-writable) before PATH when the child starts a
             # program by bare name; this turns that off. Set last, any case, so callers can't drop it.

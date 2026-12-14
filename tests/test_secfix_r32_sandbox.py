@@ -54,7 +54,7 @@ def test_child_path_keeps_only_absolute_entries(tmp_path):
     b = str(tmp_path / "b")
     sep = os.pathsep
     raw = sep.join(["", ".", a, "bin", os.path.join("node_modules", ".bin"), "", b, ""])
-    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path)], env={"PATH": raw})
+    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path / "work")], env={"PATH": raw})
     assert runner._env["PATH"] == sep.join([a, b])
 
 
@@ -62,7 +62,7 @@ def test_child_path_keeps_only_absolute_entries(tmp_path):
 def test_child_path_any_case_and_windows_forms(tmp_path):
     a = str(tmp_path / "a")
     raw = ";".join([a, "C:relative", "\\rooted", '"' + a + '"', ".\\x"])
-    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path)], env={"Path": raw})
+    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path / "work")], env={"Path": raw})
     # The quoted copy of a is kept, unquoted (r32 review).
     assert runner._env == {"Path": a + ";" + a, "NoDefaultCurrentDirectoryInExePath": "1"}
 
@@ -111,7 +111,7 @@ def _safe_defpath():
 @pytest.mark.parametrize("raw", ["", ".", "bin", os.pathsep.join(["", ".", "bin", ""])])
 def test_child_path_with_no_absolute_entry_is_never_empty(tmp_path, raw):
     # An empty PATH is one empty entry, which execvp reads as the cwd: the fix undone.
-    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path)], env={"PATH": raw})
+    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path / "work")], env={"PATH": raw})
     path = runner._env["PATH"]
     assert path and path == _safe_defpath()
     assert all(e and os.path.isabs(e) for e in path.split(os.pathsep))
@@ -121,7 +121,7 @@ def test_child_path_drops_empty_components_in_the_middle(tmp_path):
     a = str(tmp_path / "a")
     b = str(tmp_path / "b")
     raw = os.pathsep.join([a, "", "", b])
-    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path)], env={"PATH": raw})
+    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path / "work")], env={"PATH": raw})
     assert runner._env["PATH"] == os.pathsep.join([a, b])
 
 
@@ -129,5 +129,5 @@ def test_child_path_drops_empty_components_in_the_middle(tmp_path):
 def test_child_path_keeps_quoted_windows_entry_unquoted(tmp_path):
     a = str(tmp_path / "Program Files" / "x" / "bin")
     raw = ";".join(['"' + a + '"', '"relative dir"', '""'])
-    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path)], env={"PATH": raw})
+    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path / "work")], env={"PATH": raw})
     assert runner._env["PATH"] == a

@@ -131,10 +131,25 @@ _PINNED_WHOLE = frozenset(
 # into their environment, where any variable can steer them (OPENAI_API_BASE, HTTPS_PROXY). It
 # is read as each of the two parsers reads it, and every variable either one sets is pinned,
 # except those whose name says they hold a secret: their values are never recorded or printed.
-_ENV_SECRET = re.compile(
-    r"KEY|TOKEN|SECRET|PASS|PWD|CRED|AUTH|COOKIE|SESSION|PRIVATE"
-    r"|(?<![A-Z0-9])(?:SALT|HMAC|SIGN|DSN)(?![A-Z0-9])",
-    re.IGNORECASE,
+# A secret name has one of these as a whole word (split at "_" and other punctuation), or a word
+# ending in one of _ENV_SECRET_ENDS (APIKEY, AUTHTOKEN, camelCase openaiKey) but not in one of
+# the ordinary words of _ENV_NOT_SECRET_ENDS. Whole words, so UNAUTHORIZED is not one.
+_ENV_SECRET_WORDS = frozenset(
+    "KEY KEYS TOKEN TOKENS SECRET SECRETS PASS PASSWORD PASSWORDS PASSWD PASSPHRASE PWD CRED "
+    "CREDS CREDENTIAL CREDENTIALS AUTH AUTHORIZATION COOKIE COOKIES SESSION PRIVATE SALT HMAC "
+    "SIGN DSN PAT".split()
+)
+_ENV_SECRET_ENDS = ("KEY", "TOKEN", "SECRET", "PASS", "PASSWORD", "PASSWD", "PWD")
+_ENV_NOT_SECRET_ENDS = tuple(
+    "BYPASS COMPASS SURPASS TRESPASS OVERPASS UNDERPASS MONKEY DONKEY TURKEY HOCKEY JOCKEY "
+    "WHISKEY TURNKEY".split()
+)
+# Always pinned: these change where an agent connects or what it trusts. One that also holds a
+# secret word (STEP_CA_PASSWORD) is pinned as a digest of its value, never in the clear.
+_ENV_ALWAYS_PINNED = re.compile(
+    r"NODE_TLS_REJECT_UNAUTHORIZED|NODE_OPTIONS|GOOGLE_APPLICATION_CREDENTIALS"
+    r"|.*_BASE_URL|.*_API_BASE|.*_PROXY|.*_CA_.*|.*CA_BUNDLE.*",
+    re.IGNORECASE | re.DOTALL,
 )
 # python-dotenv's grammar, read a step at a time as it does: it does not backtrack across steps.
 _PY_SPACE = re.compile(r"\s*")
@@ -682,7 +697,8 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
             # show() still redacts what they hold.
             entry = encoded + "\n" + "\n".join(_strings(keyed))
             _scan_text(scan, item_id, entry, scanner, secrets=not dotenv)
-        return data
+        # Paths are followed as python-dotenv loads them, expanded through secret names too.
+        return _load_env(strict, loaded=True) if dotenv else data
     except (ValueError, RecursionError, yaml.YAMLError) as exc:
         # Fails closed: a file the scanner cannot read is one nobody reviewed. That includes
         # JSON with comments, duplicate keys, invalid UTF-8, nesting too deep to walk, and YAML
@@ -767,10 +783,11 @@ def _skip(pattern: re.Pattern[str], text: str, pos: int) -> int:
     return m.end() if m else pos
 
 
-def _python_dotenv(text: str) -> list[tuple[str, str]]:
-    """(name, value) as python-dotenv reads them. On a statement it cannot read, it skips the
-    rest of the line from where it failed and goes on: a quote left open hides nothing."""
-    out: list[tuple[str, str]] = []
+def _python_dotenv(text: str) -> list[tuple[str, str | None]]:
+    """(name, value) as python-dotenv reads them, None for a name declared without "=". On a
+    statement it cannot read, it skips the rest of the line from where it failed and goes on: a
+    quote left open hides nothing."""
+    out: list[tuple[str, str | None]] = []
     pos = 0
     while (pos := _skip(_PY_SPACE, text, pos)) < len(text):
         pos = _skip(_PY_EXPORT, text, pos)
@@ -806,7 +823,7 @@ def _python_dotenv(text: str) -> list[tuple[str, str]]:
             ok = m is not None
         if not ok:
             pos = _skip(_PY_REST, text, pos)
-        elif key is not None and value is not None:
+        elif key is not None:
             out.append((key, value))
     return out
 
@@ -833,23 +850,108 @@ def _withheld(value: str) -> str:
         name, eq, val = part.partition("=")
         if not eq:
             name, val = "", part
-        digest = "" if _ENV_SECRET.search(name) else " " + _sha256(val.encode())[:16]
+        digest = "" if _secret_name(name) else " " + _sha256(val.encode())[:16]
         out.append(f"{name}{eq}<withheld{digest}>")
     return ",".join(out)
 
 
-def _load_env(text: str) -> dict[str, Any]:
+def _secret_name(name: str) -> bool:
+    return any(
+        w in _ENV_SECRET_WORDS
+        or (w.endswith(_ENV_SECRET_ENDS) and not w.endswith(_ENV_NOT_SECRET_ENDS))
+        for w in re.split(r"[^A-Z0-9]+", name.upper())
+    )
+
+
+def _secret_digest(name: str, value: str) -> str:
+    """A secret's pinned form: a digest salted with its name, so a change still shows."""
+    return f"<withheld {_sha256(f'{name}={value}'.encode())[:16]}>"
+
+
+def _py_variables(value: str) -> list[tuple[int, int, str, str | None]]:
+    """(start, end, name, default) of each match of python-dotenv's
+    ``\\$\\{(?P<name>[^\\}:]*)(?::-(?P<default>[^\\}]*))?\\}``, found as its finditer finds them.
+    A hand loop: that pattern takes quadratic time on "${" repeated with no "}"."""
+    n, out = len(value), list[tuple[int, int, str, str | None]]()
+    close = colon = -1  # the first "}" and ":" at or after the name start, n for none
+    i = value.find("${")
+    while i >= 0:
+        start = i + 2
+        if close < start:
+            close = value.find("}", start) % (n + 1)  # -1, none, becomes n
+        if close == n:
+            break  # every match ends at a "}"
+        if colon < start:
+            colon = value.find(":", start) % (n + 1)
+        nxt = i + 1
+        if close < colon:
+            out.append((i, close + 1, value[start:close], None))
+            nxt = close + 1
+        elif value.startswith(":-", colon):
+            # The default runs to the first "}", which is close: no "}" lies before the colon.
+            out.append((i, close + 1, value[start:colon], value[colon + 2 : close]))
+            nxt = close + 1
+        i = value.find("${", nxt)
+    return out
+
+
+def _interpolate(pairs: list[tuple[str, str | None]]) -> list[tuple[str, str, str]]:
+    """python-dotenv's expansion, as (name, pinned value, loaded value). ``${NAME}`` takes the
+    value of a NAME set earlier in the file; one under a secret name is pinned as a digest of it
+    (salted with its name), so a change to it still shows and it is never recorded. A NAME
+    declared without "=" expands to "" and is not itself set. A NAME the file does not set comes
+    from the environment: pinned as written, loaded as its default.
+    Expanding past twice the file size limit raises ValueError: ${A}${A}... nested grows fast."""
+    pinned: dict[str, str] = {}
+    loaded: dict[str, str] = {}
+    budget = 2 * MAX_FILE_BYTES
+    out = []
+    for name, value in pairs:
+        if value is None:
+            pinned[name] = loaded[name] = ""
+            continue
+        forms = []
+        for known, real in ((pinned, False), (loaded, True)):
+            parts, end = [], 0
+            for start, stop, ref, default in _py_variables(value):
+                part = (
+                    known[ref] if ref in known else (default or "") if real else value[start:stop]
+                )
+                budget -= len(part)
+                if budget < 0:
+                    raise ValueError("variables expand past the size limit")
+                parts += [value[end:start], part]
+                end = stop
+            forms.append("".join(parts) + value[end:])
+        pin, load = forms
+        if _secret_name(name):
+            pin = _secret_digest(name, load)
+        pinned[name], loaded[name] = pin, load
+        out.append((name, pin, load))
+    return out
+
+
+def _load_env(text: str, *, loaded: bool = False) -> dict[str, Any]:
     """Every variable python-dotenv or the dotenv npm package sets from ``text``, except those
     named like a secret, by upper-cased name (Windows reads names without case). Where the two
     read one name differently, or two names differing only in case (http_proxy, HTTP_PROXY) hold
     different values, every value is kept. A name one of them reads twice raises ValueError. A
-    lone CR ends a line for both."""
+    lone CR ends a line for both. python-dotenv's expansions are pinned as :func:`_interpolate`
+    says; with ``loaded``, the values are those it loads, to follow the paths they name."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     # JavaScript's ^ and $ also take U+2028 and U+2029 for line ends.
     node_text = text.replace("\N{LINE SEPARATOR}", "\n").replace("\N{PARAGRAPH SEPARATOR}", "\n")
+    python = [(k, load if loaded else pin) for k, pin, load in _interpolate(_python_dotenv(text))]
+    # An always-pinned secret name is kept: python-dotenv's pin is already its digest.
+    node = [
+        (k, _secret_digest(k, v) if _secret_name(k) and not loaded else v)
+        for k, v in _node_dotenv(node_text)
+    ]
     values: dict[str, list[str]] = {}
-    for pairs in (_python_dotenv(text), _node_dotenv(node_text)):
-        read = _no_duplicates([(k, v) for k, v in pairs if not _ENV_SECRET.search(k)])
+    for pairs in (python, node):
+        read = _no_duplicates(
+            [(k, v) for k, v in pairs if not _secret_name(k) or _ENV_ALWAYS_PINNED.fullmatch(k)]
+        )
         for key, value in read.items():
             value = _withheld(value) if key.upper() == "AIDER_SET_ENV" else value
             seen = values.setdefault(key.upper(), [])
@@ -1055,7 +1157,7 @@ def _settings_refs(
         whole = isinstance(data, str)  # .gemini/.env, pinned whole
         if whole:
             try:
-                data = _load_env(data)
+                data = _load_env(data, loaded=True)
             except ValueError:
                 detail = "a variable set twice: the files it names not followed"
                 scan.findings.append(ConfigFinding(rel, "unparsed", detail))

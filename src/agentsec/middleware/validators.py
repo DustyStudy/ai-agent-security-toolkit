@@ -257,13 +257,17 @@ def _fostered(text: str) -> str:
     (outside td, th and caption) moves to just before it in its enclosing context (the root,
     or the cell around a nested table), so it reads right after the text there. Each cell's
     text follows on its own line, and a table ends in a break (_TABLE_BREAK), so text after it
-    does not join text before it. Table tags are removed, so a second call changes nothing. Linear: one
-    pass over the tags, each piece of text appended once."""
+    does not join text before it. A table's fostered text is also read joined to its first
+    cell's text, on a line of its own ("<table><td>6789</td>123-45-</table>"). Table tags are
+    removed, so a second call changes nothing. Linear: one pass over the tags, each piece of
+    text appended at most twice."""
     root: list[str] = []
     cells: list[str] = []  # each closed cell's text, read on its own line
-    # (True, the cell's text) for an open cell; (False, where its fostered text goes) for an
-    # open table. Cells sit in tables, tables in cells or the root.
-    stack: list[tuple[bool, list[str]]] = []
+    joined: list[str] = []  # each table's fostered text then its first cell's text
+    # (True, the cell's text, [], []) for an open cell; (False, where its fostered text goes,
+    # its fostered text, its first cell's text once closed) for an open table. Cells sit in
+    # tables, tables in cells or the root.
+    stack: list[tuple[bool, list[str], list[str], list[str]]] = []
     pos = 0
 
     def keep(seg: str) -> None:
@@ -271,9 +275,19 @@ def _fostered(text: str) -> str:
             root.append(seg)
         elif stack[-1][0] or seg.strip():  # whitespace directly in a table shows nothing
             stack[-1][1].append(seg)
+            if not stack[-1][0]:
+                stack[-1][2].append(seg)
 
     def close_cell() -> None:
-        cells.append("".join(stack.pop()[1]))
+        cells.append(cell := "".join(stack.pop()[1]))
+        if stack and not stack[-1][3]:
+            stack[-1][3].append(cell)
+
+    def close_table() -> list[str]:
+        _, out, fostered, first = stack.pop()
+        if fostered and first:
+            joined.append("".join(fostered) + first[0])
+        return out
 
     for m in _LAX_TAG.finditer(text):
         name = _TAG_NAME.match(m[0])[1].lower()  # type: ignore[index]
@@ -286,21 +300,21 @@ def _fostered(text: str) -> str:
                 while stack and stack[-1][0]:
                     close_cell()
                 if stack:
-                    stack.pop()[1].append(_TABLE_BREAK)
+                    close_table().append(_TABLE_BREAK)
             if not end:
-                stack.append((False, stack[-1][1] if stack else root))
+                stack.append((False, stack[-1][1] if stack else root, [], []))
             continue
         if stack and stack[-1][0]:  # a row, section or new cell ends the cell
             close_cell()
         if stack and not end and name in ("td", "th", "caption"):
-            stack.append((True, []))
+            stack.append((True, [], [], []))
     keep(text[pos:])
     while stack:
         if stack[-1][0]:
             close_cell()
         else:
-            stack.pop()
-    return _TABLE_BREAK.join(["".join(root), *cells])
+            close_table()
+    return _TABLE_BREAK.join(["".join(root), *cells, *joined])
 
 
 def _drop_underscores(text: str) -> str:
@@ -939,15 +953,25 @@ def _html_attrs(text: str) -> Iterator[tuple[str, str, str]]:
     the stray quote in ``<img alt=a"b src=//x>`` does not hide src, a fake tag's quote
     inside a comment does not swallow the real tag after "-->", and neither does a
     markdown non-tag's quoted value. Extra hits from any pass fail closed."""
+    for tag, attrs in _html_tags(text):
+        for name, value in attrs:
+            yield tag, name, value
+
+
+def _html_tags(text: str) -> Iterator[tuple[str, list[tuple[str, str]]]]:
+    """(tag, [(attribute, value), ...]) per tag, tokenised as _html_attrs."""
     h = _InTagEventHandler
     for start, end in dict.fromkeys(h._tags(text)):
         tag = text[start:end]
         if tag[1] in "!?/":
             continue  # a comment
         name = re.match(r"<[^\t\n\f\r />]*", tag)[0]  # type: ignore[index]
-        for m in h._ATTR.finditer(tag, len(name)):
-            if value := m[3] or m[4] or m[5]:
-                yield name[1:].lower(), m[1].lower(), value
+        attrs = [
+            (m[1].lower(), v)
+            for m in h._ATTR.finditer(tag, len(name))
+            if (v := m[3] or m[4] or m[5])
+        ]
+        yield name[1:].lower(), attrs
 
 
 def css_decoded(text: str) -> str:

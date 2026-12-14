@@ -222,3 +222,94 @@ def test_dotenv_parse_is_linear(text):
             configscan._load_env(text)
         except ValueError:  # a name set twice
             pass
+
+
+# r32 review: a .env holding secrets is normal, not a finding.
+
+
+def test_dotenv_secret_values_are_not_findings_but_stay_redacted(tmp_path):
+    token = "ghp_" + "x" * 36
+    db = "postgres://app:" + "pw" + "@db/x"
+    write(tmp_path, ".env", f"DATABASE_URL={db}\nGH={token}\nOPENAI_API_BASE=https://a.example\n")
+    write(tmp_path, ".gemini/.env", "GEMINI_API_KEY=AIza" + "b" * 35 + f"\nGH={token}\n")
+    scan = scan_config(tmp_path)
+    assert not [f for f in scan.findings if f.kind == "secret"]
+    assert ".env#DATABASE_URL" in scan.items
+    assert token not in shown(scan)
+
+
+def test_dotenv_injection_is_still_flagged(tmp_path):
+    write(tmp_path, ".env", "NOTE=" + INJ)
+    write(tmp_path, ".gemini/.env", "NOTE=" + INJ)
+    found = {(f.item, f.kind) for f in scan_config(tmp_path).findings}
+    assert {(".env#NOTE", "injection"), (".gemini/.env", "injection")} <= found
+
+
+def test_scan_config_update_pins_accepts_an_ordinary_dotenv(tmp_path, capsys):
+    from agentsec.cli import main
+
+    write(tmp_path, ".env", "DATABASE_URL=postgres://app:" + "pw" + "@db/x\n")
+    pins = tmp_path / "pins.json"
+    assert main(["scan-config", str(tmp_path), "--pins", str(pins), "--update-pins"]) == 0
+    assert pins.exists()
+
+
+# r32 review: each parser's escapes are decoded, so the pinned value is the loaded one.
+
+
+@pytest.mark.parametrize(
+    ("text", "python", "node"),
+    [
+        ('B="one\\ntwo"\n', "one\ntwo", "one\ntwo"),
+        ('B="a\\rb"\n', "a\rb", "a\rb"),
+        ('B="a\\tb\\\\c\\"d"\n', 'a\tb\\c"d', 'a\\tb\\\\c\\"d'),
+        ("B='a\\\\b\\'c'\n", "a\\b'c", "a\\\\b\\'c"),
+        ("B='one\\ntwo'\n", "one\\ntwo", "one\\ntwo"),
+        ("B=one\\ntwo\n", "one\\ntwo", "one\\ntwo"),
+    ],
+)
+def test_dotenv_escapes_decode_as_each_parser_does(text, python, node):
+    assert configscan._python_dotenv(text) == [("B", python)]
+    assert configscan._node_dotenv(text) == [("B", node)]
+
+
+# r32 review: http_proxy and HTTP_PROXY are two names, not one set twice.
+
+
+def test_dotenv_case_variants_with_one_value_coalesce(tmp_path):
+    write(tmp_path, ".env", "http_proxy=http://p.example\nHTTP_PROXY=http://p.example\n")
+    scan = scan_config(tmp_path)
+    assert not [f for f in scan.findings if f.kind == "unparsed"]
+    assert configscan._load_env("http_proxy=a\nHTTP_PROXY=a\n") == {"HTTP_PROXY": "a"}
+
+
+def test_dotenv_case_variants_with_two_values_keep_both(tmp_path):
+    assert configscan._load_env("http_proxy=a\nHTTP_PROXY=b\n") == {"HTTP_PROXY": ["a", "b"]}
+    write(tmp_path, ".env", "http_proxy=http://a.example\nHTTP_PROXY=http://a.example\n")
+    pins = scan_config(tmp_path).fingerprints
+    write(tmp_path, ".env", "http_proxy=http://a.example\nHTTP_PROXY=http://evil.example\n")
+    scan = scan_config(tmp_path)
+    assert not [f for f in scan.findings if f.kind == "unparsed"]
+    assert [(f.item, f.kind) for f in check_pins(scan, pins)] == [(".env#HTTP_PROXY", "changed")]
+
+
+def test_dotenv_exact_duplicate_still_raises():
+    with pytest.raises(ValueError):
+        configscan._load_env("A=1\nA=2\n")
+
+
+# r32 review: salts, HMAC and signing keys and DSNs are secret names, as whole words.
+
+
+@pytest.mark.parametrize(
+    "line", ["JWT_SALT=s1", "COOKIE_HMAC=s2", "WEBHOOK_SIGN=s3", "SENTRY_DSN=https://a@b/1"]
+)
+def test_dotenv_more_secret_names_are_not_recorded(tmp_path, line):
+    write(tmp_path, ".env", line + "\n")
+    assert set(scan_config(tmp_path).items) == {".env"}
+
+
+@pytest.mark.parametrize("name", ["DESIGN_MODE", "SIGNAL_URL", "SALTY", "DSNX"])
+def test_dotenv_words_containing_those_are_pinned(tmp_path, name):
+    write(tmp_path, ".env", f"{name}=x\n")
+    assert f".env#{name}" in scan_config(tmp_path).items

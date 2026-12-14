@@ -132,7 +132,9 @@ _PINNED_WHOLE = frozenset(
 # is read as each of the two parsers reads it, and every variable either one sets is pinned,
 # except those whose name says they hold a secret: their values are never recorded or printed.
 _ENV_SECRET = re.compile(
-    r"KEY|TOKEN|SECRET|PASS|PWD|CRED|AUTH|COOKIE|SESSION|PRIVATE", re.IGNORECASE
+    r"KEY|TOKEN|SECRET|PASS|PWD|CRED|AUTH|COOKIE|SESSION|PRIVATE"
+    r"|(?<![A-Z0-9])(?:SALT|HMAC|SIGN|DSN)(?![A-Z0-9])",
+    re.IGNORECASE,
 )
 # python-dotenv's grammar, read a step at a time as it does: it does not backtrack across steps.
 _PY_SPACE = re.compile(r"\s*")
@@ -142,6 +144,10 @@ _PY_BLANK = re.compile(r"[^\S\r\n]*")
 _PY_EQUALS = re.compile(r"=[^\S\r\n]*")
 _PY_QUOTED = {"'": re.compile(r"'((?:\\'|[^'])*)'"), '"': re.compile(r'"((?:\\"|[^"])*)"')}
 _PY_UNQUOTED = re.compile(r"[^\r\n]*")
+# The escapes python-dotenv decodes in a quoted value. The dotenv npm package decodes only \n
+# and \r, and only in double quotes.
+_PY_ESCAPES = {"'": re.compile(r"\\[\\']"), '"': re.compile(r"\\[\\'\"abfnrtv]")}
+_PY_DECODED = dict(zip("\\'\"abfnrtv", "\\'\"\a\b\f\n\r\t\v", strict=True))
 _PY_COMMENT = re.compile(r"(?:[^\S\r\n]*#[^\r\n]*)?")
 _PY_END = re.compile(r"[^\S\r\n]*(?:\r\n|\n|\r|$)")
 _PY_REST = re.compile(r"[^\r\n]*(?:\r|\n|\r\n)?")
@@ -569,7 +575,13 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
 
 
 def _scan_text(
-    scan: ConfigScan, item: str, text: str, scanner: InjectionScanner, *, injection: bool = True
+    scan: ConfigScan,
+    item: str,
+    text: str,
+    scanner: InjectionScanner,
+    *,
+    injection: bool = True,
+    secrets: bool = True,
 ) -> None:
     limit = min(MAX_SCANNED_CHARS, scanner.max_scan_chars)
     if len(text) > limit:
@@ -581,7 +593,7 @@ def _scan_text(
         if result.flagged:
             detail = f"score {result.score:.2f}: {', '.join(result.signals)}"
             scan.findings.append(ConfigFinding(item, "injection", detail))
-    kinds = sorted({f.kind for f in find_sensitive(text, include_pii=False)})
+    kinds = sorted({f.kind for f in find_sensitive(text, include_pii=False)}) if secrets else []
     if kinds:
         scan.findings.append(ConfigFinding(item, "secret", f"plaintext {', '.join(kinds)}"))
 
@@ -623,7 +635,8 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
         if decoded is not None:
             # A hook script or a command file is text the agent reads or runs. What does not
             # decode (an image) is pinned only.
-            _scan_text(scan, rel, decoded, scanner)
+            # A .gemini/.env is where secrets belong: only injection there is a finding.
+            _scan_text(scan, rel, decoded, scanner, secrets=path.name.casefold() != ".env")
         return decoded
     if kind == "instructions":
         if decoded is None:
@@ -665,7 +678,10 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
             scan._add(ConfigItem(item_id, item_kind, fingerprint, show(encoded)))
             # The entry is scanned decoded and with its names: "ghp_..." is a token only
             # after decoding, and a server can be named "ignore all previous instructions".
-            _scan_text(scan, item_id, encoded + "\n" + "\n".join(_strings(keyed)), scanner)
+            # A .env holding secrets is normal: its entries are scanned for injection only, and
+            # show() still redacts what they hold.
+            entry = encoded + "\n" + "\n".join(_strings(keyed))
+            _scan_text(scan, item_id, entry, scanner, secrets=not dotenv)
         return data
     except (ValueError, RecursionError, yaml.YAMLError) as exc:
         # Fails closed: a file the scanner cannot read is one nobody reviewed. That includes
@@ -774,7 +790,8 @@ def _python_dotenv(text: str) -> list[tuple[str, str]]:
                 if char and char in _PY_QUOTED:
                     m = _PY_QUOTED[char].match(text, pos)
                     if m:
-                        value, pos = m[1], m.end()
+                        value = _PY_ESCAPES[char].sub(lambda e: _PY_DECODED[e[0][1]], m[1])
+                        pos = m.end()
                     ok = m is not None
                 elif char in ("", "\n"):
                     value = ""
@@ -801,6 +818,8 @@ def _node_dotenv(text: str) -> list[tuple[str, str]]:
     for m in _NODE_LINE.finditer(text):
         value = (m[2] or "").strip()
         if len(value) > 1 and value[0] in "'\"`" and value[-1] == value[0]:
+            if value[0] == '"':
+                value = value.replace("\\n", "\n").replace("\\r", "\r")
             value = value[1:-1]
         out.append((m[1], value))
     return out
@@ -822,19 +841,21 @@ def _withheld(value: str) -> str:
 def _load_env(text: str) -> dict[str, Any]:
     """Every variable python-dotenv or the dotenv npm package sets from ``text``, except those
     named like a secret, by upper-cased name (Windows reads names without case). Where the two
-    read one name differently, both values are kept. A name one of them reads twice raises
-    ValueError. A lone CR ends a line for both."""
+    read one name differently, or two names differing only in case (http_proxy, HTTP_PROXY) hold
+    different values, every value is kept. A name one of them reads twice raises ValueError. A
+    lone CR ends a line for both."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     # JavaScript's ^ and $ also take U+2028 and U+2029 for line ends.
     node_text = text.replace("\N{LINE SEPARATOR}", "\n").replace("\N{PARAGRAPH SEPARATOR}", "\n")
-    data: dict[str, Any] = {}
+    values: dict[str, list[str]] = {}
     for pairs in (_python_dotenv(text), _node_dotenv(node_text)):
-        read = _no_duplicates([(k.upper(), v) for k, v in pairs if not _ENV_SECRET.search(k)])
+        read = _no_duplicates([(k, v) for k, v in pairs if not _ENV_SECRET.search(k)])
         for key, value in read.items():
-            value = _withheld(value) if key == "AIDER_SET_ENV" else value
-            if data.setdefault(key, value) != value:
-                data[key] = [data[key], value]
-    return data
+            value = _withheld(value) if key.upper() == "AIDER_SET_ENV" else value
+            seen = values.setdefault(key.upper(), [])
+            if value not in seen:
+                seen.append(value)
+    return {key: seen[0] if len(seen) == 1 else seen for key, seen in values.items()}
 
 
 def _env_paths(value: str, listed: bool) -> set[str]:

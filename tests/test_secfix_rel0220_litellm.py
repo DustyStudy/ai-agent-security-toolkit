@@ -121,3 +121,16 @@ def test_pythonic_known_filter_unit():
 def test_pythonic_known_filter_stays_linear():
     with cpu_budget(3.0, "pythonic"):
         text_calls(["[Smith (" + "a(" * 100_000 + "]"], known={"run_shell"}, declared=True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '[run_shell(cmd="rm -rf ./src", env={(0, 0): "x"})]',
+        '[delete_repo(name="core")]',
+        "[f()]",
+    ],
+)
+def test_pythonic_call_with_keyword_arguments_counts_under_any_name(text: str) -> None:
+    # Keyword arguments are the call shape vLLM reads; prose in brackets has none.
+    assert text_calls([text], known=["get_weather"], declared=True)

@@ -261,9 +261,10 @@ def _llama4(stripped: str) -> list[tuple[str, Any]]:
 
 
 def _py_known(calls: list[tuple[str, Any]], text: str, known: frozenset[str]) -> bool:
-    """Whether a pythonic list counts under ``known``: a call in it names a known tool, or it
+    """Whether a pythonic list counts under ``known``: a call in it names a known tool or has
+    keyword arguments (the call shape vLLM reads; prose like ``[len(items)]`` has none), or it
     does not parse and a known name is called somewhere in the text."""
-    if any(n != _BROKEN[0] and _listed(n, known) for n, _ in calls):
+    if any(n != _BROKEN[0] and (_listed(n, known) or isinstance(a, dict)) for n, a in calls):
         return True
     unparsed = any(n == _BROKEN[0] for n, _ in calls)
     return unparsed and any(_listed(m.group(1), known) for m in _CALLED.finditer(text))

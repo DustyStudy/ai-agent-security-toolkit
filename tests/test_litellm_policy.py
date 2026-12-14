@@ -1722,10 +1722,19 @@ def test_example_call_naming_a_tool_the_system_prompt_describes_is_withheld(setu
     _answered(setup(), _answer(content=markup))  # no tool described: an example
 
 
+def _offering_shell(checker: Checker) -> dict[str, Any]:
+    # Since 0.22.0 a whole-answer JSON or pythonic call to a name no request, policy or system
+    # text knows is data: these requests offer the tool the written call names.
+    shell = {"type": "function", "function": {"name": "shell", "parameters": {}}}
+    return _request(checker, _chat("hi", tools=[shell]))
+
+
 def test_pythonic_call_with_odd_literal_keys_is_judged_not_an_error(setup) -> None:
     # R2-C6: keys JSON cannot sort or hold (mixed types, tuples).
     for text in ('[shell(x={1: "a", "b": 2})]', '[shell(cells={(0, 0): "x", (0, 1): "y"})]'):
-        _blocked("tool_call_withheld", _answered, setup(), _answer(content=text))
+        checker = setup()
+        data = _offering_shell(checker)
+        _blocked("tool_call_withheld", _answered, checker, _answer(content=text), data)
 
 
 @pytest.mark.parametrize("markup", WRITTEN_CALLS.values(), ids=list(WRITTEN_CALLS))
@@ -1735,7 +1744,9 @@ def test_tool_call_written_as_text_is_withheld(setup, tmp_path, markup):
         "tool_call_withheld", checker.check_answer, _answer(content=markup), _chat("hi"), WHO
     )
     assert b.passthrough and b.message == WITHHELD_NOTICE
-    _blocked("tool_call_withheld", _answered, setup(), _answer(reasoning_content=markup))
+    checker = setup()
+    data = _offering_shell(checker)
+    _blocked("tool_call_withheld", _answered, checker, _answer(reasoning_content=markup), data)
     (withheld, _) = _records(tmp_path, "litellm_tool_calls_withheld")
     assert withheld["data"]["tools"] in (["shell"], ["search"])
 

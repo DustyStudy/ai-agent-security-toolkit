@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from agentsec.integrations.litellm_policy import Blocked
-from tests.test_secfix_r32_litellm_policy import WHO, _answer, chat  # noqa: F401 - fixture
+from tests.test_secfix_r32_litellm_policy import WHO, _answer, chat_tools  # noqa: F401 - fixture
 
 L, R = chr(91), chr(93)
 
@@ -18,7 +18,7 @@ L, R = chr(91), chr(93)
         L + "f(a=0x" + "f" * 5000 + ")" + R,
     ],
 )
-def test_call_is_withheld(chat, text):  # noqa: F811 - pytest fixture
-    ck, data = chat
+def test_call_is_withheld(chat_tools, text):  # noqa: F811 - pytest fixture
+    ck, data = chat_tools
     with pytest.raises(Blocked):
         ck.check_answer(_answer(content=text), data, WHO)

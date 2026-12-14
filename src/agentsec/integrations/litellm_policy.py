@@ -3690,8 +3690,10 @@ class Checker:
         # and a client that declared one still runs a call to it (read from the mark).
         offered = _tool_names(data.get("tools")) | (mark.offered if mark is not None else set())
         named = {*c.guard.policy.tools, *_system_words(data), *offered}
-        # Without the mark the hook may have removed denied tools: read calls as before.
-        declared = mark is not None and bool(offered)
+        # With the mark, a call counts only under a name the request, policy or system text
+        # knows (a JSON data answer is not a call). Without it the hook may have removed
+        # denied tools: read calls as before.
+        declared = mark is not None
 
         # Read joined too, as clients join the text parts (see the output check below): a call
         # split across two text blocks or output_text parts parses in neither alone.

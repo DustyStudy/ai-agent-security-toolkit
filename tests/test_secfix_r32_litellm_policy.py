@@ -58,6 +58,16 @@ def chat(tmp_path):
 
 
 @pytest.fixture
+def chat_tools(tmp_path):
+    # Offers the tools the written calls name: since 0.22.0 a whole-answer JSON or pythonic
+    # call to a name no request, policy or system text knows is data, not a call.
+    names = ("shell", "search", "delete_repo", "f")
+    tools = [{"type": "function", "function": {"name": n, "parameters": {}}} for n in names]
+    messages = [{"role": "user", "content": "hi"}]
+    return _checker(tmp_path, {"messages": messages, "tools": tools}, "acompletion")
+
+
+@pytest.fixture
 def responses(tmp_path):
     return _checker(tmp_path, {"input": "hi"}, "aresponses")
 

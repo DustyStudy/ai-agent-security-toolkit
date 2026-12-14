@@ -25,7 +25,12 @@ DEEP = "[" * 5000 + "]" * 5000
 
 
 def _withheld(checker, text: str) -> None:
-    data = _request(checker, _chat("hi"))
+    # Offers the names the written calls use: since 0.22.0 a whole-answer JSON or pythonic
+    # call to a name no request, policy or system text knows is data.
+    tools = [
+        {"type": "function", "function": {"name": n, "parameters": {}}} for n in "a shell".split()
+    ]
+    data = _request(checker, _chat("hi", tools=tools))
     _blocked("tool_call_withheld", checker.check_answer, _answer(content=text), data, WHO)
 
 

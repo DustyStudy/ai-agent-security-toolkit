@@ -16,7 +16,7 @@ from agentsec.integrations.litellm_policy import (
     identity,
     remember,
 )
-from agentsec.integrations.litellm_textcalls import text_calls
+from agentsec.integrations.litellm_textcalls import _UNPARSED, text_calls
 from tests.timing import cpu_budget
 
 DATA = '[{"name": "train", "parameters": {"epochs": 3}}]'
@@ -218,3 +218,84 @@ def test_odd_name_normalising_stays_linear():
     with cpu_budget(2.0, "odd"):
         big = json.dumps([{"name": "\uff41\u200b:/" * 60_000, "parameters": {}}])
         text_calls([big], known=SHELL, declared=True)
+
+
+# Review 2: names outside [\w.-] in calls with arguments, harmony names, bare-body prose.
+WIDE = ["functions:run_shell", "tools/run_shell", "run\u200b_shell", "\ufeffrun_shell"]
+ARGS = "<arg_key>cmd</arg_key><arg_value>rm</arg_value>"
+
+
+@pytest.mark.parametrize("name", WIDE)
+@pytest.mark.parametrize("sep", ["\n", ""])
+@pytest.mark.parametrize("known", [None, SHELL])
+def test_glm_call_with_arguments_and_a_wide_name_is_read(name, sep, known):
+    text = f"<tool_call>{name}{sep}{ARGS}</tool_call>"
+    assert text_calls([text], known=known, declared=known is not None) == [(name, '{"cmd": "rm"}')]
+
+
+@pytest.mark.parametrize("name", WIDE)
+def test_other_formats_with_a_wide_name_are_read(name):
+    qwen = f"<function={name}><parameter=cmd>rm</parameter></function>"
+    assert text_calls([qwen]) == [(name, '{"cmd": "rm"}')]
+    mistral = f'[TOOL_CALLS]{name}[ARGS]{{"cmd": "rm"}}'
+    assert text_calls([mistral]) == [(name, {"cmd": "rm"})]
+    loose = f'[TOOL_CALLS]{name}{{"cmd": "rm"}}'
+    assert text_calls([loose]) == [(name, {"cmd": "rm"})]
+    kimi = (
+        f"<|tool_call_begin|>functions.{name}:0<|tool_call_argument_begin|>"
+        '{"cmd": "rm"}<|tool_call_end|>'
+    )
+    assert text_calls([kimi]) == [(name, {"cmd": "rm"})]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"<tool_call>run shell\n{ARGS}</tool_call>",
+        "<function=run shell><parameter=cmd>rm</parameter></function>",
+        '<|tool_call_begin|>run shell<|tool_call_argument_begin|>{"cmd": "rm"}<|tool_call_end|>',
+    ],
+)
+def test_closed_call_whose_name_does_not_parse_is_refused(text):
+    assert text_calls([text]) and all(a == _UNPARSED for _, a in text_calls([text]))
+
+
+@pytest.mark.parametrize("name", ["run\u200b_shell", "tools/run_shell"])
+def test_harmony_reads_the_whole_name(name):
+    text = f'to=functions.{name}<|message|>{{"cmd": "rm"}}<|call|>'
+    assert text_calls([text]) == [(name, {"cmd": "rm"})]
+    spaced = f'to=functions.{name} <|constrain|>json<|message|>{{"cmd": "rm"}}<|call|>'
+    assert text_calls([spaced]) == [(name, {"cmd": "rm"})]
+
+
+def test_harmony_name_with_text_left_before_message_is_unparsed():
+    text = "to=functions." + "a" * 200 + '<|message|>{"cmd": "rm"}<|call|>'
+    assert text_calls([text]) == [("a" * 128, _UNPARSED)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Wrap the call as <tool_call>...</tool_call> in your reply.",
+        "<tool_call>\u2026</tool_call>",
+        "<tool_call>name|args</tool_call>",
+        "<tool_call>*</tool_call>",
+        "see <tool_call>https://x.y/z</tool_call>",
+    ],
+)
+@pytest.mark.parametrize("declared", [False, True])
+def test_bare_body_punctuation_urls_and_bars_are_not_calls(text, declared):
+    assert text_calls([text], known=SHELL, declared=declared) == []
+
+
+def test_non_ascii_letter_bare_name_still_counts():
+    assert text_calls(["<tool_call>\u5de5\u5177</tool_call>"], known=SHELL, declared=True) == [
+        ("\u5de5\u5177", "{}")
+    ]
+
+
+def test_wide_names_stay_linear():
+    with cpu_budget(3.0, "wide"):
+        for opener in ["<tool_call>", "<function=", "[TOOL_CALLS]", "<|tool_call_begin|>"]:
+            text_calls([(opener + "a:" * 60 + "\u200b") * 3000])
+        text_calls(["to=functions." + "a/" * 100_000 + "<|message|>{}<|call|>"])

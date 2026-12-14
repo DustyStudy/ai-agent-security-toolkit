@@ -351,11 +351,12 @@ _ARGV_GAP = r"(?:[ \t]+|" + _ARGV_END + r"\s*\\{0,7}[\"'])"
 # is the value itself.
 _NEXT_FLAG = r"-{1,2}[A-Za-z][A-Za-z-]{0,23}(?![^\s\"',=])"
 # A dash word that does not look like a flag is the value after all: at the end of the command
-# line, an uppercase letter or one dash and 6+ letters (--Hunter-two, -abcdef); with more words
-# after it, one dash and 8+ letters or 6+ with a capital after a small letter (-abcdefgh db,
-# -abCdef db). One dash and up to 5 letters is a flag cluster wherever it is (-sBN, -vvvB).
+# line, an uppercase letter or one dash and 4+ letters (--Hunter-two, -abcd, -Xyz); with more
+# words after it, one dash and 8+ letters or 6+ with a capital after a small letter (-abcdefgh
+# db, -abCdef db). A flag cluster is a flag wherever it is: one dash and up to 5 letters, either
+# 1-3 small letters (-v, -abc) or small letters then 1-3 capitals (-sBN, -vvvB, -X).
 _DASH_VALUE = (
-    r"(?!-[A-Za-z]{1,5}(?![A-Za-z-]))"
+    r"(?!-(?=[A-Za-z]{1,5}(?![A-Za-z-]))(?:[a-z]{1,3}|[a-z]{0,4}[A-Z]{1,3})(?![A-Za-z-]))"
     r"(?:(?:-[A-Za-z]{4,24}|-{1,2}[A-Za-z-]{0,24}[A-Z][A-Za-z-]{0,24})[ \t]*(?:[\"'\r\n;|&]|\Z)"
     r"|-(?:[A-Za-z]{8,24}|(?=[A-Za-z]{0,22}[a-z][A-Z])[A-Za-z]{6,24})(?![^\s\"',=]))"
 )
@@ -380,6 +381,13 @@ _FLAG_GAP = r"(?:=|[ \t]+|" + _ARGV_SEP + r")"
 _CRED_ENTRY = r"[\"']?[^\s\"']{0,128}?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + r")[\"']?(?=\s|\Z)"
 _VALUE_FLAG = r"--(?:value|body|secret-string)"
 _OTHER_ARGS = r"(?:[ \t]+\S{1,256}+){0,8}?[ \t]+"
+# mysqladmin password, then the gap before NEW (a blank, or the next argv item).
+_MYSQLADMIN_BARE = r"mysqladmin(?:\.exe)?" + _ARGV_GAP + r"password(?:[ \t]+|" + _ARGV_END + r"\s*)"
+# NEW's optional quote, and not a placeholder (<new>, NEW_PASSWORD) or a word ending a sentence.
+_MYSQLADMIN_NEW = (
+    r"\\{0,7}[\"']?(?!<|[A-Z][A-Z0-9]{0,63}(?:_[A-Z0-9]{1,64}){1,8}(?![^\s\"';|&])"
+    r"|[A-Za-z]{1,64}[.!?:,][ \t]*(?:[\"'\r\n]|\Z))"
+)
 _CLI_FLAG = (
     r"(?:(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
     r"|secret[-_]string|(?:secret|access)[-_]key|api[-_]?key))"
@@ -446,23 +454,29 @@ _CLI_FLAG = (
     # (or an argv array) must come first: prose naming mysqladmin and a password is not read.
     + r"|"
     + _EDGE_START
-    + r"mysqladmin(?:[ \t]+-|"
+    + r"mysqladmin(?:\.exe)?(?:[ \t]+-|"
     + _ARGV_END
     + r")[^\n]{0,200}?[\s\"']password(?:[ \t]+|"
     + _ARGV_END
     + r"\s*(?=\\{0,7}[\"']))"
-    # Bare mysqladmin password NEW: only a last word ("mysqladmin password x;", not a word
-    # ending a sentence) or a secret-shaped one (a digit, a capital after a small letter, a
-    # symbol inside), so "mysqladmin password changes require approval" stays prose.
+    # Bare mysqladmin password NEW (see _MYSQLADMIN_NEW): the last word only where mysqladmin
+    # starts a command (line start, $ prompt, ; & | ( or a quote before it), so "Run mysqladmin
+    # password first" stays prose; anywhere when NEW is secret-shaped or a mysqladmin command
+    # follows it.
+    + r"|(?:(?m:^)|[;&|(`\"'$])[ \t]*"
+    + _MYSQLADMIN_BARE
+    + r"(?="
+    + _MYSQLADMIN_NEW
+    + r"[^\s\"';|&]{1,256}+[ \t]*(?:[\"'\r\n;|&]|\Z))"
     + r"|"
     + _EDGE_START
-    + r"mysqladmin"
-    + _ARGV_GAP
-    + r"password(?:[ \t]+|"
-    + _ARGV_END
-    + r"\s*)(?=\\{0,7}[\"']?(?:(?![A-Za-z]{1,64}[.!?:,][ \t]*(?:[\"'\r\n]|\Z))"
-    r"[^\s\"';|&]{1,256}+[ \t]*(?:[\"'\r\n;|&]|\Z)"
-    r"|[^\s\"']{0,255}?(?:\d|[a-z][A-Z]|\w[^\w\s\"']++\w)))" + r")"
+    + _MYSQLADMIN_BARE
+    + r"(?="
+    + _MYSQLADMIN_NEW
+    + r"(?:[^\s\"']{0,255}?(?:\d|[a-z][A-Z]|\w[^\w\s\"']++\w)"
+    r"|[^\s\"']{1,256}+[ \t]+(?:status|extended-status|flush-[a-z-]{1,32}|reload|refresh"
+    r"|shutdown|ping|version|processlist|variables|kill|create|drop|debug|old-password|password"
+    r"|(?:start|stop)-(?:slave|replica))(?![^\s\"';|&])))" + r")"
 )
 # PowerShell's (and Go flag's) single-dash parameters, any case: -Password x, -AccountPassword
 # (...), -NuGetApiKey x, -Token:x; and the plain text ConvertTo-SecureString turns into one.
@@ -1201,7 +1215,9 @@ _RULES: tuple[_Rule, ...] = (
     *_assignment_rules("password_assignment", _PW_KEY, _holds_value),
     *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD, _holds_value),
     # credentials: include, S / include<TAB>S: the rule above takes the mode word only; what
-    # follows a blank or a comma is the rest of the value.
+    # follows a blank or a comma is the rest of the value when it is secret-shaped (a digit, a
+    # capital after a small letter, or 12+ characters) and not another mode word, so prose
+    # (include, which sends cookies) and code (include, headers) keep their words.
     _Rule(
         "secret_assignment",
         "secret",
@@ -1212,7 +1228,11 @@ _RULES: tuple[_Rule, ...] = (
             + _FETCH_MODE
             + r"[ \t]*+,?[ \t]*+(?<=[ \t,])"
             + _REDACTED
-            + r"([^\s\"',;)\]}]{1,4096}+)(?<!:)"  # not the next key (include, mode: x)
+            + r"(?!"
+            + _FETCH_MODE
+            + r"(?![^\s\"',;)\]}]))"
+            + r"(?=[^\s\"',;)\]}]{12}|[^\s\"',;)\]}]{0,4095}?(?:\d|[a-z][A-Z]))"
+            + r"([^\s\"',;)\]}]{1,4096}+)"
         ),
         group=1,
     ),

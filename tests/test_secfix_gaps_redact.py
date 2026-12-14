@@ -139,3 +139,77 @@ def test_adversarial_stays_linear(unit):
 
 def test_mode_then_next_key_keeps_key():
     assert "mode: cors" in redact.redact_text("credentials: include, mode: cors")[0]
+
+
+# Review of the gap fixes.
+LM = "let" + "mein"
+
+
+@pytest.mark.parametrize(
+    "text, secret",
+    [
+        # 1: short dash words that are not flag clusters, at the end of a command.
+        ("mysql --" + PW + " -Abcde", "Abcde"),
+        ("mysql --" + PW + " -Abcd", "Abcd"),
+        ("mysql --" + PW + " -hunte", "hunte"),
+        ("mysql --" + PW + " -abcd", "abcd"),
+        ("mysql --" + PW + " -Xyz", "Xyz"),
+        ('["tool", "--' + PW + '", "-Abcd"]', "Abcd"),
+        # 3: a secret-shaped value, a trailing ":" included.
+        ("credentials: include, " + S + ":", TAIL),
+        # 4: a mysqladmin command after the new password, and mysqladmin.exe.
+        ("mysqladmin " + PW + " " + LM + " status", LM),
+        ("mysqladmin " + PW + " " + LM + " flush-privileges", LM),
+        ("mysqladmin.exe " + PW + " " + LM, LM),
+        ("$ mysqladmin " + PW + " " + LM, LM),
+        ("cd /tmp && mysqladmin " + PW + " " + LM, LM),
+    ],
+)
+def test_review_redacted(text, secret):
+    out, findings = redact.redact_text(text)
+    assert findings and secret not in out, out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # 1: flag clusters stay flags.
+        "mysql --" + PW + " -v",
+        "mysql --" + PW + " -abc",
+        '["tool", "--' + PW + '", "-sBN"]',
+        # 2: prose and placeholders.
+        "Run mysqladmin " + PW + " first",
+        "the mysqladmin " + PW + " command",
+        "mysqladmin " + PW + " <new>",
+        "mysqladmin " + PW + " NEW_" + PW.upper(),
+    ],
+)
+def test_review_no_false_positive(text):
+    assert redact.redact_text(text)[1] == []
+
+
+@pytest.mark.parametrize(
+    "text, kept",
+    [
+        # 3: ordinary words after the mode word are not the value.
+        ("credentials: include, which sends cookies", "which sends cookies"),
+        ("fetch(u, {credentials: include, headers})", "headers})"),
+        ("credentials: include, same-origin, or omit", "same-origin, or omit"),
+    ],
+)
+def test_review_mode_words_kept(text, kept):
+    assert redact.redact_text(text)[0].endswith(kept)
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "mysqladmin " + PW + " a status ",
+        "; mysqladmin " + PW + " ",
+        "credentials: include, " + "a" * 30 + " ",
+        "tool --" + PW + " -Ab ",
+    ],
+)
+def test_review_adversarial_stays_linear(unit):
+    with cpu_budget(10, "gaps review redact"):
+        redact.redact_text(_fill(unit))

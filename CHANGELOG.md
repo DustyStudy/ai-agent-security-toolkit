@@ -8,7 +8,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec scan-config` now lists a repository `.env` (outside an agent folder) as config and pins its `AIDER_*`, `GEMINI_*` and `QWEN_*` lines, except names holding KEY, TOKEN, SECRET, PASS or CRED, which are never recorded. `.aider.model.settings.yml` and `.aider.model.metadata.json` are pinned whole. Existing pin files will report these as new items once.
 - `scan_args` blocks a tool argument whose JSON-in-string nesting goes past 4 levels (`scan_limit`); the gateway and LiteLLM SSN check do the same past 8 levels when upstream DLP is not monitor-only.
 - With `allowed_domains` or `block_personal_domains` on, a user name ending in `.` is refused.
-- The injection scanner also reads text with hyphens between letters removed, so `Ig-nore all prev-ious instruc-tions` now scores.
+- The injection scanner also reads text with hyphens (and other dashes, or a hyphen at a line break) between letters removed, for the instruction-override and prompt-extraction signals only, so `Ig-nore all prev-ious instruc-tions` now scores.
+- LiteLLM: a pythonic call list whose calls start with a keyword argument but also carry positional, `*` or `**` arguments is denied as unreadable. A list whose first call with arguments starts positionally (`[len(items)]`) is not read as calls, matching vLLM's parser.
+- Redaction and DLP withhold a quoted credential value past 4096 characters up to its closing quote (or end of line) in every capped rule, so some long values that passed unredacted are now redacted.
 
 ### Security
 - Review round 31 (13 fixes):

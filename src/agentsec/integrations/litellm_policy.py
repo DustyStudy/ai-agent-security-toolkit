@@ -245,8 +245,8 @@ _STRUCTURAL = frozenset(
 )
 # Token-level copies of the answer text: dropped whenever the text is changed.
 _SIDE = frozenset({"logprobs", "top_logprobs", "token_ids"})
-# A chat message's reasoning fields and its text, in the order clients show them.
-_REASONED = ("reasoning_content", "reasoning", "content")
+# A chat message's reasoning fields (thinking_blocks joined) and its text, in the order shown.
+_REASONED = ("reasoning_content", "reasoning", "thinking_blocks", "content")
 _NO_FETCH = frozenset({"annotations", "citations"})  # URLs there are references, not fetched
 # Top-level answer keys that echo the request's own settings (Responses API), not model output.
 _ECHO = ("instructions", "tools", "tool_choice", "metadata", "user", "prompt", "text", "reasoning")
@@ -3751,10 +3751,14 @@ class Checker:
         # two (a key half in each) is checked joined too. In chat, a message's fields; in an
         # Anthropic message, its thinking and text blocks as shown; in a Responses answer, its
         # reasoning items' texts or summaries (a client may show either) then the output text.
-        fields: dict[int, dict[Any, str]] = {}
+        fields: dict[Path_, dict[Any, str]] = {}
         for s, r in zip(texts, results, strict=True):
             if isinstance(s.holder, dict) and s.path[-1] in _REASONED:
-                fields.setdefault(id(s.holder), {})[s.path[-1]] = r.text
+                fields.setdefault(s.path[:-1], {})[s.path[-1]] = r.text
+            elif s.path[-3:-2] == ("thinking_blocks",) and s.path[-1] == "thinking":
+                # A chat message's thinking blocks, in order, as part of that message.
+                f = fields.setdefault(s.path[:-3], {})
+                f["thinking_blocks"] = f.get("thinking_blocks", "") + r.text
         reasoned = [[f.get(k, "") for k in _REASONED] for f in fields.values() if len(f) > 1]
         # Each kind's thoughts with the text, in the order shown (a thought after the text is
         # read after it), once: not each thought with the whole text (T scans of it).

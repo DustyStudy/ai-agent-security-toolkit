@@ -523,15 +523,14 @@ def _pythonic(src: str) -> list[tuple[str, Any]] | None:
         node = ast.parse(src, mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
-    out = []
+    out: list[tuple[str, Any]] = []
     for call in node.elts if isinstance(node, ast.List) else [node]:
-        if (
-            not isinstance(call, ast.Call)
-            or not isinstance(call.func, ast.Name | ast.Attribute)
-            or call.args
-            or any(k.arg is None for k in call.keywords)
-        ):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name | ast.Attribute):
             return None
+        if call.args or any(k.arg is None for k in call.keywords):
+            # vLLM's parser runs it by its keywords alone: positional, *a or **k is unreadable.
+            out.append((ast.unparse(call.func), _UNPARSED))
+            continue
         try:
             args = {k.arg: _jsonable(ast.literal_eval(k.value)) for k in call.keywords}
         except (ValueError, TypeError, SyntaxError, RecursionError):

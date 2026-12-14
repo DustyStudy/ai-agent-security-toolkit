@@ -142,6 +142,8 @@ _PY_MAX = 65536
 # however the first call opens ([len(x)] included). An answer that does not start so (a JSON
 # array, "[1] ... [2]") is not one, so it is not parsed. Linear: '#' is in no class and a
 # comment ends at its newline.
+# A name called in text ("run_shell(", "functions.run_shell ("). Linear: the name is bounded.
+_CALLED = re.compile(r"(?<![\w.])([^\W\d][\w.]{0,127})\s*\(")
 _PY_HEAD = re.compile(r"\[(?:\s|\\\n|\(|#[^\n]*\n)*[^\W\d](?:[\w.\s\\)]|#[^\n]*\n)*\(")
 
 
@@ -210,7 +212,10 @@ def _calls(
         if known is not None and _FENCE_LINE.sub("", _outside_fences(text)).strip():
             calls = [c for c in calls if _listed(c[0], known) or isinstance(c[1], _Dup)]
         found += calls
-    found += _llama4(stripped)
+    calls = _llama4(stripped)
+    if declared and known is not None and not _py_known(calls, stripped, known):
+        calls = []  # bracketed prose ("[Smith (2020)] found ...", "[len(x)] is the count")
+    found += calls
     code = text
     if known is not None and _OPENERS.search(text):
         # A code span (inline, or in a table cell) is an example as a fenced block is.
@@ -253,6 +258,15 @@ def _llama4(stripped: str) -> list[tuple[str, Any]]:
     if non_call and read and _BROKEN not in read:
         read.append(_BROKEN)
     return read
+
+
+def _py_known(calls: list[tuple[str, Any]], text: str, known: frozenset[str]) -> bool:
+    """Whether a pythonic list counts under ``known``: a call in it names a known tool, or it
+    does not parse and a known name is called somewhere in the text."""
+    if any(n != _BROKEN[0] and _listed(n, known) for n, _ in calls):
+        return True
+    unparsed = any(n == _BROKEN[0] for n, _ in calls)
+    return unparsed and any(_listed(m.group(1), known) for m in _CALLED.finditer(text))
 
 
 def _json_run(text: str, i: int, closer: str) -> list[tuple[str, Any]]:

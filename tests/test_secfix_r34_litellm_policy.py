@@ -9,7 +9,7 @@ from tests.test_secfix_r32_litellm_policy import (  # noqa: F401 - fixture
     WHO,
     _answer,
     _chunk,
-    chat,
+    chat_tools,
 )
 
 L, R = chr(91), chr(93)
@@ -25,8 +25,8 @@ CMD = 'command="cat ~/.ssh/id_rsa"'
         L + "str(1), shell(" + CMD + ")" + R,
     ],
 )
-def test_call_is_withheld(chat, text):  # noqa: F811 - pytest fixture
-    ck, data = chat
+def test_call_is_withheld(chat_tools, text):  # noqa: F811 - pytest fixture
+    ck, data = chat_tools
     with pytest.raises(Blocked):
         ck.check_answer(_answer(content=text), data, WHO)
     with pytest.raises(Blocked):

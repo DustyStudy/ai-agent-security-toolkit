@@ -805,13 +805,18 @@ _JSON = json.JSONDecoder(parse_int=_parse_int, object_pairs_hook=_Pairs)
 # repr "{'tax_id': '219099999'}", a repr's keyword tax_id='...'), where the decode fails.
 _TEXT_LABEL = re.compile(
     r"(?:([\"'])([^\"'\\\n]{1,200})\1[ \t]*:[ \t]*|(?<=[(,])[ \t]*([A-Za-z_]\w{0,199})[ \t]*=[ \t]*)"
-    r"(?:([\"'])((?:(?!\4)[^\\\n]|\\.){1,4096})\4|([\[(][^\[\]()\n]{0,1024}[\])])"
+    # A quoted value may carry a literal prefix (b'...', rb'...'); one past the cap matches its
+    # first 4096 characters, with no closing quote (_over_cap).
+    r"(?:(?i:[rbuf]{1,2})?([\"'])((?:(?!\4)[^\\\n]|\\.){1,4096}+)(?:\4|(?=(?!\4)[^\\\n]|\\.))"
+    r"|([\[(][^\[\]()\n]{0,1024}[\])])"
     # Unquoted, only a number ({"tax_id": 219099999,}): a bare word is code (os.environ).
     r"|(-?\d{1,64})(?![\w.])"
     # An object, a nested list or a call (a repr's Inner(...)): only its opening bracket here
     # (_object_end finds where it closes), so labels inside it still match.
     r"|([{\[(]|[A-Za-z_][\w.]{0,199}\())"
 )
+# The rest of a quoted value, to its closing quote or the end of the text.
+_STRING_REST = {q: re.compile(r"(?s)(?:[^\\" + q + r"]|\\.)*") for q in "\"'"}
 # Brackets, and the strings that may hold one; an unclosed string runs to the end (never fails).
 _BRACKET_TOKEN = re.compile(r"""(?s)[{}\[\]()]|"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?""")
 # A run of digits, maybe spaced or hyphenated (219-09-9999).
@@ -882,11 +887,16 @@ def _text_relabelled(text: str) -> str:
     text = _ssn_objects(text)
     out: list[str] = []
     cursor = 0
-    for m in _TEXT_LABEL.finditer(text):
+    for m in _label_matches(text):
         if m.start() < cursor:
             continue  # inside an object already withheld
         name = m[2] or m[3]
-        if m[8] is None:
+        if _over_cap(m):
+            if _hinted(_MAYBE_LABEL, name) and (kind := _credential_key(name[-200:])) is not None:
+                # Withheld to its closing quote (to the end if it has none), not cut at the cap.
+                out += [text[cursor : m.start(5)], f"[REDACTED:{kind}]"]
+                cursor = _STRING_REST[m[4]].match(text, m.end(5)).end()  # type: ignore[union-attr]
+        elif m[8] is None:
             new = _text_labelled(m)
             if new != m[0]:
                 out += [text[cursor : m.start()], new]
@@ -902,7 +912,7 @@ def _ssn_objects(text: str) -> str:
     after the label (``{'tax_id': {'v': '219099999'}}``)."""
     out: list[str] = []
     cursor = 0
-    for m in _TEXT_LABEL.finditer(text):
+    for m in _label_matches(text):
         name = m[2] or m[3]
         if (
             m[8] is None
@@ -917,6 +927,20 @@ def _ssn_objects(text: str) -> str:
         out += [text[cursor : m.end(8)], inner]
         cursor = end
     return "".join([*out, text[cursor:]]) if out else text
+
+
+def _over_cap(m: re.Match[str]) -> bool:
+    """A quoted value that runs on past _TEXT_LABEL's cap: the match ends inside it."""
+    return m[5] is not None and m.end() == m.end(5)
+
+
+def _label_matches(text: str) -> Iterator[re.Match[str]]:
+    """_TEXT_LABEL's matches. After a value past the cap the search resumes inside it, so a
+    label in it is still read, as when such a value matched nothing."""
+    pos = 0
+    while (m := _TEXT_LABEL.search(text, pos)) is not None:
+        yield m
+        pos = m.start() + 1 if _over_cap(m) else m.end()
 
 
 def _object_end(text: str, start: int) -> int:

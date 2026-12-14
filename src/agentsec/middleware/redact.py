@@ -168,6 +168,9 @@ class _Rule:
     pattern: re.Pattern[str]
     check: Callable[[re.Match[str]], bool] | None = None  # vets a match before it counts
     group: int = 0
+    # What a value cut at its length cap runs on through (to its closing quote), matched at the
+    # group's end: a long secret is redacted whole, not only its first 4096 characters.
+    rest: re.Pattern[str] | None = None
 
 
 # The key starts a word or a camelCase part of one (adminPassword, DBPassword, apiToken), not
@@ -648,6 +651,10 @@ def _not_a_reference(m: re.Match[str]) -> bool:
     return not _REFERENCE.fullmatch(m.group(1))
 
 
+# A Python literal's prefix before its quote (password=b'x', rb"x"); not f, whose {x} is code.
+_LITERAL_PREFIX = r"(?i:rb|br|[rbu])?"
+
+
 def _assignment_rules(
     kind: str, key: str, check: Callable[[re.Match[str]], bool] | None
 ) -> tuple[_Rule, ...]:
@@ -668,25 +675,37 @@ def _assignment_rules(
         _Rule(
             kind,
             "secret",
-            re.compile(key + r"\"(?!\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|\\.){1,4096})\"?"),
+            re.compile(
+                key
+                + _LITERAL_PREFIX
+                + r"\"(?!\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|\\.){1,4096})\"?"
+            ),
             check=_not_a_closer,
             group=1,
+            rest=re.compile(r"(?:[^\"\\\n]|\\.)*+"),
         ),
-        _Rule(
-            kind,
-            "secret",
-            re.compile(key + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|\\.){1,4096})'?"),
-            check=_not_a_closer,
-            group=1,
-        ),
-        # Python triple quotes ("""x""", '''x'''), which may span lines.
         _Rule(
             kind,
             "secret",
             re.compile(
-                key + r"(\"\"\"|''')(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
+                key + _LITERAL_PREFIX + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|\\.){1,4096})'?"
             ),
-            group=2,
+            check=_not_a_closer,
+            group=1,
+            rest=re.compile(r"(?:[^'\\\n]|\\.)*+"),
+        ),
+        # Python triple quotes ("""x""", '''x'''), which may span lines.
+        *(
+            _Rule(
+                kind,
+                "secret",
+                re.compile(
+                    key + "(" + q + r")(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
+                ),
+                group=2,
+                rest=re.compile("(?:(?!" + q + r")[^\\]|\\[\s\S])*+"),
+            )
+            for q in ('"""', "'''")
         ),
         # A value in backslash-escaped quotes (\"x\"): it ends at the next escaped quote.
         _Rule(
@@ -698,6 +717,7 @@ def _assignment_rules(
                 + r"((?:[^\"\\\n]|\\(?!\\{0,7}\")[^\n]){1,4096})"
             ),
             group=1,
+            rest=re.compile(r"(?:[^\"\\\n]|\\(?!\\{0,7}\")[^\n])*+"),
         ),
         _list_rule(kind, key),
     )
@@ -1869,12 +1889,15 @@ def find_sensitive(
                     pos = m.start() + 1
                     continue
                 start, end = m.start(rule.group), m.end(rule.group)
+                if rule.rest is not None:
+                    end = rule.rest.match(scanned, end).end()
+                next_pos = max(m.end(), m.start() + 1, end)  # past what was read: stays linear
                 if origin is not None:  # back to positions in the caller's text
                     start, end = origin[start], origin[end - 1] + 1
                 f = Finding(rule.kind, start, end, rule.category)
                 if skip is None or not skip(f):
                     found.append(f)
-                pos = max(m.end(), m.start() + 1)
+                pos = next_pos
         if builtin:  # the built-in rules read tables too
             for start, end, kind in _table_findings(scanned):
                 if origin is not None:

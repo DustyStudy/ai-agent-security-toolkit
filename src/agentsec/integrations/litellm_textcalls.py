@@ -139,6 +139,7 @@ def text_calls(
     texts: Iterable[str],
     tick: Callable[[], None] = lambda: None,
     known: Iterable[str] | None = None,
+    declared: bool = False,
 ) -> list[tuple[str, Any]]:
     """Every tool call written in ``texts`` as ``(name, arguments)``. ``texts`` may be views of
     one answer (a part, the parts joined, a stream view): a call is returned as many times as the
@@ -147,12 +148,14 @@ def text_calls(
     key stays in it, at any depth, so the plugin's duplicate-key check still refuses it).
     ``tick`` runs before each opener is parsed (the plugin's check timeout stops the parse
     there). With ``known``, a call in a fenced code block or a code span of a text with more
-    than code counts only if it names one of them."""
+    than code counts only if it names one of them. With ``declared`` (the request declares
+    tools) and ``known``, so does a whole-answer JSON call and a GLM call that is a bare name:
+    another name there is data (``[{"name": "train", "parameters": {...}}]``) or prose."""
     names = None if known is None else frozenset(known)
     out: dict[tuple[str, str], list[tuple[str, Any]]] = {}
     for text in dict.fromkeys(texts):
         seen: dict[tuple[str, str], list[tuple[str, Any]]] = {}
-        for name, args in _calls(text, tick, names):
+        for name, args in _calls(text, tick, names, declared):
             args = args.raw if isinstance(args, _Dup) else args
             key = (name, json.dumps(args, sort_keys=True, default=str))
             seen.setdefault(key, []).append((name, args))
@@ -163,7 +166,10 @@ def text_calls(
 
 
 def _calls(
-    text: str, tick: Callable[[], None], known: frozenset[str] | None = None
+    text: str,
+    tick: Callable[[], None],
+    known: frozenset[str] | None = None,
+    declared: bool = False,
 ) -> list[tuple[str, Any]]:
     found: list[tuple[str, Any]] = []
     stripped = text.strip().lstrip("\ufeff").lstrip()
@@ -171,7 +177,13 @@ def _calls(
     for whole in dict.fromkeys((stripped, stripped.rpartition("</think>")[2].strip())):
         head = _json(whole, 0)[0] if whole.startswith("[") else None
         if whole.startswith("{") or isinstance(head, list) or head is _DEEP:
-            found += _json_calls(whole, 0, bare=True)
+            calls = _json_calls(whole, 0, bare=True)
+            if declared and known is not None:
+                # Unreadable markup (a lenient client may read a declared name in it) counts.
+                calls = [
+                    c for c in calls if c[0] in known or c[1] is _UNPARSED or isinstance(c[1], _Dup)
+                ]
+            found += calls
     # xLAM reads the first ```json block anywhere, and vLLM's xlam parser a plain ``` block too:
     # that one only when it holds JSON, so an ordinary code block is not parsed.
     fence = text.find("```json")
@@ -197,7 +209,7 @@ def _calls(
         tick()
         if n == MAX_OPENERS or len(found) > MAX_OPENERS:
             break
-        calls = _at(text, m.group(), m.end())
+        calls = _at(text, m.group(), m.end(), known if declared else None)
         if known is not None and prose and code[m.start()] != text[m.start()]:
             # An example in a code block, unless it carries a repeated key (refused anywhere).
             calls = [c for c in calls if c[0] in known or isinstance(c[1], _Dup)]
@@ -262,7 +274,9 @@ def _gemma_args(body: str) -> Any:
     return _pairs(pairs)
 
 
-def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
+def _at(
+    text: str, opener: str, i: int, names: frozenset[str] | None = None
+) -> list[tuple[str, Any]]:
     if opener in _JSON_TAGS:
         return _json_run(text, i, _JSON_TAGS[opener])
     if opener == "<|action_start|>":
@@ -314,6 +328,11 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
                 return _malformed(text, j, "</tool_call>")
             return _json_calls(text, j, "</tool_call>")
         m = _GLM.match(text, i)
+        if m and text.startswith("</tool_call>", m.end()) and "\n" not in text[i : m.end()]:
+            # A bare name on one line is prose naming the tags ("<tool_call> and </tool_call>")
+            # unless it is a declared tool or, with none declared, the whole body.
+            if not (m.group(1) in names if names is not None else m.span(1) == (i, m.end())):
+                m = None
         lenient: list[tuple[str, Any]] = []
         if m is None:
             # Qwen-Agent's regex fallback runs a JSON name in any closed body ('call: {...}'),

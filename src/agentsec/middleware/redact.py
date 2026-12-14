@@ -279,7 +279,10 @@ _ASSIGN_OP = (
 _LINE_OP = r"(?:=(?=>)|" + _ASSIGN_OP + ")"
 # PGPASSWORD / SSHPASS / MYSQL_PWD: the tool-specific prefix is part of the word, so the
 # lookbehind alone would skip them.
-_PW_NAME = _KEY_START + r"(?i:(?:pg|ssh|mysql_?)?(?:password|pass[ \t]?phrase|passwd|pwd|pass|pw))"
+_PW_NAME = (
+    _KEY_START
+    + r"(?i:(?:pg|ssh|mysql_?)?(?:password|pass[ \t]?phrase|passcode|passwd|pwd|pass|pw))"
+)
 _PW_KEY = _PW_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL
 # The separator after auth/psk up to the value, for the value-shape lookaheads below.
 _AUTH_SEP = r"\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*\\{0,7}[\"']?"
@@ -292,6 +295,10 @@ _CREDENTIAL_NAME = (
     + _NOT_PAGING
     + "token"
     r"|account[ \t_-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
+    # A PIN is 4-12 digits (pin = "GPIO17" names a pin); fetch's credentials: "include",
+    # "same-origin" and "omit" are a request mode.
+    r"|pin(?=" + _AUTH_SEP + r"\d{4,12}(?![\w.-]))"
+    r"|credentials(?!" + _AUTH_SEP + r"(?i:same-origin|include|omit)(?![\w-]))"
     # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key,
     # WordPress AUTH_KEY ...
     r"|(?:private|secret|signing|encryption|master|auth|(?:secret[ \t_-]?)?access)[ \t_-]?key"
@@ -690,8 +697,11 @@ def _not_a_reference(m: re.Match[str]) -> bool:
     return not _REFERENCE.fullmatch(m.group(1))
 
 
-# A Python literal's prefix before its quote (password=b'x', rb"x"); not f, whose {x} is code.
-_LITERAL_PREFIX = r"(?i:rb|br|[rbu])?"
+# A literal's prefix before its quote: Python (password=b'x', rb"x"; not f, whose {x} is code)
+# and Rust raw strings (r#"x"#, br##"x"##).
+_LITERAL_PREFIX = r"(?i:b?r#{1,8}+|rb|br|[rbu])?"
+# An escape in a quoted value; a backslash line continuation keeps the value going.
+_ESCAPE = r"\\(?:\r?\n|.)"
 
 
 def _assignment_rules(
@@ -710,6 +720,8 @@ def _assignment_rules(
             re.compile(key + r"(?!\\{0,7}[\"'])" + _REDACTED + r"([^\s\"'&,;]{4,})"),
             check=check,
             group=1,
+            # A trailing backslash continues the value on the next line (shell, .properties).
+            rest=re.compile(r"(?:(?<=\\)\r?\n[ \t]*[^\s\"'&,;]*+)*+"),
         ),
         _Rule(
             kind,
@@ -717,21 +729,27 @@ def _assignment_rules(
             re.compile(
                 key
                 + _LITERAL_PREFIX
-                + r"\"(?!\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|\\.){1,4096})\"?"
+                + r"\"(?!\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|"
+                + _ESCAPE
+                + r"){1,4096})\"?"
             ),
             check=_not_a_closer,
             group=1,
-            rest=re.compile(r"(?:[^\"\\\n]|\\.)*+"),
+            rest=re.compile(r"(?:[^\"\\\n]|" + _ESCAPE + r")*+"),
         ),
         _Rule(
             kind,
             "secret",
             re.compile(
-                key + _LITERAL_PREFIX + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|\\.){1,4096})'?"
+                key
+                + _LITERAL_PREFIX
+                + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|"
+                + _ESCAPE
+                + r"){1,4096})'?"
             ),
             check=_not_a_closer,
             group=1,
-            rest=re.compile(r"(?:[^'\\\n]|\\.)*+"),
+            rest=re.compile(r"(?:[^'\\\n]|" + _ESCAPE + r")*+"),
         ),
         # Python triple quotes ("""x""", '''x'''), which may span lines.
         *(
@@ -856,27 +874,53 @@ _NV_VALUE = r"(?i:value|parameter_?value)"
 # Other fields of the same object between the two, field by field (so the scan never leaves
 # the object): a string, number or literal, or an object or array ("tags": {}) nested up to 3
 # deep ("meta": {"a": {"b": 1}}). Group 1 is the quote. Lazily, and each field has one parse
-# (a run of plain characters is possessive), so a failed scan is linear.
+# (runs and repeats are possessive), so a failed scan is linear.
+# shortcut: deeper nesting hides the pair from the text rules (a regex cannot count brackets);
+# scan_args pairs dicts structurally.
 _NEST_RUN = r"[^{}\[\]]{1,1024}+"
+# A string in group 1's quotes, of any length.
+_NV_STR = r"\1(?:(?!\1)(?:[^\\\n]|\\.))*+\1"
 
 
 def _nest(inner: str) -> str:
-    return r"\{(?:" + inner + r"){0,64}\}|\[(?:" + inner + r"){0,64}\]"
+    return r"\{(?:" + inner + r"){0,4096}+\}|\[(?:" + inner + r"){0,4096}+\]"
 
 
-_NESTED = _nest(_NEST_RUN + "|" + _nest(_NEST_RUN + "|" + _nest(_NEST_RUN)))
+def _nested(run: str) -> str:
+    return _nest(run + "|" + _nest(run + "|" + _nest(run)))
+
+
+_NESTED = _nested(_NEST_RUN)
 _NV_FIELD = (
-    # A string field of any length (possessive, so one parse): a long one cannot break the pair.
-    r"\1[^\"'\\\n]{1,64}\1[ \t]*:\s*(?:\1(?:(?!\1)(?:[^\\\n]|\\.))*+\1|"
+    # A key or string field of any length (possessive, so one parse): a long one, or one with
+    # a quote or bracket in it, cannot break the pair. Strings in a nested value are read as
+    # strings ({"a": "{"}); if that does not parse (an escaped quote in escaped text), as runs.
+    _NV_STR
+    + r"[ \t]*:\s*(?:"
+    + _NV_STR
+    + "|(?>"
+    + _nested(r"(?:(?!\1)[^{}\[\]]){1,1024}+|" + _NV_STR)
+    + "|"
     + _NESTED
-    + r"|[\w.+-]{1,64})"
+    + r")|[\w.+-]{1,64})"
 )
 # shortcut: up to 32 fields between them (a scan per "name"/"value" key reads that many);
 # raise it if real objects carry more.
 _NV_GAP = r"(?:\s*+,\s*+" + _NV_FIELD + r"){0,32}?\s*"
-# YAML lines between "- name: X" and "value: y": comments, blank lines and other keys of the
-# same entry, not a new list item.
-_YAML_GAP = r"(?:[ \t]*(?:#[^\r\n]*|(?!-[ \t])[\w-]{1,32}:(?:[ \t][^\r\n]{0,256})?)?\r?\n){0,16}?"
+# YAML lines between "- name: X" and "value: y": comments, blank lines, other keys of the same
+# entry (any key, any value length) and block scalar lines, but not a new list item, a
+# document separator (--- or ...) or a line indented less than the first key (another
+# mapping). _YAML_IN is that indent: the line's own (group yi) plus one if it began "- ".
+# shortcut: at most 16 lines between them; raise it if real entries carry more.
+_YAML_START = r"(?m:^)(?P<yi>[ \t]*)(?P<yd>-[ \t]+)?"
+_YAML_IN = r"(?P=yi)(?(yd)[ \t])"
+# Each line is atomic: a blank line reads as both branches, and retrying the other one on a
+# failed scan was exponential in the gap length.
+_YAML_GAP = (
+    r"(?>(?![ \t]*-[ \t])(?!(?:---|\.\.\.)(?!\S))(?:(?=[ \t]*(?:#|\r?\n))|"
+    + _YAML_IN
+    + r")[^\r\n]*+\r?\n){0,16}?"
+)
 # The same pair with "=" or ":" after unquoted keys: Terraform HCL (env { name = "X" ... }),
 # TOML, YAML flow mappings ({name: X, value: y}), CloudFormation shorthand
 # (ParameterKey=X,ParameterValue=y) and helm --set (env[0].name=X,env[0].value=y). Fields of
@@ -1139,36 +1183,38 @@ _RULES: tuple[_Rule, ...] = (
             ),
             (
                 re.compile(
-                    r"(?m:^)[ \t]*(?:-[ \t]+)?"
+                    _YAML_START
                     + _NV_LABEL
                     + r":[ \t]*[\"']?[^\s\"']{0,128}?"
                     + name
                     + r"[\"']?[ \t]*(?:#[^\r\n]*)?\r?\n"
                     + _YAML_GAP
+                    + _YAML_IN
                     + r"[ \t]*"
                     + _NV_VALUE
                     + r":[ \t]+"
                     + _REDACTED
                     + r"(\S[^\r\n]{0,4095})"
                 ),
-                1,
+                3,  # after yi and yd
                 _LINE_REST,
             ),
             (
                 re.compile(
-                    r"(?m:^)[ \t]*(?:-[ \t]+)?"
+                    _YAML_START
                     + _NV_VALUE
                     + r":[ \t]+"
                     + _REDACTED
                     + r"(\S[^\r\n]{0,4095}+)[^\r\n]*+\r?\n(?="
                     + _YAML_GAP
+                    + _YAML_IN
                     + r"[ \t]*"
                     + _NV_LABEL
                     + r":[ \t]*[\"']?[^\s\"']{0,128}?"
                     + name
                     + r"[\"']?[ \t]*(?:#|\r?\n|\Z))"
                 ),
-                1,
+                3,  # after yi and yd
                 _LINE_REST,
             ),
             (  # Hadoop/Hive *-site.xml: <property><name>x.password</name><value>v</value>
@@ -1294,14 +1340,15 @@ _RULES: tuple[_Rule, ...] = (
                     + _OPEN_TAGS
                     + _REDACTED
                     + _NOT_A_FLAG_WORD
-                    # One token only: "<td>Must be 12 chars</td>" is prose, not a value.
-                    + r"([^\s<]{4,4095})"
+                    # One token only: "<td>Must be 12 chars</td>" is prose, not a value. Cut at
+                    # the cap, the token runs on (rest) to a blank or the next tag.
+                    + r"([^\s<]{4,4095}+)(?:"
                     + _CLOSE_TAGS
-                    + r"(?i:</td>|</dd>)"
+                    + r"(?i:</td>|</dd>)|(?=[^\s<]))"
                 ),
                 1,
                 _holds_value,
-                None,
+                re.compile(r"[^\s<]*+"),
             ),
         )
     ),

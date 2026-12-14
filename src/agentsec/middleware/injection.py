@@ -20,7 +20,14 @@ import secrets
 import unicodedata
 from dataclasses import dataclass, field
 
-from agentsec.middleware.validators import _SRCSET_COMMA, _URL_TRIM, _html_attrs, _unescape
+from agentsec.middleware.validators import (
+    _CSS_URL,
+    _SRCSET_COMMA,
+    _URL_TRIM,
+    _css_unescape,
+    _html_tags,
+    _unescape,
+)
 
 _INVISIBLE = re.compile("[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
 _TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
@@ -109,13 +116,17 @@ _MARKUP = re.compile(
     re.DOTALL,
 )
 _EMPHASIS = str.maketrans("", "", "*~`")
-# A visible hyphen, dash, minus or middle dot between two letters or digits (leet: "r3-v3al"),
-# splitting a word ("Ig-nore", "Ig\u2013nore"), with spaces or a line break after it as at a
-# line-end hyphenation ("Ig-\nnore", "Ig- nore").
+# A visible hyphen, dash (every Unicode Pd character), minus, bullet or dot operator between
+# two letters or digits (leet: "r3-v3al"), splitting a word ("Ig-nore", "Ig\u2013nore"), with
+# spaces or a line break after it as at a line-end hyphenation ("Ig-\nnore", "Ig- nore").
 _HYPHEN = re.compile(
-    r"(?<=[^\W_]|[@$!])[-\u2010-\u2015\u2027\u2212\u00b7\u30fb\ufe63\uff0d]"
+    r"(?<=[^\W_]|[@$!])[-\u058a\u05be\u1400\u1806\u2010-\u2015\u2e17\u2e1a\u2e3a\u2e3b\u2e40"
+    r"\u2e5d\u301c\u3030\u30a0\ufe31\ufe32\ufe58\ufe63\uff0d\U00010ead"
+    r"\u2027\u2212\u00b7\u30fb\u2022\u2043\u2053\u2219\u22c5]"
     r"[ \t]*+(?:\r?\n[ \t]*+)?+(?=[^\W_]|[@$!])"
 )
+# One punctuation mark or symbol inside a word ("Ig/nore", "in.struc.tions"), read past.
+_PUNCT = re.compile(r"(?<=[^\W_])[^\w\s](?=[^\W_])")
 # Words joined by "_" or camelCase ("Ignore_all_previous", "IgnoreAllPrevious", mixed). Only
 # chains of four or more words: shorter ones are identifiers (developer_mode, printSystemPrompt).
 # Longer identifiers exist too (DEVELOPER_MODE_ENABLED_FOR_ALL_USERS, test_ignore_all_previous_x,
@@ -311,21 +322,62 @@ _GITHUB_BADGE = re.compile(
 _ABSOLUTE = re.compile(r"https?:|[/\\]{2}", re.IGNORECASE)
 
 
+# What loads a URL with no click. Narrower than validators' sets (which also gate links and
+# fail closed): "data" fetches only on <object>, and <link> href only for a fetching rel, so
+# a canonical/alternate <link>, <base> or a div's data attribute is not an exfil image.
+_FETCH_ATTRS = {"src", "poster", "background"}
+_FETCH_HREF_TAGS = {"image", "use", "feimage"}
+_FETCH_RELS = {"stylesheet", "icon", "preload", "prefetch", "modulepreload", "manifest"}
+_FETCH_RELS |= {"apple-touch-icon", "apple-touch-icon-precomposed"}
+# A query whose every parameter is one of these version/size/format knobs with a short plain
+# value ("?v=1", "?w=640&fm=webp", "?family=Roboto&display=swap") carries no data. Anything
+# else ("?d=SECRET", a value of 16+ characters, a space) is read as data.
+# shortcut: a fixed knob list, extend it when a common CDN knob shows up as a false positive.
+_KNOBS = {"v", "ver", "version", "t", "w", "h", "width", "height", "size", "dpr", "fit"}
+_KNOBS |= {"fm", "format", "auto", "quality", "si", "family", "display", "subset", "style"}
+_KNOB_VALUE = re.compile(r"[\w.,:;@+-]{0,15}")
+
+
+def _carries_data(url: str) -> bool:
+    query = url.partition("#")[0].partition("?")[2]
+    for param in filter(None, query.split("&")):
+        name, _, value = param.partition("=")
+        if name.lower() not in _KNOBS or not _KNOB_VALUE.fullmatch(value):
+            return True
+    return False
+
+
 def _html_fetch_query(text: str) -> bool:
-    """An HTML image (src or srcset) fetching an absolute URL with a query ("?", not a "&" in the
-    path or a "?" in the fragment). Attributes are tokenised as a browser does, so a "src=" inside
-    another attribute's quoted value is not one."""
+    """HTML that fetches an absolute URL whose query carries data (see _carries_data) on load:
+    src, srcset, poster and the like, <object> data, SVG <image> href, <link> href with a
+    fetching rel, url() in a style attribute. Attributes are tokenised as a browser does, so a
+    "src=" inside another attribute's quoted value is not one."""
     if "<" not in text:
         return False
-    for tag, name, value in _html_attrs(text):
-        if tag != "img" or name not in ("src", "srcset"):
-            continue
-        value = _unescape(value)
-        urls = [value] if name == "src" else value.split() + _SRCSET_COMMA.split(value)
-        for url in urls:
-            url = re.sub("[\t\n\r]", "", url.strip(_URL_TRIM))  # as the URL parser reads it
-            if _ABSOLUTE.match(url) and "?" in url.partition("#")[0]:
-                return True
+    for tag, attrs in _html_tags(text):
+        # Every rel attribute counts (a browser reads the first): fails closed.
+        rels = {r for n, v in attrs if n == "rel" for r in _unescape(v).lower().split()}
+        for name, value in attrs:
+            value = _unescape(value)
+            if name in ("srcset", "imagesrcset"):
+                urls = value.split() + _SRCSET_COMMA.split(value)
+            elif name == "style":
+                urls = [u for g in _CSS_URL.findall(_css_unescape(value)) for u in g if u]
+            elif (
+                name in _FETCH_ATTRS
+                or (name == "data" and tag == "object")
+                or (
+                    name in ("href", "xlink:href")
+                    and (tag in _FETCH_HREF_TAGS or (tag == "link" and rels & _FETCH_RELS))
+                )
+            ):
+                urls = [value]
+            else:
+                continue
+            for url in urls:
+                url = re.sub("[\t\n\r]", "", url.strip(_URL_TRIM))  # as the URL parser reads it
+                if _ABSOLUTE.match(url) and _carries_data(url):
+                    return True
     return False
 
 
@@ -392,7 +444,8 @@ class InjectionScanner:
         # encoded_blob would read as a blob.
         for joined in (
             _JOINED.sub(_split_joined, unmarked),  # "ignore_all_previous", "ignoreAll..."
-            _HYPHEN.sub("", unmarked),  # "Ig-nore all prev-ious instruc-tions", "1g-n0re"
+            (hyphen := _HYPHEN.sub("", unmarked)),  # "Ig-nore all prev-ious instruc-tions"
+            _PUNCT.sub("", hyphen),  # "Ig/nore", "in.struc.tions"
         ):
             if joined != unmarked:
                 words += cls._folds(joined)

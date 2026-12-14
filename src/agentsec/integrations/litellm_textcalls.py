@@ -525,8 +525,8 @@ def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
     node: ast.expr | None
     try:
         if listed:  # vLLM reads the text's first statement: a comment or more code may follow
-            first = ast.parse(src).body[0]
-            node = first.value if isinstance(first, ast.Expr) else None
+            # and its value whatever the statement ([ok()].x = [f(a=1)] runs f), as vLLM does.
+            node = getattr(ast.parse(src).body[0], "value", None)
         else:
             node = ast.parse(src, mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -536,7 +536,8 @@ def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
     if node is None or (listed and not isinstance(node, ast.List)):
         return None
     calls = node.elts if isinstance(node, ast.List) else [node]
-    if listed and not _keyword_first(src, calls):
+    # vLLM's regex tests the list that opens the text; a value list after it runs unmatched.
+    if listed and (node.lineno, node.col_offset) == (1, 0) and not _keyword_first(src, calls):
         return None
     out: list[tuple[str, Any]] = []
     for call in calls:
@@ -547,9 +548,14 @@ def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
             out.append((ast.unparse(call.func), _UNPARSED))
             continue
         try:
-            args = {k.arg: _jsonable(ast.literal_eval(k.value)) for k in call.keywords}
+            values = {k.arg: ast.literal_eval(k.value) for k in call.keywords}
         except (ValueError, TypeError, SyntaxError, RecursionError):
             return None
+        try:
+            args: Any = {k: _jsonable(v) for k, v in values.items()}
+            _canon(args)
+        except ValueError:  # an int past Python's digit limit for str (0x + 5000 digits)
+            args = _UNPARSED
         out.append((ast.unparse(call.func), args))
         if len(out) > MAX_OPENERS:
             break  # refused by the caller

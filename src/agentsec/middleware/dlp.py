@@ -754,7 +754,10 @@ def _named(
         for k, v in value.items():
             key, sub = str(k), f"{path}.{_safe_key(str(k), extra)}"
             yield f"{path}.<key>", key
-            yield from _named(name, v, sub, extra, depth + 1)
+            # A password key under another credential key ({"pin": {"db_password": 1234}})
+            # keeps its own name: a number is scanned with it only under a password name.
+            inner = "password" if _credential_key(key[-200:]) == "password_assignment" else name
+            yield from _named(inner, v, sub, extra, depth + 1)
             if name != "ssn" and _ssn_key(key[-200:]):  # {"auth": {"ssn": 123456789}}
                 yield from _ssn_leaves(v, sub, extra, depth + 1)
     elif isinstance(value, list | tuple):

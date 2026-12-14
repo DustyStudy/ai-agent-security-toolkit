@@ -24,7 +24,7 @@ from typing import Any
 
 import yaml
 
-from agentsec.configscan import ConfigFinding, show
+from agentsec.configscan import ConfigFinding, _through_link, show
 
 MAX_FILE_BYTES = 1_000_000
 
@@ -32,11 +32,12 @@ MAX_FILE_BYTES = 1_000_000
 # run that can hold secrets and a read-write token. ``workflow_run`` is here because it runs
 # with both after a fork's pull request workflow. ``pull_request`` is left out: a fork's run has
 # no secrets and a read-only token, and flagging it would report every agent that reviews pull
-# requests.
+# requests. ``gollum`` is a wiki edit, open to anyone where the wiki is.
 UNTRUSTED_EVENTS = frozenset(
     {
         "discussion",
         "discussion_comment",
+        "gollum",
         "issue_comment",
         "issues",
         "pull_request_review",
@@ -173,6 +174,9 @@ def workflow_files(root: str | Path) -> list[Path]:
     if root.is_file():
         return [root]
     folder = root / ".github" / "workflows"
+    # Checked before anything stats it: a link to a share would send the user's credentials.
+    if _through_link(root, ".github/workflows"):
+        raise ValueError(f"{folder} is a link out of {root}: not read")
     if not folder.is_dir():
         folder = root  # a workflows folder passed directly
     files = sorted(p for p in folder.glob("*") if p.suffix.lower() in (".yml", ".yaml"))
@@ -190,5 +194,9 @@ def scan_workflows(root: str | Path) -> list[ConfigFinding]:
         return _scan_file(root, root.name)
     findings: list[ConfigFinding] = []
     for path in files:
-        findings += _scan_file(path, path.relative_to(root).as_posix())
+        rel = path.relative_to(root).as_posix()
+        if _through_link(root, rel):
+            findings.append(ConfigFinding(rel, "unparsed", f"a link out of {show(str(root))}"))
+            continue
+        findings += _scan_file(path, rel)
     return findings

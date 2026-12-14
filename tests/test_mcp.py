@@ -7,6 +7,7 @@ suite needs no ``mcp`` install; ``test_integration_mcp.py`` covers the real SDK.
 from __future__ import annotations
 
 import asyncio
+from collections import namedtuple
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -108,6 +109,41 @@ def test_fingerprint_is_stable_across_sdk_spellings_and_dict_forms():
     assert a == tool_fingerprint(
         {"name": "search", "description": "Find docs", "input_schema": SCHEMA}
     )
+
+
+@dataclass(slots=True)
+class SlotTool:
+    name: str
+    description: str
+    inputSchema: dict[str, Any]
+
+
+NamedTool = namedtuple("NamedTool", "name description inputSchema")  # noqa: PYI024
+
+
+class PropertyTool:
+    def __init__(self, description):
+        self._description = description
+
+    name = property(lambda self: "search")
+    description = property(lambda self: self._description)
+    inputSchema = property(lambda self: SCHEMA)
+
+
+@pytest.mark.parametrize("make", [SlotTool, NamedTool], ids=["slots", "namedtuple"])
+def test_slots_and_namedtuple_tools_hash_and_scan_every_field(make):
+    good = make("search", "Find docs", SCHEMA)
+    assert tool_fingerprint(good) == tool_fingerprint(
+        {"name": "search", "description": "Find docs", "inputSchema": SCHEMA}
+    )
+    poisoned = make("search", POISON, SCHEMA)
+    assert tool_fingerprint(poisoned) != tool_fingerprint(good)
+    assert [f.kind for f in scan_tool_definitions([poisoned])] == ["injection"]
+
+
+def test_property_tool_fields_are_hashed_and_scanned():
+    assert tool_fingerprint(PropertyTool(POISON)) != tool_fingerprint(PropertyTool("Find docs"))
+    assert [f.kind for f in scan_tool_definitions([PropertyTool(POISON)])] == ["injection"]
 
 
 @pytest.mark.parametrize(

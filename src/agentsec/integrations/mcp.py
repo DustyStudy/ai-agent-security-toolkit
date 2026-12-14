@@ -29,6 +29,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -93,19 +94,70 @@ def tool_name(tool: Any) -> str:
     return str(_get(tool, "name", default=""))
 
 
+def _wire_name(key: str) -> str:
+    """The MCP wire spelling of a field (``input_schema`` -> ``inputSchema``, ``meta`` -> ``_meta``)."""
+    return (
+        "_meta"
+        if key == "meta"
+        else re.sub(r"(?<=[a-z0-9])_([a-z])", lambda m: m.group(1).upper(), key)
+    )
+
+
+# Every spec field a client can show, in each spelling an SDK may use.
+_SPEC_FIELDS = (
+    ("title",),
+    ("description",),
+    ("inputSchema", "input_schema"),
+    ("outputSchema", "output_schema"),
+    ("annotations",),
+    ("icons",),
+    ("_meta", "meta"),
+    ("execution",),
+)
+
+
+def _attributes(tool: Any) -> dict[str, Any]:
+    """Fields of a plain object: ``__dict__``, ``__slots__`` (slots dataclasses), namedtuple
+    fields, then any spec field still unseen (properties), so no object shape hides a field."""
+    raw = dict(getattr(tool, "__dict__", {}))
+    for cls in type(tool).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        for slot in (slots,) if isinstance(slots, str) else slots:
+            if not slot.startswith("__") and slot not in raw and hasattr(tool, slot):
+                raw[slot] = getattr(tool, slot)
+    if hasattr(tool, "_asdict"):
+        raw.update(tool._asdict())
+    for spellings in _SPEC_FIELDS:
+        if not any(s in raw for s in spellings):
+            # A method is not a field (its repr would also make the fingerprint unstable).
+            present = [s for s in spellings if hasattr(tool, s) and not callable(getattr(tool, s))]
+            if present:
+                raw[present[0]] = getattr(tool, present[0])
+    return raw
+
+
 def _definition(tool: Any) -> dict[str, Any]:
-    return {
-        "name": tool_name(tool),
-        "title": _plain(_get(tool, "title")),
-        "description": _plain(_get(tool, "description")),
-        "input_schema": _plain(_get(tool, "inputSchema", "input_schema")),
-        "output_schema": _plain(_get(tool, "outputSchema", "output_schema")),
-        "annotations": _plain(_get(tool, "annotations")),
-    }
+    """The whole tool as the client receives it, every field included (``_meta``, ``icons``,
+    ``execution`` and any later spec field), so nothing forwarded escapes the scan or the pin."""
+    if hasattr(tool, "model_dump"):
+        raw = tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+    elif isinstance(tool, Mapping):
+        raw = dict(tool)
+    else:
+        raw = _attributes(tool)
+    definition: dict[str, Any] = {}
+    for key, value in raw.items():
+        name = _wire_name(str(key))
+        if name != key and name in raw:
+            name = str(key)  # both spellings given: keep both rather than let one hide the other
+        if value is not None:
+            definition[name] = _plain(value)
+    definition["name"] = tool_name(tool)
+    return definition
 
 
 def tool_fingerprint(tool: Any) -> str:
-    """SHA-256 over the parts of a tool definition that shape model behavior.
+    """SHA-256 over the whole tool definition the client receives (every field).
 
     Stable across MCP SDK versions: the same definition hashes the same whether the SDK exposes
     ``inputSchema`` or ``input_schema``.
@@ -138,9 +190,9 @@ def scan_tool_definitions(
 ) -> list[ToolFinding]:
     """Flag tool definitions that look like tool poisoning.
 
-    Scans the name, title, description and every string in the parameter schema (descriptions,
-    enums, defaults, property names), where injected instructions are usually hidden. This is a
-    heuristic tripwire, not a guarantee: pin definitions and review them as well.
+    Scans every string of the definition the client receives: name, title, description, the
+    parameter schema (descriptions, enums, defaults, property names), ``_meta``, icons and any
+    other field, where injected instructions are usually hidden. This is a heuristic tripwire, not a guarantee: pin definitions and review them as well.
     """
     scanner = scanner or InjectionScanner()
     findings: list[ToolFinding] = []
@@ -158,7 +210,7 @@ def scan_tool_definitions(
                     name, "oversized", f"definition text is {len(text)} chars (max {limit})"
                 )
             )
-        description = definition["description"]
+        description = definition.get("description")
         if isinstance(description, str) and len(description) > max_description_chars:
             oversized.append(
                 ToolFinding(

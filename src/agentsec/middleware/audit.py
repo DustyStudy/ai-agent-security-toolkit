@@ -548,17 +548,19 @@ class AuditLogger:
                 )
                 for k, v in value.items()
             )
-        if (
-            self._redact
-            and isinstance(value, list | tuple)
-            and len(value) == 2
-            and isinstance(value[0], str)
-            and value[1] is not None
-            and (_credential_key(value[0][-200:]) is not None or _ssn_key(value[0][-200:]))
-        ):
-            # A (name, value) pair, as in httpx/aiohttp header lists:
-            # [("Authorization", "Bearer x")] is the assignment Authorization=...
-            return [self._clean(value[0], keep), self._clean_item(value[0], value[1], keep)]
+        if self._redact and isinstance(value, list | tuple) and len(value) == 2:
+            # ASGI scope and h11/httpcore headers are (b"name", b"value") pairs: read as text.
+            name, item = (
+                v.decode("latin-1") if isinstance(v, bytes | bytearray) else v for v in value
+            )
+            if (
+                isinstance(name, str)
+                and item is not None
+                and (_credential_key(name[-200:]) is not None or _ssn_key(name[-200:]))
+            ):
+                # A (name, value) pair, as in httpx/aiohttp header lists:
+                # [("Authorization", "Bearer x")] is the assignment Authorization=...
+                return [self._clean(name, keep), self._clean_item(name, item, keep)]
         if self._redact and isinstance(value, list | tuple):
             runs = _argv_runs(value)
             if runs:
@@ -806,7 +808,8 @@ _JSON = json.JSONDecoder(parse_int=_parse_int, object_pairs_hook=_Pairs)
 _TEXT_LABEL = re.compile(
     r"(?:([\"'])([^\"'\\\n]{1,200})\1[ \t]*:[ \t]*|(?<=[(,])[ \t]*([A-Za-z_]\w{0,199})[ \t]*=[ \t]*"
     # A (name, value) pair: [('x-api-key', '...')], ValueError(('password', '...')).
-    r"|(?<=[(\[])[ \t]*([\"'])([^\"'\\\n]{1,200})\4[ \t]*,[ \t]*)"
+    # pprint wraps it across lines; an ASGI scope's is bytes: [(b'x-api-key', b'...')].
+    r"|(?<=[(\[])\s*(?i:[rbuf]{1,2})?([\"'])([^\"'\\\n]{1,200})\4\s*,\s*)"
     # A quoted value may carry a literal prefix (b'...', rb'...', r#"..."#) or open with three
     # quotes; one past the cap or a raw newline matches up to there, with no closing quote
     # (_over_cap), and _quoted_end finds where it really ends.
@@ -825,8 +828,9 @@ _STRING_REST = {q: re.compile(r"(?s)(?:[^\\" + q + r"]|\\.)*") for q in "\"'"}
 _TRIPLE_REST = {
     q: re.compile(r"(?s)(?:[^\\" + q + r"]|\\.|" + q + "(?!" + q * 2 + "))*") for q in "\"'"
 }
-# After a (name, value) pair's value: the rest of its closing quotes (''', "#), then its bracket.
-_PAIR_END = re.compile(r"[\"'#]*[ \t]*[)\]]")
+# After a (name, value) pair's value: the rest of its closing quotes (''', "#), then its bracket,
+# a comma (a third item, a trailing comma) or a comment.
+_PAIR_END = re.compile(r"[\"'#]*\s*[,#)\]]")
 # Brackets, and the strings that may hold one; an unclosed string runs to the end (never fails).
 _BRACKET_TOKEN = re.compile(r"""(?s)[{}\[\]()]|"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?""")
 # A run of digits, maybe spaced or hyphenated (219-09-9999).
@@ -969,13 +973,18 @@ def _over_cap(m: re.Match[str]) -> bool:
 
 def _label_matches(text: str) -> Iterator[re.Match[str]]:
     """_TEXT_LABEL's matches. After a value past the cap or a newline the search resumes inside
-    it, so a label in it is still read, as when such a value matched nothing. A pair's two items
-    must close the bracket: in ['sshpass', '-p', pw] '-p' is no value of 'sshpass'."""
+    it, so a label in it is still read, as when such a value matched nothing. A pair's value
+    must end the item; a flag with items after it is an argv: in ['sshpass', '-p', pw] '-p' is
+    no value of 'sshpass' (the argv rule redacts pw)."""
     pos = 0
     while (m := _TEXT_LABEL.search(text, pos)) is not None:
         over = _over_cap(m)
         pos = m.start() + 1 if over else m.end()
-        if m[5] is None or over or m[10] is not None or _PAIR_END.match(text, m.end()):
+        if m[5] is None or over or m[10] is not None:
+            yield m
+        elif (end := _PAIR_END.match(text, m.end())) is not None and not (
+            end[0][-1] in ",#" and (m[7] or m[8] or m[9] or "").startswith("-")
+        ):
             yield m
 
 

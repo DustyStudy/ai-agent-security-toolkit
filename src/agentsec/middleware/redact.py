@@ -778,9 +778,10 @@ _MYSQL_CLIENT = re.compile(
 
 
 def _not_mysql_client(m: re.Match[str]) -> bool:
-    """No mysql-family client earlier on the line (its last 512 characters)."""
+    """No mysql-family client earlier in this command: back to the last newline, ";", "|" or
+    "&" (so && and || too), at most 512 characters."""
     floor = max(0, m.start() - 512)
-    start = m.string.rfind("\n", floor, m.start()) + 1 or floor
+    start = max(m.string.rfind(sep, floor, m.start()) + 1 for sep in "\n;|&")
     return _MYSQL_CLIENT.search(m.string, max(start, floor), m.start()) is None
 
 
@@ -1258,9 +1259,10 @@ _RULES: tuple[_Rule, ...] = (
         group=1,
     ),
     *_assignment_rules("cli_credential", _CLI_FLAG, None),
-    # The rules above read a flag cluster (-abc, -sBN) as the next flag. Outside mysql-family
-    # clients (whose --password never takes a value after a blank) it is the value: tool
-    # --password -sBN. A single letter (-v) stays a flag, as do negated flags (--no-password).
+    # The rules above read a short dash word (-abc, -sBN, -abcdef db) as the next flag. Outside
+    # mysql-family clients (whose --password never takes a value after a blank) any one-dash
+    # word of 2+ letters is the value: tool --password -sBN. A single letter (-v) stays a flag,
+    # as do --verbose and negated flags (--no-password).
     _Rule(
         "cli_credential",
         "secret",
@@ -1269,7 +1271,7 @@ _RULES: tuple[_Rule, ...] = (
             r"(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
             r"|(?:secret|access)[-_]key|api[-_]?key))"
             r"(?:[ \t]+|" + _ARGV_END + r"\s*|\\{0,7}[\"'][ \t]+)\\{0,7}[\"']?"
-            r"(-(?=[A-Za-z]{2,5}(?![A-Za-z-]))(?:[a-z]{2,3}|[a-z]{0,4}[A-Z]{1,3}))"
+            r"(-[A-Za-z][A-Za-z-]{0,22}[A-Za-z])"
             r"(?![^\s\"',;|&)\]])"
         ),
         check=_not_mysql_client,

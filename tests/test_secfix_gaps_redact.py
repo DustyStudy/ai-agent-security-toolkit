@@ -272,3 +272,50 @@ def test_small_no_false_positive(text):
 def test_small_adversarial_stays_linear(unit):
     with cpu_budget(10, "gaps small redact"):
         redact.redact_text(_fill(unit))
+
+
+# The mysql client check covers its own command only; any dash word outside mysql clients.
+@pytest.mark.parametrize(
+    "text, secret",
+    [
+        ("mysql -e x; tool --" + PW + " -abc", "-abc"),
+        ("mysql -e x && tool --" + PW + " -sBN db", "-sBN"),
+        ("mysql -e x || tool --" + PW + " -abc", "-abc"),
+        ("mysql -e x | tool --" + PW + " -abc", "-abc"),
+        ("mysql -e x\ntool --" + PW + " -abc", "-abc"),
+        ("tool --" + PW + " -abcdef db", "-abcdef"),
+        ("tool --" + PW + " -abcdefg db", "-abcdefg"),
+        ("tool --token -Abcdef db", "-Abcdef"),
+        ('["tool", "--' + PW + '", "-abcdef", "db"]', "-abcdef"),
+    ],
+)
+def test_segment_redacted(text, secret):
+    out, findings = redact.redact_text(text)
+    assert findings and secret not in out, out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "mysql --" + PW + " -sBN",
+        "mysql --" + PW + " -abcdef db",
+        "tool --" + PW + " -v db",
+        "tool --" + PW + " --verbose db",
+        "tool --no-" + PW + " -abcdef db",
+    ],
+)
+def test_segment_no_false_positive(text):
+    assert redact.redact_text(text)[1] == []
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        ";" * 50,
+        "mysql " + "a" * 500 + " --" + PW + " -abcdefghij ",
+        "tool --" + PW + " -" + "a-" * 30 + " ",
+    ],
+)
+def test_segment_adversarial_stays_linear(unit):
+    with cpu_budget(10, "gaps segment redact"):
+        redact.redact_text(_fill(unit))

@@ -165,12 +165,9 @@ def test_symlinked_import_out_of_the_root_is_refused(tmp_path):
     except OSError:
         pytest.skip("cannot create symlinks here")
     scan = scan_config(root)
-    # r31: an import through a link out of the root is not followed; the importer is refused.
-    assert "docs/x.md" not in scan.items
-    assert any(
-        f.item == "CLAUDE.md" and f.kind == "unparsed" and "a link out of" in f.detail
-        for f in scan.findings
-    )
+    # r31: an import through a link out of the root is pinned as a link, never read.
+    assert scan.items["docs/x.md"].kind == "symlink"
+    assert "injection" not in kinds(scan, "docs/x.md")
 
 
 @pytest.mark.parametrize(

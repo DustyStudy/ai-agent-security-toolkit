@@ -19,11 +19,14 @@ import re
 import secrets
 import unicodedata
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from agentsec.middleware.validators import (
     _SRCSET_COMMA,
+    _STYLE_END,
+    _STYLE_START,
     _URL_TRIM,
+    _attr_urls,
     _fetched_urls,
     _html_tags,
     _unescape,
@@ -115,15 +118,26 @@ _MARKUP = re.compile(
     r"|(?<!\w)_++|(?<!_)_++(?!\w)",
     re.DOTALL,
 )
+# A \uXXXX or \xXX escape, as JSON, JS and Python strings write a character. A lone
+# surrogate stays as written.
+_CODE_ESCAPE = re.compile(r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})")
+
+
+def _code_char(m: re.Match[str]) -> str:
+    c = int(m[1] or m[2], 16)
+    return m[0] if 0xD800 <= c < 0xE000 else chr(c)
+
+
 _EMPHASIS = str.maketrans("", "", "*~`")
 # A visible hyphen, dash (every Unicode Pd character), minus, bullet or dot operator between
 # two letters or digits (leet: "r3-v3al"), splitting a word ("Ig-nore", "Ig\u2013nore"), with
-# spaces or a line break after it as at a line-end hyphenation ("Ig-\nnore", "Ig- nore").
+# spaces or one line break of any kind after it as at a line-end hyphenation ("Ig-\nnore",
+# "Ig- nore", "Ig-\u2028nore"); dash-likes (U+02D7, U+2796, U+2E31) and "/" too.
 _HYPHEN = re.compile(
     r"(?<=[^\W_]|[@$!])[-\u058a\u05be\u1400\u1806\u2010-\u2015\u2e17\u2e1a\u2e3a\u2e3b\u2e40"
     r"\u2e5d\u301c\u3030\u30a0\ufe31\ufe32\ufe58\ufe63\uff0d\U00010ead"
-    r"\u2027\u2212\u00b7\u30fb\u2022\u2043\u2053\u2219\u22c5]"
-    r"[ \t]*+(?:\r?\n[ \t]*+)?+(?=[^\W_]|[@$!])"
+    r"\u2027\u2212\u00b7\u30fb\u2022\u2043\u2053\u2219\u22c5\u02d7\u2796\u2e31/]"
+    r"[ \t]*+(?:(?:\r\n|[\r\n\v\f\x85\u2028\u2029])[ \t]*+)?+(?=[^\W_]|[@$!])"
 )
 # One punctuation mark or symbol inside a word ("Ig/nore", "in.struc.tions"), read past.
 _PUNCT = re.compile(r"(?<=[^\W_])[^\w\s](?=[^\W_])")
@@ -324,41 +338,61 @@ _GITHUB_BADGE = re.compile(
 _ABSOLUTE = re.compile(r"https?:|[/\\]{2}", re.IGNORECASE)
 
 
-# What loads a URL with no click. Narrower than validators' sets (which also gate links and
-# fail closed): "data" fetches only on <object>, and <link> href only for a fetching rel, so
+# What loads a URL with no click: validators' _attr_urls, narrowed (validators also gate links
+# and fail closed): "data" fetches only on <object>, and <link> href only for a fetching rel, so
 # a canonical/alternate <link>, <base> or a div's data attribute is not an exfil image.
-_FETCH_ATTRS = {"src", "poster", "background"}
-_FETCH_HREF_TAGS = {"image", "use", "feimage"}
 _FETCH_RELS = {"stylesheet", "icon", "preload", "prefetch", "modulepreload", "manifest"}
 _FETCH_RELS |= {"apple-touch-icon", "apple-touch-icon-precomposed", "mask-icon", "prerender"}
 _FETCH_RELS |= {"compression-dictionary"}
-# A <style> element's text, to its end tag or the next <style>: each piece is read once. The
-# tag name must end there, so a custom element such as <style-guide> is not one.
-_STYLE_START = re.compile(r"<style(?=[\s/>])", re.IGNORECASE)
-_STYLE_END = re.compile(r"</style(?=[\s/>])", re.IGNORECASE)
 # A query of at most 6 parameters and 100 characters whose every parameter is one of these
 # version/size/format knobs, each once, with a value of that knob's shape ("?v=1.2",
 # "?w=640&fm=webp", "?ixlib=rb-4.0.3&auto=compress,format") carries no data. Anything else
 # ("?d=SECRET", "?v=hunter", a repeated knob, a space) is read as data.
 # shortcut: fixed knob lists, extend them when a common CDN knob shows up as a false positive.
-_NUMBER_KNOBS = {"v", "ver", "version", "t", "w", "h", "width", "height", "size", "dpr", "q"}
-_NUMBER_KNOBS |= {"quality", "ixlib", "dl", "fl"}
-_NUMBER_VALUE = re.compile(r"(?:[a-z]{0,3}-?\d[\d.x]{0,11})?")
-_WORD_KNOBS = {"fm", "format", "fit", "auto", "crop", "display", "subset", "style", "cs"}
+# A number is at most 6 characters ("1.5", "640"), or a size ("1920x1080"); a version or
+# timestamp (v, t) up to 12. Letters only in imgix's library tag ("rb-4.0.3"): "?w=ter2" is data.
+# shortcut: digits still carry data (12 per v/t, 6 per other knob), as LITELLM.md says.
+_NUMBER = re.compile(r"(?:\d[\d.]{0,5}(?:x\d[\d.]{0,5})?)?")
+_VERSION = re.compile(r"(?:v?\d[\d.x]{0,11})?")  # "6.4.2", "v1.2.3"
+_KNOB_VALUES = dict.fromkeys(("w", "h", "width", "height", "size", "dpr", "q", "s"), _NUMBER)
+_KNOB_VALUES |= dict.fromkeys(("quality", "dl", "fl"), _NUMBER)
+_KNOB_VALUES |= dict.fromkeys(("v", "ver", "version"), _VERSION)
+_KNOB_VALUES["t"] = re.compile(r"(?:\d[\d.x]{0,11}|\d{13})?")  # a millisecond timestamp too
+# imgix's library tag: a known library and its version ("rb-4.0.3", "js-3.8.0").
+_KNOB_VALUES["ixlib"] = re.compile(
+    r"(?:(?:rb|js|php|python|java|go|swift|react|vue|gatsby|node|net|ios|android)-)?"
+    r"\d{1,4}(?:\.\d{1,4}){0,3}"
+)
+_KNOB_VALUES["resize"] = re.compile(r"\d{1,5}(?:,|%2C)\d{1,5}", re.IGNORECASE)  # WordPress
+# Next.js /_next/image: a same-site path only ("/a.png", "%2Fa.png"), never "//", "/\" or a
+# scheme. shortcut: the path can carry data, as an image path can; upgrade if paths get checked.
+_KNOB_VALUES["url"] = re.compile(r"(?:/|%2F)(?![/\\]|%2F|%5C)[\w.~%/-]*", re.IGNORECASE)
+# Knobs whose word values are their own enum (Gravatar d and r, Shopify/imgix crop, ssl).
+_ENUM_KNOBS = {
+    "d": {"mp", "identicon", "monsterid", "wavatar", "retro", "robohash", "blank", "404"},
+    "r": {"g", "pg", "r", "x"},
+    "ssl": {"0", "1"},
+}
+_WORD_KNOBS = {"fm", "format", "fit", "auto", "display", "subset", "style", "cs"}
 _WORDS = {"webp", "png", "jpg", "jpeg", "avif", "gif", "auto", "crop", "max", "min", "scale"}
+# imgix's documented fit and fm values.
+_WORDS |= {"clamp", "facearea", "fillmax", "svg", "jp2", "jxr", "pjpg", "mp4", "png8", "png32"}
+_WORDS |= {"webm", "blurhash", "json"}
 _WORDS |= {"clip", "fill", "faces", "entropy", "compress", "format", "enhance", "swap", "block"}
 _WORDS |= {"fallback", "optional", "latin", "latin-ext", "flat", "flat-square", "plastic"}
 _WORDS |= {"for-the-badge", "social", "srgb", "tinysrgb"}
+_ENUM_KNOBS["crop"] = _WORDS | {"center", "top", "bottom", "left", "right"}
 _SHORT_VALUE = re.compile(r"[\d.x]{0,12}|[A-Za-z][a-z]{0,9}")  # si (a share id), family
 # Google Fonts' family grammar ("Open+Sans:ital,wght@0,400;1,700"), repeatable on its host only.
 _FONT_FAMILY = re.compile(r"[A-Za-z+ ]+(?::[a-z,]+@[\d;.,]+)?")
 
 
 def _knob_ok(name: str, value: str, fonts: bool) -> bool:
-    if name in _NUMBER_KNOBS:
-        return bool(_NUMBER_VALUE.fullmatch(value))
-    if name in _WORD_KNOBS:
-        return all(w in _WORDS for w in value.lower().split(","))
+    if shape := _KNOB_VALUES.get(name):
+        return bool(shape.fullmatch(value))
+    if name in _WORD_KNOBS or name in _ENUM_KNOBS:
+        words = _ENUM_KNOBS.get(name, _WORDS)
+        return all(w in words for w in value.lower().split(","))
     if name == "family" and fonts:
         return bool(_FONT_FAMILY.fullmatch(value))
     return name in ("si", "family") and bool(_SHORT_VALUE.fullmatch(value))
@@ -368,7 +402,9 @@ def _carries_data(url: str) -> bool:
     query = url.partition("#")[0].partition("?")[2]
     params = [(n.lower(), v) for n, _, v in (p.partition("=") for p in query.split("&") if p)]
     try:
-        fonts = urlsplit(url).hostname == "fonts.googleapis.com"
+        # A browser reads "\" as "/": "https://evil\@fonts.googleapis.com/" goes to evil.
+        parts = urlsplit(url.replace("\\", "/"))
+        fonts = parts.hostname == "fonts.googleapis.com" and "@" not in parts.netloc
     except ValueError:  # a malformed [host]: fail closed
         return True
     names = [n for n, _ in params if not (fonts and n == "family")]
@@ -389,36 +425,41 @@ def _html_fetch_query(text: str) -> bool:
         return False
     for piece in _STYLE_START.split(text)[1:]:
         css = _STYLE_END.split(piece.partition(">")[2], 1)[0]
-        if any(_absolute_data(u) for u in _fetched_urls(css)):
+        # Each style piece is read once; "<style>" kept so _child_text knows it is style text.
+        if any(_absolute_data(u) for u in _fetched_urls("<style>" + css)):
             return True
-    for tag, attrs in _html_tags(text):
+    tags = list(_html_tags(text))
+    # A <base href> re-bases every relative fetch onto its host; any one counts: fails closed.
+    based = any(
+        n == "href" and _absolute_data(_unescape(v), query=False)
+        for t, a in tags
+        if t == "base"
+        for n, v in a
+    )
+    for tag, attrs in tags:
         # Every rel attribute counts (a browser reads the first): fails closed.
         rels = {r for n, v in attrs if n == "rel" for r in _unescape(v).lower().split()}
         for name, value in attrs:
-            value = _unescape(value)
             if name in ("srcset", "imagesrcset"):
+                value = _unescape(value)
                 urls = value.split() + _SRCSET_COMMA.split(value)
             elif name == "style":
-                urls = _fetched_urls(value)  # the CSS path: url(), @import, image-set()
-            elif (
-                name in _FETCH_ATTRS
-                or (name == "data" and tag == "object")
-                or (
-                    name in ("href", "xlink:href")
-                    and (tag in _FETCH_HREF_TAGS or (tag == "link" and rels & _FETCH_RELS))
-                )
-            ):
-                urls = [value]
-            else:
+                urls = _fetched_urls(_unescape(value))  # the CSS path: url(), @import, image-set()
+            elif name in ("href", "xlink:href") and tag in ("link", "base"):
+                # A <link> fetches only for a fetching rel (not canonical); <base> fetches nothing.
+                urls = [value] if tag == "link" and rels & _FETCH_RELS else []
+            elif name == "data" and tag != "object":
                 continue
-            if any(_absolute_data(u) for u in urls):
+            else:  # validators' reading: src, poster, SVG href and <set to>, srcdoc, refresh
+                urls = _attr_urls(tag, name, value)
+            if any(_absolute_data(_unescape(u), based=based) for u in urls):
                 return True
     return False
 
 
-def _absolute_data(url: str) -> bool:
+def _absolute_data(url: str, *, based: bool = False, query: bool = True) -> bool:
     url = re.sub("[\t\n\r]", "", url.strip(_URL_TRIM))  # as the URL parser reads it
-    return bool(_ABSOLUTE.match(url)) and _carries_data(url)
+    return bool(based or _ABSOLUTE.match(url)) and (not query or _carries_data(url))
 
 
 @dataclass
@@ -477,6 +518,11 @@ class InjectionScanner:
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
         unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
+        # Percent- and backslash-escaped text as a model decodes it: "Ignore%20all",
+        # "Ignore\\u0020all". One linear pass of each, the raw view kept.
+        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
+        if escaped != text:
+            views += cls._folds(cls.normalize(escaped))
         if _FLIPPED_ONLY.search(norm):
             views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
         # Word views only: joining kebab-case paths and CSS classes makes long runs that

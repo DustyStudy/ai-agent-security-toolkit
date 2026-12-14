@@ -553,6 +553,13 @@ class AuditLogger:
             name, item = (
                 v.decode("latin-1") if isinstance(v, bytes | bytearray) else v for v in value[:2]
             )
+            if isinstance(name, str) and _p_pair(name, item):
+                # getopt's ('-p', pw): -p takes the password, as the argv rule reads it.
+                return [
+                    self._clean(name, keep),
+                    "[REDACTED:cli_credential]",
+                    *(self._clean(v, keep) for v in value[2:]),
+                ]
             if (
                 isinstance(name, str)
                 and item is not None
@@ -564,8 +571,7 @@ class AuditLogger:
                     len(value) > 2
                     and all(isinstance(v, str) and _FIELD_NAME.fullmatch(v) for v in value)
                     and (
-                        "_" in item
-                        or item in _FIELD_WORDS
+                        all(w in _FIELD_WORDS for w in item.split("_"))
                         or _credential_key(item) is not None
                         or _ssn_key(item)
                     )
@@ -799,6 +805,7 @@ _JSON_OPEN = re.compile(r'"|\{(?=\s*["}])|\[(?=\s*[-0-9"\[{\]tfn])')
 # may spell one. Text with none has no label to lose, so it is not decoded at all.
 _LABEL_HINT = re.compile(
     r"(?i:pass|pw|token|secret|key|cred|priv|auth|cookie|sig|ssn|tin|tax|social|psk)|\\u"
+    r"|-p[\"'’”＂＇]"  # a quoted '-p', as in getopt's [('-p', pw)] (_p_pair)
 )
 
 
@@ -828,8 +835,8 @@ _TEXT_LABEL = re.compile(
     # A (name, value) pair: [('x-api-key', '...')], ValueError(('password', '...')).
     # pprint wraps it across lines; an ASGI scope's is bytes: [(b'x-api-key', b'...')].
     # Either may be wrapped: [(bytearray(b'x-api-key'), bytearray(b'...'))].
-    r"|(?<=[(\[])\s*(?:bytearray\(|bytes\()?(?i:[rbuf]{1,2})?([\"'])([^\"'\\\n]{1,200})\4\)?"
-    r"\s*,\s*)(?:bytearray\(|bytes\()?"
+    r"|(?<=[(\[])\s*(?:(?:bytearray|bytes)\(\s*)?(?i:[rbuf]{1,2})?([\"'])([^\"'\\\n]{1,200})\4"
+    r"(?:\s*\))?\s*,\s*)(?:(?:bytearray|bytes)\(\s*)?"
     # A quoted value may carry a literal prefix (b'...', rb'...', r#"..."#) or open with three
     # quotes; one past the cap or a raw newline matches up to there, with no closing quote
     # (_over_cap), and _quoted_end finds where it really ends.
@@ -842,6 +849,8 @@ _TEXT_LABEL = re.compile(
     # (_object_end finds where it closes), so labels inside it still match.
     r"|([{\[(]|[A-Za-z_][\w.]{0,199}\())"
 )
+# Curly and fullwidth quotes, read as straight ones by _TEXT_LABEL (open and close may differ).
+_QUOTES = str.maketrans("\u2018\u2019\uff07\u201c\u201d\uff02", "'''\"\"\"")
 # The rest of a quoted value, to its closing quote or the end of the text.
 _STRING_REST = {q: re.compile(r"(?s)(?:[^\\" + q + r"]|\\.)*") for q in "\"'"}
 # The same for a triple-quoted value: to its closing three quotes.
@@ -919,32 +928,36 @@ def _text_relabelled(text: str) -> str:
     the end if it has none); in one under an SSN label every number is read as labelled, as
     the dict form is."""
     text = _ssn_objects(text)
+    # Matched with curly quotes read as straight ones (_QUOTES); the positions are the same.
+    scan = text.translate(_QUOTES)
     out: list[str] = []
     cursor = 0
-    for m in _label_matches(text):
+    for m in _label_matches(scan):
         if m.start() < cursor:
             continue  # inside an object already withheld
         name = m[2] or m[3] or m[5]
         kind = _credential_key(name[-200:]) if _hinted(_MAYBE_LABEL, name) else None
+        if kind is None and m[5] is not None and _p_pair(name, m[7]):
+            kind = "cli_credential"
         if m[7] is not None and kind is not None and not m[7].startswith("[REDACTED:"):
             # Withheld to its closing quote (to the end if it has none), not cut at the cap,
             # a newline or the first quote of a triple-quoted or raw string.
             out += [text[cursor : m.start(7)], f"[REDACTED:{kind}]"]
-            cursor = _quoted_end(text, m)
+            cursor = _quoted_end(scan, m)
         elif _over_cap(m):
             if _hinted(_MAYBE_LABEL, name) and _ssn_key(name[-200:]):
-                end = _quoted_end(text, m)
+                end = _quoted_end(scan, m)
                 inner = _DIGIT_RUN.sub(lambda d: str(_ssn_relabel(d[0])), text[m.start(7) : end])
                 out += [text[cursor : m.start(7)], inner]
                 cursor = end
         elif m[10] is None:
-            new = _text_labelled(m)
-            if new != m[0]:
+            new = _text_labelled(m, text)
+            if new != text[m.start() : m.end()]:
                 out += [text[cursor : m.start()], new]
                 cursor = m.end()
         elif kind is not None:
             out += [text[cursor : m.start(10)], f"[REDACTED:{kind}]"]
-            cursor = _object_end(text, m.end(10) - 1)
+            cursor = _object_end(scan, m.end(10) - 1)
     return "".join([*out, text[cursor:]]) if out else text
 
 
@@ -966,9 +979,10 @@ def _quoted_end(text: str, m: re.Match[str]) -> int:
 def _ssn_objects(text: str) -> str:
     """``text`` with each number in an object, nested list or call under an SSN label read
     after the label (``{'tax_id': {'v': '219099999'}}``)."""
+    scan = text.translate(_QUOTES)
     out: list[str] = []
     cursor = 0
-    for m in _label_matches(text):
+    for m in _label_matches(scan):
         name = m[2] or m[3] or m[5]
         if (
             m[10] is None
@@ -978,7 +992,7 @@ def _ssn_objects(text: str) -> str:
             or not _ssn_key(name[-200:])
         ):
             continue
-        end = _object_end(text, m.end(10) - 1)
+        end = _object_end(scan, m.end(10) - 1)
         inner = _DIGIT_RUN.sub(lambda d: str(_ssn_relabel(d[0])), text[m.end(10) : end])
         out += [text[cursor : m.end(10)], inner]
         cursor = end
@@ -1021,20 +1035,22 @@ def _object_end(text: str, start: int) -> int:
     return len(text)
 
 
-def _text_labelled(m: re.Match[str]) -> str:
+def _text_labelled(m: re.Match[str], text: str) -> str:
+    """m's span of ``text`` (m matched its _QUOTES-translated copy) with the value redacted."""
+    whole = text[m.start() : m.end()]
     name = m[2] or m[3] or m[5]
     group = next(g for g in (7, 8, 9) if m[g] is not None)
     value = m[group]
     if not _hinted(_MAYBE_LABEL, name) or value.startswith("[REDACTED:"):
-        return m[0]
+        return whole
     if (kind := _credential_key(name[-200:])) is not None:
         new = f"[REDACTED:{kind}]"
     elif _ssn_key(name[-200:]):
         new = _ssn_relabel(value)
     else:
-        return m[0]
+        return whole
     a, b = m.start(group) - m.start(), m.end(group) - m.start()
-    return m[0][:a] + new + m[0][b:]
+    return whole[:a] + new + whole[b:]
 
 
 def _nv_value_key(key: Any, label: str | None) -> bool:
@@ -1209,9 +1225,28 @@ def _command_flag(name: str, flag: str) -> bool:
 
 # A list of field names (['password', 'email', 'name']) is no (name, value) pair.
 _FIELD_NAME = re.compile(r"[a-z][a-z_]{0,63}")
+# A snake_case item (user_name, created_at) counts when each of its words is one of these.
 _FIELD_WORDS = frozenset(
     {"email", "name", "username", "user", "login", "id", "phone", "address", "role", "type"}
+    | {"department", "location", "title", "company", "organization", "country", "city"}
+    | {"state", "zip", "first", "last", "full", "display", "created", "updated", "at"}
+    | {"status", "description"}
 )
+
+
+def _p_pair(name: str, value: object) -> bool:
+    """(name, value) is getopt's ('-p', pw): -p with a value that is no flag, no port or port
+    mapping (docker -p 8080:80) and no path (mkdir -p build/out)."""
+    return (
+        name == "-p"
+        and isinstance(value, str)
+        and value != ""
+        and not value.startswith("-")
+        and not _PORT_OR_PATH.search(value)
+    )
+
+
+_PORT_OR_PATH = re.compile(r"\A[\d.:]+\Z|[/\\]")
 
 
 # Whole words (syntax_id is not a tax id); the long names may also be written glued.

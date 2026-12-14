@@ -141,6 +141,8 @@ _ENV_SECRET_WORDS = frozenset(
     "CREDS CREDENTIAL CREDENTIALS AUTH AUTHORIZATION COOKIE COOKIES SESSION PRIVATE SALT HMAC "
     "SIGN DSN PAT".split()
 )
+# With TOKEN or TOKENS as its only secret word, a name with one of these counts model tokens.
+_TOKEN_COUNT_WORDS = frozenset("MAX MIN LIMIT BUDGET COUNT".split())
 _ENV_SECRET_ENDS = ("KEY", "TOKEN", "SECRET", "PASS", "PASSWORD", "PASSWD", "PWD")
 _ENV_NOT_SECRET_ENDS = tuple(
     "BYPASS COMPASS SURPASS TRESPASS OVERPASS UNDERPASS MONKEY DONKEY TURKEY HOCKEY JOCKEY "
@@ -692,7 +694,8 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
         else:
             data = json.loads(strict, object_pairs_hook=_no_duplicates)
         _check_agentsec_hook(scan, rel, data)
-        for item_id, item_kind, keyed in _entries(rel, data):
+        pinned = data if dotenv else _withhold_secrets(data, scan._digests)
+        for item_id, item_kind, keyed in _entries(rel, pinned):
             # repr, not str, for TOML dates: the date 1979-05-27 and the string "1979-05-27"
             # must not share a fingerprint.
             encoded = json.dumps(keyed, sort_keys=True, ensure_ascii=False, default=repr)
@@ -862,12 +865,40 @@ def _withheld(value: str, digests: set[str]) -> str:
     return f"{names}{_digest(digests, 'AIDER_SET_ENV', value)}"
 
 
-def _secret_name(name: str) -> bool:
-    return any(
-        w in _ENV_SECRET_WORDS
-        or (w.endswith(_ENV_SECRET_ENDS) and not w.endswith(_ENV_NOT_SECRET_ENDS))
-        for w in re.split(r"[^A-Z0-9]+", name.upper())
+def _withhold_secrets(data: Any, digests: set[str], key: str = "") -> Any:
+    """A copy of a parsed config file with each string held by a secret-named key (an env or
+    MCP server's env entry, Aider's api-key) as its secret digest, and Aider's set-env pairs
+    withheld: a pin file is often committed where the config (settings.local.json) is not, and a
+    fast hash of a short secret there gives it away."""
+    if isinstance(data, Mapping):
+        return {k: _withhold_secrets(v, digests, str(k)) for k, v in data.items()}
+    if isinstance(data, list):
+        return [_withhold_secrets(v, digests, key) for v in data]
+    if isinstance(data, str) and key.casefold() == "set-env":
+        return _withheld(data, digests)
+    if isinstance(data, str) and _secret_value(key, data):
+        return _digest(digests, key, data)
+    return data
+
+
+def _secret_word(w: str) -> bool:
+    return w in _ENV_SECRET_WORDS or (
+        w.endswith(_ENV_SECRET_ENDS) and not w.endswith(_ENV_NOT_SECRET_ENDS)
     )
+
+
+def _secret_name(name: str) -> bool:
+    return any(map(_secret_word, re.split(r"[^A-Z0-9]+", name.upper())))
+
+
+def _secret_value(name: str, value: str) -> bool:
+    """Whether ``value`` under ``name`` is pinned as a digest: a secret name, unless it names a
+    model token count (MAX_TOKENS, MAX_OUTPUT_TOKENS, TOKEN_LIMIT, TOKEN_BUDGET) and the value is
+    all digits."""
+    words = re.split(r"[^A-Z0-9]+", name.upper())
+    hits = {w for w in words if _secret_word(w)}
+    count = hits <= {"TOKEN", "TOKENS"} and bool({"TOKENS", *_TOKEN_COUNT_WORDS} & set(words))
+    return bool(hits) and not (count and re.fullmatch(r"[0-9]+", value) is not None)
 
 
 @functools.lru_cache(maxsize=1024)
@@ -949,7 +980,7 @@ def _interpolate(
                 end = stop
             forms.append("".join(parts) + value[end:])
         pin, load = forms
-        if _secret_name(name):
+        if _secret_value(name, load):
             pin = _digest(digests, name, load)
         pinned[name], loaded[name] = pin, load
         out.append((name, pin, load))
@@ -967,20 +998,23 @@ def _load_env(
     budget in ``digests`` (see :func:`_digest`), raises ValueError. A lone CR ends a line for
     both. python-dotenv's expansions are pinned as :func:`_interpolate` says; with ``loaded``,
     the values are those it loads, to follow the paths they name."""
+    if "\N{LINE SEPARATOR}" in text or "\N{PARAGRAPH SEPARATOR}" in text:
+        # The dotenv npm package's ^ and $ end a line there but its unquoted value [^#\r\n]+
+        # keeps them, so no line-based port reads such a file as it does.
+        raise ValueError("line or paragraph separator in a .env file")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    # JavaScript's ^ and $ also take U+2028 and U+2029 for line ends.
-    node_text = text.replace("\N{LINE SEPARATOR}", "\n").replace("\N{PARAGRAPH SEPARATOR}", "\n")
-    py_pairs, node_pairs = _python_dotenv(text), _node_dotenv(node_text)
+    py_pairs, node_pairs = _python_dotenv(text), _node_dotenv(text)
     # A bare NAME (python-dotenv's None) sets nothing and costs no digest. Each parser assigns a
     # name once (a second is a duplicate key), so more entries than this is a duplicate too.
-    assigned = [k for k, v in [*py_pairs, *node_pairs] if v is not None and _secret_name(k)]
+    assigned = [k for k, v in [*py_pairs, *node_pairs] if v is not None and _secret_value(k, v)]
     if len(set(assigned)) > _MAX_ENV_SECRETS or len(assigned) > 2 * _MAX_ENV_SECRETS:
         raise ValueError("too many secret-named variables")
     digests = set() if digests is None else digests
     python = [(k, load if loaded else pin) for k, pin, load in _interpolate(py_pairs, digests)]
     # python-dotenv's pin of a secret name is already its digest.
     node = [
-        (k, _digest(digests, k, v) if _secret_name(k) and not loaded else v) for k, v in node_pairs
+        (k, _digest(digests, k, v) if _secret_value(k, v) and not loaded else v)
+        for k, v in node_pairs
     ]
     values: dict[str, list[str]] = {}
     for pairs in (python, node):
@@ -1191,7 +1225,8 @@ def _settings_refs(
             try:
                 data = _load_env(data, scan._digests, loaded=True)
             except ValueError:
-                detail = "a variable set twice or too many secrets: the files it names not followed"
+                detail = "a variable set twice, too many secrets or a U+2028/U+2029: the files "
+                detail += "it names not followed"
                 scan.findings.append(ConfigFinding(rel, "unparsed", detail))
                 return [], set()
         # Paths are relative to where the agent starts: the folder holding .gemini/.env.

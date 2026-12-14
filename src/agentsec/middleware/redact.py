@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
 import re
 import unicodedata
@@ -35,6 +36,9 @@ MAX_FOLD_CHARS = 6
 _LOOKALIKE = {
     **dict.fromkeys("\ua789\u2236\u02d0\u02f8\u0589\u05c3\u205a\u1361", ":"),
     **dict.fromkeys("\ua78a\u30a0\u2e40", "="),
+    # Curly quotes (smart quotes in chat and docs) read as straight ones, so labels match.
+    **dict.fromkeys("\u2018\u2019", "'"),
+    **dict.fromkeys("\u201c\u201d", '"'),
 }
 
 
@@ -286,6 +290,7 @@ _PW_NAME = (
 _PW_KEY = _PW_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL
 # The separator after auth/psk up to the value, for the value-shape lookaheads below.
 _AUTH_SEP = r"\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*\\{0,7}[\"']?"
+_FETCH_MODE = r"(?i:same-origin|include|omit)"
 # api_key=..., client_secret: ..., "access_token": "...", AccountKey=... (Azure). The key must
 # sit right before the separator, so max_tokens: 1024 or secretary=x do not match. A "key"
 # name may be written as words (API Key, the AWS console's "Secret access key").
@@ -298,9 +303,15 @@ _CREDENTIAL_NAME = (
     # A PIN is 4-12 digits (pin = "GPIO17" names a pin); fetch's credentials: "include",
     # "same-origin" and "omit" are a request mode (the word alone: include.x is a value).
     r"|pin(?=" + _AUTH_SEP + r"\d{4,12}(?![\w.-]))"
-    r"|credentials(?!"
-    + _AUTH_SEP
-    + r"(?i:same-origin|include|omit)(?:\\{0,7}[\"'])?(?=[\s,;})\]]|$))"
+    # Quoted, the word is the whole string; unquoted, only closers follow it to the line end
+    # (credentials: "include x" and include, x hold more than the mode).
+    r"|credentials(?!\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*(?:\\{0,7}\""
+    + _FETCH_MODE
+    + r"\\{0,7}\"|\\{0,7}'"
+    + _FETCH_MODE
+    + r"\\{0,7}'|"
+    + _FETCH_MODE
+    + r"(?=[,;})\]]*[ \t]*(?:\r?\n|\Z))))"
     # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key,
     # WordPress AUTH_KEY ...
     r"|(?:private|secret|signing|encryption|master|auth|(?:secret[ \t_-]?)?access)[ \t_-]?key"
@@ -336,7 +347,10 @@ _EDGE_END = r"(?![A-Za-z0-9])"
 # flag (an unquoted one is code: ["--password", pw]). Pretty-printed JSON breaks lines there.
 _ARGV_END = r"\\{0,7}[\"']\s*,"
 _ARGV_GAP = r"(?:[ \t]+|" + _ARGV_END + r"\s*\\{0,7}[\"'])"
-_ARGV_SEP = _ARGV_END + r"\s*(?=\\{0,7}[\"'])(?!\\{0,7}[\"']-)"
+# The next flag: a dash word with no digits (-v, --verbose). Any other dash token (-Xq7v...)
+# is the value itself.
+_NEXT_FLAG = r"-{1,2}[A-Za-z][A-Za-z-]{0,23}(?![^\s\"',=])"
+_ARGV_SEP = _ARGV_END + r"\s*(?=\\{0,7}[\"'])(?!\\{0,7}[\"']" + _NEXT_FLAG + ")"
 # A --flag's quoted value counts only as an array item: "]" or another quoted item follows it.
 # Code that names a flag has a parameter or env var name there: @click.option("--password",
 # "password", hide_input=True), ("--client-secret", "CLIENT_SECRET").
@@ -355,8 +369,14 @@ _FLAG_GAP = r"(?:=|[ \t]+|" + _ARGV_SEP + r")"
 _CRED_ENTRY = r"[\"']?[^\s\"']{0,128}?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + r")[\"']?(?=\s|\Z)"
 _VALUE_FLAG = r"--(?:value|body|secret-string)"
 _OTHER_ARGS = r"(?:[ \t]+\S{1,256}+){0,8}?[ \t]+"
+# A dash word that ends the command line and does not look like a flag (an uppercase letter,
+# or one dash and 4+ letters: --Hunter-two, -abcdefgh) is the value after all.
+_LAST_DASH_WORD = (
+    r"(?:-[A-Za-z]{4,24}|-{1,2}[A-Za-z-]{0,24}[A-Z][A-Za-z-]{0,24})"
+    r"[ \t]*(?:[\"'\r\n;|&]|\Z)"
+)
 _CLI_FLAG = (
-    r"(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
+    r"(?:(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
     r"|secret[-_]string|(?:secret|access)[-_]key|api[-_]?key))"
     r"(?:[ \t]+|"
     + _ARGV_SEP
@@ -413,12 +433,28 @@ _CLI_FLAG = (
     + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:[ \t]+|"
     + _ARGV_SEP
     + r")"
-    r")(?!-)"
+    r")(?!(?="
+    + _NEXT_FLAG
+    + ")(?!"
+    + _LAST_DASH_WORD
+    + "))"
+    # mysqladmin ... password NEW sets the new password, which may start with "-". An option
+    # (or an argv array) must come first: prose naming mysqladmin and a password is not read.
+    + r"|"
+    + _EDGE_START
+    + r"mysqladmin(?:[ \t]+-|"
+    + _ARGV_END
+    + r")[^\n]{0,200}?[\s\"']password(?:[ \t]+|"
+    + _ARGV_END
+    + r"\s*(?=\\{0,7}[\"']))"
+    + r")"
 )
 # PowerShell's (and Go flag's) single-dash parameters, any case: -Password x, -AccountPassword
 # (...), -NuGetApiKey x, -Token:x; and the plain text ConvertTo-SecureString turns into one.
 _PS_PARAM = (
-    r"(?<![\w-])-(?i:\w{0,32}?(?:password|passphrase|api[-_]?key|token|secret))(?::|[ \t]+)(?!-)"
+    r"(?<![\w-])-(?i:\w{0,32}?(?:password|passphrase|api[-_]?key|token|secret))(?::|[ \t]+)(?!"
+    + _NEXT_FLAG
+    + ")"
 )
 _PS_SECURE = r"(?<![\w-])(?i:ConvertTo-SecureString)[ \t]+(?:-(?i:String)(?::|[ \t]+))?"
 
@@ -963,6 +999,36 @@ _YAML_INLINE = (
     + _REDACTED
     + r"(\"(?:[^\"\\]|\\[\s\S]){0,4096}+\"?|'[^']{0,4096}+'?|\S[^\r\n]{0,4095}+)"
 )
+
+
+def _yaml_rest(m: re.Match[str]) -> re.Pattern[str]:
+    """An inline value's rest: its line, then the lines deeper than the entry's keys (a plain
+    scalar's continuation lines, or a quoted one's cut at the cap), at most 256."""
+    key_in = re.escape(m["yi"]) + (r"[ \t]{2}" + re.escape(m["ys"]) if m["yd"] else "")
+    return re.compile(r"(?:[^\r\n]*\S)?(?:\r?\n" + key_in + r"[ \t]+\S(?:[^\r\n]*\S)?){0,256}+")
+
+
+# The key's column: its indent, past a list entry's "- ".
+_LINE_INDENT = re.compile(r"[ \t]*+(?:-[ \t]++)?")
+_NO_REST = re.compile("")
+
+
+@functools.lru_cache(maxsize=1024)
+def _deeper_lines(key_col: int) -> re.Pattern[str]:
+    return re.compile(
+        r"(?:[ \t]*+\r?\n[ \t]{" + str(key_col) + r"}[ \t]+\S(?:[^\r\n]*\S)?){0,256}+"
+    )
+
+
+def _line_rest(m: re.Match[str]) -> re.Pattern[str]:
+    """A YAML key's plain value (password: x) goes on over lines deeper than the key, as
+    _yaml_rest reads them; KEY=x has no continuation lines."""
+    ind = _LINE_INDENT.match(m.string, m.start())
+    if ind is None or "=" in m.string[m.start() : m.start(1)]:
+        return _NO_REST
+    return _deeper_lines(ind.end() - m.start())
+
+
 # A block scalar (value: |) or a plain scalar on the next lines, deeper than the entry.
 _YAML_NV_BLOCK = _yaml_block(r"(?:[|>][1-9+-]{0,2})?", _YAML_IN)
 
@@ -1038,7 +1104,7 @@ def _nvu_name(name: str) -> str:
         + name
         + r"'|[^\s\"',;{}]{0,128}?"
         + name
-        + r")(?=[\s,;}\]]|\Z)"
+        + r")(?=[\s,;})\]]|\Z)"
     )
 
 
@@ -1147,6 +1213,7 @@ _RULES: tuple[_Rule, ...] = (
             re.compile(start + name + _ESC_QUOTE + op + tail + value),
             check=_holds_value,
             group=1,
+            rest=_line_rest if start == _LINE_START else None,
         )
         for kind, name, tail in (
             ("password_assignment", _PW_NAME, _NOT_LITERAL),
@@ -1265,9 +1332,9 @@ _RULES: tuple[_Rule, ...] = (
                 _rest_to(_json_unit, 1),
             ),
             # Group: after yi, yd and ys (and bi for a block).
-            (_yaml_name_first(name, _YAML_INLINE), 4, _LINE_REST),
+            (_yaml_name_first(name, _YAML_INLINE), 4, _yaml_rest),
             (_yaml_name_first(name, _YAML_NV_BLOCK), 5, _LINE_REST),
-            (_yaml_value_first(name, _YAML_INLINE), 4, _LINE_REST),
+            (_yaml_value_first(name, _YAML_INLINE), 4, _yaml_rest),
             (_yaml_value_first(name, _YAML_NV_BLOCK), 5, _LINE_REST),
             (  # Hadoop/Hive *-site.xml: <property><name>x.password</name><value>v</value>
                 re.compile(
@@ -1329,7 +1396,7 @@ _RULES: tuple[_Rule, ...] = (
         for value in (start + "((?:" + unit + "){1,4096}+)(?=(?:" + unit + ")*+" + close,)
         for pattern in (
             _nvu_name(name) + _NVU_GAP + _KEY_PATH + _NVU_VALUE_KEY + value + ")",
-            _NVU_VALUE_KEY + value + _NVU_GAP + _nvu_name(name) + ")",
+            _NVU_VALUE_KEY + value + _NVU_GAP + _KEY_PATH + _nvu_name(name) + ")",
         )
     ),
     # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;

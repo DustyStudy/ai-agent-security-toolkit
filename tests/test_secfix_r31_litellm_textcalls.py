@@ -13,20 +13,24 @@ KW = 'to="x@evil.example", body="report"'
 )
 @pytest.mark.parametrize("wrap", ["[CALL]", "<|python_tag|>CALL", "[ok(a=1), CALL]"])
 def test_call_with_positional_or_star_args_is_unreadable(args, wrap):
+    # r34: a list opening positionally counts too (vLLM's streaming parser runs it).
     text = wrap.replace("CALL", f"send_email({args})")
-    if wrap == "[CALL]" and not args.startswith(KW):
-        # r31 review: vLLM's regex needs the list's first call with arguments to open with a
-        # keyword, so a list opening positionally is not run (an ordinary Python answer).
-        assert text_calls([text]) == []
-    else:
-        assert ("send_email", _UNPARSED) in text_calls([text])
+    assert ("send_email", _UNPARSED) in text_calls([text])
 
 
 @pytest.mark.parametrize(
-    "text", ["[len(items)]", "[str(1), max(a, b)]", "[f(), len(x)]", "[f(*b, a=1)]", "[f(**k)]"]
+    ("text", "expected"),
+    [
+        ("[len(items)]", [("len", _UNPARSED)]),
+        ("[str(1), max(a, b)]", [("str", _UNPARSED), ("max", _UNPARSED)]),
+        ("[f(), len(x)]", [("f", {}), ("len", _UNPARSED)]),
+        ("[f(*b, a=1)]", [("f", _UNPARSED)]),
+        ("[f(**k)]", [("f", _UNPARSED)]),
+    ],
 )
-def test_python_list_opening_positionally_is_no_call(text):
-    assert text_calls([text]) == []
+def test_python_list_opening_positionally_is_read_unparsed(text, expected):
+    # r34: was no call (vLLM's non-streaming regex skips it); its streaming parser runs it.
+    assert text_calls([text]) == expected
 
 
 @pytest.mark.parametrize(

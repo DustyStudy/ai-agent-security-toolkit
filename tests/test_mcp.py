@@ -393,3 +393,18 @@ def test_call_options_such_as_meta_are_audited():
     rec = next(r for r in sink.records if r["event"] == "mcp_call_options")
     assert rec["data"]["options"] == ["meta"]
     assert "hunter2" not in str(sink.records)
+
+
+def test_fingerprint_reads_each_property_once():
+    # r34 review: a property getter ran three times per fingerprint (hasattr, callable, getattr).
+    class Tool:
+        calls = 0
+        name = "t"
+
+        @property
+        def inputSchema(self):
+            Tool.calls += 1
+            return {"type": "object"}
+
+    tool_fingerprint(Tool())
+    assert Tool.calls == 1

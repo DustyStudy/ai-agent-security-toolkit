@@ -74,16 +74,18 @@ def test_dotenv_redirect_variables_are_pinned(tmp_path, name):
 def test_dotenv_secret_named_values_are_never_recorded(tmp_path, line):
     write(tmp_path, ".env", line + "\n")
     scan = scan_config(tmp_path)
-    assert set(scan.items) == {".env"}
+    # r34: pinned under its name as a digest, never the value.
+    assert len(scan.items) == 1
     value = line.partition("=")[2]
     assert value not in shown(scan)
+    assert all("<withheld" in v for v in configscan._load_env(line + "\n").values())
 
 
 def test_dotenv_multiline_secret_makes_no_phantom_entries(tmp_path):
     body = "MIIEvQ" + "a" * 40 + "\nAbCdEf" + "b" * 30 + "==\nzzTOP_line=" + "c" * 20 + "\n"
     write(tmp_path, ".env", 'PRIVATE_KEY="-----BEGIN KEY-----\n' + body + '-----END KEY-----"\n')
     scan = scan_config(tmp_path)
-    assert set(scan.items) == {".env"}
+    assert set(scan.items) == {".env#PRIVATE_KEY"}
     assert "MIIEvQ" not in shown(scan) and "zzTOP" not in shown(scan)
     assert "AbCdEf" not in shown(scan)
 
@@ -151,7 +153,8 @@ def test_aider_conf_env_file_is_followed_as_a_dotenv(tmp_path):
     scan = scan_config(tmp_path)
     assert scan.items["evil.md"].kind == "instructions"
     assert "conf/agent.env#OPENAI_API_BASE" in scan.items
-    assert "sk-" not in shown(scan) and "OPENAI_API_KEY" not in shown(scan)
+    assert "sk-" not in shown(scan)
+    assert "conf/agent.env#OPENAI_API_KEY" in scan.items  # r34: pinned, value withheld
 
 
 def test_dotenv_aider_env_file_is_followed_as_a_dotenv(tmp_path):
@@ -306,7 +309,10 @@ def test_dotenv_exact_duplicate_still_raises():
 )
 def test_dotenv_more_secret_names_are_not_recorded(tmp_path, line):
     write(tmp_path, ".env", line + "\n")
-    assert set(scan_config(tmp_path).items) == {".env"}
+    name, _, value = line.partition("=")
+    assert set(scan_config(tmp_path).items) == {f".env#{name}"}
+    pinned = configscan._load_env(line + "\n")[name]
+    assert value not in pinned and pinned.startswith("<withheld")
 
 
 @pytest.mark.parametrize("name", ["DESIGN_MODE", "SIGNAL_URL", "SALTY", "DSNX"])

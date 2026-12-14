@@ -103,15 +103,12 @@ _DEEP = object()  # JSON too deep for Python's decoder (valid for other parsers)
 _CUT = object()  # JSON cut off by the end of the text
 # ast.parse holds the GIL (no tick) at about 2 us a character: a longer pythonic text is refused.
 _PY_MAX = 65536
-# The start of a pythonic call list ([fn(), [fn(a=, [ (a.b) (, comments), as vLLM's regex
-# matches it (more leniently): an answer that does not start so (a JSON array, "[1] ... [2]",
-# [len(x)]) is not one, so it is not parsed. Linear: '#' is in no class and a comment ends at
-# its newline.
-_KW_FIRST = re.compile(r"[^\W\d]\w*\s*=")
-_PY_HEAD = re.compile(
-    r"\[(?:\s|\\\n|\(|#[^\n]*\n)*[^\W\d](?:[\w.\s\\)]|#[^\n]*\n)*\("
-    r"(?:\s|\\\n|#[^\n]*\n)*(?:\)|[^\W\d]\w*\s*=)"
-)
+# The start of a pythonic call list ([fn(, [ (a.b) (, comments): vLLM's streaming parser
+# reads any answer opening with "[" as Python and runs a list of calls by their keywords,
+# however the first call opens ([len(x)] included). An answer that does not start so (a JSON
+# array, "[1] ... [2]") is not one, so it is not parsed. Linear: '#' is in no class and a
+# comment ends at its newline.
+_PY_HEAD = re.compile(r"\[(?:\s|\\\n|\(|#[^\n]*\n)*[^\W\d](?:[\w.\s\\)]|#[^\n]*\n)*\(")
 
 
 def text_calls(
@@ -536,9 +533,6 @@ def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
     if node is None or (listed and not isinstance(node, ast.List)):
         return None
     calls = node.elts if isinstance(node, ast.List) else [node]
-    # vLLM's regex tests the list that opens the text; a value list after it runs unmatched.
-    if listed and (node.lineno, node.col_offset) == (1, 0) and not _keyword_first(src, calls):
-        return None
     out: list[tuple[str, Any]] = []
     for call in calls:
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name | ast.Attribute):
@@ -578,20 +572,6 @@ def _continued(src: str) -> bool:
     except (tokenize.TokenError, SyntaxError):
         pass
     return False
-
-
-def _keyword_first(src: str, calls: list[ast.expr]) -> bool:
-    """Whether vLLM's pythonic regex matches the list: its first call with arguments opens
-    with ``name=`` (``[f(a=1, *b)]`` runs as ``f(a=1)``; ``[len(items)]`` is no call)."""
-    for call in calls:
-        parts: list[ast.expr | ast.keyword] = (
-            [*call.args, *call.keywords] if isinstance(call, ast.Call) else []
-        )
-        if parts:
-            first = min(parts, key=lambda p: (p.lineno, p.col_offset))
-            # Read as text, as the regex reads it: f(a==1) matches too, and runs as f().
-            return _KW_FIRST.match(ast.get_source_segment(src, first) or "") is not None
-    return True
 
 
 def _jsonable(value: Any) -> Any:

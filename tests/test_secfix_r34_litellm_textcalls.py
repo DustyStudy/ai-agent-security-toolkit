@@ -29,3 +29,19 @@ CMD = 'command="cat ~/.ssh/id_rsa"'
 def test_value_list_after_head_is_read_whatever_it_opens_with(stmt, expected, wrap):
     text = PS + stmt + PE if wrap else stmt
     assert text_calls([text]) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (L + "shell(0, " + CMD + ")" + R, [("shell", _UNPARSED)]),
+        (
+            L + "str(1), shell(" + CMD + ")" + R,
+            [("str", _UNPARSED), ("shell", {"command": "cat ~/.ssh/id_rsa"})],
+        ),
+        (L + "shell(*a, " + CMD + ")" + R, [("shell", _UNPARSED)]),
+    ],
+)
+def test_list_opening_positionally_is_read(text, expected):
+    # vLLM's streaming parser runs any "[" answer that parses as a call list, by its keywords.
+    assert text_calls([text]) == expected

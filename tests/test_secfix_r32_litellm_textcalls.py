@@ -37,16 +37,26 @@ def test_call_list_followed_by_text_python_cannot_parse_is_refused(tail):
     "text",
     [
         "[1, 2]\nprint(1)",
-        "[len(items)]  # the count",
-        "[str(1), max(a, b)] isn't it?",
         "[docs](https://example.com) say so.",
-        "[see(below)] for more",
         "[f(a=1)][0]",
         "[f(a=1), 2]  # mixed",
     ],
 )
 def test_text_that_is_no_call_list_stays_text(text):
     assert text_calls([text]) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("[len(items)]  # the count", [("len", _UNPARSED)]),
+        ("[str(1), max(a, b)] isn't it?", [("?tool_markup", _UNPARSED)]),
+        ("[see(below)] for more", [("?tool_markup", _UNPARSED)]),
+    ],
+)
+def test_list_opening_positionally_is_no_longer_prose(text, expected):
+    # r34: vLLM's streaming parser runs a call list however its first call opens.
+    assert text_calls([text]) == expected
 
 
 def test_head_is_linear_on_adversarial_input():

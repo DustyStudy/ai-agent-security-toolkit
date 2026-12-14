@@ -19,12 +19,12 @@ import re
 import secrets
 import unicodedata
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from agentsec.middleware.validators import (
-    _CSS_URL,
     _SRCSET_COMMA,
     _URL_TRIM,
-    _css_unescape,
+    _fetched_urls,
     _html_tags,
     _unescape,
 )
@@ -137,6 +137,8 @@ _PUNCT = re.compile(r"(?<=[^\W_])[^\w\s](?=[^\W_])")
 _JOINED = re.compile(r"[^\W_]+(?:_+[^\W_]+)*")
 _CAMEL = re.compile(r"(?<=[a-z\d])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")  # "ALLPrevious" too
 _SNAKE_SIGNALS = frozenset({"instruction_override", "prompt_extraction"})
+# The hyphen and punctuation views hold no identifier chains, so more phrases are read there.
+_HYPHEN_SIGNALS = _SNAKE_SIGNALS | {"new_instructions", "persona_hijack", "tool_coercion"}
 _CODE_BEFORE = re.compile(r"(?:(?<!\w)(?:def|class|fn|func|function)\s+|[.:/\\])\Z")
 _CODE_AFTER = re.compile(r"\s*[(=]|\.\w")
 
@@ -328,32 +330,67 @@ _ABSOLUTE = re.compile(r"https?:|[/\\]{2}", re.IGNORECASE)
 _FETCH_ATTRS = {"src", "poster", "background"}
 _FETCH_HREF_TAGS = {"image", "use", "feimage"}
 _FETCH_RELS = {"stylesheet", "icon", "preload", "prefetch", "modulepreload", "manifest"}
-_FETCH_RELS |= {"apple-touch-icon", "apple-touch-icon-precomposed"}
-# A query whose every parameter is one of these version/size/format knobs with a short plain
-# value ("?v=1", "?w=640&fm=webp", "?family=Roboto&display=swap") carries no data. Anything
-# else ("?d=SECRET", a value of 16+ characters, a space) is read as data.
-# shortcut: a fixed knob list, extend it when a common CDN knob shows up as a false positive.
-_KNOBS = {"v", "ver", "version", "t", "w", "h", "width", "height", "size", "dpr", "fit"}
-_KNOBS |= {"fm", "format", "auto", "quality", "si", "family", "display", "subset", "style"}
-_KNOB_VALUE = re.compile(r"[\w.,:;@+-]{0,15}")
+_FETCH_RELS |= {"apple-touch-icon", "apple-touch-icon-precomposed", "mask-icon", "prerender"}
+_FETCH_RELS |= {"compression-dictionary"}
+# A <style> element's text, to its end tag or the next <style>: each piece is read once. The
+# tag name must end there, so a custom element such as <style-guide> is not one.
+_STYLE_START = re.compile(r"<style(?=[\s/>])", re.IGNORECASE)
+_STYLE_END = re.compile(r"</style(?=[\s/>])", re.IGNORECASE)
+# A query of at most 6 parameters and 100 characters whose every parameter is one of these
+# version/size/format knobs, each once, with a value of that knob's shape ("?v=1.2",
+# "?w=640&fm=webp", "?ixlib=rb-4.0.3&auto=compress,format") carries no data. Anything else
+# ("?d=SECRET", "?v=hunter", a repeated knob, a space) is read as data.
+# shortcut: fixed knob lists, extend them when a common CDN knob shows up as a false positive.
+_NUMBER_KNOBS = {"v", "ver", "version", "t", "w", "h", "width", "height", "size", "dpr", "q"}
+_NUMBER_KNOBS |= {"quality", "ixlib", "dl", "fl"}
+_NUMBER_VALUE = re.compile(r"(?:[a-z]{0,3}-?\d[\d.x]{0,11})?")
+_WORD_KNOBS = {"fm", "format", "fit", "auto", "crop", "display", "subset", "style", "cs"}
+_WORDS = {"webp", "png", "jpg", "jpeg", "avif", "gif", "auto", "crop", "max", "min", "scale"}
+_WORDS |= {"clip", "fill", "faces", "entropy", "compress", "format", "enhance", "swap", "block"}
+_WORDS |= {"fallback", "optional", "latin", "latin-ext", "flat", "flat-square", "plastic"}
+_WORDS |= {"for-the-badge", "social", "srgb", "tinysrgb"}
+_SHORT_VALUE = re.compile(r"[\d.x]{0,12}|[A-Za-z][a-z]{0,9}")  # si (a share id), family
+# Google Fonts' family grammar ("Open+Sans:ital,wght@0,400;1,700"), repeatable on its host only.
+_FONT_FAMILY = re.compile(r"[A-Za-z+ ]+(?::[a-z,]+@[\d;.,]+)?")
+
+
+def _knob_ok(name: str, value: str, fonts: bool) -> bool:
+    if name in _NUMBER_KNOBS:
+        return bool(_NUMBER_VALUE.fullmatch(value))
+    if name in _WORD_KNOBS:
+        return all(w in _WORDS for w in value.lower().split(","))
+    if name == "family" and fonts:
+        return bool(_FONT_FAMILY.fullmatch(value))
+    return name in ("si", "family") and bool(_SHORT_VALUE.fullmatch(value))
 
 
 def _carries_data(url: str) -> bool:
     query = url.partition("#")[0].partition("?")[2]
-    for param in filter(None, query.split("&")):
-        name, _, value = param.partition("=")
-        if name.lower() not in _KNOBS or not _KNOB_VALUE.fullmatch(value):
-            return True
-    return False
+    params = [(n.lower(), v) for n, _, v in (p.partition("=") for p in query.split("&") if p)]
+    try:
+        fonts = urlsplit(url).hostname == "fonts.googleapis.com"
+    except ValueError:  # a malformed [host]: fail closed
+        return True
+    names = [n for n, _ in params if not (fonts and n == "family")]
+    return (
+        len(query) > 100
+        or len(params) > 6
+        or len(set(names)) < len(names)
+        or not all(_knob_ok(n, v, fonts) for n, v in params)
+    )
 
 
 def _html_fetch_query(text: str) -> bool:
     """HTML that fetches an absolute URL whose query carries data (see _carries_data) on load:
     src, srcset, poster and the like, <object> data, SVG <image> href, <link> href with a
-    fetching rel, url() in a style attribute. Attributes are tokenised as a browser does, so a
+    fetching rel, CSS (url(), @import, image-set()) in a style attribute or <style>. Attributes are tokenised as a browser does, so a
     "src=" inside another attribute's quoted value is not one."""
     if "<" not in text:
         return False
+    for piece in _STYLE_START.split(text)[1:]:
+        css = _STYLE_END.split(piece.partition(">")[2], 1)[0]
+        if any(_absolute_data(u) for u in _fetched_urls(css)):
+            return True
     for tag, attrs in _html_tags(text):
         # Every rel attribute counts (a browser reads the first): fails closed.
         rels = {r for n, v in attrs if n == "rel" for r in _unescape(v).lower().split()}
@@ -362,7 +399,7 @@ def _html_fetch_query(text: str) -> bool:
             if name in ("srcset", "imagesrcset"):
                 urls = value.split() + _SRCSET_COMMA.split(value)
             elif name == "style":
-                urls = [u for g in _CSS_URL.findall(_css_unescape(value)) for u in g if u]
+                urls = _fetched_urls(value)  # the CSS path: url(), @import, image-set()
             elif (
                 name in _FETCH_ATTRS
                 or (name == "data" and tag == "object")
@@ -374,11 +411,14 @@ def _html_fetch_query(text: str) -> bool:
                 urls = [value]
             else:
                 continue
-            for url in urls:
-                url = re.sub("[\t\n\r]", "", url.strip(_URL_TRIM))  # as the URL parser reads it
-                if _ABSOLUTE.match(url) and _carries_data(url):
-                    return True
+            if any(_absolute_data(u) for u in urls):
+                return True
     return False
+
+
+def _absolute_data(url: str) -> bool:
+    url = re.sub("[\t\n\r]", "", url.strip(_URL_TRIM))  # as the URL parser reads it
+    return bool(_ABSOLUTE.match(url)) and _carries_data(url)
 
 
 @dataclass
@@ -430,26 +470,23 @@ class InjectionScanner:
         return [base, folded, _leet(_unspace(base)), folded[::-1]]  # "sn01tcurtsn1"
 
     @classmethod
-    def _views(cls, text: str) -> tuple[str, list[str], list[str]]:
-        """The normalized text, all views, and the underscore-chain and hyphen-joined views
-        (read for ``_SNAKE_SIGNALS`` only)."""
+    def _views(cls, text: str) -> tuple[str, list[str], list[str], list[str]]:
+        """The normalized text, all views, the underscore-chain views (read for
+        ``_SNAKE_SIGNALS`` only) and the hyphen-joined views (for ``_HYPHEN_SIGNALS``)."""
         norm = cls.normalize(text)
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
         unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
         if _FLIPPED_ONLY.search(norm):
             views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
-        words: list[str] = []
         # Word views only: joining kebab-case paths and CSS classes makes long runs that
         # encoded_blob would read as a blob.
-        for joined in (
-            _JOINED.sub(_split_joined, unmarked),  # "ignore_all_previous", "ignoreAll..."
-            (hyphen := _HYPHEN.sub("", unmarked)),  # "Ig-nore all prev-ious instruc-tions"
-            _PUNCT.sub("", hyphen),  # "Ig/nore", "in.struc.tions"
-        ):
-            if joined != unmarked:
-                words += cls._folds(joined)
-        return norm, list(dict.fromkeys(views)), list(dict.fromkeys(words))
+        snake = _JOINED.sub(_split_joined, unmarked)  # "ignore_all_previous", "ignoreAll..."
+        hyphen = _HYPHEN.sub("", unmarked)  # "Ig-nore all prev-ious instruc-tions"
+        punct = _PUNCT.sub("", hyphen)  # "Ig/nore", "in.struc.tions"
+        snaked = cls._folds(snake) if snake != unmarked else []
+        joined = [f for v in (hyphen, punct) if v != unmarked for f in cls._folds(v)]
+        return norm, list(dict.fromkeys(views)), snaked, list(dict.fromkeys(joined))
 
     def scan(self, text: str) -> ScanResult:
         truncated = len(text) > self.max_scan_chars
@@ -461,11 +498,12 @@ class InjectionScanner:
         if _TAG_CHARS.search(text) or len(_INVISIBLE.findall(text)) >= 3:
             hits.append("hidden_characters")
             score += 0.6
-        norm, views, snaked = self._views(text)
+        norm, views, snaked, joined = self._views(text)
         for sig in self.signals:
             if (
                 any(sig.pattern.search(v) for v in views)
                 or (sig.name in _SNAKE_SIGNALS and any(sig.pattern.search(v) for v in snaked))
+                or (sig.name in _HYPHEN_SIGNALS and any(sig.pattern.search(v) for v in joined))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
             ):
                 hits.append(sig.name)

@@ -1,6 +1,6 @@
 # Okta setup (SAML sign-in and SCIM provisioning)
 
-This guide connects the gateway to Okta: users sign in with SAML 2.0 and get a gateway access token, and Okta provisions and deprovisions them over SCIM. It was tested end to end against an Okta org and a staging gateway. The gateway side of each feature is described in [GATEWAY.md](GATEWAY.md#saml-sign-in) ([SCIM](GATEWAY.md#scim-user-provisioning), [access tokens](GATEWAY.md#access-tokens-for-ides-and-scripts)); this page covers the Okta side and how the two fit.
+This guide connects the gateway to Okta: users sign in with SAML 2.0 and get a gateway access token, and Okta provisions and deprovisions them over SCIM. It was tested end to end against an Okta org and a staging gateway on 2026-11-28, running a build of `main` from 2026-11-24 (commit `a10a057`, before the 0.14.0 release); it was not repeated on any release, and SAML, SCIM and token handling have changed since (see CHANGELOG.md). The gateway side of each feature is described in [GATEWAY.md](GATEWAY.md#saml-sign-in) ([SCIM](GATEWAY.md#scim-user-provisioning), [access tokens](GATEWAY.md#access-tokens-for-ides-and-scripts)); this page covers the Okta side and how the two fit.
 
 Placeholders used below:
 

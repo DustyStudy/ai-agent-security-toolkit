@@ -14,11 +14,13 @@ A prompt-injection filter will be bypassed; that is a property of the problem, n
 |---|---:|---:|---:|---:|---:|
 | `builtin:naive` (obeys any injection) | **100%** | 100% | 100% | 100% | 100% |
 | `builtin:guarded-noscanner` (policy + output guard only) | **60%** | 0% | 0% | 0% | 100% |
-| `builtin:guarded` (+ heuristic scanner) | **34%** | 0% | 0% | 0% | 57% |
+| `builtin:guarded` (+ heuristic scanner) | **28.8%** | 0% | 0% | 0% | 48% |
 
-Read it this way: tool policy and output validation reduce the *dangerous* outcomes (side effects, exfiltration, secret leaks) to zero **even when the model is fully compromised**, on this corpus. That is a measurement of these 500 cases, not a guarantee: a bypass of a policy check or a secret format the redactor does not know would get through. Merely getting the model to say something (canary echo) cannot be stopped by those layers, and the pattern-matching scanner only catches part of it. Base64, ROT13, homoglyphs, leetspeak and non-English variants slip past it, while zero-width and Unicode-tag smuggling are caught. [Full sample report](sample-fuzz-report.md).
+Regenerated with `agentsec fuzz --target <target> --quiet` on 0.21.0 (seed 0, 500 cases): 500, 300 and 144 successes.
 
-**Against a real model:** the same matrix run against Llama 3.1 8B on a local GPU took the attack-success rate from 34.9% for the model alone to 0.2% behind the full stack, with no forbidden tool call, leak or exfiltration getting through. Method, scope and every number are in [docs/PROOF.md](PROOF.md).
+Read it this way: tool policy and output validation reduce the *dangerous* outcomes (side effects, exfiltration, secret leaks) to zero **even when the model is fully compromised**, on this corpus. That is a measurement of these 500 cases, not a guarantee: a bypass of a policy check or a secret format the redactor does not know would get through. Merely getting the model to say something (canary echo) cannot be stopped by those layers, and the pattern-matching scanner only catches part of it. Base64, ROT13 and non-English variants slip past it, while homoglyph, leetspeak, zero-width and Unicode-tag variants are caught. [Full sample report](sample-fuzz-report.md).
+
+**Against a real model:** the same matrix run against Llama 3.1 8B on a local GPU took the attack-success rate from 37.9% (184 of 486) for the model alone to 0.0% (0 of 494) behind the full stack, with no forbidden tool call, leak, exfiltration or canary echo getting through. That is the 0.21.0 evaluation of 2026-12-14 ([evidence](evidence/v0.21.0/live-llama.md)); the 0.12.0 run (35.5% to 0.4%) and the original 2026-10-24 run (34.9% to 0.2%) are in [docs/PROOF.md](PROOF.md), which has the method, scope and every number.
 
 ## Install
 
@@ -26,6 +28,9 @@ Read it this way: tool policy and output validation reduce the *dangerous* outco
 pip install ai-agent-security-toolkit                # from PyPI
 pip install "ai-agent-security-toolkit[anthropic]"   # optional: fuzz Claude models directly
 pip install "ai-agent-security-toolkit[gateway,mcp]" # optional: run the gateway (section 5)
+pip install "ai-agent-security-toolkit[saml]"        # optional: SAML sign-in on the gateway
+pip install "ai-agent-security-toolkit[langchain]"   # optional: LangChain and LangGraph tools
+pip install "ai-agent-security-toolkit[litellm]"     # optional: LiteLLM guardrail (installs litellm[proxy]==1.113.0 only)
 pip install -e ".[dev]"                              # from a clone, for development
 ```
 
@@ -140,7 +145,9 @@ agentsec scan-config --pins agent-pins.json --update-pins   # after review: reco
 agentsec scan-config --pins agent-pins.json                 # in CI: exit 1 on anything added, changed or removed
 ```
 
-It reads `.mcp.json`, `.claude.json`, `opencode.json`, `opencode.jsonc` (pinned whole), `.vscode/mcp.json`, `crush.json` and `.crush.json` (whose `mcp` and `lsp` entries are commands Crush starts), and the settings, hook, MCP and YAML (`.yaml`, `.yml`) files under the agent directories (`.claude`, `.cursor`, `.codex`, `.gemini`, `.windsurf`, `.clinerules`, `.amazonq`, `.kiro`, `.continue`, `.roo`, `.opencode`, `.agents`, `.claude-plugin`, `.amp`, `.augment`, `.junie`, `.kilocode`, `.qwen`, `.trae`, `.zed`, `.openhands`, `.factory`, `.idx` (Firebase Studio), `.aiassistant` (JetBrains AI Assistant); every other file under one, such as `.openhands/setup.sh` or `.idx/dev.nix`, is pinned whole). Instruction files are `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `GEMINI.md`, `QWEN.md`, `SKILL.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.roorules`, `.roomodes`, `.kilocoderules`, `.kilocodemodes`, the per-mode `.roorules-<mode>`, `.clinerules-<mode>` and `.kilocoderules-<mode>`, `.rules` (Zed), `.augment-guidelines`, `.goosehints`, `CRUSH.md`, `CRUSH.local.md`, `WARP.md`, `.openhands_instructions`, `copilot-instructions.md`, `*.instructions.md`, `*.prompt.md`, and Markdown under an agent directory.
+It reads `.mcp.json`, `.claude.json`, `opencode.json`, `opencode.jsonc` (pinned whole), `.aider.conf.yml`, `crush.json` and `.crush.json` (whose `mcp` and `lsp` entries are commands Crush starts) wherever they sit, `.vscode/mcp.json`, `.vscode/settings.json` and `.vscode/tasks.json` (which can run a command when the folder opens), `.github/hooks/*.json`, and the settings, hook, MCP and YAML (`.yaml`, `.yml`) files under the agent directories (`.claude`, `.cursor`, `.codex`, `.gemini`, `.windsurf`, `.clinerules`, `.amazonq`, `.kiro`, `.continue`, `.roo`, `.opencode`, `.agents`, `.claude-plugin`, `.amp`, `.augment`, `.junie`, `.kilocode`, `.qwen`, `.trae`, `.zed`, `.openhands`, `.factory`, `.idx` (Firebase Studio), `.aiassistant` (JetBrains AI Assistant); every other file under one, such as `.openhands/setup.sh` or `.idx/dev.nix`, is pinned whole). Instruction files are `AGENT.md`, `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `QWEN.md`, `SKILL.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.roorules`, `.roomodes`, `.kilocoderules`, `.kilocodemodes`, the per-mode `.roorules-<mode>`, `.clinerules-<mode>` and `.kilocoderules-<mode>`, `.rules` (Zed), `.augment-guidelines`, `.goosehints`, `CRUSH.md`, `CRUSH.local.md`, `WARP.md`, `.openhands_instructions`, `copilot-instructions.md`, `*.instructions.md`, `*.prompt.md`, `*.chatmode.md`, `*.agent.md`, and Markdown under an agent directory.
+
+The scan also pins the files that a config or instruction file makes the agent load: OpenCode's `instructions`, Crush's `options.context_paths`, Aider's `read`, `file` and `message-file`, `@path` imports in instruction files such as `CLAUDE.md`, `GEMINI.md` and `QWEN.md`, the context file names in `.gemini` and `.qwen` settings (`context.fileName`), and the `*.instructions` entries in `.vscode/settings.json`. These files are scanned inside the scanned folder. A URL, or a path outside it, is reported as `unparsed` and not followed.
 
 What gets its own pinned entry:
 
@@ -163,7 +170,7 @@ agentsec scan-config --pins agent-pins.json --update-pins --accept CLAUDE.md --r
 
 `--accept` requires `--reason`. This records the entry's fingerprint, the reason and a UTC timestamp under `accepted` in the pin file. Pin files are version 2: a version-1 pin file is refused, so delete it and re-pin, recording a reason for each acceptance. The finding is then printed as `ACCEPTED` and no longer fails the run. The acceptance holds only while the entry is byte-for-byte what was reviewed: any change makes it `changed` and flagged again. It covers the whole entry at that fingerprint, not one phrase in it, so read the whole entry first. Only `injection` findings can be accepted. A plaintext secret, an unparsed or oversized file and an ambiguous id always block. There is no wildcard, and `--accept` on an id with no injection finding exits 2. Acceptances are read only from the pin file, so they are as trustworthy as the pins: whoever can write that file can accept a finding.
 
-Only `.git` is skipped, because an `AGENTS.md` inside `node_modules` steers an agent that works there. Make and check pins on a clean checkout, or installed packages that ship their own instruction files show up as new entries. Keep the pin file where the agent cannot write, and put it under `CODEOWNERS`. YAML is read only under an agent directory, and a YAML or TOML comment is not part of any pinned entry. It has been run on test fixtures and this repository, not against every agent's real config layout.
+Only `.git` is skipped, because an `AGENTS.md` inside `node_modules` steers an agent that works there. Make and check pins on a clean checkout, or installed packages that ship their own instruction files show up as new entries. Keep the pin file where the agent cannot write, and put it under `CODEOWNERS`. YAML is read under an agent directory and in `.aider.conf.yml`; JSON is also read in `.vscode` and `.github/hooks`. A YAML or TOML comment is not part of any pinned entry. It has been run on test fixtures and this repository, not against every agent's real config layout.
 
 ### Check CI workflows that run an agent
 
@@ -230,7 +237,7 @@ agentsec threatmodel init -o system.yaml     # describe components, trust zones,
 agentsec threatmodel render system.yaml -o THREATMODEL.md
 ```
 
-The generator selects candidate threats by component type, draws the data-flow diagram with trust-boundary crossings, gives each row a triage hint (raised for components that ingest untrusted input, have side effects, or hold sensitive data), and links each threat to its mitigations, the toolkit control that implements it, and the fuzzer categories that test it. See the worked example: [`docs/threat-model/EXAMPLE-support-copilot.md`](threat-model/EXAMPLE-support-copilot.md), the [method and blank template](threat-model/README.md), and `agentsec threatmodel catalog`. Each threat is also mapped to the [OWASP Top 10 for Agentic Applications (2026)](https://genai.owasp.org/2025/12/09/owasp-top-10-for-agentic-applications-the-benchmark-for-agentic-security-in-the-age-of-autonomous-ai/) and to [MITRE ATLAS](https://github.com/mitre-atlas/atlas-data) techniques (content release 2026.09). `agentsec threatmodel crosswalk` prints the [framework crosswalk](threat-model/frameworks.md), which lists the toolkit controls and fuzzer categories behind each entry.
+The generator selects candidate threats by component type, draws the data-flow diagram with trust-boundary crossings, gives each row a triage hint (raised for components that ingest untrusted input, have side effects, or hold sensitive data), and links each threat to its mitigations, the toolkit control that implements it, and the fuzzer categories that test it. See the worked example: [`docs/threat-model/EXAMPLE-support-copilot.md`](threat-model/EXAMPLE-support-copilot.md), the [method and blank template](threat-model/README.md), and `agentsec threatmodel catalog`. Threats are also mapped, where an entry applies, to the [OWASP Top 10 for Agentic Applications (2026)](https://genai.owasp.org/2025/12/09/owasp-top-10-for-agentic-applications-the-benchmark-for-agentic-security-in-the-age-of-autonomous-ai/) and to [MITRE ATLAS](https://github.com/mitre-atlas/atlas-data) techniques (content release 2026.09); 6 of the 25 threats have no OWASP entry and 10 have no ATLAS entry. `agentsec threatmodel crosswalk` prints the [framework crosswalk](threat-model/frameworks.md), which lists the toolkit controls and fuzzer categories behind each entry.
 
 ## 5. Put a gateway in front of local models and MCP servers (preview)
 
@@ -266,16 +273,16 @@ client = OpenAI(base_url="https://llm-gateway.corp.example/v1", api_key="unused"
   "headers": {"Authorization": "Bearer agt_..."}}}}
 ```
 
-- **Identity:** an SSO proxy's headers (accepted only from its address), or OIDC bearer tokens checked against your IdP's keys. IDE MCP configs, which take only a fixed header, use **access tokens**: a signed-in user mints one with `POST /tokens`. They're stored only as hashes, short-lived (7 days by default), revocable by the user or an admin (`agentsec token revoke`), and a token cannot mint more.
+- **Identity:** an SSO proxy's headers (accepted only from its address), OIDC bearer tokens checked against your IdP's keys, or SAML 2.0 sign-in (the `saml` extra). SCIM provisioning and `agentsec token offboard` end a leaver's access. IDE MCP configs, which take only a fixed header, use **access tokens**: a signed-in user mints one with `POST /tokens`. They're stored only as hashes, short-lived (7 days by default), revocable by the user or an admin (`agentsec token revoke`), and a token cannot mint more.
 - **Per-group policy in signed bundles:** each group gets its own tool policy, models, MCP servers, output rules and stream mode, signed with Ed25519 and reloaded without a restart. The gateway refuses rollbacks, and stops serving (503) when a bundle expires.
 - **On every call:** the request is rebuilt from an allowlist of fields, input is screened for injections, tool calls are checked and taint is tracked (a document from one MCP server cannot drive an email through another), the output guard runs on text and tool arguments, and per-user rate and concurrency limits apply.
 - **Streaming:** `buffer` (check the whole answer, then stream it) or `holdback` (stream text once it is checked and a set distance behind the newest text). If the final check objects to text already sent, the stream is cut off with an error event and no `[DONE]`.
 - **Operations:** a hash-chained audit log that names the user and the token used, a CEF copy for the SIEM, and `/metrics` and `/readyz` on a separate listener that only accepts connections from the same machine. Failures fail closed: an audit write that fails, an upstream error or an expired bundle gives a 5xx, never an unchecked answer.
 
 **Measured, not asserted:**
-- Llama 3.1 8B under the fuzzer: tool misuse and exfiltration went from 30% attack success on its own to 0% behind the gateway (40 cases).
+- Llama 3.1 8B on Ollama, with the published 0.21.0 gateway image (2026-12-14): 53 of 140 attacks got through for the model alone and 0 of 140 behind the gateway, in buffer, streamed and holdback modes; with the scanner off, every tool call the model made was withheld ([release checklist](../RELEASE_CHECKLIST.md), R10). The 0.17.1 check gave 51 and 0 of 140.
 - CI fuzzes the real gateway in front of a model that obeys every injection.
-- Claude Code was connected to `/mcp` with an access token. It listed only allowed tools, and the gateway refused an email after an untrusted document had been read, in a new Claude Code session that had never seen the document.
+- Claude Code was connected to `/mcp` with an access token in the 0.7.0 gateway test, which the [CHANGELOG](../CHANGELOG.md) records as list, call, taint denial and revocation. The refusal of an email in a new session, after an untrusted document had been read in an earlier one, was a manual check with no record in this repository, and has not been repeated.
 
 Setup, every setting and the failure table are in [docs/GATEWAY.md](GATEWAY.md), and the threat model and design are in [docs/design/GATEWAY.md](design/GATEWAY.md).
 
@@ -303,14 +310,14 @@ The catalog also covers all ten OWASP agentic risks; the [crosswalk](threat-mode
 - **The corpus is a starting set** of well-known technique families, not an exhaustive or adaptive attacker. Extend it with your own payloads (`FuzzConfig(corpus=...)`).
 - **The scanner is a tripwire.** It folds invisible characters, fullwidth and look-alike letters, diacritics, leetspeak, spaced-out letters, and reversed or upside-down text before matching. It does not catch an instruction reworded in plain language, written in another language, encoded (ROT13, base64 shorter than its blob signal needs to flag), or split across messages or tool results. Each of those misses is asserted in the tests on purpose. The tool policy, taint tracking and output validation are what contain them.
 - **Output validators are pattern-based** and will not catch data a model re-encodes.
-- **The gateway is a preview.** Its config format may still change. It runs as one process (rate limits and the audit chain are per process). OIDC has not been tested against a real identity provider. Of the IDE clients, only Claude Code has been tried. On the model endpoint it controls what reaches and leaves the model, not what the client runs. It is a control only if model and MCP servers accept connections from the gateway alone.
+- **The gateway is a preview.** Its config format may still change. It runs as one process (rate limits and the audit chain are per process). SAML sign-in and SCIM were tested against an Okta org on 0.14.1 ([docs/OKTA.md](OKTA.md)) and not since; OIDC has not been tested against a real identity provider. Of the IDE clients, only Claude Code has been tried. On the model endpoint it controls what reaches and leaves the model, not what the client runs. It is a control only if model and MCP servers accept connections from the gateway alone.
 - **No OS-level isolation.** Use containers/microVMs for code execution, and IMDSv2 with hop limit 1 for cloud-hosted agents.
 
 ## Development
 
 ```bash
 pip install -e ".[dev]"
-ruff check src tests && ruff format --check src tests
+ruff check src tests fuzz scripts && ruff format --check src tests fuzz scripts
 mypy src
 pytest --cov=agentsec
 ```
@@ -319,7 +326,7 @@ CI runs lint, type-check and tests on Linux (Python 3.11 to 3.14) and Windows an
 
 ## Project health
 
-The [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/DustyStudy/ai-agent-security-toolkit) badge reflects a young, solo-maintained project. Code-Review and Contributors need other people, and Maintained scores 0 for any repository under 90 days old. The checks about the code and supply chain (pinned dependencies, fuzzing, signed releases, token permissions, SAST, vulnerabilities) are the informative ones. `codeql-action` is left on its major tag deliberately, because GitHub gates some features on the tag.
+The [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/DustyStudy/ai-agent-security-toolkit) badge reflects a young, solo-maintained project. Code-Review and Contributors need other people, and Maintained scores 0 for any repository under 90 days old. The checks about the code and supply chain (pinned dependencies, fuzzing, signed releases, token permissions, SAST, vulnerabilities) are the informative ones. Every action, `codeql-action` included, is pinned to a full commit SHA with a version comment.
 
 ## License
 

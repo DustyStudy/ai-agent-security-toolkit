@@ -137,7 +137,7 @@ runner = SafeCommandRunner(
     cwd_roots=["/srv/repo"],
     inherit_env=["PATH"],
 )
-runner.run("pip-install")                 # pip install --require-hashes -r requirements/requirements-runtime.txt
+runner.run("pip-install")                 # pip install --require-hashes -r /srv/repo/requirements/requirements-runtime.txt
 runner.run("uv-install")                  # uv sync --locked
 runner.run("pip-install", ["install", "left-pad"])   # CommandDenied
 ```
@@ -149,7 +149,7 @@ runner.run("pip-install", ["install", "left-pad"])   # CommandDenied
 | `npm` | `npm ci --ignore-scripts` |
 | `pnpm` | `pnpm install --frozen-lockfile --ignore-scripts` |
 
-It is built on `ExecRule(exact_args=[[...]])`, which requires the whole argument list to equal one of the listed ones; use it directly for any command with a single safe spelling. This pins what is installed to the lock file; it does not vouch for the lock file, so review changes to it. `pip` and `uv` still run build scripts of source distributions the lock file names. The preset leaves out `pip install --only-binary :all:` and `uv sync --no-build` because both fail on a lock file that names a package published only as a source distribution, and `uv sync --no-build` still builds the project itself; add them in your own `exact_args` rule if every dependency has a wheel. On Windows `npm` is a batch file (`npm.cmd`), which the runner refuses, and so is the `pnpm.cmd` shim npm creates; pnpm 12 also ships a native `pnpm.exe`, which the runner starts when that is what `pnpm` resolves to on `PATH`.
+`<requirements>` is made absolute against `cwd` (default: the process's working directory) and the commands run in `cwd`, so an `exact_args` rule of your own must list the absolute path. It is built on `ExecRule(exact_args=[[...]])`, which requires the whole argument list to equal one of the listed ones; use it directly for any command with a single safe spelling. This pins what is installed to the lock file; it does not vouch for the lock file, so review changes to it. `pip` and `uv` still run build scripts of source distributions the lock file names. The preset leaves out `pip install --only-binary :all:` and `uv sync --no-build` because both fail on a lock file that names a package published only as a source distribution, and `uv sync --no-build` still builds the project itself; add them in your own `exact_args` rule if every dependency has a wheel. On Windows `npm` is a batch file (`npm.cmd`), which the runner refuses, and so is the `pnpm.cmd` shim npm creates; pnpm 12 also ships a native `pnpm.exe`, which the runner starts when that is what `pnpm` resolves to on `PATH`.
 
 What was checked: every flag was read in the tool's own documentation (pip.pypa.io, docs.astral.sh, docs.npmjs.com, pnpm.io) and, for the three tools installed on the development machine, in its `--help`: pip 26.2.1, uv 0.12.19 and npm 11.19.1. `uv sync --locked` was also dry-run (`--dry-run`) against a current, a stale and a missing `uv.lock`, and refused the last two; `--frozen` accepts a stale one, which is why the preset does not use it.
 

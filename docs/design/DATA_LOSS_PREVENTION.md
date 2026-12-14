@@ -96,7 +96,7 @@ Rules:
 1. **Strictest wins.** Within one unit, any `block` finding blocks the unit; otherwise any `redact` finding redacts. Monitor findings in a unit that is also redacted are still recorded.
 2. **Redact in tool arguments means block.** Rewriting an argument changes the action (an email goes to `[REDACTED:email]`, a payment goes to the wrong account). This keeps the current gateway behaviour ("withheld rather than rewritten"). A `redact` setting under `tool_args` is accepted and treated as `block`, and the config loader logs that once.
 3. **Group `mode: monitor` overrides.** A gateway group in monitor mode never changes traffic: every finding is recorded with `enforced: false` and the action enforce would have taken, as every other gateway check does today.
-4. **Fail closed.** If a redacted unit still has a finding when rescanned (an overlap the redactor could not remove), it is blocked, as `OutputGuard` already does. If text is over the scan limit and any category is `redact` or `block` on that surface, the unit is blocked; if all are `monitor`, it is delivered and `dlp_scan_limit` is audited. A detector exception blocks the unit.
+4. **Fail closed.** If a redacted unit still has a finding when rescanned (an overlap the redactor could not remove), it is blocked, as `OutputGuard` already does. If text is over the scan limit and any category is `redact` or `block` on that surface, the unit is blocked; if all are `monitor`, it is delivered and audited as a `dlp_match` with kind `scan_limit`. A detector exception blocks the unit.
 5. **No `off` mode.** `monitor` is the floor. A category nobody can see is how leaks go unnoticed for months; the allowlist is how legitimate traffic is let through.
 
 ## Configuration
@@ -166,7 +166,7 @@ dlp:
 
 ## Audit records
 
-The audit log must show what was found, where and what was done, without becoming a second copy of the data. One `dlp_match` event per finding (capped at 50 per unit, then one `dlp_match_overflow` with the count), bound to the request logger so it carries `actor`, `session_id`, `policy_rev` and `token_id`:
+The audit log must show what was found, where and what was done, without becoming a second copy of the data. One `dlp_match` event per finding (capped at 50 per unit; the rest are dropped without an overflow record), bound to the request logger so it carries `actor`, `session_id`, `policy_rev` and `token_id`:
 
 | Field | Example | Note |
 |---|---|---|
@@ -187,7 +187,7 @@ What is never recorded: the value, any prefix or suffix of it (`Finding.preview(
 
 **Email in the audit log.** The audit logger's always-on redaction does not gain the `email` rule, because the OIDC user (`actor`) is often an email address and redacting it would break attribution. Instead, email addresses in logged content (data values, not `actor`, `session_id` or `event`) are replaced. With `fingerprint_key` set they become `[EMAIL:hmac-sha256:<16 hex>]`, the same value as that address's DLP fingerprint, so repeats correlate. Without a key they become `[REDACTED:email]`, never an unkeyed hash, which anyone who guesses an address could confirm. Approved by Dusty on 2026-11-23.
 
-**SIEM and metrics.** CEF severity: `dlp_match` 7 when `action` is `block`, 5 for `redact`, 3 for `monitor` and `allowed`. Metrics: `agentsec_dlp_matches_total{category,surface,action}` (no `kind` label, to keep cardinality bounded with custom detectors). The dashboard gets one row per category with block/redact/monitor counts.
+**SIEM and metrics.** CEF severity: `dlp_match` 7 when `action` is `block`, 5 for `redact`, 3 for `monitor` and `allowed`. Metrics: `agentsec_gateway_dlp_matches_total{category,surface,action}` (no `kind` label, to keep cardinality bounded with custom detectors). The dashboard gets one row per category with block/redact/monitor counts.
 
 ## Performance limits
 
@@ -197,7 +197,7 @@ Measured on the cloud dev container (Python 3.13) with the current rule set: `fi
 - **Per-string cap** stays at `DEFAULT_MAX_SCAN_CHARS` (200,000).
 - **Per-unit cap**: 1,000,000 characters in total across all strings in one tool call, result or upstream request, and at most 10,000 strings. Tool-call arguments nested more than 64 levels deep are not walked. Past any of these caps the unit is handled as over the scan limit (blocked if any category is `redact`/`block` on that surface).
 - **Streaming**: DLP runs inside `OutputGuard`, so holdback streaming works unchanged. The longest match a detector can produce must fit in the holdback window, or a value could be partly released before it is complete. Config load rejects `holdback_chars` below 256 when `email` is `redact` or `block` on `output` (an address can be 254 characters); the other built-in PII kinds fit in the 32-character minimum.
-- **Budget, enforced in CI**: added p95 latency at most 2 ms for a 10 KB answer and at most 15 ms for a 100 KB tool result, measured by new rows in `scripts/bench_overhead.py` and recorded in the release evidence report. A regression past the budget fails the benchmark job.
+- **Budget (planned, not implemented)**: added p95 latency at most 2 ms for a 10 KB answer and at most 15 ms for a 100 KB tool result, to be measured by new rows in `scripts/bench_overhead.py`. As of 0.21.0 the script has no DLP rows and no workflow runs it, so nothing enforces this budget.
 
 ## Limits
 
@@ -220,8 +220,8 @@ All hermetic. Every secret-looking test value is built at test time (concatenati
 - **No value in audit**: run every test above with a file sink, then search the raw log bytes for each sensitive value, its first and last four characters, and its base64 and hex forms. Any hit fails.
 - **Fingerprint**: stable for one key, different across keys, absent without a key, and the key itself never logged.
 - **Backward compatibility**: the existing `tests/test_redact_and_validators.py`, `tests/test_audit*.py` and gateway suites pass unchanged with no `dlp` section, except the tests that assert the two closed gaps, which are updated deliberately.
-- **Fuzzing**: add a DLP category to the fuzzer payloads (secret and PII exfiltration through tool arguments and answers) so `agentsec fuzz` reports leaks against `GuardedAgent`.
-- **Performance**: the benchmark rows and budget above.
+- **Fuzzing** (planned, not implemented; the fuzzer has 11 payload categories, none for DLP): add a DLP category to the fuzzer payloads (secret and PII exfiltration through tool arguments and answers) so `agentsec fuzz` reports leaks against `GuardedAgent`.
+- **Performance** (planned, not implemented): the benchmark rows and budget above.
 
 ## Phasing
 

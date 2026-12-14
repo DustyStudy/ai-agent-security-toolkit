@@ -13,8 +13,10 @@ answer.
 from __future__ import annotations
 
 import ast
+import io
 import json
 import re
+import tokenize
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -528,8 +530,9 @@ def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
         else:
             node = ast.parse(src, mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        # It opens as a call list (_PY_HEAD): a parser that reads that list alone runs it.
-        return [("?tool_markup", _UNPARSED)] if listed else None
+        # It opens as a call list (_PY_HEAD): a parser that reads that list alone runs it,
+        # unless the list is an operand ([f()](url), a markdown link): no reading runs that.
+        return [("?tool_markup", _UNPARSED)] if listed and not _continued(src) else None
     if node is None or (listed and not isinstance(node, ast.List)):
         return None
     calls = node.elts if isinstance(node, ast.List) else [node]
@@ -551,6 +554,24 @@ def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
         if len(out) > MAX_OPENERS:
             break  # refused by the caller
     return out or None
+
+
+def _continued(src: str) -> bool:
+    """Whether the list that opens ``src`` goes on as an operand (a call, subscript or
+    attribute after its closing bracket), read by Python's tokenizer up to that point."""
+    depth, closed = 0, False
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if closed:
+                return tok.type == tokenize.OP and tok.string in ("(", "[", ".")
+            if tok.type == tokenize.OP and tok.string in ("(", "[", "{"):
+                depth += 1
+            elif tok.type == tokenize.OP and tok.string in (")", "]", "}"):
+                depth -= 1
+                closed = depth == 0
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return False
 
 
 def _keyword_first(src: str, calls: list[ast.expr]) -> bool:

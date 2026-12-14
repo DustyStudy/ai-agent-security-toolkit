@@ -53,3 +53,25 @@ def test_head_is_linear_on_adversarial_input():
     for text in ("[a(" + " " * 200_000, "[a(" + "b" * 200_000, "[a(" + "#x\n" * 70_000):
         with cpu_budget(1):
             text_calls([text])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[print()](https://docs.python.org/3/)",
+        "[print()](https://docs.python.org/3/) for more.",
+        '[send_email(to="x")](https://example.com/a b) is the link',
+        "[f(a=1)] (https://example.com/x)",
+        "[f(a=1)].x isn't it",
+        "[f(a=1)][the docs] say",
+        PS + "[print()](https://docs.python.org/3/)" + PE,
+    ],
+)
+def test_call_list_as_an_operand_python_cannot_parse_stays_text(text):
+    # r32 review: vLLM parses the whole text and runs nothing; the list is no call list.
+    assert text_calls([text]) == []
+
+
+@pytest.mark.parametrize("tail", [" see [docs](https://x.example) now", "\n(https://x.example)"])
+def test_call_list_then_a_link_later_is_still_refused(tail):
+    assert text_calls([CALL + tail]) == [("?tool_markup", _UNPARSED)]

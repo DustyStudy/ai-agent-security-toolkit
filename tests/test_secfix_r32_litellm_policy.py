@@ -164,3 +164,9 @@ def test_unsplit_benign_fields_pass(chat):
         data,
         WHO,
     )
+
+
+def test_markdown_link_named_like_a_call_is_delivered(chat):
+    # r32 review: "[print()](url)" is a link, not a pythonic call list.
+    ck, data = chat
+    ck.check_answer(_answer(content="[print()](https://docs.python.org/3/)"), data, WHO)

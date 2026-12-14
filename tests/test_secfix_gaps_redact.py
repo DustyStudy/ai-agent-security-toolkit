@@ -319,3 +319,82 @@ def test_segment_no_false_positive(text):
 def test_segment_adversarial_stays_linear(unit):
     with cpu_budget(10, "gaps segment redact"):
         redact.redact_text(_fill(unit))
+
+
+# Review 2: command prefixes before mysqladmin, the classic -p password form, a quoted dash
+# value with blanks, and mysql only in command position.
+HU = "hun" + "ter"
+MA = "mysqladmin " + PW + " " + HU
+
+
+@pytest.mark.parametrize(
+    "text, secret",
+    [
+        ("sudo -- " + MA, HU),
+        ("sudo -u root -- " + MA, HU),
+        ("sudo --user=root " + MA, HU),
+        ("env -i " + MA, HU),
+        ("MYSQL_PWD=x " + MA, HU),
+        ("nice -n 5 " + MA, HU),
+        ("time " + MA, HU),
+        ("exec " + MA, HU),
+        ("command " + MA, HU),
+        ("xargs " + MA, HU),
+        ("nohup " + MA, HU),
+        ("timeout 5 " + MA, HU),
+        ("ssh db " + MA, HU),
+        ("ssh -p 2222 admin@db " + MA, HU),
+        ("kubectl exec db -- " + MA, HU),
+        ("docker exec -it db " + MA, HU),
+        # 2: mysqladmin's bare -p takes no value.
+        ("mysqladmin -u root -p " + PW + " " + HU, HU),
+        ("sudo mysqladmin -uroot -p " + PW + " " + HU, HU),
+        ("mysqladmin -u root -p " + PW + " " + S, TAIL),
+        # 3: a quoted dash value with a blank inside.
+        ("tool --" + PW + ' "-abc def"', "def"),
+        ("tool --" + PW + " '-sBN x y'", "x y"),
+        # 4: mysql as an argument, not the command.
+        ("deploy --db mysql --api-key -sBN", "-sBN"),
+        ("tool mysql --" + PW + " -abc", "-abc"),
+    ],
+)
+def test_review2_redacted(text, secret):
+    out, findings = redact.redact_text(text)
+    assert findings and secret not in out, out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Run mysqladmin " + PW + " first",
+        "Run sudo mysqladmin " + PW + " first",
+        "time to run mysqladmin " + PW + " first",
+        "sudo mysqladmin " + PW + " <new>",
+        "mysql --" + PW + " -sBN",
+        "sudo mysql --" + PW + " -sBN db",
+        "MYSQL_HOST=db mysql --" + PW + " -sBN",
+        "$ /usr/bin/mysqldump --" + PW + " -sBN",
+        '["mysql", "--' + PW + '", "-sBN"]',
+        "tool --" + PW + " '-v'",
+    ],
+)
+def test_review2_no_false_positive(text):
+    assert redact.redact_text(text)[1] == []
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "sudo " * 40 + "\n",
+        "nice -n 5 " * 40 + "\n",
+        "sudo -u root " * 30 + "\n",
+        "kubectl exec " + "a " * 120 + "\n",
+        "ssh " + "-p 1 " * 40 + "\n",
+        "A=b " * 60 + "\n",
+        "mysqladmin -u root -p " * 30 + "\n",
+        "tool --" + PW + ' "-abc ' + "x " * 100 + "\n",
+    ],
+)
+def test_review2_adversarial_stays_linear(unit):
+    with cpu_budget(10, "gaps review 2 redact"):
+        redact.redact_text(_fill(unit))

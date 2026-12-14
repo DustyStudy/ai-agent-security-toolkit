@@ -360,8 +360,9 @@ _DASH_VALUE = (
     r"(?:(?:-[A-Za-z]{4,24}|-{1,2}[A-Za-z-]{0,24}[A-Z][A-Za-z-]{0,24})[ \t]*(?:[\"'\r\n;|&]|\Z)"
     r"|-(?:[A-Za-z]{8,24}|(?=[A-Za-z]{0,22}[a-z][A-Z])[A-Za-z]{6,24})(?![^\s\"',=]))"
 )
-# The next flag, quoted or not, rather than the value.
-_FLAG_NOT_VALUE = r"\\{0,7}[\"']?(?=" + _NEXT_FLAG + ")(?!" + _DASH_VALUE + ")"
+# The next flag rather than the value: bare, or quoted alone ('-v'; "-abc def" is a value).
+_QUOTED_ALONE = r"(?:\\{0,7}[\"'](?=-{1,2}[A-Za-z][A-Za-z-]{0,23}\\{0,7}[\"'])|(?!\\{0,7}[\"']))"
+_FLAG_NOT_VALUE = _QUOTED_ALONE + "(?=" + _NEXT_FLAG + ")(?!" + _DASH_VALUE + ")"
 _ARGV_SEP = _ARGV_END + r"\s*(?=\\{0,7}[\"'])(?!" + _FLAG_NOT_VALUE + ")"
 # A --flag's quoted value counts only as an array item: "]" or another quoted item follows it.
 # Code that names a flag has a parameter or env var name there: @click.option("--password",
@@ -388,12 +389,27 @@ _MYSQLADMIN_NEW = (
     r"\\{0,7}[\"']?(?!<|[A-Z][A-Z0-9]{0,63}(?:_[A-Z0-9]{1,64}){1,8}(?![^\s\"';|&])"
     r"|[A-Za-z]{1,64}[.!?:,][ \t]*(?:[\"'\r\n]|\Z))"
 )
-# What may come between a command's start and mysqladmin: sudo/doas and their options
-# (sudo -u root), env VAR=x, then a path, bare or quoted ("C:\Program Files\...\mysqladmin.exe").
+# Up to 4 wrappers between a command's start and the command itself: sudo -u root --, env -i,
+# nice -n 5, timeout 5, nohup, time, exec, xargs, a VAR=x assignment, ssh [-p 22] host,
+# kubectl/docker exec ... (up to 8 words). Their arguments are options, numbers or VAR=x, so
+# prose ("time to run mysqladmin") is not one.
+_WRAPPER_ARGS = (
+    r"(?:[ \t]+(?:-[A-Za-z][ \t]+[^\s;&|<>=-][^\s;&|<>]{0,63}|-{1,2}[^\s;&|<>]{0,32}"
+    r"|\d[\w.]{0,15}|\w{1,64}=[^\s\"';&|]{0,256}+)){0,8}"
+)
+_CMD_PREFIX = (
+    r"(?:(?:(?:sudo|doas|env|nice|ionice|time|exec|command|xargs|nohup|timeout|stdbuf|taskset)"
+    + _WRAPPER_ARGS
+    + r"|\w{1,64}=[^\s\"';&|]{0,256}+"
+    r"|ssh(?:[ \t]+-[A-Za-z](?:[ \t]+[^\s;&|<>-][^\s;&|<>]{0,63})?){0,8}[ \t]+[^\s;&|<>-][^\s;&|<>]{0,128}"
+    r"|(?:kubectl|oc|docker|podman)[ \t]+exec(?:[ \t]+[^\s;&|<>]{1,64}){1,8}?"
+    r")[ \t]+){0,4}"
+)
+# A path before a command, quoted ("C:\Program Files\...\") or bare (/usr/bin/).
+_CMD_PATH = r"(?:[\"'][^\"'\n]{0,256}[/\\]|[^\s\"'`;&|()$<>]{0,256}[/\\])?"
+# What may come between a command's start and mysqladmin password: wrappers, then a path.
 _MYSQLADMIN_CMD = (
-    r"(?:(?:sudo|doas)(?:[ \t]+-[^\s-]\S{0,31}(?:[ \t]+[^\s=-]\S{0,31})?){0,4}[ \t]+"
-    r"|env(?:[ \t]+\w{1,64}=[^\s\"']{0,256}+){1,8}[ \t]+)?"
-    r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
+    _CMD_PREFIX + r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
     r"|(?:[^\s\"'`;&|()$<>]{0,256}[/\\])?" + _MYSQLADMIN_BARE + ")"
 )
 _CLI_FLAG = (
@@ -438,6 +454,9 @@ _CLI_FLAG = (
     + _EDGE_START
     + r"mysql(?:dump|admin)?\b[^\n]{0,200}?[\s\"']"
     + _P_VALUE
+    # A bare -p then a blank prompts: "password" after it is mysqladmin's command (or a
+    # database name), so the mysqladmin password NEW branch below reads NEW.
+    + r"(?![ \t]*password(?:[ \t]|\Z))"
     + r"|"
     + _EDGE_START
     + r"(?:docker|podman|buildah|nerdctl|skopeo|oc|az|helm"
@@ -771,18 +790,23 @@ def _not_a_closer(m: re.Match[str]) -> bool:
     return re.fullmatch(r"[\s)\]};,]*", value) is None and not _REFERENCE.fullmatch(value)
 
 
+# A mysql-family client in command position: a prompt, bracket or quote ($ , [", sh -c "), then
+# wrappers and a path. "deploy --db mysql" names mysql as an argument, not the command.
 _MYSQL_CLIENT = re.compile(
-    r"(?i)(?<![\w.-])(?:mysql(?:admin|dump|import|show|check|slap|binlog)?|mariadb[a-z-]{0,16})"
-    r"(?:\.exe)?(?![\w-])"
+    r"[ \t]*(?:[$(\[{`\"'][ \t]*){0,4}"
+    + _CMD_PREFIX
+    + _CMD_PATH
+    + r"(?i:mysql(?:admin|dump|import|show|check|slap|binlog)?|mariadb[a-z-]{0,16})"
+    r"(?i:\.exe)?(?![\w-])"
 )
 
 
 def _not_mysql_client(m: re.Match[str]) -> bool:
-    """No mysql-family client earlier in this command: back to the last newline, ";", "|" or
-    "&" (so && and || too), at most 512 characters."""
+    """This command is not a mysql-family client: the command starts after the last newline,
+    ";", "|" or "&" (so && and || too), at most 512 characters back."""
     floor = max(0, m.start() - 512)
     start = max(m.string.rfind(sep, floor, m.start()) + 1 for sep in "\n;|&")
-    return _MYSQL_CLIENT.search(m.string, max(start, floor), m.start()) is None
+    return _MYSQL_CLIENT.match(m.string, max(start, floor), m.start()) is None
 
 
 def _not_a_reference(m: re.Match[str]) -> bool:
@@ -1270,7 +1294,9 @@ _RULES: tuple[_Rule, ...] = (
             r"(?<![\w-])--(?!(?i:no|ask|prompt|skip|without|read)[-_])"
             r"(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
             r"|(?:secret|access)[-_]key|api[-_]?key))"
-            r"(?:[ \t]+|" + _ARGV_END + r"\s*|\\{0,7}[\"'][ \t]+)\\{0,7}[\"']?"
+            r"(?:[ \t]+|" + _ARGV_END + r"\s*|\\{0,7}[\"'][ \t]+)"
+            # Quoted, the word must close the quote: "-abc def" is the value rules' whole span.
+            r"(?:\\{0,7}[\"'](?=-[A-Za-z][A-Za-z-]{0,22}[A-Za-z]\\{0,7}[\"'])|(?!\\{0,7}[\"']))"
             r"(-[A-Za-z][A-Za-z-]{0,22}[A-Za-z])"
             r"(?![^\s\"',;|&)\]])"
         ),

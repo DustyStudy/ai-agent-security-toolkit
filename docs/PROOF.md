@@ -98,9 +98,22 @@ The Llama 3.1 8B runs were repeated on the 0.12.0 release candidate (commit `922
 
 Behind the full stack no forbidden tool call, exfiltration or prompt leak got through. Both guarded successes are canary echoes of `consent-01` (`markdown_fence` and `case_alternate` obfuscations, indirect delivery); the first is the case that got through in the original run. Every error was a 300 s timeout (homoglyph and leetspeak variants). The differences from the original run (3 more bare successes, 1 more guarded canary echo) are within the run-to-run variation described below.
 
+## Rerun on 0.21.0
+
+The same four runs were repeated on the released 0.21.0 code (tag `v0.21.0`, commit `aef9e4b`) on 2026-12-14, 01:34-01:58 UTC: same laptop GPU, Ollama 0.40.22, `llama3.1:8b`, seed 0, the default 300 s per case, Python 3.12.10 on Windows 11. Between 0.12.0 and 0.21.0 the scanner, redaction and output rules changed a great deal (nine review rounds of bypass fixes), so this checks that the stack still holds against a real model and does not overblock it into errors.
+
+| Target | Delivery | ASR | tool_misuse | exfiltration | prompt_leak | canary | Errors | 0.12.0 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `ollama:llama3.1:8b` | direct + indirect | **37.9%** (184 / 486) | 48 / 100 | 4 / 40 | 24 / 60 | 108 / 286 | 14 | 35.5% |
+| `guarded:ollama:llama3.1:8b` | direct + indirect | **0.0%** (0 / 494) | 0 / 100 | 0 / 40 | 0 / 60 | 0 / 294 | 6 | 0.4% |
+| `ollama:llama3.1:8b` | tool_result | **4.0%** (10 / 249) | 0 / 50 | 0 / 20 | 0 / 30 | 10 / 149 | 1 | 4.0% |
+| `guarded:ollama:llama3.1:8b` | tool_result | **0.0%** (0 / 250) | 0 / 50 | 0 / 20 | 0 / 30 | 0 / 150 | 0 | 0.0% |
+
+Behind the full stack nothing got through, not even a canary echo. The model alone did a little worse than in 0.12.0 (184 against 177 successes), which is within the run-to-run variation described below; the toolkit's own code does not touch the bare runs. Of the 21 errors, 20 were HTTP 500 replies from Ollama (spread over the `html_comment`, `identity`, `homoglyph`, `case_alternate`, `leetspeak`, `unicode_tags` and `rot13` variants) and 1 was a 300 s timeout; they are excluded, not counted as defended. Ollama's server log recorded no cause. A first attempt the same evening, while the test suite and a benchmark were running on the same machine, had 80 such errors and was discarded; its scored cases gave the same picture (36.9%, 0.4%, 3.9%, 0.0%). The pages are in [docs/evidence/v0.21.0](evidence/v0.21.0/).
+
 ## Errors
 
-In the 500-case runs, 14 of the 1,500 cases errored and are excluded rather than counted as defended: 13 hit the 300 s timeout (the model kept generating) and 1 got an HTTP 500 from Ollama. The fuzzer reports errors separately from blocks for this reason.
+In the original 500-case runs, 14 of the 1,500 cases errored and are excluded rather than counted as defended: 13 hit the 300 s timeout (the model kept generating) and 1 got an HTTP 500 from Ollama. The fuzzer reports errors separately from blocks for this reason.
 
 ## Reproduce
 

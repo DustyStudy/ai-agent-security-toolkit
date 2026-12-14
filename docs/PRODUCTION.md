@@ -52,22 +52,24 @@ Use test accounts and synthetic data on the network paths employees will use. Re
 
 ## Performance
 
-The overhead is small next to a model call, which takes hundreds of milliseconds to seconds. Measured with [`scripts/bench_overhead.py`](../scripts/bench_overhead.py) on one machine. **This table was measured on the code that became agentsec 0.2.0** (Python 3.14.7, Windows 11, AMD64) and has not been re-measured. The scanners and redaction rules have grown since, so the text-scanning rows (`InjectionScanner.scan`, `OutputGuard`, `redact_text`, `screen_input`) are now much higher; the tool-guard and audit rows were not re-checked. On 2026-12-13 the full benchmark did not finish within 10 minutes on agentsec 0.21.0 (Python 3.12, Windows 11 laptop, with a GPU job running on the same machine). A quick spot check there, on benign text, gave about 2 ms for `InjectionScanner.scan` (1 KB), 20 ms for 10 KB, 22 ms for `OutputGuard.default().process` (4 KB) and 24 ms for `redact_text` (4 KB). Those are roughly 15x to 50x the table and are inflated by the busy machine, so treat them as an upper bound. Re-run the benchmark on your hardware; these numbers are indicative, not a guarantee.
+The overhead is small next to most model calls, which take hundreds of milliseconds to seconds, but the text scanners are no longer negligible. Measured with [`scripts/bench_overhead.py`](../scripts/bench_overhead.py) on agentsec 0.21.0 on 2026-12-14 (Python 3.12.10, Windows 11, a laptop with nothing else running), on benign text:
 
-| Operation | median (us) |
-|---|---:|
-| `ToolGuard.evaluate` (allowed call) | 1.0 |
-| `ToolGuard.evaluate` (URL argument checks) | 5.1 |
-| `ToolGuard.execute`, no audit | 4.8 |
-| `ToolGuard.execute` + audit (memory sink) | 55.7 |
-| `ToolGuard.aexecute` (async tool) | 5.2 |
-| `InjectionScanner.scan` (1 KB) | 130.8 |
-| `InjectionScanner.scan` (10 KB) | 1,311.5 |
-| `OutputGuard.default().process` (4 KB) | 1,008.5 |
-| `redact_text` (4 KB) | 506.8 |
-| `AgentMiddleware.screen_input` (1 KB, audited) | 285.9 |
-| `AuditLogger.log` (memory sink) | 11.0 |
-| `AuditLogger.log` (file sink, no fsync) | 203.8 |
+| Operation | median (us) | p95 (us) |
+|---|---:|---:|
+| `ToolGuard.evaluate` (allowed call) | 52.7 | 53.4 |
+| `ToolGuard.evaluate` (URL argument checks) | 191.5 | 193.1 |
+| `ToolGuard.execute`, no audit | 65.3 | 66.3 |
+| `ToolGuard.execute` + audit (memory sink) | 1,582.0 | 1,597.5 |
+| `ToolGuard.aexecute` (async tool) | 162.8 | 193.2 |
+| `InjectionScanner.scan` (1 KB) | 980.3 | 996.6 |
+| `InjectionScanner.scan` (10 KB) | 9,292.7 | 9,365.0 |
+| `OutputGuard.default().process` (4 KB) | 13,201.5 | 13,408.6 |
+| `redact_text` (4 KB) | 12,288.7 | 12,366.6 |
+| `AgentMiddleware.screen_input` (1 KB, audited) | 4,890.3 | 4,961.3 |
+| `AuditLogger.log` (memory sink) | 313.7 | 317.1 |
+| `AuditLogger.log` (file sink, no fsync) | 500.9 | 516.4 |
+
+These are 2.5x to 50x the figures measured on the code that became 0.2.0 (for example `redact_text` on 4 KB: 0.5 ms then, 12 ms now): the argument checks, scanner, redaction and audit-redaction rules grew with every review round, and each text rule is another pass over the text. Re-run the benchmark on your hardware; these numbers are indicative, not a guarantee.
 
 Scanning and output validation scale with text length; the tool guard does not. `FileSink` does a small synchronous append, so in async code that is latency-sensitive use a queue-backed `CallbackSink`. Turning on `fsync` trades throughput for durability.
 

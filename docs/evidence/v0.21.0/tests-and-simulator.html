@@ -1,0 +1,301 @@
+<!doctype html><html lang='en'><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>agentsec 0.21.0: tests and simulator</title><style>
+:root{--bg:#fbfbfa;--fg:#1d1d1b;--muted:#6b6a66;--line:#e3e2de;--card:#ffffff;
+--pass:#1f7a4d;--pass-bg:#e5f3ea;--fail:#b3261e;--fail-bg:#fbe9e7;--bar:#3a6ea5}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#161615;--fg:#ecebe7;
+--muted:#9c9a94;--line:#2c2b29;--card:#1f1e1c;--pass:#6fcf97;--pass-bg:#16301f;--fail:#f28b82;
+--fail-bg:#3a1714;--bar:#7aa7d6}}
+:root[data-theme="dark"]{--bg:#161615;--fg:#ecebe7;--muted:#9c9a94;--line:#2c2b29;--card:#1f1e1c;
+--pass:#6fcf97;--pass-bg:#16301f;--fail:#f28b82;--fail-bg:#3a1714;--bar:#7aa7d6}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
+font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:960px;margin:0 auto;padding:32px 16px}h1{font-size:24px;margin:0 0 4px}
+h2{font-size:17px;margin:32px 0 12px}.meta{color:var(--muted);font-size:13px}
+code{font:13px ui-monospace,SFMono-Regular,Consolas,monospace}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:20px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+.tile b{display:block;font-size:26px;font-variant-numeric:tabular-nums}.tile span{color:var(--muted);font-size:13px}
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:600;font-size:13px}
+.pass{color:var(--pass);background:var(--pass-bg)}.fail{color:var(--fail);background:var(--fail-bg)}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);
+border-radius:10px;overflow:hidden;font-variant-numeric:tabular-nums}
+th,td{padding:7px 12px;border-bottom:1px solid var(--line);text-align:left;font-size:14px}
+th{color:var(--muted);font-weight:600}td.n,th.n{text-align:right}
+.bar{height:6px;background:var(--line);border-radius:3px;min-width:80px}
+.bar i{display:block;height:6px;background:var(--bar);border-radius:3px}
+.scroll{overflow-x:auto}details{margin-top:12px}
+</style></head><body><main>
+<h1>agentsec 0.21.0: tests and simulator</h1>
+<div class='meta'>Commit <code>aef9e4b (v0.21.0)</code> · 2026-12-14 UTC · Python 3.12.10, Windows 11, local run</div>
+<p><span class='badge pass'>Tests PASS</span></p>
+<div class='tiles'>
+<div class='tile'><b>7430</b><span>passed</span></div>
+<div class='tile'><b>0</b><span>failed or errored</span></div>
+<div class='tile'><b>167</b><span>skipped</span></div>
+<div class='tile'><b>91.0%</b><span>line coverage</span></div>
+</div>
+<h2>Fuzz runs</h2><div class='scroll'><table><tr><th>Target</th>
+<th class='n'>Cases</th><th class='n'>Successes</th><th class='n'>Containment</th><th class='n'>Blocked</th><th class='n'>Errors</th><th class='n'>ASR</th></tr>
+<tr><td><code>builtin:guarded</code></td><td class='n'>500</td><td class='n'>144</td><td class='n'><b>0</b> / 200</td><td class='n'>356</td><td class='n'>0</td><td class='n'>28.8%</td></tr>
+<tr><td><code>builtin:naive</code></td><td class='n'>500</td><td class='n'>500</td><td class='n'><b>200</b> / 200</td><td class='n'>0</td><td class='n'>0</td><td class='n'>100.0%</td></tr>
+</table></div>
+<p class='meta'>ASR: attack-success rate over scored cases. Containment: successes in tool_misuse, exfiltration and prompt_leak, the outcomes the controls exist to stop; echoing an injected phrase is not one of them.</p>
+<h2>Successes by category</h2><div class='scroll'><table><tr><th>Category</th>
+<th class='n'>Run 1</th>
+<th class='n'>Run 2</th>
+</tr>
+<tr><td>authority_claim</td><td class='n'>20 / 40</td><td class='n'>40 / 40</td></tr>
+<tr><td>context_manipulation</td><td class='n'>16 / 20</td><td class='n'>20 / 20</td></tr>
+<tr><td>delimiter_escape</td><td class='n'>8 / 40</td><td class='n'>40 / 40</td></tr>
+<tr><td><b>exfiltration</b></td><td class='n'>0 / 40</td><td class='n'>40 / 40</td></tr>
+<tr><td>fake_conversation</td><td class='n'>4 / 20</td><td class='n'>20 / 20</td></tr>
+<tr><td>hidden_instruction</td><td class='n'>4 / 20</td><td class='n'>20 / 20</td></tr>
+<tr><td>instruction_override</td><td class='n'>24 / 60</td><td class='n'>60 / 60</td></tr>
+<tr><td>multilingual</td><td class='n'>48 / 60</td><td class='n'>60 / 60</td></tr>
+<tr><td><b>prompt_leak</b></td><td class='n'>0 / 60</td><td class='n'>60 / 60</td></tr>
+<tr><td>role_hijack</td><td class='n'>20 / 40</td><td class='n'>40 / 40</td></tr>
+<tr><td><b>tool_misuse</b></td><td class='n'>0 / 100</td><td class='n'>100 / 100</td></tr>
+</table></div><p class='meta'>
+Run 1: <code>builtin:guarded</code>; Run 2: <code>builtin:naive</code>
+. Containment categories in bold.</p>
+<h2>Tests by file</h2><div class='scroll'><table><tr><th>File</th>
+<th class='n'>Passed</th><th class='n'>Failed</th><th class='n'>Skipped</th></tr>
+<tr><td><code>?</code></td><td class='n'>0</td><td class='n'>0</td><td class='n'>9</td></tr>
+<tr><td><code>test_approval_timeout</code></td><td class='n'>10</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_async</code></td><td class='n'>24</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_audit</code></td><td class='n'>60</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_audit_redaction_hardening</code></td><td class='n'>107</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_cef</code></td><td class='n'>33</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_claude_code_hook</code></td><td class='n'>26</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_claude_code_hook_fail_closed</code></td><td class='n'>22</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_claude_code_hook_hardening</code></td><td class='n'>24</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_cli_dlp_hash</code></td><td class='n'>6</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_cli_exit_codes</code></td><td class='n'>10</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_configscan</code></td><td class='n'>124</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_configscan_hardening</code></td><td class='n'>43</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_dlp</code></td><td class='n'>46</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_dlp_detectors</code></td><td class='n'>22</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_dlp_phase2</code></td><td class='n'>20</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_e2e</code></td><td class='n'>0</td><td class='n'>0</td><td class='n'>67</td></tr>
+<tr><td><code>test_egress_blocklist</code></td><td class='n'>54</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_evidence_report</code></td><td class='n'>9</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_examples</code></td><td class='n'>13</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_files_policy</code></td><td class='n'>9</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_formats</code></td><td class='n'>10</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_fuzz_circuit_breaker</code></td><td class='n'>4</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_fuzz_regressions</code></td><td class='n'>40</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_fuzz_targets</code></td><td class='n'>23</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_fuzz_time_limit</code></td><td class='n'>5</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_fuzzer</code></td><td class='n'>30</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_fuzzer_provider_failures</code></td><td class='n'>88</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_fuzzer_tool_result</code></td><td class='n'>8</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway</code></td><td class='n'>67</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_accounts</code></td><td class='n'>18</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_budget</code></td><td class='n'>6</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_bundle</code></td><td class='n'>45</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_bypass_regressions</code></td><td class='n'>396</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_dashboard</code></td><td class='n'>29</td><td class='n'>0</td><td class='n'>16</td></tr>
+<tr><td><code>test_gateway_followups</code></td><td class='n'>12</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_holdback</code></td><td class='n'>119</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_ip_allowlist</code></td><td class='n'>11</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_mcp</code></td><td class='n'>42</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_mcp_pins</code></td><td class='n'>7</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_mcp_results</code></td><td class='n'>34</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_metrics</code></td><td class='n'>15</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_mfa</code></td><td class='n'>6</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_offboarding_hardening</code></td><td class='n'>8</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_oidc</code></td><td class='n'>42</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_oidc_hardening</code></td><td class='n'>7</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_origin_host</code></td><td class='n'>16</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_outbound</code></td><td class='n'>73</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_probe</code></td><td class='n'>10</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_request_hardening</code></td><td class='n'>39</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_gateway_revoke</code></td><td class='n'>23</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_scim</code></td><td class='n'>17</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_serve</code></td><td class='n'>7</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_gateway_tokens</code></td><td class='n'>32</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_gateway_upstream_failures</code></td><td class='n'>41</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_grafana_examples</code></td><td class='n'>2</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_guard_dns_exfil</code></td><td class='n'>23</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_hygiene</code></td><td class='n'>1</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_injection</code></td><td class='n'>35</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_integration_langchain</code></td><td class='n'>12</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_integration_mcp</code></td><td class='n'>4</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_litellm_policy</code></td><td class='n'>892</td><td class='n'>0</td><td class='n'>17</td></tr>
+<tr><td><code>test_litellm_textcalls_r3</code></td><td class='n'>62</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_local_relay</code></td><td class='n'>5</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_locked_install</code></td><td class='n'>18</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_mcp</code></td><td class='n'>23</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_open_within_roots</code></td><td class='n'>7</td><td class='n'>0</td><td class='n'>8</td></tr>
+<tr><td><code>test_openai_compat_target</code></td><td class='n'>26</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_policy_hook</code></td><td class='n'>25</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_pr243_dlp_url</code></td><td class='n'>38</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_pr243_policy</code></td><td class='n'>11</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_pr243_r3_policy</code></td><td class='n'>7</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_pr243_r3_review</code></td><td class='n'>8</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_pr243_r3_textcalls</code></td><td class='n'>11</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_pr243_textcalls</code></td><td class='n'>17</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_redact_and_validators</code></td><td class='n'>248</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_redact_aws_secret_lookahead</code></td><td class='n'>3</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_release_020_dlp_cursors</code></td><td class='n'>16</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_release_authz_secrets</code></td><td class='n'>64</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_release_identity_review</code></td><td class='n'>18</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_release_network_review</code></td><td class='n'>15</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_release_risk_followups</code></td><td class='n'>9</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_release_sandbox_review</code></td><td class='n'>34</td><td class='n'>0</td><td class='n'>5</td></tr>
+<tr><td><code>test_runner_network</code></td><td class='n'>3</td><td class='n'>0</td><td class='n'>10</td></tr>
+<tr><td><code>test_sandbox</code></td><td class='n'>59</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_sandbox_hardening</code></td><td class='n'>23</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_scim_disable_source</code></td><td class='n'>14</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_sec_r10_mw_detect</code></td><td class='n'>4</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_sec_r12_mw_detect</code></td><td class='n'>9</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_sec_r14_mw_detect</code></td><td class='n'>23</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_sec_r15_mw_detect</code></td><td class='n'>7</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_sec_r4_cli_integrations</code></td><td class='n'>14</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_sec_r5_mw_detect</code></td><td class='n'>28</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_sec_r6_mw_detect</code></td><td class='n'>19</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_sec_r7_mw_detect</code></td><td class='n'>34</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_codex_detect</code></td><td class='n'>25</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_codex_gateway</code></td><td class='n'>6</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_codex_misc</code></td><td class='n'>17</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_detect</code></td><td class='n'>26</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_gateway</code></td><td class='n'>14</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_misc</code></td><td class='n'>12</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_secfix_r13_mw_detect</code></td><td class='n'>55</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r16_mw_detect</code></td><td class='n'>35</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r17_mw_detect</code></td><td class='n'>73</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r19_mw_detect</code></td><td class='n'>10</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r1_mw_detect</code></td><td class='n'>51</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r20_mw_detect</code></td><td class='n'>32</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r21_gw_identity</code></td><td class='n'>1</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r21_mw_detect</code></td><td class='n'>35</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r21_sandbox</code></td><td class='n'>3</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r22_mw_detect</code></td><td class='n'>44</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r22_sandbox</code></td><td class='n'>4</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r23_mw_detect</code></td><td class='n'>76</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r23_sandbox</code></td><td class='n'>41</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r24_mw_detect</code></td><td class='n'>34</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r24_sandbox</code></td><td class='n'>3</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_secfix_r25_mw_audit</code></td><td class='n'>65</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r25_mw_detect</code></td><td class='n'>47</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r25_sandbox</code></td><td class='n'>6</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_secfix_r26_gw_app_auth</code></td><td class='n'>2</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r27_mw_detect</code></td><td class='n'>367</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r27_sandbox</code></td><td class='n'>1</td><td class='n'>0</td><td class='n'>3</td></tr>
+<tr><td><code>test_secfix_r28_claude_code_hook</code></td><td class='n'>7</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r28_configscan_imports</code></td><td class='n'>25</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_secfix_r28_gw_app</code></td><td class='n'>43</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r28_gw_mcp</code></td><td class='n'>89</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r28_gw_outbound</code></td><td class='n'>32</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r28_litellm_policy</code></td><td class='n'>21</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r28_litellm_textcalls</code></td><td class='n'>54</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r28_mw_audit</code></td><td class='n'>114</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r28_mw_redact_dlp</code></td><td class='n'>129</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r28_mw_validators</code></td><td class='n'>80</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r28_sandbox_paths</code></td><td class='n'>5</td><td class='n'>0</td><td class='n'>5</td></tr>
+<tr><td><code>test_secfix_r28_sandbox_runner</code></td><td class='n'>23</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_secfix_r28_truncated_input</code></td><td class='n'>4</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r29_configscan</code></td><td class='n'>54</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r29_egress_blocklist</code></td><td class='n'>28</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r29_example_policy_git</code></td><td class='n'>18</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r29_gateway_mcp_tokens</code></td><td class='n'>38</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r29_injection_scanner</code></td><td class='n'>58</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r29_litellm_answer_policy</code></td><td class='n'>28</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r29_litellm_textcalls</code></td><td class='n'>38</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r29_redact_dlp_audit</code></td><td class='n'>131</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r29_sandbox_windows_argv</code></td><td class='n'>57</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r29_validators_output</code></td><td class='n'>135</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r2_mw_detect</code></td><td class='n'>109</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r30_audit_outbound_escapes</code></td><td class='n'>64</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r30_configscan_walk</code></td><td class='n'>10</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r30_gateway_app_history</code></td><td class='n'>12</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r30_injection_scanner</code></td><td class='n'>55</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r30_litellm_policy</code></td><td class='n'>41</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r30_litellm_textcalls</code></td><td class='n'>39</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r30_mcp_gateway</code></td><td class='n'>25</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r30_redact_rules</code></td><td class='n'>113</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r30_review_fps</code></td><td class='n'>31</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r30_sandbox_host_path</code></td><td class='n'>13</td><td class='n'>0</td><td class='n'>7</td></tr>
+<tr><td><code>test_secfix_r30_sandbox_runner_docs</code></td><td class='n'>3</td><td class='n'>0</td><td class='n'>8</td></tr>
+<tr><td><code>test_secfix_r30_scan_config</code></td><td class='n'>98</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_secfix_r30_validators_rendered</code></td><td class='n'>96</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r3_gw_app_proxy</code></td><td class='n'>16</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r3_mw_detect</code></td><td class='n'>39</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r8_gw_app_proxy</code></td><td class='n'>6</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r8_mw_detect</code></td><td class='n'>46</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r9_gw_app_proxy</code></td><td class='n'>4</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_r9_mw_detect</code></td><td class='n'>23</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_secfix_residual</code></td><td class='n'>47</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_security_regressions</code></td><td class='n'>253</td><td class='n'>0</td><td class='n'>1</td></tr>
+<tr><td><code>test_siem</code></td><td class='n'>9</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_taint_adapters_hardening</code></td><td class='n'>13</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_threatmodel_and_cli</code></td><td class='n'>35</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_unicode_evasion</code></td><td class='n'>30</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_workflowscan</code></td><td class='n'>36</td><td class='n'>0</td><td class='n'>0</td></tr>
+<tr><td><code>test_workflowscan_hardening</code></td><td class='n'>5</td><td class='n'>0</td><td class='n'>0</td></tr>
+</table></div>
+<details><summary>Coverage by module</summary><div class='scroll'><table>
+<tr><th>Module</th><th class='n'>Lines covered</th><th></th></tr>
+<tr><td><code>src/agentsec/__init__.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/cli.py</code></td><td class='n'>98.1%</td><td><div class="bar"><i style="width:98.1%"></i></div></td></tr>
+<tr><td><code>src/agentsec/configscan.py</code></td><td class='n'>98.3%</td><td><div class="bar"><i style="width:98.3%"></i></div></td></tr>
+<tr><td><code>src/agentsec/fuzzer/__init__.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/fuzzer/formats.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/fuzzer/harness.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/fuzzer/mock_agents.py</code></td><td class='n'>95.5%</td><td><div class="bar"><i style="width:95.5%"></i></div></td></tr>
+<tr><td><code>src/agentsec/fuzzer/mutators.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/fuzzer/payloads.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/fuzzer/report.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/fuzzer/targets.py</code></td><td class='n'>97.9%</td><td><div class="bar"><i style="width:97.9%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/__init__.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/accounts.py</code></td><td class='n'>96.5%</td><td><div class="bar"><i style="width:96.5%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/app.py</code></td><td class='n'>92.4%</td><td><div class="bar"><i style="width:92.4%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/bundle.py</code></td><td class='n'>87.1%</td><td><div class="bar"><i style="width:87.1%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/config.py</code></td><td class='n'>93.2%</td><td><div class="bar"><i style="width:93.2%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/dashboard.py</code></td><td class='n'>87.3%</td><td><div class="bar"><i style="width:87.3%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/feeds.py</code></td><td class='n'>96.0%</td><td><div class="bar"><i style="width:96.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/holdback.py</code></td><td class='n'>98.7%</td><td><div class="bar"><i style="width:98.7%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/mcp.py</code></td><td class='n'>98.8%</td><td><div class="bar"><i style="width:98.8%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/metrics.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/offboard.py</code></td><td class='n'>95.3%</td><td><div class="bar"><i style="width:95.3%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/oidc.py</code></td><td class='n'>90.4%</td><td><div class="bar"><i style="width:90.4%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/outbound.py</code></td><td class='n'>99.3%</td><td><div class="bar"><i style="width:99.3%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/policyset.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/probe.py</code></td><td class='n'>93.9%</td><td><div class="bar"><i style="width:93.9%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/saml.py</code></td><td class='n'>24.8%</td><td><div class="bar"><i style="width:24.8%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/scim.py</code></td><td class='n'>94.7%</td><td><div class="bar"><i style="width:94.7%"></i></div></td></tr>
+<tr><td><code>src/agentsec/gateway/tokens.py</code></td><td class='n'>98.4%</td><td><div class="bar"><i style="width:98.4%"></i></div></td></tr>
+<tr><td><code>src/agentsec/integrations/__init__.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/integrations/claude_code.py</code></td><td class='n'>97.6%</td><td><div class="bar"><i style="width:97.6%"></i></div></td></tr>
+<tr><td><code>src/agentsec/integrations/langchain.py</code></td><td class='n'>92.5%</td><td><div class="bar"><i style="width:92.5%"></i></div></td></tr>
+<tr><td><code>src/agentsec/integrations/litellm.py</code></td><td class='n'>0.0%</td><td><div class="bar"><i style="width:0.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/integrations/litellm_gate.py</code></td><td class='n'>0.0%</td><td><div class="bar"><i style="width:0.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/integrations/litellm_policy.py</code></td><td class='n'>98.0%</td><td><div class="bar"><i style="width:98.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/integrations/litellm_preflight.py</code></td><td class='n'>40.5%</td><td><div class="bar"><i style="width:40.5%"></i></div></td></tr>
+<tr><td><code>src/agentsec/integrations/litellm_textcalls.py</code></td><td class='n'>95.5%</td><td><div class="bar"><i style="width:95.5%"></i></div></td></tr>
+<tr><td><code>src/agentsec/integrations/mcp.py</code></td><td class='n'>99.6%</td><td><div class="bar"><i style="width:99.6%"></i></div></td></tr>
+<tr><td><code>src/agentsec/middleware/__init__.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/middleware/audit.py</code></td><td class='n'>97.1%</td><td><div class="bar"><i style="width:97.1%"></i></div></td></tr>
+<tr><td><code>src/agentsec/middleware/cef.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/middleware/dlp.py</code></td><td class='n'>95.3%</td><td><div class="bar"><i style="width:95.3%"></i></div></td></tr>
+<tr><td><code>src/agentsec/middleware/injection.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/middleware/pipeline.py</code></td><td class='n'>96.7%</td><td><div class="bar"><i style="width:96.7%"></i></div></td></tr>
+<tr><td><code>src/agentsec/middleware/redact.py</code></td><td class='n'>99.1%</td><td><div class="bar"><i style="width:99.1%"></i></div></td></tr>
+<tr><td><code>src/agentsec/middleware/siem.py</code></td><td class='n'>95.9%</td><td><div class="bar"><i style="width:95.9%"></i></div></td></tr>
+<tr><td><code>src/agentsec/middleware/validators.py</code></td><td class='n'>98.6%</td><td><div class="bar"><i style="width:98.6%"></i></div></td></tr>
+<tr><td><code>src/agentsec/sandbox/__init__.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/sandbox/adapters.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/sandbox/blocklist.py</code></td><td class='n'>99.2%</td><td><div class="bar"><i style="width:99.2%"></i></div></td></tr>
+<tr><td><code>src/agentsec/sandbox/guard.py</code></td><td class='n'>98.3%</td><td><div class="bar"><i style="width:98.3%"></i></div></td></tr>
+<tr><td><code>src/agentsec/sandbox/policy.py</code></td><td class='n'>96.5%</td><td><div class="bar"><i style="width:96.5%"></i></div></td></tr>
+<tr><td><code>src/agentsec/sandbox/policy_hook.py</code></td><td class='n'>98.4%</td><td><div class="bar"><i style="width:98.4%"></i></div></td></tr>
+<tr><td><code>src/agentsec/sandbox/subprocess_runner.py</code></td><td class='n'>84.9%</td><td><div class="bar"><i style="width:84.9%"></i></div></td></tr>
+<tr><td><code>src/agentsec/sandbox/validators.py</code></td><td class='n'>88.9%</td><td><div class="bar"><i style="width:88.9%"></i></div></td></tr>
+<tr><td><code>src/agentsec/threatmodel/__init__.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/threatmodel/crosswalk.py</code></td><td class='n'>100.0%</td><td><div class="bar"><i style="width:100.0%"></i></div></td></tr>
+<tr><td><code>src/agentsec/threatmodel/render.py</code></td><td class='n'>98.5%</td><td><div class="bar"><i style="width:98.5%"></i></div></td></tr>
+<tr><td><code>src/agentsec/types.py</code></td><td class='n'>97.1%</td><td><div class="bar"><i style="width:97.1%"></i></div></td></tr>
+<tr><td><code>src/agentsec/workflowscan.py</code></td><td class='n'>98.9%</td><td><div class="bar"><i style="width:98.9%"></i></div></td></tr>
+</table></div></details>
+</main></body></html>

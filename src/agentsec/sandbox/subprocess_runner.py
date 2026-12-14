@@ -390,15 +390,29 @@ _SEARCH_PATH_VARS = frozenset({
 })  # fmt: skip
 _STARTUP_FILE_VARS = frozenset({
     "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PYTHONSTARTUP", "BASH_ENV", "ENV", "PYTHONHOME",
-    "PYTHONUSERBASE",
+    "PYTHONUSERBASE", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER_PATH", "CORECLR_PROFILER_PATH_32",
+    "CORECLR_PROFILER_PATH_64", "COR_PROFILER_PATH", "COR_PROFILER_PATH_32", "COR_PROFILER_PATH_64",
+    "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
 })  # fmt: skip
-# "@" is an argument file; the -D properties are path lists the JVM loads classes or libraries from.
+# "@" and -XX:VMOptionsFile= are argument files; the -D properties are path lists the JVM loads
+# classes or libraries from.
 _JAVA_LOAD_FLAGS = (
-    "-javaagent", "-agentpath", "-agentlib", "-Xbootclasspath", "@", "-Djava.library.path",
-    "-Dsun.boot.library.path", "-Djava.class.path", "-Djava.ext.dirs", "-Djava.endorsed.dirs",
+    "-javaagent", "-agentpath", "-agentlib", "-Xbootclasspath", "@", "-XX:VMOptionsFile=",
+    "-Djava.library.path", "-Dsun.boot.library.path", "-Djava.class.path", "-Djava.ext.dirs",
+    "-Djava.endorsed.dirs",
+)  # fmt: skip
+# Launcher options with a path list value, matched by whole name ("-p" is not "-polyglot").
+_JAVA_PATH_OPTIONS = (
+    "--class-path", "-cp", "-classpath", "--module-path", "-p", "--upgrade-module-path",
+    "--patch-module",
+)  # fmt: skip
+_NODE_LOAD_FLAGS = (
+    "--require", "--import", "--experimental-loader", "--loader", "-r", "--env-file",
+    "--env-file-if-exists", "--experimental-config-file",
 )  # fmt: skip
 _LOAD_FLAGS = {
-    "NODE_OPTIONS": ("--require", "--import", "--experimental-loader", "--loader", "-r"),
+    "NODE_OPTIONS": _NODE_LOAD_FLAGS,
     "RUBYOPT": ("-r", "-I"),
     "PERL5OPT": ("-M", "-m", "-I"),
     "JAVA_TOOL_OPTIONS": _JAVA_LOAD_FLAGS,
@@ -413,6 +427,8 @@ def _safe_entry(entry: str, roots: Sequence[str]) -> bool:
 
 def _startup_files(name: str, value: str) -> list[str]:
     """The paths in startup-file variable ``name``, split by that variable's own syntax."""
+    if name in ("SSL_CERT_DIR", "DOTNET_STARTUP_HOOKS"):
+        return value.split(os.pathsep)
     if os.name != "posix":
         return [value]
     if name == "LD_PRELOAD":
@@ -422,36 +438,103 @@ def _startup_files(name: str, value: str) -> list[str]:
     return [value]
 
 
+def _quoted_words(value: str, node: bool) -> list[str] | None:
+    """``value`` split the way Node (``node``) or the JVM splits an option variable.
+
+    Both split on spaces outside quotes and drop the quotes. Node knows only ``"`` and splits
+    only on " ", and inside quotes a backslash takes the next character literally (outside
+    them "C:\\x" keeps its backslash); the JVM also knows ``'``, splits on any whitespace and
+    has no escapes. None for a value the runtime refuses (an unclosed quote, a trailing escape).
+    """
+    words: list[str] = []
+    word: list[str] | None = None
+    quote = ""
+    chars = iter(value)
+    for c in chars:
+        if quote and node and c == "\\":
+            c = next(chars, "")
+            if not c:
+                return None
+        elif not quote and (c == " " if node else c.isspace()):
+            if word is not None:
+                words.append("".join(word))
+            word = None
+            continue
+        elif c == quote or (not quote and c in ('"' if node else "\"'")):
+            quote = "" if quote else c
+            word = [] if word is None else word
+            continue
+        if word is None:
+            word = []
+        word.append(c)
+    if quote:
+        return None
+    if word is not None:
+        words.append("".join(word))
+    return words
+
+
 def _option_loads_unsafe_code(name: str, value: str, roots: Sequence[str]) -> bool:
     """True if option string ``value`` of ``name`` loads code by a relative or in-root path.
 
     Node resolves a bare ``--require x`` from ./node_modules, and Java searches agent libraries
     in a path that includes the cwd, so only absolute paths outside ``roots`` pass. Ruby -r and
     Perl -M/-m may also name a module, which is looked up on the already cleaned search path.
+    A value the runtime would read differently or refuse counts as unsafe.
     """
     flags = _LOAD_FLAGS[name]
-    words = value.split()
+    java = flags is _JAVA_LOAD_FLAGS
+    cluster = name in ("RUBYOPT", "PERL5OPT")
+    found = value.split() if cluster else _quoted_words(value, node=name == "NODE_OPTIONS")
+    if found is None:
+        return True
+    words = found
+    skip = False
     for i, word in enumerate(words):
-        if name in ("RUBYOPT", "PERL5OPT") and word.startswith("-") and not word.startswith("--"):
-            # Short flags cluster ("-wr./x"): the first load flag letter takes the rest.
-            at = next((j for j, c in enumerate(word) if j and "-" + c in flags), None)
+        if skip:  # the value of the flag before
+            skip = False
+            continue
+        if cluster:
+            # Perl and Ruby read each word as a switch cluster, "-" optional ("I." is "-I."):
+            # the first load flag letter takes the rest ("-wr./x").
+            if word.startswith("--"):
+                continue
+            switches = word.removeprefix("-")
+            at = next((j for j, c in enumerate(switches) if "-" + c in flags), None)
             if at is None:
                 continue
-            flag, val = "-" + word[at], word[at + 1 :]
+            flag, val = "-" + switches[at], switches[at + 1 :]
+        elif word.startswith("--") or (java and word in _JAVA_PATH_OPTIONS):
+            flag, _, val = word.partition("=")
+            if name == "NODE_OPTIONS":
+                flag = flag.replace("_", "-")  # Node reads "_" in a flag name as "-"
+                if flag == "--experimental-default-config-file":
+                    return True  # reads node.config.json from the cwd
+            if flag not in (_JAVA_PATH_OPTIONS if java else flags):
+                continue
         else:
-            flag = next((f for f in flags if word.startswith(f)), "")
+            flag = next((f for f in flags if not f.startswith("--") and word.startswith(f)), "")
             if not flag:
                 continue
             val = word[len(flag) :]
         if not val:
             val = words[i + 1] if i + 1 < len(words) else ""
-        if flag == "@":
+            skip = True
+        if flag in ("@", "-XX:VMOptionsFile="):
             paths = [val]
-        elif flag.startswith("-D"):
+        elif flag == "--patch-module":  # <module>=<path list>
+            paths = val.split("=", 1)[-1].split(os.pathsep)
+        elif flag.startswith("-D") or flag in _JAVA_PATH_OPTIONS:
             paths = val.removeprefix("=").split(os.pathsep)
-        elif flags is _JAVA_LOAD_FLAGS:
+        elif name == "RUBYOPT" and flag == "-I":  # Ruby splits -I like PATH
+            paths = val.split(os.pathsep)
+        elif java:
             # -javaagent:<jar>[=opts], -Xbootclasspath/a:<path list>
             paths = val.split(":", 1)[-1].split("=", 1)[0].split(os.pathsep)
+            if flag == "-agentlib" and paths == ["jdwp"] and os.name == "posix":
+                # The JDK's own debugger agent. On Windows java.library.path holds the cwd,
+                # where a planted jdwp.dll would load if the runtime lacks its own.
+                continue
         else:
             val = val.removeprefix("=")
             if flag in ("-r", "-M", "-m") and name != "NODE_OPTIONS":
@@ -716,7 +799,10 @@ class SafeCommandRunner:
         for k in list(self._env):
             name = k.upper() if os.name == "nt" else k
             if name in _SEARCH_PATH_VARS:
-                kept = [e for e in self._env[k].split(os.pathsep) if _safe_entry(e, cwd_roots)]
+                entries = self._env[k].split(os.pathsep)
+                if name == "LD_LIBRARY_PATH" and os.name == "posix":
+                    entries = re.split("[:;]", self._env[k])  # glibc splits on ";" too
+                kept = [e for e in entries if _safe_entry(e, cwd_roots)]
                 if kept:
                     self._env[k] = os.pathsep.join(kept)
                 else:

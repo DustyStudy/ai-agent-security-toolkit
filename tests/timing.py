@@ -9,7 +9,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 # GitHub Actions sets CI=true; its runners are 2-3x slower than a dev machine, and noisy.
-BUDGET_SCALE = 3.0 if os.environ.get("CI") else 1.0
+# A dev machine running the full suite next to other work still inflates thread CPU time
+# (clock throttling, shared caches) to ~3x a quiet run; quadratic cost is still minutes over.
+BUDGET_SCALE = 3.0 if os.environ.get("CI") else 2.0
 
 
 @contextmanager

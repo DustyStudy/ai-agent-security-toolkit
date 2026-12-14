@@ -739,10 +739,27 @@ _MD_REF_DEF = re.compile(
 _FETCH_ATTRS = {"src", "poster", "background", "data"}
 # Elements whose href is fetched without a click: stylesheets/preloads and SVG resources.
 # <base> too: it re-bases every relative fetch after it (images included) onto its host.
-_FETCH_HREF_TAGS = {"link", "image", "use", "feimage", "base"}
+_FETCH_HREF_TAGS = {"link", "image", "use", "feimage", "base", "script"}  # SVG <script href>
 # SVG animation can point an image's href anywhere: <set attributeName=href to=...>.
 _ANIMATE_TAGS = {"set", "animate"}
 _ANIMATE_ATTRS = {"to", "from", "by", "values"}
+# Markup an SVG <style>'s CSS text leaves out. A comment ends at "-->", "--!>" or an abrupt
+# "<!-->", or runs to the end unclosed; a tag ends at the next "<" or ">": each scan is linear.
+_FOREIGN_MARKUP = re.compile(r"<!--(?:-?>|[\s\S]*?(?:--!?>|\Z))|<!\[CDATA\[|\]\]>|<[^<>]*>")
+# Comments, CDATA markers and self-closing tags, then an innermost element with its content
+# (no "<" inside). Possessive, so a long name or attribute run is scanned once per start.
+# A <style> itself is kept: removing it would remove the CSS being read.
+_FOREIGN_LEAF = re.compile(r"<!--(?:-?>|[\s\S]*?(?:--!?>|\Z))|<!\[CDATA\[|\]\]>|<[A-Za-z][^<>]*/>")
+_CHILD_ELEMENT = re.compile(
+    r"<((?!style\b)[A-Za-z][^\t\n\f\r /<>]*+)[^<>]*+>[^<]*+</\1[\t\n\f\r ]*+>", re.IGNORECASE
+)
+_CHILD_PASSES = 8
+# A <style> element's text, to its end tag or the next <style>. The tag name must end there,
+# so a custom element such as <style-guide> is not one.
+_STYLE_START = re.compile(r"<style(?=[\s/>])", re.IGNORECASE)
+_STYLE_END = re.compile(r"</style(?=[\s/>])", re.IGNORECASE)
+# What a <style> nested deeper than _CHILD_PASSES reads as: an untrusted fetch with data.
+_NESTED_FETCH = " url(https://nested-style.invalid/?nested=1)"
 # A srcset comma, written or as a character reference ("&#44;" splits a browser's list too).
 _SRCSET_COMMA = re.compile(r",|&(?:#0*44|#x0*2c);?|&comma;", re.IGNORECASE)
 # HTML splits srcset and ping on ASCII whitespace only: a raw U+00A0 is part of the URL.
@@ -862,33 +879,15 @@ def _fetched_urls(text: str) -> list[str]:
         used = set().union(*map(_labels, refs))
         urls += dict.fromkeys(u for key in used & definitions.keys() for u in definitions[key])
     for tag_name, name, value in _html_attrs(text):
-        # List attributes are split as a browser does, after decoding character references,
-        # and as written, so sanitize finds each item in the text; any disagreement adds items.
-        if name in {"srcset", "imagesrcset"}:
-            # "a.png 1x, b.png 2x": the URL is the first token of each candidate.
-            urls += dict.fromkeys(
-                _ASCII_WS_RUN.split(c.strip(_ASCII_WS))[0] for v in (_unescape(value), value)
-                for c in _SRCSET_COMMA.split(v) if c.strip(_ASCII_WS)
-            )  # fmt: skip
-        elif tag_name in _ANIMATE_TAGS and name in _ANIMATE_ATTRS:
-            urls += dict.fromkeys(
-                u.strip() for v in (_unescape(value), value) for u in v.split(";") if u.strip()
-            )
-        elif name == "srcdoc" and tag_name == "iframe":  # its images load with no click
-            urls += _fetched_urls(_unescape(value))
-        elif tag_name == "meta" and name == "content":  # http-equiv=refresh navigates
-            urls += dict.fromkeys(
-                u for v in (_unescape(value), value) if (m := _REFRESH.match(v))
-                for u in m.groups() if u
-            )  # fmt: skip
-        elif name in _FETCH_ATTRS or (
-            name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS
-        ):
-            urls.append(value)
+        urls += _attr_urls(tag_name, name, value)
     # Style attributes are HTML-decoded once, then CSS-decoded, before the URL is read. A
     # <style> element's text is not HTML-decoded at all, so the text is read as written too.
+    # In SVG a <style> is foreign content: its comments, CDATA markers and child elements are
+    # not CSS ("u<!---->rl("), so the text is also read with them removed (all of it: fails
+    # closed).
     found = []
-    for css in (css_decoded(text), _css_unescape(text)):
+    foreign = css_decoded(_FOREIGN_MARKUP.sub("", text))
+    for css in dict.fromkeys((css_decoded(text), _css_unescape(text), foreign, _child_text(text))):
         found += _CSS_URL.findall(css)
         closes = [m.start() for m in re.finditer(r"\*/", css)]
         gap_ends: dict[int, int] = {}
@@ -899,6 +898,51 @@ def _fetched_urls(text: str) -> list[str]:
             for args in image_set.findall(css):
                 found += string.findall(args)
     return urls + list(dict.fromkeys(_CSS_KEPT.sub(r"\1", u) for g in found for u in g if u))
+
+
+def _child_text(text: str) -> str:
+    """Text as an SVG <style>'s CSS: child elements dropped with their content ("u<b>zz</b>rl("
+    is "url("), innermost first, at most _CHILD_PASSES levels; then any markup left. Each
+    pass is linear. A <style> still holding child elements after that reads as a fetch."""
+    text = _FOREIGN_LEAF.sub("", text)
+    for _ in range(_CHILD_PASSES):
+        inner = _CHILD_ELEMENT.sub("", text)
+        if inner == text:
+            break
+        text = inner
+    else:  # deeper nesting may still hide url() in a <style>: fail closed
+        pieces = _STYLE_START.split(text)[1:]
+        if any(_CHILD_ELEMENT.search(_STYLE_END.split(p, 1)[0]) for p in pieces):
+            return css_decoded(_FOREIGN_MARKUP.sub("", text)) + _NESTED_FETCH
+    return css_decoded(_FOREIGN_MARKUP.sub("", text))
+
+
+def _attr_urls(tag_name: str, name: str, value: str) -> list[str]:
+    """URLs one attribute fetches with no click (see _fetched_urls). List attributes are split
+    as a browser does, after decoding character references, and as written, so sanitize finds
+    each item in the text; any disagreement adds items."""
+    if name in {"srcset", "imagesrcset"}:
+        # "a.png 1x, b.png 2x": the URL is the first token of each candidate.
+        return list(dict.fromkeys(
+            _ASCII_WS_RUN.split(c.strip(_ASCII_WS))[0] for v in (_unescape(value), value)
+            for c in _SRCSET_COMMA.split(v) if c.strip(_ASCII_WS)
+        ))  # fmt: skip
+    if tag_name in _ANIMATE_TAGS and name in _ANIMATE_ATTRS:
+        return list(
+            dict.fromkeys(
+                u.strip() for v in (_unescape(value), value) for u in v.split(";") if u.strip()
+            )
+        )
+    if name == "srcdoc" and tag_name == "iframe":  # its images load with no click
+        return _fetched_urls(_unescape(value))
+    if tag_name == "meta" and name == "content":  # http-equiv=refresh navigates
+        return list(dict.fromkeys(
+            u for v in (_unescape(value), value) if (m := _REFRESH.match(v))
+            for u in m.groups() if u
+        ))  # fmt: skip
+    if name in _FETCH_ATTRS or (name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS):
+        return [value]
+    return []
 
 
 def _css_gap_end(css: str, pos: int, closes: list[int], memo: dict[int, int]) -> int:

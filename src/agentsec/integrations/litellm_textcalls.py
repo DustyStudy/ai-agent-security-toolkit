@@ -38,9 +38,36 @@ _OPENERS = re.compile(
             r"<\|open\|>\s*call",  # Kimi K3 (vLLM's parser allows the space)
             f"<{_FW}tool{_SP}call{_SP}begin{_FW}>",  # DeepSeek R1 / V3.1
             f"<{_FW}DSML{_FW}invoke",  # DeepSeek V3.2
+            "<tool_calls>",  # Jamba / Hunyuan JSON list, MiniMax JSON lines
+            "<longcat_tool_call>",  # LongCat JSON
+            "<function_call>",  # Granite-20B-FC JSON
+            "<|tool_call|>",  # Granite JSON list
+            "<|action_start|>",  # InternLM2
+            "<minimax:tool_call>",  # MiniMax M2 wrapper (its calls are <invoke> openers)
+            "<invoke name=",  # MiniMax M2 XML
+            "<start_function_call>",  # FunctionGemma
+            "<function_calls>",  # OLMo 3 pythonic
         )
     )
 )
+# Openers whose body is JSON calls, to the closer (see _json_run).
+_JSON_TAGS = {
+    "<tool_calls>": "</tool_calls>",
+    "<longcat_tool_call>": "</longcat_tool_call>",
+    "<function_call>": "",
+    "<|tool_call|>": "",
+}
+_INVOKE = re.compile(rf"""["']?({_NAME})["']?\s*>""")
+_MM_PARAM = re.compile(r"""<parameter name=["']?([^"'>]{1,128})["']?\s*>""")
+_GEMMA = re.compile(rf"\s*call:({_NAME})\{{(.*)\}}\s*", re.S)
+# How a call body opens (JSON, a special token, a fence, <invoke, call:, a name and its "("): a
+# closed body that does not is prose naming the format ("<tool_calls> and </tool_calls> tags").
+_CALL_HEAD = re.compile(r"\s*(?:[\[{]|```|<\|\w+\|>|<invoke\b|call:|[^\W\d][\w.]*[ \t]*\()")
+_FENCE_PAIR = re.compile(r"```([\s\S]*?)```")
+_GEMMA_ARG = re.compile(r"\s*(\w+):(?:<escape>(.*?)<escape>|([^,<>{}\[\]]*))\s*(?:,|\Z)", re.S)
+# Arguments of a call whose markup does not parse: no parser reads them, so the guard denies it.
+_UNPARSED = "<unparsed>"
+_BROKEN = ("?tool_markup", _UNPARSED)
 _GLM = re.compile(rf"\s*({_NAME})\s*(?=<arg_key>|</tool_call>)")
 # vLLM's glm4_moe parser takes the first line as the name and pairs anywhere after it.
 _GLM_LINE = re.compile(rf"\s*({_NAME})[ \t]*\r?\n")
@@ -78,15 +105,12 @@ _DSML_ARG = (
 _HARMONY_END = ("<|call|>", "<|end|>", "<|start|>", "<|return|>")
 _SPACE = re.compile(r"\s*")
 _LLAMA_END = re.compile(r"<\|eo[mt]_id\|>|\n")
-_LLAMA4 = re.compile(r"<\|python_(?:start|end)\|>|<\|eot(?:_id)?\|>|<\|eom(?:_id)?\|>")
 _DECODER = json.JSONDecoder(object_pairs_hook=_unique_keys)  # a repeated key raises
 _LAST_WINS = json.JSONDecoder()
 _FENCE_LINE = re.compile(r"^[ \t]*(?:`{3,}|~{3,}).*$", re.M)
 # A code span on one line. Bounded, so an unclosed one reads no further than that.
 _SPAN = re.compile(r"(?<!`)(`{1,2})(?!`)[^\n]{1,1024}?(?<!`)\1(?!`)")
 MAX_OPENERS = 64  # format openers parsed, and calls read, per text; past it the answer is refused
-# Arguments of a call whose markup does not parse: no parser reads them, so the guard denies it.
-_UNPARSED = "<unparsed>"
 # A name in markup strict JSON cannot read (JSON5, a fenced body, too deep): Qwen-Agent's
 # fallback still finds it. Searched in a bounded window (.search with endpos).
 _NAME_KEY = re.compile(rf"""\bname\b["']?\s*:\s*["']?({_NAME})""")
@@ -142,12 +166,27 @@ def _calls(
     text: str, tick: Callable[[], None], known: frozenset[str] | None = None
 ) -> list[tuple[str, Any]]:
     found: list[tuple[str, Any]] = []
-    stripped = text.strip()
-    if stripped.startswith("{"):  # Llama 3 JSON: the whole answer is the call
-        found += _json_calls(text, text.index("{"), bare=True)
-    pythonic = _LLAMA4.sub("", stripped).strip()
-    if _PY_HEAD.match(pythonic):  # Llama 4: [fn(a=1), g(b="x")], then anything
-        found += _pythonic(pythonic, listed=True) or []
+    stripped = text.strip().lstrip("\ufeff").lstrip()
+    # The whole answer as the call: Llama 3 JSON, xLAM's JSON list (also after its reasoning).
+    for whole in dict.fromkeys((stripped, stripped.rpartition("</think>")[2].strip())):
+        head = _json(whole, 0)[0] if whole.startswith("[") else None
+        if whole.startswith("{") or isinstance(head, list) or head is _DEEP:
+            found += _json_calls(whole, 0, bare=True)
+    # xLAM reads the first ```json block anywhere, and vLLM's xlam parser a plain ``` block too:
+    # that one only when it holds JSON, so an ordinary code block is not parsed.
+    fence = text.find("```json")
+    starts = [fence + len("```json")] if fence >= 0 else []
+    # Fences pair up in order as vLLM's regex pairs them: the first opener with no tag.
+    pairs = (m.start(1) for m in _FENCE_PAIR.finditer(text))
+    plain = next((i for i in pairs if text[i : i + 1].isspace()), -1)
+    if plain >= 0 and (isinstance(v := _json(text, plain)[0], dict | list) or v is _DEEP):
+        starts.append(plain)
+    for at in starts:
+        calls = _json_calls(text, at, "```", bare=True)
+        if known is not None and _FENCE_LINE.sub("", _outside_fences(text)).strip():
+            calls = [c for c in calls if c[0] in known or isinstance(c[1], _Dup)]
+        found += calls
+    found += _llama4(stripped)
     code = text
     if known is not None and _OPENERS.search(text):
         # A code span (inline, or in a table cell) is an example as a fenced block is.
@@ -171,7 +210,101 @@ def _calls(
     return [*found[:MAX_OPENERS], ("?tool_markup", {})]
 
 
+def _llama4(stripped: str) -> list[tuple[str, Any]]:
+    """Llama 4 pythonic ``[fn(a=1), g(b="x")]``, then anything: as the raw text reads and as
+    vLLM's llama4_pythonic reads it (a leading <|python_start|> and every <|python_end|>
+    removed, also inside a string). Views that disagree where one is no call list: refused."""
+    vllm = stripped.removeprefix("<|python_start|>").replace("<|python_end|>", "").strip()
+    read: list[tuple[str, Any]] = []
+    non_call = False
+    for view in dict.fromkeys((stripped, vllm)):
+        if not _PY_HEAD.match(view):
+            continue
+        calls = _pythonic(view, listed=True)
+        non_call = non_call or calls is None
+        before = list(read)
+        read += [c for c in calls or [] if c not in before]
+    if len(read) > 1 and _BROKEN in read:
+        read.remove(_BROKEN)  # one view does not parse (a token after the list), another does
+    if non_call and read and _BROKEN not in read:
+        read.append(_BROKEN)
+    return read
+
+
+def _json_run(text: str, i: int, closer: str) -> list[tuple[str, Any]]:
+    """JSON calls from ``i``: one value or several in a row (MiniMax writes one per line). A
+    closed body that is not JSON is refused; one with no closer is prose naming the format."""
+    j = _ws(text, i)
+    if not text.startswith(("[", "{"), j):
+        closed = closer and text.find(closer, j, j + _WINDOW) > j
+        return [_BROKEN] if closed and _CALL_HEAD.match(text, j) else []
+    out: list[tuple[str, Any]] = []
+    while text.startswith(("[", "{"), j) and len(out) <= MAX_OPENERS:
+        value, end = _json(text, j)
+        out += _json_calls(text, j, closer)
+        if value is None or value is _CUT or value is _DEEP:
+            break
+        j = _ws(text, end)
+    return out
+
+
+def _gemma_args(body: str) -> Any:
+    """FunctionGemma's ``k:<escape>text<escape>,k:3``; anything else (nesting) is unreadable."""
+    pairs: list[tuple[str, Any]] = []
+    pos = 0
+    while (pos := _ws(body, pos)) < len(body):  # by position: a slice per argument is quadratic
+        m = _GEMMA_ARG.match(body, pos)
+        if m is None or m.end() == pos:
+            return _UNPARSED
+        k, s, v = m.groups()
+        pairs.append((k, s if s is not None else _loose(v.strip())))
+        pos = m.end()
+    return _pairs(pairs)
+
+
 def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
+    if opener in _JSON_TAGS:
+        return _json_run(text, i, _JSON_TAGS[opener])
+    if opener == "<|action_start|>":
+        j = _ws(text, i)
+        if text.startswith("<|plugin|>", j):
+            return _json_calls(text, j + len("<|plugin|>"), "<|action_end|>")
+        # The code interpreter, or markup no reader takes: refused when it is closed.
+        closed = text.find("<|action_end|>", j) >= 0
+        return [_BROKEN] if closed and _CALL_HEAD.match(text, j) else []
+    if opener == "<minimax:tool_call>":
+        body = _until(text, i, "</minimax:tool_call>")
+        closed = i + len(body) < len(text)
+        shaped = _CALL_HEAD.match(body) is not None and "<invoke" not in body
+        return [_BROKEN] if closed and shaped else []
+    if opener == "<invoke name=":
+        k = text.find("</invoke>", i)
+        if k < 0:
+            return []  # cut off, or prose
+        m = _INVOKE.match(text, i, k)
+        if m is None:
+            return [_BROKEN]
+        body = text[m.end() : k]
+        params = _tagged(body, _MM_PARAM, "</parameter>")
+        if body.count("<parameter") != len(params):
+            return [(m.group(1), _UNPARSED)]
+        return [(m.group(1), _pairs((n, v.strip("\n")) for n, v in params))]
+    if opener == "<start_function_call>":
+        k = text.find("<end_function_call>", i)
+        if k < 0:
+            return []
+        m = _GEMMA.fullmatch(text, i, k)
+        if m is None:
+            return [_BROKEN] if _CALL_HEAD.match(text, i, k) else []
+        return [(m.group(1), _gemma_args(m.group(2)))]
+    if opener == "<function_calls>":
+        k = text.find("</function_calls>", i)
+        body = text[i:k].strip() if k >= 0 else ""
+        if not _CALL_HEAD.match(body) or "<invoke" in body:
+            return []  # cut off or empty, or <invoke> markup (read by its own openers)
+        if not _PY_HEAD.match(body):  # OLMo 3: one call per line
+            body = "[" + ", ".join(ln for ln in body.splitlines() if ln.strip()) + "]"
+        return _pythonic(body, listed=True) or [_BROKEN]
     if opener == "<tool_call>":
         j = _ws(text, i)
         if text.startswith(("{", "[", "```", "~~~"), j):

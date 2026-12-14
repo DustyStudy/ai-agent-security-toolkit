@@ -116,6 +116,9 @@ _SPEC_FIELDS = (
 )
 
 
+_MISSING = object()
+
+
 def _attributes(tool: Any) -> dict[str, Any]:
     """Fields of a plain object: ``__dict__``, ``__slots__`` (slots dataclasses), namedtuple
     fields, then any spec field still unseen (properties), so no object shape hides a field."""
@@ -130,9 +133,12 @@ def _attributes(tool: Any) -> dict[str, Any]:
     for spellings in _SPEC_FIELDS:
         if not any(s in raw for s in spellings):
             # A method is not a field (its repr would also make the fingerprint unstable).
-            present = [s for s in spellings if hasattr(tool, s) and not callable(getattr(tool, s))]
-            if present:
-                raw[present[0]] = getattr(tool, present[0])
+            # Each candidate read once: a property getter may be costly or not idempotent.
+            for s in spellings:
+                v = getattr(tool, s, _MISSING)
+                if v is not _MISSING and not callable(v):
+                    raw[s] = v
+                    break
     return raw
 
 

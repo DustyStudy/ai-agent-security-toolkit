@@ -176,6 +176,13 @@ def _split_runs():
             {"role": "tool", "tool_call_id": "c1", "content": a},
             {"role": "tool", "tool_call_id": "c2", "content": b},
         ],
+        # [r34] Anthropic and Bedrock merge a tool result and the user text after it.
+        "tool_user": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": None, "tool_calls": calls[:1]},
+            {"role": "tool", "tool_call_id": "c1", "content": a},
+            {"role": "user", "content": b},
+        ],
     }
 
 
@@ -188,7 +195,7 @@ def test_a_secret_split_across_consecutive_same_turn_messages_is_blocked(tmp_pat
     status, _ = call(app, body={"model": "local", "messages": messages})
     assert status == 400 and up.requests == []
     rec = [r for r in sink.records if r["event"] == "gateway_outbound_blocked"]
-    first = 2 if case == "tool_tool" else 0
+    first = 2 if case.startswith("tool_") else 0
     assert rec and f"request.messages[{first}].content.(joined)" in rec[0]["data"]["locations"]
 
 

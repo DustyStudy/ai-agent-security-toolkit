@@ -108,9 +108,12 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
     for i, m in enumerate(messages):
         if not isinstance(m, dict):
             continue
-        if _turn(str(m.get("role"))) != role:
+        turn = _turn(str(m.get("role")))
+        # Anthropic and Bedrock send tool results as a user turn, merged with the user text
+        # after them.
+        if turn != role and not (role == "tool" and turn == "user"):
             runs.append((i, []))
-            role = _turn(str(m.get("role")))
+        role = turn
         content = m.get("content")
         runs[-1][1].extend(
             [content]

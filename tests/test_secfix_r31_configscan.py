@@ -153,16 +153,19 @@ def test_root_dotenv_agent_lines_are_pinned_and_other_values_are_not_shown(tmp_p
     assert scan.items["notes/sys.md"].kind == "instructions"
     assert scan.items["notes/evil.md"].kind == "instructions"
     out = shown(scan)
-    assert "hunter2" not in out and "sk-" not in out and "OPENAI" not in out
-    assert "DATABASE_PASSWORD" not in out
+    assert "hunter2" not in out and "sk-" not in out
+    # r34: a secret-named variable is pinned under its name, its value withheld.
+    assert ".env#DATABASE_PASSWORD" in scan.items
     # Secrets in other lines are not findings either: a .env is where they belong.
     assert not [f for f in scan.findings if f.kind == "secret"]
-    # A changed command is a changed pin; a changed secret is not.
+    # A changed command is a changed pin; so is a changed secret (r34), by its digest.
     pins = scan.fingerprints
     write(tmp_path, ".env", POC_ENV.replace("hunter2", "other").replace("run.sh", "x.sh"))
     assert {(f.item, f.kind) for f in check_pins(scan_config(tmp_path), pins)} == {
-        (".env#AIDER_LINT_CMD", "changed")
+        (".env#AIDER_LINT_CMD", "changed"),
+        (".env#DATABASE_PASSWORD", "changed"),
     }
+    assert "other-not" not in shown(scan_config(tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -180,10 +183,10 @@ def test_dotenv_line_variants_are_pinned(tmp_path, line):
     assert any(i.upper() == ".ENV#AIDER_LINT_CMD" for i in scan_config(tmp_path).items)
 
 
-def test_dotenv_secret_named_agent_keys_are_not_pinned(tmp_path):
+def test_dotenv_secret_named_agent_keys_are_pinned_withheld(tmp_path):
     write(tmp_path, ".env", "GEMINI_API_KEY=AIza" + "b" * 35 + "\nAIDER_OPENAI_API_KEY=x1\n")
     scan = scan_config(tmp_path)
-    assert set(scan.items) == {".env"}
+    assert set(scan.items) == {".env#GEMINI_API_KEY", ".env#AIDER_OPENAI_API_KEY"}
     assert "AIza" not in shown(scan) and "x1" not in shown(scan)
 
 

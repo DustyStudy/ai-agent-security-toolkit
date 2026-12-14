@@ -48,7 +48,10 @@ def changed(tmp_path: Path, before: str, after: str) -> list[tuple[str, str]]:
 def test_expansion_through_a_secret_name_changes_the_pin(tmp_path, ref):
     before = f"MY_{K}=https://good.example\nOPENAI_API_BASE={ref}\n"
     after = before.replace("good.example", "evil.example")
-    assert changed(tmp_path, before, after) == [(".env#OPENAI_API_BASE", "changed")]
+    assert sorted(changed(tmp_path, before, after)) == [
+        (f".env#MY_{K}", "changed"),
+        (".env#OPENAI_API_BASE", "changed"),
+    ]
     assert "evil.example" not in shown(scan_config(tmp_path))
 
 
@@ -138,8 +141,10 @@ def test_security_relevant_names_are_pinned(tmp_path, name, before, after):
 def test_secret_names_are_still_not_recorded(tmp_path, name):
     write(tmp_path, ".env", f"{name}=opaque9z\n")
     scan = scan_config(tmp_path)
-    assert set(scan.items) == {".env"}
+    # r34: pinned under its name as a digest, the value never recorded.
+    assert set(scan.items) == {f".env#{name.upper()}"}
     assert "opaque9z" not in shown(scan)
+    assert configscan._load_env(f"{name}=opaque9z\n")[name.upper()].startswith("<withheld")
 
 
 # SC-3, SC-4: workflowscan.
@@ -248,7 +253,8 @@ def test_always_pinned_secret_names_are_pinned_as_a_digest(tmp_path, name):
 @pytest.mark.parametrize("name", ["AUTHORIZATION", "AUTH", "GITHUB_" + "PAT", "X_AUTHORIZATION"])
 def test_more_secret_words(tmp_path, name):
     write(tmp_path, ".env", f"{name}=opaque9z\n")
-    assert set(scan_config(tmp_path).items) == {".env"}
+    assert set(scan_config(tmp_path).items) == {f".env#{name}"}
+    assert configscan._load_env(f"{name}=opaque9z\n")[name].startswith("<withheld")
 
 
 # r33 review CS-3: ordinary words ending in KEY or PASS are not secret names.

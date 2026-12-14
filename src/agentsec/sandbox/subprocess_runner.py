@@ -17,13 +17,18 @@ import os
 import re
 import shlex
 import signal
+import stat
 import subprocess  # noqa: S404 - the point of this module is to constrain subprocess use
 import sys
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from agentsec.sandbox.validators import path_within_roots
+from agentsec.sandbox.validators import (
+    _MAX_PATH,
+    has_win32_trailing_dot_or_space,
+    path_within_roots,
+)
 
 
 class CommandDenied(PermissionError):
@@ -247,10 +252,16 @@ def _lookup_dir_in_roots(path: str, roots: Sequence[str]) -> str | None:
 
     Starting a program by path follows every symlink again at exec time, so a link (or a
     directory on the way) that sits in a directory the agent can write could be swapped after
-    the constructor checked the target. POSIX paths only.
+    the constructor checked the target. On Windows ``path`` must be a plain drive path
+    (``X:\\...``); junctions and symlinks count as links there.
     """
-    todo = path.split("/")[::-1]
-    cur, hops = "/", 0
+    if os.name == "nt":
+        # Win32 collapses ".." lexically before the lookup, so do the same.
+        drive, rest = os.path.splitdrive(os.path.abspath(path))
+        todo, cur = re.split(r"[\\/]", rest)[::-1], drive + "\\"
+    else:
+        todo, cur = path.split("/")[::-1], "/"
+    hops = 0
     while todo:
         name = todo.pop()
         if name in ("", "."):
@@ -258,14 +269,28 @@ def _lookup_dir_in_roots(path: str, roots: Sequence[str]) -> str | None:
         if name == "..":
             cur = os.path.dirname(cur)  # cur is already resolved, so this is the real parent
             continue
-        if path_within_roots(cur, roots)[0]:
+        # Windows: realpath expands 8.3 short names (SBROOT~1), which the roots check refuses.
+        if path_within_roots(os.path.realpath(cur) if os.name == "nt" else cur, roots)[0]:
             return cur
         nxt = os.path.join(cur, name)
-        if os.path.islink(nxt):
+        if _is_link(nxt):
             hops += 1
             if hops > 40:  # the kernel's ELOOP limit; refuse rather than loop
                 return nxt
-            target = os.readlink(nxt)
+            try:
+                target = os.readlink(nxt)
+            except OSError:  # a reparse point that is no link (cloud file, dedup): unknown
+                return nxt
+            if os.name == "nt":
+                if target.startswith("\\\\?\\"):
+                    target = target[4:]
+                tdrive, target = os.path.splitdrive(target)
+                if tdrive and not (len(tdrive) == 2 and tdrive[1] == ":"):
+                    return nxt  # UNC or volume GUID target: not followed here
+                if tdrive or target.startswith(("\\", "/")):
+                    cur = (tdrive or os.path.splitdrive(cur)[0]) + "\\"
+                todo.extend(re.split(r"[\\/]", target)[::-1])
+                continue
             if target.startswith("/"):
                 cur = "/"
             todo.extend(target.split("/")[::-1])
@@ -304,7 +329,10 @@ def _fallback_path() -> str:
 def _absolute_dir(entry: str) -> bool:
     if os.name == "nt":
         # Python 3.12 calls "\\dir" absolute; it is relative to the cwd's drive. "C:dir" is not.
-        return bool(os.path.splitdrive(entry)[0]) and os.path.isabs(entry)
+        # Plain "X:\..." only: the roots check refuses UNC and device spellings of a root
+        # (\\?\C:\..., \\localhost\C$\...) rather than placing them, and they would pass.
+        drive = os.path.splitdrive(entry)[0]
+        return len(drive) == 2 and drive[1] == ":" and os.path.isabs(entry)
     return os.path.isabs(entry)
 
 
@@ -318,15 +346,122 @@ def _safe_path(value: str, roots: Sequence[str]) -> str:
         # Windows accepts "C:\Program Files\x" quoted in PATH; keep it, unquoted. An odd quote
         # count means a ";" inside quotes split the entry: drop the pieces, don't reassemble.
         entries = [e.strip('"') for e in entries if e.count('"') % 2 == 0]
-    return os.pathsep.join(e for e in entries if _absolute_dir(e) and not _dir_in_roots(e, roots))
+    return os.pathsep.join(e for e in entries if _safe_entry(e, roots))
 
 
 def _dir_in_roots(entry: str, roots: Sequence[str]) -> bool:
-    """True if looking up a name in directory ``entry`` reaches a place the agent can write."""
-    if os.name == "posix":
-        # Also catches a link on the way that sits in a root, which the agent could repoint.
-        return _lookup_dir_in_roots(os.path.join(entry, "x"), roots) is not None
-    return path_within_roots(os.path.realpath(entry), roots)[0]
+    """True if looking up a name in directory ``entry`` reaches a place the agent can write.
+
+    Also catches a link (on Windows a junction too) on the way that sits in a root, which the
+    agent could repoint after this check. Windows spellings the roots check refuses rather than
+    places (a stream ":", a trailing dot or space, an overlong path) count as inside.
+    """
+    if os.name == "nt" and (
+        ":" in os.path.splitdrive(entry)[1]
+        or has_win32_trailing_dot_or_space(entry)
+        or len(entry) > _MAX_PATH
+    ):
+        return True
+    return _lookup_dir_in_roots(os.path.join(entry, "x"), roots) is not None
+
+
+def _is_link(path: str) -> bool:
+    """A symlink, or on Windows any reparse point (a junction is not ``islink`` there)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse = getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    if reparse and not stat.S_ISLNK(st.st_mode):
+        # OneDrive placeholders (IO_REPARSE_TAG_CLOUD, CLOUD_1..F) and dedup files are ordinary
+        # entries readlink cannot read; any other unreadable reparse point stays fail-closed.
+        tag = getattr(st, "st_reparse_tag", 0)
+        if tag & 0xFFFF0FFF == 0x9000001A or tag == 0x80000013:
+            return False
+    return stat.S_ISLNK(st.st_mode) or bool(reparse)
+
+
+# Search paths an interpreter or loader reads from the environment; an empty or relative
+# entry means the agent-writable cwd, like PATH. The second set names files or directories
+# loaded at start, the third option strings whose flags below load code.
+_SEARCH_PATH_VARS = frozenset({
+    "PYTHONPATH", "NODE_PATH", "PERL5LIB", "PERLLIB", "RUBYLIB", "GEM_PATH", "CLASSPATH",
+    "PSMODULEPATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+})  # fmt: skip
+_STARTUP_FILE_VARS = frozenset({
+    "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PYTHONSTARTUP", "BASH_ENV", "ENV", "PYTHONHOME",
+    "PYTHONUSERBASE",
+})  # fmt: skip
+# "@" is an argument file; the -D properties are path lists the JVM loads classes or libraries from.
+_JAVA_LOAD_FLAGS = (
+    "-javaagent", "-agentpath", "-agentlib", "-Xbootclasspath", "@", "-Djava.library.path",
+    "-Dsun.boot.library.path", "-Djava.class.path", "-Djava.ext.dirs", "-Djava.endorsed.dirs",
+)  # fmt: skip
+_LOAD_FLAGS = {
+    "NODE_OPTIONS": ("--require", "--import", "--experimental-loader", "--loader", "-r"),
+    "RUBYOPT": ("-r", "-I"),
+    "PERL5OPT": ("-M", "-m", "-I"),
+    "JAVA_TOOL_OPTIONS": _JAVA_LOAD_FLAGS,
+    "_JAVA_OPTIONS": _JAVA_LOAD_FLAGS,
+    "JDK_JAVA_OPTIONS": _JAVA_LOAD_FLAGS,
+}
+
+
+def _safe_entry(entry: str, roots: Sequence[str]) -> bool:
+    return _absolute_dir(entry) and not _dir_in_roots(entry, roots)
+
+
+def _startup_files(name: str, value: str) -> list[str]:
+    """The paths in startup-file variable ``name``, split by that variable's own syntax."""
+    if os.name != "posix":
+        return [value]
+    if name == "LD_PRELOAD":
+        return re.split(r"[\s:]+", value.strip())  # ld.so splits on spaces as well as colons
+    if name in ("DYLD_INSERT_LIBRARIES", "PYTHONHOME"):  # PYTHONHOME may be prefix:exec_prefix
+        return value.split(":")
+    return [value]
+
+
+def _option_loads_unsafe_code(name: str, value: str, roots: Sequence[str]) -> bool:
+    """True if option string ``value`` of ``name`` loads code by a relative or in-root path.
+
+    Node resolves a bare ``--require x`` from ./node_modules, and Java searches agent libraries
+    in a path that includes the cwd, so only absolute paths outside ``roots`` pass. Ruby -r and
+    Perl -M/-m may also name a module, which is looked up on the already cleaned search path.
+    """
+    flags = _LOAD_FLAGS[name]
+    words = value.split()
+    for i, word in enumerate(words):
+        if name in ("RUBYOPT", "PERL5OPT") and word.startswith("-") and not word.startswith("--"):
+            # Short flags cluster ("-wr./x"): the first load flag letter takes the rest.
+            at = next((j for j, c in enumerate(word) if j and "-" + c in flags), None)
+            if at is None:
+                continue
+            flag, val = "-" + word[at], word[at + 1 :]
+        else:
+            flag = next((f for f in flags if word.startswith(f)), "")
+            if not flag:
+                continue
+            val = word[len(flag) :]
+        if not val:
+            val = words[i + 1] if i + 1 < len(words) else ""
+        if flag == "@":
+            paths = [val]
+        elif flag.startswith("-D"):
+            paths = val.removeprefix("=").split(os.pathsep)
+        elif flags is _JAVA_LOAD_FLAGS:
+            # -javaagent:<jar>[=opts], -Xbootclasspath/a:<path list>
+            paths = val.split(":", 1)[-1].split("=", 1)[0].split(os.pathsep)
+        else:
+            val = val.removeprefix("=")
+            if flag in ("-r", "-M", "-m") and name != "NODE_OPTIONS":
+                val = val.split("=", 1)[0]  # perl -MFoo=args
+                if re.fullmatch(r"[A-Za-z_][\w:]*", val):
+                    continue  # a module name, not a path
+            paths = [val]
+        if not all(_safe_entry(p, roots) for p in paths):
+            return True
+    return False
 
 
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
@@ -575,6 +710,31 @@ class SafeCommandRunner:
             )
             if not all(_absolute_dir(e) for e in self._env[k].split(os.pathsep)):
                 raise ValueError(f"child PATH {self._env[k]!r} must have only absolute entries")
+        # The same holds for other search paths (PYTHONPATH="<dir>;" imports from the cwd):
+        # drop bad entries, and the variable if none is left. A preload or startup file
+        # variable with any bad entry goes whole. Correct absolute values are left as is.
+        for k in list(self._env):
+            name = k.upper() if os.name == "nt" else k
+            if name in _SEARCH_PATH_VARS:
+                kept = [e for e in self._env[k].split(os.pathsep) if _safe_entry(e, cwd_roots)]
+                if kept:
+                    self._env[k] = os.pathsep.join(kept)
+                else:
+                    del self._env[k]
+            elif name in _STARTUP_FILE_VARS:
+                files = _startup_files(name, self._env[k])
+                # Shells expand $ and ` in BASH_ENV and ENV, so the checked text is not the path.
+                expands = name in ("BASH_ENV", "ENV") and any(c in self._env[k] for c in "$`")
+                if expands or not all(_safe_entry(e, cwd_roots) for e in files):
+                    del self._env[k]
+            elif re.fullmatch(r"LUA_C?PATH(_5_\d)?", name):
+                # ";"-separated templates; an empty entry (";;") is the default, which has ./?.lua
+                if not all(_safe_entry(e, cwd_roots) for e in self._env[k].split(";")):
+                    del self._env[k]
+            elif name in _LOAD_FLAGS and _option_loads_unsafe_code(name, self._env[k], cwd_roots):
+                del self._env[k]
+            elif name == "PERL_USE_UNSAFE_INC":  # any value puts "." back on @INC
+                del self._env[k]
         if os.name == "nt":
             # Windows searches the cwd (agent-writable) before PATH when the child starts a
             # program by bare name; this turns that off. Set last, any case, so callers can't drop it.

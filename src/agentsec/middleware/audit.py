@@ -548,19 +548,37 @@ class AuditLogger:
                 )
                 for k, v in value.items()
             )
-        if self._redact and isinstance(value, list | tuple) and len(value) == 2:
+        if self._redact and isinstance(value, list | tuple) and len(value) >= 2:
             # ASGI scope and h11/httpcore headers are (b"name", b"value") pairs: read as text.
             name, item = (
-                v.decode("latin-1") if isinstance(v, bytes | bytearray) else v for v in value
+                v.decode("latin-1") if isinstance(v, bytes | bytearray) else v for v in value[:2]
             )
             if (
                 isinstance(name, str)
                 and item is not None
                 and (_credential_key(name[-200:]) is not None or _ssn_key(name[-200:]))
+                and not (isinstance(item, str) and _command_flag(name[-200:], item))
+                # A list of field names (['password', 'email', 'name']), not a password
+                # ('letmein'): the second item must itself read as a field name.
+                and not (
+                    len(value) > 2
+                    and all(isinstance(v, str) and _FIELD_NAME.fullmatch(v) for v in value)
+                    and (
+                        "_" in item
+                        or item in _FIELD_WORDS
+                        or _credential_key(item) is not None
+                        or _ssn_key(item)
+                    )
+                )
             ):
                 # A (name, value) pair, as in httpx/aiohttp header lists:
                 # [("Authorization", "Bearer x")] is the assignment Authorization=...
-                return [self._clean(name, keep), self._clean_item(name, item, keep)]
+                # Items after it (a third field) do not make the value any less a value.
+                return [
+                    self._clean(name, keep),
+                    self._clean_item(name, item, keep),
+                    *(self._clean(v, keep) for v in value[2:]),
+                ]
         if self._redact and isinstance(value, list | tuple):
             runs = _argv_runs(value)
             if runs:
@@ -629,7 +647,7 @@ class AuditLogger:
 
     def _clean_item(self, key: Any, value: Any, keep: bool) -> Any:
         if self._redact and value is not None:
-            kind = _credential_key(str(key)[-200:])
+            kind = _key_kind(str(key)[-200:], value)
             if kind is not None:
                 # {"password": "x"} is the assignment password=x: the whole value goes,
                 # whatever it looks like (short, spaced, or starting like something else).
@@ -809,7 +827,9 @@ _TEXT_LABEL = re.compile(
     r"(?:([\"'])([^\"'\\\n]{1,200})\1[ \t]*:[ \t]*|(?<=[(,])[ \t]*([A-Za-z_]\w{0,199})[ \t]*=[ \t]*"
     # A (name, value) pair: [('x-api-key', '...')], ValueError(('password', '...')).
     # pprint wraps it across lines; an ASGI scope's is bytes: [(b'x-api-key', b'...')].
-    r"|(?<=[(\[])\s*(?i:[rbuf]{1,2})?([\"'])([^\"'\\\n]{1,200})\4\s*,\s*)"
+    # Either may be wrapped: [(bytearray(b'x-api-key'), bytearray(b'...'))].
+    r"|(?<=[(\[])\s*(?:bytearray\(|bytes\()?(?i:[rbuf]{1,2})?([\"'])([^\"'\\\n]{1,200})\4\)?"
+    r"\s*,\s*)(?:bytearray\(|bytes\()?"
     # A quoted value may carry a literal prefix (b'...', rb'...', r#"..."#) or open with three
     # quotes; one past the cap or a raw newline matches up to there, with no closing quote
     # (_over_cap), and _quoted_end finds where it really ends.
@@ -983,7 +1003,7 @@ def _label_matches(text: str) -> Iterator[re.Match[str]]:
         if m[5] is None or over or m[10] is not None:
             yield m
         elif (end := _PAIR_END.match(text, m.end())) is not None and not (
-            end[0][-1] in ",#" and (m[7] or m[8] or m[9] or "").startswith("-")
+            end[0][-1] in ",#" and _command_flag(m[5][-200:], m[7] or m[8] or m[9] or "")
         ):
             yield m
 
@@ -1041,7 +1061,7 @@ def _relabel(node: Any) -> Any:
 
 def _labelled(name: str, value: Any) -> Any:
     if value is not None:
-        if (kind := _credential_key(name[-200:])) is not None:
+        if (kind := _key_kind(name[-200:], value)) is not None:
             return f"[REDACTED:{kind}]"
         if _ssn_key(name[-200:]):
             return _ssn_relabel(_relabel(value))
@@ -1116,15 +1136,41 @@ def _nv_label(pairs: Iterable[tuple[Any, Any]]) -> str | None:
     return None
 
 
+def _probe(key: str, value: str) -> str | None:
+    """The secret kind the text rules give ``value`` in ``key=value``, else None."""
+    prefix = f"{key}="
+    for f in find_sensitive(prefix + value):
+        if f.category == "secret" and f.start == len(prefix):
+            return f.kind
+    return None
+
+
 @functools.lru_cache(maxsize=1024)
 def _credential_key(key: str) -> str | None:
     """The redaction kind if ``key`` names a credential, else None."""
+    # A digit value too: the pin rule (pin, user_pin) takes only 4-12 digits.
+    return _named_credential_key(key) or _probe(key, "12345678")
+
+
+def _key_kind(key: str, value: Any) -> str | None:
+    """The redaction kind for ``value`` under ``key``. A PIN key (pin, user_pin) redacts a
+    4-12 digit value only, as the text rule reads pin=...: {"pin": "GPIO17"} names a pin.
+    Any other value type under it (a list, a dict) still goes whole."""
+    kind = _credential_key(key)
+    if kind is None or _named_credential_key(key) is not None:
+        return kind
+    if isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool)):
+        return _probe(key, str(value))
+    return kind
+
+
+@functools.lru_cache(maxsize=1024)
+def _named_credential_key(key: str) -> str | None:
+    """``_credential_key`` without the digit probe: the key is a credential whatever its value."""
     if key.casefold() in {"authorization", "proxy-authorization", "cookie", "set-cookie"}:
         return "credential_header"
-    prefix = f"{key}="
-    for f in find_sensitive(prefix + "x" * 8):
-        if f.category == "secret" and f.start == len(prefix):
-            return f.kind
+    if (kind := _probe(key, "x" * 8)) is not None:
+        return kind
     # The probe only sees what the text rules find in an 8-character value, so it misses
     # SecretAccessKey, sessionToken, private_key and the like. Decide those by name.
     # Folded first: a fullwidth or zero-width-split name (ａｕｔｈ, a<ZWSP>uth) is the same name.
@@ -1141,6 +1187,31 @@ def _credential_key(key: str) -> str | None:
     if (words[-1] in _SECRET_WORDS and not plain_key) or "".join(words) in _SECRET_NAMES:
         return "secret_assignment"
     return None
+
+
+_SHORT_FLAG = re.compile(r"-{1,2}[A-Za-z][\w-]{0,30}")
+
+
+@functools.lru_cache(maxsize=1024)
+def _command_flag(name: str, flag: str) -> bool:
+    """``name`` is a command whose ``flag`` takes the next item as its value, as the argv rule
+    reads it (['sshpass', '-p', pw]): then ``flag`` is no value of a (name, value) pair. A
+    label (password, x-api-key) opens no command line, so its '-...' value is still a value.
+    After a flag (['--password', '--verbose']) a flag is the next flag, as the argv rule reads it."""
+    if not _SHORT_FLAG.fullmatch(flag):
+        return False
+    text = f"{name} {flag} "
+    if name.startswith("-"):
+        # A long flag (--verbose) or a bare short one (-v) is the next flag; -Xsecret9 is a value.
+        return flag.startswith("--") or len(flag) == 2
+    return any(f.start == len(text) for f in find_sensitive(text + "x" * 8))
+
+
+# A list of field names (['password', 'email', 'name']) is no (name, value) pair.
+_FIELD_NAME = re.compile(r"[a-z][a-z_]{0,63}")
+_FIELD_WORDS = frozenset(
+    {"email", "name", "username", "user", "login", "id", "phone", "address", "role", "type"}
+)
 
 
 # Whole words (syntax_id is not a tax id); the long names may also be written glued.

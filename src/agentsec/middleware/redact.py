@@ -296,9 +296,11 @@ _CREDENTIAL_NAME = (
     + "token"
     r"|account[ \t_-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
     # A PIN is 4-12 digits (pin = "GPIO17" names a pin); fetch's credentials: "include",
-    # "same-origin" and "omit" are a request mode.
+    # "same-origin" and "omit" are a request mode (the word alone: include.x is a value).
     r"|pin(?=" + _AUTH_SEP + r"\d{4,12}(?![\w.-]))"
-    r"|credentials(?!" + _AUTH_SEP + r"(?i:same-origin|include|omit)(?![\w-]))"
+    r"|credentials(?!"
+    + _AUTH_SEP
+    + r"(?i:same-origin|include|omit)(?:\\{0,7}[\"'])?(?=[\s,;})\]]|$))"
     # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key,
     # WordPress AUTH_KEY ...
     r"|(?:private|secret|signing|encryption|master|auth|(?:secret[ \t_-]?)?access)[ \t_-]?key"
@@ -642,6 +644,9 @@ def _config_line(m: re.Match[str], start: int) -> bool:
 def _holds_value(m: re.Match[str]) -> bool:
     """Whether the value in group 1 of an assignment match holds a value (see _NO_VALUE)."""
     value = m.group(1)
+    # KEY=\ (or KEY=ab\) at a line end: a continuation, the value is on the next line.
+    if re.fullmatch(r"[^\\]{0,3}\\", value) and re.match(r"\r?\n", m.string[m.end(1) :][:2]):
+        return True
     # One mark repeated is a rule line or a mask: "token" ending a line, then a setext
     # underline or pytest's "=====" banner (two texts joined), or password=********.
     if re.fullmatch(r"([^\w\s])\1*", value):
@@ -697,9 +702,10 @@ def _not_a_reference(m: re.Match[str]) -> bool:
     return not _REFERENCE.fullmatch(m.group(1))
 
 
-# A literal's prefix before its quote: Python (password=b'x', rb"x"; not f, whose {x} is code)
-# and Rust raw strings (r#"x"#, br##"x"##).
-_LITERAL_PREFIX = r"(?i:b?r#{1,8}+|rb|br|[rbu])?"
+# A literal's prefix before its quote: Python (password=b'x', rb"x"; not f, whose {x} is code),
+# Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim (@"x"), C/C++ (L"x", u8"x")
+# and Swift raw strings (#"x"#).
+_LITERAL_PREFIX = r"(?>(?i:b?r#{1,255}+|rb|br|u8|[rbul@]|#{1,255}+))?"
 # An escape in a quoted value; a backslash line continuation keeps the value going.
 _ESCAPE = r"\\(?:\r?\n|.)"
 
@@ -717,7 +723,13 @@ def _assignment_rules(
         _Rule(
             kind,
             "secret",
-            re.compile(key + r"(?!\\{0,7}[\"'])" + _REDACTED + r"([^\s\"'&,;]{4,})"),
+            # A shorter first part counts when a backslash continues it (KEY=ab\, KEY=\).
+            re.compile(
+                key
+                + r"(?!\\{0,7}[\"'])"
+                + _REDACTED
+                + r"([^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n))"
+            ),
             check=check,
             group=1,
             # A trailing backslash continues the value on the next line (shell, .properties).
@@ -853,14 +865,23 @@ _EXPR_VALUE = (
     r"|(?:" + _EXPR_ELEM + r"){0,15}(?:(?<=[\"'`)\]])|[\"'`][^\r\n]*)))"
 )
 
+
 # Each node property must end at a blank, so a run of "!" has one reading (no exponential
-# split). Blank lines inside the block are part of it.
-_YAML_BLOCK = (
-    r"[ \t]*:(?:[ \t]*(?:!\S{0,64}|&\S{1,64})(?=[ \t])){0,4}[ \t]*[|>][1-9+-]{0,2}[ \t]*"
-    r"(?:#[^\n]{0,256})?\r?\n(?:[ \t]*\r?\n)*([ \t]+)"
-    + _REDACTED
-    + r"(\S[^\r\n]*(?:(?:\r?\n[ \t]*(?=\r?\n))*\r?\n\1[^\r\n]*){0,256})"
-)
+# split). Blank lines inside the block are part of it. ``indicator``: the block header;
+# ``indent``: what the value's indent must start with (group bi is that indent).
+def _yaml_block(indicator: str, indent: str = "") -> str:
+    return (
+        r"[ \t]*:(?:[ \t]*(?:!\S{0,64}|&\S{1,64})(?=[ \t])){0,4}[ \t]*"
+        + indicator
+        + r"[ \t]*(?:#[^\n]{0,256})?\r?\n(?:[ \t]*\r?\n)*(?P<bi>"
+        + indent
+        + r"[ \t]+)"
+        + _REDACTED
+        + r"(\S[^\r\n]*(?:(?:\r?\n[ \t]*(?=\r?\n))*\r?\n(?P=bi)[^\r\n]*){0,256})"
+    )
+
+
+_YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
 
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
 # A field list's flag word under a credential label (Password:\n- required), not a value.
@@ -910,17 +931,73 @@ _NV_GAP = r"(?:\s*+,\s*+" + _NV_FIELD + r"){0,32}?\s*"
 # YAML lines between "- name: X" and "value: y": comments, blank lines, other keys of the same
 # entry (any key, any value length) and block scalar lines, but not a new list item, a
 # document separator (--- or ...) or a line indented less than the first key (another
-# mapping). _YAML_IN is that indent: the line's own (group yi) plus one if it began "- ".
+# mapping). _YAML_IN is that indent: the line's own (group yi) plus one if it began "- "
+# (ys: the blanks after the "- " beyond the first).
 # shortcut: at most 16 lines between them; raise it if real entries carry more.
-_YAML_START = r"(?m:^)(?P<yi>[ \t]*)(?P<yd>-[ \t]+)?"
+_YAML_START = r"(?m:^)(?P<yi>[ \t]*)(?P<yd>-[ \t](?P<ys>[ \t]*+))?"
 _YAML_IN = r"(?P=yi)(?(yd)[ \t])"
+# The other key's column: exactly the first key's, so a deeper line in the gap is a
+# nested mapping's field (options:\n    value: x), not the entry's.
+_YAML_KEY_IN = r"(?P=yi)(?(yd)[ \t]{2}(?P=ys))"
 # Each line is atomic: a blank line reads as both branches, and retrying the other one on a
 # failed scan was exponential in the gap length.
+# A dash line deeper than the entry is a nested list inside it (tags:\n    - a).
 _YAML_GAP = (
-    r"(?>(?![ \t]*-[ \t])(?!(?:---|\.\.\.)(?!\S))(?:(?=[ \t]*(?:#|\r?\n))|"
+    r"(?>(?!(?P=yi)-[ \t])(?!(?:---|\.\.\.)(?!\S))(?:(?=[ \t]*(?:#|\r?\n))|"
     + _YAML_IN
     + r")[^\r\n]*+\r?\n){0,16}?"
 )
+# A key in optional quotes ("name":), and anchors and tags before a scalar (&n, !!str).
+_YAML_Q = r"[\"']?"
+_YAML_NODE_PROPS = r"(?:[&!]\S{0,64}+[ \t]++){0,4}+"
+_YAML_NAME = (
+    _YAML_Q + _NV_LABEL + _YAML_Q + r":[ \t]*" + _YAML_NODE_PROPS + r"[\"']?[^\s\"']{0,128}?"
+)
+# An inline value (not a block header): a quoted one runs to its closing quote, across lines,
+# for up to 4096 characters (an unclosed quote does not withhold the rest of the text; past
+# the cap the rest of that line is withheld).
+_YAML_INLINE = (
+    r":[ \t]+(?!"
+    + _YAML_NODE_PROPS
+    + r"[|>][1-9+-]{0,2}[ \t]*(?:#|\r?\n|\Z))"
+    + _REDACTED
+    + r"(\"(?:[^\"\\]|\\[\s\S]){0,4096}+\"?|'[^']{0,4096}+'?|\S[^\r\n]{0,4095}+)"
+)
+# A block scalar (value: |) or a plain scalar on the next lines, deeper than the entry.
+_YAML_NV_BLOCK = _yaml_block(r"(?:[|>][1-9+-]{0,2})?", _YAML_IN)
+
+
+def _yaml_name_first(name: str, value: str) -> re.Pattern[str]:
+    return re.compile(
+        _YAML_START
+        + _YAML_NAME
+        + name
+        + r"[\"']?[ \t]*(?:#[^\r\n]*)?\r?\n"
+        + _YAML_GAP
+        + _YAML_KEY_IN
+        + _YAML_Q
+        + _NV_VALUE
+        + _YAML_Q
+        + value
+    )
+
+
+def _yaml_value_first(name: str, value: str) -> re.Pattern[str]:
+    return re.compile(
+        _YAML_START
+        + _YAML_Q
+        + _NV_VALUE
+        + _YAML_Q
+        + value
+        + r"[^\r\n]*+\r?\n(?="
+        + _YAML_GAP
+        + _YAML_KEY_IN
+        + _YAML_NAME
+        + name
+        + r"[\"']?[ \t]*(?:#|\r?\n|\Z))"
+    )
+
+
 # The same pair with "=" or ":" after unquoted keys: Terraform HCL (env { name = "X" ... }),
 # TOML, YAML flow mappings ({name: X, value: y}), CloudFormation shorthand
 # (ParameterKey=X,ParameterValue=y) and helm --set (env[0].name=X,env[0].value=y). Fields of
@@ -945,11 +1022,17 @@ _NVU_GAP = r"(?:" + _NVU_SEP + _NVU_FIELD + r"){0,16}?" + _NVU_SEP
 _NVU_VALUE_KEY = r"(?<![\w-])" + _NV_VALUE + r"[ \t]*[:=][ \t]*" + _REDACTED
 
 
+# A Python string or bytes prefix before a quote (name=b'x-api-key', value=b'...').
+_STR_PREFIX = r"(?i:[rbuf]{1,2})?"
+
+
 def _nvu_name(name: str) -> str:
     return (
         r"(?<![\w-])"
         + _NV_LABEL
-        + r"[ \t]*[:=][ \t]*(?:\"[^\"\n]{0,128}?"
+        + r"[ \t]*[:=][ \t]*"
+        + _STR_PREFIX
+        + r"(?:\"[^\"\n]{0,128}?"
         + name
         + r"\"|'[^'\n]{0,128}?"
         + name
@@ -1181,42 +1264,11 @@ _RULES: tuple[_Rule, ...] = (
                 2,
                 _rest_to(_json_unit, 1),
             ),
-            (
-                re.compile(
-                    _YAML_START
-                    + _NV_LABEL
-                    + r":[ \t]*[\"']?[^\s\"']{0,128}?"
-                    + name
-                    + r"[\"']?[ \t]*(?:#[^\r\n]*)?\r?\n"
-                    + _YAML_GAP
-                    + _YAML_IN
-                    + r"[ \t]*"
-                    + _NV_VALUE
-                    + r":[ \t]+"
-                    + _REDACTED
-                    + r"(\S[^\r\n]{0,4095})"
-                ),
-                3,  # after yi and yd
-                _LINE_REST,
-            ),
-            (
-                re.compile(
-                    _YAML_START
-                    + _NV_VALUE
-                    + r":[ \t]+"
-                    + _REDACTED
-                    + r"(\S[^\r\n]{0,4095}+)[^\r\n]*+\r?\n(?="
-                    + _YAML_GAP
-                    + _YAML_IN
-                    + r"[ \t]*"
-                    + _NV_LABEL
-                    + r":[ \t]*[\"']?[^\s\"']{0,128}?"
-                    + name
-                    + r"[\"']?[ \t]*(?:#|\r?\n|\Z))"
-                ),
-                3,  # after yi and yd
-                _LINE_REST,
-            ),
+            # Group: after yi, yd and ys (and bi for a block).
+            (_yaml_name_first(name, _YAML_INLINE), 4, _LINE_REST),
+            (_yaml_name_first(name, _YAML_NV_BLOCK), 5, _LINE_REST),
+            (_yaml_value_first(name, _YAML_INLINE), 4, _LINE_REST),
+            (_yaml_value_first(name, _YAML_NV_BLOCK), 5, _LINE_REST),
             (  # Hadoop/Hive *-site.xml: <property><name>x.password</name><value>v</value>
                 re.compile(
                     r"(?i:<name>)[ \t]*[^<\s]{0,128}?"
@@ -1270,9 +1322,9 @@ _RULES: tuple[_Rule, ...] = (
         # Opening quote, one character, closing quote. The first 4096 characters are the group;
         # the lookahead reads the rest to the closer (one parse each, so linear).
         for start, unit, close, check in (
-            ('"', r"[^\"\\\n]|\\.", '"', _not_scheme_reference(1)),
-            ("'", r"[^'\\\n]|\\.", "'", _not_scheme_reference(1)),
-            (r"(?![\"'])", r"[^\s,;}\]\"']", "", _holds_value),
+            (_STR_PREFIX + '"', r"[^\"\\\n]|\\.", '"', _not_scheme_reference(1)),
+            (_STR_PREFIX + "'", r"[^'\\\n]|\\.", "'", _not_scheme_reference(1)),
+            (r"(?!" + _STR_PREFIX + r"[\"'])", r"[^\s,;}\]\"']", "", _holds_value),
         )
         for value in (start + "((?:" + unit + "){1,4096}+)(?=(?:" + unit + ")*+" + close,)
         for pattern in (

@@ -52,6 +52,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Round 35: the audit log redacts a `-p` option pair unless its value is a number, a port mapping or a path.
 
 ### Security
+- Dependencies: the `[litellm]` extra and its CI lock move to LiteLLM 1.113.4, which replaces orjson 3.13.0 (PYSEC-2026-4403, -4404, -4405, -4406; no orjson fix) with meteorjson 3.13.0; the guardrail now also starts on 1.113.4.
 - Review round 31 (13 fixes):
   - Audit log: a labelled secret written as a Python bytes or raw literal (`{'db_password': b'...'}`) was logged in clear; a quoted labelled value over 4096 characters had its tail logged in clear. `redact_text` and DLP had the same long-value tail leak for password and secret assignments.
   - DLP `scan_args`: a secret in JSON nested more than 4 levels deep inside strings passed unscanned; it now fails closed, as the other caps do.

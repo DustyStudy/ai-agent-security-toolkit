@@ -3,7 +3,7 @@
 Glue only: the checks live in :mod:`agentsec.integrations.litellm_policy`. This module uses
 LiteLLM's public guardrail API (``CustomGuardrail`` and its native pre-call, post-call and
 stream hooks) and never its unified ``apply_guardrail`` translation, so the checks see the
-whole request body and the whole answer. Tested with LiteLLM 1.113.0rc1.
+whole request body and the whole answer. Tested with LiteLLM 1.113.0rc1, 1.113.0 and 1.113.4.
 """
 
 from __future__ import annotations

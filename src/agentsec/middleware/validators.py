@@ -860,7 +860,7 @@ def _fetched_urls(text: str) -> list[str]:
             urls += dict.fromkeys(
                 u.strip() for v in (_unescape(value), value) for u in v.split(";") if u.strip()
             )
-        elif name == "srcdoc":  # an iframe document: its images load with no click
+        elif name == "srcdoc" and tag_name == "iframe":  # its images load with no click
             urls += _fetched_urls(_unescape(value))
         elif tag_name == "meta" and name == "content":  # http-equiv=refresh navigates
             urls += dict.fromkeys(

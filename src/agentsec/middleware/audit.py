@@ -804,10 +804,14 @@ _JSON = json.JSONDecoder(parse_int=_parse_int, object_pairs_hook=_Pairs)
 # A label and its scalar in text that is not strict JSON (a trailing comma, cut off, Python
 # repr "{'tax_id': '219099999'}", a repr's keyword tax_id='...'), where the decode fails.
 _TEXT_LABEL = re.compile(
-    r"(?:([\"'])([^\"'\\\n]{1,200})\1[ \t]*:[ \t]*|(?<=[(,])[ \t]*([A-Za-z_]\w{0,199})[ \t]*=[ \t]*)"
-    # A quoted value may carry a literal prefix (b'...', rb'...'); one past the cap matches its
-    # first 4096 characters, with no closing quote (_over_cap).
-    r"(?:(?i:[rbuf]{1,2})?([\"'])((?:(?!\4)[^\\\n]|\\.){1,4096}+)(?:\4|(?=(?!\4)[^\\\n]|\\.))"
+    r"(?:([\"'])([^\"'\\\n]{1,200})\1[ \t]*:[ \t]*|(?<=[(,])[ \t]*([A-Za-z_]\w{0,199})[ \t]*=[ \t]*"
+    # A (name, value) pair: [('x-api-key', '...')], ValueError(('password', '...')).
+    r"|(?<=[(\[])[ \t]*([\"'])([^\"'\\\n]{1,200})\4[ \t]*,[ \t]*)"
+    # A quoted value may carry a literal prefix (b'...', rb'...', r#"..."#) or open with three
+    # quotes; one past the cap or a raw newline matches up to there, with no closing quote
+    # (_over_cap), and _quoted_end finds where it really ends.
+    r"(?:(?:(?i:[rbuf]{1,2})?|r\#{1,8})([\"'])(?:\6\6)?"
+    r"((?:(?!\6)[^\\\n]|\\.){1,4096}+|(?=\n))(?:\6|(?=(?!\6)[^\\]|\\))"
     r"|([\[(][^\[\]()\n]{0,1024}[\])])"
     # Unquoted, only a number ({"tax_id": 219099999,}): a bare word is code (os.environ).
     r"|(-?\d{1,64})(?![\w.])"
@@ -817,6 +821,12 @@ _TEXT_LABEL = re.compile(
 )
 # The rest of a quoted value, to its closing quote or the end of the text.
 _STRING_REST = {q: re.compile(r"(?s)(?:[^\\" + q + r"]|\\.)*") for q in "\"'"}
+# The same for a triple-quoted value: to its closing three quotes.
+_TRIPLE_REST = {
+    q: re.compile(r"(?s)(?:[^\\" + q + r"]|\\.|" + q + "(?!" + q * 2 + "))*") for q in "\"'"
+}
+# After a (name, value) pair's value: the rest of its closing quotes (''', "#), then its bracket.
+_PAIR_END = re.compile(r"[\"'#]*[ \t]*[)\]]")
 # Brackets, and the strings that may hold one; an unclosed string runs to the end (never fails).
 _BRACKET_TOKEN = re.compile(r"""(?s)[{}\[\]()]|"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?""")
 # A run of digits, maybe spaced or hyphenated (219-09-9999).
@@ -890,21 +900,43 @@ def _text_relabelled(text: str) -> str:
     for m in _label_matches(text):
         if m.start() < cursor:
             continue  # inside an object already withheld
-        name = m[2] or m[3]
-        if _over_cap(m):
-            if _hinted(_MAYBE_LABEL, name) and (kind := _credential_key(name[-200:])) is not None:
-                # Withheld to its closing quote (to the end if it has none), not cut at the cap.
-                out += [text[cursor : m.start(5)], f"[REDACTED:{kind}]"]
-                cursor = _STRING_REST[m[4]].match(text, m.end(5)).end()  # type: ignore[union-attr]
-        elif m[8] is None:
+        name = m[2] or m[3] or m[5]
+        kind = _credential_key(name[-200:]) if _hinted(_MAYBE_LABEL, name) else None
+        if m[7] is not None and kind is not None and not m[7].startswith("[REDACTED:"):
+            # Withheld to its closing quote (to the end if it has none), not cut at the cap,
+            # a newline or the first quote of a triple-quoted or raw string.
+            out += [text[cursor : m.start(7)], f"[REDACTED:{kind}]"]
+            cursor = _quoted_end(text, m)
+        elif _over_cap(m):
+            if _hinted(_MAYBE_LABEL, name) and _ssn_key(name[-200:]):
+                end = _quoted_end(text, m)
+                inner = _DIGIT_RUN.sub(lambda d: str(_ssn_relabel(d[0])), text[m.start(7) : end])
+                out += [text[cursor : m.start(7)], inner]
+                cursor = end
+        elif m[10] is None:
             new = _text_labelled(m)
             if new != m[0]:
                 out += [text[cursor : m.start()], new]
                 cursor = m.end()
-        elif _hinted(_MAYBE_LABEL, name) and (kind := _credential_key(name[-200:])) is not None:
-            out += [text[cursor : m.start(8)], f"[REDACTED:{kind}]"]
-            cursor = _object_end(text, m.end(8) - 1)
+        elif kind is not None:
+            out += [text[cursor : m.start(10)], f"[REDACTED:{kind}]"]
+            cursor = _object_end(text, m.end(10) - 1)
     return "".join([*out, text[cursor:]]) if out else text
+
+
+def _quoted_end(text: str, m: re.Match[str]) -> int:
+    """Where the quoted value m[7] ends: before its closing quote (three for a triple-quoted
+    value, the quote and its hashes for r#"..."#), across newlines; the end of ``text`` if
+    it has none."""
+    q, start = m[6], m.start(6)
+    hashes = 0
+    while text[start - 1 - hashes] == "#":
+        hashes += 1  # the r#"..."# prefix _TEXT_LABEL matched, at most 8
+    if hashes:
+        end = text.find(q + "#" * hashes, m.start(7))
+        return len(text) if end < 0 else end
+    rest = _TRIPLE_REST if text.startswith(q * 3, start) else _STRING_REST
+    return rest[q].match(text, m.start(7)).end()  # type: ignore[union-attr]
 
 
 def _ssn_objects(text: str) -> str:
@@ -913,34 +945,38 @@ def _ssn_objects(text: str) -> str:
     out: list[str] = []
     cursor = 0
     for m in _label_matches(text):
-        name = m[2] or m[3]
+        name = m[2] or m[3] or m[5]
         if (
-            m[8] is None
+            m[10] is None
             or m.start() < cursor  # inside one already read
             or not _hinted(_MAYBE_LABEL, name)
             or _credential_key(name[-200:]) is not None
             or not _ssn_key(name[-200:])
         ):
             continue
-        end = _object_end(text, m.end(8) - 1)
-        inner = _DIGIT_RUN.sub(lambda d: str(_ssn_relabel(d[0])), text[m.end(8) : end])
-        out += [text[cursor : m.end(8)], inner]
+        end = _object_end(text, m.end(10) - 1)
+        inner = _DIGIT_RUN.sub(lambda d: str(_ssn_relabel(d[0])), text[m.end(10) : end])
+        out += [text[cursor : m.end(10)], inner]
         cursor = end
     return "".join([*out, text[cursor:]]) if out else text
 
 
 def _over_cap(m: re.Match[str]) -> bool:
-    """A quoted value that runs on past _TEXT_LABEL's cap: the match ends inside it."""
-    return m[5] is not None and m.end() == m.end(5)
+    """A quoted value that runs on past _TEXT_LABEL's cap or a raw newline: the match ends
+    inside it."""
+    return m[7] is not None and m.end() == m.end(7)
 
 
 def _label_matches(text: str) -> Iterator[re.Match[str]]:
-    """_TEXT_LABEL's matches. After a value past the cap the search resumes inside it, so a
-    label in it is still read, as when such a value matched nothing."""
+    """_TEXT_LABEL's matches. After a value past the cap or a newline the search resumes inside
+    it, so a label in it is still read, as when such a value matched nothing. A pair's two items
+    must close the bracket: in ['sshpass', '-p', pw] '-p' is no value of 'sshpass'."""
     pos = 0
     while (m := _TEXT_LABEL.search(text, pos)) is not None:
-        yield m
-        pos = m.start() + 1 if _over_cap(m) else m.end()
+        over = _over_cap(m)
+        pos = m.start() + 1 if over else m.end()
+        if m[5] is None or over or m[10] is not None or _PAIR_END.match(text, m.end()):
+            yield m
 
 
 def _object_end(text: str, start: int) -> int:
@@ -957,8 +993,8 @@ def _object_end(text: str, start: int) -> int:
 
 
 def _text_labelled(m: re.Match[str]) -> str:
-    name = m[2] or m[3]
-    group = next(g for g in (5, 6, 7) if m[g] is not None)
+    name = m[2] or m[3] or m[5]
+    group = next(g for g in (7, 8, 9) if m[g] is not None)
     value = m[group]
     if not _hinted(_MAYBE_LABEL, name) or value.startswith("[REDACTED:"):
         return m[0]

@@ -71,6 +71,9 @@ _UNPARSED = "<unparsed>"
 _BROKEN = ("?tool_markup", _UNPARSED)
 _GLM = re.compile(rf"\s*({_NAME})\s*(?=<arg_key>|</tool_call>)")
 # vLLM's glm4_moe parser takes the first line as the name and pairs anywhere after it.
+# A bare one-line body _NAME does not cover (a zero-width character, "functions:run_shell"): read
+# as a name for the bare-name rule. Linear: the class excludes whitespace and is bounded.
+_GLM_BARE = re.compile(r"""\s*([^\s<>{}\[\]"'(),]{1,128})\s*(?=</tool_call>)""")
 _GLM_LINE = re.compile(rf"\s*({_NAME})[ \t]*\r?\n")
 # Argument formats as (opener, closers...): each value runs to its closer (see _tagged).
 _GLM_ARG = (re.compile("<arg_key>"), re.compile(r"</arg_key>\s*<arg_value>"), "</arg_value>")
@@ -336,7 +339,7 @@ def _at(
             if text[j] in "`~":
                 return _malformed(text, j, "</tool_call>")
             return _json_calls(text, j, "</tool_call>")
-        m = _GLM.match(text, i)
+        m = _GLM.match(text, i) or _GLM_BARE.match(text, i)
         if m and text.startswith("</tool_call>", m.end()) and "\n" not in text[i : m.end()]:
             # A bare name on one line is prose naming the tags ("<tool_call> and </tool_call>")
             # unless it is a known name or, with no tools declared, the whole body.
@@ -344,11 +347,12 @@ def _at(
             if not (listed or not declared and m.span(1) == (i, m.end())):
                 m = None
         lenient: list[tuple[str, Any]] = []
-        if m is None:
+        if m is None or m.re is _GLM_BARE:
             # Qwen-Agent's regex fallback runs a JSON name in any closed body ('call: {...}'),
             # and vLLM's GLM parser a first-line name with stray text before its arguments.
             if text.find("</tool_call>", j, j + _WINDOW) >= 0:
                 lenient = _malformed(text, j, "</tool_call>")
+        if m is None:
             m = _GLM_LINE.match(text, i)
             if m is None or text.find("</tool_call>", m.end()) < 0:
                 return lenient

@@ -195,6 +195,25 @@ def test_plain_ascii_data_names_are_still_data():
     assert text_calls([PROSE], known=SHELL, declared=True) == []
 
 
+@pytest.mark.parametrize("name", ["run\u200b_shell", "functions:run_shell", "tools/run_shell"])
+@pytest.mark.parametrize("declared", [False, True])
+def test_glm_bare_name_outside_the_name_pattern_is_read(name, declared):
+    text = f"<tool_call>{name}</tool_call>"
+    assert text_calls([text], known=SHELL, declared=declared) == [(name, "{}")]
+
+
+def test_glm_bare_body_prose_still_passes():
+    for text in [PROSE, "<tool_call> a:b </tool_call>", "<tool_call>see <b>x</b></tool_call>"]:
+        assert text_calls([text], known=SHELL, declared=True) == []
+    assert text_calls(["<tool_call> a:b </tool_call>"], known=SHELL) == []
+
+
+def test_glm_bare_body_stays_linear():
+    with cpu_budget(2.0, "glm bare"):
+        text_calls(["<tool_call>" + "a:\u200b" * 70_000 + "</tool_call>"], known=SHELL)
+        text_calls(["<tool_call> " + "x" * 120 + " " * 5 + "</tool_call" * 8000], known=SHELL)
+
+
 def test_odd_name_normalising_stays_linear():
     with cpu_budget(2.0, "odd"):
         big = json.dumps([{"name": "\uff41\u200b:/" * 60_000, "parameters": {}}])

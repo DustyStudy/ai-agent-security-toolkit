@@ -176,7 +176,7 @@ def test_review_redacted(text, secret):
         # 1: flag clusters stay flags.
         "mysql --" + PW + " -v",
         "mysql --" + PW + " -abc",
-        '["tool", "--' + PW + '", "-sBN"]',
+        '["mysqldump", "--' + PW + '", "-sBN"]',
         # 2: prose and placeholders.
         "Run mysqladmin " + PW + " first",
         "the mysqladmin " + PW + " command",
@@ -212,4 +212,63 @@ def test_review_mode_words_kept(text, kept):
 )
 def test_review_adversarial_stays_linear(unit):
     with cpu_budget(10, "gaps review redact"):
+        redact.redact_text(_fill(unit))
+
+
+# Small gaps: a prefix or a path before mysqladmin; short dash secrets outside mysql clients.
+@pytest.mark.parametrize(
+    "text, secret",
+    [
+        ("sudo mysqladmin " + PW + " " + LM, LM),
+        ("sudo -u root mysqladmin " + PW + " " + LM, LM),
+        ("doas mysqladmin " + PW + " " + LM, LM),
+        ("env MYSQL_HOST=db mysqladmin " + PW + " " + LM, LM),
+        ("C:\\bin\\mysqladmin.exe " + PW + " " + LM, LM),
+        ("/usr/bin/mysqladmin " + PW + " " + LM, LM),
+        ('"C:\\Program Files\\MySQL\\bin\\mysqladmin.exe" ' + PW + " " + LM, LM),
+        ("tool --" + PW + " -abc", "-abc"),
+        ("tool --" + PW + " -sBN", "-sBN"),
+        ("tool --" + PW + " -abc db", "-abc"),
+        ('["tool", "--' + PW + '", "-sBN"]', "-sBN"),
+    ],
+)
+def test_small_redacted(text, secret):
+    out, findings = redact.redact_text(text)
+    assert findings and secret not in out, out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Run sudo mysqladmin " + PW + " first",
+        "sudo mysqladmin " + PW + " <new>",
+        "/usr/bin/mysqladmin " + PW + " NEW_" + PW.upper(),
+        "mysql --" + PW + " -sBN",
+        "/usr/bin/mysql --" + PW + " -sBN db",
+        "mariadb --" + PW + " -abc",
+        "mysqldump.exe --" + PW + " -sBN",
+        '["mysql", "--' + PW + '", "-sBN"]',
+        "tool --" + PW + " -v db",
+        "tool --" + PW + " -q",
+        "tool --" + PW + " --verbose",
+        "tool --no-" + PW + " -it db",
+    ],
+)
+def test_small_no_false_positive(text):
+    assert redact.redact_text(text)[1] == []
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "(" * 50,
+        "; " + "a/" * 200 + "mysqladmin " + PW + " ",
+        'sudo "' + "a\\" * 200 + "\n",
+        "env " + "A=b " * 20 + "\n",
+        "x" * 600 + " --" + PW + " -ab ",
+        "mysql " + "--" + PW + " -ab " * 50,
+    ],
+)
+def test_small_adversarial_stays_linear(unit):
+    with cpu_budget(10, "gaps small redact"):
         redact.redact_text(_fill(unit))

@@ -388,6 +388,14 @@ _MYSQLADMIN_NEW = (
     r"\\{0,7}[\"']?(?!<|[A-Z][A-Z0-9]{0,63}(?:_[A-Z0-9]{1,64}){1,8}(?![^\s\"';|&])"
     r"|[A-Za-z]{1,64}[.!?:,][ \t]*(?:[\"'\r\n]|\Z))"
 )
+# What may come between a command's start and mysqladmin: sudo/doas and their options
+# (sudo -u root), env VAR=x, then a path, bare or quoted ("C:\Program Files\...\mysqladmin.exe").
+_MYSQLADMIN_CMD = (
+    r"(?:(?:sudo|doas)(?:[ \t]+-[^\s-]\S{0,31}(?:[ \t]+[^\s=-]\S{0,31})?){0,4}[ \t]+"
+    r"|env(?:[ \t]+\w{1,64}=[^\s\"']{0,256}+){1,8}[ \t]+)?"
+    r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
+    r"|(?:[^\s\"'`;&|()$<>]{0,256}[/\\])?" + _MYSQLADMIN_BARE + ")"
+)
 _CLI_FLAG = (
     r"(?:(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
     r"|secret[-_]string|(?:secret|access)[-_]key|api[-_]?key))"
@@ -460,11 +468,11 @@ _CLI_FLAG = (
     + _ARGV_END
     + r"\s*(?=\\{0,7}[\"']))"
     # Bare mysqladmin password NEW (see _MYSQLADMIN_NEW): the last word only where mysqladmin
-    # starts a command (line start, $ prompt, ; & | ( or a quote before it), so "Run mysqladmin
-    # password first" stays prose; anywhere when NEW is secret-shaped or a mysqladmin command
-    # follows it.
+    # starts a command (line start, $ prompt, ; & | ( or a quote before it, then the prefixes
+    # and path of _MYSQLADMIN_CMD), so "Run mysqladmin password first" stays prose; anywhere
+    # when NEW is secret-shaped or a mysqladmin command follows it.
     + r"|(?:(?m:^)|[;&|(`\"'$])[ \t]*"
-    + _MYSQLADMIN_BARE
+    + _MYSQLADMIN_CMD
     + r"(?="
     + _MYSQLADMIN_NEW
     + r"[^\s\"';|&]{1,256}+[ \t]*(?:[\"'\r\n;|&]|\Z))"
@@ -761,6 +769,19 @@ def _not_a_closer(m: re.Match[str]) -> bool:
     reference (see _REFERENCE: "$GITHUB_TOKEN", "${var.db_password}")."""
     value = m.group(1)
     return re.fullmatch(r"[\s)\]};,]*", value) is None and not _REFERENCE.fullmatch(value)
+
+
+_MYSQL_CLIENT = re.compile(
+    r"(?i)(?<![\w.-])(?:mysql(?:admin|dump|import|show|check|slap|binlog)?|mariadb[a-z-]{0,16})"
+    r"(?:\.exe)?(?![\w-])"
+)
+
+
+def _not_mysql_client(m: re.Match[str]) -> bool:
+    """No mysql-family client earlier on the line (its last 512 characters)."""
+    floor = max(0, m.start() - 512)
+    start = m.string.rfind("\n", floor, m.start()) + 1 or floor
+    return _MYSQL_CLIENT.search(m.string, max(start, floor), m.start()) is None
 
 
 def _not_a_reference(m: re.Match[str]) -> bool:
@@ -1237,6 +1258,23 @@ _RULES: tuple[_Rule, ...] = (
         group=1,
     ),
     *_assignment_rules("cli_credential", _CLI_FLAG, None),
+    # The rules above read a flag cluster (-abc, -sBN) as the next flag. Outside mysql-family
+    # clients (whose --password never takes a value after a blank) it is the value: tool
+    # --password -sBN. A single letter (-v) stays a flag, as do negated flags (--no-password).
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(
+            r"(?<![\w-])--(?!(?i:no|ask|prompt|skip|without|read)[-_])"
+            r"(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
+            r"|(?:secret|access)[-_]key|api[-_]?key))"
+            r"(?:[ \t]+|" + _ARGV_END + r"\s*|\\{0,7}[\"'][ \t]+)\\{0,7}[\"']?"
+            r"(-(?=[A-Za-z]{2,5}(?![A-Za-z-]))(?:[a-z]{2,3}|[a-z]{0,4}[A-Z]{1,3}))"
+            r"(?![^\s\"',;|&)\]])"
+        ),
+        check=_not_mysql_client,
+        group=1,
+    ),
     *_assignment_rules("cli_credential", _PS_PARAM, _ps_literal),
     *_assignment_rules("cli_credential", _PS_SECURE, _ps_literal),
     # "x" | ConvertTo-SecureString -AsPlainText

@@ -681,12 +681,14 @@ def _json_strings(value: Any, path: str, extra: tuple[_Rule, ...]) -> Iterator[t
 
 
 def _json_leaves(text: str, path: str, inside: int) -> Iterator[tuple[str, str]]:
-    if inside >= _JSON_DEPTH or text.lstrip()[:1] not in ("{", "["):
+    if text.lstrip()[:1] not in ("{", "["):
         return
     try:
         decoded = json.loads(text)
     except (ValueError, RecursionError):
-        return
+        return  # not JSON: read as the text it is, at any depth
+    if inside >= _JSON_DEPTH:
+        raise _TooDeep  # JSON still to decode past the cap is not scanned: fail closed
     stack: list[tuple[Any, int]] = [(decoded, 0)]
     while stack:
         node, depth = stack.pop()
@@ -807,7 +809,8 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
     """Every string or number under an SSN label key ({"ssn": 123456789} in a tool_use input)
     anywhere in ``node``, as "ssn: <value>" with its path: the us_ssn rule takes a bare 9-digit
     value only after its label, and a body walk scans keys and values apart. A JSON string
-    (OpenAI ``function.arguments``) is read decoded, up to ``_JSON_DEPTH`` strings deep."""
+    (OpenAI ``function.arguments``) is read decoded, up to ``_SSN_JSON_DEPTH`` strings deep;
+    JSON still to decode past that raises ``_TooDeep``."""
 
     def full(link: Any) -> tuple[Any, ...]:
         keys = []
@@ -827,12 +830,15 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
         elif isinstance(value, list | tuple):
             stack += [((link, i), v, under, inside) for i, v in enumerate(value)]
         elif isinstance(value, str):
-            if inside < _JSON_DEPTH and value.lstrip()[:1] in ("{", "["):
+            if value.lstrip()[:1] in ("{", "["):
                 try:
-                    stack.append(((link, "(json)"), json.loads(value), under, inside + 1))
+                    decoded = json.loads(value)
                 except (ValueError, RecursionError):
                     pass
                 else:
+                    if inside >= _SSN_JSON_DEPTH:
+                        raise _TooDeep  # JSON past the cap is not read: ssn_late fails closed
+                    stack.append(((link, "(json)"), decoded, under, inside + 1))
                     continue
             if under:
                 yield full(link), f"ssn: {value}"
@@ -841,25 +847,33 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
 
 
 _JSON_DEPTH = 4  # JSON inside JSON strings, decoded this deep (as the LiteLLM final-body gate)
+# ssn_labelled reads as deep as the gateway decodes escapes (outbound.MAX_DECODE_LEVELS), so a
+# body that gate forwards is never blocked here only for its depth.
+_SSN_JSON_DEPTH = 8
 
 
 def ssn_late(policy: DlpPolicy, node: Any) -> Iterator[tuple[tuple[Any, ...], DlpMatch]]:
     """Redact or block matches :func:`ssn_labelled` texts show that their value alone does not
     (a bare 123456789): those only the label finds, which a per-string scan cannot redact in
-    place. One the value shows by itself (123-45-6789) is left to that scan's own mode."""
-    for path, text in ssn_labelled(node):
-        found = [m for m in policy.scan(text, "upstream").matches if m.action in _ACTS]
-        if not found:
-            continue
-        cut = len("ssn: ")
-        seen = [
-            (m.offset + cut, m.offset + cut + m.length)
-            for m in policy.scan(text[cut:], "upstream").matches
-            if m.action in _ACTS
-        ]
-        for m in found:
-            if not any(a <= m.offset and m.offset + m.length <= b for a, b in seen):
-                yield path, m
+    place. One the value shows by itself (123-45-6789) is left to that scan's own mode.
+    JSON strings nested past ``_SSN_JSON_DEPTH`` give one scan_limit block (fail closed)."""
+    try:
+        for path, text in ssn_labelled(node):
+            found = [m for m in policy.scan(text, "upstream").matches if m.action in _ACTS]
+            if not found:
+                continue
+            cut = len("ssn: ")
+            seen = [
+                (m.offset + cut, m.offset + cut + m.length)
+                for m in policy.scan(text[cut:], "upstream").matches
+                if m.action in _ACTS
+            ]
+            for m in found:
+                if not any(a <= m.offset and m.offset + m.length <= b for a, b in seen):
+                    yield path, m
+    except _TooDeep:
+        if policy.strictest("upstream") in _ACTS:
+            yield (), DlpMatch("scan_limit", "unscanned", "upstream", 0, 0, "block")
 
 
 _ACTS = ("redact", "block")

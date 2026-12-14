@@ -31,7 +31,8 @@ def _domain(user: str) -> str | None:
     if not domain.isascii():
         # Checked before lower(): it maps some non-ASCII letters to ASCII (KELVIN SIGN to "k").
         return None
-    domain = domain.lower().rstrip(".")
+    # No trailing-dot strip: "a@corp.example." would pass here but miss the disabled-user list.
+    domain = domain.lower()
     if not local or not _DOMAIN.fullmatch(domain):
         return None
     return domain

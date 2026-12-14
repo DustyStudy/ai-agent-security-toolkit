@@ -526,6 +526,13 @@ class SafeCommandRunner:
             raise TypeError("inherit_env must be a sequence of names, not a string")
         self._env = {k: os.environ[k] for k in inherit_env if k in os.environ}
         self._env.update(env or {})
+        if os.name == "nt":
+            # Windows searches the cwd (agent-writable) before PATH when the child starts a
+            # program by bare name; this turns that off. Set last, any case, so callers can't drop it.
+            var = "NoDefaultCurrentDirectoryInExePath"
+            for k in [k for k in self._env if k.upper() == var.upper()]:
+                del self._env[k]
+            self._env[var] = "1"
 
     def _run_bounded(
         self, argv: list[str], workdir: str, executable: str | None = None

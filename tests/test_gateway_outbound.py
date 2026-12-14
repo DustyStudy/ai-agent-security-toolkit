@@ -153,6 +153,57 @@ def test_a_secret_split_across_text_parts_is_blocked(tmp_path, mode, role):
     assert SECRET[10:] not in json.dumps(sink.records)
 
 
+def _split_runs():
+    a, b = SECRET[:10], SECRET[10:]
+    calls = [_tool_call('{"q": "x"}'), {**_tool_call('{"q": "y"}'), "id": "c2"}]
+    return {
+        "user_user": [{"role": "user", "content": a}, {"role": "user", "content": b}],
+        "user_parts_then_string": [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "x"}, {"type": "text", "text": a}],
+            },
+            {"role": "user", "content": b},
+        ],
+        "system_developer": [
+            {"role": "system", "content": a},
+            {"role": "developer", "content": b},
+            {"role": "user", "content": "hi"},
+        ],
+        "tool_tool": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": None, "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "c1", "content": a},
+            {"role": "tool", "tool_call_id": "c2", "content": b},
+        ],
+    }
+
+
+@pytest.mark.parametrize("mode", ["block", "redact"])
+@pytest.mark.parametrize("case", sorted(_split_runs()))
+def test_a_secret_split_across_consecutive_same_turn_messages_is_blocked(tmp_path, mode, case):
+    # The model reads consecutive messages of one turn as one text, as it does a message's parts.
+    app, up, sink = app_for(tmp_path, mode)
+    messages = _split_runs()[case]
+    status, _ = call(app, body={"model": "local", "messages": messages})
+    assert status == 400 and up.requests == []
+    rec = [r for r in sink.records if r["event"] == "gateway_outbound_blocked"]
+    first = 2 if case == "tool_tool" else 0
+    assert rec and f"request.messages[{first}].content.(joined)" in rec[0]["data"]["locations"]
+
+
+def test_a_secret_split_across_turns_is_not_joined(tmp_path):
+    # Different turns are separated by the chat template, so their texts are not joined.
+    app, up, _ = app_for(tmp_path, "block")
+    messages = [
+        {"role": "user", "content": SECRET[:10]},
+        {"role": "assistant", "content": SECRET[10:]},
+        {"role": "user", "content": "ok"},
+    ]
+    status, _ = call(app, body={"model": "local", "messages": messages})
+    assert status == 200 and len(up.requests) == 1
+
+
 @pytest.mark.parametrize("mode", ["block", "redact", None])
 @pytest.mark.parametrize(
     "parts",

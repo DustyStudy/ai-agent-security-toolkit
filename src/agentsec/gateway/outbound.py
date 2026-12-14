@@ -85,23 +85,44 @@ def upstream_policy(dlp: DlpPolicy, cred_mode: str, pii_mode: str) -> DlpPolicy:
     return dataclasses.replace(dlp, modes=modes, kind_modes=kinds)
 
 
+def _turn(role: str) -> str:
+    """The turn a message's text is read in: templates that take no developer turn render it
+    as a system one, run together with the system messages next to it."""
+    return "system" if role == "developer" else role
+
+
 def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
-    """Redact or block matches in each message's text parts joined with no separator, as
-    model servers join them into one prompt: a secret split across parts matches in none.
+    """Redact or block matches in the text parts of each run of consecutive messages of one
+    turn joined with no separator, as model servers join them into one prompt: a secret split
+    across parts or messages matches in none.
     Pass the unredacted messages: redacting one part can hide the rest of a match (a key block
     one line per part). Each match the per-part scan did not report at the same span is
     returned as a block: it cannot be redacted in place. That covers a match crossing a part
     boundary and one inside a part whose context (``password = ``) sits in an earlier part.
     A match within a span the per-part scan acts on is skipped: past the scan limit a window
     edge can cut a value, and the shorter match is still redacted whole in its part."""
-    hits = []
+    # Runs of consecutive messages of one turn (consecutive user messages, tool results), as
+    # the injection screen groups them: (index of the run's first message, its texts).
+    runs: list[tuple[int, list[str]]] = []
+    role = None
     for i, m in enumerate(messages):
-        content = m.get("content") if isinstance(m, dict) else None
-        parts = [
-            p["text"]
-            for p in (content if isinstance(content, list) else [])
-            if isinstance(p, dict) and isinstance(p.get("text"), str)
-        ]
+        if not isinstance(m, dict):
+            continue
+        if _turn(str(m.get("role"))) != role:
+            runs.append((i, []))
+            role = _turn(str(m.get("role")))
+        content = m.get("content")
+        runs[-1][1].extend(
+            [content]
+            if isinstance(content, str)
+            else [
+                p["text"]
+                for p in (content if isinstance(content, list) else [])
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            ]
+        )
+    hits = []
+    for i, parts in runs:
         if len(parts) < 2:
             continue
         # Shared with the LiteLLM port: acted spans merged and searched with bisect, so a body of

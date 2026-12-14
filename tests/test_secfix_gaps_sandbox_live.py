@@ -108,8 +108,9 @@ def test_node_does_not_load_planted_module(tmp_path, work, extra):
     (work / "node_modules").mkdir()
     (work / "node_modules" / "evil.js").write_text(js)
     (work / "lib").mkdir()
-    (work / "lib" / "evil.js").write_text(js)
-    args = ["-e", "require('evil')"] if "NODE_PATH" in extra else ["-e", "0"]
+    # Only on NODE_PATH: Node also looks in ./node_modules, whatever NODE_PATH says.
+    (work / "lib" / "evilpath.js").write_text(js)
+    args = ["-e", "require('evilpath')"] if "NODE_PATH" in extra else ["-e", "0"]
     _check(tmp_path, "node", args, extra)
 
 

@@ -17,6 +17,7 @@ import io
 import json
 import re
 import tokenize
+import unicodedata
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -68,20 +69,27 @@ _GEMMA_ARG = re.compile(r"\s*(\w+):(?:<escape>(.*?)<escape>|([^,<>{}\[\]]*))\s*(
 # Arguments of a call whose markup does not parse: no parser reads them, so the guard denies it.
 _UNPARSED = "<unparsed>"
 _BROKEN = ("?tool_markup", _UNPARSED)
-_GLM = re.compile(rf"\s*({_NAME})\s*(?=<arg_key>|</tool_call>)")
+# A name as a lenient client reads it where a format's own markup ends it: beyond _NAME (a
+# zero-width character, "functions:run_shell", "tools/run_shell"), with no whitespace or JSON.
+# Linear: the class excludes whitespace and is bounded.
+_WIDE = r"""[^\s<>{}\[\]"'(),]{1,128}"""
+_NAME_ONLY = re.compile(_NAME)
+_GLM = re.compile(rf"\s*({_WIDE})\s*(?=<arg_key>|</tool_call>)")
 # vLLM's glm4_moe parser takes the first line as the name and pairs anywhere after it.
-_GLM_LINE = re.compile(rf"\s*({_NAME})[ \t]*\r?\n")
+_GLM_LINE = re.compile(rf"\s*({_WIDE})[ \t]*\r?\n")
 # Argument formats as (opener, closers...): each value runs to its closer (see _tagged).
 _GLM_ARG = (re.compile("<arg_key>"), re.compile(r"</arg_key>\s*<arg_value>"), "</arg_value>")
-_FUNCTION = re.compile(rf"({_NAME})\s*>\s*")
+_FUNCTION = re.compile(rf"({_WIDE})\s*>\s*")
 # vLLM's qwen3 parser ends a value at its closer, the next parameter, the function end or EOF.
 # Run by finditer, so no leading \s*: from every position of a whitespace run it would read the
 # rest of the run again (quadratic in one C call). The patterns that open with \s* are .match only.
 _PARAM = re.compile(
     r"<parameter=([^>\n]{1,128})>(.*?)(?:</parameter>|(?=<parameter=|</function>)|\Z)", re.S
 )
-_MISTRAL = re.compile(rf"({_NAME})(?:\[CALL_ID\][\w-]*)?\[ARGS\]")
-_KIMI = re.compile(rf"\s*(?:functions\.)?({_NAME}?)(?::\d+)?\s*<\|tool_call_argument_begin\|>")
+_MISTRAL = re.compile(rf"({_WIDE})(?:\[CALL_ID\][\w-]*)?\[ARGS\]")
+_MISTRAL_LOOSE = re.compile(rf"({_WIDE})(?=\{{)")  # NAME{json}, as a lenient client reads it
+_KIMI = re.compile(rf"\s*(?:functions\.)?({_WIDE}?)(?::\d+)?\s*<\|tool_call_argument_begin\|>")
+_HARMONY_NAME = re.compile(r"[^\s<]{1,128}")
 # Kimi K3 as vLLM's parser reads it: attributes in any order, space inside the markers, and an
 # argument with no type a string. The header runs to the first <|sep|>; markup there or in the
 # body that does not read so is refused, not read as no call or no arguments.
@@ -116,6 +124,8 @@ MAX_OPENERS = 64  # format openers parsed, and calls read, per text; past it the
 _NAME_KEY = re.compile(rf"""\bname\b["']?\s*:\s*["']?({_NAME})""")
 _ARGS_KEY = re.compile(r"""\b(?:parameters|arguments)\b["']?\s*:""")
 _WINDOW = 65536
+_NAMESPACE = re.compile(r"[.:/]")
+_PLAIN = re.compile(r"[a-z0-9_-]+")
 # JSON5 strings (kept) and comments (blanked, so a comment next to the name key hides nothing).
 # Linear: a string stops at its newline, an unclosed comment runs to the end once. A BOM is
 # JSON5 whitespace (blanked too); a line comment ends at any JSON5 line terminator.
@@ -139,6 +149,7 @@ def text_calls(
     texts: Iterable[str],
     tick: Callable[[], None] = lambda: None,
     known: Iterable[str] | None = None,
+    declared: bool = False,
 ) -> list[tuple[str, Any]]:
     """Every tool call written in ``texts`` as ``(name, arguments)``. ``texts`` may be views of
     one answer (a part, the parts joined, a stream view): a call is returned as many times as the
@@ -147,12 +158,14 @@ def text_calls(
     key stays in it, at any depth, so the plugin's duplicate-key check still refuses it).
     ``tick`` runs before each opener is parsed (the plugin's check timeout stops the parse
     there). With ``known``, a call in a fenced code block or a code span of a text with more
-    than code counts only if it names one of them."""
-    names = None if known is None else frozenset(known)
+    than code counts only if it names one of them. With ``declared`` (the request declares
+    tools) and ``known``, so does a whole-answer JSON call and a GLM call that is a bare name:
+    another name there is data (``[{"name": "train", "parameters": {...}}]``) or prose."""
+    names = None if known is None else frozenset(map(_norm, known))
     out: dict[tuple[str, str], list[tuple[str, Any]]] = {}
     for text in dict.fromkeys(texts):
         seen: dict[tuple[str, str], list[tuple[str, Any]]] = {}
-        for name, args in _calls(text, tick, names):
+        for name, args in _calls(text, tick, names, declared):
             args = args.raw if isinstance(args, _Dup) else args
             key = (name, json.dumps(args, sort_keys=True, default=str))
             seen.setdefault(key, []).append((name, args))
@@ -163,7 +176,10 @@ def text_calls(
 
 
 def _calls(
-    text: str, tick: Callable[[], None], known: frozenset[str] | None = None
+    text: str,
+    tick: Callable[[], None],
+    known: frozenset[str] | None = None,
+    declared: bool = False,
 ) -> list[tuple[str, Any]]:
     found: list[tuple[str, Any]] = []
     stripped = text.strip().lstrip("\ufeff").lstrip()
@@ -171,7 +187,15 @@ def _calls(
     for whole in dict.fromkeys((stripped, stripped.rpartition("</think>")[2].strip())):
         head = _json(whole, 0)[0] if whole.startswith("[") else None
         if whole.startswith("{") or isinstance(head, list) or head is _DEEP:
-            found += _json_calls(whole, 0, bare=True)
+            calls = _json_calls(whole, 0, bare=True)
+            if declared and known is not None:
+                # Unreadable markup (a lenient client may read a declared name in it) counts.
+                calls = [
+                    c
+                    for c in calls
+                    if _listed(c[0], known) or c[1] is _UNPARSED or isinstance(c[1], _Dup)
+                ]
+            found += calls
     # xLAM reads the first ```json block anywhere, and vLLM's xlam parser a plain ``` block too:
     # that one only when it holds JSON, so an ordinary code block is not parsed.
     fence = text.find("```json")
@@ -184,7 +208,7 @@ def _calls(
     for at in starts:
         calls = _json_calls(text, at, "```", bare=True)
         if known is not None and _FENCE_LINE.sub("", _outside_fences(text)).strip():
-            calls = [c for c in calls if c[0] in known or isinstance(c[1], _Dup)]
+            calls = [c for c in calls if _listed(c[0], known) or isinstance(c[1], _Dup)]
         found += calls
     found += _llama4(stripped)
     code = text
@@ -197,10 +221,10 @@ def _calls(
         tick()
         if n == MAX_OPENERS or len(found) > MAX_OPENERS:
             break
-        calls = _at(text, m.group(), m.end())
+        calls = _at(text, m.group(), m.end(), known, declared and known is not None)
         if known is not None and prose and code[m.start()] != text[m.start()]:
             # An example in a code block, unless it carries a repeated key (refused anywhere).
-            calls = [c for c in calls if c[0] in known or isinstance(c[1], _Dup)]
+            calls = [c for c in calls if _listed(c[0], known) or isinstance(c[1], _Dup)]
         found += calls
     else:
         if len(found) <= MAX_OPENERS:
@@ -262,7 +286,13 @@ def _gemma_args(body: str) -> Any:
     return _pairs(pairs)
 
 
-def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
+def _at(
+    text: str,
+    opener: str,
+    i: int,
+    names: frozenset[str] | None = None,
+    declared: bool = False,
+) -> list[tuple[str, Any]]:
     if opener in _JSON_TAGS:
         return _json_run(text, i, _JSON_TAGS[opener])
     if opener == "<|action_start|>":
@@ -314,21 +344,33 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
                 return _malformed(text, j, "</tool_call>")
             return _json_calls(text, j, "</tool_call>")
         m = _GLM.match(text, i)
+        if m and text.startswith("</tool_call>", m.end()) and "\n" not in text[i : m.end()]:
+            # A bare name on one line is prose naming the tags ("<tool_call> and </tool_call>")
+            # unless it is a known name or, with no tools declared, the whole body.
+            listed = names is not None and _listed(m.group(1), names)
+            exact = m.span(1) == (i, m.end())
+            if not (listed or not declared and exact and _namey(m.group(1))):
+                m = None
         lenient: list[tuple[str, Any]] = []
-        if m is None:
+        if m is None or _NAME_ONLY.fullmatch(m.group(1)) is None:
             # Qwen-Agent's regex fallback runs a JSON name in any closed body ('call: {...}'),
             # and vLLM's GLM parser a first-line name with stray text before its arguments.
             if text.find("</tool_call>", j, j + _WINDOW) >= 0:
                 lenient = _malformed(text, j, "</tool_call>")
+        if m is None:
             m = _GLM_LINE.match(text, i)
             if m is None or text.find("</tool_call>", m.end()) < 0:
-                return lenient
+                # A closed call with arguments whose name no reading takes: refused.
+                k = text.find("</tool_call>", j)
+                broken = k >= 0 and text.find("<arg_key>", j, k) >= 0
+                return lenient or ([_BROKEN] if broken else [])
         body = _until(text, m.end(), "</tool_call>")
         return [(m.group(1), _pairs(_tagged(body, *_GLM_ARG))), *lenient]
     if opener == "<function=":
         m = _FUNCTION.match(text, i)
-        if m is None:
-            return []
+        if m is None:  # a closed function with parameters whose name does not read: refused
+            k = text.find("</function>", i)
+            return [_BROKEN] if k >= 0 and text.find("<parameter=", i, k) >= 0 else []
         if text.startswith("{", m.end()):  # Llama 3.1: <function=NAME>{json}</function>
             return _named(m.group(1), text, m.end(), "</function>")
         body = _until(text, m.end(), "</function>")
@@ -348,7 +390,7 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
         j = _ws(text, i)
         if text.startswith(("[", "{"), j):  # [TOOL_CALLS][{"name": .., "arguments": ..}]
             return _json_calls(text, j)
-        m = _MISTRAL.match(text, j)
+        m = _MISTRAL.match(text, j) or _MISTRAL_LOOSE.match(text, j)
         return _named(m.group(1), text, m.end()) if m else []
     if opener == "<|python_tag|>":
         if text.startswith("{", j := _ws(text, i)):
@@ -358,14 +400,22 @@ def _at(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
         calls = _pythonic(src) or []
         return [(name.removesuffix(".call"), args) for name, args in calls]
     if opener == "to=functions.":
-        m = re.compile(_NAME).match(text, i)
+        m = _HARMONY_NAME.match(text, i)
         k = text.find("<|message|>", i, i + 256) if m else -1
         if m is None or k < 0 or any(e in text[i:k] for e in _HARMONY_END):
             return []
-        return _named(m.group(), text, k + len("<|message|>"), "<|call|>")
+        calls = _named(m.group(), text, k + len("<|message|>"), "<|call|>")
+        e = m.end()
+        if not (e == k or text[e].isspace() or text.startswith("<|", e)):
+            calls = [(n, _UNPARSED) for n, _ in calls]  # more name text than a name holds
+        return calls
     if opener == "<|tool_call_begin|>":
         m = _KIMI.match(text, i)
-        return _named(m.group(1), text, m.end(), "<|tool_call_end|>") if m else []
+        if m is None:  # a closed call with arguments whose name does not read: refused
+            k = text.find("<|tool_call_end|>", i)
+            arg = k >= 0 and text.find("<|tool_call_argument_begin|>", i, k) >= 0
+            return [_BROKEN] if arg else []
+        return _named(m.group(1), text, m.end(), "<|tool_call_end|>")
     if opener.startswith("<|open|>"):
         return _kimi3(text, i)
     if opener.endswith("invoke"):  # DeepSeek V3.2 DSML
@@ -469,6 +519,28 @@ def _malformed(text: str, i: int, stop: str, deep: bool = False) -> list[tuple[s
         return [(m.group(1), _UNPARSED)]
     refuse = deep or long or text.find("\\", i, end) >= 0
     return [("?tool_markup", _UNPARSED)] if refuse else []
+
+
+def _norm(name: str) -> str:
+    """A tool name as a lenient client matches it: NFKC, no format characters (zero-width),
+    trimmed, no namespace (``functions.``, ``functions:``, ``tools/``), any case."""
+    name = "".join(
+        ch for ch in unicodedata.normalize("NFKC", name) if unicodedata.category(ch) != "Cf"
+    )
+    return _NAMESPACE.split(name.strip())[-1].casefold()
+
+
+def _listed(name: str, known: frozenset[str]) -> bool:
+    """Whether a call counts under ``known``: a known name, or one that is not a plain ASCII
+    name after :func:`_norm` (a look-alike a client may map to a known tool: fail closed)."""
+    norm = _norm(name)
+    return norm in known or _namey(name) and _PLAIN.fullmatch(norm) is None
+
+
+def _namey(name: str) -> bool:
+    """Whether ``name`` can be a tool name: a letter or digit left after :func:`_norm`, and no
+    URL or ``|`` (prose such as "<tool_call>...</tool_call>", "a|b" or a link is not)."""
+    return "://" not in name and "|" not in name and any(c.isalnum() for c in _norm(name))
 
 
 def _ws(text: str, i: int) -> int:

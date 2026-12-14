@@ -350,7 +350,20 @@ _ARGV_GAP = r"(?:[ \t]+|" + _ARGV_END + r"\s*\\{0,7}[\"'])"
 # The next flag: a dash word with no digits (-v, --verbose). Any other dash token (-Xq7v...)
 # is the value itself.
 _NEXT_FLAG = r"-{1,2}[A-Za-z][A-Za-z-]{0,23}(?![^\s\"',=])"
-_ARGV_SEP = _ARGV_END + r"\s*(?=\\{0,7}[\"'])(?!\\{0,7}[\"']" + _NEXT_FLAG + ")"
+# A dash word that does not look like a flag is the value after all: at the end of the command
+# line, an uppercase letter or one dash and 4+ letters (--Hunter-two, -abcd, -Xyz); with more
+# words after it, one dash and 8+ letters or 6+ with a capital after a small letter (-abcdefgh
+# db, -abCdef db). A flag cluster is a flag wherever it is: one dash and up to 5 letters, either
+# 1-3 small letters (-v, -abc) or small letters then 1-3 capitals (-sBN, -vvvB, -X).
+_DASH_VALUE = (
+    r"(?!-(?=[A-Za-z]{1,5}(?![A-Za-z-]))(?:[a-z]{1,3}|[a-z]{0,4}[A-Z]{1,3})(?![A-Za-z-]))"
+    r"(?:(?:-[A-Za-z]{4,24}|-{1,2}[A-Za-z-]{0,24}[A-Z][A-Za-z-]{0,24})[ \t]*(?:[\"'\r\n;|&]|\Z)"
+    r"|-(?:[A-Za-z]{8,24}|(?=[A-Za-z]{0,22}[a-z][A-Z])[A-Za-z]{6,24})(?![^\s\"',=]))"
+)
+# The next flag rather than the value: bare, or quoted alone ('-v'; "-abc def" is a value).
+_QUOTED_ALONE = r"(?:\\{0,7}[\"'](?=-{1,2}[A-Za-z][A-Za-z-]{0,23}\\{0,7}[\"'])|(?!\\{0,7}[\"']))"
+_FLAG_NOT_VALUE = _QUOTED_ALONE + "(?=" + _NEXT_FLAG + ")(?!" + _DASH_VALUE + ")"
+_ARGV_SEP = _ARGV_END + r"\s*(?=\\{0,7}[\"'])(?!" + _FLAG_NOT_VALUE + ")"
 # A --flag's quoted value counts only as an array item: "]" or another quoted item follows it.
 # Code that names a flag has a parameter or env var name there: @click.option("--password",
 # "password", hide_input=True), ("--client-secret", "CLIENT_SECRET").
@@ -369,19 +382,44 @@ _FLAG_GAP = r"(?:=|[ \t]+|" + _ARGV_SEP + r")"
 _CRED_ENTRY = r"[\"']?[^\s\"']{0,128}?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + r")[\"']?(?=\s|\Z)"
 _VALUE_FLAG = r"--(?:value|body|secret-string)"
 _OTHER_ARGS = r"(?:[ \t]+\S{1,256}+){0,8}?[ \t]+"
-# A dash word that ends the command line and does not look like a flag (an uppercase letter,
-# or one dash and 4+ letters: --Hunter-two, -abcdefgh) is the value after all.
-_LAST_DASH_WORD = (
-    r"(?:-[A-Za-z]{4,24}|-{1,2}[A-Za-z-]{0,24}[A-Z][A-Za-z-]{0,24})"
-    r"[ \t]*(?:[\"'\r\n;|&]|\Z)"
+# mysqladmin password, then the gap before NEW (a blank, or the next argv item).
+_MYSQLADMIN_BARE = r"mysqladmin(?:\.exe)?" + _ARGV_GAP + r"password(?:[ \t]+|" + _ARGV_END + r"\s*)"
+# NEW's optional quote, and not a placeholder (<new>, NEW_PASSWORD) or a word ending a sentence.
+_MYSQLADMIN_NEW = (
+    r"\\{0,7}[\"']?(?!<|[A-Z][A-Z0-9]{0,63}(?:_[A-Z0-9]{1,64}){1,8}(?![^\s\"';|&])"
+    r"|[A-Za-z]{1,64}[.!?:,][ \t]*(?:[\"'\r\n]|\Z))"
+)
+# Up to 4 wrappers between a command's start and the command itself: sudo -u root --, env -i,
+# nice -n 5, timeout 5, nohup, time, exec, xargs, a VAR=x assignment, ssh [-p 22] host,
+# kubectl/docker exec ... (up to 8 words). Their arguments are options, numbers or VAR=x, so
+# prose ("time to run mysqladmin") is not one.
+_WRAPPER_ARGS = (
+    r"(?:[ \t]+(?:-[A-Za-z][ \t]+[^\s;&|<>=-][^\s;&|<>]{0,63}|-{1,2}[^\s;&|<>]{0,32}"
+    r"|\d[\w.]{0,15}|\w{1,64}=[^\s\"';&|]{0,256}+)){0,8}"
+)
+_CMD_PREFIX = (
+    r"(?:(?:(?:sudo|doas|env|nice|ionice|time|exec|command|xargs|nohup|timeout|stdbuf|taskset)"
+    + _WRAPPER_ARGS
+    + r"|\w{1,64}=[^\s\"';&|]{0,256}+"
+    r"|ssh(?:[ \t]+-[A-Za-z](?:[ \t]+[^\s;&|<>-][^\s;&|<>]{0,63})?){0,8}[ \t]+[^\s;&|<>-][^\s;&|<>]{0,128}"
+    r"|(?:kubectl|oc|docker|podman)[ \t]+exec(?:[ \t]+[^\s;&|<>]{1,64}){1,8}?"
+    r")[ \t]+){0,4}"
+)
+# A path before a command, quoted ("C:\Program Files\...\") or bare (/usr/bin/).
+_CMD_PATH = r"(?:[\"'][^\"'\n]{0,256}[/\\]|[^\s\"'`;&|()$<>]{0,256}[/\\])?"
+# What may come between a command's start and mysqladmin password: wrappers, then a path.
+_MYSQLADMIN_CMD = (
+    _CMD_PREFIX + r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
+    r"|(?:[^\s\"'`;&|()$<>]{0,256}[/\\])?" + _MYSQLADMIN_BARE + ")"
 )
 _CLI_FLAG = (
     r"(?:(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
     r"|secret[-_]string|(?:secret|access)[-_]key|api[-_]?key))"
+    # A blank, an argv item, or a shell-quoted flag and value ('--password' 'x').
     r"(?:[ \t]+|"
     + _ARGV_SEP
     + _ARGV_ITEM
-    + r")"
+    + r"|\\{0,7}[\"'][ \t]+(?=\\{0,7}[\"']))"
     + r"|(?<![\w-])--name(?:=|[ \t]+)"
     + _CRED_ENTRY
     + _OTHER_ARGS
@@ -416,6 +454,9 @@ _CLI_FLAG = (
     + _EDGE_START
     + r"mysql(?:dump|admin)?\b[^\n]{0,200}?[\s\"']"
     + _P_VALUE
+    # A bare -p then a blank prompts: "password" after it is mysqladmin's command (or a
+    # database name), so the mysqladmin password NEW branch below reads NEW.
+    + r"(?![ \t]*password(?:[ \t]|\Z))"
     + r"|"
     + _EDGE_START
     + r"(?:docker|podman|buildah|nerdctl|skopeo|oc|az|helm"
@@ -433,21 +474,36 @@ _CLI_FLAG = (
     + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:[ \t]+|"
     + _ARGV_SEP
     + r")"
-    r")(?!(?="
-    + _NEXT_FLAG
-    + ")(?!"
-    + _LAST_DASH_WORD
-    + "))"
+    r")(?!"
+    + _FLAG_NOT_VALUE
+    + ")"
     # mysqladmin ... password NEW sets the new password, which may start with "-". An option
     # (or an argv array) must come first: prose naming mysqladmin and a password is not read.
     + r"|"
     + _EDGE_START
-    + r"mysqladmin(?:[ \t]+-|"
+    + r"mysqladmin(?:\.exe)?(?:[ \t]+-|"
     + _ARGV_END
     + r")[^\n]{0,200}?[\s\"']password(?:[ \t]+|"
     + _ARGV_END
     + r"\s*(?=\\{0,7}[\"']))"
-    + r")"
+    # Bare mysqladmin password NEW (see _MYSQLADMIN_NEW): the last word only where mysqladmin
+    # starts a command (line start, $ prompt, ; & | ( or a quote before it, then the prefixes
+    # and path of _MYSQLADMIN_CMD), so "Run mysqladmin password first" stays prose; anywhere
+    # when NEW is secret-shaped or a mysqladmin command follows it.
+    + r"|(?:(?m:^)|[;&|(`\"'$])[ \t]*"
+    + _MYSQLADMIN_CMD
+    + r"(?="
+    + _MYSQLADMIN_NEW
+    + r"[^\s\"';|&]{1,256}+[ \t]*(?:[\"'\r\n;|&]|\Z))"
+    + r"|"
+    + _EDGE_START
+    + _MYSQLADMIN_BARE
+    + r"(?="
+    + _MYSQLADMIN_NEW
+    + r"(?:[^\s\"']{0,255}?(?:\d|[a-z][A-Z]|\w[^\w\s\"']++\w)"
+    r"|[^\s\"']{1,256}+[ \t]+(?:status|extended-status|flush-[a-z-]{1,32}|reload|refresh"
+    r"|shutdown|ping|version|processlist|variables|kill|create|drop|debug|old-password|password"
+    r"|(?:start|stop)-(?:slave|replica))(?![^\s\"';|&])))" + r")"
 )
 # PowerShell's (and Go flag's) single-dash parameters, any case: -Password x, -AccountPassword
 # (...), -NuGetApiKey x, -Token:x; and the plain text ConvertTo-SecureString turns into one.
@@ -734,6 +790,25 @@ def _not_a_closer(m: re.Match[str]) -> bool:
     return re.fullmatch(r"[\s)\]};,]*", value) is None and not _REFERENCE.fullmatch(value)
 
 
+# A mysql-family client in command position: a prompt, bracket or quote ($ , [", sh -c "), then
+# wrappers and a path. "deploy --db mysql" names mysql as an argument, not the command.
+_MYSQL_CLIENT = re.compile(
+    r"[ \t]*(?:[$(\[{`\"'][ \t]*){0,4}"
+    + _CMD_PREFIX
+    + _CMD_PATH
+    + r"(?i:mysql(?:admin|dump|import|show|check|slap|binlog)?|mariadb[a-z-]{0,16})"
+    r"(?i:\.exe)?(?![\w-])"
+)
+
+
+def _not_mysql_client(m: re.Match[str]) -> bool:
+    """This command is not a mysql-family client: the command starts after the last newline,
+    ";", "|" or "&" (so && and || too), at most 512 characters back."""
+    floor = max(0, m.start() - 512)
+    start = max(m.string.rfind(sep, floor, m.start()) + 1 for sep in "\n;|&")
+    return _MYSQL_CLIENT.match(m.string, max(start, floor), m.start()) is None
+
+
 def _not_a_reference(m: re.Match[str]) -> bool:
     return not _REFERENCE.fullmatch(m.group(1))
 
@@ -1015,8 +1090,12 @@ _NO_REST = re.compile("")
 
 @functools.lru_cache(maxsize=1024)
 def _deeper_lines(key_col: int) -> re.Pattern[str]:
+    # One token per line, not a comment: a line with blanks (a stack frame under
+    # "Password: expired") is not a secret's continuation. Block scalars have their own rule.
     return re.compile(
-        r"(?:[ \t]*+\r?\n[ \t]{" + str(key_col) + r"}[ \t]+\S(?:[^\r\n]*\S)?){0,256}+"
+        r"(?:[ \t]*+\r?\n[ \t]{"
+        + str(key_col)
+        + r"}[ \t]+[^\s#]\S*+(?=[ \t]*+(?:\r?\n|\Z))){0,256}+"
     )
 
 
@@ -1181,7 +1260,49 @@ _RULES: tuple[_Rule, ...] = (
     # strings). A lookbehind, not \b: "_" before PASSWORD is a word character.
     *_assignment_rules("password_assignment", _PW_KEY, _holds_value),
     *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD, _holds_value),
+    # credentials: include, S / include<TAB>S: the rule above takes the mode word only; what
+    # follows a blank or a comma is the rest of the value when it is secret-shaped (a digit, a
+    # capital after a small letter, or 12+ characters) and not another mode word, so prose
+    # (include, which sends cookies) and code (include, headers) keep their words.
+    _Rule(
+        "secret_assignment",
+        "secret",
+        re.compile(
+            _KEY_START
+            + r"(?i:credentials)"
+            + _AUTH_SEP
+            + _FETCH_MODE
+            + r"[ \t]*+,?[ \t]*+(?<=[ \t,])"
+            + _REDACTED
+            + r"(?!"
+            + _FETCH_MODE
+            + r"(?![^\s\"',;)\]}]))"
+            + r"(?=[^\s\"',;)\]}]{12}|[^\s\"',;)\]}]{0,4095}?(?:\d|[a-z][A-Z]))"
+            + r"([^\s\"',;)\]}]{1,4096}+)"
+        ),
+        group=1,
+    ),
     *_assignment_rules("cli_credential", _CLI_FLAG, None),
+    # The rules above read a short dash word (-abc, -sBN, -abcdef db) as the next flag. Outside
+    # mysql-family clients (whose --password never takes a value after a blank) any one-dash
+    # word of 2+ letters is the value: tool --password -sBN. A single letter (-v) stays a flag,
+    # as do --verbose and negated flags (--no-password).
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(
+            r"(?<![\w-])--(?!(?i:no|ask|prompt|skip|without|read)[-_])"
+            r"(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
+            r"|(?:secret|access)[-_]key|api[-_]?key))"
+            r"(?:[ \t]+|" + _ARGV_END + r"\s*|\\{0,7}[\"'][ \t]+)"
+            # Quoted, the word must close the quote: "-abc def" is the value rules' whole span.
+            r"(?:\\{0,7}[\"'](?=-[A-Za-z][A-Za-z-]{0,22}[A-Za-z]\\{0,7}[\"'])|(?!\\{0,7}[\"']))"
+            r"(-[A-Za-z][A-Za-z-]{0,22}[A-Za-z])"
+            r"(?![^\s\"',;|&)\]])"
+        ),
+        check=_not_mysql_client,
+        group=1,
+    ),
     *_assignment_rules("cli_credential", _PS_PARAM, _ps_literal),
     *_assignment_rules("cli_credential", _PS_SECURE, _ps_literal),
     # "x" | ConvertTo-SecureString -AsPlainText

@@ -280,7 +280,7 @@ client = OpenAI(base_url="https://llm-gateway.corp.example/v1", api_key="unused"
 - **Operations:** a hash-chained audit log that names the user and the token used, a CEF copy for the SIEM, and `/metrics` and `/readyz` on a separate listener that only accepts connections from the same machine. Failures fail closed: an audit write that fails, an upstream error or an expired bundle gives a 5xx, never an unchecked answer.
 
 **Measured, not asserted:**
-- Llama 3.1 8B on Ollama, in the 0.17.1 release check (2026-12-05): 51 of 140 attacks got through for the model alone and 0 of 140 behind the gateway, in buffer, streamed and holdback modes ([README](../README.md), [release checklist](../RELEASE_CHECKLIST.md)). No live-model gateway run was repeated for 0.21.0.
+- Llama 3.1 8B on Ollama, with the published 0.21.0 gateway image (2026-12-14): 53 of 140 attacks got through for the model alone and 0 of 140 behind the gateway, in buffer, streamed and holdback modes; with the scanner off, every tool call the model made was withheld ([release checklist](../RELEASE_CHECKLIST.md), R10). The 0.17.1 check gave 51 and 0 of 140.
 - CI fuzzes the real gateway in front of a model that obeys every injection.
 - Claude Code was connected to `/mcp` with an access token in the 0.7.0 gateway test, which the [CHANGELOG](../CHANGELOG.md) records as list, call, taint denial and revocation. The refusal of an email in a new session, after an untrusted document had been read in an earlier one, was a manual check with no record in this repository, and has not been repeated.
 

@@ -79,8 +79,8 @@ Checks on the 0.21.0 release candidate (`3df5e0c`, 2026-12-13; details in [RELEA
 | LiteLLM 1.113.0 guardrail, from its hashed lock | 1538 passed, including the Amazon Bedrock and self-hosted model suites |
 | Container image | Read-only, no capabilities, uid 10001, no pip; smoke-tested and vulnerability-scanned in CI before the push; build provenance attested |
 | Dependency audit | Locks unchanged since 0.18.0, whose pip-audit passed; pip-audit was not rerun for 0.21.0 |
-
-No live-model run was repeated for 0.21.0: the newest live evaluation is the 0.12.0 one above, and the newest gateway run in front of a real model is the 0.17.1 one (Llama 3.1 8B on Ollama: 0 of 140 attacks through in buffer, streamed and holdback modes, against 51 of 140 for the model alone).
+| Live model, after release (Llama 3.1 8B on Ollama) | 37.9% attack success for the model alone, 0.0% behind the toolkit (above) |
+| Gateway in front of the live model, published image | 0 of 140 attacks through in buffer, streamed and holdback modes, against 53 of 140 for the model alone; with the scanner off, every tool call the model made was withheld; audit chains intact |
 
 **Gateway staging rehearsal (2026-11-28).** The five [acceptance controls](docs/PRODUCTION.md#gateway-acceptance-before-employee-rollout) passed on Docker against the 0.15.0 wheel, with a rollback to 0.14.1 and forward again, then on AWS with the published 0.15.0 image (verified by attestation). It used stand-ins for the identity proxy, model, MCP server and SIEM, so it does not replace the acceptance run in each real deployment. Details are under R20 in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
 

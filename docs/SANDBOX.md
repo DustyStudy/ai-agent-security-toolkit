@@ -157,6 +157,8 @@ What was run: each command once against the real tool on Windows 11 (build 26300
 
 The child gets an empty environment unless you pass `env`. Tools that need a few host variables (git on Windows needs `PATH` and `SystemRoot`) can name them: `SafeCommandRunner(..., inherit_env=["PATH", "SystemRoot"])`. Nothing is inherited by default, so secrets in the agent's environment never reach the command.
 
+On Windows the runner always sets `NoDefaultCurrentDirectoryInExePath=1` in the child's environment, after `env` and `inherit_env`, so a command that starts a helper by bare name (`hostname`) does not pick up a `hostname.exe` the agent planted in the working directory. Limit: DLL loads that fall back to the current directory are not closed by this, so a program that loads a DLL by bare name can still load one planted in its working directory.
+
 ### Network
 
 By default a command has the host's network. A command the agent can steer can then send data out, and DNS counts: a lookup of `<data>.attacker.example` delivers the data to whoever runs that domain's name server, even when every TCP port is blocked. Data has left agent sandboxes this way when DNS was left open (CSA research notes, 2026-03-20 and 2026-09-30).

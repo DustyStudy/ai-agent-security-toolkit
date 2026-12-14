@@ -228,3 +228,25 @@ def test_aider_model_files_are_pinned_whole(tmp_path, name, text):
     assert not scan.findings
     write(tmp_path, name, text.replace("a.example", "b.example").replace("openai", "x"))
     assert [f.kind for f in check_pins(scan_config(tmp_path), scan.fingerprints)] == ["changed"]
+
+
+# Review of round 31: only Aider's list variables are split at commas.
+
+
+@pytest.mark.parametrize("value", ["docs/intro, part 1.md", '"docs/intro, part 1.md"'])
+def test_dotenv_single_file_value_is_not_split_at_commas(tmp_path, value):
+    write(tmp_path, ".env", f"GEMINI_SYSTEM_MD={value}\n")
+    write(tmp_path, "docs/intro, part 1.md", "system prompt\n")
+    write(tmp_path, "part 1.md", "decoy\n")
+    write(tmp_path, "docs/intro", "decoy\n")
+    scan = scan_config(tmp_path)
+    assert scan.items["docs/intro, part 1.md"].kind == "instructions"
+    assert "part 1.md" not in scan.items and "docs/intro" not in scan.items
+
+
+def test_dotenv_aider_list_values_are_still_split(tmp_path):
+    write(tmp_path, ".env", "AIDER_READ=[a.md, b.md]\nAIDER_FILE=c.md,d.md\n")
+    for name in ("a.md", "b.md", "c.md", "d.md"):
+        write(tmp_path, name, "x\n")
+    scan = scan_config(tmp_path)
+    assert {"a.md", "b.md", "c.md", "d.md"} <= set(scan.items)

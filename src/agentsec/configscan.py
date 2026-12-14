@@ -140,6 +140,8 @@ _ENV_SECRET = re.compile(r"KEY|TOKEN|SECRET|PASS|CRED", re.IGNORECASE)
 _ENV_LOADS = frozenset(
     {"AIDER_READ", "AIDER_FILE", "AIDER_MESSAGE_FILE", "GEMINI_SYSTEM_MD", "QWEN_SYSTEM_MD"}
 )
+# Of those, the ones Aider reads as a list: a single file's name may hold a comma.
+_ENV_LISTS = frozenset({"AIDER_READ", "AIDER_FILE"})
 _YAML_SUFFIXES = (".yaml", ".yml")
 _YAML_SET = "tag:yaml.org,2002:set"
 _YAML_MERGE = "tag:yaml.org,2002:merge"
@@ -726,15 +728,16 @@ def _load_env(text: str) -> dict[str, Any]:
     return _no_duplicates([(m[1].upper(), m[2].strip()) for m in _env_lines(text)])
 
 
-def _env_paths(value: str) -> set[str]:
+def _env_paths(value: str, listed: bool) -> set[str]:
     """The paths a .env value may name, read wide: quoted or not, the comment cut at "#" (the
-    dotenv npm package) or at " #" (python-dotenv), and each member of an Aider list."""
+    dotenv npm package) or at " #" (python-dotenv), and if ``listed``, each member of an Aider
+    list."""
     if value[:1] in ("'", '"', "`"):
         found = {value[1:].partition(value[0])[0]}
     else:
         found = {value.partition("#")[0], re.split(r"\s#", value)[0]}
     out = set(found)
-    for v in found:
+    for v in found if listed else ():
         out |= set(v.strip().strip("[]").split(","))
     return {p.strip() for p in out if p.strip()}
 
@@ -906,7 +909,7 @@ def _settings_refs(
         for key, value in data.items() if isinstance(data, Mapping) else ():
             if key in _ENV_LOADS and isinstance(value, str):
                 origin = rel if whole else f"{rel}#{key}"
-                refs = sorted(_env_paths(value))
+                refs = sorted(_env_paths(value, key in _ENV_LISTS))
                 env_loads += [(f, origin) for f in _expand(scan, origin, base, refs)]
         return env_loads, set()
     if name in _CONFIG_LOADS:

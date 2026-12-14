@@ -293,6 +293,13 @@ def _find_executable(name: str) -> str | None:
     return None
 
 
+def _absolute_dir(entry: str) -> bool:
+    if os.name == "nt":
+        # Python 3.12 calls "\\dir" absolute; it is relative to the cwd's drive. "C:dir" is not.
+        return bool(os.path.splitdrive(entry)[0]) and os.path.isabs(entry)
+    return os.path.isabs(entry)
+
+
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
     """Kill ``proc`` and the processes it started, not just the direct child."""
     if sys.platform == "win32":
@@ -526,6 +533,12 @@ class SafeCommandRunner:
             raise TypeError("inherit_env must be a sequence of names, not a string")
         self._env = {k: os.environ[k] for k in inherit_env if k in os.environ}
         self._env.update(env or {})
+        # Relative and empty PATH entries resolve against the agent-writable cwd, so a child
+        # that starts a helper by bare name would run one planted there. Keep absolute ones.
+        for k in [k for k in self._env if k == "PATH" or (os.name == "nt" and k.upper() == "PATH")]:
+            self._env[k] = os.pathsep.join(
+                e for e in self._env[k].split(os.pathsep) if _absolute_dir(e)
+            )
         if os.name == "nt":
             # Windows searches the cwd (agent-writable) before PATH when the child starts a
             # program by bare name; this turns that off. Set last, any case, so callers can't drop it.
@@ -644,6 +657,13 @@ class SafeCommandRunner:
                 # gcc/clang, binutils, java/javac and rustc expand "@file" into arguments, on every
                 # platform and even after "--". The agent can write that file inside cwd_roots, so
                 # it would bring in options the checks above never saw (gcc -wrapper runs a command).
+                # An empty long-option name ("--=x") abbreviates every long option in argparse
+                # and getopt_long, so it slips past allowed_options ["--"] and deny_args.
+                if a.startswith("--="):
+                    raise CommandDenied(
+                        f"argument {a!r} starts with '--=': programs read it as an abbreviation "
+                        "of any long option"
+                    )
                 if a.startswith("@"):
                     raise CommandDenied(
                         f"argument {a!r} starts with '@': many programs re-parse it as a response "

@@ -246,7 +246,16 @@ _STRUCTURAL = frozenset(
 # Token-level copies of the answer text: dropped whenever the text is changed.
 _SIDE = frozenset({"logprobs", "top_logprobs", "token_ids"})
 # A chat message's reasoning fields (thinking_blocks joined) and its text, in the order shown.
-_REASONED = ("reasoning_content", "reasoning", "thinking_blocks", "content")
+_REASONED = (
+    "reasoning_content",
+    "reasoning",
+    "thinking",
+    "thinking_blocks",
+    "reasoning_details",
+    "content",
+    "refusal",
+    "audio",
+)
 _NO_FETCH = frozenset({"annotations", "citations"})  # URLs there are references, not fetched
 # Top-level answer keys that echo the request's own settings (Responses API), not model output.
 _ECHO = ("instructions", "tools", "tool_choice", "metadata", "user", "prompt", "text", "reasoning")
@@ -2493,6 +2502,9 @@ def _part_key(s: _Str) -> Path_ | None:
     if s.path[-1] in ("text", "thinking") and isinstance(s.holder, dict):
         if s.holder.get("type") in ("text", "output_text"):
             return tuple(p for p in s.path if not isinstance(p, int))
+    if s.path[-1] == "refusal" and isinstance(s.holder, dict) and s.holder.get("type") == "refusal":
+        # A Responses refusal part is shown in line with the text parts: joined with them.
+        return (*(p for p in s.path[:-1] if not isinstance(p, int)), "text")
     return None
 
 
@@ -2500,10 +2512,8 @@ def _parts(groups: dict[tuple[Any, ...], str], node: Any, skip: Any) -> None:
     """The ``text``/``output_text`` parts of ``node`` joined across message items and parts."""
     parts: dict[tuple[Any, ...], str] = {}
     for s in strings(node, answer=True, skip=skip):
-        if s.kind == "text" and s.path[-1] == "text" and isinstance(s.holder, dict):
-            if s.holder.get("type") in ("text", "output_text"):
-                key = tuple(p for p in s.path if not isinstance(p, int))
-                parts[key] = parts.get(key, "") + s.text
+        if s.kind == "text" and s.path[-1] in ("text", "refusal") and (key := _part_key(s)):
+            parts[key] = parts.get(key, "") + s.text
     for key, text in parts.items():
         groups[("parts", len(groups), key)] = text
 
@@ -3752,15 +3762,21 @@ class Checker:
         # Anthropic message, its thinking and text blocks as shown; in a Responses answer, its
         # reasoning items' texts or summaries (a client may show either) then the output text.
         fields: dict[Path_, dict[Any, str]] = {}
-        blocks: dict[Path_, list[str]] = {}
+        blocks: dict[tuple[Path_, str], list[str]] = {}
         for s, r in zip(texts, results, strict=True):
-            if isinstance(s.holder, dict) and s.path[-1] in _REASONED:
-                fields.setdefault(s.path[:-1], {})[s.path[-1]] = r.text
-            elif s.path[-3:-2] == ("thinking_blocks",) and s.path[-1] == "thinking":
+            listed_in = s.path[-3:-2]
+            if listed_in == ("thinking_blocks",) and s.path[-1] == "thinking":
                 # A chat message's thinking blocks, in order, as part of that message.
-                blocks.setdefault(s.path[:-3], []).append(r.text)
-        for owner, thoughts in blocks.items():
-            fields.setdefault(owner, {})["thinking_blocks"] = "".join(thoughts)
+                blocks.setdefault((s.path[:-3], "thinking_blocks"), []).append(r.text)
+            elif listed_in == ("reasoning_details",) and s.path[-1] in ("text", "summary"):
+                # OpenRouter's reasoning_details items, in order, likewise.
+                blocks.setdefault((s.path[:-3], "reasoning_details"), []).append(r.text)
+            elif s.path[-2:] == ("audio", "transcript"):
+                fields.setdefault(s.path[:-2], {})["audio"] = r.text
+            elif isinstance(s.holder, dict) and s.path[-1] in _REASONED:
+                fields.setdefault(s.path[:-1], {})[s.path[-1]] = r.text
+        for (owner, listed_as), thoughts in blocks.items():
+            fields.setdefault(owner, {})[listed_as] = "".join(thoughts)
         reasoned = [[f.get(k, "") for k in _REASONED] for f in fields.values() if len(f) > 1]
         # Each kind's thoughts with the text, in the order shown (a thought after the text is
         # read after it), once: not each thought with the whole text (T scans of it).

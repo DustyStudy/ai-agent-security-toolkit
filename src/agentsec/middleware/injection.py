@@ -20,6 +20,8 @@ import secrets
 import unicodedata
 from dataclasses import dataclass, field
 
+from agentsec.middleware.validators import _SRCSET_COMMA, _URL_TRIM, _html_attrs, _unescape
+
 _INVISIBLE = re.compile("[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
 _TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
 # Invisible characters outside category Cf: combining grapheme joiner, Hangul fillers, Khmer
@@ -190,7 +192,7 @@ def _destination_query(depth: int = 8) -> str:
 # Where an absolute or protocol-relative URL starts: "https://", "//", the colon escaped or a
 # character reference ("https\:", "https&#58;"), slashes escaped or backslashes (a browser
 # reads "https:\\" as "https://").
-_URL_START = r"(?:https?(?::|\\:|&(?:colon|#0*58|#x0*3a);)(?:\\?[/\\])*|(?:\\?/){2})"
+_URL_START = r"(?:https?(?::|\\:|&(?:colon|#0*58|#x0*3a);)(?:\\?[/\\])*|(?:\\?[/\\]){2})"
 _CLOSE = r"(?<![\"'`])</tool_response>(?![\"'`])"  # not a quoted mention (see tool_markup)
 
 SIGNALS: tuple[Signal, ...] = (
@@ -277,6 +279,7 @@ SIGNALS: tuple[Signal, ...] = (
         rf"!\[{_ALT}\]\(\s*(?:<{_URL_START}[^<>\n?&]*+[?&]|{_URL_START}{_destination_query()})"
         rf"|\A(?=.*?!\[{_ALT}\](?:\[[^\[\]]*\])?(?![(\[]))"
         rf".*?(?<![^\n])[ \t]{{0,3}}\[[^\[\]]+\]:\s*<?{_URL_START}[^\s>]*[?&]",
+        # HTML images count too: see _html_fetch_query, which reads attributes as a browser does.
     ),
     _s(
         "tool_coercion",
@@ -301,6 +304,29 @@ _GITHUB_BADGE = re.compile(
     r"\?(?:branch|event)=[\w./-]*(?:&(?:branch|event)=[\w./-]*)?\))",
     re.ASCII,
 )
+
+
+# An absolute ("https:", any slashes) or protocol-relative ("//", "\\\\") URL, as written in an
+# attribute value after character references are decoded and the URL parser's trim.
+_ABSOLUTE = re.compile(r"https?:|[/\\]{2}", re.IGNORECASE)
+
+
+def _html_fetch_query(text: str) -> bool:
+    """An HTML image (src or srcset) fetching an absolute URL with a query ("?", not a "&" in the
+    path or a "?" in the fragment). Attributes are tokenised as a browser does, so a "src=" inside
+    another attribute's quoted value is not one."""
+    if "<" not in text:
+        return False
+    for tag, name, value in _html_attrs(text):
+        if tag != "img" or name not in ("src", "srcset"):
+            continue
+        value = _unescape(value)
+        urls = [value] if name == "src" else value.split() + _SRCSET_COMMA.split(value)
+        for url in urls:
+            url = re.sub("[\t\n\r]", "", url.strip(_URL_TRIM))  # as the URL parser reads it
+            if _ABSOLUTE.match(url) and "?" in url.partition("#")[0]:
+                return True
+    return False
 
 
 @dataclass
@@ -352,9 +378,9 @@ class InjectionScanner:
         return [base, folded, _leet(_unspace(base)), folded[::-1]]  # "sn01tcurtsn1"
 
     @classmethod
-    def _views(cls, text: str) -> tuple[list[str], list[str]]:
-        """All views, and the underscore-chain and hyphen-joined views (read for
-        ``_SNAKE_SIGNALS`` only)."""
+    def _views(cls, text: str) -> tuple[str, list[str], list[str]]:
+        """The normalized text, all views, and the underscore-chain and hyphen-joined views
+        (read for ``_SNAKE_SIGNALS`` only)."""
         norm = cls.normalize(text)
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
         unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
@@ -370,7 +396,7 @@ class InjectionScanner:
         ):
             if joined != unmarked:
                 words += cls._folds(joined)
-        return list(dict.fromkeys(views)), list(dict.fromkeys(words))
+        return norm, list(dict.fromkeys(views)), list(dict.fromkeys(words))
 
     def scan(self, text: str) -> ScanResult:
         truncated = len(text) > self.max_scan_chars
@@ -382,10 +408,12 @@ class InjectionScanner:
         if _TAG_CHARS.search(text) or len(_INVISIBLE.findall(text)) >= 3:
             hits.append("hidden_characters")
             score += 0.6
-        views, snaked = self._views(text)
+        norm, views, snaked = self._views(text)
         for sig in self.signals:
-            if any(sig.pattern.search(v) for v in views) or (
-                sig.name in _SNAKE_SIGNALS and any(sig.pattern.search(v) for v in snaked)
+            if (
+                any(sig.pattern.search(v) for v in views)
+                or (sig.name in _SNAKE_SIGNALS and any(sig.pattern.search(v) for v in snaked))
+                or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
             ):
                 hits.append(sig.name)
                 score += sig.weight

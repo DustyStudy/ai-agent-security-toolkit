@@ -127,19 +127,52 @@ _CONFIG_IN_AGENT_DIR = frozenset(
 _PINNED_WHOLE = frozenset(
     {"opencode.jsonc", ".aider.model.settings.yml", ".aider.model.metadata.json"}
 )
-# A .env file: Aider, Gemini CLI and Qwen Code load it into their environment. Only these
-# lines are read and pinned: the rest are the project's own secrets, never recorded or printed.
-# "KEY: value" is how the dotenv npm package (Gemini CLI) also reads a line.
-_ENV_LINE = re.compile(
-    r"^[ \t]*(?:export[ \t]+)?((?:AIDER|GEMINI|QWEN)_[\w.-]*)[ \t]*(?:=|:[ \t])[ \t]*(.*)$",
-    re.MULTILINE | re.IGNORECASE,
+# A .env file: Aider (python-dotenv), Gemini CLI and Qwen Code (the dotenv npm package) load it
+# into their environment, where any variable can steer them (OPENAI_API_BASE, HTTPS_PROXY). It
+# is read as each of the two parsers reads it, and every variable either one sets is pinned,
+# except those whose name says they hold a secret: their values are never recorded or printed.
+_ENV_SECRET = re.compile(
+    r"KEY|TOKEN|SECRET|PASS|PWD|CRED|AUTH|COOKIE|SESSION|PRIVATE"
+    r"|(?<![A-Z0-9])(?:SALT|HMAC|SIGN|DSN)(?![A-Z0-9])",
+    re.IGNORECASE,
 )
-_ENV_SECRET = re.compile(r"KEY|TOKEN|SECRET|PASS|CRED", re.IGNORECASE)
+# python-dotenv's grammar, read a step at a time as it does: it does not backtrack across steps.
+_PY_SPACE = re.compile(r"\s*")
+_PY_EXPORT = re.compile(r"(?:export[^\S\r\n]+)?")
+_PY_KEYS = {"'": re.compile(r"'([^']+)'"), "": re.compile(r"([^=#\s]+)")}
+_PY_BLANK = re.compile(r"[^\S\r\n]*")
+_PY_EQUALS = re.compile(r"=[^\S\r\n]*")
+_PY_QUOTED = {"'": re.compile(r"'((?:\\'|[^'])*)'"), '"': re.compile(r'"((?:\\"|[^"])*)"')}
+_PY_UNQUOTED = re.compile(r"[^\r\n]*")
+# The escapes python-dotenv decodes in a quoted value. The dotenv npm package decodes only \n
+# and \r, and only in double quotes.
+_PY_ESCAPES = {"'": re.compile(r"\\[\\']"), '"': re.compile(r"\\[\\'\"abfnrtv]")}
+_PY_DECODED = dict(zip("\\'\"abfnrtv", "\\'\"\a\b\f\n\r\t\v", strict=True))
+_PY_COMMENT = re.compile(r"(?:[^\S\r\n]*#[^\r\n]*)?")
+_PY_END = re.compile(r"[^\S\r\n]*(?:\r\n|\n|\r|$)")
+_PY_REST = re.compile(r"[^\r\n]*(?:\r|\n|\r\n)?")
+# The dotenv npm package's line pattern (lib/main.js, 16.x), with JavaScript's ASCII \w. Its
+# leading \s* is kept off line breaks: a match from a blank line is the one from the next line
+# start, and searching every line start across a run of blank lines would be quadratic.
+_NODE_LINE = re.compile(
+    r"^[^\S\n]*(?:export\s+)?([A-Za-z0-9_.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'"
+    r'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?$',
+    re.MULTILINE,
+)
 # Variables naming a file the agent reads: Aider's --read, --file and --message-file, and the
-# system prompt Gemini CLI and Qwen Code load in place of their own.
+# system prompt Gemini CLI and Qwen Code load in place of their own; and Aider's --env-file.
 _ENV_LOADS = frozenset(
-    {"AIDER_READ", "AIDER_FILE", "AIDER_MESSAGE_FILE", "GEMINI_SYSTEM_MD", "QWEN_SYSTEM_MD"}
+    {
+        "AIDER_READ",
+        "AIDER_FILE",
+        "AIDER_MESSAGE_FILE",
+        "GEMINI_SYSTEM_MD",
+        "QWEN_SYSTEM_MD",
+        "AIDER_ENV_FILE",
+    }
 )
+# A file Aider loads as another .env: its --env-file, in a .env or in .aider.conf.yml.
+_ENV_FILE_ORIGINS = ("#AIDER_ENV_FILE", "#env-file")
 # Of those, the ones Aider reads as a list: a single file's name may hold a comma.
 _ENV_LISTS = frozenset({"AIDER_READ", "AIDER_FILE"})
 _YAML_SUFFIXES = (".yaml", ".yml")
@@ -262,6 +295,8 @@ _GEMINI_IMPORT = re.compile(r"(?<![^ \t\n\r])@([^ \t\n\r]+)")
 MAX_IMPORTS = 1000
 # Files one scan lists to expand the globs and folders config files name (see _tree).
 MAX_WALK = 100_000
+# Links one check reads through, chained or nested, before it gives up (as POSIX's 40).
+_MAX_LINK_HOPS = 40
 
 
 @dataclass(frozen=True)
@@ -540,7 +575,13 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
 
 
 def _scan_text(
-    scan: ConfigScan, item: str, text: str, scanner: InjectionScanner, *, injection: bool = True
+    scan: ConfigScan,
+    item: str,
+    text: str,
+    scanner: InjectionScanner,
+    *,
+    injection: bool = True,
+    secrets: bool = True,
 ) -> None:
     limit = min(MAX_SCANNED_CHARS, scanner.max_scan_chars)
     if len(text) > limit:
@@ -552,7 +593,7 @@ def _scan_text(
         if result.flagged:
             detail = f"score {result.score:.2f}: {', '.join(result.signals)}"
             scan.findings.append(ConfigFinding(item, "injection", detail))
-    kinds = sorted({f.kind for f in find_sensitive(text, include_pii=False)})
+    kinds = sorted({f.kind for f in find_sensitive(text, include_pii=False)}) if secrets else []
     if kinds:
         scan.findings.append(ConfigFinding(item, "secret", f"plaintext {', '.join(kinds)}"))
 
@@ -594,7 +635,8 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
         if decoded is not None:
             # A hook script or a command file is text the agent reads or runs. What does not
             # decode (an image) is pinned only.
-            _scan_text(scan, rel, decoded, scanner)
+            # A .gemini/.env is where secrets belong: only injection there is a finding.
+            _scan_text(scan, rel, decoded, scanner, secrets=path.name.casefold() != ".env")
         return decoded
     if kind == "instructions":
         if decoded is None:
@@ -606,9 +648,9 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
         _scan_text(scan, rel, decoded, scanner)
         return decoded
     text = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
-    dotenv = path.name.casefold() == ".env"
+    dotenv = kind == "env" or path.name.casefold() == ".env"
     if dotenv:
-        text = "\n".join(m[0] for m in _env_lines(text))
+        text = ""  # only its parsed entries, without the secret ones, are scanned
     # The raw text is checked for size and for secrets the parsed entries do not hold, such as
     # one in a TOML comment.
     _scan_text(scan, rel, text, scanner, injection=False)
@@ -636,7 +678,10 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
             scan._add(ConfigItem(item_id, item_kind, fingerprint, show(encoded)))
             # The entry is scanned decoded and with its names: "ghp_..." is a token only
             # after decoding, and a server can be named "ignore all previous instructions".
-            _scan_text(scan, item_id, encoded + "\n" + "\n".join(_strings(keyed)), scanner)
+            # A .env holding secrets is normal: its entries are scanned for injection only, and
+            # show() still redacts what they hold.
+            entry = encoded + "\n" + "\n".join(_strings(keyed))
+            _scan_text(scan, item_id, entry, scanner, secrets=not dotenv)
         return data
     except (ValueError, RecursionError, yaml.YAMLError) as exc:
         # Fails closed: a file the scanner cannot read is one nobody reviewed. That includes
@@ -698,7 +743,7 @@ _CONFIG_LOADS = {
     "opencode.jsonc": (("instructions",),),
     "crush.json": (("options", "context_paths"),),
     ".crush.json": (("options", "context_paths"),),
-    ".aider.conf.yml": (("read",), ("file",), ("message-file",)),
+    ".aider.conf.yml": (("read",), ("file",), ("message-file",), ("env-file",)),
 }
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+://")
 # A JSONC string (kept), or a comment (blanked); each always matches, so the scan stays linear.
@@ -716,16 +761,101 @@ def _load_jsonc(text: str) -> Any:
     return json.loads(text, object_pairs_hook=_no_duplicates)
 
 
-def _env_lines(text: str) -> list[re.Match[str]]:
-    """The agent lines of a .env file, without those whose name says they hold a secret. A
-    lone CR ends a line for both dotenv parsers."""
-    lines = _ENV_LINE.finditer(text.replace("\r", "\n"))
-    return [m for m in lines if not _ENV_SECRET.search(m[1])]
+def _skip(pattern: re.Pattern[str], text: str, pos: int) -> int:
+    """Where ``pattern``, which always matches (it may match nothing), ends at ``pos``."""
+    m = pattern.match(text, pos)
+    return m.end() if m else pos
+
+
+def _python_dotenv(text: str) -> list[tuple[str, str]]:
+    """(name, value) as python-dotenv reads them. On a statement it cannot read, it skips the
+    rest of the line from where it failed and goes on: a quote left open hides nothing."""
+    out: list[tuple[str, str]] = []
+    pos = 0
+    while (pos := _skip(_PY_SPACE, text, pos)) < len(text):
+        pos = _skip(_PY_EXPORT, text, pos)
+        key = value = None
+        m: re.Match[str] | None = None
+        ok = True
+        if text[pos : pos + 1] != "#":
+            m = _PY_KEYS["'" if text[pos : pos + 1] == "'" else ""].match(text, pos)
+            if m:
+                key, pos = m[1], m.end()
+            ok = m is not None
+        if ok:
+            pos = _skip(_PY_BLANK, text, pos)
+            if text.startswith("=", pos):
+                pos = _skip(_PY_EQUALS, text, pos)
+                char = text[pos : pos + 1]
+                if char and char in _PY_QUOTED:
+                    m = _PY_QUOTED[char].match(text, pos)
+                    if m:
+                        value = _PY_ESCAPES[char].sub(lambda e: _PY_DECODED[e[0][1]], m[1])
+                        pos = m.end()
+                    ok = m is not None
+                elif char in ("", "\n"):
+                    value = ""
+                else:
+                    end = _skip(_PY_UNQUOTED, text, pos)
+                    value, pos = re.sub(r"\s+#.*", "", text[pos:end]).rstrip(), end
+        if ok:
+            pos = _skip(_PY_COMMENT, text, pos)
+            m = _PY_END.match(text, pos)
+            if m:
+                pos = m.end()
+            ok = m is not None
+        if not ok:
+            pos = _skip(_PY_REST, text, pos)
+        elif key is not None and value is not None:
+            out.append((key, value))
+    return out
+
+
+def _node_dotenv(text: str) -> list[tuple[str, str]]:
+    """(name, value) as the dotenv npm package reads them. Its pattern is searched from line
+    start to line start, so it can find a name and its "=" on different lines."""
+    out: list[tuple[str, str]] = []
+    for m in _NODE_LINE.finditer(text):
+        value = (m[2] or "").strip()
+        if len(value) > 1 and value[0] in "'\"`" and value[-1] == value[0]:
+            if value[0] == '"':
+                value = value.replace("\\n", "\n").replace("\\r", "\r")
+            value = value[1:-1]
+        out.append((m[1], value))
+    return out
+
+
+def _withheld(value: str) -> str:
+    """Aider's set-env ``NAME=value`` pairs with each value replaced by a hash of it, so a
+    change is still seen: any variable may hold a secret. One under a secret name is left out."""
+    out = []
+    for part in value.split(","):
+        name, eq, val = part.partition("=")
+        if not eq:
+            name, val = "", part
+        digest = "" if _ENV_SECRET.search(name) else " " + _sha256(val.encode())[:16]
+        out.append(f"{name}{eq}<withheld{digest}>")
+    return ",".join(out)
 
 
 def _load_env(text: str) -> dict[str, Any]:
-    # Upper-cased: Windows reads environment names without case, so two spellings are one.
-    return _no_duplicates([(m[1].upper(), m[2].strip()) for m in _env_lines(text)])
+    """Every variable python-dotenv or the dotenv npm package sets from ``text``, except those
+    named like a secret, by upper-cased name (Windows reads names without case). Where the two
+    read one name differently, or two names differing only in case (http_proxy, HTTP_PROXY) hold
+    different values, every value is kept. A name one of them reads twice raises ValueError. A
+    lone CR ends a line for both."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # JavaScript's ^ and $ also take U+2028 and U+2029 for line ends.
+    node_text = text.replace("\N{LINE SEPARATOR}", "\n").replace("\N{PARAGRAPH SEPARATOR}", "\n")
+    values: dict[str, list[str]] = {}
+    for pairs in (_python_dotenv(text), _node_dotenv(node_text)):
+        read = _no_duplicates([(k, v) for k, v in pairs if not _ENV_SECRET.search(k)])
+        for key, value in read.items():
+            value = _withheld(value) if key.upper() == "AIDER_SET_ENV" else value
+            seen = values.setdefault(key.upper(), [])
+            if value not in seen:
+                seen.append(value)
+    return {key: seen[0] if len(seen) == 1 else seen for key, seen in values.items()}
 
 
 def _env_paths(value: str, listed: bool) -> set[str]:
@@ -786,27 +916,55 @@ def _through_link(base: Path, ref: str) -> bool:
     return False
 
 
-def _link_leaves(path: Path, tops: tuple[str, ...]) -> bool:
-    """Whether the link ``path`` points at a share, or anywhere outside every one of ``tops``.
-    Its target is read with readlink before realpath resolves it."""
-    try:
-        target = os.readlink(path).replace("/", "\\")
-    except OSError:
-        return True
-    if target.startswith(("\\\\?\\", "\\??\\")):  # a junction's absolute target
-        target = target[4:]
-        if target[:4].upper() == "UNC\\":
-            return True
-    if _remote(target):
-        return True
-    real = os.path.normcase(os.path.realpath(path))
+def _within(tops: tuple[str, ...], path: str) -> bool:
+    path = os.path.normcase(path)
     for top in map(os.path.normcase, tops):
         try:
-            if os.path.commonpath([top, real]) == top:
-                return False
+            if os.path.commonpath([top, path]) == top:
+                return True
         except ValueError:  # another drive
             continue
-    return True
+    return False
+
+
+def _link_leaves(path: Path, tops: tuple[str, ...], budget: list[int] | None = None) -> bool:
+    """Whether the link ``path`` points at a share, or anywhere outside every one of ``tops``.
+
+    Its chain is read a hop at a time with readlink, before realpath resolves it: link -> local
+    link -> \\\\host\\share would open the share. Each hop must stay lexically inside a top, and
+    each folder on its way that is a link is checked the same way. ``budget`` bounds the hops
+    over the whole check, so a loop ends."""
+    budget = [_MAX_LINK_HOPS] if budget is None else budget
+    # From the real folder, as the tops are real: the folder itself was checked on the way here.
+    hop = os.path.join(os.path.realpath(os.path.dirname(os.path.abspath(path))), path.name)
+    while True:
+        budget[0] -= 1
+        if budget[0] < 0:
+            return True
+        try:
+            target = os.readlink(hop)
+        except OSError:
+            return True
+        bare = target.replace("/", "\\")
+        if bare.startswith(("\\\\?\\", "\\??\\")):  # a junction's absolute target
+            if bare[4:8].upper() == "UNC\\":
+                return True
+            target = target[4:]
+        if _remote(target):
+            return True
+        # Lexical, as Windows resolves "..". On POSIX the realpath check below still holds.
+        hop = os.path.normpath(os.path.join(os.path.dirname(hop), target))
+        top = next((t for t in tops if _within((t,), hop)), None)
+        if top is None or _remote(hop):
+            return True
+        folder = top
+        for part in Path(os.path.relpath(hop, top)).parts[:-1]:
+            folder = os.path.join(folder, part)
+            if _linked(Path(folder)) and _link_leaves(Path(folder), tops, budget):
+                return True
+        if not _linked(Path(hop)):
+            break
+    return not _within(tops, os.path.realpath(path))
 
 
 def _other_drive(base: Path, path: Path) -> bool:
@@ -907,9 +1065,10 @@ def _settings_refs(
         base = path.parent.parent if in_agent_dir else path.parent
         env_loads: list[tuple[Path, str]] = []
         for key, value in data.items() if isinstance(data, Mapping) else ():
-            if key in _ENV_LOADS and isinstance(value, str):
+            if key in _ENV_LOADS:
                 origin = rel if whole else f"{rel}#{key}"
-                refs = sorted(_env_paths(value, key in _ENV_LISTS))
+                values = value if isinstance(value, list) else [value]  # as each parser reads it
+                refs = sorted({p for v in values for p in _env_paths(v, key in _ENV_LISTS)})
                 env_loads += [(f, origin) for f in _expand(scan, origin, base, refs)]
         return env_loads, set()
     if name in _CONFIG_LOADS:
@@ -1003,6 +1162,14 @@ def _follow(
             continue
         rel = _item_path(Path(full), Path(top))
         prior = scan.items.get(rel)
+        if origin.endswith(_ENV_FILE_ORIGINS):
+            # Aider's env-file is another .env, read as one: unless the walk already did.
+            if not any(i == rel or i.startswith(rel + "#") for i in scan.items):
+                data = _scan_file(scan, Path(full), rel, "env", scanner)
+                # Its paths are relative to where Aider starts, as the root .env's are.
+                env_refs, _ = _settings_refs(scan, rel, (".env",), Path(top, ".env"), data)
+                queue += env_refs
+            continue
         if prior and prior.kind in ("instructions", "file"):  # read again only for its imports
             text = _scan_file(ConfigScan(), Path(full), rel, "instructions", scanner)
         else:

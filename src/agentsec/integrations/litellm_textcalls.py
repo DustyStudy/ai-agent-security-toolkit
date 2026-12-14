@@ -13,8 +13,10 @@ answer.
 from __future__ import annotations
 
 import ast
+import io
 import json
 import re
+import tokenize
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -101,11 +103,15 @@ _DEEP = object()  # JSON too deep for Python's decoder (valid for other parsers)
 _CUT = object()  # JSON cut off by the end of the text
 # ast.parse holds the GIL (no tick) at about 2 us a character: a longer pythonic text is refused.
 _PY_MAX = 65536
-# The start of a pythonic call list ([fn(, [ (a.b) (, comments): a longer bracketed answer that
-# does not start so (a JSON array, "[1] ... [2]") is not one, so it is not parsed. Linear: '#'
-# is in no class and a comment ends at its newline.
+# The start of a pythonic call list ([fn(), [fn(a=, [ (a.b) (, comments), as vLLM's regex
+# matches it (more leniently): an answer that does not start so (a JSON array, "[1] ... [2]",
+# [len(x)]) is not one, so it is not parsed. Linear: '#' is in no class and a comment ends at
+# its newline.
 _KW_FIRST = re.compile(r"[^\W\d]\w*\s*=")
-_PY_HEAD = re.compile(r"\[(?:\s|\\\n|\(|#[^\n]*\n)*[^\W\d](?:[\w.\s\\)]|#[^\n]*\n)*\(")
+_PY_HEAD = re.compile(
+    r"\[(?:\s|\\\n|\(|#[^\n]*\n)*[^\W\d](?:[\w.\s\\)]|#[^\n]*\n)*\("
+    r"(?:\s|\\\n|#[^\n]*\n)*(?:\)|[^\W\d]\w*\s*=)"
+)
 
 
 def text_calls(
@@ -143,11 +149,7 @@ def _calls(
     if stripped.startswith("{"):  # Llama 3 JSON: the whole answer is the call
         found += _json_calls(text, text.index("{"), bare=True)
     pythonic = _LLAMA4.sub("", stripped).strip()
-    if (  # Llama 4: [fn(a=1), g(b="x")]
-        pythonic.startswith("[")
-        and pythonic.endswith("]")
-        and (len(pythonic) <= _PY_MAX or _PY_HEAD.match(pythonic))
-    ):
+    if _PY_HEAD.match(pythonic):  # Llama 4: [fn(a=1), g(b="x")], then anything
         found += _pythonic(pythonic, listed=True) or []
     code = text
     if known is not None and _OPENERS.search(text):
@@ -520,9 +522,18 @@ def _first_name_is_str(raw: str) -> bool:
 def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
     if len(src) > _PY_MAX:
         return [("?tool_markup", _UNPARSED)]
+    node: ast.expr | None
     try:
-        node = ast.parse(src, mode="eval").body
+        if listed:  # vLLM reads the text's first statement: a comment or more code may follow
+            first = ast.parse(src).body[0]
+            node = first.value if isinstance(first, ast.Expr) else None
+        else:
+            node = ast.parse(src, mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
+        # It opens as a call list (_PY_HEAD): a parser that reads that list alone runs it,
+        # unless the list is an operand ([f()](url), a markdown link): no reading runs that.
+        return [("?tool_markup", _UNPARSED)] if listed and not _continued(src) else None
+    if node is None or (listed and not isinstance(node, ast.List)):
         return None
     calls = node.elts if isinstance(node, ast.List) else [node]
     if listed and not _keyword_first(src, calls):
@@ -543,6 +554,24 @@ def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
         if len(out) > MAX_OPENERS:
             break  # refused by the caller
     return out or None
+
+
+def _continued(src: str) -> bool:
+    """Whether the list that opens ``src`` goes on as an operand (a call, subscript or
+    attribute after its closing bracket), read by Python's tokenizer up to that point."""
+    depth, closed = 0, False
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if closed:
+                return tok.type == tokenize.OP and tok.string in ("(", "[", ".")
+            if tok.type == tokenize.OP and tok.string in ("(", "[", "{"):
+                depth += 1
+            elif tok.type == tokenize.OP and tok.string in (")", "]", "}"):
+                depth -= 1
+                closed = depth == 0
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return False
 
 
 def _keyword_first(src: str, calls: list[ast.expr]) -> bool:

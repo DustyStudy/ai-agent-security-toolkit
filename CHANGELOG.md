@@ -11,6 +11,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The injection scanner also reads text with hyphens (and other dashes, or a hyphen at a line break) between letters removed, for the instruction-override and prompt-extraction signals only, so `Ig-nore all prev-ious instruc-tions` now scores.
 - LiteLLM: a pythonic call list whose calls start with a keyword argument but also carry positional, `*` or `**` arguments is denied as unreadable. A list whose first call with arguments starts positionally (`[len(items)]`) is not read as calls, matching vLLM's parser.
 - Redaction and DLP withhold a quoted credential value past 4096 characters up to its closing quote (or end of line) in every capped rule, so some long values that passed unredacted are now redacted.
+- Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
+- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
+- Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
 
 ### Security
 - Review round 31 (13 fixes):
@@ -22,6 +25,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
   - Sandbox (Windows): a pinned command that starts a helper by bare name ran an executable planted in its working directory; the runner now always sets `NoDefaultCurrentDirectoryInExePath`.
   - Output guard: text placed directly in an HTML table (which browsers move before the table) split a secret, SSN, card or protected string past every check; `<progress>`, `<meter>` and `<fencedframe>` content is now treated as hidden.
   - Injection scanner: the markdown exfil signal missed protocol-relative (`//host`) and escaped-scheme (`https&#58;//`, `https\://`) image URLs; hyphen-split instruction words passed.
+- Review round 32 (23 fixes):
+  - LiteLLM: a pythonic call list followed by more text (a comment, `;`, a second statement) was read as no call although vLLM runs it; a secret split between an answer's content and its `refusal`, `audio.transcript`, `reasoning_details` or `thinking` text passed output DLP.
+  - Audit log: a secret in a repr `(name, value)` pair (`[('x-api-key', '...')]`, `dict_items`, exception args), in a triple-quoted or raw literal, or in an SSN-labelled value over 4096 characters was logged in clear; an over-cap value made the label scan 9x slower under the log lock.
+  - scan-config: model redirect variables in a repository `.env` (`OPENAI_API_BASE`, `*_BASE_URL`, `OLLAMA_HOST`, `*_PROXY`), quoted or split `.env` keys and Aider's `env-file` target were not pinned; a link chain was checked only at its last hop.
+  - Sandbox: a `--=VALUE` argument passed `allowed_options` and `deny_args` (an empty long-option name abbreviates every option); relative and empty child `PATH` entries still searched the working directory.
+  - Redaction: other quoted credential rules capped at 4096 characters leaked a longer value whole; a long sibling field broke name/value pairing. Percent-encoded, `\u`-escaped and entity-encoded labels and objects past 32 fields are documented limits in `docs/design/DATA_LOSS_PREVENTION.md`.
+  - Output guard and injection scanner: a nested table in a cell split a secret or SSN past the checks; `/\host` and HTML `<img src>` exfil URLs, entity-encoded `iframe srcdoc` images and more dash characters between letters were missed.
+  - Fixes to these during review: an ordinary `.env` holding secrets no longer fails `scan-config` or blocks `--update-pins` (values are still redacted and scanned for injection); dotenv escapes are decoded as python-dotenv and the npm `dotenv` package do; case-variant names (`http_proxy`, `HTTP_PROXY`) are merged when equal and both kept when they differ; `SALT`, `HMAC`, `SIGN` and `DSN` names are never recorded; the child `PATH` is never left empty and quoted Windows entries are kept; a markdown link such as `[print()](url)` is text, not refused markup; HTML attributes are read as a browser tokenises them, so `src=` inside another attribute or `&` in a path is not an exfil signal, and `srcdoc` is read only on `iframe`.
 
 ## [0.21.0] - 2026-12-13
 

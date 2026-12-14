@@ -247,21 +247,33 @@ def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
 
 
 _TABLE_PARTS = frozenset("table td th caption tr tbody thead tfoot colgroup col".split())
+# Between a table and the text around it, and between cells: a line break, and a NUL that
+# protected-string matching (which skips whitespace) does not read through.
+_TABLE_BREAK = "\n\x00\n"
 
 
 def _fostered(text: str) -> str:
     """``text`` as HTML foster parenting lays a table out: text sitting directly in a table
-    (outside td, th and caption) moves to just before it, so it reads right after the text
-    there, and cell content (nested tables included) is dropped. Table tags are removed, so a
-    second call changes nothing. Linear: one pass over the tags."""
-    out: list[str] = []
-    stack: list[str] = []  # "table" or "cell"
-    cells = pos = 0
+    (outside td, th and caption) moves to just before it in its enclosing context (the root,
+    or the cell around a nested table), so it reads right after the text there. Each cell's
+    text follows on its own line, and a table ends in a break (_TABLE_BREAK), so text after it
+    does not join text before it. Table tags are removed, so a second call changes nothing. Linear: one
+    pass over the tags, each piece of text appended once."""
+    root: list[str] = []
+    cells: list[str] = []  # each closed cell's text, read on its own line
+    # (True, the cell's text) for an open cell; (False, where its fostered text goes) for an
+    # open table. Cells sit in tables, tables in cells or the root.
+    stack: list[tuple[bool, list[str]]] = []
+    pos = 0
 
     def keep(seg: str) -> None:
-        # whitespace directly in a table stays there and shows nothing
-        if not stack or (cells == 0 and seg.strip()):
-            out.append(seg)
+        if not stack:
+            root.append(seg)
+        elif stack[-1][0] or seg.strip():  # whitespace directly in a table shows nothing
+            stack[-1][1].append(seg)
+
+    def close_cell() -> None:
+        cells.append("".join(stack.pop()[1]))
 
     for m in _LAX_TAG.finditer(text):
         name = _TAG_NAME.match(m[0])[1].lower()  # type: ignore[index]
@@ -270,20 +282,25 @@ def _fostered(text: str) -> str:
         keep(text[pos : m.start()])
         pos, end = m.end(), m[0][1] == "/"
         if name == "table":
-            if end or (stack and stack[-1] == "table"):  # "<table>" in a table closes it
-                while stack and (top := stack.pop()) != "table":
-                    cells -= top == "cell"
+            if end or (stack and not stack[-1][0]):  # "<table>" in a table closes it
+                while stack and stack[-1][0]:
+                    close_cell()
+                if stack:
+                    stack.pop()[1].append(_TABLE_BREAK)
             if not end:
-                stack.append("table")
+                stack.append((False, stack[-1][1] if stack else root))
             continue
-        if stack and stack[-1] == "cell":  # a row, section or new cell ends the cell
-            stack.pop()
-            cells -= 1
+        if stack and stack[-1][0]:  # a row, section or new cell ends the cell
+            close_cell()
         if stack and not end and name in ("td", "th", "caption"):
-            stack.append("cell")
-            cells += 1
+            stack.append((True, []))
     keep(text[pos:])
-    return "".join(out)
+    while stack:
+        if stack[-1][0]:
+            close_cell()
+        else:
+            stack.pop()
+    return _TABLE_BREAK.join(["".join(root), *cells])
 
 
 def _drop_underscores(text: str) -> str:

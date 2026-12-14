@@ -168,6 +168,41 @@ class _Rule:
     pattern: re.Pattern[str]
     check: Callable[[re.Match[str]], bool] | None = None  # vets a match before it counts
     group: int = 0
+    # What a value cut at its length cap runs on through (to its closing quote), matched at the
+    # group's end: a long secret is redacted whole, not only its first 4096 characters. A
+    # function of the match when the closer is one of its groups (see _rest_to).
+    rest: re.Pattern[str] | Callable[[re.Match[str]], re.Pattern[str]] | None = None
+
+
+def _rest_to(unit: Callable[[str], str], group: int) -> Callable[[re.Match[str]], re.Pattern[str]]:
+    """``rest`` for a value that ends at the quote in ``group``: ``unit(quote)`` reads one of
+    its characters (re caches the compiled pattern)."""
+    return lambda m: re.compile("(?:" + unit(re.escape(m.group(group))) + ")*+")
+
+
+def _capped(unit: str, closer: str) -> str:
+    """A quoted value's group: at most 4096 ``unit``s, then its ``closer`` or (cut at the cap)
+    more of it, which the rule's ``rest`` reads on through. Possessive: one parse, linear."""
+    return "((?:" + unit + "){1,4096}+)(?:" + closer + "|(?=" + unit + "))"
+
+
+def _json_unit(q: str) -> str:
+    return "(?!" + q + r")(?:[^\\\n]|\\.)"
+
+
+def _call_unit(q: str) -> str:  # no blanks: a call argument that is one token
+    return "(?!" + q + r")(?:[^\\\s]|\\.)"
+
+
+def _sql_unit(q: str) -> str:  # SQL doubles a quote inside its string ('it''s')
+    return "(?:(?!" + q + r")[^\\\n]|\\.|" + q + q + ")"
+
+
+# A value cut at its cap on a line-based format: the rest of the line, trailing blanks left.
+_LINE_REST = re.compile(r"(?:[^\r\n]*\S)?")
+# The same in an XML element: to the next tag, or through the end of a CDATA section.
+_TAG_REST = re.compile(r"(?:[^<\n]*[^<\s])?")
+_CDATA_REST = re.compile(r"(?<!\]\]>)(?:[^\]]|\](?!\]>))*+(?:\]\]>)?|")
 
 
 # The key starts a word or a camelCase part of one (adminPassword, DBPassword, apiToken), not
@@ -299,7 +334,7 @@ _ARGV_SEP = _ARGV_END + r"\s*(?=\\{0,7}[\"'])(?!\\{0,7}[\"']-)"
 # shortcut: a value holding a quote ("it's") is missed here; match the value's own quote if
 # such secrets turn up.
 _ARGV_ITEM = (
-    r"(?=\\{0,7}[\"'](?:[^\"'\\\n]|\\(?!\\{0,6}[\"'])){0,4096}\\{0,7}[\"']"
+    r"(?=\\{0,7}[\"'](?:[^\"'\\\n]|\\(?!\\{0,6}[\"']))*+\\{0,7}[\"']"
     r"\s*(?:\]|,\s*\\{0,7}[\"']))"
 )
 # -p then the value: a JSON item after it, or attached or after blanks (but not the item's end).
@@ -431,9 +466,12 @@ def _list_rule(kind: str, key: str, first: str = "") -> _Rule:
     "it's" in double quotes). ``first``: a lookahead the first element must pass.
     """
 
-    def elem(quote: str) -> str:
+    def unit(quote: str, escapes: str = r"\1") -> str:
         # An escaped quote right after an escaped backslash (\\\") is one level deeper: content.
-        return r"(?:(?!" + quote + r")(?!(?<!\\)\1" + quote + r")(?:[^\n\\]|\\.)){1,4096}"
+        return r"(?:(?!" + quote + r")(?!(?<!\\)" + escapes + quote + r")(?:[^\n\\]|\\.))"
+
+    def elem(quote: str) -> str:
+        return unit(quote) + "{1,4096}"
 
     return _Rule(
         kind,
@@ -450,6 +488,10 @@ def _list_rule(kind: str, key: str, first: str = "") -> _Rule:
             + "){0,64})"
         ),
         group=3,
+        # The last element's quote and escapes: a long one is read on to its end.
+        rest=lambda m: re.compile(
+            unit(re.escape(m.group(4) or m.group(2)), re.escape(m.group(1))) + "*+"
+        ),
     )
 
 
@@ -648,6 +690,10 @@ def _not_a_reference(m: re.Match[str]) -> bool:
     return not _REFERENCE.fullmatch(m.group(1))
 
 
+# A Python literal's prefix before its quote (password=b'x', rb"x"); not f, whose {x} is code.
+_LITERAL_PREFIX = r"(?i:rb|br|[rbu])?"
+
+
 def _assignment_rules(
     kind: str, key: str, check: Callable[[re.Match[str]], bool] | None
 ) -> tuple[_Rule, ...]:
@@ -668,25 +714,37 @@ def _assignment_rules(
         _Rule(
             kind,
             "secret",
-            re.compile(key + r"\"(?!\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|\\.){1,4096})\"?"),
+            re.compile(
+                key
+                + _LITERAL_PREFIX
+                + r"\"(?!\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|\\.){1,4096})\"?"
+            ),
             check=_not_a_closer,
             group=1,
+            rest=re.compile(r"(?:[^\"\\\n]|\\.)*+"),
         ),
-        _Rule(
-            kind,
-            "secret",
-            re.compile(key + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|\\.){1,4096})'?"),
-            check=_not_a_closer,
-            group=1,
-        ),
-        # Python triple quotes ("""x""", '''x'''), which may span lines.
         _Rule(
             kind,
             "secret",
             re.compile(
-                key + r"(\"\"\"|''')(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
+                key + _LITERAL_PREFIX + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|\\.){1,4096})'?"
             ),
-            group=2,
+            check=_not_a_closer,
+            group=1,
+            rest=re.compile(r"(?:[^'\\\n]|\\.)*+"),
+        ),
+        # Python triple quotes ("""x""", '''x'''), which may span lines.
+        *(
+            _Rule(
+                kind,
+                "secret",
+                re.compile(
+                    key + "(" + q + r")(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
+                ),
+                group=2,
+                rest=re.compile("(?:(?!" + q + r")[^\\]|\\[\s\S])*+"),
+            )
+            for q in ('"""', "'''")
         ),
         # A value in backslash-escaped quotes (\"x\"): it ends at the next escaped quote.
         _Rule(
@@ -698,6 +756,7 @@ def _assignment_rules(
                 + r"((?:[^\"\\\n]|\\(?!\\{0,7}\")[^\n]){1,4096})"
             ),
             group=1,
+            rest=re.compile(r"(?:[^\"\\\n]|\\(?!\\{0,7}\")[^\n])*+"),
         ),
         _list_rule(kind, key),
     )
@@ -937,9 +996,17 @@ _RULES: tuple[_Rule, ...] = (
             "cli_credential",
             "secret",
             re.compile(
-                q + r"([^" + q + r"\n]{1,4096})" + q + r"[ \t]*\|[ \t]*(?i:ConvertTo-SecureString)"
+                q
+                + r"([^"
+                + q
+                + r"\n]{1,4096}+)(?=[^"
+                + q
+                + r"\n]*+"
+                + q
+                + r"[ \t]*\|[ \t]*(?i:ConvertTo-SecureString))"
             ),
             group=1,
+            rest=re.compile("[^" + q + r"\n]*+"),
         )
         for q in "\"'"
     ),
@@ -1006,6 +1073,7 @@ _RULES: tuple[_Rule, ...] = (
             # A reference, or one after a scheme ("Bearer $TOKEN"), or a name literal (above).
             check=_not_scheme_reference(group),
             group=group,
+            rest=rest,
         )
         for kind, name in (
             ("password_assignment", _PW_NAME),
@@ -1013,7 +1081,7 @@ _RULES: tuple[_Rule, ...] = (
             ("authorization_header", r"(?i:(?:proxy-)?authorization)"),
             ("cookie_header", r"(?i:(?:set-)?cookie)"),
         )
-        for pattern, group in (
+        for pattern, group, rest in (
             (
                 re.compile(
                     r"(\\{0,7}[\"'])"
@@ -1026,9 +1094,10 @@ _RULES: tuple[_Rule, ...] = (
                     + _NV_VALUE
                     + r"\1[ \t]*:\s*\1"
                     + _REDACTED
-                    + r"((?:(?!\1)(?:[^\\\n]|\\.)){1,4096})\1"
+                    + _capped(_json_unit(r"\1"), r"\1")
                 ),
                 2,
+                _rest_to(_json_unit, 1),
             ),
             (  # The value first: JSON key order means nothing.
                 re.compile(
@@ -1036,7 +1105,11 @@ _RULES: tuple[_Rule, ...] = (
                     + _NV_VALUE
                     + r"\1[ \t]*:\s*\1"
                     + _REDACTED
-                    + r"((?:(?!\1)(?:[^\\\n]|\\.)){1,4096})\1(?="
+                    + "((?:"
+                    + _json_unit(r"\1")
+                    + "){1,4096}+)(?=(?:"
+                    + _json_unit(r"\1")
+                    + r")*+\1"
                     + _NV_GAP
                     + r",\s*\1"
                     + _NV_LABEL
@@ -1045,6 +1118,7 @@ _RULES: tuple[_Rule, ...] = (
                     + r"\1)"
                 ),
                 2,
+                _rest_to(_json_unit, 1),
             ),
             (  # terraform output -json, Azure DevOps variables: "db_password": {..., "value": x}
                 re.compile(
@@ -1057,9 +1131,10 @@ _RULES: tuple[_Rule, ...] = (
                     + _NV_VALUE
                     + r"\1[ \t]*:\s*\1"
                     + _REDACTED
-                    + r"((?:(?!\1)(?:[^\\\n]|\\.)){1,4096})\1"
+                    + _capped(_json_unit(r"\1"), r"\1")
                 ),
                 2,
+                _rest_to(_json_unit, 1),
             ),
             (
                 re.compile(
@@ -1076,6 +1151,7 @@ _RULES: tuple[_Rule, ...] = (
                     + r"(\S[^\r\n]{0,4095})"
                 ),
                 1,
+                _LINE_REST,
             ),
             (
                 re.compile(
@@ -1083,7 +1159,7 @@ _RULES: tuple[_Rule, ...] = (
                     + _NV_VALUE
                     + r":[ \t]+"
                     + _REDACTED
-                    + r"(\S[^\r\n]{0,4095})\r?\n(?="
+                    + r"(\S[^\r\n]{0,4095}+)[^\r\n]*+\r?\n(?="
                     + _YAML_GAP
                     + r"[ \t]*"
                     + _NV_LABEL
@@ -1092,6 +1168,7 @@ _RULES: tuple[_Rule, ...] = (
                     + r"[\"']?[ \t]*(?:#|\r?\n|\Z))"
                 ),
                 1,
+                _LINE_REST,
             ),
             (  # Hadoop/Hive *-site.xml: <property><name>x.password</name><value>v</value>
                 re.compile(
@@ -1100,9 +1177,12 @@ _RULES: tuple[_Rule, ...] = (
                     + r"[ \t]*(?i:</name>)\s*(?:(?i:<description>)[^<]{0,1024}"
                     r"(?i:</description>)\s*)?(?i:<value>)[ \t]*"
                     + _REDACTED
-                    + r"([^<\s](?:[^<\n]{0,4094}[^<\s])?)[ \t]*(?i:</value>)"
+                    # Cut at the cap, the value runs on to the next tag or line end.
+                    + r"([^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=[ \t]*(?i:</value>))"
+                    r"|[^<\n]{4095}+(?=[^<\n])))"
                 ),
                 1,
+                _TAG_REST,
             ),
             (  # Adjacent literals in a call: define('DB_PASSWORD', 'x'), Header.Set("Authorization", "x")
                 re.compile(
@@ -1113,29 +1193,44 @@ _RULES: tuple[_Rule, ...] = (
                     # No blanks but after an auth scheme: logger.info('token', 'refreshed ok')
                     # and _('Password', 'Mot de passe') are not credentials.
                     + r"((?:(?i:basic|bearer|token|digest|negotiate)[ \t]+)?"
-                    r"(?:(?!\2)(?:[^\\\s]|\\.)){1,4096})\2"
+                    + "(?:"
+                    + _call_unit(r"\2")
+                    + r"){1,4096}+)(?:\2|(?="
+                    + _call_unit(r"\2")
+                    + "))"
                 ),
                 3,
+                _rest_to(_call_unit, 2),
             ),
         )
     ),
     # The same pairs with unquoted keys and "=" (see _NVU_FIELD), in either order.
     *(
-        _Rule(kind, "secret", re.compile(pattern), check=check, group=1)
+        _Rule(
+            kind,
+            "secret",
+            re.compile(pattern),
+            check=check,
+            group=1,
+            rest=re.compile("(?:" + unit + ")*+"),
+        )
         for kind, name in (
             ("password_assignment", _PW_NAME),
             ("secret_assignment", _CREDENTIAL_NAME),
             ("authorization_header", r"(?i:(?:proxy-)?authorization)"),
             ("cookie_header", r"(?i:(?:set-)?cookie)"),
         )
-        for value, check in (
-            (r"\"((?:[^\"\\\n]|\\.){1,4096})\"", _not_scheme_reference(1)),
-            (r"'((?:[^'\\\n]|\\.){1,4096})'", _not_scheme_reference(1)),
-            (r"(?![\"'])([^\s,;}\]\"']{1,4096}+)", _holds_value),
+        # Opening quote, one character, closing quote. The first 4096 characters are the group;
+        # the lookahead reads the rest to the closer (one parse each, so linear).
+        for start, unit, close, check in (
+            ('"', r"[^\"\\\n]|\\.", '"', _not_scheme_reference(1)),
+            ("'", r"[^'\\\n]|\\.", "'", _not_scheme_reference(1)),
+            (r"(?![\"'])", r"[^\s,;}\]\"']", "", _holds_value),
         )
+        for value in (start + "((?:" + unit + "){1,4096}+)(?=(?:" + unit + ")*+" + close,)
         for pattern in (
-            _nvu_name(name) + _NVU_GAP + _KEY_PATH + _NVU_VALUE_KEY + value,
-            _NVU_VALUE_KEY + value + r"(?=" + _NVU_GAP + _nvu_name(name) + ")",
+            _nvu_name(name) + _NVU_GAP + _KEY_PATH + _NVU_VALUE_KEY + value + ")",
+            _NVU_VALUE_KEY + value + _NVU_GAP + _nvu_name(name) + ")",
         )
     ),
     # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;
@@ -1151,12 +1246,12 @@ _RULES: tuple[_Rule, ...] = (
     # key, an XML element (Maven settings.xml <password>x</password>), a .netrc entry. The list
     # and table forms take a one-token value only: "Password:\n- at least 12 characters" is prose.
     *(
-        _Rule(kind, "secret", pattern, check=check, group=group)
+        _Rule(kind, "secret", pattern, check=check, group=group, rest=rest)
         for kind, name in (
             ("password_assignment", _PW_NAME),
             ("secret_assignment", _CREDENTIAL_NAME),
         )
-        for pattern, group, check in (
+        for pattern, group, check, rest in (
             (
                 re.compile(
                     # Comments are bounded: an unbounded one rescans the line per key (quadratic).
@@ -1169,6 +1264,7 @@ _RULES: tuple[_Rule, ...] = (
                 ),
                 1,
                 _holds_value,
+                None,
             ),
             (
                 re.compile(
@@ -1177,10 +1273,14 @@ _RULES: tuple[_Rule, ...] = (
                     + r")(?:[ \t][^<>\n]{0,256})?>[ \t]*"
                     + _NOT_LITERAL
                     + _REDACTED
-                    + r"(<!\[CDATA\[[^\]]{1,4096}\]\]>|[^<\s][^<\n]{3,4095}?)[ \t]*</\1>"
+                    # Cut at the cap, a value runs on to the end of its CDATA, or to the next
+                    # tag or line end.
+                    + r"((?:<!\[CDATA\[[^\]]{1,4096}\]\]>|[^<\s][^<\n]{3,4095}?)(?=[ \t]*</\1>)"
+                    r"|<!\[CDATA\[[^\]]{4096}+(?=[^\]])|[^<\s][^<\n]{4095}+(?=[^<\n]))"
                 ),
                 2,
                 lambda m: not _REFERENCE.fullmatch(m.group(2)),
+                lambda m: _CDATA_REST if m.group(2).startswith("<![CDATA[") else _TAG_REST,
             ),
             (  # An HTML table: <td>Password</td><td>x</td>, any case, tags or line breaks.
                 re.compile(
@@ -1200,6 +1300,7 @@ _RULES: tuple[_Rule, ...] = (
                 ),
                 1,
                 _holds_value,
+                None,
             ),
         )
     ),
@@ -1224,6 +1325,7 @@ _RULES: tuple[_Rule, ...] = (
             + r"(\S[^\r\n]{0,4095})"
         ),
         group=1,
+        rest=_LINE_REST,
     ),
     # SQL: CREATE USER u IDENTIFIED BY 'x' (MySQL, Oracle), IDENTIFIED WITH plugin BY 'x',
     # CREATE ROLE u WITH LOGIN PASSWORD 'x' and ALTER USER u PASSWORD 'x' (PostgreSQL).
@@ -1231,9 +1333,10 @@ _RULES: tuple[_Rule, ...] = (
         _Rule(
             "password_assignment",
             "secret",
-            re.compile(head + r"(['\"])" + _REDACTED + r"((?:(?!\1)[^\\\n]|\\.|\1\1){1,4096})\1"),
+            re.compile(head + r"(['\"])" + _REDACTED + _capped(_sql_unit(r"\1"), r"\1")),
             check=lambda m: not _REFERENCE.fullmatch(m.group(2)),
             group=2,
+            rest=_rest_to(_sql_unit, 1),
         )
         for head in (
             r"(?i:identified[ \t]+(?:with[ \t]+\S{1,64}[ \t]+)?by[ \t]+(?:password[ \t]+)?)",
@@ -1266,10 +1369,17 @@ _RULES: tuple[_Rule, ...] = (
                 # Not an aligned operator (password    = x): the assignment rules take that.
                 # The value runs to the line end, blanks inside included (ENV takes it so).
                 + r"(?![=:]|<-)"
-                r"(\"[^\"\n]{1,4096}\"|'[^'\n]{1,4096}'|[^\s\"'][^\r\n]{2,4093}\S)[ \t]*(?=\r?\n|\Z)"
+                # Cut at the cap (the quoted form checked to close at the line end), the rest of
+                # the line goes too.
+                r"((?:\"[^\"\n]{1,4096}\"|'[^'\n]{1,4096}'|[^\s\"'][^\r\n]{2,4093}\S)"
+                r"(?=[ \t]*(?:\r?\n|\Z))"
+                r"|\"[^\"\n]{4096}+(?=[^\"\n]*+\"[ \t]*(?:\r?\n|\Z))"
+                r"|'[^'\n]{4096}+(?=[^'\n]*+'[ \t]*(?:\r?\n|\Z))"
+                r"|[^\s\"'][^\r\n]{4094}+(?=[^\r\n]))"
             ),
             check=_holds_value,
             group=1,
+            rest=_LINE_REST,
         )
         for kind, name in (
             ("password_assignment", _PW_NAME),
@@ -1545,6 +1655,7 @@ _RULES: tuple[_Rule, ...] = (
             + r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
         ),
         group=1,
+        rest=re.compile(r"(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"']))*+"),
     ),
     _list_rule(
         "cookie_header",
@@ -1869,12 +1980,18 @@ def find_sensitive(
                     pos = m.start() + 1
                     continue
                 start, end = m.start(rule.group), m.end(rule.group)
+                if rule.rest is not None:
+                    rest: re.Pattern[str] = (
+                        rule.rest if isinstance(rule.rest, re.Pattern) else rule.rest(m)
+                    )
+                    end = rest.match(scanned, end).end()  # type: ignore[union-attr]
+                next_pos = max(m.end(), m.start() + 1, end)  # past what was read: stays linear
                 if origin is not None:  # back to positions in the caller's text
                     start, end = origin[start], origin[end - 1] + 1
                 f = Finding(rule.kind, start, end, rule.category)
                 if skip is None or not skip(f):
                     found.append(f)
-                pos = max(m.end(), m.start() + 1)
+                pos = next_pos
         if builtin:  # the built-in rules read tables too
             for start, end, kind in _table_findings(scanned):
                 if origin is not None:

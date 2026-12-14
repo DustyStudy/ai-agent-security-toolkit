@@ -33,6 +33,10 @@ def _app(tmp_path, rules):
         ("eve@evil.example@corp.example", False),  # two @: parsers disagree on the domain
         ("alice", False),  # not an address
         ("eve@corp.exаmple", False),  # Cyrillic a: refused, not compared
+        # A trailing dot is the same domain to DNS but another name to the disabled-user list.
+        ("alice@corp.example.", False),
+        ("alice@corp.example..", False),
+        ("ALICE@CORP.EXAMPLE.", False),
     ],
 )
 def test_only_approved_domains_get_in(tmp_path, user, ok):

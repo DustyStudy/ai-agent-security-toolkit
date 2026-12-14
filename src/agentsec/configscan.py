@@ -122,6 +122,26 @@ _CONFIG_IN_AGENT_DIR = frozenset(
         "config.toml",
     }
 )
+# Pinned whole, not per entry: OpenCode's JSONC (its comments are not JSON) and Aider's model
+# files, which can send every request to another api_base (the settings file is a YAML list).
+_PINNED_WHOLE = frozenset(
+    {"opencode.jsonc", ".aider.model.settings.yml", ".aider.model.metadata.json"}
+)
+# A .env file: Aider, Gemini CLI and Qwen Code load it into their environment. Only these
+# lines are read and pinned: the rest are the project's own secrets, never recorded or printed.
+# "KEY: value" is how the dotenv npm package (Gemini CLI) also reads a line.
+_ENV_LINE = re.compile(
+    r"^[ \t]*(?:export[ \t]+)?((?:AIDER|GEMINI|QWEN)_[\w.-]*)[ \t]*(?:=|:[ \t])[ \t]*(.*)$",
+    re.MULTILINE | re.IGNORECASE,
+)
+_ENV_SECRET = re.compile(r"KEY|TOKEN|SECRET|PASS|CRED", re.IGNORECASE)
+# Variables naming a file the agent reads: Aider's --read, --file and --message-file, and the
+# system prompt Gemini CLI and Qwen Code load in place of their own.
+_ENV_LOADS = frozenset(
+    {"AIDER_READ", "AIDER_FILE", "AIDER_MESSAGE_FILE", "GEMINI_SYSTEM_MD", "QWEN_SYSTEM_MD"}
+)
+# Of those, the ones Aider reads as a list: a single file's name may hold a comma.
+_ENV_LISTS = frozenset({"AIDER_READ", "AIDER_FILE"})
 _YAML_SUFFIXES = (".yaml", ".yml")
 _YAML_SET = "tag:yaml.org,2002:set"
 _YAML_MERGE = "tag:yaml.org,2002:merge"
@@ -310,11 +330,11 @@ def _classify(parts: tuple[str, ...]) -> str | None:
         or (in_agent_dir and name.endswith((".md", ".mdc")))
     ):
         return "instructions"
-    if name == "opencode.jsonc":
-        # OpenCode loads it from a project root. Pinned whole: its comments are not JSON.
+    if name in _PINNED_WHOLE:
         return "file"
     if (
         name in _CONFIG_ANYWHERE
+        or (name == ".env" and not in_agent_dir)  # .gemini/.env is pinned whole
         or (in_agent_dir and name in _CONFIG_IN_AGENT_DIR)
         or (name in _CONFIG_IN_VSCODE and above[-1:] == [".vscode"])
         or (name.endswith(".json") and above[-2:] == [".github", "hooks"])
@@ -560,7 +580,7 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
     # a CR is part of the last word on a line. Only text a model reads has its newlines
     # normalised, so its pin made on Linux matches a Windows checkout; so is opencode.jsonc,
     # whose parser reads a CR as whitespace.
-    exact = kind == "file" and path.name.casefold() != "opencode.jsonc"
+    exact = kind == "file" and path.name.casefold() not in _PINNED_WHOLE
     whole = _sha256(raw if exact else raw.replace(b"\r\n", b"\n"))
     try:
         decoded: str | None = raw.decode("utf-8-sig").replace("\r\n", "\n")
@@ -586,12 +606,17 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
         _scan_text(scan, rel, decoded, scanner)
         return decoded
     text = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+    dotenv = path.name.casefold() == ".env"
+    if dotenv:
+        text = "\n".join(m[0] for m in _env_lines(text))
     # The raw text is checked for size and for secrets the parsed entries do not hold, such as
     # one in a TOML comment.
     _scan_text(scan, rel, text, scanner, injection=False)
     try:
         strict = raw.decode("utf-8-sig")
-        if path.suffix.lower() == ".toml":
+        if dotenv:
+            data = _load_env(strict)
+        elif path.suffix.lower() == ".toml":
             data = tomllib.loads(strict)
         elif path.suffix.lower() in _YAML_SUFFIXES:
             data = _load_yaml(strict)
@@ -691,6 +716,32 @@ def _load_jsonc(text: str) -> Any:
     return json.loads(text, object_pairs_hook=_no_duplicates)
 
 
+def _env_lines(text: str) -> list[re.Match[str]]:
+    """The agent lines of a .env file, without those whose name says they hold a secret. A
+    lone CR ends a line for both dotenv parsers."""
+    lines = _ENV_LINE.finditer(text.replace("\r", "\n"))
+    return [m for m in lines if not _ENV_SECRET.search(m[1])]
+
+
+def _load_env(text: str) -> dict[str, Any]:
+    # Upper-cased: Windows reads environment names without case, so two spellings are one.
+    return _no_duplicates([(m[1].upper(), m[2].strip()) for m in _env_lines(text)])
+
+
+def _env_paths(value: str, listed: bool) -> set[str]:
+    """The paths a .env value may name, read wide: quoted or not, the comment cut at "#" (the
+    dotenv npm package) or at " #" (python-dotenv), and if ``listed``, each member of an Aider
+    list."""
+    if value[:1] in ("'", '"', "`"):
+        found = {value[1:].partition(value[0])[0]}
+    else:
+        found = {value.partition("#")[0], re.split(r"\s#", value)[0]}
+    out = set(found)
+    for v in found if listed else ():
+        out |= set(v.strip().strip("[]").split(","))
+    return {p.strip() for p in out if p.strip()}
+
+
 def _linked(path: Path) -> bool:
     return path.is_symlink() or _isjunction(path)
 
@@ -727,28 +778,35 @@ def _through_link(base: Path, ref: str) -> bool:
     Checked a component at a time with lstat and readlink, so one to a share or another drive
     is refused before anything opens it."""
     path = base
-    top = os.path.normcase(os.path.realpath(base))
+    top = os.path.realpath(base)
     for part in Path(ref).parts:
         path = path / part
-        if not _linked(path):
-            continue
-        try:
-            target = os.readlink(path).replace("/", "\\")
-        except OSError:
-            return True
-        if target.startswith(("\\\\?\\", "\\??\\")):  # a junction's absolute target
-            target = target[4:]
-            if target[:4].upper() == "UNC\\":
-                return True
-        if _remote(target):
-            return True
-        real = os.path.normcase(os.path.realpath(path))
-        try:
-            if os.path.commonpath([top, real]) != top:
-                return True
-        except ValueError:  # another drive
+        if _linked(path) and _link_leaves(path, (top,)):
             return True
     return False
+
+
+def _link_leaves(path: Path, tops: tuple[str, ...]) -> bool:
+    """Whether the link ``path`` points at a share, or anywhere outside every one of ``tops``.
+    Its target is read with readlink before realpath resolves it."""
+    try:
+        target = os.readlink(path).replace("/", "\\")
+    except OSError:
+        return True
+    if target.startswith(("\\\\?\\", "\\??\\")):  # a junction's absolute target
+        target = target[4:]
+        if target[:4].upper() == "UNC\\":
+            return True
+    if _remote(target):
+        return True
+    real = os.path.normcase(os.path.realpath(path))
+    for top in map(os.path.normcase, tops):
+        try:
+            if os.path.commonpath([top, real]) == top:
+                return False
+        except ValueError:  # another drive
+            continue
+    return True
 
 
 def _other_drive(base: Path, path: Path) -> bool:
@@ -835,6 +893,25 @@ def _settings_refs(
     relative to the workspace, and those of :data:`_CONFIG_LOADS`; and the context file names
     Gemini CLI's or Qwen Code's ``context.fileName`` (or ``contextFileName``) adds."""
     name = parts[-1].casefold()
+    if name == ".env":
+        whole = isinstance(data, str)  # .gemini/.env, pinned whole
+        if whole:
+            try:
+                data = _load_env(data)
+            except ValueError:
+                detail = "a variable set twice: the files it names not followed"
+                scan.findings.append(ConfigFinding(rel, "unparsed", detail))
+                return [], set()
+        # Paths are relative to where the agent starts: the folder holding .gemini/.env.
+        in_agent_dir = len(parts) > 1 and parts[-2].casefold() in AGENT_DIRS
+        base = path.parent.parent if in_agent_dir else path.parent
+        env_loads: list[tuple[Path, str]] = []
+        for key, value in data.items() if isinstance(data, Mapping) else ():
+            if key in _ENV_LOADS and isinstance(value, str):
+                origin = rel if whole else f"{rel}#{key}"
+                refs = sorted(_env_paths(value, key in _ENV_LISTS))
+                env_loads += [(f, origin) for f in _expand(scan, origin, base, refs)]
+        return env_loads, set()
     if name in _CONFIG_LOADS:
         whole = isinstance(data, str)  # opencode.jsonc, pinned whole
         if whole:
@@ -917,6 +994,11 @@ def _follow(
                 detail = f"loads {show(full)}, outside the scanned root: not pinned or scanned"
                 scan.findings.append(ConfigFinding(origin, "unparsed", detail))
             continue
+        if _through_link(Path(top), os.path.relpath(full, top)):
+            # Checked before any lookup that follows links: one to a share connects to it.
+            detail = f"loads {show(full)}, a link out of {show(top)}: not followed"
+            scan.findings.append(ConfigFinding(origin, "unparsed", detail))
+            continue
         if not os.path.isfile(full):
             continue
         rel = _item_path(Path(full), Path(top))
@@ -970,6 +1052,7 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
         scan.findings.append(ConfigFinding(rel, "unparsed", "cannot list directory"))
 
     context = _context(root)
+    real_root = os.path.realpath(root)
     followed: set[tuple[str, str]] = set()
     files: list[Path] = []  # every file listed, for the context file names settings add
     loads: list[tuple[Path, str]] = []
@@ -1007,6 +1090,21 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
                 parts = path.relative_to(root).parts
                 rel = _item_path(path, root)
                 kind = _classify((*context, *parts))
+                # A file link to a share, or out of the root and of its own folder (which a
+                # followed link to an agent directory may have put outside the root), is not
+                # stat-ed or opened: one to \\host\share sends the user's credentials there.
+                if _linked(path) and _link_leaves(path, (real_root, os.path.realpath(directory))):
+                    try:
+                        target = os.readlink(path)
+                    except OSError:
+                        target = ""
+                    scan._add(ConfigItem(rel, "symlink", _sha256(target.encode()), show(target)))
+                    if kind:
+                        detail = f"a link out of {show(str(root))}: not followed"
+                        scan.findings.append(ConfigFinding(rel, "unparsed", detail))
+                    else:
+                        files.append(path)  # _follow reports it if settings name it
+                    continue
                 if (path.is_symlink() or _isjunction(path)) and not path.exists():
                     # On POSIX os.walk lists a dangling link to a directory as a name. Its
                     # target may appear later (a package installed after the scan), so it is

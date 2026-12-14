@@ -211,7 +211,8 @@ def test_look_alike_and_confusable_domains_are_refused(user):
 def test_wildcards_match_subdomains_only_on_a_label_boundary():
     allowed = ("*.corp.example",)
     assert account_refusal("a@eu.corp.example", allowed, False) is None
-    assert account_refusal("a@EU.Corp.Example.", allowed, False) is None
+    # A trailing dot is refused (r31): the disabled-user list matches the raw name.
+    assert account_refusal("a@EU.Corp.Example.", allowed, False)
     assert account_refusal("a@evilcorp.example", allowed, False)
     assert account_refusal("a@corp.example.evil.org", allowed, False)
 

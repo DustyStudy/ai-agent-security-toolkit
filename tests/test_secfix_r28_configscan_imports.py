@@ -155,7 +155,7 @@ def test_too_many_references_fail_closed(tmp_path):
     assert "unparsed" in kinds(scan_config(tmp_path), "CLAUDE.md")
 
 
-def test_symlinked_import_is_read_through_the_link(tmp_path):
+def test_symlinked_import_out_of_the_root_is_refused(tmp_path):
     outside = write(tmp_path, "elsewhere/x.md", EVIL)
     root = tmp_path / "repo"
     write(root, "CLAUDE.md", "@docs/x.md\n")
@@ -165,7 +165,9 @@ def test_symlinked_import_is_read_through_the_link(tmp_path):
     except OSError:
         pytest.skip("cannot create symlinks here")
     scan = scan_config(root)
-    assert "injection" in kinds(scan, "docs/x.md")
+    # r31: an import through a link out of the root is pinned as a link, never read.
+    assert scan.items["docs/x.md"].kind == "symlink"
+    assert "injection" not in kinds(scan, "docs/x.md")
 
 
 @pytest.mark.parametrize(

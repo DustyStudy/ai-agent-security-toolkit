@@ -104,6 +104,7 @@ _PY_MAX = 65536
 # The start of a pythonic call list ([fn(, [ (a.b) (, comments): a longer bracketed answer that
 # does not start so (a JSON array, "[1] ... [2]") is not one, so it is not parsed. Linear: '#'
 # is in no class and a comment ends at its newline.
+_KW_FIRST = re.compile(r"[^\W\d]\w*\s*=")
 _PY_HEAD = re.compile(r"\[(?:\s|\\\n|\(|#[^\n]*\n)*[^\W\d](?:[\w.\s\\)]|#[^\n]*\n)*\(")
 
 
@@ -147,7 +148,7 @@ def _calls(
         and pythonic.endswith("]")
         and (len(pythonic) <= _PY_MAX or _PY_HEAD.match(pythonic))
     ):
-        found += _pythonic(pythonic) or []
+        found += _pythonic(pythonic, listed=True) or []
     code = text
     if known is not None and _OPENERS.search(text):
         # A code span (inline, or in a table cell) is an example as a fenced block is.
@@ -516,22 +517,24 @@ def _first_name_is_str(raw: str) -> bool:
     return isinstance(first, dict) and isinstance(first.get("name"), str)
 
 
-def _pythonic(src: str) -> list[tuple[str, Any]] | None:
+def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
     if len(src) > _PY_MAX:
         return [("?tool_markup", _UNPARSED)]
     try:
         node = ast.parse(src, mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
-    out = []
-    for call in node.elts if isinstance(node, ast.List) else [node]:
-        if (
-            not isinstance(call, ast.Call)
-            or not isinstance(call.func, ast.Name | ast.Attribute)
-            or call.args
-            or any(k.arg is None for k in call.keywords)
-        ):
+    calls = node.elts if isinstance(node, ast.List) else [node]
+    if listed and not _keyword_first(src, calls):
+        return None
+    out: list[tuple[str, Any]] = []
+    for call in calls:
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name | ast.Attribute):
             return None
+        if call.args or any(k.arg is None for k in call.keywords):
+            # vLLM's parser runs it by its keywords alone: positional, *a or **k is unreadable.
+            out.append((ast.unparse(call.func), _UNPARSED))
+            continue
         try:
             args = {k.arg: _jsonable(ast.literal_eval(k.value)) for k in call.keywords}
         except (ValueError, TypeError, SyntaxError, RecursionError):
@@ -540,6 +543,20 @@ def _pythonic(src: str) -> list[tuple[str, Any]] | None:
         if len(out) > MAX_OPENERS:
             break  # refused by the caller
     return out or None
+
+
+def _keyword_first(src: str, calls: list[ast.expr]) -> bool:
+    """Whether vLLM's pythonic regex matches the list: its first call with arguments opens
+    with ``name=`` (``[f(a=1, *b)]`` runs as ``f(a=1)``; ``[len(items)]`` is no call)."""
+    for call in calls:
+        parts: list[ast.expr | ast.keyword] = (
+            [*call.args, *call.keywords] if isinstance(call, ast.Call) else []
+        )
+        if parts:
+            first = min(parts, key=lambda p: (p.lineno, p.col_offset))
+            # Read as text, as the regex reads it: f(a==1) matches too, and runs as f().
+            return _KW_FIRST.match(ast.get_source_segment(src, first) or "") is not None
+    return True
 
 
 def _jsonable(value: Any) -> Any:

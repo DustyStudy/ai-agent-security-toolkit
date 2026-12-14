@@ -69,6 +69,7 @@ from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.metrics import CountingSink, Metrics
 from agentsec.gateway.oidc import MfaRequired, OidcVerifier, TokenRejected, fetch_jwks
 from agentsec.gateway.outbound import (
+    _turn,
     attachments,
     join_budget,
     joined,
@@ -728,12 +729,6 @@ def _replace_texts(content: Any, new: list[str]) -> Any:
         {**p, "text": next(it)} if isinstance(p, dict) and isinstance(p.get("text"), str) else p
         for p in content
     ]
-
-
-def _turn(role: str) -> str:
-    """The turn a message's text is read in: templates that take no developer turn render it
-    as a system one, run together with the system messages next to it."""
-    return "system" if role == "developer" else role
 
 
 def _field_strings(value: Any) -> list[str]:

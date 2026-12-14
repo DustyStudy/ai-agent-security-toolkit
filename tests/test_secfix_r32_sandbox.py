@@ -91,7 +91,20 @@ def test_relative_path_entry_does_not_run_planted_exe(tmp_path, prefix):
     assert out.strip() == "notfound"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows quoted PATH entries")
+def test_quoted_windows_entry_split_at_semicolon_is_dropped(tmp_path):
+    # r32 review: '"C:\x\Acme; Tools";C:\y' must not become C:\x\Acme;C:\y.
+    acme = str(tmp_path / "Acme")
+    b = str(tmp_path / "b")
+    raw = ";".join(['"' + acme, ' Tools"', b, 'C:\\odd"quote'])
+    runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path / "work")], env={"PATH": raw})
+    assert runner._env["PATH"] == b
+
+
 def _safe_defpath():
+    if os.name == "nt":
+        # r32 review: os.defpath is C:\bin there, which any signed-in user may create.
+        return os.path.join(os.environ["SystemRoot"], "System32")
     return os.pathsep.join(e for e in os.defpath.split(os.pathsep) if os.path.isabs(e) and e)
 
 

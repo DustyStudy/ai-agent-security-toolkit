@@ -293,6 +293,14 @@ def _find_executable(name: str) -> str | None:
     return None
 
 
+def _fallback_path() -> str:
+    """PATH for a child whose own PATH has no usable entry."""
+    if os.name == "nt":
+        # os.defpath is "C:\bin" there: usually absent, and any signed-in user may create it.
+        return os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32")
+    return os.defpath
+
+
 def _absolute_dir(entry: str) -> bool:
     if os.name == "nt":
         # Python 3.12 calls "\\dir" absolute; it is relative to the cwd's drive. "C:dir" is not.
@@ -307,8 +315,9 @@ def _safe_path(value: str) -> str:
     """
     entries = value.split(os.pathsep)
     if os.name == "nt":
-        # Windows accepts "C:\Program Files\x" quoted in PATH; keep it, unquoted.
-        entries = [e.strip('"') for e in entries]
+        # Windows accepts "C:\Program Files\x" quoted in PATH; keep it, unquoted. An odd quote
+        # count means a ";" inside quotes split the entry: drop the pieces, don't reassemble.
+        entries = [e.strip('"') for e in entries if e.count('"') % 2 == 0]
     return os.pathsep.join(e for e in entries if _absolute_dir(e))
 
 
@@ -548,7 +557,7 @@ class SafeCommandRunner:
         # Relative and empty PATH entries resolve against the agent-writable cwd, so a child
         # that starts a helper by bare name would run one planted there. Keep absolute ones.
         for k in [k for k in self._env if k == "PATH" or (os.name == "nt" and k.upper() == "PATH")]:
-            self._env[k] = _safe_path(self._env[k]) or _safe_path(os.defpath)
+            self._env[k] = _safe_path(self._env[k]) or _safe_path(_fallback_path())
         if os.name == "nt":
             # Windows searches the cwd (agent-writable) before PATH when the child starts a
             # program by bare name; this turns that off. Set last, any case, so callers can't drop it.

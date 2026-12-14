@@ -663,7 +663,10 @@ def test_runner_inherits_only_named_environment_variables(tmp_path, monkeypatch)
         inherit_env=["AGENTSEC_KEEP", "AGENTSEC_MISSING"],
         env={"EXTRA": "1"},
     )
-    assert runner._env == {"AGENTSEC_KEEP": "yes", "EXTRA": "1"}
+    expected = {"AGENTSEC_KEEP": "yes", "EXTRA": "1"}
+    if os.name == "nt":  # always added on Windows (round 31)
+        expected["NoDefaultCurrentDirectoryInExePath"] = "1"
+    assert runner._env == expected
     with pytest.raises(TypeError):
         SafeCommandRunner({}, cwd_roots=[str(tmp_path)], inherit_env="PATH")
 

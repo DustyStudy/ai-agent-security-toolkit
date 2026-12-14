@@ -12,7 +12,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - LiteLLM: a pythonic call list whose calls start with a keyword argument but also carry positional, `*` or `**` arguments is denied as unreadable. A list whose first call with arguments starts positionally (`[len(items)]`) is not read as calls, matching vLLM's parser.
 - Redaction and DLP withhold a quoted credential value past 4096 characters up to its closing quote (or end of line) in every capped rule, so some long values that passed unredacted are now redacted.
 - Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
-- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to the system default path).
+- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
 - Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
 
 ### Security

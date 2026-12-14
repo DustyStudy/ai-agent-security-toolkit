@@ -1,6 +1,6 @@
 # Design: egress blocklist for known-bad IPs and domains
 
-Status: design approved 2026-11-23; implemented (unreleased). Owner: TBD.
+Status: design approved 2026-11-23; implemented in 0.13.0. Owner: TBD.
 
 Where the implementation differs from the text below:
 - The rollback floor is kept in its own `egress.state_file`, not the bundle's state file, so the bundle state format is unchanged.
@@ -105,7 +105,7 @@ Decision: feeds are signed, and an unsigned or badly signed feed is refused. A d
 
 Feeds are not put inside the policy bundle. They are signed separately, with their own key:
 
-- The fetch job signs each file with `agentsec egress sign-feed FILE --key feeds.key --name urlhaus`. That writes `FILE.sig`: JSON with the list name, the file's SHA-256, `issued_at` (UTC, set at signing) and an Ed25519 signature over those three fields. The code reuses the bundle signing helpers in `gateway/bundle.py`.
+- The fetch job signs each file with `agentsec egress sign-feed FILE --kind domain --name urlhaus --key file:/path/feeds.key`. That writes `FILE.sig`: JSON with the list name, the file's SHA-256, `issued_at` (UTC, set at signing) and an Ed25519 signature over those three fields. The code reuses the bundle signing helpers in `gateway/bundle.py`.
 - The gateway verifies the signature before parsing, checks the hash against the bytes it read, and refuses a `.sig` whose list name differs from the configured `name` (so a signed host list cannot be swapped in as the IP list).
 - **Feed age comes from the signed `issued_at`, not the file's mtime.** Anyone can reset an mtime. A signed time cannot be faked without the key.
 - **No rollbacks.** A refresh whose `issued_at` is older than the list already loaded is refused. Otherwise someone could replay an old, smaller feed. The highest accepted `issued_at` per list is written to the bundle `state_file` when one is configured, so the rule survives a restart, as bundle revisions already do.
@@ -203,7 +203,7 @@ All hermetic: in-memory feeds, temp files, an injected resolver and clock. No ne
 - **Model text**: a listed host in a link, in a markdown image, and under an allowed wildcard is redacted, including when split across stream chunks in holdback mode. No DNS lookup happens for model text (the resolver is never called).
 - **Refresh**: changed file swaps the list; invalid file keeps last good and audits; in-flight requests keep their list; staleness with a fake clock under `warn` and `deny`; `/readyz` payload.
 - **Fuzzing**: extend the `url` target in `fuzz/targets.py` so the blocklist and the SSRF check agree on the host for every generated URL (a host the fuzzer reaches as listed must be denied).
-- **Performance**: `scripts/bench_overhead.py` with 100k domains and 10k networks: lookup under 0.05 ms per URL, load time and memory recorded in the evidence report.
+- **Performance** (planned, not done: `scripts/bench_overhead.py` has no blocklist rows as of 0.21.0): `scripts/bench_overhead.py` with 100k domains and 10k networks: lookup under 0.05 ms per URL, load time and memory recorded in the evidence report.
 
 ## Phasing
 

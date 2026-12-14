@@ -20,7 +20,7 @@ The fuzzer's payloads are inert strings that ask for observable, harmless outcom
 
 - Workflows run with `contents: read` and pin third-party actions to full commit SHAs. First-party GitHub actions that track major tags are noted inline.
 - CI installs its Python tooling from hash-pinned requirement files (`pip install --require-hashes`), and a CI job checks they match `pyproject.toml`.
-- `step-security/harden-runner` runs in audit mode to log runner egress.
+- `step-security/harden-runner` runs in audit mode (logs runner egress) in CI, CodeQL, dependency review, Scorecard and security scans, and in block mode (allowlisted egress) in the release and image-publish jobs.
 - CodeQL runs on every push/PR and weekly; dependency review runs on PRs and fails on high-severity findings.
 - Dependabot updates GitHub Actions weekly and raises security alerts for Python dependencies. The hash-pinned CI tooling files are refreshed with `python scripts/lock.py --upgrade` (Dependabot cannot resolve them consistently).
 - Releases are built by a tag-triggered workflow that attaches a CycloneDX SBOM and a build provenance attestation to the GitHub Release. Verify an artifact with `gh attestation verify <file> --repo DustyStudy/ai-agent-security-toolkit`, or offline with the attestation bundle attached to the release: `gh attestation verify <file> --bundle <name>.sigstore.json --repo DustyStudy/ai-agent-security-toolkit`.

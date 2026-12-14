@@ -22,7 +22,7 @@ guardrails:
       agentsec_allowed_hosts: [docs.example.com]   # optional; link and image hosts answers may use
       # agentsec_team_policies: {team-finance: finance.policy.yaml}   # chosen by the key's team
       # agentsec_unguarded_call_types: [aimage_generation]   # other routes are refused (403)
-      # agentsec_check_timeout_s: 10          # a check that takes longer fails closed (500)
+      # agentsec_check_timeout_s: 10          # base time bound per check; each check also gets 100 s per million characters (max 120 s); longer fails closed (500)
       # agentsec_max_stream_bytes: 8388608    # a longer streamed answer is refused
 
 # Close the routes the guardrail never sees (assistants, threads, rag, count_tokens, MCP...):

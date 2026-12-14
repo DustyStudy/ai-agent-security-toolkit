@@ -52,7 +52,7 @@ Use test accounts and synthetic data on the network paths employees will use. Re
 
 ## Performance
 
-The overhead is small next to a model call, which takes hundreds of milliseconds to seconds. Measured with [`scripts/bench_overhead.py`](../scripts/bench_overhead.py) on one machine (the code that became agentsec 0.2.0, Python 3.14.7, Windows 11, AMD64). Re-run it on your hardware; these numbers are indicative, not a guarantee.
+The overhead is small next to a model call, which takes hundreds of milliseconds to seconds. Measured with [`scripts/bench_overhead.py`](../scripts/bench_overhead.py) on one machine. **This table was measured on the code that became agentsec 0.2.0** (Python 3.14.7, Windows 11, AMD64) and has not been re-measured. The scanners and redaction rules have grown since, so the text-scanning rows (`InjectionScanner.scan`, `OutputGuard`, `redact_text`, `screen_input`) are now much higher; the tool-guard and audit rows were not re-checked. On 2026-12-13 the full benchmark did not finish within 10 minutes on agentsec 0.21.0 (Python 3.12, Windows 11 laptop, with a GPU job running on the same machine). A quick spot check there, on benign text, gave about 2 ms for `InjectionScanner.scan` (1 KB), 20 ms for 10 KB, 22 ms for `OutputGuard.default().process` (4 KB) and 24 ms for `redact_text` (4 KB). Those are roughly 15x to 50x the table and are inflated by the busy machine, so treat them as an upper bound. Re-run the benchmark on your hardware; these numbers are indicative, not a guarantee.
 
 | Operation | median (us) |
 |---|---:|
@@ -74,7 +74,7 @@ Scanning and output validation scale with text length; the tool guard does not. 
 ## Supply chain and releases
 
 - Releases are built by a tag-triggered workflow that attaches a CycloneDX SBOM and a SLSA build provenance attestation. Verify an artifact with `gh attestation verify <file> --repo DustyStudy/ai-agent-security-toolkit`.
-- Runtime dependencies are `PyYAML` and `jsonschema`. Integrations (`mcp`, `langchain`, `anthropic`) are optional extras.
+- Runtime dependencies are `PyYAML` and `jsonschema`. Optional extras: `anthropic`, `mcp`, `langchain`, `litellm`, `gateway` and `saml`.
 - CI runs CodeQL, dependency review (high-severity and GPL/AGPL licence gates) and an OpenSSF Scorecard workflow, Dependabot keeps dependencies current, and tests run on Linux, Windows and macOS.
 - The version is below 1.0, so minor releases may change public APIs. Pin a version and read the [changelog](../CHANGELOG.md) before upgrading.
 

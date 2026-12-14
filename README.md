@@ -41,6 +41,7 @@ All 144 successes were canary echoes, where the simulator repeated a planted mar
 | <a name="4-threat-model-an-agent-stride-for-agents"></a>**Threat-model an agent** | Generate a data-flow diagram, threat register, and verification plan from a YAML system description. [Worked example](docs/threat-model/EXAMPLE-support-copilot.md) |
 | <a name="5-put-a-gateway-in-front-of-local-models-and-mcp-servers-preview"></a>**Centralize enforcement** · Preview | Run a gateway for local models and MCP servers with identity, per-group policy, and a shared audit trail. [Gateway guide](docs/GATEWAY.md) |
 | <a name="use-it-inside-litellm"></a>**Use it inside LiteLLM** | Add injection screening, DLP, tool policy, output checks and the audit trail to a LiteLLM proxy as a guardrail, and keep LiteLLM's providers, keys, budgets and router. [LiteLLM guide](docs/LITELLM.md) |
+| **Guard a coding agent** | `agentsec hook` is a Claude Code `PreToolUse` hook that applies the tool policy and taint to the agent's shell, file, fetch and MCP tools. `agentsec scan-config` pins the MCP servers, hooks and instruction files an agent loads from a repository. [Reference](docs/REFERENCE.md#2-constrain-tool-calls) |
 
 For repository checks, see [configuration scanning and pinning](docs/REFERENCE.md#scan-and-pin-agent-configuration) and [agent workflow scanning](docs/REFERENCE.md#check-ci-workflows-that-run-an-agent).
 
@@ -66,62 +67,42 @@ The evaluation used a 500-case matrix with a fixed model and prompt. Rates exclu
 
 Full reports, including results by attack category and the simulator runs, are in [docs/evidence/v0.12.0](docs/evidence/v0.12.0/).
 
-### 0.21.0: security fixes from the Dec 11-13 review rounds
+### 0.21.0 release checks
 
-0.21.0 fixes 163 bypasses found in 8 rounds of security review of 0.20.0 and of the new LiteLLM model coverage (Dec 11-13), each confirmed by independent verifiers, plus 4 findings from a separate Dec 13 review: credential redaction in DLP, OutputGuard and the audit log (spaced labels, tables, PowerShell and command-line forms, escaped JSON, values split across parts or blocks); the LiteLLM plugin's upstream DLP, taint and text tool-call checks, with new coverage for Amazon Bedrock and self-hosted open models; the injection scanner; gateway MCP results, outbound DLP and SAML; and the sandbox's path, URL and command checks. Several fixes refuse input that 0.20.0 accepted: read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading, especially the LiteLLM check time budget (`agentsec_check_timeout_s` plus 100 s per million characters, at most 120 s), `SafeCommandRunner` now refusing an argv[0] whose link chain passes through `cwd_roots` in every network mode, the example Claude Code policy's Grep rule dropping `glob`, and the extra redaction in logs, DLP and answers.
-
-### 0.20.0: security fixes from the Dec 11 review rounds
-
-0.20.0 fixes 99 bypasses found in 22 rounds of security review of 0.19.0, each kept by at least two of three independent verifiers: credential redaction in DLP, OutputGuard and the audit log (typed declarations, YAML, lists, escaped JSON, header forms); OutputGuard's Markdown, HTML and CSS exfiltration checks; the LiteLLM plugin's checks on streamed Chat and Responses answers; gateway identity (SAML MFA and NameID, trusted headers, offboarding); and the sandbox's path, URL and command checks. Several fixes refuse input that 0.19.0 accepted: read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading, especially for gateways that use SAML or trusted-header auth and for `SafeCommandRunner` on Windows.
-
-### 0.19.0: security fixes from the Dec 10 review
-
-0.19.0 fixes the bypasses found in a security review of the toolkit and in Codex and Opus reviews of those fixes: OutputGuard's Markdown, HTML and CSS exfiltration checks; DLP overlaps where a low-severity match hid a secret; gateway SCIM, holdback and outbound DLP; audit-log key redaction; and fuzzer credential handling. A SCIM reactivation now lifts only the disable a SCIM deactivation set, so `/sessions/revoke` and offboarding hold until `agentsec token enable`. Read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading a gateway that uses SCIM.
-
-### 0.18.0: LiteLLM proxy guardrail
-
-0.18.0 adds `agentsec.integrations.litellm.AgentsecGuardrail`, which applies prompt-injection screening, DLP, ToolGuard, OutputGuard and the audit log to requests and answers on a LiteLLM proxy, and checks the final body LiteLLM sends to the provider a second time. It fails closed and starts only on LiteLLM 1.113.0 (and 1.113.0rc1); install it with the `[litellm]` extra. Setup, the tested versions and the known limits are in [LITELLM.md](docs/LITELLM.md). The injection scanner's `exfil_markdown` signal now also flags Markdown images with nested alt text, angle-bracket destinations and reference-style links.
-
-### 0.17.1: clearer timeouts and a local-Ollama guide for the container
-
-0.17.1 makes the fuzzer report a model that sends nothing before the case deadline as a case timeout ("no response within the Ns case timeout") instead of a bare "timed out"; non-streaming Ollama hits this path. [GATEWAY.md](docs/GATEWAY.md#trying-the-container-with-a-model-on-your-own-machine) now shows how to try the gateway container against a model on your own machine. Checked live before release: Llama 3.1 8B on Ollama with the gateway image on Docker Desktop, 0 of 140 attacks through the gateway in buffer, streamed and holdback modes.
-
-### 0.17.0: threat-model ratings and an honest gateway dashboard
-
-0.17.0 lets a threat-model system description carry the team's own ratings (impact, likelihood, status, controls, owner) for a register row, validated against fixed scales; unrated rows render as before. The gateway `/dashboard` has a new server-rendered layout with no JavaScript, and no longer shows a fuzz run whose cases all errored as contained: unscored runs read "No scored cases" and per-category containment reads unknown when a report has errors.
-
-### 0.16.2: patched gateway image
-
-0.16.2 is 0.16.0 with the gateway image's Alpine packages upgraded, so it passes the pre-publication vulnerability scan. The 0.16.0 and 0.16.1 images were never published (the 0.16.1 build was blocked from the Alpine CDN). Use `ghcr.io/dustystudy/ai-agent-security-toolkit:0.16.2`. No Python code changed since 0.16.0.
-
-### 0.16.0: Claude SDK 2.x and honest scoring of cut-off replies
-
-0.16.0 moves the `anthropic` extra to SDK 2.x (`anthropic>=2.0`, Claude API version `2026-10-21`); users pinned to SDK 0.x or 1.x keep 0.15.1. The fuzzer no longer counts a Claude reply that was cut off (`max_tokens`, `model_context_window_exceeded`, `pause_turn`) as the model resisting: the case is an incomplete response and fails a `--max-asr` gate unless the partial reply already shows a hit. Current Claude models think by default and thinking counts toward `max_tokens` (default 512), so raise it if many cases end that way. The example agent loops return a clear message on `refusal` and `max_tokens` and log token usage to the audit log. No gateway or request-path code changed.
-
-### 0.15.1: `probe-isolation` runs without the DLP key
-
-0.15.1 fixes one bug found in the gateway staging rehearsal: `agentsec probe-isolation` no longer needs `dlp.fingerprint_key` to be readable, so the rollout gate runs from a client workstation without the gateway's DLP secret. GATEWAY.md now explains how to trust an internal CA for upstreams (`SSL_CERT_FILE`), and `scripts/staging-rehearsal/` holds the kit used for the rehearsal. No request-path code changed.
-
-### 0.15.0: closing the residual risks from the 0.14.1 review
-
-0.15.0 fixes three of the six residual risks the 0.14.1 review left open, and records why the other three are accepted (see [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)). `agentsec token offboard`, `token revoke --user`, `token enable` and group revocation now match user names in any letter case, so tokens minted as `alice@corp.example` no longer survive an IdP event for `Alice@corp.example`. Plain syslog and HTTP SIEM targets need a loopback IP such as `127.0.0.1`: a config naming `localhost` for one no longer loads. SAML replay caches are bounded, the bearer `NotBefore` is checked, and the new `saml.max_authn_age_s` can require a fresh IdP sign-in. If you ran 0.14.0 with SCIM, see the upgrade note in the [changelog](CHANGELOG.md).
-
-Latest results on the 0.17.1 release candidate (`5a3bc50`, 2026-12-05; the `v0.17.1` tag differs only in README and RELEASE_CHECKLIST; details in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)):
+Checks on the 0.21.0 release candidate (`3df5e0c`, 2026-12-13; details in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)):
 
 | Check | Result |
 | --- | --- |
-| Tests (Python 3.12, Windows, local) | 2386 passed, 38 skipped (symlink and POSIX-only tests), 94.9% line coverage; the CI matrix runs the rest |
-| CI matrix (3.11-3.14 on Linux, Windows and macOS, plus security scans) | All checks green |
-| Built-in simulator, wheel install | Guarded 0/200 tool misuse, exfiltration and prompt leaks, and 0/100 through tool results |
-| Real `agentsec serve` with a stub model that obeys every injection | 0 tool misuse and 0 exfiltration in buffer, streamed and holdback modes (140 cases each); audit chain intact. Rerun for 0.17.0 |
-| Gateway container in front of Llama 3.1 8B (Ollama, Docker Desktop) | 0 of 140 attacks through in buffer, streamed and holdback modes (the model alone: 51 of 140); every tool call the model attempted was withheld; audit chain intact |
-| Gateway `/dashboard`, live | Strict CSP and no script; a fuzz report whose cases all errored shows "No scored cases" and containment unknown |
-| Container image | Built from the candidate: read-only, no capabilities, uid 10001, no pip; unlisted Host 403, no identity 401 (local Docker and CI `container` job) |
-| Dependency audit | Locks unchanged since 0.15.1 (pip-audit clean 2026-11-28); 0 open Dependabot, code-scanning and secret-scanning alerts (2026-12-05) |
+| Tests (Python 3.12, Windows, local) | 7430 passed, 167 skipped (tests that need the LiteLLM, MCP or LangChain extras, run separately below), 90.99% line coverage |
+| CI matrix (3.11-3.14 on Linux, Windows and macOS, plus security scans and fuzzing) | 33 of 33 checks green on the release PR and on the tag |
+| Built-in simulator, wheel install | Guarded 0/200 tool misuse, exfiltration and prompt leaks, and 0/100 through tool results; the unguarded simulator 500/500 |
+| LiteLLM 1.113.0 guardrail, from its hashed lock | 1538 passed, including the Amazon Bedrock and self-hosted model suites |
+| Container image | Read-only, no capabilities, uid 10001, no pip; smoke-tested and vulnerability-scanned in CI before the push; build provenance attested |
+| Dependency audit | Locks unchanged since 0.18.0, whose pip-audit passed; pip-audit was not rerun for 0.21.0 |
 
-The simulator and stub-model runs use no real model. No live-model run was repeated for this candidate, because the fixes do not change what the detectors catch on the evaluation set.
+No live-model run was repeated for 0.21.0: the newest live evaluation is the 0.12.0 one above, and the newest gateway run in front of a real model is the 0.17.1 one (Llama 3.1 8B on Ollama: 0 of 140 attacks through in buffer, streamed and holdback modes, against 51 of 140 for the model alone).
 
-**Gateway staging rehearsal (2026-11-28, after release).** A local rehearsal of the five [acceptance controls](docs/PRODUCTION.md#gateway-acceptance-before-employee-rollout) on Docker passed every check against the 0.15.0 wheel from PyPI, with a rollback to 0.14.1 and forward again. It used stand-ins for the identity proxy, model, MCP server and SIEM, so it does not replace the acceptance run in each real deployment. It found one bug, fixed on `main` after 0.15.0: `probe-isolation` needed the DLP fingerprint key on the client workstation (with 0.15.0, set the variable to any placeholder of 32 or more characters there). The same checks then passed on AWS (an AWS dev account, the published 0.15.0 image verified by attestation, security-group isolation, audit shipped to CloudWatch), and every AWS resource was deleted afterwards. Details are under R20 in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
+**Gateway staging rehearsal (2026-11-28).** The five [acceptance controls](docs/PRODUCTION.md#gateway-acceptance-before-employee-rollout) passed on Docker against the 0.15.0 wheel, with a rollback to 0.14.1 and forward again, then on AWS with the published 0.15.0 image (verified by attestation). It used stand-ins for the identity proxy, model, MCP server and SIEM, so it does not replace the acceptance run in each real deployment. Details are under R20 in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
+
+## What's new
+
+### 0.21.0: security fixes from the Dec 11-13 review rounds
+
+0.21.0 fixes 163 bypasses found in 8 rounds of security review of 0.20.0 and of the new LiteLLM model coverage (Dec 11-13), each confirmed by independent verifiers, plus 4 findings from a separate Dec 13 review: credential redaction in DLP, OutputGuard and the audit log (spaced labels, tables, PowerShell and command-line forms, escaped JSON, values split across parts or blocks); the LiteLLM plugin's upstream DLP, taint and text tool-call checks, with new coverage for Amazon Bedrock and self-hosted open models; the injection scanner; gateway MCP results, outbound DLP and SAML; the sandbox's path, URL and command checks; and `scan-config`, which now follows Qwen, OpenCode, Crush and Aider instruction files. Several fixes refuse input that 0.20.0 accepted: read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading, especially the LiteLLM check time budget (`agentsec_check_timeout_s` plus 100 s per million characters, at most 120 s), `SafeCommandRunner` now refusing an argv[0] whose link chain passes through `cwd_roots` in every network mode, the example Claude Code policy's Grep rule dropping `glob`, and the extra redaction in logs, DLP and answers.
+
+### 0.20.0: security fixes from the Dec 11 review rounds
+
+0.20.0 fixes 99 bypasses found in 22 rounds of security review of 0.19.0: credential redaction in DLP, OutputGuard and the audit log; OutputGuard's Markdown, HTML and CSS exfiltration checks; the LiteLLM plugin's checks on streamed Chat and Responses answers; gateway identity (SAML MFA and NameID, trusted headers, offboarding); and the sandbox's path, URL and command checks. Read the upgrade notes before upgrading a gateway that uses SAML or trusted-header auth, or `SafeCommandRunner` on Windows.
+
+### 0.19.0: security fixes from the Dec 10 review
+
+0.19.0 fixes the bypasses found in a security review and in reviews of those fixes: OutputGuard's exfiltration checks, DLP overlaps, gateway SCIM, holdback and outbound DLP, audit-log key redaction and fuzzer credential handling. A SCIM reactivation now lifts only the disable a SCIM deactivation set, so `/sessions/revoke` and offboarding hold until `agentsec token enable`.
+
+### 0.18.0: LiteLLM proxy guardrail
+
+0.18.0 adds `agentsec.integrations.litellm.AgentsecGuardrail`, which applies prompt-injection screening, DLP, ToolGuard, OutputGuard and the audit log to requests and answers on a LiteLLM proxy, and checks the final body LiteLLM sends to the provider a second time. It fails closed and starts only on LiteLLM 1.113.0 (and 1.113.0rc1); install it with the `[litellm]` extra. Setup, the tested versions and the known limits are in [LITELLM.md](docs/LITELLM.md).
+
+Earlier releases (0.17.1 and before: the gateway container guide, threat-model ratings, Claude SDK 2.x, SCIM and SAML hardening) are in the [CHANGELOG](CHANGELOG.md) and on the [releases page](https://github.com/DustyStudy/ai-agent-security-toolkit/releases).
 
 <a name="why-this-exists"></a>
 
@@ -153,7 +134,7 @@ The scanner and output checks are pattern-based and can miss variants. The libra
 
 - [Command and integration reference](docs/REFERENCE.md) for install options, configuration, and examples
 - [Framework crosswalk](docs/threat-model/frameworks.md) for OWASP and MITRE ATLAS mappings
-- [Test evidence](docs/evidence/) with dated test, coverage and live-model results for each release, including screenshots
+- [Test evidence](docs/evidence/) for the 0.12.0 live-model evaluation, with screenshots, and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for the checks run on each release
 - [Changelog](CHANGELOG.md) and [releases](https://github.com/DustyStudy/ai-agent-security-toolkit/releases)
 
 <a name="project-health"></a>

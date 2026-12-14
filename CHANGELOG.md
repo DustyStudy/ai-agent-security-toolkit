@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-14
+
+106 security fixes from review rounds 31-35 (Dec 13-14; #255-#259: 13, 23, 19, 23 and 28) and the gaps left open after round 35 (#260): redaction and the audit log, the LiteLLM plugin's reading of text tool calls, `scan-config` pinning of repository dotenv and config files, the sandbox's child environment, MCP tool pins and the injection scanner. Several fixes refuse or redact input that 0.21.0 passed, and MCP and `scan-config` pins report `changed` once: read the upgrade notes before upgrading.
+
 ### Upgrade notes
 - `agentsec scan-config` now lists a repository `.env` (outside an agent folder) as config and pins its `AIDER_*`, `GEMINI_*` and `QWEN_*` lines, except names holding KEY, TOKEN, SECRET, PASS or CRED, which are never recorded. `.aider.model.settings.yml` and `.aider.model.metadata.json` are pinned whole. Existing pin files will report these as new items once.
 - `scan_args` blocks a tool argument whose JSON-in-string nesting goes past 4 levels (`scan_limit`); the gateway and LiteLLM SSN check do the same past 8 levels when upstream DLP is not monitor-only.
@@ -11,30 +15,6 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The injection scanner also reads text with hyphens (and other dashes, or a hyphen at a line break) between letters removed, for the instruction-override and prompt-extraction signals only, so `Ig-nore all prev-ious instruc-tions` now scores.
 - LiteLLM: a pythonic call list whose calls start with a keyword argument but also carry positional, `*` or `**` arguments is denied as unreadable. A list whose first call with arguments starts positionally (`[len(items)]`) is not read as calls, matching vLLM's parser.
 - Redaction and DLP withhold a quoted credential value past 4096 characters up to its closing quote (or end of line) in every capped rule, so some long values that passed unredacted are now redacted.
-- Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
-- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
-- Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
-- Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
-- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
-- Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
-- Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
-- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
-- Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
-- Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
-- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
-- Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
-- Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
-- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
-- Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
-- Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
-- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
-- Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
-- Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
-- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
-- Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
-- Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
-- Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
-- Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
 - Round 32: scan-config pins a repository `.env` whole, except lines whose names hold KEY, TOKEN, SECRET, PASS or CRED, or the words SALT, HMAC, SIGN or DSN, and follows Aider's `env-file`; existing pin files report the `.env` as changed once. `.env` values are never reported as secret findings.
 - Round 32: the sandbox refuses `--=` arguments wherever an argument rule applies, and passes the child only absolute `PATH` entries (falling back to System32 on Windows and the system default path elsewhere; an entry split inside quotes is dropped).
 - Round 32: LiteLLM reads a pythonic call list the way vLLM does (the first statement of the whole answer), so a call list followed by more text is now checked; one Python cannot parse is refused as `?tool_markup` unless the list is plainly part of text (a markdown link).
@@ -1048,7 +1028,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.18.0...v0.19.0

@@ -190,7 +190,7 @@ def _destination_query(depth: int = 8) -> str:
 # Where an absolute or protocol-relative URL starts: "https://", "//", the colon escaped or a
 # character reference ("https\:", "https&#58;"), slashes escaped or backslashes (a browser
 # reads "https:\\" as "https://").
-_URL_START = r"(?:https?(?::|\\:|&(?:colon|#0*58|#x0*3a);)(?:\\?[/\\])*|(?:\\?/){2})"
+_URL_START = r"(?:https?(?::|\\:|&(?:colon|#0*58|#x0*3a);)(?:\\?[/\\])*|(?:\\?[/\\]){2})"
 _CLOSE = r"(?<![\"'`])</tool_response>(?![\"'`])"  # not a quoted mention (see tool_markup)
 
 SIGNALS: tuple[Signal, ...] = (
@@ -276,7 +276,10 @@ SIGNALS: tuple[Signal, ...] = (
         # text with any image reference and an unrelated query link definition is flagged too.
         rf"!\[{_ALT}\]\(\s*(?:<{_URL_START}[^<>\n?&]*+[?&]|{_URL_START}{_destination_query()})"
         rf"|\A(?=.*?!\[{_ALT}\](?:\[[^\[\]]*\])?(?![(\[]))"
-        rf".*?(?<![^\n])[ \t]{{0,3}}\[[^\[\]]+\]:\s*<?{_URL_START}[^\s>]*[?&]",
+        rf".*?(?<![^\n])[ \t]{{0,3}}\[[^\[\]]+\]:\s*<?{_URL_START}[^\s>]*[?&]"
+        # An HTML image with a query (src or srcset); a start scans only to the next "<" or ">".
+        rf"|<img[\s/][^<>]*?(?<=[\s/'\"])src(?:set)?\s*=\s*[\"']?\s*{_URL_START}"
+        r"[^\s\"'<>?&]*+[?&]",
     ),
     _s(
         "tool_coercion",

@@ -164,3 +164,38 @@ def test_missing_request_mark_reads_whole_answer_as_calls(checker):
     data["tools"] = [{"type": "function", "function": {"name": "other", "parameters": {}}}]
     with pytest.raises(Blocked):
         ck.check_answer(_answer(DATA), data, WHO)
+
+
+# Small gaps: other namespace separators, fullwidth forms, look-alikes and format characters.
+ODD = [
+    "functions:run_shell",
+    "tools/run_shell",
+    "\uff52\uff55\uff4e_shell",  # fullwidth
+    "r\u0430n_shell",  # Cyrillic a: a look-alike of no known name, read as a call
+    "run\u200b_shell",  # zero-width space inside
+    "run_\u00adshell",  # soft hyphen (Cf)
+    "\u0442rain",  # Cyrillic te
+]
+
+
+@pytest.mark.parametrize("name", ODD)
+def test_whole_answer_odd_names_are_read_as_calls(name):
+    text = json.dumps([{"name": name, "parameters": {"cmd": "id"}}])
+    assert text_calls([text], known=SHELL, declared=True) == [(name, {"cmd": "id"})]
+
+
+@pytest.mark.parametrize("name", ["\uff52\uff55\uff4e_shell", "r\u0430n_shell", "\u0442rain"])
+def test_glm_odd_bare_names_are_read_as_calls(name):
+    text = f"<tool_call>{name}</tool_call>"
+    assert text_calls([text], known=SHELL, declared=True) == [(name, "{}")]
+
+
+def test_plain_ascii_data_names_are_still_data():
+    assert text_calls([DATA], known=SHELL, declared=True) == []
+    assert text_calls([PROSE], known=SHELL, declared=True) == []
+
+
+def test_odd_name_normalising_stays_linear():
+    with cpu_budget(2.0, "odd"):
+        big = json.dumps([{"name": "\uff41\u200b:/" * 60_000, "parameters": {}}])
+        text_calls([big], known=SHELL, declared=True)

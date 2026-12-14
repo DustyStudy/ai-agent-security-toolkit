@@ -17,6 +17,7 @@ import io
 import json
 import re
 import tokenize
+import unicodedata
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -116,6 +117,8 @@ MAX_OPENERS = 64  # format openers parsed, and calls read, per text; past it the
 _NAME_KEY = re.compile(rf"""\bname\b["']?\s*:\s*["']?({_NAME})""")
 _ARGS_KEY = re.compile(r"""\b(?:parameters|arguments)\b["']?\s*:""")
 _WINDOW = 65536
+_NAMESPACE = re.compile(r"[.:/]")
+_PLAIN = re.compile(r"[a-z0-9_-]+")
 # JSON5 strings (kept) and comments (blanked, so a comment next to the name key hides nothing).
 # Linear: a string stops at its newline, an unclosed comment runs to the end once. A BOM is
 # JSON5 whitespace (blanked too); a line comment ends at any JSON5 line terminator.
@@ -183,7 +186,7 @@ def _calls(
                 calls = [
                     c
                     for c in calls
-                    if _norm(c[0]) in known or c[1] is _UNPARSED or isinstance(c[1], _Dup)
+                    if _listed(c[0], known) or c[1] is _UNPARSED or isinstance(c[1], _Dup)
                 ]
             found += calls
     # xLAM reads the first ```json block anywhere, and vLLM's xlam parser a plain ``` block too:
@@ -198,7 +201,7 @@ def _calls(
     for at in starts:
         calls = _json_calls(text, at, "```", bare=True)
         if known is not None and _FENCE_LINE.sub("", _outside_fences(text)).strip():
-            calls = [c for c in calls if _norm(c[0]) in known or isinstance(c[1], _Dup)]
+            calls = [c for c in calls if _listed(c[0], known) or isinstance(c[1], _Dup)]
         found += calls
     found += _llama4(stripped)
     code = text
@@ -214,7 +217,7 @@ def _calls(
         calls = _at(text, m.group(), m.end(), known, declared and known is not None)
         if known is not None and prose and code[m.start()] != text[m.start()]:
             # An example in a code block, unless it carries a repeated key (refused anywhere).
-            calls = [c for c in calls if _norm(c[0]) in known or isinstance(c[1], _Dup)]
+            calls = [c for c in calls if _listed(c[0], known) or isinstance(c[1], _Dup)]
         found += calls
     else:
         if len(found) <= MAX_OPENERS:
@@ -337,7 +340,7 @@ def _at(
         if m and text.startswith("</tool_call>", m.end()) and "\n" not in text[i : m.end()]:
             # A bare name on one line is prose naming the tags ("<tool_call> and </tool_call>")
             # unless it is a known name or, with no tools declared, the whole body.
-            listed = names is not None and _norm(m.group(1)) in names
+            listed = names is not None and _listed(m.group(1), names)
             if not (listed or not declared and m.span(1) == (i, m.end())):
                 m = None
         lenient: list[tuple[str, Any]] = []
@@ -498,8 +501,19 @@ def _malformed(text: str, i: int, stop: str, deep: bool = False) -> list[tuple[s
 
 
 def _norm(name: str) -> str:
-    """A tool name as a lenient client matches it: trimmed, no namespace ("functions."), any case."""
-    return name.strip().rpartition(".")[2].casefold()
+    """A tool name as a lenient client matches it: NFKC, no format characters (zero-width),
+    trimmed, no namespace (``functions.``, ``functions:``, ``tools/``), any case."""
+    name = "".join(
+        ch for ch in unicodedata.normalize("NFKC", name) if unicodedata.category(ch) != "Cf"
+    )
+    return _NAMESPACE.split(name.strip())[-1].casefold()
+
+
+def _listed(name: str, known: frozenset[str]) -> bool:
+    """Whether a call counts under ``known``: a known name, or one that is not a plain ASCII
+    name after :func:`_norm` (a look-alike a client may map to a known tool: fail closed)."""
+    norm = _norm(name)
+    return norm in known or _PLAIN.fullmatch(norm) is None
 
 
 def _ws(text: str, i: int) -> int:

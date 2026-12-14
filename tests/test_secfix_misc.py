@@ -189,7 +189,8 @@ def test_workflow_symlink_to_device_is_not_read(tmp_path):
     (_workflow_dir(tmp_path) / "evil.yml").symlink_to("/dev/zero")
     (finding,) = scan_workflows(tmp_path)
     assert finding.kind == "unparsed"
-    assert "regular file" in finding.detail
+    # r33: a link out of the root is refused before the file type is checked.
+    assert "regular file" in finding.detail or "a link out of" in finding.detail
 
 
 def test_workflow_non_regular_file_is_refused_before_reading(tmp_path, monkeypatch):

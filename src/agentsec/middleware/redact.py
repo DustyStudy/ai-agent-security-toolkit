@@ -866,7 +866,8 @@ def _nest(inner: str) -> str:
 
 _NESTED = _nest(_NEST_RUN + "|" + _nest(_NEST_RUN + "|" + _nest(_NEST_RUN)))
 _NV_FIELD = (
-    r"\1[^\"'\\\n]{1,64}\1[ \t]*:\s*(?:\1(?:(?!\1)(?:[^\\\n]|\\.)){0,4096}\1|"
+    # A string field of any length (possessive, so one parse): a long one cannot break the pair.
+    r"\1[^\"'\\\n]{1,64}\1[ \t]*:\s*(?:\1(?:(?!\1)(?:[^\\\n]|\\.))*+\1|"
     + _NESTED
     + r"|[\w.+-]{1,64})"
 )

@@ -202,6 +202,8 @@ Measured on the cloud dev container (Python 3.13) with the current rule set: `fi
 ## Limits
 
 - **Encoding and splitting.** A model told to base64 a key, space out a card number, or send an SSN in two tool calls defeats any pattern check. Taint gating (deny side-effecting tools after untrusted input) and egress rules remain the main controls against a determined injection. DLP stops the common accidental and naive cases and leaves an audit trail.
+- **Encoded text in the library.** `DlpPolicy.scan`, `scan_args` and `redact_text` read text as written: a percent-encoded label (`password%3D...` in a URL or form body), a `\uXXXX`-escaped JSON key (`{"password": ...}`) or an HTML entity (`password&#61;...`) is not decoded first. The gateway decodes its outbound bodies before DLP; a direct library caller that passes encoded text should decode it first. Decoding inside the scanner needs an offset map for every decoder and was left out of round 32.
+- **Name/value objects with many fields.** `{"name": "DB_PASSWORD", ..., "value": "x"}` text is paired across at most 32 other fields between the two keys; more fields than that hide the pairing from the text rules. Dicts passed to `scan_args` are paired structurally, with no such limit.
 - **Context-dependent credentials.** A password with no `password=` or flag around it looks like any other string.
 - **Redaction changes meaning.** A redacted answer can be confusing ("your key is [REDACTED:aws_access_key_id]"). That is preferable to the leak, and `block` is available where it is not.
 - **US-centric PII.** SSN and US card networks only at first. Other national IDs (UK NINO, IBAN, Aadhaar) can be added as built-in or custom detectors as deployments need them.

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections import UserDict, deque
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -50,3 +52,28 @@ def test_json_string_is_read_with_its_keys_as_the_native_value(native: object) -
 def test_benign_json_string_still_passes() -> None:
     body = json.dumps({"query": "weather in Paris", "page": 2, "tags": [["lang", "en"]]})
     assert DlpPolicy().scan_args({"body": body}, "http_post").action is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        TOK.encode(),
+        bytearray(TOK.encode()),
+        {TOK},
+        frozenset([TOK]),
+        UserDict(a=TOK),
+        MappingProxyType({"a": TOK}),
+        SimpleNamespace(a=TOK),  # an unknown object is scanned as its str()
+        deque([TOK]),
+    ],
+    ids=type,
+)
+def test_every_argument_type_is_scanned(value: object) -> None:
+    r = DlpPolicy().scan_args({"content": value}, "write_file")
+    assert r.action == "block"
+    assert "github_token" in {m.kind for m in r.matches}
+
+
+def test_mapping_under_a_credential_key_keeps_its_name() -> None:
+    r = DlpPolicy().scan_args({"auth": UserDict(password=PW)}, "http_post")
+    assert r.action == "block"

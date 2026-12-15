@@ -17,7 +17,7 @@ import os
 import re
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
 import sys
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -627,6 +627,19 @@ class _Argv(str):
         return self
 
 
+def _plain(value: Any) -> Any:
+    """``value`` as the JSON-like types the walks read, so no argument type is skipped."""
+    if value is None or isinstance(value, str | int | float | dict | list | tuple):
+        return value
+    if isinstance(value, bytes | bytearray | memoryview):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, Collection):  # set, frozenset, deque; not an iterator, used up if read
+        return list(value)
+    return str(value)  # any other object is scanned as its text: unknown types fail closed
+
+
 def _strings(
     value: Any, path: str, extra: tuple[_Rule, ...] = (), depth: int = 0
 ) -> Iterator[tuple[str, str]]:
@@ -634,6 +647,7 @@ def _strings(
     ``MAX_ARG_DEPTH``: a repr() of the subtree escapes "\\n" to text that hides a token."""
     if depth > MAX_ARG_DEPTH:
         raise _TooDeep
+    value = _plain(value)
     if isinstance(value, str):
         yield path, value
     elif isinstance(value, int | float) and not isinstance(value, bool):
@@ -738,6 +752,7 @@ def _named(
     # auth=("user", "pw") or {"Authorization": ["Basic ..."]} keeps the key's name.
     if depth > MAX_ARG_DEPTH:
         raise _TooDeep
+    value = _plain(value)
     if isinstance(value, dict):
         for k, v in value.items():
             key, sub = str(k), f"{path}.{_safe_key(str(k), extra)}"
@@ -814,6 +829,7 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
     stack: list[tuple[Any, Any, bool, int]] = [(None, node, False, 0)]
     while stack:
         link, value, under, inside = stack.pop()
+        value = _plain(value)
         if isinstance(value, Mapping):
             stack += [
                 ((link, k), v, under or _ssn_key(str(k)[-200:]), inside) for k, v in value.items()

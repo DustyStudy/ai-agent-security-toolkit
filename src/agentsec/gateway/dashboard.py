@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import re
 from datetime import UTC, datetime, timedelta
@@ -60,7 +59,7 @@ def load_fuzz_summary(path: str | None) -> dict[str, Any] | None:
         if len(raw) > MAX_REPORT_BYTES:
             return {"error": "report too large"}
         data = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         # The file may be mid-write or missing; the page says so instead of failing.
         _LOG.warning("dashboard: cannot read fuzz report: %s", type(e).__name__)
         return {"error": "report unreadable"}
@@ -370,12 +369,17 @@ def _table(head: tuple[str, ...], rows: Any) -> str:
     return f"<table><tr>{th}</tr>{body}</table>"
 
 
+# Larger counts are not real: a ~4300-digit int cannot be formatted (or made a float).
+_MAX_COUNT = 10**15
+
+
 def _int(v: Any) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool)
+    return isinstance(v, int) and not isinstance(v, bool) and abs(v) <= _MAX_COUNT
 
 
 def _num(v: Any) -> bool:
-    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+    # The bound also rejects inf and nan, and comes before any float conversion.
+    return isinstance(v, int | float) and not isinstance(v, bool) and abs(v) <= _MAX_COUNT
 
 
 def _rate(v: Any) -> float | None:

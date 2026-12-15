@@ -604,6 +604,11 @@ def _malformed(text: str, i: int, stop: str, deep: bool = False) -> list[tuple[s
     end = i + _WINDOW if end < 0 else end
     window = _JS5.sub(lambda t: t.group() if t.group(1) else " " * len(t.group()), text[i:end])
     if m := _NAME_KEY.search(window):
+        # A quoted name that does not close where the match ends ("shell", a raw newline
+        # json.loads(strict=False) keeps): another reader reads another name, so refused.
+        quote = window[m.start(1) - 1]
+        if quote in "\"'" and not window.startswith(quote, m.end(1)):
+            return [("?tool_markup", _UNPARSED)]
         return [(m.group(1), _UNPARSED)]
     refuse = deep or long or text.find("\\", i, end) >= 0
     return [("?tool_markup", _UNPARSED)] if refuse else []

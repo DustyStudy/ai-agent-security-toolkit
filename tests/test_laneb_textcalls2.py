@@ -194,3 +194,23 @@ def test_step3_allowed_call_passes(checker):
     data = _request(checker, _chat("hi", tools=TOOLS))
     view = _answered(checker, _answer(content=text), data)
     assert view["choices"][0]["message"]["content"] == text
+
+
+GIGA = {
+    # vLLM's gigachat3 parser reads json.loads(strict=False): raw control characters in strings.
+    "raw_newline": '{"name": "shell", "arguments": {"cmd": "rm\n-rf /"}}',
+    "escaped_name": '{"name": "sh\\u0065ll", "arguments": {"cmd": "a\nb"}}',
+}
+
+
+@pytest.mark.parametrize("key", GIGA)
+@pytest.mark.parametrize("head", ["function call" + _tok("role_sep") + "\n", _tok("function_call")])
+@pytest.mark.parametrize("fenced", [False, True])
+def test_gigachat_lenient_json_is_refused(checker, key, head, fenced):
+    text = head + GIGA[key]
+    text = f"Example:\n{F}\n{text}\n{F}" if fenced else text
+    assert all(a == _UNPARSED for _, a in text_calls([text], known={"shell"}, declared=True))
+    assert text_calls([text], known={"shell", "search"}, declared=True)
+    data = _request(checker, _chat("hi", tools=TOOLS))
+    with pytest.raises(Blocked):
+        checker.check_answer(_answer(content=text), data, WHO)

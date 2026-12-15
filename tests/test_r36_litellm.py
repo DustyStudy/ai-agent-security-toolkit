@@ -45,6 +45,13 @@ def test_json_data_in_a_code_block_is_not_a_call():
     assert text_calls(["```python\nprint(1)\n```\nok"], known=KNOWN, declared=True) == []
 
 
+@pytest.mark.parametrize("space", ["\u00a0", "\x1f", "\u2028", "\x0b"])
+def test_a_block_with_non_json_whitespace_after_its_value_is_not_json(space):
+    # json.loads refuses it, so vLLM runs the next block's call.
+    text = 'Ex:\n```\n{"a": 1}' + space + "\n```\nnow:\n```\n" + CALL + "\n```"
+    assert text_calls([text], known=KNOWN, declared=True) == RUN
+
+
 def test_many_unclosed_json_blocks_are_linear():
     text = '```["' * 40_000  # each block's string runs on: decoded within its own block only
     with cpu_budget(0.5):
@@ -72,25 +79,50 @@ def make(tmp_path):
     return build
 
 
-def _filler(n: int) -> list[str]:
-    return [(f"q{i:05d}" + "abcdefghijk")[:11] for i in range(n)]
+def _filler(n: int, size: int = 30) -> list[str]:
+    return [(f"q{i:05d}" + "abcdefghijklmnopqrstuvwxyz")[:size] for i in range(n)]
 
 
 def _data(texts: list[str]) -> dict[str, Any]:
-    content = [{"type": "text", "text": t} for t in texts]
+    return _chat([{"role": "user", "content": [{"type": "text", "text": t} for t in texts]}])
+
+
+def _chat(messages: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "model": "gpt-test",
         "litellm_call_id": "call-1",
         "litellm_metadata": {},
-        "messages": [{"role": "user", "content": content}],
+        "messages": messages,
     }
 
 
 def test_many_short_parts_cost_a_small_multiple_of_the_text(make):
-    # 5,500 characters in 500 parts: about 0.1 s as one string, was about 10 s as parts.
     checker = make()
-    with cpu_budget(1.0):
-        checker.check_request(_data(_filler(500)), "acompletion", WHO)  # passes, scanned
+    with cpu_budget(1.0):  # 5,500 characters in 500 parts: was about 10 s, still scanned
+        checker.check_request(_data(_filler(500, 11)), "acompletion", WHO)
+    with cpu_budget(1.0):  # 22,000 in 2,000: refused before any scan
+        with pytest.raises(Blocked) as info:
+            checker.check_request(_data(_filler(2000, 11)), "acompletion", WHO)
+    assert info.value.code == "too_many_parts"
+
+
+@pytest.mark.parametrize("tool", [False, True], ids=["messages", "tool-results"])
+def test_many_short_runs_share_one_budget(make, tool):
+    # ~200,000 characters as 600+ runs of 20 glued 15-character parts: was 30-70 s of CPU.
+    messages: list[dict[str, Any]] = []
+    for m in range(600 if tool else 666):
+        content = [{"type": "text", "text": f"m{m:04d}p{i:03d}abcdef"[:15]} for i in range(20)]
+        if tool:
+            call = {"id": f"t{m}", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            messages.append({"role": "assistant", "tool_calls": [call]})
+            messages.append({"role": "tool", "tool_call_id": f"t{m}", "content": content})
+        else:
+            messages.append({"role": ("user", "assistant")[m % 2], "content": content})
+    checker = make()
+    with cpu_budget(2.0):
+        with pytest.raises(Blocked) as info:
+            checker.check_request(_chat(messages), "acompletion", WHO)
+    assert info.value.code == "too_many_parts"
 
 
 def test_join_windows_are_bounded_per_run():
@@ -102,10 +134,10 @@ def test_join_windows_are_bounded_per_run():
     assert lp._windows(parts, budget=True) == windows  # every scan of a run uses the same
 
 
-@pytest.mark.parametrize("at", [0, 250, 499])
+@pytest.mark.parametrize("at", [0, 150, 299])
 def test_a_secret_split_across_two_parts_among_many_is_found(make, at):
     checker = make("categories:\n  credentials: {upstream: block}\n")
-    filler = _filler(500)
+    filler = _filler(300)
     # The key starts right after a word character: only a window starting at the join finds it.
     texts = [*filler[:at], "abcd1234_", "pass", "word=Hunter2Hunter2!", *filler[at:]]
     with pytest.raises(Blocked) as info:

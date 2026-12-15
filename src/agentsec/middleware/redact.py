@@ -97,6 +97,32 @@ def _folded(
 
 
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+_PCT = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+def _pct_decoded(text: str, origin: list[int] | None) -> tuple[str, list[int], list[int]]:
+    """``text`` with each %XX decoded (gh%70_..., ghp%5F...), plus each character's start and
+    end in the caller's text (``origin`` maps ``text`` back to it, as from :func:`_folded`), so
+    a match redacts the whole encoded span."""
+    out: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+
+    def keep(a: int, b: int) -> None:
+        out.append(text[a:b])
+        src = range(a, b) if origin is None else origin[a:b]
+        starts.extend(src)
+        ends.extend(i + 1 for i in src)
+
+    cursor = 0
+    for m in _PCT.finditer(text):
+        keep(cursor, m.start())
+        out.append(chr(int(m[0][1:], 16)))
+        starts.append(m.start() if origin is None else origin[m.start()])
+        ends.append(m.end() if origin is None else origin[m.end() - 1] + 1)
+        cursor = m.end()
+    keep(cursor, len(text))
+    return "".join(out), starts, ends
 
 
 @dataclass(frozen=True)
@@ -564,7 +590,7 @@ _CLI_FLAG = (
     # Code: smtp.login("u", "x"), requests auth=("u", "x"): both string literals.
     # The user may be a variable (login(sender_email, "x")), and HTTPBasicAuth("u", "x"),
     # aiohttp/httpx BasicAuth and DigestAuth take the same pair; only a literal X counts.
-    + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*"
+     + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*"
     r"|(?<![\w-])(?:HTTPBasicAuth|HTTPDigestAuth|HTTPProxyAuth|BasicAuth|DigestAuth))"
     r"\([ \t]*(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[A-Za-z_][\w.]{0,128}+)[ \t]*,[ \t]*"
     r"(?:password[ \t]*=[ \t]*)?(?=[\"'])"
@@ -2177,6 +2203,7 @@ _EMAIL = _Rule(
 
 # _RULES for the unfolded text, with ASCII-only \b, \w and \d: a trailing superscript or
 # fullwidth digit is a word character to a Unicode \b, so it would hide the value's end there too.
+_SECRET_RULES = tuple(r for r in _RULES if r.category == "secret")
 _RAW_RULES = tuple(
     replace(r, pattern=re.compile(r.pattern.pattern, r.pattern.flags & ~re.UNICODE | re.ASCII))
     for r in _RULES
@@ -2390,6 +2417,10 @@ def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
                 yield row[col][0], row[col][1], kind
 
 
+def _end_of(origin: list[int], ends: list[int] | None, end: int) -> int:
+    return origin[end - 1] + 1 if ends is None else ends[end - 1]
+
+
 def _secret_first(f: Finding) -> int:
     return f.category != "pii"
 
@@ -2429,13 +2460,20 @@ def find_sensitive(
         *((_EMAIL,) if include_email and include_pii else ()),
         *extra,
     )
-    passes = [(scanned, origin, rules)]
+    # Each pass: text, each character's start in the caller's text, its end (None: start + 1),
+    # rules.
+    passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
+        (scanned, origin, None, rules)
+    ]
+    if builtin and "%" in scanned and _PCT.search(scanned):
+        # A token hidden by percent-escapes (gh%70_...): the secret rules on the decoded text.
+        passes.append((*_pct_decoded(scanned, origin), _SECRET_RULES))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
-        passes.append((prefix, None, _RAW_RULES))
+        passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char)
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
-            passes.append((*stripped, _RAW_RULES))
-    for scanned, origin, rules in passes:
+            passes.append((*stripped, None, _RAW_RULES))
+    for scanned, origin, ends, rules in passes:
         for rule in rules:
             if rule.category == "pii" and not include_pii:
                 continue
@@ -2454,7 +2492,7 @@ def find_sensitive(
                     end = rest.match(scanned, end).end()  # type: ignore[union-attr]
                 next_pos = max(m.end(), m.start() + 1, end)  # past what was read: stays linear
                 if origin is not None:  # back to positions in the caller's text
-                    start, end = origin[start], origin[end - 1] + 1
+                    start, end = origin[start], _end_of(origin, ends, end)
                 f = Finding(rule.kind, start, end, rule.category)
                 if skip is None or not skip(f):
                     found.append(f)
@@ -2462,7 +2500,7 @@ def find_sensitive(
         if builtin:  # the built-in rules read tables too
             for start, end, kind in _table_findings(scanned):
                 if origin is not None:
-                    start, end = origin[start], origin[end - 1] + 1
+                    start, end = origin[start], _end_of(origin, ends, end)
                 f = Finding(kind, start, end, "secret")
                 if skip is None or not skip(f):
                     found.append(f)

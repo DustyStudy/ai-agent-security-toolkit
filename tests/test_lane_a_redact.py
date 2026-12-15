@@ -237,7 +237,15 @@ def test_stdin_forms_without_password_stay(text: str) -> None:
 
 @pytest.mark.parametrize(
     "unit",
-    ["sudo -S a ", "sudo -a b ", "<<< ", "chpasswd ", "printf a | sudo ", "ldapsearch -w", "ipmitool -P"],
+    [
+        "sudo -S a ",
+        "sudo -a b ",
+        "<<< ",
+        "chpasswd ",
+        "printf a | sudo ",
+        "ldapsearch -w",
+        "ipmitool -P",
+    ],
 )
 def test_stdin_rules_stay_linear(unit: str) -> None:
     with cpu_budget(2):
@@ -278,4 +286,38 @@ def test_jwk_member_without_kty_stays(text: str) -> None:
 @pytest.mark.parametrize("unit", ["{d:", ",\n d:\n ", "kty: RSA, d: ", ", k:"])
 def test_jwk_rule_stays_linear(unit: str) -> None:
     with cpu_budget(2):
+        redact_text((unit * (200_000 // len(unit) + 1))[:200_000], raw=True)
+
+
+# --- P1: tokens hidden by percent-escapes ---------------------------------------------------
+
+_GH_BODY = "a1B2c3D4e5F6g7H8" + "i9J0k1L2m3N4o5P6q7R8"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "token gh%70_" + _GH_BODY,
+        "ghp%5F" + _GH_BODY,
+        "x gh%70%5f" + _GH_BODY + " y",
+        "[open](https://corp.example/s?q=gh%70_" + _GH_BODY + ")",
+        "gh" + "p_" + _GH_BODY + " and gh%70_" + _GH_BODY,
+    ],
+)
+def test_percent_escaped_token(text: str) -> None:
+    out = _red(text)
+    assert _GH_BODY not in out and "%70" not in out and "%5" not in out, out
+    assert out.count("[REDACTED:github_token]") == text.count(_GH_BODY)
+
+
+@pytest.mark.parametrize(
+    "text", ["100% done", "https://ex.com/a%20b?q=%41%42", "50%2 off", "%%%", "a %zz b"]
+)
+def test_percent_text_without_secret_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize("unit", ["%41", "%", "%2", "gh%70_"])
+def test_percent_view_stays_linear(unit: str) -> None:
+    with cpu_budget(5):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000], raw=True)

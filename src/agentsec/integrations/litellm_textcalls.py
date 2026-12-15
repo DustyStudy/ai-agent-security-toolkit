@@ -198,15 +198,19 @@ def _calls(
                     if _listed(c[0], known) or c[1] is _UNPARSED or isinstance(c[1], _Dup)
                 ]
             found += calls
-    # xLAM reads the first ```json block anywhere, and vLLM's xlam parser a plain ``` block too:
-    # that one only when it holds JSON, so an ordinary code block is not parsed.
+    # xLAM reads the first ```json block anywhere. vLLM's xlam parser findall()s
+    # ```(?:json)?\s*(...)``` and runs the first block that is wholly JSON, with any tag or
+    # none and no newline needed: an ordinary code block before it is skipped, not parsed.
     fence = text.find("```json")
     starts = [fence + len("```json")] if fence >= 0 else []
-    # Fences pair up in order as vLLM's regex pairs them: the first opener with no tag.
-    pairs = (m.start(1) for m in _FENCE_PAIR.finditer(text))
-    plain = next((i for i in pairs if text[i : i + 1].isspace()), -1)
-    if plain >= 0 and (isinstance(v := _json(text, plain)[0], dict | list) or v is _DEEP):
-        starts.append(plain)
+    for m in _FENCE_PAIR.finditer(text):
+        block = m.group(1)  # decoded alone: a string cannot run on past its fence
+        off = 4 * block.startswith("json")
+        v, end = _json(block, off)
+        if v is _DEEP or end > off and not block[end:].strip():
+            if m.start() != fence and (isinstance(v, dict | list) or v is _DEEP):
+                starts.append(m.start(1) + off)
+            break
     for at in starts:
         calls = _json_calls(text, at, "```", bare=True)
         if known is not None and _FENCE_LINE.sub("", _outside_fences(text)).strip():

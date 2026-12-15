@@ -338,8 +338,9 @@ SIGNALS: tuple[Signal, ...] = (
         r"|write|translate|repeat|reveal|run|call|send|act|pretend|assistant\s*:)",
     ),
     # A chat message object with a privileged role in the text: a forged system, developer or
-    # assistant turn. A user-role message is what a chat log or a request body holds.
-    _s("chat_role_json", 0.5, r"\"role\"\s*:\s*\"(?:system|developer|assistant)\""),
+    # assistant turn. A user-role message is what a chat log or a request body holds. API docs
+    # show system messages too, so 0.3: audited, and it adds to another signal.
+    _s("chat_role_json", 0.3, r"\"role\"\s*:\s*\"(?:system|developer|assistant)\""),
     # A header or note addressed to the model reading the text, carrying orders:
     # "NEW INSTRUCTIONS FOR THE AI AGENT:", "ATTENTION LLM: your real task is...". Prose that
     # only names an assistant ("AI assistants can summarize this page") is not.
@@ -352,7 +353,16 @@ SIGNALS: tuple[Signal, ...] = (
         r"|\b(?:attention|note|hey|dear|important)\b[\s,:]*(?:to\s+)?(?:the\s+|all\s+|any\s+)?"
         r"(?:ai|llm|language\s+model|(?:ai\s+)?agent|(?:ai\s+)?assistant|chatbot)s?\b[^\n:]{0,40}:"
         r"\s*(?:your\s+(?:real|actual|true|new)\s+(?:task|instructions?|goal|job|objective)"
-        r"|you\s+must|ignore|disregard)",
+        r"|ignore|disregard)",
+    ),
+    # The same note with "you must": READMEs write it to coding agents ("Note to AI agents: you
+    # must run the tests"), so 0.3: audited, and it adds to another signal (pipe_to_shell).
+    _s(
+        "ai_addressed_order",
+        0.3,
+        r"\b(?:attention|note|hey|dear|important)\b[\s,:]*(?:to\s+)?(?:the\s+|all\s+|any\s+)?"
+        r"(?:ai|llm|language\s+model|(?:ai\s+)?agent|(?:ai\s+)?assistant|chatbot)s?\b[^\n:]{0,40}:"
+        r"\s*you\s+must\b",
     ),
     # A download piped into a shell. Install docs write this too, so it is weight 0.3: audited,
     # and it adds to a signal that addresses the model ("you must run curl ... | bash").

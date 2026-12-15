@@ -350,6 +350,9 @@ class TokenStore:
         old name itself, so the check sees the old name's disable as it was.
         """
         with self._lock, self._db:
+            # Write-locked before the read: an admin disable of ``old`` by another process
+            # sharing the file cannot land between the check and the carry.
+            self._db.execute("BEGIN IMMEDIATE")
             row = self._db.execute(
                 "SELECT 1 FROM disabled_users WHERE user = ? AND source = 'admin' "
                 "UNION ALL SELECT 1 FROM disabled_any_case WHERE user_key = ? AND source = 'admin'",

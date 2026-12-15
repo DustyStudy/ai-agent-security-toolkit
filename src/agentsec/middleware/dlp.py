@@ -686,7 +686,9 @@ def _json_leaves(text: str, path: str, inside: int) -> Iterator[tuple[str, str]]
         return
     try:
         decoded = json.loads(text)
-    except (ValueError, RecursionError):
+    except RecursionError:
+        raise _TooDeep from None  # valid JSON nested past the parser's limit: fail closed
+    except ValueError:
         return  # not JSON: read as the text it is, at any depth
     if inside >= _JSON_DEPTH:
         raise _TooDeep  # JSON still to decode past the cap is not scanned: fail closed
@@ -837,7 +839,9 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
             if value.lstrip()[:1] in ("{", "["):
                 try:
                     decoded = json.loads(value)
-                except (ValueError, RecursionError):
+                except RecursionError:
+                    raise _TooDeep from None  # nested past the parser's limit: fail closed
+                except ValueError:
                     pass
                 else:
                     if inside >= _SSN_JSON_DEPTH:

@@ -688,6 +688,11 @@ _LLAMA_VALUED = frozenset(
         "-tbd -td -to -ts -ub "
     ).split()
 )
+# Valued options whose value is an on/off switch, bare flags in older builds.
+_LLAMA_SWITCHES = frozenset({"-fa", "--flash-attn", "-fit", "--fit", "--log-colors"})
+_LLAMA_SWITCHES |= {"-rea", "--reasoning"}
+_LLAMA_SWITCH_VALUES = frozenset({"on", "off", "auto", "enabled", "disabled"})
+_LLAMA_SWITCH_VALUES |= {"true", "false", "1", "0"}
 _LLAMA_FLAGS = frozenset(
     (
         "--agent --backend-sampling --cache-idle-slots --cache-list --cache-prompt --check-tensors "
@@ -751,19 +756,48 @@ def _ollama_var(value: str) -> str:
     return value.strip().strip("\"'")
 
 
+# Shared-hosting and public suffixes under which anyone can get a host name.
+# shortcut: a short list, not the Public Suffix List; add suffixes as reports show them.
+_SHARED_SUFFIXES = frozenset(
+    (
+        "github.io gitlab.io pages.dev workers.dev vercel.app netlify.app herokuapp.com web.app "
+        "firebaseapp.com appspot.com azurewebsites.net cloudfront.net ngrok.io ngrok-free.app "
+        "ngrok.app glitch.me onrender.com fly.dev repl.co replit.app trycloudflare.com "
+        "blogspot.com co.uk org.uk com.au co.jp co.in com.br co.nz co.za com.cn"
+    ).split()
+)
+
+
 def _any_origin(origin: str) -> bool:
-    """An OLLAMA_ORIGINS entry any web page matches: ``*``, or a wildcard (Ollama's CORS
-    matches one ``*`` as any text) standing for the whole host of an http(s) origin
-    (``http://*``, ``https://*:8080``, ``*://*``) or before the host (``http*``)."""
+    """An OLLAMA_ORIGINS entry a web page anyone can publish matches. Ollama's CORS matches
+    one ``*`` as any text, so a ``*`` in an http(s) host (or in an entry with no scheme)
+    matches attacker sites unless the text after it is ``.`` and a domain someone owns:
+    ``*``, ``http://*``, ``http*``, ``http://localhost*``, ``https://*.com`` and
+    ``https://*.github.io`` do; ``https://*.example.com``, ``*://localhost``,
+    ``http://localhost:*`` and ``chrome-extension://*`` do not."""
     origin = origin.strip()
     if "*" not in origin:
         return False
+    if origin.count("*") > 1:
+        return True  # not one pattern Ollama matches as written: read as the widest
     scheme, sep, rest = origin.partition("://")
-    if not sep:
-        return True
-    host = re.split(r"[:/]", rest, maxsplit=1)[0]
-    web = scheme.casefold() in ("http", "https") or "*" in scheme
-    return web and not host.strip("*.")
+    if sep:
+        if "*" in scheme:
+            return False  # any scheme, the host given
+        if scheme.casefold() not in ("http", "https"):
+            return False  # an app or extension origin, not a web page
+        host = re.split(r"[:/]", rest, maxsplit=1)[0]
+        if "*" not in host:
+            return False  # the port or a path
+        after = host.partition("*")[2]
+    else:
+        after = re.split(r"[:/]", origin.partition("*")[2], maxsplit=1)[0]
+    domain = after[1:].casefold().rstrip(".")
+    if not after.startswith("."):
+        return True  # the * reaches into the name: localhost.evil.example
+    if domain == "localhost":
+        return False
+    return "." not in domain or domain in _SHARED_SUFFIXES
 
 
 def _published_host(spec: str) -> str:
@@ -892,8 +926,9 @@ def _llama_opts(args: list[str], env: _Env, unknown_valued: bool) -> tuple[_Env,
     ``unknown_valued`` decides whether an unknown option takes the next word."""
     opts: _Env = {k: list(v) for k, v in env.items() if k.startswith("LLAMA_")}
     unknown: list[str] = []
-    rest = iter(args)
-    for word in rest:
+    i = 0
+    while i < len(args):
+        word, i = args[i], i + 1
         name, eq, value = word.partition("=")
         if not name.startswith("-"):
             continue
@@ -902,10 +937,15 @@ def _llama_opts(args: list[str], env: _Env, unknown_valued: bool) -> tuple[_Env,
         known = name in _LLAMA_VALUED or name in _LLAMA_FLAGS
         if not known:
             unknown.append(name)
-        if not eq and (name in _LLAMA_VALUED or (unknown_valued and not known)):
-            value = next(rest, "")
-            if name == "--control-vector-layer-range":
-                next(rest, "")
+        if eq:
+            pass
+        elif name in _LLAMA_SWITCHES:
+            # Older builds (and tutorials) use these as bare flags: a value only if it is one.
+            if i < len(args) and args[i].casefold() in _LLAMA_SWITCH_VALUES:
+                value, i = args[i], i + 1
+        elif name in _LLAMA_VALUED or (unknown_valued and not known):
+            value = args[i] if i < len(args) else ""
+            i += 2 if name == "--control-vector-layer-range" else 1
         opts.setdefault(name, []).append(value)
     return opts, unknown
 
@@ -1004,8 +1044,8 @@ def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any)
     for value in env.get("OLLAMA_ORIGINS", []):
         if wild := [o.strip() for o in _ollama_var(value).split(",") if _any_origin(o)]:
             details[
-                f"OLLAMA_ORIGINS {show(','.join(wild), 60)} allows every web origin: any web "
-                "page the user opens can call the local Ollama API"
+                f"OLLAMA_ORIGINS {show(','.join(wild), 60)} matches web origins anyone can "
+                "set up: any such page the user opens can call the local Ollama API"
             ] = None
     scan.findings += [ConfigFinding(item, "modelserver", d) for d in details]
 

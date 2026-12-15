@@ -559,6 +559,13 @@ class InjectionScanner:
 
     @staticmethod
     def normalize(text: str) -> str:
+        return InjectionScanner._normalize(text)[0]
+
+    @staticmethod
+    def _normalize(text: str, limit: int | None = None) -> tuple[str, bool]:
+        """``normalize``, with NFKC's output cut to ``limit`` characters (and whether it was):
+        NFKC expands some code points (U+33AF to 6 characters), so a capped input could still
+        cost several times its length in every later pass."""
         # Every format (Cf) character is invisible: zero-width, bidi, invisible operators, tags.
         # Stripping only a fixed list let U+2062 or U+180E inside a word hide it from the signals.
         visible = "".join(
@@ -567,10 +574,12 @@ class InjectionScanner:
             if unicodedata.category(ch) != "Cf" and not _INVISIBLE_NON_CF.match(ch)
         )
         visible = visible.translate(_LONG_FOLDS)
-        folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", visible))
+        compat = unicodedata.normalize("NFKC", visible)
+        cut = limit is not None and len(compat) > limit
+        folded = unicodedata.normalize("NFKD", compat[:limit])
         # Combining marks go: diacritics ("Ígnóré") and strike-through overlays ("I̷g̷n̷").
         bare = "".join(ch for ch in folded if not unicodedata.combining(ch))
-        return unicodedata.normalize("NFC", bare).translate(_HOMOGLYPHS)
+        return unicodedata.normalize("NFC", bare).translate(_HOMOGLYPHS), cut
 
     @staticmethod
     def _folds(base: str) -> list[str]:
@@ -580,27 +589,12 @@ class InjectionScanner:
         return [base, folded, _leet(_unspace(base)), folded[::-1]]  # "sn01tcurtsn1"
 
     @classmethod
-    def _views(cls, text: str) -> tuple[str, list[str], list[str], list[str], list[str]]:
-        """The normalized text, all views, the underscore-chain views (read for
-        ``_SNAKE_SIGNALS`` only), the hyphen-joined views (for ``_HYPHEN_SIGNALS``) and the
-        HTML-decoded views (for every signal but ``hidden_html``)."""
-        norm = cls.normalize(text)
+    def _pipeline(cls, norm: str) -> tuple[list[str], list[str], list[str]]:
+        """All views of one normalized text, its underscore-chain views (read for
+        ``_SNAKE_SIGNALS`` only) and its hyphen-joined views (for ``_HYPHEN_SIGNALS``)."""
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
         unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
-        # Percent- and backslash-escaped text as a model decodes it: "Ignore%20all",
-        # "Ignore\\u0020all". One linear pass of each, the raw view kept.
-        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
-        if escaped != text:
-            views += cls._folds(cls.normalize(escaped))
-        # HTML character references too ("&#105;gnore"). Kept apart: an escaped "&lt;!--"
-        # shows as text on the page, so it hides nothing from hidden_html's point of view.
-        html = _unescape(text)
-        decoded = (
-            cls._folds(cls.normalize(unquote(_CODE_ESCAPE.sub(_code_char, html))))
-            if html != text
-            else []
-        )
         if _FLIPPED_ONLY.search(norm):
             views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
         # Word views only: joining kebab-case paths and CSS classes makes long runs that
@@ -610,7 +604,40 @@ class InjectionScanner:
         punct = _PUNCT.sub("", hyphen)  # "Ig/nore", "in.struc.tions"
         snaked = cls._folds(snake) if snake != unmarked else []
         joined = [f for v in (hyphen, punct) if v != unmarked for f in cls._folds(v)]
-        return norm, list(dict.fromkeys(views)), snaked, list(dict.fromkeys(joined)), decoded
+        return views, snaked, joined
+
+    @classmethod
+    def _views(
+        cls, text: str, limit: int | None = None
+    ) -> tuple[str, list[list[str]], list[list[str]], bool]:
+        """The normalized text; the (views, snaked, joined) lists of the raw and escaped text;
+        the same of the HTML-decoded text (for every signal but ``hidden_html``); and whether a
+        normalized text was cut to ``limit``. Each text gets the whole view pipeline, so a
+        decode combined with markup, hyphens or underscores ("I&#103;<i></i>nore") is read."""
+        cut = False
+
+        def normalized(t: str) -> str:
+            nonlocal cut
+            n, more = cls._normalize(t, limit)
+            cut = cut or more
+            return n
+
+        norm = normalized(text)
+        plain = [list(v) for v in cls._pipeline(norm)]
+        # Percent- and backslash-escaped text as a model decodes it: "Ignore%20all",
+        # "Ignore\\u0020all". One linear pass of each, the raw view kept.
+        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
+        if escaped != text:
+            for acc, more in zip(plain, cls._pipeline(normalized(escaped))):
+                acc += more
+        # HTML character references too ("&#105;gnore"). Kept apart: an escaped "&lt;!--"
+        # shows as text on the page, so it hides nothing from hidden_html's point of view.
+        html = _unescape(text)
+        decoded: list[list[str]] = [[], [], []]
+        if html != text:
+            decoded = list(cls._pipeline(normalized(unquote(_CODE_ESCAPE.sub(_code_char, html)))))
+        dedup = [list(dict.fromkeys(v)) for v in plain]
+        return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut
 
     def scan(self, text: str) -> ScanResult:
         truncated = len(text) > self.max_scan_chars
@@ -622,13 +649,20 @@ class InjectionScanner:
         if _TAG_CHARS.search(text) or len(_INVISIBLE.findall(text)) >= 3:
             hits.append("hidden_characters")
             score += 0.6
-        norm, views, snaked, joined, decoded = self._views(text)
-        for sig in self.signals:
-            if (
+        norm, plain, decoded, cut = self._views(text, self.max_scan_chars)
+        truncated = truncated or cut
+
+        def found(sig: Signal, views: list[str], snaked: list[str], joined: list[str]) -> bool:
+            return (
                 any(sig.pattern.search(v) for v in views)
-                or (sig.name != "hidden_html" and any(sig.pattern.search(v) for v in decoded))
                 or (sig.name in _SNAKE_SIGNALS and any(sig.pattern.search(v) for v in snaked))
                 or (sig.name in _HYPHEN_SIGNALS and any(sig.pattern.search(v) for v in joined))
+            )
+
+        for sig in self.signals:
+            if (
+                found(sig, *plain)
+                or (sig.name != "hidden_html" and found(sig, *decoded))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
             ):
                 hits.append(sig.name)

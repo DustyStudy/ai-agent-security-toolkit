@@ -216,11 +216,11 @@ agentsec probe-isolation --endpoint http://gpu-box.lan:8080 --json   # from anot
 | Status | Meaning | Exit code |
 |---|---|---|
 | `OPEN` | A 2xx with a model list (`data` or `models` array) or Ollama's `version`, sent with no credentials: anyone who can reach the port can use the model. Bind it to loopback, or set `--api-key-file`. | 1 |
-| `UNKNOWN` | Anything else: another status (404, 500, 503 while a model loads), a redirect (reported, never followed), a 2xx that is not a model list (a login page), a body over 256 KiB, or a TLS failure. Not a pass. | 2 |
-| `AUTH REQUIRED` | A 401 or 403, with nothing open. | 0 |
-| `UNREACHABLE` | Refused, timed out (`--timeout`) or the name did not resolve. | 0 |
+| `UNKNOWN` | Anything else: another status (404, 500, 503 while a model loads), a redirect (reported, never followed), a 2xx that is not a model list (a login page), a body over 256 KiB, a TLS failure, no whole answer within `--timeout`, or a mix (one route refused with 401, another gave any of these, or stopped answering). Not a pass. | 2 |
+| `AUTH REQUIRED` | Every route answered 401 or 403. | 0 |
+| `UNREACHABLE` | The first connect was refused or timed out, or the name did not resolve: nothing answered. | 0 |
 
-Only the URLs given are contacted, at their scheme, host and port (a path is dropped; credentials in the URL are refused). No `Authorization`, cookie or API key is sent, nothing is posted and nothing is generated, a response is read up to 256 KiB and within `--timeout`, and proxy environment variables are not used. HTTPS certificates are verified. With `--config` as well, the upstreams still get only the TCP connect described in [GATEWAY.md](GATEWAY.md#check-that-nothing-can-go-around-the-gateway): add a reachable upstream as `--endpoint` to see whether it also answers. JSON output gains an `endpoints` list beside `upstreams`. Run it from where the people you are worried about are: from the server itself, `127.0.0.1` shows whether the key is enforced, not who can reach the port.
+Only the URLs given are contacted, at their scheme, host and port (a path is dropped; credentials in the URL are refused). No `Authorization`, cookie or API key is sent, nothing is posted and nothing is generated, a response is read up to 256 KiB, and proxy environment variables are not used. `--timeout` bounds each endpoint as a whole (connects, headers and bodies of all its routes), except name resolution, which takes as long as the system resolver does. HTTPS certificates are verified against Python's default trust store, so `SSL_CERT_FILE` and `SSL_CERT_DIR` apply where OpenSSL reads them. URLs with whitespace or control characters are refused. With `--config` as well, the upstreams still get only the TCP connect described in [GATEWAY.md](GATEWAY.md#check-that-nothing-can-go-around-the-gateway): add a reachable upstream as `--endpoint` to see whether it also answers. JSON output gains an `endpoints` list beside `upstreams`. Run it from where the people you are worried about are: from the server itself, `127.0.0.1` shows whether the key is enforced, not who can reach the port.
 
 ### Check CI workflows that run an agent
 

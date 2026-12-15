@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import ipaddress
 import json
 import socket
 import ssl
+import threading
 import time
 from urllib.parse import SplitResult, urlsplit
 
@@ -78,35 +80,56 @@ def _looks_open(route: str, body: bytes) -> bool:
     return isinstance(doc.get("data" if route == "/v1/models" else "models"), list)
 
 
-def _get(origin: SplitResult, route: str, timeout: float) -> tuple[str, str]:
-    """One GET with no credentials; ``(status, detail)``. Redirects are reported, not followed."""
+def _get(origin: SplitResult, route: str, deadline: float) -> tuple[str, str]:
+    """One GET with no credentials, done by ``deadline`` (``time.monotonic``) or abandoned;
+    ``(status, detail)``. Redirects are reported, not followed."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return "unknown", f"{route}: not tried, out of time"
     host, port = origin.hostname or "", origin.port
     if origin.scheme == "https":
-        conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=timeout)
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host, port, timeout=remaining
+        )
     else:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
-    deadline = time.monotonic() + timeout
+        conn = http.client.HTTPConnection(host, port, timeout=remaining)
+    cut = threading.Event()
+    timer: threading.Timer | None = None
     try:
         try:
-            conn.connect()
+            conn.connect()  # shortcut: name resolution is not bounded by the deadline
         except ssl.SSLError as e:
             return "unknown", f"TLS handshake failed: {e}"
         except OSError as e:
             return "unreachable", str(e) or type(e).__name__
+        sock = conn.sock
+
+        def stop() -> None:  # socket timeouts are per read: a server dripping bytes beats them
+            cut.set()
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), stop)
+        timer.daemon = True
+        timer.start()
         conn.request("GET", route, headers={"Accept": "application/json", "User-Agent": "agentsec"})
         resp = conn.getresponse()
         body, size = b"", 0
-        while size <= MAX_BODY_BYTES:  # bounded in bytes and in time
-            if time.monotonic() > deadline:
-                return "unknown", f"{route}: body not read within {timeout:g}s"
+        while size <= MAX_BODY_BYTES:
             chunk = resp.read1(min(65536, MAX_BODY_BYTES + 1 - size))
             if not chunk:
                 break
             body, size = body + chunk, size + len(chunk)
     except (OSError, http.client.HTTPException) as e:
+        if cut.is_set() or isinstance(e, TimeoutError):
+            return "unknown", f"{route}: no whole answer in time"
         return "unknown", f"{route}: {e or type(e).__name__}"
     finally:
+        if timer:
+            timer.cancel()
         conn.close()
+    if cut.is_set():  # the cut can also look like the end of the body
+        return "unknown", f"{route}: no whole answer in time"
     code = resp.status
     if code in (401, 403):
         return "auth_required", f"{route}: HTTP {code}"
@@ -123,6 +146,9 @@ def _get(origin: SplitResult, route: str, timeout: float) -> tuple[str, str]:
 
 def endpoint_origin(url: str) -> SplitResult:
     """``scheme://host:port`` of ``url``; a path is dropped, the routes are fixed."""
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        # urlsplit silently drops tabs and line breaks, which would name a different host.
+        raise ValueError(f"{url!r}: whitespace or a control character in the URL")
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError(f"{url!r}: not an http(s) URL")
@@ -139,18 +165,26 @@ def probe_endpoints(urls: list[str], timeout: float = 3.0) -> list[dict[str, str
 
     Only unauthenticated GETs of :data:`MODEL_ROUTES` on each URL given: nothing else is
     contacted, no credential, body or generation request is sent, no redirect is followed.
+    Each endpoint gets ``timeout`` seconds in all (name resolution aside).
     """
     rows: list[dict[str, str]] = []
     for origin in dict.fromkeys(endpoint_origin(u) for u in urls):
+        deadline = time.monotonic() + timeout
         results: list[tuple[str, str]] = []
         for route in MODEL_ROUTES:
-            results.append(_get(origin, route, timeout))
+            results.append(_get(origin, route, deadline))
             if results[-1][0] in ("open", "unreachable"):
-                break  # the answer is known: send nothing more
-        statuses = [s for s, _ in results]
-        status = next(
-            (s for s in ("open", "unreachable", "auth_required") if s in statuses), "unknown"
-        )
+                break  # the answer is known, or the server is gone: send nothing more
+        statuses = {s for s, _ in results}
+        # Fail closed: a pass needs every route to refuse, or nothing to have answered at all.
+        if "open" in statuses:
+            status = "open"
+        elif results[0][0] == "unreachable":
+            status = "unreachable"
+        elif statuses == {"auth_required"}:
+            status = "auth_required"
+        else:
+            status = "unknown"
         detail = "; ".join(d for s, d in results if s == status or status == "unknown")
         rows.append({"url": origin.geturl(), "status": status, "detail": detail})
     return rows

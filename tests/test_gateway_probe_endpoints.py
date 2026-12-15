@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +27,9 @@ def stub(routes: dict[str, tuple[int, bytes, dict[str, str]]]) -> Iterator[tuple
         def do_GET(self):  # noqa: N802
             seen.append(("GET", self.path, dict(self.headers)))
             code, body, headers = routes.get(self.path, (404, b"not found", {}))
+            if code == 0:  # never answer
+                time.sleep(5)
+                return
             self.send_response(code)
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -163,9 +168,73 @@ def test_config_alone_is_unchanged(tmp_path, capsys, no_secrets):  # noqa: F811
 
 def test_config_and_endpoint_together(tmp_path, capsys, no_secrets):  # noqa: F811
     path = config(tmp_path, closed_port(), closed_port())
-    with stub({"/v1/models": (401, b"", {})}) as (url, _):
+    with stub({r: (401, b"", {}) for r in probe_mod.MODEL_ROUTES}) as (url, _):
         args = ["probe-isolation", "--config", path, "--gateway-host", "127.0.0.1"]
         assert cli([*args, "--endpoint", url, "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert [r["status"] for r in doc["upstreams"]] == ["isolated", "isolated"]
     assert doc["endpoints"][0]["status"] == "auth_required"
+
+
+# ------------------------------------------------------------------ review fixes (PR 268)
+
+
+def test_auth_on_one_route_and_an_oversized_body_on_another_is_unknown(capsys, monkeypatch):
+    monkeypatch.setattr(probe_mod, "MAX_BODY_BYTES", 1024)
+    routes = {"/v1/models": (401, b"", {}), "/api/tags": (200, b"x" * 4096, {})}
+    with stub(routes) as (url, _):  # /api/version: 404
+        assert probe(url) == 2
+    [row] = endpoints(capsys)
+    assert row["status"] == "unknown"
+    assert "HTTP 401" in row["detail"] and "body over" in row["detail"]
+
+
+def test_auth_then_a_route_that_stalls_is_unknown(capsys):
+    with stub({"/v1/models": (401, b"", {}), "/api/tags": (0, b"", {})}) as (url, _):
+        assert cli(["probe-isolation", "--timeout", "1", "--endpoint", url, "--json"]) == 2
+    [row] = endpoints(capsys)
+    assert row["status"] == "unknown" and "in time" in row["detail"]
+
+
+def test_auth_then_unreachable_is_unknown(monkeypatch):
+    answers = iter([("auth_required", "/v1/models: HTTP 401"), ("unreachable", "refused")])
+    monkeypatch.setattr(probe_mod, "_get", lambda *a: next(answers))
+    [row] = probe_mod.probe_endpoints(["http://127.0.0.1:1"])
+    assert row["status"] == "unknown"
+
+
+def test_a_server_dripping_headers_is_cut_at_the_timeout(capsys):
+    stop = threading.Event()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+
+    def drip():
+        conn, _ = listener.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+            while not stop.is_set():  # one byte every 0.1 s: no socket timeout ever fires
+                try:
+                    conn.sendall(b"a")
+                except OSError:
+                    return
+                time.sleep(0.1)
+
+    threading.Thread(target=drip, daemon=True).start()
+    url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    try:
+        start = time.monotonic()
+        assert cli(["probe-isolation", "--timeout", "1", "--endpoint", url, "--json"]) == 2
+        assert time.monotonic() - start < 2.5
+    finally:
+        stop.set()
+        listener.close()
+    [row] = endpoints(capsys)
+    assert row["status"] == "unknown" and "in time" in row["detail"]
+
+
+def test_whitespace_and_control_characters_in_the_host_are_refused(capsys):
+    for bad in ("http://host name:80", "http://127.0.0.1\r\n:80", "http://127.0.0.1\t:80"):
+        assert probe(bad) == 2
+        assert "invalid --endpoint" in capsys.readouterr().err

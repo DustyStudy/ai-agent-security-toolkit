@@ -48,6 +48,11 @@ _OPENERS = re.compile(
             "<invoke name=",  # MiniMax M2 XML
             "<start_function_call>",  # FunctionGemma
             "<function_calls>",  # OLMo 3 pythonic
+            "<steptml:invoke name=",  # Step3 XML (in its full-width-bar tool_call tokens)
+            "<|tools_prefix|>",  # Apertus JSON list of {NAME: arguments}
+            "function call<|role_sep|>",  # GigaChat 3 JSON
+            "<|function_call|>",  # GigaChat 3 JSON
+            "<|tool_call_start|>",  # LFM2 pythonic
         )
     )
 )
@@ -57,9 +62,13 @@ _JSON_TAGS = {
     "<longcat_tool_call>": "</longcat_tool_call>",
     "<function_call>": "",
     "<|tool_call|>": "",
+    "function call<|role_sep|>": "",
+    "<|function_call|>": "",
 }
 _INVOKE = re.compile(rf"""["']?({_NAME})["']?\s*>""")
 _MM_PARAM = re.compile(r"""<parameter name=["']?([^"'>]{1,128})["']?\s*>""")
+_STEP_PARAM = re.compile(r"""<steptml:parameter name=["']?([^"'>]{1,128})["']?\s*>""")
+_STEP_END = f"<{_FW}tool_call_end{_FW}>"  # vLLM's step3 parser reads a call to this token
 _GEMMA = re.compile(rf"\s*call:({_NAME})\{{(.*)\}}\s*", re.S)
 # How a call body opens (JSON, a special token, a fence, <invoke, call:, a name and its "("): a
 # closed body that does not is prose naming the format ("<tool_calls> and </tool_calls> tags").
@@ -329,18 +338,30 @@ def _at(
         closed = i + len(body) < len(text)
         shaped = _CALL_HEAD.match(body) is not None and "<invoke" not in body
         return [_BROKEN] if closed and shaped else []
-    if opener == "<invoke name=":
-        k = text.find("</invoke>", i)
+    if opener in ("<invoke name=", "<steptml:invoke name="):
+        ns = opener[1 : -len("invoke name=")]  # "" (MiniMax M2) or "steptml:" (Step3)
+        ends = [text.find(f"</{ns}invoke>", i), text.find(_STEP_END, i) if ns else -1]
+        k = min((e for e in ends if e >= 0), default=-1)
         if k < 0:
             return []  # cut off, or prose
         m = _INVOKE.match(text, i, k)
         if m is None:
             return [_BROKEN]
         body = text[m.end() : k]
-        params = _tagged(body, _MM_PARAM, "</parameter>")
-        if body.count("<parameter") != len(params):
+        params = _tagged(body, _STEP_PARAM if ns else _MM_PARAM, f"</{ns}parameter>")
+        if body.count(f"<{ns}parameter") != len(params):
             return [(m.group(1), _UNPARSED)]
-        return [(m.group(1), _pairs((n, v.strip("\n")) for n, v in params))]
+        # vLLM's step3 parser strips each value's whitespace, MiniMax M2's its newlines.
+        pairs = ((n, v.strip() if ns else v.strip("\n")) for n, v in params)
+        return [(m.group(1), _pairs(pairs))]
+    if opener == "<|tools_prefix|>":
+        return _apertus(text, i)
+    if opener == "<|tool_call_start|>":  # LFM2: [fn(a=1)] to the end token
+        k = text.find("<|tool_call_end|>", i)
+        body = text[i:k].strip() if k >= 0 else ""
+        if not _CALL_HEAD.match(body):
+            return []  # cut off or empty, or prose naming the tokens
+        return _pythonic(body, listed=True) or [_BROKEN]
     if opener == "<start_function_call>":
         k = text.find("<end_function_call>", i)
         if k < 0:
@@ -448,6 +469,32 @@ def _at(
         found = _tagged(body, *_DSML_ARG)
         return [(m.group(1), _pairs((k, v if s == "true" else _loose(v)) for k, s, v in found))]
     return _deepseek(text, i)
+
+
+def _apertus(text: str, i: int) -> list[tuple[str, Any]]:
+    """Apertus: a JSON list of ``{NAME: arguments}`` objects (or one object) to
+    <|tools_suffix|>; vLLM's parser runs each object's first key. An object with more keys
+    (another reader may take another) or markup no reading takes is refused."""
+    j = _ws(text, i)
+    closed = text.find("<|tools_suffix|>", j) >= 0
+    value = _json(text, j)[0] if text.startswith(("[", "{"), j) else None
+    if value is _CUT or value is None:
+        # Cut off (one view of a split answer), or prose naming the tokens.
+        return [_BROKEN] if closed and value is None and _CALL_HEAD.match(text, j) else []
+    if value is _DEEP:
+        return [_BROKEN]
+    out: list[tuple[str, Any]] = []
+    for obj in (value if isinstance(value, list) else [value])[: MAX_OPENERS + 1]:
+        if not isinstance(obj, dict) or not obj:
+            continue  # vLLM skips it
+        name, args = next(iter(obj.items()))
+        if len(obj) > 1:
+            out.append(_BROKEN)
+        # A repeated key: the object's raw text, for the duplicate-key refusal.
+        if isinstance(obj, _Dup):
+            args = obj
+        out.append((name, args if isinstance(args, dict) else _UNPARSED))
+    return out
 
 
 def _attrs(text: str) -> dict[str, str] | None:

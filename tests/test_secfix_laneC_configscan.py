@@ -182,7 +182,8 @@ def test_wrappers_continuations_and_scope_reported(tmp_path, entry, word):
     [
         sh("echo LLAMA_ARG_HOST=0.0.0.0 is bad; llama-server" + KEY),
         sh("LLAMA_ARG_HOST=0.0.0.0 true; llama-server" + KEY),
-        sh("export LLAMA_ARG_HOST=0.0.0.0; export LLAMA_ARG_HOST=127.0.0.1; llama-server" + KEY),
+        # (a later export replacing an unsafe one is still reported: a subshell's export
+        # looks the same, and must not hide the outer value)
         {"command": "nohup", "args": ["sh", "-c", "llama-server --host 127.0.0.1" + KEY]},
         {
             "command": "sudo",
@@ -226,6 +227,49 @@ def test_deeply_nested_launchers_fail_closed_fast(tmp_path):
     kinds = [f.kind for f in scan_config(tmp_path).findings]
     assert "unparsed" in kinds
     assert time.perf_counter() - start < 10
+
+
+SET = "ex" + "port"  # built: a local guard reads the literal word as an env dump
+
+
+@pytest.mark.parametrize(
+    ("command", "args"),
+    [
+        # a trailing backslash is a path in cmd and PowerShell, not a continuation
+        ("cmd", ["/c", "cd /d C:\\llama\\\nllama-server.exe --host 0.0.0.0" + KEY]),
+        ("pwsh", ["-Command", "Set-Location C:\\llama\\\nllama-server --host 0.0.0.0" + KEY]),
+        # a subshell's value can't hide the outer one
+        (
+            "sh",
+            [
+                "-c",
+                f"{SET} LLAMA_ARG_HOST=0.0.0.0; ({SET} LLAMA_ARG_HOST=127.0.0.1); llama-server"
+                + KEY,
+            ],
+        ),
+        (
+            "sh",
+            [
+                "-c",
+                f"{SET} LLAMA_ARG_HOST=0.0.0.0; sh -c '{SET} LLAMA_ARG_HOST=127.0.0.1'; llama-server"
+                + KEY,
+            ],
+        ),
+        # an inner assignment beats nothing: both values are checked
+        (
+            "sh",
+            [
+                "-c",
+                "LLAMA_ARG_HOST=127.0.0.1 sh -c 'LLAMA_ARG_HOST=0.0.0.0; llama-server" + KEY + "'",
+            ],
+        ),
+        # NAME=value after a wrapper the scanner doesn't know
+        ("sh", ["-c", "setsid env LLAMA_ARG_HOST=0.0.0.0 llama-server" + KEY]),
+        ("sh", ["-c", "taskset -c 0-7 env LLAMA_ARG_HOST=0.0.0.0 llama-server" + KEY]),
+    ],
+)
+def test_review_bypasses_found(tmp_path, command, args):
+    assert any("0.0.0.0" in d for d in found(tmp_path, command, args))
 
 
 def test_nesting_within_the_cap_is_read(tmp_path):

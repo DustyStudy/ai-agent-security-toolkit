@@ -857,7 +857,8 @@ def _split_command(text: str) -> list[list[str]]:
     nested: list[list[str]] = [[]]  # the line being read at each nesting level
     openers = [""]
     # A continued line is one command line; a backtick there is not a substitution opener.
-    text = _CONTINUATION.sub(lambda m: " " if m[0][0] == "`" else "", text)
+    # A space, not nothing: in cmd and PowerShell a trailing \ is a path (cd C:\llama\).
+    text = _CONTINUATION.sub(" ", text)
     for word, separator in _SHELL_TOKEN.findall(text):
         if separator in ("(", "$(") or (separator == "`" and openers[-1] != "`"):
             nested.append([])
@@ -1174,6 +1175,15 @@ def _llama_rules(opts: _Env, published: list[str] | None) -> Iterator[str]:
         )
 
 
+def _merge(*envs: Mapping[str, list[str]]) -> _Env:
+    """The union of ``envs``: every value each name has in any of them."""
+    merged: _Env = {}
+    for env in envs:
+        for n, values in env.items():
+            merged.setdefault(n, []).extend(values)
+    return {n: list(dict.fromkeys(values)) for n, values in merged.items()}
+
+
 def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any) -> None:
     """Flag a llama-server that listens beyond loopback, takes no API key, downloads its model
     at start or logs prompts in full, and an Ollama listening beyond loopback or open to every
@@ -1184,18 +1194,26 @@ def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any)
     shared: _Env = {k: list(v) for k, v in env.items()}
     _env_values(file_env if isinstance(file_env, Mapping) else {}, shared)
     details: dict[str, None] = {}
-    # export X=1 holds for the entry's later lines, the latest value replacing earlier ones;
-    # X=1 cmd holds for cmd only. The entry's mappings stay: any unsafe value is reported.
-    carried: _Env = {}
+    # A carried assignment (export X=1) holds for the entry's later lines; X=1 cmd for cmd
+    # only. Every value that may hold is checked (a subshell's export can't hide an outer one):
+    # each carried value once, at the next server line, plus the latest, so this stays linear.
+    latest: dict[str, str] = {}
+    pending: _Env = {}
+    llama_shared = {n: v for n, v in shared.items() if n in _LLAMA_ENV_NAMES}
     for words, scope in _command_lines(keyed):
-        own, exported = _assignments(words, env)
-        carried.update(exported)
+        own, carried = _assignments(words, env)
+        for n, values in carried.items():
+            if n in _LLAMA_ENV_NAMES:
+                pending.setdefault(n, []).extend(values)
+                latest[n] = values[-1]
         found = _llama_args(words)
         if found is not None:
-            line_env = {
-                n: shared.get(n, []) + (own.get(n) or scope.get(n) or carried.get(n) or [])
-                for n in _LLAMA_ENV_NAMES
-            }
+            if found[1] is None:  # every NAME=value before llama-server, whatever wraps it
+                before = words[: len(words) - len(found[0]) - 1]
+                own = _merge(own, _env_of([w for w in before if _ASSIGNMENT.fullmatch(w)]))
+            own = {n: own.get(n, []) + scope.get(n, []) for n in _LLAMA_ENV_NAMES}
+            line_env = _merge(llama_shared, own, pending, {n: [v] for n, v in latest.items()})
+            pending = {}
             details.update(dict.fromkeys(_llama_findings(*found, line_env)))
     for host in env.get("OLLAMA_HOST", []):
         if _ollama_var(host) and not _loopback(_ollama_host(_ollama_var(host))):

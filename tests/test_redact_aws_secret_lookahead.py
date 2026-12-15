@@ -7,6 +7,10 @@ import re
 from agentsec.middleware.redact import _RULES, redact_text
 from tests.timing import cpu_budget
 
+# This 200k-char scan: ~1.1 s CPU alone, up to ~4.2 s under pytest -n auto (24 workers); 4.5 s
+# (x BUDGET_SCALE) keeps a 2x margin and the old quadratic lookahead still takes minutes.
+_LINEAR = 4.5
+
 _RULE = next(r for r in _RULES if r.kind == "aws_secret_access_key")
 # The lookahead before the fix: same matches, quadratic on a long run of key characters.
 _OLD = re.compile(
@@ -44,7 +48,7 @@ def test_detector_is_linear_on_a_long_run() -> None:
     # One run of key characters full of key prefixes, just under the scan limit: the old
     # lookahead rescanned the rest of the run after each one (minutes; under a second now).
     text = "awssk=" * 33_333
-    with cpu_budget(2.0):
+    with cpu_budget(_LINEAR):
         assert redact_text(text) == (text, [])
 
 

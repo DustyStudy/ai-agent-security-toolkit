@@ -165,9 +165,9 @@ def test_oidc_tokens_issued_before_a_revocation_are_refused():
     from tests.test_gateway_oidc import token, verifier
 
     v = verifier()
-    old = token(iat=int(time.time()) - 10)
+    old = token(iat=int(time.time()) - 80)
     assert v.verify(old)[0] == "alice"
-    v.revoked_before["alice"] = time.time() - 5
+    v.revoked_before["alice"] = time.time() - 75  # more than leeway_s (60) ago
     with pytest.raises(TokenRejected, match="revoked"):
         v.verify(old)
     assert v.verify(token(iat=int(time.time())))[0] == "alice"  # signed in again afterwards

@@ -95,11 +95,14 @@ tools:
         # `:` stops an NTFS stream name (`.git::$DATA`) from slipping past `$`.
         deny_patterns:
           - '(^|[\\/])\.git([\\/:]|$)'
+          - '(^|[\\/])\.gitmodules$'
           - '(^|[\\/])HEAD(:|$)'
-          - '[\\/]\.github[\\/](workflows|actions)[\\/]'
-          - '[\\/]\.(claude|cursor|codex|gemini|vscode|husky)[\\/]'
+          - '[\\/]\.github[\\/](workflows|actions|instructions)[\\/]'
+          - '[\\/]\.github[\\/]copilot-instructions\.md$'
+          - '[\\/]\.(claude|cursor|codex|gemini|vscode|husky|windsurf)[\\/]'
+          - '(^|[\\/])\.(cursor|windsurf|cline)rules([\\/]|$)'
           - '(^|[\\/])\.mcp\.json$'
-          - '(^|[\\/])(CLAUDE(\.local)?|AGENTS|GEMINI)\.md$'
+          - '(^|[\\/])(CLAUDE(\.local)?|AGENTS(\.override)?|GEMINI)\.md$'
       old_string: {type: string, required: true, max_length: 200000}
       new_string: {type: string, required: true, max_length: 200000}
       replace_all: {type: boolean}

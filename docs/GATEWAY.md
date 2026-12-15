@@ -456,7 +456,7 @@ It opens a plain TCP connection to the host and port of every `upstreams` and `m
 | `UNCHECKED` | The URL is loopback (the upstream runs on the gateway host) and `--gateway-host` was not given. With it, that port is probed on the gateway host. | 2 |
 | `ISOLATED` | Refused, timed out (`--timeout`, default 3 seconds) or the name did not resolve; the reason is printed. | 0 |
 
-It needs the same files as `serve --check` (the policy or bundle the config names), but no secrets: it never reads `api_key`, `auth` or `dlp.fingerprint_key`. (Up to 0.15.0 it still needed `dlp.fingerprint_key` to be readable; set that variable to any placeholder of 32 or more characters on the probe host.) An `ISOLATED` result holds only for the network the probe ran on, and only if that network works: a runner with no route anywhere also sees timeouts. Run it where clients are, and read the reasons.
+It needs the same files as `serve --check` (the policy or bundle the config names), but no secrets: it never reads `api_key`, `auth` or `dlp.fingerprint_key`. (Up to 0.15.0 it still needed `dlp.fingerprint_key` to be readable; set that variable to any placeholder of 32 or more characters on the probe host.) An `ISOLATED` result holds only for the network the probe ran on, and only if that network works: a runner with no route anywhere also sees timeouts. Run it where clients are, and read the reasons. For a reachable model upstream, add its URL as `--endpoint` to see whether it also answers without credentials ([reference](REFERENCE.md#check-that-a-model-server-refuses-unauthenticated-use)).
 
 ### Pilot rollout
 

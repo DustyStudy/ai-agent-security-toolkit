@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import sys
 import time
 from collections import Counter
@@ -534,28 +535,61 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _seconds(text: str) -> float:
+    """A finite, positive number of seconds (``nan`` and ``inf`` parse as floats)."""
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"{text!r}: must be a finite number above 0")
+    return value
+
+
 def cmd_probe_isolation(args: argparse.Namespace) -> int:
     from agentsec.gateway.config import ConfigError, load_config, unread_key
-    from agentsec.gateway.probe import probe_isolation
+    from agentsec.gateway.probe import endpoint_origin, probe_endpoints, probe_isolation
 
-    try:
-        # A client workstation has no DLP fingerprint key, and the probe never uses one.
-        config = load_config(args.config, dlp_key_resolver=unread_key)
-        rows = probe_isolation(config, args.timeout, args.gateway_host)
-    except (ConfigError, PolicyError, OSError, ValueError) as e:  # ValueError: a bad port or host
-        print(f"invalid gateway config: {e}", file=sys.stderr)
+    if not args.config and not args.endpoint:
+        print("probe-isolation needs --config, --endpoint or both", file=sys.stderr)
         return 2
-    status = Counter(str(r["status"]) for r in rows)
+    try:
+        urls = list(args.endpoint)
+        for u in urls:
+            endpoint_origin(u)  # refuse a bad URL before anything is contacted
+    except ValueError as e:
+        print(f"invalid --endpoint: {e}", file=sys.stderr)
+        return 2
+    rows: list[dict[str, str | int]] = []
+    if args.config:
+        try:
+            # A client workstation has no DLP fingerprint key, and the probe never uses one.
+            config = load_config(args.config, dlp_key_resolver=unread_key)
+            rows = probe_isolation(config, args.timeout, args.gateway_host)
+        except (ConfigError, PolicyError, OSError, ValueError) as e:  # a bad port or host
+            print(f"invalid gateway config: {e}", file=sys.stderr)
+            return 2
+    # Upstreams get the TCP connect only, never a request: pass one as --endpoint to ask it.
+    endpoints = probe_endpoints(urls, args.timeout) if urls else []
+    status = Counter([str(r["status"]) for r in rows] + [r["status"] for r in endpoints])
     if args.json:
-        print(json.dumps({"upstreams": rows}, indent=2))
+        doc: dict[str, object] = {"upstreams": rows}
+        if endpoints:
+            doc["endpoints"] = endpoints
+        print(json.dumps(doc, indent=2))
     else:
         for r in rows:
             print(f"{str(r['status']).upper()} {r['kind']} {r['name']} "
                   f"{r['host']}:{r['port']}: {r['detail']}")  # fmt: skip
-        print(f"{status['reachable']} reachable, {status['isolated']} isolated, "
-              f"{status['unchecked']} unchecked")  # fmt: skip
-    # Reachable is the finding; unchecked is not a pass either.
-    return 1 if status["reachable"] else 2 if status["unchecked"] else 0
+        for ep in endpoints:
+            print(f"{ep['status'].upper().replace('_', ' ')} endpoint {ep['url']}: {ep['detail']}")
+        if args.config:
+            print(f"{status['reachable']} reachable, {status['isolated']} isolated, "
+                  f"{status['unchecked']} unchecked")  # fmt: skip
+        if endpoints:
+            print(f"{status['open']} open, {status['auth_required']} auth required, "
+                  f"{status['unreachable']} unreachable, {status['unknown']} unknown")  # fmt: skip
+    # Reachable or open is the finding; unchecked or unknown is not a pass either.
+    if status["reachable"] or status["open"]:
+        return 1
+    return 2 if status["unchecked"] or status["unknown"] else 0
 
 
 def cmd_bundle(args: argparse.Namespace) -> int:
@@ -962,10 +996,24 @@ def build_parser() -> argparse.ArgumentParser:
     pi = sub.add_parser(
         "probe-isolation",
         help="From a client or CI runner (not the gateway host): check that the gateway's "
-        "upstreams refuse direct TCP connections. Exit 1 if any is reachable.",
+        "upstreams refuse direct TCP connections, and that model endpoints refuse "
+        "unauthenticated use. Exit 1 if any is reachable or open.",
     )
-    pi.add_argument("--config", required=True, help="gateway YAML config")
-    pi.add_argument("--timeout", type=float, default=3.0, help="seconds per connect (default 3)")
+    pi.add_argument("--config", help="gateway YAML config")
+    pi.add_argument(
+        "--endpoint",
+        action="append",
+        default=[],
+        metavar="URL",
+        help="a model server (http://127.0.0.1:11434): GET its model-list routes with no "
+        "credentials; repeatable. Exit 1 if one answers",
+    )
+    pi.add_argument(
+        "--timeout",
+        type=_seconds,
+        default=3.0,
+        help="seconds per connect, and per --endpoint in all (default 3)",
+    )
     pi.add_argument(
         "--gateway-host",
         help="the gateway's address as clients see it: upstreams with a loopback URL are "

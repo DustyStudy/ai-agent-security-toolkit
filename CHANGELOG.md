@@ -23,7 +23,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
   - scan-config and probe-isolation: `--alias --api-key --host 0.0.0.0` hid an open bind, and llama-server agent tools and `OLLAMA_ORIGINS=http://*` were not reported (Medium); underscore spellings and more download options were missed, and a Host-check 403 read as AUTH REQUIRED (Low).
   - Gateway identity: an Entra SCIM PATCH that also set unknown paths refused the deactivation, leaving the user active (Medium); the OIDC revoke cutoff allowed no clock-skew leeway (Low).
   - Injection scanner: HTML character references, enclosed letters and common "ignore the above", chat-role and addressed-to-the-AI forms were missed (Low); the example Claude Code policy allowed edits to other agents' instruction files (Low).
-
+- Gateway tokens: new `TokenStore.carry_disable(old, new)` carries an admin disable (offboarding, `/sessions/revoke`) of a name to its new name in one transaction, so a SCIM rename can no longer let an admin-disabled person back in. SCIM-source disables are not carried.
+- Dashboard: a malformed fuzz report (deeply nested JSON, or counts too large to format) no longer crashes `/dashboard`; the report is shown as unreadable or with malformed counts.
 
 ## [0.23.0] - 2026-12-15
 

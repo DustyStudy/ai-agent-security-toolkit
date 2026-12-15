@@ -530,8 +530,18 @@ _CLI_FLAG = (
     # htpasswd -b FILE USER X (-nb USER X), echo X | sudo -S, echo user:X | chpasswd.
     + r"|"
     + _EDGE_START
-    + r"(?:sqlplus(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++[^\s/@\"']{1,128}+/"
-    r"|net[ \t]++use(?:[ \t]++[A-Za-z]:)?[ \t]++\\\\[^\s]{1,256}+[ \t]++(?=[^\s/*])"
+    + r"(?:(?:sqlplus|expdp|impdp|sqlldr)(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++"
+    r"(?:userid=)?\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
+    # Oracle: rman target|auxiliary|catalog u/X@db, and SQL*Plus CONNECT u/X as a statement.
+    r"|rman\b[^\n]{0,200}?[ \t](?:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
+    r"[^\s/@\"']{1,128}+/"
+    r"|(?m:^)[ \t]*+(?:SQL>[ \t]*+)?(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"
+    r"(?=[^\s/@\"']{1,128}+(?:@|[ \t]++(?i:as)[ \t]|[ \t]*+(?:;|\r?\n|\Z)))"
+    # net use [Z:|*] \\srv\share [/user:u] X; net user u X [/add]. "*" prompts for it.
+    r"|(?i:net[ \t]++use)(?:[ \t]++(?:[A-Za-z]:|\*))?[ \t]++\\\\[^\s]{1,256}+"
+    r"(?:[ \t]++/(?i:user):[^\s]{1,256}+)?[ \t]++(?=[^\s/*])"
+    r"|(?i:net[ \t]++user)[ \t]++[^\s/]{1,256}+[ \t]++"
+    r"(?=[^\s/*][^\s]{0,255}+(?:[ \t]++/|[ \t]*+(?:\r?\n|\Z|[;&|\"'])))"
     r"|rabbitmqctl\b[^\n]{0,200}?[ \t](?:change_password|add_user)[ \t]++[^\s]{1,256}+[ \t]++"
     r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?![A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+(?:[ \t]++[^\s-][^\s]{0,255}+){2}[ \t]++"

@@ -84,3 +84,80 @@ def test_b64_certificate_with_escaped_newlines_stays() -> None:
 def test_b64_pem_escaped_runs_stay_linear(unit: str) -> None:
     with cpu_budget(2):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
+
+
+# --- R3: Oracle connect strings ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sqlplus 'sys/" + _PW + "@orcl as sysdba'",
+        'sqlplus -s "scott/' + _PW + '@//db:1521/orcl"',
+        "sqlplus -s /nolog <<EOF\nconnect scott/" + _PW + "@orcl\nEOF",
+        "SQL> CONN scott/" + _PW + "\n",
+        "expdp system/" + _PW + "@orcl directory=DP dumpfile=x.dmp",
+        "impdp userid=system/" + _PW + "@orcl full=y",
+        "rman target sys/" + _PW + "@orcl",
+        "rman target / catalog rcat/" + _PW + "@rcdb",
+        "rman auxiliary=sys/" + _PW + "@dup",
+    ],
+)
+def test_oracle_connect_strings(text: str) -> None:
+    assert _PW not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "See docs/guide@v2 for setup and src/main@head.",
+        "connect to/from the server over TLS",
+        "rman target /",
+        "sqlplus /nolog",
+    ],
+)
+def test_oracle_prose_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize("unit", ["rman target ", "connect a/", "sqlplus 'a/"])
+def test_oracle_rules_stay_linear(unit: str) -> None:
+    with cpu_budget(2):
+        redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
+
+
+# --- R4: net use / net user ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "net use Z: \\\\srv\\share /user:CORP\\bob " + _PW,
+        "NET USE Z: \\\\srv\\share " + _PW + " /USER:CORP\\bob",
+        "net use * \\\\srv\\share " + _PW,
+        "net user bob " + _PW + " /add",
+        "net user bob " + _PW,
+    ],
+)
+def test_net_use_and_net_user(text: str) -> None:
+    assert _PW not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "net use Z: \\\\srv\\share /user:CORP\\bob *",
+        "net use Z: \\\\srv\\share /delete",
+        "net user bob /delete",
+        "net user bob *",
+        "The net user command lists accounts",
+    ],
+)
+def test_net_use_prompt_and_delete_stay(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize("unit", ["net use \\\\a /user:b ", "net user a "])
+def test_net_rules_stay_linear(unit: str) -> None:
+    with cpu_budget(2):
+        redact_text((unit * (200_000 // len(unit) + 1))[:200_000])

@@ -639,7 +639,10 @@ def _plain(value: Any) -> Any:
         return dict(value)
     if isinstance(value, Collection):  # set, frozenset, deque; not an iterator, used up if read
         return list(value)
-    return str(value)  # any other object is scanned as its text: unknown types fail closed
+    try:
+        return str(value)  # any other object is scanned as its text: unknown types fail closed
+    except Exception:  # an object whose __str__/__repr__ raises is not scanned: fail closed
+        raise _TooDeep from None
 
 
 def _strings(
@@ -743,8 +746,26 @@ def _keyed(
 
 
 # A bare scheme name ({"Authorization": {"enum": ["Bearer"]}} in a tool schema) carries no
-# credential.
-_AUTH_SCHEMES = frozenset({"bearer", "basic", "digest", "token", "negotiate", "ntlm"})
+# credential, nor does an auth type name ({"auth": {"type": "oauth2"}}).
+_AUTH_SCHEMES = frozenset(
+    {"bearer", "basic", "digest", "token", "negotiate", "ntlm"}
+    | {"oauth", "oauth1", "oauth2", "apikey", "api_key", "jwt"}
+)
+# After a scheme only a plain variable is a placeholder: the full _REFERENCE also takes
+# "$(...)", "{{...}}" and "%...%", whose insides can be the credential itself.
+_SCHEME_VAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]{0,39}|\{[A-Za-z_][A-Za-z0-9_.]{0,39}\})")
+# Letters and digits alternating twice in one word ("TR0UB4DOR", "Q8ZR2"): a secret, not a
+# variable name (OAUTH2_TOKEN, S3_KEY, SHA256 alternate once).
+_RANDOM_NAME = re.compile(r"[A-Za-z][0-9]+[A-Za-z]+[0-9]")
+
+
+def _scheme_placeholder(scheme: str, rest: str) -> bool:
+    """"Bearer $TOKEN" or "Bearer ${API_TOKEN}", unless the name reads as a secret itself."""
+    return (
+        scheme.lower() in _AUTH_SCHEMES
+        and bool(_SCHEME_VAR.fullmatch(rest))
+        and not _RANDOM_NAME.search(rest)
+    )
 
 
 def _named(
@@ -779,15 +800,16 @@ def _named(
             ):
                 yield from _ssn_leaves(v[1], f"{path}[{i}][1]", extra, depth + 2)
     elif isinstance(value, str):
-        text = f"{name}: {value}"
         bare = fold(value.strip())
+        # A bare scheme or auth type name is scanned bare: "secret: oauth2" reads as a password
+        text = value if bare.lower() in _AUTH_SCHEMES else f"{name}: {value}"
         scheme, _, rest = bare.partition(" ")
         if (
             name != "ssn"
             and len(value.strip()) >= 4
             and not _REFERENCE.fullmatch(bare)
             # "Bearer $TOKEN": a scheme then a reference is a placeholder, not a credential
-            and not (scheme.lower() in _AUTH_SCHEMES and _REFERENCE.fullmatch(rest.strip()))
+            and not _scheme_placeholder(scheme, rest.strip())
             and bare.lower() not in _AUTH_SCHEMES
             and not find_sensitive(
                 text, include_pii=False, raw=True, skip=lambda f: _is_reference(text, f)

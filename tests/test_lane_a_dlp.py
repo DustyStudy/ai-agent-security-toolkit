@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections import UserDict, deque
 from types import MappingProxyType, SimpleNamespace
@@ -9,6 +10,7 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 from agentsec.middleware.dlp import DlpConfigError, DlpPolicy, _probe_chars, ssn_late
+from tests.timing import cpu_budget
 
 TOK = "ghp" + "_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
@@ -102,3 +104,70 @@ def test_redos_check_probes_escaped_ranges(pattern: str, example: str) -> None:
 
 def test_probe_chars_include_escaped_range_ends() -> None:
     assert {"一", "鿿", "!", ","} <= set(_probe_chars(r"[一-鿿][\x21-\x2c]"))
+
+
+_B64 = base64.b64encode(b"admin:" + PW.encode()).decode()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"Basic $({_B64})",
+        "Bearer $(Tr0ub4dor&3horse)",
+        "Bearer $(Tr0ub4dor&3horse",
+        "Token $(q8Zr2LmP0xVt7Kc4wq)",
+        "Bearer {{q8Zr2LmP0xVt7Kc4wqXX}}",
+        "Bearer ${{ q8Zr2LmP0xVt7Kc4 }}",
+        f"Bearer %{TOK.upper()}%",
+        "Bearer $TR0UB4DOR_3HORSE_Q8ZR2LMP0XVT7KC4",
+        f"Bearer $(base64 -d <<< {_B64})",
+    ],
+)
+@pytest.mark.parametrize("as_json", [False, True])
+def test_scheme_then_wrapped_secret_is_not_a_placeholder(value: str, as_json: bool) -> None:
+    header = {"Authorization": value}
+    args = {"body": json.dumps(header)} if as_json else {"headers": header}
+    assert DlpPolicy().scan_args(args, "http_post").action == "block"
+
+
+@pytest.mark.parametrize("value", ["Bearer $TOKEN", "Bearer ${API_TOKEN}", "Bearer $OAUTH2_TOKEN"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_scheme_then_variable_is_a_placeholder(value: str, as_json: bool) -> None:
+    header = {"Authorization": value}
+    args = {"body": json.dumps(header)} if as_json else {"headers": header}
+    assert DlpPolicy().scan_args(args, "http_post").action is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"password_policy": {"min_length": 12}},
+        {"token_type": "Bearer"},
+        {"auth": {"type": "oauth2"}},
+    ],
+)
+def test_benign_auth_settings_pass(value: dict) -> None:
+    assert DlpPolicy().scan_args(value, "x").action is None
+    assert DlpPolicy().scan_args({"body": json.dumps(value)}, "x").action is None
+
+
+class _Unprintable:
+    def __str__(self) -> str:
+        raise RuntimeError("no text")
+
+    __repr__ = __str__
+
+
+def test_json_string_near_scan_cap_stays_linear() -> None:
+    item = {"Authorization": "Bearer $(" + "q8Zr2" * 20, "password_policy": {"min_length": 12}}
+    body = json.dumps([item] * 1150)
+    assert 190_000 < len(body) < 200_000
+    with cpu_budget(2.0, "200k JSON argument"):
+        r = DlpPolicy().scan_args({"body": body}, "http_post")
+    assert r.action == "block"
+
+
+def test_object_whose_str_raises_fails_closed() -> None:
+    r = DlpPolicy().scan_args({"content": _Unprintable()}, "write_file")
+    assert r.action == "block"
+    assert [m.kind for m in r.matches] == ["scan_limit"]

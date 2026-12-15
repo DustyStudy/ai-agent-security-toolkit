@@ -216,3 +216,18 @@ def test_model_server_rules_linear(script):
     start = time.perf_counter()
     _check_model_servers(scan, "x", sh(script), None)
     assert time.perf_counter() - start < 1
+
+
+def test_deeply_nested_launchers_fail_closed_fast(tmp_path):
+    # Each nesting level re-split its script: 28k "cmd /c" took minutes before the depth cap.
+    nested = "cmd /c " * 5000 + "llama-server"
+    write(tmp_path, ".mcp.json", {"mcpServers": {"x": {"command": nested}}})
+    start = time.perf_counter()
+    kinds = [f.kind for f in scan_config(tmp_path).findings]
+    assert "unparsed" in kinds
+    assert time.perf_counter() - start < 10
+
+
+def test_nesting_within_the_cap_is_read(tmp_path):
+    script = "sh -c 'sh -c \"llama-server --host 0.0.0.0" + KEY + "\"'"
+    assert found(tmp_path, "sh", ["-c", script])

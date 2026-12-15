@@ -949,16 +949,20 @@ def _shell_script(words: list[str]) -> str | None:
     return None
 
 
-def _expand_shells(lines: list[list[str]], scope: _Env | None = None) -> Iterator[_Line]:
+def _expand_shells(
+    lines: list[list[str]], scope: _Env | None = None, depth: int = 0
+) -> Iterator[_Line]:
     """Each line with the NAME=value prefixes of the shell launchers it runs under
     (``X=1 sh -c '...'`` sets X for the script's lines)."""
+    if depth > 16:  # each level re-splits its script: deep nesting is quadratic, fail closed
+        raise RecursionError("shell launchers nested too deep")
     scope = scope or {}
     for words in lines:
         yield words, scope
         script = _shell_script(words)
         if script:
             inner = {**scope, **prefix} if (prefix := _env_of(_command(words)[0])) else scope
-            yield from _expand_shells(_split_command(script), inner)
+            yield from _expand_shells(_split_command(script), inner, depth + 1)
 
 
 def _env_of(assigns: list[str]) -> _Env:

@@ -31,19 +31,26 @@ _BLOB = re.compile(r"sha256-([0-9a-f]{64})")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
-def _is_model(path: Path) -> bool:
+def _is_model(path: Path, root: Path) -> bool:
     name = path.name
-    return name.lower().endswith(MODEL_SUFFIXES) or bool(_BLOB.fullmatch(name)) or _manifest(path)
+    return (
+        name.lower().endswith(MODEL_SUFFIXES)
+        or bool(_BLOB.fullmatch(name))
+        or _manifest(path, root)
+    )
 
 
-def _manifest(path: Path) -> bool:
-    """An Ollama manifest: any file under a ``manifests`` folder that has a ``blobs`` sibling.
-    It names the blobs a tag loads, so pointing it at another pinned blob swaps the model."""
-    for parent in path.parents:
+def _manifest(path: Path, root: Path) -> bool:
+    """An Ollama manifest: any file under a ``manifests`` folder that has a ``blobs`` sibling,
+    both inside ``root``. It names the blobs a tag loads, so pointing it at another pinned
+    blob swaps the model. Every such ancestor is tried: a model may itself be named
+    "manifests" (``manifests/registry.ollama.ai/manifests/x/latest``)."""
+    for parent in path.relative_to(root).parents:
         if parent.name == "manifests":
-            blobs = parent.parent / "blobs"
+            blobs = root / parent.parent / "blobs"
             # lstat first: a "blobs" link to \\host\share is not stat-ed.
-            return not _linked(blobs) and blobs.is_dir()
+            if not _linked(blobs) and blobs.is_dir():
+                return True
     return False
 
 
@@ -86,7 +93,7 @@ def find_models(paths: list[str | Path]) -> tuple[dict[str, Path], list[ConfigFi
                             findings.append(ConfigFinding(rel, "link", detail))
                 for name in sorted(names):
                     path = Path(directory, name)
-                    if not _is_model(path):
+                    if not _is_model(path, root):
                         continue
                     rel = path.relative_to(root).as_posix()
                     # Not stat-ed or opened: a link to \\host\share sends the user's credentials.

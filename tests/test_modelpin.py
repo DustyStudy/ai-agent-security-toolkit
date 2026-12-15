@@ -206,3 +206,21 @@ def test_a_failed_pin_write_keeps_the_old_file(tmp_path, monkeypatch, save):
         save(pins, {})
     assert pins.read_text() == "old pins"
     assert [p.name for p in tmp_path.iterdir()] == ["pins.json"]
+
+
+def test_a_manifest_of_a_model_named_manifests_is_pinned(tmp_path, capsys):
+    models = tmp_path / "models"
+    (models / "blobs").mkdir(parents=True)
+    tag = models / "manifests" / "registry.ollama.ai" / "manifests" / "x" / "latest"
+    tag.parent.mkdir(parents=True)
+    tag.write_text('{"layers": []}')
+    pins = tmp_path / "pins.json"
+    assert main(["model", "pin", str(models), "--pins", str(pins)]) == 0
+    item = "manifests/registry.ollama.ai/manifests/x/latest"
+    assert item in load_model_pins(pins)
+    tag.write_text('{"layers": [{}]}')
+    capsys.readouterr()
+    assert main(["model", "verify", str(models), "--pins", str(pins), "--json"]) == 1
+    assert _kinds(capsys) == {(item, "changed")}
+    # Only a blobs folder inside the path given counts: nothing above it is looked at.
+    assert main(["model", "pin", str(models / "manifests"), "--pins", str(pins)]) == 2

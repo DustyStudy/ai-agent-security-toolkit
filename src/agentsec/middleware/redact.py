@@ -539,8 +539,8 @@ _CLI_FLAG = (
     # when NEW is secret-shaped or a mysqladmin command follows it. A line may lead with a
     # quote or list marker, Dockerfile RUN or a shell prompt (root@db:~#, PS C:\>); NEW may be
     # followed by a redirection, an option, a comment or a line continuation.
-    + r"|(?:(?m:^)[ \t]*(?:>[ \t]*){0,8}(?:(?:[-*+]|\d{1,9}[.)]|RUN"
-    r"|(?:PS[ \t]+)?[^\s#$>]{0,128}+[#$>])[ \t]+)?|[;&|(`\"'$])[ \t]*"
+    + r"|(?:(?m:^)[ \t]*+(?:>[ \t]*+){0,8}(?:(?:[-*+]|\d{1,9}[.)]|RUN"
+    r"|(?:PS[ \t]++)?[^\s#$>]{0,128}+[#$>])[ \t]++)?|[;&|(`\"'$])[ \t]*+"
     + _MYSQLADMIN_CMD
     + r"(?="
     + _MYSQLADMIN_NEW

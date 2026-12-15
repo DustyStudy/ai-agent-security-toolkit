@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from agentsec import __version__
 from agentsec.configscan import (
+    ACCEPTABLE,
     ConfigFinding,
     acceptance,
     check_pins,
@@ -317,12 +318,18 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    flagged = {f.item for f in scan.findings if f.kind == "injection"}
+    flagged = {f.item for f in scan.findings if f.kind in ACCEPTABLE}
     for item_id in args.accept or []:
         if item_id not in flagged or item_id not in scan.items:
-            print(f"error: --accept {show(item_id)}: no injection finding on it", file=sys.stderr)
+            print(
+                f"error: --accept {show(item_id)}: no injection or modelserver finding on it",
+                file=sys.stderr,
+            )
             return 2
-        accepted[item_id] = acceptance(scan.items[item_id].fingerprint, args.reason)
+        # The record names the kinds reviewed now, so a later finding of another kind blocks.
+        kinds = {f.kind for f in scan.findings if f.item == item_id and f.kind in ACCEPTABLE}
+        fingerprint = scan.items[item_id].fingerprint
+        accepted[item_id] = acceptance(fingerprint, args.reason, tuple(sorted(kinds)))
     blocking, waived = split_accepted(scan, accepted)
     findings = blocking + pin_findings
 

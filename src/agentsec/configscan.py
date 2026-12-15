@@ -17,13 +17,14 @@ from __future__ import annotations
 import fnmatch
 import functools
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import stat
 import tempfile
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
@@ -321,6 +322,9 @@ _GEMINI_IMPORT = re.compile(r"(?<![^ \t\n\r])@([^ \t\n\r]+)")
 # A file with more distinct `@` references than this is reported, not followed: each one is a
 # filesystem lookup.
 MAX_IMPORTS = 1000
+# Finding kinds a reviewer can accept: a heuristic match, or a model server set up that way on
+# purpose (a LAN server behind an API key). The other kinds mean a secret or an unread entry.
+ACCEPTABLE = frozenset({"injection", "modelserver"})
 # Files one scan lists to expand the globs and folders config files name (see _tree).
 MAX_WALK = 100_000
 # Links one check reads through, chained or nested, before it gives up (as POSIX's 40).
@@ -340,8 +344,8 @@ class ConfigItem:
 @dataclass(frozen=True)
 class ConfigFinding:
     item: str
-    # injection | secret | oversized | unparsed | ambiguous | unguarded | failopen | new |
-    # changed | removed
+    # injection | secret | oversized | unparsed | ambiguous | unguarded | failopen | modelserver |
+    # new | changed | removed
     kind: str
     detail: str
 
@@ -604,6 +608,257 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
         scan.findings.append(ConfigFinding(item, "failopen", detail))
 
 
+# llama.cpp's llama-server (default host 127.0.0.1, no API key) and Ollama, as a config entry
+# starts or configures them. An option's environment form (README: "env: ...") counts as it.
+_LLAMA_SERVER = re.compile(r"llama-server(?:\.exe)?", re.IGNORECASE)
+# The llama.cpp server images; the server-cuda, server-vulkan ... tags hold the same program.
+_LLAMA_IMAGE = re.compile(r"ghcr\.io/ggml-org/llama\.cpp:server[\w.-]*(?:@sha256:[0-9a-f]+)?")
+_LLAMA_HOST = ("--host", "LLAMA_ARG_HOST")
+_LLAMA_KEY_FLAGS = ("--api-key", "--api-key-file")
+_LLAMA_KEY_ENV = ("LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE")
+_LLAMA_DOWNLOAD = (
+    *("-hf", "-hfr", "--hf-repo", "-hff", "--hf-file", "-mu", "--model-url", "-dr"),
+    *("--docker-repo", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE", "LLAMA_ARG_MODEL_URL"),
+    "LLAMA_ARG_DOCKER_REPO",
+)
+_LLAMA_VALUED = frozenset({"--host", *_LLAMA_KEY_FLAGS, *_LLAMA_DOWNLOAD})
+_LLAMA_VERBOSE = ("-v", "--verbose", "--log-verbose")
+_ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
+# A shell word (quoted runs kept whole, an unclosed quote runs to the end) or a separator
+# outside quotes: ;, &, | and line breaks end a command line.
+_SHELL_TOKEN = re.compile(r"""((?:"[^"]*"?|'[^']*'?|[^\s"';&|])+)|([;&|\n\r])""")
+# Config keys that hold a program to run: "command" (MCP servers, hooks, VS Code tasks, with
+# "args"), and Copilot hooks' "bash" and "powershell". Other strings are text, not commands.
+_COMMAND_KEYS = ("command", "bash", "powershell")
+_POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
+_REST_SHELLS = {"cmd": ("/c", "/k"), "pwsh": ("-command", "-c"), "powershell": ("-command", "-c")}
+_Env = dict[str, list[str]]
+
+
+def _loopback(host: str, *, socket: bool = False) -> bool:
+    """127.0.0.0/8, ::1 or localhost; with ``socket``, also a Unix socket path, as llama-server
+    reads a --host ending in .sock (Ollama does not)."""
+    host = host.strip().strip("[]")
+    if host.casefold() == "localhost" or (socket and host.endswith(".sock")):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _ollama_host(value: str) -> str:
+    """The host part of OLLAMA_HOST (``0.0.0.0``, ``http://[::]:11434``, ``:11434``)."""
+    rest = value.strip()
+    rest = rest.partition("://")[2] if "://" in rest else rest
+    rest = rest.split("/", 1)[0]
+    if rest.startswith("["):
+        return rest[1:].partition("]")[0]
+    return rest.partition(":")[0] if rest.count(":") == 1 else rest
+
+
+def _published_host(spec: str) -> str:
+    """The host address of a docker ``-p`` spec, ``""`` (every address) when it has none."""
+    spec = spec.partition("/")[0]
+    if spec.startswith("["):
+        return spec[1:].partition("]")[0]
+    parts = spec.split(":")
+    return parts[0] if len(parts) == 3 else ""
+
+
+def _split_command(text: str) -> list[list[str]]:
+    """A command string as command lines of unquoted words, split at separators outside
+    quotes, so ``echo 'a; llama-server'`` is one line of two words."""
+    lines: list[list[str]] = [[]]
+    for word, separator in _SHELL_TOKEN.findall(text):
+        if separator:
+            if lines[-1]:
+                lines.append([])
+        else:
+            lines[-1].append(_unquote(word))
+    return [line for line in lines if line]
+
+
+def _program(word: str) -> str:
+    name = re.split(r"[/\\]", word)[-1].casefold()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _shell_script(words: list[str]) -> str | None:
+    """The command string a shell launcher runs: ``sh -c "..."``, ``cmd /c ...``,
+    ``pwsh -Command ...``."""
+    program, rest = _program(words[0]), words[1:]
+    if program in _POSIX_SHELLS:
+        for i, word in enumerate(rest):
+            if re.fullmatch(r"-[a-z]*c[a-z]*", word):  # -c, -lc, -ec
+                return rest[i + 1] if i + 1 < len(rest) else None
+            if not word.startswith("-"):
+                return None
+    elif program in _REST_SHELLS:
+        for i, word in enumerate(rest):
+            if word.casefold() in _REST_SHELLS[program]:
+                return " ".join(rest[i + 1 :])
+    return None
+
+
+def _expand_shells(lines: list[list[str]]) -> Iterator[list[str]]:
+    for words in lines:
+        yield words
+        script = _shell_script(words)
+        if script:
+            yield from _expand_shells(_split_command(script))
+
+
+def _command_lines(value: Any) -> Iterator[list[str]]:
+    """Each command line a config entry runs, as words: the executable fields only."""
+    if isinstance(value, Mapping):
+        args = value.get("args")
+        extra = [str(a) for a in args] if isinstance(args, list) else []
+        for key in _COMMAND_KEYS:
+            command = value.get(key)
+            lines: list[list[str]] = []
+            if isinstance(command, str):
+                lines = _split_command(command)
+            elif isinstance(command, list) and all(isinstance(c, str) for c in command):
+                lines = [list(command)]  # opencode: the whole argv in "command"
+            elif isinstance(command, Mapping) and isinstance(command.get("path"), str):
+                lines = [[command["path"]]]  # Zed: "command": {"path", "args"}
+                inner = command.get("args")
+                extra = [str(a) for a in inner] if isinstance(inner, list) else extra
+            if lines and key == "command":
+                lines[-1] += extra
+            yield from _expand_shells(lines)
+        for member in value.values():
+            if isinstance(member, (Mapping, list)):
+                yield from _command_lines(member)
+    elif isinstance(value, list):
+        for member in value:
+            yield from _command_lines(member)
+
+
+def _env_values(value: Any, env: _Env) -> None:
+    """Every string-valued key in the entry (an MCP ``env`` block, settings ``env``), each
+    value kept: a dangerous value anywhere is reported."""
+    if isinstance(value, Mapping):
+        for key, member in value.items():
+            if isinstance(member, str):
+                env.setdefault(str(key).upper(), []).append(member)
+            _env_values(member, env)
+    elif isinstance(value, list):
+        for member in value:
+            _env_values(member, env)
+
+
+def _assignments(words: list[str], env: _Env) -> None:
+    """``VAR=x`` words (``OLLAMA_HOST=0.0.0.0 ollama serve``) and docker's ``-e VAR=x``."""
+    for word in words:
+        if m := _ASSIGNMENT.fullmatch(word):
+            env.setdefault(m[1].upper(), []).append(m[2])
+
+
+def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None] | None:
+    """(llama-server's arguments, docker -p specs) when the line runs llama-server: directly
+    (specs None) or as a llama.cpp server image in ``docker run`` / ``podman run``."""
+    for i, word in enumerate(words):
+        if _LLAMA_SERVER.fullmatch(re.split(r"[/\\]", word)[-1]):
+            return words[i + 1 :], None
+    if _program(words[0]) in ("docker", "podman") and "run" in words:
+        for i, word in enumerate(words):
+            if _LLAMA_IMAGE.fullmatch(word):
+                published: list[str] = []
+                before = iter(words[:i])
+                for w in before:
+                    if w in ("-p", "--publish"):
+                        published.append(next(before, ""))
+                    elif w.startswith(("-p=", "--publish=")):
+                        published.append(w.partition("=")[2])
+                    elif w in ("-P", "--publish-all"):
+                        published.append("")
+                return words[i + 1 :], published
+    return None
+
+
+def _llama_findings(args: list[str], published: list[str] | None, env: _Env) -> Iterator[str]:
+    opts: _Env = {k: list(v) for k, v in env.items() if k.startswith("LLAMA_")}
+    rest = iter(args)
+    for word in rest:
+        name, eq, value = word.partition("=")
+        if name.startswith("-"):
+            value = value if eq or name not in _LLAMA_VALUED else next(rest, "")
+            opts.setdefault(name, []).append(value)
+    if published is None:
+        # --host takes a comma-separated list; any address beyond loopback exposes the server.
+        for flag in _LLAMA_HOST:
+            hosts = [h for v in opts.get(flag, []) for h in v.split(",")]
+            bad = [h for h in hosts if not _loopback(h, socket=True)]
+            if bad:
+                yield (
+                    f"llama-server {flag} {show(','.join(bad), 60)} listens beyond this "
+                    "machine: anyone who reaches the port can use the model. Bind 127.0.0.1"
+                )
+    else:
+        # In a container the server must listen on the container's address; what decides
+        # who reaches it is the published port.
+        bad = [p for p in published if not _loopback(_published_host(p))]
+        if bad:
+            yield (
+                f"llama-server container publishes {show(','.join(bad) or '-P', 60)} beyond "
+                "this machine: anyone who reaches the port can use the model. Publish on "
+                "127.0.0.1 (-p 127.0.0.1:8080:8080)"
+            )
+    # A flag overrides its environment form; an empty key (--api-key=) is no key.
+    keys = [v for f in _LLAMA_KEY_FLAGS for v in opts.get(f, [])]
+    keys = keys or [v for e in _LLAMA_KEY_ENV for v in opts.get(e, [])]
+    if not keys or not all(k.strip() for k in keys):
+        yield (
+            "llama-server runs without a non-empty --api-key or --api-key-file: any process or "
+            "web page that reaches its port can use the model"
+        )
+    for flag in (f for f in _LLAMA_DOWNLOAD if f in opts):
+        yield (
+            f"llama-server {flag} downloads a model at start: an unreviewed file it parses "
+            "before anything checks it. Download it once, pin it with agentsec model pin, run "
+            "agentsec model verify before each start and pass the file with -m"
+        )
+    for flag in (f for f in _LLAMA_VERBOSE if f in opts):
+        yield (
+            f"llama-server {flag} logs requests and responses in full: prompts, tool output "
+            "and any secrets in them end up in the log"
+        )
+
+
+def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any) -> None:
+    """Flag a llama-server that listens beyond loopback, takes no API key, downloads its model
+    at start or logs prompts in full, and an Ollama listening beyond loopback or open to every
+    web origin. Read from the entry's command lines and environment, never run."""
+    env: _Env = {}
+    _env_values(keyed, env)
+    # Claude Code's settings "env" also reaches the commands its hooks start.
+    shared: _Env = {k: list(v) for k, v in env.items()}
+    _env_values(file_env if isinstance(file_env, Mapping) else {}, shared)
+    details: dict[str, None] = {}
+    for words in _command_lines(keyed):
+        _assignments(words, env)
+        found = _llama_args(words)
+        if found is not None:
+            line_env = {k: list(v) for k, v in shared.items()}
+            _assignments(words, line_env)
+            details.update(dict.fromkeys(_llama_findings(*found, line_env)))
+    for host in env.get("OLLAMA_HOST", []):
+        if host.strip() and not _loopback(_ollama_host(host)):
+            details[
+                f"OLLAMA_HOST {show(host, 60)} makes Ollama listen beyond this machine: it has "
+                "no authentication, so anyone who reaches the port can use, pull and delete "
+                "models. Use 127.0.0.1"
+            ] = None
+    if any("*" in (o.strip() for o in v.split(",")) for v in env.get("OLLAMA_ORIGINS", [])):
+        details[
+            "OLLAMA_ORIGINS allows every origin (*): any web page the user opens can call the "
+            "local Ollama API"
+        ] = None
+    scan.findings += [ConfigFinding(item, "modelserver", d) for d in details]
+
+
 def _scan_text(
     scan: ConfigScan,
     item: str,
@@ -695,6 +950,11 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
         else:
             data = json.loads(strict, object_pairs_hook=_no_duplicates)
         _check_agentsec_hook(scan, rel, data)
+        # Read before secrets are withheld: an empty API key must not read as a digest. The
+        # details print host values only, never a key.
+        file_env = data.get("env") if isinstance(data, Mapping) else None
+        for item_id, _, raw in _entries(rel, data):
+            _check_model_servers(scan, item_id, raw, file_env)
         pinned = data if dotenv else _withhold_secrets(data, scan._digests)
         for item_id, item_kind, keyed in _entries(rel, pinned):
             # repr, not str, for TOML dates: the date 1979-05-27 and the string "1979-05-27"
@@ -1490,16 +1750,27 @@ def check_pins(scan: ConfigScan, pins: Mapping[str, str]) -> list[ConfigFinding]
     return findings
 
 
-def acceptance(fingerprint: str, reason: str) -> dict[str, str]:
-    """The record of one accepted ``injection`` finding. ``reason`` is what the reviewer saw
-    that makes it a false positive: an acceptance nobody can explain later is not reviewable."""
+def acceptance(
+    fingerprint: str, reason: str, kinds: tuple[str, ...] = ("injection",)
+) -> dict[str, str]:
+    """The record of accepted findings of ``kinds`` on one entry. ``reason`` is what the
+    reviewer saw that makes them acceptable: an acceptance nobody can explain later is not
+    reviewable."""
     if not reason.strip():
         raise ValueError("an acceptance needs a reason")
+    if not kinds or not set(kinds) <= ACCEPTABLE:
+        raise ValueError(f"only {', '.join(sorted(ACCEPTABLE))} findings can be accepted")
     return {
         "fingerprint": fingerprint,
         "reason": reason.strip(),
         "accepted_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "kinds": ",".join(sorted(set(kinds))),
     }
+
+
+def _accepted_kinds(record: Mapping[str, str]) -> set[str]:
+    # A record from before "kinds" existed accepted an injection finding, nothing else.
+    return set(record.get("kinds", "injection").split(","))
 
 
 def _check_accepted(accepted: Any) -> None:
@@ -1507,13 +1778,14 @@ def _check_accepted(accepted: Any) -> None:
     if not isinstance(accepted, dict) or not all(
         isinstance(k, str)
         and isinstance(v, dict)
-        and v.keys() == fields
+        and v.keys() in (fields, fields | {"kinds"})
         and all(isinstance(x, str) and x.strip() for x in v.values())
+        and _accepted_kinds(v) <= ACCEPTABLE
         for k, v in accepted.items()
     ):
         raise ValueError(
-            'config pin file "accepted" must map item ids to a fingerprint, a reason and '
-            "accepted_at, all non-empty strings"
+            'config pin file "accepted" must map item ids to a fingerprint, a reason, '
+            "accepted_at and optionally kinds (injection, modelserver), all non-empty strings"
         )
 
 
@@ -1522,10 +1794,11 @@ def split_accepted(
 ) -> tuple[list[ConfigFinding], list[ConfigFinding]]:
     """The scan's findings as (blocking, accepted).
 
-    ``accepted`` maps an item id to the :func:`acceptance` a human gave its ``injection``
-    finding as a false positive. It waives that kind only, and only while the entry still has
-    that fingerprint: a plaintext secret should be removed, and the other kinds mean the entry
-    was not fully read. Take ``accepted`` from the reviewed pin file, never from the scanned tree.
+    ``accepted`` maps an item id to the :func:`acceptance` a human gave its ``injection`` or
+    ``modelserver`` findings. It waives the kinds the record names only, and only while the
+    entry still has that fingerprint: a plaintext secret should be removed, and the other kinds
+    mean the entry was not fully read. Take ``accepted`` from the reviewed pin file, never from
+    the scanned tree.
     """
     blocking: list[ConfigFinding] = []
     waived: list[ConfigFinding] = []
@@ -1533,10 +1806,11 @@ def split_accepted(
         item = scan.items.get(f.item)
         record = accepted.get(f.item)
         ok = (
-            f.kind == "injection"
+            f.kind in ACCEPTABLE
             and item is not None
             and record is not None
             and record.get("fingerprint") == item.fingerprint
+            and f.kind in _accepted_kinds(record)
         )
         (waived if ok else blocking).append(f)
     return blocking, waived

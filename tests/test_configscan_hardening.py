@@ -279,7 +279,8 @@ def test_the_reason_and_time_are_stored_and_printed(flagged, capsys):
     args = ["--update-pins", "--accept", "CLAUDE.md", "--reason", "  quoted in a threat note "]
     assert main(scan_args(repo, pins, *args)) == 0
     record = load_accepted(pins)["CLAUDE.md"]
-    assert set(record) == {"fingerprint", "reason", "accepted_at"}
+    assert set(record) == {"fingerprint", "reason", "accepted_at", "kinds"}
+    assert record["kinds"] == "injection"
     assert record["reason"] == "quoted in a threat note"
     assert datetime.fromisoformat(record["accepted_at"]).utcoffset().total_seconds() == 0
     assert json.loads(pins.read_text())["version"] == 2

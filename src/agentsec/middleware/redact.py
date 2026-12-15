@@ -187,6 +187,14 @@ def _b64_head(text: str) -> bytes:
         return b""
 
 
+def _in_jwk(m: re.Match[str]) -> bool:
+    """The member's JSON object (up to its braces, at most 8 KiB each way) has a "kty"."""
+    s = m.string
+    lo = s.rfind("{", max(0, m.start() - 8192), m.start())
+    hi = s.find("}", m.end(), m.end() + 8192)
+    return lo >= 0 and '"kty"' in s[lo : hi if hi >= 0 else m.end() + 8192]
+
+
 def _rest_to(unit: Callable[[str], str], group: int) -> Callable[[re.Match[str]], re.Pattern[str]]:
     """``rest`` for a value that ends at the quote in ``group``: ``unit(quote)`` reads one of
     its characters (re caches the compiled pattern)."""
@@ -480,9 +488,39 @@ _CLI_FLAG = (
     + _ARGV_SEP
     + r")|"
     + _EDGE_START
-    + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:[ \t]+|"
+    + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:[ \t]++|"
     + _ARGV_SEP
     + r")"
+    # Each tool's own password option: mongosh -p, ldapsearch -w, ipmitool -P, psexec -p,
+    # openssl enc -k, zip/unzip -P, xfreerdp /p:, 7z -pX.
+    + r"|"
+    + _EDGE_START
+    + r"(?:(?:mongosh|mongo|psexec(?:64)?)(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p"
+    r"|ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-w"
+    r"|(?:ipmitool|(?:un)?zip)\b[^\n]{0,200}?[\s\"']-P"
+    r"|openssl\b[^\n]{0,200}?[\s\"']-k)(?:[ \t]++|"
+    + _ARGV_SEP
+    + r")|"
+    + _EDGE_START
+    + r"(?:(?:xfreerdp|wlfreerdp|sdl-freerdp)\b[^\n]{0,200}?[\s\"']/p:"
+    r"|7z[ar]?(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p(?=[^\s\"']))"
+    # Positional: sqlplus user/X@db, net use \\srv\share X, rabbitmqctl add_user u X,
+    # htpasswd -b FILE USER X (-nb USER X), echo X | sudo -S, echo user:X | chpasswd.
+    + r"|"
+    + _EDGE_START
+    + r"(?:sqlplus(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++[^\s/@\"']{1,128}+/"
+    r"|net[ \t]++use(?:[ \t]++[A-Za-z]:)?[ \t]++\\\\[^\s]{1,256}+[ \t]++(?=[^\s/*])"
+    r"|rabbitmqctl\b[^\n]{0,200}?[ \t](?:change_password|add_user)[ \t]++[^\s]{1,256}+[ \t]++"
+    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+)*?[ \t]++-(?![A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
+    r"(?:[ \t]++-[A-Za-z]{1,8}+)*+(?:[ \t]++[^\s-][^\s]{0,255}+){2}[ \t]++"
+    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+)*?[ \t]++-(?=[A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
+    r"(?:[ \t]++-[A-Za-z]{1,8}+)*+[ \t]++[^\s-][^\s]{0,255}+[ \t]++"
+    r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?(?=(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s\"'|]{1,256}+)"
+    r"[ \t]*+\|[ \t]*+sudo[ \t][^\n|]{0,64}?-[A-Za-z]{0,4}S)"
+    r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?\\{0,7}[\"']?[^\s:\"'|]{1,64}+:"
+    r"(?=[^\s\"'|]{1,256}+\\{0,7}[\"']?[ \t]*+\|[ \t]*+(?:sudo[ \t]++)?chpasswd))"
+    # Code: smtp.login("u", "x"), requests auth=("u", "x"): both string literals.
+    + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*)\([ \t]*(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}')[ \t]*,[ \t]*(?=[\"'])"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"
@@ -1872,6 +1910,33 @@ _RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(r"hf_[A-Za-z0-9]{30,}" + _EDGE_END),
     ),
+    # A PyPI upload token is a macaroon whose base64 starts with its location, pypi.org.
+    _Rule("pypi_token", "secret", re.compile(r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{16,}+")),
+    _Rule(
+        "tailscale_key",
+        "secret",
+        re.compile(_EDGE_START + r"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+"),
+    ),
+    # A JWK's private members (RSA d p q dp dq qi, EC/OKP d, oct k), only in an object with "kty".
+    _Rule(
+        "private_key_block",
+        "secret",
+        re.compile(r"\"(?:d|p|q|dp|dq|qi|k)\"[ \t]*:[ \t]*\"([A-Za-z0-9_-]{16,}+)\""),
+        check=_in_jwk,
+        group=1,
+    ),
+    # crypt(3) hashes: md5 ($1$, htpasswd $apr1$), bcrypt, sha256/512, yescrypt (/etc/shadow).
+    _Rule(
+        "password_hash",
+        "secret",
+        re.compile(
+            r"\$(?:(?:1|apr1)\$[./0-9A-Za-z]{1,8}\$[./0-9A-Za-z]{22}"
+            r"|2[aby]\$\d\d\$[./0-9A-Za-z]{53}"
+            r"|[56]\$(?:rounds=\d{1,9}\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{43,86}"
+            r"|y\$[./0-9A-Za-z]{1,32}\$[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43})"
+            r"(?![./0-9A-Za-z])"
+        ),
+    ),
     _Rule(
         "github_fine_grained_pat",
         "secret",
@@ -1969,7 +2034,7 @@ _RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"(?:set-)?cookie"
             + _ESC_QUOTE
-            + r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?"
+            + r"[ \t]*:[ \t]*(?:b?\\{0,7}[\"'])?"
             + _REDACTED
             + r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
         ),

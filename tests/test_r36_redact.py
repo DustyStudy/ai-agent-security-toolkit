@@ -129,3 +129,128 @@ def test_kubeconfig_certificate_data_is_public() -> None:
 def test_key_rules_stay_linear(unit: str) -> None:
     with cpu_budget(2):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
+
+
+# --- token formats (H2) ---------------------------------------------------------------------
+
+_R = "Xk3Lm9Qp2Rt7Vw4Yz8Ab5Cd1Ef6Gh0Ij"
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ("pypi-" + "AgEIcHlwaS5vcmc" + _R + _R, _R),
+        ("tskey-" + "auth-" + "kAbc12CNTRL-" + _R, _R),
+        ('{"kty":"RSA","e":"AQAB","n":"abc","d":"' + _R + _R + '"}', _R),
+        ('{"d":"' + _R + '","crv":"Ed25519","kty":"OKP"}', _R),
+        ("admin:$apr1$" + "abcdefgh$" + _R[:22], _R[:22]),
+        ("root:$6$" + "saltsalt$" + (_R * 3)[:86] + ":19000:0:99999:7:::", _R[:30]),
+        ("$2b$12$" + (_R * 2)[:53], _R[:30]),
+        ("u:$y$j9T$" + "abcdefgh$" + (_R * 2)[:43], _R[:30]),
+    ],
+)
+def test_token_formats(text: str, secret: str) -> None:
+    assert secret not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Upload with a pypi- token from your account settings.",
+        "tskey-auth- keys expire after 90 days",
+        '{"d": "' + _R + '", "name": "not a jwk"}',
+        "shadow hashes look like $6$salt$hash",
+    ],
+)
+def test_token_format_lookalikes_untouched(text: str) -> None:
+    assert redact_text(text)[1] == []
+
+
+# --- CLI and code password forms (A6, d-f4) -------------------------------------------------
+
+_PW = "Tr0ub4dor9"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "mongosh -u admin -p " + _PW + " mongodb://db/admin",
+        "mongo -u admin -p " + _PW,
+        "ldapsearch -x -D cn=admin,dc=corp -w " + _PW + " -H ldap://dc",
+        "ipmitool -I lanplus -H bmc -U admin -P " + _PW + " power status",
+        "psexec \\\\host -u admin -p " + _PW + " cmd",
+        "openssl enc -aes-256-cbc -k " + _PW + " -in f",
+        "sqlplus scott/" + _PW + "@orcl",
+        "xfreerdp /v:host /u:admin /p:" + _PW,
+        "zip -P " + _PW + " out.zip f",
+        "unzip -P " + _PW + " out.zip",
+        "7z a -p" + _PW + " out.7z f",
+        "net use Z: \\\\srv\\share " + _PW + " /user:admin",
+        "rabbitmqctl change_password admin " + _PW,
+        "rabbitmqctl add_user admin " + _PW,
+        "htpasswd -b /etc/nginx/.htpasswd bob " + _PW,
+        "htpasswd -bc users bob " + _PW,
+        "htpasswd -nb bob " + _PW,
+        "echo " + _PW + " | sudo -S true",
+        "echo bob:" + _PW + " | chpasswd",
+        "smtp.login('a@corp.com', '" + _PW + "')",
+        'requests.get(url, auth=("admin", "' + _PW + '"))',
+        '["mongosh", "-u", "admin", "-p", "' + _PW + '"]',
+        '["zip", "-P", "' + _PW + '", "out.zip"]',
+    ],
+)
+def test_cli_password_forms(text: str) -> None:
+    assert _PW not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "docker run -p 8080:8080 nginx",
+        "ssh -p 2222 host",
+        "gzip -P 4 file.txt",
+        "grep -w pattern file.txt",
+        "htpasswd -c users bob",
+        "echo hello | grep -S x",
+        "requests.get(url, auth=auth)",
+        "mysql --password -sBN db",
+    ],
+)
+def test_cli_lookalikes_untouched(text: str) -> None:
+    assert redact_text(text)[1] == []
+
+
+def test_cli_password_argv_in_audit() -> None:
+    import json
+
+    from agentsec.middleware.audit import AuditLogger, MemorySink
+
+    for argv in (["htpasswd", "-b", "/etc/.htpasswd", "bob", _PW], ["mongosh", "-p", _PW]):
+        out = json.dumps(AuditLogger(MemorySink()).log("tool_request", command=argv)["data"])
+        assert _PW not in out, out
+
+
+# --- bytes-literal labels (d-f1 text form) --------------------------------------------------
+
+
+def test_bytes_literal_cookie_value() -> None:
+    out = _red("{b'host': b'api', b'cookie': b'session=" + _PW + "'}")
+    assert _PW not in out and "b'api'" in out, out
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "echo x | ",
+        "htpasswd -b -b ",
+        "rabbitmqctl add_user ",
+        "sqlplus -s ",
+        '"d":"' + _R + '",',
+        "$6$saltsalt$",
+        "net use \\\\a ",
+        "Cookie: b'",
+    ],
+)
+def test_new_rules_stay_linear(unit: str) -> None:
+    with cpu_budget(2):
+        redact_text((unit * (200_000 // len(unit) + 1))[:200_000])

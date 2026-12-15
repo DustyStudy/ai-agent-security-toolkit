@@ -22,6 +22,11 @@ from agentsec.sandbox import Policy, ToolGuard
 from agentsec.types import ToolCall
 from tests.timing import BUDGET_SCALE, cpu_budget
 
+# Each 200k-char scan in test_new_rules_stay_linear: up to ~2.1 s CPU alone, up to ~7.1 s under
+# pytest -n auto (24 workers); 8 s (x BUDGET_SCALE) keeps a 2x margin and a quadratic blowup
+# still takes minutes.
+_LINEAR = 8
+
 PW = "Wq7!zR4pLm2#"
 B64 = base64.b64encode(b"deploy:Xq7-Tr0ub4dor-Zebra-91").decode()
 P = DlpPolicy.from_dict({})
@@ -306,9 +311,9 @@ def test_new_rules_stay_linear() -> None:
     ]
     for text in inputs:
         text = text[:200_000]
-        with cpu_budget(3.0, text[:40]):
+        with cpu_budget(_LINEAR, text[:40]):
             redact_text(text, max_scan_chars=len(text), raw=True)
-        with cpu_budget(3.0, text[:40]):
+        with cpu_budget(_LINEAR, text[:40]):
             AuditLogger(MemorySink()).log("prompt", text=text)
 
 

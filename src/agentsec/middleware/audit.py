@@ -30,7 +30,16 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    ItemsView,
+    Iterable,
+    Iterator,
+    KeysView,
+    Mapping,
+    Sequence,
+    ValuesView,
+)
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -558,10 +567,12 @@ class AuditLogger:
                 # (b"name", b"value") pairs below, so b"authorization" is the authorization key.
                 items = [
                     (
-                        k.decode("latin-1"),
-                        v.decode("latin-1") if isinstance(v, bytes | bytearray) else v,
+                        bytes(k).decode("latin-1"),
+                        bytes(v).decode("latin-1")
+                        if isinstance(v, bytes | bytearray | memoryview)
+                        else v,
                     )
-                    if isinstance(k, bytes | bytearray)
+                    if isinstance(k, bytes | bytearray | memoryview)
                     else (k, v)
                     for k, v in items
                 ]
@@ -575,6 +586,11 @@ class AuditLogger:
                 )
                 for k, v in items
             )
+        if isinstance(value, ValuesView) and isinstance(getattr(value, "mapping", None), Mapping):
+            # d.values() is read under its keys, so {"password": x}.values() is still redacted.
+            return list(self._clean(dict(value.mapping), keep).values())
+        if isinstance(value, KeysView | ValuesView | ItemsView):
+            value = list(value)  # d.items() as its pairs, not the text "dict_items([...])"
         if isinstance(value, tuple) and hasattr(value, "_asdict"):
             # A NamedTuple is logged as its fields, like a dataclass, so DbCreds.password is
             # read under its name rather than as a bare list item.
@@ -587,7 +603,8 @@ class AuditLogger:
         if self._redact and isinstance(value, list | tuple) and len(value) >= 2:
             # ASGI scope and h11/httpcore headers are (b"name", b"value") pairs: read as text.
             name, item = (
-                v.decode("latin-1") if isinstance(v, bytes | bytearray) else v for v in value[:2]
+                bytes(v).decode("latin-1") if isinstance(v, bytes | bytearray | memoryview) else v
+                for v in value[:2]
             )
             if isinstance(name, str) and _p_pair(name, item):
                 # getopt's ('-p', pw): -p takes the password, as the argv rule reads it.

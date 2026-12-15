@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
+import json
 import socket
-from urllib.parse import urlsplit
+import ssl
+import time
+from urllib.parse import SplitResult, urlsplit
 
 from agentsec.gateway.config import GatewayConfig, _is_loopback
 
@@ -53,4 +57,100 @@ def probe_isolation(
             {"kind": kind, "name": name, "host": host, "port": port, "status": status,
              "detail": detail}
         )  # fmt: skip
+    return rows
+
+
+# Read-only listing routes: llama-server's OpenAI-compatible list, Ollama's list and version.
+MODEL_ROUTES = ("/v1/models", "/api/tags", "/api/version")
+MAX_BODY_BYTES = 256 * 1024
+
+
+def _looks_open(route: str, body: bytes) -> bool:
+    """The body a server sends only to a caller it lets in: a model list, or Ollama's version."""
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    if route == "/api/version":  # Ollama has no authentication: if it answers, it all answers
+        return isinstance(doc.get("version"), str)
+    return isinstance(doc.get("data" if route == "/v1/models" else "models"), list)
+
+
+def _get(origin: SplitResult, route: str, timeout: float) -> tuple[str, str]:
+    """One GET with no credentials; ``(status, detail)``. Redirects are reported, not followed."""
+    host, port = origin.hostname or "", origin.port
+    if origin.scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    deadline = time.monotonic() + timeout
+    try:
+        try:
+            conn.connect()
+        except ssl.SSLError as e:
+            return "unknown", f"TLS handshake failed: {e}"
+        except OSError as e:
+            return "unreachable", str(e) or type(e).__name__
+        conn.request("GET", route, headers={"Accept": "application/json", "User-Agent": "agentsec"})
+        resp = conn.getresponse()
+        body, size = b"", 0
+        while size <= MAX_BODY_BYTES:  # bounded in bytes and in time
+            if time.monotonic() > deadline:
+                return "unknown", f"{route}: body not read within {timeout:g}s"
+            chunk = resp.read1(min(65536, MAX_BODY_BYTES + 1 - size))
+            if not chunk:
+                break
+            body, size = body + chunk, size + len(chunk)
+    except (OSError, http.client.HTTPException) as e:
+        return "unknown", f"{route}: {e or type(e).__name__}"
+    finally:
+        conn.close()
+    code = resp.status
+    if code in (401, 403):
+        return "auth_required", f"{route}: HTTP {code}"
+    if 300 <= code < 400:
+        return "unknown", f"{route}: HTTP {code} redirect not followed"
+    if not 200 <= code < 300:
+        return "unknown", f"{route}: HTTP {code}"
+    if size > MAX_BODY_BYTES:
+        return "unknown", f"{route}: HTTP {code}, body over {MAX_BODY_BYTES} bytes not read"
+    if _looks_open(route, body):
+        return "open", f"{route}: HTTP {code} without credentials"
+    return "unknown", f"{route}: HTTP {code}, not a model list"
+
+
+def endpoint_origin(url: str) -> SplitResult:
+    """``scheme://host:port`` of ``url``; a path is dropped, the routes are fixed."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"{url!r}: not an http(s) URL")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"{url!r}: user info in the URL; the check sends no credentials")
+    port = parts.port or (443 if parts.scheme == "https" else 80)  # ValueError on a bad port
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return urlsplit(f"{parts.scheme}://{host}:{port}")
+
+
+def probe_endpoints(urls: list[str], timeout: float = 3.0) -> list[dict[str, str]]:
+    """One row per model endpoint; ``status`` is ``open`` (a finding), ``auth_required``,
+    ``unreachable`` or ``unknown``.
+
+    Only unauthenticated GETs of :data:`MODEL_ROUTES` on each URL given: nothing else is
+    contacted, no credential, body or generation request is sent, no redirect is followed.
+    """
+    rows: list[dict[str, str]] = []
+    for origin in dict.fromkeys(endpoint_origin(u) for u in urls):
+        results: list[tuple[str, str]] = []
+        for route in MODEL_ROUTES:
+            results.append(_get(origin, route, timeout))
+            if results[-1][0] in ("open", "unreachable"):
+                break  # the answer is known: send nothing more
+        statuses = [s for s, _ in results]
+        status = next(
+            (s for s in ("open", "unreachable", "auth_required") if s in statuses), "unknown"
+        )
+        detail = "; ".join(d for s, d in results if s == status or status == "unknown")
+        rows.append({"url": origin.geturl(), "status": status, "detail": detail})
     return rows

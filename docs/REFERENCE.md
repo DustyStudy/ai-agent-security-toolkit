@@ -204,6 +204,24 @@ It picks up `.gguf`, `.safetensors`, `.bin`, `.pt`, `.pth` and `.onnx` files, Ol
 
 Files are streamed through SHA-256 and never loaded or parsed, so a 60 GB model takes as long as reading it from disk. A pin says the file is the one you reviewed, not that it is safe: pin a file from a source you trust, and keep the pin file where the model runtime and the agent cannot write. Verifying and loading are separate steps, so a file swapped in between is not caught: keep the model folder writable only by you, and run `verify` right before starting the runtime.
 
+### Check that a model server refuses unauthenticated use
+
+`scan-config`'s `modelserver` findings read how a server is started; `agentsec probe-isolation --endpoint` asks the running server. For each URL given it sends one unauthenticated GET to each of `/v1/models` (llama-server, OpenAI-compatible), `/api/tags` and `/api/version` (Ollama), in that order, and stops at the first that settles it:
+
+```bash
+agentsec probe-isolation --endpoint http://127.0.0.1:11434 --endpoint http://127.0.0.1:8080
+agentsec probe-isolation --endpoint http://gpu-box.lan:8080 --json   # from another machine on the LAN
+```
+
+| Status | Meaning | Exit code |
+|---|---|---|
+| `OPEN` | A 2xx with a model list (`data` or `models` array) or Ollama's `version`, sent with no credentials: anyone who can reach the port can use the model. Bind it to loopback, or set `--api-key-file`. | 1 |
+| `UNKNOWN` | Anything else: another status (404, 500, 503 while a model loads), a redirect (reported, never followed), a 2xx that is not a model list (a login page), a body over 256 KiB, or a TLS failure. Not a pass. | 2 |
+| `AUTH REQUIRED` | A 401 or 403, with nothing open. | 0 |
+| `UNREACHABLE` | Refused, timed out (`--timeout`) or the name did not resolve. | 0 |
+
+Only the URLs given are contacted, at their scheme, host and port (a path is dropped; credentials in the URL are refused). No `Authorization`, cookie or API key is sent, nothing is posted and nothing is generated, a response is read up to 256 KiB and within `--timeout`, and proxy environment variables are not used. HTTPS certificates are verified. With `--config` as well, the upstreams still get only the TCP connect described in [GATEWAY.md](GATEWAY.md#check-that-nothing-can-go-around-the-gateway): add a reachable upstream as `--endpoint` to see whether it also answers. JSON output gains an `endpoints` list beside `upstreams`. Run it from where the people you are worried about are: from the server itself, `127.0.0.1` shows whether the key is enforced, not who can reach the port.
+
 ### Check CI workflows that run an agent
 
 An agent that triages issues or reviews pull requests in CI reads text anyone can write. If its job also holds secrets or a token with write access, an injected instruction can spend them. `agentsec scan-workflows` reads `.github/workflows` and reports each job where three things meet: a trigger an outsider controls in a run that can hold secrets (`issues`, `issue_comment`, `pull_request_target`, `workflow_run`, `gollum` (wiki edits), review and discussion events), a step that runs an agent (Claude Code, Codex, Gemini, Copilot, Aider, Cline, opencode, OpenHands, Goose, Crush or Cursor, by name in `uses:` or `run:`), and no `if:` that looks at who the author is. The finding lists the job's write permissions and the secrets the workflow references. Exit code 1 on a finding, and 2 when no workflow file is found, so a wrong path cannot pass. A `.github/workflows` folder that is a link out of the path is not read (exit code 2), and a workflow file that is a link out of it is reported as `unparsed`.

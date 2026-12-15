@@ -1,0 +1,171 @@
+"""``agentsec probe-isolation --endpoint``: unauthenticated GETs of model-list routes only."""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from agentsec.cli import main as cli
+from agentsec.gateway import probe as probe_mod
+from tests.test_gateway_probe import closed_port, config, no_secrets  # noqa: F401
+
+LLAMA_LIST = json.dumps({"object": "list", "data": [{"id": "m"}]}).encode()
+OLLAMA_TAGS = json.dumps({"models": [{"name": "llama3:8b"}]}).encode()
+
+
+@contextmanager
+def stub(routes: dict[str, tuple[int, bytes, dict[str, str]]]) -> Iterator[tuple[str, list]]:
+    """A local HTTP server answering ``routes`` (404 otherwise); yields its URL and a request log."""
+    seen: list[tuple[str, str, dict[str, str]]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen.append(("GET", self.path, dict(self.headers)))
+            code, body, headers = routes.get(self.path, (404, b"not found", {}))
+            self.send_response(code)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass  # the client stopped reading at its cap
+
+        def do_POST(self):  # noqa: N802
+            seen.append(("POST", self.path, dict(self.headers)))
+            self.send_response(405)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", seen
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def probe(*urls: str, json_out: bool = True) -> int:
+    args = ["probe-isolation", "--timeout", "2"]
+    for u in urls:
+        args += ["--endpoint", u]
+    return cli(args + (["--json"] if json_out else []))
+
+
+def endpoints(capsys) -> list[dict]:
+    return json.loads(capsys.readouterr().out)["endpoints"]
+
+
+def test_an_open_llama_server_is_a_finding(capsys):
+    with stub({"/v1/models": (200, LLAMA_LIST, {})}) as (url, seen):
+        assert probe(url + "/v1") == 1  # a path is dropped: the routes are fixed
+    [row] = endpoints(capsys)
+    assert row["status"] == "open" and row["url"] == url and "/v1/models" in row["detail"]
+    assert [(m, p) for m, p, _ in seen] == [("GET", "/v1/models")]  # stops once it knows
+    sent = {k.lower() for k in seen[0][2]}
+    assert not sent & {"authorization", "cookie", "x-api-key", "proxy-authorization"}
+
+
+def test_an_open_ollama_is_a_finding(capsys):
+    with stub({"/api/tags": (200, OLLAMA_TAGS, {})}) as (url, seen):
+        assert probe(url, json_out=False) == 1
+    out = capsys.readouterr().out
+    assert f"OPEN endpoint {url}: /api/tags" in out and "1 open, 0 auth required" in out
+    assert [p for _, p, _ in seen] == ["/v1/models", "/api/tags"]
+
+
+def test_ollama_version_alone_is_open(capsys):
+    with stub({"/api/version": (200, b'{"version": "0.13.0"}', {})}) as (url, _):
+        assert probe(url) == 1
+    assert endpoints(capsys)[0]["status"] == "open"
+
+
+def test_401_and_403_are_auth_required(capsys):
+    for code in (401, 403):
+        with stub({r: (code, b"no", {}) for r in probe_mod.MODEL_ROUTES}) as (url, seen):
+            assert probe(url) == 0
+        [row] = endpoints(capsys)
+        assert row["status"] == "auth_required" and f"HTTP {code}" in row["detail"]
+        assert all(m == "GET" for m, _, _ in seen) and len(seen) == 3
+
+
+def test_a_500_is_unknown_not_a_pass(capsys):
+    with stub({r: (500, b"boom", {}) for r in probe_mod.MODEL_ROUTES}) as (url, _):
+        assert probe(url) == 2
+    [row] = endpoints(capsys)
+    assert row["status"] == "unknown" and row["detail"].count("HTTP 500") == 3
+
+
+def test_a_200_that_is_not_a_model_list_is_unknown(capsys):
+    with stub({"/v1/models": (200, b"<html>login</html>", {})}) as (url, _):
+        assert probe(url) == 2
+    assert "not a model list" in endpoints(capsys)[0]["detail"]
+
+
+def test_a_refused_endpoint_is_unreachable(capsys):
+    assert probe(f"http://127.0.0.1:{closed_port()}") == 0
+    [row] = endpoints(capsys)
+    assert row["status"] == "unreachable"
+
+
+def test_a_redirect_is_not_followed(capsys):
+    with stub({"/api/tags": (200, OLLAMA_TAGS, {})}) as (target, target_seen):
+        moved = {r: (302, b"", {"Location": target + r}) for r in probe_mod.MODEL_ROUTES}
+        with stub(moved) as (url, _):
+            assert probe(url) == 2
+    [row] = endpoints(capsys)
+    assert row["status"] == "unknown" and "redirect not followed" in row["detail"]
+    assert target_seen == []
+
+
+def test_an_oversized_body_is_capped(capsys, monkeypatch):
+    monkeypatch.setattr(probe_mod, "MAX_BODY_BYTES", 1024)
+    big = json.dumps({"data": [{"id": "x" * 100}] * 2000}).encode()  # valid, ~200 KB
+    with stub({"/v1/models": (200, big, {})}) as (url, _):
+        assert probe(url) == 2
+    assert "body over 1024 bytes not read" in endpoints(capsys)[0]["detail"]
+
+
+def test_a_bad_endpoint_url_is_refused_before_anything_is_contacted(capsys):
+    with stub({}) as (url, seen):
+        for bad in ("ftp://127.0.0.1:21", "127.0.0.1:11434", url.replace("//", "//u:p@")):
+            assert probe(url, bad) == 2
+            assert "invalid --endpoint" in capsys.readouterr().err
+    assert seen == []
+
+
+def test_neither_config_nor_endpoint_exits_2(capsys):
+    assert cli(["probe-isolation"]) == 2
+    assert "--config, --endpoint" in capsys.readouterr().err
+
+
+def test_duplicate_endpoints_are_checked_once(capsys):
+    with stub({"/v1/models": (200, LLAMA_LIST, {})}) as (url, seen):
+        assert probe(url, url + "/", url + "/v1") == 1
+    assert len(endpoints(capsys)) == 1 and len(seen) == 1
+
+
+def test_config_alone_is_unchanged(tmp_path, capsys, no_secrets):  # noqa: F811
+    path = config(tmp_path, closed_port(), closed_port())
+    assert cli(["probe-isolation", "--config", path, "--gateway-host", "127.0.0.1"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "0 reachable, 2 isolated, 0 unchecked"
+    assert cli(["probe-isolation", "--config", path, "--gateway-host", "127.0.0.1", "--json"]) == 0
+    assert set(json.loads(capsys.readouterr().out)) == {"upstreams"}
+
+
+def test_config_and_endpoint_together(tmp_path, capsys, no_secrets):  # noqa: F811
+    path = config(tmp_path, closed_port(), closed_port())
+    with stub({"/v1/models": (401, b"", {})}) as (url, _):
+        args = ["probe-isolation", "--config", path, "--gateway-host", "127.0.0.1"]
+        assert cli([*args, "--endpoint", url, "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert [r["status"] for r in doc["upstreams"]] == ["isolated", "isolated"]
+    assert doc["endpoints"][0]["status"] == "auth_required"

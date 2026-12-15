@@ -12,6 +12,12 @@ import pytest
 from agentsec.middleware.redact import redact_text
 from tests.timing import cpu_budget
 
+# A 200k-char scan runs every rule: ~1.0-1.7 s CPU alone, up to ~7 s under pytest -n auto (24
+# workers); 8 s (x BUDGET_SCALE) keeps a 2x margin and a quadratic blowup still takes minutes.
+_LINEAR = 8
+# The htpasswd flag run and the percent-decoded pass: ~1.5-2 s alone, up to ~10.4 s under load.
+_LINEAR_SLOW = 12
+
 # Built at runtime so no secret-shaped literal sits in the repo.
 _PW = "Zq7x" + "Wv3Lm9Rt"
 
@@ -26,8 +32,7 @@ def _red(text: str) -> str:
 @pytest.mark.parametrize("flag", [" -b", " -nb"])
 def test_htpasswd_flag_run_is_linear(flag: str) -> None:
     text = "htpasswd" + flag * (190_000 // len(flag))
-    # The flag run alone costs ~3 s on a dev machine; the quadratic form took minutes.
-    with cpu_budget(5):
+    with cpu_budget(_LINEAR_SLOW):
         redact_text(text, raw=True)
 
 
@@ -82,7 +87,7 @@ def test_b64_certificate_with_escaped_newlines_stays() -> None:
 
 @pytest.mark.parametrize("unit", ["\\nQUFB", "LS0tLS1CRUdJTiBDRVJU\\n", "\\r\\nQUFB="])
 def test_b64_pem_escaped_runs_stay_linear(unit: str) -> None:
-    with cpu_budget(2):
+    with cpu_budget(_LINEAR):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
 
 
@@ -122,7 +127,7 @@ def test_oracle_prose_stays(text: str) -> None:
 
 @pytest.mark.parametrize("unit", ["rman target ", "connect a/", "sqlplus 'a/"])
 def test_oracle_rules_stay_linear(unit: str) -> None:
-    with cpu_budget(2):
+    with cpu_budget(_LINEAR):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
 
 
@@ -159,7 +164,7 @@ def test_net_use_prompt_and_delete_stay(text: str) -> None:
 
 @pytest.mark.parametrize("unit", ["net use \\\\a /user:b ", "net user a "])
 def test_net_rules_stay_linear(unit: str) -> None:
-    with cpu_budget(2):
+    with cpu_budget(_LINEAR):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
 
 
@@ -196,7 +201,7 @@ def test_code_auth_variable_password_stays(text: str) -> None:
 
 def test_code_auth_stays_linear() -> None:
     unit = "BasicAuth(a.b, "
-    with cpu_budget(2):
+    with cpu_budget(_LINEAR):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
 
 
@@ -248,7 +253,7 @@ def test_stdin_forms_without_password_stay(text: str) -> None:
     ],
 )
 def test_stdin_rules_stay_linear(unit: str) -> None:
-    with cpu_budget(2):
+    with cpu_budget(_LINEAR):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
 
 
@@ -285,7 +290,7 @@ def test_jwk_member_without_kty_stays(text: str) -> None:
 
 @pytest.mark.parametrize("unit", ["{d:", ",\n d:\n ", "kty: RSA, d: ", ", k:"])
 def test_jwk_rule_stays_linear(unit: str) -> None:
-    with cpu_budget(2):
+    with cpu_budget(_LINEAR):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000], raw=True)
 
 
@@ -319,5 +324,5 @@ def test_percent_text_without_secret_stays(text: str) -> None:
 
 @pytest.mark.parametrize("unit", ["%41", "%", "%2", "gh%70_"])
 def test_percent_view_stays_linear(unit: str) -> None:
-    with cpu_budget(5):
+    with cpu_budget(_LINEAR_SLOW):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000], raw=True)

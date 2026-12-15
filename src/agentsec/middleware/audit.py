@@ -356,16 +356,23 @@ def _argv_only(
 def _argv_runs(items: Sequence[Any]) -> list[list[tuple[int, str]]]:
     """Runs of two or more consecutive scalars in ``items`` that hold a string, as (index,
     text), each read as a command line: numbers as their JSON text (["-P", 3306, "--password",
-    x]). Anything else (None, a dict, a list, a bool) ends a run."""
+    x]), bytes as latin-1 text ([b"--password", b"x"] from subprocess). Anything else (None,
+    a dict, a list, a bool) ends a run."""
     runs: list[list[tuple[int, str]]] = [[]]
     for i, v in enumerate(items):
         if isinstance(v, str):
             runs[-1].append((i, v))
+        elif isinstance(v, bytes | bytearray | memoryview):
+            runs[-1].append((i, bytes(v).decode("latin-1")))
         elif isinstance(v, int | float) and not isinstance(v, bool):
             runs[-1].append((i, json.dumps(v)))
         elif runs[-1]:
             runs.append([])
-    return [r for r in runs if len(r) > 1 and any(isinstance(items[i], str) for i, _ in r)]
+    return [
+        r
+        for r in runs
+        if len(r) > 1 and any(not isinstance(items[i], int | float) for i, _ in r)
+    ]
 
 
 def _unique_keys(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:

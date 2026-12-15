@@ -316,27 +316,52 @@ class TokenStore:
         """
         if source not in ("admin", "scim"):
             raise ValueError(f"unknown disable source {source!r}")
-        now = self._clock()
-        where, args = _user_match(user, any_case)
         with self._lock, self._db:
-            # An admin disable of a name SCIM disabled makes it an admin one; never the reverse.
+            return self._disable(user, any_case, source, self._clock())
+
+    def _disable(self, user: str, any_case: bool, source: str, now: float) -> int:
+        # Body of disable_user; the caller holds the lock and the transaction.
+        where, args = _user_match(user, any_case)
+        # An admin disable of a name SCIM disabled makes it an admin one; never the reverse.
+        self._db.execute(
+            "INSERT INTO disabled_users (user, disabled_at, source) VALUES (?, ?, ?) "
+            "ON CONFLICT (user) DO UPDATE SET source = 'admin' WHERE excluded.source = 'admin'",
+            (user, now, source),
+        )
+        if any_case:
             self._db.execute(
-                "INSERT INTO disabled_users (user, disabled_at, source) VALUES (?, ?, ?) "
-                "ON CONFLICT (user) DO UPDATE SET source = 'admin' WHERE excluded.source = 'admin'",
-                (user, now, source),
+                "INSERT INTO disabled_any_case (user_key, disabled_at, source) VALUES (?, ?, ?) "
+                "ON CONFLICT (user_key) DO UPDATE SET source = 'admin' "
+                "WHERE excluded.source = 'admin'",
+                (user.casefold(), now, source),
             )
-            if any_case:
-                self._db.execute(
-                    "INSERT INTO disabled_any_case (user_key, disabled_at, source) VALUES (?, ?, ?) "
-                    "ON CONFLICT (user_key) DO UPDATE SET source = 'admin' "
-                    "WHERE excluded.source = 'admin'",
-                    (user.casefold(), now, source),
-                )
-            self._mark_revoked(user, now)
-            return self._db.execute(
-                f"UPDATE tokens SET revoked = ? WHERE {where} AND revoked IS NULL",  # noqa: S608 - fixed text
-                (now, *args),
-            ).rowcount
+        self._mark_revoked(user, now)
+        return self._db.execute(
+            f"UPDATE tokens SET revoked = ? WHERE {where} AND revoked IS NULL",  # noqa: S608 - fixed text
+            (now, *args),
+        ).rowcount
+
+    def carry_disable(self, old: str, new: str) -> bool:
+        """Carry an admin disable of ``old`` to ``new`` (a SCIM rename). True if carried.
+
+        If ``old`` has an admin-source disable, exact or any-case, ``new`` is disabled as
+        ``disable_user(new, any_case=True, source="admin")`` would, in the same transaction.
+        SCIM-source disables are not carried. The caller must call it BEFORE disabling the
+        old name itself, so the check sees the old name's disable as it was.
+        """
+        with self._lock, self._db:
+            # Write-locked before the read: an admin disable of ``old`` by another process
+            # sharing the file cannot land between the check and the carry.
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(
+                "SELECT 1 FROM disabled_users WHERE user = ? AND source = 'admin' "
+                "UNION ALL SELECT 1 FROM disabled_any_case WHERE user_key = ? AND source = 'admin'",
+                (old, old.casefold()),
+            ).fetchone()
+            if row is None:
+                return False
+            self._disable(new, True, "admin", self._clock())
+            return True
 
     def enable_user(self, user: str, *, any_case: bool = False, source: str | None = None) -> bool:
         """Let ``user`` mint tokens again (revoked ones stay revoked). False if not disabled.

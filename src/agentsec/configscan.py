@@ -21,6 +21,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -1550,9 +1551,21 @@ def save_pins(
     if accepted:
         payload["accepted"] = {k: dict(v) for k, v in accepted.items()}
         _check_accepted(payload["accepted"])  # nothing is stored without a reason
-    Path(path).write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
-    )
+    _write_atomic(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+def _write_atomic(path: str | Path, text: str) -> None:
+    """Write ``text`` beside ``path`` and rename it over, so a failed write leaves the old
+    pins in place rather than a truncated file."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with open(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def _load(path: str | Path, key: str) -> dict[str, Any]:

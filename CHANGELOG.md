@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+- `agentsec model pin` and `agentsec model verify`: pin local model files (`.gguf`, `.safetensors`, `.bin`, `.pt`, `.pth`, `.onnx`, Ollama `sha256-*` blobs and Ollama manifests) by size and SHA-256, and fail when one is added, changed or removed. An Ollama blob whose content does not match its name is a finding; a link named as a path, or one out of the scanned directory, is not followed. Hashing only, streamed: model contents are never loaded. See [the reference](docs/REFERENCE.md#pin-and-verify-local-model-files).
+
+### Fixed
+- `agentsec scan-config --update-pins` writes the pin file to a temporary file and renames it over, so a failed write no longer leaves a truncated pin file.
+
 ## [0.22.0] - 2026-12-14
 
 106 security fixes from review rounds 31-35 (Dec 13-14; #255-#259: 13, 23, 19, 23 and 28) and the gaps left open after round 35 (#260): redaction and the audit log, the LiteLLM plugin's reading of text tool calls, `scan-config` pinning of repository dotenv and config files, the sandbox's child environment, MCP tool pins and the injection scanner. It also fixes two LiteLLM false positives the release review found (#261: JSON data answers and bracketed prose withheld as tool calls) and moves the `[litellm]` extra and its CI lock to LiteLLM 1.113.4, which replaces orjson 3.13.0 with meteorjson 3.13.0 (#263). Several fixes refuse or redact input that 0.21.0 passed, and MCP and `scan-config` pins report `changed` once: read the upgrade notes before upgrading.

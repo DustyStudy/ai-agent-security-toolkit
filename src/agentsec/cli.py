@@ -369,6 +369,48 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_model(args: argparse.Namespace) -> int:
+    from agentsec.modelpin import load_model_pins, pin_models, save_model_pins, verify_models
+
+    pins_path = Path(args.pins)
+    try:
+        if args.action == "pin":
+            old = load_model_pins(pins_path) if pins_path.exists() else None
+            entries, findings = pin_models(args.paths, old, args.source)
+            count = len(entries)
+        else:
+            count, findings = verify_models(args.paths, load_model_pins(pins_path))
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    rows = [{"item": show(f.item), "kind": f.kind, "detail": f.detail} for f in findings]
+    if args.json:
+        print(json.dumps({"files": count, "findings": rows}, indent=2))
+    else:
+        if args.action == "pin":
+            for item, entry in entries.items():
+                print(f"  {entry['sha256']}  {entry['size']:>14}  {show(item)}")
+        for row in rows:
+            print(f"{row['kind'].upper():<10} {row['item']}: {row['detail']}")
+        print(f"{count} model file(s), {len(findings)} finding(s)")
+    if findings:
+        if args.action == "pin":
+            print("pins not written: fix the findings above first", file=sys.stderr)
+        return 1
+    if not count:
+        # A wrong path must not pass, and an empty pin file would pin nothing.
+        print("error: no model files found", file=sys.stderr)
+        return 2
+    if args.action == "pin":
+        try:
+            save_model_pins(pins_path, entries)
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"pinned {count} model file(s) to {args.pins}", file=sys.stderr)
+    return 0
+
+
 def cmd_scan_workflows(args: argparse.Namespace) -> int:
     from agentsec.workflowscan import scan_workflows, workflow_files
 
@@ -841,6 +883,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sc.add_argument("--json", action="store_true", help="Print findings as JSON.")
     sc.set_defaults(func=cmd_scan_config)
+
+    mo = sub.add_parser("model", help="Pin and verify local model files by SHA-256.")
+    mo_sub = mo.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("pin", "Hash model files and write them to --pins."),
+        ("verify", "Exit 1 if a model file was added, changed or removed since it was pinned."),
+    ):
+        mp = mo_sub.add_parser(action, help=help_text)
+        mp.add_argument(
+            "paths",
+            nargs="+",
+            metavar="PATH",
+            help="Model file or directory (.gguf, .safetensors, .bin, .pt, .pth, .onnx, and "
+            "Ollama blobs and manifests).",
+        )
+        mp.add_argument("--pins", required=True, help="Model pin file (JSON).")
+        mp.add_argument("--json", action="store_true", help="Print findings as JSON.")
+    mo_sub.choices["pin"].add_argument(
+        "--source", help="Where the files came from (e.g. hf.co/ORG/REPO), stored on each entry."
+    )
+    mo.set_defaults(func=cmd_model)
 
     sw = sub.add_parser(
         "scan-workflows",

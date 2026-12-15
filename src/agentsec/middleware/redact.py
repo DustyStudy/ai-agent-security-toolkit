@@ -102,7 +102,7 @@ _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
 
 # An escape of a token character [A-Za-z0-9_+=.-], which ordinary URL encoding never makes
 # (%20, %2F, %3A do not count), also double-encoded (%2570).
-_PCT_SUSPECT = re.compile(r"%(?:[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff]|3[0-9Dd]|2[BbDdEe])")
+_PCT_SUSPECT = re.compile(r"%(?:25)?(?:[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff]|3[0-9Dd]|2[BbDdEe])")
 _PCT_REACH = 1024
 _WS = re.compile(r"\s")
 
@@ -130,10 +130,8 @@ def _pct_round(
     return "".join(out), s, e
 
 
-def _pct_windows(
-    text: str, origin: list[int] | None
-) -> list[tuple[str, list[int], list[int]]]:
-    """Decoded views (gh%70_..., ghp%5F...) of the windows of ``text`` around suspicious
+def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[int], list[int]]]:
+    """Decoded views (gh%70_..., ghp%5F..., gh%2570_...) of the windows of ``text`` around suspicious
     escapes, each with its characters' starts and ends in the caller's text (``origin`` maps
     ``text`` back to it, as from :func:`_folded`). Empty when there is no suspicious escape, so
     ordinary percent-encoded text costs no second scan."""
@@ -153,7 +151,10 @@ def _pct_windows(
         b = min(len(text), b)
         b = n.end() if (n := _WS.search(text, b, b + 256)) is not None else b
         starts: Sequence[int] = range(a, b) if origin is None else origin[a:b]
-        views.append(_pct_round(text[a:b], starts, [i + 1 for i in starts]))
+        view = _pct_round(text[a:b], starts, [i + 1 for i in starts])
+        if "%25" in text[a:b]:  # double-encoded (gh%2570_...): one more round, no more
+            view = _pct_round(*view)
+        views.append(view)
     return views
 
 

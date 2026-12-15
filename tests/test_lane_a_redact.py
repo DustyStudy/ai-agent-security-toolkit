@@ -356,3 +356,20 @@ def test_ordinary_url_escapes_cost_no_second_scan() -> None:
 def test_many_suspicious_escapes_stay_linear() -> None:
     with cpu_budget(_LINEAR):
         redact_text("%41" * (190_000 // 3), raw=True)
+
+
+@pytest.mark.parametrize("text", ["gh%2570_" + _GH_BODY, "x gh%2570%255F" + _GH_BODY + " y"])
+def test_double_encoded_token(text: str) -> None:
+    out = _red(text)
+    assert _GH_BODY not in out and "%25" not in out, out
+    assert out.count("[REDACTED:github_token]") == 1
+
+
+@pytest.mark.parametrize("text", ["100%25 done", "rate 100%25, q=%2541%2542", "50%2525 off"])
+def test_double_encoded_text_without_secret_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+def test_double_encoded_escapes_stay_linear() -> None:
+    with cpu_budget(_LINEAR):
+        redact_text("%2541" * (190_000 // 5), raw=True)

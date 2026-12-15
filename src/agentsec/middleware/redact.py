@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import functools
 import itertools
 import re
@@ -180,19 +181,40 @@ class _Rule:
 
 
 def _b64_head(text: str) -> bytes:
-    """The first bytes a base64 run decodes to (b"" if it does not decode)."""
+    """The first bytes a (possibly line-wrapped) base64 run decodes to, leading blanks
+    stripped (b"" if it does not decode). 512 bytes: a PEM header can run past 96."""
+    run = re.sub(r"\s+", "", text[:1024])[:684]
     try:
-        return base64.b64decode(text[:96])
+        return base64.b64decode(run[: len(run) - len(run) % 4]).lstrip()
     except ValueError:
         return b""
 
 
+# The base64 of "-----BEGIN " after no, or a few, leading blanks (each only its fixed chars).
+_B64_BEGIN = "|".join(
+    base64.b64encode(p).decode()[: len(p) * 4 // 3]
+    for p in (b"-----BEGIN ", b"\n-----BEGIN ", b"\r\n-----BEGIN ", b" -----BEGIN ")
+)
+
+# "kty" with a real key type: JSON (also escaped inside a string), a Python repr or YAML.
+_JWK_KTY = re.compile(
+    r"(?<![A-Za-z0-9_-])kty\\{0,7}[\"']?[ \t]*:[ \t]*\\{0,7}[\"']?(?:RSA|EC|OKP|oct)(?![A-Za-z0-9])"
+)
+_JWK_WINDOW = 16384
+
+
+@functools.lru_cache(maxsize=4)
+def _kty_spots(s: str) -> list[int]:
+    # Once per text (str caches its hash): a scan per member was quadratic in the members.
+    return [m.start() for m in _JWK_KTY.finditer(s)]
+
+
 def _in_jwk(m: re.Match[str]) -> bool:
-    """The member's JSON object (up to its braces, at most 8 KiB each way) has a "kty"."""
-    s = m.string
-    lo = s.rfind("{", max(0, m.start() - 8192), m.start())
-    hi = s.find("}", m.end(), m.end() + 8192)
-    return lo >= 0 and '"kty"' in s[lo : hi if hi >= 0 else m.end() + 8192]
+    """A "kty" member sits within 16 KiB of the match. No brace scoping: a nested object
+    (multi-prime "oth"), escaped JSON and YAML defeated it."""
+    spots = _kty_spots(m.string)
+    i = bisect.bisect_left(spots, m.start() - _JWK_WINDOW)
+    return i < len(spots) and spots[i] <= m.end() + _JWK_WINDOW
 
 
 def _rest_to(unit: Callable[[str], str], group: int) -> Callable[[re.Match[str]], re.Pattern[str]]:
@@ -1910,30 +1932,45 @@ _RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(r"hf_[A-Za-z0-9]{30,}" + _EDGE_END),
     ),
-    # A PyPI upload token is a macaroon whose base64 starts with its location, pypi.org.
-    _Rule("pypi_token", "secret", re.compile(r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{16,}+")),
+    # A PyPI upload token is a macaroon whose base64 starts with its location, pypi.org or
+    # test.pypi.org.
+    _Rule(
+        "pypi_token",
+        "secret",
+        re.compile(r"pypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[A-Za-z0-9_-]{16,}+"),
+    ),
+    # The prefix is specific enough to match glued to a word (KEY_tskey-..., xtskey-...).
     _Rule(
         "tailscale_key",
         "secret",
-        re.compile(_EDGE_START + r"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+"),
+        re.compile(r"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+"),
     ),
-    # A JWK's private members (RSA d p q dp dq qi, EC/OKP d, oct k), only in an object with "kty".
+    # A JWK's private members (RSA d p q dp dq qi, EC/OKP d, oct k), only near a "kty": JSON
+    # (also escaped inside a string), a Python repr ('d': ...) or YAML (d: ...).
     _Rule(
         "private_key_block",
         "secret",
-        re.compile(r"\"(?:d|p|q|dp|dq|qi|k)\"[ \t]*:[ \t]*\"([A-Za-z0-9_-]{16,}+)\""),
+        re.compile(
+            r"(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
+            r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k))"
+            r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?([A-Za-z0-9_-]{16,}+=*+)(?![+/.])"
+        ),
         check=_in_jwk,
         group=1,
     ),
-    # crypt(3) hashes: md5 ($1$, htpasswd $apr1$), bcrypt, sha256/512, yescrypt (/etc/shadow).
+    # crypt(3) hashes: md5 ($1$, htpasswd $apr1$), bcrypt, sha256/512 (salt as written, not
+    # cut at 16), yescrypt and gost-yescrypt (/etc/shadow), scrypt ($7$), argon2 (PHC).
     _Rule(
         "password_hash",
         "secret",
         re.compile(
             r"\$(?:(?:1|apr1)\$[./0-9A-Za-z]{1,8}\$[./0-9A-Za-z]{22}"
-            r"|2[aby]\$\d\d\$[./0-9A-Za-z]{53}"
-            r"|[56]\$(?:rounds=\d{1,9}\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{43,86}"
-            r"|y\$[./0-9A-Za-z]{1,32}\$[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43})"
+            r"|2[abxy]\$\d\d\$[./0-9A-Za-z]{53}"
+            r"|[56]\$(?:rounds=\d{1,9}\$)?[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43,86}"
+            r"|g?y\$[./0-9A-Za-z]{1,32}\$[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43}"
+            r"|7\$[./0-9A-Za-z]{11,64}\$[./0-9A-Za-z]{43}"
+            r"|argon2(?:id|i|d)\$(?:v=\d{1,4}\$)?m=\d{1,10},t=\d{1,10},p=\d{1,4}"
+            r"\$[A-Za-z0-9+/]{8,64}\$[A-Za-z0-9+/]{16,}+)"
             r"(?![./0-9A-Za-z])"
         ),
     ),
@@ -1989,14 +2026,20 @@ _RULES: tuple[_Rule, ...] = (
         # Also RFC 4716 (SSH2) armor, a PuTTY .ppk file's private lines and MAC, and an age
         # secret key.
         re.compile(
-            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"
+            r"-----BEGIN ++(?:[A-Z0-9]+ ++)*PRIVATE KEY(?: BLOCK)?-----"
             r"[\s\S]*?"
-            r"(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|\Z)"
-            r"|---- BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY ----[\s\S]*?"
-            r"(?:---- END (?:[A-Z0-9]+ )*PRIVATE KEY ----|\Z)"
-            r"|(?m:^)Private-Lines:[ \t]*+\d{1,6}\r?\n(?:[A-Za-z0-9+/=]++(?:\r?\n|\Z))*+"
-            r"(?:Private-MAC:[ \t]*+[0-9A-Fa-f]*+)?"
-            r"|" + _EDGE_START + r"AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58,}+"
+            r"(?:-----END ++(?:[A-Z0-9]+ ++)*PRIVATE KEY(?: BLOCK)?-----|\Z)"
+            # "-" only inside a label word: a word able to take "----" ran each header on to
+            # the next one, a rescan of the rest of the text per header.
+            r"|(?i:---- BEGIN (?:[A-Z0-9]++(?:-[A-Z0-9]++)*+ ){0,8}PRIVATE KEY ----)[\s\S]*?"
+            r"(?:(?i:---- END (?:[A-Z0-9]++(?:-[A-Z0-9]++)*+ ){0,8}PRIVATE KEY ----)|\Z)"
+            # .ppk lines also indented, with trailing blanks, or in a JSON string (escaped \n).
+            r"|(?:(?<![A-Za-z0-9-])|(?<=\\[nr]))(?i:private-lines):[ \t]*+\d{1,6}[ \t]*+"
+            r"(?:\r?\n|\\r\\n|\\n)"
+            r"(?:[ \t]*+[A-Za-z0-9+/=]++[ \t]*+(?:\r?\n|\\r\\n|\\n|\Z))*+"
+            r"(?:[ \t]*+(?i:private-mac):[ \t]*+[0-9A-Fa-f]*+)?"
+            # Bech32 is one case throughout; the prefix is specific enough to match glued.
+            r"|(?i:AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58,}+)"
         ),
     ),
     _Rule(
@@ -2004,7 +2047,15 @@ _RULES: tuple[_Rule, ...] = (
         "secret",
         # A PEM private key in base64 (kubeconfig client-key-data): base64 of "-----BEGIN".
         # A certificate (client-certificate-data) is public, so the header must name a key.
-        re.compile(r"(?<![A-Za-z0-9+/])LS0tLS1CRUdJTi[A-Za-z0-9+/]*+=*+"),
+        # Wrapped (GNU base64, a YAML block scalar), the whole block goes: each further line
+        # must be base64 to its end, so a following "key: value" line stays. A further line
+        # never starts a new header: a match the check refuses then ends where the next
+        # candidate starts, not at the end of the text (a rescan per header).
+        re.compile(
+            r"(?<![A-Za-z0-9+/])(?:" + _B64_BEGIN + r")[A-Za-z0-9+/]*+"
+            r"(?:\r?\n[ \t]*+(?!" + _B64_BEGIN + r")[A-Za-z0-9+/]++(?==*+[ \t]*+(?:\r?\n|\Z)))*+"
+            r"=*+"
+        ),
         check=lambda m: b"PRIVATE KEY-----" in _b64_head(m.group()),
     ),
     _Rule(
@@ -2015,7 +2066,10 @@ _RULES: tuple[_Rule, ...] = (
         # glued before it (MY_eyJ..., tokeneyJ..., x-eyJ...) is skipped up to the run's first eyJ.
         re.compile(
             r"(?<![A-Za-z0-9_-])(?:(?!eyJ)[A-Za-z0-9_-])*+"
-            r"(eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+)"
+            # Further segments too: a decoy "eyJabcdefghij." glued before a real token shifted
+            # the match by one segment and left its signature.
+            r"(eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+"
+            r"(?:\.[A-Za-z0-9_-]{8,}+)*+)"
         ),
         group=1,
     ),
@@ -2034,7 +2088,7 @@ _RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"(?:set-)?cookie"
             + _ESC_QUOTE
-            + r"[ \t]*:[ \t]*(?:b?\\{0,7}[\"'])?"
+            + r"[ \t]*:[ \t]*(?:[rb]{0,2}\\{0,7}[\"'])?"
             + _REDACTED
             + r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
         ),

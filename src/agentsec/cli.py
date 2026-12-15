@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import sys
 import time
 from collections import Counter
@@ -534,6 +535,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _seconds(text: str) -> float:
+    """A finite, positive number of seconds (``nan`` and ``inf`` parse as floats)."""
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"{text!r}: must be a finite number above 0")
+    return value
+
+
 def cmd_probe_isolation(args: argparse.Namespace) -> int:
     from agentsec.gateway.config import ConfigError, load_config, unread_key
     from agentsec.gateway.probe import endpoint_origin, probe_endpoints, probe_isolation
@@ -1000,7 +1009,10 @@ def build_parser() -> argparse.ArgumentParser:
         "credentials; repeatable. Exit 1 if one answers",
     )
     pi.add_argument(
-        "--timeout", type=float, default=3.0, help="seconds per connect or request (default 3)"
+        "--timeout",
+        type=_seconds,
+        default=3.0,
+        help="seconds per connect, and per --endpoint in all (default 3)",
     )
     pi.add_argument(
         "--gateway-host",

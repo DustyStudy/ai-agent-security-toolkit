@@ -10,6 +10,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 from agentsec.cli import main as cli
 from agentsec.gateway import probe as probe_mod
 from tests.test_gateway_probe import closed_port, config, no_secrets  # noqa: F401
@@ -238,3 +240,60 @@ def test_whitespace_and_control_characters_in_the_host_are_refused(capsys):
     for bad in ("http://host name:80", "http://127.0.0.1\r\n:80", "http://127.0.0.1\t:80"):
         assert probe(bad) == 2
         assert "invalid --endpoint" in capsys.readouterr().err
+
+
+# ------------------------------------------------- confirmation-pass fixes (PR 268, 79dcf3a)
+
+
+def test_a_stalled_tls_handshake_is_unknown_not_unreachable(capsys):
+    from tests.test_gateway_probe import listening
+
+    with listening() as sock:  # TCP connects (backlog), TLS never answers
+        url = f"https://127.0.0.1:{sock.getsockname()[1]}"
+        start = time.monotonic()
+        assert cli(["probe-isolation", "--timeout", "1", "--endpoint", url, "--json"]) == 2
+        assert time.monotonic() - start < 2.5
+    [row] = endpoints(capsys)
+    assert row["status"] == "unknown" and "TLS handshake did not complete" in row["detail"]
+
+
+def test_every_resolved_address_shares_one_deadline(monkeypatch):
+    tried: list[float] = []
+
+    class BlackHole:
+        def __init__(self, family, kind, proto):
+            self.timeout = 0.0
+
+        def settimeout(self, t):
+            self.timeout = t
+
+        def connect(self, addr):
+            tried.append(self.timeout)
+            time.sleep(self.timeout)
+            raise TimeoutError("timed out")
+
+        def close(self):
+            pass
+
+    two = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 80)) for ip in ("192.0.2.1", "192.0.2.2")
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, family, kind: two)
+    monkeypatch.setattr(socket, "socket", BlackHole)
+    start = time.monotonic()
+    [row] = probe_mod.probe_endpoints(["http://model.example:80"], timeout=1)
+    assert time.monotonic() - start < 1.5  # not 2 s: one timeout per address
+    assert row["status"] == "unreachable" and len(tried) == 1
+
+
+def test_a_host_that_cannot_be_encoded_is_refused(capsys):
+    assert probe("http://\ud800") == 2
+    assert "invalid --endpoint" in capsys.readouterr().err
+
+
+def test_timeout_must_be_finite_and_positive(capsys):
+    for bad in ("nan", "inf", "0", "-1", "abc"):
+        with pytest.raises(SystemExit) as exc:
+            cli(["probe-isolation", "--timeout", bad, "--endpoint", "http://127.0.0.1:1"])
+        assert exc.value.code == 2
+        assert "--timeout" in capsys.readouterr().err

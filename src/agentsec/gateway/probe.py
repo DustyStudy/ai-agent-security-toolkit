@@ -7,9 +7,9 @@ import http.client
 import ipaddress
 import json
 import socket
-import ssl
 import threading
 import time
+from collections.abc import Callable
 from urllib.parse import SplitResult, urlsplit
 
 from agentsec.gateway.config import GatewayConfig, _is_loopback
@@ -80,6 +80,29 @@ def _looks_open(route: str, body: bytes) -> bool:
     return isinstance(doc.get("data" if route == "/v1/models" else "models"), list)
 
 
+def _connect_by(deadline: float) -> Callable[..., socket.socket]:
+    """``socket.create_connection`` sharing one deadline across every resolved address
+    (the stdlib gives each address the whole timeout)."""
+
+    def connect(address: tuple[str, int], *_: object, **__: object) -> socket.socket:
+        err: OSError = TimeoutError("timed out")
+        for family, kind, proto, _name, addr in socket.getaddrinfo(*address, 0, socket.SOCK_STREAM):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(remaining)
+                sock.connect(addr)
+                return sock
+            except OSError as e:
+                sock.close()
+                err = e
+        raise err
+
+    return connect
+
+
 def _get(origin: SplitResult, route: str, deadline: float) -> tuple[str, str]:
     """One GET with no credentials, done by ``deadline`` (``time.monotonic``) or abandoned;
     ``(status, detail)``. Redirects are reported, not followed."""
@@ -93,25 +116,24 @@ def _get(origin: SplitResult, route: str, deadline: float) -> tuple[str, str]:
         )
     else:
         conn = http.client.HTTPConnection(host, port, timeout=remaining)
+    conn._create_connection = _connect_by(deadline)  # type: ignore[attr-defined]
     cut = threading.Event()
-    timer: threading.Timer | None = None
+
+    def stop() -> None:  # socket timeouts are per read: a server dripping bytes beats them
+        cut.set()
+        with contextlib.suppress(OSError, AttributeError):
+            conn.sock.shutdown(socket.SHUT_RDWR)  # None until TCP connects
+
+    timer = threading.Timer(remaining, stop)
+    timer.daemon = True
+    timer.start()
     try:
         try:
             conn.connect()  # shortcut: name resolution is not bounded by the deadline
-        except ssl.SSLError as e:
-            return "unknown", f"TLS handshake failed: {e}"
-        except OSError as e:
+        except OSError as e:  # SSLError and a handshake timeout included
+            if conn.sock is not None:  # TCP connected, TLS did not finish: not a refusal
+                return "unknown", f"TLS handshake did not complete: {e or type(e).__name__}"
             return "unreachable", str(e) or type(e).__name__
-        sock = conn.sock
-
-        def stop() -> None:  # socket timeouts are per read: a server dripping bytes beats them
-            cut.set()
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-
-        timer = threading.Timer(max(0.0, deadline - time.monotonic()), stop)
-        timer.daemon = True
-        timer.start()
         conn.request("GET", route, headers={"Accept": "application/json", "User-Agent": "agentsec"})
         resp = conn.getresponse()
         body, size = b"", 0
@@ -125,9 +147,8 @@ def _get(origin: SplitResult, route: str, deadline: float) -> tuple[str, str]:
             return "unknown", f"{route}: no whole answer in time"
         return "unknown", f"{route}: {e or type(e).__name__}"
     finally:
-        if timer:
-            timer.cancel()
-        conn.close()
+        timer.cancel()
+        conn.close()  # also the raw socket left by a failed TLS handshake
     if cut.is_set():  # the cut can also look like the end of the body
         return "unknown", f"{route}: no whole answer in time"
     code = resp.status
@@ -154,6 +175,10 @@ def endpoint_origin(url: str) -> SplitResult:
         raise ValueError(f"{url!r}: not an http(s) URL")
     if parts.username is not None or parts.password is not None:
         raise ValueError(f"{url!r}: user info in the URL; the check sends no credentials")
+    try:
+        parts.hostname.encode("idna")  # what http.client sends; a lone surrogate fails here
+    except UnicodeError as e:
+        raise ValueError(f"{url!r}: host name cannot be encoded ({e})") from None
     port = parts.port or (443 if parts.scheme == "https" else 80)  # ValueError on a bad port
     host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
     return urlsplit(f"{parts.scheme}://{host}:{port}")

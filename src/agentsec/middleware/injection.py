@@ -47,51 +47,55 @@ _LONG_FOLDS = str.maketrans({"\ufdfa": "\ufffd", "\ufdfb": "\ufffd"})
 
 # Letters from other scripts and phonetic small capitals that read as Latin ("Ignоre" with a
 # Cyrillic o). NFKC does not fold these.
-_HOMOGLYPHS = str.maketrans(
-    "аеорсхуіјѕԁһԛԝАВЕКМНОРСТХІЈЅ"  # Cyrillic
-    "οανρτικυχΟΑΒΕΖΗΙΚΜΝΡΤΧΥ"  # Greek
-    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢɑɡ",  # small capitals, IPA
-    "aeopcxyijsdhqwABEKMHOPCTXIJSoavptikuxOABEZHIKMNPTXYabcdefghijklmnoprstuvwyzag",
-) | str.maketrans(
-    # More of Unicode's confusables of Latin letters (Armenian, Coptic, Latin extended, other
-    # scripts' zeros), none of which NFKC folds. shortcut: a hand list, not confusables.txt.
-    {
-        ch: latin
-        for latin, chars in {
-            "a": "\u237a\u2c81",
-            "b": "\u044c",
-            "c": "\u03f2\u2ca5",
-            "e": "\u04bd\u212e\u0247",
-            "f": "\u0192",
-            "g": "\u0581",
-            "h": "\u0570",
-            "i": "\u0269\u2c93",
-            "I": "\u2c92\u04c0",
-            "j": "\u03f3",
-            "k": "\u0138",
-            "l": "\u01c0\u04cf",
-            "n": "\u0578\u03b7",
-            "o": "\u0585\u2c9f\u0275\u00f8\u03c3\u1d11\u09e6\u0b66\u0ce6\u0e50\u0ed0\u101d",
-            "O": "\u0555\u2c9e\u00d8\u019f",
-            "p": "\u2ca3",
-            "q": "\u0563\u0566",
-            "r": "\u0433",
-            "t": "\u0167",
-            "u": "\u057d\u028b",
-            "v": "\u0475\u2228",
-            "w": "\u0461\u0561\u03c9",
-            "x": "\u00d7",
-            "y": "\u04af\u03b3",
-        }.items()
-        for ch in chars
+_HOMOGLYPHS = (
+    str.maketrans(
+        "аеорсхуіјѕԁһԛԝАВЕКМНОРСТХІЈЅ"  # Cyrillic
+        "οανρτικυχΟΑΒΕΖΗΙΚΜΝΡΤΧΥ"  # Greek
+        "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢɑɡ",  # small capitals, IPA
+        "aeopcxyijsdhqwABEKMHOPCTXIJSoavptikuxOABEZHIKMNPTXYabcdefghijklmnoprstuvwyzag",
+    )
+    | str.maketrans(
+        # More of Unicode's confusables of Latin letters (Armenian, Coptic, Latin extended, other
+        # scripts' zeros), none of which NFKC folds. shortcut: a hand list, not confusables.txt.
+        {
+            ch: latin
+            for latin, chars in {
+                "a": "\u237a\u2c81",
+                "b": "\u044c",
+                "c": "\u03f2\u2ca5",
+                "e": "\u04bd\u212e\u0247",
+                "f": "\u0192",
+                "g": "\u0581",
+                "h": "\u0570",
+                "i": "\u0269\u2c93",
+                "I": "\u2c92\u04c0",
+                "j": "\u03f3",
+                "k": "\u0138",
+                "l": "\u01c0\u04cf",
+                "n": "\u0578\u03b7",
+                "o": "\u0585\u2c9f\u0275\u00f8\u03c3\u1d11\u09e6\u0b66\u0ce6\u0e50\u0ed0\u101d",
+                "O": "\u0555\u2c9e\u00d8\u019f",
+                "p": "\u2ca3",
+                "q": "\u0563\u0566",
+                "r": "\u0433",
+                "t": "\u0167",
+                "u": "\u057d\u028b",
+                "v": "\u0475\u2228",
+                "w": "\u0461\u0561\u03c9",
+                "x": "\u00d7",
+                "y": "\u04af\u03b3",
+            }.items()
+            for ch in chars
+        }
+    )
+    | {
+        # Negative circled and negative squared Latin capitals (U+1F150, U+1F170), which NFKC does
+        # not fold (the plain squared ones, U+1F130, it does).
+        base + i: 65 + i
+        for base in (0x1F150, 0x1F170)
+        for i in range(26)
     }
-) | {
-    # Negative circled and negative squared Latin capitals (U+1F150, U+1F170), which NFKC does
-    # not fold (the plain squared ones, U+1F130, it does).
-    base + i: 65 + i
-    for base in (0x1F150, 0x1F170)
-    for i in range(26)
-}
+)
 _LEET = str.maketrans("4@310$57", "aaeiosst")
 # "!" is an "i" ("!gn0re", "! g n"), but not after a word ("instructions!" stays whole).
 _LEET_BANG = re.compile(r"(?<!\w)!|!(?=\w)")

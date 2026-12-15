@@ -630,7 +630,7 @@ _LLAMA_DOWNLOAD = (
 )
 _LLAMA_VERBOSE = ("-v", "--verbose", "--log-verbose")
 # Server-side agent tools (exec_shell_command, write_file, ...) and the web UI's CORS proxy.
-_LLAMA_TOOLS = ("--tools", "LLAMA_ARG_TOOLS", "-ag", "--agent", "LLAMA_ARG_AGENT")
+_LLAMA_TOOLS: tuple[str, ...] = ("--tools", "LLAMA_ARG_TOOLS", "-ag", "--agent", "LLAMA_ARG_AGENT")
 _LLAMA_TOOLS += ("--ui-mcp-proxy", "--webui-mcp-proxy", "LLAMA_ARG_UI_MCP_PROXY")
 _LLAMA_FALSE = frozenset({"", "0", "false", "off", "disabled"})
 # Every llama-server option that takes the next word as its value, and every one that does

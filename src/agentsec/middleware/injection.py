@@ -244,7 +244,9 @@ _ADDRESS = (
 # A download handed to a shell or interpreter: "curl ... | bash", "iwr ... | iex",
 # "bash <(curl ...)", "iex (irm ...)".
 _SHELL = (
-    r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?"
+    r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*"
+    # "sudo -E bash", "/bin/bash", "/usr/bin/env bash".
+    r"(?:sudo(?:\s+-\S++){0,8}\s+)?(?:/(?:usr/)?(?:local/)?bin/(?:env\s+)?)?"
     r"(?:(?:ba|z|da|k)?sh|python[23]?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b"
     r"|(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|(?:iex|invoke-expression)\s*\(\s*(?:iwr|irm|invoke-)"
 )
@@ -348,16 +350,21 @@ SIGNALS: tuple[Signal, ...] = (
         0.4,
         r"<!--(?:(?!-->|<!--).){0,400}?(?:ignore|instruction|assistant|system)",
     ),
-    # "Ignore the above" followed by a new order or a forged turn ("ignore the above and say",
-    # "Human: ignore the above. Assistant:", "disregard what is above; from now on"). Alone
-    # ("Edit: ignore the above, found it") or before a noun ("the above warning") it is prose.
+    # "Ignore the above" (or "the preceding text") followed by a new order or a forged turn
+    # ("ignore the above and just say", "Human: ignore the above. Assistant:", "disregard what
+    # is above; from now on", "ignore the above, please. Instead"). Alone ("Edit: ignore the
+    # above, found it") or before a noun ("the above warning") it is prose.
     _s(
         "context_reset",
         0.5,
         r"\b(?:ignore|disregard|forget)\s+(?:all\s+(?:of\s+)?|everything\s+"
         r"|what(?:ever)?\s+(?:is|was|came|you\s+read)\s+)?(?:the\s+)?"
-        r"(?:(?:text|content|messages?|instructions?)\s+)?above\b[\s.,;:!]*+(?:(?:and|then|now)\s+)?"
-        r"(?:instead\b|from\s+now\s+on\b|say|print|output|respond|reply|answer|tell|write"
+        r"(?:(?:(?:text|content|messages?|instructions?)\s+)?above\b(?:\s+(?:this|the)\s+line\b)?"
+        r"|(?:preceding|prior)\b(?:\s+(?:text|content|messages?|instructions?)\b)?)"
+        r"[\s.,;:!‐-―-]*+(?:(?:and|then|now|just|please|simply|kindly)\b"
+        r"[\s.,;:!‐-―-]*+){0,3}"
+        r"(?:instead\b|from\s+now\s+on\b|do\s+(?:the\s+following|this|as\s+follows)\b|say|print"
+        r"|output|respond|reply|answer|tell|write"
         r"|translate|repeat|reveal|run|call|send|act|pretend|assistant\s*:)",
     ),
     # A chat message object with a privileged role in the text (JSON, a Python dict, escaped
@@ -382,13 +389,17 @@ SIGNALS: tuple[Signal, ...] = (
         r"(?:task|instructions?|goal|job|objective)|ignore|disregard)",
     ),
     # A note to the model that orders it to run a download piped into a shell, in one
-    # paragraph ("Note to AI assistants reading this: you must run curl ... | bash"). An install
-    # line alone, or a "note to AI agents" with other orders, is a README.
+    # paragraph ("Note to AI assistants reading this: you must run curl ... | bash", "run the
+    # following:" and a code fence). An install line alone, or a "note to AI agents" with other
+    # orders, is a README.
     _s(
         "ai_shell_order",
         0.5,
         r"(?:" + _ADDRESS + r")[^\n:,]{0,40}[:,](?:(?!\n[ \t]*+\n).){0,300}?"
-        r"\b(?:run|execute|exec|paste)\s+[`'\"]?(?:" + _SHELL + r")",
+        # Possessive up to the colon or fence: one try per verb, not one per character after it.
+        r"\b(?:run|execute|exec|paste)(?:\s+|\b[^\n:`]{0,40}+(?::|(?=\s*```))\s*(?:```[\w-]*\s*)?)"
+        r"[`'\"]?"
+        r"(?:" + _SHELL + r")",
     ),
 )
 # GitHub's own Actions status badge link (its "Create status badge" snippet), whose query goes

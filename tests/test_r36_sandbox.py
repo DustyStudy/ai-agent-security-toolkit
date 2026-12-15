@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from agentsec.sandbox import CommandDenied, SafeCommandRunner
-from agentsec.sandbox.subprocess_runner import ExecRule, _git_env
+from agentsec.sandbox.subprocess_runner import _GIT_SAFE_CONFIG, ExecRule, _git_env
 
 GIT = shutil.which("git")
 
@@ -77,7 +77,7 @@ def test_git_env_appends_after_callers_entries():
     assert env["GIT_CONFIG_KEY_0"] == "user.name"
     assert env["GIT_CONFIG_KEY_1"] == "core.fsmonitor"
     assert env["GIT_CONFIG_VALUE_1"] == "false"
-    assert int(env["GIT_CONFIG_COUNT"]) == 8
+    assert int(env["GIT_CONFIG_COUNT"]) == 1 + len(_GIT_SAFE_CONFIG)
     assert "core.hooksPath" in env.values()
     pairs = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(1, 8)}
     for key in ("log.showSignature", "commit.gpgSign", "tag.gpgSign"):  # g5

@@ -629,6 +629,8 @@ _LLAMA_DOWNLOAD = (
     *("LLAMA_ARG_HF_FILE_V", "LLAMA_ARG_SPEC_DRAFT_HF_REPO", "LLAMA_ARG_MMPROJ_URL"),
 )
 _LLAMA_VERBOSE = ("-v", "--verbose", "--log-verbose")
+# A verbosity threshold (default 3 = info): 4 (trace) and up, or a non-number, is reported.
+_LLAMA_VERBOSITY = ("-lv", "--verbosity", "--log-verbosity", "LLAMA_ARG_LOG_VERBOSITY")
 # Server-side agent tools (exec_shell_command, write_file, ...) and the web UI's CORS proxy.
 _LLAMA_TOOLS: tuple[str, ...] = ("--tools", "LLAMA_ARG_TOOLS", "-ag", "--agent", "LLAMA_ARG_AGENT")
 _LLAMA_TOOLS += ("--ui-mcp-proxy", "--webui-mcp-proxy", "LLAMA_ARG_UI_MCP_PROXY")
@@ -717,10 +719,16 @@ _LLAMA_FLAGS = frozenset(
         "-dio -e -h -kvo -kvu -ndio -nkvo -no-ag -no-kvu -nocb -nr -sp -v "
     ).split()
 )
-_ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
+# NAME=value and PowerShell's $env:NAME=value (export, set and declare -x put a word before it).
+_ASSIGNMENT = re.compile(r"(?:\$env:)?([A-Za-z_]\w*)=(.*)", re.DOTALL | re.IGNORECASE)
 # A shell word (quoted runs kept whole, an unclosed quote runs to the end) or a separator
-# outside quotes: ;, &, | and line breaks end a command line.
-_SHELL_TOKEN = re.compile(r"""((?:"[^"]*"?|'[^']*'?|[^\s"';&|])+)|([;&|\n\r])""")
+# outside quotes: ;, &, | and line breaks end a command line; (, $(, ) and ` open and close
+# a nested one.
+_SHELL_TOKEN = re.compile(
+    r"""((?:"[^"]*"?|'[^']*'?|\$(?!\()|[^\s"';&|()`$])+)|([;&|\n\r()`]|\$\()"""
+)
+# docker run's one-letter options that take a value (-p, -e, -v ...); the rest are switches.
+_DOCKER_VALUED = frozenset("acehlmpuvw")
 # Config keys that hold a program to run: "command" (MCP servers, hooks, VS Code tasks, with
 # "args"), and Copilot hooks' "bash" and "powershell". Other strings are text, not commands.
 _COMMAND_KEYS = ("command", "bash", "powershell")
@@ -812,13 +820,24 @@ def _published_host(spec: str) -> str:
 def _split_command(text: str) -> list[list[str]]:
     """A command string as command lines of unquoted words, split at separators outside
     quotes, so ``echo 'a; llama-server'`` is one line of two words."""
-    lines: list[list[str]] = [[]]
+    lines: list[list[str]] = []
+    nested: list[list[str]] = [[]]  # the line being read at each nesting level
+    openers = [""]
     for word, separator in _SHELL_TOKEN.findall(text):
-        if separator:
-            if lines[-1]:
-                lines.append([])
+        if separator in ("(", "$(") or (separator == "`" and openers[-1] != "`"):
+            nested.append([])
+            openers.append(separator)
+        elif separator in (")", "`"):
+            # A nested command is its own line; the words around it stay on the outer one.
+            if len(nested) > 1:
+                lines.append(nested.pop())
+                openers.pop()
+        elif separator:
+            lines.append(nested[-1])
+            nested[-1] = []
         else:
-            lines[-1].append(_unquote(word))
+            nested[-1].append(_unquote(word))
+    lines += reversed(nested)
     return [line for line in lines if line]
 
 
@@ -893,10 +912,41 @@ def _env_values(value: Any, env: _Env) -> None:
 
 
 def _assignments(words: list[str], env: _Env) -> None:
-    """``VAR=x`` words (``OLLAMA_HOST=0.0.0.0 ollama serve``) and docker's ``-e VAR=x``."""
+    """``VAR=x`` words (``OLLAMA_HOST=0.0.0.0 ollama serve``, ``export VAR=x``,
+    ``$env:VAR='x'``) and docker's ``-e VAR=x``, ``-eVAR=x`` and ``--env=VAR=x``."""
+    if _program(words[0]) in ("docker", "podman"):
+        words = words + [v for o, v in _docker_options(words) if o in ("-e", "--env")]
     for word in words:
         if m := _ASSIGNMENT.fullmatch(word):
             env.setdefault(m[1].upper(), []).append(m[2])
+
+
+def _docker_options(words: list[str]) -> list[tuple[str, str]]:
+    """docker's options as (name, value), read as its flag parser reads them: ``--name=value``
+    split at the first ``=``, and a cluster of one-letter options (``-dp 8080:8080``,
+    ``-p8080:8080``) whose first value-taking letter takes the rest of the word or the next."""
+    options: list[tuple[str, str]] = []
+    rest = iter(words)
+    for word in rest:
+        if word.startswith("--"):
+            name, eq, value = word.partition("=")
+            if not eq and name in ("--publish", "--env"):
+                value = next(rest, "")
+            options.append((name, value))
+        elif word.startswith("-"):
+            for j, letter in enumerate(word[1:], 2):
+                if letter in _DOCKER_VALUED:
+                    value = word[j:].removeprefix("=") if j < len(word) else next(rest, "")
+                    options.append(("-" + letter, value))
+                    break
+                options.append(("-" + letter, ""))
+    return options
+
+
+def _verbose_level(value: str) -> bool:
+    """A llama.cpp verbosity threshold that logs request bodies (>= 4), or one we can't read."""
+    digits = value.strip().lstrip("0")
+    return not value.strip().isdigit() or len(digits) > 1 or digits >= "4"
 
 
 def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None] | None:
@@ -908,15 +958,9 @@ def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None] | None:
     if _program(words[0]) in ("docker", "podman") and "run" in words:
         for i, word in enumerate(words):
             if _LLAMA_IMAGE.fullmatch(word):
-                published: list[str] = []
-                before = iter(words[:i])
-                for w in before:
-                    if w in ("-p", "--publish"):
-                        published.append(next(before, ""))
-                    elif w.startswith(("-p=", "--publish=")):
-                        published.append(w.partition("=")[2])
-                    elif w in ("-P", "--publish-all"):
-                        published.append("")
+                options = _docker_options(words[:i])
+                published = [v for o, v in options if o in ("-p", "--publish", "-P")]
+                published += [""] * any(o == "--publish-all" for o, _ in options)
                 return words[i + 1 :], published
     return None
 
@@ -1010,7 +1054,8 @@ def _llama_rules(opts: _Env, published: list[str] | None) -> Iterator[str]:
                 "file writes) or the web UI's MCP CORS proxy: whoever reaches the port, or any "
                 "text the model reads, can drive them"
             )
-    for flag in (f for f in _LLAMA_VERBOSE if f in opts):
+    verbosity = [f for f in _LLAMA_VERBOSITY if any(_verbose_level(v) for v in opts.get(f, []))]
+    for flag in [*(f for f in _LLAMA_VERBOSE if f in opts), *verbosity]:
         yield (
             f"llama-server {flag} logs requests and responses in full: prompts, tool output "
             "and any secrets in them end up in the log"
@@ -1027,12 +1072,16 @@ def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any)
     shared: _Env = {k: list(v) for k, v in env.items()}
     _env_values(file_env if isinstance(file_env, Mapping) else {}, shared)
     details: dict[str, None] = {}
+    # An assignment holds for the entry's later lines too (export X=1; llama-server).
+    line_env = {k: list(v) for k, v in shared.items()}
     for words in _command_lines(keyed):
-        _assignments(words, env)
+        # A shell launcher's words are its flags and script (sh -c "X=1 ..."), not
+        # assignments: the script's own lines are read next.
+        if _shell_script(words) is None:
+            _assignments(words, env)
+            _assignments(words, line_env)
         found = _llama_args(words)
         if found is not None:
-            line_env = {k: list(v) for k, v in shared.items()}
-            _assignments(words, line_env)
             details.update(dict.fromkeys(_llama_findings(*found, line_env)))
     for host in env.get("OLLAMA_HOST", []):
         if _ollama_var(host) and not _loopback(_ollama_host(_ollama_var(host))):

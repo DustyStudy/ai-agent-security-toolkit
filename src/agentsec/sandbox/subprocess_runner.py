@@ -426,8 +426,21 @@ _LOAD_FLAGS = {
 # Git runs commands that the repository's own config names (.git/config is agent-writable in
 # cwd_roots). Config given in the environment outranks it; each value here is what git does
 # without the setting, so normal use is unchanged. diff.external has no such value (empty
-# fails), so diff, log, show, blame and annotate get --no-ext-diff --no-textconv instead, and
-# cat-file and grep may not ask for textconv or filters. Filter drivers can't be listed.
+# fails), so diff, log, show, blame, annotate, whatchanged, reflog show and stash list/show get
+# --no-ext-diff --no-textconv instead, and cat-file and grep may not ask for textconv or
+# filters. range-diff (its inner log takes no flags from us) and difftool/mergetool (they run
+# the config's tool command) are refused, and so is commit -v (its diff takes no --no-textconv).
+# Filter and merge drivers can't be listed.
+# Config-defined hooks (hook.<name>.command, git 2.54+) ignore core.hooksPath, so every
+# githooks(5) event is also switched off with hook.<event>.enabled.
+_GIT_HOOK_EVENTS = (
+    "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
+    "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout",
+    "post-merge", "pre-push", "pre-receive", "update", "proc-receive", "post-receive",
+    "post-update", "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite",
+    "sendemail-validate", "fsmonitor-watchman", "post-index-change", "p4-changelist",
+    "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit",
+)  # fmt: skip
 _GIT_SAFE_CONFIG = (
     ("core.fsmonitor", "false"),
     ("core.hooksPath", os.devnull if os.name == "posix" else "\\\\.\\NUL"),
@@ -436,14 +449,43 @@ _GIT_SAFE_CONFIG = (
     ("log.showSignature", "false"),
     ("commit.gpgSign", "false"),
     ("tag.gpgSign", "false"),
+    ("commit.verbose", "false"),
+    *((f"hook.{event}.enabled", "false") for event in _GIT_HOOK_EVENTS),
 )
-_GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate")
+_GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatchanged")
+# reflog's other subcommands reject diff options; bare "git reflog [<opts>]" is "reflog show".
+_GIT_REFLOG_NO_DIFF = ("list", "expire", "delete", "exists", "drop", "write")
+_GIT_REFUSED_SUBCOMMANDS = ("range-diff", "difftool", "mergetool")
 _GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
 
 
 def _git_convert_option(a: str) -> bool:
     """``a`` is git's --textconv or --filters, or an abbreviation git accepts for one."""
     return len(a) > 2 and ("--textconv".startswith(a) or a == "--filters")
+
+
+def _git_shows_diffs(args: Sequence[str]) -> bool:
+    """``git *args`` can print a patch and takes --no-ext-diff --no-textconv."""
+    sub, rest = (args[0], args[1:]) if args else ("", ())
+    return (
+        sub in _GIT_EXT_DIFF_SUBCOMMANDS
+        or (sub == "reflog" and not (rest and rest[0] in _GIT_REFLOG_NO_DIFF))
+        or (sub == "stash" and bool(rest) and rest[0] in ("list", "show"))
+    )
+
+
+def _git_commit_verbose(args: Sequence[str]) -> bool:
+    """``git *args`` is a commit asking for -v/--verbose, whose diff runs textconv."""
+    if not args or args[0] != "commit":
+        return False
+    for a in args[1:]:
+        if a in ("--", "--end-of-options"):
+            return False
+        long = a.split("=", 1)[0]
+        # A short cluster with v anywhere: -mv is a message, refused anyway (safe side).
+        if (len(long) > 5 and "--verbose".startswith(long)) or (a[:1] == "-" != a[1:2] and "v" in a):
+            return True
+    return False
 
 
 def _git_no_convert(args: list[str]) -> list[str]:
@@ -872,6 +914,10 @@ class SafeCommandRunner:
             for k in [k for k in self._env if k.upper() == var.upper()]:
                 del self._env[k]
             self._env[var] = "1"
+            # With no COMSPEC the C runtime's system()/_popen start cmd.exe from the cwd.
+            for k in [k for k in self._env if k.upper() == "COMSPEC"]:
+                del self._env[k]
+            self._env["COMSPEC"] = os.path.join(_fallback_path(), "cmd.exe")
 
     def _run_bounded(
         self,
@@ -1034,7 +1080,13 @@ class SafeCommandRunner:
         child_env = None
         if os.path.splitext(os.path.basename(exe))[0].lower() == "git":
             child_env = _git_env(self._env)
-            if args and args[0] in _GIT_EXT_DIFF_SUBCOMMANDS:
+            if args and args[0] in _GIT_REFUSED_SUBCOMMANDS:
+                raise CommandDenied(
+                    f"git {args[0]} may not run: it runs commands from repository config"
+                )
+            if _git_commit_verbose(args):
+                raise CommandDenied("git commit -v may not run: its diff runs textconv drivers")
+            if _git_shows_diffs(args):
                 # diff.<driver>.command and textconv also come from agent-writable config.
                 args = _git_no_convert(args)
             elif args and args[0] in ("cat-file", "grep") and any(map(_git_convert_option, args)):

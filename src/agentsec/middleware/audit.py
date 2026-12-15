@@ -139,19 +139,26 @@ class FileSink:
                 # file by hand; nothing can have chained onto the fragment, so set it aside.
                 self._set_aside(lines.pop(), torn_at)
                 torn_at = None
-        if not lines:
-            return None
-        record = _parse(lines[-1])
-        valid = (
-            # No newline: the next append would glue onto this line ("}{...").
-            torn_at is None
-            and isinstance(record, dict)
-            and type(record.get("seq")) is int
-            and isinstance(record.get("hash"), str)
-            and compute_hash({k: v for k, v in record.items() if k != "hash"}) == record["hash"]
-            # Text-mode appends end lines in \r\n on Windows.
-            and lines[-1].removesuffix(b"\r") == _line(record).encode()
-        )
+            if not lines:
+                return None
+            record = _parse(lines[-1])
+            valid = (
+                isinstance(record, dict)
+                and type(record.get("seq")) is int
+                and isinstance(record.get("hash"), str)
+                and compute_hash({k: v for k, v in record.items() if k != "hash"}) == record["hash"]
+                # Text-mode appends end lines in \r\n on Windows.
+                and lines[-1].removesuffix(b"\r") == _line(record).encode()
+            )
+            if valid and torn_at is not None:
+                # The record is whole and only its newline was lost (a crash between the two):
+                # finish the line, or the next append would glue onto it ("}{...").
+                with self.path.open("ab") as fh:
+                    fh.write(b"\n" if lines[-1].endswith(b"\r") else os.linesep.encode())
+                    fh.flush()
+                    if self._fsync:
+                        os.fsync(fh.fileno())
+                _LOG.warning("audit log %s lost its final newline; restored it", self.path)
         if not valid:
             # Appending after it would chain onto a guess, so refuse to start; fail closed
             # rather than silently fork the chain.
@@ -538,16 +545,38 @@ class AuditLogger:
         if isinstance(value, str):
             return self._clean_str(value, keep)
         if isinstance(value, dict):
+            items = list(value.items())
+            if self._redact:
+                # dict(scope["headers"]) in ASGI: bytes names and values, read as text like the
+                # (b"name", b"value") pairs below, so b"authorization" is the authorization key.
+                items = [
+                    (
+                        k.decode("latin-1"),
+                        v.decode("latin-1") if isinstance(v, bytes | bytearray) else v,
+                    )
+                    if isinstance(k, bytes | bytearray)
+                    else (k, v)
+                    for k, v in items
+                ]
             # {"name": "DB_PASSWORD", "value": x} is the assignment DB_PASSWORD=x, as DLP reads it.
-            label = _nv_label(value.items()) if self._redact else None
+            label = _nv_label(items) if self._redact else None
             # Keys are redacted too: an agent can put a secret in a key as easily as a value.
             return _unique_keys(
                 (
                     self._clean_data_key(k, keep),
                     self._clean_item(label if _nv_value_key(k, label) else k, v, keep),
                 )
-                for k, v in value.items()
+                for k, v in items
             )
+        if isinstance(value, tuple) and hasattr(value, "_asdict"):
+            # A NamedTuple is logged as its fields, like a dataclass, so DbCreds.password is
+            # read under its name rather than as a bare list item.
+            try:
+                fields = dict(value._asdict())
+            except Exception:  # noqa: BLE001 - a tuple subclass with an odd _asdict: log it as a list
+                fields = None
+            if fields is not None:
+                return self._clean(fields, keep)
         if self._redact and isinstance(value, list | tuple) and len(value) >= 2:
             # ASGI scope and h11/httpcore headers are (b"name", b"value") pairs: read as text.
             name, item = (

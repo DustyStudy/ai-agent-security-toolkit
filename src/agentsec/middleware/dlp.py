@@ -62,6 +62,7 @@ _CREDENTIAL_KINDS = frozenset(
         "cookie_header",
         "jwt",
         "private_key_block",
+        "password_hash",
     }
 )
 CATEGORY_OF: dict[str, str] = {

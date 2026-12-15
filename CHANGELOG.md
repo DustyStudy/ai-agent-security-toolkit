@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 - `agentsec model pin` and `agentsec model verify`: pin local model files (`.gguf`, `.safetensors`, `.bin`, `.pt`, `.pth`, `.onnx`, Ollama `sha256-*` blobs and Ollama manifests) by size and SHA-256, and fail when one is added, changed or removed. An Ollama blob whose content does not match its name is a finding; a link named as a path, or one out of the scanned directory, is not followed. Hashing only, streamed: model contents are never loaded. See [the reference](docs/REFERENCE.md#pin-and-verify-local-model-files).
+- `agentsec scan-config` reports insecure local model server settings in MCP server entries, hook commands, VS Code tasks and `env` blocks as `modelserver` findings: `llama-server` bound to a non-loopback `--host`, run without `--api-key`/`--api-key-file`, downloading its model at start (`-hf`, `--hf-repo`, `--hf-file`, `--model-url`, `--docker-repo`), or logging in full (`-v`, `--verbose`, `--log-verbose`), and `OLLAMA_HOST` set to a non-loopback address or `OLLAMA_ORIGINS` set to `*`. Like other findings they exit 1 and stop `--update-pins`; unlike them they can be accepted with `--accept` and `--reason`, for a server shared on purpose. Existing repos that start `llama-server` without an API key will now fail the scan. See [the reference](docs/REFERENCE.md#local-model-servers).
 
 ### Fixed
 - `agentsec scan-config --update-pins` writes the pin file to a temporary file and renames it over, so a failed write no longer leaves a truncated pin file.

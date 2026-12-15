@@ -17,13 +17,14 @@ from __future__ import annotations
 import fnmatch
 import functools
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import stat
 import tempfile
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
@@ -321,6 +322,9 @@ _GEMINI_IMPORT = re.compile(r"(?<![^ \t\n\r])@([^ \t\n\r]+)")
 # A file with more distinct `@` references than this is reported, not followed: each one is a
 # filesystem lookup.
 MAX_IMPORTS = 1000
+# Finding kinds a reviewer can accept: a heuristic match, or a model server set up that way on
+# purpose (a LAN server behind an API key). The other kinds mean a secret or an unread entry.
+ACCEPTABLE = frozenset({"injection", "modelserver"})
 # Files one scan lists to expand the globs and folders config files name (see _tree).
 MAX_WALK = 100_000
 # Links one check reads through, chained or nested, before it gives up (as POSIX's 40).
@@ -340,8 +344,8 @@ class ConfigItem:
 @dataclass(frozen=True)
 class ConfigFinding:
     item: str
-    # injection | secret | oversized | unparsed | ambiguous | unguarded | failopen | new |
-    # changed | removed
+    # injection | secret | oversized | unparsed | ambiguous | unguarded | failopen | modelserver |
+    # new | changed | removed
     kind: str
     detail: str
 
@@ -604,6 +608,144 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
         scan.findings.append(ConfigFinding(item, "failopen", detail))
 
 
+# llama.cpp's llama-server (default host 127.0.0.1, no API key) and Ollama, as a config entry
+# starts or configures them. An option's LLAMA_ARG_* environment form counts as the option.
+_LLAMA_SERVER = re.compile(r"llama-server(?:\.exe)?", re.IGNORECASE)
+_LLAMA_KEY = ("--api-key", "--api-key-file", "LLAMA_ARG_API_KEY", "LLAMA_ARG_API_KEY_FILE")
+_LLAMA_DOWNLOAD = (
+    *("-hf", "-hfr", "--hf-repo", "-hff", "--hf-file", "-mu", "--model-url", "-dr"),
+    *("--docker-repo", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE", "LLAMA_ARG_MODEL_URL"),
+    "LLAMA_ARG_DOCKER_REPO",
+)
+_LLAMA_VALUED = frozenset({"--host", *_LLAMA_KEY, *_LLAMA_DOWNLOAD})
+_LLAMA_VERBOSE = ("-v", "--verbose", "--log-verbose")
+_ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
+_SEPARATORS = re.compile(r"[;&|\n\r]+")
+
+
+def _loopback(host: str) -> bool:
+    """127.0.0.0/8, ::1, localhost, or a Unix socket path (llama-server's --host x.sock)."""
+    host = host.strip().strip("[]")
+    if host.casefold() == "localhost" or host.endswith(".sock"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _ollama_host(value: str) -> str:
+    """The host part of OLLAMA_HOST (``0.0.0.0``, ``http://[::]:11434``, ``:11434``)."""
+    rest = value.strip()
+    rest = rest.partition("://")[2] if "://" in rest else rest
+    rest = rest.split("/", 1)[0]
+    if rest.startswith("["):
+        return rest[1:].partition("]")[0]
+    return rest.partition(":")[0] if rest.count(":") == 1 else rest
+
+
+def _split_command(text: str) -> list[list[str]]:
+    return [[_unquote(w) for w in _WORD.findall(part)] for part in _SEPARATORS.split(text)]
+
+
+def _command_lines(value: Any) -> Iterator[list[str]]:
+    """Each command line in a config entry, as words: a ``command`` with its ``args`` (MCP
+    servers, VS Code tasks), and every other string split at ;, &, | and newlines."""
+    if isinstance(value, Mapping):
+        command, args = value.get("command"), value.get("args")
+        argv: list[list[str]] | None = None
+        if isinstance(command, str):
+            argv = _split_command(command)
+        elif isinstance(command, list) and all(isinstance(c, str) for c in command):
+            argv = [list(command)]  # opencode: the whole argv in "command"
+        if argv is not None:
+            argv[-1] += [str(a) for a in args] if isinstance(args, list) else []
+            yield from argv
+        for key, member in value.items():
+            if argv is None or key not in ("command", "args"):
+                yield from _command_lines(member)
+    elif isinstance(value, list):
+        for member in value:
+            yield from _command_lines(member)
+    elif isinstance(value, str):
+        yield from _split_command(value)
+
+
+def _env_values(value: Any, env: dict[str, str]) -> None:
+    """Every string-valued key in the entry (an MCP ``env`` block, settings ``env``)."""
+    if isinstance(value, Mapping):
+        for key, member in value.items():
+            if isinstance(member, str):
+                env.setdefault(str(key).upper(), member)
+            _env_values(member, env)
+    elif isinstance(value, list):
+        for member in value:
+            _env_values(member, env)
+
+
+def _llama_server_at(words: list[str]) -> int | None:
+    names = (re.split(r"[/\\]", w)[-1] for w in words)
+    return next((i for i, n in enumerate(names) if _LLAMA_SERVER.fullmatch(n)), None)
+
+
+def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any) -> None:
+    """Flag a llama-server that listens beyond loopback, takes no API key, downloads its model
+    at start or logs prompts in full, and an Ollama listening beyond loopback or open to every
+    web origin. Read from the entry's command lines and environment, never run."""
+    lines = list(_command_lines(keyed))
+    env: dict[str, str] = {}
+    _env_values(keyed, env)
+    for words in lines:
+        for word in words:
+            if m := _ASSIGNMENT.fullmatch(word):  # OLLAMA_HOST=0.0.0.0 ollama serve
+                env.setdefault(m[1].upper(), m[2])
+    # Claude Code's settings "env" also reaches the commands its hooks start.
+    shared: dict[str, str] = dict(env)
+    _env_values(file_env if isinstance(file_env, Mapping) else {}, shared)
+    details: dict[str, None] = {}
+    for words in lines:
+        at = _llama_server_at(words)
+        if at is None:
+            continue
+        opts = {k: v for k, v in shared.items() if k.startswith("LLAMA_ARG_")}
+        rest = iter(words[at + 1 :])
+        for word in rest:
+            name, eq, value = word.partition("=")
+            if name.startswith("-"):
+                opts[name] = value if eq or name not in _LLAMA_VALUED else next(rest, "")
+        host_flag = "--host" if "--host" in opts else "LLAMA_ARG_HOST"
+        if host_flag in opts and not _loopback(opts[host_flag]):
+            detail = f"llama-server {host_flag} {show(opts[host_flag], 60)} listens beyond "
+            detail += "this machine: anyone who reaches the port can use the model. Bind "
+            detail += "127.0.0.1"
+            details[detail] = None
+        if not any(k in opts for k in _LLAMA_KEY):
+            detail = "llama-server runs without --api-key or --api-key-file: any process or web "
+            detail += "page that reaches its port can use the model"
+            details[detail] = None
+        for flag in (f for f in _LLAMA_DOWNLOAD if f in opts):
+            detail = f"llama-server {flag} downloads a model at start: an unreviewed file it "
+            detail += "parses before anything checks it. Download it once, pin it with "
+            detail += "agentsec model pin, run agentsec model verify before each start and "
+            detail += "pass the file with -m"
+            details[detail] = None
+        for flag in (f for f in _LLAMA_VERBOSE if f in opts):
+            detail = f"llama-server {flag} logs requests and responses in full: prompts, tool "
+            detail += "output and any secrets in them end up in the log"
+            details[detail] = None
+    host = env.get("OLLAMA_HOST", "")
+    if host.strip() and not _loopback(_ollama_host(host)):
+        detail = f"OLLAMA_HOST {show(host, 60)} makes Ollama listen beyond this machine: it has "
+        detail += "no authentication, so anyone who reaches the port can use, pull and delete "
+        detail += "models. Use 127.0.0.1"
+        details[detail] = None
+    if "*" in (o.strip() for o in env.get("OLLAMA_ORIGINS", "").split(",")):
+        detail = "OLLAMA_ORIGINS allows every origin (*): any web page the user opens can call "
+        detail += "the local Ollama API"
+        details[detail] = None
+    scan.findings += [ConfigFinding(item, "modelserver", d) for d in details]
+
+
 def _scan_text(
     scan: ConfigScan,
     item: str,
@@ -707,6 +849,8 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
             hashed = encoded if typed == encoded else encoded + "\0" + typed
             fingerprint = _sha256(hashed.encode("utf-8"))
             scan._add(ConfigItem(item_id, item_kind, fingerprint, show(encoded)))
+            file_env = pinned.get("env") if isinstance(pinned, Mapping) else None
+            _check_model_servers(scan, item_id, keyed, file_env)
             # The entry is scanned decoded and with its names: "ghp_..." is a token only
             # after decoding, and a server can be named "ignore all previous instructions".
             # A .env holding secrets is normal: its entries are scanned for injection only, and
@@ -1533,7 +1677,7 @@ def split_accepted(
         item = scan.items.get(f.item)
         record = accepted.get(f.item)
         ok = (
-            f.kind == "injection"
+            f.kind in ACCEPTABLE
             and item is not None
             and record is not None
             and record.get("fingerprint") == item.fingerprint

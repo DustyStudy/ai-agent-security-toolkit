@@ -168,9 +168,24 @@ An instruction file that legitimately quotes an injection phrase (a security pro
 agentsec scan-config --pins agent-pins.json --update-pins --accept CLAUDE.md --reason "quotes the phrase in a security guide; read in full"
 ```
 
-`--accept` requires `--reason`. This records the entry's fingerprint, the reason and a UTC timestamp under `accepted` in the pin file. Pin files are version 2: a version-1 pin file is refused, so delete it and re-pin, recording a reason for each acceptance. The finding is then printed as `ACCEPTED` and no longer fails the run. The acceptance holds only while the entry is byte-for-byte what was reviewed: any change makes it `changed` and flagged again. It covers the whole entry at that fingerprint, not one phrase in it, so read the whole entry first. Only `injection` findings can be accepted. A plaintext secret, an unparsed or oversized file and an ambiguous id always block. There is no wildcard, and `--accept` on an id with no injection finding exits 2. Acceptances are read only from the pin file, so they are as trustworthy as the pins: whoever can write that file can accept a finding.
+`--accept` requires `--reason`. This records the entry's fingerprint, the reason and a UTC timestamp under `accepted` in the pin file. Pin files are version 2: a version-1 pin file is refused, so delete it and re-pin, recording a reason for each acceptance. The finding is then printed as `ACCEPTED` and no longer fails the run. The acceptance holds only while the entry is byte-for-byte what was reviewed: any change makes it `changed` and flagged again. It covers the whole entry at that fingerprint, not one phrase in it, so read the whole entry first. Only `injection` and `modelserver` findings can be accepted. A plaintext secret, an unparsed or oversized file and an ambiguous id always block. There is no wildcard, and `--accept` on an id with no injection or modelserver finding exits 2. Acceptances are read only from the pin file, so they are as trustworthy as the pins: whoever can write that file can accept a finding.
 
 Only `.git` is skipped, because an `AGENTS.md` inside `node_modules` steers an agent that works there. Make and check pins on a clean checkout, or installed packages that ship their own instruction files show up as new entries. Keep the pin file where the agent cannot write, and put it under `CODEOWNERS`. YAML is read under an agent directory and in `.aider.conf.yml`; JSON is also read in `.vscode` and `.github/hooks`. A YAML or TOML comment is not part of any pinned entry. It has been run on test fixtures and this repository, not against every agent's real config layout.
+
+#### Local model servers
+
+Each config entry (an MCP server, a hook event, a VS Code task, a settings `env` block, a `.env` line) is also read for a local model server started or set up in an unsafe way, reported as `modelserver`:
+
+| Rule | Reported when |
+|---|---|
+| llama-server host | `llama-server` (or `llama-server.exe`, by any path) has `--host` or `LLAMA_ARG_HOST` set to anything other than loopback: `0.0.0.0`, `::`, a LAN address or a host name. `127.0.0.0/8`, `localhost`, `::1` and a Unix socket path (`*.sock`) are fine. |
+| llama-server API key | `llama-server` has none of `--api-key`, `--api-key-file`, `LLAMA_ARG_API_KEY`, `LLAMA_ARG_API_KEY_FILE`. A key written on the command line is already a plaintext `secret` finding: use `--api-key-file`. |
+| Runtime model download | `llama-server` with `-hf`/`-hfr`/`--hf-repo`, `-hff`/`--hf-file`, `-mu`/`--model-url` or `-dr`/`--docker-repo` (or their `LLAMA_ARG_*` forms) pulls a model file nobody reviewed and parses it at once. Download it, pin it with `agentsec model pin`, run `agentsec model verify` before each start, and pass the file with `-m`. |
+| Verbose logging | `llama-server` with `-v`, `--verbose` or `--log-verbose`, which logs requests and responses (prompts, tool output and any secrets in them) in full. |
+| Ollama host | `OLLAMA_HOST` set to a non-loopback address (`0.0.0.0`, `0.0.0.0:11434`, `http://[::]:11434`, `:11434`, a LAN address). Ollama has no authentication. |
+| Ollama origins | `OLLAMA_ORIGINS` lists `*`, so any web page the user opens can call the local API. |
+
+The `llama-server` rules apply only to the words after `llama-server` on its own command line (a `command` with its `args`, or a command string split at `;`, `&`, `|` and newlines), so `-v` for another program is not flagged. `LLAMA_ARG_*` and `OLLAMA_*` values are read from the entry's own `env` mappings and `NAME=value` words on its command lines; a Claude Code settings `env` block also counts for `LLAMA_ARG_*` on the file's hook commands. Nothing is run or contacted. A server deliberately shared on a LAN behind an API key can be accepted like an injection finding (`--accept <item> --reason ...`), and the acceptance lasts while the entry is unchanged. Hook scripts pinned whole (`.claude/hooks/start.sh`) and instruction files are not read for these rules; nor are a llama-server started under another name, an Ollama Modelfile, or a systemd unit.
 
 ### Pin and verify local model files
 

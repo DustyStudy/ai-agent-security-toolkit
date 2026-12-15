@@ -426,14 +426,31 @@ _LOAD_FLAGS = {
 # Git runs commands that the repository's own config names (.git/config is agent-writable in
 # cwd_roots). Config given in the environment outranks it; each value here is what git does
 # without the setting, so normal use is unchanged. diff.external has no such value (empty
-# fails), so diff, log and show get --no-ext-diff instead. Filter drivers can't be listed.
+# fails), so diff, log, show, blame and annotate get --no-ext-diff --no-textconv instead, and
+# cat-file and grep may not ask for textconv or filters. Filter drivers can't be listed.
 _GIT_SAFE_CONFIG = (
     ("core.fsmonitor", "false"),
     ("core.hooksPath", os.devnull if os.name == "posix" else "\\\\.\\NUL"),
     ("core.pager", "cat"),
     ("protocol.ext.allow", "never"),
+    ("log.showSignature", "false"),
+    ("commit.gpgSign", "false"),
+    ("tag.gpgSign", "false"),
 )
-_GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show")
+_GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate")
+_GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
+
+
+def _git_convert_option(a: str) -> bool:
+    """``a`` is git's --textconv or --filters, or an abbreviation git accepts for one."""
+    return len(a) > 2 and ("--textconv".startswith(a) or a == "--filters")
+
+
+def _git_no_convert(args: list[str]) -> list[str]:
+    """``args`` with --no-ext-diff --no-textconv after the caller's options, so they win."""
+    end = next((i for i, a in enumerate(args) if a in ("--", "--end-of-options")), len(args))
+    # Twice: a caller's last option may take the next argument as its value (--line-prefix).
+    return [*args[:end], *_GIT_NO_CONVERT, *_GIT_NO_CONVERT, *args[end:]]
 
 
 def _git_env(base: Mapping[str, str]) -> dict[str, str]:
@@ -1019,7 +1036,10 @@ class SafeCommandRunner:
             child_env = _git_env(self._env)
             if args and args[0] in _GIT_EXT_DIFF_SUBCOMMANDS:
                 # diff.<driver>.command and textconv also come from agent-writable config.
-                args = [args[0], "--no-ext-diff", "--no-textconv", *args[1:]]
+                args = _git_no_convert(args)
+            elif args and args[0] in ("cat-file", "grep") and any(map(_git_convert_option, args)):
+                # grep refuses options after its pattern, so these two can't take ours last.
+                raise CommandDenied(f"git {args[0]} may not run textconv or filter drivers")
         argv = [argv0, *args]
         if self._prefix:  # the prefix cds to workdir; unshare then starts argv0 by path
             run = self._run_bounded([*self._prefix, workdir, *argv], workdir, child_env=child_env)

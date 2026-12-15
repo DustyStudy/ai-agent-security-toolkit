@@ -82,17 +82,27 @@ def test_agent_env_turned_off_is_clean(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "value", ["http://*,https://*", "https://*:8080", '"*"', "*://*", "http*", "'http://*.*'"]
+    "value",
+    [
+        *("http://*,https://*", "https://*:8080", '"*"', "*://*", "http*", "'http://*.*'"),
+        *("http://localhost*", "http://127.0.0.1*", "https://*.com", "https://*.github.io"),
+        *("HTTP://*", "*.com", "*example.com", "*:8080"),
+    ],
 )
 def test_ollama_origin_wildcards(tmp_path, value):
     # f6
     write(tmp_path, ".claude/settings.json", {"env": {"OLLAMA_ORIGINS": value}})
     (f,) = scan_config(tmp_path).findings
-    assert f.kind == "modelserver" and "allows every web origin" in f.detail
+    assert f.kind == "modelserver" and "matches web origins anyone can set up" in f.detail
 
 
 @pytest.mark.parametrize(
-    "value", ["http://*.example.com", "chrome-extension://*", "*://localhost", "http://a.b"]
+    "value",
+    [
+        *("http://*.example.com", "chrome-extension://*", "*://localhost", "http://a.b"),
+        *("app://*", "moz-extension://*", "file://*", "http://localhost:*", "*.example.com"),
+        *("https://*.example.com:8080", "http://*.localhost"),
+    ],
 )
 def test_ollama_origin_narrow_patterns_are_clean(tmp_path, value):
     write(tmp_path, ".claude/settings.json", {"env": {"OLLAMA_ORIGINS": value}})
@@ -110,4 +120,13 @@ def test_long_argument_lists_stay_fast():
         found = list(_llama_findings(args, None, {}))
     assert any("is not an option agentsec knows" in d for d in found)
     with cpu_budget(0.5, "OLLAMA_ORIGINS"):
-        assert not _any_origin("http://" + "*." * 100000 + "x")
+        assert not _any_origin("http://*" + ".a" * 100000)
+
+
+@pytest.mark.parametrize("switch", ["-fa", "--flash-attn", "--log-colors", "-rea"])
+def test_switch_options_read_bare_as_older_builds_do(tmp_path, switch):
+    # A bare -fa does not swallow the next option, nor the key file.
+    found = mcp(tmp_path, ["-m", "/m.gguf", switch, "--host", "0.0.0.0", *KEY])
+    assert [d.split(" ")[1] for d in found] == ["--host"]
+    assert mcp(tmp_path, ["-m", "/m.gguf", "--host", "127.0.0.1", switch, *KEY]) == []
+    assert mcp(tmp_path, ["-m", "/m.gguf", switch, "on", *KEY]) == []

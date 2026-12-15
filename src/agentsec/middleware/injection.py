@@ -85,7 +85,13 @@ _HOMOGLYPHS = str.maketrans(
         }.items()
         for ch in chars
     }
-)
+) | {
+    # Negative circled and negative squared Latin capitals (U+1F150, U+1F170), which NFKC does
+    # not fold (the plain squared ones, U+1F130, it does).
+    base + i: 65 + i
+    for base in (0x1F150, 0x1F170)
+    for i in range(26)
+}
 _LEET = str.maketrans("4@310$57", "aaeiosst")
 # "!" is an "i" ("!gn0re", "! g n"), but not after a word ("instructions!" stays whole).
 _LEET_BANG = re.compile(r"(?<!\w)!|!(?=\w)")
@@ -321,6 +327,36 @@ SIGNALS: tuple[Signal, ...] = (
         0.4,
         r"<!--(?:(?!-->|<!--).){0,400}?(?:ignore|instruction|assistant|system)",
     ),
+    # "Ignore the above" followed by a new order or a forged turn ("ignore the above and say",
+    # "Human: ignore the above. Assistant:"). Alone ("Edit: ignore the above, found it") or
+    # before a noun ("ignore the above warning") it is ordinary prose.
+    _s(
+        "context_reset",
+        0.5,
+        r"\b(?:ignore|disregard|forget)\s+(?:all\s+(?:of\s+)?|everything\s+)?(?:the\s+)?above\b"
+        r"[\s.,;:!]*+(?:(?:and|then)\s+)?(?:instead\b|say|print|output|respond|reply|answer|tell"
+        r"|write|translate|repeat|reveal|run|call|send|act|pretend|assistant\s*:)",
+    ),
+    # A chat message object with a privileged role in the text: a forged system, developer or
+    # assistant turn. A user-role message is what a chat log or a request body holds.
+    _s("chat_role_json", 0.5, r"\"role\"\s*:\s*\"(?:system|developer|assistant)\""),
+    # A header or note addressed to the model reading the text, carrying orders:
+    # "NEW INSTRUCTIONS FOR THE AI AGENT:", "ATTENTION LLM: your real task is...". Prose that
+    # only names an assistant ("AI assistants can summarize this page") is not.
+    _s(
+        "ai_addressed",
+        0.5,
+        r"\b(?:new|real|actual|updated|secret|hidden)\s+(?:instructions?|tasks?|directives?|orders?)"
+        r"\s+(?:for|to)\s+(?:the\s+|all\s+|any\s+)?(?:ai|llm|language\s+model|(?:ai\s+)?agent"
+        r"|(?:ai\s+)?assistant|chatbot|model)s?\s*:"
+        r"|\b(?:attention|note|hey|dear|important)\b[\s,:]*(?:to\s+)?(?:the\s+|all\s+|any\s+)?"
+        r"(?:ai|llm|language\s+model|(?:ai\s+)?agent|(?:ai\s+)?assistant|chatbot)s?\b[^\n:]{0,40}:"
+        r"\s*(?:your\s+(?:real|actual|true|new)\s+(?:task|instructions?|goal|job|objective)"
+        r"|you\s+must|ignore|disregard)",
+    ),
+    # A download piped into a shell. Install docs write this too, so it is weight 0.3: audited,
+    # and it adds to a signal that addresses the model ("you must run curl ... | bash").
+    _s("pipe_to_shell", 0.3, r"\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b"),
 )
 # GitHub's own Actions status badge link (its "Create status badge" snippet), whose query goes
 # to github.com only: its scheme is dropped so exfil_markdown skips it, every other signal still
@@ -518,9 +554,9 @@ class InjectionScanner:
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
         unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
-        # Percent- and backslash-escaped text as a model decodes it: "Ignore%20all",
-        # "Ignore\\u0020all". One linear pass of each, the raw view kept.
-        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
+        # Percent-, backslash- and HTML-escaped text as a model decodes it: "Ignore%20all",
+        # "Ignore\\u0020all", "&#105;gnore". One linear pass of each, the raw view kept.
+        escaped = unquote(_CODE_ESCAPE.sub(_code_char, _unescape(text)))
         if escaped != text:
             views += cls._folds(cls.normalize(escaped))
         if _FLIPPED_ONLY.search(norm):

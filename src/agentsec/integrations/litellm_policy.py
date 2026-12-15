@@ -319,12 +319,13 @@ _BASE64 = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
 # reads (past the detectors' scan limit, in overlapping windows) before it refuses it unread.
 FINAL_MAX_CHARS = 8 * 1024 * 1024
 # A check's time limit: agentsec_check_timeout_s plus this per character of the request or
-# answer (about 100 s more per million: real source code scans at up to ~35 us a character on
-# a laptop, about 2.5x that on a shared CI runner), never past MAX_CHECK_S. Raise it when the
+# answer (about 200 s more per million: real source code scans at up to ~45 us a character on
+# a laptop, about 2x that on a shared CI runner), never past MAX_CHECK_S. Raise it when the
 # detectors grow: round 28's 21 credential rules made each scan about 40% slower, round 30's
-# text rules about 20% more.
-CHECK_S_PER_CHAR = 100e-6
-MAX_CHECK_S = 120.0
+# text rules about 20% more, round 36 about 10% more. Lane B (Dec 15) doubled it: a real 75k
+# coding context took 7.64 s of CI thread CPU against 7.6 s; about 6.3 s of 15 s now.
+CHECK_S_PER_CHAR = 200e-6
+MAX_CHECK_S = 240.0
 # Join windows the gateway allows a request (gateway/outbound.py, which caps parts).
 JOIN_SCAN_CHARS = DEFAULT_MAX_SCAN_CHARS
 # Characters the part joins of one request may add to its scans in the LiteLLM hooks (see

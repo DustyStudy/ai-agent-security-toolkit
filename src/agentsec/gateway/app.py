@@ -1158,6 +1158,12 @@ class Gateway:
                         )
                         renamed = before.casefold() != name.casefold()
                         if renamed:
+                            # An admin disable of the old name follows the person to the new
+                            # one; this runs first, as the line below admin-disables the old name.
+                            if self._tokens is not None:
+                                await self._off_loop(
+                                    self._control_pool, self._tokens.carry_disable, before, name
+                                )
                             # Renamed: the old sign-in name is no longer this person. Like a
                             # delete, only `token enable` lifts it: no SCIM write can.
                             await self._scim_effect(log, "renamed", before, False, source="admin")

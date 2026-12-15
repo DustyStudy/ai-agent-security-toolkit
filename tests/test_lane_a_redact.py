@@ -242,3 +242,40 @@ def test_stdin_forms_without_password_stay(text: str) -> None:
 def test_stdin_rules_stay_linear(unit: str) -> None:
     with cpu_budget(2):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
+
+
+# --- R7: JWK private members with unquoted keys or the value on the next line ---------------
+
+_D = base64.urlsafe_b64encode(bytes(range(7, 71))).decode().rstrip("=")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "const key = {kty: 'RSA', n: 'abc', e: 'AQAB', d: '" + _D + "'};",
+        "{kty: RSA, n: abc, e: AQAB, d: " + _D + "}",
+        "{kty: 'RSA', n: 'abc', qi: '" + _D + "'}",
+        "{kty: oct,\n  k: " + _D + "}",
+        '{\n  "kty": "EC",\n  "d":\n    "' + _D + '"\n}',
+    ],
+)
+def test_jwk_unquoted_and_next_line(text: str) -> None:
+    assert _D not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{n: abc, d: " + _D + "}",
+        "opts = {mode: fast, d: " + _D + "}",
+        '{\n  "d":\n    "' + _D + '"\n}',
+    ],
+)
+def test_jwk_member_without_kty_stays(text: str) -> None:
+    assert _D in _red(text)
+
+
+@pytest.mark.parametrize("unit", ["{d:", ",\n d:\n ", "kty: RSA, d: ", ", k:"])
+def test_jwk_rule_stays_linear(unit: str) -> None:
+    with cpu_budget(2):
+        redact_text((unit * (200_000 // len(unit) + 1))[:200_000], raw=True)

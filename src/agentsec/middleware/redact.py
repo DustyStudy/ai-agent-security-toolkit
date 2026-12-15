@@ -1971,14 +1971,16 @@ _RULES: tuple[_Rule, ...] = (
         re.compile(r"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+"),
     ),
     # A JWK's private members (RSA d p q dp dq qi, EC/OKP d, oct k), only near a "kty": JSON
-    # (also escaped inside a string), a Python repr ('d': ...) or YAML (d: ...).
+    # (also escaped inside a string), a Python repr ('d': ...), YAML (d: ...) or a JS/YAML flow
+    # literal ({kty: 'RSA', d: ...}); the value may sit on the next line.
     _Rule(
         "private_key_block",
         "secret",
         re.compile(
             r"(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
-            r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k))"
-            r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?([A-Za-z0-9_-]{16,}+=*+)(?![+/.])"
+            r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k)"
+            r"|[{,][ \t]*+(?:\r?\n[ \t]*+)?(?:d|p|q|dp|dq|qi|k))"
+            r"[ \t]*:[ \t]*+(?:\r?\n[ \t]*+)?(?:\\{0,7}[\"'])?([A-Za-z0-9_-]{16,}+=*+)(?![+/.])"
         ),
         check=_in_jwk,
         group=1,

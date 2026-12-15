@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 
 import pytest
 
-from agentsec.middleware.redact import redact_text
+from agentsec.middleware.redact import find_sensitive, redact_text
 from tests.timing import cpu_budget
 
 # A 200k-char scan runs every rule: ~1.0-1.7 s CPU alone, up to ~7 s under pytest -n auto (24
@@ -326,3 +327,32 @@ def test_percent_text_without_secret_stays(text: str) -> None:
 def test_percent_view_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR_SLOW):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000], raw=True)
+
+
+def test_fully_encoded_token_far_into_text() -> None:
+    hidden = "".join(f"%{ord(c):02x}" for c in "gh" + "p_") + _GH_BODY
+    text = "x = 1\n" * 10_000 + "url " + hidden + " end\n" + "y = 2\n" * 10_000
+    out = _red(text)
+    assert _GH_BODY not in out and out.count("[REDACTED:github_token]") == 1
+
+
+def _cpu(text: str) -> float:
+    best = float("inf")
+    for _ in range(3):
+        start = time.thread_time()
+        find_sensitive(text, max_scan_chars=len(text))
+        best = min(best, time.thread_time() - start)
+    return best
+
+
+def test_ordinary_url_escapes_cost_no_second_scan() -> None:
+    code = "def f(a, b):\n    return a.get('k') or b  # see docs\n" * 600
+    third = len(code) // 3
+    escaped = code[:third] + " /a%20b " + code[third : 2 * third] + " c%2Fd%3A " + code[2 * third :]
+    plain_cost, escaped_cost = _cpu(code), _cpu(escaped)
+    assert escaped_cost < 1.5 * plain_cost + 0.02, (plain_cost, escaped_cost)
+
+
+def test_many_suspicious_escapes_stay_linear() -> None:
+    with cpu_budget(_LINEAR):
+        redact_text("%41" * (190_000 // 3), raw=True)

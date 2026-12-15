@@ -8,7 +8,7 @@ import functools
 import itertools
 import re
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 
 # Same rationale as agentsec.middleware.injection.DEFAULT_MAX_SCAN_CHARS: this runs over
@@ -100,29 +100,61 @@ _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
 _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
 
 
-def _pct_decoded(text: str, origin: list[int] | None) -> tuple[str, list[int], list[int]]:
-    """``text`` with each %XX decoded (gh%70_..., ghp%5F...), plus each character's start and
-    end in the caller's text (``origin`` maps ``text`` back to it, as from :func:`_folded`), so
-    a match redacts the whole encoded span."""
+# An escape of a token character [A-Za-z0-9_+=.-], which ordinary URL encoding never makes
+# (%20, %2F, %3A do not count), also double-encoded (%2570).
+_PCT_SUSPECT = re.compile(r"%(?:[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff]|3[0-9Dd]|2[BbDdEe])")
+_PCT_REACH = 1024
+_WS = re.compile(r"\s")
+
+
+def _pct_round(
+    text: str, starts: Sequence[int], ends: Sequence[int]
+) -> tuple[str, list[int], list[int]]:
+    """``text`` with each %XX decoded; ``starts[i]``/``ends[i]``: ``text[i]``'s span in the
+    caller's text, carried to each decoded character so a match redacts the whole encoded span."""
     out: list[str] = []
-    starts: list[int] = []
-    ends: list[int] = []
-
-    def keep(a: int, b: int) -> None:
-        out.append(text[a:b])
-        src = range(a, b) if origin is None else origin[a:b]
-        starts.extend(src)
-        ends.extend(i + 1 for i in src)
-
+    s: list[int] = []
+    e: list[int] = []
     cursor = 0
     for m in _PCT.finditer(text):
-        keep(cursor, m.start())
+        out.append(text[cursor : m.start()])
+        s.extend(starts[cursor : m.start()])
+        e.extend(ends[cursor : m.start()])
         out.append(chr(int(m[0][1:], 16)))
-        starts.append(m.start() if origin is None else origin[m.start()])
-        ends.append(m.end() if origin is None else origin[m.end() - 1] + 1)
+        s.append(starts[m.start()])
+        e.append(ends[m.end() - 1])
         cursor = m.end()
-    keep(cursor, len(text))
-    return "".join(out), starts, ends
+    out.append(text[cursor:])
+    s.extend(starts[cursor:])
+    e.extend(ends[cursor:])
+    return "".join(out), s, e
+
+
+def _pct_windows(
+    text: str, origin: list[int] | None
+) -> list[tuple[str, list[int], list[int]]]:
+    """Decoded views (gh%70_..., ghp%5F...) of the windows of ``text`` around suspicious
+    escapes, each with its characters' starts and ends in the caller's text (``origin`` maps
+    ``text`` back to it, as from :func:`_folded`). Empty when there is no suspicious escape, so
+    ordinary percent-encoded text costs no second scan."""
+    spans: list[list[int]] = []
+    for m in _PCT_SUSPECT.finditer(text):
+        a, b = max(0, m.start() - _PCT_REACH), m.end() + _PCT_REACH
+        if spans and a <= spans[-1][1]:
+            spans[-1][1] = b
+        else:
+            spans.append([a, b])
+    views = []
+    for a, b in spans:
+        # Widen each cut to whitespace (at most 256 more characters), so it does not make a
+        # word start or end mid-token.
+        lead = [m.start() for m in _WS.finditer(text, max(0, a - 256), a)]
+        a = lead[-1] if lead else a
+        b = min(len(text), b)
+        b = n.end() if (n := _WS.search(text, b, b + 256)) is not None else b
+        starts: Sequence[int] = range(a, b) if origin is None else origin[a:b]
+        views.append(_pct_round(text[a:b], starts, [i + 1 for i in starts]))
+    return views
 
 
 @dataclass(frozen=True)
@@ -2465,9 +2497,9 @@ def find_sensitive(
     passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
         (scanned, origin, None, rules)
     ]
-    if builtin and "%" in scanned and _PCT.search(scanned):
-        # A token hidden by percent-escapes (gh%70_...): the secret rules on the decoded text.
-        passes.append((*_pct_decoded(scanned, origin), _SECRET_RULES))
+    if builtin and "%" in scanned:
+        # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
+        passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char)

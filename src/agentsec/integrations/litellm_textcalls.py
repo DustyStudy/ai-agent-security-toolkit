@@ -174,7 +174,11 @@ def text_calls(
     another name there is data (``[{"name": "train", "parameters": {...}}]``) or prose."""
     names = None if known is None else frozenset(map(_norm, known))
     out: dict[tuple[str, str], list[tuple[str, Any]]] = {}
-    for text in dict.fromkeys(texts):
+    texts = list(texts)
+    # vLLM's xlam parser runs its fence, [TOOL_CALLS] and <tool_call> passes over the text after
+    # the FIRST </think> alone, so fence pairing starts there: that text is a view of its own.
+    after = [t.partition("</think>")[2] for t in texts if "</think>" in t]
+    for text in dict.fromkeys([*texts, *after]):
         seen: dict[tuple[str, str], list[tuple[str, Any]]] = {}
         for name, args in _calls(text, tick, names, declared):
             args = args.raw if isinstance(args, _Dup) else args

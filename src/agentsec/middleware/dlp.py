@@ -780,11 +780,15 @@ def _named(
                 yield from _ssn_leaves(v[1], f"{path}[{i}][1]", extra, depth + 2)
     elif isinstance(value, str):
         text = f"{name}: {value}"
+        bare = fold(value.strip())
+        scheme, _, rest = bare.partition(" ")
         if (
             name != "ssn"
             and len(value.strip()) >= 4
-            and not _REFERENCE.fullmatch(fold(value.strip()))
-            and fold(value.strip()).lower() not in _AUTH_SCHEMES
+            and not _REFERENCE.fullmatch(bare)
+            # "Bearer $TOKEN": a scheme then a reference is a placeholder, not a credential
+            and not (scheme.lower() in _AUTH_SCHEMES and _REFERENCE.fullmatch(rest.strip()))
+            and bare.lower() not in _AUTH_SCHEMES
             and not find_sensitive(
                 text, include_pii=False, raw=True, skip=lambda f: _is_reference(text, f)
             )

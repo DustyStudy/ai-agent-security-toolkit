@@ -49,9 +49,17 @@ def test_json_string_is_read_with_its_keys_as_the_native_value(native: object) -
     assert {m.kind for m in got.matches} == {m.kind for m in want.matches}
 
 
-def test_benign_json_string_still_passes() -> None:
-    body = json.dumps({"query": "weather in Paris", "page": 2, "tags": [["lang", "en"]]})
-    assert DlpPolicy().scan_args({"body": body}, "http_post").action is None
+@pytest.mark.parametrize(
+    "native",
+    [
+        {"query": "weather in Paris", "page": 2, "tags": [["lang", "en"]]},
+        {"name": "Authorization", "value": "Bearer $TOKEN"},  # a placeholder, not a secret
+    ],
+)
+def test_benign_json_string_still_passes(native: object) -> None:
+    p = DlpPolicy()
+    assert p.scan_args({"h": native}, "http_post").action is None
+    assert p.scan_args({"body": json.dumps(native)}, "http_post").action is None
 
 
 @pytest.mark.parametrize(

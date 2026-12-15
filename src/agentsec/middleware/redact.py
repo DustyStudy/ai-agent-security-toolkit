@@ -183,7 +183,7 @@ class _Rule:
 def _b64_head(text: str) -> bytes:
     """The first bytes a (possibly line-wrapped) base64 run decodes to, leading blanks
     stripped (b"" if it does not decode). 512 bytes: a PEM header can run past 96."""
-    run = re.sub(r"\s+", "", text[:1024])[:684]
+    run = re.sub(r"\s+|\\[rn]", "", text[:1024])[:684]
     try:
         return base64.b64decode(run[: len(run) - len(run) % 4]).lstrip()
     except ValueError:
@@ -2052,8 +2052,10 @@ _RULES: tuple[_Rule, ...] = (
         # never starts a new header: a match the check refuses then ends where the next
         # candidate starts, not at the end of the text (a rescan per header).
         re.compile(
-            r"(?<![A-Za-z0-9+/])(?:" + _B64_BEGIN + r")[A-Za-z0-9+/]*+"
-            r"(?:\r?\n[ \t]*+(?!" + _B64_BEGIN + r")[A-Za-z0-9+/]++(?==*+[ \t]*+(?:\r?\n|\Z)))*+"
+            r"(?:(?<![A-Za-z0-9+/])|(?<=\\[nr]))(?:" + _B64_BEGIN + r")[A-Za-z0-9+/]*+"
+            # Line breaks also escaped (\n, \r\n): the block inside a JSON string or bytes repr.
+            r"(?:(?:\r?\n|\\r\\n|\\n)[ \t]*+(?!" + _B64_BEGIN + r")[A-Za-z0-9+/]++"
+            r"(?==*+[ \t]*+(?:\r?\n|\\r\\n|\\n|\Z|\\{0,7}[\"'])))*+"
             r"=*+"
         ),
         check=lambda m: b"PRIVATE KEY-----" in _b64_head(m.group()),

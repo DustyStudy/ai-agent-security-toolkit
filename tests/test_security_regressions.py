@@ -1074,7 +1074,7 @@ def test_file_sink_path_is_fixed_at_construction(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "tail",
     [
-        None,  # valid record but no trailing newline
+        # A valid record that only lost its newline now resumes (tests/test_r36_audit.py).
         '{"seq": 1, "hash": null}\n',
         '{"seq": "1", "hash": "' + "0" * 64 + '"}\n',
         '{"seq": 1, "hash": "' + "0" * 64 + '"}\n',  # well-formed but hash does not match
@@ -1083,11 +1083,8 @@ def test_file_sink_path_is_fixed_at_construction(tmp_path, monkeypatch):
 def test_resume_refuses_a_last_record_it_cannot_safely_chain_onto(tmp_path, tail):
     path = tmp_path / "audit.jsonl"
     AuditLogger(FileSink(path)).log("prompt", text="hi")
-    if tail is None:
-        path.write_text(path.read_text(encoding="utf-8").rstrip("\n"), encoding="utf-8")
-    else:
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(tail)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(tail)
     with pytest.raises(ValueError, match="torn write"):
         AuditLogger(FileSink(path))
 

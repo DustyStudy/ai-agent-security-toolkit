@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -211,14 +210,24 @@ class ScimDirectory:
                 changes = value
             else:
                 changes = {path: None if kind == "remove" else value}
-            for attr, v in changes.items():
-                key = str(attr)
-                if key.lower().startswith(_CORE_PREFIX):
-                    key = key[len(_CORE_PREFIX) :]
-                name = next((f for f in _FIELDS if f.lower() == key.lower()), None)
+            pending = list(changes.items())
+            while pending:
+                attr, v = pending.pop(0)
+                key = str(attr).strip()
+                low = key.lower()
+                if low == USER_SCHEMA.lower():
+                    # The core schema URN alone addresses the user: its value holds the fields.
+                    if not isinstance(v, dict):
+                        raise ScimError(400, f"{attr!r} needs an object", "invalidValue")
+                    pending[:0] = v.items()
+                    continue
+                if low.startswith(_CORE_PREFIX) or low.startswith(USER_SCHEMA.lower() + "."):
+                    key = key[len(_CORE_PREFIX) :].strip()
+                    low = key.lower()
+                name = next((f for f in _FIELDS if f.lower() == low), None)
                 if name is None:
-                    # A sub-path of active or userName is refused, never skipped.
-                    if re.split(r"[.\[]", key, maxsplit=1)[0].lower() in ("active", "username"):
+                    # Anything naming active or userName is refused, never skipped: fail closed.
+                    if "active" in low or "username" in low:
                         raise ScimError(400, f"unsupported attribute {attr!r}", "invalidPath")
                     # Entra ID sends name.givenName, emails[...] and extension paths beside
                     # active: skip what is not stored, so they never block a deactivation.

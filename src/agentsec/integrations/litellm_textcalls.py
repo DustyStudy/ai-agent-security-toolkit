@@ -207,7 +207,8 @@ def _calls(
         block = m.group(1)  # decoded alone: a string cannot run on past its fence
         off = 4 * block.startswith("json")
         v, end = _json(block, off)
-        if v is _DEEP or end > off and not block[end:].strip():
+        # Only JSON whitespace may follow (json.loads refuses U+00A0, \x1f, U+2028 there).
+        if v is _DEEP or end > off and not block[end:].strip(" \t\n\r"):
             if m.start() != fence and (isinstance(v, dict | list) or v is _DEEP):
                 starts.append(m.start(1) + off)
             break

@@ -387,18 +387,22 @@ def _is_link(path: str) -> bool:
 _SEARCH_PATH_VARS = frozenset({
     "PYTHONPATH", "NODE_PATH", "PERL5LIB", "PERLLIB", "RUBYLIB", "GEM_PATH", "CLASSPATH",
     "PSMODULEPATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+    "GCONV_PATH",
 })  # fmt: skip
 _STARTUP_FILE_VARS = frozenset({
     "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PYTHONSTARTUP", "BASH_ENV", "ENV", "PYTHONHOME",
     "PYTHONUSERBASE", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "SSL_CERT_FILE",
     "SSL_CERT_DIR", "DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER_PATH", "CORECLR_PROFILER_PATH_32",
     "CORECLR_PROFILER_PATH_64", "COR_PROFILER_PATH", "COR_PROFILER_PATH_32", "COR_PROFILER_PATH_64",
-    "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
+    "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "LD_AUDIT",
+    "PYTHONPYCACHEPREFIX", "DOTNET_ADDITIONAL_DEPS", "DOTNET_ROOT", "DOTNET_ROOT(X86)",
+    "DOTNET_ROOT_X64", "DOTNET_ROOT_X86", "DOTNET_ROOT_ARM64", "RUBYGEMS_GEMDEPS",
 })  # fmt: skip
-# "@" and -XX:VMOptionsFile= are argument files; the -D properties are path lists the JVM loads
+# "@", -XX:VMOptionsFile= and -XX:Flags= are argument files, -Xrun names a native library; the -D properties are path lists the JVM loads
 # classes or libraries from.
 _JAVA_LOAD_FLAGS = (
-    "-javaagent", "-agentpath", "-agentlib", "-Xbootclasspath", "@", "-XX:VMOptionsFile=",
+    "-javaagent", "-agentpath", "-agentlib", "-Xrun", "-Xbootclasspath", "@",
+    "-XX:VMOptionsFile=", "-XX:Flags=",
     "-Djava.library.path", "-Dsun.boot.library.path", "-Djava.class.path", "-Djava.ext.dirs",
     "-Djava.endorsed.dirs",
 )  # fmt: skip
@@ -409,7 +413,7 @@ _JAVA_PATH_OPTIONS = (
 )  # fmt: skip
 _NODE_LOAD_FLAGS = (
     "--require", "--import", "--experimental-loader", "--loader", "-r", "--env-file",
-    "--env-file-if-exists", "--experimental-config-file",
+    "--env-file-if-exists", "--experimental-config-file", "--openssl-config", "--snapshot-blob",
 )  # fmt: skip
 _LOAD_FLAGS = {
     "NODE_OPTIONS": _NODE_LOAD_FLAGS,
@@ -419,6 +423,46 @@ _LOAD_FLAGS = {
     "_JAVA_OPTIONS": _JAVA_LOAD_FLAGS,
     "JDK_JAVA_OPTIONS": _JAVA_LOAD_FLAGS,
 }
+# Git runs commands that the repository's own config names (.git/config is agent-writable in
+# cwd_roots). Config given in the environment outranks it; each value here is what git does
+# without the setting, so normal use is unchanged. diff.external has no such value (empty
+# fails), so diff, log, show, blame and annotate get --no-ext-diff --no-textconv instead, and
+# cat-file and grep may not ask for textconv or filters. Filter drivers can't be listed.
+_GIT_SAFE_CONFIG = (
+    ("core.fsmonitor", "false"),
+    ("core.hooksPath", os.devnull if os.name == "posix" else "\\\\.\\NUL"),
+    ("core.pager", "cat"),
+    ("protocol.ext.allow", "never"),
+    ("log.showSignature", "false"),
+    ("commit.gpgSign", "false"),
+    ("tag.gpgSign", "false"),
+)
+_GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate")
+_GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
+
+
+def _git_convert_option(a: str) -> bool:
+    """``a`` is git's --textconv or --filters, or an abbreviation git accepts for one."""
+    return len(a) > 2 and ("--textconv".startswith(a) or a == "--filters")
+
+
+def _git_no_convert(args: list[str]) -> list[str]:
+    """``args`` with --no-ext-diff --no-textconv after the caller's options, so they win."""
+    end = next((i for i, a in enumerate(args) if a in ("--", "--end-of-options")), len(args))
+    # Twice: a caller's last option may take the next argument as its value (--line-prefix).
+    return [*args[:end], *_GIT_NO_CONVERT, *_GIT_NO_CONVERT, *args[end:]]
+
+
+def _git_env(base: Mapping[str, str]) -> dict[str, str]:
+    """``base`` plus GIT_CONFIG_COUNT entries for _GIT_SAFE_CONFIG, after any the caller set."""
+    out = dict(base)
+    count = next((k for k in out if k.upper() == "GIT_CONFIG_COUNT"), "GIT_CONFIG_COUNT")
+    n = int(out.get(count) or 0)
+    for i, (key, value) in enumerate(_GIT_SAFE_CONFIG, n):
+        out[f"GIT_CONFIG_KEY_{i}"] = key
+        out[f"GIT_CONFIG_VALUE_{i}"] = value
+    out[count] = str(n + len(_GIT_SAFE_CONFIG))
+    return out
 
 
 def _safe_entry(entry: str, roots: Sequence[str]) -> bool:
@@ -427,11 +471,11 @@ def _safe_entry(entry: str, roots: Sequence[str]) -> bool:
 
 def _startup_files(name: str, value: str) -> list[str]:
     """The paths in startup-file variable ``name``, split by that variable's own syntax."""
-    if name in ("SSL_CERT_DIR", "DOTNET_STARTUP_HOOKS"):
+    if name in ("SSL_CERT_DIR", "DOTNET_STARTUP_HOOKS", "DOTNET_ADDITIONAL_DEPS"):
         return value.split(os.pathsep)
     if os.name != "posix":
         return [value]
-    if name == "LD_PRELOAD":
+    if name in ("LD_PRELOAD", "LD_AUDIT"):
         return re.split(r"[\s:]+", value.strip())  # ld.so splits on spaces as well as colons
     if name in ("DYLD_INSERT_LIBRARIES", "PYTHONHOME"):  # PYTHONHOME may be prefix:exec_prefix
         return value.split(":")
@@ -520,7 +564,7 @@ def _option_loads_unsafe_code(name: str, value: str, roots: Sequence[str]) -> bo
         if not val:
             val = words[i + 1] if i + 1 < len(words) else ""
             skip = True
-        if flag in ("@", "-XX:VMOptionsFile="):
+        if flag in ("@", "-XX:VMOptionsFile=", "-XX:Flags="):
             paths = [val]
         elif flag == "--patch-module":  # <module>=<path list>
             paths = val.split("=", 1)[-1].split(os.pathsep)
@@ -830,7 +874,11 @@ class SafeCommandRunner:
             self._env[var] = "1"
 
     def _run_bounded(
-        self, argv: list[str], workdir: str, executable: str | None = None
+        self,
+        argv: list[str],
+        workdir: str,
+        executable: str | None = None,
+        child_env: Mapping[str, str] | None = None,
     ) -> tuple[bytes, bytes, int, bool, bool]:
         """Run ``argv`` and read its output incrementally, stopping the process at the cap.
 
@@ -843,7 +891,7 @@ class SafeCommandRunner:
             argv,
             executable=executable,
             cwd=workdir,
-            env=self._env,
+            env=self._env if child_env is None else child_env,
             # Never hand the child our stdin: under an MCP stdio server it is the JSON-RPC
             # channel, and a command that reads stdin would steal protocol frames.
             stdin=subprocess.DEVNULL,
@@ -983,11 +1031,20 @@ class SafeCommandRunner:
         if not ok:
             raise CommandDenied("working directory escapes allowed roots")
 
+        child_env = None
+        if os.path.splitext(os.path.basename(exe))[0].lower() == "git":
+            child_env = _git_env(self._env)
+            if args and args[0] in _GIT_EXT_DIFF_SUBCOMMANDS:
+                # diff.<driver>.command and textconv also come from agent-writable config.
+                args = _git_no_convert(args)
+            elif args and args[0] in ("cat-file", "grep") and any(map(_git_convert_option, args)):
+                # grep refuses options after its pattern, so these two can't take ours last.
+                raise CommandDenied(f"git {args[0]} may not run textconv or filter drivers")
         argv = [argv0, *args]
         if self._prefix:  # the prefix cds to workdir; unshare then starts argv0 by path
-            run = self._run_bounded([*self._prefix, workdir, *argv], workdir)
+            run = self._run_bounded([*self._prefix, workdir, *argv], workdir, child_env=child_env)
         else:  # exec the checked file itself, whatever happens to the link later
-            run = self._run_bounded(argv, workdir, executable=exe)
+            run = self._run_bounded(argv, workdir, executable=exe, child_env=child_env)
         out, err, code, timed_out, overflow = run
 
         limit = self.max_output_bytes

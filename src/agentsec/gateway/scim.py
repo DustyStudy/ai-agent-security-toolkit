@@ -28,6 +28,7 @@ LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
 PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error"
 MAX_PAGE = 200
+_CORE_PREFIX = USER_SCHEMA.lower() + ":"
 _FIELDS = ("userName", "externalId", "displayName", "active", "emails", "name")
 
 _SCHEMA = """
@@ -209,10 +210,32 @@ class ScimDirectory:
                 changes = value
             else:
                 changes = {path: None if kind == "remove" else value}
-            for attr, v in changes.items():
-                name = next((f for f in _FIELDS if f.lower() == str(attr).lower()), None)
+            pending = list(changes.items())
+            while pending:
+                attr, v = pending.pop(0)
+                key = str(attr).strip()
+                low = key.lower()
+                if low == USER_SCHEMA.lower():
+                    # The core schema URN alone addresses the user: its value holds the fields.
+                    if not isinstance(v, dict):
+                        raise ScimError(400, f"{attr!r} needs an object", "invalidValue")
+                    pending[:0] = v.items()
+                    continue
+                if low.startswith(_CORE_PREFIX) or low.startswith(USER_SCHEMA.lower() + "."):
+                    key = key[len(_CORE_PREFIX) :].strip()
+                    low = key.lower()
+                name = next((f for f in _FIELDS if f.lower() == low), None)
                 if name is None:
-                    raise ScimError(400, f"unsupported attribute {attr!r}", "invalidPath")
+                    # A path on active or userName itself (a filter, sub-attribute or other
+                    # schema's prefix) is refused, never skipped: fail closed. Extension names
+                    # that only contain the word (isActiveEmployee) are skipped like the rest,
+                    # so they cannot block a deactivation sent beside them.
+                    head = low.rsplit(":", 1)[-1].split("[", 1)[0].split(".", 1)[0].strip()
+                    if head in ("active", "username"):
+                        raise ScimError(400, f"unsupported attribute {attr!r}", "invalidPath")
+                    # Entra ID sends name.givenName, emails[...] and extension paths beside
+                    # active: skip what is not stored, so they never block a deactivation.
+                    continue
                 if v is None:
                     if name in ("userName", "active"):
                         raise ScimError(400, f"{name} cannot be removed", "mutability")

@@ -205,7 +205,8 @@ class OidcVerifier:
         if not isinstance(iat, int | float) or not math.isfinite(iat):
             raise TokenRejected("claim 'iat' must be a number")  # PyJWT accepts "123" too
         cutoff = self.revoked_before.get(user.casefold())
-        if cutoff is not None and iat <= cutoff:
+        # iat is the IdP's clock, cutoff the gateway's: allow the same skew, failing safe.
+        if cutoff is not None and iat <= cutoff + s.leeway_s:
             raise TokenRejected("token issued before the user's sessions were revoked")
         raw_groups = claims.get(s.groups_claim, [])
         if not isinstance(raw_groups, list) or not all(isinstance(g, str) for g in raw_groups):

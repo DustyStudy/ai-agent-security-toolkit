@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import bisect
 import functools
 import itertools
 import re
@@ -176,6 +178,43 @@ class _Rule:
     # group's end: a long secret is redacted whole, not only its first 4096 characters. A
     # function of the match when the closer is one of its groups (see _rest_to).
     rest: re.Pattern[str] | Callable[[re.Match[str]], re.Pattern[str]] | None = None
+
+
+def _b64_head(text: str) -> bytes:
+    """The first bytes a (possibly line-wrapped) base64 run decodes to, leading blanks
+    stripped (b"" if it does not decode). 512 bytes: a PEM header can run past 96."""
+    run = re.sub(r"\s+", "", text[:1024])[:684]
+    try:
+        return base64.b64decode(run[: len(run) - len(run) % 4]).lstrip()
+    except ValueError:
+        return b""
+
+
+# The base64 of "-----BEGIN " after no, or a few, leading blanks (each only its fixed chars).
+_B64_BEGIN = "|".join(
+    base64.b64encode(p).decode()[: len(p) * 4 // 3]
+    for p in (b"-----BEGIN ", b"\n-----BEGIN ", b"\r\n-----BEGIN ", b" -----BEGIN ")
+)
+
+# "kty" with a real key type: JSON (also escaped inside a string), a Python repr or YAML.
+_JWK_KTY = re.compile(
+    r"(?<![A-Za-z0-9_-])kty\\{0,7}[\"']?[ \t]*:[ \t]*\\{0,7}[\"']?(?:RSA|EC|OKP|oct)(?![A-Za-z0-9])"
+)
+_JWK_WINDOW = 16384
+
+
+@functools.lru_cache(maxsize=4)
+def _kty_spots(s: str) -> list[int]:
+    # Once per text (str caches its hash): a scan per member was quadratic in the members.
+    return [m.start() for m in _JWK_KTY.finditer(s)]
+
+
+def _in_jwk(m: re.Match[str]) -> bool:
+    """A "kty" member sits within 16 KiB of the match. No brace scoping: a nested object
+    (multi-prime "oth"), escaped JSON and YAML defeated it."""
+    spots = _kty_spots(m.string)
+    i = bisect.bisect_left(spots, m.start() - _JWK_WINDOW)
+    return i < len(spots) and spots[i] <= m.end() + _JWK_WINDOW
 
 
 def _rest_to(unit: Callable[[str], str], group: int) -> Callable[[re.Match[str]], re.Pattern[str]]:
@@ -374,7 +413,7 @@ _ARGV_ITEM = (
     r"\s*(?:\]|,\s*\\{0,7}[\"']))"
 )
 # -p then the value: a JSON item after it, or attached or after blanks (but not the item's end).
-_P_VALUE = r"-p(?:" + _ARGV_SEP + r"|[ \t]*(?!" + _ARGV_END + r"))"
+_P_VALUE = r"-p(?:" + _ARGV_SEP + r"|[ \t]*+(?!" + _ARGV_END + r"))"
 # A blank, or "=" (--value=x), before a value.
 _FLAG_GAP = r"(?:=|[ \t]+|" + _ARGV_SEP + r")"
 # A secret store's entry named like a credential, then its value, in either order: aws ssm
@@ -471,9 +510,39 @@ _CLI_FLAG = (
     + _ARGV_SEP
     + r")|"
     + _EDGE_START
-    + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:[ \t]+|"
+    + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:[ \t]++|"
     + _ARGV_SEP
     + r")"
+    # Each tool's own password option: mongosh -p, ldapsearch -w, ipmitool -P, psexec -p,
+    # openssl enc -k, zip/unzip -P, xfreerdp /p:, 7z -pX.
+    + r"|"
+    + _EDGE_START
+    + r"(?:(?:mongosh|mongo|psexec(?:64)?)(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p"
+    r"|ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-w"
+    r"|(?:ipmitool|(?:un)?zip)\b[^\n]{0,200}?[\s\"']-P"
+    r"|openssl\b[^\n]{0,200}?[\s\"']-k)(?:[ \t]++|"
+    + _ARGV_SEP
+    + r")|"
+    + _EDGE_START
+    + r"(?:(?:xfreerdp|wlfreerdp|sdl-freerdp)\b[^\n]{0,200}?[\s\"']/p:"
+    r"|7z[ar]?(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p(?=[^\s\"']))"
+    # Positional: sqlplus user/X@db, net use \\srv\share X, rabbitmqctl add_user u X,
+    # htpasswd -b FILE USER X (-nb USER X), echo X | sudo -S, echo user:X | chpasswd.
+    + r"|"
+    + _EDGE_START
+    + r"(?:sqlplus(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++[^\s/@\"']{1,128}+/"
+    r"|net[ \t]++use(?:[ \t]++[A-Za-z]:)?[ \t]++\\\\[^\s]{1,256}+[ \t]++(?=[^\s/*])"
+    r"|rabbitmqctl\b[^\n]{0,200}?[ \t](?:change_password|add_user)[ \t]++[^\s]{1,256}+[ \t]++"
+    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+)*?[ \t]++-(?![A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
+    r"(?:[ \t]++-[A-Za-z]{1,8}+)*+(?:[ \t]++[^\s-][^\s]{0,255}+){2}[ \t]++"
+    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+)*?[ \t]++-(?=[A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
+    r"(?:[ \t]++-[A-Za-z]{1,8}+)*+[ \t]++[^\s-][^\s]{0,255}+[ \t]++"
+    r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?(?=(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s\"'|]{1,256}+)"
+    r"[ \t]*+\|[ \t]*+sudo[ \t][^\n|]{0,64}?-[A-Za-z]{0,4}S)"
+    r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?\\{0,7}[\"']?[^\s:\"'|]{1,64}+:"
+    r"(?=[^\s\"'|]{1,256}+\\{0,7}[\"']?[ \t]*+\|[ \t]*+(?:sudo[ \t]++)?chpasswd))"
+    # Code: smtp.login("u", "x"), requests auth=("u", "x"): both string literals.
+    + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*)\([ \t]*(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}')[ \t]*,[ \t]*(?=[\"'])"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"
@@ -489,12 +558,16 @@ _CLI_FLAG = (
     # Bare mysqladmin password NEW (see _MYSQLADMIN_NEW): the last word only where mysqladmin
     # starts a command (line start, $ prompt, ; & | ( or a quote before it, then the prefixes
     # and path of _MYSQLADMIN_CMD), so "Run mysqladmin password first" stays prose; anywhere
-    # when NEW is secret-shaped or a mysqladmin command follows it.
-    + r"|(?:(?m:^)|[;&|(`\"'$])[ \t]*"
+    # when NEW is secret-shaped or a mysqladmin command follows it. A line may lead with a
+    # quote or list marker, Dockerfile RUN or a shell prompt (root@db:~#, PS C:\>); NEW may be
+    # followed by a redirection, an option, a comment or a line continuation.
+    + r"|(?:(?m:^)[ \t]*+(?:>[ \t]*+){0,8}(?:(?:[-*+]|\d{1,9}[.)]|RUN"
+    r"|(?:PS[ \t]++)?[^\s#$>]{0,128}+[#$>])[ \t]++)?|[;&|(`\"'$])[ \t]*+"
     + _MYSQLADMIN_CMD
     + r"(?="
     + _MYSQLADMIN_NEW
-    + r"[^\s\"';|&]{1,256}+[ \t]*(?:[\"'\r\n;|&]|\Z))"
+    + r"[^\s\"';|&]{1,256}+(?:[ \t]*+(?:[\"'\r\n;|&]|\Z)"
+    r"|[ \t]++(?:#|\d?>|<|-{1,2}[A-Za-z]|\\[ \t]*+(?:\r?\n|\Z))))"
     + r"|"
     + _EDGE_START
     + _MYSQLADMIN_BARE
@@ -982,9 +1055,9 @@ _EXPR_VALUE = (
 # ``indent``: what the value's indent must start with (group bi is that indent).
 def _yaml_block(indicator: str, indent: str = "") -> str:
     return (
-        r"[ \t]*:(?:[ \t]*(?:!\S{0,64}|&\S{1,64})(?=[ \t])){0,4}[ \t]*"
+        r"[ \t]*+:(?:[ \t]*+(?:!\S{0,64}|&\S{1,64})(?=[ \t])){0,4}[ \t]*+"
         + indicator
-        + r"[ \t]*(?:#[^\n]{0,256})?\r?\n(?:[ \t]*\r?\n)*(?P<bi>"
+        + r"[ \t]*+(?:#[^\n]{0,256})?\r?\n(?:[ \t]*+\r?\n)*+(?P<bi>"
         + indent
         + r"[ \t]+)"
         + _REDACTED
@@ -1859,6 +1932,48 @@ _RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(r"hf_[A-Za-z0-9]{30,}" + _EDGE_END),
     ),
+    # A PyPI upload token is a macaroon whose base64 starts with its location, pypi.org or
+    # test.pypi.org.
+    _Rule(
+        "pypi_token",
+        "secret",
+        re.compile(r"pypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[A-Za-z0-9_-]{16,}+"),
+    ),
+    # The prefix is specific enough to match glued to a word (KEY_tskey-..., xtskey-...).
+    _Rule(
+        "tailscale_key",
+        "secret",
+        re.compile(r"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+"),
+    ),
+    # A JWK's private members (RSA d p q dp dq qi, EC/OKP d, oct k), only near a "kty": JSON
+    # (also escaped inside a string), a Python repr ('d': ...) or YAML (d: ...).
+    _Rule(
+        "private_key_block",
+        "secret",
+        re.compile(
+            r"(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
+            r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k))"
+            r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?([A-Za-z0-9_-]{16,}+=*+)(?![+/.])"
+        ),
+        check=_in_jwk,
+        group=1,
+    ),
+    # crypt(3) hashes: md5 ($1$, htpasswd $apr1$), bcrypt, sha256/512 (salt as written, not
+    # cut at 16), yescrypt and gost-yescrypt (/etc/shadow), scrypt ($7$), argon2 (PHC).
+    _Rule(
+        "password_hash",
+        "secret",
+        re.compile(
+            r"\$(?:(?:1|apr1)\$[./0-9A-Za-z]{1,8}\$[./0-9A-Za-z]{22}"
+            r"|2[abxy]\$\d\d\$[./0-9A-Za-z]{53}"
+            r"|[56]\$(?:rounds=\d{1,9}\$)?[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43,86}"
+            r"|g?y\$[./0-9A-Za-z]{1,32}\$[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43}"
+            r"|7\$[./0-9A-Za-z]{11,64}\$[./0-9A-Za-z]{43}"
+            r"|argon2(?:id|i|d)\$(?:v=\d{1,4}\$)?m=\d{1,10},t=\d{1,10},p=\d{1,4}"
+            r"\$[A-Za-z0-9+/]{8,64}\$[A-Za-z0-9+/]{16,}+)"
+            r"(?![./0-9A-Za-z])"
+        ),
+    ),
     _Rule(
         "github_fine_grained_pat",
         "secret",
@@ -1908,20 +2023,55 @@ _RULES: tuple[_Rule, ...] = (
         # The whole block, not just the BEGIN line: matching only the header would leave the
         # base64 key material itself in the log/output. An unterminated block (truncated
         # output) is redacted to the end of the text rather than left exposed.
+        # Also RFC 4716 (SSH2) armor, a PuTTY .ppk file's private lines and MAC, and an age
+        # secret key.
         re.compile(
-            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"
+            r"-----BEGIN ++(?:[A-Z0-9]+ ++)*PRIVATE KEY(?: BLOCK)?-----"
             r"[\s\S]*?"
-            r"(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|\Z)"
+            r"(?:-----END ++(?:[A-Z0-9]+ ++)*PRIVATE KEY(?: BLOCK)?-----|\Z)"
+            # "-" only inside a label word: a word able to take "----" ran each header on to
+            # the next one, a rescan of the rest of the text per header.
+            r"|(?i:---- BEGIN (?:[A-Z0-9]++(?:-[A-Z0-9]++)*+ ){0,8}PRIVATE KEY ----)[\s\S]*?"
+            r"(?:(?i:---- END (?:[A-Z0-9]++(?:-[A-Z0-9]++)*+ ){0,8}PRIVATE KEY ----)|\Z)"
+            # .ppk lines also indented, with trailing blanks, or in a JSON string (escaped \n).
+            r"|(?:(?<![A-Za-z0-9-])|(?<=\\[nr]))(?i:private-lines):[ \t]*+\d{1,6}[ \t]*+"
+            r"(?:\r?\n|\\r\\n|\\n)"
+            r"(?:[ \t]*+[A-Za-z0-9+/=]++[ \t]*+(?:\r?\n|\\r\\n|\\n|\Z))*+"
+            r"(?:[ \t]*+(?i:private-mac):[ \t]*+[0-9A-Fa-f]*+)?"
+            # Bech32 is one case throughout; the prefix is specific enough to match glued.
+            r"|(?i:AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58,}+)"
         ),
+    ),
+    _Rule(
+        "private_key_block",
+        "secret",
+        # A PEM private key in base64 (kubeconfig client-key-data): base64 of "-----BEGIN".
+        # A certificate (client-certificate-data) is public, so the header must name a key.
+        # Wrapped (GNU base64, a YAML block scalar), the whole block goes: each further line
+        # must be base64 to its end, so a following "key: value" line stays. A further line
+        # never starts a new header: a match the check refuses then ends where the next
+        # candidate starts, not at the end of the text (a rescan per header).
+        re.compile(
+            r"(?<![A-Za-z0-9+/])(?:" + _B64_BEGIN + r")[A-Za-z0-9+/]*+"
+            r"(?:\r?\n[ \t]*+(?!" + _B64_BEGIN + r")[A-Za-z0-9+/]++(?==*+[ \t]*+(?:\r?\n|\Z)))*+"
+            r"=*+"
+        ),
+        check=lambda m: b"PRIVATE KEY-----" in _b64_head(m.group()),
     ),
     _Rule(
         "jwt",
         "secret",
         # One start per run of token characters ("-" included in the lookbehind): with \b,
-        # "eyJ-eyJ-eyJ-..." restarted at every "eyJ" and rescanned the rest of the run.
+        # "eyJ-eyJ-eyJ-..." restarted at every "eyJ" and rescanned the rest of the run. Text
+        # glued before it (MY_eyJ..., tokeneyJ..., x-eyJ...) is skipped up to the run's first eyJ.
         re.compile(
-            r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+"
+            r"(?<![A-Za-z0-9_-])(?:(?!eyJ)[A-Za-z0-9_-])*+"
+            # Further segments too: a decoy "eyJabcdefghij." glued before a real token shifted
+            # the match by one segment and left its signature.
+            r"(eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+"
+            r"(?:\.[A-Za-z0-9_-]{8,}+)*+)"
         ),
+        group=1,
     ),
     _Rule(
         "bearer_token",
@@ -1938,7 +2088,7 @@ _RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"(?:set-)?cookie"
             + _ESC_QUOTE
-            + r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?"
+            + r"[ \t]*:[ \t]*(?:[rb]{0,2}\\{0,7}[\"'])?"
             + _REDACTED
             + r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
         ),

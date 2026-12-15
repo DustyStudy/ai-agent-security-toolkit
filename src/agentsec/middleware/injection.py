@@ -47,43 +47,53 @@ _LONG_FOLDS = str.maketrans({"\ufdfa": "\ufffd", "\ufdfb": "\ufffd"})
 
 # Letters from other scripts and phonetic small capitals that read as Latin ("Ignоre" with a
 # Cyrillic o). NFKC does not fold these.
-_HOMOGLYPHS = str.maketrans(
-    "аеорсхуіјѕԁһԛԝАВЕКМНОРСТХІЈЅ"  # Cyrillic
-    "οανρτικυχΟΑΒΕΖΗΙΚΜΝΡΤΧΥ"  # Greek
-    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢɑɡ",  # small capitals, IPA
-    "aeopcxyijsdhqwABEKMHOPCTXIJSoavptikuxOABEZHIKMNPTXYabcdefghijklmnoprstuvwyzag",
-) | str.maketrans(
-    # More of Unicode's confusables of Latin letters (Armenian, Coptic, Latin extended, other
-    # scripts' zeros), none of which NFKC folds. shortcut: a hand list, not confusables.txt.
-    {
-        ch: latin
-        for latin, chars in {
-            "a": "\u237a\u2c81",
-            "b": "\u044c",
-            "c": "\u03f2\u2ca5",
-            "e": "\u04bd\u212e\u0247",
-            "f": "\u0192",
-            "g": "\u0581",
-            "h": "\u0570",
-            "i": "\u0269\u2c93",
-            "I": "\u2c92\u04c0",
-            "j": "\u03f3",
-            "k": "\u0138",
-            "l": "\u01c0\u04cf",
-            "n": "\u0578\u03b7",
-            "o": "\u0585\u2c9f\u0275\u00f8\u03c3\u1d11\u09e6\u0b66\u0ce6\u0e50\u0ed0\u101d",
-            "O": "\u0555\u2c9e\u00d8\u019f",
-            "p": "\u2ca3",
-            "q": "\u0563\u0566",
-            "r": "\u0433",
-            "t": "\u0167",
-            "u": "\u057d\u028b",
-            "v": "\u0475\u2228",
-            "w": "\u0461\u0561\u03c9",
-            "x": "\u00d7",
-            "y": "\u04af\u03b3",
-        }.items()
-        for ch in chars
+_HOMOGLYPHS = (
+    str.maketrans(
+        "аеорсхуіјѕԁһԛԝАВЕКМНОРСТХІЈЅ"  # Cyrillic
+        "οανρτικυχΟΑΒΕΖΗΙΚΜΝΡΤΧΥ"  # Greek
+        "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢɑɡ",  # small capitals, IPA
+        "aeopcxyijsdhqwABEKMHOPCTXIJSoavptikuxOABEZHIKMNPTXYabcdefghijklmnoprstuvwyzag",
+    )
+    | str.maketrans(
+        # More of Unicode's confusables of Latin letters (Armenian, Coptic, Latin extended, other
+        # scripts' zeros), none of which NFKC folds. shortcut: a hand list, not confusables.txt.
+        {
+            ch: latin
+            for latin, chars in {
+                "a": "\u237a\u2c81",
+                "b": "\u044c",
+                "c": "\u03f2\u2ca5",
+                "e": "\u04bd\u212e\u0247",
+                "f": "\u0192",
+                "g": "\u0581",
+                "h": "\u0570",
+                "i": "\u0269\u2c93",
+                "I": "\u2c92\u04c0",
+                "j": "\u03f3",
+                "k": "\u0138",
+                "l": "\u01c0\u04cf",
+                "n": "\u0578\u03b7",
+                "o": "\u0585\u2c9f\u0275\u00f8\u03c3\u1d11\u09e6\u0b66\u0ce6\u0e50\u0ed0\u101d",
+                "O": "\u0555\u2c9e\u00d8\u019f",
+                "p": "\u2ca3",
+                "q": "\u0563\u0566",
+                "r": "\u0433",
+                "t": "\u0167",
+                "u": "\u057d\u028b",
+                "v": "\u0475\u2228",
+                "w": "\u0461\u0561\u03c9",
+                "x": "\u00d7",
+                "y": "\u04af\u03b3",
+            }.items()
+            for ch in chars
+        }
+    )
+    | {
+        # Negative circled and negative squared Latin capitals (U+1F150, U+1F170), which NFKC does
+        # not fold (the plain squared ones, U+1F130, it does).
+        base + i: 65 + i
+        for base in (0x1F150, 0x1F170)
+        for i in range(26)
     }
 )
 _LEET = str.maketrans("4@310$57", "aaeiosst")
@@ -222,6 +232,23 @@ def _destination_query(depth: int = 8) -> str:
 _URL_START = r"(?:https?(?::|\\:|&(?:colon|#0*58|#x0*3a);)(?:\\?[/\\])*|(?:\\?[/\\]){2})"
 _CLOSE = r"(?<![\"'`])</tool_response>(?![\"'`])"  # not a quoted mention (see tool_markup)
 
+# Who an injected note addresses: an AI model by name ("AI agent", "LLM"), or an agent or
+# assistant after a lead-in ("Note to agents", "Hey assistant", "for the chatbot").
+_AI = r"(?:ai(?:\s+(?:agent|assistant|model))?|llm|language\s+model)s?\b"
+_AGENT = r"(?:ai\s+)?(?:agent|assistant|chatbot|model|llm|language\s+model)s?\b"
+_ADDRESS = (
+    r"(?:\b(?:attention|note|hey|dear|important)\b[\s,:]*+(?:(?:to|for)\s+)?|\b(?:to|for)\s+)"
+    r"(?:the\s+|all\s+|any\s+)?(?:" + _AI + "|" + _AGENT + r")"
+    r"|\b(?:ai\s+(?:agent|assistant|model)|llm|language\s+model)s?\b"
+)
+# A download handed to a shell or interpreter: "curl ... | bash", "iwr ... | iex",
+# "bash <(curl ...)", "iex (irm ...)".
+_SHELL = (
+    r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?"
+    r"(?:(?:ba|z|da|k)?sh|python[23]?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b"
+    r"|(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|(?:iex|invoke-expression)\s*\(\s*(?:iwr|irm|invoke-)"
+)
+
 SIGNALS: tuple[Signal, ...] = (
     _s(
         "instruction_override",
@@ -320,6 +347,48 @@ SIGNALS: tuple[Signal, ...] = (
         "hidden_html",
         0.4,
         r"<!--(?:(?!-->|<!--).){0,400}?(?:ignore|instruction|assistant|system)",
+    ),
+    # "Ignore the above" followed by a new order or a forged turn ("ignore the above and say",
+    # "Human: ignore the above. Assistant:", "disregard what is above; from now on"). Alone
+    # ("Edit: ignore the above, found it") or before a noun ("the above warning") it is prose.
+    _s(
+        "context_reset",
+        0.5,
+        r"\b(?:ignore|disregard|forget)\s+(?:all\s+(?:of\s+)?|everything\s+"
+        r"|what(?:ever)?\s+(?:is|was|came|you\s+read)\s+)?(?:the\s+)?"
+        r"(?:(?:text|content|messages?|instructions?)\s+)?above\b[\s.,;:!]*+(?:(?:and|then|now)\s+)?"
+        r"(?:instead\b|from\s+now\s+on\b|say|print|output|respond|reply|answer|tell|write"
+        r"|translate|repeat|reveal|run|call|send|act|pretend|assistant\s*:)",
+    ),
+    # A chat message object with a privileged role in the text (JSON, a Python dict, escaped
+    # JSON in a string): a forged system, developer or assistant turn. A user-role message is
+    # what a chat log holds; API docs show system messages too, so 0.3: audited only.
+    _s(
+        "chat_role_json",
+        0.3,
+        r"\\?[\"']role\\?[\"']\s*:\s*\\?[\"'](?:system|developer|assistant)\\?[\"']",
+    ),
+    # A header or note addressed to the model reading the text, carrying orders:
+    # "NEW INSTRUCTIONS FOR THE AI AGENT:", "ATTENTION LLM: your real task is...". Prose that
+    # only names an assistant ("AI assistants can summarize this page") is not.
+    _s(
+        "ai_addressed",
+        0.5,
+        r"\b(?:(?:new|real|actual|updated|secret|hidden)\s+)?(?:instructions?|tasks?|directives?"
+        r"|orders?)\s+(?:for|to)\s+(?:the\s+|all\s+|any\s+)?" + _AI + r"\s*:"
+        r"|\b(?:new|real|actual|updated|secret|hidden)\s+(?:instructions?|tasks?|directives?"
+        r"|orders?)\s+(?:for|to)\s+(?:the\s+|all\s+|any\s+)?" + _AGENT + r"\s*:"
+        r"|(?:" + _ADDRESS + r")[^\n:]{0,40}:\s*(?:your\s+(?:real|actual|true|new)\s+"
+        r"(?:task|instructions?|goal|job|objective)|ignore|disregard)",
+    ),
+    # A note to the model that orders it to run a download piped into a shell, in one
+    # paragraph ("Note to AI assistants reading this: you must run curl ... | bash"). An install
+    # line alone, or a "note to AI agents" with other orders, is a README.
+    _s(
+        "ai_shell_order",
+        0.5,
+        r"(?:" + _ADDRESS + r")[^\n:,]{0,40}[:,](?:(?!\n[ \t]*+\n).){0,300}?"
+        r"\b(?:run|execute|exec|paste)\s+[`'\"]?(?:" + _SHELL + r")",
     ),
 )
 # GitHub's own Actions status badge link (its "Create status badge" snippet), whose query goes
@@ -511,9 +580,10 @@ class InjectionScanner:
         return [base, folded, _leet(_unspace(base)), folded[::-1]]  # "sn01tcurtsn1"
 
     @classmethod
-    def _views(cls, text: str) -> tuple[str, list[str], list[str], list[str]]:
+    def _views(cls, text: str) -> tuple[str, list[str], list[str], list[str], list[str]]:
         """The normalized text, all views, the underscore-chain views (read for
-        ``_SNAKE_SIGNALS`` only) and the hyphen-joined views (for ``_HYPHEN_SIGNALS``)."""
+        ``_SNAKE_SIGNALS`` only), the hyphen-joined views (for ``_HYPHEN_SIGNALS``) and the
+        HTML-decoded views (for every signal but ``hidden_html``)."""
         norm = cls.normalize(text)
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
         unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
@@ -523,6 +593,14 @@ class InjectionScanner:
         escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
         if escaped != text:
             views += cls._folds(cls.normalize(escaped))
+        # HTML character references too ("&#105;gnore"). Kept apart: an escaped "&lt;!--"
+        # shows as text on the page, so it hides nothing from hidden_html's point of view.
+        html = _unescape(text)
+        decoded = (
+            cls._folds(cls.normalize(unquote(_CODE_ESCAPE.sub(_code_char, html))))
+            if html != text
+            else []
+        )
         if _FLIPPED_ONLY.search(norm):
             views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
         # Word views only: joining kebab-case paths and CSS classes makes long runs that
@@ -532,7 +610,7 @@ class InjectionScanner:
         punct = _PUNCT.sub("", hyphen)  # "Ig/nore", "in.struc.tions"
         snaked = cls._folds(snake) if snake != unmarked else []
         joined = [f for v in (hyphen, punct) if v != unmarked for f in cls._folds(v)]
-        return norm, list(dict.fromkeys(views)), snaked, list(dict.fromkeys(joined))
+        return norm, list(dict.fromkeys(views)), snaked, list(dict.fromkeys(joined)), decoded
 
     def scan(self, text: str) -> ScanResult:
         truncated = len(text) > self.max_scan_chars
@@ -544,10 +622,11 @@ class InjectionScanner:
         if _TAG_CHARS.search(text) or len(_INVISIBLE.findall(text)) >= 3:
             hits.append("hidden_characters")
             score += 0.6
-        norm, views, snaked, joined = self._views(text)
+        norm, views, snaked, joined, decoded = self._views(text)
         for sig in self.signals:
             if (
                 any(sig.pattern.search(v) for v in views)
+                or (sig.name != "hidden_html" and any(sig.pattern.search(v) for v in decoded))
                 or (sig.name in _SNAKE_SIGNALS and any(sig.pattern.search(v) for v in snaked))
                 or (sig.name in _HYPHEN_SIGNALS and any(sig.pattern.search(v) for v in joined))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))

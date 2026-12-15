@@ -616,13 +616,107 @@ _LLAMA_IMAGE = re.compile(r"ghcr\.io/ggml-org/llama\.cpp:server[\w.-]*(?:@sha256
 _LLAMA_HOST = ("--host", "LLAMA_ARG_HOST")
 _LLAMA_KEY_FLAGS = ("--api-key", "--api-key-file")
 _LLAMA_KEY_ENV = ("LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE")
+# Options that fetch model weights at start (--*-default presets: "can download weights").
 _LLAMA_DOWNLOAD = (
     *("-hf", "-hfr", "--hf-repo", "-hff", "--hf-file", "-mu", "--model-url", "-dr"),
-    *("--docker-repo", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE", "LLAMA_ARG_MODEL_URL"),
-    "LLAMA_ARG_DOCKER_REPO",
+    *("--docker-repo", "-hfd", "-hfrd", "--hf-repo-draft", "--spec-draft-hf", "-hfv", "-hfrv"),
+    *("--hf-repo-v", "-hffv", "--hf-file-v", "-mmu", "--mmproj-url", "--embd-gemma-default"),
+    *("--fim-qwen-1.5b-default", "--fim-qwen-3b-default", "--fim-qwen-7b-default"),
+    *("--fim-qwen-7b-spec", "--fim-qwen-14b-spec", "--fim-qwen-30b-default"),
+    *("--gpt-oss-20b-default", "--gpt-oss-120b-default", "--vision-gemma-4b-default"),
+    *("--vision-gemma-12b-default", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE"),
+    *("LLAMA_ARG_MODEL_URL", "LLAMA_ARG_DOCKER_REPO", "LLAMA_ARG_HF_REPO_V"),
+    *("LLAMA_ARG_HF_FILE_V", "LLAMA_ARG_SPEC_DRAFT_HF_REPO", "LLAMA_ARG_MMPROJ_URL"),
 )
-_LLAMA_VALUED = frozenset({"--host", *_LLAMA_KEY_FLAGS, *_LLAMA_DOWNLOAD})
 _LLAMA_VERBOSE = ("-v", "--verbose", "--log-verbose")
+# Server-side agent tools (exec_shell_command, write_file, ...) and the web UI's CORS proxy.
+_LLAMA_TOOLS: tuple[str, ...] = ("--tools", "LLAMA_ARG_TOOLS", "-ag", "--agent", "LLAMA_ARG_AGENT")
+_LLAMA_TOOLS += ("--ui-mcp-proxy", "--webui-mcp-proxy", "LLAMA_ARG_UI_MCP_PROXY")
+_LLAMA_FALSE = frozenset({"", "0", "false", "off", "disabled"})
+# Every llama-server option that takes the next word as its value, and every one that does
+# not, from `llama-server --help` (build 9994). A valued option takes the next word whatever
+# it is (`--alias --api-key` names the model "--api-key"); an option in neither list is read
+# both ways. --control-vector-layer-range takes two words.
+_LLAMA_VALUED = frozenset(
+    (
+        "--adaptive-decay --adaptive-target --alias --api-key --api-key-file --api-prefix "
+        "--batch-size --cache-ram --cache-reuse --cache-type-k --cache-type-k-draft --cache-type-v "
+        "--cache-type-v-draft --chat-template --chat-template-file --chat-template-kwargs "
+        "--checkpoint-min-step --control-vector --control-vector-layer-range "
+        "--control-vector-scaled --cpu-mask --cpu-mask-batch --cpu-mask-batch-draft "
+        "--cpu-mask-draft --cpu-range --cpu-range-batch --cpu-range-draft --cpu-strict "
+        "--cpu-strict-batch --cpu-strict-batch-draft --cpu-strict-draft --ctx-checkpoints "
+        "--ctx-size --defrag-thold --device --device-draft --docker-repo --draft --draft-max "
+        "--draft-min --draft-n --draft-n-min --draft-p-min --draft-p-split --dry-allowed-length "
+        "--dry-base --dry-multiplier --dry-penalty-last-n --dry-sequence-breaker --dynatemp-exp "
+        "--dynatemp-range --embd-normalize --fit --fit-ctx --fit-target --flash-attn "
+        "--frequency-penalty --gpu-layers --gpu-layers-draft --grammar --grammar-file --hf-file "
+        "--hf-file-v --hf-repo --hf-repo-draft --hf-repo-v --hf-token --host --image-max-tokens "
+        "--image-min-tokens --json-schema --json-schema-file --keep --log-colors --log-file "
+        "--log-prompts-dir --log-verbosity --logit-bias --lookup-cache-dynamic "
+        "--lookup-cache-static --lora --lora-scaled --main-gpu --media-path --min-p --mirostat "
+        "--mirostat-ent --mirostat-lr --mmproj --mmproj-url --model --model-draft --model-url "
+        "--model-vocoder --models-dir --models-max --models-preset --mtmd-batch-max-tokens "
+        "--n-cpu-moe --n-cpu-moe-draft --n-gpu-layers --n-gpu-layers-draft --n-predict --numa "
+        "--override-kv --override-tensor --override-tensor-draft --parallel --path --poll "
+        "--poll-batch --poll-batch-draft --poll-draft --pooling --port --predict --presence-penalty "
+        "--prio --prio-batch --prio-batch-draft --prio-draft --reasoning --reasoning-budget "
+        "--reasoning-budget-message --reasoning-format --repeat-last-n --repeat-penalty "
+        "--reverse-prompt --rope-freq-base --rope-freq-scale --rope-scale --rope-scaling --rpc "
+        "--sampler-seq --samplers --sampling-seq --seed --sleep-idle-seconds "
+        "--slot-prompt-similarity --slot-save-path --spec-draft-cpu-mask "
+        "--spec-draft-cpu-mask-batch --spec-draft-cpu-range --spec-draft-cpu-strict "
+        "--spec-draft-cpu-strict-batch --spec-draft-device --spec-draft-hf --spec-draft-model "
+        "--spec-draft-n-cpu-moe --spec-draft-n-max --spec-draft-n-min --spec-draft-ncmoe "
+        "--spec-draft-ngl --spec-draft-override-tensor --spec-draft-p-min --spec-draft-p-split "
+        "--spec-draft-poll --spec-draft-poll-batch --spec-draft-prio --spec-draft-prio-batch "
+        "--spec-draft-threads --spec-draft-threads-batch --spec-draft-type-k --spec-draft-type-v "
+        "--spec-ngram-map-k-min-hits --spec-ngram-map-k-size-m --spec-ngram-map-k-size-n "
+        "--spec-ngram-map-k4v-min-hits --spec-ngram-map-k4v-size-m --spec-ngram-map-k4v-size-n "
+        "--spec-ngram-min-hits --spec-ngram-mod-n-match --spec-ngram-mod-n-max "
+        "--spec-ngram-mod-n-min --spec-ngram-simple-min-hits --spec-ngram-simple-size-m "
+        "--spec-ngram-simple-size-n --spec-ngram-size-m --spec-ngram-size-n --spec-type "
+        "--split-mode --sse-ping-interval --ssl-cert-file --ssl-key-file --swa-checkpoints --tags "
+        "--temp --temperature --tensor-split --threads --threads-batch --threads-batch-draft "
+        "--threads-draft --threads-http --timeout --tools --top-k --top-n-sigma --top-nsigma "
+        "--top-p --typical --typical-p --ubatch-size --ui-config --ui-config-file --verbosity "
+        "--webui-config --webui-config-file --xtc-probability --xtc-threshold --yarn-attn-factor "
+        "--yarn-beta-fast --yarn-beta-slow --yarn-ext-factor --yarn-orig-ctx -C -Cb -Cbd -Cd -Cr "
+        "-Crb -Crd -a -b -c -cms -cram -ctk -ctkd -ctv -ctvd -ctxcp -dev -devd -dr -dt -fa -fit "
+        "-fitc -fitt -hf -hfd -hff -hffv -hfr -hfrd -hfrv -hft -hfv -j -jf -l -lcd -lcs -lv -m -md "
+        "-mg -mm -mmu -mu -mv -n -ncmoe -ncmoed -ngl -ngld -np -ot -otd -r -rea -s -sm -sps -t -tb "
+        "-tbd -td -to -ts -ub "
+    ).split()
+)
+# Valued options whose value is an on/off switch, bare flags in older builds.
+_LLAMA_SWITCHES = frozenset({"-fa", "--flash-attn", "-fit", "--fit", "--log-colors"})
+_LLAMA_SWITCHES |= {"-rea", "--reasoning"}
+_LLAMA_SWITCH_VALUES = frozenset({"on", "off", "auto", "enabled", "disabled"})
+_LLAMA_SWITCH_VALUES |= {"true", "false", "1", "0"}
+_LLAMA_FLAGS = frozenset(
+    (
+        "--agent --backend-sampling --cache-idle-slots --cache-list --cache-prompt --check-tensors "
+        "--completion-bash --cont-batching --context-shift --cpu-moe --cpu-moe-draft --direct-io "
+        "--embd-gemma-default --embedding --embeddings --escape --fim-qwen-1.5b-default "
+        "--fim-qwen-14b-spec --fim-qwen-30b-default --fim-qwen-3b-default --fim-qwen-7b-default "
+        "--fim-qwen-7b-spec --gpt-oss-120b-default --gpt-oss-20b-default --help --ignore-eos "
+        "--jinja --kv-offload --kv-unified --list-devices --log-disable --log-prefix "
+        "--log-timestamps --log-verbose --lora-init-without-apply --metrics --mlock --mmap "
+        "--mmproj-auto --mmproj-offload --models-autoload --no-agent --no-cache-idle-slots "
+        "--no-cache-prompt --no-cont-batching --no-context-shift --no-direct-io --no-escape "
+        "--no-host --no-jinja --no-kv-offload --no-kv-unified --no-log-prefix --no-log-timestamps "
+        "--no-mmap --no-mmproj --no-mmproj-auto --no-mmproj-offload --no-models-autoload "
+        "--no-op-offload --no-perf --no-prefill-assistant --no-reasoning-preserve --no-repack "
+        "--no-skip-chat-parsing --no-slots --no-spec-draft-backend-sampling --no-ui "
+        "--no-ui-mcp-proxy --no-warmup --no-webui --no-webui-mcp-proxy --offline --op-offload "
+        "--perf --prefill-assistant --props --reasoning-preserve --repack --rerank --reranking "
+        "--reuse-port --skip-chat-parsing --slots --spec-default --spec-draft-backend-sampling "
+        "--spec-draft-cpu-moe --special --spm-infill --swa-full --tts-use-guide-tokens --ui "
+        "--ui-mcp-proxy --usage --verbose --version --vision-gemma-12b-default "
+        "--vision-gemma-4b-default --warmup --webui --webui-mcp-proxy -ag -bs -cb -cl -cmoe -cmoed "
+        "-dio -e -h -kvo -kvu -ndio -nkvo -no-ag -no-kvu -nocb -nr -sp -v "
+    ).split()
+)
 _ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
 # A shell word (quoted runs kept whole, an unclosed quote runs to the end) or a separator
 # outside quotes: ;, &, | and line breaks end a command line.
@@ -655,6 +749,55 @@ def _ollama_host(value: str) -> str:
     if rest.startswith("["):
         return rest[1:].partition("]")[0]
     return rest.partition(":")[0] if rest.count(":") == 1 else rest
+
+
+def _ollama_var(value: str) -> str:
+    """An Ollama setting as Ollama reads it: spaces, then quotes, trimmed from the ends."""
+    return value.strip().strip("\"'")
+
+
+# Shared-hosting and public suffixes under which anyone can get a host name.
+# shortcut: a short list, not the Public Suffix List; add suffixes as reports show them.
+_SHARED_SUFFIXES = frozenset(
+    (
+        "github.io gitlab.io pages.dev workers.dev vercel.app netlify.app herokuapp.com web.app "
+        "firebaseapp.com appspot.com azurewebsites.net cloudfront.net ngrok.io ngrok-free.app "
+        "ngrok.app glitch.me onrender.com fly.dev repl.co replit.app trycloudflare.com "
+        "blogspot.com co.uk org.uk com.au co.jp co.in com.br co.nz co.za com.cn"
+    ).split()
+)
+
+
+def _any_origin(origin: str) -> bool:
+    """An OLLAMA_ORIGINS entry a web page anyone can publish matches. Ollama's CORS matches
+    one ``*`` as any text, so a ``*`` in an http(s) host (or in an entry with no scheme)
+    matches attacker sites unless the text after it is ``.`` and a domain someone owns:
+    ``*``, ``http://*``, ``http*``, ``http://localhost*``, ``https://*.com`` and
+    ``https://*.github.io`` do; ``https://*.example.com``, ``*://localhost``,
+    ``http://localhost:*`` and ``chrome-extension://*`` do not."""
+    origin = origin.strip()
+    if "*" not in origin:
+        return False
+    if origin.count("*") > 1:
+        return True  # not one pattern Ollama matches as written: read as the widest
+    scheme, sep, rest = origin.partition("://")
+    if sep:
+        if "*" in scheme:
+            return False  # any scheme, the host given
+        if scheme.casefold() not in ("http", "https"):
+            return False  # an app or extension origin, not a web page
+        host = re.split(r"[:/]", rest, maxsplit=1)[0]
+        if "*" not in host:
+            return False  # the port or a path
+        after = host.partition("*")[2]
+    else:
+        after = re.split(r"[:/]", origin.partition("*")[2], maxsplit=1)[0]
+    domain = after[1:].casefold().rstrip(".")
+    if not after.startswith("."):
+        return True  # the * reaches into the name: localhost.evil.example
+    if domain == "localhost":
+        return False
+    return "." not in domain or domain in _SHARED_SUFFIXES
 
 
 def _published_host(spec: str) -> str:
@@ -778,14 +921,51 @@ def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None] | None:
     return None
 
 
-def _llama_findings(args: list[str], published: list[str] | None, env: _Env) -> Iterator[str]:
+def _llama_opts(args: list[str], env: _Env, unknown_valued: bool) -> tuple[_Env, list[str]]:
+    """llama-server's options as name -> values, and the options it does not know.
+    ``unknown_valued`` decides whether an unknown option takes the next word."""
     opts: _Env = {k: list(v) for k, v in env.items() if k.startswith("LLAMA_")}
-    rest = iter(args)
-    for word in rest:
+    unknown: list[str] = []
+    i = 0
+    while i < len(args):
+        word, i = args[i], i + 1
         name, eq, value = word.partition("=")
-        if name.startswith("-"):
-            value = value if eq or name not in _LLAMA_VALUED else next(rest, "")
-            opts.setdefault(name, []).append(value)
+        if not name.startswith("-"):
+            continue
+        if name.startswith("--"):
+            name = name.replace("_", "-")  # llama.cpp reads --api_key as --api-key
+        known = name in _LLAMA_VALUED or name in _LLAMA_FLAGS
+        if not known:
+            unknown.append(name)
+        if eq:
+            pass
+        elif name in _LLAMA_SWITCHES:
+            # Older builds (and tutorials) use these as bare flags: a value only if it is one.
+            if i < len(args) and args[i].casefold() in _LLAMA_SWITCH_VALUES:
+                value, i = args[i], i + 1
+        elif name in _LLAMA_VALUED or (unknown_valued and not known):
+            value = args[i] if i < len(args) else ""
+            i += 2 if name == "--control-vector-layer-range" else 1
+        opts.setdefault(name, []).append(value)
+    return opts, unknown
+
+
+def _llama_findings(args: list[str], published: list[str] | None, env: _Env) -> Iterator[str]:
+    opts, unknown = _llama_opts(args, env, unknown_valued=False)
+    found = dict.fromkeys(_llama_rules(opts, published))
+    if unknown:
+        other = dict.fromkeys(_llama_rules(_llama_opts(args, env, True)[0], published))
+        if other.keys() != found.keys():
+            yield (
+                f"llama-server {show(' '.join(dict.fromkeys(unknown)), 60)} is not an option "
+                "agentsec knows: whether it takes the next word as its value changes what the "
+                "rest of the line does, so the line is ambiguous and both readings are reported"
+            )
+            found.update(other)
+    yield from found
+
+
+def _llama_rules(opts: _Env, published: list[str] | None) -> Iterator[str]:
     if published is None:
         # --host takes a comma-separated list; any address beyond loopback exposes the server.
         for flag in _LLAMA_HOST:
@@ -820,6 +1000,16 @@ def _llama_findings(args: list[str], published: list[str] | None, env: _Env) -> 
             "before anything checks it. Download it once, pin it with agentsec model pin, run "
             "agentsec model verify before each start and pass the file with -m"
         )
+    for flag in _LLAMA_TOOLS:
+        values = opts.get(flag, [])
+        if flag.startswith("LLAMA_"):
+            values = [v for v in values if v.strip().casefold() not in _LLAMA_FALSE]
+        if values:
+            yield (
+                f"llama-server {flag} turns on its server-side agent tools (shell commands, "
+                "file writes) or the web UI's MCP CORS proxy: whoever reaches the port, or any "
+                "text the model reads, can drive them"
+            )
     for flag in (f for f in _LLAMA_VERBOSE if f in opts):
         yield (
             f"llama-server {flag} logs requests and responses in full: prompts, tool output "
@@ -845,17 +1035,18 @@ def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any)
             _assignments(words, line_env)
             details.update(dict.fromkeys(_llama_findings(*found, line_env)))
     for host in env.get("OLLAMA_HOST", []):
-        if host.strip() and not _loopback(_ollama_host(host)):
+        if _ollama_var(host) and not _loopback(_ollama_host(_ollama_var(host))):
             details[
                 f"OLLAMA_HOST {show(host, 60)} makes Ollama listen beyond this machine: it has "
                 "no authentication, so anyone who reaches the port can use, pull and delete "
                 "models. Use 127.0.0.1"
             ] = None
-    if any("*" in (o.strip() for o in v.split(",")) for v in env.get("OLLAMA_ORIGINS", [])):
-        details[
-            "OLLAMA_ORIGINS allows every origin (*): any web page the user opens can call the "
-            "local Ollama API"
-        ] = None
+    for value in env.get("OLLAMA_ORIGINS", []):
+        if wild := [o.strip() for o in _ollama_var(value).split(",") if _any_origin(o)]:
+            details[
+                f"OLLAMA_ORIGINS {show(','.join(wild), 60)} matches web origins anyone can "
+                "set up: any such page the user opens can call the local Ollama API"
+            ] = None
     scan.findings += [ConfigFinding(item, "modelserver", d) for d in details]
 
 

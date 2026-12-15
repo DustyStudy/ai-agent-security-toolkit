@@ -33,8 +33,8 @@ There is one detector set, the `_RULES` table in `middleware/redact.py`. It stay
 
 | DLP category | Meaning | Detector kinds |
 |---|---|---|
-| `credentials` | A secret recognised by its context: a field name, a header, a flag, a URL position | `password_assignment`, `secret_assignment`, `cli_credential`, `url_credentials`, `authorization_header`, `basic_auth`, `bearer_token`, `cookie_header`, `jwt`, `private_key_block` |
-| `nhi` (non-human identities) | A machine credential recognised by its own issuer format, with no context needed | `aws_access_key_id`, `aws_secret_access_key`, `github_token`, `github_fine_grained_pat`, `gitlab_token`, `npm_token`, `huggingface_token`, `slack_token`, `slack_webhook`, `stripe_api_key`, `anthropic_api_key`, `openai_style_api_key`, `google_api_key`, `google_oauth_token`, `gateway_access_token` |
+| `credentials` | A secret recognised by its context: a field name, a header, a flag, a URL position | `password_assignment`, `secret_assignment`, `cli_credential`, `url_credentials`, `authorization_header`, `basic_auth`, `bearer_token`, `cookie_header`, `jwt`, `private_key_block`, `password_hash` |
+| `nhi` (non-human identities) | A machine credential recognised by its own issuer format, with no context needed | `aws_access_key_id`, `aws_secret_access_key`, `github_token`, `github_fine_grained_pat`, `gitlab_token`, `npm_token`, `huggingface_token`, `slack_token`, `slack_webhook`, `stripe_api_key`, `anthropic_api_key`, `openai_style_api_key`, `google_api_key`, `google_oauth_token`, `gateway_access_token`, `pypi_token`, `tailscale_key` |
 | `pii` | Personal data with a checkable shape | `us_ssn`, `payment_card`, `email` (new) |
 
 A kind missing from the map is a startup error (enforced by a test), so a new rule cannot land without a category.

@@ -325,12 +325,15 @@ FINAL_MAX_CHARS = 8 * 1024 * 1024
 # text rules about 20% more.
 CHECK_S_PER_CHAR = 100e-6
 MAX_CHECK_S = 120.0
-# Characters one text run's part joins may add to its scans (see _windows): one full-size scan,
-# or this many times the run's own size, whichever is more (messages of about 9 characters add
-# about 120 times their size, of 4 about 230, of 2 about 510). Past that the run is refused
-# unscanned (its audit text withheld).
+# Join windows the gateway allows a request (gateway/outbound.py, which caps parts).
 JOIN_SCAN_CHARS = DEFAULT_MAX_SCAN_CHARS
-JOIN_SCAN_RATIO = 192
+# Characters the part joins of one request may add to its scans in the LiteLLM hooks (see
+# _windows), all its text runs together: JOIN_RUN_CHARS, or this many times the request's text,
+# whichever is more (each run alone too). Runs of many short parts get shorter windows (down to
+# JOIN_MIN_REACH); past that the request is refused unscanned (its audit text withheld).
+JOIN_RUN_CHARS = 32_768
+JOIN_SCAN_RATIO = 4
+JOIN_MIN_REACH = 48
 MEMO_ENTRIES = 65_536  # scan verdicts kept per guardrail (digests and match offsets, no text)
 # Attribute on a call's LiteLLM logging object: the strings the request hook screened alone that
 # have injection signals too weak to flag. The final-body gate screens them apart wherever a
@@ -1332,6 +1335,30 @@ def _operator_keys(data: Mapping[str, Any]) -> frozenset[str]:
     return frozenset({"api_base"}) if base and data.get("api_base") == base else frozenset()
 
 
+@dataclasses.dataclass
+class _Joins:
+    """One check's join-window budget (``left``; None: each run on its own) and the windows
+    each run got, so every scan of a run in the check uses the same ones."""
+
+    left: float | None = None
+    seen: dict[tuple[str, ...], list[tuple[int, int]]] = dataclasses.field(default_factory=dict)
+
+
+_JOINS: contextvars.ContextVar[_Joins | None] = contextvars.ContextVar(
+    "agentsec_joins", default=None
+)
+
+
+def _join_budget(groups: Iterable[tuple[Any, Sequence[str]]]) -> None:
+    """Start the current check's shared join budget from its text runs (see :data:`_JOINS`)."""
+    joins = _JOINS.get()
+    if joins is not None:
+        size = sum(len(p) for _, group in groups for p in group)
+        # Twice: each text is scanned joined in about two runs (its LiteLLM join, and its
+        # content list, turn or audit record).
+        joins.left = 2 * max(JOIN_RUN_CHARS, JOIN_SCAN_RATIO * size)
+
+
 def _windows(
     parts: Sequence[str],
     reach: int = 1024,
@@ -1343,29 +1370,54 @@ def _windows(
     whole in one), and, at each join with no whitespace on either side (the character before
     can defeat a key's boundary guard: ``abcd1234_`` + ``Authorization``, ``4`` + ``--password``),
     the parts ending and the parts starting there, as each part alone ends or starts with a
-    boundary. ``budget``: raise ``_Stop("too_many_parts")`` past :data:`JOIN_SCAN_CHARS` (the
-    LiteLLM hooks, which have no part cap; the gateway caps parts at MAX_EXTRA_PARTS).
+    boundary. ``budget`` (the LiteLLM hooks, which have no part cap; the gateway caps parts at
+    MAX_EXTRA_PARTS): the joins add at most :data:`JOIN_RUN_CHARS` or :data:`JOIN_SCAN_RATIO`
+    times the text, and within the check's shared budget (:data:`_JOINS`), by halving ``reach``
+    (whole adjacent parts are always in), else ``_Stop("too_many_parts")``.
     shortcut: about ``reach`` chars of whole parts each way; raise it for longer split secrets."""
+    shared = _JOINS.get() if budget else None
+    if shared is not None and (hit := shared.seen.get(key := tuple(parts))) is not None:
+        return hit
     starts = [0, *itertools.accumulate(len(p) for p in parts)]
     joined = "".join(parts)
     step = size // 2
     out = {(lo, min(lo + size, len(joined))) for lo in range(0, max(len(joined) - step, 1), step)}
+    glued = [
+        k
+        for k in range(1, len(parts))
+        if 0 < (e := starts[k]) < len(joined)
+        and not (joined[e - 1].isspace() or joined[e].isspace())
+    ]
     # Each join's windows are about 2 * reach however short its parts: thousands of tiny parts
-    # would cost about 1,000 times their size to scan. Past this budget, refuse to scan at all.
-    left = max(JOIN_SCAN_CHARS, JOIN_SCAN_RATIO * len(joined)) if budget else float("inf")
-    for k in range(1, len(parts)):
-        e = starts[k]
-        _live()
-        if 0 < e < len(joined) and not (joined[e - 1].isspace() or joined[e].isspace()):
+    # would cost about 1,000 times their size to scan.
+    limit = max(JOIN_RUN_CHARS, JOIN_SCAN_RATIO * len(joined)) if budget else float("inf")
+    if shared is not None and shared.left is not None:
+        # And out of the request's budget: many small runs do not each get JOIN_RUN_CHARS.
+        limit = min(limit, shared.left)
+    while True:
+        wins: set[tuple[int, int]] = set()
+        left = limit
+        for k in glued:
+            e = starts[k]
+            _live()
             lo = min(starts[bisect.bisect_left(starts, e - reach)], starts[k - 1])
             hi = max(starts[bisect.bisect_right(starts, e + reach) - 1], starts[k + 1])
             for win in ((lo, e), (e, hi)):
-                if win not in out:
-                    out.add(win)
+                if win not in out and win not in wins:
+                    wins.add(win)
                     left -= win[1] - win[0]
             if left < 0:
-                raise _Stop("too_many_parts")
-    return sorted(out)
+                break
+        if left >= 0:
+            windows = sorted(out | wins)
+            if shared is not None:
+                if shared.left is not None:
+                    shared.left -= limit - left
+                shared.seen[key] = windows
+            return windows
+        if reach <= JOIN_MIN_REACH:
+            raise _Stop("too_many_parts")
+        reach = max(reach // 2, JOIN_MIN_REACH)
 
 
 def _audit_text(c: _Ctx, parts: Sequence[str]) -> str:
@@ -3013,6 +3065,7 @@ class Checker:
         and :data:`SCREENED` on the call's LiteLLM logging object). ``source``: ``retrieved``
         for context LiteLLM added to a request already checked (no second request record)."""
         served = _SERVED.set(_families(_served_models(data)))
+        joins = _JOINS.set(_Joins())
         try:
             return self._check_request(data, call_type, who, source)
         except _Stop as stop:  # too_many_parts: a text run too costly to check (see _windows)
@@ -3020,6 +3073,7 @@ class Checker:
             self._block(self._ctx(data, who), stop.reason, msg)
             raise  # monitor mode: a check that failed, recorded and let through
         finally:
+            _JOINS.reset(joins)
             _SERVED.reset(served)
 
     def _check_request(
@@ -3061,8 +3115,9 @@ class Checker:
             and k not in operator
         }
         # Every text run checked joined below is within one of these: one too costly to scan is
-        # refused before any is scanned (see _windows).
-        for _, group in _upstream_joins(body):
+        # refused before any is scanned (see _windows), and they set the request's budget.
+        _join_budget(joins := _upstream_joins(body))
+        for _, group in joins:
             _windows(group, budget=True)
         found = strings(body, answer=False)
         if call_type in _EMBEDDINGS:
@@ -3143,6 +3198,17 @@ class Checker:
                 if s.path != ("(forwarded keys)",)
             ]
             runs = _upstream_joins(body, turns=True)
+            # The content lists and the record are scanned joined below: their windows come out
+            # of the request's join budget now, so a request past it is refused before any scan.
+            lists: dict[Path_, list[str]] = {}
+            for s in texts:
+                if len(s.path) > 2 and s.path[-1] == "text" and isinstance(s.path[-2], int):
+                    lists.setdefault(s.path[:-2], []).append(s.text)
+            if sum(map(len, record)) <= DEFAULT_MAX_SCAN_CHARS:  # else withheld, not scanned
+                lists[("(record)",)] = record
+            for group in lists.values():
+                if len(group) > 1:
+                    _windows(group, budget=True)
             tool = {s.path for s in [*texts, *views] if _in_tool_result(body, s.path)}
             weak = self._screen(c, [*texts, *views], record, runs, source, tool)
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
@@ -3533,11 +3599,13 @@ class Checker:
             return "unreadable", ""
         end = time.monotonic() + self.config.timeout_s if deadline is None else deadline
         served = _SERVED.set(_families([model]))
+        joins = _JOINS.set(_Joins())
         try:
             return self._final(body, who, call_type, _Walk(end), screened, deadline is None)
         except _Stop as stop:
             return stop.reason, ""
         finally:
+            _JOINS.reset(joins)
             _SERVED.reset(served)
 
     def _final(
@@ -3612,6 +3680,7 @@ class Checker:
                     return "dlp", "(keyed)"
         # Text runs a provider or the model reads as one: content parts, and LiteLLM's joins.
         groups = [*_upstream_joins(body)]
+        _join_budget(groups)
         content = len(groups)
         for path, items in w.lists:
             parts = [x.get("text") for x in items if isinstance(x, Mapping)]

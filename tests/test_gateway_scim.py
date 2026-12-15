@@ -171,7 +171,7 @@ def test_bad_patches_are_refused(tmp_path):
     rid = create(app, "alice")[1]["id"]
     for ops in (
         [{"op": "remove", "path": "userName"}],
-        [{"op": "replace", "path": "password", "value": "x"}],
+        [{"op": "replace", "path": "active.value", "value": False}],
         [{"op": "move", "path": "active", "value": False}],
         [],
     ):

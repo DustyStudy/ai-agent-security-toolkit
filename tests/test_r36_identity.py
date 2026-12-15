@@ -128,9 +128,9 @@ def test_every_shape_of_a_rename_is_applied(tmp_path, ops):
     "ops",
     [
         [{"op": "replace", "path": "active[value eq true]", "value": False}],
-        [{"op": "replace", "path": f"{CORE}:isActive", "value": False}],
-        [{"op": "replace", "path": f"{ENT}:accountActive", "value": False}],
-        [{"op": "replace", "value": {"x-username": "bob"}}],
+        [{"op": "replace", "path": f"{ENT}:active", "value": False}],
+        [{"op": "replace", "path": "urn:example:custom:userName", "value": "bob"}],
+        [{"op": "replace", "path": "Active.value", "value": False}],
         [{"op": "replace", "path": CORE, "value": False}],
         [{"op": "remove", "path": CORE}],
         [{"op": "replace", "value": {CORE: {"active": None}}}],
@@ -141,6 +141,18 @@ def test_unknown_paths_naming_active_or_username_fail_closed(tmp_path, ops):
     rid = create(app, "alice")[1]["id"]
     assert scim(app, "PATCH", f"/Users/{rid}", {"schemas": [PATCH], "Operations": ops})[0] == 400
     assert scim(app, "GET", f"/Users/{rid}")[1]["active"] is True
+
+
+@pytest.mark.parametrize("attr", [f"{ENT}:isActiveEmployee", "x-username-hint", f"{CORE}:isActive"])
+def test_extension_names_containing_active_do_not_block_a_deactivation(tmp_path, attr):
+    app, _ = scim_gateway(tmp_path)
+    rid = create(app, "alice")[1]["id"]
+    ops = [
+        {"op": "replace", "path": attr, "value": "x"},
+        {"op": "replace", "path": "active", "value": False},
+    ]
+    status, body = scim(app, "PATCH", f"/Users/{rid}", {"schemas": [PATCH], "Operations": ops})
+    assert status == 200 and body["active"] is False, body
 
 
 def test_revoke_cutoff_allows_idp_clock_skew():

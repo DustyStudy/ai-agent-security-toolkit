@@ -226,8 +226,12 @@ class ScimDirectory:
                     low = key.lower()
                 name = next((f for f in _FIELDS if f.lower() == low), None)
                 if name is None:
-                    # Anything naming active or userName is refused, never skipped: fail closed.
-                    if "active" in low or "username" in low:
+                    # A path on active or userName itself (a filter, sub-attribute or other
+                    # schema's prefix) is refused, never skipped: fail closed. Extension names
+                    # that only contain the word (isActiveEmployee) are skipped like the rest,
+                    # so they cannot block a deactivation sent beside them.
+                    head = low.rsplit(":", 1)[-1].split("[", 1)[0].split(".", 1)[0].strip()
+                    if head in ("active", "username"):
                         raise ScimError(400, f"unsupported attribute {attr!r}", "invalidPath")
                     # Entra ID sends name.givenName, emails[...] and extension paths beside
                     # active: skip what is not stored, so they never block a deactivation.

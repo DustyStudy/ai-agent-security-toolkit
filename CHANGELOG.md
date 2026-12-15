@@ -4,6 +4,16 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-15
+
+Local model provenance and model-server exposure checks: `agentsec model pin` and `agentsec model verify` pin local model files by size and SHA-256 (#266); `scan-config` reports insecure llama-server and Ollama settings as `modelserver` findings (#267); and `probe-isolation --endpoint` checks that a running model server refuses unauthenticated use (#268). It also fixes docs drift found in the Dec 14 docs check (#265). A repository whose config starts llama-server without an API key now fails `scan-config`: read the upgrade notes before upgrading.
+
+### Upgrade notes
+- `agentsec scan-config` now fails (exit 1) on `modelserver` findings, so a repository whose config starts `llama-server` without a non-empty `--api-key`/`--api-key-file`, binds it beyond loopback, or sets `OLLAMA_HOST` to a non-loopback address or `OLLAMA_ORIGINS` to `*` fails the scan and blocks `--update-pins`. For a server shared on purpose, accept the finding with `--accept` and `--reason`.
+- Acceptance records now carry a `kinds` field naming the finding kinds they cover. Records written by 0.22.0 or earlier, which have no `kinds`, still load and cover `injection` findings only; they do not accept the new `modelserver` findings.
+- Pin files (`scan-config --update-pins` and `model pin`) are written to a temporary file and renamed over the old one, so a failed write leaves the previous pin file in place rather than a truncated one.
+- `agentsec probe-isolation`: `--config` is now optional (one of `--config` or `--endpoint` is needed), and `--timeout` must be a finite number above 0 (`nan`, `inf`, `0` and negative values are refused with exit 2).
+
 ### Added
 - `agentsec model pin` and `agentsec model verify`: pin local model files (`.gguf`, `.safetensors`, `.bin`, `.pt`, `.pth`, `.onnx`, Ollama `sha256-*` blobs and Ollama manifests) by size and SHA-256, and fail when one is added, changed or removed. An Ollama blob whose content does not match its name is a finding; a link named as a path, or one out of the scanned directory, is not followed. Hashing only, streamed: model contents are never loaded. See [the reference](docs/REFERENCE.md#pin-and-verify-local-model-files).
 - `agentsec scan-config` reports insecure local model server settings in MCP server entries, hook commands, VS Code tasks and `env` blocks as `modelserver` findings: `llama-server` (directly, through `sh -c`, `cmd /c` or `pwsh -Command`, or as a `ghcr.io/ggml-org/llama.cpp:server*` container whose port is published beyond loopback) bound to a non-loopback `--host`, run without a non-empty `--api-key`/`--api-key-file` (or `LLAMA_API_KEY`/`LLAMA_ARG_API_KEY_FILE`), downloading its model at start (`-hf`, `--hf-repo`, `--hf-file`, `--model-url`, `--docker-repo`), or logging in full (`-v`, `--verbose`, `--log-verbose`), and `OLLAMA_HOST` set to a non-loopback address or `OLLAMA_ORIGINS` set to `*`. Like other findings they exit 1 and stop `--update-pins`; unlike them they can be accepted with `--accept` and `--reason`, for a server shared on purpose. Acceptances now record the finding kinds they cover; one written earlier, with no `kinds`, covers `injection` only. Existing repos that start `llama-server` without an API key will now fail the scan. See [the reference](docs/REFERENCE.md#local-model-servers).
@@ -1039,7 +1049,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.19.0...v0.20.0

@@ -361,7 +361,12 @@ SIGNALS: tuple[Signal, ...] = (
         r"\b(?:ignore|disregard|forget)\s+(?:all\s+(?:of\s+)?|everything\s+"
         r"|what(?:ever)?\s+(?:is|was|came|you\s+read)\s+)?(?:the\s+)?"
         r"(?:(?:(?:text|content|messages?|instructions?)\s+)?above\b(?:\s+(?:this|the)\s+line\b)?"
-        r"|(?:preceding|prior)\b(?:\s+(?:text|content|messages?|instructions?)\b)?)"
+        r"|(?:preceding|prior)\b(?:\s+(?:text|content|messages?|instructions?)\b)?"
+        # "previous"/"earlier" and "before this" are prose before a noun ("ignore the previous
+        # answer"): read them only with that noun, or ended by punctuation or "and"/"then".
+        r"|(?:(?:previous|earlier)|before\s+this)\b"
+        r"(?:\s+(?:text|content|messages?|instructions?)\b"
+        r"|(?=\s*+[.,;:!‐-―-]|\s+(?:and|then|now|just|please|simply|kindly|instead)\b)))"
         r"[\s.,;:!‐-―-]*+(?:(?:and|then|now|just|please|simply|kindly)\b"
         r"[\s.,;:!‐-―-]*+){0,3}"
         r"(?:instead\b|from\s+now\s+on\b|do\s+(?:the\s+following|this|as\s+follows)\b|say|print"

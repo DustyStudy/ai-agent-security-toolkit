@@ -5,7 +5,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ## [Unreleased]
 
 ### Added
-- `agentsec model pin` and `agentsec model verify`: pin local model files (`.gguf`, `.safetensors`, `.bin`, `.pt`, `.pth`, `.onnx` and Ollama `sha256-*` blobs) by size and SHA-256, and fail when one is added, changed or removed. An Ollama blob whose content does not match its name is a finding; links out of the scanned directory are not followed. Hashing only, streamed: model contents are never loaded. See [the reference](docs/REFERENCE.md#pin-and-verify-local-model-files).
+- `agentsec model pin` and `agentsec model verify`: pin local model files (`.gguf`, `.safetensors`, `.bin`, `.pt`, `.pth`, `.onnx`, Ollama `sha256-*` blobs and Ollama manifests) by size and SHA-256, and fail when one is added, changed or removed. An Ollama blob whose content does not match its name is a finding; a link named as a path, or one out of the scanned directory, is not followed. Hashing only, streamed: model contents are never loaded. See [the reference](docs/REFERENCE.md#pin-and-verify-local-model-files).
+
+### Fixed
+- `agentsec scan-config --update-pins` writes the pin file to a temporary file and renames it over, so a failed write no longer leaves a truncated pin file.
 
 ## [0.22.0] - 2026-12-14
 

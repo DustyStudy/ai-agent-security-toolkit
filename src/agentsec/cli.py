@@ -896,7 +896,7 @@ def build_parser() -> argparse.ArgumentParser:
             nargs="+",
             metavar="PATH",
             help="Model file or directory (.gguf, .safetensors, .bin, .pt, .pth, .onnx, and "
-            "Ollama sha256-* blobs).",
+            "Ollama blobs and manifests).",
         )
         mp.add_argument("--pins", required=True, help="Model pin file (JSON).")
         mp.add_argument("--json", action="store_true", help="Print findings as JSON.")

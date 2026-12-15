@@ -15,7 +15,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-from agentsec.configscan import ConfigFinding, _link_leaves, _linked, _no_duplicates, show
+from agentsec.configscan import (
+    ConfigFinding,
+    _link_leaves,
+    _linked,
+    _no_duplicates,
+    _write_atomic,
+    show,
+)
 
 MODEL_PIN_VERSION = 1
 MODEL_SUFFIXES = (".gguf", ".safetensors", ".bin", ".pt", ".pth", ".onnx")
@@ -24,18 +31,38 @@ _BLOB = re.compile(r"sha256-([0-9a-f]{64})")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
-def _is_model(name: str) -> bool:
-    return name.lower().endswith(MODEL_SUFFIXES) or bool(_BLOB.fullmatch(name))
+def _is_model(path: Path) -> bool:
+    name = path.name
+    return name.lower().endswith(MODEL_SUFFIXES) or bool(_BLOB.fullmatch(name)) or _manifest(path)
+
+
+def _manifest(path: Path) -> bool:
+    """An Ollama manifest: any file under a ``manifests`` folder that has a ``blobs`` sibling.
+    It names the blobs a tag loads, so pointing it at another pinned blob swaps the model."""
+    for parent in path.parents:
+        if parent.name == "manifests":
+            blobs = parent.parent / "blobs"
+            # lstat first: a "blobs" link to \\host\share is not stat-ed.
+            return not _linked(blobs) and blobs.is_dir()
+    return False
 
 
 def find_models(paths: list[str | Path]) -> tuple[dict[str, Path], list[ConfigFinding]]:
     """Every model file under ``paths``, keyed by its POSIX path relative to the path it was
     found under (a file named directly is keyed by its name). A link, or junction, that leaves
-    that path is not followed and is a finding; one that stays inside it is walked anyway."""
+    that path is not followed and is a finding; one that stays inside it is walked anyway.
+    A path given that is itself a link or junction is a finding and is not stat-ed or opened.
+    ``.git`` is walked like any folder: a model file inside it is still a model file."""
     found: dict[str, Path] = {}
     findings: list[ConfigFinding] = []
     for given in paths:
         root = Path(given)
+        # Before anything that follows links: a named link to \\host\share would send the
+        # user's credentials there on the first stat.
+        if _linked(root):
+            detail = "a link or junction named as a path: not followed; name its target"
+            findings.append(ConfigFinding(str(root), "link", detail))
+            continue
         if not root.exists():
             raise FileNotFoundError(f"no such file or directory: {root}")
         listed: list[tuple[str, Path]] = []
@@ -51,15 +78,15 @@ def find_models(paths: list[str | Path]) -> tuple[dict[str, Path], list[ConfigFi
             for directory, subdirs, names in os.walk(root, onerror=unreadable):
                 for name in sorted(subdirs):
                     sub = Path(directory, name)
-                    if name == ".git" or _linked(sub):
+                    if _linked(sub):
                         subdirs.remove(name)  # os.walk would descend a junction, loop or not
-                        if name != ".git" and _link_leaves(sub, (real_root,)):
+                        if _link_leaves(sub, (real_root,)):
                             rel = sub.relative_to(root).as_posix()
                             detail = f"a link out of {show(str(root))}: not followed"
                             findings.append(ConfigFinding(rel, "link", detail))
                 for name in sorted(names):
                     path = Path(directory, name)
-                    if not _is_model(name):
+                    if not _is_model(path):
                         continue
                     rel = path.relative_to(root).as_posix()
                     # Not stat-ed or opened: a link to \\host\share sends the user's credentials.
@@ -136,9 +163,7 @@ def verify_models(
 
 def save_model_pins(path: str | Path, entries: dict[str, dict[str, Any]]) -> None:
     payload = {"version": MODEL_PIN_VERSION, "models": entries}
-    Path(path).write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
-    )
+    _write_atomic(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
 def load_model_pins(path: str | Path) -> dict[str, dict[str, Any]]:

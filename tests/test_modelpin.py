@@ -7,7 +7,8 @@ import os
 import pytest
 
 from agentsec.cli import main
-from agentsec.modelpin import load_model_pins
+from agentsec.configscan import save_pins
+from agentsec.modelpin import load_model_pins, save_model_pins
 
 
 def _models(tmp_path):
@@ -152,3 +153,56 @@ def test_a_size_change_fails_and_a_name_found_twice_is_an_error(tmp_path, capsys
     args = ["model", "pin", str(root / "a.gguf"), str(root), "--pins", str(pins)]
     assert main(args) == 2
     assert "found under two of the paths" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_a_link_named_as_a_path_is_not_followed(tmp_path, capsys, directory):
+    root, pins = _models(tmp_path)
+    link = tmp_path / "named"
+    _link(link, root if directory else root / "a.gguf", directory=directory)
+    assert main(["model", "pin", str(link), "--pins", str(pins), "--json"]) == 1
+    assert _kinds(capsys) == {(str(link).replace("\\", "\\\\"), "link")}
+    assert not pins.exists()
+
+
+def test_a_model_file_under_git_is_pinned(tmp_path):
+    root, pins = _models(tmp_path)
+    (root / ".git").mkdir()
+    (root / ".git" / "hidden.gguf").write_bytes(b"in .git")
+    assert main(["model", "pin", str(root), "--pins", str(pins)]) == 0
+    assert ".git/hidden.gguf" in load_model_pins(pins)
+
+
+def test_an_ollama_manifest_pointed_at_another_pinned_blob_fails(tmp_path, capsys):
+    models = tmp_path / "models"
+    (models / "blobs").mkdir(parents=True)
+    digests = []
+    for layer in (b"good model", b"other model"):
+        digest = hashlib.sha256(layer).hexdigest()
+        (models / "blobs" / f"sha256-{digest}").write_bytes(layer)
+        digests.append(digest)
+    tag = models / "manifests" / "registry.ollama.ai" / "library" / "m" / "latest"
+    tag.parent.mkdir(parents=True)
+    tag.write_text(json.dumps({"layers": [{"digest": f"sha256:{digests[0]}"}]}))
+    pins = tmp_path / "pins.json"
+    assert main(["model", "pin", str(models), "--pins", str(pins)]) == 0
+    assert "manifests/registry.ollama.ai/library/m/latest" in load_model_pins(pins)
+    tag.write_text(json.dumps({"layers": [{"digest": f"sha256:{digests[1]}"}]}))
+    capsys.readouterr()
+    assert main(["model", "verify", str(models), "--pins", str(pins), "--json"]) == 1
+    assert _kinds(capsys) == {("manifests/registry.ollama.ai/library/m/latest", "changed")}
+
+
+def _unencodable(obj, **kwargs):
+    return "{\ud800"  # a lone surrogate fails while the file is written, after any truncation
+
+
+@pytest.mark.parametrize("save", [save_model_pins, save_pins])
+def test_a_failed_pin_write_keeps_the_old_file(tmp_path, monkeypatch, save):
+    pins = tmp_path / "pins.json"
+    pins.write_text("old pins")
+    monkeypatch.setattr(json, "dumps", _unencodable)
+    with pytest.raises(UnicodeEncodeError):
+        save(pins, {})
+    assert pins.read_text() == "old pins"
+    assert [p.name for p in tmp_path.iterdir()] == ["pins.json"]

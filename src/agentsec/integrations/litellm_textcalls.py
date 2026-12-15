@@ -69,6 +69,7 @@ _INVOKE = re.compile(rf"""["']?({_NAME})["']?\s*>""")
 _MM_PARAM = re.compile(r"""<parameter name=["']?([^"'>]{1,128})["']?\s*>""")
 _STEP_PARAM = re.compile(r"""<steptml:parameter name=["']?([^"'>]{1,128})["']?\s*>""")
 _STEP_END = f"<{_FW}tool_call_end{_FW}>"  # vLLM's step3 parser reads a call to this token
+_STEP_BEGIN = f"<{_FW}tool_call_begin{_FW}>"
 _GEMMA = re.compile(rf"\s*call:({_NAME})\{{(.*)\}}\s*", re.S)
 # How a call body opens (JSON, a special token, a fence, <invoke, call:, a name and its "("): a
 # closed body that does not is prose naming the format ("<tool_calls> and </tool_calls> tags").
@@ -346,6 +347,15 @@ def _at(
         ns = opener[1 : -len("invoke name=")]  # "" (MiniMax M2) or "steptml:" (Step3)
         ends = [text.find(f"</{ns}invoke>", i), text.find(_STEP_END, i) if ns else -1]
         k = min((e for e in ends if e >= 0), default=-1)
+        pre = ""
+        if ns:
+            # vLLM's step3 parser reads every parameter of the call, before the invoke and
+            # after </steptml:invoke> too, up to its end token (the next call's begin bounds it).
+            nxt, begin = text.find(_STEP_BEGIN, i), text.rfind(_STEP_BEGIN, 0, i)
+            if ends[1] >= 0 and (nxt < 0 or ends[1] < nxt):
+                k = ends[1]
+            if begin >= 0 and text.find(_STEP_END, begin, i) < 0:
+                pre = text[begin : i - len(opener)]
         if k < 0:
             return []  # cut off, or prose
         m = _INVOKE.match(text, i, k)
@@ -353,7 +363,7 @@ def _at(
             return [_BROKEN]
         body = text[m.end() : k]
         params = _tagged(body, _STEP_PARAM if ns else _MM_PARAM, f"</{ns}parameter>")
-        if body.count(f"<{ns}parameter") != len(params):
+        if body.count(f"<{ns}parameter") != len(params) or "<steptml:parameter" in pre:
             return [(m.group(1), _UNPARSED)]
         # vLLM's step3 parser strips each value's whitespace, MiniMax M2's its newlines.
         pairs = ((n, v.strip() if ns else v.strip("\n")) for n, v in params)

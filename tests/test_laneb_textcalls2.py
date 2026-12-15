@@ -150,3 +150,47 @@ def test_lfm2_no_end_token_needs_a_closed_list():
     assert text_calls([_tok("tool_call_start") + '[shell(cmd="id"']) == []
     calls = text_calls([_tok("tool_call_start") + "[shell(rm -rf)]"])
     assert calls and all(a == _UNPARSED for _, a in calls), calls
+
+
+def _step3(inner: str) -> str:
+    fw = "\uff5c"
+    return (
+        f"<{fw}tool_calls_begin{fw}><{fw}tool_call_begin{fw}>function<{fw}tool_sep{fw}>"
+        f"{inner}<{fw}tool_call_end{fw}><{fw}tool_calls_end{fw}>"
+    )
+
+
+def _param(name: str, value: str) -> str:
+    return f'<steptml:parameter name="{name}">{value}</steptml:parameter>'
+
+
+INVOKE = '<steptml:invoke name="search">' + _param("q", "ok") + "</steptml:invoke>"
+STEP3_SMUGGLED = {
+    # vLLM's step3 parser reads parameters up to <｜tool_call_end｜>, the last value winning.
+    "after_invoke": _step3(INVOKE + _param("q", "x" * 500)),
+    "before_invoke": _step3(_param("q", "x" * 500) + INVOKE),
+}
+
+
+@pytest.mark.parametrize("key", STEP3_SMUGGLED)
+@pytest.mark.parametrize("mode", ["answer", "stream"])
+def test_step3_parameter_outside_invoke_is_refused(checker, key, mode):
+    text = STEP3_SMUGGLED[key]
+    data = _request(checker, _chat("hi", tools=TOOLS))
+    with pytest.raises(Blocked):
+        if mode == "answer":
+            checker.check_answer(_answer(content=text), data, WHO)
+        else:
+            checker.check_stream([_chunk(content=text[:15]), _chunk(content=text[15:])], data, WHO)
+
+
+def test_step3_parameter_after_invoke_is_read():
+    calls = text_calls([_step3(INVOKE + _param("cmd", "id"))])
+    assert [(n, json.loads(a)) for n, a in calls] == [("search", {"q": "ok", "cmd": "id"})]
+
+
+def test_step3_allowed_call_passes(checker):
+    text = _step3(INVOKE)
+    data = _request(checker, _chat("hi", tools=TOOLS))
+    view = _answered(checker, _answer(content=text), data)
+    assert view["choices"][0]["message"]["content"] == text

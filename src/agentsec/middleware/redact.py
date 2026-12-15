@@ -552,7 +552,12 @@ _CLI_FLAG = (
     r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?\\{0,7}[\"']?[^\s:\"'|]{1,64}+:"
     r"(?=[^\s\"'|]{1,256}+\\{0,7}[\"']?[ \t]*+\|[ \t]*+(?:sudo[ \t]++)?chpasswd))"
     # Code: smtp.login("u", "x"), requests auth=("u", "x"): both string literals.
-    + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*)\([ \t]*(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}')[ \t]*,[ \t]*(?=[\"'])"
+    # The user may be a variable (login(sender_email, "x")), and HTTPBasicAuth("u", "x"),
+    # aiohttp/httpx BasicAuth and DigestAuth take the same pair; only a literal X counts.
+    + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*"
+    r"|(?<![\w-])(?:HTTPBasicAuth|HTTPDigestAuth|HTTPProxyAuth|BasicAuth|DigestAuth))"
+    r"\([ \t]*(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[A-Za-z_][\w.]{0,128}+)[ \t]*,[ \t]*"
+    r"(?:password[ \t]*=[ \t]*)?(?=[\"'])"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"

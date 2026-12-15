@@ -161,3 +161,40 @@ def test_net_use_prompt_and_delete_stay(text: str) -> None:
 def test_net_rules_stay_linear(unit: str) -> None:
     with cpu_budget(2):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
+
+
+# --- R5: code auth pairs with a variable user or an auth class -----------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'server.login(sender_email, "' + _PW + '")',
+        "smtp.login(self.user, '" + _PW + "')",
+        'requests.get(url, auth=(user, "' + _PW + '"))',
+        'requests.get(url, auth=HTTPBasicAuth("bob", "' + _PW + '"))',
+        'HTTPDigestAuth("bob", "' + _PW + '")',
+        'aiohttp.BasicAuth("bob", "' + _PW + '")',
+        'httpx.BasicAuth(user, password="' + _PW + '")',
+    ],
+)
+def test_code_auth_literal_password(text: str) -> None:
+    assert _PW not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "server.login(sender_email, password)",
+        "auth=(user, pw)",
+        'HTTPBasicAuth("bob", os.environ["PW"])',
+    ],
+)
+def test_code_auth_variable_password_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+def test_code_auth_stays_linear() -> None:
+    unit = "BasicAuth(a.b, "
+    with cpu_budget(2):
+        redact_text((unit * (200_000 // len(unit) + 1))[:200_000])

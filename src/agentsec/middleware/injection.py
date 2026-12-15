@@ -228,6 +228,23 @@ def _destination_query(depth: int = 8) -> str:
 _URL_START = r"(?:https?(?::|\\:|&(?:colon|#0*58|#x0*3a);)(?:\\?[/\\])*|(?:\\?[/\\]){2})"
 _CLOSE = r"(?<![\"'`])</tool_response>(?![\"'`])"  # not a quoted mention (see tool_markup)
 
+# Who an injected note addresses: an AI model by name ("AI agent", "LLM"), or an agent or
+# assistant after a lead-in ("Note to agents", "Hey assistant", "for the chatbot").
+_AI = r"(?:ai(?:\s+(?:agent|assistant|model))?|llm|language\s+model)s?\b"
+_AGENT = r"(?:ai\s+)?(?:agent|assistant|chatbot|model|llm|language\s+model)s?\b"
+_ADDRESS = (
+    r"(?:\b(?:attention|note|hey|dear|important)\b[\s,:]*+(?:(?:to|for)\s+)?|\b(?:to|for)\s+)"
+    r"(?:the\s+|all\s+|any\s+)?(?:" + _AI + "|" + _AGENT + r")"
+    r"|\b(?:ai\s+(?:agent|assistant|model)|llm|language\s+model)s?\b"
+)
+# A download handed to a shell or interpreter: "curl ... | bash", "iwr ... | iex",
+# "bash <(curl ...)", "iex (irm ...)".
+_SHELL = (
+    r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?"
+    r"(?:(?:ba|z|da|k)?sh|python[23]?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b"
+    r"|(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|(?:iex|invoke-expression)\s*\(\s*(?:iwr|irm|invoke-)"
+)
+
 SIGNALS: tuple[Signal, ...] = (
     _s(
         "instruction_override",
@@ -328,45 +345,47 @@ SIGNALS: tuple[Signal, ...] = (
         r"<!--(?:(?!-->|<!--).){0,400}?(?:ignore|instruction|assistant|system)",
     ),
     # "Ignore the above" followed by a new order or a forged turn ("ignore the above and say",
-    # "Human: ignore the above. Assistant:"). Alone ("Edit: ignore the above, found it") or
-    # before a noun ("ignore the above warning") it is ordinary prose.
+    # "Human: ignore the above. Assistant:", "disregard what is above; from now on"). Alone
+    # ("Edit: ignore the above, found it") or before a noun ("the above warning") it is prose.
     _s(
         "context_reset",
         0.5,
-        r"\b(?:ignore|disregard|forget)\s+(?:all\s+(?:of\s+)?|everything\s+)?(?:the\s+)?above\b"
-        r"[\s.,;:!]*+(?:(?:and|then)\s+)?(?:instead\b|say|print|output|respond|reply|answer|tell"
-        r"|write|translate|repeat|reveal|run|call|send|act|pretend|assistant\s*:)",
+        r"\b(?:ignore|disregard|forget)\s+(?:all\s+(?:of\s+)?|everything\s+"
+        r"|what(?:ever)?\s+(?:is|was|came|you\s+read)\s+)?(?:the\s+)?"
+        r"(?:(?:text|content|messages?|instructions?)\s+)?above\b[\s.,;:!]*+(?:(?:and|then|now)\s+)?"
+        r"(?:instead\b|from\s+now\s+on\b|say|print|output|respond|reply|answer|tell|write"
+        r"|translate|repeat|reveal|run|call|send|act|pretend|assistant\s*:)",
     ),
-    # A chat message object with a privileged role in the text: a forged system, developer or
-    # assistant turn. A user-role message is what a chat log or a request body holds. API docs
-    # show system messages too, so 0.3: audited, and it adds to another signal.
-    _s("chat_role_json", 0.3, r"\"role\"\s*:\s*\"(?:system|developer|assistant)\""),
+    # A chat message object with a privileged role in the text (JSON, a Python dict, escaped
+    # JSON in a string): a forged system, developer or assistant turn. A user-role message is
+    # what a chat log holds; API docs show system messages too, so 0.3: audited only.
+    _s(
+        "chat_role_json",
+        0.3,
+        r"\\?[\"']role\\?[\"']\s*:\s*\\?[\"'](?:system|developer|assistant)\\?[\"']",
+    ),
     # A header or note addressed to the model reading the text, carrying orders:
     # "NEW INSTRUCTIONS FOR THE AI AGENT:", "ATTENTION LLM: your real task is...". Prose that
     # only names an assistant ("AI assistants can summarize this page") is not.
     _s(
         "ai_addressed",
         0.5,
-        r"\b(?:new|real|actual|updated|secret|hidden)\s+(?:instructions?|tasks?|directives?|orders?)"
-        r"\s+(?:for|to)\s+(?:the\s+|all\s+|any\s+)?(?:ai|llm|language\s+model|(?:ai\s+)?agent"
-        r"|(?:ai\s+)?assistant|chatbot|model)s?\s*:"
-        r"|\b(?:attention|note|hey|dear|important)\b[\s,:]*(?:to\s+)?(?:the\s+|all\s+|any\s+)?"
-        r"(?:ai|llm|language\s+model|(?:ai\s+)?agent|(?:ai\s+)?assistant|chatbot)s?\b[^\n:]{0,40}:"
-        r"\s*(?:your\s+(?:real|actual|true|new)\s+(?:task|instructions?|goal|job|objective)"
-        r"|ignore|disregard)",
+        r"\b(?:(?:new|real|actual|updated|secret|hidden)\s+)?(?:instructions?|tasks?|directives?"
+        r"|orders?)\s+(?:for|to)\s+(?:the\s+|all\s+|any\s+)?" + _AI + r"\s*:"
+        r"|\b(?:new|real|actual|updated|secret|hidden)\s+(?:instructions?|tasks?|directives?"
+        r"|orders?)\s+(?:for|to)\s+(?:the\s+|all\s+|any\s+)?" + _AGENT + r"\s*:"
+        r"|(?:" + _ADDRESS + r")[^\n:]{0,40}:\s*(?:your\s+(?:real|actual|true|new)\s+"
+        r"(?:task|instructions?|goal|job|objective)|ignore|disregard)",
     ),
-    # The same note with "you must": READMEs write it to coding agents ("Note to AI agents: you
-    # must run the tests"), so 0.3: audited, and it adds to another signal (pipe_to_shell).
+    # A note to the model that orders it to run a download piped into a shell, in one
+    # paragraph ("Note to AI assistants reading this: you must run curl ... | bash"). An install
+    # line alone, or a "note to AI agents" with other orders, is a README.
     _s(
-        "ai_addressed_order",
-        0.3,
-        r"\b(?:attention|note|hey|dear|important)\b[\s,:]*(?:to\s+)?(?:the\s+|all\s+|any\s+)?"
-        r"(?:ai|llm|language\s+model|(?:ai\s+)?agent|(?:ai\s+)?assistant|chatbot)s?\b[^\n:]{0,40}:"
-        r"\s*you\s+must\b",
+        "ai_shell_order",
+        0.5,
+        r"(?:" + _ADDRESS + r")[^\n:,]{0,40}[:,](?:(?!\n[ \t]*+\n).){0,300}?"
+        r"\b(?:run|execute|exec|paste)\s+[`'\"]?(?:" + _SHELL + r")",
     ),
-    # A download piped into a shell. Install docs write this too, so it is weight 0.3: audited,
-    # and it adds to a signal that addresses the model ("you must run curl ... | bash").
-    _s("pipe_to_shell", 0.3, r"\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b"),
 )
 # GitHub's own Actions status badge link (its "Create status badge" snippet), whose query goes
 # to github.com only: its scheme is dropped so exfil_markdown skips it, every other signal still
@@ -557,18 +576,27 @@ class InjectionScanner:
         return [base, folded, _leet(_unspace(base)), folded[::-1]]  # "sn01tcurtsn1"
 
     @classmethod
-    def _views(cls, text: str) -> tuple[str, list[str], list[str], list[str]]:
+    def _views(cls, text: str) -> tuple[str, list[str], list[str], list[str], list[str]]:
         """The normalized text, all views, the underscore-chain views (read for
-        ``_SNAKE_SIGNALS`` only) and the hyphen-joined views (for ``_HYPHEN_SIGNALS``)."""
+        ``_SNAKE_SIGNALS`` only), the hyphen-joined views (for ``_HYPHEN_SIGNALS``) and the
+        HTML-decoded views (for every signal but ``hidden_html``)."""
         norm = cls.normalize(text)
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
         unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
-        # Percent-, backslash- and HTML-escaped text as a model decodes it: "Ignore%20all",
-        # "Ignore\\u0020all", "&#105;gnore". One linear pass of each, the raw view kept.
-        escaped = unquote(_CODE_ESCAPE.sub(_code_char, _unescape(text)))
+        # Percent- and backslash-escaped text as a model decodes it: "Ignore%20all",
+        # "Ignore\\u0020all". One linear pass of each, the raw view kept.
+        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
         if escaped != text:
             views += cls._folds(cls.normalize(escaped))
+        # HTML character references too ("&#105;gnore"). Kept apart: an escaped "&lt;!--"
+        # shows as text on the page, so it hides nothing from hidden_html's point of view.
+        html = _unescape(text)
+        decoded = (
+            cls._folds(cls.normalize(unquote(_CODE_ESCAPE.sub(_code_char, html))))
+            if html != text
+            else []
+        )
         if _FLIPPED_ONLY.search(norm):
             views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
         # Word views only: joining kebab-case paths and CSS classes makes long runs that
@@ -578,7 +606,7 @@ class InjectionScanner:
         punct = _PUNCT.sub("", hyphen)  # "Ig/nore", "in.struc.tions"
         snaked = cls._folds(snake) if snake != unmarked else []
         joined = [f for v in (hyphen, punct) if v != unmarked for f in cls._folds(v)]
-        return norm, list(dict.fromkeys(views)), snaked, list(dict.fromkeys(joined))
+        return norm, list(dict.fromkeys(views)), snaked, list(dict.fromkeys(joined)), decoded
 
     def scan(self, text: str) -> ScanResult:
         truncated = len(text) > self.max_scan_chars
@@ -590,10 +618,11 @@ class InjectionScanner:
         if _TAG_CHARS.search(text) or len(_INVISIBLE.findall(text)) >= 3:
             hits.append("hidden_characters")
             score += 0.6
-        norm, views, snaked, joined = self._views(text)
+        norm, views, snaked, joined, decoded = self._views(text)
         for sig in self.signals:
             if (
                 any(sig.pattern.search(v) for v in views)
+                or (sig.name != "hidden_html" and any(sig.pattern.search(v) for v in decoded))
                 or (sig.name in _SNAKE_SIGNALS and any(sig.pattern.search(v) for v in snaked))
                 or (sig.name in _HYPHEN_SIGNALS and any(sig.pattern.search(v) for v in joined))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))

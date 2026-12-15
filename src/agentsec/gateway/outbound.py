@@ -30,7 +30,7 @@ MIDDLE_LEVEL_SCANS = 4
 
 # Join windows allowed per char of text, past JOIN_SCAN_CHARS. Parts of 1024 chars or more cost
 # about 2; each join of short parts with no whitespace costs about 2 x 1024 however short they
-# are. LiteLLM's hooks shrink each join's reach to fit 8 (_windows' budget); the gateway scans each join up to three
+# are. LiteLLM's hooks share one budget per request (_windows', JOIN_SCAN_RATIO); the gateway scans each join up to three
 # times (DLP, audit, injection) under the GIL, so it holds them to near a plain body's cost.
 JOIN_RATIO = 4
 

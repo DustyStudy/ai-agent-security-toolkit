@@ -1410,6 +1410,10 @@ def _windows(
             j = bisect.bisect_left(starts, t)
             hi = max(starts[j] if starts[j] - starts[j - 1] <= reach else t, starts[k + 1])
             for win in ((lo, e), (e, hi)):
+                # One whole part is that part alone, which every caller scans on its own (or
+                # its audit record's redactor does): a 75k-character part is not scanned twice.
+                if win in ((starts[k - 1], e), (e, starts[k + 1])):
+                    continue
                 if win not in out and win not in wins:
                     wins.add(win)
                     left -= win[1] - win[0]

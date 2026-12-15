@@ -43,6 +43,13 @@ REQUEST_TTL_S = 300.0  # a sign-in must finish within five minutes
 # Replay entries live at most REQUEST_TTL_S, so this is sign-ins per five minutes. Past it,
 # sign-ins are refused (fail closed) rather than forgetting an entry and allowing a replay.
 MAX_REPLAY_ENTRIES = 50_000
+# Shape limits checked before signxml canonicalizes anything: inclusive C14N costs (namespaces
+# in scope) x (nodes), so an unsigned response could burn seconds of CPU per POST. Okta, Entra,
+# ADFS and Google answers have under ~10 namespaces in scope and a few hundred nodes (a
+# thousand-group attribute stays well under the node cap); a SignedInfo holds about 10 elements.
+MAX_NODES = 5000
+MAX_NAMESPACES_IN_SCOPE = 50
+MAX_SIGNED_INFO_ELEMENTS = 30
 _NONCE, _STAMP, _MAC = 16, 8, 16  # request id bytes: random, expiry (seconds), HMAC-SHA256
 _REQUEST_ID = re.compile(rf"_[0-9a-f]{{{2 * (_NONCE + _STAMP + _MAC)}}}")
 NS = {
@@ -86,6 +93,28 @@ class SamlSettings:
 def _q(tag: str) -> str:
     prefix, _, name = tag.partition(":")
     return f"{{{NS[prefix]}}}{name}"
+
+
+_INCLUSIVE_NAMESPACES = "{http://www.w3.org/2001/10/xml-exc-c14n#}InclusiveNamespaces"
+
+
+def _check_shape(root: Any) -> None:
+    """Refuse a document whose canonicalization would be costly, before any is done."""
+    for i, node in enumerate(root.iter()):
+        if i >= MAX_NODES:
+            raise SamlRejected("response has too many XML nodes")
+        # In-scope namespaces only grow down the tree (prefixes cannot be undeclared), so the
+        # walk stops at the first element over the cap and each nsmap built stays small.
+        if isinstance(node.tag, str) and len(node.nsmap) > MAX_NAMESPACES_IN_SCOPE:
+            raise SamlRejected("response declares too many XML namespaces")
+    for signed_info in root.iter(_q("ds:SignedInfo")):
+        if sum(1 for _ in signed_info.iter()) > MAX_SIGNED_INFO_ELEMENTS:
+            raise SamlRejected("signature SignedInfo is too large")
+        for method in signed_info.iter(_q("ds:CanonicalizationMethod"), _q("ds:Transform")):
+            children = list(method)
+            # Exclusive C14N's one ec:InclusiveNamespaces is the only child a method needs.
+            if len(children) > 1 or any(c.tag != _INCLUSIVE_NAMESPACES for c in children):
+                raise SamlRejected("signature method has unexpected content")
 
 
 def _instant(text: str | None) -> float:
@@ -208,6 +237,7 @@ class SamlServiceProvider:
             raise SamlRejected("response is not XML") from None
         if root.getroottree().docinfo.doctype:
             raise SamlRejected("a DOCTYPE is not allowed")
+        _check_shape(root)
         if root.tag != _q("samlp:Response"):
             raise SamlRejected("not a SAML Response")
         if root.findall(".//" + _q("saml:EncryptedAssertion")):

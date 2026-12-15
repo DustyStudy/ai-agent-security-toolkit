@@ -25,6 +25,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
   - Injection scanner: HTML character references, enclosed letters and common "ignore the above", chat-role and addressed-to-the-AI forms were missed (Low); the example Claude Code policy allowed edits to other agents' instruction files (Low).
 - Gateway tokens: new `TokenStore.carry_disable(old, new)` carries an admin disable (offboarding, `/sessions/revoke`) of a name to its new name in one transaction, so a SCIM rename can no longer let an admin-disabled person back in. SCIM-source disables are not carried.
 - Dashboard: a malformed fuzz report (deeply nested JSON, or counts too large to format) no longer crashes `/dashboard`; the report is shown as unreadable or with malformed counts.
+- The SAML gateway refuses a `SAMLResponse` with too many XML nodes, namespaces in scope or `SignedInfo` elements, or with unexpected content in a canonicalization method or transform, before signxml canonicalizes it: an unsigned response could cost seconds of CPU per POST and fill every sign-in slot.
 
 ## [0.23.0] - 2026-12-15
 

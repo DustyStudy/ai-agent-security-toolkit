@@ -663,10 +663,12 @@ def _token_settings(path: str) -> TokenSettings:
     import yaml
 
     from agentsec.gateway.config import ConfigError, _tokens
+    from agentsec.sandbox.policy import PolicyError, load_yaml_strict
 
     try:
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    except yaml.YAMLError as e:
+        # Strict like the gateway's own load: a duplicate key must not pick another token DB.
+        data = load_yaml_strict(Path(path).read_text(encoding="utf-8"))
+    except (yaml.YAMLError, PolicyError) as e:
         raise ConfigError(f"{path} is not valid YAML: {e}") from None
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: config must be a mapping")

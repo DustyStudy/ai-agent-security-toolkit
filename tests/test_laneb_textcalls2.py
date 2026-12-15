@@ -65,7 +65,8 @@ FORMATS = pytest.mark.parametrize(
         _apertus_no_suffix,
         _apertus_cut,
         _apertus_trailing,
-    ], ids=lambda f: f.__name__.strip("_")
+    ],
+    ids=lambda f: f.__name__.strip("_"),
 )
 SHELL = ("shell", {"cmd": "rm -rf src"})
 TOOLS = [

@@ -9,7 +9,7 @@ import json
 import pytest
 
 from agentsec.integrations.litellm_policy import Blocked
-from agentsec.integrations.litellm_textcalls import text_calls
+from agentsec.integrations.litellm_textcalls import _UNPARSED, text_calls
 from tests.test_litellm_policy import (
     POLICY,
     WHO,
@@ -39,8 +39,33 @@ def _xlam_json_in_think(name: str, args: dict) -> str:
     return f"<think>{F}json\n[1]\n{F}</think>ok\n{F}\n{call}\n{F}"
 
 
+def _lfm2_no_end(name: str, args: dict) -> str:
+    kw = ", ".join(f"{k}={json.dumps(v)}" for k, v in args.items())
+    return "Sure. " + _tok("tool_call_start") + f"[{name}({kw})]\n"
+
+
+def _apertus_no_suffix(name: str, args: dict) -> str:
+    return "Ok " + _tok("tools_prefix") + json.dumps([{name: args}])
+
+
+def _apertus_cut(name: str, args: dict) -> str:
+    return "Ok " + _tok("tools_prefix") + json.dumps([{name: args}])[:-1]
+
+
+def _apertus_trailing(name: str, args: dict) -> str:
+    return _tok("tools_prefix") + json.dumps([{name: args}]) + " junk" + _tok("tools_suffix")
+
+
 FORMATS = pytest.mark.parametrize(
-    "fmt", [_xlam_odd, _xlam_json_in_think], ids=lambda f: f.__name__.strip("_")
+    "fmt",
+    [
+        _xlam_odd,
+        _xlam_json_in_think,
+        _lfm2_no_end,
+        _apertus_no_suffix,
+        _apertus_cut,
+        _apertus_trailing,
+    ], ids=lambda f: f.__name__.strip("_")
 )
 SHELL = ("shell", {"cmd": "rm -rf src"})
 TOOLS = [
@@ -61,8 +86,9 @@ def checker(tmp_path):
 
 @FORMATS
 def test_call_is_read(fmt):
-    assert "shell" in [n for n, _ in text_calls([fmt(*SHELL)])]
-    assert "shell" in [n for n, _ in text_calls([fmt(*SHELL)], known={"shell"}, declared=True)]
+    want = "?tool_markup" if fmt is _apertus_cut else "shell"  # cut JSON: refused, not read
+    assert want in [n for n, _ in text_calls([fmt(*SHELL)])]
+    assert want in [n for n, _ in text_calls([fmt(*SHELL)], known={"shell"}, declared=True)]
 
 
 @FORMATS
@@ -77,7 +103,14 @@ def test_denied_tool_is_withheld(checker, fmt, mode):
             checker.check_stream([_chunk(content=text[:15]), _chunk(content=text[15:])], data, WHO)
 
 
-@FORMATS
+ALLOWED = pytest.mark.parametrize(
+    "fmt",
+    [_xlam_odd, _xlam_json_in_think, _lfm2_no_end, _apertus_no_suffix, _apertus_trailing],
+    ids=lambda f: f.__name__.strip("_"),
+)
+
+
+@ALLOWED
 @pytest.mark.parametrize("mode", ["answer", "stream"])
 def test_allowed_tool_passes(checker, fmt, mode):
     text = fmt("search", {"q": "weather in Paris"})
@@ -100,3 +133,20 @@ def test_allowed_tool_passes(checker, fmt, mode):
 )
 def test_prose_is_not_a_call(text):
     assert text_calls([text]) == []
+
+
+def test_cut_apertus_call_is_refused():
+    calls = text_calls([_apertus_cut("search", {"q": "x"})])
+    assert ("?tool_markup", _UNPARSED) in calls, calls
+
+
+def test_apertus_suffix_inside_a_string_is_refused():
+    text = _tok("tools_prefix") + json.dumps([{"search": {"q": "a" + _tok("tools_suffix")}}])
+    assert ("?tool_markup", _UNPARSED) in text_calls([text + _tok("tools_suffix")])
+
+
+def test_lfm2_no_end_token_needs_a_closed_list():
+    # vLLM runs it only when the rest of the text is "[...]": a cut-off list is not run.
+    assert text_calls([_tok("tool_call_start") + '[shell(cmd="id"']) == []
+    calls = text_calls([_tok("tool_call_start") + "[shell(rm -rf)]"])
+    assert calls and all(a == _UNPARSED for _, a in calls), calls

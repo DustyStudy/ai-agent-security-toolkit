@@ -362,8 +362,10 @@ def _at(
         return _apertus(text, i)
     if opener == "<|tool_call_start|>":  # LFM2: [fn(a=1)] to the end token
         k = text.find("<|tool_call_end|>", i)
-        body = text[i:k].strip() if k >= 0 else ""
-        if not _CALL_HEAD.match(body):
+        # vLLM's lfm2 parser reads a call with no end token to the end of the text, and runs
+        # it when that text (stripped) is "[...]".
+        body = text[i:k].strip() if k >= 0 else text[i:].strip()
+        if not _CALL_HEAD.match(body) or k < 0 and not (body[:1] == "[" and body[-1:] == "]"):
             return []  # cut off or empty, or prose naming the tokens
         return _pythonic(body, listed=True) or [_BROKEN]
     if opener == "<start_function_call>":
@@ -480,14 +482,17 @@ def _apertus(text: str, i: int) -> list[tuple[str, Any]]:
     <|tools_suffix|>; vLLM's parser runs each object's first key. An object with more keys
     (another reader may take another) or markup no reading takes is refused."""
     j = _ws(text, i)
-    closed = text.find("<|tools_suffix|>", j) >= 0
-    value = _json(text, j)[0] if text.startswith(("[", "{"), j) else None
-    if value is _CUT or value is None:
-        # Cut off (one view of a split answer), or prose naming the tokens.
-        return [_BROKEN] if closed and value is None and _CALL_HEAD.match(text, j) else []
+    suffix = text.find("<|tools_suffix|>", j)
+    shaped = text.startswith(("[", "{"), j)
+    value, end = _json(text, j) if shaped else (None, j)
+    # vLLM's apertus parser reads to the first suffix or the end of the text and runs JSON cut
+    # off there by partial_json, so cut or broken JSON is refused, as is prose that is not.
+    if value is None or value is _CUT:
+        return [_BROKEN] if shaped or suffix >= 0 and _CALL_HEAD.match(text, j) else []
     if value is _DEEP:
         return [_BROKEN]
-    out: list[tuple[str, Any]] = []
+    # A suffix inside the JSON (in a string): vLLM reads the JSON cut off there.
+    out: list[tuple[str, Any]] = [_BROKEN] if 0 <= suffix < end else []
     for obj in (value if isinstance(value, list) else [value])[: MAX_OPENERS + 1]:
         if not isinstance(obj, dict) or not obj:
             continue  # vLLM skips it

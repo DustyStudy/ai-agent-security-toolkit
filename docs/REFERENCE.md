@@ -172,6 +172,20 @@ agentsec scan-config --pins agent-pins.json --update-pins --accept CLAUDE.md --r
 
 Only `.git` is skipped, because an `AGENTS.md` inside `node_modules` steers an agent that works there. Make and check pins on a clean checkout, or installed packages that ship their own instruction files show up as new entries. Keep the pin file where the agent cannot write, and put it under `CODEOWNERS`. YAML is read under an agent directory and in `.aider.conf.yml`; JSON is also read in `.vscode` and `.github/hooks`. A YAML or TOML comment is not part of any pinned entry. It has been run on test fixtures and this repository, not against every agent's real config layout.
 
+### Pin and verify local model files
+
+A model runtime parses a GGUF or safetensors file before anything else looks at it, and llama.cpp's GGUF parser has had memory-safety CVEs. A file swapped on disk, or pulled at run time with `-hf`, is then never reviewed. `agentsec model pin` records the size and SHA-256 of every model file under the paths given; `agentsec model verify` exits 1 when one was added (`new`), changed (`changed`) or removed (`removed`) since:
+
+```bash
+agentsec model pin ~/models --pins model-pins.json --source hf.co/ORG/REPO   # after review
+agentsec model verify ~/models --pins model-pins.json                       # before each run, or on a schedule
+agentsec model verify ~/.ollama/models --pins ollama-pins.json --json
+```
+
+It picks up `.gguf`, `.safetensors`, `.bin`, `.pt`, `.pth` and `.onnx` files, and Ollama blobs (`blobs/sha256-<hex>`). An Ollama blob's name is its digest, so a blob whose content does not hash to its name is a `mismatch` finding on both commands. A file named directly is pinned under its name; a file under a directory, by its path relative to that directory, so the same pin file checks a copy elsewhere. A link or junction that leaves the directory is a `link` finding and is not opened; a folder link that stays inside is not followed, as its target is walked anyway. `pin` writes nothing while there is a finding, and both commands exit 2 when no model file is found, so a wrong path cannot pass. `--source` is stored on each entry; a re-pin without it keeps the source of a file whose hash has not changed.
+
+Files are streamed through SHA-256 and never loaded or parsed, so a 60 GB model takes as long as reading it from disk. A pin says the file is the one you reviewed, not that it is safe: pin a file from a source you trust, and keep the pin file where the model runtime and the agent cannot write. Ollama manifests are not pinned; a manifest that points at a new blob shows as that blob being `new`.
+
 ### Check CI workflows that run an agent
 
 An agent that triages issues or reviews pull requests in CI reads text anyone can write. If its job also holds secrets or a token with write access, an injected instruction can spend them. `agentsec scan-workflows` reads `.github/workflows` and reports each job where three things meet: a trigger an outsider controls in a run that can hold secrets (`issues`, `issue_comment`, `pull_request_target`, `workflow_run`, `gollum` (wiki edits), review and discussion events), a step that runs an agent (Claude Code, Codex, Gemini, Copilot, Aider, Cline, opencode, OpenHands, Goose, Crush or Cursor, by name in `uses:` or `run:`), and no `if:` that looks at who the author is. The finding lists the job's write permissions and the secrets the workflow references. Exit code 1 on a finding, and 2 when no workflow file is found, so a wrong path cannot pass. A `.github/workflows` folder that is a link out of the path is not read (exit code 2), and a workflow file that is a link out of it is reported as `unparsed`.
@@ -292,7 +306,7 @@ Setup, every setting and the failure table are in [docs/GATEWAY.md](GATEWAY.md),
 |---|---|
 | LLM01 Prompt injection | Fuzzer (measure), scanner + spotlighting (reduce), taint policy (contain) |
 | LLM02 Sensitive information disclosure | Secret/PII redaction, protected-string tripwire, audit redaction |
-| LLM03 Supply chain | `agentsec scan-config` pins MCP servers, hooks, settings and instruction files in a repo; `ToolPins` pins MCP tool definitions. Models and packages: catalog entries only |
+| LLM03 Supply chain | `agentsec scan-config` pins MCP servers, hooks, settings and instruction files in a repo; `ToolPins` pins MCP tool definitions; `agentsec model pin` pins local model files by SHA-256. Packages: catalog entries only |
 | LLM04 Data and model poisoning | Catalog + retrieval-time scanning |
 | LLM05 Improper output handling | `OutputGuard` validators: markup, exfil links, JSON schema |
 | LLM06 Excessive agency | Deny-by-default `Policy`, approval, taint, `SafeCommandRunner` |

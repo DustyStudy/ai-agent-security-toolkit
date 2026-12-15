@@ -42,6 +42,7 @@ All 144 successes were canary echoes, where the simulator repeated a planted mar
 | <a name="5-put-a-gateway-in-front-of-local-models-and-mcp-servers-preview"></a>**Centralize enforcement** · Preview | Run a gateway for local models and MCP servers with identity, per-group policy, and a shared audit trail. [Gateway guide](docs/GATEWAY.md) |
 | <a name="use-it-inside-litellm"></a>**Use it inside LiteLLM** | Add injection screening, DLP, tool policy, output checks and the audit trail to a LiteLLM proxy as a guardrail, and keep LiteLLM's providers, keys, budgets and router. [LiteLLM guide](docs/LITELLM.md) |
 | **Guard a coding agent** | `agentsec hook` is a Claude Code `PreToolUse` hook that applies the tool policy and taint to the agent's shell, file, fetch and MCP tools. `agentsec scan-config` pins the MCP servers, hooks and instruction files an agent loads from a repository. [Reference](docs/REFERENCE.md#2-constrain-tool-calls) |
+| **Pin local model files** | `agentsec model pin` and `agentsec model verify` record the SHA-256 of GGUF, safetensors and Ollama model files and fail when one is swapped, added or removed. [Reference](docs/REFERENCE.md#pin-and-verify-local-model-files) |
 
 For repository checks, see [configuration scanning and pinning](docs/REFERENCE.md#scan-and-pin-agent-configuration) and [agent workflow scanning](docs/REFERENCE.md#check-ci-workflows-that-run-an-agent).
 

@@ -325,12 +325,15 @@ FINAL_MAX_CHARS = 8 * 1024 * 1024
 # text rules about 20% more.
 CHECK_S_PER_CHAR = 100e-6
 MAX_CHECK_S = 120.0
-# Characters one text run's part joins may add to its scans (see _windows): one full-size scan,
-# or this many times the run's own size, whichever is more (messages of about 9 characters add
-# about 120 times their size, of 4 about 230, of 2 about 510). Past that the run is refused
-# unscanned (its audit text withheld).
+# Join windows the gateway allows a request (gateway/outbound.py, which caps parts).
 JOIN_SCAN_CHARS = DEFAULT_MAX_SCAN_CHARS
-JOIN_SCAN_RATIO = 192
+# Characters one text run's part joins may add to each of its scans in the LiteLLM hooks (see
+# _windows): JOIN_RUN_CHARS, or this many times the run's own size, whichever is more. A run of
+# many short parts gets shorter windows (down to JOIN_MIN_REACH); past that it is refused
+# unscanned (its audit text withheld).
+JOIN_RUN_CHARS = 16_384
+JOIN_SCAN_RATIO = 8
+JOIN_MIN_REACH = 48
 MEMO_ENTRIES = 65_536  # scan verdicts kept per guardrail (digests and match offsets, no text)
 # Attribute on a call's LiteLLM logging object: the strings the request hook screened alone that
 # have injection signals too weak to flag. The final-body gate screens them apart wherever a
@@ -1343,29 +1346,43 @@ def _windows(
     whole in one), and, at each join with no whitespace on either side (the character before
     can defeat a key's boundary guard: ``abcd1234_`` + ``Authorization``, ``4`` + ``--password``),
     the parts ending and the parts starting there, as each part alone ends or starts with a
-    boundary. ``budget``: raise ``_Stop("too_many_parts")`` past :data:`JOIN_SCAN_CHARS` (the
-    LiteLLM hooks, which have no part cap; the gateway caps parts at MAX_EXTRA_PARTS).
+    boundary. ``budget`` (the LiteLLM hooks, which have no part cap; the gateway caps parts at
+    MAX_EXTRA_PARTS): the joins add at most :data:`JOIN_RUN_CHARS` or :data:`JOIN_SCAN_RATIO`
+    times the text, by halving ``reach`` (whole adjacent parts are always in), else
+    ``_Stop("too_many_parts")``. Deterministic, so every scan of a run uses the same windows.
     shortcut: about ``reach`` chars of whole parts each way; raise it for longer split secrets."""
     starts = [0, *itertools.accumulate(len(p) for p in parts)]
     joined = "".join(parts)
     step = size // 2
     out = {(lo, min(lo + size, len(joined))) for lo in range(0, max(len(joined) - step, 1), step)}
+    glued = [
+        k
+        for k in range(1, len(parts))
+        if 0 < (e := starts[k]) < len(joined)
+        and not (joined[e - 1].isspace() or joined[e].isspace())
+    ]
     # Each join's windows are about 2 * reach however short its parts: thousands of tiny parts
-    # would cost about 1,000 times their size to scan. Past this budget, refuse to scan at all.
-    left = max(JOIN_SCAN_CHARS, JOIN_SCAN_RATIO * len(joined)) if budget else float("inf")
-    for k in range(1, len(parts)):
-        e = starts[k]
-        _live()
-        if 0 < e < len(joined) and not (joined[e - 1].isspace() or joined[e].isspace()):
+    # would cost about 1,000 times their size to scan.
+    limit = max(JOIN_RUN_CHARS, JOIN_SCAN_RATIO * len(joined)) if budget else float("inf")
+    while True:
+        wins: set[tuple[int, int]] = set()
+        left = limit
+        for k in glued:
+            e = starts[k]
+            _live()
             lo = min(starts[bisect.bisect_left(starts, e - reach)], starts[k - 1])
             hi = max(starts[bisect.bisect_right(starts, e + reach) - 1], starts[k + 1])
             for win in ((lo, e), (e, hi)):
-                if win not in out:
-                    out.add(win)
+                if win not in out and win not in wins:
+                    wins.add(win)
                     left -= win[1] - win[0]
             if left < 0:
-                raise _Stop("too_many_parts")
-    return sorted(out)
+                break
+        if left >= 0:
+            return sorted(out | wins)
+        if reach <= JOIN_MIN_REACH:
+            raise _Stop("too_many_parts")
+        reach = max(reach // 2, JOIN_MIN_REACH)
 
 
 def _audit_text(c: _Ctx, parts: Sequence[str]) -> str:

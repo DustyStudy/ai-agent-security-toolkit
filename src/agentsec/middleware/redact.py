@@ -518,11 +518,16 @@ _CLI_FLAG = (
     + r"|"
     + _EDGE_START
     + r"(?:(?:mongosh|mongo|psexec(?:64)?)(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p"
-    r"|ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-w"
-    r"|(?:ipmitool|(?:un)?zip)\b[^\n]{0,200}?[\s\"']-P"
+    r"|(?:un)?zip\b[^\n]{0,200}?[\s\"']-P"
     r"|openssl\b[^\n]{0,200}?[\s\"']-k)(?:[ \t]++|"
     + _ARGV_SEP
     + r")|"
+    # ldapsearch -w and ipmitool -P also take the value attached (-wX, -PX).
+    + _EDGE_START
+    + r"(?:ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-w"
+    r"|ipmitool\b[^\n]{0,200}?[\s\"']-P)(?:[ \t]++|"
+    + _ARGV_SEP
+    + r"|(?=[^\s\"']))|"
     + _EDGE_START
     + r"(?:(?:xfreerdp|wlfreerdp|sdl-freerdp)\b[^\n]{0,200}?[\s\"']/p:"
     r"|7z[ar]?(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p(?=[^\s\"']))"
@@ -547,8 +552,13 @@ _CLI_FLAG = (
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+(?:[ \t]++[^\s-][^\s]{0,255}+){2}[ \t]++"
     r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?=[A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+[ \t]++[^\s-][^\s]{0,255}+[ \t]++"
-    r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?(?=(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s\"'|]{1,256}+)"
-    r"[ \t]*+\|[ \t]*+sudo[ \t][^\n|]{0,64}?-[A-Za-z]{0,4}S)"
+    r"|(?:echo|printf)[ \t]++(?:-[neE]{1,3}[ \t]++)?"
+    r"(?=(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s\"'|]{1,256}+)"
+    r"[ \t]*+\|[ \t]*+sudo[ \t][^\n|]{0,64}?(?:-[A-Za-z]{0,4}S|--stdin))"
+    # Here-strings: sudo -S cmd <<< X, chpasswd <<< user:X.
+    r"|sudo(?:[ \t]++-[A-Za-z]{1,8}+(?:[ \t]++[^\s-]\S{0,63}+)?){0,4}?[ \t]++"
+    r"(?:-[A-Za-z]{0,4}S|--stdin)(?![\w-])[^\n|<]{0,200}+<<<[ \t]*+"
+    r"|chpasswd[^\n|<]{0,64}+<<<[ \t]*+\\{0,7}[\"']?[^\s:\"']{1,64}+:"
     r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?\\{0,7}[\"']?[^\s:\"'|]{1,64}+:"
     r"(?=[^\s\"'|]{1,256}+\\{0,7}[\"']?[ \t]*+\|[ \t]*+(?:sudo[ \t]++)?chpasswd))"
     # Code: smtp.login("u", "x"), requests auth=("u", "x"): both string literals.

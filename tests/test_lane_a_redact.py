@@ -198,3 +198,47 @@ def test_code_auth_stays_linear() -> None:
     unit = "BasicAuth(a.b, "
     with cpu_budget(2):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
+
+
+# --- R6: sudo/chpasswd here-strings, sudo --stdin, attached ldapsearch -w / ipmitool -P -----
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sudo -S apt-get update <<< '" + _PW + "'",
+        "sudo -k -S whoami <<< " + _PW,
+        "echo '" + _PW + "' | sudo --stdin apt-get update",
+        "printf '" + _PW + "\\n' | sudo -S apt-get update",
+        "chpasswd <<< 'bob:" + _PW + "'",
+        'ldapsearch -x -D "cn=admin,dc=ex" -w' + _PW + " -b dc=ex",
+        "ipmitool -I lanplus -H 10.0.0.5 -U admin -P" + _PW + " power status",
+    ],
+)
+def test_stdin_and_attached_passwords(text: str) -> None:
+    assert _PW not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sudo -S apt-get update",
+        "sudo -s",
+        "cat <<< hello",
+        "pseudo -S x <<< hello",
+        "echo hello | sudo tee /etc/motd",
+        "ldapsearch -x -W -b dc=ex",
+        "ipmitool -I lanplus -H host -E power status",
+    ],
+)
+def test_stdin_forms_without_password_stay(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["sudo -S a ", "sudo -a b ", "<<< ", "chpasswd ", "printf a | sudo ", "ldapsearch -w", "ipmitool -P"],
+)
+def test_stdin_rules_stay_linear(unit: str) -> None:
+    with cpu_budget(2):
+        redact_text((unit * (200_000 // len(unit) + 1))[:200_000])

@@ -152,8 +152,17 @@ def _get(origin: SplitResult, route: str, deadline: float) -> tuple[str, str]:
     if cut.is_set():  # the cut can also look like the end of the body
         return "unknown", f"{route}: no whole answer in time"
     code = resp.status
-    if code in (401, 403):
+    # Ollama and llama-server answer 403 to a Host or Origin they do not allow (their
+    # DNS-rebinding guard), with or without a key: only 401, or a 403 asking for credentials,
+    # says a key is required.
+    if code == 401 or (code == 403 and resp.getheader("WWW-Authenticate")):
         return "auth_required", f"{route}: HTTP {code}"
+    if code == 403:
+        return "unknown", (
+            f"{route}: HTTP 403 with no WWW-Authenticate: the server may have rejected the "
+            "request's Host or Origin, not asked for credentials. Probe it by 127.0.0.1 or "
+            "a host name it allows"
+        )
     if 300 <= code < 400:
         return "unknown", f"{route}: HTTP {code} redirect not followed"
     if not 200 <= code < 300:

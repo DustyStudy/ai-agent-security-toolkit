@@ -8,7 +8,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
-from agentsec.middleware.dlp import DlpPolicy, ssn_late
+from agentsec.middleware.dlp import DlpConfigError, DlpPolicy, _probe_chars, ssn_late
 
 TOK = "ghp" + "_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
@@ -77,3 +77,20 @@ def test_every_argument_type_is_scanned(value: object) -> None:
 def test_mapping_under_a_credential_key_keeps_its_name() -> None:
     r = DlpPolicy().scan_args({"auth": UserDict(password=PW)}, "http_post")
     assert r.action == "block"
+
+
+@pytest.mark.parametrize(
+    ("pattern", "example"),
+    [
+        (r"(?:[一-鿿]+\s?)+\d{18}", "张三 110101199003077777"),
+        (r"(?:[\x21-\x2c]+\s?)+\d{18}", "!! 110101199003077777"),
+    ],
+)
+def test_redos_check_probes_escaped_ranges(pattern: str, example: str) -> None:
+    detector = {"kind": "slow_id", "category": "pii", "pattern": pattern, "examples": [example]}
+    with pytest.raises(DlpConfigError, match="adversarial"):
+        DlpPolicy.from_dict({"detectors": [detector]})
+
+
+def test_probe_chars_include_escaped_range_ends() -> None:
+    assert {"一", "鿿", "!", ","} <= set(_probe_chars(r"[一-鿿][\x21-\x2c]"))

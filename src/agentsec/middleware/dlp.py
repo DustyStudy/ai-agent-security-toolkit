@@ -15,6 +15,8 @@ import hmac
 import json
 import os
 import re
+import re._constants as _sre  # a pattern's parsed form, for ReDoS probes
+import re._parser as _sre_parser
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -942,10 +944,28 @@ def _detectors(raw: Any) -> tuple[tuple[_Rule, ...], dict[str, str]]:
 
 
 def _probe_chars(source: str) -> list[str]:
-    """The pattern's own literal characters, plus a letter, a digit and a space for classes
-    like \\w and \\d. Long runs of these, with and without a tail that cannot match, are
-    the shapes that make a backtracking pattern explode."""
-    return list(dict.fromkeys(c for c in source + "a0 " if c not in "\\^$.|?*+()[]{}"))[:48]
+    """The characters the parsed pattern names (each literal, and each range's ends and
+    middle, so an escaped [\\u4e00-\\u9fff] is probed too), plus a letter, a digit and a
+    space for classes like \\w and \\d. Long runs of these, with and without a tail that
+    cannot match, are the shapes that make a backtracking pattern explode."""
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, _sre_parser.SubPattern | list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, tuple):
+            if len(node) == 2 and node[0] is _sre.LITERAL:
+                found.append(chr(node[1]))
+            elif len(node) == 2 and node[0] is _sre.RANGE:
+                lo, hi = node[1]
+                found.extend(map(chr, (lo, (lo + hi) // 2, hi)))
+            else:
+                for item in node:
+                    walk(item)
+
+    walk(_sre_parser.parse(source))
+    return list(dict.fromkeys([*found, *"a0 "]))[:48]
 
 
 # faulthandler's watchdog is a C thread that needs no GIL, so it ends a probe stuck inside re.

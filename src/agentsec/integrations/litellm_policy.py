@@ -1374,7 +1374,8 @@ def _windows(
     MAX_EXTRA_PARTS): the joins add at most :data:`JOIN_RUN_CHARS` or :data:`JOIN_SCAN_RATIO`
     times the text, and within the check's shared budget (:data:`_JOINS`), by halving ``reach``
     (whole adjacent parts are always in), else ``_Stop("too_many_parts")``.
-    shortcut: about ``reach`` chars of whole parts each way; raise it for longer split secrets."""
+    shortcut: about ``reach`` non-whitespace chars of whole parts each way (whitespace runs are
+    in whole, charged to the budget); raise it for longer split secrets."""
     shared = _JOINS.get() if budget else None
     if shared is not None and (hit := shared.seen.get(key := tuple(parts))) is not None:
         return hit
@@ -1394,19 +1395,23 @@ def _windows(
     if shared is not None and shared.left is not None:
         # And out of the request's budget: many small runs do not each get JOIN_RUN_CHARS.
         limit = min(limit, shared.left)
+    n = len(joined)
+    rev = joined[::-1] if glued else ""  # once per run: the backward reach matches on it
     while True:
         wins: set[tuple[int, int]] = set()
         left = limit
+        # ``reach`` non-whitespace chars: padding between a key and its value takes no reach.
+        ahead = re.compile(rf"(?:\s*+\S){{0,{reach}}}")
         for k in glued:
             e = starts[k]
             _live()
             # At least ``reach`` chars each way: a long value after a short key is scanned with
             # it. Out to the next whole part when that part is short (the same windows recur
             # at nearby joins, so many tiny parts cost no more), else cut mid-part.
-            t = max(e - reach, 0)
+            t = n - ahead.match(rev, n - e).end()
             j = bisect.bisect_right(starts, t) - 1
             lo = min(starts[j] if starts[j + 1] - starts[j] <= reach else t, starts[k - 1])
-            t = min(e + reach, len(joined))
+            t = ahead.match(joined, e).end()
             j = bisect.bisect_left(starts, t)
             hi = max(starts[j] if starts[j] - starts[j - 1] <= reach else t, starts[k + 1])
             for win in ((lo, e), (e, hi)):

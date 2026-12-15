@@ -69,3 +69,21 @@ def test_a_long_value_after_a_short_key_part_is_found(make, secret):
 def test_many_short_parts_with_a_long_ordinary_part_pass(make):
     texts = [*_filler(400, 14), "see config", "--verbose ", "lorem ipsum dolor sit " * 8, " end"]
     make(DLP).check_request(_data(texts), "acompletion", WHO)
+
+
+@pytest.mark.parametrize(
+    ("secret", "filler"),
+    [
+        (["--password" + " " * 120, PW], 400),
+        (["--password", " " * 600, PW], 400),
+        (["--password", " " * 1100, PW], 0),
+        (["--password", " " * 120, PW, "x"], 400),  # value glued to a following part
+    ],
+    ids=["in-key-part", "own-part", "no-filler", "value-glued-on"],
+)
+def test_whitespace_between_a_key_and_its_value_takes_no_reach(make, secret, filler):
+    # Reach counts non-whitespace characters, so padding cannot push the value out of the window.
+    texts = [*_filler(filler, 14), "config", *secret, " end"]
+    with pytest.raises(Blocked) as info:
+        make(DLP).check_request(_data(texts), "acompletion", WHO)
+    assert info.value.code == "dlp_input"

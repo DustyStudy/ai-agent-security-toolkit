@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from agentsec.middleware.dlp import DlpPolicy, ssn_late
 
 TOK = "ghp" + "_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -21,3 +23,30 @@ def test_ssn_late_json_past_parser_recursion_limit_fails_closed() -> None:
     body = {"ssn": "[" * 3000 + "]" * 3000}
     policy = DlpPolicy.from_dict({"categories": {"pii": {"upstream": "redact"}}})
     assert [m.kind for _, m in ssn_late(policy, body)] == ["scan_limit"]
+
+
+PW = "Tr0ub4dor&3horse"
+
+
+@pytest.mark.parametrize(
+    "native",
+    [
+        {"password": {"v": PW}},
+        [["password", PW]],
+        {"api_key": {"primary": "q8Zr2LmP0xVt7Kc4"}},
+        {"auth": {"user": "bob", "pass": PW}},
+    ],
+)
+def test_json_string_is_read_with_its_keys_as_the_native_value(native: object) -> None:
+    p = DlpPolicy()
+    want = p.scan_args({"h": native}, "http_post")
+    got = p.scan_args({"body": json.dumps(native)}, "http_post")
+    assert want.action == "block"
+    # The raw JSON text may match on its own too: the kinds found are the same.
+    assert got.action == want.action
+    assert {m.kind for m in got.matches} == {m.kind for m in want.matches}
+
+
+def test_benign_json_string_still_passes() -> None:
+    body = json.dumps({"query": "weather in Paris", "page": 2, "tags": [["lang", "en"]]})
+    assert DlpPolicy().scan_args({"body": body}, "http_post").action is None

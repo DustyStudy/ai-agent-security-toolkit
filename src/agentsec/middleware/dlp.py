@@ -670,41 +670,26 @@ def _strings(
 _PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})
 
 
-def _json_strings(value: Any, path: str, extra: tuple[_Rule, ...]) -> Iterator[tuple[str, str]]:
+def _json_strings(
+    value: Any, path: str, extra: tuple[_Rule, ...], inside: int = 0
+) -> Iterator[tuple[str, str]]:
     """:func:`_strings`, plus every string and key of each string that is JSON (a body or
     payload argument), ``_JSON_DEPTH`` strings deep: the API that gets it decodes it,
-    "\\u0067hp_" to "ghp_". Those are read as text, not under their keys' names, as the
-    string itself was."""
+    "\\u0067hp_" to "ghp_". The decoded JSON is walked as the native value would be, keys
+    and all, so {"password": {"v": x}} as a JSON string is read as the dict is."""
     for p, text in _strings(value, path, extra):
         yield p, text
-        if not isinstance(text, _Argv):
-            yield from _json_leaves(text, p, 0)
-
-
-def _json_leaves(text: str, path: str, inside: int) -> Iterator[tuple[str, str]]:
-    if text.lstrip()[:1] not in ("{", "["):
-        return
-    try:
-        decoded = json.loads(text)
-    except RecursionError:
-        raise _TooDeep from None  # valid JSON nested past the parser's limit: fail closed
-    except ValueError:
-        return  # not JSON: read as the text it is, at any depth
-    if inside >= _JSON_DEPTH:
-        raise _TooDeep  # JSON still to decode past the cap is not scanned: fail closed
-    stack: list[tuple[Any, int]] = [(decoded, 0)]
-    while stack:
-        node, depth = stack.pop()
-        if depth > MAX_ARG_DEPTH:
-            raise _TooDeep
-        if isinstance(node, str):
-            yield f"{path}.(json)", node
-            yield from _json_leaves(node, f"{path}.(json)", inside + 1)
-        elif isinstance(node, dict):
-            for k, v in node.items():
-                stack += [(str(k), depth), (v, depth + 1)]
-        elif isinstance(node, list):
-            stack += [(v, depth + 1) for v in node]
+        if isinstance(text, _Argv) or text.lstrip()[:1] not in ("{", "["):
+            continue
+        try:
+            decoded = json.loads(text)
+        except RecursionError:
+            raise _TooDeep from None  # valid JSON nested past the parser's limit: fail closed
+        except ValueError:
+            continue  # not JSON: read as the text it is, at any depth
+        if inside >= _JSON_DEPTH:
+            raise _TooDeep  # JSON still to decode past the cap is not scanned: fail closed
+        yield from _json_strings(decoded, f"{p}.(json)", extra, inside + 1)
 
 
 def _keyed(

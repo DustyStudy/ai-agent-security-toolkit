@@ -455,7 +455,8 @@ _GIT_SAFE_CONFIG = (
 _GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatchanged")
 # reflog's other subcommands reject diff options; bare "git reflog [<opts>]" is "reflog show".
 _GIT_REFLOG_NO_DIFF = ("list", "expire", "delete", "exists", "drop", "write")
-_GIT_REFUSED_SUBCOMMANDS = ("range-diff", "difftool", "mergetool")
+# hook run --allow-unknown-hook-name runs a config hook under any event name.
+_GIT_REFUSED_SUBCOMMANDS = ("range-diff", "difftool", "mergetool", "hook")
 _GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
 
 
@@ -482,8 +483,9 @@ def _git_commit_verbose(args: Sequence[str]) -> bool:
         if a in ("--", "--end-of-options"):
             return False
         long = a.split("=", 1)[0]
-        # A short cluster with v anywhere: -mv is a message, refused anyway (safe side).
-        if (len(long) > 5 and "--verbose".startswith(long)) or (a[:1] == "-" != a[1:2] and "v" in a):
+        # In a short cluster, a value-taking letter (-msave, -Fv) takes the rest of the word.
+        cluster = re.split("[mFcCtuS]", a[1:], maxsplit=1)[0] if a[:1] == "-" != a[1:2] else ""
+        if (len(long) > 5 and "--verbose".startswith(long)) or "v" in cluster:
             return True
     return False
 

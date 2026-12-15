@@ -103,7 +103,7 @@ def test_textconv_skipped_for_patch_subcommands(tmp_path, args):
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("sub", ["range-diff", "difftool", "mergetool"])
+@pytest.mark.parametrize("sub", ["range-diff", "difftool", "mergetool", "hook"])
 def test_config_command_subcommands_refused(tmp_path, sub):
     with pytest.raises(CommandDenied):
         _runner(tmp_path, [sub]).run("git", [sub, "HEAD~1", "HEAD"])
@@ -117,6 +117,8 @@ def test_config_command_subcommands_refused(tmp_path, sub):
         (["commit", "--verb"], True),
         (["commit", "-av"], True),
         (["commit", "-qam", "x"], False),
+        (["commit", "-msave"], False),
+        (["commit", "-qvmx"], True),
         (["commit", "-m", "x", "--", "-v"], False),
         (["status", "-v"], False),
     ],

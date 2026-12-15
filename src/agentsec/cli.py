@@ -326,7 +326,10 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        accepted[item_id] = acceptance(scan.items[item_id].fingerprint, args.reason)
+        # The record names the kinds reviewed now, so a later finding of another kind blocks.
+        kinds = {f.kind for f in scan.findings if f.item == item_id and f.kind in ACCEPTABLE}
+        fingerprint = scan.items[item_id].fingerprint
+        accepted[item_id] = acceptance(fingerprint, args.reason, tuple(sorted(kinds)))
     blocking, waived = split_accepted(scan, accepted)
     findings = blocking + pin_findings
 

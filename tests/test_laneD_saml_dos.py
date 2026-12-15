@@ -61,8 +61,9 @@ def attack(n_ns, n_elems, method_kids=None):
 @pytest.mark.parametrize(
     "n_ns, n_elems, kids, reason",
     [
-        (2000, 2000, None, "response declares too many XML namespaces"),  # 24 s before the fix
-        (3500, 8000, None, "response declares too many XML namespaces"),
+        (2000, 2000, None, "response has an element with too many attributes"),  # 24 s before
+        (3500, 8000, None, "response has an element with too many attributes"),
+        (60, 2000, None, "response declares too many XML namespaces"),
         (0, 20000, None, "response has too many XML nodes"),
         (0, 40, None, "signature SignedInfo is too large"),
         (0, 1, None, "signature method has unexpected content"),
@@ -110,3 +111,36 @@ def test_exclusive_c14n_with_an_inclusive_namespaces_prefix_list_still_passes():
     root.remove(root.find(f"{{{A}}}Assertion"))
     root.append(assertion)
     assert sp.consume(base64.b64encode(etree.tostring(root)).decode(), rid)["user"]
+
+
+def _raw(xml: bytes) -> str:
+    return base64.b64encode(xml).decode()
+
+
+@pytest.mark.parametrize(
+    "body, reason",
+    [
+        # 26k-36k attributes on one tag cost 1.5-7.7 s in libxml2 2.11's duplicate check, before any
+        # parse-based cap could see them.
+        (b"<samlp:Response" + b"".join(b' a%d=""' % i for i in range(20000)) + b"/>",
+         "response has an element with too many attributes"),
+        ("<a/>".encode("utf-16"), "response is not UTF-8"),
+        ("<a/>".encode("utf-16-le"), "response is not UTF-8"),
+        (b'<?xml version="1.0" encoding="UTF-16"?><a/>', "response is not UTF-8"),
+        (b"\xff<a/>", "response is not UTF-8"),
+    ],
+)  # fmt: skip
+def test_costly_or_hidden_bytes_are_refused_before_the_parse(body, reason):
+    sp, rid = provider()
+    t = time.perf_counter()
+    with pytest.raises(SamlRejected) as e:
+        sp.consume(_raw(body), rid)
+    assert time.perf_counter() - t < 2.0
+    assert str(e.value) == reason
+
+
+def test_a_utf8_declaration_still_parses():
+    sp, rid = provider()
+    with pytest.raises(SamlRejected) as e:
+        sp.consume(_raw(b'<?xml version="1.0" encoding="utf-8"?><a/>'), rid)
+    assert str(e.value) == "not a SAML Response"

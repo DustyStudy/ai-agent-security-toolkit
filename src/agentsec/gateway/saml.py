@@ -50,6 +50,10 @@ MAX_REPLAY_ENTRIES = 50_000
 MAX_NODES = 5000
 MAX_NAMESPACES_IN_SCOPE = 50
 MAX_SIGNED_INFO_ELEMENTS = 30
+# libxml2 (2.11, bundled by lxml on Windows) checks duplicate attributes in quadratic time, so
+# the raw bytes are checked before any parse: a start tag holds at most this many "=".
+MAX_ATTRIBUTES_PER_TAG = 256
+_XML_ENCODING = re.compile(rb"""\s*<\?xml[^>]*?encoding\s*=\s*["']([^"']*)""")
 _NONCE, _STAMP, _MAC = 16, 8, 16  # request id bytes: random, expiry (seconds), HMAC-SHA256
 _REQUEST_ID = re.compile(rf"_[0-9a-f]{{{2 * (_NONCE + _STAMP + _MAC)}}}")
 NS = {
@@ -96,6 +100,22 @@ def _q(tag: str) -> str:
 
 
 _INCLUSIVE_NAMESPACES = "{http://www.w3.org/2001/10/xml-exc-c14n#}InclusiveNamespaces"
+
+
+def _check_raw(raw: bytes) -> None:
+    """Refuse bytes whose parse alone would be costly, before lxml sees them."""
+    # UTF-8 only (no NUL, no other declared encoding), so the byte scan below sees what the
+    # parser sees: UTF-16/32 or EBCDIC would hide "<" and "=" from it.
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SamlRejected("response is not UTF-8") from None
+    declared = _XML_ENCODING.match(raw)
+    if b"\x00" in raw or (declared and declared[1].lower() not in (b"utf-8", b"utf8")):
+        raise SamlRejected("response is not UTF-8")
+    # "<" cannot appear inside an attribute value, so each piece holds at most one start tag.
+    if any(piece.count(b"=") > MAX_ATTRIBUTES_PER_TAG for piece in raw.split(b"<")):
+        raise SamlRejected("response has an element with too many attributes")
 
 
 def _check_shape(root: Any) -> None:
@@ -228,6 +248,7 @@ class SamlServiceProvider:
             raw = base64.b64decode(saml_response, validate=True)
         except ValueError:
             raise SamlRejected("response is not base64") from None
+        _check_raw(raw)
         parser = etree.XMLParser(
             resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False
         )

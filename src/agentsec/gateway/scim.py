@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -28,6 +29,7 @@ LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
 PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error"
 MAX_PAGE = 200
+_CORE_PREFIX = USER_SCHEMA.lower() + ":"
 _FIELDS = ("userName", "externalId", "displayName", "active", "emails", "name")
 
 _SCHEMA = """
@@ -210,9 +212,17 @@ class ScimDirectory:
             else:
                 changes = {path: None if kind == "remove" else value}
             for attr, v in changes.items():
-                name = next((f for f in _FIELDS if f.lower() == str(attr).lower()), None)
+                key = str(attr)
+                if key.lower().startswith(_CORE_PREFIX):
+                    key = key[len(_CORE_PREFIX) :]
+                name = next((f for f in _FIELDS if f.lower() == key.lower()), None)
                 if name is None:
-                    raise ScimError(400, f"unsupported attribute {attr!r}", "invalidPath")
+                    # A sub-path of active or userName is refused, never skipped.
+                    if re.split(r"[.\[]", key, maxsplit=1)[0].lower() in ("active", "username"):
+                        raise ScimError(400, f"unsupported attribute {attr!r}", "invalidPath")
+                    # Entra ID sends name.givenName, emails[...] and extension paths beside
+                    # active: skip what is not stored, so they never block a deactivation.
+                    continue
                 if v is None:
                     if name in ("userName", "active"):
                         raise ScimError(400, f"{name} cannot be removed", "mutability")

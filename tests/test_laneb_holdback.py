@@ -36,6 +36,29 @@ def test_a_short_window_is_fine_when_credentials_are_only_monitored():
     group_policy("g", Policy(), stream_mode="holdback", holdback_chars=32, dlp=dlp)
 
 
+def test_the_window_must_hold_the_longest_protected_string(tmp_path):
+    # With DLP only monitored, a 32-character window streamed most of a 109-character
+    # protected string before the final check saw it whole.
+    quiet = DlpPolicy.from_dict(
+        {"categories": {c: {"output": "monitor"} for c in ("credentials", "nhi", "pii")}}
+    )
+    prot = "Project-Nightjar-" + "QX7v" * 23
+    assert len(prot) == 109
+    with pytest.raises(ValueError, match="at least 256"):
+        group_policy("g", None, stream_mode="holdback", holdback_chars=32, protected=[prot], dlp=quiet)
+    group_policy("g", None, stream_mode="holdback", holdback_chars=256, protected=[prot], dlp=quiet)
+    group_policy("g", None, stream_mode="buffer", holdback_chars=32, protected=[prot], dlp=quiet)
+    long = "P" * 300
+    with pytest.raises(ValueError, match="at least 300"):
+        group_policy("g", None, stream_mode="holdback", holdback_chars=299, protected=[long])
+    group_policy("g", None, stream_mode="holdback", holdback_chars=300, protected=[long])
+    with pytest.raises(ConfigError, match="at least 300"):
+        write_config(
+            tmp_path,
+            f"output:\n  stream_mode: holdback\n  holdback_chars: 256\n  protected: [{long}]\n",
+        )
+
+
 @pytest.mark.parametrize(
     "text",
     [

@@ -93,6 +93,13 @@ def group_policy(
             "holdback_chars must be at least 256 when email, a credentials or nhi kind (redacted "
             "by default) or a custom detector is redacted or blocked in answers"
         )
+    # Protected strings are always blocked in answers; a shorter window releases their start.
+    longest = max((len(p) for p in protected), default=0)
+    if stream_mode == "holdback" and longest and holdback_chars < max(256, longest):
+        raise ValueError(
+            f"holdback_chars must be at least {max(256, longest)} when protected strings are "
+            f"set (at least 256 and the longest protected string, {longest} characters)"
+        )
     # Tool arguments: secrets and protected strings only. PII and links are normal in
     # arguments (an email address for send_email); the policy's argument rules cover those.
     arg_validators: list[OutputValidator] = [SecretLeakValidator()]

@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from agentsec.gateway import ConfigError
+from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.policyset import group_policy
 from agentsec.middleware.dlp import DlpPolicy
+from agentsec.middleware.validators import OutputGuard
 from agentsec.sandbox.policy import Policy
 from tests.test_gateway import call, chat, write_config
 from tests.test_gateway_holdback import HOLDBACK, FakeStream, app_for, content, sse
+from tests.timing import cpu_budget
 
 VALUE = "".join(["Zq7", "#kP", "2vL", "m9x"])  # synthetic test value
 
@@ -46,3 +51,20 @@ def test_a_value_after_long_credential_context_is_never_streamed(tmp_path, text)
     events, done = sse(body)
     assert status == 200 and done
     assert VALUE not in content(events)
+
+
+def test_a_stall_behind_an_open_bracket_does_not_rescan_every_chunk():
+    # An unclosed "[" stalls release while "<a>" tags pile up: unclosed() walked every held tag
+    # on every 3-character chunk, O(held^2 / chunk) CPU (26-125x buffer mode).
+    hold = 2048
+    guard = OutputGuard.default()
+    body = "[" + "<a>" * ((8 * hold - 10) // 3)  # under the cap: never switches to buffering
+    start = time.thread_time()
+    guard.process(body)  # buffer mode: one check of the whole answer
+    base = time.thread_time() - start
+    held = Holdback(guard, hold)
+    with cpu_budget(max(5 * base, 0.5), "vs buffer mode"):
+        held.feed(body[0])
+        for i in range(1, len(body), 3):
+            held.feed(body[i : i + 3])
+    assert not held.buffering and held.released == ""

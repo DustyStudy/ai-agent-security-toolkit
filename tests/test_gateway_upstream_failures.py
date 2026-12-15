@@ -410,12 +410,12 @@ def test_a_cut_stream_after_release_is_audited_with_what_was_delivered(
 def test_a_violation_in_text_delivered_before_a_cut_is_flagged(tmp_path):
     """The final check never ran on a cut stream, so a protected string longer than the
     window, already sent, left no trace of the leak."""
-    protected = "P" * 120
+    protected = "P" * 1000
     extra = HOLDBACK + f"  protected: [{protected}]\n"
     pieces = (
         ["intro " * 10]
-        + [protected[i : i + 4] for i in range(0, 120, 4)]
-        + words(20)
+        + [protected[i : i + 4] for i in range(0, 1000, 4)]
+        + words(40)
         + ["never sent"]
     )
     stream = FakeStream(pieces=pieces, fail_at=len(pieces) - 1)

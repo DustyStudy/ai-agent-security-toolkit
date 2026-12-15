@@ -95,13 +95,21 @@ def test_ollama_version_alone_is_open(capsys):
     assert endpoints(capsys)[0]["status"] == "open"
 
 
-def test_401_and_403_are_auth_required(capsys):
-    for code in (401, 403):
-        with stub({r: (code, b"no", {}) for r in probe_mod.MODEL_ROUTES}) as (url, seen):
+def test_401_and_403_with_www_authenticate_are_auth_required(capsys):
+    for code, headers in ((401, {}), (403, {"WWW-Authenticate": "Bearer"})):
+        with stub({r: (code, b"no", headers) for r in probe_mod.MODEL_ROUTES}) as (url, seen):
             assert probe(url) == 0
         [row] = endpoints(capsys)
         assert row["status"] == "auth_required" and f"HTTP {code}" in row["detail"]
         assert all(m == "GET" for m, _, _ in seen) and len(seen) == 3
+
+
+def test_a_bare_403_is_unknown_not_auth_required(capsys):
+    # Ollama's and llama-server's Host/Origin check answers 403 on an open server.
+    with stub({r: (403, b"", {}) for r in probe_mod.MODEL_ROUTES}) as (url, _):
+        assert probe(url) == 2
+    [row] = endpoints(capsys)
+    assert row["status"] == "unknown" and "Host or Origin" in row["detail"]
 
 
 def test_a_500_is_unknown_not_a_pass(capsys):

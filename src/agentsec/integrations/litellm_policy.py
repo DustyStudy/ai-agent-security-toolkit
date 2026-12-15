@@ -1400,8 +1400,15 @@ def _windows(
         for k in glued:
             e = starts[k]
             _live()
-            lo = min(starts[bisect.bisect_left(starts, e - reach)], starts[k - 1])
-            hi = max(starts[bisect.bisect_right(starts, e + reach) - 1], starts[k + 1])
+            # At least ``reach`` chars each way: a long value after a short key is scanned with
+            # it. Out to the next whole part when that part is short (the same windows recur
+            # at nearby joins, so many tiny parts cost no more), else cut mid-part.
+            t = max(e - reach, 0)
+            j = bisect.bisect_right(starts, t) - 1
+            lo = min(starts[j] if starts[j + 1] - starts[j] <= reach else t, starts[k - 1])
+            t = min(e + reach, len(joined))
+            j = bisect.bisect_left(starts, t)
+            hi = max(starts[j] if starts[j] - starts[j - 1] <= reach else t, starts[k + 1])
             for win in ((lo, e), (e, hi)):
                 if win not in out and win not in wins:
                     wins.add(win)

@@ -186,7 +186,9 @@ def _calls(
     found: list[tuple[str, Any]] = []
     stripped = text.strip().lstrip("\ufeff").lstrip()
     # The whole answer as the call: Llama 3 JSON, xLAM's JSON list (also after its reasoning).
-    for whole in dict.fromkeys((stripped, stripped.rpartition("</think>")[2].strip())):
+    # vLLM's xlam parser reads after the FIRST </think>, which may sit in a JSON string.
+    after = (stripped.partition("</think>")[2], stripped.rpartition("</think>")[2])
+    for whole in dict.fromkeys((stripped, after[0].strip(), after[1].strip())):
         head = _json(whole, 0)[0] if whole.startswith("[") else None
         if whole.startswith("{") or isinstance(head, list) or head is _DEEP:
             calls = _json_calls(whole, 0, bare=True)

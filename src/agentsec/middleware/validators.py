@@ -354,6 +354,48 @@ def _string_levels(text: str) -> list[str]:
     return levels
 
 
+_PERCENT_ROUNDS = 2  # "%255A" -> "%5A" -> "Z": double encoding gets one more round
+
+
+def _unquoted(text: str, views: list[str]) -> str:
+    """``text`` %XX-decoded up to _PERCENT_ROUNDS times; each round that differs is added to
+    ``views``."""
+    for _ in range(_PERCENT_ROUNDS):
+        if "%" not in text or (decoded := unquote(text)) == text:
+            break
+        views.append(text := decoded)
+    return text
+
+
+_PCT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+_PCT_KEEP = frozenset("-_.:/=+%&#;")  # decoded, these can build a value, key or entity
+
+
+def _hides_text(line: str) -> bool:
+    """Whether ``line``'s %XX runs decode to something a value can be made of (a letter,
+    digit or one of _PCT_KEEP), or it reads "+" as a space beside a %XX run. "%20", "%d" and
+    SQL's "LIKE '%ab%'" (an invalid UTF-8 byte) do not count."""
+    runs = _PCT_RUN.findall(line)
+    return bool(runs) and (
+        "+" in line or any(c.isalnum() or c in _PCT_KEEP for r in runs for c in unquote(r))
+    )
+
+
+def _percent_views(text: str) -> list[str]:
+    """``text`` as a URL or form handler reads it, from only the lines whose %XX can hide
+    text (_hides_text), so code full of printf formats, SQL LIKE and "%20" costs little: those
+    lines %XX-decoded (every round up to _PERCENT_ROUNDS), and as a form: "+" read as a space,
+    then decoded (the last round only). A fetch tool's server decodes "%5AEBRA" to "ZEBRA".
+    shortcut: a value split across a line break with only one side encoded is not joined up;
+    read whole neighbouring lines if that shows up."""
+    views: list[str] = []
+    if "%" in text and (hit := "\n".join(s for s in text.split("\n") if _hides_text(s))):
+        _unquoted(hit, views)
+        if "+" in hit:
+            views.append(_unquoted(hit.replace("+", " "), []))
+    return views
+
+
 def _readings(text: str) -> list[str]:
     """The decoded and rendered readings of ``text`` (see _also_decoded)."""
     decoded: list[str] = []
@@ -399,7 +441,10 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
     level by level up to _STRING_LEVELS (JSON in JSON): a JSON-mode answer's client and a tool
     reading a JSON body decode "\\u0067hp_" to "ghp_". Every level is checked as is; each
     is read rendered too, but past _MIDDLE_READ_BUDGET characters middle levels only as is,
-    so an escape chain that sheds a few characters a level does not cost 8 full readings."""
+    so an escape chain that sheds a few characters a level does not cost 8 full readings.
+
+    Text holding "%" is read URL-decoded too (see _percent_views): a tool's server decodes
+    "%5AEBRA" in a query string to "ZEBRA"."""
     found = check(text)
     decoded: list[str] = []
     levels = [text, *_string_levels(text)]
@@ -408,6 +453,12 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
         decoded.append(level)
         if i < 2 or i == len(levels) - 1 or (budget := budget - len(level)) >= 0:
             decoded += _readings(level)
+    # Percent- and plus-decoded views of the text and its deepest string level, each also
+    # HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Not read rendered: a server that decodes
+    # %XX renders no markdown.
+    for source in dict.fromkeys((text, levels[-1])):
+        for view in _percent_views(source):
+            decoded += [view, _unescape(view)] if "&" in view else [view]
     for variant in dict.fromkeys(decoded):
         if variant != text:
             found += [v for v in check(variant) if v not in found]

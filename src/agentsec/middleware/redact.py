@@ -1582,7 +1582,16 @@ _RULES: tuple[_Rule, ...] = (
         group=1,
     ),
     *_assignment_rules("cli_credential", _CLI_FLAG, None),
-    *_assignment_rules("cli_credential", _RMAN_CLAUSE, _rman_context),
+    # Value read 128 at most before the context check, the rest only once it passes: a long
+    # line of clauses with no rman on it would otherwise read to its end for every clause.
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(_RMAN_CLAUSE + r"(?!\\{0,7}[\"'])" + _REDACTED + r"([^\s\"'&,;]{4,128}+)"),
+        check=_rman_context,
+        group=1,
+        rest=re.compile(r"[^\s\"'&,;]*+"),
+    ),
     # The rules above read a short dash word (-abc, -sBN, -abcdef db) as the next flag. Outside
     # mysql-family clients (whose --password never takes a value after a blank) any one-dash
     # word of 2+ letters is the value: tool --password -sBN. A single letter (-v) stays a flag,

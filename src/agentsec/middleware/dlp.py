@@ -805,7 +805,7 @@ def _json_value(text: str) -> Any:
     control characters in strings, NDJSON or trailing data (the values before it, as a list),
     and a JSON string whose text is JSON (returned as that text: the caller decodes it as one
     more level). ``_NOT_JSON``: not JSON. Lets RecursionError through."""
-    body = text.lstrip().lstrip("﻿").lstrip()
+    body = text.lstrip().lstrip("\ufeff").lstrip()
     if body[:1] not in ("{", "[", '"'):
         return _NOT_JSON
     values: list[Any] = []
@@ -823,7 +823,7 @@ def _json_value(text: str) -> Any:
     if len(values) > 1:
         return values
     (value,) = values
-    if isinstance(value, str) and value.lstrip().lstrip("﻿").lstrip()[:1] not in ("{", "["):
+    if isinstance(value, str) and value.lstrip().lstrip("\ufeff").lstrip()[:1] not in ("{", "["):
         return _NOT_JSON  # a quoted string of plain text: read as the text it is
     return value
 

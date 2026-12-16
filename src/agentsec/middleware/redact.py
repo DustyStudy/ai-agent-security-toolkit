@@ -2868,15 +2868,16 @@ def redact_text(
     include_pii: bool = True,
     max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
     raw: bool = False,
+    escapes: bool = True,
 ) -> tuple[str, list[Finding]]:
-    """Replace sensitive spans with ``[REDACTED:<kind>]``. ``raw``: see :func:`find_sensitive`.
+    """Replace sensitive spans with ``[REDACTED:<kind>]``. ``raw``, ``escapes``: see :func:`find_sensitive`.
 
     Oversized fields are withheld whole because a credential can cross the scan boundary.
     """
     if len(text) > max_scan_chars:
         return "[REDACTED:scan_limit]", [Finding("scan_limit", 0, len(text), "unscanned")]
     findings = find_sensitive(
-        text, include_pii=include_pii, max_scan_chars=max_scan_chars, raw=raw, escapes=True
+        text, include_pii=include_pii, max_scan_chars=max_scan_chars, raw=raw, escapes=escapes
     )
     if not findings:
         return text, []

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from collections import UserDict, deque
+from collections.abc import Callable, Iterator
 from types import MappingProxyType, SimpleNamespace
 
 import pytest
@@ -220,3 +221,14 @@ def test_scheme_placeholder_variants_pass(value: str, as_json: bool) -> None:
     header = {"Authorization": value}
     args = {"body": json.dumps(header)} if as_json else {"headers": header}
     assert DlpPolicy().scan_args(args, "http_post").action is None
+
+
+def _gen() -> Iterator[str]:
+    yield "x"
+
+
+@pytest.mark.parametrize("make", [lambda: iter([TOK]), _gen, lambda: (s for s in ["x"])])
+def test_iterator_argument_fails_closed(make: Callable[[], object]) -> None:
+    r = DlpPolicy().scan_args({"content": make()}, "write_file")
+    assert r.action == "block"
+    assert [m.kind for m in r.matches] == ["scan_limit"]

@@ -639,6 +639,8 @@ def _plain(value: Any) -> Any:
         return dict(value)
     if isinstance(value, Collection):  # set, frozenset, deque; not an iterator, used up if read
         return list(value)
+    if isinstance(value, Iterator):  # iterator or generator: reading it would use it up
+        raise _TooDeep
     try:
         return str(value)  # any other object is scanned as its text: unknown types fail closed
     except Exception:  # an object whose __str__/__repr__ raises is not scanned: fail closed
@@ -775,7 +777,7 @@ _RANDOM_NAME = re.compile(r"[A-Za-z][0-9]+[A-Za-z]+[0-9]")
 
 
 def _scheme_placeholder(scheme: str, rest: str) -> bool:
-    """"Bearer $TOKEN" or "Bearer ${API_TOKEN}", unless the name reads as a secret itself."""
+    """ "Bearer $TOKEN" or "Bearer ${API_TOKEN}", unless the name reads as a secret itself."""
     return (
         scheme.lower() in _PLACEHOLDER_SCHEMES
         and bool(_SCHEME_VAR.fullmatch(rest))

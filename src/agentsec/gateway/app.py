@@ -1152,9 +1152,23 @@ class Gateway:
                     change = scim.replace if method == "PUT" else scim.patch
                     body = await self._scim_body(receive)
 
+                    tokens = self._tokens
+
+                    # Inside the directory's write, before it commits: an admin disable of the
+                    # old name follows the person to the new one, and the old name is disabled,
+                    # in one token-store transaction. If that fails the rename is not stored,
+                    # so the IdP's retry is still a rename.
+                    def on_rename(old: str, new: str) -> None:
+                        if tokens is not None:
+                            tokens.carry_disable(old, new, disable_old=True)
+
                     async def update() -> Any:
                         doc, name, active, before, was_active = await self._off_loop(
-                            self._control_pool, change, rid, body, base
+                            self._control_pool,
+                            functools.partial(change, on_rename=on_rename),
+                            rid,
+                            body,
+                            base,
                         )
                         renamed = before.casefold() != name.casefold()
                         if renamed:

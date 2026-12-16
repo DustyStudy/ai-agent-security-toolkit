@@ -29,17 +29,35 @@ class PolicyError(ValueError):
 class _UniqueKeyLoader(yaml.SafeLoader):
     """Safe YAML that refuses duplicate mapping keys (same check as configscan._YamlLoader)."""
 
-    def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+    def construct_document(self, node: Any) -> Any:
         # PyYAML keeps the last duplicate, so a second `Bash:` block would silently replace
-        # the first and drop its approval and taint gating. Keys are taken before super()
-        # folds `<<` merges into node.value: overriding a merged key is not a duplicate.
-        key_nodes = [key for key, _ in node.value if key.tag != "tag:yaml.org,2002:merge"]
-        mapping = super().construct_mapping(node, deep)
-        keys = [self.construct_object(key, deep=True) for key in key_nodes]
-        if len(set(keys)) != len(keys):
-            line = node.start_mark.line + 1
-            raise PolicyError(f"duplicate key in the mapping that starts on line {line}")
-        return mapping
+        # the first and drop its approval and taint gating. Every mapping in the document,
+        # including one that appears only as a merge value (`<<: {a: 1, a: 2}`), is checked
+        # once before construction folds `<<` merges into node.value (an override of a
+        # merged key is not a duplicate).
+        merge = "tag:yaml.org,2002:merge"
+        seen: set[int] = set()
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if id(current) in seen or isinstance(current, yaml.ScalarNode):
+                continue
+            seen.add(id(current))
+            if isinstance(current, yaml.MappingNode):
+                keys = [
+                    self.construct_object(k, deep=True) for k, _ in current.value if k.tag != merge
+                ]
+                try:
+                    duplicate = len(set(keys)) != len(keys)
+                except TypeError:  # an unhashable key: PyYAML's own error follows
+                    duplicate = False
+                if duplicate:
+                    line = current.start_mark.line + 1
+                    raise PolicyError(f"duplicate key in the mapping that starts on line {line}")
+                stack += [n for pair in current.value for n in pair]
+            else:
+                stack += current.value
+        return super().construct_document(node)
 
 
 def load_yaml_strict(text: str | bytes | IO[str]) -> Any:

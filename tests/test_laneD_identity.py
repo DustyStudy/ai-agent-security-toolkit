@@ -45,6 +45,16 @@ def test_no_disable_carries_nothing(store):
     assert not store.is_user_disabled("alice2")
 
 
+@pytest.mark.parametrize("admin_disabled", [True, False])
+def test_disable_old_disables_the_old_name_in_the_same_call(store, admin_disabled):
+    if admin_disabled:
+        store.disable_user("alice", any_case=True, source="admin")
+    assert store.carry_disable("alice", "alice2", disable_old=True) is admin_disabled
+    assert store.is_user_disabled("ALICE")
+    assert not store.enable_user("alice", source="scim")  # an admin disable: SCIM cannot lift it
+    assert store.is_user_disabled("alice2") is admin_disabled
+
+
 def test_a_deeply_nested_report_is_unreadable_not_a_crash(tmp_path):
     path = tmp_path / "fuzz.json"
     path.write_text("[" * 100000)

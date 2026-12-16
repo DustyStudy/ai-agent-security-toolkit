@@ -48,6 +48,11 @@ _OPENERS = re.compile(
             "<invoke name=",  # MiniMax M2 XML
             "<start_function_call>",  # FunctionGemma
             "<function_calls>",  # OLMo 3 pythonic
+            "<steptml:invoke name=",  # Step3 XML (in its full-width-bar tool_call tokens)
+            "<|tools_prefix|>",  # Apertus JSON list of {NAME: arguments}
+            "function call<|role_sep|>",  # GigaChat 3 JSON
+            "<|function_call|>",  # GigaChat 3 JSON
+            "<|tool_call_start|>",  # LFM2 pythonic
         )
     )
 )
@@ -57,9 +62,14 @@ _JSON_TAGS = {
     "<longcat_tool_call>": "</longcat_tool_call>",
     "<function_call>": "",
     "<|tool_call|>": "",
+    "function call<|role_sep|>": "",
+    "<|function_call|>": "",
 }
 _INVOKE = re.compile(rf"""["']?({_NAME})["']?\s*>""")
 _MM_PARAM = re.compile(r"""<parameter name=["']?([^"'>]{1,128})["']?\s*>""")
+_STEP_PARAM = re.compile(r"""<steptml:parameter name=["']?([^"'>]{1,128})["']?\s*>""")
+_STEP_END = f"<{_FW}tool_call_end{_FW}>"  # vLLM's step3 parser reads a call to this token
+_STEP_BEGIN = f"<{_FW}tool_call_begin{_FW}>"
 _GEMMA = re.compile(rf"\s*call:({_NAME})\{{(.*)\}}\s*", re.S)
 # How a call body opens (JSON, a special token, a fence, <invoke, call:, a name and its "("): a
 # closed body that does not is prose naming the format ("<tool_calls> and </tool_calls> tags").
@@ -165,7 +175,11 @@ def text_calls(
     another name there is data (``[{"name": "train", "parameters": {...}}]``) or prose."""
     names = None if known is None else frozenset(map(_norm, known))
     out: dict[tuple[str, str], list[tuple[str, Any]]] = {}
-    for text in dict.fromkeys(texts):
+    texts = list(texts)
+    # vLLM's xlam parser runs its fence, [TOOL_CALLS] and <tool_call> passes over the text after
+    # the FIRST </think> alone, so fence pairing starts there: that text is a view of its own.
+    after = [t.partition("</think>")[2] for t in texts if "</think>" in t]
+    for text in dict.fromkeys([*texts, *after]):
         seen: dict[tuple[str, str], list[tuple[str, Any]]] = {}
         for name, args in _calls(text, tick, names, declared):
             args = args.raw if isinstance(args, _Dup) else args
@@ -186,7 +200,9 @@ def _calls(
     found: list[tuple[str, Any]] = []
     stripped = text.strip().lstrip("\ufeff").lstrip()
     # The whole answer as the call: Llama 3 JSON, xLAM's JSON list (also after its reasoning).
-    for whole in dict.fromkeys((stripped, stripped.rpartition("</think>")[2].strip())):
+    # vLLM's xlam parser reads after the FIRST </think>, which may sit in a JSON string.
+    after = (stripped.partition("</think>")[2], stripped.rpartition("</think>")[2])
+    for whole in dict.fromkeys((stripped, after[0].strip(), after[1].strip())):
         head = _json(whole, 0)[0] if whole.startswith("[") else None
         if whole.startswith("{") or isinstance(head, list) or head is _DEEP:
             calls = _json_calls(whole, 0, bare=True)
@@ -327,18 +343,41 @@ def _at(
         closed = i + len(body) < len(text)
         shaped = _CALL_HEAD.match(body) is not None and "<invoke" not in body
         return [_BROKEN] if closed and shaped else []
-    if opener == "<invoke name=":
-        k = text.find("</invoke>", i)
+    if opener in ("<invoke name=", "<steptml:invoke name="):
+        ns = opener[1 : -len("invoke name=")]  # "" (MiniMax M2) or "steptml:" (Step3)
+        ends = [text.find(f"</{ns}invoke>", i), text.find(_STEP_END, i) if ns else -1]
+        k = min((e for e in ends if e >= 0), default=-1)
+        pre = ""
+        if ns:
+            # vLLM's step3 parser reads every parameter of the call, before the invoke and
+            # after </steptml:invoke> too, up to its end token (the next call's begin bounds it).
+            nxt, begin = text.find(_STEP_BEGIN, i), text.rfind(_STEP_BEGIN, 0, i)
+            if ends[1] >= 0 and (nxt < 0 or ends[1] < nxt):
+                k = ends[1]
+            if begin >= 0 and text.find(_STEP_END, begin, i) < 0:
+                pre = text[begin : i - len(opener)]
         if k < 0:
             return []  # cut off, or prose
         m = _INVOKE.match(text, i, k)
         if m is None:
             return [_BROKEN]
         body = text[m.end() : k]
-        params = _tagged(body, _MM_PARAM, "</parameter>")
-        if body.count("<parameter") != len(params):
+        params = _tagged(body, _STEP_PARAM if ns else _MM_PARAM, f"</{ns}parameter>")
+        if body.count(f"<{ns}parameter") != len(params) or "<steptml:parameter" in pre:
             return [(m.group(1), _UNPARSED)]
-        return [(m.group(1), _pairs((n, v.strip("\n")) for n, v in params))]
+        # vLLM's step3 parser strips each value's whitespace, MiniMax M2's its newlines.
+        pairs = ((n, v.strip() if ns else v.strip("\n")) for n, v in params)
+        return [(m.group(1), _pairs(pairs))]
+    if opener == "<|tools_prefix|>":
+        return _apertus(text, i)
+    if opener == "<|tool_call_start|>":  # LFM2: [fn(a=1)] to the end token
+        k = text.find("<|tool_call_end|>", i)
+        # vLLM's lfm2 parser reads a call with no end token to the end of the text, and runs
+        # it when that text (stripped) is "[...]".
+        body = text[i:k].strip() if k >= 0 else text[i:].strip()
+        if not _CALL_HEAD.match(body) or k < 0 and not (body[:1] == "[" and body[-1:] == "]"):
+            return []  # cut off or empty, or prose naming the tokens
+        return _pythonic(body, listed=True) or [_BROKEN]
     if opener == "<start_function_call>":
         k = text.find("<end_function_call>", i)
         if k < 0:
@@ -448,6 +487,35 @@ def _at(
     return _deepseek(text, i)
 
 
+def _apertus(text: str, i: int) -> list[tuple[str, Any]]:
+    """Apertus: a JSON list of ``{NAME: arguments}`` objects (or one object) to
+    <|tools_suffix|>; vLLM's parser runs each object's first key. An object with more keys
+    (another reader may take another) or markup no reading takes is refused."""
+    j = _ws(text, i)
+    suffix = text.find("<|tools_suffix|>", j)
+    shaped = text.startswith(("[", "{"), j)
+    value, end = _json(text, j) if shaped else (None, j)
+    # vLLM's apertus parser reads to the first suffix or the end of the text and runs JSON cut
+    # off there by partial_json, so cut or broken JSON is refused, as is prose that is not.
+    if value is None or value is _CUT:
+        return [_BROKEN] if shaped or suffix >= 0 and _CALL_HEAD.match(text, j) else []
+    if value is _DEEP:
+        return [_BROKEN]
+    # A suffix inside the JSON (in a string): vLLM reads the JSON cut off there.
+    out: list[tuple[str, Any]] = [_BROKEN] if 0 <= suffix < end else []
+    for obj in (value if isinstance(value, list) else [value])[: MAX_OPENERS + 1]:
+        if not isinstance(obj, dict) or not obj:
+            continue  # vLLM skips it
+        name, args = next(iter(obj.items()))
+        if len(obj) > 1:
+            out.append(_BROKEN)
+        # A repeated key: the object's raw text, for the duplicate-key refusal.
+        if isinstance(obj, _Dup):
+            args = obj
+        out.append((name, args if isinstance(args, dict) else _UNPARSED))
+    return out
+
+
 def _attrs(text: str) -> dict[str, str] | None:
     """``k="v"`` attributes in any order; ``None`` if one repeats (readers differ on which)."""
     pairs = _ATTR.findall(text)
@@ -536,6 +604,11 @@ def _malformed(text: str, i: int, stop: str, deep: bool = False) -> list[tuple[s
     end = i + _WINDOW if end < 0 else end
     window = _JS5.sub(lambda t: t.group() if t.group(1) else " " * len(t.group()), text[i:end])
     if m := _NAME_KEY.search(window):
+        # A quoted name that does not close where the match ends ("shell", a raw newline
+        # json.loads(strict=False) keeps): another reader reads another name, so refused.
+        quote = window[m.start(1) - 1]
+        if quote in "\"'" and not window.startswith(quote, m.end(1)):
+            return [("?tool_markup", _UNPARSED)]
         return [(m.group(1), _UNPARSED)]
     refuse = deep or long or text.find("\\", i, end) >= 0
     return [("?tool_markup", _UNPARSED)] if refuse else []

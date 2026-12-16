@@ -726,9 +726,14 @@ def test_the_dlp_section_is_loaded_and_validated(tmp_path, monkeypatch):
 
 def test_email_redaction_needs_a_holdback_window_that_fits_an_address(tmp_path):
     output = "output: {stream_mode: holdback, holdback_chars: 64}\n"
-    write_config(tmp_path, output)  # email only monitored: fine
+    secrets = "credentials: {output: monitor}, nhi: {output: monitor}"
+    write_config(tmp_path, output + f"dlp: {{categories: {{{secrets}}}}}\n")  # fine
     with pytest.raises(ConfigError, match="at least 256"):
-        write_config(tmp_path, output + "dlp: {categories: {pii: {output: redact}}}\n")
+        write_config(
+            tmp_path, output + f"dlp: {{categories: {{{secrets}, pii: {{output: redact}}}}}}\n"
+        )
+    with pytest.raises(ConfigError, match="at least 256"):  # credentials redacted by default
+        write_config(tmp_path, output)
 
 
 def test_secrets_in_model_path_arguments_are_refused_and_audited_without_value(tmp_path):

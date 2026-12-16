@@ -15,7 +15,7 @@ from agentsec.middleware.validators import ExfilLinkValidator, OutputGuard, Prot
 from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
 from tests.timing import cpu_budget
 
-HOLDBACK = "output:\n  stream_mode: holdback\n  holdback_chars: 32\n"
+HOLDBACK = "output:\n  stream_mode: holdback\n  holdback_chars: 256\n"
 SECRET = "AKIA" + "ABCDEFGHIJKLMNOP"
 
 
@@ -65,7 +65,7 @@ def content(events):
 
 
 def words(n):
-    return [f"word{i} " for i in range(n)]
+    return [f"streamed word{i} " for i in range(n)]
 
 
 # ------------------------------------------------------------------------ the buffer
@@ -151,10 +151,23 @@ def test_a_streamed_secret_is_redacted_and_never_sent(tmp_path):
     assert "here it is" in content(events)
 
 
-def test_a_violation_found_after_release_ends_the_stream_without_done(tmp_path):
-    protected = "P" * 120  # longer than the window, so only the final check sees it whole
+class BlindHoldback(Holdback):
+    """A window check that sees nothing, standing in for a match the window cannot hold (a
+    credential with far-away context): only the final check finds it."""
+
+    def __init__(self, guard: OutputGuard, hold: int) -> None:
+        super().__init__(OutputGuard([]), hold)
+
+
+@pytest.fixture
+def blind_window(monkeypatch):
+    monkeypatch.setattr("agentsec.gateway.app.Holdback", BlindHoldback)
+
+
+def test_a_violation_found_after_release_ends_the_stream_without_done(tmp_path, blind_window):
+    protected = "P" * 200
     extra = HOLDBACK + f"  protected: [{protected}]\n"
-    pieces = ["intro " * 10] + [protected[i : i + 4] for i in range(0, 120, 4)] + [" tail"]
+    pieces = ["intro " * 60] + [protected[i : i + 4] for i in range(0, 200, 4)] + [" tail"]
     app, sink = app_for(tmp_path, FakeStream(pieces=pieces), extra=extra)
     status, text = call(app, body=chat(stream=True))
     events, done = sse(text)

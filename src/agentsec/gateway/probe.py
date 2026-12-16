@@ -13,6 +13,7 @@ from collections.abc import Callable
 from urllib.parse import SplitResult, urlsplit
 
 from agentsec.gateway.config import GatewayConfig, _is_loopback
+from agentsec.sandbox.validators import _parse_ip_literal
 
 
 def _is_unspecified(host: str) -> bool:
@@ -20,6 +21,32 @@ def _is_unspecified(host: str) -> bool:
         return ipaddress.ip_address(host).is_unspecified  # 0.0.0.0, ::
     except ValueError:
         return False
+
+
+def _local(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback or addr.is_unspecified
+
+
+def _loopback_kind(host: str) -> str | None:
+    """``"literal"`` when the URL itself names this machine (``localhost.``, ``127.1``, a mapped
+    address, which the exact checks miss), ``"dns"`` when only this client's DNS answers say so
+    (split-horizon DNS may differ on the gateway), else None."""
+    name = host.rstrip(".").lower()
+    if _is_loopback(host) or _is_unspecified(host) or name == "localhost":
+        return "literal"
+    if name.endswith(".localhost"):
+        return "literal"
+    literal = _parse_ip_literal(host)  # 127.1, 0x7f.1: Windows' resolver refuses these
+    if literal is not None:
+        return "literal" if _local(literal) else None
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (OSError, UnicodeError):
+        return None
+    addrs = [ipaddress.ip_address(str(info[4][0]).split("%")[0]) for info in infos]
+    return "dns" if addrs and all(map(_local, addrs)) else None
 
 
 def probe_isolation(
@@ -38,7 +65,15 @@ def probe_isolation(
         parts = urlsplit(url)
         host = parts.hostname or ""
         port = parts.port or (443 if parts.scheme == "https" else 80)
-        if _is_loopback(host) or _is_unspecified(host):
+        kind_of_loopback = _loopback_kind(host)
+        if kind_of_loopback == "dns":
+            rows.append(
+                {"kind": kind, "name": name, "host": host, "port": port, "status": "unchecked",
+                 "detail": "resolves to loopback here: probe from a client that resolves it as "
+                 "the agents do"}
+            )  # fmt: skip
+            continue
+        if kind_of_loopback:
             # Loopback here is this machine, not the gateway host: probing it proves nothing.
             if gateway_host is None:
                 rows.append(

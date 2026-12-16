@@ -2753,6 +2753,7 @@ def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
 # tests/test_lane_a_redact_prefilter.py.
 _LOWER = str.maketrans({"K": "k", "İ": "i", "ı": "i", "ſ": "s"})
 _PREFILTER_ON = True  # tests turn it off to compare against the unfiltered scan
+_PREFILTER_MIN = 1024  # shorter texts skip it (tests set 0 to check it on short ones)
 _MAX_SET = 64
 _Lits = frozenset[str] | None
 
@@ -3023,14 +3024,16 @@ def find_sensitive(
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
             passes.append((*stripped, None, _RAW_RULES))
     for scanned, origin, ends, rules in passes:
-        low = scanned.translate(_LOWER).lower()
+        # A short text costs the rules little: there the prefilter's own work would dominate.
+        filtered = _PREFILTER_ON and len(scanned) >= _PREFILTER_MIN
+        low = scanned.translate(_LOWER).lower() if filtered else ""
         seen: dict[str, bool] = {}
         at: dict[str, list[int] | None] = {}
         for rule in rules:
             if rule.category == "pii" and not include_pii:
                 continue
             search = rule.pattern.search
-            if _PREFILTER_ON:
+            if filtered:
                 need, heads = _required(rule.pattern)
                 if need is not None and not any(
                     seen[s] if s in seen else seen.setdefault(s, s in low) for s in need

@@ -95,6 +95,11 @@ _FILES = sorted(
 _CORPUS = sorted({s for p in _FILES for s in _strings(p) if 4 <= len(s) <= 20_000})
 
 
+@pytest.fixture(autouse=True)
+def _filter_short_texts_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(redact, "_PREFILTER_MIN", 0)
+
+
 def _mutations(s: str, rng: random.Random) -> list[str]:
     swaps = {"=": ": ", ":": "=", "_": "-", "-": "_", '"': "'", "'": '"', " ": "\t"}
     flipped = "".join(c.swapcase() if rng.random() < 0.3 else c for c in s)

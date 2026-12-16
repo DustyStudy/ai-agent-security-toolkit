@@ -417,3 +417,47 @@ def test_x3_connect_prose_stays(text: str) -> None:
 def test_x3_connect_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- X2 R3: Oracle tool variants ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "SQLPLUS scott/" + _PW + "@db",
+        "RMAN TARGET sys/" + _PW + "@orcl",
+        "rman TARGET=sys/" + _PW,
+        'rman target "sys/' + _PW + '@orcl"',
+        "sqlldr control=x.ctl userid=scott/" + _PW,
+        "exp scott/" + _PW + "@db file=x.dmp",
+        "imp scott/" + _PW + "@db full=y",
+        "cd /tmp; exp scott/" + _PW + "@db",
+        "$ imp scott/" + _PW,
+        "dgmgrl sys/" + _PW + "@prim",
+        "DGMGRL -silent sys/" + _PW + "@prim",
+    ],
+)
+def test_x2_r3_oracle_tools_redacted(text: str) -> None:
+    assert _PW not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The exp tool/utility is legacy and imp in/out too.",
+        "we use exp and/or imp",
+        "rman TARGET /",
+        "sqlldr control=x.ctl log=a/b",
+    ],
+)
+def test_x2_r3_oracle_prose_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit", ["sqlldr userid", "sqlldr a userid=", "\nexp a/", ";imp ", "RMAN TARGET \"", "DGMGRL -s "]
+)
+def test_x2_r3_oracle_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)

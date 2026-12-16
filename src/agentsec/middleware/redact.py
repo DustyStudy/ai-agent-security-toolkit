@@ -594,11 +594,17 @@ _CLI_FLAG = (
     # htpasswd -b FILE USER X (-nb USER X), echo X | sudo -S, echo user:X | chpasswd.
     + r"|"
     + _EDGE_START
-    + r"(?:(?:sqlplus|expdp|impdp|sqlldr)(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++"
-    r"(?:userid=)?\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
-    # Oracle: rman target|auxiliary|catalog u/X@db, and SQL*Plus CONNECT u/X as a statement.
-    r"|rman\b[^\n]{0,200}?[ \t](?:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
+    + r"(?:(?i:sqlplus|expdp|impdp|sqlldr|dgmgrl)(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++"
+    r"(?i:userid=)?\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
+    # userid= after other arguments: sqlldr control=x.ctl userid=u/X.
+    r"|(?i:sqlplus|expdp|impdp|sqlldr)(?:\.exe)?[ \t][^\n]{0,200}?[ \t](?i:userid)=\\{0,7}[\"']?"
     r"[^\s/@\"']{1,128}+/"
+    # exp/imp u/X only as a command (line start or after ; & | ( or a $ prompt), not prose.
+    r"|(?:(?m:^)|(?<=[;&|(]))[ \t]*+(?:\$[ \t]++)?(?i:exp|imp)(?:\.exe)?[ \t]++[^\s/@\"'-][^\s/@\"']{0,127}+/"
+    r"(?=[^\s/@\"'])"
+    # Oracle: rman target|auxiliary|catalog u/X@db, and SQL*Plus CONNECT u/X as a statement.
+    r"|(?i:rman)\b[^\n]{0,200}?[ \t](?i:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
+    r"\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
     # After SQL> any u/X counts; elsewhere (line start, echo '...' | sqlplus) only u/X@db or
     # u/X as sysdba, so "connect input/output" stays prose. "connect a/b@c" still counts.
     r"|(?m:^)[ \t]*+SQL>[ \t]*+(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"

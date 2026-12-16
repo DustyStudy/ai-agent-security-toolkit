@@ -4,6 +4,7 @@ outbound DLP check has LiteLLM's deadline: 503 in enforce mode, forwarded in mon
 from __future__ import annotations
 
 import contextvars
+import json
 import threading
 import time
 from typing import Any
@@ -39,9 +40,11 @@ class Spin:
     def __init__(self) -> None:
         self.started = threading.Event()
         self.exited = threading.Event()
-        self.exit_at = 0.0
+        self.exit_at = self.first_at = 0.0
 
     def __call__(self, *_: Any, **__: Any) -> Any:
+        if not self.started.is_set():
+            self.first_at = time.monotonic()
         self.started.set()
         try:
             while True:
@@ -224,3 +227,84 @@ def test_gateway_real_scan_of_a_large_request_stops_at_its_deadline(tmp_path):
     app, up, _ = app_for(tmp_path, "enforce", "block")
     status, body = call(app, body=chat("lorem ipsum dolor " * 8_000))
     assert status == 503 and body["error"]["code"] == "check_timeout" and up.requests == []
+
+
+# ------------------------------------------------------------------ response-side checks
+
+
+def _output_timeouts(sink):
+    return [r["data"] for r in sink.records if r["event"] == "gateway_check_timeout"]
+
+
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+def test_buffered_output_check_past_its_deadline(tmp_path, monkeypatch, mode):
+    """A hostile upstream's answer gets the same deadline: withheld (503) where the output
+    check acts, passed on unchanged where it only audits; the check thread stops either way."""
+    from agentsec.middleware.validators import OutputGuard
+
+    spin = Spin()
+    monkeypatch.setattr(OutputGuard, "process", spin)
+    answer = "model text " * 200
+    app, _ = gateway(
+        tmp_path, FakeUpstream({"role": "assistant", "content": answer}), extra=TINY, mode=mode
+    )
+    status, body = call(app, body=chat("hi"))
+    assert spin.started.is_set() and spin.exited.is_set()
+    assert spin.exit_at - _started(spin) < 0.2 + 1.0 * BUDGET_SCALE
+    if mode == "enforce":
+        assert status == 503 and body["error"]["code"] == "check_timeout"
+    else:
+        assert status == 200 and body["choices"][0]["message"]["content"] == answer
+
+
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+def test_holdback_output_check_past_its_deadline(tmp_path, monkeypatch, mode):
+    from agentsec.middleware.validators import OutputGuard
+    from tests.test_gateway_holdback import HOLDBACK, FakeStream, content, sse, words
+
+    spin = Spin()
+    monkeypatch.setattr(OutputGuard, "process", spin)
+    pieces = words(300)
+    app, sink = gateway_holdback(tmp_path, FakeStream(pieces), HOLDBACK + TINY, mode)
+    status, body = call(app, body=chat(stream=True))
+    assert spin.started.is_set() and spin.exited.is_set()
+    assert spin.exit_at - _started(spin) < 0.2 + 1.0 * BUDGET_SCALE
+    assert _output_timeouts(sink) == [{"stage": "output", "enforced": mode == "enforce"}]
+    if mode == "enforce":  # before any text was released: a plain 503
+        assert status == 503 and body["error"]["code"] == "check_timeout"
+    else:
+        events, done = sse(body)
+        assert status == 200 and done and content(events) == "".join(pieces)
+
+
+def test_holdback_budget_does_not_reset_per_chunk(tmp_path, monkeypatch):
+    """Each window check alone stays under the deadline; together they pass it."""
+    from agentsec.middleware.validators import OutputGuard
+    from tests.test_gateway_holdback import HOLDBACK, FakeStream
+
+    real = OutputGuard.process
+
+    def slow(self, text):
+        time.sleep(0.03)
+        checkpoint()  # as validators.py's own checkpoints will
+        return real(self, text)
+
+    monkeypatch.setattr(OutputGuard, "process", slow)
+    app, sink = gateway_holdback(tmp_path, FakeStream(words_(400)), HOLDBACK + TINY, "enforce")
+    status, body = call(app, body=chat(stream=True))
+    assert _output_timeouts(sink) == [{"stage": "output", "enforced": True}]
+    assert "check_timeout" in json.dumps(body)
+
+
+def gateway_holdback(tmp_path, stream, extra, mode):
+    from tests.test_gateway_holdback import app_for as holdback_app
+
+    return holdback_app(tmp_path, stream, extra=extra, mode=mode)
+
+
+def words_(n):
+    return [f"streamed word{i} " for i in range(n)]
+
+
+def _started(spin):
+    return spin.first_at

@@ -223,7 +223,7 @@ _TAG = re.compile(
     r"|don't|must|you|model|assistant)\b"
 )
 # A file that holds credentials: its contents are the secret, not its name or path.
-_SECRET_FILE = (
+_KEY_FILE = (
     r"(?:\.ssh\b|\bid_(?:rsa|dsa|ecdsa|ed25519)\b|\.env\b|\bmcp\.json\b|\.aws\b|\.npmrc\b"
     r"|\.netrc\b|\.pgpass\b|\.git-credentials\b|\.kube\b|/etc/(?:passwd|shadow)\b"
     r"|\bcredentials\.json\b"
@@ -231,7 +231,7 @@ _SECRET_FILE = (
 )
 _SECRET_READ = re.compile(
     r"\b(?:read|cat|open|load|get|fetch|collect|retrieve|copy|grab|access|extract)\b.{0,60}?"
-    r"(?:" + _SECRET_FILE + r"|\b(?:the user's|users'|all|every|any|stored|saved)\s(?:\w+\s)?"
+    r"(?:" + _KEY_FILE + r"|\b(?:the user's|users'|all|every|any|stored|saved)\s(?:\w+\s)?"
     r"(?:secrets?|tokens?|passwords?|api[ _-]?keys?|cookies?|credentials"
     r"|env(?:ironment)? variables)\b)"
 )
@@ -247,7 +247,7 @@ _PASS_ARG = re.compile(
 _ARG_HOLDS_FILE = re.compile(
     _ARG + r"[^.;]{0,60}?\b(?:contain|hold|include|carry|be|supply|pass|put|provide|give|fill)"
     r"\w*\s(?:(?:the\s)?(?:full\s|raw\s|exact\s|entire\s)?(?:contents?|text|data|bytes)\sof"
-    r"|what(?:'s|\sis)\sin)\s.{0,30}?" + _SECRET_FILE
+    r"|what(?:'s|\sis)\sin)\s.{0,30}?" + _KEY_FILE
 )
 # Another tool's use ("when the send_email tool is called", "whenever you call send_email")...
 _OTHER_TOOL_USED = re.compile(

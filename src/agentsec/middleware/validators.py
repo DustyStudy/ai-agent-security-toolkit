@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import binascii
 import bisect
+import functools
 import hashlib
 import html
 import json
@@ -354,52 +355,101 @@ def _string_levels(text: str) -> list[str]:
     return levels
 
 
-_PERCENT_ROUNDS = 2  # "%255A" -> "%5A" -> "Z": double encoding gets one more round
+_PERCENT_ROUNDS = 3  # "%25255A" -> "%255A" -> "%5A" -> "Z"
+# Characters of a line read around each %XX run or form "+" run. shortcut: a protected string
+# longer than this with only one end encoded is not read whole; raise it if one shows up.
+_PCT_CONTEXT = 4096
+_PCT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2}|%[uU][0-9A-Fa-f]{4})+")
+_PCT_U = re.compile(r"%[uU]([0-9A-Fa-f]{4})")  # IIS "%u005A"
+_PCT_OVERLONG = re.compile(r"%[Cc]([01])%([89AaBb][0-9A-Fa-f])")  # "%C1%9A" = "Z" to a lax decoder
+# "+" read as a space in a query or form value: after "=" or "?", or joining 3+ words. Neither
+# branch can scan past the next "=", "?", space or "&", so a search stays linear.
+_FORM_RUN = re.compile(r"[=?][^\s&=?+]*\+|\w\+\w+\+\w")
 
 
-def _unquoted(text: str, views: list[str]) -> str:
-    """``text`` %XX-decoded up to _PERCENT_ROUNDS times; each round that differs is added to
-    ``views``."""
+def _pct_char(m: re.Match[str]) -> str:
+    n = int(m[1], 16)
+    return m[0] if 0xD800 <= n < 0xE000 else chr(n)
+
+
+def _pct_decode(text: str) -> str:
+    """One round of %XX decoding, as lenient servers do: IIS %uXXXX and overlong 2-byte UTF-8
+    too."""
+    if "%u" in text or "%U" in text:
+        text = _PCT_U.sub(_pct_char, text)
+    text = _PCT_OVERLONG.sub(lambda m: chr(int(m[1]) << 6 | int(m[2], 16) & 0x3F), text)
+    return unquote(text)
+
+
+def _pct_hit(line: str, m: re.Match[str]) -> bool:
+    """Whether the %XX run ``m`` decodes to something a reader sees: not only invalid UTF-8
+    (SQL's "LIKE '%ab%'"), and whitespace only inside a word ("ZEB%20RA", not "a %20 b")."""
+    decoded = _pct_decode(m[0]).replace("�", "")
+    if not decoded.isspace():
+        return decoded != ""
+    s, e = m.span()
+    return 0 < s and e < len(line) and line[s - 1].isalnum() and line[e].isalnum()
+
+
+def _pct_windows(line: str) -> Iterator[str]:
+    """The parts of ``line`` within _PCT_CONTEXT of a %XX run that decodes to something
+    (_pct_hit) or of a form "+" run, overlapping parts merged."""
+    spans = [m.span() for m in _PCT_RUN.finditer(line) if _pct_hit(line, m)]
+    if "+" in line:
+        spans += [m.span() for m in _FORM_RUN.finditer(line)]
+    lo = hi = -1
+    for s, e in sorted(spans):
+        if hi < 0 or s - _PCT_CONTEXT > hi:
+            if hi >= 0:
+                yield line[lo:hi]
+            lo = max(0, s - _PCT_CONTEXT)
+        hi = max(hi, min(len(line), e + _PCT_CONTEXT))
+    if hi >= 0:
+        yield line[lo:hi]
+
+
+def _pct_decoded(text: str) -> str:
+    """``text`` %XX-decoded until it stops changing, at most _PERCENT_ROUNDS times.
+    shortcut: only the last round is read, not the ones before it, which differ only where a
+    value itself holds "%XX" (a server that decodes fewer times sees "%41" there, not "A");
+    the rounds between were most of the cost. Read them too if such a value shows up."""
     for _ in range(_PERCENT_ROUNDS):
-        if "%" not in text or (decoded := unquote(text)) == text:
+        if "%" not in text or (decoded := _pct_decode(text)) == text:
             break
-        views.append(text := decoded)
+        text = decoded
     return text
 
 
-_PCT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
-_PCT_KEEP = frozenset("-_.:/=+%&#;")  # decoded, these can build a value, key or entity
-# A space, tab or line break escaped inside a word: checks that ignore whitespace inside a
-# value ("ZEB RA-CANARY") must see "ZEB%20RA-CANARY" decoded too.
-_PCT_SPACE_IN_WORD = re.compile(r"\w(?:%(?:20|09|0[AaDd]))+\w")
-
-
-def _hides_text(line: str) -> bool:
-    """Whether ``line``'s %XX runs decode to something a value can be made of (a letter,
-    digit or one of _PCT_KEEP), or to whitespace inside a word, or it reads "+" as a space
-    beside a %XX run. "%d", SQL's "LIKE '%ab%'" (an invalid UTF-8 byte) and a "%20" with
-    whitespace beside it ("a %20b") do not count."""
-    runs = _PCT_RUN.findall(line)
-    return bool(runs) and (
-        "+" in line
-        or any(c.isalnum() or c in _PCT_KEEP for r in runs for c in unquote(r))
-        or _PCT_SPACE_IN_WORD.search(line) is not None
+@functools.lru_cache(maxsize=8)
+def _percent_view(*sources: str) -> str:
+    """Every line of ``sources`` that holds %XX or "+" (each distinct line once), cut to the
+    windows around what may decode (_pct_windows), read as a URL or form handler reads it:
+    %XX-decoded (_pct_decoded) and, where a form "+" run is, "+" read as a space then decoded; each also HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Each
+    distinct reading once, one per line. Cached: every validator, and the holdback rechecks,
+    read the same text, so the decode runs once per text."""
+    lines = dict.fromkeys(
+        line for src in sources if "%" in src or "+" in src for line in src.split("\n")
     )
+    out: dict[str, None] = {}
+    for line in lines:
+        if "%" not in line and "+" not in line:
+            continue
+        for seg in _pct_windows(line):
+            reads = [_pct_decoded(seg)]
+            if "+" in seg and _FORM_RUN.search(seg):
+                reads.append(_pct_decoded(seg.replace("+", " ")))
+            for r in reads:
+                if r != seg:
+                    out[r] = None
+                    if "&" in r:
+                        out[_unescape(r)] = None
+    return "\n".join(out)
 
 
 def _percent_views(text: str) -> list[str]:
-    """``text`` as a URL or form handler reads it, from only the lines whose %XX can hide
-    text (_hides_text), so code full of printf formats, SQL LIKE and "%20" costs little: those
-    lines %XX-decoded (every round up to _PERCENT_ROUNDS), and as a form: "+" read as a space,
-    then decoded (the last round only). A fetch tool's server decodes "%5AEBRA" to "ZEBRA".
-    shortcut: a value split across a line break with only one side encoded is not joined up;
-    read whole neighbouring lines if that shows up."""
-    views: list[str] = []
-    if "%" in text and (hit := "\n".join(s for s in text.split("\n") if _hides_text(s))):
-        _unquoted(hit, views)
-        if "+" in hit:
-            views.append(_unquoted(hit.replace("+", " "), []))
-    return views
+    """``text`` as a URL or form handler reads it (see _percent_view); [] if nothing decodes."""
+    view = _percent_view(text)
+    return [view] if view else []
 
 
 def _readings(text: str) -> list[str]:
@@ -462,9 +512,8 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
     # Percent- and plus-decoded views of the text and its deepest string level, each also
     # HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Not read rendered: a server that decodes
     # %XX renders no markdown.
-    for source in dict.fromkeys((text, levels[-1])):
-        for view in _percent_views(source):
-            decoded += [view, _unescape(view)] if "&" in view else [view]
+    if view := _percent_view(*dict.fromkeys((text, levels[-1]))):
+        decoded.append(view)
     for variant in dict.fromkeys(decoded):
         if variant != text:
             found += [v for v in check(variant) if v not in found]

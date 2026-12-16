@@ -18,9 +18,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Lane C pass 3: strictly loaded YAML (policy, gateway config, bundles, LiteLLM policy) is refused when one mapping has two `<<` keys; write `<<: [*a, *b]` instead.
 
 ### Security
-- Lane C pass 3 (Dec 15), 2 Medium and 1 Low:
+- Lane C pass 3 (Dec 15), 3 Medium and 3 Low:
   - Strict YAML loader: a mapping with two `<<` merge keys loaded with the second silently replacing the first, so a policy could drop an approval gate; it is now refused (Medium).
-  - fuzz: a target spec header written percent-encoded (`header=X-Key%3A...`, `head%65r=...`) was sent by the target but printed unredacted in reports (Medium). The per-case `--timeout` did not bound a response head sent a byte at a time (Low).
+  - fuzz: report target specs printed a header secret written percent-encoded (`header=X-Key%3A...`, `head%65r=...`) or behind an uppercase `HTTPS://` scheme, both of which the target accepts (Medium); a second `token=` or a `stream=` value, which the target ignores, was printed as-is (Low).
+  - fuzz: the per-case `--timeout` did not bound a response head, an error body or an HTTPS proxy `CONNECT` reply sent a byte at a time (Medium, Low).
 - Lane C pass 2 (Dec 15), 1 Medium and 3 Low:
   - Strict YAML loader: a duplicate key inside a `<<: {...}` merge value was not refused and the last value won, so a policy could load without the approval its text showed (Medium).
   - probe-isolation: `localhost.` and `127.1` were taken for remote hosts, so the client's own loopback was probed and could report ISOLATED (Low). The token commands read the gateway config with plain `safe_load`, unlike the gateway (Low). `model verify` does not notice an in-root folder link re-pointed between two pinned folders; documented as a known limit (Low).

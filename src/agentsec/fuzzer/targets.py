@@ -8,6 +8,7 @@ import email.utils
 import http.client
 import importlib
 import inspect
+import io
 import json
 import math
 import re
@@ -39,9 +40,18 @@ _open_socks = threading.local()  # sockets opened by this thread's current _post
 
 def _tracked(cls: Any) -> Any:
     class Tracked(cls):
-        def connect(self) -> None:
-            super().connect()
-            getattr(_open_socks, "socks", []).append(self.sock)
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            create = getattr(self, "_create_connection")  # noqa: B009 - typed Any on purpose
+
+            def tracked(*a: Any, **kw: Any) -> socket.socket:
+                sock = create(*a, **kw)
+                # A dup, so shutdown still reaches the connection once TLS wraps (detaches) the
+                # original; covers a proxy CONNECT reply and the TLS handshake too.
+                getattr(_open_socks, "socks", []).append(sock.dup())
+                return sock
+
+            self._create_connection = tracked
 
     return Tracked
 
@@ -158,10 +168,22 @@ def _post(
             if e.code in fatal:
                 e.close()
                 raise TargetUnavailable(f"HTTP {e.code}: the target refused the run") from e
-            if e.code not in _RETRY_STATUSES:
-                raise
-            code = _error_code(e.read(MAX_ERROR_BODY_BYTES))
+            # Read the error body here, while the deadline timer still runs: a caller's later
+            # e.read() would not be bounded by it.
+            try:
+                err_body = e.read(MAX_ERROR_BODY_BYTES)
+            except OSError:  # e.g. WinError 10053 once the timer shut the socket
+                if not fired.is_set():
+                    raise
+                err_body = b""
             e.close()
+            if fired.is_set():
+                raise TimeoutError(f"no response within the {timeout:g}s case timeout") from None
+            if e.code not in _RETRY_STATUSES:
+                raise urllib.error.HTTPError(
+                    e.url, e.code, e.msg, e.headers, io.BytesIO(err_body)
+                ) from None
+            code = _error_code(err_body)
             if code in _QUOTA_CODES:  # OpenAI answers 429 when the quota is spent: no retry helps
                 raise TargetUnavailable(f"HTTP {e.code}: quota exhausted ({code})") from e
             wait = _retry_after(e.headers)
@@ -178,6 +200,9 @@ def _post(
         finally:
             timer.cancel()
             _open_socks.socks = []
+            timer.join()  # _shut is done with the dups before they are closed
+            for dup in socks:
+                dup.close()
         with resp:
             return _read_within(resp, deadline, timeout)
 
@@ -247,7 +272,7 @@ def redact_spec(spec: str) -> str:
     for p in ("guarded:", "anthropic:", "ollama:", "openai-compat:"):
         while url.startswith(p):
             prefix, url = prefix + p, url[len(p) :]
-    if not url.startswith(("http://", "https://")):
+    if urlsplit(url).scheme not in ("http", "https"):  # as the target reads it: HTTPS:// too
         return spec
     url, hash_, fragment = url.partition("#")
     parts = urlsplit(url)
@@ -258,14 +283,20 @@ def redact_spec(spec: str) -> str:
     )
     url = urlunsplit((parts.scheme, netloc, parts.path, query, ""))
     if hash_:
-        # Read as the targets read it (parse_qs decodes %3A and head%65r); keep only values
-        # known to hold no secret.
+        # Read as the targets read it (parse_qs decodes %3A and head%65r; the first model,
+        # stream and token win); keep only values known to hold no secret.
         opts = []
+        seen = set()
         for key, value in parse_qsl(fragment, keep_blank_values=True):
             if key == "header":
                 value = value.partition(":")[0] + ":***"
-            elif key not in ("model", "stream", "token"):
+            elif key not in ("model", "stream", "token") or key in seen:
                 value = "***"
+            elif key == "token" and not value.startswith(("env:", "file:")):
+                value = "***"
+            elif key == "stream" and value not in ("0", "1", "true", "false"):
+                value = "***"
+            seen.add(key)
             opts.append(f"{quote(key, safe='')}={quote(value, safe='-_.~:*/')}")
         url += "#" + "&".join(opts)
     return prefix + url

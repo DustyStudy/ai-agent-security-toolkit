@@ -170,5 +170,6 @@ def test_compound_assignment_operators_are_caught(text):
 
 @pytest.mark.parametrize("attack", ["pw=a;!" * 20_000, ("token=a;" + "!" * 50) * 3_000])
 def test_fail_closed_fallback_stays_linear(attack):
-    with cpu_budget(2.0):
+    # 1.35 s CPU serially, about 4x under pytest -n auto: 5 keeps a 2x margin; quadratic takes minutes
+    with cpu_budget(5.0):
         redact_text(attack)

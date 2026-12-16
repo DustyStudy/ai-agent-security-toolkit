@@ -8,7 +8,7 @@ import functools
 import itertools
 import re
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 
 # Same rationale as agentsec.middleware.injection.DEFAULT_MAX_SCAN_CHARS: this runs over
@@ -97,6 +97,87 @@ def _folded(
 
 
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+_PCT = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+# An escape of a token character [A-Za-z0-9_+=.-], which ordinary URL encoding never makes
+# (%20, %2F, %3A do not count), also double-encoded (%2570).
+_PCT_SUSPECT = re.compile(r"%(?:25)?(?:[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff]|3[0-9Dd]|2[BbDdEe])")
+_PCT_REACH = 1024
+_WS = re.compile(r"\s")
+_TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
+
+
+def _pct_round(
+    text: str, starts: Sequence[int], ends: Sequence[int]
+) -> tuple[str, list[int], list[int]]:
+    """``text`` with each %XX decoded; ``starts[i]``/``ends[i]``: ``text[i]``'s span in the
+    caller's text, carried to each decoded character so a match redacts the whole encoded span."""
+    out: list[str] = []
+    s: list[int] = []
+    e: list[int] = []
+    cursor = 0
+    for m in _PCT.finditer(text):
+        out.append(text[cursor : m.start()])
+        s.extend(starts[cursor : m.start()])
+        e.extend(ends[cursor : m.start()])
+        out.append(chr(int(m[0][1:], 16)))
+        s.append(starts[m.start()])
+        e.append(ends[m.end() - 1])
+        cursor = m.end()
+    out.append(text[cursor:])
+    s.extend(starts[cursor:])
+    e.extend(ends[cursor:])
+    return "".join(out), s, e
+
+
+def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[int], list[int]]]:
+    """Decoded views (gh%70_..., ghp%5F..., gh%2570_...) of the windows of ``text`` around suspicious
+    escapes, each with its characters' starts and ends in the caller's text (``origin`` maps
+    ``text`` back to it, as from :func:`_folded`). Empty when there is no suspicious escape, so
+    ordinary percent-encoded text costs no second scan."""
+    spans: list[list[int]] = []
+    for m in _PCT_SUSPECT.finditer(text):
+        a, b = max(0, m.start() - _PCT_REACH), m.end() + _PCT_REACH
+        if spans and a <= spans[-1][1]:
+            spans[-1][1] = b
+        else:
+            spans.append([a, b])
+    if spans:
+        # An edge inside a run of token characters moves to the run's end, however long, so a
+        # long escaped token (a 2k JWT) is never cut; then overlapping windows merge again.
+        runs = [m.span() for m in _TOKEN_RUN.finditer(text)]
+        run_starts = [s for s, _ in runs]
+
+        def _run_at(i: int, lo: int) -> tuple[int, int] | None:
+            k = bisect.bisect_right(run_starts, i) - 1
+            return runs[k] if k >= 0 and runs[k][0] + lo <= i < runs[k][1] else None
+
+        merged: list[list[int]] = []
+        for a, b in spans:
+            # One character before the run, so the whitespace widening below keeps the word
+            # in front of it (the "Bearer" of "Bearer <run>").
+            a = max(0, r[0] - 1) if (r := _run_at(a, 0)) else a
+            b = r[1] if (r := _run_at(b, 1)) else b
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        spans = merged
+    views = []
+    for a, b in spans:
+        # Widen each cut to whitespace (at most 256 more characters), so it does not make a
+        # word start or end mid-token.
+        lead = [m.start() for m in _WS.finditer(text, max(0, a - 256), a)]
+        a = lead[-1] if lead else a
+        b = min(len(text), b)
+        b = n.end() if (n := _WS.search(text, b, b + 256)) is not None else b
+        starts: Sequence[int] = range(a, b) if origin is None else origin[a:b]
+        view = _pct_round(text[a:b], starts, [i + 1 for i in starts])
+        if "%25" in text[a:b]:  # double-encoded (gh%2570_...): one more round, no more
+            view = _pct_round(*view)
+        views.append(view)
+    return views
 
 
 @dataclass(frozen=True)
@@ -183,7 +264,7 @@ class _Rule:
 def _b64_head(text: str) -> bytes:
     """The first bytes a (possibly line-wrapped) base64 run decodes to, leading blanks
     stripped (b"" if it does not decode). 512 bytes: a PEM header can run past 96."""
-    run = re.sub(r"\s+", "", text[:1024])[:684]
+    run = re.sub(r"\s+|\\[rn]", "", text[:1024])[:684]
     try:
         return base64.b64decode(run[: len(run) - len(run) % 4]).lstrip()
     except ValueError:
@@ -518,11 +599,17 @@ _CLI_FLAG = (
     + r"|"
     + _EDGE_START
     + r"(?:(?:mongosh|mongo|psexec(?:64)?)(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p"
-    r"|ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-w"
-    r"|(?:ipmitool|(?:un)?zip)\b[^\n]{0,200}?[\s\"']-P"
+    r"|(?:un)?zip\b[^\n]{0,200}?[\s\"']-P"
     r"|openssl\b[^\n]{0,200}?[\s\"']-k)(?:[ \t]++|"
     + _ARGV_SEP
     + r")|"
+    # ldapsearch -w and ipmitool -P also take the value attached (-wX, -PX).
+    + _EDGE_START
+    + r"(?:ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-[A-Za-z]{0,8}?w"
+    r"|ipmitool\b[^\n]{0,200}?[\s\"']-P)(?:[ \t]++|"
+    + _ARGV_SEP
+    # Attached, also quoted: -wX, -xwX, -w"X", -P'X'.
+    + r"|(?=[^\s\"']|\\{0,7}[\"'][^\s\"',]))|"
     + _EDGE_START
     + r"(?:(?:xfreerdp|wlfreerdp|sdl-freerdp)\b[^\n]{0,200}?[\s\"']/p:"
     r"|7z[ar]?(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p(?=[^\s\"']))"
@@ -530,19 +617,59 @@ _CLI_FLAG = (
     # htpasswd -b FILE USER X (-nb USER X), echo X | sudo -S, echo user:X | chpasswd.
     + r"|"
     + _EDGE_START
-    + r"(?:sqlplus(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++[^\s/@\"']{1,128}+/"
-    r"|net[ \t]++use(?:[ \t]++[A-Za-z]:)?[ \t]++\\\\[^\s]{1,256}+[ \t]++(?=[^\s/*])"
+    + r"(?:(?i:sqlplus|expdp|impdp|sqlldr|dgmgrl)(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++"
+    r"(?i:userid=)?\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
+    # userid= after other arguments: sqlldr control=x.ctl userid=u/X.
+    r"|(?i:sqlplus|expdp|impdp|sqlldr)(?:\.exe)?[ \t][^\n]{0,200}?[ \t](?i:userid)=\\{0,7}[\"']?"
+    r"[^\s/@\"']{1,128}+/"
+    # exp/imp u/X only as a command (line start or after ; & | ( or a $ prompt), not prose.
+    r"|(?:(?m:^)|(?<=[;&|(]))[ \t]*+(?:\$[ \t]++)?(?i:exp|imp)(?:\.exe)?[ \t]++[^\s/@\"'-][^\s/@\"']{0,127}+/"
+    r"(?=[^\s/@\"'])"
+    # Oracle: rman target|auxiliary|catalog u/X@db, and SQL*Plus CONNECT u/X as a statement.
+    r"|(?i:rman)\b[^\n]{0,200}?[ \t](?i:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
+    r"\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
+    # After SQL> any u/X counts; elsewhere (line start, echo '...' | sqlplus) only u/X@db or
+    # u/X as sysdba, so "connect input/output" stays prose. "connect a/b@c" still counts.
+    r"|(?m:^)[ \t]*+SQL>[ \t]*+(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"
+    r"(?=(?:\"[^\"\n]{1,128}\"|[^\s/@\"']{1,128}+)(?:@|[ \t]++(?i:as)[ \t]|[ \t]*+(?:;|\r?\n|\Z)))"
+    r"|(?:(?m:^)[ \t]*+|(?:echo|printf)[ \t]++(?:-[neE]{1,3}[ \t]++)?\\{0,7}[\"'])"
+    r"(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"
+    r"(?=(?:\"[^\"\n]{1,128}\"|[^\s/@\"']{1,128}+)(?:@[^\s\"';]"
+    r"|[ \t]++(?i:as[ \t]++sys(?:dba|oper|dg|km|backup|asm))(?!\w)))"
+    # net use [Z:|*] \\srv\share [/user:u] X; net user u X [/add]. "*" prompts for it.
+    # The target may be quoted or a WebDAV URL; options (/savecred, /u:bob) may come first.
+    r"|(?i:net(?:\.exe)?[ \t]++use)(?:[ \t]++(?:[A-Za-z]:|\*))?[ \t]++"
+    r"(?:\"\\\\[^\"\n]{1,256}\"|\\\\[^\s]{1,256}+|(?i:https?://)[^\s]{1,256}+)"
+    r"(?:[ \t]++/(?!(?i:d(?:elete)?)(?![^\s]))[A-Za-z][^\s]{0,256}+){0,4}[ \t]++(?=[^\s/*])"
+    r"|(?i:net(?:\.exe)?[ \t]++user)(?:[ \t]++/(?i:add|domain))?[ \t]++"
+    r"(?:\"[^\"\n]{1,256}\"|[^\s/\"]{1,256}+)[ \t]++"
+    r"(?=[^\s/*][^\s]{0,255}+(?:[ \t]++/|[ \t]*+(?:\r?\n|\Z|[;&|\"'])))"
     r"|rabbitmqctl\b[^\n]{0,200}?[ \t](?:change_password|add_user)[ \t]++[^\s]{1,256}+[ \t]++"
-    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+)*?[ \t]++-(?![A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
+    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?![A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+(?:[ \t]++[^\s-][^\s]{0,255}+){2}[ \t]++"
-    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+)*?[ \t]++-(?=[A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
+    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?=[A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+[ \t]++[^\s-][^\s]{0,255}+[ \t]++"
-    r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?(?=(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s\"'|]{1,256}+)"
-    r"[ \t]*+\|[ \t]*+sudo[ \t][^\n|]{0,64}?-[A-Za-z]{0,4}S)"
+    # printf may take a format first: printf '%s\n' X | sudo -S (the format is not X).
+    r"|(?:echo[ \t]++(?:-[neE]{1,3}[ \t]++)?|printf[ \t]++"
+    r"(?:'[^'\n%]{0,64}%[^'\n]{0,64}'[ \t]++|\"[^\"\n%]{0,64}%[^\"\n]{0,64}\"[ \t]++)?)"
+    r"(?=(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s\"'|]{1,256}+)"
+    r"[ \t]*+\|[ \t]*+sudo[ \t][^\n|]{0,64}?(?:-[A-Za-z]{0,4}S|--stdin))"
+    # Here-strings: sudo -S cmd <<< X, chpasswd <<< user:X.
+    r"|sudo(?:[ \t]++-[A-Za-z]{1,8}+(?:[ \t]++[^\s-]\S{0,63}+)?){0,4}?[ \t]++"
+    r"(?:-[A-Za-z]{0,4}S[A-Za-z]{0,4}+|--stdin)(?![\w-])[^\n|<]{0,200}+<<<[ \t]*+"
+    r"|chpasswd[^\n|<]{0,64}+<<<[ \t]*+\\{0,7}[\"']?[^\s:\"']{1,64}+:"
     r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?\\{0,7}[\"']?[^\s:\"'|]{1,64}+:"
     r"(?=[^\s\"'|]{1,256}+\\{0,7}[\"']?[ \t]*+\|[ \t]*+(?:sudo[ \t]++)?chpasswd))"
     # Code: smtp.login("u", "x"), requests auth=("u", "x"): both string literals.
-    + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*)\([ \t]*(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}')[ \t]*,[ \t]*(?=[\"'])"
+    # The user may be a variable (login(sender_email, "x")), and HTTPBasicAuth("u", "x"),
+    # aiohttp/httpx BasicAuth and DigestAuth take the same pair; only a literal X counts.
+     + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*"
+    r"|(?<![\w-])(?:HTTPBasicAuth|HTTPDigestAuth|HTTPProxyAuth|BasicAuth|DigestAuth))"
+    # The user may also be one call or subscript (get_user(), cfg['user']); either side of
+    # the comma may break the line; X may be an r/b/u literal or an f-string not opening with {.
+    r"\(\s{0,64}+(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'"
+    r"|[A-Za-z_][\w.]{0,128}+(?:\([^()\n]{0,128}\)|\[[^\[\]\n]{0,128}\])?)\s{0,64}+,\s{0,64}+"
+    r"(?:password[ \t]*=[ \t]*)?(?:(?i:fr|rf|f)(?=[\"'](?!\{)))?(?=(?i:rb|br|[rbu])?[\"'])"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"
@@ -1946,14 +2073,16 @@ _RULES: tuple[_Rule, ...] = (
         re.compile(r"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+"),
     ),
     # A JWK's private members (RSA d p q dp dq qi, EC/OKP d, oct k), only near a "kty": JSON
-    # (also escaped inside a string), a Python repr ('d': ...) or YAML (d: ...).
+    # (also escaped inside a string), a Python repr ('d': ...), YAML (d: ...) or a JS/YAML flow
+    # literal ({kty: 'RSA', d: ...}); the value may sit on the next line.
     _Rule(
         "private_key_block",
         "secret",
         re.compile(
             r"(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
-            r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k))"
-            r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?([A-Za-z0-9_-]{16,}+=*+)(?![+/.])"
+            r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k)"
+            r"|[{,][ \t]*+(?:\r?\n[ \t]*+)?(?:d|p|q|dp|dq|qi|k))"
+            r"[ \t]*:[ \t]*+(?:\r?\n[ \t]*+)?(?:\\{0,7}[\"'])?([A-Za-z0-9_-]{16,}+=*+)(?![+/.])"
         ),
         check=_in_jwk,
         group=1,
@@ -2052,8 +2181,10 @@ _RULES: tuple[_Rule, ...] = (
         # never starts a new header: a match the check refuses then ends where the next
         # candidate starts, not at the end of the text (a rescan per header).
         re.compile(
-            r"(?<![A-Za-z0-9+/])(?:" + _B64_BEGIN + r")[A-Za-z0-9+/]*+"
-            r"(?:\r?\n[ \t]*+(?!" + _B64_BEGIN + r")[A-Za-z0-9+/]++(?==*+[ \t]*+(?:\r?\n|\Z)))*+"
+            r"(?:(?<![A-Za-z0-9+/])|(?<=\\[nr]))(?:" + _B64_BEGIN + r")[A-Za-z0-9+/]*+"
+            # Line breaks also escaped (\n, \r\n): the block inside a JSON string or bytes repr.
+            r"(?:(?:\r?\n|\\r\\n|\\n)[ \t]*+(?!" + _B64_BEGIN + r")[A-Za-z0-9+/]++"
+            r"(?==*+[ \t]*+(?:\r?\n|\\r\\n|\\n|\Z|\\{0,7}[\"'])))*+"
             r"=*+"
         ),
         check=lambda m: b"PRIVATE KEY-----" in _b64_head(m.group()),
@@ -2148,6 +2279,7 @@ _EMAIL = _Rule(
 
 # _RULES for the unfolded text, with ASCII-only \b, \w and \d: a trailing superscript or
 # fullwidth digit is a word character to a Unicode \b, so it would hide the value's end there too.
+_SECRET_RULES = tuple(r for r in _RULES if r.category == "secret")
 _RAW_RULES = tuple(
     replace(r, pattern=re.compile(r.pattern.pattern, r.pattern.flags & ~re.UNICODE | re.ASCII))
     for r in _RULES
@@ -2361,6 +2493,10 @@ def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
                 yield row[col][0], row[col][1], kind
 
 
+def _end_of(origin: list[int], ends: list[int] | None, end: int) -> int:
+    return origin[end - 1] + 1 if ends is None else ends[end - 1]
+
+
 def _secret_first(f: Finding) -> int:
     return f.category != "pii"
 
@@ -2400,13 +2536,20 @@ def find_sensitive(
         *((_EMAIL,) if include_email and include_pii else ()),
         *extra,
     )
-    passes = [(scanned, origin, rules)]
+    # Each pass: text, each character's start in the caller's text, its end (None: start + 1),
+    # rules.
+    passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
+        (scanned, origin, None, rules)
+    ]
+    if builtin and "%" in scanned:
+        # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
+        passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
-        passes.append((prefix, None, _RAW_RULES))
+        passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char)
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
-            passes.append((*stripped, _RAW_RULES))
-    for scanned, origin, rules in passes:
+            passes.append((*stripped, None, _RAW_RULES))
+    for scanned, origin, ends, rules in passes:
         for rule in rules:
             if rule.category == "pii" and not include_pii:
                 continue
@@ -2425,7 +2568,7 @@ def find_sensitive(
                     end = rest.match(scanned, end).end()  # type: ignore[union-attr]
                 next_pos = max(m.end(), m.start() + 1, end)  # past what was read: stays linear
                 if origin is not None:  # back to positions in the caller's text
-                    start, end = origin[start], origin[end - 1] + 1
+                    start, end = origin[start], _end_of(origin, ends, end)
                 f = Finding(rule.kind, start, end, rule.category)
                 if skip is None or not skip(f):
                     found.append(f)
@@ -2433,7 +2576,7 @@ def find_sensitive(
         if builtin:  # the built-in rules read tables too
             for start, end, kind in _table_findings(scanned):
                 if origin is not None:
-                    start, end = origin[start], origin[end - 1] + 1
+                    start, end = origin[start], _end_of(origin, ends, end)
                 f = Finding(kind, start, end, "secret")
                 if skip is None or not skip(f):
                     found.append(f)

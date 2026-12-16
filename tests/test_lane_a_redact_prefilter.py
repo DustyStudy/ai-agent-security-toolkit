@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import base64
 import random
+import re
 from pathlib import Path
 
 import pytest
@@ -103,6 +104,20 @@ def _mutations(s: str, rng: random.Random) -> list[str]:
 
 def _key(fs: list[redact.Finding]) -> list[tuple[str, int, int]]:
     return [(f.kind, f.start, f.end) for f in fs]
+
+
+def test_lowered_text_keeps_every_case_insensitive_ascii_match() -> None:
+    # The prefilter looks for lowercase ASCII literals in text.translate(_LOWER).lower(): every
+    # character re.I matches to an ASCII letter must lower to it, and lowering must keep each
+    # character one character long (start positions are read off the lowered text).
+    letters = re.compile(r"[a-z]", re.IGNORECASE)
+    for cp in range(0x110000):
+        ch = chr(cp)
+        low = ch.translate(redact._LOWER).lower()
+        assert len(low) == 1, hex(cp)
+        if letters.fullmatch(ch):
+            hits = [a for a in "abcdefghijklmnopqrstuvwxyz" if re.fullmatch(a, ch, re.I)]
+            assert hits == [low], (hex(cp), hits, low)
 
 
 def test_corpus_is_broad() -> None:

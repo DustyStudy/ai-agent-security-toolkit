@@ -690,10 +690,10 @@ _CLI_FLAG = (
      + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*"
     r"|(?<![\w-])(?:HTTPBasicAuth|HTTPDigestAuth|HTTPProxyAuth|BasicAuth|DigestAuth))"
     # The user may also be one call or subscript (get_user(), cfg['user']); either side of
-    # the comma may break the line; X may be an r/b/u literal or an f-string not opening with {.
+    # the comma may break the line; X may be an r/b/u literal or an f-string (_fstring_literal).
     r"\(\s{0,64}+(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'"
     r"|[A-Za-z_][\w.]{0,128}+(?:\([^()\n]{0,128}\)|\[[^\[\]\n]{0,128}\])?)\s{0,64}+,\s{0,64}+"
-    r"(?:password[ \t]*=[ \t]*)?(?:(?i:fr|rf|f)(?=[\"'](?!\{)))?(?=(?i:rb|br|[rbu])?[\"'])"
+    r"(?:password[ \t]*=[ \t]*)?(?:(?i:fr|rf|f)(?=[\"']))?(?=(?i:rb|br|[rbu])?[\"'])"
     # Positional DB passwords, literals only: cx_Oracle/oracledb.connect("u", X, dsn),
     # connect("u/X@dsn"); pymysql/MySQLdb/mysql.connector.connect("h", "u", X, db).
     r"|(?<![\w-])(?:(?:cx_Oracle|oracledb)\.connect\(\s{0,64}+(?:"
@@ -1024,7 +1024,38 @@ def _not_a_closer(m: re.Match[str]) -> bool:
     """A quoted value holds one, unless its "quote" closed the key's string, or it is a
     reference (see _REFERENCE: "$GITHUB_TOKEN", "${var.db_password}")."""
     value = m.group(1)
-    return re.fullmatch(r"[\s)\]};,]*", value) is None and not _REFERENCE.fullmatch(value)
+    return (
+        re.fullmatch(r"[\s)\]};,]*", value) is None
+        and not _REFERENCE.fullmatch(value)
+        and _fstring_literal(m, 1)
+    )
+
+
+# An f prefix right before the opening quote(s), and an f-string's replacement field (one
+# nested level, {x:{w}}; one cut off by the 4096 cap runs to the end) or its {{ and }}.
+_F_PREFIX = re.compile(r"(?<![\w$])(?i:fr|rf|f)(?:\"{1,3}|'{1,3})\Z")
+_F_FIELD = re.compile(r"\{\{|\}\}|\{(?:[^{}]|\{[^{}]*+\})*+\}?")
+
+
+def _fstring_literal(m: re.Match[str], group: int) -> bool:
+    """A non-f literal holds a value, as does an f-string with no replacement field. With
+    fields ({x} is code), its literal text (fields removed, {{ and }} literal) must still hold
+    a secret-looking run of 8 non-blank characters: f"Bearer {tok}" and f'{u}:{pw}' hold none,
+    f'Zq9vTmx4{x}' and f'{""}Zq9vTmx4' do."""
+    start = m.start(group)
+    if not _F_PREFIX.search(m.string, max(start - 5, 0), start):
+        return True
+    fields = False
+
+    def literal(f: re.Match[str]) -> str:
+        nonlocal fields
+        if f.group() in ("{{", "}}"):
+            return f.group()[0]
+        fields = True
+        return ""
+
+    text = _F_FIELD.sub(literal, m.group(group))
+    return not fields or re.search(r"\S{8}", text) is not None
 
 
 # A mysql-family client in command position: a prompt, bracket or quote ($ , [", sh -c "), then
@@ -1050,11 +1081,11 @@ def _not_a_reference(m: re.Match[str]) -> bool:
     return not _REFERENCE.fullmatch(m.group(1))
 
 
-# A literal's prefix before its quote: Python (password=b'x', rb"x"; f'x' only with no {, whose
-# {x} is code), Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim (@"x"),
-# C/C++ (L"x", u8"x") and Swift raw strings (#"x"#).
+# A literal's prefix before its quote: Python (password=b'x', rb"x", f'x', whose {x} code
+# _fstring_literal vets), Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim
+# (@"x"), C/C++ (L"x", u8"x") and Swift raw strings (#"x"#).
 _LITERAL_PREFIX = (
-    r"(?>(?i:fr|rf|f)(?=\"[^\"{\n]{0,4096}+\"|'[^'{\n]{0,4096}+')"
+    r"(?>(?i:fr|rf|f)(?=[\"'])"
     r"|(?i:b?r#{1,255}+|rb|br|u8|[rbul@]|#{1,255}+))?"
 )
 # An escape in a quoted value; a backslash line continuation keeps the value going.
@@ -1120,8 +1151,13 @@ def _assignment_rules(
                 kind,
                 "secret",
                 re.compile(
-                    key + "(" + q + r")(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
+                    key
+                    + _LITERAL_PREFIX
+                    + "("
+                    + q
+                    + r")(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
                 ),
+                check=lambda m: _fstring_literal(m, 2),
                 group=2,
                 rest=re.compile("(?:(?!" + q + r")[^\\]|\\[\s\S])*+"),
             )

@@ -151,9 +151,56 @@ def test_p2_r1_interpolation_only_stays(text: str) -> None:
     assert _red(text) == text
 
 
+# A replacement field anywhere no longer hides the literal text around it.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "connect(password=f'" + _V + "Q7r{x}')",
+        'connect(password=f"' + _V + 'Q7r{sfx}")',
+        "connect(password=rf'" + _V + "Q7r{x}')",
+        'connect(password=f\'{""}' + _V + "Q7r')",
+        "connect(password=f'" + _V + "Q7r{{')",
+        "connect(password=f'{a:{w}}" + _V + "Q7r')",
+        'connect(password=f"""' + _V + 'Q7r""")',
+        "connect(password=f'''" + _V + "Q7r''')",
+        "password = f'''" + _V + "Q7r{x}'''",
+        "psycopg2.connect(host='h', password=f'" + _V + "Q7r{suffix}')",
+        "smtp.login('u', f'{\"\"}" + _V + "Q7r')",
+        "connect(password=f'" + _V + "Q7r" + "x" * 5000 + "')",
+    ],
+)
+def test_p2_r1_fstring_literal_text_redacted(text: str) -> None:
+    assert _V not in _red(text), _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "connect(password=f'{user}:{pw}')",
+        "connect(password=f'{host}:{port}/{db}')",
+        "connect(password=f'pw-{n}')",
+        "smtp.login('u', f'{pw}')",
+        "connect(password=f'''{pw}''')",
+        "connect(password=f'{{{pw}}}')",
+    ],
+)
+def test_p2_r1_fstring_short_literal_text_stays(text: str) -> None:
+    assert _red(text) == text
+
+
 @pytest.mark.parametrize(
     "unit",
-    ["password=f'", "(password=f", "password=fr'{", "password=f'a", "password=f'" + "a" * 5000],
+    [
+        "password=f'",
+        "(password=f",
+        "password=fr'{",
+        "password=f'a",
+        "password=f'" + "a" * 5000,
+        "password=f'{x}",
+        "password=f'a{",
+        "password=f'''{",
+        "password=f'{{a",
+    ],
 )
 def test_p2_r1_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):

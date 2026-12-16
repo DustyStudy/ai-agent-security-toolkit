@@ -588,8 +588,12 @@ class AuditLogger:
         # the private _mapping.
         mapping = getattr(value, "mapping", None) or getattr(value, "_mapping", None)
         if isinstance(value, ValuesView) and isinstance(mapping, Mapping):
-            # d.values() is read under its keys, so {"password": x}.values() is still redacted.
-            return list(self._clean(dict(mapping), keep).values())
+            # d.values() is read under its keys, so {"password": x}.values() is still redacted,
+            # and as the list it is: {0: "mysql", 1: "--password", 2: x}.values() is argv.
+            raw = dict(mapping)
+            if self._redact:
+                raw = dict(zip(raw, self._argv_list(list(raw.values())), strict=True))
+            return list(self._clean(raw, keep).values())
         if isinstance(value, KeysView | ValuesView | ItemsView):
             value = list(value)  # d.items() as its pairs, not the text "dict_items([...])"
         if isinstance(value, tuple) and hasattr(value, "_asdict"):
@@ -640,13 +644,7 @@ class AuditLogger:
                     *(self._clean(v, keep) for v in value[2:]),
                 ]
         if self._redact and isinstance(value, list | tuple):
-            runs = _argv_runs(value)
-            if runs:
-                value = list(value)
-                for run in runs:
-                    for (i, text), new in zip(run, self._argv([t for _, t in run]), strict=True):
-                        if new != text:
-                            value[i] = new
+            value = self._argv_list(value)
         if isinstance(value, list | tuple | set | frozenset):
             return [self._clean(v, keep) for v in value]
         if isinstance(value, float) and not math.isfinite(value):
@@ -675,6 +673,17 @@ class AuditLogger:
         # repr() writes a newline as the text "\n": the key after it then has no word
         # boundary, so the rules see the repr with its escapes decoded.
         return self._clean_str(_REPR_ESCAPE.sub(_unescape, repr(value)), keep)
+
+    def _argv_list(self, value: Sequence[Any]) -> Sequence[Any]:
+        """``value`` with what each argv run in it shows as a command line redacted."""
+        runs = _argv_runs(value)
+        if runs:
+            value = list(value)
+            for run in runs:
+                for (i, text), new in zip(run, self._argv([t for _, t in run]), strict=True):
+                    if new != text:
+                        value[i] = new
+        return value
 
     def _argv(self, parts: Sequence[str]) -> list[str]:
         """``parts`` with what only their command line shows redacted in the parts it lies in

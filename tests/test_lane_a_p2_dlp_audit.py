@@ -181,3 +181,9 @@ def test_abc_mapping_values_redacted_under_keys(tmp_path: Path, make: Any) -> No
     out = _logged(tmp_path, make(d))
     assert AV not in out
     assert "/h" in out
+
+
+def test_int_keyed_values_read_as_argv(tmp_path: Path) -> None:
+    out = _logged(tmp_path, {0: "mysql", 1: "--" + PK, 2: AV}.values())
+    assert AV not in out
+    assert "mysql" in out

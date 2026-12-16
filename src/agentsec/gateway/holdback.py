@@ -26,6 +26,7 @@ from agentsec.middleware.validators import (
     OutputGuard,
     _hides,
     _parens,
+    _pct_decoded,
     _skips,
     _string_levels,
     _unescape,
@@ -211,15 +212,24 @@ def _ref_padding(text: str) -> bool:
 # (markdown, or JSON/repr, any number of levels), a markdown marker, a character reference,
 # a reference link's label, and what a URL or form reading (validators._percent_views) may
 # decode to whitespace: every "%" with the hex digits and "%" after it ("%2520", or "%%320"
-# a round later), and every "+". All of them, not only the lines _hides_text picks, so this
-# holds however _percent_views chooses its lines.
+# a round later, "%u0020"), and every "+". All of them, not only the lines _hides_text picks,
+# so this holds however _percent_views chooses its lines.
+_PCT = r"%[%0-9A-Fa-fuU]*"
 _DROPPED = re.compile(
     r"\\+(?:[xX][0-9a-fA-F]{0,2}|u[0-9a-fA-F]{0,4}|U[0-9a-fA-F]{0,8}|N\{[^}]{0,99}\}?|[0-7]{1,3}|.)?"
-    r"|\]\[[^\]]*\]?|[*~_`\[\]+]|%[%0-9A-Fa-f]*|" + _CHAR_REF.pattern,
+    rf"|\]\[[^\]]*\]?|[*~_`\[\]+]|{_PCT}|" + _CHAR_REF.pattern,
     re.DOTALL,
 )
+# A URL reading then HTML-decodes what it decoded, so a %-encoded "&" ("%26", "%2526",
+# "%u0026") starts a character reference: "%26nbsp%3B" is a space, "%26#000...8203;" nothing.
+# Masked from it to the next whitespace or raw "&" (a reference's name and any zeros).
+_PCT_RUN = re.compile(_PCT)
+_REF_REST = re.compile(r"[^\s&]*+")
 # "<!--", "<![CDATA[", "<?" and "<!x" (validators._MD_HIDDEN): shown as nothing to the closer.
 _HIDDEN_HTML = (("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>"), ("<!", ">"))
+# Where a reading may see a tag (validators._MD_TAG, _LAX_TAG: a letter after "<"); "</" with
+# anything after it is read as one too, which only masks more.
+_TAG_START = re.compile(r"<[/A-Za-z]")
 # What a decoding can make that a rendered reading then reads as markup: a string escape any
 # of these ("\u003c!--" is a comment once decoded), a character reference (decoded after
 # rendering, before links are read) a bracket, parenthesis or "!" ("&#91;" opens alt text).
@@ -232,10 +242,8 @@ def _more(decoded: str, text: str, chars: str) -> bool:
 
 
 def _decodes_to_markup(text: str) -> bool:
-    """Whether a decoding the output checks read makes markup that ``text`` does not have raw,
-    which _markup cannot place."""
-    if "&" in text and _more(_unescape(text), text, _REF_MARKUP):
-        return True
+    """Whether a string-escape decoding the output checks read makes markup that ``text`` does
+    not have raw, which _markup cannot place (character references: see _ref_brackets)."""
     return "\\" in text and any(
         _more(level, text, _LEVEL_MARKUP)
         or ("&" in level and _more(_unescape(level), text, _REF_MARKUP))
@@ -243,8 +251,42 @@ def _decodes_to_markup(text: str) -> bool:
     )
 
 
+def _ref_brackets(text: str) -> str:
+    """``text`` with each character reference that decodes to a bracket, parenthesis or "!"
+    replaced by what it decodes to, padded with spaces to the reference's length, so positions
+    stay: "]" and "!" at its end (a "(" or "[" may follow), else at its start. A reading
+    decodes references before it pairs brackets (validators._readings)."""
+
+    def decoded(ref: re.Match[str]) -> str:
+        d = _unescape(ref[0])
+        if not any(c in d for c in _REF_MARKUP):
+            return ref[0]
+        return d.rjust(len(ref[0])) if d[-1] in "]!" else d.ljust(len(ref[0]))
+
+    return _CHAR_REF.sub(decoded, text) if "&" in text else text
+
+
 def _has_bracket(text: str, start: int, end: int) -> bool:
     return text.find("[", start, end) != -1 or text.find("]", start, end) != -1
+
+
+def _pairs_out(text: str, start: int, end: int) -> bool:
+    """Whether a bracket in the tag text[start:end] may pair with one outside it once a
+    reading drops the tag. Not when they balance among themselves with no "](" (a link
+    destination that may run past the tag): ``Promise<string[]>``, ``name="items[]"``. A "<"
+    or "\\" inside may make a reading cut the tag elsewhere or skip a bracket: not trusted."""
+    if not _has_bracket(text, start, end):
+        return False
+    if text.find("<", start + 1, end) != -1 or text.find("\\", start, end) != -1:
+        return True
+    if text.find("](", start, end) != -1:
+        return True
+    depth = 0
+    for m in _BRACKET.finditer(text, start, end):
+        depth += -1 if m[0] == "]" else 1
+        if depth < 0:
+            return True
+    return depth != 0
 
 
 def _markup(text: str) -> bytearray | None:
@@ -263,6 +305,14 @@ def _markup(text: str) -> bytearray | None:
     mask = bytearray(len(text))
     for m in _DROPPED.finditer(text):
         mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
+    done = 0  # end of the last such reference: each character is masked once (linear)
+    for m in _PCT_RUN.finditer(text) if "%" in text else ():
+        if m.start() >= done and "&" in _pct_decoded(m[0]):
+            done = _REF_REST.match(text, m.end()).end()  # type: ignore[union-attr]
+            mask[m.start() : done] = b"\x01" * (done - m.start())
+    raw, text = text, _ref_brackets(text)
+    if len(text) != len(raw):  # a reference decoded longer than itself: not placeable
+        return None
     hidden, depth, hidden_name, i = (
         -1,
         0,
@@ -271,6 +321,9 @@ def _markup(text: str) -> bytearray | None:
     )  # start of the open hiding element, if any
     while i != -1:
         opener = next((o for o in _HIDDEN_HTML if text.startswith(o[0], i)), None)
+        if opener is None and not _TAG_START.match(text, i):
+            i = text.find("<", i + 1)  # "a < b", "Vec<[u8; 32]>": no reading has a tag there
+            continue
         if opener is not None:
             end = text.find(opener[1], i + 2)
             end = len(text) if end == -1 else end + len(opener[1])
@@ -294,7 +347,7 @@ def _markup(text: str) -> bytearray | None:
                     mask[hidden:end] = b"\x01" * (end - hidden)
                     hidden = -1
         if hidden == -1:
-            if _has_bracket(text, i, end):
+            if _pairs_out(text, i, end):
                 return None
             mask[i:end] = b"\x01" * (end - i)
         i = text.find("<", end)

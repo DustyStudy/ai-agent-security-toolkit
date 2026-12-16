@@ -92,8 +92,9 @@ def test_matching_argument_keys_stay_a_normal_call(setup):  # noqa: F811
     text = '{"name":"shell","arguments":{"cmd":"ls"},"parameters":{"cmd":"ls"}}'
     assert text_calls([text]) == [("shell", {"cmd": "ls"})]
     _delivered(setup(ENUM), text)
-    # A JSON answer with neither key an object is still data.
-    _delivered(setup(DENY), '{"name":"shell","arguments":["-x"],"parameters":"y"}')
+    # Neither key an object: still a call (vLLM's xlam runs any arguments); differing: refused.
+    text = '{"name":"shell","arguments":["-x"],"parameters":"y"}'
+    assert text_calls([text]) == [("shell", "<unparsed>")]
 
 
 # ----------------------------------------------------- #3: JSON5 comments by the name key

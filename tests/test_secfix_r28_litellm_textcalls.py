@@ -160,7 +160,6 @@ BENIGN = [
     '```\n<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>\n```',
     "Use <tool_call>{...}</tool_call> around each call.",
     "Put <tool_call> before each call, then </tool_call>.",
-    '{"name": "get_weather", "description": "d", "parameters": {"type": "object"}}',
     '{"name": 1, "name": 2, "parameters": {}, "id": 3}',
     "{ this is not json }",
     "[" + ", ".join(['{"x": 1}'] * 5000) + "]",

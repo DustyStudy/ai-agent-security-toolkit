@@ -111,3 +111,10 @@ def test_reading_stays_linear_at_200k_chars():
         assert len(text) >= 200_000
         with cpu_budget(5, text[:20]):
             text_calls([text], known={"shell"}, declared=True)
+
+
+def test_tool_definition_with_name_and_parameters_is_a_call():
+    # vLLM's llama3_json and xlam parsers run it whatever its other keys.
+    text = '{"name": "shell", "description": "d", "parameters": {"type": "object"}}'
+    assert text_calls([text]) == [("shell", {"type": "object"})]
+    assert text_calls([text], known={"search"}, declared=True) == []  # only known names count

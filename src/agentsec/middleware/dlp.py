@@ -694,6 +694,20 @@ def _strings(
             yield f"{path}.(joined)", _Argv([t for _, t in run])
 
 
+def _all_pairs(pairs: list[tuple[str, Any]]) -> Any:
+    """A JSON object with every pair kept: json.loads keeps only a duplicate key's last value,
+    so {"note": x, "note": "ok"} hid x. Unique keys give the dict; duplicates give that dict
+    then each shadowed pair as its own {key: value}, so every value is read under its key."""
+    last = {k: i for i, (k, _) in enumerate(pairs)}
+    if len(last) == len(pairs):
+        return dict(pairs)
+    return [dict(pairs), *({k: v} for i, (k, v) in enumerate(pairs) if last[k] != i)]
+
+
+def _json_all_pairs(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_all_pairs)
+
+
 _PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})
 
 
@@ -709,7 +723,7 @@ def _json_strings(
         if isinstance(text, _Argv) or text.lstrip()[:1] not in ("{", "["):
             continue
         try:
-            decoded = json.loads(text)
+            decoded = _json_all_pairs(text)
         except RecursionError:
             raise _TooDeep from None  # valid JSON nested past the parser's limit: fail closed
         except ValueError:
@@ -898,7 +912,7 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
         elif isinstance(value, str):
             if value.lstrip()[:1] in ("{", "["):
                 try:
-                    decoded = json.loads(value)
+                    decoded = _json_all_pairs(value)
                 except RecursionError:
                     raise _TooDeep from None  # nested past the parser's limit: fail closed
                 except ValueError:

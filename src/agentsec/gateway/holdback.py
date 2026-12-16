@@ -247,7 +247,7 @@ def _markup(text: str) -> bytearray:
             end = _tag_end(text, i)
             end = len(text) if end == -1 else end + 1
             tag = text[i:end]
-            name = m[1].lower() if (m := _TAG_NAME.match(tag)) else ""
+            name = nm[1].lower() if (nm := _TAG_NAME.match(tag)) else ""
             if hidden == -1:
                 if (
                     tag[1:2] != "/"

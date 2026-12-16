@@ -583,10 +583,11 @@ _CLI_FLAG = (
     + r")|"
     # ldapsearch -w and ipmitool -P also take the value attached (-wX, -PX).
     + _EDGE_START
-    + r"(?:ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-w"
+    + r"(?:ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-[A-Za-z]{0,8}?w"
     r"|ipmitool\b[^\n]{0,200}?[\s\"']-P)(?:[ \t]++|"
     + _ARGV_SEP
-    + r"|(?=[^\s\"']))|"
+    # Attached, also quoted: -wX, -xwX, -w"X", -P'X'.
+    + r"|(?=[^\s\"']|\\{0,7}[\"'][^\s\"',]))|"
     + _EDGE_START
     + r"(?:(?:xfreerdp|wlfreerdp|sdl-freerdp)\b[^\n]{0,200}?[\s\"']/p:"
     r"|7z[ar]?(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p(?=[^\s\"']))"
@@ -626,12 +627,14 @@ _CLI_FLAG = (
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+(?:[ \t]++[^\s-][^\s]{0,255}+){2}[ \t]++"
     r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?=[A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+[ \t]++[^\s-][^\s]{0,255}+[ \t]++"
-    r"|(?:echo|printf)[ \t]++(?:-[neE]{1,3}[ \t]++)?"
+    # printf may take a format first: printf '%s\n' X | sudo -S (the format is not X).
+    r"|(?:echo[ \t]++(?:-[neE]{1,3}[ \t]++)?|printf[ \t]++"
+    r"(?:'[^'\n%]{0,64}%[^'\n]{0,64}'[ \t]++|\"[^\"\n%]{0,64}%[^\"\n]{0,64}\"[ \t]++)?)"
     r"(?=(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s\"'|]{1,256}+)"
     r"[ \t]*+\|[ \t]*+sudo[ \t][^\n|]{0,64}?(?:-[A-Za-z]{0,4}S|--stdin))"
     # Here-strings: sudo -S cmd <<< X, chpasswd <<< user:X.
     r"|sudo(?:[ \t]++-[A-Za-z]{1,8}+(?:[ \t]++[^\s-]\S{0,63}+)?){0,4}?[ \t]++"
-    r"(?:-[A-Za-z]{0,4}S|--stdin)(?![\w-])[^\n|<]{0,200}+<<<[ \t]*+"
+    r"(?:-[A-Za-z]{0,4}S[A-Za-z]{0,4}+|--stdin)(?![\w-])[^\n|<]{0,200}+<<<[ \t]*+"
     r"|chpasswd[^\n|<]{0,64}+<<<[ \t]*+\\{0,7}[\"']?[^\s:\"']{1,64}+:"
     r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?\\{0,7}[\"']?[^\s:\"'|]{1,64}+:"
     r"(?=[^\s\"'|]{1,256}+\\{0,7}[\"']?[ \t]*+\|[ \t]*+(?:sudo[ \t]++)?chpasswd))"

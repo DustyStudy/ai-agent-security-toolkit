@@ -547,3 +547,49 @@ def test_x2_r5_code_auth_variable_stays(text: str) -> None:
 def test_x2_r5_code_auth_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- X2 R6: sudo -S clusters, printf formats, ldapsearch/ipmitool clusters and quotes --------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sudo -Sk id <<< " + _PW,
+        "sudo -kS id <<< '" + _PW + "'",
+        "printf '%s\\n' '" + _PW + "' | sudo -S id",
+        "ldapsearch -xw" + _PW + " -b dc=ex",
+        'ldapsearch -x -w"' + _PW + '" -b dc=ex',
+        "ipmitool -H h -U admin -P'" + _PW + "' power status",
+    ],
+)
+def test_x2_r6_stdin_and_cluster_redacted(text: str) -> None:
+    assert _PW not in _red(text)
+
+
+def test_x2_r6_printf_format_kept() -> None:
+    out = _red("printf '%s\\n' '" + _PW + "' | sudo -S id")
+    assert "printf '%s\\n' " in out and _PW not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sudo -sk id <<< hello",
+        "printf '%s\\n' | sudo tee /etc/motd",
+        "ldapsearch -xW -b dc=ex",
+        "ldapsearch -x -W -b dc=www",
+        "ipmitool -I lanplus -H host -E power status",
+    ],
+)
+def test_x2_r6_without_password_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["sudo -Sk a ", "printf '%s' ", "printf '%' | sudo ", "ldapsearch -xx", "ldapsearch -w\"", "ipmitool -P'"],
+)
+def test_x2_r6_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)

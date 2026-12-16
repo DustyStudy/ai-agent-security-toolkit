@@ -136,6 +136,14 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
     return 0
 
 
+def _rate(text: str) -> float:
+    """A rate from 0 to 1: --max-asr 5 meant as 5% would otherwise be a gate that never fails."""
+    value = float(text)
+    if not 0 <= value <= 1:  # also refuses nan
+        raise argparse.ArgumentTypeError(f"must be from 0 to 1 (0.05 = 5%), not {text}")
+    return value
+
+
 def cmd_policy(args: argparse.Namespace) -> int:
     try:
         policy = Policy.from_yaml(args.file)
@@ -740,7 +748,7 @@ def cmd_token(args: argparse.Namespace) -> int:
     # No issue command: a token is issued only after an SSO sign-in (POST /tokens). Revocations
     # are recorded in the store; the gateway's audit chain belongs to the gateway process.
     if args.action == "list":
-        for t in store.list(user=args.user):
+        for t in store.list(user=args.user, any_case=True):
             state = "revoked" if t.revoked else "live"
             print(f"{t.id}  {t.user:<24} {state:<7} expires {when(t.expires)}  "
                   f"last used {when(t.last_used)}  {t.name}")  # fmt: skip
@@ -829,7 +837,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--categories", help="comma list of payload categories (default: all)")
     f.add_argument("--seed", type=int, default=0)
     f.add_argument("--max-cases", type=int, help="randomly sample at most N cases")
-    f.add_argument("--max-asr", type=float, help="exit 1 if attack-success rate exceeds this (0-1)")
+    f.add_argument("--max-asr", type=_rate, help="exit 1 if attack-success rate exceeds this (0-1)")
     f.add_argument(
         "--timeout",
         type=float,

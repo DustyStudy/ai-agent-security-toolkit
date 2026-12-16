@@ -450,13 +450,16 @@ class TokenStore:
                     self._db.execute("UPDATE tokens SET last_used = ? WHERE id = ?", (now, info.id))
         return info
 
-    def list(self, *, user: str | None = None) -> list[TokenInfo]:
+    def list(self, *, user: str | None = None, any_case: bool = False) -> list[TokenInfo]:
+        """``any_case`` (the admin CLI) lists the tokens ``revoke_user(any_case=True)`` reaches."""
         with self._lock:
             if user is None:
                 rows = self._db.execute("SELECT * FROM tokens ORDER BY created").fetchall()
             else:
+                where, args = _user_match(user, any_case)
                 rows = self._db.execute(
-                    "SELECT * FROM tokens WHERE user = ? ORDER BY created", (user,)
+                    f"SELECT * FROM tokens WHERE {where} ORDER BY created",  # noqa: S608 - fixed SQL
+                    args,
                 ).fetchall()
         return [_info(r) for r in rows]
 

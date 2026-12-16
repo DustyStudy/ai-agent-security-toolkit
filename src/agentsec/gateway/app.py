@@ -88,6 +88,7 @@ from agentsec.gateway.tokens import (
 )
 from agentsec.integrations.litellm_policy import (
     _MAX_LISTED,
+    MAX_CHECK_S,
     _join_signals,
     _live,
     _Stop,
@@ -96,6 +97,7 @@ from agentsec.integrations.litellm_policy import (
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
+from agentsec.middleware.cancel import CANCEL, Cancelled
 from agentsec.middleware.cef import CefSink
 from agentsec.middleware.dlp import MAX_MATCH_RECORDS, DlpMatch
 from agentsec.middleware.injection import InjectionScanner, spotlight
@@ -274,6 +276,18 @@ class _Deadline:
     def check(self) -> None:
         if self.expired or time.monotonic() > self.at:
             raise TimeoutError
+
+
+class _Expiring(threading.Event):
+    """An Event that is set once ``timeout`` seconds pass: a check deadline with no timer
+    thread per request (checkpoint() reads is_set)."""
+
+    def __init__(self, timeout: float) -> None:
+        super().__init__()
+        self.at = time.monotonic() + timeout
+
+    def is_set(self) -> bool:
+        return time.monotonic() >= self.at or super().is_set()
 
 
 def _watch(sock: socket.socket | None) -> None:
@@ -2074,7 +2088,17 @@ class Gateway:
                 log.log("gateway_input_blocked", reasons=blocked, enforced=enforce)
                 if enforce:
                     raise HttpError(400, "request blocked by input policy", "input_blocked")
-            self._screen_outbound(req, upstream, log, gp)
+            # Bounded as LiteLLM's check (same formula): a 200k argument must not hold a
+            # worker thread and a core for minutes. The check stops at its next checkpoint.
+            cfg_limit = cfg.dlp_check_timeout_s + len(body) * cfg.dlp_check_s_per_char
+            token = CANCEL.set(_Expiring(max(cfg.dlp_check_timeout_s, min(cfg_limit, MAX_CHECK_S))))
+            try:
+                self._screen_outbound(req, upstream, log, gp)
+            finally:
+                CANCEL.reset(token)
+        except Cancelled:
+            log.log("gateway_check_timeout", stage="outbound", upstream=upstream.name)
+            raise HttpError(503, "request check timed out", "check_timeout", audited=True) from None
         except _Stop as stop:
             # Joins of many short parts cost far more to check than their size (see _windows):
             # refused unchecked, in monitor mode too, as LiteLLM's hooks refuse them.

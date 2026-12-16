@@ -43,6 +43,8 @@ from agentsec.integrations.litellm_textcalls import text_calls
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
+from agentsec.middleware.cancel import CANCEL, checkpoint
+from agentsec.middleware.cancel import Cancelled as Cancelled  # re-exported
 from agentsec.middleware.dlp import (
     DEFAULT_DLP,
     MAX_ARG_DEPTH,
@@ -536,22 +538,10 @@ def check_runtime(version: str, environ: Mapping[str, str]) -> None:
             )
 
 
-# Set by the glue for a check run in a worker thread: once the hook gave up on it (timeout),
-# the check stops at its next audit write or scanned string instead of running on.
-CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
-    "agentsec_cancel", default=None
-)
+# CANCEL is set by the glue for a check run in a worker thread: once the hook gave up on it
+# (timeout), the check stops at its next audit write or checkpoint instead of running on.
+_live = checkpoint
 _MAX_LISTED = 20  # per-request audit lists (flagged sources, reasons) keep this many
-
-
-class Cancelled(Exception):
-    """The hook stopped waiting for this check."""
-
-
-def _live() -> None:
-    stop = CANCEL.get()
-    if stop is not None and stop.is_set():
-        raise Cancelled
 
 
 class _LiveSink:

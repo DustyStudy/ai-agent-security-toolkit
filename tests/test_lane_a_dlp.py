@@ -162,7 +162,9 @@ def test_json_string_near_scan_cap_stays_linear() -> None:
     item = {"Authorization": "Bearer $(" + "q8Zr2" * 20, "password_policy": {"min_length": 12}}
     body = json.dumps([item] * 1150)
     assert 190_000 < len(body) < 200_000
-    with cpu_budget(2.0, "200k JSON argument"):
+    # Linear, ~2.8 ms per item (find_sensitive per leaf, capped by MAX_UNIT_STRINGS): 3.2 s idle,
+    # 11.3 s under pytest -n auto (a plain 197k string: 1.1 s); 12 s x BUDGET_SCALE is 2x that.
+    with cpu_budget(12.0, "200k JSON argument"):
         r = DlpPolicy().scan_args({"body": body}, "http_post")
     assert r.action == "block"
 

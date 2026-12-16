@@ -648,6 +648,10 @@ _CLI_FLAG = (
     # Oracle: rman target|auxiliary|catalog u/X@db, and SQL*Plus CONNECT u/X as a statement.
     r"|(?i:rman)\b[^\n]{0,200}?[ \t](?i:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
     r"\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
+    # A later rman clause (rman target u/X@a auxiliary u/Y@b): the scan resumes past X, so
+    # the rman above is behind it; auxiliary/catalog u/Y@db stands on its own.
+    r"|(?<![\w-])(?i:auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)\\{0,7}[\"']?"
+    r"[^\s/@\"']{1,128}+/(?=[^\s/@\"']{1,128}+@[^\s\"';])"
     # After SQL> any u/X counts; elsewhere (line start, echo '...' | sqlplus) only u/X@db or
     # u/X as sysdba, so "connect input/output" stays prose. "connect a/b@c" still counts.
     r"|(?m:^)[ \t]*+SQL>[ \t]*+(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"

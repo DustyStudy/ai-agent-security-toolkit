@@ -260,3 +260,42 @@ def test_p2_r4_variables_stay(text: str) -> None:
 def test_p2_r4_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- P2-R2: every rman credential on the line --------------------------------------------------
+
+_V2 = "Yw" + "4kQ" + "rp7" + "Nc"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rman target sys/" + _V + "@prim auxiliary sys/" + _V2 + "@stby",
+        "rman target sys/" + _V + "@prim catalog rcat/" + _V2 + "@cat",
+        "RMAN TARGET sys/" + _V + " CATALOG rcat/" + _V2 + "@cat",
+        "rman target sys/" + _V + "@p auxiliary sys/" + _V2 + "@s catalog r/" + _V2 + "@c",
+        "rman target / auxiliary sys/" + _V2 + "@stby",
+    ],
+)
+def test_p2_r2_every_rman_credential_redacted(text: str) -> None:
+    out = _red(text)
+    assert _V not in out and _V2 not in out, out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rman target / auxiliary /",
+        "rman target / nocatalog",
+        "the catalog items/products page",
+        "auxiliary input/output lines",
+    ],
+)
+def test_p2_r2_prose_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize("unit", ["catalog a/", " auxiliary a/b", "catalog a/b@", "auxiliary=a/"])
+def test_p2_r2_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)

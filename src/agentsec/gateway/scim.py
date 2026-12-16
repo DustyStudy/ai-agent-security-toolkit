@@ -57,6 +57,9 @@ class ScimError(Exception):
         return out
 
 
+OnRename = Callable[[str, str], None]  # (old userName, new userName)
+
+
 def _key(user_name: str) -> str:
     return user_name.casefold()  # SCIM userName is case-insensitive (RFC 7643 section 4.1.1)
 
@@ -174,13 +177,19 @@ class ScimDirectory:
         }
 
     def replace(
-        self, rid: str, data: Any, base: str
+        self, rid: str, data: Any, base: str, *, on_rename: OnRename | None = None
     ) -> tuple[dict[str, Any], str, bool, str, bool]:
-        """PUT: returns (resource, userName, active, the userName and active before)."""
-        user_name, active, doc = self._clean(data)
-        return self._store(rid, user_name, active, doc, base)
+        """PUT: returns (resource, userName, active, the userName and active before).
 
-    def patch(self, rid: str, data: Any, base: str) -> tuple[dict[str, Any], str, bool, str, bool]:
+        ``on_rename(old, new)`` runs inside the write, before it commits, when userName
+        changes other than in letter case; if it raises, the rename is not stored.
+        """
+        user_name, active, doc = self._clean(data)
+        return self._store(rid, user_name, active, doc, base, on_rename)
+
+    def patch(
+        self, rid: str, data: Any, base: str, *, on_rename: OnRename | None = None
+    ) -> tuple[dict[str, Any], str, bool, str, bool]:
         if not isinstance(data, dict) or PATCH_SCHEMA not in data.get("schemas", []):
             raise ScimError(400, "expected a PatchOp", "invalidSyntax")
         ops = data.get("Operations")
@@ -190,10 +199,10 @@ class ScimDirectory:
             # One write transaction from the read to the write: another gateway process must
             # not deactivate the user between them, or this stale copy would reactivate it.
             self._db.execute("BEGIN IMMEDIATE")
-            return self._patch_locked(rid, ops, base)
+            return self._patch_locked(rid, ops, base, on_rename)
 
     def _patch_locked(
-        self, rid: str, ops: list[Any], base: str
+        self, rid: str, ops: list[Any], base: str, on_rename: OnRename | None
     ) -> tuple[dict[str, Any], str, bool, str, bool]:
         _id, user_name, _k, active, doc_text, _c, _m = self._row(rid)
         current = {**json.loads(doc_text), "userName": user_name, "active": bool(active)}
@@ -243,10 +252,16 @@ class ScimDirectory:
                 else:
                     current[name] = v
         user_name, active_now, doc = self._clean(current)
-        return self._store(rid, user_name, active_now, doc, base)
+        return self._store(rid, user_name, active_now, doc, base, on_rename)
 
     def _store(
-        self, rid: str, user_name: str, active: bool, doc: dict[str, Any], base: str
+        self,
+        rid: str,
+        user_name: str,
+        active: bool,
+        doc: dict[str, Any],
+        base: str,
+        on_rename: OnRename | None = None,
     ) -> tuple[dict[str, Any], str, bool, str, bool]:
         with self._lock, self._db:
             if not self._db.in_transaction:
@@ -261,6 +276,11 @@ class ScimDirectory:
                 )
             except sqlite3.IntegrityError:
                 raise ScimError(409, "userName already exists", "uniqueness") from None
+            if on_rename is not None and before_name.casefold() != user_name.casefold():
+                # Before the commit: had the rename been stored and its effects (carrying a
+                # disable, disabling the old name) then failed, the IdP's retry would see no
+                # rename and never apply them. If they raise, the rename rolls back.
+                on_rename(before_name, user_name)
             return self._resource(self._row(rid), base), user_name, active, before_name, was_active
 
     def delete(self, rid: str) -> str:

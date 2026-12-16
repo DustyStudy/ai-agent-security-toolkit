@@ -506,3 +506,44 @@ def test_x2_r4_net_prompt_and_delete_stay(text: str) -> None:
 def test_x2_r4_net_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- X2 R5: code auth literal prefixes, line breaks, call/subscript users -------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "HTTPBasicAuth(u, f'" + _PW + "')",
+        "HTTPBasicAuth(u, r'" + _PW + "')",
+        "HTTPBasicAuth(u, b'" + _PW + "')",
+        "HTTPBasicAuth(u, rb'" + _PW + "')",
+        "auth=('bob',\n '" + _PW + "')",
+        "auth=(\n    'bob',\n    '" + _PW + "',\n)",
+        "smtp.login(get_user(), '" + _PW + "')",
+        "smtp.login( cfg['user'], \"" + _PW + '" )',
+    ],
+)
+def test_x2_r5_code_auth_redacted(text: str) -> None:
+    assert _PW not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "HTTPBasicAuth(u, f'{pw}')",
+        "smtp.login(get_user(), pw)",
+        "smtp.login( cfg['user'], cfg['pw'] )",
+        "auth=('bob',\n pw)",
+    ],
+)
+def test_x2_r5_code_auth_variable_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit", ["BasicAuth(a(", "BasicAuth(a[", ".login(\n", "auth=(a,\n", "BasicAuth(a, f", "BasicAuth(a(b), "]
+)
+def test_x2_r5_code_auth_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)

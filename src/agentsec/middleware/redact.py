@@ -640,8 +640,11 @@ _CLI_FLAG = (
     # aiohttp/httpx BasicAuth and DigestAuth take the same pair; only a literal X counts.
      + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*"
     r"|(?<![\w-])(?:HTTPBasicAuth|HTTPDigestAuth|HTTPProxyAuth|BasicAuth|DigestAuth))"
-    r"\([ \t]*(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[A-Za-z_][\w.]{0,128}+)[ \t]*,[ \t]*"
-    r"(?:password[ \t]*=[ \t]*)?(?=[\"'])"
+    # The user may also be one call or subscript (get_user(), cfg['user']); either side of
+    # the comma may break the line; X may be an r/b/u literal or an f-string not opening with {.
+    r"\(\s{0,64}+(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'"
+    r"|[A-Za-z_][\w.]{0,128}+(?:\([^()\n]{0,128}\)|\[[^\[\]\n]{0,128}\])?)\s{0,64}+,\s{0,64}+"
+    r"(?:password[ \t]*=[ \t]*)?(?:(?i:fr|rf|f)(?=[\"'](?!\{)))?(?=(?i:rb|br|[rbu])?[\"'])"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"

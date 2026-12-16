@@ -2780,10 +2780,10 @@ def _elem(op: Any, av: Any, memo: _Memo) -> tuple[_Lits, _Lits]:
     from re import _constants as c
 
     if op is c.LITERAL:
-        return (frozenset({chr(av).lower()}) if av < 128 else None), None
+        return (frozenset({chr(av).lower()}) if 1 < av < 128 else None), None
     if op is c.IN:
-        if all(o is c.LITERAL and a < 128 for o, a in av) and len(av) <= 8:
-            return frozenset(chr(a).lower() for _, a in av), None
+        if all(o is c.LITERAL and 1 < a < 128 for o, a in av) and len(av) <= 8:
+            return frozenset(chr(a).lower() for _, a in av), None  # no NUL or \x01: _AFTER, _AT_0
         return None, None
     if op in (c.AT, c.ASSERT, c.ASSERT_NOT):  # zero-width
         return frozenset({""}), None
@@ -2844,7 +2844,11 @@ def _starts(items: Iterable[tuple[Any, Any]], memo: _Memo) -> _Lits:
     from re import _constants as c
 
     run: frozenset[str] = frozenset({""})
-    for op, av in items:
+    items = list(items)
+    for at, (op, av) in enumerate(items):
+        if run == {""} and (anchor := _anchor(op, av)) is not None:
+            # What follows starts at the same place: its literals, if any, are rarer.
+            return _starts(items[at + 1 :], memo) or anchor
         exact, _ = _elem(op, av, memo)
         if exact is not None and len(run) * len(exact) <= _MAX_SET:
             run = frozenset(a + b for a in run for b in exact)
@@ -2860,10 +2864,40 @@ def _starts(items: Iterable[tuple[Any, Any]], memo: _Memo) -> _Lits:
             heads = [_starts(b, memo) for b in av[1]]
             if all(h is not None for h in heads):
                 head = _prefixes(frozenset().union(*(h for h in heads if h is not None)))
-        if head is not None and len(run) * len(head) <= 4 * _MAX_SET:
-            run = frozenset(a + b for a in run for b in head)
+        if head is not None and run == {""}:
+            run = head
+        elif head is not None and len(run) * len(head) <= 4 * _MAX_SET:
+            if not any(h[0] in (_AFTER, _AT_0) for h in head):  # an anchor ends a start
+                run = frozenset(a + b for a in run for b in head)
         break
     return None if "" in run else _prefixes(run)
+
+
+# Start tokens that are positions, not literals: _AT_0, the text's start; _AFTER + c, right
+# after a c. The literals hold neither character (see _elem).
+_AFTER, _AT_0 = "\x00", "\x01"
+
+
+def _anchor(op: Any, av: Any) -> _Lits:
+    """Start tokens for a zero-width element that pins where a match starts: ^ (with or
+    without re.M), \\A, a one-character lookbehind; None for any other element."""
+    from re import _constants as c
+
+    if op is c.AT and av in (c.AT_BEGINNING, c.AT_BEGINNING_LINE, c.AT_BEGINNING_STRING):
+        return frozenset({_AT_0, _AFTER + "\n"})
+    if op is c.ASSERT and av[0] == -1 and len(av[1]) == 1:
+        ((o, a),) = av[1]
+        chars = [a] if o is c.LITERAL else [x for k, x in a if k is c.LITERAL] if o is c.IN else []
+        if chars and (o is c.LITERAL or len(chars) == len(a)) and all(1 < x < 128 for x in chars):
+            return frozenset(_AFTER + chr(x).lower() for x in chars)
+        return None
+    if op is c.SUBPATTERN and len(av[3]) >= 1:
+        return _anchor(*av[3][0])
+    if op is c.BRANCH:
+        alts = [_anchor(*b[0]) if len(b) >= 1 else None for b in av[1]]
+        if all(x is not None for x in alts):
+            return frozenset().union(*(x for x in alts if x is not None))
+    return None
 
 
 def _prefixes(lits: frozenset[str]) -> frozenset[str]:
@@ -2903,15 +2937,24 @@ def _search_at(
     return None
 
 
+_SPOT_RATE = 8
+
+
 def _starts_at(low: str, lit: str) -> list[int] | None:
-    """Where lit starts in low; None past one start per 20 characters (cheaper to search)."""
+    """Where a start token starts in low; None past one per _SPOT_RATE characters."""
+    if lit == _AT_0:
+        return [0]
+    shift = 1 if lit[0] == _AFTER else 0
+    lit = lit[shift:]
     out: list[int] = []
-    cap = len(low) // 20
+    cap = len(low) // _SPOT_RATE
+    if low.count(lit) > cap:  # count skips overlaps: it never overstates
+        return None
     i = low.find(lit)
     while i != -1:
         if len(out) >= cap:
             return None
-        out.append(i)
+        out.append(i + shift)
         i = low.find(lit, i + 1)
     return out
 
@@ -2996,12 +3039,16 @@ def find_sensitive(
                 if heads is not None:
                     # Every match starts at one of these: try only there (match at a start
                     # is what search tries at it; lookbehinds still see the text before it).
-                    # Worth it only while the starts are rare: a match call costs ~20 chars.
-                    lists = [
-                        at[h] if h in at else at.setdefault(h, _starts_at(low, h)) for h in heads
-                    ]
-                    if None not in lists and sum(map(len, lists)) * 20 < len(scanned):  # type: ignore[arg-type]
-                        spots = sorted({i for s in lists if s for i in s})
+                    # Worth it only while the starts are rare: a match call costs a few chars.
+                    lists: list[list[int]] = []
+                    total = 0
+                    for h in heads:
+                        got = at[h] if h in at else at.setdefault(h, _starts_at(low, h))
+                        if got is None or (total := total + len(got)) > len(low) // _SPOT_RATE:
+                            break
+                        lists.append(got)
+                    else:
+                        spots = sorted({i for s in lists for i in s})
                         search = functools.partial(_search_at, rule.pattern, spots)
             pos = 0
             while (m := search(scanned, pos)) is not None:

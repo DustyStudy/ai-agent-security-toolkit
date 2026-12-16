@@ -136,5 +136,5 @@ def test_prefilter_matches_unfiltered_scan(shard: int) -> None:
 def test_realistic_answer_same_findings_and_fast() -> None:
     text = realistic()
     assert _key(find_sensitive(text, raw=True)) == _key(_unfiltered(text, raw=True))
-    with cpu_budget(1.0, "find_sensitive on 200k realistic markdown"):
+    with cpu_budget(0.5, "find_sensitive on 200k realistic markdown"):
         find_sensitive(text, raw=True)

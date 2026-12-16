@@ -378,9 +378,7 @@ def _argv_runs(items: Sequence[Any]) -> list[list[tuple[int, str]]]:
         elif runs[-1]:
             runs.append([])
     return [
-        r
-        for r in runs
-        if len(r) > 1 and any(not isinstance(items[i], int | float) for i, _ in r)
+        r for r in runs if len(r) > 1 and any(not isinstance(items[i], int | float) for i, _ in r)
     ]
 
 

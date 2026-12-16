@@ -412,7 +412,8 @@ def test_x3_connect_prose_stays(text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "unit", ["connect a/b ", "\nconnect a/b", "SQL> connect a/", "echo 'connect a/b as ", "connect a/\"b\" "]
+    "unit",
+    ["connect a/b ", "\nconnect a/b", "SQL> connect a/", "echo 'connect a/b as ", 'connect a/"b" '],
 )
 def test_x3_connect_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
@@ -456,7 +457,8 @@ def test_x2_r3_oracle_prose_stays(text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "unit", ["sqlldr userid", "sqlldr a userid=", "\nexp a/", ";imp ", "RMAN TARGET \"", "DGMGRL -s "]
+    "unit",
+    ["sqlldr userid", "sqlldr a userid=", "\nexp a/", ";imp ", 'RMAN TARGET "', "DGMGRL -s "],
 )
 def test_x2_r3_oracle_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
@@ -501,7 +503,14 @@ def test_x2_r4_net_prompt_and_delete_stay(text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "unit", ["net use \\\\a /b ", 'net use "\\\\a" ', "net use https://a ", 'net user "a" ', "net user /add a "]
+    "unit",
+    [
+        "net use \\\\a /b ",
+        'net use "\\\\a" ',
+        "net use https://a ",
+        'net user "a" ',
+        "net user /add a ",
+    ],
 )
 def test_x2_r4_net_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
@@ -542,7 +551,15 @@ def test_x2_r5_code_auth_variable_stays(text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "unit", ["BasicAuth(a(", "BasicAuth(a[", ".login(\n", "auth=(a,\n", "BasicAuth(a, f", "BasicAuth(a(b), "]
+    "unit",
+    [
+        "BasicAuth(a(",
+        "BasicAuth(a[",
+        ".login(\n",
+        "auth=(a,\n",
+        "BasicAuth(a, f",
+        "BasicAuth(a(b), ",
+    ],
 )
 def test_x2_r5_code_auth_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
@@ -588,7 +605,14 @@ def test_x2_r6_without_password_stays(text: str) -> None:
 
 @pytest.mark.parametrize(
     "unit",
-    ["sudo -Sk a ", "printf '%s' ", "printf '%' | sudo ", "ldapsearch -xx", "ldapsearch -w\"", "ipmitool -P'"],
+    [
+        "sudo -Sk a ",
+        "printf '%s' ",
+        "printf '%' | sudo ",
+        "ldapsearch -xx",
+        'ldapsearch -w"',
+        "ipmitool -P'",
+    ],
 )
 def test_x2_r6_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):

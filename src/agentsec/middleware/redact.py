@@ -3170,5 +3170,8 @@ def redact_text(
     return "".join(out), findings
 
 
-# At import, not inside the first check: that check may have a deadline (the gateway, LiteLLM).
-_builtin_analysis()
+def warm() -> None:
+    """Analyse the built-in rules now (~0.6 s, once per process). A long-lived host (the
+    gateway, LiteLLM) calls this at startup so the cost does not land inside a check's
+    deadline; a short-lived one (the CLI, a hook) pays it only if it scans a long text."""
+    _builtin_analysis()

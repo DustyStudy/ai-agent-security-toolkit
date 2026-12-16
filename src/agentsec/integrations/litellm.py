@@ -47,6 +47,7 @@ from agentsec.integrations.litellm_policy import (
     identity,
     remember,
 )
+from agentsec.middleware import redact as redact_rules
 
 __all__ = ["AgentsecConfigError", "AgentsecGuardrail"]
 
@@ -197,6 +198,7 @@ class AgentsecGuardrail(CustomGuardrail):
     only_scan_new_messages = _pinned_off("only_scan_new_messages")
 
     def __init__(self, **kwargs: Any) -> None:
+        redact_rules.warm()  # once, before any call's check deadline starts
         litellm_gate.install()  # checks the body as sent, after LiteLLM's mappers
         ours = {k: kwargs.pop(k) for k in list(kwargs) if k.startswith("agentsec_")}
         _refuse_weakening(kwargs)

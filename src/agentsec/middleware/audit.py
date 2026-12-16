@@ -584,7 +584,9 @@ class AuditLogger:
                 )
                 for k, v in items
             )
-        mapping = getattr(value, "mapping", None)
+        # dict views carry .mapping; collections.abc views (a Mapping subclass, ChainMap) only
+        # the private _mapping.
+        mapping = getattr(value, "mapping", None) or getattr(value, "_mapping", None)
         if isinstance(value, ValuesView) and isinstance(mapping, Mapping):
             # d.values() is read under its keys, so {"password": x}.values() is still redacted.
             return list(self._clean(dict(mapping), keep).values())

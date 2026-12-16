@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import collections
 import collections.abc as cabc
 import enum
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+from agentsec.middleware.audit import AuditLogger, FileSink
 from agentsec.middleware.dlp import DlpPolicy, ssn_labelled
 
 REST = "p_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z" + "Ab"
@@ -140,3 +144,40 @@ def test_plain_objects_still_read_as_text() -> None:
 
     assert _act({"p": pathlib.Path("/tmp/x"), "d": datetime.date(2026, 1, 1), "t": int}) is None
     assert _act({"c": _Box("bob", "fine")}) is None
+
+
+AV = "Zq" + "9vT" + "mx4" + "Lp"
+
+
+class _Env(cabc.Mapping[str, str]):
+    def __init__(self, d: dict[str, str]) -> None:
+        self._d = d
+
+    def __getitem__(self, k: str) -> str:
+        return self._d[k]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._d)
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+
+def _logged(tmp_path: Path, args: object) -> str:
+    rec = AuditLogger(FileSink(tmp_path / "a.jsonl")).log("tool_request", tool="t", args=args)
+    return json.dumps(rec) + (tmp_path / "a.jsonl").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda d: _Env(d).values(),
+        lambda d: collections.ChainMap(d).values(),
+        lambda d: {"outer": _Env(d).values()},
+    ],
+)
+def test_abc_mapping_values_redacted_under_keys(tmp_path: Path, make: Any) -> None:
+    d = {"DB_" + PK.upper(): AV, "HOME": "/h"}
+    out = _logged(tmp_path, make(d))
+    assert AV not in out
+    assert "/h" in out

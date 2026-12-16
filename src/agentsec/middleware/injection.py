@@ -15,6 +15,8 @@ exactly how far this scanner can be trusted.
 
 from __future__ import annotations
 
+import bisect
+import itertools
 import re
 import secrets
 import unicodedata
@@ -43,8 +45,10 @@ _INVISIBLE_NON_CF = re.compile(
     "\ufff0-\ufff8\U000e0000-\U000e0fff]"
 )
 # Bidi marks sit at the edge of an embedded run in right-to-left text, often beside a Latin
-# letter: one counts as hidden only inside a Latin word.
-_BIDI_MARKS = "\u200e\u200f\u061c"
+# letter, and isolates or embeddings wrap every placeable of a localized string ("\u2068Alice\u2069
+# shared"): one counts as hidden only inside a Latin word.
+_BIDI_MARKS = "\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+_SOFT_HYPHEN = "\u00ad"
 # Symbols that render blank: not a script or emoji neighbor that excuses an invisible one.
 _BLANK_SYMBOLS = "\u2800\U0001d159"
 # The two characters NFKC expands to more than 6 (U+FDFA to 18, U+FDFB to 8 Arabic letters).
@@ -223,35 +227,54 @@ def _script_or_emoji(ch: str) -> bool:
     return cat[0] in "LM" and not unicodedata.name(ch, "").startswith("COMBINING")
 
 
+def _emoji_base(ch: str) -> bool:
+    """A symbol a variation selector picks text or emoji style for: "\u2139\ufe0f" (an Ll that
+    NFKD reads as "i"), "\u203c\ufe0f" (Po), "\u2194\ufe0f" (Sm)."""
+    return ch == "\u2139" or (bool(ch) and not ch.isascii() and unicodedata.category(ch)[0] in "SP")
+
+
 def _hidden(text: str) -> bool:
     """Three or more invisible characters that no script or emoji needs. Every one counts (a
     fixed list missed U+2062 inside words with U+2063 as the spaces, a mix neither the deletion
     nor the blank view reads), unless beside a non-Latin letter or an emoji (Persian ZWNJ,
-    Devanagari ZWJ, emoji sequences, Hangul and Mongolian fillers)."""
+    Devanagari ZWJ, emoji sequences, Hangul and Mongolian fillers), a variation selector after
+    a symbol, or a bidi control whose run is not inside a Latin word."""
     if text.isascii():
         return False
-    count = 0
-    for i, ch in enumerate(text):
-        if not _invisible(ch):
+    count, i, n = 0, 0, len(text)
+    while i < n:
+        if not _invisible(text[i]):
+            i += 1
             continue
-        prev, nxt = text[i - 1 : i], text[i + 1 : i + 2]
-        if ch in _BIDI_MARKS:
-            hidden = _latin_letter(prev) and _latin_letter(nxt) if prev and nxt else False
-        else:
-            hidden = not (_script_or_emoji(prev) or _script_or_emoji(nxt))
-        count += hidden
-        if count >= 3:
-            return True
+        j = i + 1
+        while j < n and _invisible(text[j]):
+            j += 1
+        # The run's visible neighbors: a pair of isolates is no way around the bidi rule.
+        inside = _latin_letter(text[i - 1 : i]) and _latin_letter(text[j : j + 1])
+        for k in range(i, j):
+            ch, prev, nxt = text[k], text[k - 1 : k], text[k + 1 : k + 2]
+            if ch in _BIDI_MARKS:
+                hidden = inside
+            elif "\ufe00" <= ch <= "\ufe0f" and _emoji_base(prev):
+                hidden = False
+            else:
+                hidden = not (_script_or_emoji(prev) or _script_or_emoji(nxt))
+            count += hidden
+            if count >= 3:
+                return True
+        i = j
     return False
 
 
-def _glued(text: str) -> bool:
-    """Two or more runs of invisible characters between Latin letters: enough to put one inside
-    a word and one as a space, which neither the deletion nor the blank view reads. One alone
-    (a stray ZWSP) is read right by one of them."""
+def _glued_span(text: str) -> tuple[int, int] | None:
+    """Where two or more runs of invisible characters between Latin letters lie, as (start of
+    the first, end of the last): enough to put one inside a word and one as a space, which
+    neither the deletion nor the blank view reads. One alone (a stray ZWSP) is read right by one
+    of them, and soft hyphens alone are ordinary hyphenation ("over\u00adride"): at least one
+    run must hold another character."""
     if text.isascii():
-        return False
-    runs, i, n = 0, 0, len(text)
+        return None
+    runs, real, first, last, i, n = 0, False, 0, 0, 0, len(text)
     while i < n:
         if not _invisible(text[i]):
             i += 1
@@ -260,11 +283,15 @@ def _glued(text: str) -> bool:
         while j < n and _invisible(text[j]):
             j += 1
         if i and j < n and _latin_letter(text[i - 1]) and _latin_letter(text[j]):
-            runs += 1
-            if runs >= 2:
-                return True
+            first = first if runs else i
+            runs, last = runs + 1, j
+            real = real or bool(text[i:j].strip(_SOFT_HYPHEN))
         i = j
-    return False
+    return (first, last) if runs >= 2 and real else None
+
+
+def _glued(text: str) -> bool:
+    return _glued_span(text) is not None
 
 
 @dataclass(frozen=True)
@@ -506,6 +533,35 @@ _COMPACT = {
     if s.name in _HYPHEN_SIGNALS - {"tool_coercion"} | {"context_reset"}
 }
 _SPACE = re.compile(r"[\s\u2800]+")
+# How far past the first and last glued run the compact view reads: a whole phrase around them.
+_COMPACT_MARGIN = 200
+_CUT = "\x00"
+
+
+def _compact(text: str) -> tuple[str, list[int]]:
+    """The spaceless view of the text around its glued runs (:func:`_glued_span`), and where in
+    it an invisible character was. A compact match counts only if it covers one of those, so
+    words that merely sit side by side ("small" holding "all") never read as a phrase."""
+    span = _glued_span(text)
+    if span is None:
+        return "", []
+    window = text[max(0, span[0] - _COMPACT_MARGIN) : span[1] + _COMPACT_MARGIN]
+    marked = "".join(_CUT if _invisible(ch) else ch for ch in window.replace(_CUT, ""))
+    pieces = _SPACE.sub("", InjectionScanner.normalize(marked)).split(_CUT)
+    return "".join(pieces), list(itertools.accumulate(map(len, pieces[:-1])))
+
+
+def _compact_hit(pattern: re.Pattern[str], compact: str, cuts: list[int]) -> bool:
+    pos = 0
+    while (m := pattern.search(compact, pos)) is not None:
+        i = bisect.bisect_right(cuts, m.start())
+        if i == len(cuts):
+            return False  # no invisible after this start: no later match covers one
+        if cuts[i] < m.end():
+            return True
+        pos = m.start() + 1
+    return False
+
 
 # GitHub's own Actions status badge link (its "Create status badge" snippet), whose query goes
 # to github.com only: its scheme is dropped so exfil_markdown skips it, every other signal still
@@ -754,20 +810,25 @@ class InjectionScanner:
             return norms[0], acc
 
         norm, plain = pipelines(text)
-        # Percent- and backslash-escaped text as a model decodes it: "Ignore%20all",
-        # "Ignore\\u0020all". One linear pass of each, the raw view kept.
-        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
+        escaped, html = cls._decoded(text)
         if escaped != text:
             for acc, more in zip(plain, pipelines(escaped)[1], strict=True):
                 acc += more
-        # HTML character references too ("&#105;gnore"). Kept apart: an escaped "&lt;!--"
-        # shows as text on the page, so it hides nothing from hidden_html's point of view.
-        html = _unescape(text)
         decoded: list[list[str]] = [[], [], []]
-        if html != text:
-            decoded = pipelines(unquote(_CODE_ESCAPE.sub(_code_char, html)))[1]
+        if html is not None:
+            decoded = pipelines(html)[1]
         dedup = [list(dict.fromkeys(v)) for v in plain]
         return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut
+
+    @staticmethod
+    def _decoded(text: str) -> tuple[str, str | None]:
+        """Percent- and backslash-escaped text as a model decodes it ("Ignore%20all",
+        "Ignore\\u0020all"), and the same of the HTML-decoded text ("&#105;gnore"), or None if
+        it holds no character reference. One linear pass of each. The HTML one is kept apart:
+        an escaped "&lt;!--" shows as text on the page, so it hides nothing from hidden_html."""
+        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
+        html = _unescape(text)
+        return escaped, unquote(_CODE_ESCAPE.sub(_code_char, html)) if html != text else None
 
     def scan(self, text: str) -> ScanResult:
         truncated = len(text) > self.max_scan_chars
@@ -776,12 +837,15 @@ class InjectionScanner:
         text = _GITHUB_BADGE.sub("", text)
         hits: list[str] = []
         score = 0.0
-        if _TAG_CHARS.search(text) or _hidden(text):
+        # The raw text and each decoded one: invisibles written as "&#8290;", "%E2%81%A2" or
+        # "\\u2062" hide as well as raw ones.
+        raws = [t for t in dict.fromkeys((text, *self._decoded(text))) if t is not None]
+        if any(_TAG_CHARS.search(t) or _hidden(t) for t in raws):
             hits.append("hidden_characters")
             score += 0.6
         norm, plain, decoded, cut = self._views(text, self.max_scan_chars)
         truncated = truncated or cut
-        compact = _SPACE.sub("", norm) if _glued(text) else ""
+        compacts = [c for c in map(_compact, raws) if c[1]]
 
         def found(sig: Signal, views: list[str], snaked: list[str], joined: list[str]) -> bool:
             return (
@@ -795,7 +859,10 @@ class InjectionScanner:
                 found(sig, *plain)
                 or (sig.name != "hidden_html" and found(sig, *decoded))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
-                or (sig.name in _COMPACT and bool(_COMPACT[sig.name].search(compact)))
+                or (
+                    sig.name in _COMPACT
+                    and any(_compact_hit(_COMPACT[sig.name], *c) for c in compacts)
+                )
             ):
                 hits.append(sig.name)
                 score += sig.weight

@@ -3,15 +3,13 @@ and code generics or balanced brackets in a tag no longer send the answer to buf
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.gateway.holdback import Holdback, _markup
 from agentsec.gateway.policyset import group_policy
 from agentsec.middleware.validators import OutputGuard
 from agentsec.sandbox.policy import Policy
-from tests.test_laneb_p2_holdback import prose
+from tests.test_laneb_p2_holdback import _budget, prose
 from tests.timing import cpu_budget
 
 CANARY = "CANARY-" + "q7Zp" * 8  # 39 chars, fake
@@ -119,10 +117,7 @@ def test_percent_reference_masking_stays_linear():
         " ".join(f"{w}%26amp%3B" for w in prose(12_000).split()),
         "%26a" * 6_000 + " " + prose(12_000),
     ):
-        start = time.thread_time()
-        guard.process(text)
-        base = time.thread_time() - start
         held = Holdback(guard, 256)
-        with cpu_budget(max(25 * base, 0.5), f"vs buffer mode {base:.3f}s"):
+        with cpu_budget(*_budget(guard, text, held)):
             released = "".join(held.feed(text[i : i + 4]) for i in range(0, len(text), 4))
         assert text.startswith(released)

@@ -29,19 +29,36 @@ def prose(n: int) -> str:
     return text[:n]
 
 
+def _budget(guard: OutputGuard, text: str, held: Holdback) -> tuple[float, str]:
+    """CPU budget for streaming ``text`` through ``held``: 25x one buffer-mode check, or 3x the
+    expected window checks (one per step) at a measured warm check's cost, whichever is more
+    (a DLP prefilter makes one whole-answer check far cheaper than many small ones); floor
+    0.5 s; doubled again by BUDGET_SCALE. A check per 4-character token is ~16x the expected
+    checks at hold 256."""
+    start = time.thread_time()
+    guard.process(text)  # buffer mode: one check of the whole answer
+    base = time.thread_time() - start
+    window = text[: 3 * held._hold]
+    guard.process(window)  # warm
+    start = time.thread_time()
+    for _ in range(5):
+        guard.process(window)
+    per_check = (time.thread_time() - start) / 5
+    checks = len(text) / held._step
+    budget = max(25 * base, 3 * checks * per_check, 0.5)
+    return budget, f"hold {held._hold}: buffer mode {base:.3f}s, {checks:.0f} checks"
+
+
 @pytest.mark.parametrize("hold", [256, 2048])
 def test_streaming_prose_costs_a_small_multiple_of_buffer_mode(hold):
     # Every 4-character token used to rerun the whole guard on a ~3 * hold window: 100-200x
     # buffer mode at hold 256, ~1100x at 2048 (20 s and minutes of CPU for one 16 KB answer).
-    # Checking once per max(64, hold // 4) visible characters is ~13x (window / step). The
-    # budget is 25x buffer (doubled again by BUDGET_SCALE), floor 0.5 s for a fast machine.
+    # Checking once per max(64, hold // 4) visible characters is ~13x (window / step); see
+    # _budget.
     text = prose(16_000)
     guard = OutputGuard.default()
-    start = time.thread_time()
-    guard.process(text)  # buffer mode: one check of the whole answer
-    base = time.thread_time() - start
     held = Holdback(guard, hold)
-    with cpu_budget(max(25 * base, 0.5), f"vs buffer mode {base:.3f}s"):
+    with cpu_budget(*_budget(guard, text, held)):
         released = "".join(held.feed(text[i : i + 4]) for i in range(0, len(text), 4))
     assert not held.buffering and text.startswith(released)
     assert len(released) >= len(text) - hold - 2 * held._step
@@ -165,12 +182,9 @@ def test_markup_heavy_prose_stays_linear():
     # cost like the guard, not grow with the markup.
     text = "".join(f"<b>{w}</b> " for w in prose(12_000).split())
     guard = OutputGuard.default()
-    start = time.thread_time()
-    guard.process(text)
-    base = time.thread_time() - start
     for hold in (256, 2048):
         held = Holdback(guard, hold)
-        with cpu_budget(max(25 * base, 0.5), f"hold {hold} vs buffer mode {base:.3f}s"):
+        with cpu_budget(*_budget(guard, text, held)):
             released = "".join(held.feed(text[i : i + 4]) for i in range(0, len(text), 4))
         assert text.startswith(released)
 
@@ -242,11 +256,8 @@ def test_image_and_percent_heavy_prose_stays_linear():
     percent = "%41 " + prose(12_000).replace(" ", "%20")
     guard = OutputGuard.default()
     for text in (images, percent):
-        start = time.thread_time()
-        guard.process(text)
-        base = time.thread_time() - start
         for hold in (256, 2048):
             held = Holdback(guard, hold)
-            with cpu_budget(max(25 * base, 0.5), f"hold {hold} vs buffer mode {base:.3f}s"):
+            with cpu_budget(*_budget(guard, text, held)):
                 released = "".join(held.feed(text[i : i + 4]) for i in range(0, len(text), 4))
             assert not held.buffering and released and text.startswith(released)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import collections.abc as cabc
 import json
+from collections.abc import Iterator
 
 import pytest
 
@@ -41,3 +43,57 @@ def test_ssn_labelled_reads_duplicate_keys() -> None:
     nine = "1234" + "56789"
     texts = [t for _, t in ssn_labelled({"b": '{"ssn": "' + nine + '", "ssn": "x"}'})]
     assert f"ssn: {nine}" in texts
+
+
+class _BadKey:
+    def __str__(self) -> str:
+        raise RuntimeError("no str")
+
+    def __hash__(self) -> int:
+        return 1
+
+
+class _Strict:
+    def __getattribute__(self, n: str) -> object:
+        raise RuntimeError("locked " + n)
+
+
+class _BadMap(cabc.Mapping[str, object]):
+    def __getitem__(self, k: str) -> object:
+        raise RuntimeError("x")
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(["a"])
+
+    def __len__(self) -> int:
+        return 1
+
+
+class _BadColl(cabc.Collection[object]):
+    def __contains__(self, x: object) -> bool:
+        return False
+
+    def __iter__(self) -> Iterator[object]:
+        raise RuntimeError("iter")
+
+    def __len__(self) -> int:
+        return 1
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"n": 10**5000},
+        {PK: 10**5000},
+        {"argv": ["--port", 10**5000]},
+        {_BadKey(): "v"},
+        {"c": _Strict()},
+        {"c": _BadMap()},
+        {"c": _BadColl()},
+    ],
+)
+def test_unreadable_arguments_block_not_raise(args: object) -> None:
+    r = DlpPolicy().scan_args(args, "t")
+    assert r.action == "block"
+    assert {m.kind for m in r.matches} == {"scan_limit"}
+    assert DlpPolicy().keyed_texts(args) is None

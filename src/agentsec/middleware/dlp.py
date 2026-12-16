@@ -355,7 +355,7 @@ class DlpPolicy:
                 ):
                     return self._too_big("tool_args", "", tool, total)
                 matches += self._matches(text, "tool_args", tool, path)
-        except _TooDeep:
+        except Exception:  # _TooDeep, or an argument that raises when read: fail closed
             return self._too_big("tool_args", "", tool, total)
         return DlpResult("", _strictest(matches), *_cap(matches))
 
@@ -367,7 +367,7 @@ class DlpPolicy:
                 self._argv_text(text) if isinstance(text, _Argv) else text
                 for _, text in _strings(value, "", self.detectors)
             ]
-        except _TooDeep:
+        except Exception:  # _TooDeep, or a value that raises when read: fail closed
             return None
         return [t for t in texts if t is not None]
 
@@ -954,7 +954,7 @@ def ssn_late(policy: DlpPolicy, node: Any) -> Iterator[tuple[tuple[Any, ...], Dl
             for m in found:
                 if not any(a <= m.offset and m.offset + m.length <= b for a, b in seen):
                     yield path, m
-    except _TooDeep:
+    except Exception:  # _TooDeep, or a value that raises when read: fail closed
         if policy.strictest("upstream") in _ACTS:
             yield (), DlpMatch("scan_limit", "unscanned", "upstream", 0, 0, "block")
 

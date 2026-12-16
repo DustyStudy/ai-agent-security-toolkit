@@ -368,9 +368,14 @@ _PCT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2}|%[uU][0-9A-Fa-f]{4})+")
 _PCT_U = re.compile(r"%[uU]([0-9A-Fa-f]{4})")  # IIS "%u005A"
 _PCT_OVERLONG = re.compile(r"%[Cc]([01])%([89AaBb][0-9A-Fa-f])")  # "%C1%9A" = "Z" to a lax decoder
 # "+" read as a space in a query or form value: after "=" or "?", or (runs of) "+" joining 3+
-# words, "-" and other value characters included ("ZEBRA-+++CANARY"). Neither branch can scan
-# past the next "=", "?", space or "&", so a search stays linear.
-_FORM_RUN = re.compile(r"[=?][^\s&=?+]*\+|[^\s&=?+]\++[^\s&=?+]+\++[^\s&=?+]")
+# words, "-" and other value characters included ("ZEBRA-+++CANARY"), or one "+" with two
+# value characters on one side ("are+HelperBot", "Bot,+the": a client encodes the raw spaces
+# and keeps the "+"). Code's "a+b" and "i+1" have one on each side. No branch can scan past
+# the next "=", "?", space or "&", so a search stays linear.
+_FORM_RUN = re.compile(
+    r"[=?][^\s&=?+]*\+|[^\s&=?+]\++[^\s&=?+]+\++[^\s&=?+]"
+    r"|[^\s&=?+]{2}\+[^\s&=?+]|[^\s&=?+]\+[^\s&=?+]{2}"
+)
 
 
 def _pct_char(m: re.Match[str]) -> str:
@@ -389,12 +394,16 @@ def _pct_decode(text: str) -> str:
 
 def _pct_hit(line: str, m: re.Match[str]) -> bool:
     """Whether the %XX run ``m`` decodes to something a reader sees: not only invalid UTF-8
-    (SQL's "LIKE '%ab%'"), and whitespace only inside a word ("ZEB%20RA", not "a %20 b")."""
+    (SQL's "LIKE '%ab%'"), and whitespace only between two visible characters ("ZEB%20RA",
+    "Bot,%20the", "Project:%09Falcon"; not "a %20 b", nor a lone path segment "/docs/%20/")."""
     decoded = _pct_decode(m[0]).replace("�", "")
     if not decoded.isspace():
         return decoded != ""
     s, e = m.span()
-    return 0 < s and e < len(line) and line[s - 1].isalnum() and line[e].isalnum()
+    if s == 0 or e == len(line):
+        return False
+    a, b = line[s - 1], line[e]
+    return not (a.isspace() or b.isspace() or a == b == "/")
 
 
 def _pct_windows(line: str) -> Iterator[str]:

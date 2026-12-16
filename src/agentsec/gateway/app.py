@@ -1152,18 +1152,26 @@ class Gateway:
                     change = scim.replace if method == "PUT" else scim.patch
                     body = await self._scim_body(receive)
 
+                    tokens = self._tokens
+
+                    # Inside the directory's write, before it commits: an admin disable of the
+                    # old name follows the person to the new one, and the old name is disabled,
+                    # in one token-store transaction. If that fails the rename is not stored,
+                    # so the IdP's retry is still a rename.
+                    def on_rename(old: str, new: str) -> None:
+                        if tokens is not None:
+                            tokens.carry_disable(old, new, disable_old=True)
+
                     async def update() -> Any:
                         doc, name, active, before, was_active = await self._off_loop(
-                            self._control_pool, change, rid, body, base
+                            self._control_pool,
+                            functools.partial(change, on_rename=on_rename),
+                            rid,
+                            body,
+                            base,
                         )
                         renamed = before.casefold() != name.casefold()
                         if renamed:
-                            # An admin disable of the old name follows the person to the new
-                            # one; this runs first, as the line below admin-disables the old name.
-                            if self._tokens is not None:
-                                await self._off_loop(
-                                    self._control_pool, self._tokens.carry_disable, before, name
-                                )
                             # Renamed: the old sign-in name is no longer this person. Like a
                             # delete, only `token enable` lifts it: no SCIM write can.
                             await self._scim_effect(log, "renamed", before, False, source="admin")

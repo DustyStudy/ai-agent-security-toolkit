@@ -51,3 +51,25 @@ def test_the_scim_and_token_stores_must_be_different_files(tmp_path, monkeypatch
     shared = SCIM + "  store: ./tokens.db\n" + TOKENS
     with pytest.raises(ConfigError, match="different files"):
         Gateway(write_config(tmp_path, shared), transport=FakeUpstream())
+
+
+def test_a_failed_carry_leaves_the_rename_unstored_so_a_retry_carries_it(app, monkeypatch):
+    rid = create(app, OLD)[1]["id"]
+    offboard.run(str(app.ledger), [app.config.tokens.store], [("user", OLD, "")])
+    real = app._tokens.carry_disable
+    calls = []
+
+    def flaky(old, new, **kw):
+        calls.append(old)
+        if len(calls) == 1:
+            raise RuntimeError("token store busy")
+        return real(old, new, **kw)
+
+    monkeypatch.setattr(app._tokens, "carry_disable", flaky)
+    ops = [{"op": "replace", "path": "userName", "value": NEW}]
+    body = {"schemas": [PATCH], "Operations": ops}
+    assert scim(app, "PATCH", f"/Users/{rid}", body)[0] >= 500
+    assert scim(app, "GET", f"/Users/{rid}")[1]["userName"] == OLD
+    _rename(app, rid)
+    assert app._tokens.is_user_disabled(NEW) and app._tokens.is_user_disabled(OLD)
+    assert call(app, body=chat(), headers=as_user(NEW))[0] == 403

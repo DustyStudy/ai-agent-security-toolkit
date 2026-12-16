@@ -707,7 +707,7 @@ class AuditLogger:
                 found += find_sensitive(
                     text, max_scan_chars=len(text), extra=self.detectors, builtin=False
                 )
-            return [(f.start, f.end, f.kind) for f in found] + _named_values(text)
+            return [(f.start, f.end, f.kind) for f in found] + _named_values(text, argv=True)
 
         merged: list[list[Any]] = []
         for a, b, kind in sorted(_argv_only(parts, find)):
@@ -1335,64 +1335,137 @@ _NAME_SEP = re.compile(r"[._\-/:]")
 _SET_VERBS = frozenset({"set", "config", "configure", "put"})
 _ADD_PASSWORD = frozenset({"add-generic-password", "add-internet-password"})
 _REDIS_CLIS = frozenset({"redis-cli", "valkey-cli", "keydb-cli"})
+# Programs whose command lines set credentials by name (a string's first token picks them).
+_CLIS = _REDIS_CLIS | {"aws", "git", "npm", "pnpm", "yarn", "dotenv", "rclone", "vault", "gh"}
+_CLIS |= {"az", "gcloud", "kubectl", "docker", "heroku", "op", "pip", "poetry", "security"}
+_CLIS |= {"helm", "cargo", "gem", "bundle", "composer", "dotnet", "nuget", "twine", "conda"}
+_PREFIXES = frozenset({"sudo", "env", "$", ">", "#", "PS>"})
+_PROGRAM = re.compile(r"[a-z][\w.-]*")
+_SENTENCE = re.compile(r"[.,;?]\s|\.\s*\Z")
+# A flag: -x, --word[=v], or a lowercase Go-style -word[=v] (vault login -method=token).
+_FLAG = re.compile(r"-[A-Za-z]|-[a-z][a-z-]*(?:=\S*)?|--[a-z][\w-]*(?:=\S*)?")
+_VAR = re.compile(r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})")
+_CONTINUATION = re.compile(r"\\\r?\n")
+# Config names that hold a key id or a file path, not a credential (user.signingkey ABCD1234).
+_KEY_REFS = frozenset({"signingkey", "sslkey", "sslcert", "sslcainfo", "sslcapath"})
+
+
+def _base(word: str) -> str:
+    """A program token's name: C:\\redis\\redis-cli.exe is redis-cli."""
+    return re.split(r"[/\\]", word)[-1].lower().removesuffix(".exe")
+
+
+def _key_ref(name: str) -> bool:
+    """``name`` is a config key naming a key id or file (user.signingkey, http.sslKey)."""
+    last = re.split(r"[.:/]", name)[-1].lower().replace("_", "").replace("-", "")
+    return last in _KEY_REFS or last.endswith(("keyid", "keyfile", "keypath", "certfile"))
 
 
 def _operand(token: str) -> bool:
-    """``token`` can be a value: not empty, no flag, no $VAR or ${VAR} placeholder."""
+    """``token`` can be a value: not empty, no flag, no $VAR or ${VAR} placeholder. A quoted
+    token is literal: a quoted -x is a value, and so is a single-quoted $x."""
     bare = token.strip(_OUTER)
-    return bare != "" and not bare.startswith(("-", "$", "[REDACTED:", "[EMAIL:"))
+    if bare == "" or bare.startswith(("REDACTED:", "EMAIL:")):
+        return False
+    if token[:1] == "'" or (token[:1] in '"`' and not bare.startswith("$")):
+        return True
+    if bare.startswith("$"):
+        return not _VAR.fullmatch(token.strip("\"'`,;"))
+    return not _FLAG.fullmatch(bare)
 
 
-def _named_values(text: str) -> list[tuple[int, int, str]]:
+def _command_line(words: Iterable[str], line: str) -> int:
+    """``line`` (its tokens ``words``) reads as a command, not prose: its program (after sudo,
+    env, VAR=x or a prompt) is a known CLI or a path, or a lowercase word on a line with no
+    sentence punctuation (1: then only a set verb names a credential); else 0."""
+    for w in words:
+        if w in _PREFIXES or ("=" in w and not w.startswith("-")):
+            continue
+        if _base(w) in _CLIS or re.search(r"[/\\]", w):
+            return 2
+        return int(bool(_PROGRAM.fullmatch(w)) and not _SENTENCE.search(line))
+    return 0
+
+
+def _named_values(text: str, argv: bool = False) -> list[tuple[int, int, str]]:
     """Spans of the values a command line gives after a credential name, as the argv rule
     reads ``--password x``: ``aws configure set aws_secret_access_key x``, ``git config
     user.password x``, ``security add-generic-password ... -w x``, ``redis-cli AUTH [user] x``,
-    ``vault login x``. Tokens split on whitespace; a value is on its name's line."""
+    ``vault login x``. Tokens split on whitespace; a value is on its name's line (a trailing
+    backslash continues the line).
+
+    A credential name takes the next token only in an ``argv`` (read fail-safe: ["echo",
+    "api_key", "missing"] redacts "missing") or on a line that reads as a command
+    (``_command_line``), so prose ("set the api_key field before calling") is left alone. The
+    value side has no exemption past flags and $VAR: weak passwords (hunter2) are values."""
     if not _SPACE.search(text) or not (_MAYBE_LABEL.search(text) or "login" in text):
         return []  # one token (a lone argv part) has no value after it
-    toks = [(m.start(), m.end()) for m in _TOKEN.finditer(text)]
+    scan = _CONTINUATION.sub(lambda m: " " * len(m.group()), text)
+    toks = [(m.start(), m.end()) for m in _TOKEN.finditer(scan)]
     words = [text[a:b].strip(_OUTER) for a, b in toks]
     out: list[tuple[int, int, str]] = []
     add_pw = redis = False
     line = 0  # index of the first token on the current line
+    cmd = 2 if argv else 0
 
-    def value(j: int, kind: str) -> None:
+    def value(j: int, kind: str, skip: int = 0) -> None:
         a, b = toks[j]
-        raw = text[a:b]
+        raw = text[a + skip : b]
         lead = len(raw) - len(raw.lstrip("\"'`"))
-        out.append((a + lead, a + len(raw.rstrip(_OUTER)), kind))
+        out.append((a + skip + lead, a + skip + len(raw.rstrip(_OUTER)), kind))
+
+    def operand(j: int) -> bool:
+        return _operand(text[slice(*toks[j])])
 
     for i, name in enumerate(words):
-        if i and "\n" in text[toks[i - 1][1] : toks[i][0]]:
+        if i == 0 or "\n" in scan[toks[i - 1][1] : toks[i][0]]:
             line, add_pw, redis = i, False, False
+            if not argv:
+                eol = scan.find("\n", toks[i][0])
+                cmd = _command_line(
+                    itertools.islice(words, i, None), scan[toks[i][0] : eol if eol >= 0 else None]
+                )
         add_pw = add_pw or name in _ADD_PASSWORD
-        redis = redis or (i > line and words[i - 1].rsplit("/", 1)[-1].lower() in _REDIS_CLIS)
+        redis = redis or (i > line and _base(words[i - 1]) in _REDIS_CLIS)
         rest = [
             j
             for j in range(i + 1, min(i + 4, len(toks)))
-            if "\n" not in text[toks[i][1] : toks[j][0]]
+            if "\n" not in scan[toks[i][1] : toks[j][0]]
         ]
-        if (
-            not rest
-            or not _operand(text[slice(*toks[rest[0]])])
-            or name.endswith((":", "="))  # labels the text rules read
-            or name.startswith(("REDACTED:", "EMAIL:"))  # a placeholder names nothing
-        ):
+        if name.endswith((":", "=")) or name.startswith(("REDACTED:", "EMAIL:")):
+            continue  # labels the text rules read; a placeholder names nothing
+        if add_pw and name.startswith("-w") and len(name) > 2:
+            value(i, "cli_credential", 2)  # -wSECRET, -w'SECRET'
             continue
-        prev = words[i - 1].rsplit("/", 1)[-1].lower() if i > line else ""
+        if not rest:
+            continue
+        # The verb before the name, past any flags (pnpm config set --global password x).
+        k = i - 1
+        while k > max(line, i - 4) and words[k].startswith("-"):
+            k -= 1
+        verb = words[k].lower() if line <= k < i else ""
+        prev = _base(words[i - 1]) if i > line else ""
         if (name == "AUTH" and i == line) or (name.upper() == "AUTH" and redis):
             # AUTH [user] password: the last operand, or both when the line runs on.
-            ops = [j for j in rest[:2] if _operand(text[slice(*toks[j])])]
+            ops = [j for j in rest[:2] if operand(j)]
             for j in ops if len(rest) > 2 else ops[-1:]:
                 value(j, "cli_credential")
-        elif (name == "-w" and add_pw) or (
-            name == "login" and prev == "vault" and "=" not in words[rest[0]]
-        ):
-            value(rest[0], "cli_credential")
+        elif name == "-w" and add_pw:
+            if operand(rest[0]):
+                value(rest[0], "cli_credential")
+        elif name == "login" and prev == "vault":
+            # vault login [-flags] TOKEN; a method's k=v pairs are no token.
+            ops = [j for j in rest if operand(j)]
+            if ops and "=" not in words[ops[0]]:
+                value(ops[0], "cli_credential")
         # A credential name takes the next token as its value only when it reads as a config
         # key: it holds a separator (user.password, _authToken, API_KEY) or follows a set verb.
-        elif _MAYBE_LABEL.search(name) and (
-            _NAME_SEP.search(name) or (i > line and words[i - 1].lower() in _SET_VERBS)
+        elif (
+            (cmd == 2 or (cmd == 1 and verb in _SET_VERBS))
+            and operand(rest[0])
+            and _MAYBE_LABEL.search(name)
+            and not _key_ref(name)
+            and (_NAME_SEP.search(name) or verb in _SET_VERBS)
         ):
             nxt = words[rest[0]]
             kind = _item_kind(name, nxt)

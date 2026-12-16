@@ -46,7 +46,41 @@ LEAKS = {
     "tuple_key": {("authorization",): S},
     "tuple_key_pair": {("svc", PW): S},
     "key_long_suffix": {PW + "_" * 250: S},
+    # Quoted, a leading $ or - is literal; unquoted, only a real variable name is exempt.
+    "aws_quoted_dollar": "aws configure set " + SAK + " '$" + S + "'",
+    "git_quoted_dash": "git config user." + PW + ' "-' + S + '"',
+    "git_dash_value": ["git", "config", "user." + PW, "-" + S],
+    "git_dash_value_text": "git config user." + PW + " -" + S,
+    "git_dollar_not_a_var": ["git", "config", "user." + PW, "$-" + S],
+    "pnpm_flag_between": ["pnpm", "config", "set", "--global", PW, S],
+    "pnpm_flag_between_text": "pnpm config set --global " + PW + " " + S,
+    "vault_no_print": ["vault", "login", "-no-print", S],
+    "vault_method_token": "vault login -method=token " + S,
+    "redis_exe": ["redis-cli.exe", "-h", "h", "AUTH", S],
+    "redis_win_path": "C:\\redis\\redis-cli -h h AUTH " + S,
+    "security_w_glued": "security add-generic-" + PW + " -a u -s svc -w'" + S + "'",
+    "security_w_glued_argv": ["security", "add-generic-" + PW, "-a", "u", "-w" + S],
+    "continuation": "git config --global user." + PW + " \\\n    " + S,
 }
+
+# Weak passwords are what people type: a command's value is never judged by its shape.
+WEAK = ["hun" + "ter2", "Sum" + "mer2026!"]
+
+
+@pytest.mark.parametrize("weak", WEAK)
+def test_weak_values_in_a_command_are_redacted(weak: str) -> None:
+    for value in (
+        "git config user." + PW + " " + weak,
+        "aws configure set " + SAK + " " + weak,
+        ["git", "config", "user." + PW, weak],
+    ):
+        out = _log(value)
+        assert weak not in out and "[REDACTED:" in out, value
+
+
+def test_argv_reads_a_name_then_word_fail_safe() -> None:
+    # An argv is a command line: the word after a credential name goes, even a plain one.
+    assert "missing" not in _log(["echo", "api_key", "missing"])
 
 
 @pytest.mark.parametrize("name", list(LEAKS))
@@ -72,6 +106,16 @@ KEPT = [
     ["vault", "login", "-method=userpass"],
     ["redis-cli", "GET", "auth"],
     [PW, "api_key", "email"],
+    # Prose names a credential field; it is no command line.
+    "set the api_key field before calling",
+    "rotate the api_key every day",
+    "pass the auth_" + TOK.lower() + " to the function",
+    "Use config set " + PW + " to change it",
+    # Config keys that hold a key id or a path, not a credential.
+    ["git", "config", "user.signingkey", "ABCD1234EF"],
+    "git config user.signingkey ABCD1234EF",
+    ["git", "config", "http.sslKey", "/path/key.pem"],
+    "git config http.sslKey /path/key.pem",
 ]
 
 

@@ -2097,8 +2097,15 @@ class Gateway:
             finally:
                 CANCEL.reset(token)
         except Cancelled:
-            log.log("gateway_check_timeout", stage="outbound", upstream=upstream.name)
-            raise HttpError(503, "request check timed out", "check_timeout", audited=True) from None
+            # As LiteLLM's hooks: a check that times out fails closed in enforce mode only;
+            # monitor mode forwards the request unchanged (the check never wrote it back).
+            log.log(
+                "gateway_check_timeout", stage="outbound", upstream=upstream.name, enforced=enforce
+            )
+            if enforce:
+                raise HttpError(
+                    503, "request check timed out", "check_timeout", audited=True
+                ) from None
         except _Stop as stop:
             # Joins of many short parts cost far more to check than their size (see _windows):
             # refused unchecked, in monitor mode too, as LiteLLM's hooks refuse them.

@@ -584,17 +584,24 @@ class AuditLogger:
                 )
                 for k, v in items
             )
-        # dict views carry .mapping; collections.abc views (a Mapping subclass, ChainMap) only
-        # the private _mapping.
-        mapping = getattr(value, "mapping", None) or getattr(value, "_mapping", None)
-        if isinstance(value, ValuesView) and isinstance(mapping, Mapping):
-            # d.values() is read under its keys, so {"password": x}.values() is still redacted,
-            # and as the list it is: {0: "mysql", 1: "--password", 2: x}.values() is argv.
-            raw = dict(mapping)
-            if self._redact:
-                raw = dict(zip(raw, self._argv_list(list(raw.values())), strict=True))
-            return list(self._clean(raw, keep).values())
         if isinstance(value, KeysView | ValuesView | ItemsView):
+            # dict views carry .mapping; collections.abc views (a Mapping subclass, ChainMap)
+            # only the private _mapping.
+            try:
+                mapping = getattr(value, "mapping", None) or getattr(value, "_mapping", None)
+                raw = (
+                    dict(mapping)
+                    if isinstance(value, ValuesView) and isinstance(mapping, Mapping)
+                    else None
+                )
+            except Exception:  # noqa: BLE001 - an odd view: log it as its list
+                raw = None
+            if raw is not None:
+                # d.values() is read under its keys, so {"password": x}.values() is still
+                # redacted; a list stored by index ({0: "mysql", 1: "--password", 2: x}) is argv.
+                if self._redact and all(type(k) is int for k in raw):
+                    raw = dict(zip(raw, self._argv_list(list(raw.values())), strict=True))
+                return list(self._clean(raw, keep).values())
             value = list(value)  # d.items() as its pairs, not the text "dict_items([...])"
         if isinstance(value, tuple) and hasattr(value, "_asdict"):
             # A NamedTuple is logged as its fields, like a dataclass, so DbCreds.password is

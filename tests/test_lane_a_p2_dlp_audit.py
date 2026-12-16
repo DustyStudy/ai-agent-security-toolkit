@@ -224,3 +224,18 @@ def test_int_keyed_values_read_as_argv(tmp_path: Path) -> None:
     out = _logged(tmp_path, {0: "mysql", 1: "--" + PK, 2: AV}.values())
     assert AV not in out
     assert "mysql" in out
+
+
+class _OddMap:
+    @property
+    def _mapping(self) -> object:
+        raise RuntimeError("no")
+
+
+def test_odd_mapping_attr_does_not_break_logging(tmp_path: Path) -> None:
+    assert "_OddMap" in _logged(tmp_path, {"x": _OddMap()})
+
+
+def test_str_keyed_values_not_read_as_argv(tmp_path: Path) -> None:
+    out = _logged(tmp_path, {"action": "mysql", "example": "--" + PK, "label": "ordinary"}.values())
+    assert "ordinary" in out

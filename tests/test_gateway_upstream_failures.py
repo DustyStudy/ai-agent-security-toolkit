@@ -20,7 +20,14 @@ from agentsec.gateway.app import http_stream_transport, http_transport
 from agentsec.gateway.config import Upstream
 from agentsec.middleware.audit import MemorySink
 from tests.test_gateway import FakeUpstream, call, chat, write_config
-from tests.test_gateway_holdback import HOLDBACK, FakeStream, content, sse, words
+from tests.test_gateway_holdback import (  # noqa: F401 - blind_window is a fixture
+    HOLDBACK,
+    FakeStream,
+    blind_window,
+    content,
+    sse,
+    words,
+)
 
 KEY = "test-upstream-key-" + "q7" * 6  # not secret-shaped: only its absence is checked
 INTERNAL = "http://10.9.8.7:9999/internal/billing"  # what an upstream error body may name
@@ -407,15 +414,16 @@ def test_a_cut_stream_after_release_is_audited_with_what_was_delivered(
     assert len(outputs) == 1 and outputs[0]["text"]["length"] == len(delivered)
 
 
+@pytest.mark.usefixtures("blind_window")
 def test_a_violation_in_text_delivered_before_a_cut_is_flagged(tmp_path):
-    """The final check never ran on a cut stream, so a protected string longer than the
-    window, already sent, left no trace of the leak."""
-    protected = "P" * 120
+    """The final check never ran on a cut stream, so a match the window could not see,
+    already sent, left no trace of the leak."""
+    protected = "P" * 200
     extra = HOLDBACK + f"  protected: [{protected}]\n"
     pieces = (
         ["intro " * 10]
-        + [protected[i : i + 4] for i in range(0, 120, 4)]
-        + words(20)
+        + [protected[i : i + 4] for i in range(0, 200, 4)]
+        + words(40)
         + ["never sent"]
     )
     stream = FakeStream(pieces=pieces, fail_at=len(pieces) - 1)

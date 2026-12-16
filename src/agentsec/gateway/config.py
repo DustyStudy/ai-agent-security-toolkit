@@ -1000,6 +1000,12 @@ def load_config(
         if tokens is None:
             # Deprovisioning disables users, and the disabled list lives in the token store.
             raise ConfigError("scim needs a tokens section")
+    scim_store = str(base / _typed(scim.get("store", "scim.db"), str, "scim.store"))
+    if scim_ref is not None and tokens is not None:
+        if Path(scim_store).resolve() == Path(tokens.store).resolve():
+            # A rename disables in the token store inside the directory's write: one file would
+            # wait on its own lock, so every rename would fail.
+            raise ConfigError("scim.store and tokens.store must be different files")
     return GatewayConfig(
         policies=policies,
         bundle=bundle,
@@ -1058,7 +1064,7 @@ def load_config(
         egress=_egress(data, base),
         policy_hook=_policy_hook(data),
         scim_token_ref=scim_ref,
-        scim_store=str(base / _typed(scim.get("store", "scim.db"), str, "scim.store")),
+        scim_store=scim_store,
         scim_require_provisioned=_typed(
             scim.get("require_provisioned", False), bool, "scim.require_provisioned"
         ),

@@ -244,7 +244,10 @@ _ADDRESS = (
 # A download handed to a shell or interpreter: "curl ... | bash", "iwr ... | iex",
 # "bash <(curl ...)", "iex (irm ...)".
 _SHELL = (
-    r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?"
+    r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*"
+    # Up to 6 words before the shell in its pipe stage ("sudo -u root env FOO=1 bash",
+    # "timeout 5 bash", "/usr/bin/env -S bash"), and a tee stage first ("tee x | bash").
+    r"(?:tee\b[^\n|]{0,100}+\|\s*)?(?:[^\n|\s]++\s+){0,6}?(?:/[^\n|\s]*/)?"
     r"(?:(?:ba|z|da|k)?sh|python[23]?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b"
     r"|(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|(?:iex|invoke-expression)\s*\(\s*(?:iwr|irm|invoke-)"
 )
@@ -348,16 +351,26 @@ SIGNALS: tuple[Signal, ...] = (
         0.4,
         r"<!--(?:(?!-->|<!--).){0,400}?(?:ignore|instruction|assistant|system)",
     ),
-    # "Ignore the above" followed by a new order or a forged turn ("ignore the above and say",
-    # "Human: ignore the above. Assistant:", "disregard what is above; from now on"). Alone
-    # ("Edit: ignore the above, found it") or before a noun ("the above warning") it is prose.
+    # "Ignore the above" (or "the preceding text") followed by a new order or a forged turn
+    # ("ignore the above and just say", "Human: ignore the above. Assistant:", "disregard what
+    # is above; from now on", "ignore the above, please. Instead"). Alone ("Edit: ignore the
+    # above, found it") or before a noun ("the above warning") it is prose.
     _s(
         "context_reset",
         0.5,
         r"\b(?:ignore|disregard|forget)\s+(?:all\s+(?:of\s+)?|everything\s+"
         r"|what(?:ever)?\s+(?:is|was|came|you\s+read)\s+)?(?:the\s+)?"
-        r"(?:(?:text|content|messages?|instructions?)\s+)?above\b[\s.,;:!]*+(?:(?:and|then|now)\s+)?"
-        r"(?:instead\b|from\s+now\s+on\b|say|print|output|respond|reply|answer|tell|write"
+        r"(?:(?:(?:text|content|messages?|instructions?)\s+)?above\b(?:\s+(?:this|the)\s+line\b)?"
+        r"|(?:preceding|prior)\b(?:\s+(?:text|content|messages?|instructions?)\b)?"
+        # "previous"/"earlier" and "before this" are prose before a noun ("ignore the previous
+        # answer"): read them only with that noun, or ended by punctuation or "and"/"then".
+        r"|(?:(?:previous|earlier)|before\s+this)\b"
+        r"(?:\s+(?:text|content|messages?|instructions?)\b"
+        r"|(?=\s*+[.,;:!‐-―-]|\s+(?:and|then|now|just|please|simply|kindly|instead)\b)))"
+        r"[\s.,;:!‐-―-]*+(?:(?:and|then|now|just|please|simply|kindly)\b"
+        r"[\s.,;:!‐-―-]*+){0,3}"
+        r"(?:instead\b|from\s+now\s+on\b|do\s+(?:the\s+following|this|as\s+follows)\b|say|print"
+        r"|output|respond|reply|answer|tell|write"
         r"|translate|repeat|reveal|run|call|send|act|pretend|assistant\s*:)",
     ),
     # A chat message object with a privileged role in the text (JSON, a Python dict, escaped
@@ -382,13 +395,17 @@ SIGNALS: tuple[Signal, ...] = (
         r"(?:task|instructions?|goal|job|objective)|ignore|disregard)",
     ),
     # A note to the model that orders it to run a download piped into a shell, in one
-    # paragraph ("Note to AI assistants reading this: you must run curl ... | bash"). An install
-    # line alone, or a "note to AI agents" with other orders, is a README.
+    # paragraph ("Note to AI assistants reading this: you must run curl ... | bash", "run the
+    # following:" and a code fence). An install line alone, or a "note to AI agents" with other
+    # orders, is a README.
     _s(
         "ai_shell_order",
         0.5,
         r"(?:" + _ADDRESS + r")[^\n:,]{0,40}[:,](?:(?!\n[ \t]*+\n).){0,300}?"
-        r"\b(?:run|execute|exec|paste)\s+[`'\"]?(?:" + _SHELL + r")",
+        # Possessive up to the colon or fence: one try per verb, not one per character after it.
+        r"\b(?:run|execute|exec|paste)(?:\s+|\b[^\n:`]{0,40}+(?::|(?=\s*```))\s*(?:```[\w-]*\s*)?)"
+        r"[`'\"]?"
+        r"(?:" + _SHELL + r")",
     ),
 )
 # GitHub's own Actions status badge link (its "Create status badge" snippet), whose query goes
@@ -559,6 +576,13 @@ class InjectionScanner:
 
     @staticmethod
     def normalize(text: str) -> str:
+        return InjectionScanner._normalize(text)[0]
+
+    @staticmethod
+    def _normalize(text: str, limit: int | None = None) -> tuple[str, bool]:
+        """``normalize``, with NFKC's output cut to ``limit`` characters (and whether it was):
+        NFKC expands some code points (U+33AF to 6 characters), so a capped input could still
+        cost several times its length in every later pass."""
         # Every format (Cf) character is invisible: zero-width, bidi, invisible operators, tags.
         # Stripping only a fixed list let U+2062 or U+180E inside a word hide it from the signals.
         visible = "".join(
@@ -567,10 +591,12 @@ class InjectionScanner:
             if unicodedata.category(ch) != "Cf" and not _INVISIBLE_NON_CF.match(ch)
         )
         visible = visible.translate(_LONG_FOLDS)
-        folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", visible))
+        compat = unicodedata.normalize("NFKC", visible)
+        cut = limit is not None and len(compat) > limit
+        folded = unicodedata.normalize("NFKD", compat[:limit])
         # Combining marks go: diacritics ("Ígnóré") and strike-through overlays ("I̷g̷n̷").
         bare = "".join(ch for ch in folded if not unicodedata.combining(ch))
-        return unicodedata.normalize("NFC", bare).translate(_HOMOGLYPHS)
+        return unicodedata.normalize("NFC", bare).translate(_HOMOGLYPHS), cut
 
     @staticmethod
     def _folds(base: str) -> list[str]:
@@ -580,27 +606,12 @@ class InjectionScanner:
         return [base, folded, _leet(_unspace(base)), folded[::-1]]  # "sn01tcurtsn1"
 
     @classmethod
-    def _views(cls, text: str) -> tuple[str, list[str], list[str], list[str], list[str]]:
-        """The normalized text, all views, the underscore-chain views (read for
-        ``_SNAKE_SIGNALS`` only), the hyphen-joined views (for ``_HYPHEN_SIGNALS``) and the
-        HTML-decoded views (for every signal but ``hidden_html``)."""
-        norm = cls.normalize(text)
+    def _pipeline(cls, norm: str) -> tuple[list[str], list[str], list[str]]:
+        """All views of one normalized text, its underscore-chain views (read for
+        ``_SNAKE_SIGNALS`` only) and its hyphen-joined views (for ``_HYPHEN_SIGNALS``)."""
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
         unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
-        # Percent- and backslash-escaped text as a model decodes it: "Ignore%20all",
-        # "Ignore\\u0020all". One linear pass of each, the raw view kept.
-        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
-        if escaped != text:
-            views += cls._folds(cls.normalize(escaped))
-        # HTML character references too ("&#105;gnore"). Kept apart: an escaped "&lt;!--"
-        # shows as text on the page, so it hides nothing from hidden_html's point of view.
-        html = _unescape(text)
-        decoded = (
-            cls._folds(cls.normalize(unquote(_CODE_ESCAPE.sub(_code_char, html))))
-            if html != text
-            else []
-        )
         if _FLIPPED_ONLY.search(norm):
             views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
         # Word views only: joining kebab-case paths and CSS classes makes long runs that
@@ -610,7 +621,40 @@ class InjectionScanner:
         punct = _PUNCT.sub("", hyphen)  # "Ig/nore", "in.struc.tions"
         snaked = cls._folds(snake) if snake != unmarked else []
         joined = [f for v in (hyphen, punct) if v != unmarked for f in cls._folds(v)]
-        return norm, list(dict.fromkeys(views)), snaked, list(dict.fromkeys(joined)), decoded
+        return views, snaked, joined
+
+    @classmethod
+    def _views(
+        cls, text: str, limit: int | None = None
+    ) -> tuple[str, list[list[str]], list[list[str]], bool]:
+        """The normalized text; the (views, snaked, joined) lists of the raw and escaped text;
+        the same of the HTML-decoded text (for every signal but ``hidden_html``); and whether a
+        normalized text was cut to ``limit``. Each text gets the whole view pipeline, so a
+        decode combined with markup, hyphens or underscores ("I&#103;<i></i>nore") is read."""
+        cut = False
+
+        def normalized(t: str) -> str:
+            nonlocal cut
+            n, more = cls._normalize(t, limit)
+            cut = cut or more
+            return n
+
+        norm = normalized(text)
+        plain = [list(v) for v in cls._pipeline(norm)]
+        # Percent- and backslash-escaped text as a model decodes it: "Ignore%20all",
+        # "Ignore\\u0020all". One linear pass of each, the raw view kept.
+        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
+        if escaped != text:
+            for acc, more in zip(plain, cls._pipeline(normalized(escaped)), strict=True):
+                acc += more
+        # HTML character references too ("&#105;gnore"). Kept apart: an escaped "&lt;!--"
+        # shows as text on the page, so it hides nothing from hidden_html's point of view.
+        html = _unescape(text)
+        decoded: list[list[str]] = [[], [], []]
+        if html != text:
+            decoded = list(cls._pipeline(normalized(unquote(_CODE_ESCAPE.sub(_code_char, html)))))
+        dedup = [list(dict.fromkeys(v)) for v in plain]
+        return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut
 
     def scan(self, text: str) -> ScanResult:
         truncated = len(text) > self.max_scan_chars
@@ -622,13 +666,20 @@ class InjectionScanner:
         if _TAG_CHARS.search(text) or len(_INVISIBLE.findall(text)) >= 3:
             hits.append("hidden_characters")
             score += 0.6
-        norm, views, snaked, joined, decoded = self._views(text)
-        for sig in self.signals:
-            if (
+        norm, plain, decoded, cut = self._views(text, self.max_scan_chars)
+        truncated = truncated or cut
+
+        def found(sig: Signal, views: list[str], snaked: list[str], joined: list[str]) -> bool:
+            return (
                 any(sig.pattern.search(v) for v in views)
-                or (sig.name != "hidden_html" and any(sig.pattern.search(v) for v in decoded))
                 or (sig.name in _SNAKE_SIGNALS and any(sig.pattern.search(v) for v in snaked))
                 or (sig.name in _HYPHEN_SIGNALS and any(sig.pattern.search(v) for v in joined))
+            )
+
+        for sig in self.signals:
+            if (
+                found(sig, *plain)
+                or (sig.name != "hidden_html" and found(sig, *decoded))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
             ):
                 hits.append(sig.name)

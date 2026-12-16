@@ -253,3 +253,19 @@ def test_streaming_window_checks_stay_cheap() -> None:
     with cpu_budget(0.6, "250 checks of a 768-char window"):
         for _ in range(250):
             find_sensitive(window, raw=True)
+
+
+def test_a_cancelled_check_stops_before_the_next_rule() -> None:
+    import threading
+
+    from agentsec.middleware.cancel import CANCEL, Cancelled
+
+    stop = threading.Event()
+    stop.set()
+    token = CANCEL.set(stop)
+    try:
+        with pytest.raises(Cancelled):
+            find_sensitive("nothing to see here", raw=True)
+    finally:
+        CANCEL.reset(token)
+    assert find_sensitive("nothing to see here", raw=True) == []

@@ -12,6 +12,8 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from agentsec.middleware.cancel import checkpoint
+
 # Same rationale as agentsec.middleware.injection.DEFAULT_MAX_SCAN_CHARS: this runs over
 # attacker-influenceable text of unbounded size (audit log fields, tool output, tool-call
 # exception text) across a dozen regex rules, so it needs a cost ceiling.
@@ -2760,7 +2762,7 @@ try:  # private modules: a Python without them scans unfiltered
     _REPEATS = (_c.MAX_REPEAT, _c.MIN_REPEAT, _c.POSSESSIVE_REPEAT)
 except Exception:  # pragma: no cover
     _PREFILTER_ON = False
-_PREFILTER_MIN = 96  # below ~90 chars its fixed cost (~0.6 ms) exceeds the scan it saves; tests set 0
+_PREFILTER_MIN = 96  # below ~90 chars its ~0.6 ms setup costs more than it saves
 _MAX_SET = 64
 _Lits = frozenset[str] | None
 
@@ -3078,6 +3080,7 @@ def find_sensitive(
         seen: dict[str, bool] = {}
         at: dict[str, list[int] | None] = {}
         for rule in rules:
+            checkpoint()  # an abandoned check stops here instead of scanning to the end
             if rule.category == "pii" and not include_pii:
                 continue
             search: Callable[[str, int], re.Match[str] | None] = rule.pattern.search

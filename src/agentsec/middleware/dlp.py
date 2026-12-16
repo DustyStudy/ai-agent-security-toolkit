@@ -106,8 +106,9 @@ MAX_ARG_DEPTH = 64  # nesting in one tool call; deeper fails closed
 MAX_MATCH_RECORDS = 50  # per unit; the rest are counted, not described
 MAX_PATTERN_CHARS = 512  # custom detector pattern
 REDOS_PROBE_CHARS = 64 * 1024
-REDOS_BUDGET_MS = 50.0  # per adversarial probe
-REDOS_TIMEOUT_S = 10.0  # the whole check, then the child is killed
+REDOS_BUDGET_MS = 50.0  # CPU time per adversarial probe (Windows ticks are ~15.6 ms)
+REDOS_WALL_S = 2.0  # wall time per probe before the child is stopped (a catastrophic pattern)
+REDOS_TIMEOUT_S = 30.0  # the whole check (wall, so loose for a loaded host), then the kill
 _KIND_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _RESERVED_KINDS = frozenset({"scan_limit", "unscanned"})
 
@@ -1196,19 +1197,21 @@ def _probe_chars(source: str) -> list[str]:
     return list(dict.fromkeys([*found, *"a0 "]))[:48]
 
 
-# faulthandler's watchdog is a C thread that needs no GIL, so it ends a probe stuck inside re.
+# faulthandler's watchdog is a C thread that needs no GIL, so it ends a probe stuck inside re;
+# it runs on wall time, so its limit is loose. The budget is the probe's own CPU time: a loaded
+# host stretches wall time, not this thread's CPU time, so a valid pattern is not refused.
 _REDOS_CHILD = """
 import faulthandler, json, re, sys, time
 job = json.load(sys.stdin)
 pattern, n, chars = re.compile(job["pattern"]), job["n"], job["chars"]
 bases = [c * n for c in chars] + [("".join(chars) * (n // len(chars) + 1))[:n]]
 for probe in (p for b in bases for p in (b, b[:-1] + "\\x00")):
-    faulthandler.dump_traceback_later(job["budget_ms"] / 1000, exit=True)
-    start = time.perf_counter()
+    faulthandler.dump_traceback_later(job["wall_s"], exit=True)
+    start = time.thread_time()
     for _ in pattern.finditer(probe):
         pass
     faulthandler.cancel_dump_traceback_later()
-    if (time.perf_counter() - start) * 1000 > job["budget_ms"]:
+    if (time.thread_time() - start) * 1000 > job["budget_ms"]:
         sys.exit(3)
 """
 
@@ -1221,6 +1224,7 @@ def _redos_check(source: str, where: str) -> None:
             "chars": _probe_chars(source),
             "n": REDOS_PROBE_CHARS,
             "budget_ms": REDOS_BUDGET_MS,
+            "wall_s": REDOS_WALL_S,
         }
     )
     try:

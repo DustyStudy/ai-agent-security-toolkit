@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess  # noqa: S404 - busy children for the loaded-host test
+import sys
 
 import pytest
 
-from agentsec.middleware.dlp import DlpPolicy, ssn_labelled
+from agentsec.middleware.dlp import DlpConfigError, DlpPolicy, ssn_labelled
 from tests.timing import cpu_budget
 
 TOKEN = "gh" + "p_" + "aB3x" * 9
@@ -92,3 +95,27 @@ def test_argv_join_counts_against_the_unit_cap() -> None:
     assert result.matches[0].kind == "scan_limit"
     small = ["mysql", "--password", "hunter2-correct-horse"]
     assert DlpPolicy().scan_args({"b": small}, "t").action == "block"  # the line still scans
+
+
+def _detector(pattern: str, example: str) -> dict[str, object]:
+    return {"kind": "acme_id", "category": "nhi", "pattern": pattern, "examples": [example]}
+
+
+def test_redos_guard_refuses_a_catastrophic_pattern() -> None:
+    with pytest.raises(DlpConfigError, match="adversarial"):
+        DlpPolicy.from_dict({"detectors": [_detector(r"(a+)+$", "aaa")]})
+
+
+def test_redos_guard_loads_a_valid_detector_on_a_loaded_host() -> None:
+    # Busy processes stretch wall time; the guard measures the probe's own CPU time.
+    burn = [sys.executable, "-c", "while True: pass"]
+    busy = [subprocess.Popen(burn) for _ in range(2 * (os.cpu_count() or 2))]  # noqa: S603
+    try:
+        p = DlpPolicy.from_dict(
+            {"detectors": [_detector(r"acme_[a-z0-9]{32}", "acme_" + "a" * 32)]}
+        )
+    finally:
+        for proc in busy:
+            proc.kill()
+            proc.wait()
+    assert p.detectors

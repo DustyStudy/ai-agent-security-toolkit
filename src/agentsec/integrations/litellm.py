@@ -501,6 +501,7 @@ class AgentsecGuardrail(CustomGuardrail):
         except BaseException:
             self._slots.release()
             raise
+
         # A check cancelled (timeout, client gone) before a thread picks it up never runs job():
         # its slot is released here, or every slot leaks away and every check is ChecksBusy.
         def unrun(f: Future[T]) -> None:

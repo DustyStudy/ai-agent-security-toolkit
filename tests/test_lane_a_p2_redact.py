@@ -113,3 +113,48 @@ def test_p2_1_ordinary_url_escapes_cost_no_second_scan() -> None:
 def test_p2_1_keyword_escapes_stay_linear(unit: str) -> None:
     with cpu_budget(_LINEAR_SLOW):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- P2-R1: an f-string as a call keyword's value ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "psycopg2.connect(host='h', user='u', password=f'" + _V + "')",
+        "psycopg2.connect(host='h', user='u', password=f\"" + _V + '")',
+        "(password=f'" + _V + "')",
+        "connect(password=F'" + _V + "')",
+        "connect(password=fr'" + _V + "')",
+        "connect(password=Rf'" + _V + "')",
+        "connect(password=rb'" + _V + "')",
+        "password=f'" + _V + "'",
+    ],
+)
+def test_p2_r1_fstring_keyword_redacted(text: str) -> None:
+    assert _V not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "connect(password=f'{pw}')",
+        'connect(password=f"{pw}")',
+        "password=f'{pw}'",
+        "f(password=f'{a}{b}')",
+        "x = f'{password}'",
+        'token = f"Bearer {access_token}"',
+        "connect(password=f'pre{pw}')",
+    ],
+)
+def test_p2_r1_interpolation_only_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["password=f'", "(password=f", "password=fr'{", "password=f'a", "password=f'" + "a" * 5000],
+)
+def test_p2_r1_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)

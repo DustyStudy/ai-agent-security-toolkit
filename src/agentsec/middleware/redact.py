@@ -1031,10 +1031,13 @@ def _not_a_reference(m: re.Match[str]) -> bool:
     return not _REFERENCE.fullmatch(m.group(1))
 
 
-# A literal's prefix before its quote: Python (password=b'x', rb"x"; not f, whose {x} is code),
-# Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim (@"x"), C/C++ (L"x", u8"x")
-# and Swift raw strings (#"x"#).
-_LITERAL_PREFIX = r"(?>(?i:b?r#{1,255}+|rb|br|u8|[rbul@]|#{1,255}+))?"
+# A literal's prefix before its quote: Python (password=b'x', rb"x"; f'x' only with no {, whose
+# {x} is code), Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim (@"x"),
+# C/C++ (L"x", u8"x") and Swift raw strings (#"x"#).
+_LITERAL_PREFIX = (
+    r"(?>(?i:fr|rf|f)(?=\"[^\"{\n]{0,4096}+\"|'[^'{\n]{0,4096}+')"
+    r"|(?i:b?r#{1,255}+|rb|br|u8|[rbul@]|#{1,255}+))?"
+)
 # An escape in a quoted value; a backslash line continuation keeps the value going.
 _ESCAPE = r"\\(?:\r?\n|.)"
 

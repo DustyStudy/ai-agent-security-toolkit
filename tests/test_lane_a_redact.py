@@ -461,3 +461,48 @@ def test_x2_r3_oracle_prose_stays(text: str) -> None:
 def test_x2_r3_oracle_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- X2 R4: net use / net user variants -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'net use Z: "\\\\srv\\share" /user:bob ' + _PW,
+        "net.exe use Z: \\\\srv\\share /user:bob " + _PW,
+        "net use Z: \\\\srv\\share /savecred /user:bob " + _PW,
+        "net use Z: \\\\srv\\share /persistent:yes /user:bob " + _PW,
+        "net use Z: \\\\srv\\share /u:bob " + _PW,
+        "net use Z: https://srv/dav /user:bob " + _PW,
+        'net user "bob smith" ' + _PW + " /add",
+        "net user /add bob " + _PW,
+        "net.exe user bob " + _PW,
+    ],
+)
+def test_x2_r4_net_variants_redacted(text: str) -> None:
+    assert _PW not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'net use Z: "\\\\srv\\share" /user:bob *',
+        "net use Z: \\\\srv\\share /savecred /user:bob *",
+        "net use Z: https://srv/dav /delete",
+        "net.exe use Z: \\\\srv\\share /d",
+        'net user "bob smith" *',
+        "net user /add bob *",
+        "net.exe user bob /delete",
+    ],
+)
+def test_x2_r4_net_prompt_and_delete_stay(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit", ["net use \\\\a /b ", 'net use "\\\\a" ', "net use https://a ", 'net user "a" ', "net user /add a "]
+)
+def test_x2_r4_net_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)

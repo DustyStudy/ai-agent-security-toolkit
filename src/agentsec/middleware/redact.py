@@ -614,9 +614,12 @@ _CLI_FLAG = (
     r"(?=(?:\"[^\"\n]{1,128}\"|[^\s/@\"']{1,128}+)(?:@[^\s\"';]"
     r"|[ \t]++(?i:as[ \t]++sys(?:dba|oper|dg|km|backup|asm))(?!\w)))"
     # net use [Z:|*] \\srv\share [/user:u] X; net user u X [/add]. "*" prompts for it.
-    r"|(?i:net[ \t]++use)(?:[ \t]++(?:[A-Za-z]:|\*))?[ \t]++\\\\[^\s]{1,256}+"
-    r"(?:[ \t]++/(?i:user):[^\s]{1,256}+)?[ \t]++(?=[^\s/*])"
-    r"|(?i:net[ \t]++user)[ \t]++[^\s/]{1,256}+[ \t]++"
+    # The target may be quoted or a WebDAV URL; options (/savecred, /u:bob) may come first.
+    r"|(?i:net(?:\.exe)?[ \t]++use)(?:[ \t]++(?:[A-Za-z]:|\*))?[ \t]++"
+    r"(?:\"\\\\[^\"\n]{1,256}\"|\\\\[^\s]{1,256}+|(?i:https?://)[^\s]{1,256}+)"
+    r"(?:[ \t]++/(?!(?i:d(?:elete)?)(?![^\s]))[A-Za-z][^\s]{0,256}+){0,4}[ \t]++(?=[^\s/*])"
+    r"|(?i:net(?:\.exe)?[ \t]++user)(?:[ \t]++/(?i:add|domain))?[ \t]++"
+    r"(?:\"[^\"\n]{1,256}\"|[^\s/\"]{1,256}+)[ \t]++"
     r"(?=[^\s/*][^\s]{0,255}+(?:[ \t]++/|[ \t]*+(?:\r?\n|\Z|[;&|\"'])))"
     r"|rabbitmqctl\b[^\n]{0,200}?[ \t](?:change_password|add_user)[ \t]++[^\s]{1,256}+[ \t]++"
     r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?![A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"

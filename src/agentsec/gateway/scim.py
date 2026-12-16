@@ -93,13 +93,17 @@ class ScimDirectory:
         self._db = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
         self._db.executescript(_SCHEMA)
         self._lock = threading.RLock()  # patch holds it across read, change and write
+        # Sign-in checks read on their own connection: a write holds self._lock while its
+        # rename hook waits on the token store, and must not stall every sign-in meanwhile.
+        self._read = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
+        self._read_lock = threading.Lock()
         self._clock = clock
 
     # ------------------------------------------------------------------ the gateway's view
     def status(self, user: str) -> bool | None:
         """True: provisioned and active. False: deactivated. None: not in the directory."""
-        with self._lock:
-            row = self._db.execute(
+        with self._read_lock:
+            row = self._read.execute(
                 "SELECT active FROM scim_users WHERE user_key = ?", (_key(user),)
             ).fetchone()
         return None if row is None else bool(row[0])
@@ -292,6 +296,7 @@ class ScimDirectory:
 
     def close(self) -> None:
         self._db.close()
+        self._read.close()
 
 
 def _parse_filter(text: str) -> str:

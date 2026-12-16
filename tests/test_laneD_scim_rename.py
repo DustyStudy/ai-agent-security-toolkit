@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from agentsec.gateway.scim import PATCH_SCHEMA, USER_SCHEMA, ScimDirectory
@@ -47,6 +50,30 @@ def test_a_failing_rename_hook_leaves_the_old_name_so_the_retry_renames_again(tm
     assert (before, name) == ("alice@corp.example", "alice.smith@corp.example")
     assert seen == [("alice@corp.example", "alice.smith@corp.example")]
     assert d.get(rid, BASE)["userName"] == "alice.smith@corp.example"
+
+
+def test_a_waiting_rename_hook_does_not_stall_sign_in_checks(tmp_path):
+    d, rid = directory(tmp_path)
+    started, release, waited = threading.Event(), threading.Event(), []
+
+    def slow(old, new):
+        started.set()
+        release.wait(10)
+
+    t = threading.Thread(
+        target=d.patch,
+        args=(rid, rename("alice.smith@corp.example"), BASE),
+        kwargs={"on_rename": slow},
+    )
+    t.start()
+    assert started.wait(10)
+    s = time.monotonic()
+    assert d.status("alice@corp.example") is True  # the committed state, read without waiting
+    waited.append(time.monotonic() - s)
+    release.set()
+    t.join(10)
+    assert waited[0] < 2.0
+    assert d.status("alice.smith@corp.example") is True
 
 
 def test_the_hook_does_not_run_without_a_rename(tmp_path):

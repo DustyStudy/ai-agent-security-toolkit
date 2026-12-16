@@ -11,10 +11,8 @@ import pytest
 from agentsec.middleware.redact import find_sensitive, redact_text
 from tests.timing import cpu_budget
 
-# A 190k-char scan runs every rule: see _LINEAR in tests/test_lane_a_redact.py.
-_LINEAR = 8
-# A decoded-window pass on top of the plain one.
-_LINEAR_SLOW = 12
+# CPU budgets for a 190k-char adversarial scan, ~2x the measured time.
+_LINEAR = 2
 # The escape-decoded pass: ~3s measured at most.
 _ESC_BUDGET = 4
 
@@ -106,4 +104,62 @@ def test_p3_1_plain_text_costs_no_second_scan() -> None:
 )
 def test_p3_1_escapes_stay_linear(unit: str) -> None:
     with cpu_budget(_ESC_BUDGET):
+        redact_text(_adversarial(unit), raw=True)
+
+
+# --- P3-2/3: positional passwords after variable arguments, LDAP, FTP and Redis --------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "pymysql.connect(HOST, USER, '" + _S + "', 'db')",
+        'MySQLdb.connect(cfg.host, cfg.user, "' + _S + '")',
+        "oracledb.connect(user, '" + _S + "', dsn)",
+        "cx_Oracle.connect(settings.DB_USER, '" + _S + "', dsn)",
+        "conn.simple_bind_s('cn=admin,dc=x', '" + _S + "')",
+        "l.bind_s(dn, '" + _S + "', ldap.AUTH_SIMPLE)",
+        "Connection(server, 'cn=admin,dc=x', '" + _S + "', auto_bind=True)",
+        "Connection(server, bind_dn, '" + _S + "')",
+        "ldap3.Connection(s, u, '" + _S + "')",
+        "Connection(server, user=dn, " + _PWK + "='" + _S + "')",
+        "ftp = ftplib.FTP('h', 'user', '" + _S + "')",
+        "ftplib.FTP_TLS(host, user, '" + _S + "')",
+        "ftp.login(user, '" + _S + "')",
+        "r = redis.Redis('h', 6379, 0, '" + _S + "')",
+        "redis.StrictRedis(host, port, 0, '" + _S + "')",
+    ],
+)
+def test_p3_2_positional_password_redacted(text: str) -> None:
+    assert _S not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "pymysql.connect(HOST, USER, PASSWORD, 'db')",
+        "oracledb.connect(user, pw, dsn)",
+        "conn.bind_s(dn, pw)",
+        "Connection(host, port, 'label')",
+        "db.Connection(a, 'cn=x', 'label')",
+        "redis.Redis(host, port, 0, pw)",
+        "ftplib.FTP(host)",
+    ],
+)
+def test_p3_2_non_literal_password_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "pymysql.connect(a, ",
+        "x.simple_bind_s(a, ",
+        "Connection(s, 'cn=",
+        "redis.Redis(a, 1, 2, ",
+        "ftplib.FTP(" + "a" * 120 + ", ",
+    ],
+)
+def test_p3_2_positional_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)

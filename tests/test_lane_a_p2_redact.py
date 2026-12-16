@@ -466,18 +466,15 @@ def test_p2_r2_stays_linear(unit: str) -> None:
         redact_text(_adversarial(unit), raw=True)
 
 
-@pytest.mark.parametrize("head", ["", "rman\n", "connect\n"])
-def test_p2_r2_rejected_clauses_cost_their_cap_not_their_line(head: str) -> None:
-    # Every clause on a long line without RMAN context was read to the line's end: quadratic.
-    text = head + _adversarial("auxiliary=a/")
+def test_p2_r2_rejected_clause_reads_only_its_cap() -> None:
+    # A rejected clause (no RMAN context) used to read its value to the end of the line, and
+    # the scan retries one character on: quadratic on a long line of clauses. The rule's match
+    # is now capped, so each rejection costs a bounded read.
+    from agentsec.middleware import redact
 
-    def cost(t: str) -> float:
-        best = float("inf")
-        for _ in range(3):  # best of 3: one slow run under a parallel suite is not quadratic
-            start = time.thread_time()
-            redact_text(t, raw=True)
-            best = min(best, time.thread_time() - start)
-        return max(best, 0.05)
-
-    small, large = cost(text[:95_000]), cost(text)
-    assert large < 2.8 * small, (small, large)
+    line = _adversarial("auxiliary=a/")
+    rules = [r for r in redact._RULES if r.pattern.pattern.startswith(redact._RMAN_CLAUSE)]
+    assert rules
+    for rule in rules:
+        m = rule.pattern.search(line)
+        assert m is not None and m.end() - m.start() < 512, m and m.span()

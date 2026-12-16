@@ -13,6 +13,7 @@ import html
 import json
 import math
 import re
+import threading
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -368,9 +369,14 @@ _PCT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2}|%[uU][0-9A-Fa-f]{4})+")
 _PCT_U = re.compile(r"%[uU]([0-9A-Fa-f]{4})")  # IIS "%u005A"
 _PCT_OVERLONG = re.compile(r"%[Cc]([01])%([89AaBb][0-9A-Fa-f])")  # "%C1%9A" = "Z" to a lax decoder
 # "+" read as a space in a query or form value: after "=" or "?", or (runs of) "+" joining 3+
-# words, "-" and other value characters included ("ZEBRA-+++CANARY"). Neither branch can scan
-# past the next "=", "?", space or "&", so a search stays linear.
-_FORM_RUN = re.compile(r"[=?][^\s&=?+]*\+|[^\s&=?+]\++[^\s&=?+]+\++[^\s&=?+]")
+# words, "-" and other value characters included ("ZEBRA-+++CANARY"), or one "+" with two
+# value characters on one side ("are+HelperBot", "Bot,+the": a client encodes the raw spaces
+# and keeps the "+"). Code's "a+b" and "i+1" have one on each side. No branch can scan past
+# the next "=", "?", space or "&", so a search stays linear.
+_FORM_RUN = re.compile(
+    r"[=?][^\s&=?+]*\+|[^\s&=?+]\++[^\s&=?+]+\++[^\s&=?+]"
+    r"|[^\s&=?+]{2}\+[^\s&=?+]|[^\s&=?+]\+[^\s&=?+]{2}"
+)
 
 
 def _pct_char(m: re.Match[str]) -> str:
@@ -389,12 +395,16 @@ def _pct_decode(text: str) -> str:
 
 def _pct_hit(line: str, m: re.Match[str]) -> bool:
     """Whether the %XX run ``m`` decodes to something a reader sees: not only invalid UTF-8
-    (SQL's "LIKE '%ab%'"), and whitespace only inside a word ("ZEB%20RA", not "a %20 b")."""
+    (SQL's "LIKE '%ab%'"), and whitespace only between two visible characters ("ZEB%20RA",
+    "Bot,%20the", "Project:%09Falcon"; not "a %20 b", nor a lone path segment "/docs/%20/")."""
     decoded = _pct_decode(m[0]).replace("�", "")
     if not decoded.isspace():
         return decoded != ""
     s, e = m.span()
-    return 0 < s and e < len(line) and line[s - 1].isalnum() and line[e].isalnum()
+    if s == 0 or e == len(line):
+        return False
+    a, b = line[s - 1], line[e]
+    return not (a.isspace() or b.isspace() or a == b == "/")
 
 
 def _pct_windows(line: str) -> Iterator[str]:
@@ -414,25 +424,25 @@ def _pct_windows(line: str) -> Iterator[str]:
         yield line[lo:hi]
 
 
-def _pct_decoded(text: str) -> str:
-    """``text`` %XX-decoded until it stops changing, at most _PERCENT_ROUNDS times.
-    shortcut: only the last round is read, not the ones before it, which differ only where a
-    value itself holds "%XX" (a server that decodes fewer times sees "%41" there, not "A");
-    the rounds between were most of the cost. Read them too if such a value shows up."""
+def _pct_rounds(text: str) -> list[str]:
+    """``text`` %XX-decoded once, twice, ... (each round that differs, at most
+    _PERCENT_ROUNDS). Every round is read: a server that decodes once sees round 1, and a
+    later round can break the value there ("...alpha%25CC%2581" adds U+0301 to the "a")."""
+    rounds: list[str] = []
     for _ in range(_PERCENT_ROUNDS):
         if "%" not in text or (decoded := _pct_decode(text)) == text:
             break
-        text = decoded
-    return text
+        rounds.append(text := decoded)
+    return rounds
 
 
 def _percent_view(*sources: str) -> str:
     """Every line of ``sources`` that holds %XX or "+" (each distinct line once), cut to the
     windows around what may decode (_pct_windows), read as a URL or form handler reads it:
-    %XX-decoded (_pct_decoded) and, where a form "+" run is, "+" read as a space then
-    decoded; each also HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Each distinct reading
-    once, one per line. Not cached: a cache saved no measurable time, and would keep recent
-    argument text in memory."""
+    each %XX round (_pct_rounds) and, where a form "+" run is, "+" read as a space then
+    decoded; the last round of each also HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Each
+    distinct reading once, one per line. Not cached: a cache saved no measurable time, and
+    would keep recent argument text in memory."""
     lines = dict.fromkeys(
         line for src in sources if "%" in src or "+" in src for line in src.split("\n")
     )
@@ -441,14 +451,14 @@ def _percent_view(*sources: str) -> str:
         if "%" not in line and "+" not in line:
             continue
         for seg in _pct_windows(line):
-            reads = [_pct_decoded(seg)]
+            chains = [_pct_rounds(seg)]
             if "+" in seg and _FORM_RUN.search(seg):
-                reads.append(_pct_decoded(seg.replace("+", " ")))
-            for r in reads:
-                if r != seg:
-                    out[r] = None
-                    if "&" in r:
-                        out[_unescape(r)] = None
+                form = seg.replace("+", " ")
+                chains.append(_pct_rounds(form) or [form])
+            for rounds in chains:
+                out.update(dict.fromkeys(rounds))
+                if rounds and "&" in rounds[-1]:
+                    out[_unescape(rounds[-1])] = None
     return "\n".join(out)
 
 
@@ -508,6 +518,21 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
     Text holding "%" is read URL-decoded too (see _percent_views): a tool's server decodes
     "%5AEBRA" in a query string to "ZEBRA"."""
     found = check(text)
+    for variant in _variants(text):
+        found += [v for v in check(variant) if v not in found]
+    return found
+
+
+# Per OutputGuard.process call and thread: text -> its variants, so the guard's validators
+# decode it once, not once each. Cleared when the call ends: no argument text outlives it.
+_VARIANT_MEMO = threading.local()
+
+
+def _variants(text: str) -> list[str]:
+    """The readings of ``text`` that _also_decoded checks besides ``text`` itself."""
+    memo: dict[str, list[str]] | None = getattr(_VARIANT_MEMO, "memo", None)
+    if memo is not None and (hit := memo.get(text)) is not None:  # keyed on the exact text
+        return hit
     decoded: list[str] = []
     levels = [text, *_string_levels(text)]
     budget = max(_MIDDLE_READ_BUDGET, len(levels[1]) // 2 if len(levels) > 1 else 0)
@@ -520,10 +545,10 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
     # %XX renders no markdown.
     if view := _percent_view(*dict.fromkeys((text, levels[-1]))):
         decoded.append(view)
-    for variant in dict.fromkeys(decoded):
-        if variant != text:
-            found += [v for v in check(variant) if v not in found]
-    return found
+    out = [v for v in dict.fromkeys(decoded) if v != text]
+    if memo is not None:
+        memo[text] = out
+    return out
 
 
 class SecretLeakValidator:
@@ -2004,6 +2029,15 @@ class OutputGuard:
         return cls(validators)
 
     def process(self, text: str) -> GuardResult:
+        if getattr(_VARIANT_MEMO, "memo", None) is not None:  # a guard inside a guard's call
+            return self._process(text)
+        _VARIANT_MEMO.memo = {}
+        try:
+            return self._process(text)
+        finally:
+            _VARIANT_MEMO.memo = None
+
+    def _process(self, text: str) -> GuardResult:
         violations: list[Violation] = []
         current = text
         blocked = False

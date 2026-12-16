@@ -147,6 +147,7 @@ def _unique_lines(fmt) -> str:
         _unique_lines(lambda i: f"%25252{i % 10}{i}\n"),  # triple encoded, no line repeats
         _unique_lines(lambda i: f"q={i}+a+%2526%2341;\n"),  # form, entity, double encoded
     ],
+    ids=["double", "plus", "triple-lines", "form-entity-lines"],  # 200k ids overflow env on Windows
 )
 def test_worst_case_percent_text_stays_cheap(text):
     # Plain 200k text with line breaks costs ~3-8s serial here (the secret scan dominates);

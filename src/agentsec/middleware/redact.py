@@ -104,6 +104,14 @@ _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
 # (%20, %2F, %3A do not count), also double-encoded (%2570).
 _PCT_SUSPECT = re.compile(r"%(?:25)?(?:[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff]|3[0-9Dd]|2[BbDdEe])")
 _PCT_REACH = 1024
+# A credential keyword or header name (separators maybe escaped) next to any escape: the
+# ordinary URL encoding of "Authorization: Bearer ..." or {"password": ...} needs the decoded
+# pass too. Only searched within _PCT_NEAR of an escape, so text without one pays nothing.
+_PCT_KEY = re.compile(
+    r"(?i)pass|pwd|secret|token|bearer|authori[sz]ation|BEGIN"
+    r"|(?:api|access)(?:[_-]|%5F|%2D)?key"
+)
+_PCT_NEAR = 64
 _WS = re.compile(r"\s")
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
 
@@ -136,11 +144,21 @@ def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[in
     escapes, each with its characters' starts and ends in the caller's text (``origin`` maps
     ``text`` back to it, as from :func:`_folded`). Empty when there is no suspicious escape, so
     ordinary percent-encoded text costs no second scan."""
+    raw = [(m.start(), m.end()) for m in _PCT_SUSPECT.finditer(text)]
+    near: list[list[int]] = []
+    for m in _PCT.finditer(text):
+        a, b = max(0, m.start() - _PCT_NEAR), m.end() + _PCT_NEAR
+        if near and a <= near[-1][1]:
+            near[-1][1] = b
+        else:
+            near.append([a, b])
+    raw += [k.span() for a, b in near for k in _PCT_KEY.finditer(text, a, b)]
+    raw.sort()
     spans: list[list[int]] = []
-    for m in _PCT_SUSPECT.finditer(text):
-        a, b = max(0, m.start() - _PCT_REACH), m.end() + _PCT_REACH
+    for s, e in raw:
+        a, b = max(0, s - _PCT_REACH), e + _PCT_REACH
         if spans and a <= spans[-1][1]:
-            spans[-1][1] = b
+            spans[-1][1] = max(spans[-1][1], b)
         else:
             spans.append([a, b])
     if spans:

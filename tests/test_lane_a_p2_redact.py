@@ -1,0 +1,115 @@
+"""Regressions for the lane-A pass-2 redaction review: URL-encoded credentials, f-string call
+keywords, ConvertTo-SecureString flag order, positional DB passwords and multi-credential rman."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from agentsec.middleware.redact import find_sensitive, redact_text
+from tests.timing import cpu_budget
+
+# A 190k-char scan runs every rule: see _LINEAR in tests/test_lane_a_redact.py.
+_LINEAR = 8
+# The percent-decoded pass on top of the plain one.
+_LINEAR_SLOW = 12
+
+# Built at runtime so no secret-shaped literal sits in the repo.
+_V = "Zq" + "9vT" + "mx4" + "Lp"
+_OPQ = "Zq8" + "x" + "Kp2LmN7vRt4WsY9bHc3Jd6Fg"
+_VAL = "Hun" + "ter2Sec" + "retPw9"
+_AK = "wJalrXUtnFEMI" + "/K7MDENG/bPxRfiCY" + "EXAMPLEKEY12"
+_PWK = "pass" + "word"
+_AKK = "aws_" + "secret_access" + "_key"
+_APK = "api" + "_key"
+_AUTH = "Author" + "ization"
+_BEA = "Bea" + "rer"
+_PEM_BODY = "MIIEowIBAAKCAQEA" + "q" * 48 + "\n" + ("Ab3dEf/h" * 8 + "\n") * 6
+_PEM = "-----BEGIN RSA PRIV" + "ATE KEY-----\n" + _PEM_BODY + "-----END RSA PRIV" + "ATE KEY-----"
+
+
+def _red(text: str) -> str:
+    return redact_text(text, raw=True)[0]
+
+
+def _enc(s: str, chars: str) -> str:
+    return "".join(f"%{ord(c):02X}" if c in chars else c for c in s)
+
+
+def _adversarial(unit: str) -> str:
+    return (unit * (190_000 // len(unit) + 1))[:190_000]
+
+
+# --- P2-1: ordinary URL encoding next to a credential keyword --------------------------------
+
+
+def _lower_hex(s: str) -> str:
+    return s.replace("%7B", "%7b").replace("%7D", "%7d").replace("%3A", "%3a")
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        (_AUTH + ":%20" + _BEA + "%20" + _OPQ, _OPQ),
+        (_AUTH + "%3A%20" + _BEA + "%20" + _OPQ, _OPQ),
+        ("https://x/p?h=" + _AUTH + "%3A%20" + _BEA + "%20" + _OPQ + "&a=1", _OPQ),
+        ("X-Api-Key%3A%20" + _OPQ, _OPQ),
+        ("body=%7B%22" + _PWK + "%22%3A%22" + _VAL + "%22%7D", _VAL),
+        ("body=" + _lower_hex("%7B%22" + _PWK + "%22%3A%22" + _VAL + "%22%7D"), _VAL),
+        ("%7B%22" + _PWK + "%22%3A%20%22" + _VAL + "%22%7D", _VAL),
+        ("%7B%22" + _APK + "%22%3A%22" + _OPQ + "%22%7D", _OPQ),
+        (_AKK + "=" + _AK.replace("/", "%2F"), _AK.split("/")[1]),
+        (_AKK + "%3D" + _AK.replace("/", "%2F"), _AK.split("/")[1]),
+        ("%7B%22" + _AKK + "%22%3A%22" + _AK.replace("/", "%2F") + "%22%7D", _AK.split("/")[1]),
+        ("cfg=db%3A%0A%20%20" + _PWK + "%3A%20" + _VAL, _VAL),
+        ("k=" + _enc(_PEM, " \n/"), "Ab3dEf"),
+    ],
+)
+def test_p2_1_url_encoded_credential_redacted(text: str, value: str) -> None:
+    assert value not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "see https://example.com/a%20b/c%2Fd?q=hello%20world",
+        "the token%20bucket algorithm limits rate",
+        "path=%2Fhome%2Fuser%2Fsecrets%20dir",
+    ],
+)
+def test_p2_1_ordinary_encoded_text_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+def _cpu(text: str) -> float:
+    best = float("inf")
+    for _ in range(3):
+        start = time.thread_time()
+        find_sensitive(text, max_scan_chars=len(text))
+        best = min(best, time.thread_time() - start)
+    return best
+
+
+def test_p2_1_ordinary_url_escapes_cost_no_second_scan() -> None:
+    code = "def f(a, b):\n    return a.get('k') or b  # see docs\n" * 600
+    third = len(code) // 3
+    escaped = code[:third] + " /a%20b " + code[third : 2 * third] + " c%2Fd%3A " + code[2 * third :]
+    plain_cost, escaped_cost = _cpu(code), _cpu(escaped)
+    assert escaped_cost < 1.5 * plain_cost + 0.02, (plain_cost, escaped_cost)
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        _PWK + "%3D",
+        "token%20",
+        _BEA + "%20x ",
+        "%7B%22" + _APK + "%22%3A%22",
+        "-----BEGIN%20",
+        "%20" * 30 + "secret",
+    ],
+)
+def test_p2_1_keyword_escapes_stay_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR_SLOW):
+        redact_text(_adversarial(unit), raw=True)

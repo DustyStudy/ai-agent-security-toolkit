@@ -791,8 +791,75 @@ def _all_pairs(pairs: list[tuple[str, Any]]) -> Any:
     return [dict(pairs), *({k: v} for i, (k, v) in enumerate(pairs) if last[k] != i)]
 
 
-def _json_all_pairs(text: str) -> Any:
-    return json.loads(text, object_pairs_hook=_all_pairs)
+_NOT_JSON = object()
+_JSON_DECODER = json.JSONDecoder(strict=False, object_pairs_hook=_all_pairs)
+_SPACE = re.compile(r"\s*")
+
+
+def _json_value(text: str) -> Any:
+    """``text`` as JSON, read as leniently as an API that gets it may: a leading BOM, raw
+    control characters in strings, NDJSON or trailing data (the values before it, as a list),
+    and a JSON string whose text is JSON (returned as that text: the caller decodes it as one
+    more level). ``_NOT_JSON``: not JSON. Lets RecursionError through."""
+    body = text.lstrip().lstrip("﻿").lstrip()
+    if body[:1] not in ("{", "[", '"'):
+        return _NOT_JSON
+    values: list[Any] = []
+    end = 0
+    try:
+        # shortcut: values past MAX_UNIT_STRINGS are read as text only (the raw text and its
+        # escape view are still scanned); scan_args fails closed past that many strings anyway.
+        while end < len(body) and len(values) < MAX_UNIT_STRINGS:
+            value, end = _JSON_DECODER.raw_decode(body, end)
+            values.append(value)
+            end = _SPACE.match(body, end).end()  # type: ignore[union-attr]  # \s* always matches
+    except ValueError:
+        if not values:
+            return _NOT_JSON  # trailing data that is not JSON: the values before it are read
+    if len(values) > 1:
+        return values
+    (value,) = values
+    if isinstance(value, str) and value.lstrip().lstrip("﻿").lstrip()[:1] not in ("{", "["):
+        return _NOT_JSON  # a quoted string of plain text: read as the text it is
+    return value
+
+
+# A JSON string escape: a surrogate pair, one \uXXXX, or a one-character escape.
+_JSON_ESCAPE = re.compile(
+    r"\\(?:u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|u([0-9a-fA-F]{4})|([\"\\/bfnrt]))"
+)
+_ONE_CHAR_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _unescape_one(m: re.Match[str]) -> str:
+    high, low, one, char = m.groups()
+    if high:
+        return chr(0x10000 + ((int(high, 16) - 0xD800) << 10) + int(low, 16) - 0xDC00)
+    if one:
+        code = int(one, 16)
+        # A lone surrogate is left as is: it cannot be encoded (fingerprints, logs).
+        return m.group() if 0xD800 <= code <= 0xDFFF else chr(code)
+    return _ONE_CHAR_ESCAPES[char]
+
+
+def _unescaped(text: str) -> str | None:
+    """``text`` with its JSON string escapes decoded, in one linear pass, whether or not it
+    parses as JSON ("\\u0067hp_" in NDJSON or a cut body is "ghp_" to the API that decodes
+    it). Invalid escapes stay as they are. None: nothing to decode."""
+    if "\\" not in text:
+        return None
+    view = _JSON_ESCAPE.sub(_unescape_one, text)
+    return None if view == text else view
 
 
 _PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})
@@ -807,13 +874,16 @@ def _json_strings(
     and all, so {"password": {"v": x}} as a JSON string is read as the dict is."""
     for p, text in _strings(value, path, extra):
         yield p, text
-        if isinstance(text, _Argv) or text.lstrip()[:1] not in ("{", "["):
+        if isinstance(text, _Argv):
             continue
+        view = _unescaped(text)
+        if view is not None:
+            yield f"{p}.(unescaped)", view
         try:
-            decoded = _json_all_pairs(text)
+            decoded = _json_value(text)
         except RecursionError:
             raise _TooDeep from None  # valid JSON nested past the parser's limit: fail closed
-        except ValueError:
+        if decoded is _NOT_JSON:
             continue  # not JSON: read as the text it is, at any depth
         if inside >= _JSON_DEPTH:
             raise _TooDeep  # JSON still to decode past the cap is not scanned: fail closed
@@ -997,18 +1067,15 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
                 ((link, i), v, under, inside, depth + (inside > 0)) for i, v in enumerate(value)
             ]
         elif isinstance(value, str):
-            if value.lstrip()[:1] in ("{", "["):
-                try:
-                    decoded = _json_all_pairs(value)
-                except RecursionError:
-                    raise _TooDeep from None  # nested past the parser's limit: fail closed
-                except ValueError:
-                    pass
-                else:
-                    if inside >= _SSN_JSON_DEPTH:
-                        raise _TooDeep  # JSON past the cap is not read: ssn_late fails closed
-                    stack.append(((link, "(json)"), decoded, under, inside + 1, depth))
-                    continue
+            try:
+                decoded = _json_value(value)
+            except RecursionError:
+                raise _TooDeep from None  # nested past the parser's limit: fail closed
+            if decoded is not _NOT_JSON:
+                if inside >= _SSN_JSON_DEPTH:
+                    raise _TooDeep  # JSON past the cap is not read: ssn_late fails closed
+                stack.append(((link, "(json)"), decoded, under, inside + 1, depth))
+                continue
             if under:
                 yield full(link), f"ssn: {value}"
         elif under and isinstance(value, int | float) and not isinstance(value, bool):

@@ -77,6 +77,26 @@ def test_ordinary_entities_pass(tmp_path, text):
     assert up.requests[0]["messages"][0]["content"] == text
 
 
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [("token ghp&lowbar;" + GH[4:], True), ("token ghp\\u005f" + GH[4:], False)],
+    ids=["html-reference", "json-escape"],
+)
+def test_redact_mode_redacts_a_referenced_secret_but_blocks_a_json_escaped_one(
+    tmp_path, text, redacted
+):
+    # DLP reads HTML character references, so redact mode removes the value in place. A value
+    # found only with JSON string escapes decoded cannot be cut out of the raw text: blocked.
+    app, up, sink = app_for(tmp_path, "redact")
+    status, _ = call(app, body=chat(text))
+    assert GH[4:] not in json.dumps(up.requests, default=str)
+    events = {r["event"] for r in sink.records}
+    if redacted:
+        assert status == 200 and "gateway_outbound_redacted" in events
+    else:
+        assert status == 400 and up.requests == [] and "gateway_outbound_blocked" in events
+
+
 def test_plain_quoted_secret_is_still_redacted(tmp_path):
     app, up, _ = app_for(tmp_path, "redact")
     status, _ = call(app, body=chat("key &quot;" + AK + "&quot;"))

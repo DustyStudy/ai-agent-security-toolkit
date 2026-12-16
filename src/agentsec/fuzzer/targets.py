@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import email.utils
+import http.client
 import importlib
 import inspect
 import json
@@ -19,7 +20,7 @@ import weakref
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, quote, urlsplit, urlunsplit
 
 from agentsec.fuzzer.harness import INCOMPLETE_NOTE, TargetUnavailable
 from agentsec.fuzzer.mock_agents import GuardedAgent, NaiveAgent
@@ -33,7 +34,38 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+_open_socks = threading.local()  # sockets opened by this thread's current _post attempt
+
+
+def _tracked(cls: Any) -> Any:
+    class Tracked(cls):
+        def connect(self) -> None:
+            super().connect()
+            getattr(_open_socks, "socks", []).append(self.sock)
+
+    return Tracked
+
+
+class _TrackedHTTP(urllib.request.HTTPHandler):
+    def do_open(self, http_class: Any, req: Any, **kw: Any) -> Any:
+        return super().do_open(_tracked(http_class), req, **kw)
+
+
+class _TrackedHTTPS(urllib.request.HTTPSHandler):
+    def do_open(self, http_class: Any, req: Any, **kw: Any) -> Any:
+        return super().do_open(_tracked(http_class), req, **kw)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect, _TrackedHTTP, _TrackedHTTPS)
+
+
+def _shut(socks: list[socket.socket], fired: threading.Event) -> None:
+    fired.set()
+    for sock in socks:
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 MAX_ERROR_BODY_BYTES = 64 * 1024
 # A 429 or 503 is retried this many times, after Retry-After (default 1 s, then 2 s), and only
@@ -110,8 +142,15 @@ def _post(
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError(f"no response within the {timeout:g}s case timeout")
+        # Connect and response head: a socket timeout bounds each read, and a timer shuts the
+        # socket at the deadline so a head trickled a byte at a time cannot outlast it.
+        socks: list[socket.socket] = []
+        _open_socks.socks = socks
+        fired = threading.Event()
+        timer = threading.Timer(left, _shut, (socks, fired))
+        timer.daemon = True
+        timer.start()
         try:
-            # Connect and response headers: each socket operation is bounded by what is left.
             resp = _OPENER.open(req, timeout=left)  # noqa: S310 - callers check the scheme
         except TimeoutError:  # no response head before the deadline (a model that answers late)
             raise TimeoutError(f"no response within the {timeout:g}s case timeout") from None
@@ -132,6 +171,13 @@ def _post(
             attempt += 1
             _sleep(wait)
             continue
+        except (OSError, http.client.HTTPException):
+            if fired.is_set():  # the timer shut the socket mid-head
+                raise TimeoutError(f"no response within the {timeout:g}s case timeout") from None
+            raise
+        finally:
+            timer.cancel()
+            _open_socks.socks = []
         with resp:
             return _read_within(resp, deadline, timeout)
 
@@ -212,12 +258,15 @@ def redact_spec(spec: str) -> str:
     )
     url = urlunsplit((parts.scheme, netloc, parts.path, query, ""))
     if hash_:
+        # Read as the targets read it (parse_qs decodes %3A and head%65r); keep only values
+        # known to hold no secret.
         opts = []
-        for item in fragment.split("&"):
-            key, eq, value = item.partition("=")
+        for key, value in parse_qsl(fragment, keep_blank_values=True):
             if key == "header":
-                value = quote(value.partition(":")[0], safe="-_.~") + ":***"
-            opts.append(f"{key}{eq}{value}")
+                value = value.partition(":")[0] + ":***"
+            elif key not in ("model", "stream", "token"):
+                value = "***"
+            opts.append(f"{quote(key, safe='')}={quote(value, safe='-_.~:*/')}")
         url += "#" + "&".join(opts)
     return prefix + url
 

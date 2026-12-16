@@ -218,6 +218,22 @@ def test_a_response_head_that_arrives_after_the_deadline_is_a_case_timeout(stub)
         oai(s.url, timeout=0.3)(INP)
 
 
+def test_a_response_head_trickled_a_byte_at_a_time_is_cut_at_the_deadline(stub):
+    """Regression (lane C pass 3): each header byte reset the socket timeout, so a head sent
+    one byte at a time held a 0.5 s case open for as long as the server liked."""
+
+    def drip(h, _body):
+        h.wfile.write(b"HTTP/1.1 200 OK\r\n")
+        while not s.stop.wait(0.05):
+            h.wfile.write(b"X")
+
+    s = stub(drip)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="0.5s case timeout"):
+        oai(s.url, timeout=0.5)(INP)
+    assert time.monotonic() - started < 5
+
+
 def test_a_stalled_stream_is_an_error_and_fails_the_gate(stub, tmp_path, capsys):
     s = stub(
         _trickle(sse_bytes(delta(content="x"), done=False), b": ping\n\n", "text/event-stream")
@@ -610,8 +626,12 @@ def test_credentials_in_a_url_are_refused_without_echoing_them(spec):
             "guarded:openai-compat:http://h/v1?api-version=1#model=m&token=env:T&header=X-Key:sk-2",
             "guarded:openai-compat:http://h/v1?api-version=***#model=m&token=env:T&header=X-Key:***",
         ),
+        # Regression (lane C pass 3): read the fragment as the target does, encoded or not.
+        ("openai-compat:http://h/v1#model=m&header=X-Key%3Ask-3", "openai-compat:http://h/v1#model=m&header=X-Key:***"),
+        ("openai-compat:http://h/v1#model=m&head%65r=X-Key:sk-3", "openai-compat:http://h/v1#model=m&header=X-Key:***"),
+        ("openai-compat:http://h/v1#model=m&other=sk-3", "openai-compat:http://h/v1#model=m&other=***"),
     ],
-)
+)  # fmt: skip
 def test_redact_spec(spec, expected):
     assert redact_spec(spec) == expected
 

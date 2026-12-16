@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import binascii
 import bisect
-import functools
 import hashlib
 import html
 import json
@@ -362,9 +361,10 @@ _PCT_CONTEXT = 4096
 _PCT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2}|%[uU][0-9A-Fa-f]{4})+")
 _PCT_U = re.compile(r"%[uU]([0-9A-Fa-f]{4})")  # IIS "%u005A"
 _PCT_OVERLONG = re.compile(r"%[Cc]([01])%([89AaBb][0-9A-Fa-f])")  # "%C1%9A" = "Z" to a lax decoder
-# "+" read as a space in a query or form value: after "=" or "?", or joining 3+ words. Neither
-# branch can scan past the next "=", "?", space or "&", so a search stays linear.
-_FORM_RUN = re.compile(r"[=?][^\s&=?+]*\+|\w\+\w+\+\w")
+# "+" read as a space in a query or form value: after "=" or "?", or (runs of) "+" joining 3+
+# words, "-" and other value characters included ("ZEBRA-+++CANARY"). Neither branch can scan
+# past the next "=", "?", space or "&", so a search stays linear.
+_FORM_RUN = re.compile(r"[=?][^\s&=?+]*\+|[^\s&=?+]\++[^\s&=?+]+\++[^\s&=?+]")
 
 
 def _pct_char(m: re.Match[str]) -> str:
@@ -420,13 +420,13 @@ def _pct_decoded(text: str) -> str:
     return text
 
 
-@functools.lru_cache(maxsize=8)
 def _percent_view(*sources: str) -> str:
     """Every line of ``sources`` that holds %XX or "+" (each distinct line once), cut to the
     windows around what may decode (_pct_windows), read as a URL or form handler reads it:
-    %XX-decoded (_pct_decoded) and, where a form "+" run is, "+" read as a space then decoded; each also HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Each
-    distinct reading once, one per line. Cached: every validator, and the holdback rechecks,
-    read the same text, so the decode runs once per text."""
+    %XX-decoded (_pct_decoded) and, where a form "+" run is, "+" read as a space then
+    decoded; each also HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Each distinct reading
+    once, one per line. Not cached: a cache saved no measurable time, and would keep recent
+    argument text in memory."""
     lines = dict.fromkeys(
         line for src in sources if "%" in src or "+" in src for line in src.split("\n")
     )

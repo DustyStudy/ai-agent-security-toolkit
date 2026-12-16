@@ -343,13 +343,14 @@ class DlpPolicy:
     def scan_args(self, arguments: Any, tool: str | None) -> DlpResult:
         """Every string (keys included) in a tool call's arguments. Never rewrites them."""
         matches: list[DlpMatch] = []
-        total = count = 0
+        total = count = joined = 0  # joined: argv lines, counted in total but not reported
         try:
             for path, text in _json_strings(arguments, "arguments", self.detectors):
                 total += len(text)
                 if isinstance(text, _Argv):  # its parts were scanned already; the line costs too
+                    joined += len(text)
                     if total > MAX_UNIT_CHARS:
-                        return self._too_big("tool_args", "", tool, total)
+                        return self._too_big("tool_args", "", tool, total - joined)
                     matches += self._argv(text, path, tool)
                     continue
                 count += 1
@@ -358,10 +359,10 @@ class DlpPolicy:
                     or count > MAX_UNIT_STRINGS
                     or len(text) > DEFAULT_MAX_SCAN_CHARS
                 ):
-                    return self._too_big("tool_args", "", tool, total)
+                    return self._too_big("tool_args", "", tool, total - joined)
                 matches += self._matches(text, "tool_args", tool, path)
         except Exception:  # _TooDeep, or an argument that raises when read: fail closed
-            return self._too_big("tool_args", "", tool, total)
+            return self._too_big("tool_args", "", tool, total - joined)
         return DlpResult("", _strictest(matches), *_cap(matches))
 
     def keyed_texts(self, value: Any) -> list[str] | None:

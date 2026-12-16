@@ -116,6 +116,8 @@ def test_argv_join_counts_against_the_unit_cap() -> None:
     with cpu_budget(10.0):  # ~5 s measured on a loaded machine (was ~14 s, then allowed)
         result = DlpPolicy().scan_args({"b": items}, "t")
     assert result.matches[0].kind == "scan_limit"
+    size = sum(map(len, items))
+    assert size <= result.matches[0].length < 1.01 * size  # the arguments' size, not twice it
     small = ["mysql", "--password", "hunter2-correct-horse"]
     assert DlpPolicy().scan_args({"b": small}, "t").action == "block"  # the line still scans
 

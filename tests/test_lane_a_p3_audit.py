@@ -4,6 +4,7 @@ dicts, long keys, and ints too long for text in the audit log."""
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 
@@ -108,3 +109,11 @@ def test_named_value_scan_is_linear() -> None:
 def test_escaped_credentials_in_a_tool_result_are_redacted(text: str) -> None:
     rec = AuditLogger(MemorySink()).log("tool_result", tool="fetch", result=text)
     assert S not in json.dumps(rec) + format_cef(rec)
+
+
+@pytest.mark.parametrize("make", [lambda: 10**4400, lambda: (10**5000,), lambda: -(10**4400)])
+def test_huge_int_keys_do_not_lose_the_record(make: Any) -> None:
+    key = make()
+    for redact in (True, False):
+        rec = AuditLogger(MemorySink(), redact=redact).log("tool_result", result={key: "a"})
+        assert "digits>" in json.dumps(rec)

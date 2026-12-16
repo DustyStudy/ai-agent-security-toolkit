@@ -734,20 +734,22 @@ class AuditLogger:
                 # {"password": "x"} is the assignment password=x: the whole value goes,
                 # whatever it looks like (short, spaced, or starting like something else).
                 return f"[REDACTED:{kind}]"
-            if _ssn_key(str(key)[-200:]):
+            if _ssn_key(_key_text(key)[-200:]):
                 # {"ssn": "123456789"}: every value under it is read after its label, as DLP.
                 return _ssn_relabel(self._clean(value, keep))
         return self._clean(value, keep)
 
     def _clean_key(self, key: Any) -> str:
-        text = str(key)
+        text = _key_text(key)
         return redact_text(text, raw=True)[0] if self._redact else text
 
     def _clean_data_key(self, key: Any, keep: bool = False) -> str:
         # Custom detectors apply to data, not to the actor, session id or event name: an
         # employee-ID pattern must not erase who did what. A key is read like a value: JSON or
         # repr text in it keeps its labels.
-        text = self._redact_escaped(_relabel_json(str(key))) if self._redact else str(key)
+        text = (
+            self._redact_escaped(_relabel_json(_key_text(key))) if self._redact else _key_text(key)
+        )
         # A key carries content as easily as a value, so it gets the same length policy. The
         # hash stays in the key, so two long keys cannot collapse into one. A literal
         # "sha256:..." key is hashed too, so it cannot pose as another key's hash.
@@ -1418,7 +1420,7 @@ def _redact_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
 def _item_kind(key: Any, value: Any) -> str | None:
     """``_key_kind`` for a logged key of any type: its text read from both ends (a long key may
     put the name first), and each element of a tuple key."""
-    names = [str(key)] + ([str(k) for k in key] if isinstance(key, tuple) else [])
+    names = [_key_text(key)] + ([_key_text(k) for k in key] if isinstance(key, tuple) else [])
     for name in names:
         for part in dict.fromkeys((name[-200:], name[:200])):
             if (kind := _key_kind(part, value)) is not None:
@@ -1580,3 +1582,11 @@ def verify_file(
     if bad:  # the reader stopped there, so name it rather than a checkpoint "truncated"
         return VerifyResult(False, result.records_checked, None, bad[0])
     return result
+
+
+def _key_text(key: Any) -> str:
+    """``str(key)`` with ints too long for text (in a tuple key too) as ``_huge`` placeholders:
+    str() of such an int raises and would lose the whole record."""
+    if isinstance(key, tuple):
+        key = tuple(_huge(k) for k in key)
+    return str(_huge(key))

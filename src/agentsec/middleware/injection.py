@@ -645,7 +645,7 @@ class InjectionScanner:
         # "Ignore\\u0020all". One linear pass of each, the raw view kept.
         escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
         if escaped != text:
-            for acc, more in zip(plain, cls._pipeline(normalized(escaped))):
+            for acc, more in zip(plain, cls._pipeline(normalized(escaped)), strict=True):
                 acc += more
         # HTML character references too ("&#105;gnore"). Kept apart: an escaped "&lt;!--"
         # shows as text on the page, so it hides nothing from hidden_html's point of view.

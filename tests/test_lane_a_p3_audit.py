@@ -96,3 +96,15 @@ def test_named_value_scan_is_linear() -> None:
         _log(["--" + PW] * 25_000)
     with cpu_budget(7, "100k backslashes"):
         _log("\\" * 100_000)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "&quot;" + PW + "&quot;:&quot;" + S + "&quot;",  # HTML-escaped JSON in a page attribute
+        '{"\\u0070assword": "' + S + '"}',  # a JSON escape in the key's name
+    ],
+)
+def test_escaped_credentials_in_a_tool_result_are_redacted(text: str) -> None:
+    rec = AuditLogger(MemorySink()).log("tool_result", tool="fetch", result=text)
+    assert S not in json.dumps(rec) + format_cef(rec)

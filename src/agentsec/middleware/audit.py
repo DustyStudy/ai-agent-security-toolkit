@@ -702,7 +702,7 @@ class AuditLogger:
         (["--password", x] as argv); each part's own findings are left to its cleaning."""
 
         def find(text: str) -> list[tuple[int, int, str]]:
-            found = find_sensitive(text, max_scan_chars=len(text), raw=True)
+            found = find_sensitive(text, max_scan_chars=len(text), raw=True, escapes=True)
             if self.detectors:
                 found += find_sensitive(
                     text, max_scan_chars=len(text), extra=self.detectors, builtin=False
@@ -813,7 +813,7 @@ class AuditLogger:
         spans: list[tuple[int, int, str]] = []
         decoded_hit = False
         for k, level in enumerate(levels):
-            findings = find_sensitive(level, raw=True) + find_sensitive(
+            findings = find_sensitive(level, raw=True, escapes=True) + find_sensitive(
                 level,
                 max_scan_chars=len(level),
                 include_email=True,

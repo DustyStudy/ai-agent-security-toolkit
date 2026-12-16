@@ -8,7 +8,9 @@ import json
 import pytest
 
 from agentsec.gateway.outbound import escaped
+from agentsec.integrations.litellm_policy import Blocked
 from agentsec.middleware.dlp import DEFAULT_DLP
+from tests import test_r36_litellm as r36
 from tests.timing import cpu_budget
 
 from .test_gateway import call, chat
@@ -17,6 +19,7 @@ from .test_gateway_outbound import app_for
 AK = "AKIA" + "Q" * 16  # fake, AWS-key shaped
 GH = "ghp_" + "a1B2c3D4e5" * 3 + "xYz9Q8"  # fake, GitHub-token shaped
 PW = "Tr0ub4dor" + "-horse-77"
+WHO, _chat, make = r36.WHO, r36._chat, r36.make  # make: a fixture
 
 ESCAPED = {
     # A JSON string field of the chat request whose quotes are &quot;: the password rule
@@ -73,3 +76,32 @@ def test_dense_references_stay_linear():
     with cpu_budget(8, "200k HTML references"):
         hits = escaped(text, "request", DEFAULT_DLP, set())
     assert hits == []
+
+
+# ------------------------------------------------- LiteLLM: request DLP, same decoded pass
+def _dlp(mode):
+    return f"categories:\n  credentials: {{upstream: {mode}}}\n  nhi: {{upstream: {mode}}}\n"
+
+
+@pytest.mark.parametrize("mode", ["redact", "block"])
+@pytest.mark.parametrize("name", ESCAPED)
+def test_litellm_html_escaped_secret_is_blocked(make, name, mode):
+    data = _chat([{"role": "user", "content": ESCAPED[name]}])
+    with pytest.raises(Blocked) as info:
+        make(_dlp(mode)).check_request(data, "acompletion", WHO)
+    assert info.value.code == "dlp_input"
+
+
+def test_litellm_html_escaped_secret_split_across_parts_is_blocked(make):
+    parts = [{"type": "text", "text": t} for t in ("key AKIA&#8", "1;" + "Q" * 15)]
+    with pytest.raises(Blocked):
+        make(_dlp("redact")).check_request(
+            _chat([{"role": "user", "content": parts}]), "acompletion", WHO
+        )
+
+
+def test_litellm_ordinary_entities_pass(make):
+    text = "Tom &amp; Jerry &lt;3, R&amp;D: a &lt; b &gt; c &quot;ok&quot; &#169; &copy;"
+    data = _chat([{"role": "user", "content": text}])
+    make(_dlp("block")).check_request(data, "acompletion", WHO)
+    assert data["messages"][0]["content"] == text

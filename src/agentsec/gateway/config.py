@@ -1002,7 +1002,10 @@ def load_config(
             raise ConfigError("scim needs a tokens section")
     scim_store = str(base / _typed(scim.get("store", "scim.db"), str, "scim.store"))
     if scim_ref is not None and tokens is not None:
-        if Path(scim_store).resolve() == Path(tokens.store).resolve():
+        one, two = Path(scim_store), Path(tokens.store)
+        # samefile also catches a hardlink; resolve() covers a file not created yet.
+        same = one.exists() and two.exists() and one.samefile(two)
+        if same or one.resolve() == two.resolve():
             # A rename disables in the token store inside the directory's write: one file would
             # wait on its own lock, so every rename would fail.
             raise ConfigError("scim.store and tokens.store must be different files")

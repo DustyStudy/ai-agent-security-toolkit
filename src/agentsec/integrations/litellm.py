@@ -16,7 +16,7 @@ import json
 import os
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import MappingProxyType
 from typing import Any, TypeVar
 
@@ -497,10 +497,18 @@ class AgentsecGuardrail(CustomGuardrail):
                 self._slots.release()
 
         try:
-            future = asyncio.get_running_loop().run_in_executor(self._pool, job)
+            queued = self._pool.submit(job)
         except BaseException:
             self._slots.release()
             raise
+        # A check cancelled (timeout, client gone) before a thread picks it up never runs job():
+        # its slot is released here, or every slot leaks away and every check is ChecksBusy.
+        def unrun(f: Future[T]) -> None:
+            if f.cancelled():
+                self._slots.release()
+
+        queued.add_done_callback(unrun)
+        future = asyncio.wrap_future(queued)
         try:
             return await asyncio.wait_for(future, self._checker.timeout(size))
         except BaseException:

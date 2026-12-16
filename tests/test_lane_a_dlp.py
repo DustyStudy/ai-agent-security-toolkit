@@ -173,3 +173,20 @@ def test_object_whose_str_raises_fails_closed() -> None:
     r = DlpPolicy().scan_args({"content": _Unprintable()}, "write_file")
     assert r.action == "block"
     assert [m.kind for m in r.matches] == ["scan_limit"]
+
+
+@pytest.mark.parametrize("key", ["password", "api_key", "secret", "token", "authorization"])
+@pytest.mark.parametrize("word", ["oauth2", "apikey", "api_key", "oauth"])  # 3 chars: min length
+@pytest.mark.parametrize("as_json", [False, True])
+def test_auth_type_word_under_a_credential_key_blocks(key: str, word: str, as_json: bool) -> None:
+    value = {key: word}
+    args = {"body": json.dumps(value)} if as_json else value
+    assert DlpPolicy().scan_args(args, "http_post").action == "block"
+
+
+@pytest.mark.parametrize(
+    "value", [{"auth": {"type": "oauth2"}}, {"auth": {"grant_type": "jwt"}}, {"token_type": "jwt"}]
+)
+def test_auth_type_word_under_a_type_field_passes(value: dict) -> None:
+    assert DlpPolicy().scan_args(value, "x").action is None
+    assert DlpPolicy().scan_args({"body": json.dumps(value)}, "x").action is None

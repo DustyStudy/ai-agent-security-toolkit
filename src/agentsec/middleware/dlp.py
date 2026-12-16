@@ -717,7 +717,7 @@ def _keyed(
     """``value`` under dict key or header name ``key``. Under a credential key (by the audit
     logger's rule) every scalar, nested or not, is scanned with its name: {"password": x} is
     "password: x", so the assignment and header rules, which need the name, see it."""
-    kind = _credential_key(key[-200:])
+    kind = None if _auth_type(key, value) else _credential_key(key[-200:])
     words = _KEY_WORDS.findall(key[-200:])
     if (
         kind == "secret_assignment"
@@ -746,11 +746,24 @@ def _keyed(
 
 
 # A bare scheme name ({"Authorization": {"enum": ["Bearer"]}} in a tool schema) carries no
-# credential, nor does an auth type name ({"auth": {"type": "oauth2"}}).
-_AUTH_SCHEMES = frozenset(
-    {"bearer", "basic", "digest", "token", "negotiate", "ntlm"}
-    | {"oauth", "oauth1", "oauth2", "apikey", "api_key", "jwt"}
+# credential.
+_AUTH_SCHEMES = frozenset({"bearer", "basic", "digest", "token", "negotiate", "ntlm"})
+# Nor does an auth type name under a type field ({"auth": {"type": "oauth2"}}); under a value
+# key ({"password": "oauth2"}) the same word is the credential itself.
+_AUTH_TYPES = _AUTH_SCHEMES | {"oauth", "oauth1", "oauth2", "apikey", "api_key", "jwt"}
+_AUTH_TYPE_FIELDS = frozenset(
+    {"type", "auth_type", "scheme", "grant_type", "token_type", "kind", "method"}
 )
+
+
+def _auth_type(key: str, value: Any) -> bool:
+    return (
+        key.lower() in _AUTH_TYPE_FIELDS
+        and isinstance(value, str)
+        and fold(value.strip()).lower() in _AUTH_TYPES
+    )
+
+
 # After a scheme only a plain variable is a placeholder: the full _REFERENCE also takes
 # "$(...)", "{{...}}" and "%...%", whose insides can be the credential itself.
 _SCHEME_VAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]{0,39}|\{[A-Za-z_][A-Za-z0-9_.]{0,39}\})")
@@ -783,7 +796,10 @@ def _named(
             # A password key under another credential key ({"pin": {"db_password": 1234}})
             # keeps its own name: a number is scanned with it only under a password name.
             inner = "password" if _credential_key(key[-200:]) == "password_assignment" else name
-            yield from _named(inner, v, sub, extra, depth + 1)
+            if _auth_type(key, v):
+                yield sub, v  # {"auth": {"type": "oauth2"}}: a type name, scanned bare
+            else:
+                yield from _named(inner, v, sub, extra, depth + 1)
             if name != "ssn" and _ssn_key(key[-200:]):  # {"auth": {"ssn": 123456789}}
                 yield from _ssn_leaves(v, sub, extra, depth + 1)
     elif isinstance(value, list | tuple):
@@ -801,7 +817,7 @@ def _named(
                 yield from _ssn_leaves(v[1], f"{path}[{i}][1]", extra, depth + 2)
     elif isinstance(value, str):
         bare = fold(value.strip())
-        # A bare scheme or auth type name is scanned bare: "secret: oauth2" reads as a password
+        # A bare scheme name is scanned bare: "secret: bearer" reads as a password
         text = value if bare.lower() in _AUTH_SCHEMES else f"{name}: {value}"
         scheme, _, rest = bare.partition(" ")
         if (

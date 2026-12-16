@@ -90,6 +90,7 @@ Security fixes from review round 36 and four parallel review lanes (Dec 15-16: D
 - Malformed YAML in `policy validate`/`check`, `threatmodel render` and `serve --check` printed a Python traceback (exit 1, the lint-warning code). It is now a one-line `invalid YAML` error with the error class and position, never the file's text, and exit 2.
 - `token list --user` matched the name's letter case exactly, so it showed nothing for a user that `token revoke --user` (any case) would revoke.
 - `policy validate --strict` called a string argument bounded by `enum` an "unbounded string argument".
+- `agentsec fuzz --target mypkg.agent:respond` could not import a module in the current folder when run as the installed `agentsec` command (`No module named 'mypkg'`); the current folder is now searched after installed packages. `python -m agentsec` runs the CLI (it was refused: no `__main__`).
 
 ## [0.23.0] - 2026-12-15
 

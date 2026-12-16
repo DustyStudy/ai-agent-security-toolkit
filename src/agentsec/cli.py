@@ -89,6 +89,10 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
     if args.timeout is not None and not 0 < args.timeout < float("inf"):
         print("error: --timeout must be a positive number of seconds", file=sys.stderr)
         return 2
+    # A console script does not put the current folder on sys.path, so `mypkg.agent:respond` next
+    # to the user would not import. Appended, so it never shadows an installed module.
+    if str(Path.cwd()) not in sys.path:
+        sys.path.append(str(Path.cwd()))
     try:
         target = load_target(args.target, timeout=args.timeout)
         report = run(target, config)

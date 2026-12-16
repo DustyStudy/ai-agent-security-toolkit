@@ -283,6 +283,7 @@ class Holdback:
         self._gap = False  # the text so far ends on whitespace (see _unseen)
         # Checks run once per step of visible text, not per chunk: each reads a window of
         # ~3 * hold, so one per hold // 4 keeps a stream's guard work O(N) at any hold.
+        # Longer windows wait longer (see feed).
         self._step = min(hold, max(64, hold // 4))
         self._count = 0  # visible characters received
         self._next = 0  # _count at which the next check runs
@@ -311,7 +312,10 @@ class Holdback:
         # visible text, so padding and per-token chunks never rescan the window each time.
         if len(self._seen) <= self._hold or self._count < self._next:
             return ""
-        self._next = self._count + self._step
+        # A window long with markup or padding waits longer: at most 16 window characters
+        # checked per visible character received, so guard work stays O(N) whatever the text.
+        window_len = len(self._tail) + len(self._pending)
+        self._next = self._count + max(self._step, window_len // 16)
         # Counted as the checks read the text: markup a reading drops (a long empty tag between
         # two parts of a secret, say) is no context, or the window would hold only part of it.
         # The tail starts outside markup (see below), so it is read the same way here.

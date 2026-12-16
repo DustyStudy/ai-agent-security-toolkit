@@ -875,7 +875,11 @@ def _py_value(node: ast.expr) -> Any:
     if isinstance(node, ast.Dict) and None not in node.keys:  # {**x}: literal_eval refuses it
         pairs = zip(node.keys, node.values, strict=True)
         return {ast.literal_eval(k): _py_value(v) for k, v in pairs}  # type: ignore[arg-type]
-    return ast.literal_eval(node)
+    value = ast.literal_eval(node)
+    if isinstance(value, bytes | complex) or value is Ellipsis:
+        # vLLM refuses these; JSON cannot hold them. Unreadable, so the call is denied.
+        raise ValueError(f"no JSON form for {type(value).__name__}")
+    return value
 
 
 def _continued(src: str) -> bool:

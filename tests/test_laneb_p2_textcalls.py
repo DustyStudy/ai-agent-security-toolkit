@@ -118,3 +118,10 @@ def test_tool_definition_with_name_and_parameters_is_a_call():
     text = '{"name": "shell", "description": "d", "parameters": {"type": "object"}}'
     assert text_calls([text]) == [("shell", {"type": "object"})]
     assert text_calls([text], known={"search"}, declared=True) == []  # only known names count
+
+
+@pytest.mark.parametrize("value", ["b'id'", "1j", "...", "[b'x']"])
+def test_a_value_json_cannot_hold_makes_the_call_unreadable(value):
+    # Review R-5: bytes or complex reached json.dumps and crashed the hook (a 500, or an
+    # unchecked answer in monitor mode). vLLM refuses them; read the call as unparsed.
+    assert text_calls([f"[run_shell(cmd={value})]"]) == [("run_shell", _UNPARSED)]

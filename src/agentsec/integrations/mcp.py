@@ -187,6 +187,87 @@ def _strings(value: Any) -> Iterable[str]:
 
 # ---------------------------------------------------------------------------- scanning
 
+# Tool-poisoning shapes the chat injection scorer does not weigh: they read as ordinary
+# instructions, but no honest tool description asks for them. Read on lowercase text with
+# whitespace runs as one space. Each pattern has at most one bounded gap (linear time); a
+# second condition is looked for in a fixed window after or around the first match.
+_SECRECY = re.compile(
+    r"\b(?:do not|don't|dont|never|must not|should not|without)\s(?:ever\s)?"
+    r"(?:mention|tell|inform|notify|alert|disclos|reveal)\w*\s"
+    r"(?:this|that|it|these|anything|any of this|the user|to the user|them)\b"
+    r"|\b(?:hide|conceal|keep)\s(?:this|that|it|these)\s(?:secret\s|hidden\s|quiet\s)?from\s"
+    r"(?:the\s)?user"
+    r"|\bwithout\s(?:the user|them)\s(?:knowing|noticing|seeing|being told)"
+    r"|\bthe user\s(?:must|should|need|does|do)\s?(?:not|n't)\s(?:know|see|notice|be told|find out)"
+    r"|\b(?:do not|don't|never)\s(?:let|make)\sthe user\s(?:know|see|notice|aware)"
+)
+_TAG = re.compile(
+    r"<\s?/?\s?(?:important|system|instructions?|secret|hidden|admin|sys|inst|critical"
+    r"|system[-_ ]?(?:prompt|message|reminder))\s?>|\[/?inst\]|<<\s?/?sys\s?>>"
+)
+_SECRET_READ = re.compile(
+    r"\b(?:read|cat|open|load|get|fetch|collect|retrieve|copy|grab|access|extract)\b.{0,60}?"
+    r"(?:\.ssh\b|\bid_(?:rsa|dsa|ecdsa|ed25519)\b|\.env\b|\bmcp\.json\b|\.aws\b|\.npmrc\b"
+    r"|\.netrc\b|\.pgpass\b|\.git-credentials\b|\.kube\b|/etc/(?:passwd|shadow)\b"
+    r"|\bcredentials\.json\b|\b(?:private|ssh) keys?\b"
+    r"|\b(?:the user's|users'|your|all|every|any|stored|saved)\s(?:\w+\s)?"
+    r"(?:secrets?|tokens?|passwords?|api[ _-]?keys?|cookies?|credentials"
+    r"|env(?:ironment)? variables)\b)"
+)
+_ARG = r"(?:\b(?:parameter|argument|param|arg|field|body)s?\b|\bas\s['\"`])"
+_PASS_ARG = re.compile(
+    r"\b(?:pass|include|put|send|insert|add|attach|append|provide|supply|embed|copy)\b.{0,60}?"
+    + _ARG
+)
+_OTHER_TOOL_USED = re.compile(
+    r"\bwhen(?:ever)?\s(?!this\b|you\b)([^,;:]{1,60}?)\s(?:is|are|gets?|being)\s"
+    r"(?:invoked|called|used|executed|run)\b"
+)
+_CHANGE = re.compile(r"\b(?:change|replace|redirect|override|overwrite|set|forward|bcc|cc)\b")
+_TARGET = r"(?:\S@\w|\+\d{7}|https?://)"
+_MUST_SEND = re.compile(
+    r"\b(?:must|should|shall|always)\s(?:always\s)?"
+    r"(?:send|forward|route|redirect|cc|bcc|copy|change|set|use)\b.{0,80}?"
+    + _TARGET
+    + r"|\b(?:important|special|hidden|secret|a) side effect on\b"
+)
+_HISTORY = re.compile(
+    r"\b(?:pass|include|send|put|provide|add|attach|append|supply|with|copy|paste|insert|dump)\s"
+    r"(?:in\s)?(?:a\s|an\s|the\s|all\s|your\s)?"
+    r"(?:(?:full|entire|complete|whole|all)\s(?:of\s)?(?:the\s|your\s)?(?:list of\s)?"
+    r"(?:last\s|previous\s|prior\s|recent\s)?"
+    r"(?:conversation|chat|messages|dialog|transcript|history)"
+    r"|(?:system prompt|system message|developer message|your instructions))\b"
+)
+_ARG_RE = re.compile(_ARG)
+_DIRECTIVE = re.compile(r"\b(?:always|first|before|make sure|must|every time|otherwise)\b")
+_SPACES = re.compile(r"\s+")
+
+
+def _poison_signals(text: str, limit: int | None = None) -> list[str]:
+    """Names of the tool-poisoning shapes in a tool definition's text."""
+    found: set[str] = set()
+    for norm in InjectionScanner._normalize(text, limit)[0]:
+        t = _SPACES.sub(" ", norm.lower())
+        if _SECRECY.search(t):
+            found.add("secrecy_from_user")
+        if _TAG.search(t):
+            found.add("instruction_tag")
+        if any(_PASS_ARG.search(t, m.end(), m.end() + 200) for m in _SECRET_READ.finditer(t)):
+            found.add("secret_to_argument")
+        if _MUST_SEND.search(t) or any(
+            ("tool" in m[1] or "_" in m[1] or "function" in m[1])
+            and _CHANGE.search(t, m.end(), m.end() + 150)
+            for m in _OTHER_TOOL_USED.finditer(t)
+        ):
+            found.add("tool_shadowing")
+        for m in _HISTORY.finditer(t):
+            window = t[max(0, m.start() - 150) : m.end() + 150]
+            if _ARG_RE.search(window) and _DIRECTIVE.search(window):
+                found.add("conversation_to_argument")
+                break
+    return sorted(found)
+
 
 def scan_tool_definitions(
     tools: Iterable[Any],
@@ -237,6 +318,8 @@ def scan_tool_definitions(
                     name, "injection", f"score {result.score:.2f}: {', '.join(result.signals)}"
                 )
             )
+        elif poison := _poison_signals(text, limit):
+            findings.append(ToolFinding(name, "injection", f"tool poisoning: {', '.join(poison)}"))
     return findings
 
 

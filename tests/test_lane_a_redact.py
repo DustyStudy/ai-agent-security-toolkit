@@ -593,3 +593,49 @@ def test_x2_r6_without_password_stays(text: str) -> None:
 def test_x2_r6_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- Y1/Y2: percent-escaped long tokens crossing the decoded window's edge ------------------
+
+
+def _b64url(n: int) -> str:
+    raw = bytes((i * 37 + 11) % 256 for i in range(n))
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _jwt(total: int) -> str:
+    head = "ey" + "J" + "hbGciOiJIUzI1NiJ9"
+    sig = _b64url(32)
+    body = "ey" + "J" + _b64url(total)[: total - len(head) - len(sig) - 5]
+    return head + "." + body + "." + sig
+
+
+def _no_chunk(secret: str, out: str) -> None:
+    for i in range(0, len(secret) - 8, 8):
+        assert secret[i : i + 8] not in out, out
+
+
+@pytest.mark.parametrize("n", [1443, 2109])
+def test_pct_long_jwt_first_char_escaped(n: int) -> None:
+    payload = _jwt(n)[4:]
+    out = _red("token ey" + "J%68" + payload + " ok")
+    assert out.endswith(" ok") and "%68" not in out, out
+    _no_chunk(payload, out)
+
+
+def test_pct_escape_near_jwt_end() -> None:
+    jwt = _jwt(1443)
+    k = len(jwt) - 3
+    out = _red("token " + jwt[:k] + "%" + format(ord(jwt[k]), "02X") + jwt[k + 1 :] + " ok")
+    assert "%" not in out and not out.endswith(jwt[-2:] + " ok"), out
+    _no_chunk(jwt, out)
+
+
+def test_pct_long_bearer_split_by_escape() -> None:
+    out = _red("Authorization: " + "Bea" + "rer " + "a" * 1300 + "%41" + "b" * 1300)
+    assert "%41" not in out and "b" * 8 not in out and "a" * 8 not in out, out
+
+
+def test_pct_long_token_run_is_linear() -> None:
+    with cpu_budget(_LINEAR_SLOW):
+        redact_text(("A" * 500 + "%41") * (190_000 // 503), raw=True)

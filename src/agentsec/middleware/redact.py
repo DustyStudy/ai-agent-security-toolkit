@@ -105,6 +105,7 @@ _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
 _PCT_SUSPECT = re.compile(r"%(?:25)?(?:[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff]|3[0-9Dd]|2[BbDdEe])")
 _PCT_REACH = 1024
 _WS = re.compile(r"\s")
+_TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
 
 
 def _pct_round(
@@ -142,6 +143,27 @@ def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[in
             spans[-1][1] = b
         else:
             spans.append([a, b])
+    if spans:
+        # An edge inside a run of token characters moves to the run's end, however long, so a
+        # long escaped token (a 2k JWT) is never cut; then overlapping windows merge again.
+        runs = [m.span() for m in _TOKEN_RUN.finditer(text)]
+        run_starts = [s for s, _ in runs]
+
+        def _run_at(i: int, lo: int) -> tuple[int, int] | None:
+            k = bisect.bisect_right(run_starts, i) - 1
+            return runs[k] if k >= 0 and runs[k][0] + lo <= i < runs[k][1] else None
+
+        merged: list[list[int]] = []
+        for a, b in spans:
+            # One character before the run, so the whitespace widening below keeps the word
+            # in front of it (the "Bearer" of "Bearer <run>").
+            a = max(0, r[0] - 1) if (r := _run_at(a, 0)) else a
+            b = r[1] if (r := _run_at(b, 1)) else b
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        spans = merged
     views = []
     for a, b in spans:
         # Widen each cut to whitespace (at most 256 more characters), so it does not make a

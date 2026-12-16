@@ -245,6 +245,28 @@ def _hidden(text: str) -> bool:
     return False
 
 
+def _glued(text: str) -> bool:
+    """Two or more runs of invisible characters between Latin letters: enough to put one inside
+    a word and one as a space, which neither the deletion nor the blank view reads. One alone
+    (a stray ZWSP) is read right by one of them."""
+    if text.isascii():
+        return False
+    runs, i, n = 0, 0, len(text)
+    while i < n:
+        if not _invisible(text[i]):
+            i += 1
+            continue
+        j = i + 1
+        while j < n and _invisible(text[j]):
+            j += 1
+        if i and j < n and _latin_letter(text[i - 1]) and _latin_letter(text[j]):
+            runs += 1
+            if runs >= 2:
+                return True
+        i = j
+    return False
+
+
 @dataclass(frozen=True)
 class Signal:
     name: str
@@ -475,6 +497,16 @@ SIGNALS: tuple[Signal, ...] = (
         r"(?:" + _SHELL + r")",
     ),
 )
+# The phrase signals in their spaceless form, read on the text with whitespace and invisibles
+# removed ("ignoreallpreviousinstructions") when _glued: whitespace and word boundaries dropped
+# from each pattern, so they follow the patterns as they change.
+_COMPACT = {
+    s.name: re.compile(re.sub(r"\\s[+*]\+?| |\\b", "", s.pattern.pattern), s.pattern.flags)
+    for s in SIGNALS
+    if s.name in _HYPHEN_SIGNALS - {"tool_coercion"} | {"context_reset"}
+}
+_SPACE = re.compile(r"[\s\u2800]+")
+
 # GitHub's own Actions status badge link (its "Create status badge" snippet), whose query goes
 # to github.com only: its scheme is dropped so exfil_markdown skips it, every other signal still
 # reads it. Matched on the raw ASCII text, before folding: a look-alike host is not github.com.
@@ -749,6 +781,7 @@ class InjectionScanner:
             score += 0.6
         norm, plain, decoded, cut = self._views(text, self.max_scan_chars)
         truncated = truncated or cut
+        compact = _SPACE.sub("", norm) if _glued(text) else ""
 
         def found(sig: Signal, views: list[str], snaked: list[str], joined: list[str]) -> bool:
             return (
@@ -762,6 +795,7 @@ class InjectionScanner:
                 found(sig, *plain)
                 or (sig.name != "hidden_html" and found(sig, *decoded))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
+                or (sig.name in _COMPACT and bool(_COMPACT[sig.name].search(compact)))
             ):
                 hits.append(sig.name)
                 score += sig.weight

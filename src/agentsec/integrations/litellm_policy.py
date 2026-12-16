@@ -1679,9 +1679,11 @@ def _join_signals(
         for lo, hi in _windows(spaced, budget=budget):
             tick()
             found = set(scanner.scan(text[lo:hi] if lo == 0 else f" {text[lo:hi]}").signals)
-            found.discard("hidden_characters")  # a count of invisible characters (emoji joiners)
             found.discard("encoded_blob")  # runs of letters glued across parts (two hashes)
-            if not found:
+            # hidden_characters counts invisible characters across the parts: alone it is the
+            # join adding up stray ones (emoji joiners), but beside a phrase the join reads (one
+            # split across parts with invisibles in and between words) it counts as in one text.
+            if not found - {"hidden_characters"}:
                 continue
             own = own or [alone(p) for p in parts]
             new = found.difference(*own)
@@ -1696,7 +1698,7 @@ def _join_signals(
             score = max(
                 min(sum(only.get(n, weight.get(n, 1.0)) for n in o | new), 1.0) for o in counted
             )
-            if new and score >= scanner.threshold:
+            if new - {"hidden_characters"} and score >= scanner.threshold:
                 return ScanResult(score=score, signals=sorted(new), flagged=True)
     return None
 

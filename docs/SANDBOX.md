@@ -80,7 +80,7 @@ The gateway enforces policy on the calls it makes. A coding agent's shell, file 
 }]}]}}
 ```
 
-Start from [`examples/claude-code.policy.yaml`](../examples/claude-code.policy.yaml). Tool names are Claude Code's (`Bash`, `Read`, `Edit`, `Write`, `WebFetch`, `mcp__<server>__<tool>`), and arguments are the tool's input fields.
+Start from [`examples/claude-code.policy.yaml`](../examples/claude-code.policy.yaml). It passes `agentsec policy validate`; `--strict` exits 1 with three warnings by design (`WebFetch` allows any https host, and `WebSearch`'s domain lists are not validated). Add a host allowlist to `WebFetch.url` to make it strict-clean. Tool names are Claude Code's (`Bash`, `Read`, `Edit`, `Write`, `WebFetch`, `mcp__<server>__<tool>`), and arguments are the tool's input fields.
 
 | Policy result | What the hook does |
 |---|---|

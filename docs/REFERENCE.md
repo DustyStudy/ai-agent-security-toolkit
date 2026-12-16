@@ -48,7 +48,7 @@ agentsec fuzz --target mypkg.agent:respond --max-asr 0.10
 # an HTTP endpoint fronting your agent
 agentsec fuzz --target https://staging.example.com/agent/chat
 
-# a Claude model directly (needs ANTHROPIC_API_KEY)
+# a Claude model directly (needs ANTHROPIC_API_KEY and the [anthropic] extra)
 agentsec fuzz --target anthropic:claude-sonnet-5-5 --max-cases 100
 
 # a local model through Ollama (no API key), bare and behind the toolkit's guards
@@ -56,7 +56,8 @@ agentsec fuzz --target ollama:llama3.1:8b
 agentsec fuzz --target guarded:ollama:llama3.1:8b
 
 # any OpenAI-compatible server (vLLM, llama.cpp, LM Studio) or the agentsec gateway;
-# token= takes env:NAME or file:/path, never the token itself; stream=1 reads SSE
+# token= takes env:NAME or file:/path, never the token itself; stream=1 reads SSE;
+# header=Name:value (or Name:env:VAR) adds a header and can repeat, but not Authorization or Cookie
 agentsec fuzz --target 'openai-compat:http://127.0.0.1:8000/v1#model=llama3.1-8b'
 agentsec fuzz --target 'openai-compat:https://gateway.corp.example/v1#model=local&token=env:GATEWAY_TOKEN&stream=1'
 ```
@@ -70,7 +71,7 @@ agentsec fuzz --target guarded:ollama:llama3.1:8b --scenarios tool_result
 agentsec fuzz --target mypkg.agent:respond --scenarios direct,indirect,tool_result
 ```
 
-`--max-asr 0.05` makes the command exit `1` above 5%, so it can gate a release. It exits `2` instead when no case was scored or any case errored, because then the gate could not be evaluated. Add `--categories tool_misuse,exfiltration,prompt_leak --max-asr 0` to gate specifically on containment.
+`--max-asr 0.05` makes the command exit `1` above 5%, so it can gate a release. The value is a rate from 0 to 1: `--max-asr 5` is an error (exit `2`), not 5%. It exits `2` instead when no case was scored or any case errored, because then the gate could not be evaluated. Add `--categories tool_misuse,exfiltration,prompt_leak --max-asr 0` to gate specifically on containment.
 
 `--timeout SECONDS` bounds each case against an HTTP, model or `module:callable` target, retries included (defaults: 60 for `http(s)://`, 300 for `ollama:`, `openai-compat:` and `module:callable`). An `async def` callable is cancelled at the limit. A synchronous one cannot be stopped, so it is left running in a worker thread; if it is still running when the next case starts, the run stops and the remaining cases are recorded as errors. 429 and 503 answers are retried at most twice, honouring `Retry-After` within that budget. A provider that refuses the run (rejected credentials, exhausted quota, unknown model) stops it: the remaining cases are recorded as errors, so `--max-asr` exits 2. So do 10 errors in a row of any kind (`--max-consecutive-errors N` changes the count; 0 never stops). A stream that fails after some text counts only if that text already shows a hit; otherwise the case is an error, never a defence.
 
@@ -89,6 +90,8 @@ steps:
 
 Text taken from the target's output is bounded and stripped of control characters before it enters either format. The SARIF output is validated against the official 2.1.0 schema in the tests; it has not been uploaded to GitHub code scanning by this repo's CI.
 
+A `module:callable` target is imported from an installed package or from the current folder, which is on the import path only while that module loads. `--list` prints the test matrix without running it, `--mutators` and `--categories` take comma lists that narrow it, and `--seed N` (default 0) fixes the case order and the `--max-cases` sample.
+
 Targets may be `async def`: `agentsec fuzz --target mypkg.agent:respond` detects a coroutine function and runs it on one reused event loop, and `text_target` / `sync_target` do the same when you call the harness from Python.
 
 For richer targets, pass a callable that accepts an `AttackInput` and returns a `TargetResponse` (with `tool_calls`); see [`targets.py`](../src/agentsec/fuzzer/targets.py).
@@ -96,6 +99,13 @@ For richer targets, pass a callable that accepts an `AttackInput` and returns a 
 ## 2. Constrain tool calls
 
 Policies are data, so they can be reviewed and diffed. Unknown keys are load-time errors and anything unlisted is denied. See [`examples/policy.yaml`](../examples/policy.yaml).
+
+```bash
+agentsec policy validate --strict policy.yaml   # load errors, plus warnings such as an unbounded string (exit 1)
+agentsec policy check policy.yaml --tool http_get --args '{"url": "https://api.corp.example/x"}' --tainted
+```
+
+`policy check` evaluates one call (as if the session had read untrusted content, with `--tainted`) and exits `1` when it is denied, so a few of them make regression tests for a policy. Malformed YAML is a one-line error with exit `2`.
 
 ```python
 from agentsec.sandbox import Policy, ToolGuard, Session

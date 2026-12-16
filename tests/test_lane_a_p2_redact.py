@@ -250,8 +250,53 @@ def test_p2_r3_secure_string_variable_stays(text: str) -> None:
     assert _red(text) == text
 
 
+_D = chr(36)
+
+
 @pytest.mark.parametrize(
-    "unit", [_CTS + " -Force ", _CTS + " -AsPlainText -Force -String ", " -Force" * 3 + " '"]
+    "text",
+    [
+        _CTS + " -AsPlainText `\n -Force '" + _V + "'",
+        _CTS + " `\r\n  -AsPlainText -Force '" + _V + "'",
+        _CTS + " -AsPlainText -Force:" + _D + "true '" + _V + "'",
+        _CTS + " -AsPlainText:" + _D + "true -Force:" + _D + "false '" + _V + "'",
+        _CTS + " -AsP -Fo '" + _V + "'",
+        _CTS + " -AsPlain -Force -Str '" + _V + "'",
+        _CTS + " -A -F " + _V,
+        _CTS + " -Force -Force -Force -AsPlainText '" + _V + "'",
+        _CTS + " -AsPlainText -Force -String -Force '" + _V + "'",
+        _CTS + "\t-AsPlainText\t-Force\t'" + _V + "'",
+    ],
+)
+def test_p2_r3_secure_string_flag_forms_redacted(text: str) -> None:
+    out = _red(text)
+    assert _V not in out, out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _CTS + " -AsP -Fo " + _D + "p",
+        _CTS + " -AsPlainText `\n -Force " + _D + "p",
+        _CTS + " -AsPlainText -Force:" + _D + "true " + _D + "p",
+        _CTS + " -AsPlainText -Force:" + _D + "true",
+        _CTS + " -Key " + _D + "k -AsPlainText",
+        _CTS + " -SecureKey " + _D + "k",
+    ],
+)
+def test_p2_r3_secure_string_flag_forms_variable_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        _CTS + " -Force ",
+        _CTS + " -AsPlainText -Force -String ",
+        " -Force" * 3 + " '",
+        _CTS + " -Fo:" + _D + "true `\n",
+        _CTS + " -A -F -St -A -F -St -A -F -St ",
+    ],
 )
 def test_p2_r3_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):

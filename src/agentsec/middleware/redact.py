@@ -745,10 +745,16 @@ _PS_PARAM = (
     + _NEXT_FLAG
     + ")"
 )
-# -AsPlainText, -Force and -String in any order before the value; never a flag as the value.
+# -AsPlainText, -Force and -String in any order and number (up to 8) before the value, as any
+# unique prefix PowerShell accepts (-AsP, -Fo, -Str), a switch maybe given :$true or :$false,
+# separated by blanks or a backtick line continuation; never a flag as the value.
+_PS_GAP = r"(?:[ \t]*+`\r?\n[ \t]*+|[ \t]++)"
 _PS_SECURE = (
-    r"(?<![\w-])(?i:ConvertTo-SecureString)[ \t]+"
-    r"(?:-(?i:String|AsPlainText|Force)(?::|[ \t]+)){0,3}+(?!-)"
+    r"(?<![\w-])(?i:ConvertTo-SecureString)"
+    + _PS_GAP
+    + r"(?:-(?i:A(?:s(?:P(?:l(?:a(?:i(?:n(?:T(?:e(?:xt?)?)?)?)?)?)?)?)?)?"
+    r"|F(?:o(?:r(?:ce?)?)?)?|St(?:r(?:i(?:ng?)?)?)?)(?![\w-])"
+    r"(?::\$(?i:true|false)(?![\w-])" + _PS_GAP + r"|:|" + _PS_GAP + r")){0,8}+(?!-)"
 )
 
 

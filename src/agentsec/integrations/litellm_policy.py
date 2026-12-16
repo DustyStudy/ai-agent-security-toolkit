@@ -53,7 +53,7 @@ from agentsec.middleware.dlp import (
     _builtin,
     ssn_late,
 )
-from agentsec.middleware.injection import InjectionScanner, ScanResult
+from agentsec.middleware.injection import _COMPACT, InjectionScanner, ScanResult
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive, fold
 from agentsec.middleware.validators import (
@@ -1681,10 +1681,13 @@ def _join_signals(
             tick()
             found = set(scanner.scan(text[lo:hi] if lo == 0 else f" {text[lo:hi]}").signals)
             found.discard("encoded_blob")  # runs of letters glued across parts (two hashes)
-            # hidden_characters counts invisible characters across the parts: alone it is the
-            # join adding up stray ones (emoji joiners), but beside a phrase the join reads (one
+            # hidden_characters counts invisible characters across the parts: alone, or beside
+            # a weak signal (tool_coercion, ai_addressed), it is the join adding up stray ones
+            # (emoji joiners, bidi isolates); beside a phrase signal the compact view reads (one
             # split across parts with invisibles in and between words) it counts as in one text.
-            if not found - {"hidden_characters"}:
+            if not found & _COMPACT.keys():
+                found.discard("hidden_characters")
+            if not found:
                 continue
             own = own or [alone(p) for p in parts]
             new = found.difference(*own)

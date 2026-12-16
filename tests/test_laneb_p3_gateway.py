@@ -32,7 +32,9 @@ def test_check_deadline_counts_this_threads_cpu_not_wall_time():
     other = threading.Thread(target=lambda: seen.append(budget.is_set()))
     other.start()
     other.join()
-    assert seen == [False]  # another thread cannot read this thread's clock
+    # Another thread cannot read this thread's CPU clock: it counts wall time, so a check
+    # split across helper threads still times out.
+    assert seen == [True]
     end = time.thread_time() + 0.5
     while time.thread_time() < end:
         pass

@@ -312,10 +312,14 @@ class _CheckBudget(threading.Event):
         self.since_wall = time.monotonic()
 
     def _running(self) -> tuple[float, float]:
-        # thread_time() is per thread: only the thread that resumed can read its own clock.
-        if self.since is None or threading.get_ident() != self.thread:
+        if self.since is None:
             return 0.0, 0.0
-        return max(time.thread_time() - self.since, 0.0), time.monotonic() - self.since_wall
+        wall = time.monotonic() - self.since_wall
+        # thread_time() is per thread: another thread cannot read the checking thread's clock,
+        # so it counts wall time instead (never less than the CPU used).
+        if threading.get_ident() != self.thread:
+            return wall, wall
+        return max(time.thread_time() - self.since, 0.0), wall
 
     def pause(self) -> None:
         if self.since is not None:

@@ -766,7 +766,9 @@ def _auth_type(key: str, value: Any) -> bool:
 
 # After a scheme only a plain variable is a placeholder: the full _REFERENCE also takes
 # "$(...)", "{{...}}" and "%...%", whose insides can be the credential itself.
-_SCHEME_VAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]{0,39}|\{[A-Za-z_][A-Za-z0-9_.]{0,39}\})")
+# Only after Bearer or Token, and only an UPPER_SNAKE name: "$hunter2" reads as a password.
+_PLACEHOLDER_SCHEMES = frozenset({"bearer", "token"})
+_SCHEME_VAR = re.compile(r"\$(?:[A-Z][A-Z0-9_]{0,63}|\{[A-Za-z_][A-Za-z0-9_]{0,63}\})")
 # Letters and digits alternating twice in one word ("TR0UB4DOR", "Q8ZR2"): a secret, not a
 # variable name (OAUTH2_TOKEN, S3_KEY, SHA256 alternate once).
 _RANDOM_NAME = re.compile(r"[A-Za-z][0-9]+[A-Za-z]+[0-9]")
@@ -775,7 +777,7 @@ _RANDOM_NAME = re.compile(r"[A-Za-z][0-9]+[A-Za-z]+[0-9]")
 def _scheme_placeholder(scheme: str, rest: str) -> bool:
     """"Bearer $TOKEN" or "Bearer ${API_TOKEN}", unless the name reads as a secret itself."""
     return (
-        scheme.lower() in _AUTH_SCHEMES
+        scheme.lower() in _PLACEHOLDER_SCHEMES
         and bool(_SCHEME_VAR.fullmatch(rest))
         and not _RANDOM_NAME.search(rest)
     )
@@ -819,7 +821,7 @@ def _named(
         bare = fold(value.strip())
         # A bare scheme name is scanned bare: "secret: bearer" reads as a password
         text = value if bare.lower() in _AUTH_SCHEMES else f"{name}: {value}"
-        scheme, _, rest = bare.partition(" ")
+        scheme, rest = (re.split(r"\s+", bare, maxsplit=1) + [""])[:2]
         if (
             name != "ssn"
             and len(value.strip()) >= 4

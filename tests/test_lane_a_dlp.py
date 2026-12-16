@@ -190,3 +190,33 @@ def test_auth_type_word_under_a_credential_key_blocks(key: str, word: str, as_js
 def test_auth_type_word_under_a_type_field_passes(value: dict) -> None:
     assert DlpPolicy().scan_args(value, "x").action is None
     assert DlpPolicy().scan_args({"body": json.dumps(value)}, "x").action is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "apikey $hunter2",
+        "jwt $hunter22",
+        "Basic $dXNlcjpwYXNz",
+        "Basic $TOKEN",
+        "Bearer $PaSsWoRdXyZ",
+        "Bearer $correcthorsebatterystaple",
+        "Bearer  $hunter2xyz",
+        "Bearer \t$hunter2xyz",
+    ],
+)
+@pytest.mark.parametrize("key", ["Authorization", "password", "api_key"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_scheme_then_lowercase_or_other_scheme_variable_blocks(
+    value: str, key: str, as_json: bool
+) -> None:
+    args = {"body": json.dumps({key: value})} if as_json else {"headers": {key: value}}
+    assert DlpPolicy().scan_args(args, "http_post").action == "block"
+
+
+@pytest.mark.parametrize("value", ["Bearer  $TOKEN", "token ${api_token}"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_scheme_placeholder_variants_pass(value: str, as_json: bool) -> None:
+    header = {"Authorization": value}
+    args = {"body": json.dumps(header)} if as_json else {"headers": header}
+    assert DlpPolicy().scan_args(args, "http_post").action is None

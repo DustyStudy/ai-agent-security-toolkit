@@ -584,9 +584,10 @@ class AuditLogger:
                 )
                 for k, v in items
             )
-        if isinstance(value, ValuesView) and isinstance(getattr(value, "mapping", None), Mapping):
+        mapping = getattr(value, "mapping", None)
+        if isinstance(value, ValuesView) and isinstance(mapping, Mapping):
             # d.values() is read under its keys, so {"password": x}.values() is still redacted.
-            return list(self._clean(dict(value.mapping), keep).values())
+            return list(self._clean(dict(mapping), keep).values())
         if isinstance(value, KeysView | ValuesView | ItemsView):
             value = list(value)  # d.items() as its pairs, not the text "dict_items([...])"
         if isinstance(value, tuple) and hasattr(value, "_asdict"):

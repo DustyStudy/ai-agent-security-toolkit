@@ -96,6 +96,7 @@ from agentsec.integrations.litellm_policy import (
 )
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
+from agentsec.middleware import redact as redact_rules
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
 from agentsec.middleware.cancel import CANCEL, Cancelled, checkpoint
 from agentsec.middleware.cef import CefSink
@@ -847,6 +848,7 @@ class Gateway:
         mcp_connector: Any = None,
         wall_clock: Callable[[], float] = time.time,
     ) -> None:
+        redact_rules.warm()  # once, before any request's check deadline starts
         self.config = config
         self._wall_clock = wall_clock
         self._transport = transport
@@ -2143,6 +2145,7 @@ class Gateway:
             stage = "outbound"
             self._screen_outbound(req, upstream, log, gp)
         except Cancelled:
+            CANCEL.set(None)  # the check is over: its own records must not be cancelled too
             # The input screen fails closed in both modes, as on any error. Outbound follows
             # what its DLP would have done, not the group's mode: forwarded unchanged (the check
             # never wrote it back) only where it would only have audited.
@@ -2735,6 +2738,7 @@ class Gateway:
         try:
             return fn(*args)
         except Cancelled:
+            CANCEL.set(None)  # the check is over: its own records must not be cancelled too
             if not checks.timed_out:
                 checks.timed_out = True
                 log.log("gateway_check_timeout", stage="output", enforced=enforce)

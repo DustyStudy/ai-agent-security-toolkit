@@ -345,10 +345,12 @@ class DlpPolicy:
         total = count = 0
         try:
             for path, text in _json_strings(arguments, "arguments", self.detectors):
-                if isinstance(text, _Argv):  # its parts were counted and scanned already
+                total += len(text)
+                if isinstance(text, _Argv):  # its parts were scanned already; the line costs too
+                    if total > MAX_UNIT_CHARS:
+                        return self._too_big("tool_args", "", tool, total)
                     matches += self._argv(text, path, tool)
                     continue
-                total += len(text)
                 count += 1
                 if (
                     total > MAX_UNIT_CHARS

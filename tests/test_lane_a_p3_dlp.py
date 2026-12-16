@@ -83,3 +83,12 @@ def test_escape_view_is_linear(unit: str, budget: float) -> None:
     text = (unit * (190_000 // len(unit)))[:190_000]
     with cpu_budget(budget, unit):
         assert _act({"body": text}) is None
+
+
+def test_argv_join_counts_against_the_unit_cap() -> None:
+    items = ["word " * 19 for _ in range(9_999)]  # ~950k chars: with the join, past the cap
+    with cpu_budget(10.0):  # ~5 s measured on a loaded machine (was ~14 s, then allowed)
+        result = DlpPolicy().scan_args({"b": items}, "t")
+    assert result.matches[0].kind == "scan_limit"
+    small = ["mysql", "--password", "hunter2-correct-horse"]
+    assert DlpPolicy().scan_args({"b": small}, "t").action == "block"  # the line still scans

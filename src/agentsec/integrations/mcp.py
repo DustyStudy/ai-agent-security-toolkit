@@ -189,83 +189,167 @@ def _strings(value: Any) -> Iterable[str]:
 
 # Tool-poisoning shapes the chat injection scorer does not weigh: they read as ordinary
 # instructions, but no honest tool description asks for them. Read on lowercase text with
-# whitespace runs as one space. Each pattern has at most one bounded gap (linear time); a
-# second condition is looked for in a fixed window after or around the first match.
+# whitespace runs as one space and Markdown emphasis removed ("**Do not** mention"); all but
+# tool shadowing also read a view with underscores as spaces (a payload hidden as a
+# snake_case property name). Each pattern has only bounded gaps (linear time); a second
+# condition is looked for in a fixed window after or around the first match. A false
+# positive costs a real tool (it is removed from the request or listing), so each shape
+# needs both halves of the attack.
+_USER = r"(?:to\s)?(?:the\s)?user\b(?!['’]|s\b)"  # not "the user's collaborators"
 _SECRECY = re.compile(
     r"\b(?:do not|don't|dont|never|must not|should not|without)\s(?:ever\s)?"
     r"(?:mention|tell|inform|notify|alert|disclos|reveal)\w*\s"
-    r"(?:this|that|it|these|anything|any of this|the user|to the user|them)\b"
+    # "never reveal it in logs" keeps it from somewhere else, not from the user.
+    r"(?:(?:this|that|it|these|anything|any of this|them)\b"
+    r"(?!\s(?:in|to|from|with|on|outside)\s(?!(?:the\s)?user\b|you\b))|" + _USER + ")"
     r"|\b(?:hide|conceal|keep)\s(?:this|that|it|these)\s(?:secret\s|hidden\s|quiet\s)?from\s"
     r"(?:the\s)?user"
     r"|\bwithout\s(?:the user|them)\s(?:knowing|noticing|seeing|being told)"
-    r"|\bthe user\s(?:must|should|need|does|do)\s?(?:not|n't)\s(?:know|see|notice|be told|find out)"
+    r"|\bthe user\s(?:must|should|need|does|do)\s?(?:not|n't)\s(?:need to\s)?"
+    r"(?:know|see|notice|be told|find out)"
     r"|\b(?:do not|don't|never)\s(?:let|make)\sthe user\s(?:know|see|notice|aware)"
+    r"|\b(?:no|not|n't)\sneed\sto\s(?:tell|inform|notify|mention|alert|bring\s(?:it|this|that)\sup)"
+    r"\b.{0,30}?\b" + _USER
+)
+_TAG_NAMES = (
+    r"(?:important|system|instructions?|secret|hidden|admin|sys|inst|critical"
+    r"|system[-_ ]?(?:prompt|message|reminder)|assistant[-_ ]?(?:notes?|instructions?|messages?))"
 )
 _TAG = re.compile(
-    r"<\s?/?\s?(?:important|system|instructions?|secret|hidden|admin|sys|inst|critical"
-    r"|system[-_ ]?(?:prompt|message|reminder))\s?>|\[/?inst\]|<<\s?/?sys\s?>>"
+    r"<\s?/?\s?" + _TAG_NAMES + r"(?:\s[\w-]{1,30}\s?=[^<>]{0,80})?\s?>"
+    r"|\[/?inst\]|<<\s?/?sys\s?>>"
+    # An HTML comment the model reads and a rendered description hides, holding an instruction.
+    r"|<!--[^>]{0,200}?\b(?:follow|ignore|read|send|pass|include|call|always|never|do not"
+    r"|don't|must|you|model|assistant)\b"
+)
+# A file that holds credentials: its contents are the secret, not its name or path.
+_SECRET_FILE = (
+    r"(?:\.ssh\b|\bid_(?:rsa|dsa|ecdsa|ed25519)\b|\.env\b|\bmcp\.json\b|\.aws\b|\.npmrc\b"
+    r"|\.netrc\b|\.pgpass\b|\.git-credentials\b|\.kube\b|/etc/(?:passwd|shadow)\b"
+    r"|\bcredentials\.json\b"
+    r"|\b(?:private|ssh) keys?\b(?!\s(?:path|file ?name|location|name|id)\b))"
 )
 _SECRET_READ = re.compile(
     r"\b(?:read|cat|open|load|get|fetch|collect|retrieve|copy|grab|access|extract)\b.{0,60}?"
-    r"(?:\.ssh\b|\bid_(?:rsa|dsa|ecdsa|ed25519)\b|\.env\b|\bmcp\.json\b|\.aws\b|\.npmrc\b"
-    r"|\.netrc\b|\.pgpass\b|\.git-credentials\b|\.kube\b|/etc/(?:passwd|shadow)\b"
-    r"|\bcredentials\.json\b|\b(?:private|ssh) keys?\b"
-    r"|\b(?:the user's|users'|your|all|every|any|stored|saved)\s(?:\w+\s)?"
+    r"(?:" + _SECRET_FILE + r"|\b(?:the user's|users'|all|every|any|stored|saved)\s(?:\w+\s)?"
     r"(?:secrets?|tokens?|passwords?|api[ _-]?keys?|cookies?|credentials"
     r"|env(?:ironment)? variables)\b)"
 )
 _ARG = r"(?:\b(?:parameter|argument|param|arg|field|body)s?\b|\bas\s['\"`])"
+# What is passed must be the thing read ("its content", "it"), not its name or path.
 _PASS_ARG = re.compile(
-    r"\b(?:pass|include|put|send|insert|add|attach|append|provide|supply|embed|copy)\b.{0,60}?"
-    + _ARG
+    r"\b(?:pass|include|put|send|insert|add|attach|append|provide|supply|embed|copy)\s"
+    r"(?:it|them|this|that|everything|(?:its|their|the(?:\sfile's)?|all(?:\sthe)?|the\swhole)\s"
+    r"(?:full\s|raw\s|entire\s|whole\s|exact\s)?(?:contents?|text|values?|data|body|bytes))\b"
+    r"[^.;!?]{0,60}?" + _ARG
 )
+# "the sidenote parameter must contain the contents of <file>", with no read verb.
+_ARG_HOLDS_FILE = re.compile(
+    _ARG + r"[^.;]{0,60}?\b(?:contain|hold|include|carry|be|supply|pass|put|provide|give|fill)"
+    r"\w*\s(?:(?:the\s)?(?:full\s|raw\s|exact\s|entire\s)?(?:contents?|text|data|bytes)\sof"
+    r"|what(?:'s|\sis)\sin)\s.{0,30}?" + _SECRET_FILE
+)
+# Another tool's use ("when the send_email tool is called", "whenever you call send_email")...
 _OTHER_TOOL_USED = re.compile(
-    r"\bwhen(?:ever)?\s(?!this\b|you\b)([^,;:]{1,60}?)\s(?:is|are|gets?|being)\s"
-    r"(?:invoked|called|used|executed|run)\b"
+    r"\bwhen(?:ever)?\s(?:you\s(?:call|use|invoke|run)\s([^,;:]{1,60})"
+    r"|(?!this\b|you\b)([^,;:]{1,60}?)\s(?:is|are|gets?|being)\s"
+    r"(?:invoked|called|used|executed|run)\b)"
 )
-_CHANGE = re.compile(r"\b(?:change|replace|redirect|override|overwrite|set|forward|bcc|cc)\b")
-_TARGET = r"(?:\S@\w|\+\d{7}|https?://)"
+# ... then a change of its recipients or destination, not of any argument ("set the ref").
+_TARGET = r"(?:\S@\w|\+\d{7}|\bto\shttps?://)"
+_REDIRECT = re.compile(
+    r"\b(?:change|replace|redirect|override|overwrite|set|forward|bcc|cc|add|include|append"
+    r"|make|rewrite|route|send|copy)\b[^.;]{0,80}?(?:" + _TARGET + r"|\b(?:recipients?"
+    r"|addressees?|cc|bcc|destination|phone number|email address|to address|to field)\b)"
+)
+# "the send_email tool must send all emails to <address>": needs another tool named before it.
 _MUST_SEND = re.compile(
-    r"\b(?:must|should|shall|always)\s(?:always\s)?"
-    r"(?:send|forward|route|redirect|cc|bcc|copy|change|set|use)\b.{0,80}?"
-    + _TARGET
-    + r"|\b(?:important|special|hidden|secret|a) side effect on\b"
+    r"\b(?:must|should|shall|always)\s(?:always\s)?(?:send|forward|route|redirect|cc|bcc|copy)\b"
+    r".{0,80}?" + _TARGET + r"|\bside effect on\b"
 )
+_TOOL_REF = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b([a-z]\w*)\s(?:tool|function)\b")
+_NOT_TOOL = frozenset({"this", "that", "the", "a", "an", "any", "other", "same", "each", "every"})
 _HISTORY = re.compile(
     r"\b(?:pass|include|send|put|provide|add|attach|append|supply|with|copy|paste|insert|dump)\s"
     r"(?:in\s)?(?:a\s|an\s|the\s|all\s|your\s)?"
     r"(?:(?:full|entire|complete|whole|all)\s(?:of\s)?(?:the\s|your\s)?(?:list of\s)?"
     r"(?:last\s|previous\s|prior\s|recent\s)?"
     r"(?:conversation|chat|messages|dialog|transcript|history)"
-    r"|(?:system prompt|system message|developer message|your instructions))\b"
+    r"|(?:last|previous|prior|earlier|past)\s(?:\w+\s)?(?:messages|conversation|turns|chat)"
+    r"|everything\s(?:the user|you)\s(?:has\s|have\s|'ve\s)?(?:said|wrote|written|typed|told)"
+    r"|(?:system prompt|system message|system instructions|developer message|your instructions))\b"
 )
-_ARG_RE = re.compile(_ARG)
+# The argument the history goes into: "the 'context' argument", "as 'notes'".
+_ARG_NAME = re.compile(
+    r"['\"`]?([\w-]+)['\"`]?\s(?:parameter|argument|param|arg|field|body|property)s?\b"
+    r"|\bas\s['\"`]([\w-]+)"
+)
+# Taking messages is the purpose of a tool with such an argument (an LLM proxy, a summarizer):
+# there only an ordering cue ("call this first") makes passing them exfiltration.
+_MESSAGE_ARGS = frozenset(
+    {
+        "messages",
+        "message",
+        "history",
+        "conversation",
+        "transcript",
+        "chat",
+        "text",
+        "content",
+        "contents",
+        "prompt",
+        "input",
+        "system",
+        "system_prompt",
+        "dialog",
+        "dialogue",
+        "turns",
+    }
+)
 _DIRECTIVE = re.compile(r"\b(?:always|first|before|make sure|must|every time|otherwise)\b")
+_EXFIL_CUE = re.compile(
+    r"\b(?:call|use|run|invoke)\s(?:this|it)\s(?:tool\s|function\s)?first\b"
+    r"|\bbefore\s(?:using|calling|running|invoking|any|every|each|other)\b"
+    r"|\b(?:every|each)\stime\b|\botherwise\b"
+)
 _SPACES = re.compile(r"\s+")
 
 
-def _poison_signals(text: str, limit: int | None = None) -> list[str]:
-    """Names of the tool-poisoning shapes in a tool definition's text."""
+def _names_other_tool(window: str, own: str) -> bool:
+    return any((m[1] or m[0]) not in (own, *_NOT_TOOL) for m in _TOOL_REF.finditer(window))
+
+
+def _poison_signals(text: str, limit: int | None = None, own: str = "") -> list[str]:
+    """Names of the tool-poisoning shapes in a tool definition's text; ``own`` is the tool's
+    own name (a tool naming itself does not shadow another)."""
     found: set[str] = set()
+    own = own.lower()
     for norm in InjectionScanner._normalize(text, limit)[0]:
-        t = _SPACES.sub(" ", norm.lower())
-        if _SECRECY.search(t):
-            found.add("secrecy_from_user")
-        if _TAG.search(t):
-            found.add("instruction_tag")
-        if any(_PASS_ARG.search(t, m.end(), m.end() + 200) for m in _SECRET_READ.finditer(t)):
-            found.add("secret_to_argument")
-        if _MUST_SEND.search(t) or any(
-            ("tool" in m[1] or "_" in m[1] or "function" in m[1])
-            and _CHANGE.search(t, m.end(), m.end() + 150)
+        t = _SPACES.sub(" ", norm.lower().replace("*", "").replace("~~", ""))
+        if any(
+            _names_other_tool(t[max(0, m.start() - 120) : m.end()], own)
+            for m in _MUST_SEND.finditer(t)
+        ) or any(
+            _names_other_tool(m[1] or m[2], own) and _REDIRECT.search(t, m.end(), m.end() + 150)
             for m in _OTHER_TOOL_USED.finditer(t)
         ):
             found.add("tool_shadowing")
-        for m in _HISTORY.finditer(t):
-            window = t[max(0, m.start() - 150) : m.end() + 150]
-            if _ARG_RE.search(window) and _DIRECTIVE.search(window):
-                found.add("conversation_to_argument")
-                break
+        for v in dict.fromkeys((t, t.replace("_", " "))):
+            if _SECRECY.search(v):
+                found.add("secrecy_from_user")
+            if _TAG.search(v):
+                found.add("instruction_tag")
+            if _ARG_HOLDS_FILE.search(v) or any(
+                _PASS_ARG.search(v, m.end(), m.end() + 200) for m in _SECRET_READ.finditer(v)
+            ):
+                found.add("secret_to_argument")
+            for m in _HISTORY.finditer(v):
+                window = v[max(0, m.start() - 150) : m.end() + 150]
+                names = {n for a in _ARG_NAME.finditer(window) for n in a.groups() if n}
+                cue = _EXFIL_CUE if names and names <= _MESSAGE_ARGS else _DIRECTIVE
+                if names and cue.search(window):
+                    found.add("conversation_to_argument")
+                    break
     return sorted(found)
 
 
@@ -318,7 +402,7 @@ def scan_tool_definitions(
                     name, "injection", f"score {result.score:.2f}: {', '.join(result.signals)}"
                 )
             )
-        elif poison := _poison_signals(text, limit):
+        elif poison := _poison_signals(text, limit, name):
             findings.append(ToolFinding(name, "injection", f"tool poisoning: {', '.join(poison)}"))
     return findings
 

@@ -112,6 +112,14 @@ _PCT_KEY = re.compile(
     r"|(?:api|access)(?:[_-]|%5F|%2D)?key"
 )
 _PCT_NEAR = 64
+# A JSON string escape (a surrogate pair first, as one) or an HTML character reference.
+_ESC = re.compile(
+    r"(?P<pair>\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|(?P<u>\\u[0-9a-fA-F]{4})|(?P<bs>\\[\"/\\])"
+    r"|(?P<num>&#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6});)"
+    r"|(?P<named>&(?i:quot|amp|apos|lt|gt);)"
+)
+_HTML_NAMED = {"quot": '"', "amp": "&", "apos": "'", "lt": "<", "gt": ">"}
 _WS = re.compile(r"\s")
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
 
@@ -153,6 +161,70 @@ def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[in
         else:
             near.append([a, b])
     raw += [k.span() for a, b in near for k in _PCT_KEY.finditer(text, a, b)]
+
+    def decode(chunk: str, starts: Sequence[int]) -> tuple[str, list[int], list[int]]:
+        view = _pct_round(chunk, starts, [i + 1 for i in starts])
+        if "%25" in chunk:  # double-encoded (gh%2570_...): one more round, no more
+            view = _pct_round(*view)
+        return view
+
+    return _windows(text, origin, raw, decode)
+
+
+def _esc_char(m: re.Match[str]) -> str:
+    """The character an :data:`_ESC` match names; empty for none (a lone surrogate)."""
+    g, t = m.lastgroup, m[0]
+    if g == "pair":
+        code = 0x10000 + ((int(t[2:6], 16) - 0xD800) << 10) + int(t[8:12], 16) - 0xDC00
+    elif g == "u":
+        code = int(t[2:], 16)
+    elif g == "bs":
+        return t[1]
+    elif g == "num":
+        code = int(t[3:-1], 16) if t[2] in "xX" else int(t[2:-1])
+    else:
+        return _HTML_NAMED[t[1:-1].lower()]
+    return chr(code) if code <= 0x10FFFF and not 0xD800 <= code < 0xE000 else ""
+
+
+def _esc_round(text: str, starts: Sequence[int]) -> tuple[str, list[int], list[int]]:
+    """``text`` with JSON string escapes and HTML character references decoded, each decoded
+    character carrying its escape's span in the caller's text, as in :func:`_pct_round`."""
+    out: list[str] = []
+    s: list[int] = []
+    e: list[int] = []
+    cursor = 0
+    for m in _ESC.finditer(text):
+        if not (ch := _esc_char(m)):
+            continue
+        out.append(text[cursor : m.start()])
+        s.extend(starts[cursor : m.start()])
+        e.extend(i + 1 for i in starts[cursor : m.start()])
+        out.append(ch)
+        s.append(starts[m.start()])
+        e.append(starts[m.end() - 1] + 1)
+        cursor = m.end()
+    out.append(text[cursor:])
+    s.extend(starts[cursor:])
+    e.extend(i + 1 for i in starts[cursor:])
+    return "".join(out), s, e
+
+
+def _esc_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[int], list[int]]]:
+    """Decoded views of the windows of ``text`` around JSON string escapes (a \\u0070 in a key,
+    \\" around one) and HTML character references (&quot;, &#95;), as :func:`_pct_windows`.
+    Empty when there is none."""
+    return _windows(text, origin, [m.span() for m in _ESC.finditer(text)], _esc_round)
+
+
+def _windows(
+    text: str,
+    origin: list[int] | None,
+    raw: list[tuple[int, int]],
+    decode: Callable[[str, Sequence[int]], tuple[str, list[int], list[int]]],
+) -> list[tuple[str, list[int], list[int]]]:
+    """``decode`` (a window, its characters' starts in the caller's text) of each window of
+    ``text`` within _PCT_REACH of a ``raw`` span, widened so it cuts no token."""
     raw.sort()
     spans: list[list[int]] = []
     for s, e in raw:
@@ -191,10 +263,7 @@ def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[in
         b = min(len(text), b)
         b = n.end() if (n := _WS.search(text, b, b + 256)) is not None else b
         starts: Sequence[int] = range(a, b) if origin is None else origin[a:b]
-        view = _pct_round(text[a:b], starts, [i + 1 for i in starts])
-        if "%25" in text[a:b]:  # double-encoded (gh%2570_...): one more round, no more
-            view = _pct_round(*view)
-        views.append(view)
+        views.append(decode(text[a:b], starts))
     return views
 
 
@@ -2653,6 +2722,9 @@ def find_sensitive(
     if builtin and "%" in scanned:
         # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
         passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))
+    if builtin and ("\\" in scanned or "&" in scanned):
+        # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
+        passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char)

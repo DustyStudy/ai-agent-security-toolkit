@@ -30,6 +30,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway tokens: new `TokenStore.carry_disable(old, new)` carries an admin disable (offboarding, `/sessions/revoke`) of a name to its new name in one transaction, so a SCIM rename can no longer let an admin-disabled person back in. SCIM-source disables are not carried.
 - Dashboard: a malformed fuzz report (deeply nested JSON, or counts too large to format) no longer crashes `/dashboard`; the report is shown as unreadable or with malformed counts.
 - The SAML gateway refuses a `SAMLResponse` that is not UTF-8, has an element with over 256 attributes (checked on the raw bytes, before parsing), or has too many XML nodes, namespaces in scope or `SignedInfo` elements, or with unexpected content in a canonicalization method or transform, before signxml canonicalizes it: an unsigned response could cost seconds of CPU per POST and fill every sign-in slot.
+- SCIM: `ScimDirectory.replace` and `patch` take an `on_rename(old, new)` hook that runs inside the directory write, before it commits. A rename whose effects (carrying an admin disable, disabling the old name) fail is then not stored, so the IdP's retry applies them. Before, the rename was committed first, and a retry saw no rename, which let an offboarded person in under the new name.
 
 ## [0.23.0] - 2026-12-15
 

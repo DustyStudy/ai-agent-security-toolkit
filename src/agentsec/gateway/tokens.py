@@ -341,13 +341,15 @@ class TokenStore:
             (now, *args),
         ).rowcount
 
-    def carry_disable(self, old: str, new: str) -> bool:
+    def carry_disable(self, old: str, new: str, *, disable_old: bool = False) -> bool:
         """Carry an admin disable of ``old`` to ``new`` (a SCIM rename). True if carried.
 
         If ``old`` has an admin-source disable, exact or any-case, ``new`` is disabled as
         ``disable_user(new, any_case=True, source="admin")`` would, in the same transaction.
         SCIM-source disables are not carried. The caller must call it BEFORE disabling the
-        old name itself, so the check sees the old name's disable as it was.
+        old name itself, so the check sees the old name's disable as it was; ``disable_old``
+        does that in the same transaction, so an offboarding of ``old`` from another process
+        cannot land between the check and the old name's disable.
         """
         with self._lock, self._db:
             # Write-locked before the read: an admin disable of ``old`` by another process
@@ -358,10 +360,12 @@ class TokenStore:
                 "UNION ALL SELECT 1 FROM disabled_any_case WHERE user_key = ? AND source = 'admin'",
                 (old, old.casefold()),
             ).fetchone()
-            if row is None:
-                return False
-            self._disable(new, True, "admin", self._clock())
-            return True
+            now = self._clock()
+            if row is not None:
+                self._disable(new, True, "admin", now)
+            if disable_old:
+                self._disable(old, True, "admin", now)
+            return row is not None
 
     def enable_user(self, user: str, *, any_case: bool = False, source: str | None = None) -> bool:
         """Let ``user`` mint tokens again (revoked ones stay revoked). False if not disabled.

@@ -373,3 +373,47 @@ def test_double_encoded_text_without_secret_stays(text: str) -> None:
 def test_double_encoded_escapes_stay_linear() -> None:
     with cpu_budget(_LINEAR):
         redact_text("%2541" * (190_000 // 5), raw=True)
+
+
+def _adversarial(unit: str) -> str:
+    return (unit * (190_000 // len(unit) + 1))[:190_000]
+
+
+# --- X3: Oracle CONNECT needs @db, "as sysdba" or a SQL> prompt ------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "connect scott/" + _PW + "@orcl",
+        "SQL> connect scott/" + _PW,
+        'SQL> connect scott/"' + _PW + '"@orcl',
+        "echo 'connect scott/" + _PW + "@orcl' | sqlplus /nolog",
+        "connect sys/" + _PW + " as sysdba",
+        # Same shape as "Connect users/groups@corp easily", which therefore stays redacted.
+        "connect scott/" + _PW + "@orcl easily",
+    ],
+)
+def test_x3_connect_redacted(text: str) -> None:
+    assert _PW not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "connect input/output",
+        "Connect client/server",
+        "CONNECT read/write;",
+        "connect input/output as needed",
+    ],
+)
+def test_x3_connect_prose_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit", ["connect a/b ", "\nconnect a/b", "SQL> connect a/", "echo 'connect a/b as ", "connect a/\"b\" "]
+)
+def test_x3_connect_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)

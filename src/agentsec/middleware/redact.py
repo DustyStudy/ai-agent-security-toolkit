@@ -599,8 +599,14 @@ _CLI_FLAG = (
     # Oracle: rman target|auxiliary|catalog u/X@db, and SQL*Plus CONNECT u/X as a statement.
     r"|rman\b[^\n]{0,200}?[ \t](?:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
     r"[^\s/@\"']{1,128}+/"
-    r"|(?m:^)[ \t]*+(?:SQL>[ \t]*+)?(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"
-    r"(?=[^\s/@\"']{1,128}+(?:@|[ \t]++(?i:as)[ \t]|[ \t]*+(?:;|\r?\n|\Z)))"
+    # After SQL> any u/X counts; elsewhere (line start, echo '...' | sqlplus) only u/X@db or
+    # u/X as sysdba, so "connect input/output" stays prose. "connect a/b@c" still counts.
+    r"|(?m:^)[ \t]*+SQL>[ \t]*+(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"
+    r"(?=(?:\"[^\"\n]{1,128}\"|[^\s/@\"']{1,128}+)(?:@|[ \t]++(?i:as)[ \t]|[ \t]*+(?:;|\r?\n|\Z)))"
+    r"|(?:(?m:^)[ \t]*+|(?:echo|printf)[ \t]++(?:-[neE]{1,3}[ \t]++)?\\{0,7}[\"'])"
+    r"(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"
+    r"(?=(?:\"[^\"\n]{1,128}\"|[^\s/@\"']{1,128}+)(?:@[^\s\"';]"
+    r"|[ \t]++(?i:as[ \t]++sys(?:dba|oper|dg|km|backup|asm))(?!\w)))"
     # net use [Z:|*] \\srv\share [/user:u] X; net user u X [/add]. "*" prompts for it.
     r"|(?i:net[ \t]++use)(?:[ \t]++(?:[A-Za-z]:|\*))?[ \t]++\\\\[^\s]{1,256}+"
     r"(?:[ \t]++/(?i:user):[^\s]{1,256}+)?[ \t]++(?=[^\s/*])"

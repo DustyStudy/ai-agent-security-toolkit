@@ -232,3 +232,21 @@ def test_iterator_argument_fails_closed(make: Callable[[], object]) -> None:
     r = DlpPolicy().scan_args({"content": make()}, "write_file")
     assert r.action == "block"
     assert [m.kind for m in r.matches] == ["scan_limit"]
+
+
+def test_plain_object_attributes_are_scanned() -> None:
+    class Holder:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+    class Slotted:
+        __slots__ = ("value",)
+
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+    token = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    policy = DlpPolicy()
+    assert policy.scan_args({"a": Holder(token)}, "t").action == "block"
+    assert policy.scan_args({"a": Slotted(token)}, "t").action == "block"
+    assert policy.scan_args({"a": Holder("hello")}, "t").action is None

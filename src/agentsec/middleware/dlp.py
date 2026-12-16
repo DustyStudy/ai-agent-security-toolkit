@@ -641,6 +641,12 @@ def _plain(value: Any) -> Any:
         return list(value)
     if isinstance(value, Iterator):  # iterator or generator: reading it would use it up
         raise _TooDeep
+    cls = type(value)
+    if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__:
+        # The default text is "<O object at 0x...>": walk the attributes, or fail closed
+        if hasattr(value, "__dict__"):
+            return dict(vars(value))
+        raise _TooDeep
     try:
         return str(value)  # any other object is scanned as its text: unknown types fail closed
     except Exception:  # an object whose __str__/__repr__ raises is not scanned: fail closed

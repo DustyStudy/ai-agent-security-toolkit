@@ -354,6 +354,32 @@ def _string_levels(text: str) -> list[str]:
     return levels
 
 
+_PERCENT_ROUNDS = 2  # "%255A" -> "%5A" -> "Z": double encoding gets one more round
+
+
+def _unquoted(text: str, views: list[str]) -> str:
+    """``text`` %XX-decoded up to _PERCENT_ROUNDS times; each round that differs is added to
+    ``views``."""
+    for _ in range(_PERCENT_ROUNDS):
+        if "%" not in text or (decoded := unquote(text)) == text:
+            break
+        views.append(text := decoded)
+    return text
+
+
+def _percent_views(text: str) -> list[str]:
+    """``text`` as a URL or form handler reads it: %XX decoded (every round up to
+    _PERCENT_ROUNDS), and as a form: "+" read as a space, then decoded (the last round only,
+    to keep the extra checks to about three). A fetch tool's server decodes "%5AEBRA" to
+    "ZEBRA". Text with no "%" gets no views."""
+    views: list[str] = []
+    if "%" in text:
+        _unquoted(text, views)
+        if "+" in text:
+            views.append(_unquoted(text.replace("+", " "), []))
+    return views
+
+
 def _readings(text: str) -> list[str]:
     """The decoded and rendered readings of ``text`` (see _also_decoded)."""
     decoded: list[str] = []
@@ -399,7 +425,10 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
     level by level up to _STRING_LEVELS (JSON in JSON): a JSON-mode answer's client and a tool
     reading a JSON body decode "\\u0067hp_" to "ghp_". Every level is checked as is; each
     is read rendered too, but past _MIDDLE_READ_BUDGET characters middle levels only as is,
-    so an escape chain that sheds a few characters a level does not cost 8 full readings."""
+    so an escape chain that sheds a few characters a level does not cost 8 full readings.
+
+    Text holding "%" is read URL-decoded too (see _percent_views): a tool's server decodes
+    "%5AEBRA" in a query string to "ZEBRA"."""
     found = check(text)
     decoded: list[str] = []
     levels = [text, *_string_levels(text)]
@@ -408,6 +437,11 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
         decoded.append(level)
         if i < 2 or i == len(levels) - 1 or (budget := budget - len(level)) >= 0:
             decoded += _readings(level)
+    # Percent- and plus-decoded views of the text and its deepest string level, each also
+    # read decoded ("%26%2390;" -> "&#90;" -> "Z").
+    for source in dict.fromkeys((text, levels[-1])):
+        for view in _percent_views(source):
+            decoded += [view, *_readings(view)]
     for variant in dict.fromkeys(decoded):
         if variant != text:
             found += [v for v in check(variant) if v not in found]

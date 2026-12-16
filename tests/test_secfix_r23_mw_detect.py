@@ -54,14 +54,19 @@ def test_google_key_is_bounded_by_its_length() -> None:
 def test_google_key_rule_is_linear() -> None:
     # Scaling, not a wall-clock bound (a slow runner took over 2s for the large size): 4x the
     # text in under 8x the time.
+    # Best of 3 on thread CPU: the prefilter made the small case a few ms, where one load spike
+    # on a parallel run broke the ratio. The 20 ms floor is above Windows' ~16 ms clock tick.
     def took(text: str) -> float:
-        start = time.perf_counter()
-        find_sensitive(text, max_scan_chars=len(text), raw=True)
-        return time.perf_counter() - start
+        runs = []
+        for _ in range(3):
+            start = time.thread_time()
+            find_sensitive(text, max_scan_chars=len(text), raw=True)
+            runs.append(time.thread_time() - start)
+        return min(runs)
 
     for make in (lambda n: "AIza" + "-" * n, lambda n: ("AIza" + "a" * 34 + "-") * (n // 39)):
         small, large = took(make(50_000)), took(make(200_000))
-        assert large < 8 * max(small, 1e-3), (small, large)
+        assert large < 8 * max(small, 0.02), (small, large)
 
 
 @pytest.mark.parametrize(

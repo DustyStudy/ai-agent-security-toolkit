@@ -59,10 +59,9 @@ def _run(text: str, deadline: float) -> tuple[BaseException | None, float, float
 def test_a_timed_out_check_on_the_worst_case_stops_within_one_scan(size):
     exc, _, overrun = _run(_json_escaped_pct_lines(size), deadline=2.0)
     assert isinstance(exc, Cancelled)
-    # Measured: at most ~22 s past the deadline on a laptop (one DLP scan of the raw 625k argument
-    # text, which has no checkpoint yet). shortcut: tightens to about 3.0 once redact.py checks
-    # CANCEL per rule (lane A follow-up).
-    assert overrun < 25.0 * BUDGET_SCALE, f"ran {overrun:.1f} s past the deadline"
+    # redact.py checks CANCEL before each rule, so the overrun is at most one rule's scan of the
+    # 625k argument: measured 0-15 ms on a laptop (it was ~22 s, one whole scan, before).
+    assert overrun < 1.5 * BUDGET_SCALE, f"ran {overrun:.3f} s past the deadline"
 
 
 def test_an_unset_cancel_changes_nothing():

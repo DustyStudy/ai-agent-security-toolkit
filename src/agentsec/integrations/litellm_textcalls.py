@@ -123,8 +123,10 @@ _DSML_ARG = (
 _HARMONY_END = ("<|call|>", "<|end|>", "<|start|>", "<|return|>")
 _SPACE = re.compile(r"\s*")
 _LLAMA_END = re.compile(r"<\|eo[mt]_id\|>|\n")
-_DECODER = json.JSONDecoder(object_pairs_hook=_unique_keys)  # a repeated key raises
-_LAST_WINS = json.JSONDecoder()
+# strict=False, as vLLM's gigachat3 parser (and other lenient clients) read JSON: a raw control
+# character (a newline) in a string is kept, not a decode error.
+_DECODER = json.JSONDecoder(object_pairs_hook=_unique_keys, strict=False)  # a repeated key raises
+_LAST_WINS = json.JSONDecoder(strict=False)
 _FENCE_LINE = re.compile(r"^[ \t]*(?:`{3,}|~{3,}).*$", re.M)
 # A code span on one line. Bounded, so an unclosed one reads no further than that.
 _SPAN = re.compile(r"(?<!`)(`{1,2})(?!`)[^\n]{1,1024}?(?<!`)\1(?!`)")
@@ -602,14 +604,18 @@ def _malformed(text: str, i: int, stop: str, deep: bool = False) -> list[tuple[s
     # Past the window with no stop: the name may be further on (after a long filler).
     long = end < 0 and len(text) > i + _WINDOW
     end = i + _WINDOW if end < 0 else end
-    window = _JS5.sub(lambda t: t.group() if t.group(1) else " " * len(t.group()), text[i:end])
-    if m := _NAME_KEY.search(window):
-        # A quoted name that does not close where the match ends ("shell", a raw newline
-        # json.loads(strict=False) keeps): another reader reads another name, so refused.
-        quote = window[m.start(1) - 1]
-        if quote in "\"'" and not window.startswith(quote, m.end(1)):
-            return [("?tool_markup", _UNPARSED)]
-        return [(m.group(1), _UNPARSED)]
+    raw = text[i:end]
+    window = _JS5.sub(lambda t: t.group() if t.group(1) else " " * len(t.group()), raw)
+    # The raw text too: a string json.loads(strict=False) runs over a raw newline holds what the
+    # JSON5 view ends at that newline and may blank as a "//" comment (the name key among it).
+    for view in (window, raw):
+        if m := _NAME_KEY.search(view):
+            # A quoted name that does not close where the match ends ("shell", a raw newline
+            # json.loads(strict=False) keeps): another reader reads another name, so refused.
+            quote = view[m.start(1) - 1]
+            if quote in "\"'" and not view.startswith(quote, m.end(1)):
+                return [("?tool_markup", _UNPARSED)]
+            return [(m.group(1), _UNPARSED)]
     refuse = deep or long or text.find("\\", i, end) >= 0
     return [("?tool_markup", _UNPARSED)] if refuse else []
 
@@ -761,25 +767,22 @@ def _json_calls(text: str, i: int, stop: str = "", bare: bool = False) -> list[t
                 or not (dup and "name" in v or isinstance(v.get("name"), str))
                 or bare
                 and not (
+                    # vLLM's xlam and llama3_json parsers run an object with a name and either
+                    # key whatever its other keys ("description") and the arguments' type (a
+                    # string is the JSON text the client parses). A name no reading makes a
+                    # string is an answer.
                     {"parameters", "arguments"} & v.keys()
-                    # vLLM's llama3_json reads past any other key ("id"); a tool definition
-                    # (with a description) is an answer, as is a name no reading makes a string.
-                    and "description" not in v
                     and (
                         isinstance(v["name"], str)
                         or isinstance(v, _Dup)
                         and _first_name_is_str(v.raw)
                     )
-                    # Llama 3's are an object (either key): {"arguments": ["-x"]} is data
-                    and (
-                        dup
-                        or isinstance(v.get("arguments"), dict)
-                        or isinstance(v.get("parameters"), dict)
-                    )
                 )
             ):
                 if not bare:
                     return _malformed(text, i, stop, value is _DEEP)
+                if isinstance(value, list):
+                    continue  # vLLM's xlam parser skips a list item that is no call
                 lenient = (value is None or value is _CUT) and _ARGS_KEY.search(
                     text, i, i + _WINDOW
                 )
@@ -808,7 +811,7 @@ def _canon(value: Any) -> str:
 def _first_name_is_str(raw: str) -> bool:
     """Whether a client keeping a repeated key's first value reads a string ``name``."""
     try:
-        first = json.loads(raw, object_pairs_hook=lambda pairs: dict(reversed(pairs)))
+        first = json.loads(raw, object_pairs_hook=lambda pairs: dict(reversed(pairs)), strict=False)
     except (ValueError, RecursionError):
         return False
     return isinstance(first, dict) and isinstance(first.get("name"), str)
@@ -840,9 +843,12 @@ def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
             out.append((ast.unparse(call.func), _UNPARSED))
             continue
         try:
-            values = {k.arg: ast.literal_eval(k.value) for k in call.keywords}
+            values = {k.arg: _py_value(k.value) for k in call.keywords}
         except (ValueError, TypeError, SyntaxError, RecursionError):
-            return None
+            # A value no literal reading takes (a variable, an f-string with a placeholder): a
+            # lenient client may still run the call, so its arguments are unreadable (denied).
+            out.append((ast.unparse(call.func), _UNPARSED))
+            continue
         try:
             args: Any = {k: _jsonable(v) for k, v in values.items()}
             _canon(args)
@@ -852,6 +858,28 @@ def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
         if len(out) > MAX_OPENERS:
             break  # refused by the caller
     return out or None
+
+
+_PY_NAMES = {"null": None, "true": True, "false": False}
+
+
+def _py_value(node: ast.expr) -> Any:
+    """An argument as vLLM's get_parameter_value reads it (JSON's null/true/false, an f-string
+    with no placeholder), and as ast.literal_eval reads the rest."""
+    if isinstance(node, ast.Name) and node.id in _PY_NAMES:
+        return _PY_NAMES[node.id]
+    if isinstance(node, ast.JoinedStr) and all(isinstance(p, ast.Constant) for p in node.values):
+        return "".join(str(p.value) for p in node.values)  # type: ignore[attr-defined]
+    if isinstance(node, ast.List | ast.Tuple | ast.Set):
+        return [_py_value(e) for e in node.elts]
+    if isinstance(node, ast.Dict) and None not in node.keys:  # {**x}: literal_eval refuses it
+        pairs = zip(node.keys, node.values, strict=True)
+        return {ast.literal_eval(k): _py_value(v) for k, v in pairs}  # type: ignore[arg-type]
+    value = ast.literal_eval(node)
+    if isinstance(value, bytes | complex) or value is Ellipsis:
+        # vLLM refuses these; JSON cannot hold them. Unreadable, so the call is denied.
+        raise ValueError(f"no JSON form for {type(value).__name__}")
+    return value
 
 
 def _continued(src: str) -> bool:

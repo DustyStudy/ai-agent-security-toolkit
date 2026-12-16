@@ -101,6 +101,10 @@ class GatewayConfig:
     requests_per_min: int = 60
     concurrent_requests: int = 4
     body_timeout_s: float = 30.0
+    # Outbound DLP check of a request: this plus dlp_check_s_per_char per body byte, at most
+    # 240 s (LiteLLM's agentsec_check_timeout_s formula); past it, a 503.
+    dlp_check_timeout_s: float = 10.0
+    dlp_check_s_per_char: float = 200e-6
     max_connections: int = 1000  # open connections and requests in flight; above it, 503
     header_timeout_s: float = 10.0  # a connection must send a whole request head within this
     shutdown_timeout_s: float = 30.0  # on SIGTERM, how long requests in flight may finish
@@ -256,6 +260,8 @@ _SECTIONS: dict[str, set[str]] = {
         "requests_per_min",
         "concurrent_requests",
         "body_timeout_s",
+        "dlp_check_timeout_s",
+        "dlp_check_s_per_char",
         "mcp_session_idle_s",
         "max_connections",
         "header_timeout_s",
@@ -1002,7 +1008,10 @@ def load_config(
             raise ConfigError("scim needs a tokens section")
     scim_store = str(base / _typed(scim.get("store", "scim.db"), str, "scim.store"))
     if scim_ref is not None and tokens is not None:
-        if Path(scim_store).resolve() == Path(tokens.store).resolve():
+        one, two = Path(scim_store), Path(tokens.store)
+        # samefile also catches a hardlink; resolve() covers a file not created yet.
+        same = one.exists() and two.exists() and one.samefile(two)
+        if same or one.resolve() == two.resolve():
             # A rename disables in the token store inside the directory's write: one file would
             # wait on its own lock, so every rename would fail.
             raise ConfigError("scim.store and tokens.store must be different files")
@@ -1054,6 +1063,8 @@ def load_config(
         requests_per_min=_positive(limits, "requests_per_min", 60),
         concurrent_requests=_positive(limits, "concurrent_requests", 4),
         body_timeout_s=_positive(limits, "body_timeout_s", 30.0, float),
+        dlp_check_timeout_s=_positive(limits, "dlp_check_timeout_s", 10.0, float),
+        dlp_check_s_per_char=_positive(limits, "dlp_check_s_per_char", 200e-6, float),
         max_connections=_positive(limits, "max_connections", 1000),
         header_timeout_s=_positive(limits, "header_timeout_s", 10.0, float),
         shutdown_timeout_s=_positive(limits, "shutdown_timeout_s", 30.0, float),

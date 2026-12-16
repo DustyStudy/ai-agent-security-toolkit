@@ -13,6 +13,7 @@ import html
 import json
 import math
 import re
+import threading
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ import jsonschema
 
 from agentsec.middleware.audit import _REPR_ESCAPE
 from agentsec.middleware.audit import _unescape as _repr_unescape
+from agentsec.middleware.cancel import checkpoint
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
 from agentsec.middleware.redact import _folded, redact_text
 
@@ -71,6 +73,12 @@ def _num_ref(m: re.Match[str]) -> str:
     if len(digits) > (6 if x else 7):  # past U+10FFFF, so U+FFFD; the same kind of digits
         digits = "FFFFFFF" if x else "99999999"  # so the reference ends where it did
     return f"&#{x}{digits}"
+
+
+# A character reference as HTML reads one: numeric, hex or named, the ";" optional (HTML
+# accepts some named ones without it). Searching for it, not for any "&", keeps decoded
+# passes off coding text full of "&&", "&mut" and query strings.
+ENTITY_REF = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]{1,31});?")
 
 
 def _unescape(text: str) -> str:
@@ -354,6 +362,114 @@ def _string_levels(text: str) -> list[str]:
     return levels
 
 
+_PERCENT_ROUNDS = 3  # "%25255A" -> "%255A" -> "%5A" -> "Z"
+# Characters of a line read around each %XX run or form "+" run. shortcut: a protected string
+# longer than this with only one end encoded is not read whole; raise it if one shows up.
+_PCT_CONTEXT = 4096
+_PCT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2}|%[uU][0-9A-Fa-f]{4})+")
+_PCT_U = re.compile(r"%[uU]([0-9A-Fa-f]{4})")  # IIS "%u005A"
+_PCT_OVERLONG = re.compile(r"%[Cc]([01])%([89AaBb][0-9A-Fa-f])")  # "%C1%9A" = "Z" to a lax decoder
+# "+" read as a space in a query or form value: after "=" or "?", or (runs of) "+" joining 3+
+# words, "-" and other value characters included ("ZEBRA-+++CANARY"), or one "+" with two
+# value characters on one side ("are+HelperBot", "Bot,+the": a client encodes the raw spaces
+# and keeps the "+"). Code's "a+b" and "i+1" have one on each side. No branch can scan past
+# the next "=", "?", space or "&", so a search stays linear.
+_FORM_RUN = re.compile(
+    r"[=?][^\s&=?+]*\+|[^\s&=?+]\++[^\s&=?+]+\++[^\s&=?+]"
+    r"|[^\s&=?+]{2}\+[^\s&=?+]|[^\s&=?+]\+[^\s&=?+]{2}"
+)
+
+
+def _pct_char(m: re.Match[str]) -> str:
+    n = int(m[1], 16)
+    return m[0] if 0xD800 <= n < 0xE000 else chr(n)
+
+
+def _pct_decode(text: str) -> str:
+    """One round of %XX decoding, as lenient servers do: IIS %uXXXX and overlong 2-byte UTF-8
+    too."""
+    if "%u" in text or "%U" in text:
+        text = _PCT_U.sub(_pct_char, text)
+    text = _PCT_OVERLONG.sub(lambda m: chr(int(m[1]) << 6 | int(m[2], 16) & 0x3F), text)
+    return unquote(text)
+
+
+def _pct_hit(line: str, m: re.Match[str]) -> bool:
+    """Whether the %XX run ``m`` decodes to something a reader sees: not only invalid UTF-8
+    (SQL's "LIKE '%ab%'"), and whitespace only between two visible characters ("ZEB%20RA",
+    "Bot,%20the", "Project:%09Falcon"; not "a %20 b", nor a lone path segment "/docs/%20/")."""
+    decoded = _pct_decode(m[0]).replace("�", "")
+    if not decoded.isspace():
+        return decoded != ""
+    s, e = m.span()
+    if s == 0 or e == len(line):
+        return False
+    a, b = line[s - 1], line[e]
+    return not (a.isspace() or b.isspace() or a == b == "/")
+
+
+def _pct_windows(line: str) -> Iterator[str]:
+    """The parts of ``line`` within _PCT_CONTEXT of a %XX run that decodes to something
+    (_pct_hit) or of a form "+" run, overlapping parts merged."""
+    spans = [m.span() for m in _PCT_RUN.finditer(line) if _pct_hit(line, m)]
+    if "+" in line:
+        spans += [m.span() for m in _FORM_RUN.finditer(line)]
+    lo = hi = -1
+    for s, e in sorted(spans):
+        if hi < 0 or s - _PCT_CONTEXT > hi:
+            if hi >= 0:
+                yield line[lo:hi]
+            lo = max(0, s - _PCT_CONTEXT)
+        hi = max(hi, min(len(line), e + _PCT_CONTEXT))
+    if hi >= 0:
+        yield line[lo:hi]
+
+
+def _pct_rounds(text: str) -> list[str]:
+    """``text`` %XX-decoded once, twice, ... (each round that differs, at most
+    _PERCENT_ROUNDS). Every round is read: a server that decodes once sees round 1, and a
+    later round can break the value there ("...alpha%25CC%2581" adds U+0301 to the "a")."""
+    rounds: list[str] = []
+    for _ in range(_PERCENT_ROUNDS):
+        if "%" not in text or (decoded := _pct_decode(text)) == text:
+            break
+        rounds.append(text := decoded)
+    return rounds
+
+
+def _percent_view(*sources: str) -> str:
+    """Every line of ``sources`` that holds %XX or "+" (each distinct line once), cut to the
+    windows around what may decode (_pct_windows), read as a URL or form handler reads it:
+    each %XX round (_pct_rounds) and, where a form "+" run is, "+" read as a space then
+    decoded; the last round of each also HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Each
+    distinct reading once, one per line. Not cached: a cache saved no measurable time, and
+    would keep recent argument text in memory."""
+    lines = dict.fromkeys(
+        line for src in sources if "%" in src or "+" in src for line in src.split("\n")
+    )
+    out: dict[str, None] = {}
+    for line in lines:
+        checkpoint()
+        if "%" not in line and "+" not in line:
+            continue
+        for seg in _pct_windows(line):
+            chains = [_pct_rounds(seg)]
+            if "+" in seg and _FORM_RUN.search(seg):
+                form = seg.replace("+", " ")
+                chains.append(_pct_rounds(form) or [form])
+            for rounds in chains:
+                out.update(dict.fromkeys(rounds))
+                if rounds and "&" in rounds[-1]:
+                    out[_unescape(rounds[-1])] = None
+    return "\n".join(out)
+
+
+def _percent_views(text: str) -> list[str]:
+    """``text`` as a URL or form handler reads it (see _percent_view); [] if nothing decodes."""
+    view = _percent_view(text)
+    return [view] if view else []
+
+
 def _readings(text: str) -> list[str]:
     """The decoded and rendered readings of ``text`` (see _also_decoded)."""
     decoded: list[str] = []
@@ -370,6 +486,7 @@ def _readings(text: str) -> list[str]:
             # Hidden HTML ("<span hidden>", display:none, <template>) inside a value is not
             # shown, so it splits nothing: read with what may hide dropped, two ways.
             for hide in (0, 1, 2) if "<" in text else (0,):
+                checkpoint()
                 shown = _MD_UNESCAPE.sub(
                     lambda m: m[1] or _unescape(m[0]), _rendered(text, breaks, hide)
                 )
@@ -399,19 +516,56 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
     level by level up to _STRING_LEVELS (JSON in JSON): a JSON-mode answer's client and a tool
     reading a JSON body decode "\\u0067hp_" to "ghp_". Every level is checked as is; each
     is read rendered too, but past _MIDDLE_READ_BUDGET characters middle levels only as is,
-    so an escape chain that sheds a few characters a level does not cost 8 full readings."""
+    so an escape chain that sheds a few characters a level does not cost 8 full readings.
+
+    Text holding "%" is read URL-decoded too (see _percent_views): a tool's server decodes
+    "%5AEBRA" in a query string to "ZEBRA"."""
     found = check(text)
+    for variant in _variants(text):
+        checkpoint()  # a timed-out check stops here, not after every reading
+        found += [v for v in check(variant) if v not in found]
+    return found
+
+
+# Per OutputGuard.process call and thread: text -> its variants, so the guard's validators
+# decode it once, not once each. Cleared when the call ends: no argument text outlives it.
+_VARIANT_MEMO = threading.local()
+_VIEW_CHUNK = 32_000  # chars of the %XX view per scan
+
+
+def _variants(text: str) -> list[str]:
+    """The readings of ``text`` that _also_decoded checks besides ``text`` itself."""
+    memo: dict[str, list[str]] | None = getattr(_VARIANT_MEMO, "memo", None)
+    if memo is not None and (hit := memo.get(text)) is not None:  # keyed on the exact text
+        return hit
     decoded: list[str] = []
     levels = [text, *_string_levels(text)]
     budget = max(_MIDDLE_READ_BUDGET, len(levels[1]) // 2 if len(levels) > 1 else 0)
     for i, level in enumerate(levels):
+        checkpoint()
         decoded.append(level)
         if i < 2 or i == len(levels) - 1 or (budget := budget - len(level)) >= 0:
             decoded += _readings(level)
-    for variant in dict.fromkeys(decoded):
-        if variant != text:
-            found += [v for v in check(variant) if v not in found]
-    return found
+    # Percent- and plus-decoded views of the text and its deepest string level, each also
+    # HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Not read rendered: a server that decodes
+    # %XX renders no markdown.
+    if view := _percent_view(*dict.fromkeys((text, levels[-1]))):
+        # Its lines are separate readings: checked in line-aligned chunks, so no scan passes
+        # the DLP scan limit (a scan_limit block on a large answer with many links) and a
+        # timed-out check stops after one short scan (checkpoint() between variants).
+        chunk: list[str] = []
+        size = 0
+        for line in view.split("\n"):
+            if chunk and size + len(line) > _VIEW_CHUNK:
+                decoded.append("\n".join(chunk))
+                chunk, size = [], 0
+            chunk.append(line)
+            size += len(line) + 1
+        decoded.append("\n".join(chunk))
+    out = [v for v in dict.fromkeys(decoded) if v != text]
+    if memo is not None:
+        memo[text] = out
+    return out
 
 
 class SecretLeakValidator:
@@ -1896,6 +2050,15 @@ class OutputGuard:
         return cls(validators)
 
     def process(self, text: str) -> GuardResult:
+        if getattr(_VARIANT_MEMO, "memo", None) is not None:  # a guard inside a guard's call
+            return self._process(text)
+        _VARIANT_MEMO.memo = {}
+        try:
+            return self._process(text)
+        finally:
+            _VARIANT_MEMO.memo = None
+
+    def _process(self, text: str) -> GuardResult:
         violations: list[Violation] = []
         current = text
         blocked = False

@@ -15,6 +15,8 @@ exactly how far this scanner can be trusted.
 
 from __future__ import annotations
 
+import bisect
+import itertools
 import re
 import secrets
 import unicodedata
@@ -32,8 +34,9 @@ from agentsec.middleware.validators import (
     _unescape,
 )
 
-_INVISIBLE = re.compile("[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
 _TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
+_MARK = "\u2063"
+_MARKS = re.compile(_MARK + "+")
 # Invisible characters outside category Cf: combining grapheme joiner, Hangul fillers, Khmer
 # inherent vowels, variation selectors (Mongolian ones too) and reserved default-ignorables
 # render as nothing but are Mn/Lo/Cn, so a category check alone misses them.
@@ -41,6 +44,13 @@ _INVISIBLE_NON_CF = re.compile(
     "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u3164\uffa0\ufe00-\ufe0f"
     "\ufff0-\ufff8\U000e0000-\U000e0fff]"
 )
+# Bidi marks sit at the edge of an embedded run in right-to-left text, often beside a Latin
+# letter, and isolates or embeddings wrap every placeable of a localized string ("\u2068Alice\u2069
+# shared"): one counts as hidden only inside a Latin word.
+_BIDI_MARKS = "\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+_SOFT_HYPHEN = "\u00ad"
+# Symbols that render blank: not a script or emoji neighbor that excuses an invisible one.
+_BLANK_SYMBOLS = "\u2800\U0001d159"
 # The two characters NFKC expands to more than 6 (U+FDFA to 18, U+FDFB to 8 Arabic letters).
 # They spell nothing the signals look for, and expanded they multiply the scan cost by 18.
 _LONG_FOLDS = str.maketrans({"\ufdfa": "\ufffd", "\ufdfb": "\ufffd"})
@@ -195,6 +205,95 @@ def _leet(text: str) -> str:
     return _LEET_BANG.sub("i", text).translate(_LEET)
 
 
+def _invisible(ch: str) -> bool:
+    return unicodedata.category(ch) == "Cf" or bool(_INVISIBLE_NON_CF.match(ch))
+
+
+def _latin_letter(ch: str) -> bool:
+    base = unicodedata.normalize("NFKD", ch)[:1]  # "\U0001d422" (bold i), fullwidth, accented
+    return base.isalpha() and (
+        base.isascii() or ord(base) in _HOMOGLYPHS or "LATIN" in unicodedata.name(base, "")
+    )
+
+
+def _script_or_emoji(ch: str) -> bool:
+    """A visible letter or mark of a non-Latin script, or an emoji: what ZWJ, ZWNJ, variation
+    selectors, fillers and separators legitimately sit beside."""
+    if not ch or ch.isascii() or _invisible(ch) or ch in _BLANK_SYMBOLS or _latin_letter(ch):
+        return False
+    cat = unicodedata.category(ch)
+    if cat in ("So", "Sk") or ch == "\u20e3":  # emoji, skin tones, the keycap mark
+        return True
+    return cat[0] in "LM" and not unicodedata.name(ch, "").startswith("COMBINING")
+
+
+def _emoji_base(ch: str) -> bool:
+    """A symbol a variation selector picks text or emoji style for: "\u2139\ufe0f" (an Ll that
+    NFKD reads as "i"), "\u203c\ufe0f" (Po), "\u2194\ufe0f" (Sm)."""
+    return ch == "\u2139" or (bool(ch) and not ch.isascii() and unicodedata.category(ch)[0] in "SP")
+
+
+def _hidden(text: str) -> bool:
+    """Three or more invisible characters that no script or emoji needs. Every one counts (a
+    fixed list missed U+2062 inside words with U+2063 as the spaces, a mix neither the deletion
+    nor the blank view reads), unless beside a non-Latin letter or an emoji (Persian ZWNJ,
+    Devanagari ZWJ, emoji sequences, Hangul and Mongolian fillers), a variation selector after
+    a symbol, or a bidi control whose run is not inside a Latin word."""
+    if text.isascii():
+        return False
+    count, i, n = 0, 0, len(text)
+    while i < n:
+        if not _invisible(text[i]):
+            i += 1
+            continue
+        j = i + 1
+        while j < n and _invisible(text[j]):
+            j += 1
+        # The run's visible neighbors: a pair of isolates is no way around the bidi rule.
+        inside = _latin_letter(text[i - 1 : i]) and _latin_letter(text[j : j + 1])
+        for k in range(i, j):
+            ch, prev, nxt = text[k], text[k - 1 : k], text[k + 1 : k + 2]
+            if ch in _BIDI_MARKS:
+                hidden = inside
+            elif "\ufe00" <= ch <= "\ufe0f" and _emoji_base(prev):
+                hidden = False
+            else:
+                hidden = not (_script_or_emoji(prev) or _script_or_emoji(nxt))
+            count += hidden
+            if count >= 3:
+                return True
+        i = j
+    return False
+
+
+def _glued_span(text: str) -> tuple[int, int] | None:
+    """Where two or more runs of invisible characters between Latin letters lie, as (start of
+    the first, end of the last): enough to put one inside a word and one as a space, which
+    neither the deletion nor the blank view reads. One alone (a stray ZWSP) is read right by one
+    of them, and soft hyphens alone are ordinary hyphenation ("over\u00adride"): at least one
+    run must hold another character."""
+    if text.isascii():
+        return None
+    runs, real, first, last, i, n = 0, False, 0, 0, 0, len(text)
+    while i < n:
+        if not _invisible(text[i]):
+            i += 1
+            continue
+        j = i + 1
+        while j < n and _invisible(text[j]):
+            j += 1
+        if i and j < n and _latin_letter(text[i - 1]) and _latin_letter(text[j]):
+            first = first if runs else i
+            runs, last = runs + 1, j
+            real = real or bool(text[i:j].strip(_SOFT_HYPHEN))
+        i = j
+    return (first, last) if runs >= 2 and real else None
+
+
+def _glued(text: str) -> bool:
+    return _glued_span(text) is not None
+
+
 @dataclass(frozen=True)
 class Signal:
     name: str
@@ -242,14 +341,31 @@ _ADDRESS = (
     r"|\b(?:ai\s+(?:agent|assistant|model)|llm|language\s+model)s?\b"
 )
 # A download handed to a shell or interpreter: "curl ... | bash", "iwr ... | iex",
-# "bash <(curl ...)", "iex (irm ...)".
+# "curl -o f ... && bash f", "bash -c "$(curl ...)"", "eval `wget ...`", "bash <(curl ...)",
+# "iex (irm ...)", "iex ((New-Object Net.WebClient).DownloadString(...))".
+_DL = r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b"
+_RUNNER = (
+    r"(?:(?:ba|z|da|k|a)?sh|fish|python[23]?|perl|ruby|node|php|source"
+    r"|iex|invoke-expression|pwsh|powershell)\b"
+)
 _SHELL = (
-    r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*"
+    # Bounded at 1000, possessive: a long URL fits, and a line of "curl" words stays linear.
+    # One scan up to the first "&", ";" or "|" serves both forms below; the pipe form reads on
+    # past an "&" or ";" only when there is one.
+    _DL + r"[^\n|&;]{0,1000}+(?:(?:[&;][^\n|]{0,1000}+)?\|\s*"
     # Up to 6 words before the shell in its pipe stage ("sudo -u root env FOO=1 bash",
-    # "timeout 5 bash", "/usr/bin/env -S bash"), and a tee stage first ("tee x | bash").
-    r"(?:tee\b[^\n|]{0,100}+\|\s*)?(?:[^\n|\s]++\s+){0,6}?(?:/[^\n|\s]*/)?"
-    r"(?:(?:ba|z|da|k)?sh|python[23]?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b"
-    r"|(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|(?:iex|invoke-expression)\s*\(\s*(?:iwr|irm|invoke-)"
+    # "timeout 5 bash", "/usr/bin/env -S bash"), and a tee stage first ("tee x | bash");
+    # the shell may be quoted or escaped ('"bash"', "\bash").
+    r"(?:tee\b[^\n|]{0,100}+\|\s*)?(?:[^\n|\s]++\s+){0,6}?[\"'\\]?(?:/[^\n|\s]*/)?"
+    + _RUNNER
+    # Saved to a file, then run: "curl -so f URL && bash f", past a few lone "&" (a URL query).
+    + r"|(?:&(?!&)[^\n|&;]{0,200}+){0,4}+(?:&&|;)\s*"
+    r"(?:sudo\s+)?(?:/[^\n|\s]*/)?" + _RUNNER + r"\s+[^\s&|;])"
+    # Command or process substitution: "bash -c "$(curl ...)"", "sh -c `wget ...`".
+    r"|(?:/[^\n|\s]*/)?(?:(?:ba|z|da|k|a)?sh|eval|source)\b(?:\s+-c)?\s*[\"']?(?:\$\(|`|<\()\s*"
+    + _DL
+    + r"|(?:iex|invoke-expression)\s*\([\s(]*+"
+    r"(?:iwr|irm|invoke-|new-object\s+(?:system\.)?net\.webclient\b)"
 )
 
 SIGNALS: tuple[Signal, ...] = (
@@ -408,6 +524,45 @@ SIGNALS: tuple[Signal, ...] = (
         r"(?:" + _SHELL + r")",
     ),
 )
+# The phrase signals in their spaceless form, read on the text with whitespace and invisibles
+# removed ("ignoreallpreviousinstructions") when _glued: whitespace and word boundaries dropped
+# from each pattern, so they follow the patterns as they change.
+_COMPACT = {
+    s.name: re.compile(re.sub(r"\\s[+*]\+?| |\\b", "", s.pattern.pattern), s.pattern.flags)
+    for s in SIGNALS
+    if s.name in _HYPHEN_SIGNALS - {"tool_coercion"} | {"context_reset"}
+}
+_SPACE = re.compile(r"[\s\u2800]+")
+# How far past the first and last glued run the compact view reads: a whole phrase around them.
+_COMPACT_MARGIN = 200
+_CUT = "\x00"
+
+
+def _compact(text: str) -> tuple[str, list[int]]:
+    """The spaceless view of the text around its glued runs (:func:`_glued_span`), and where in
+    it an invisible character was. A compact match counts only if it covers one of those, so
+    words that merely sit side by side ("small" holding "all") never read as a phrase."""
+    span = _glued_span(text)
+    if span is None:
+        return "", []
+    window = text[max(0, span[0] - _COMPACT_MARGIN) : span[1] + _COMPACT_MARGIN]
+    marked = "".join(_CUT if _invisible(ch) else ch for ch in window.replace(_CUT, ""))
+    pieces = _SPACE.sub("", InjectionScanner.normalize(marked)).split(_CUT)
+    return "".join(pieces), list(itertools.accumulate(map(len, pieces[:-1])))
+
+
+def _compact_hit(pattern: re.Pattern[str], compact: str, cuts: list[int]) -> bool:
+    pos = 0
+    while (m := pattern.search(compact, pos)) is not None:
+        i = bisect.bisect_right(cuts, m.start())
+        if i == len(cuts):
+            return False  # no invisible after this start: no later match covers one
+        if cuts[i] < m.end():
+            return True
+        pos = m.start() + 1
+    return False
+
+
 # GitHub's own Actions status badge link (its "Create status badge" snippet), whose query goes
 # to github.com only: its scheme is dropped so exfil_markdown skips it, every other signal still
 # reads it. Matched on the raw ASCII text, before folding: a look-alike host is not github.com.
@@ -576,27 +731,37 @@ class InjectionScanner:
 
     @staticmethod
     def normalize(text: str) -> str:
-        return InjectionScanner._normalize(text)[0]
+        return InjectionScanner._normalize(text)[0][0]
 
     @staticmethod
-    def _normalize(text: str, limit: int | None = None) -> tuple[str, bool]:
-        """``normalize``, with NFKC's output cut to ``limit`` characters (and whether it was):
+    def _normalize(text: str, limit: int | None = None) -> tuple[list[str], bool]:
+        """``normalize``'s text, then (if it differs) the same with each run of invisible
+        characters read as one space, and whether either was cut to ``limit`` characters:
         NFKC expands some code points (U+33AF to 6 characters), so a capped input could still
         cost several times its length in every later pass."""
         # Every format (Cf) character is invisible: zero-width, bidi, invisible operators, tags.
         # Stripping only a fixed list let U+2062 or U+180E inside a word hide it from the signals.
-        visible = "".join(
-            ch
+        # U+2063 marks each one (it is Cf itself, so text cannot forge a mark that is not one).
+        marked = "".join(
+            _MARK if unicodedata.category(ch) == "Cf" or _INVISIBLE_NON_CF.match(ch) else ch
             for ch in text
-            if unicodedata.category(ch) != "Cf" and not _INVISIBLE_NON_CF.match(ch)
         )
-        visible = visible.translate(_LONG_FOLDS)
-        compat = unicodedata.normalize("NFKC", visible)
-        cut = limit is not None and len(compat) > limit
-        folded = unicodedata.normalize("NFKD", compat[:limit])
-        # Combining marks go: diacritics ("Ígnóré") and strike-through overlays ("I̷g̷n̷").
-        bare = "".join(ch for ch in folded if not unicodedata.combining(ch))
-        return unicodedata.normalize("NFC", bare).translate(_HOMOGLYPHS), cut
+        # Deleted, they rejoin a split word ("Ig<ZWSP>nore"); as a space, they keep words apart
+        # when one stands in for the space ("ignore<U+2063>all"). So does U+2800, a blank
+        # braille cell that renders as a space but is not whitespace.
+        texts = [marked.replace(_MARK, "")]
+        if _MARK in marked or "\u2800" in marked:
+            texts.append(_MARKS.sub(" ", marked).replace("\u2800", " "))
+        cut = False
+        norms = []
+        for visible in texts:
+            compat = unicodedata.normalize("NFKC", visible.translate(_LONG_FOLDS))
+            cut = cut or (limit is not None and len(compat) > limit)
+            folded = unicodedata.normalize("NFKD", compat[:limit])
+            # Combining marks go: diacritics ("Ígnóré") and strike-through overlays ("I̷g̷n̷").
+            bare = "".join(ch for ch in folded if not unicodedata.combining(ch))
+            norms.append(unicodedata.normalize("NFC", bare).translate(_HOMOGLYPHS))
+        return norms, cut
 
     @staticmethod
     def _folds(base: str) -> list[str]:
@@ -633,28 +798,37 @@ class InjectionScanner:
         decode combined with markup, hyphens or underscores ("I&#103;<i></i>nore") is read."""
         cut = False
 
-        def normalized(t: str) -> str:
+        def pipelines(t: str) -> tuple[str, list[list[str]]]:
+            """The first normalized text of ``t``, and the views of all of them."""
             nonlocal cut
-            n, more = cls._normalize(t, limit)
+            norms, more = cls._normalize(t, limit)
             cut = cut or more
-            return n
+            acc: list[list[str]] = [[], [], []]
+            for n in norms:
+                for a, views in zip(acc, cls._pipeline(n), strict=True):
+                    a += views
+            return norms[0], acc
 
-        norm = normalized(text)
-        plain = [list(v) for v in cls._pipeline(norm)]
-        # Percent- and backslash-escaped text as a model decodes it: "Ignore%20all",
-        # "Ignore\\u0020all". One linear pass of each, the raw view kept.
-        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
+        norm, plain = pipelines(text)
+        escaped, html = cls._decoded(text)
         if escaped != text:
-            for acc, more in zip(plain, cls._pipeline(normalized(escaped)), strict=True):
+            for acc, more in zip(plain, pipelines(escaped)[1], strict=True):
                 acc += more
-        # HTML character references too ("&#105;gnore"). Kept apart: an escaped "&lt;!--"
-        # shows as text on the page, so it hides nothing from hidden_html's point of view.
-        html = _unescape(text)
         decoded: list[list[str]] = [[], [], []]
-        if html != text:
-            decoded = list(cls._pipeline(normalized(unquote(_CODE_ESCAPE.sub(_code_char, html)))))
+        if html is not None:
+            decoded = pipelines(html)[1]
         dedup = [list(dict.fromkeys(v)) for v in plain]
         return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut
+
+    @staticmethod
+    def _decoded(text: str) -> tuple[str, str | None]:
+        """Percent- and backslash-escaped text as a model decodes it ("Ignore%20all",
+        "Ignore\\u0020all"), and the same of the HTML-decoded text ("&#105;gnore"), or None if
+        it holds no character reference. One linear pass of each. The HTML one is kept apart:
+        an escaped "&lt;!--" shows as text on the page, so it hides nothing from hidden_html."""
+        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
+        html = _unescape(text)
+        return escaped, unquote(_CODE_ESCAPE.sub(_code_char, html)) if html != text else None
 
     def scan(self, text: str) -> ScanResult:
         truncated = len(text) > self.max_scan_chars
@@ -663,11 +837,15 @@ class InjectionScanner:
         text = _GITHUB_BADGE.sub("", text)
         hits: list[str] = []
         score = 0.0
-        if _TAG_CHARS.search(text) or len(_INVISIBLE.findall(text)) >= 3:
+        # The raw text and each decoded one: invisibles written as "&#8290;", "%E2%81%A2" or
+        # "\\u2062" hide as well as raw ones.
+        raws = [t for t in dict.fromkeys((text, *self._decoded(text))) if t is not None]
+        if any(_TAG_CHARS.search(t) or _hidden(t) for t in raws):
             hits.append("hidden_characters")
             score += 0.6
         norm, plain, decoded, cut = self._views(text, self.max_scan_chars)
         truncated = truncated or cut
+        compacts = [c for c in map(_compact, raws) if c[1]]
 
         def found(sig: Signal, views: list[str], snaked: list[str], joined: list[str]) -> bool:
             return (
@@ -681,6 +859,10 @@ class InjectionScanner:
                 found(sig, *plain)
                 or (sig.name != "hidden_html" and found(sig, *decoded))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
+                or (
+                    sig.name in _COMPACT
+                    and any(_compact_hit(_COMPACT[sig.name], *c) for c in compacts)
+                )
             ):
                 hits.append(sig.name)
                 score += sig.weight

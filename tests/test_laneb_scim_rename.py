@@ -73,3 +73,18 @@ def test_a_failed_carry_leaves_the_rename_unstored_so_a_retry_carries_it(app, mo
     _rename(app, rid)
     assert app._tokens.is_user_disabled(NEW) and app._tokens.is_user_disabled(OLD)
     assert call(app, body=chat(), headers=as_user(NEW))[0] == 403
+
+
+def test_a_hardlink_counts_as_the_same_store(tmp_path, monkeypatch):
+    import os
+
+    from agentsec.gateway import ConfigError, Gateway
+    from tests.test_gateway import FakeUpstream, write_config
+    from tests.test_gateway_scim import SCIM, TOKENS
+
+    monkeypatch.setenv("SCIM_TOKEN", "s" * 40)
+    (tmp_path / "tokens.db").write_bytes(b"")
+    os.link(tmp_path / "tokens.db", tmp_path / "scim-link.db")
+    shared = SCIM + "  store: ./scim-link.db\n" + TOKENS
+    with pytest.raises(ConfigError, match="different files"):
+        Gateway(write_config(tmp_path, shared), transport=FakeUpstream())

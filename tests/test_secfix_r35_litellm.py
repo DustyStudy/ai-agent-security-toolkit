@@ -84,7 +84,8 @@ def test_xlam_fence_in_prose_counts_only_known_names():
         '[{"name": "Alice", "age": 3}]',
         'Data:\n```json\n{"name": "Alice", "items": [1, 2]}\n```',
         'Rows:\n```json\n[{"id": 1}, {"id": 2}]\n```',
-        "```json\n" + '{"name": "x", "description": "a tool", "parameters": {}}' + "\n```",
+        # A tool definition (name + parameters) is a call now, as vLLM's llama3_json reads it:
+        # see tests/test_laneb_p2_textcalls.py.
         "<think>hmm</think>The answer is [1, 2].",
     ],
 )

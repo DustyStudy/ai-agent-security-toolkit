@@ -43,6 +43,8 @@ from agentsec.integrations.litellm_textcalls import text_calls
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
+from agentsec.middleware.cancel import CANCEL, checkpoint
+from agentsec.middleware.cancel import Cancelled as Cancelled  # re-exported
 from agentsec.middleware.dlp import (
     DEFAULT_DLP,
     MAX_ARG_DEPTH,
@@ -53,10 +55,11 @@ from agentsec.middleware.dlp import (
     _builtin,
     ssn_late,
 )
-from agentsec.middleware.injection import InjectionScanner, ScanResult
+from agentsec.middleware.injection import _COMPACT, InjectionScanner, ScanResult
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive, fold
 from agentsec.middleware.validators import (
+    ENTITY_REF,
     Action,
     GuardResult,
     OutputGuard,
@@ -535,22 +538,10 @@ def check_runtime(version: str, environ: Mapping[str, str]) -> None:
             )
 
 
-# Set by the glue for a check run in a worker thread: once the hook gave up on it (timeout),
-# the check stops at its next audit write or scanned string instead of running on.
-CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
-    "agentsec_cancel", default=None
-)
+# CANCEL is set by the glue for a check run in a worker thread: once the hook gave up on it
+# (timeout), the check stops at its next audit write or checkpoint instead of running on.
+_live = checkpoint
 _MAX_LISTED = 20  # per-request audit lists (flagged sources, reasons) keep this many
-
-
-class Cancelled(Exception):
-    """The hook stopped waiting for this check."""
-
-
-def _live() -> None:
-    stop = CANCEL.get()
-    if stop is not None and stop.is_set():
-        raise Cancelled
 
 
 class _LiveSink:
@@ -1679,8 +1670,13 @@ def _join_signals(
         for lo, hi in _windows(spaced, budget=budget):
             tick()
             found = set(scanner.scan(text[lo:hi] if lo == 0 else f" {text[lo:hi]}").signals)
-            found.discard("hidden_characters")  # a count of invisible characters (emoji joiners)
             found.discard("encoded_blob")  # runs of letters glued across parts (two hashes)
+            # hidden_characters counts invisible characters across the parts: alone, or beside
+            # a weak signal (tool_coercion, ai_addressed), it is the join adding up stray ones
+            # (emoji joiners, bidi isolates); beside a phrase signal the compact view reads (one
+            # split across parts with invisibles in and between words) it counts as in one text.
+            if not found & _COMPACT.keys():
+                found.discard("hidden_characters")
             if not found:
                 continue
             own = own or [alone(p) for p in parts]
@@ -1696,7 +1692,7 @@ def _join_signals(
             score = max(
                 min(sum(only.get(n, weight.get(n, 1.0)) for n in o | new), 1.0) for o in counted
             )
-            if new and score >= scanner.threshold:
+            if new - {"hidden_characters"} and score >= scanner.threshold:
                 return ScanResult(score=score, signals=sorted(new), flagged=True)
     return None
 
@@ -3019,8 +3015,9 @@ class Checker:
     def _escaped(self, text: str, path: str, found: set[tuple[str, str, str]]) -> list[DlpMatch]:
         """The gateway's :func:`~agentsec.gateway.outbound.escaped` (string escapes decoded
         anywhere in ``text``, level by level, as blocks) read through :meth:`_upstream`, so a long
-        text is scanned in windows as it is raw, not refused for its size."""
-        if "\\" not in text:
+        text is scanned in windows as it is raw, not refused for its size. HTML references
+        (&quot;, &#95;) are decoded there too."""
+        if "\\" not in text and not ENTITY_REF.search(text):
             return []
         from agentsec.gateway.outbound import escaped  # imports this module: not at the top
 
@@ -3570,7 +3567,7 @@ class Checker:
                 hits += [dataclasses.replace(m, location=at) for m in joined]
                 broken |= bool(joined)  # a match across parts cannot be redacted in place
         for where, group in redacted.items():  # an escape split across parts, decoded joined
-            if len(group) > 1 and any("\\" in t for t in group):
+            if len(group) > 1 and any("\\" in t or ENTITY_REF.search(t) for t in group):
                 late = self._escaped("".join(group), _fmt((*where, "(joined)")), set())
                 hits += late
                 broken |= any(m.action in ("redact", "block") for m in late)

@@ -17,7 +17,10 @@ from agentsec.integrations.litellm_policy import (
     _windows,
 )
 from agentsec.middleware.audit import _REPR_ESCAPE, _unescape
+from agentsec.middleware.cancel import checkpoint
 from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_late
+from agentsec.middleware.validators import ENTITY_REF
+from agentsec.middleware.validators import _unescape as _html_unescape
 
 MODES = ("off", "block", "redact")
 # Decode levels read past the raw text: JSON in JSON doubles each backslash, so 8 levels is a
@@ -128,6 +131,7 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
     for i, parts in runs:
         if len(parts) < 2:
             continue
+        checkpoint()
         # Shared with the LiteLLM port: acted spans merged and searched with bisect, so a body of
         # many parts and thousands of redacted keys stays near linear.
         hits += [
@@ -136,13 +140,14 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
             )
             for f in _cross_matches(policy, parts, {}, budget=True)  # past it: _Stop, a 400
         ]
-        if any("\\" in p for p in parts):
+        if any("\\" in p or ENTITY_REF.search(p) for p in parts):
             # A model server json-decodes each part and then joins them, so a secret both
-            # escaped and split is whole only in the decoded join. What each part's own scans
+            # escaped and split is whole only in the decoded join (an HTML reference too). What each part's own scans
             # already reported (screen() and escaped()) is not reported again.
             found: set[tuple[str, str, str]] = set()
             texts = []
             for p in parts:
+                checkpoint()
                 result = policy.scan(p, "upstream")
                 found.update(
                     (
@@ -183,6 +188,7 @@ def keyed(clean: Any, policy: DlpPolicy, seen: set[tuple[str, str, str]]) -> lis
         return [DlpMatch("scan_limit", "credentials", "upstream", 0, 0, "block")]
     hits = []
     for text in dict.fromkeys(texts):
+        checkpoint()
         for m in policy.scan(text, "upstream").matches:
             action = "block" if m.action == "redact" else m.action
             # Same action as screen()'s record, so dropping this copy cannot change the decision.
@@ -206,6 +212,7 @@ def screen(
     Walks the whole request: all roles, history, tool_calls arguments, tool results, tool
     definitions.
     """
+    checkpoint()  # each value and key: a request of many small ones loops here
     if isinstance(value, str):
         result = policy.scan(value, "upstream")
         hits += [dataclasses.replace(m, location=path) for m in result.matches]
@@ -267,12 +274,16 @@ def escaped(
     (PHP writes every "/" as a backslash-slash, .NET "+" as a backslash-u002B), and a model
     server json-decodes tool results and arguments before the model reads them. Pass the
     redacted text, so a value already redacted is not found again, and ``found`` (each match's
-    kind, action and text), which gets every new match too, so none is counted twice."""
+    kind, action and text), which gets every new match too, so none is counted twice. HTML
+    character references (&quot;, &#95;, &lowbar;) are decoded too, on the raw text and the
+    deepest level: a model reads them as the characters they stand for."""
+    raw = text
     limit = DlpMatch("scan_limit", "credentials", "upstream", 0, 0, "block", location=path)
     monitor = policy.strictest("upstream") == "monitor"
     hits: list[DlpMatch] = []
     levels: list[tuple[str, list[int]]] = []  # each level, and where its decode wrote
     while "\\" in text:
+        checkpoint()
         decoded, at = _decode(text)
         if not at:
             break
@@ -284,21 +295,31 @@ def escaped(
     # decode wrote, as elsewhere it reads as the level before: a secret can be whole only on a
     # middle level (decoding again rewrites a backslash inside it), so none is skipped.
     budget = len(levels[0][0]) * MIDDLE_LEVEL_SCANS if levels else 0
+    texts: list[str] = []
     for i, (level, at) in enumerate(levels):
-        texts = [level]
+        checkpoint()
         if 0 < i < len(levels) - 1:
-            texts = [level[lo:hi] for lo, hi in _around(at, len(level))]
-            budget -= sum(map(len, texts))
+            middle = [level[lo:hi] for lo, hi in _around(at, len(level))]
+            budget -= sum(map(len, middle))
             if budget < 0:  # dense escapes on many levels: refused rather than scanned
                 hits += [] if monitor or limit in hits else [limit]
                 continue  # the deepest level is still scanned
-        for part in texts:
-            for m in policy.scan(part, "upstream").matches:
-                action = "block" if m.action == "redact" else m.action
-                key = (m.kind, action, part[m.offset : m.offset + m.length])
-                if key not in found:
-                    found.add(key)
-                    hits.append(dataclasses.replace(m, location=f"{path}.(decoded)", action=action))
+            texts += middle
+        else:
+            texts.append(level)
+    # Each HTML view is one linear pass and one scan, made only when the text holds a "&".
+    for view in dict.fromkeys((raw, levels[-1][0] if levels else raw)):
+        checkpoint()
+        if ENTITY_REF.search(view) and (html := _html_unescape(view)) != view:
+            texts.append(html)
+    for part in texts:
+        checkpoint()
+        for m in policy.scan(part, "upstream").matches:
+            action = "block" if m.action == "redact" else m.action
+            key = (m.kind, action, part[m.offset : m.offset + m.length])
+            if key not in found:
+                found.add(key)
+                hits.append(dataclasses.replace(m, location=f"{path}.(decoded)", action=action))
     return hits
 
 
@@ -306,7 +327,9 @@ def _decode(text: str) -> tuple[str, list[int]]:
     """``text`` with one level of string escapes decoded, and where in it each decoded escape
     landed (none: nothing changed)."""
     out, at, pos, size = [], [], 0, 0
-    for m in _REPR_ESCAPE.finditer(text):
+    for n, m in enumerate(_REPR_ESCAPE.finditer(text)):
+        if not n % 1024:  # one per escape: a long text can hold 100k
+            checkpoint()
         char = _unescape(m)
         if char == m[0]:  # kept as written (a lone surrogate)
             continue

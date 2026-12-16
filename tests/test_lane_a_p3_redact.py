@@ -244,3 +244,61 @@ def test_p3_1_gateway_blocks_or_redacts_escaped_secret(tmp_path, content: str) -
         assert status == 400 and up.requests == []
     else:
         assert status == 200 and _S not in json.dumps(up.requests)
+
+
+# --- Review 2, item 1: HTML references as a browser decodes them -------------------------------
+
+
+def _first_p(ref: str) -> str:
+    """_GH with its "p" written as ``ref``."""
+    return _GH.replace("p", ref, 1)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _first_p(_AMP + "#112"),  # no ";" before a non-digit
+        _first_p(_AMP + "#x70"),
+        _first_p(_AMP + "#00000112;"),  # leading zeros past 7 digits
+        _first_p(_AMP + "#x0000070;"),
+        _GH.replace("_", _AMP + "lowbar;"),
+        _GH.replace("_", _AMP + "UnderBar;"),
+        _first_p(_AMP + "amp;#112;"),  # double-encoded
+        _first_p(_AMP + "AMP;#x70;"),
+    ],
+)
+def test_r2_1_html_forms_decoded(text: str) -> None:
+    out = _red(text)
+    assert _GH[6:] not in out
+    assert _GH[6:] not in _plain(text)
+    assert "[REDACTED:" in out and out.endswith("]")  # the whole encoded span, nothing left
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "AT" + _AMP + "T and a" + _AMP + "b",
+        "a" + _AMP + "nbsp;b " + _AMP + "nbsp " + _AMP + "period; " + _AMP + "colon;",
+        "https://x.example/?a=1" + _AMP + "id=12" + _AMP + "#12",
+        "x" + _AMP + "#1234567890 " + _AMP + "#00000000000000 " + _AMP + "#x",
+        _AMP + "amp;amp; " + _AMP + "amp;lt;b" + _AMP + "amp;gt; " + _AMP + "amp;#169;",
+        "Ben" + _AMP + "amp;Jerry" + _AMP + "#39;s " + _AMP + "commat;home " + _AMP + "num;1",
+    ],
+)
+def test_r2_1_ordinary_html_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        _AMP + "#112",
+        _AMP + "#" + "0" * 40 + "112;",
+        _AMP + "amp;#112;",
+        _AMP + "amp;" * 3,
+        _AMP + "lowbar;x",
+    ],
+)
+def test_r2_1_html_forms_stay_linear(unit: str) -> None:
+    with cpu_budget(_ESC_BUDGET):
+        redact_text(_adversarial(unit), raw=True)

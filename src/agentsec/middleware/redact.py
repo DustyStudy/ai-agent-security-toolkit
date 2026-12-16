@@ -112,19 +112,37 @@ _PCT_KEY = re.compile(
     r"|(?:api|access)(?:[_-]|%5F|%2D)?key"
 )
 _PCT_NEAR = 64
+# An HTML character reference as a browser decodes it: leading zeros past 7 decimal (6 hex)
+# digits, no ";" when a non-digit follows (gh&#112_...), and a few named ones beyond the five.
+_HTML_NAMED = {"quot": '"', "amp": "&", "apos": "'", "lt": "<", "gt": ">"}
+_HTML_NAMED_CS = {
+    "lowbar": "_",
+    "UnderBar": "_",
+    "period": ".",
+    "hyphen": "-",  # U+2010 in HTML: "-" here, as fold_char would read it
+    "dash": "-",
+    "colon": ":",
+    "sol": "/",
+    "num": "#",
+    "equals": "=",
+    "plus": "+",
+    "commat": "@",
+    "percnt": "%",
+    "nbsp": "\xa0",
+}
+_HTML_REF_SRC = (
+    r"(?P<num>&#(?:0*+[0-9]{1,7}+(?:;|(?![0-9]))|[xX]0*+[0-9a-fA-F]{1,6}+(?:;|(?![0-9a-fA-F]))))"
+    r"|(?P<named>&(?:(?i:quot|amp|apos|lt|gt)|" + "|".join(_HTML_NAMED_CS) + r");)"
+)
 # A JSON string escape (a surrogate pair first, as one) or an HTML character reference.
 _ESC = re.compile(
     r"(?P<pair>\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2})"
     r"|(?P<u>\\u[0-9a-fA-F]{4})|(?P<bs>\\[\"/\\])"
-    r"|(?P<num>&#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6});)"
-    r"|(?P<named>&(?i:quot|amp|apos|lt|gt);)"
+    r"|" + _HTML_REF_SRC
 )
 # HTML character references only: the gateway decodes JSON escapes itself and blocks what they
 # hide, but reads HTML references as written.
-_HTML_REF = re.compile(
-    r"(?P<num>&#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6});)|(?P<named>&(?i:quot|amp|apos|lt|gt);)"
-)
-_HTML_NAMED = {"quot": '"', "amp": "&", "apos": "'", "lt": "<", "gt": ">"}
+_HTML_REF = re.compile(_HTML_REF_SRC)
 _WS = re.compile(r"\s")
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
 
@@ -186,14 +204,16 @@ def _esc_char(m: re.Match[str]) -> str:
     elif g == "bs":
         return t[1]
     elif g == "num":
-        code = int(t[3:-1], 16) if t[2] in "xX" else int(t[2:-1])
+        body = t.rstrip(";")
+        code = int(body[3:], 16) if body[2] in "xX" else int(body[2:])
     else:
-        return _HTML_NAMED[t[1:-1].lower()]
+        name = t[1:-1]
+        return _HTML_NAMED_CS.get(name) or _HTML_NAMED[name.lower()]
     return chr(code) if code <= 0x10FFFF and not 0xD800 <= code < 0xE000 else ""
 
 
 def _esc_round(
-    text: str, starts: Sequence[int], esc: re.Pattern[str] = _ESC
+    text: str, starts: Sequence[int], ends: Sequence[int], esc: re.Pattern[str] = _ESC
 ) -> tuple[str, list[int], list[int]]:
     """``text`` with JSON string escapes and HTML character references decoded, each decoded
     character carrying its escape's span in the caller's text, as in :func:`_pct_round`."""
@@ -206,15 +226,19 @@ def _esc_round(
             continue
         out.append(text[cursor : m.start()])
         s.extend(starts[cursor : m.start()])
-        e.extend(i + 1 for i in starts[cursor : m.start()])
+        e.extend(ends[cursor : m.start()])
         out.append(ch)
         s.append(starts[m.start()])
-        e.append(starts[m.end() - 1] + 1)
+        e.append(ends[m.end() - 1])
         cursor = m.end()
     out.append(text[cursor:])
     s.extend(starts[cursor:])
-    e.extend(i + 1 for i in starts[cursor:])
+    e.extend(ends[cursor:])
     return "".join(out), s, e
+
+
+# An escape whose decoding may leave another: &amp;#112; or, for JSON, \\u0070.
+_ESC_TWICE = re.compile(r"(?i)&amp;|\\\\u")
 
 
 def _esc_windows(
@@ -224,7 +248,14 @@ def _esc_windows(
     \\" around one) and HTML character references (&quot;, &#95;), as :func:`_pct_windows`.
     ``esc``: which escapes (_HTML_REF for HTML references alone). Empty when there is none."""
     spans = [m.span() for m in esc.finditer(text)]
-    return _windows(text, origin, spans, lambda c, st: _esc_round(c, st, esc))
+
+    def decode(chunk: str, starts: Sequence[int]) -> tuple[str, list[int], list[int]]:
+        view = _esc_round(chunk, starts, [i + 1 for i in starts], esc)
+        if _ESC_TWICE.search(chunk):  # double-encoded: one more round, no more
+            view = _esc_round(*view, esc)
+        return view
+
+    return _windows(text, origin, spans, decode)
 
 
 def _windows(

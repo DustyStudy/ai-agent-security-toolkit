@@ -15,12 +15,16 @@ import hmac
 import json
 import os
 import re
+import re._constants as _sre  # a pattern's parsed form, for ReDoS probes
+import re._parser as _sre_parser
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
 import sys
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from enum import Enum
 from pathlib import Path
+from types import MemberDescriptorType, ModuleType
 from typing import Any
 
 from agentsec.middleware.audit import (
@@ -353,7 +357,7 @@ class DlpPolicy:
                 ):
                     return self._too_big("tool_args", "", tool, total)
                 matches += self._matches(text, "tool_args", tool, path)
-        except _TooDeep:
+        except Exception:  # _TooDeep, or an argument that raises when read: fail closed
             return self._too_big("tool_args", "", tool, total)
         return DlpResult("", _strictest(matches), *_cap(matches))
 
@@ -365,7 +369,7 @@ class DlpPolicy:
                 self._argv_text(text) if isinstance(text, _Argv) else text
                 for _, text in _strings(value, "", self.detectors)
             ]
-        except _TooDeep:
+        except Exception:  # _TooDeep, or a value that raises when read: fail closed
             return None
         return [t for t in texts if t is not None]
 
@@ -627,6 +631,115 @@ class _Argv(str):
         return self
 
 
+def _plain(value: Any) -> Any:
+    """``value`` as the JSON-like types the walks read, so no argument type is skipped."""
+    if value is None or isinstance(value, str | int | float | dict | list | tuple):
+        return value
+    if isinstance(value, bytes | bytearray | memoryview):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, Collection):  # set, frozenset, deque; not an iterator, used up if read
+        return list(value)
+    if isinstance(value, Iterator):  # iterator or generator: reading it would use it up
+        raise _TooDeep
+    if isinstance(value, Enum):
+        return [str(value), value.value]  # str(E.K) is "E.K": the value is what is sent
+    cls = type(value)
+    # Objects reach here only from in-process callers (tool-call JSON cannot make one), so
+    # their attributes are read best effort: a walk that fails or overflows scans the text.
+    try:
+        own = _own_attrs(value)
+        plain = cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__
+        # An object with its own text has its plain data read, not the objects it links to (a
+        # Logger's manager reaches every logger): those are read as their text.
+        attrs = None if own is None else _attr_dict(own, {id(value)}, 0, [_ATTR_NODES], plain)
+    except Exception:  # noqa: BLE001 - best effort: fall back to the text, as before the walk
+        own, attrs = {}, None
+    if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__:
+        # The default text is "<O object at 0x...>": walk the attributes, or fail closed
+        # (its text says nothing, so a walk that overflowed or failed is not scanned at all)
+        if own is None or attrs is None:
+            raise _TooDeep
+        return attrs
+    try:
+        text = str(value)  # any other object is scanned as its text: unknown types fail closed
+    except Exception:  # an object whose __str__/__repr__ raises is not scanned: fail closed
+        raise _TooDeep from None
+    # A custom __str__ or repr=False can hide attributes the tool still reads: scan both
+    return [text, attrs] if attrs else text
+
+
+_ATTR_DEPTH = 16  # bounds of the best-effort attribute walk
+_ATTR_NODES = 2000
+
+
+def _own_attrs(value: Any) -> dict[str, Any] | None:
+    """An object's stored attributes: its instance __dict__ and its set __slots__ members (a
+    dataclass's fields are one or the other). Properties and __getattr__ are not called: they
+    run code. None: it stores none (a builtin such as a datetime or a Path)."""
+    if isinstance(value, type | ModuleType):
+        return None  # a class or module namespace is code, not an argument's data
+    found: dict[str, Any] | None = None
+    try:
+        d = object.__getattribute__(value, "__dict__")
+    except AttributeError:
+        d = None
+    if type(d) is dict:
+        found = dict(d)
+    for klass in type(value).__mro__:
+        slots = vars(klass).get("__slots__", ())
+        for name in [slots] if isinstance(slots, str) else slots:
+            if name.startswith("__") and not name.endswith("__"):
+                name = f"_{klass.__name__.lstrip('_')}{name}"  # a private slot's mangled name
+            desc = vars(klass).get(name)
+            if type(desc) is not MemberDescriptorType:
+                continue
+            try:
+                item = desc.__get__(value, klass)  # the slot's raw read: no user code runs
+            except AttributeError:
+                continue  # an unset slot
+            found = {} if found is None else found
+            found.setdefault(name, item)
+    return found
+
+
+def _attr_tree(value: Any, seen: set[int], depth: int, budget: list[int], objects: bool) -> Any:
+    """``value`` as plain data, reading objects' stored attributes. A value already seen (a
+    cycle) is skipped; past the depth or node bounds this raises, and the caller scans text."""
+    budget[0] -= 1
+    if depth > _ATTR_DEPTH or budget[0] < 0:
+        raise _TooDeep
+    if value is None or isinstance(value, str | int | float):
+        return value
+    if isinstance(value, bytes | bytearray | memoryview):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, Iterator) or id(value) in seen:
+        return None  # an iterator is used up if read; a cycle is read already
+    seen.add(id(value))
+    if isinstance(value, dict):
+        return {k: _attr_tree(v, seen, depth + 1, budget, objects) for k, v in value.items()}
+    if isinstance(value, list | tuple | set | frozenset):
+        return [_attr_tree(v, seen, depth + 1, budget, objects) for v in value]
+    if isinstance(value, Enum):
+        return [str(value), _attr_tree(value.value, seen, depth + 1, budget, objects)]
+    own = _own_attrs(value)
+    cls = type(value)
+    text = None if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__ else str(value)
+    if own is None or text is not None or not objects:
+        # A nested object with its own text is read as that text: walking every one (a Logger's
+        # manager, its handlers...) reaches global registries and other code's data.
+        return text
+    return _attr_dict(own, seen, depth, budget, objects)  # one level per object, not two
+
+
+def _attr_dict(
+    own: dict[str, Any], seen: set[int], depth: int, budget: list[int], objects: bool = True
+) -> Any:
+    # ``own`` is a fresh copy, so its id is not added to ``seen`` (a later copy may reuse it)
+    return {k: _attr_tree(v, seen, depth + 1, budget, objects) for k, v in own.items()}
+
+
 def _strings(
     value: Any, path: str, extra: tuple[_Rule, ...] = (), depth: int = 0
 ) -> Iterator[tuple[str, str]]:
@@ -634,6 +747,7 @@ def _strings(
     ``MAX_ARG_DEPTH``: a repr() of the subtree escapes "\\n" to text that hides a token."""
     if depth > MAX_ARG_DEPTH:
         raise _TooDeep
+    value = _plain(value)
     if isinstance(value, str):
         yield path, value
     elif isinstance(value, int | float) and not isinstance(value, bool):
@@ -667,42 +781,43 @@ def _strings(
             yield f"{path}.(joined)", _Argv([t for _, t in run])
 
 
+def _all_pairs(pairs: list[tuple[str, Any]]) -> Any:
+    """A JSON object with every pair kept: json.loads keeps only a duplicate key's last value,
+    so {"note": x, "note": "ok"} hid x. Unique keys give the dict; duplicates give that dict
+    then each shadowed pair as its own {key: value}, so every value is read under its key."""
+    last = {k: i for i, (k, _) in enumerate(pairs)}
+    if len(last) == len(pairs):
+        return dict(pairs)
+    return [dict(pairs), *({k: v} for i, (k, v) in enumerate(pairs) if last[k] != i)]
+
+
+def _json_all_pairs(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_all_pairs)
+
+
 _PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})
 
 
-def _json_strings(value: Any, path: str, extra: tuple[_Rule, ...]) -> Iterator[tuple[str, str]]:
+def _json_strings(
+    value: Any, path: str, extra: tuple[_Rule, ...], inside: int = 0
+) -> Iterator[tuple[str, str]]:
     """:func:`_strings`, plus every string and key of each string that is JSON (a body or
     payload argument), ``_JSON_DEPTH`` strings deep: the API that gets it decodes it,
-    "\\u0067hp_" to "ghp_". Those are read as text, not under their keys' names, as the
-    string itself was."""
+    "\\u0067hp_" to "ghp_". The decoded JSON is walked as the native value would be, keys
+    and all, so {"password": {"v": x}} as a JSON string is read as the dict is."""
     for p, text in _strings(value, path, extra):
         yield p, text
-        if not isinstance(text, _Argv):
-            yield from _json_leaves(text, p, 0)
-
-
-def _json_leaves(text: str, path: str, inside: int) -> Iterator[tuple[str, str]]:
-    if text.lstrip()[:1] not in ("{", "["):
-        return
-    try:
-        decoded = json.loads(text)
-    except (ValueError, RecursionError):
-        return  # not JSON: read as the text it is, at any depth
-    if inside >= _JSON_DEPTH:
-        raise _TooDeep  # JSON still to decode past the cap is not scanned: fail closed
-    stack: list[tuple[Any, int]] = [(decoded, 0)]
-    while stack:
-        node, depth = stack.pop()
-        if depth > MAX_ARG_DEPTH:
-            raise _TooDeep
-        if isinstance(node, str):
-            yield f"{path}.(json)", node
-            yield from _json_leaves(node, f"{path}.(json)", inside + 1)
-        elif isinstance(node, dict):
-            for k, v in node.items():
-                stack += [(str(k), depth), (v, depth + 1)]
-        elif isinstance(node, list):
-            stack += [(v, depth + 1) for v in node]
+        if isinstance(text, _Argv) or text.lstrip()[:1] not in ("{", "["):
+            continue
+        try:
+            decoded = _json_all_pairs(text)
+        except RecursionError:
+            raise _TooDeep from None  # valid JSON nested past the parser's limit: fail closed
+        except ValueError:
+            continue  # not JSON: read as the text it is, at any depth
+        if inside >= _JSON_DEPTH:
+            raise _TooDeep  # JSON still to decode past the cap is not scanned: fail closed
+        yield from _json_strings(decoded, f"{p}.(json)", extra, inside + 1)
 
 
 def _keyed(
@@ -711,7 +826,7 @@ def _keyed(
     """``value`` under dict key or header name ``key``. Under a credential key (by the audit
     logger's rule) every scalar, nested or not, is scanned with its name: {"password": x} is
     "password: x", so the assignment and header rules, which need the name, see it."""
-    kind = _credential_key(key[-200:])
+    kind = None if _auth_type(key, value) else _credential_key(key[-200:])
     words = _KEY_WORDS.findall(key[-200:])
     if (
         kind == "secret_assignment"
@@ -742,6 +857,39 @@ def _keyed(
 # A bare scheme name ({"Authorization": {"enum": ["Bearer"]}} in a tool schema) carries no
 # credential.
 _AUTH_SCHEMES = frozenset({"bearer", "basic", "digest", "token", "negotiate", "ntlm"})
+# Nor does an auth type name under a type field ({"auth": {"type": "oauth2"}}); under a value
+# key ({"password": "oauth2"}) the same word is the credential itself.
+_AUTH_TYPES = _AUTH_SCHEMES | {"oauth", "oauth1", "oauth2", "apikey", "api_key", "jwt"}
+_AUTH_TYPE_FIELDS = frozenset(
+    {"type", "auth_type", "scheme", "grant_type", "token_type", "kind", "method"}
+)
+
+
+def _auth_type(key: str, value: Any) -> bool:
+    return (
+        key.lower() in _AUTH_TYPE_FIELDS
+        and isinstance(value, str)
+        and fold(value.strip()).lower() in _AUTH_TYPES
+    )
+
+
+# After a scheme only a plain variable is a placeholder: the full _REFERENCE also takes
+# "$(...)", "{{...}}" and "%...%", whose insides can be the credential itself.
+# Only after Bearer or Token, and only an UPPER_SNAKE name: "$hunter2" reads as a password.
+_PLACEHOLDER_SCHEMES = frozenset({"bearer", "token"})
+_SCHEME_VAR = re.compile(r"\$(?:[A-Z][A-Z0-9_]{0,63}|\{[A-Za-z_][A-Za-z0-9_]{0,63}\})")
+# Letters and digits alternating twice in one word ("TR0UB4DOR", "Q8ZR2"): a secret, not a
+# variable name (OAUTH2_TOKEN, S3_KEY, SHA256 alternate once).
+_RANDOM_NAME = re.compile(r"[A-Za-z][0-9]+[A-Za-z]+[0-9]")
+
+
+def _scheme_placeholder(scheme: str, rest: str) -> bool:
+    """ "Bearer $TOKEN" or "Bearer ${API_TOKEN}", unless the name reads as a secret itself."""
+    return (
+        scheme.lower() in _PLACEHOLDER_SCHEMES
+        and bool(_SCHEME_VAR.fullmatch(rest))
+        and not _RANDOM_NAME.search(rest)
+    )
 
 
 def _named(
@@ -751,6 +899,7 @@ def _named(
     # auth=("user", "pw") or {"Authorization": ["Basic ..."]} keeps the key's name.
     if depth > MAX_ARG_DEPTH:
         raise _TooDeep
+    value = _plain(value)
     if isinstance(value, dict):
         for k, v in value.items():
             key, sub = str(k), f"{path}.{_safe_key(str(k), extra)}"
@@ -758,7 +907,10 @@ def _named(
             # A password key under another credential key ({"pin": {"db_password": 1234}})
             # keeps its own name: a number is scanned with it only under a password name.
             inner = "password" if _credential_key(key[-200:]) == "password_assignment" else name
-            yield from _named(inner, v, sub, extra, depth + 1)
+            if _auth_type(key, v):
+                yield sub, v  # {"auth": {"type": "oauth2"}}: a type name, scanned bare
+            else:
+                yield from _named(inner, v, sub, extra, depth + 1)
             if name != "ssn" and _ssn_key(key[-200:]):  # {"auth": {"ssn": 123456789}}
                 yield from _ssn_leaves(v, sub, extra, depth + 1)
     elif isinstance(value, list | tuple):
@@ -775,12 +927,17 @@ def _named(
             ):
                 yield from _ssn_leaves(v[1], f"{path}[{i}][1]", extra, depth + 2)
     elif isinstance(value, str):
-        text = f"{name}: {value}"
+        bare = fold(value.strip())
+        # A bare scheme name is scanned bare: "secret: bearer" reads as a password
+        text = value if bare.lower() in _AUTH_SCHEMES else f"{name}: {value}"
+        scheme, rest = (re.split(r"\s+", bare, maxsplit=1) + [""])[:2]
         if (
             name != "ssn"
             and len(value.strip()) >= 4
-            and not _REFERENCE.fullmatch(fold(value.strip()))
-            and fold(value.strip()).lower() not in _AUTH_SCHEMES
+            and not _REFERENCE.fullmatch(bare)
+            # "Bearer $TOKEN": a scheme then a reference is a placeholder, not a credential
+            and not _scheme_placeholder(scheme, rest.strip())
+            and bare.lower() not in _AUTH_SCHEMES
             and not find_sensitive(
                 text, include_pii=False, raw=True, skip=lambda f: _is_reference(text, f)
             )
@@ -824,25 +981,33 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
         return tuple(reversed(keys))
 
     # The path as a parent link, built only for a yield: a copy per level is quadratic in depth.
-    stack: list[tuple[Any, Any, bool, int]] = [(None, node, False, 0)]
+    stack: list[tuple[Any, Any, bool, int, int]] = [(None, node, False, 0, 0)]
     while stack:
-        link, value, under, inside = stack.pop()
+        link, value, under, inside, depth = stack.pop()
+        if depth > _SSN_NEST_DEPTH:
+            raise _TooDeep  # decoded JSON this deep: one cap on every platform, not each parser's
+        value = _plain(value)
         if isinstance(value, Mapping):
             stack += [
-                ((link, k), v, under or _ssn_key(str(k)[-200:]), inside) for k, v in value.items()
+                ((link, k), v, under or _ssn_key(str(k)[-200:]), inside, depth + (inside > 0))
+                for k, v in value.items()
             ]
         elif isinstance(value, list | tuple):
-            stack += [((link, i), v, under, inside) for i, v in enumerate(value)]
+            stack += [
+                ((link, i), v, under, inside, depth + (inside > 0)) for i, v in enumerate(value)
+            ]
         elif isinstance(value, str):
             if value.lstrip()[:1] in ("{", "["):
                 try:
-                    decoded = json.loads(value)
-                except (ValueError, RecursionError):
+                    decoded = _json_all_pairs(value)
+                except RecursionError:
+                    raise _TooDeep from None  # nested past the parser's limit: fail closed
+                except ValueError:
                     pass
                 else:
                     if inside >= _SSN_JSON_DEPTH:
                         raise _TooDeep  # JSON past the cap is not read: ssn_late fails closed
-                    stack.append(((link, "(json)"), decoded, under, inside + 1))
+                    stack.append(((link, "(json)"), decoded, under, inside + 1, depth))
                     continue
             if under:
                 yield full(link), f"ssn: {value}"
@@ -854,6 +1019,7 @@ _JSON_DEPTH = 4  # JSON inside JSON strings, decoded this deep (as the LiteLLM f
 # ssn_labelled reads as deep as the gateway decodes escapes (outbound.MAX_DECODE_LEVELS), so a
 # body that gate forwards is never blocked here only for its depth.
 _SSN_JSON_DEPTH = 8
+_SSN_NEST_DEPTH = 1000  # nesting read in one body: about where CPython's JSON parser stops
 
 
 def ssn_late(policy: DlpPolicy, node: Any) -> Iterator[tuple[tuple[Any, ...], DlpMatch]]:
@@ -875,7 +1041,7 @@ def ssn_late(policy: DlpPolicy, node: Any) -> Iterator[tuple[tuple[Any, ...], Dl
             for m in found:
                 if not any(a <= m.offset and m.offset + m.length <= b for a, b in seen):
                     yield path, m
-    except _TooDeep:
+    except Exception:  # _TooDeep, or a value that raises when read: fail closed
         if policy.strictest("upstream") in _ACTS:
             yield (), DlpMatch("scan_limit", "unscanned", "upstream", 0, 0, "block")
 
@@ -937,10 +1103,28 @@ def _detectors(raw: Any) -> tuple[tuple[_Rule, ...], dict[str, str]]:
 
 
 def _probe_chars(source: str) -> list[str]:
-    """The pattern's own literal characters, plus a letter, a digit and a space for classes
-    like \\w and \\d. Long runs of these, with and without a tail that cannot match, are
-    the shapes that make a backtracking pattern explode."""
-    return list(dict.fromkeys(c for c in source + "a0 " if c not in "\\^$.|?*+()[]{}"))[:48]
+    """The characters the parsed pattern names (each literal, and each range's ends and
+    middle, so an escaped [\\u4e00-\\u9fff] is probed too), plus a letter, a digit and a
+    space for classes like \\w and \\d. Long runs of these, with and without a tail that
+    cannot match, are the shapes that make a backtracking pattern explode."""
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, _sre_parser.SubPattern | list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, tuple):
+            if len(node) == 2 and node[0] is _sre.LITERAL:
+                found.append(chr(node[1]))
+            elif len(node) == 2 and node[0] is _sre.RANGE:
+                lo, hi = node[1]
+                found.extend(map(chr, (lo, (lo + hi) // 2, hi)))
+            else:
+                for item in node:
+                    walk(item)
+
+    walk(_sre_parser.parse(source))
+    return list(dict.fromkeys([*found, *"a0 "]))[:48]
 
 
 # faulthandler's watchdog is a C thread that needs no GIL, so it ends a probe stuck inside re.

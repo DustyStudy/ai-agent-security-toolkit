@@ -12,6 +12,10 @@ import pytest
 from agentsec.middleware.redact import redact_text
 from tests.timing import cpu_budget
 
+# A 200k-char scan runs every rule: ~1.0-1.7 s CPU alone, up to ~7 s under pytest -n auto (24
+# workers); 8 s (x BUDGET_SCALE) keeps a 2x margin and a quadratic blowup still takes minutes.
+_LINEAR = 8
+
 
 def _red(text: str) -> str:
     return redact_text(text, raw=True)[0]
@@ -145,7 +149,7 @@ def test_kubeconfig_certificate_data_is_public() -> None:
     "unit", ["Private-Lines: 1\n", "LS0tLS1CRUdJTi", "---- BEGIN X " + _PK + " ----"]
 )
 def test_key_rules_stay_linear(unit: str) -> None:
-    with cpu_budget(2):
+    with cpu_budget(_LINEAR):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
 
 
@@ -270,7 +274,7 @@ def test_bytes_literal_cookie_value() -> None:
     ],
 )
 def test_new_rules_stay_linear(unit: str) -> None:
-    with cpu_budget(2):
+    with cpu_budget(_LINEAR):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])
 
 
@@ -461,5 +465,5 @@ def test_armor_spelling_variants(text: str) -> None:
     ],
 )
 def test_second_review_rules_stay_linear(unit: str) -> None:
-    with cpu_budget(2):
+    with cpu_budget(_LINEAR):
         redact_text((unit * (200_000 // len(unit) + 1))[:200_000])

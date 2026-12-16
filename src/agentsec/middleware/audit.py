@@ -30,7 +30,16 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    ItemsView,
+    Iterable,
+    Iterator,
+    KeysView,
+    Mapping,
+    Sequence,
+    ValuesView,
+)
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -356,16 +365,21 @@ def _argv_only(
 def _argv_runs(items: Sequence[Any]) -> list[list[tuple[int, str]]]:
     """Runs of two or more consecutive scalars in ``items`` that hold a string, as (index,
     text), each read as a command line: numbers as their JSON text (["-P", 3306, "--password",
-    x]). Anything else (None, a dict, a list, a bool) ends a run."""
+    x]), bytes as latin-1 text ([b"--password", b"x"] from subprocess). Anything else (None,
+    a dict, a list, a bool) ends a run."""
     runs: list[list[tuple[int, str]]] = [[]]
     for i, v in enumerate(items):
         if isinstance(v, str):
             runs[-1].append((i, v))
+        elif isinstance(v, bytes | bytearray | memoryview):
+            runs[-1].append((i, bytes(v).decode("latin-1")))
         elif isinstance(v, int | float) and not isinstance(v, bool):
             runs[-1].append((i, json.dumps(v)))
         elif runs[-1]:
             runs.append([])
-    return [r for r in runs if len(r) > 1 and any(isinstance(items[i], str) for i, _ in r)]
+    return [
+        r for r in runs if len(r) > 1 and any(not isinstance(items[i], int | float) for i, _ in r)
+    ]
 
 
 def _unique_keys(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
@@ -551,10 +565,12 @@ class AuditLogger:
                 # (b"name", b"value") pairs below, so b"authorization" is the authorization key.
                 items = [
                     (
-                        k.decode("latin-1"),
-                        v.decode("latin-1") if isinstance(v, bytes | bytearray) else v,
+                        bytes(k).decode("latin-1"),
+                        bytes(v).decode("latin-1")
+                        if isinstance(v, bytes | bytearray | memoryview)
+                        else v,
                     )
-                    if isinstance(k, bytes | bytearray)
+                    if isinstance(k, bytes | bytearray | memoryview)
                     else (k, v)
                     for k, v in items
                 ]
@@ -568,6 +584,25 @@ class AuditLogger:
                 )
                 for k, v in items
             )
+        if isinstance(value, KeysView | ValuesView | ItemsView):
+            # dict views carry .mapping; collections.abc views (a Mapping subclass, ChainMap)
+            # only the private _mapping.
+            try:
+                mapping = getattr(value, "mapping", None) or getattr(value, "_mapping", None)
+                raw = (
+                    dict(mapping)
+                    if isinstance(value, ValuesView) and isinstance(mapping, Mapping)
+                    else None
+                )
+            except Exception:  # noqa: BLE001 - an odd view: log it as its list
+                raw = None
+            if raw is not None:
+                # d.values() is read under its keys, so {"password": x}.values() is still
+                # redacted; a list stored by index ({0: "mysql", 1: "--password", 2: x}) is argv.
+                if self._redact and all(type(k) is int for k in raw):
+                    raw = dict(zip(raw, self._argv_list(list(raw.values())), strict=True))
+                return list(self._clean(raw, keep).values())
+            value = list(value)  # d.items() as its pairs, not the text "dict_items([...])"
         if isinstance(value, tuple) and hasattr(value, "_asdict"):
             # A NamedTuple is logged as its fields, like a dataclass, so DbCreds.password is
             # read under its name rather than as a bare list item.
@@ -580,7 +615,8 @@ class AuditLogger:
         if self._redact and isinstance(value, list | tuple) and len(value) >= 2:
             # ASGI scope and h11/httpcore headers are (b"name", b"value") pairs: read as text.
             name, item = (
-                v.decode("latin-1") if isinstance(v, bytes | bytearray) else v for v in value[:2]
+                bytes(v).decode("latin-1") if isinstance(v, bytes | bytearray | memoryview) else v
+                for v in value[:2]
             )
             if isinstance(name, str) and _p_pair(name, item):
                 # getopt's ('-p', pw): -p takes the password, as the argv rule reads it.
@@ -615,13 +651,7 @@ class AuditLogger:
                     *(self._clean(v, keep) for v in value[2:]),
                 ]
         if self._redact and isinstance(value, list | tuple):
-            runs = _argv_runs(value)
-            if runs:
-                value = list(value)
-                for run in runs:
-                    for (i, text), new in zip(run, self._argv([t for _, t in run]), strict=True):
-                        if new != text:
-                            value[i] = new
+            value = self._argv_list(value)
         if isinstance(value, list | tuple | set | frozenset):
             return [self._clean(v, keep) for v in value]
         if isinstance(value, float) and not math.isfinite(value):
@@ -650,6 +680,17 @@ class AuditLogger:
         # repr() writes a newline as the text "\n": the key after it then has no word
         # boundary, so the rules see the repr with its escapes decoded.
         return self._clean_str(_REPR_ESCAPE.sub(_unescape, repr(value)), keep)
+
+    def _argv_list(self, value: Sequence[Any]) -> Sequence[Any]:
+        """``value`` with what each argv run in it shows as a command line redacted."""
+        runs = _argv_runs(value)
+        if runs:
+            value = list(value)
+            for run in runs:
+                for (i, text), new in zip(run, self._argv([t for _, t in run]), strict=True):
+                    if new != text:
+                        value[i] = new
+        return value
 
     def _argv(self, parts: Sequence[str]) -> list[str]:
         """``parts`` with what only their command line shows redacted in the parts it lies in

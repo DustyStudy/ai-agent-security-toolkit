@@ -16,6 +16,11 @@ from agentsec.middleware.redact import find_sensitive, redact_text
 from agentsec.middleware.validators import OutputGuard
 from tests.timing import cpu_budget
 
+# A 200k-char YAML/table scan in test_yaml_list_and_table_rules_stay_linear: ~0.6-1.4 s CPU
+# alone, up to ~6.1 s under pytest -n auto (24 workers); 6.5 s (x BUDGET_SCALE) keeps a 2x
+# margin and the quadratic form took 21-34 s alone.
+_LINEAR = 6.5
+
 PW = "Sup3rS3cretPw"
 HEX = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"
 D = "$"  # keeps the shell-variable shapes below out of any secret scanner's way
@@ -231,7 +236,7 @@ def test_new_rules_stay_linear(text: str) -> None:
 )
 def test_yaml_list_and_table_rules_stay_linear(text):
     text = text[:200_000]
-    with cpu_budget(3.0):  # about 0.9s; 21-34s before the fix
+    with cpu_budget(_LINEAR):
         find_sensitive(text, max_scan_chars=len(text))
 
 

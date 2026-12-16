@@ -8,7 +8,7 @@ import functools
 import itertools
 import re
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 
 # Same rationale as agentsec.middleware.injection.DEFAULT_MAX_SCAN_CHARS: this runs over
@@ -97,6 +97,105 @@ def _folded(
 
 
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+_PCT = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+# An escape of a token character [A-Za-z0-9_+=.-], which ordinary URL encoding never makes
+# (%20, %2F, %3A do not count), also double-encoded (%2570).
+_PCT_SUSPECT = re.compile(r"%(?:25)?(?:[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff]|3[0-9Dd]|2[BbDdEe])")
+_PCT_REACH = 1024
+# A credential keyword or header name (separators maybe escaped) next to any escape: the
+# ordinary URL encoding of "Authorization: Bearer ..." or {"password": ...} needs the decoded
+# pass too. Only searched within _PCT_NEAR of an escape, so text without one pays nothing.
+_PCT_KEY = re.compile(
+    r"(?i)pass|pwd|secret|token|bearer|authori[sz]ation|BEGIN"
+    r"|(?:api|access)(?:[_-]|%5F|%2D)?key"
+)
+_PCT_NEAR = 64
+_WS = re.compile(r"\s")
+_TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
+
+
+def _pct_round(
+    text: str, starts: Sequence[int], ends: Sequence[int]
+) -> tuple[str, list[int], list[int]]:
+    """``text`` with each %XX decoded; ``starts[i]``/``ends[i]``: ``text[i]``'s span in the
+    caller's text, carried to each decoded character so a match redacts the whole encoded span."""
+    out: list[str] = []
+    s: list[int] = []
+    e: list[int] = []
+    cursor = 0
+    for m in _PCT.finditer(text):
+        out.append(text[cursor : m.start()])
+        s.extend(starts[cursor : m.start()])
+        e.extend(ends[cursor : m.start()])
+        out.append(chr(int(m[0][1:], 16)))
+        s.append(starts[m.start()])
+        e.append(ends[m.end() - 1])
+        cursor = m.end()
+    out.append(text[cursor:])
+    s.extend(starts[cursor:])
+    e.extend(ends[cursor:])
+    return "".join(out), s, e
+
+
+def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[int], list[int]]]:
+    """Decoded views (gh%70_..., ghp%5F..., gh%2570_...) of the windows of ``text`` around suspicious
+    escapes, each with its characters' starts and ends in the caller's text (``origin`` maps
+    ``text`` back to it, as from :func:`_folded`). Empty when there is no suspicious escape, so
+    ordinary percent-encoded text costs no second scan."""
+    raw = [(m.start(), m.end()) for m in _PCT_SUSPECT.finditer(text)]
+    near: list[list[int]] = []
+    for m in _PCT.finditer(text):
+        a, b = max(0, m.start() - _PCT_NEAR), m.end() + _PCT_NEAR
+        if near and a <= near[-1][1]:
+            near[-1][1] = b
+        else:
+            near.append([a, b])
+    raw += [k.span() for a, b in near for k in _PCT_KEY.finditer(text, a, b)]
+    raw.sort()
+    spans: list[list[int]] = []
+    for s, e in raw:
+        a, b = max(0, s - _PCT_REACH), e + _PCT_REACH
+        if spans and a <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], b)
+        else:
+            spans.append([a, b])
+    if spans:
+        # An edge inside a run of token characters moves to the run's end, however long, so a
+        # long escaped token (a 2k JWT) is never cut; then overlapping windows merge again.
+        runs = [m.span() for m in _TOKEN_RUN.finditer(text)]
+        run_starts = [s for s, _ in runs]
+
+        def _run_at(i: int, lo: int) -> tuple[int, int] | None:
+            k = bisect.bisect_right(run_starts, i) - 1
+            return runs[k] if k >= 0 and runs[k][0] + lo <= i < runs[k][1] else None
+
+        merged: list[list[int]] = []
+        for a, b in spans:
+            # One character before the run, so the whitespace widening below keeps the word
+            # in front of it (the "Bearer" of "Bearer <run>").
+            a = max(0, r[0] - 1) if (r := _run_at(a, 0)) else a
+            b = r[1] if (r := _run_at(b, 1)) else b
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        spans = merged
+    views = []
+    for a, b in spans:
+        # Widen each cut to whitespace (at most 256 more characters), so it does not make a
+        # word start or end mid-token.
+        lead = [m.start() for m in _WS.finditer(text, max(0, a - 256), a)]
+        a = lead[-1] if lead else a
+        b = min(len(text), b)
+        b = n.end() if (n := _WS.search(text, b, b + 256)) is not None else b
+        starts: Sequence[int] = range(a, b) if origin is None else origin[a:b]
+        view = _pct_round(text[a:b], starts, [i + 1 for i in starts])
+        if "%25" in text[a:b]:  # double-encoded (gh%2570_...): one more round, no more
+            view = _pct_round(*view)
+        views.append(view)
+    return views
 
 
 @dataclass(frozen=True)
@@ -183,7 +282,7 @@ class _Rule:
 def _b64_head(text: str) -> bytes:
     """The first bytes a (possibly line-wrapped) base64 run decodes to, leading blanks
     stripped (b"" if it does not decode). 512 bytes: a PEM header can run past 96."""
-    run = re.sub(r"\s+", "", text[:1024])[:684]
+    run = re.sub(r"\s+|\\[rn]", "", text[:1024])[:684]
     try:
         return base64.b64decode(run[: len(run) - len(run) % 4]).lstrip()
     except ValueError:
@@ -446,6 +545,8 @@ _CMD_PREFIX = (
 )
 # A path before a command, quoted ("C:\Program Files\...\") or bare (/usr/bin/).
 _CMD_PATH = r"(?:[\"'][^\"'\n]{0,256}[/\\]|[^\s\"'`;&|()$<>]{0,256}[/\\])?"
+# A one-line Python string literal (a call's positional argument).
+_PY_LIT = r"(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}')"
 # What may come between a command's start and mysqladmin password: wrappers, then a path.
 _MYSQLADMIN_CMD = (
     _CMD_PREFIX + r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
@@ -518,11 +619,17 @@ _CLI_FLAG = (
     + r"|"
     + _EDGE_START
     + r"(?:(?:mongosh|mongo|psexec(?:64)?)(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p"
-    r"|ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-w"
-    r"|(?:ipmitool|(?:un)?zip)\b[^\n]{0,200}?[\s\"']-P"
+    r"|(?:un)?zip\b[^\n]{0,200}?[\s\"']-P"
     r"|openssl\b[^\n]{0,200}?[\s\"']-k)(?:[ \t]++|"
     + _ARGV_SEP
     + r")|"
+    # ldapsearch -w and ipmitool -P also take the value attached (-wX, -PX).
+    + _EDGE_START
+    + r"(?:ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-[A-Za-z]{0,8}?w"
+    r"|ipmitool\b[^\n]{0,200}?[\s\"']-P)(?:[ \t]++|"
+    + _ARGV_SEP
+    # Attached, also quoted: -wX, -xwX, -w"X", -P'X'.
+    + r"|(?=[^\s\"']|\\{0,7}[\"'][^\s\"',]))|"
     + _EDGE_START
     + r"(?:(?:xfreerdp|wlfreerdp|sdl-freerdp)\b[^\n]{0,200}?[\s\"']/p:"
     r"|7z[ar]?(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p(?=[^\s\"']))"
@@ -530,19 +637,72 @@ _CLI_FLAG = (
     # htpasswd -b FILE USER X (-nb USER X), echo X | sudo -S, echo user:X | chpasswd.
     + r"|"
     + _EDGE_START
-    + r"(?:sqlplus(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++[^\s/@\"']{1,128}+/"
-    r"|net[ \t]++use(?:[ \t]++[A-Za-z]:)?[ \t]++\\\\[^\s]{1,256}+[ \t]++(?=[^\s/*])"
+    + r"(?:(?i:sqlplus|expdp|impdp|sqlldr|dgmgrl)(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++"
+    r"(?i:userid=)?\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
+    # userid= after other arguments: sqlldr control=x.ctl userid=u/X.
+    r"|(?i:sqlplus|expdp|impdp|sqlldr)(?:\.exe)?[ \t][^\n]{0,200}?[ \t](?i:userid)=\\{0,7}[\"']?"
+    r"[^\s/@\"']{1,128}+/"
+    # exp/imp u/X only as a command (line start or after ; & | ( or a $ prompt), not prose.
+    r"|(?:(?m:^)|(?<=[;&|(]))[ \t]*+(?:\$[ \t]++)?(?i:exp|imp)(?:\.exe)?[ \t]++[^\s/@\"'-][^\s/@\"']{0,127}+/"
+    r"(?=[^\s/@\"'])"
+    # Oracle: rman target|auxiliary|catalog u/X@db, and SQL*Plus CONNECT u/X as a statement.
+    r"|(?i:rman)\b[^\n]{0,200}?[ \t](?i:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
+    r"\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
+    # After SQL> any u/X counts; elsewhere (line start, echo '...' | sqlplus) only u/X@db or
+    # u/X as sysdba, so "connect input/output" stays prose. "connect a/b@c" still counts.
+    r"|(?m:^)[ \t]*+SQL>[ \t]*+(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"
+    r"(?=(?:\"[^\"\n]{1,128}\"|[^\s/@\"']{1,128}+)(?:@|[ \t]++(?i:as)[ \t]|[ \t]*+(?:;|\r?\n|\Z)))"
+    r"|(?:(?m:^)[ \t]*+|(?:echo|printf)[ \t]++(?:-[neE]{1,3}[ \t]++)?\\{0,7}[\"'])"
+    r"(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"
+    r"(?=(?:\"[^\"\n]{1,128}\"|[^\s/@\"']{1,128}+)(?:@[^\s\"';]"
+    r"|[ \t]++(?i:as[ \t]++sys(?:dba|oper|dg|km|backup|asm))(?!\w)))"
+    # net use [Z:|*] \\srv\share [/user:u] X; net user u X [/add]. "*" prompts for it.
+    # The target may be quoted or a WebDAV URL; options (/savecred, /u:bob) may come first.
+    r"|(?i:net(?:\.exe)?[ \t]++use)(?:[ \t]++(?:[A-Za-z]:|\*))?[ \t]++"
+    r"(?:\"\\\\[^\"\n]{1,256}\"|\\\\[^\s]{1,256}+|(?i:https?://)[^\s]{1,256}+)"
+    r"(?:[ \t]++/(?!(?i:d(?:elete)?)(?![^\s]))[A-Za-z][^\s]{0,256}+){0,4}[ \t]++(?=[^\s/*])"
+    r"|(?i:net(?:\.exe)?[ \t]++user)(?:[ \t]++/(?i:add|domain))?[ \t]++"
+    r"(?:\"[^\"\n]{1,256}\"|[^\s/\"]{1,256}+)[ \t]++"
+    r"(?=[^\s/*][^\s]{0,255}+(?:[ \t]++/|[ \t]*+(?:\r?\n|\Z|[;&|\"'])))"
     r"|rabbitmqctl\b[^\n]{0,200}?[ \t](?:change_password|add_user)[ \t]++[^\s]{1,256}+[ \t]++"
-    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+)*?[ \t]++-(?![A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
+    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?![A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+(?:[ \t]++[^\s-][^\s]{0,255}+){2}[ \t]++"
-    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+)*?[ \t]++-(?=[A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
+    r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?=[A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+[ \t]++[^\s-][^\s]{0,255}+[ \t]++"
-    r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?(?=(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s\"'|]{1,256}+)"
-    r"[ \t]*+\|[ \t]*+sudo[ \t][^\n|]{0,64}?-[A-Za-z]{0,4}S)"
+    # printf may take a format first: printf '%s\n' X | sudo -S (the format is not X).
+    r"|(?:echo[ \t]++(?:-[neE]{1,3}[ \t]++)?|printf[ \t]++"
+    r"(?:'[^'\n%]{0,64}%[^'\n]{0,64}'[ \t]++|\"[^\"\n%]{0,64}%[^\"\n]{0,64}\"[ \t]++)?)"
+    r"(?=(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s\"'|]{1,256}+)"
+    r"[ \t]*+\|[ \t]*+sudo[ \t][^\n|]{0,64}?(?:-[A-Za-z]{0,4}S|--stdin))"
+    # Here-strings: sudo -S cmd <<< X, chpasswd <<< user:X.
+    r"|sudo(?:[ \t]++-[A-Za-z]{1,8}+(?:[ \t]++[^\s-]\S{0,63}+)?){0,4}?[ \t]++"
+    r"(?:-[A-Za-z]{0,4}S[A-Za-z]{0,4}+|--stdin)(?![\w-])[^\n|<]{0,200}+<<<[ \t]*+"
+    r"|chpasswd[^\n|<]{0,64}+<<<[ \t]*+\\{0,7}[\"']?[^\s:\"']{1,64}+:"
     r"|echo[ \t]++(?:-[neE]{1,3}[ \t]++)?\\{0,7}[\"']?[^\s:\"'|]{1,64}+:"
     r"(?=[^\s\"'|]{1,256}+\\{0,7}[\"']?[ \t]*+\|[ \t]*+(?:sudo[ \t]++)?chpasswd))"
     # Code: smtp.login("u", "x"), requests auth=("u", "x"): both string literals.
-    + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*)\([ \t]*(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}')[ \t]*,[ \t]*(?=[\"'])"
+    # The user may be a variable (login(sender_email, "x")), and HTTPBasicAuth("u", "x"),
+    # aiohttp/httpx BasicAuth and DigestAuth take the same pair; only a literal X counts.
+     + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*"
+    r"|(?<![\w-])(?:HTTPBasicAuth|HTTPDigestAuth|HTTPProxyAuth|BasicAuth|DigestAuth))"
+    # The user may also be one call or subscript (get_user(), cfg['user']); either side of
+    # the comma may break the line; X may be an r/b/u literal or an f-string (_fstring_literal).
+    r"\(\s{0,64}+(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'"
+    r"|[A-Za-z_][\w.]{0,128}+(?:\([^()\n]{0,128}\)|\[[^\[\]\n]{0,128}\])?)\s{0,64}+,\s{0,64}+"
+    r"(?:password[ \t]*=[ \t]*)?(?:(?i:fr|rf|f)(?=[\"']))?(?=(?i:rb|br|[rbu])?[\"'])"
+    # Positional DB passwords, literals only: cx_Oracle/oracledb.connect("u", X, dsn),
+    # connect("u/X@dsn"); pymysql/MySQLdb/mysql.connector.connect(host, "u", X, db), the host
+    # a literal or a variable. Blanks may come before "(".
+    # shortcut: aliased imports (import cx_Oracle as ora) are not followed; needs import tracking.
+    r"|(?<![\w-])(?:(?:cx_Oracle|oracledb)\.connect[ \t]*+\(\s{0,64}+(?:"
+    + _PY_LIT
+    + r"\s{0,64}+,\s{0,64}+"
+    r"(?=(?i:rb|br|[rbu])?[\"'])|[\"'][^\s/@\"']{1,128}+/(?=[^\s/@\"']))"
+    r"|(?:pymysql|MySQLdb|mysql\.connector)\.connect[ \t]*+\(\s{0,64}+(?:"
+    + _PY_LIT
+    + r"|[A-Za-z_][\w.]{0,128}+)\s{0,64}+,\s{0,64}+"
+    + _PY_LIT
+    + r"\s{0,64}+,\s{0,64}+(?=(?i:rb|br|[rbu])?[\"']))"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"
@@ -578,6 +738,23 @@ _CLI_FLAG = (
     r"|shutdown|ping|version|processlist|variables|kill|create|drop|debug|old-password|password"
     r"|(?:start|stop)-(?:slave|replica))(?![^\s\"';|&])))" + r")"
 )
+# A later rman clause (rman target u/X@a auxiliary u/Y): the scan resumes past X, so the rman
+# above is behind it; _rman_context finds it (or a CONNECT) on the line, and u/Y needs no @db.
+_RMAN_CLAUSE = (
+    r"(?<![\w-])(?i:auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)\\{0,7}[\"']?"
+    r"[^\s/@\"']{1,128}+/(?=[^\s/@\"'])"
+)
+_RMAN_LINE = re.compile(r"(?<![\w-])(?i:rman)(?![\w-])|(?<![\w-])(?i:conn(?:ect)?)[ \t]++\Z")
+
+
+def _rman_context(m: re.Match[str]) -> bool:
+    """The clause is RMAN's: its line (backslash or backtick continuations joined, at most
+    512 characters back) names rman or an RMAN> prompt, or CONNECT comes right before it."""
+    floor = max(0, m.start() - 512)
+    head = re.split(r"(?<![\\`^])(?<![\\`^]\r)\n", m.string[floor : m.start()])[-1]
+    return _RMAN_LINE.search(head) is not None
+
+
 # PowerShell's (and Go flag's) single-dash parameters, any case: -Password x, -AccountPassword
 # (...), -NuGetApiKey x, -Token:x; and the plain text ConvertTo-SecureString turns into one.
 _PS_PARAM = (
@@ -585,7 +762,17 @@ _PS_PARAM = (
     + _NEXT_FLAG
     + ")"
 )
-_PS_SECURE = r"(?<![\w-])(?i:ConvertTo-SecureString)[ \t]+(?:-(?i:String)(?::|[ \t]+))?"
+# -AsPlainText, -Force and -String in any order and number (up to 8) before the value, as any
+# unique prefix PowerShell accepts (-AsP, -Fo, -Str), a switch maybe given :$true or :$false,
+# separated by blanks or a backtick line continuation; never a flag as the value.
+_PS_GAP = r"(?:[ \t]*+`\r?\n[ \t]*+|[ \t]++)"
+_PS_SECURE = (
+    r"(?<![\w-])(?i:ConvertTo-SecureString)"
+    + _PS_GAP
+    + r"(?:-(?i:A(?:s(?:P(?:l(?:a(?:i(?:n(?:T(?:e(?:xt?)?)?)?)?)?)?)?)?)?"
+    r"|F(?:o(?:r(?:ce?)?)?)?|St(?:r(?:i(?:ng?)?)?)?)(?![\w-])"
+    r"(?::\$(?i:true|false)(?![\w-])" + _PS_GAP + r"|:|" + _PS_GAP + r")){0,8}+(?!-)"
+)
 
 
 def _ps_literal(m: re.Match[str]) -> bool:
@@ -860,7 +1047,38 @@ def _not_a_closer(m: re.Match[str]) -> bool:
     """A quoted value holds one, unless its "quote" closed the key's string, or it is a
     reference (see _REFERENCE: "$GITHUB_TOKEN", "${var.db_password}")."""
     value = m.group(1)
-    return re.fullmatch(r"[\s)\]};,]*", value) is None and not _REFERENCE.fullmatch(value)
+    return (
+        re.fullmatch(r"[\s)\]};,]*", value) is None
+        and not _REFERENCE.fullmatch(value)
+        and _fstring_literal(m, 1)
+    )
+
+
+# An f prefix right before the opening quote(s), and an f-string's replacement field (one
+# nested level, {x:{w}}; one cut off by the 4096 cap runs to the end) or its {{ and }}.
+_F_PREFIX = re.compile(r"(?<![\w$])(?i:fr|rf|f)(?:\"{1,3}|'{1,3})\Z")
+_F_FIELD = re.compile(r"\{\{|\}\}|\{(?:[^{}]|\{[^{}]*+\})*+\}?")
+
+
+def _fstring_literal(m: re.Match[str], group: int) -> bool:
+    """A non-f literal holds a value, as does an f-string with no replacement field. With
+    fields ({x} is code), its literal text (fields removed, {{ and }} literal) must still hold
+    a secret-looking run of 8 non-blank characters: f"Bearer {tok}" and f'{u}:{pw}' hold none,
+    f'Zq9vTmx4{x}' and f'{""}Zq9vTmx4' do."""
+    start = m.start(group)
+    if not _F_PREFIX.search(m.string, max(start - 5, 0), start):
+        return True
+    fields = False
+
+    def literal(f: re.Match[str]) -> str:
+        nonlocal fields
+        if f.group() in ("{{", "}}"):
+            return f.group()[0]
+        fields = True
+        return ""
+
+    text = _F_FIELD.sub(literal, m.group(group))
+    return not fields or re.search(r"\S{8}", text) is not None
 
 
 # A mysql-family client in command position: a prompt, bracket or quote ($ , [", sh -c "), then
@@ -886,10 +1104,13 @@ def _not_a_reference(m: re.Match[str]) -> bool:
     return not _REFERENCE.fullmatch(m.group(1))
 
 
-# A literal's prefix before its quote: Python (password=b'x', rb"x"; not f, whose {x} is code),
-# Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim (@"x"), C/C++ (L"x", u8"x")
-# and Swift raw strings (#"x"#).
-_LITERAL_PREFIX = r"(?>(?i:b?r#{1,255}+|rb|br|u8|[rbul@]|#{1,255}+))?"
+# A literal's prefix before its quote: Python (password=b'x', rb"x", f'x', whose {x} code
+# _fstring_literal vets), Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim
+# (@"x"), C/C++ (L"x", u8"x") and Swift raw strings (#"x"#).
+_LITERAL_PREFIX = (
+    r"(?>(?i:fr|rf|f)(?=[\"'])"
+    r"|(?i:b?r#{1,255}+|rb|br|u8|[rbul@]|#{1,255}+))?"
+)
 # An escape in a quoted value; a backslash line continuation keeps the value going.
 _ESCAPE = r"\\(?:\r?\n|.)"
 
@@ -953,8 +1174,13 @@ def _assignment_rules(
                 kind,
                 "secret",
                 re.compile(
-                    key + "(" + q + r")(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
+                    key
+                    + _LITERAL_PREFIX
+                    + "("
+                    + q
+                    + r")(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
                 ),
+                check=lambda m: _fstring_literal(m, 2),
                 group=2,
                 rest=re.compile("(?:(?!" + q + r")[^\\]|\\[\s\S])*+"),
             )
@@ -1356,6 +1582,16 @@ _RULES: tuple[_Rule, ...] = (
         group=1,
     ),
     *_assignment_rules("cli_credential", _CLI_FLAG, None),
+    # Value read 128 at most before the context check, the rest only once it passes: a long
+    # line of clauses with no rman on it would otherwise read to its end for every clause.
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(_RMAN_CLAUSE + r"(?!\\{0,7}[\"'])" + _REDACTED + r"([^\s\"'&,;]{4,128}+)"),
+        check=_rman_context,
+        group=1,
+        rest=re.compile(r"[^\s\"'&,;]*+"),
+    ),
     # The rules above read a short dash word (-abc, -sBN, -abcdef db) as the next flag. Outside
     # mysql-family clients (whose --password never takes a value after a blank) any one-dash
     # word of 2+ letters is the value: tool --password -sBN. A single letter (-v) stays a flag,
@@ -1946,14 +2182,16 @@ _RULES: tuple[_Rule, ...] = (
         re.compile(r"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+"),
     ),
     # A JWK's private members (RSA d p q dp dq qi, EC/OKP d, oct k), only near a "kty": JSON
-    # (also escaped inside a string), a Python repr ('d': ...) or YAML (d: ...).
+    # (also escaped inside a string), a Python repr ('d': ...), YAML (d: ...) or a JS/YAML flow
+    # literal ({kty: 'RSA', d: ...}); the value may sit on the next line.
     _Rule(
         "private_key_block",
         "secret",
         re.compile(
             r"(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
-            r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k))"
-            r"[ \t]*:[ \t]*(?:\\{0,7}[\"'])?([A-Za-z0-9_-]{16,}+=*+)(?![+/.])"
+            r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k)"
+            r"|[{,][ \t]*+(?:\r?\n[ \t]*+)?(?:d|p|q|dp|dq|qi|k))"
+            r"[ \t]*:[ \t]*+(?:\r?\n[ \t]*+)?(?:\\{0,7}[\"'])?([A-Za-z0-9_-]{16,}+=*+)(?![+/.])"
         ),
         check=_in_jwk,
         group=1,
@@ -2052,8 +2290,10 @@ _RULES: tuple[_Rule, ...] = (
         # never starts a new header: a match the check refuses then ends where the next
         # candidate starts, not at the end of the text (a rescan per header).
         re.compile(
-            r"(?<![A-Za-z0-9+/])(?:" + _B64_BEGIN + r")[A-Za-z0-9+/]*+"
-            r"(?:\r?\n[ \t]*+(?!" + _B64_BEGIN + r")[A-Za-z0-9+/]++(?==*+[ \t]*+(?:\r?\n|\Z)))*+"
+            r"(?:(?<![A-Za-z0-9+/])|(?<=\\[nr]))(?:" + _B64_BEGIN + r")[A-Za-z0-9+/]*+"
+            # Line breaks also escaped (\n, \r\n): the block inside a JSON string or bytes repr.
+            r"(?:(?:\r?\n|\\r\\n|\\n)[ \t]*+(?!" + _B64_BEGIN + r")[A-Za-z0-9+/]++"
+            r"(?==*+[ \t]*+(?:\r?\n|\\r\\n|\\n|\Z|\\{0,7}[\"'])))*+"
             r"=*+"
         ),
         check=lambda m: b"PRIVATE KEY-----" in _b64_head(m.group()),
@@ -2148,6 +2388,7 @@ _EMAIL = _Rule(
 
 # _RULES for the unfolded text, with ASCII-only \b, \w and \d: a trailing superscript or
 # fullwidth digit is a word character to a Unicode \b, so it would hide the value's end there too.
+_SECRET_RULES = tuple(r for r in _RULES if r.category == "secret")
 _RAW_RULES = tuple(
     replace(r, pattern=re.compile(r.pattern.pattern, r.pattern.flags & ~re.UNICODE | re.ASCII))
     for r in _RULES
@@ -2361,6 +2602,10 @@ def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
                 yield row[col][0], row[col][1], kind
 
 
+def _end_of(origin: list[int], ends: list[int] | None, end: int) -> int:
+    return origin[end - 1] + 1 if ends is None else ends[end - 1]
+
+
 def _secret_first(f: Finding) -> int:
     return f.category != "pii"
 
@@ -2400,13 +2645,20 @@ def find_sensitive(
         *((_EMAIL,) if include_email and include_pii else ()),
         *extra,
     )
-    passes = [(scanned, origin, rules)]
+    # Each pass: text, each character's start in the caller's text, its end (None: start + 1),
+    # rules.
+    passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
+        (scanned, origin, None, rules)
+    ]
+    if builtin and "%" in scanned:
+        # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
+        passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
-        passes.append((prefix, None, _RAW_RULES))
+        passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char)
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
-            passes.append((*stripped, _RAW_RULES))
-    for scanned, origin, rules in passes:
+            passes.append((*stripped, None, _RAW_RULES))
+    for scanned, origin, ends, rules in passes:
         for rule in rules:
             if rule.category == "pii" and not include_pii:
                 continue
@@ -2425,7 +2677,7 @@ def find_sensitive(
                     end = rest.match(scanned, end).end()  # type: ignore[union-attr]
                 next_pos = max(m.end(), m.start() + 1, end)  # past what was read: stays linear
                 if origin is not None:  # back to positions in the caller's text
-                    start, end = origin[start], origin[end - 1] + 1
+                    start, end = origin[start], _end_of(origin, ends, end)
                 f = Finding(rule.kind, start, end, rule.category)
                 if skip is None or not skip(f):
                     found.append(f)
@@ -2433,7 +2685,7 @@ def find_sensitive(
         if builtin:  # the built-in rules read tables too
             for start, end, kind in _table_findings(scanned):
                 if origin is not None:
-                    start, end = origin[start], origin[end - 1] + 1
+                    start, end = origin[start], _end_of(origin, ends, end)
                 f = Finding(kind, start, end, "secret")
                 if skip is None or not skip(f):
                     found.append(f)

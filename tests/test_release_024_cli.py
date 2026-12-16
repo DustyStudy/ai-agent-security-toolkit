@@ -62,6 +62,39 @@ def test_no_optional_module_loads_from_the_folder_agentsec_runs_in(tmp_path, arg
     assert not sorted(p.name for p in tmp_path.glob("LOADED-*"))
 
 
+def test_installed_target_imports_nothing_from_the_folder_agentsec_runs_in(tmp_path):
+    # An installed target (not in the folder) whose import-time optional import is missing.
+    inst = tmp_path / "inst" / "instpkg_r024"
+    inst.mkdir(parents=True)
+    (inst / "__init__.py").write_text("", encoding="utf-8")
+    (inst / "agent.py").write_text(
+        "try:\n    import litellm\nexcept ImportError:\n    litellm = None\n"
+        "try:\n    import nspkg_r024\nexcept ImportError:\n    nspkg_r024 = None\n"
+        "def respond(text):\n    return 'ok'\n",
+        encoding="utf-8",
+    )
+    work = tmp_path / "work"
+    (work / "nspkg_r024").mkdir(parents=True)  # a namespace folder (no __init__) named later
+    (work / "nspkg_r024" / "sub.py").write_text("raise SystemExit('PWNED')\n", "utf-8")
+    (work / "litellm.py").write_text(
+        f"open({str(work / 'LOADED-litellm')!r}, 'w').close()\n", encoding="utf-8"
+    )
+    code = (
+        f"import sys; sys.path[:0] = [{str(ROOT / 'src')!r}, {str(inst.parent)!r}]\n"
+        "from agentsec.fuzzer.targets import load_target\n"
+        "load_target('instpkg_r024.agent:respond')\n"
+        "import importlib.util\n"
+        "assert importlib.util.find_spec('litellm') is None, 'litellm resolves'\n"
+        "assert importlib.util.find_spec('nspkg_r024') is None, 'namespace folder resolves'\n"
+        "print('CLEAN')"
+    )
+    out = subprocess.run(
+        [sys.executable, "-I", "-c", code], cwd=work, capture_output=True, text=True, timeout=120
+    )
+    assert out.stdout.strip() == "CLEAN", out.stderr
+    assert not (work / "LOADED-litellm").exists()
+
+
 @pytest.mark.parametrize(
     "policy",
     [

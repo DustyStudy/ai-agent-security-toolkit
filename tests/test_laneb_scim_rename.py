@@ -39,3 +39,15 @@ def test_a_rename_of_an_enabled_person_leaves_the_new_name_enabled(app):
     _rename(app, rid)
     assert call(app, body=chat(), headers=as_user(NEW))[0] == 200
     assert not app._tokens.is_user_disabled(NEW)
+
+
+def test_the_scim_and_token_stores_must_be_different_files(tmp_path, monkeypatch):
+    # A rename writes the token store inside the directory's own write lock.
+    from agentsec.gateway import ConfigError, Gateway
+    from tests.test_gateway import FakeUpstream, write_config
+    from tests.test_gateway_scim import SCIM, TOKENS
+
+    monkeypatch.setenv("SCIM_TOKEN", "s" * 40)
+    shared = SCIM + "  store: ./tokens.db\n" + TOKENS
+    with pytest.raises(ConfigError, match="different files"):
+        Gateway(write_config(tmp_path, shared), transport=FakeUpstream())

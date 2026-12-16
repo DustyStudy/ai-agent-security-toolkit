@@ -858,10 +858,13 @@ def _unescape_one(m: re.Match[str]) -> str:
 def _unescaped(text: str) -> str | None:
     """``text`` with its JSON string escapes decoded, in one linear pass, whether or not it
     parses as JSON ("\\u0067hp_" in NDJSON or a cut body is "ghp_" to the API that decodes
-    it). Invalid escapes stay as they are. None: nothing to decode."""
+    it). Invalid escapes stay as they are; an escaped escape ("gh\\\\u0070_") gets a second
+    round, no more. None: nothing to decode."""
     if "\\" not in text:
         return None
     view = _JSON_ESCAPE.sub(_unescape_one, text)
+    if "\\\\u" in text:
+        view = _JSON_ESCAPE.sub(_unescape_one, view)
     return None if view == text else view
 
 

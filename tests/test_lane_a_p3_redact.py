@@ -302,3 +302,36 @@ def test_r2_1_ordinary_html_stays(text: str) -> None:
 def test_r2_1_html_forms_stay_linear(unit: str) -> None:
     with cpu_budget(_ESC_BUDGET):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- Review 2, item 2: a JSON escape whose backslash is escaped too -----------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _first_p("\\\\u0070"),
+        '{"x": "' + _GH.replace("_", "\\\\u005f") + '"}',
+        '{\\"\\\\u0070assword\\": \\"' + _S + '\\"}',
+    ],
+)
+def test_r2_2_double_json_escape_decoded(text: str) -> None:
+    assert _GH[6:] not in _red(text) and _S not in _red(text)
+    assert _GH[6:] not in _plain(text) and _S not in _plain(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "C:\\\\\\\\Users\\\\\\\\bob\\\\\\\\new " + _PWK + "s.txt",
+        '{"msg": "caf\\\\u00e9 a\\\\\\\\ub \\\\uZZZZ"}',
+    ],
+)
+def test_r2_2_double_escaped_text_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize("unit", ["\\\\u0070", "x\\\\u0070", "\\\\u005c"])
+def test_r2_2_double_escape_stays_linear(unit: str) -> None:
+    with cpu_budget(_ESC_BUDGET):
+        redact_text(_adversarial(unit), raw=True)

@@ -88,6 +88,29 @@ def test_escape_view_is_linear(unit: str, budget: float) -> None:
         assert _act({"body": text}) is None
 
 
+ESC2 = "\\" + ESC  # the escape's backslash escaped too: two rounds to the token
+
+
+@pytest.mark.parametrize("body", ["msg=" + ESC2, '{"msg":"' + ESC2 + '"}'])
+def test_double_escaped_token_blocks(body: str) -> None:
+    assert _act({"body": body}) == "block"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["C:\\\\\\\\users\\\\\\\\new", "\\\\u0041\\\\u00e9 \\\\n", "a\\\\\\\\ub b\\\\\\\\uZZZZ"],
+)
+def test_double_escaped_plain_text_allowed(text: str) -> None:
+    assert _act({"body": text}) is None
+
+
+@pytest.mark.parametrize("unit", ["\\\\u0041", "x\\\\u0041", "\\\\u005c"])
+def test_double_escape_view_is_linear(unit: str) -> None:
+    text = (unit * (190_000 // len(unit)))[:190_000]
+    with cpu_budget(4.0, unit):
+        assert _act({"body": text}) is None
+
+
 def test_argv_join_counts_against_the_unit_cap() -> None:
     items = ["word " * 19 for _ in range(9_999)]  # ~950k chars: with the join, past the cap
     with cpu_budget(10.0):  # ~5 s measured on a loaded machine (was ~14 s, then allowed)

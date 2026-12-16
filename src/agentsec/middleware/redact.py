@@ -119,6 +119,11 @@ _ESC = re.compile(
     r"|(?P<num>&#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6});)"
     r"|(?P<named>&(?i:quot|amp|apos|lt|gt);)"
 )
+# HTML character references only: the gateway decodes JSON escapes itself and blocks what they
+# hide, but reads HTML references as written.
+_HTML_REF = re.compile(
+    r"(?P<num>&#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6});)|(?P<named>&(?i:quot|amp|apos|lt|gt);)"
+)
 _HTML_NAMED = {"quot": '"', "amp": "&", "apos": "'", "lt": "<", "gt": ">"}
 _WS = re.compile(r"\s")
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
@@ -187,14 +192,16 @@ def _esc_char(m: re.Match[str]) -> str:
     return chr(code) if code <= 0x10FFFF and not 0xD800 <= code < 0xE000 else ""
 
 
-def _esc_round(text: str, starts: Sequence[int]) -> tuple[str, list[int], list[int]]:
+def _esc_round(
+    text: str, starts: Sequence[int], esc: re.Pattern[str] = _ESC
+) -> tuple[str, list[int], list[int]]:
     """``text`` with JSON string escapes and HTML character references decoded, each decoded
     character carrying its escape's span in the caller's text, as in :func:`_pct_round`."""
     out: list[str] = []
     s: list[int] = []
     e: list[int] = []
     cursor = 0
-    for m in _ESC.finditer(text):
+    for m in esc.finditer(text):
         if not (ch := _esc_char(m)):
             continue
         out.append(text[cursor : m.start()])
@@ -210,11 +217,14 @@ def _esc_round(text: str, starts: Sequence[int]) -> tuple[str, list[int], list[i
     return "".join(out), s, e
 
 
-def _esc_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[int], list[int]]]:
+def _esc_windows(
+    text: str, origin: list[int] | None, esc: re.Pattern[str] = _ESC
+) -> list[tuple[str, list[int], list[int]]]:
     """Decoded views of the windows of ``text`` around JSON string escapes (a \\u0070 in a key,
     \\" around one) and HTML character references (&quot;, &#95;), as :func:`_pct_windows`.
-    Empty when there is none."""
-    return _windows(text, origin, [m.span() for m in _ESC.finditer(text)], _esc_round)
+    ``esc``: which escapes (_HTML_REF for HTML references alone). Empty when there is none."""
+    spans = [m.span() for m in esc.finditer(text)]
+    return _windows(text, origin, spans, lambda c, st: _esc_round(c, st, esc))
 
 
 def _windows(
@@ -2713,6 +2723,7 @@ def find_sensitive(
     skip: Callable[[Finding], bool] | None = None,
     builtin: bool = True,
     raw: bool = False,
+    escapes: bool = False,
 ) -> list[Finding]:
     """Return non-overlapping findings, ordered by position. ``extra``: more rules (DLP's
     custom detectors), run after the built-in ones; ``builtin=False`` skips the built-in
@@ -2724,7 +2735,9 @@ def find_sensitive(
     zero-width-joined character after it, or a superscript both inside and after. Overlapping findings merge into one span
     that keeps the kind ``rank`` scores highest (default: a secret beats PII), so a stricter
     match is never hidden inside a laxer, longer one. ``skip`` drops a finding before the
-    merge, so it cannot take a real finding that overlaps it down with it.
+    merge, so it cannot take a real finding that overlaps it down with it. ``escapes``: also run
+    the secret rules on windows decoded from JSON string escapes and HTML character references;
+    off by default, so callers that block an escaped secret as evasion still see it unfound.
 
     Only the first ``max_scan_chars`` characters are scanned; pass ``max_scan_chars=len(text)``
     (or ``math.inf``) to scan all of it regardless of size.
@@ -2745,9 +2758,10 @@ def find_sensitive(
     if builtin and "%" in scanned:
         # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
         passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))
-    if builtin and ("\\" in scanned or "&" in scanned):
+    if builtin and ("&" in scanned or (escapes and "\\" in scanned)):
         # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
-        passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin))
+        esc = _ESC if escapes else _HTML_REF
+        passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin, esc))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char)
@@ -2821,7 +2835,9 @@ def redact_text(
     """
     if len(text) > max_scan_chars:
         return "[REDACTED:scan_limit]", [Finding("scan_limit", 0, len(text), "unscanned")]
-    findings = find_sensitive(text, include_pii=include_pii, max_scan_chars=max_scan_chars, raw=raw)
+    findings = find_sensitive(
+        text, include_pii=include_pii, max_scan_chars=max_scan_chars, raw=raw, escapes=True
+    )
     if not findings:
         return text, []
     out: list[str] = []

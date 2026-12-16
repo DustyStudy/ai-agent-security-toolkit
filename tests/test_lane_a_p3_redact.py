@@ -24,6 +24,10 @@ _AMP = chr(38)
 _Q = _AMP + "quot;"
 
 
+def _plain(text: str) -> str:
+    return redact_text(text)[0]
+
+
 def _red(text: str) -> str:
     return redact_text(text, raw=True)[0]
 
@@ -61,6 +65,7 @@ def _cpu(text: str) -> float:
 )
 def test_p3_1_escaped_credential_redacted(text: str, value: str) -> None:
     assert value not in _red(text)
+    assert value not in _plain(text)  # the default call decodes escapes too
 
 
 @pytest.mark.parametrize(
@@ -203,3 +208,39 @@ def test_p3_4_powershell_variable_stays(text: str) -> None:
 def test_p3_4_powershell_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- P3-1 scope: the gateway still blocks an escaped secret rather than redacting it -----------
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"\\u0070assword":"' + _S + '"}',
+        "{" + _Q + _PWK + _Q + ":" + _Q + _S + _Q + "}",
+    ],
+    ids=["u_escaped_key", "html_quot_json"],
+)
+def test_p3_1_gateway_blocks_or_redacts_escaped_secret(tmp_path, content: str) -> None:
+    """A \\u-escaped secret still blocks (the gateway decodes JSON escapes itself); an
+    HTML-escaped one, which the gateway reads as written, is redacted before it leaves."""
+    import copy
+    import json
+
+    from .test_gateway import call
+    from .test_gateway_outbound import _tool_call, app_for
+
+    app, up, _ = app_for(tmp_path, "redact")
+    body = {
+        "model": "local",
+        "messages": [
+            {"role": "user", "content": "check the config"},
+            {"role": "assistant", "content": None, "tool_calls": [_tool_call('{"q": "cfg"}')]},
+            {"role": "tool", "tool_call_id": "c1", "content": content},
+        ],
+    }
+    status, _ = call(app, body=copy.deepcopy(body))
+    if "\\u" in content:
+        assert status == 400 and up.requests == []
+    else:
+        assert status == 200 and _S not in json.dumps(up.requests)

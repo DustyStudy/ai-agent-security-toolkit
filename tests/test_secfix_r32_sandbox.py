@@ -64,7 +64,12 @@ def test_child_path_any_case_and_windows_forms(tmp_path):
     raw = ";".join([a, "C:relative", "\\rooted", '"' + a + '"', ".\\x"])
     runner = SafeCommandRunner({}, cwd_roots=[str(tmp_path / "work")], env={"Path": raw})
     # The quoted copy of a is kept, unquoted (r32 review).
-    assert runner._env == {"Path": a + ";" + a, "NoDefaultCurrentDirectoryInExePath": "1"}
+    comspec = os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+    assert runner._env == {
+        "Path": a + ";" + a,
+        "NoDefaultCurrentDirectoryInExePath": "1",
+        "COMSPEC": comspec,
+    }
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows exe search order")

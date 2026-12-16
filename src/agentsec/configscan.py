@@ -629,6 +629,8 @@ _LLAMA_DOWNLOAD = (
     *("LLAMA_ARG_HF_FILE_V", "LLAMA_ARG_SPEC_DRAFT_HF_REPO", "LLAMA_ARG_MMPROJ_URL"),
 )
 _LLAMA_VERBOSE = ("-v", "--verbose", "--log-verbose")
+# A verbosity threshold (default 3 = info): 4 (trace) and up, or a non-number, is reported.
+_LLAMA_VERBOSITY = ("-lv", "--verbosity", "--log-verbosity", "LLAMA_ARG_LOG_VERBOSITY")
 # Server-side agent tools (exec_shell_command, write_file, ...) and the web UI's CORS proxy.
 _LLAMA_TOOLS: tuple[str, ...] = ("--tools", "LLAMA_ARG_TOOLS", "-ag", "--agent", "LLAMA_ARG_AGENT")
 _LLAMA_TOOLS += ("--ui-mcp-proxy", "--webui-mcp-proxy", "LLAMA_ARG_UI_MCP_PROXY")
@@ -717,16 +719,55 @@ _LLAMA_FLAGS = frozenset(
         "-dio -e -h -kvo -kvu -ndio -nkvo -no-ag -no-kvu -nocb -nr -sp -v "
     ).split()
 )
-_ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
+# NAME=value and PowerShell's $env:NAME=value (export, set and declare -x put a word before it).
+_ASSIGNMENT = re.compile(r"(?:\$env:)?([A-Za-z_]\w*)=(.*)", re.DOTALL | re.IGNORECASE)
 # A shell word (quoted runs kept whole, an unclosed quote runs to the end) or a separator
-# outside quotes: ;, &, | and line breaks end a command line.
-_SHELL_TOKEN = re.compile(r"""((?:"[^"]*"?|'[^']*'?|[^\s"';&|])+)|([;&|\n\r])""")
+# outside quotes: ;, &, | and line breaks end a command line; (, $(, ) and ` open and close
+# a nested one.
+_SHELL_TOKEN = re.compile(
+    r"""((?:"[^"]*"?|'[^']*'?|\$(?!\()|[^\s"';&|()`$])+)|([;&|\n\r()`]|\$\()"""
+)
+# docker run's one-letter options that take a value (-p, -e, -v ...); the rest are switches.
+_DOCKER_VALUED = frozenset("acehlmpuvw")
 # Config keys that hold a program to run: "command" (MCP servers, hooks, VS Code tasks, with
 # "args"), and Copilot hooks' "bash" and "powershell". Other strings are text, not commands.
 _COMMAND_KEYS = ("command", "bash", "powershell")
 _POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
 _REST_SHELLS = {"cmd": ("/c", "/k"), "pwsh": ("-command", "-c"), "powershell": ("-command", "-c")}
+# Programs that run the command after their own options: name -> (options that take the next
+# word, positional words before the command). timeout's duration is its one positional.
+_WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
+    "env": (frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}), 0),
+    "nohup": (frozenset(), 0),
+    "exec": (frozenset({"-a"}), 0),
+    "nice": (frozenset({"-n", "--adjustment"}), 0),
+    "time": (frozenset({"-f", "--format", "-o", "--output"}), 0),
+    "timeout": (frozenset({"-s", "--signal", "-k", "--kill-after"}), 1),
+    "stdbuf": (frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}), 0),
+    "doas": (frozenset({"-u", "-C"}), 0),
+    "sudo": (
+        frozenset(
+            "-u --user -g --group -C --close-from -D --chdir -p --prompt -r --role -t --type "
+            "-U --other-user -T --command-timeout -R --chroot".split()
+        ),
+        0,
+    ),
+}
+# Programs whose NAME=value arguments set variables (cmd's set, sh's export and declare -x).
+_SETTERS = frozenset({"export", "set", "declare", "typeset", "local", "readonly"})
+# Line continuations: sh's backslash, cmd's caret and PowerShell's backtick before a line break.
+_CONTINUATION = re.compile(r"[\\^`]\r?\n")
+_PWSH_BRACED = re.compile(r"\$\{(env:[A-Za-z_]\w*)\}", re.IGNORECASE)
+_PWSH_ENV_EQ = re.compile(r"\$env:[A-Za-z_]\w*=", re.IGNORECASE)
+# The environment variables the llama-server rules read.
+_LLAMA_ENV_NAMES = frozenset(
+    n
+    for names in (_LLAMA_HOST, _LLAMA_KEY_ENV, _LLAMA_DOWNLOAD, _LLAMA_VERBOSITY, _LLAMA_TOOLS)
+    for n in names
+    if n.startswith("LLAMA_")
+)
 _Env = dict[str, list[str]]
+_Line = tuple[list[str], _Env]  # a command line's words and the variables its launcher set
 
 
 def _loopback(host: str, *, socket: bool = False) -> bool:
@@ -812,13 +853,27 @@ def _published_host(spec: str) -> str:
 def _split_command(text: str) -> list[list[str]]:
     """A command string as command lines of unquoted words, split at separators outside
     quotes, so ``echo 'a; llama-server'`` is one line of two words."""
-    lines: list[list[str]] = [[]]
+    lines: list[list[str]] = []
+    nested: list[list[str]] = [[]]  # the line being read at each nesting level
+    openers = [""]
+    # A continued line is one command line; a backtick there is not a substitution opener.
+    # A space, not nothing: in cmd and PowerShell a trailing \ is a path (cd C:\llama\).
+    text = _CONTINUATION.sub(" ", text)
     for word, separator in _SHELL_TOKEN.findall(text):
-        if separator:
-            if lines[-1]:
-                lines.append([])
+        if separator in ("(", "$(") or (separator == "`" and openers[-1] != "`"):
+            nested.append([])
+            openers.append(separator)
+        elif separator in (")", "`"):
+            # A nested command is its own line; the words around it stay on the outer one.
+            if len(nested) > 1:
+                lines.append(nested.pop())
+                openers.pop()
+        elif separator:
+            lines.append(nested[-1])
+            nested[-1] = []
         else:
-            lines[-1].append(_unquote(word))
+            nested[-1].append(_unquote(word))
+    lines += reversed(nested)
     return [line for line in lines if line]
 
 
@@ -827,9 +882,60 @@ def _program(word: str) -> str:
     return name[:-4] if name.endswith(".exe") else name
 
 
+def _pwsh_env(words: list[str]) -> list[str]:
+    """PowerShell's ``$env:NAME = value`` and ``${env:NAME}=value`` as one ``$env:NAME=value``."""
+    out: list[str] = []
+    for word in words:
+        word = _PWSH_BRACED.sub(r"$\1", word)
+        if out and word.startswith("=") and _PWSH_ENV_EQ.fullmatch(out[-1] + "="):
+            out[-1] += word  # $env:X ='v' and $env:X = 'v'
+        elif out and _PWSH_ENV_EQ.fullmatch(out[-1]):
+            out[-1] += word  # $env:X= 'v'
+        else:
+            out.append(word)
+    return out
+
+
+def _command(words: list[str]) -> tuple[list[str], list[str]]:
+    """(the NAME=value words before the program, the program and its arguments), past
+    wrapper programs that run the command after their own options (``env X=1``, ``nohup``,
+    ``sudo -E``, ``timeout 5``, ``exec``), so ``env X=1 sh -c ...`` runs sh."""
+    words = _pwsh_env(words)
+    assigns: list[str] = []
+    split = False
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if _ASSIGNMENT.fullmatch(word):
+            assigns.append(word)
+            i += 1
+            continue
+        wrapper = _WRAPPERS.get(_program(word))
+        if wrapper is None:
+            break
+        valued, positional = wrapper
+        i += 1
+        while i < len(words) and words[i].startswith("-"):
+            option, i = words[i], i + 1
+            if option == "--":
+                break
+            if option in valued and i < len(words):
+                if option in ("-S", "--split-string") and not split:
+                    # env -S "sh -c ..." splits its value into the command (read once).
+                    split = True
+                    words[i : i + 1] = [w for line in _split_command(words[i]) for w in line]
+                    continue
+                i += 1
+        i += positional
+    return assigns, words[i:]
+
+
 def _shell_script(words: list[str]) -> str | None:
     """The command string a shell launcher runs: ``sh -c "..."``, ``cmd /c ...``,
-    ``pwsh -Command ...``."""
+    ``pwsh -Command ...``, also behind ``X=1`` words and wrappers (``nohup sh -c``)."""
+    words = _command(words)[1]
+    if not words:
+        return None
     program, rest = _program(words[0]), words[1:]
     if program in _POSIX_SHELLS:
         for i, word in enumerate(rest):
@@ -844,16 +950,30 @@ def _shell_script(words: list[str]) -> str | None:
     return None
 
 
-def _expand_shells(lines: list[list[str]]) -> Iterator[list[str]]:
+def _expand_shells(
+    lines: list[list[str]], scope: _Env | None = None, depth: int = 0
+) -> Iterator[_Line]:
+    """Each line with the NAME=value prefixes of the shell launchers it runs under
+    (``X=1 sh -c '...'`` sets X for the script's lines)."""
+    if depth > 16:  # each level re-splits its script: deep nesting is quadratic, fail closed
+        raise RecursionError("shell launchers nested too deep")
+    scope = scope or {}
     for words in lines:
-        yield words
+        yield words, scope
         script = _shell_script(words)
         if script:
-            yield from _expand_shells(_split_command(script))
+            inner = {**scope, **prefix} if (prefix := _env_of(_command(words)[0])) else scope
+            yield from _expand_shells(_split_command(script), inner, depth + 1)
 
 
-def _command_lines(value: Any) -> Iterator[list[str]]:
-    """Each command line a config entry runs, as words: the executable fields only."""
+def _env_of(assigns: list[str]) -> _Env:
+    """NAME=value words as name -> [value], a later one replacing an earlier."""
+    return {m[1].upper(): [m[2]] for w in assigns if (m := _ASSIGNMENT.fullmatch(w))}
+
+
+def _command_lines(value: Any) -> Iterator[_Line]:
+    """Each command line a config entry runs, as words with the environment its launching
+    shells set: the executable fields only."""
     if isinstance(value, Mapping):
         args = value.get("args")
         extra = [str(a) for a in args] if isinstance(args, list) else []
@@ -892,11 +1012,49 @@ def _env_values(value: Any, env: _Env) -> None:
             _env_values(member, env)
 
 
-def _assignments(words: list[str], env: _Env) -> None:
-    """``VAR=x`` words (``OLLAMA_HOST=0.0.0.0 ollama serve``) and docker's ``-e VAR=x``."""
-    for word in words:
+def _assignments(words: list[str], env: _Env) -> tuple[_Env, _Env]:
+    """A line's ``VAR=x`` words, each also added to ``env``, as (the line's own: the prefix of
+    its command and docker's ``-e VAR=x``, ``-eVAR=x``, ``--env=VAR=x``; those that hold for
+    later lines: ``export``/``set``/``declare -x VAR=x``, ``$env:VAR='x'`` and a line of
+    assignments with no command)."""
+    assigns, command = _command(words)
+    program = _program(command[0]) if command else ""
+    carried = command[1:] if program in _SETTERS else [] if command else assigns
+    if program in ("docker", "podman"):
+        assigns = assigns + [v for o, v in _docker_options(command) if o in ("-e", "--env")]
+    for word in (*assigns, *carried):
         if m := _ASSIGNMENT.fullmatch(word):
             env.setdefault(m[1].upper(), []).append(m[2])
+    carried += [w for w in assigns if w[:5].casefold() == "$env:"]
+    return _env_of(assigns), _env_of(carried)
+
+
+def _docker_options(words: list[str]) -> list[tuple[str, str]]:
+    """docker's options as (name, value), read as its flag parser reads them: ``--name=value``
+    split at the first ``=``, and a cluster of one-letter options (``-dp 8080:8080``,
+    ``-p8080:8080``) whose first value-taking letter takes the rest of the word or the next."""
+    options: list[tuple[str, str]] = []
+    rest = iter(words)
+    for word in rest:
+        if word.startswith("--"):
+            name, eq, value = word.partition("=")
+            if not eq and name in ("--publish", "--env"):
+                value = next(rest, "")
+            options.append((name, value))
+        elif word.startswith("-"):
+            for j, letter in enumerate(word[1:], 2):
+                if letter in _DOCKER_VALUED:
+                    value = word[j:].removeprefix("=") if j < len(word) else next(rest, "")
+                    options.append(("-" + letter, value))
+                    break
+                options.append(("-" + letter, ""))
+    return options
+
+
+def _verbose_level(value: str) -> bool:
+    """A llama.cpp verbosity threshold that logs request bodies (>= 4), or one we can't read."""
+    digits = value.strip().lstrip("0")
+    return not value.strip().isdigit() or len(digits) > 1 or digits >= "4"
 
 
 def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None] | None:
@@ -905,26 +1063,23 @@ def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None] | None:
     for i, word in enumerate(words):
         if _LLAMA_SERVER.fullmatch(re.split(r"[/\\]", word)[-1]):
             return words[i + 1 :], None
-    if _program(words[0]) in ("docker", "podman") and "run" in words:
+    words = _command(words)[1]  # sudo docker run ...
+    if words and _program(words[0]) in ("docker", "podman") and "run" in words:
         for i, word in enumerate(words):
             if _LLAMA_IMAGE.fullmatch(word):
-                published: list[str] = []
-                before = iter(words[:i])
-                for w in before:
-                    if w in ("-p", "--publish"):
-                        published.append(next(before, ""))
-                    elif w.startswith(("-p=", "--publish=")):
-                        published.append(w.partition("=")[2])
-                    elif w in ("-P", "--publish-all"):
-                        published.append("")
+                options = _docker_options(words[:i])
+                published = [v for o, v in options if o in ("-p", "--publish", "-P")]
+                published += [""] * any(o == "--publish-all" for o, _ in options)
                 return words[i + 1 :], published
     return None
 
 
-def _llama_opts(args: list[str], env: _Env, unknown_valued: bool) -> tuple[_Env, list[str]]:
+def _llama_opts(
+    args: list[str], env: Mapping[str, list[str]], unknown_valued: bool
+) -> tuple[_Env, list[str]]:
     """llama-server's options as name -> values, and the options it does not know.
     ``unknown_valued`` decides whether an unknown option takes the next word."""
-    opts: _Env = {k: list(v) for k, v in env.items() if k.startswith("LLAMA_")}
+    opts: _Env = {k: list(env[k]) for k in _LLAMA_ENV_NAMES if env.get(k)}
     unknown: list[str] = []
     i = 0
     while i < len(args):
@@ -950,7 +1105,9 @@ def _llama_opts(args: list[str], env: _Env, unknown_valued: bool) -> tuple[_Env,
     return opts, unknown
 
 
-def _llama_findings(args: list[str], published: list[str] | None, env: _Env) -> Iterator[str]:
+def _llama_findings(
+    args: list[str], published: list[str] | None, env: Mapping[str, list[str]]
+) -> Iterator[str]:
     opts, unknown = _llama_opts(args, env, unknown_valued=False)
     found = dict.fromkeys(_llama_rules(opts, published))
     if unknown:
@@ -1010,11 +1167,21 @@ def _llama_rules(opts: _Env, published: list[str] | None) -> Iterator[str]:
                 "file writes) or the web UI's MCP CORS proxy: whoever reaches the port, or any "
                 "text the model reads, can drive them"
             )
-    for flag in (f for f in _LLAMA_VERBOSE if f in opts):
+    verbosity = [f for f in _LLAMA_VERBOSITY if any(_verbose_level(v) for v in opts.get(f, []))]
+    for flag in [*(f for f in _LLAMA_VERBOSE if f in opts), *verbosity]:
         yield (
             f"llama-server {flag} logs requests and responses in full: prompts, tool output "
             "and any secrets in them end up in the log"
         )
+
+
+def _merge(*envs: Mapping[str, list[str]]) -> _Env:
+    """The union of ``envs``: every value each name has in any of them."""
+    merged: _Env = {}
+    for env in envs:
+        for n, values in env.items():
+            merged.setdefault(n, []).extend(values)
+    return {n: list(dict.fromkeys(values)) for n, values in merged.items()}
 
 
 def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any) -> None:
@@ -1027,12 +1194,26 @@ def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any)
     shared: _Env = {k: list(v) for k, v in env.items()}
     _env_values(file_env if isinstance(file_env, Mapping) else {}, shared)
     details: dict[str, None] = {}
-    for words in _command_lines(keyed):
-        _assignments(words, env)
+    # A carried assignment (export X=1) holds for the entry's later lines; X=1 cmd for cmd
+    # only. Every value that may hold is checked (a subshell's export can't hide an outer one):
+    # each carried value once, at the next server line, plus the latest, so this stays linear.
+    latest: dict[str, str] = {}
+    pending: _Env = {}
+    llama_shared = {n: v for n, v in shared.items() if n in _LLAMA_ENV_NAMES}
+    for words, scope in _command_lines(keyed):
+        own, carried = _assignments(words, env)
+        for n, values in carried.items():
+            if n in _LLAMA_ENV_NAMES:
+                pending.setdefault(n, []).extend(values)
+                latest[n] = values[-1]
         found = _llama_args(words)
         if found is not None:
-            line_env = {k: list(v) for k, v in shared.items()}
-            _assignments(words, line_env)
+            if found[1] is None:  # every NAME=value before llama-server, whatever wraps it
+                before = words[: len(words) - len(found[0]) - 1]
+                own = _merge(own, _env_of([w for w in before if _ASSIGNMENT.fullmatch(w)]))
+            own = {n: own.get(n, []) + scope.get(n, []) for n in _LLAMA_ENV_NAMES}
+            line_env = _merge(llama_shared, own, pending, {n: [v] for n, v in latest.items()})
+            pending = {}
             details.update(dict.fromkeys(_llama_findings(*found, line_env)))
     for host in env.get("OLLAMA_HOST", []):
         if _ollama_var(host) and not _loopback(_ollama_host(_ollama_var(host))):

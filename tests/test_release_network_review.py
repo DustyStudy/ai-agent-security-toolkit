@@ -152,11 +152,22 @@ def test_siem_a_record_the_collector_rejects_does_not_block_the_feed():
 
 def test_siem_auth_failures_are_still_retried():
     statuses = [401, 200]
-    rx = _Server(decide=lambda body: (statuses.pop(0), b""))
+    t0 = time.monotonic()
+    seen_at: list[float] = []
+
+    def decide(body: bytes) -> tuple[int, bytes]:
+        seen_at.append(round(time.monotonic() - t0, 3))
+        return statuses.pop(0), b""
+
+    rx = _Server(decide=decide)
     bg = BackgroundSink(HttpSink(rx.url), sleep=lambda s: time.sleep(0.01))
     try:
         bg.write({"seq": 1, "event": "x"})
-        assert bg.drain(3)
+        # Once failed on a hosted Windows runner (3.11): the 401 was logged and retried, but the
+        # retry had not finished at 3 s; 150 local runs took at most 56 ms. Say where it stalled.
+        assert bg.drain(3), (
+            f"requests reached the server at {seen_at} s; now {time.monotonic() - t0:.3f} s"
+        )
         assert bg.dropped == 0
     finally:
         bg.close()

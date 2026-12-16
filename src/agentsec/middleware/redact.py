@@ -659,6 +659,13 @@ _CMD_PATH = r"(?:[\"'][^\"'\n]{0,256}[/\\]|[^\s\"'`;&|()$<>]{0,256}[/\\])?"
 _PY_LIT = r"(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}')"
 # A positional argument before a password: a literal, a name or attribute chain, or a number.
 _PY_ARG = r"(?:" + _PY_LIT + r"|[A-Za-z_][\w.]{0,128}+|\d{1,10}+)"
+# Also a name called or subscripted once (os.environ["H"], cfg.get("h")), or a negative number:
+# only for the DB, FTP and Redis calls, whose name alone says what they are (a bare
+# Connection(...) or .bind_s(...) is often not LDAP's).
+_PY_ARG_X = (
+    r"(?:" + _PY_LIT + r"|[A-Za-z_][\w.]{0,128}+(?:\([^()\n]{0,128}+\)|\[[^\[\]\n]{0,128}+\])?"
+    r"|-?\d{1,10}+)"
+)
 # What may come between a command's start and mysqladmin password: wrappers, then a path.
 _MYSQLADMIN_CMD = (
     _CMD_PREFIX + r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
@@ -807,34 +814,34 @@ _CLI_FLAG = (
     # a literal or a variable (so may the user be). Blanks may come before "(".
     # shortcut: aliased imports (import cx_Oracle as ora) are not followed; needs import tracking.
     r"|(?:(?<![\w-])|(?=\.))(?:(?:cx_Oracle|oracledb)\.connect[ \t]*+\(\s{0,64}+(?:"
-    + _PY_ARG
+    + _PY_ARG_X
     + r"\s{0,64}+,\s{0,64}+"
-    r"(?=(?i:rb|br|[rbu])?[\"'])|[\"'][^\s/@\"']{1,128}+/(?=[^\s/@\"']))"
+    r"(?=(?i:fr|rf|rb|br|[rbuf])?[\"'])|[\"'][^\s/@\"']{1,128}+/(?=[^\s/@\"']))"
     r"|(?:pymysql|MySQLdb|mysql\.connector)\.connect[ \t]*+\(\s{0,64}+(?:"
-    + _PY_ARG
-    + r"\s{0,64}+,\s{0,64}+){2}(?=(?i:rb|br|[rbu])?[\"'])"
+    + _PY_ARG_X
+    + r"\s{0,64}+,\s{0,64}+){2}(?=(?i:fr|rf|rb|br|[rbuf])?[\"'])"
     # Other positional passwords: ldap .simple_bind_s(dn, X), .bind_s(dn, X); ldap3
     # Connection(server, dn, X); ftplib.FTP(host, user, X), FTP_TLS; redis.Redis(host, port,
     # db, X), StrictRedis. Only a literal X counts.
     r"|(?:\.(?:simple_bind_s|simple_bind|bind_s)[ \t]*+\(\s{0,64}+"
     + _PY_ARG
     + r"|(?<![\w-])(?:ldap3\.Connection|(?:ftplib\.)?FTP(?:_TLS)?)[ \t]*+\(\s{0,64}+(?:"
-    + _PY_ARG
+    + _PY_ARG_X
     + r"\s{0,64}+,\s{0,64}+)"
-    + _PY_ARG
+    + _PY_ARG_X
     # A bare Connection is ldap3's when its user is a DN ('cn=...') or named for one (bind_dn).
     + r"|(?<![\w.-])Connection[ \t]*+\(\s{0,64}+"
     + _PY_ARG
     + r"\s{0,64}+,\s{0,64}+(?:[\"'][^\"'\n]{0,128}=[^\"'\n]{0,128}[\"']"
     r"|[A-Za-z_][\w.]{0,64}(?i:dn|user)\w{0,32}+)"
     + r"|(?<![\w-])(?:redis\.)?(?:Strict)?Redis[ \t]*+\(\s{0,64}+(?:"
-    + _PY_ARG
+    + _PY_ARG_X
     + r"\s{0,64}+,\s{0,64}+){2}"
-    + _PY_ARG
+    + _PY_ARG_X
     # .NET NetworkCredential(u, X): New-Object, new, or [System.Net.NetworkCredential]::new.
     + r"|\.?(?i:NetworkCredential)\]?(?:::(?i:new))?[ \t]*+\(\s{0,64}+\$?"
     + _PY_ARG
-    + r")\s{0,64}+,\s{0,64}+(?=(?i:rb|br|[rbu])?[\"']))"
+    + r")\s{0,64}+,\s{0,64}+(?=(?i:fr|rf|rb|br|[rbuf])?[\"']))"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"

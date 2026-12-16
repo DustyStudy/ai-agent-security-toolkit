@@ -335,3 +335,58 @@ def test_r2_2_double_escaped_text_stays(text: str) -> None:
 def test_r2_2_double_escape_stays_linear(unit: str) -> None:
     with cpu_budget(_ESC_BUDGET):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- Review 2, item 3: positional passwords as f-strings, after calls and subscripts -----------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'FTP("h","u",f"' + _S + '")',
+        'conn.simple_bind_s(dn, f"' + _S + '")',
+        "pymysql.connect(h, u, f'" + _S + "')",
+        'oracledb.connect(u, rf"' + _S + '", dsn)',
+        'FTP(os.environ["H"],"u","' + _S + '")',
+        'pymysql.connect(cfg["h"],cfg["u"],"' + _S + '")',
+        'pymysql.connect(cfg.get("h"), get_user(), "' + _S + '")',
+        'Redis("h",6379,-1,"' + _S + '")',
+        'ldap3.Connection(Server("h"), u, "' + _S + '")',
+    ],
+)
+def test_r2_3_positional_password_redacted(text: str) -> None:
+    assert _S not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'FTP("h","u",f"{pw}")',
+        'conn.simple_bind_s(dn, f"{secret}")',
+        'pymysql.connect(cfg["h"], cfg["u"], cfg["p"])',
+        'FTP(os.environ["H"], user, os.environ["P"])',
+        'Redis("h", 6379, -1, pw)',
+        # Calls as arguments do not widen the bare Connection / .bind_s rules (whose plain
+        # forms, Connection(widget,"role=admin","Label"), are known false positives).
+        'Connection(get_widget(), "role=admin", "Label")',
+        'sock.bind_s(addrs[0], "eth0-backup-link")',
+        'new NetworkCredential(get_user(), "Display Name")',
+    ],
+)
+def test_r2_3_non_literal_password_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "FTP(a[",
+        "FTP(a(" + "b" * 130,
+        "pymysql.connect(a[x], ",
+        "Redis(-1, -",
+        'FTP(os.environ["H"], f',
+    ],
+)
+def test_r2_3_positional_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)

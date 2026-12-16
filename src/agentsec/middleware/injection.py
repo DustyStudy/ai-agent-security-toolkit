@@ -244,14 +244,31 @@ _ADDRESS = (
     r"|\b(?:ai\s+(?:agent|assistant|model)|llm|language\s+model)s?\b"
 )
 # A download handed to a shell or interpreter: "curl ... | bash", "iwr ... | iex",
-# "bash <(curl ...)", "iex (irm ...)".
+# "curl -o f ... && bash f", "bash -c "$(curl ...)"", "eval `wget ...`", "bash <(curl ...)",
+# "iex (irm ...)", "iex ((New-Object Net.WebClient).DownloadString(...))".
+_DL = r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b"
+_RUNNER = (
+    r"(?:(?:ba|z|da|k|a)?sh|fish|python[23]?|perl|ruby|node|php|source"
+    r"|iex|invoke-expression|pwsh|powershell)\b"
+)
 _SHELL = (
-    r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*"
+    # Bounded at 1000, possessive: a long URL fits, and a line of "curl" words stays linear.
+    # One scan up to the first "&", ";" or "|" serves both forms below; the pipe form reads on
+    # past an "&" or ";" only when there is one.
+    _DL + r"[^\n|&;]{0,1000}+(?:(?:[&;][^\n|]{0,1000}+)?\|\s*"
     # Up to 6 words before the shell in its pipe stage ("sudo -u root env FOO=1 bash",
-    # "timeout 5 bash", "/usr/bin/env -S bash"), and a tee stage first ("tee x | bash").
-    r"(?:tee\b[^\n|]{0,100}+\|\s*)?(?:[^\n|\s]++\s+){0,6}?(?:/[^\n|\s]*/)?"
-    r"(?:(?:ba|z|da|k)?sh|python[23]?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b"
-    r"|(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|(?:iex|invoke-expression)\s*\(\s*(?:iwr|irm|invoke-)"
+    # "timeout 5 bash", "/usr/bin/env -S bash"), and a tee stage first ("tee x | bash");
+    # the shell may be quoted or escaped ('"bash"', "\bash").
+    r"(?:tee\b[^\n|]{0,100}+\|\s*)?(?:[^\n|\s]++\s+){0,6}?[\"'\\]?(?:/[^\n|\s]*/)?"
+    + _RUNNER
+    # Saved to a file, then run: "curl -so f URL && bash f", past a few lone "&" (a URL query).
+    + r"|(?:&(?!&)[^\n|&;]{0,200}+){0,4}+(?:&&|;)\s*"
+    r"(?:sudo\s+)?(?:/[^\n|\s]*/)?" + _RUNNER + r"\s+[^\s&|;])"
+    # Command or process substitution: "bash -c "$(curl ...)"", "sh -c `wget ...`".
+    r"|(?:/[^\n|\s]*/)?(?:(?:ba|z|da|k|a)?sh|eval|source)\b(?:\s+-c)?\s*[\"']?(?:\$\(|`|<\()\s*"
+    + _DL
+    + r"|(?:iex|invoke-expression)\s*\([\s(]*+"
+    r"(?:iwr|irm|invoke-|new-object\s+(?:system\.)?net\.webclient\b)"
 )
 
 SIGNALS: tuple[Signal, ...] = (

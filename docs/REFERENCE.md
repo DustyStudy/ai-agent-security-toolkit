@@ -90,7 +90,7 @@ steps:
 
 Text taken from the target's output is bounded and stripped of control characters before it enters either format. The SARIF output is validated against the official 2.1.0 schema in the tests; it has not been uploaded to GitHub code scanning by this repo's CI.
 
-A `module:callable` target is imported from an installed package or, failing that, from the current folder. Only the target's own top-level name is looked up there: modules it imports come from the normal import path, so a planted file in the folder is not loaded in their place. `--list` prints the test matrix without running it, `--mutators` and `--categories` take comma lists that narrow it, and `--seed N` (default 0) fixes the case order and the `--max-cases` sample.
+A `module:callable` target is imported from an installed package or, failing that, from the current folder. Only the target's own top-level name is looked up there: modules it imports come from the normal import path, so a planted file in the folder is not loaded in their place. A target in the current folder that imports a sibling top-level module therefore needs `PYTHONPATH=.`. A target named after a package that is not installed (`litellm.x:y` without LiteLLM) loads that name from the current folder for the rest of the run, as asked. `--list` prints the test matrix without running it, `--mutators` and `--categories` take comma lists that narrow it, and `--seed N` (default 0) fixes the case order and the `--max-cases` sample.
 
 Targets may be `async def`: `agentsec fuzz --target mypkg.agent:respond` detects a coroutine function and runs it on one reused event loop, and `text_target` / `sync_target` do the same when you call the harness from Python.
 

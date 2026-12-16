@@ -35,7 +35,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypeVar
 from urllib.parse import parse_qs, urlsplit
 
 from agentsec.gateway.accounts import account_refusal
@@ -163,6 +163,9 @@ AUDIT_KEEP_FIELDS = frozenset(
 )
 
 
+T = TypeVar("T")
+
+
 class HttpError(Exception):
     def __init__(
         self,
@@ -278,16 +281,29 @@ class _Deadline:
             raise TimeoutError
 
 
-class _Expiring(threading.Event):
-    """An Event that is set once ``timeout`` seconds pass: a check deadline with no timer
-    thread per request (checkpoint() reads is_set)."""
+class _CheckBudget(threading.Event):
+    """A check deadline read by checkpoint() (no timer thread): the time spent inside checks
+    (between resume and pause) against LiteLLM's formula for ``chars``. A stream's checks share
+    one, grown as text arrives, so it never resets and waiting on the upstream does not count."""
 
-    def __init__(self, timeout: float) -> None:
+    def __init__(self, base: float, per_char: float, chars: int = 0) -> None:
         super().__init__()
-        self.at = time.monotonic() + timeout
+        self.base, self.per_char, self.chars = base, per_char, chars
+        self.spent = 0.0
+        self.since: float | None = None
+        self.timed_out = False  # its output timeout is audited once
+
+    def resume(self) -> None:
+        self.since = time.monotonic()
+
+    def pause(self) -> None:
+        if self.since is not None:
+            self.spent, self.since = self.spent + time.monotonic() - self.since, None
 
     def is_set(self) -> bool:
-        return time.monotonic() >= self.at or super().is_set()
+        limit = max(self.base, min(self.base + self.chars * self.per_char, MAX_CHECK_S))
+        now = time.monotonic() - self.since if self.since is not None else 0.0
+        return self.spent + now >= limit or super().is_set()
 
 
 def _watch(sock: socket.socket | None) -> None:
@@ -2084,8 +2100,9 @@ class Gateway:
         removed_tools = self._filter_tools(req, log, enforce, gp.policy)
         # Both screens share one deadline, as LiteLLM's check (same formula): a 200k argument
         # must not hold a worker thread and a core for minutes. A check stops at a checkpoint.
-        cfg_limit = cfg.dlp_check_timeout_s + len(body) * cfg.dlp_check_s_per_char
-        token = CANCEL.set(_Expiring(max(cfg.dlp_check_timeout_s, min(cfg_limit, MAX_CHECK_S))))
+        checks = self._check_budget(len(body))
+        checks.resume()
+        token = CANCEL.set(checks)
         stage = "input"
         try:
             blocked = self._screen_messages(req, mw, session)
@@ -2194,6 +2211,7 @@ class Gateway:
             return base | {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
         held = Holdback(gp.output_guard, gp.holdback_chars)
+        checks = self._check_budget()  # one for the whole response, grown as text arrives
         calls: dict[int, dict[str, Any]] = {}
         finish: Any = None
         usage: Any = None
@@ -2228,7 +2246,10 @@ class Gateway:
                 text = delta.get("content")
                 if text is not None and not isinstance(text, str):
                     raise UpstreamError("stream content is not a string")
-                out = held.feed(text) if text else ""
+                checks.chars += len(text or "")
+                out = self._output_check(checks, enforce, log, held.feed, text) if text else ""
+                if out is None:  # monitor mode past the deadline: held for the final check
+                    held.buffering, out = True, ""
                 if out:
                     yield chunk(
                         {"role": "assistant", "content": out} if first else {"content": out}
@@ -2285,7 +2306,8 @@ class Gateway:
             ],
             "usage": usage,
         }
-        result = self._check_response(raw, mw, session, enforce, log, gp)
+        checks.chars += len(held.text)
+        result = self._check_response(raw, mw, session, enforce, log, gp, checks)
         msg, final_reason = result["choices"][0]["message"], result["choices"][0]["finish_reason"]
         final, sent = msg.get("content") or "", held.released
         if not final.startswith(sent):
@@ -2667,6 +2689,34 @@ class Gateway:
         log.log("gateway_outbound_redacted", upstream=upstream.name, kinds=kinds, locations=where)
         req.update(clean)
 
+    def _check_budget(self, chars: int = 0) -> _CheckBudget:
+        return _CheckBudget(
+            self.config.dlp_check_timeout_s, self.config.dlp_check_s_per_char, chars
+        )
+
+    @staticmethod
+    def _output_check(
+        checks: _CheckBudget, enforce: bool, log: AuditLogger, fn: Callable[..., T], *args: Any
+    ) -> T | None:
+        """``fn(*args)``, a check of model output, under ``checks``. Past it: a 503 where the
+        output check acts (enforce mode), else None: passed on unchecked. Audited once."""
+        token = CANCEL.set(checks)
+        checks.resume()
+        try:
+            return fn(*args)
+        except Cancelled:
+            if not checks.timed_out:
+                checks.timed_out = True
+                log.log("gateway_check_timeout", stage="output", enforced=enforce)
+            if enforce:
+                raise HttpError(
+                    503, "response check timed out", "check_timeout", audited=True
+                ) from None
+            return None
+        finally:
+            checks.pause()
+            CANCEL.reset(token)
+
     def _check_response(
         self,
         raw: Any,
@@ -2675,6 +2725,7 @@ class Gateway:
         enforce: bool,
         log: AuditLogger,
         gp: GroupPolicy,
+        checks: _CheckBudget | None = None,
     ) -> dict[str, Any]:
         choices = raw.get("choices") if isinstance(raw, dict) else None
         if not isinstance(choices, list):
@@ -2690,6 +2741,8 @@ class Gateway:
         tool_calls = message.get("tool_calls") or []
         if not isinstance(tool_calls, list):
             tool_calls = [tool_calls]
+        if checks is None:
+            checks = self._check_budget(len(content or "") + len(str(tool_calls)))
 
         kept, withheld = [], 0
         for tc in tool_calls:
@@ -2709,9 +2762,12 @@ class Gateway:
             # one. Withheld rather than rewritten, since a rewritten argument changes the action.
             # Checked before the guard, whose URL rule may resolve the host: a lookup of
             # <secret>.attacker.example would deliver the secret to that name server.
-            arg_check = gp.argument_guard.process(argument_text(arguments, call.arguments))
+            arg_check = self._output_check(
+                checks, enforce, log, gp.argument_guard.process,
+                argument_text(arguments, call.arguments),
+            )  # fmt: skip
             refuse = None
-            if arg_check.violations:
+            if arg_check is not None and arg_check.violations:
                 validators = sorted({v.validator for v in arg_check.violations})
                 log.log(
                     "gateway_tool_call_output_violation",
@@ -2739,10 +2795,10 @@ class Gateway:
 
         text = content
         if content:
-            checked = mw.screen_output(content)
-            if not checked.allowed or checked.redacted:
+            checked = self._output_check(checks, enforce, log, mw.screen_output, content)
+            if checked is not None and (not checked.allowed or checked.redacted):
                 log.log("gateway_output_changed", blocked=not checked.allowed, enforced=enforce)
-            if enforce:
+            if enforce and checked is not None:
                 text = checked.text
         if withheld:
             log.log("gateway_tool_calls_withheld", count=withheld, enforced=enforce)

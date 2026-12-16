@@ -26,7 +26,7 @@ from agentsec.middleware.validators import (
     OutputGuard,
     _hides,
     _parens,
-    _pct_decoded,
+    _pct_rounds,
     _skips,
     _string_levels,
     _unescape,
@@ -307,7 +307,7 @@ def _markup(text: str) -> bytearray | None:
         mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
     done = 0  # end of the last such reference: each character is masked once (linear)
     for m in _PCT_RUN.finditer(text) if "%" in text else ():
-        if m.start() >= done and "&" in _pct_decoded(m[0]):
+        if m.start() >= done and any("&" in r for r in _pct_rounds(m[0])):
             done = _REF_REST.match(text, m.end()).end()  # type: ignore[union-attr]
             mask[m.start() : done] = b"\x01" * (done - m.start())
     raw, text = text, _ref_brackets(text)

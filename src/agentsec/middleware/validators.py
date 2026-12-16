@@ -25,6 +25,7 @@ import jsonschema
 
 from agentsec.middleware.audit import _REPR_ESCAPE
 from agentsec.middleware.audit import _unescape as _repr_unescape
+from agentsec.middleware.cancel import checkpoint
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
 from agentsec.middleware.redact import _folded, redact_text
 
@@ -448,6 +449,7 @@ def _percent_view(*sources: str) -> str:
     )
     out: dict[str, None] = {}
     for line in lines:
+        checkpoint()
         if "%" not in line and "+" not in line:
             continue
         for seg in _pct_windows(line):
@@ -484,6 +486,7 @@ def _readings(text: str) -> list[str]:
             # Hidden HTML ("<span hidden>", display:none, <template>) inside a value is not
             # shown, so it splits nothing: read with what may hide dropped, two ways.
             for hide in (0, 1, 2) if "<" in text else (0,):
+                checkpoint()
                 shown = _MD_UNESCAPE.sub(
                     lambda m: m[1] or _unescape(m[0]), _rendered(text, breaks, hide)
                 )
@@ -519,6 +522,7 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
     "%5AEBRA" in a query string to "ZEBRA"."""
     found = check(text)
     for variant in _variants(text):
+        checkpoint()  # a timed-out check stops here, not after every reading
         found += [v for v in check(variant) if v not in found]
     return found
 
@@ -526,6 +530,7 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
 # Per OutputGuard.process call and thread: text -> its variants, so the guard's validators
 # decode it once, not once each. Cleared when the call ends: no argument text outlives it.
 _VARIANT_MEMO = threading.local()
+_VIEW_CHUNK = 32_000  # chars of the %XX view per scan
 
 
 def _variants(text: str) -> list[str]:
@@ -537,6 +542,7 @@ def _variants(text: str) -> list[str]:
     levels = [text, *_string_levels(text)]
     budget = max(_MIDDLE_READ_BUDGET, len(levels[1]) // 2 if len(levels) > 1 else 0)
     for i, level in enumerate(levels):
+        checkpoint()
         decoded.append(level)
         if i < 2 or i == len(levels) - 1 or (budget := budget - len(level)) >= 0:
             decoded += _readings(level)
@@ -544,7 +550,18 @@ def _variants(text: str) -> list[str]:
     # HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Not read rendered: a server that decodes
     # %XX renders no markdown.
     if view := _percent_view(*dict.fromkeys((text, levels[-1]))):
-        decoded.append(view)
+        # Its lines are separate readings: checked in line-aligned chunks, so no scan passes
+        # the DLP scan limit (a scan_limit block on a large answer with many links) and a
+        # timed-out check stops after one short scan (checkpoint() between variants).
+        chunk: list[str] = []
+        size = 0
+        for line in view.split("\n"):
+            if chunk and size + len(line) > _VIEW_CHUNK:
+                decoded.append("\n".join(chunk))
+                chunk, size = [], 0
+            chunk.append(line)
+            size += len(line) + 1
+        decoded.append("\n".join(chunk))
     out = [v for v in dict.fromkeys(decoded) if v != text]
     if memo is not None:
         memo[text] = out

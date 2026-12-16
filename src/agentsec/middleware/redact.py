@@ -545,6 +545,8 @@ _CMD_PREFIX = (
 )
 # A path before a command, quoted ("C:\Program Files\...\") or bare (/usr/bin/).
 _CMD_PATH = r"(?:[\"'][^\"'\n]{0,256}[/\\]|[^\s\"'`;&|()$<>]{0,256}[/\\])?"
+# A one-line Python string literal (a call's positional argument).
+_PY_LIT = r"(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}')"
 # What may come between a command's start and mysqladmin password: wrappers, then a path.
 _MYSQLADMIN_CMD = (
     _CMD_PREFIX + r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
@@ -688,6 +690,15 @@ _CLI_FLAG = (
     r"\(\s{0,64}+(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'"
     r"|[A-Za-z_][\w.]{0,128}+(?:\([^()\n]{0,128}\)|\[[^\[\]\n]{0,128}\])?)\s{0,64}+,\s{0,64}+"
     r"(?:password[ \t]*=[ \t]*)?(?:(?i:fr|rf|f)(?=[\"'](?!\{)))?(?=(?i:rb|br|[rbu])?[\"'])"
+    # Positional DB passwords, literals only: cx_Oracle/oracledb.connect("u", X, dsn),
+    # connect("u/X@dsn"); pymysql/MySQLdb/mysql.connector.connect("h", "u", X, db).
+    r"|(?<![\w-])(?:(?:cx_Oracle|oracledb)\.connect\(\s{0,64}+(?:"
+    + _PY_LIT
+    + r"\s{0,64}+,\s{0,64}+"
+    r"(?=(?i:rb|br|[rbu])?[\"'])|[\"'][^\s/@\"']{1,128}+/(?=[^\s/@\"']))"
+    r"|(?:pymysql|MySQLdb|mysql\.connector)\.connect\(\s{0,64}+(?:"
+    + _PY_LIT
+    + r"\s{0,64}+,\s{0,64}+){2}(?=(?i:rb|br|[rbu])?[\"']))"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"

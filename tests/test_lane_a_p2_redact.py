@@ -209,3 +209,54 @@ def test_p2_r3_secure_string_variable_stays(text: str) -> None:
 def test_p2_r3_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- P2-R4: positional DB passwords ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "conn = cx_Oracle.connect('scott', '" + _V + "', 'orcl')",
+        "oracledb.connect('scott', '" + _V + "', 'db:1521/orcl')",
+        'oracledb.connect("scott", "' + _V + '", "orcl")',
+        "cx_Oracle.connect('scott/" + _V + "@orcl')",
+        "pymysql.connect('h','root','" + _V + "','db')",
+        "pymysql.connect('h', 'root', '" + _V + "', 'db')",
+        "MySQLdb.connect('h', 'root', '" + _V + "', 'db')",
+        "mysql.connector.connect('h', 'root', '" + _V + "', 'db')",
+    ],
+)
+def test_p2_r4_positional_db_password_redacted(text: str) -> None:
+    assert _V not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "cx_Oracle.connect(user, pw, dsn)",
+        "cx_Oracle.connect('scott', pw, 'orcl')",
+        "oracledb.connect(dsn)",
+        "cx_Oracle.connect('scott/' + pw + '@orcl')",
+        "pymysql.connect('h', 'root', pw, 'db')",
+        "pymysql.connect(host, user, pw, db)",
+        "pymysql.connect('h', user, pw)",
+    ],
+)
+def test_p2_r4_variables_stay(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "cx_Oracle.connect('a', ",
+        "cx_Oracle.connect('a/",
+        "pymysql.connect('a', 'b', ",
+        "pymysql.connect('a', ",
+        "oracledb.connect(" + " " * 60,
+    ],
+)
+def test_p2_r4_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)

@@ -6,7 +6,8 @@ not yet released). The window is checked once per step of ``max(64, hold // 4)``
 characters (``hold`` if smaller), not per chunk, so a release can lag that much. Everything after an unclosed ``[``, ``![``, ``<`` or code fence is held,
 so a link or a fenced block is checked whole. A link closes at its own ``)``, as in cmark.
 
-Once the window is not clean, holds a CSS fetch (``url(``, ``@import``, ``image-set(``) or
+Markup a reading of the checks may drop is no context (see _markup). Once the window is not
+clean, is read in a way _markup does not model, holds a CSS fetch (``url(``, ``@import``, ``image-set(``) or
 a ``<style`` tag, or the held text grows past ``8 * hold``, nothing more is
 released: the rest goes out after the final check of the full text, as in buffer mode. A
 secret longer than the window, or a rule that needs the whole text, can still only be caught
@@ -26,6 +27,7 @@ from agentsec.middleware.validators import (
     _hides,
     _parens,
     _skips,
+    _string_levels,
     _unescape,
     css_decoded,
 )
@@ -207,31 +209,60 @@ def _ref_padding(text: str) -> bool:
 
 # Markup a reading of the output checks may drop (validators._readings): a backslash escape
 # (markdown, or JSON/repr, any number of levels), a markdown marker, a character reference,
-# a reference link's label.
+# a reference link's label, and what a URL or form reading (validators._percent_views) may
+# decode to whitespace: every "%" with the hex digits and "%" after it ("%2520", or "%%320"
+# a round later), and every "+". All of them, not only the lines _hides_text picks, so this
+# holds however _percent_views chooses its lines.
 _DROPPED = re.compile(
     r"\\+(?:[xX][0-9a-fA-F]{0,2}|u[0-9a-fA-F]{0,4}|U[0-9a-fA-F]{0,8}|N\{[^}]{0,99}\}?|[0-7]{1,3}|.)?"
-    r"|\]\[[^\]]*\]?|[*~_`\[\]]|" + _CHAR_REF.pattern,
+    r"|\]\[[^\]]*\]?|[*~_`\[\]+]|%[%0-9A-Fa-f]*|" + _CHAR_REF.pattern,
     re.DOTALL,
 )
 # "<!--", "<![CDATA[", "<?" and "<!x" (validators._MD_HIDDEN): shown as nothing to the closer.
 _HIDDEN_HTML = (("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>"), ("<!", ">"))
+# What a decoding can make that a rendered reading then reads as markup: a string escape any
+# of these ("\u003c!--" is a comment once decoded), a character reference (decoded after
+# rendering, before links are read) a bracket, parenthesis or "!" ("&#91;" opens alt text).
+_LEVEL_MARKUP = "<>[]()!&`*~_\\%+"
+_REF_MARKUP = "[]()!"
 
 
-def _markup(text: str) -> bytearray:
+def _more(decoded: str, text: str, chars: str) -> bool:
+    return any(decoded.count(c) > text.count(c) for c in chars)
+
+
+def _decodes_to_markup(text: str) -> bool:
+    """Whether a decoding the output checks read makes markup that ``text`` does not have raw,
+    which _markup cannot place."""
+    if "&" in text and _more(_unescape(text), text, _REF_MARKUP):
+        return True
+    return "\\" in text and any(
+        _more(level, text, _LEVEL_MARKUP)
+        or ("&" in level and _more(_unescape(level), text, _REF_MARKUP))
+        for level in _string_levels(text)
+    )
+
+
+def _has_bracket(text: str, start: int, end: int) -> bool:
+    return text.find("[", start, end) != -1 or text.find("]", start, end) != -1
+
+
+def _markup(text: str) -> bytearray | None:
     """1 for each character of ``text`` that some reading of the output checks may drop: tags,
     comments, the content of an element that may hide it (any with an attribute, as
-    _rendered's widest reading, and tables, whose text is moved), link destinations, escapes,
-    character references and markdown markers. Unclosed, it runs to the end. Wider than any
-    one reading, which only holds more. Linear: each "<" and "](" is read once."""
+    _rendered's widest reading, and tables, whose text is moved), the text of every link and
+    image (a reading drops an image's alt, and markup can make a link's "[" an image's),
+    link destinations, escapes, character references, markdown markers and %XX and "+".
+    Unclosed, it runs to the end. Wider than any one reading, which only holds more.
+
+    None (buffer the rest) where a reading may pair brackets other than the raw text does: a
+    bracket in a tag, comment or hidden element, or one a decoding makes. Linear: each "<"
+    and bracket is read once, and each outermost bracket pair masked once."""
+    if _decodes_to_markup(text):
+        return None
     mask = bytearray(len(text))
     for m in _DROPPED.finditer(text):
         mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
-    pos = 0
-    while (i := text.find("](", pos)) != -1:
-        end = _dest_end(text, i + 1, len(text))
-        end = len(text) if end == -1 else end + 1
-        mask[i:end] = b"\x01" * (end - i)
-        pos = end
     hidden, depth, hidden_name, i = (
         -1,
         0,
@@ -258,13 +289,39 @@ def _markup(text: str) -> bytearray:
             elif name == hidden_name:
                 depth += -1 if tag[1:2] == "/" else 1
                 if not depth:
+                    if _has_bracket(text, hidden, end):
+                        return None
                     mask[hidden:end] = b"\x01" * (end - hidden)
                     hidden = -1
         if hidden == -1:
+            if _has_bracket(text, i, end):
+                return None
             mask[i:end] = b"\x01" * (end - i)
         i = text.find("<", end)
     if hidden != -1:
+        if _has_bracket(text, hidden, len(text)):
+            return None
         mask[hidden:] = b"\x01" * (len(text) - hidden)
+    # Brackets pair as validators._link_texts reads them, innermost first (a stack); "](...)"
+    # skips its destination, as in unclosed().
+    openers: list[int] = []
+    pos = 0
+    while (br := _BRACKET.search(text, pos)) is not None:
+        pos = br.end()
+        if br[0] != "]":
+            openers.append(br.start())
+            continue
+        if openers:
+            start = openers.pop()
+            if not openers:  # an outermost pair: masked once, so nesting stays linear
+                mask[start:pos] = b"\x01" * (pos - start)
+        if text.startswith("(", pos):
+            end = _dest_end(text, pos, len(text))
+            end = len(text) if end == -1 else end + 1
+            mask[br.start() : end] = b"\x01" * (end - br.start())
+            pos = end
+    if openers:  # a "]" still to come may close it: what follows may yet be alt text
+        mask[openers[0] :] = b"\x01" * (len(text) - openers[0])
     return mask
 
 
@@ -320,6 +377,9 @@ class Holdback:
         # two parts of a secret, say) is no context, or the window would hold only part of it.
         # The tail starts outside markup (see below), so it is read the same way here.
         mask = _markup(self._tail + self._pending)
+        if mask is None:  # read in a way _markup does not model: the final check decides
+            self.buffering = True
+            return ""
         at = len(self._tail) - self._base
         shown = [p for p in self._seen if not mask[at + p]]
         behind = shown[-self._hold - 1] + 1 - self._base if len(shown) > self._hold else 0
@@ -357,9 +417,11 @@ class Holdback:
             tail = _visible(tail)
         tail = _SPACES.sub(_one_space, tail)
         mask = _markup(tail)
-        keep = [i for i, ch in enumerate(tail) if not mask[i] and not ch.isspace()]
+        keep = [i for i, ch in enumerate(tail) if not (mask and mask[i]) and not ch.isspace()]
         cut = keep[-2 * self._hold] if len(keep) >= 2 * self._hold else 0
-        if len(tail) - cut > self._cap:  # markup-heavy: the context would cost too much CPU
+        # Markup-heavy (the context would cost too much CPU), or read in a way _markup does
+        # not model (collapsing spaces can join a "\" to what follows): buffer the rest.
+        if mask is None or len(tail) - cut > self._cap:
             self.buffering = True
         self._tail = tail[cut:]
         self._fence_open ^= out.count(FENCE) % 2 == 1

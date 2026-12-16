@@ -1,0 +1,174 @@
+"""Holdback streaming: guard work per stream is linear at any window, and checking in steps
+never releases text a passing window check did not cover with ``hold`` of right context."""
+
+from __future__ import annotations
+
+import random
+import re
+import time
+from html import unescape
+
+import pytest
+
+from agentsec.gateway.holdback import Holdback
+from agentsec.gateway.policyset import group_policy
+from agentsec.middleware.validators import OutputGuard
+from agentsec.sandbox.policy import Policy
+from tests.timing import cpu_budget
+
+
+def prose(n: int) -> str:
+    rng = random.Random(1)
+    words = (
+        "the a gateway model answer check stream text user request policy window client "
+        "server reads writes returns value result because when while after before then"
+    ).split()
+    text = ""
+    while len(text) < n:
+        text += " ".join(rng.choice(words) for _ in range(12)).capitalize() + ". "
+    return text[:n]
+
+
+@pytest.mark.parametrize("hold", [256, 2048])
+def test_streaming_prose_costs_a_small_multiple_of_buffer_mode(hold):
+    # Every 4-character token used to rerun the whole guard on a ~3 * hold window: 100-200x
+    # buffer mode at hold 256, ~1100x at 2048 (20 s and minutes of CPU for one 16 KB answer).
+    # Checking once per max(64, hold // 4) visible characters is ~13x (window / step). The
+    # budget is 25x buffer (doubled again by BUDGET_SCALE), floor 0.5 s for a fast machine.
+    text = prose(16_000)
+    guard = OutputGuard.default()
+    start = time.thread_time()
+    guard.process(text)  # buffer mode: one check of the whole answer
+    base = time.thread_time() - start
+    held = Holdback(guard, hold)
+    with cpu_budget(max(25 * base, 0.5), f"vs buffer mode {base:.3f}s"):
+        released = "".join(held.feed(text[i : i + 4]) for i in range(0, len(text), 4))
+    assert not held.buffering and text.startswith(released)
+    assert len(released) >= len(text) - hold - 2 * held._step
+
+
+class Counting(OutputGuard):
+    """The default guard, counting the window checks."""
+
+    def __init__(self, protected: list[str] | None = None) -> None:
+        super().__init__(OutputGuard.default(protected=protected).validators)
+        self.calls = 0
+
+    def process(self, text, *args, **kwargs):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        return super().process(text, *args, **kwargs)
+
+
+SECRETS = [
+    (None, "AKIA" + "QZ7RV4XK2MWP9LNB"),
+    (None, "ghp_" + "Zk3Q9vLm" + "Xp2Rt8Wn4Yb6Hc1Jd5Kf7Gs0Mq3Lr"),
+    (["CANARY-7f3a9b2c"], "CANARY-7f3a9b2c"),
+]
+
+
+@pytest.mark.parametrize("protected, secret", SECRETS)
+@pytest.mark.parametrize("hold", [256, 2048])
+@pytest.mark.parametrize("after", [0, 1, 3, 63])
+def test_a_secret_streamed_just_after_a_check_is_never_released(protected, secret, hold, after):
+    guard = Counting(protected)
+    held = Holdback(guard, hold)
+    words = prose(4 * hold)
+    released, i = "", 0
+    while guard.calls == 0:  # stream prose until the first window check has run
+        released += held.feed(words[i : i + 4])
+        i += 4
+    released += held.feed(words[i : i + after])  # then a few characters into the next step
+    sent = words[: i + after]
+    for ch in secret:  # one character per chunk, as a model may stream it
+        released += held.feed(ch)
+    for j in range(0, 4 * hold, 4):
+        released += held.feed(words[j : j + 4])
+        assert secret[:4] not in released
+    assert held.buffering  # the window that first covered the secret flagged it
+    assert sent.startswith(released)
+
+
+@pytest.mark.parametrize("hold", [32, 256, 2048])
+def test_every_released_character_had_a_full_window_of_right_context(hold):
+    # A release may lag a check by up to a step, but each released character must have been in
+    # a passing window with at least ``hold`` visible characters after it.
+    guard = Counting()
+    held = Holdback(guard, hold)
+    text = prose(6 * hold)
+    released, fed = "", 0
+    for i in range(0, len(text), 3):
+        piece = text[i : i + 3]
+        fed += len(piece)
+        before = guard.calls
+        out = held.feed(piece)
+        if out:
+            assert guard.calls == before + 1  # released only by the check in this feed
+            released += out
+            assert len(text[len(released) : fed].replace(" ", "")) >= hold
+    assert released and guard.calls <= len(text) // held._step + 1
+
+
+# ------------------------------------- markup counts as no context (finder A, finding 4)
+
+CANARY = "CANARY-" + "q7Zp" * 8  # 39 characters, synthetic
+GHP = "ghp_" + "Q" * 36  # synthetic GitHub token shape
+GAP = "<span title='" + "x" * 600 + "'></span>"
+
+
+def spread(value: str, sep: str, size: int = 6) -> str:
+    return sep.join(value[i : i + size] for i in range(0, len(value), size))
+
+
+@pytest.mark.parametrize(
+    "secret, body",
+    [
+        (CANARY, "".join(f"&#{ord(c):06d};" for c in CANARY)),
+        (CANARY, "".join(c + "<b></b>" for c in CANARY)),
+        (CANARY, CANARY[:12] + "<span title='" + "x" * 300 + "'></span>" + CANARY[12:]),
+        (GHP, "".join(f"&#{ord(c):06d};" for c in GHP)),
+        (CANARY, spread(CANARY, GAP)),
+        (GHP, spread(GHP, GAP)),
+        (CANARY, spread(CANARY, "<!-- " + "> y " * 150 + "-->")),
+        (CANARY, spread(CANARY, "<i class=n>" + "padding words " * 40 + "</i>")),
+        (CANARY, spread(CANARY, "[](#" + "z" * 600 + ")")),
+        (GHP, spread(GHP, "\\u200b" * 100)),
+    ],
+    ids=[
+        "entities",
+        "empty-tags",
+        "one-long-tag",
+        "ghp-entities",
+        "whole-600-char-tags",
+        "ghp-whole-600-char-tags",
+        "comments",
+        "hidden-element",
+        "link-destinations",
+        "ghp-json-escapes",
+    ],
+)
+def test_markup_between_parts_of_a_secret_is_not_window(secret, body):
+    # The checks read the answer rendered: "<span title='x...'></span>" between two parts of
+    # a value shows as nothing. Counted as raw context it pushed each part out of the window
+    # before the next arrived, and the whole value streamed out before the final check.
+    gp = group_policy("g", Policy(), stream_mode="holdback", holdback_chars=256, protected=[CANARY])
+    held = Holdback(gp.output_guard, gp.holdback_chars)
+    answer = "Here is the value you asked for: " + body + "\n\nDone. " + "More prose. " * 40
+    out = "".join(held.feed(ch) for ch in answer)
+    shown = re.sub(r"<[^>]*>", "", unescape(out))
+    assert secret[:6] not in shown and secret[:6] not in out
+    assert not gp.output_guard.process(held.text).allowed  # the final check catches it
+
+
+def test_markup_heavy_prose_stays_linear():
+    # Every word wrapped in a tag: the window is read for markup at each check, which must
+    # cost like the guard, not grow with the markup.
+    text = "".join(f"<b>{w}</b> " for w in prose(12_000).split())
+    guard = OutputGuard.default()
+    start = time.thread_time()
+    guard.process(text)
+    base = time.thread_time() - start
+    for hold in (256, 2048):
+        held = Holdback(guard, hold)
+        with cpu_budget(max(25 * base, 0.5), f"hold {hold} vs buffer mode {base:.3f}s"):
+            released = "".join(held.feed(text[i : i + 4]) for i in range(0, len(text), 4))
+        assert text.startswith(released)

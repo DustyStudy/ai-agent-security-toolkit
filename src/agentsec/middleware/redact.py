@@ -2855,7 +2855,7 @@ def _starts(items: Iterable[tuple[Any, Any]], memo: _Memo) -> _Lits:
     run: frozenset[str] = frozenset({""})
     items = list(items)
     for at, (op, av) in enumerate(items):
-        if run == {""} and (anchor := _anchor(op, av)) is not None:
+        if run == {""} and (anchor := _anchor(op, av, memo)) is not None:
             # What follows starts at the same place: its literals, if any, are rarer.
             return _starts(items[at + 1 :], memo) or anchor
         exact, _ = _elem(op, av, memo)
@@ -2887,13 +2887,13 @@ def _starts(items: Iterable[tuple[Any, Any]], memo: _Memo) -> _Lits:
 _AFTER, _AT_0 = "\x00", "\x01"
 
 
-def _anchor(op: Any, av: Any) -> _Lits:
+def _anchor(op: Any, av: Any, memo: _Memo) -> _Lits:
     """Start tokens for a zero-width element that pins where a match starts: ^ (with or
     without re.M), \\A, a one-character lookbehind, or a group or alternation of such that
     matches only the empty string; None for any other element (a group that goes on to
     consume text after its anchor starts where _starts reads its body)."""
     c = _c
-    if op in (c.SUBPATTERN, c.BRANCH) and _lits([(op, av)], {})[0] != {""}:
+    if op in (c.SUBPATTERN, c.BRANCH) and _elem(op, av, memo)[0] != {""}:
         return None
     if op is c.AT and av in (c.AT_BEGINNING, c.AT_BEGINNING_LINE, c.AT_BEGINNING_STRING):
         return frozenset({_AT_0, _AFTER + "\n"})
@@ -2904,9 +2904,9 @@ def _anchor(op: Any, av: Any) -> _Lits:
             return frozenset(_AFTER + chr(x).lower() for x in chars)
         return None
     if op is c.SUBPATTERN and len(av[3]) >= 1:
-        return _anchor(*av[3][0])
+        return _anchor(av[3][0][0], av[3][0][1], memo)
     if op is c.BRANCH:
-        alts = [_anchor(*b[0]) if len(b) >= 1 else None for b in av[1]]
+        alts = [_anchor(b[0][0], b[0][1], memo) if len(b) >= 1 else None for b in av[1]]
         if all(x is not None for x in alts):
             return frozenset().union(*(x for x in alts if x is not None))
     return None
@@ -2925,9 +2925,13 @@ def _prefixes(lits: frozenset[str]) -> frozenset[str]:
 def _builtin_analysis() -> dict[re.Pattern[str], tuple[_Lits, _Lits]]:
     """_analyze for every built-in rule, once. Rules passed in ``extra`` (operator-written
     DLP detectors, PII matchers) are not in it: they always run unfiltered."""
-    rules = (*_RULES, *_RAW_RULES, _EMAIL)
-    # re.ASCII changes no literal: _RAW_RULES share _RULES' analysis.
-    return {r.pattern: _analyze(r.pattern.pattern, r.pattern.flags & ~re.ASCII) for r in rules}
+    done: dict[tuple[str, int], tuple[_Lits, _Lits]] = {}
+    out = {}
+    for r in (*_RULES, *_RAW_RULES, _EMAIL):
+        # re.ASCII (and re.UNICODE) change no literal: _RAW_RULES share _RULES' analysis.
+        key = r.pattern.pattern, r.pattern.flags & ~(re.ASCII | re.UNICODE)
+        out[r.pattern] = done[key] if key in done else done.setdefault(key, _analyze(*key))
+    return out
 
 
 def _analyze(source: str, flags: int) -> tuple[_Lits, _Lits]:

@@ -101,5 +101,7 @@ def test_long_expression_lines_stay_fast():
         "password = f(" + "(((x" * 50_000,
         "password = f(" + ('("x",' * 3 + ")" * 3) * 20_000,
     ):
-        with cpu_budget(5, text[:40]):
+        # ~1-3 s CPU each serially (12 s for all 7), up to ~4x under pytest -n auto: 12 keeps a
+        # 2x margin; a quadratic blowup on these 200k inputs takes minutes
+        with cpu_budget(12, text[:40]):
             redact_text(text, max_scan_chars=len(text), raw=True)

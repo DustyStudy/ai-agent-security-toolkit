@@ -11,8 +11,10 @@ import inspect
 import io
 import json
 import math
+import os
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -20,6 +22,7 @@ import urllib.request
 import weakref
 from collections.abc import Callable
 from datetime import UTC, datetime
+from importlib.machinery import PathFinder
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, quote, urlsplit, urlunsplit
 
@@ -344,6 +347,29 @@ def sync_target(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 DEFAULT_CALLABLE_TIMEOUT_S = 300.0
+
+
+def _import_target_module(name: str) -> Any:
+    """A ``module:callable`` target's module, from installed packages or else the current folder.
+
+    The ``agentsec`` command does not put the current folder on ``sys.path``, and it is not added:
+    then any import made while the target loads (an SDK that is not installed) could load a file
+    planted where agentsec runs. Only the target's own top-level name is looked up there, after
+    installed packages, during this import; its submodules follow the package's own path.
+    """
+    here, top = os.getcwd(), name.partition(".")[0]
+
+    class _TargetInCwd:
+        @staticmethod
+        def find_spec(fullname: str, path: Any = None, target: Any = None) -> Any:
+            return PathFinder.find_spec(fullname, [here]) if fullname == top else None
+
+    finder = _TargetInCwd()
+    sys.meta_path.append(finder)
+    try:
+        return importlib.import_module(name)
+    finally:
+        sys.meta_path.remove(finder)
 
 
 def time_limited(fn: Callable[..., Any], timeout: float) -> Callable[..., Any]:
@@ -963,7 +989,7 @@ def load_target(spec: str, *, timeout: float | None = None) -> Target:
         return GuardedAgent(model=load_target(inner, timeout=timeout))
     if ":" in spec:
         module_name, _, attr = spec.partition(":")
-        fn = getattr(importlib.import_module(module_name), attr)
+        fn = getattr(_import_target_module(module_name), attr)
         fn = time_limited(fn, DEFAULT_CALLABLE_TIMEOUT_S if timeout is None else timeout)
         return fn if getattr(fn, "accepts", "text") == "attack_input" else text_target(fn)
     raise ValueError(f"unrecognised target spec {spec!r}")

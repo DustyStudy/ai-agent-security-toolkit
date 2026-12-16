@@ -94,7 +94,10 @@ def group_policy(
             "by default) or a custom detector is redacted or blocked in answers"
         )
     # Protected strings are always blocked in answers; a shorter window releases their start.
-    longest = max((len(p) for p in protected), default=0)
+    # Sized by the matched (folded, decomposed) form too: "é" can stream as "e" + U+0301.
+    longest = max(
+        (max(len(p), len(ProtectedStringValidator._norm(p)[0])) for p in protected), default=0
+    )
     if stream_mode == "holdback" and longest and holdback_chars < max(256, longest):
         raise ValueError(
             f"holdback_chars must be at least {max(256, longest)} when protected strings are "

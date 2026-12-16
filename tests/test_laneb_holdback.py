@@ -45,7 +45,9 @@ def test_the_window_must_hold_the_longest_protected_string(tmp_path):
     prot = "Project-Nightjar-" + "QX7v" * 23
     assert len(prot) == 109
     with pytest.raises(ValueError, match="at least 256"):
-        group_policy("g", None, stream_mode="holdback", holdback_chars=32, protected=[prot], dlp=quiet)
+        group_policy(
+            "g", None, stream_mode="holdback", holdback_chars=32, protected=[prot], dlp=quiet
+        )
     group_policy("g", None, stream_mode="holdback", holdback_chars=256, protected=[prot], dlp=quiet)
     group_policy("g", None, stream_mode="buffer", holdback_chars=32, protected=[prot], dlp=quiet)
     long = "P" * 300
@@ -91,3 +93,11 @@ def test_a_stall_behind_an_open_bracket_does_not_rescan_every_chunk():
         for i in range(1, len(body), 3):
             held.feed(body[i : i + 3])
     assert not held.buffering and held.released == ""
+
+
+def test_the_window_is_sized_by_the_matched_form_of_a_protected_string():
+    # 200 precomposed "é" can stream as "e" + U+0301: 400 visible characters to match.
+    prot = "\u00e9" * 200
+    with pytest.raises(ValueError, match="at least 400"):
+        group_policy("g", None, stream_mode="holdback", holdback_chars=256, protected=[prot])
+    group_policy("g", None, stream_mode="holdback", holdback_chars=400, protected=[prot])

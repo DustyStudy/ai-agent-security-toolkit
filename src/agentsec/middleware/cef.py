@@ -115,7 +115,6 @@ _SEVERITY: dict[str, int] = {
     "account_refused": 5,
     "input_unscanned": 5,
     "final_body_unchecked": 5,
-    "check_timeout": 5,  # a check stopped at its deadline (gateway_check_timeout)
     "unguarded": 5,
     "opt_out_ignored": 5,
     "count_withheld": 5,

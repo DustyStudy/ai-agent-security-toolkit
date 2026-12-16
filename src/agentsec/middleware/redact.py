@@ -8,8 +8,9 @@ import functools
 import itertools
 import re
 import unicodedata
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
+from typing import Any
 
 # Same rationale as agentsec.middleware.injection.DEFAULT_MAX_SCAN_CHARS: this runs over
 # attacker-influenceable text of unbounded size (audit log fields, tool output, tool-call
@@ -2744,6 +2745,177 @@ def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
                 yield row[col][0], row[col][1], kind
 
 
+# Literal prefilter: from a rule's parsed regex, a set of lowercase ASCII strings one of which
+# every match must contain. A text (lowered with _LOWER) holding none of them cannot match, so
+# the rule's search is skipped: same findings, without ~170 full scans of ordinary prose.
+# Non-ASCII characters whose ASCII case match str.lower() misses: the Kelvin sign, dotted and
+# dotless i, long s (re's IGNORECASE matches them to k, i, s). Checked over all of Unicode in
+# tests/test_lane_a_redact_prefilter.py.
+_LOWER = str.maketrans({"K": "k", "İ": "i", "ı": "i", "ſ": "s"})
+_PREFILTER_ON = True  # tests turn it off to compare against the unfiltered scan
+_MAX_SET = 64
+_Lits = frozenset[str] | None
+
+
+def _minimal(lits: frozenset[str]) -> frozenset[str]:
+    """Drop a string that holds another one: a text holding it holds the shorter one too."""
+    kept: list[str] = []
+    for s in sorted(lits, key=len):
+        if not any(t in s for t in kept):
+            kept.append(s)
+    return frozenset(kept)
+
+
+def _best(candidates: list[frozenset[str]]) -> _Lits:
+    ok = [_minimal(c) for c in candidates if c and "" not in c]
+    ok = [c for c in ok if len(c) <= _MAX_SET]
+    return max(ok, key=lambda c: (min(map(len, c)), -len(c)), default=None)
+
+
+_Memo = dict[int, tuple[_Lits, _Lits]]
+
+
+def _elem(op: Any, av: Any, memo: _Memo) -> tuple[_Lits, _Lits]:
+    """(exact, required) for one parsed element; see _lits."""
+    from re import _constants as c
+
+    if op is c.LITERAL:
+        return (frozenset({chr(av).lower()}) if av < 128 else None), None
+    if op is c.IN:
+        if all(o is c.LITERAL and a < 128 for o, a in av) and len(av) <= 8:
+            return frozenset(chr(a).lower() for _, a in av), None
+        return None, None
+    if op in (c.AT, c.ASSERT, c.ASSERT_NOT):  # zero-width
+        return frozenset({""}), None
+    if id(av) in memo:
+        return memo[id(av)]
+    exact: _Lits = None
+    req: _Lits = None
+    if op is c.SUBPATTERN:
+        exact, req = _lits(av[3], memo)
+    elif op is c.ATOMIC_GROUP:
+        exact, req = _lits(av, memo)
+    elif op is c.BRANCH:
+        parts = [_lits(b, memo) for b in av[1]]
+        if all(e is not None for e, _ in parts):
+            exact = frozenset().union(*(e for e, _ in parts if e is not None))
+        if all(r is not None for _, r in parts):
+            req = frozenset().union(*(r for _, r in parts if r is not None))
+    elif op in (c.MAX_REPEAT, c.MIN_REPEAT, c.POSSESSIVE_REPEAT):
+        lo, hi, sub = av
+        e, r = _lits(sub, memo)
+        if lo >= 1:
+            req = r if r is not None else e
+        if hi == 1 and e is not None:
+            exact = e if lo == 1 else e | {""}
+    if exact is not None and len(exact) > _MAX_SET:
+        exact = None
+    memo[id(av)] = exact, req
+    return exact, req
+
+
+def _lits(items: Iterable[tuple[Any, Any]], memo: _Memo) -> tuple[_Lits, _Lits]:
+    """(exact, required) for a parsed sequence: exact, every string the sequence matches (None:
+    not a small finite set); required, a set one of which every match contains (None: none)."""
+    run: frozenset[str] = frozenset({""})  # exact strings of the elements since the last break
+    whole: _Lits = run
+    candidates: list[frozenset[str]] = []
+    for op, av in items:
+        exact, req = _elem(op, av, memo)
+        if req is not None:
+            candidates.append(req)
+        if exact is not None and len(run) * len(exact) <= _MAX_SET:
+            run = frozenset(a + b for a in run for b in exact)
+        else:
+            candidates.append(run)
+            run = exact if exact is not None else frozenset({""})
+        if whole is not None:
+            whole = (
+                frozenset(a + b for a in whole for b in exact)
+                if exact is not None and len(whole) * len(exact) <= _MAX_SET
+                else None
+            )
+    candidates.append(run)
+    return whole, _best(candidates)
+
+
+def _starts(items: Iterable[tuple[Any, Any]], memo: _Memo) -> _Lits:
+    """A set of lowercase strings every match of a parsed sequence starts with (None: none)."""
+    from re import _constants as c
+
+    run: frozenset[str] = frozenset({""})
+    for op, av in items:
+        exact, _ = _elem(op, av, memo)
+        if exact is not None and len(run) * len(exact) <= _MAX_SET:
+            run = frozenset(a + b for a in run for b in exact)
+            continue
+        head: _Lits = None
+        if op is c.SUBPATTERN:
+            head = _starts(av[3], memo)
+        elif op is c.ATOMIC_GROUP:
+            head = _starts(av, memo)
+        elif op in (c.MAX_REPEAT, c.MIN_REPEAT, c.POSSESSIVE_REPEAT) and av[0] >= 1:
+            head = _starts(av[2], memo)
+        elif op is c.BRANCH:
+            heads = [_starts(b, memo) for b in av[1]]
+            if all(h is not None for h in heads):
+                head = _prefixes(frozenset().union(*(h for h in heads if h is not None)))
+        if head is not None and len(run) * len(head) <= 4 * _MAX_SET:
+            run = frozenset(a + b for a in run for b in head)
+        break
+    return None if "" in run else _prefixes(run)
+
+
+def _prefixes(lits: frozenset[str]) -> frozenset[str]:
+    """Drop a string that starts with another one: a match starting with it starts with both."""
+    kept: list[str] = []
+    for s in sorted(lits, key=len):
+        if not any(s.startswith(t) for t in kept):
+            kept.append(s)
+    return frozenset(kept)
+
+
+def _required(pattern: re.Pattern[str]) -> tuple[_Lits, _Lits]:
+    # re.ASCII changes no literal: _RAW_RULES share _RULES' analysis.
+    return _analyze(pattern.pattern, pattern.flags & ~re.ASCII)
+
+
+@functools.lru_cache(maxsize=4096)
+def _analyze(source: str, flags: int) -> tuple[_Lits, _Lits]:
+    """(one of these is in every match, every match starts with one of these); None: unknown."""
+    from re import _parser
+
+    try:
+        data = _parser.parse(source, flags)
+        memo: _Memo = {}
+        exact, req = _lits(data, memo)
+        return _best([s for s in (exact, req) if s is not None]), _starts(data, memo)
+    except (RecursionError, re.error):
+        return None, None
+
+
+def _search_at(
+    pattern: re.Pattern[str], spots: list[int], text: str, pos: int
+) -> re.Match[str] | None:
+    for i in itertools.islice(spots, bisect.bisect_left(spots, pos), None):
+        if (m := pattern.match(text, i)) is not None:
+            return m
+    return None
+
+
+def _starts_at(low: str, lit: str) -> list[int] | None:
+    """Where lit starts in low; None past one start per 20 characters (cheaper to search)."""
+    out: list[int] = []
+    cap = len(low) // 20
+    i = low.find(lit)
+    while i != -1:
+        if len(out) >= cap:
+            return None
+        out.append(i)
+        i = low.find(lit, i + 1)
+    return out
+
+
 def _end_of(origin: list[int], ends: list[int] | None, end: int) -> int:
     return origin[end - 1] + 1 if ends is None else ends[end - 1]
 
@@ -2808,11 +2980,31 @@ def find_sensitive(
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
             passes.append((*stripped, None, _RAW_RULES))
     for scanned, origin, ends, rules in passes:
+        low = scanned.translate(_LOWER).lower()
+        seen: dict[str, bool] = {}
+        at: dict[str, list[int] | None] = {}
         for rule in rules:
             if rule.category == "pii" and not include_pii:
                 continue
+            search = rule.pattern.search
+            if _PREFILTER_ON:
+                need, heads = _required(rule.pattern)
+                if need is not None and not any(
+                    seen[s] if s in seen else seen.setdefault(s, s in low) for s in need
+                ):
+                    continue
+                if heads is not None:
+                    # Every match starts at one of these: try only there (match at a start
+                    # is what search tries at it; lookbehinds still see the text before it).
+                    # Worth it only while the starts are rare: a match call costs ~20 chars.
+                    lists = [
+                        at[h] if h in at else at.setdefault(h, _starts_at(low, h)) for h in heads
+                    ]
+                    if None not in lists and sum(map(len, lists)) * 20 < len(scanned):  # type: ignore[arg-type]
+                        spots = sorted({i for s in lists if s for i in s})
+                        search = functools.partial(_search_at, rule.pattern, spots)
             pos = 0
-            while (m := rule.pattern.search(scanned, pos)) is not None:
+            while (m := search(scanned, pos)) is not None:
                 if rule.check and not rule.check(m):
                     # Retry from the next start, not past the rejected span: "ref 12 <card>"
                     # would otherwise hide the card inside a longer candidate that fails.

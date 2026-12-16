@@ -2,7 +2,8 @@
 
 Text is released when it is more than ``hold`` characters behind the newest text, and only if
 the output guard finds nothing in the window around it (the released tail plus everything
-not yet released). Everything after an unclosed ``[``, ``![``, ``<`` or code fence is held,
+not yet released). The window is checked once per step of ``max(64, hold // 4)`` visible
+characters (``hold`` if smaller), not per chunk, so a release can lag that much. Everything after an unclosed ``[``, ``![``, ``<`` or code fence is held,
 so a link or a fenced block is checked whole. A link closes at its own ``)``, as in cmark.
 
 Once the window is not clean, holds a CSS fetch (``url(``, ``@import``, ``image-set(``) or
@@ -208,8 +209,11 @@ class Holdback:
         self._seen: list[int] = []
         self._base = 0
         self._gap = False  # the text so far ends on whitespace (see _unseen)
-        self._stalled = True  # the last feed released nothing
-        self._rescan = 0  # while stalled: the _pending length that triggers the next scan
+        # Checks run once per step of visible text, not per chunk: each reads a window of
+        # ~3 * hold, so one per hold // 4 keeps a stream's guard work O(N) at any hold.
+        self._step = min(hold, max(64, hold // 4))
+        self._count = 0  # visible characters received
+        self._next = 0  # _count at which the next check runs
         self._overflow: list[str] = []  # once buffering: everything else, unjoined
         self._fence_open = False  # whether the released text ends inside a code fence
         self.buffering = False
@@ -230,21 +234,17 @@ class Holdback:
             if not unseen:
                 new.append(start + i)
         self._seen += new
-        # Nothing visible since a feed that released nothing: holding on is always safe, and
-        # rescanning the pending text for each chunk of padding is quadratic CPU.
-        if (self._stalled and not new) or len(self._seen) <= self._hold:
+        self._count += len(new)
+        # Holding on is always safe: released or stalled, the next check waits for a step more
+        # visible text, so padding and per-token chunks never rescan the window each time.
+        if len(self._seen) <= self._hold or self._count < self._next:
             return ""
-        # Stalled by an open construct: rescan only once the held text has grown by an eighth
-        # of the window, so a stall up to the cap costs at most 64 scans, not one per chunk.
-        if self._stalled and len(self._pending) < self._rescan:
-            return ""
+        self._next = self._count + self._step
         behind = self._seen[-self._hold - 1] + 1 - self._base  # hold visible characters after it
         limit = min(behind, unclosed(self._pending, self._fence_open))
         while limit > 0 and self._pending[limit - 1] == "`":
             limit -= 1  # never split a fence, so fence parity stays countable
-        self._stalled = limit <= 0
         if limit <= 0:
-            self._rescan = len(self._pending) + max(1, self._hold // 8)
             return ""
         # A window can start inside a code fence, and the tail's spaces are collapsed, so its
         # fences are not the client's: the "<" line first makes the output checks read every

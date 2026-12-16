@@ -204,8 +204,10 @@ def _esc_char(m: re.Match[str]) -> str:
     elif g == "bs":
         return t[1]
     elif g == "num":
+        # Leading zeros dropped: int() refuses more than 4300 digits.
         body = t.rstrip(";")
-        code = int(body[3:], 16) if body[2] in "xX" else int(body[2:])
+        hexa = body[2] in "xX"
+        code = int(body[3 if hexa else 2 :].lstrip("0") or "0", 16 if hexa else 10)
     else:
         name = t[1:-1]
         return _HTML_NAMED_CS.get(name) or _HTML_NAMED[name.lower()]

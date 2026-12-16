@@ -650,15 +650,18 @@ def _plain(value: Any) -> Any:
     # their attributes are read best effort: a walk that fails or overflows scans the text.
     try:
         own = _own_attrs(value)
-        attrs = None if own is None else _attr_dict(own, {id(value)}, 0, [_ATTR_NODES])
+        plain = cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__
+        # An object with its own text has its plain data read, not the objects it links to (a
+        # Logger's manager reaches every logger): those are read as their text.
+        attrs = None if own is None else _attr_dict(own, {id(value)}, 0, [_ATTR_NODES], plain)
     except Exception:  # noqa: BLE001 - best effort: fall back to the text, as before the walk
         own, attrs = {}, None
     if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__:
         # The default text is "<O object at 0x...>": walk the attributes, or fail closed
-        if own is None:
+        # (its text says nothing, so a walk that overflowed or failed is not scanned at all)
+        if own is None or attrs is None:
             raise _TooDeep
-        if attrs is not None:
-            return attrs
+        return attrs
     try:
         text = str(value)  # any other object is scanned as its text: unknown types fail closed
     except Exception:  # an object whose __str__/__repr__ raises is not scanned: fail closed
@@ -667,8 +670,8 @@ def _plain(value: Any) -> Any:
     return [text, attrs] if attrs else text
 
 
-_ATTR_DEPTH = 4  # bounds of the best-effort attribute walk
-_ATTR_NODES = 500
+_ATTR_DEPTH = 16  # bounds of the best-effort attribute walk
+_ATTR_NODES = 2000
 
 
 def _own_attrs(value: Any) -> dict[str, Any] | None:
@@ -701,7 +704,7 @@ def _own_attrs(value: Any) -> dict[str, Any] | None:
     return found
 
 
-def _attr_tree(value: Any, seen: set[int], depth: int, budget: list[int]) -> Any:
+def _attr_tree(value: Any, seen: set[int], depth: int, budget: list[int], objects: bool) -> Any:
     """``value`` as plain data, reading objects' stored attributes. A value already seen (a
     cycle) is skipped; past the depth or node bounds this raises, and the caller scans text."""
     budget[0] -= 1
@@ -715,22 +718,26 @@ def _attr_tree(value: Any, seen: set[int], depth: int, budget: list[int]) -> Any
         return None  # an iterator is used up if read; a cycle is read already
     seen.add(id(value))
     if isinstance(value, dict):
-        return {k: _attr_tree(v, seen, depth + 1, budget) for k, v in value.items()}
+        return {k: _attr_tree(v, seen, depth + 1, budget, objects) for k, v in value.items()}
     if isinstance(value, list | tuple | set | frozenset):
-        return [_attr_tree(v, seen, depth + 1, budget) for v in value]
+        return [_attr_tree(v, seen, depth + 1, budget, objects) for v in value]
     if isinstance(value, Enum):
-        return [str(value), _attr_tree(value.value, seen, depth + 1, budget)]
+        return [str(value), _attr_tree(value.value, seen, depth + 1, budget, objects)]
     own = _own_attrs(value)
     cls = type(value)
     text = None if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__ else str(value)
-    if own is None:
+    if own is None or text is not None or not objects:
+        # A nested object with its own text is read as that text: walking every one (a Logger's
+        # manager, its handlers...) reaches global registries and other code's data.
         return text
-    return [text, _attr_dict(own, seen, depth + 1, budget)]
+    return _attr_dict(own, seen, depth, budget, objects)  # one level per object, not two
 
 
-def _attr_dict(own: dict[str, Any], seen: set[int], depth: int, budget: list[int]) -> Any:
+def _attr_dict(
+    own: dict[str, Any], seen: set[int], depth: int, budget: list[int], objects: bool = True
+) -> Any:
     # ``own`` is a fresh copy, so its id is not added to ``seen`` (a later copy may reuse it)
-    return {k: _attr_tree(v, seen, depth + 1, budget) for k, v in own.items()}
+    return {k: _attr_tree(v, seen, depth + 1, budget, objects) for k, v in own.items()}
 
 
 def _strings(

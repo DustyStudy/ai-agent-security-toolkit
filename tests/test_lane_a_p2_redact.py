@@ -470,9 +470,14 @@ def test_p2_r2_stays_linear(unit: str) -> None:
 def test_p2_r2_rejected_clauses_cost_their_cap_not_their_line(head: str) -> None:
     # Every clause on a long line without RMAN context was read to the line's end: quadratic.
     text = head + _adversarial("auxiliary=a/")
-    small = time.thread_time()
-    redact_text(text[:95_000], raw=True)
-    mid = time.thread_time()
-    redact_text(text, raw=True)
-    large = time.thread_time()
-    assert large - mid < 2.8 * max(mid - small, 0.05), (mid - small, large - mid)
+
+    def cost(t: str) -> float:
+        best = float("inf")
+        for _ in range(3):  # best of 3: one slow run under a parallel suite is not quadratic
+            start = time.thread_time()
+            redact_text(t, raw=True)
+            best = min(best, time.thread_time() - start)
+        return max(best, 0.05)
+
+    small, large = cost(text[:95_000]), cost(text)
+    assert large < 2.8 * small, (small, large)

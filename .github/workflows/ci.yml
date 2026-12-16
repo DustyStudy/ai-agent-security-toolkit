@@ -20,7 +20,7 @@ permissions:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 40  # the suite takes 18-24 min on a hosted runner
+    timeout-minutes: 60  # the suite takes about 35 min on a hosted runner (3.13, Dec 2026)
     strategy:
       fail-fast: false
       matrix:
@@ -98,7 +98,7 @@ jobs:
     # suite there too. Kept separate from lint-and-test so that job's required
     # check names stay stable.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60  # runs the same suite as lint-and-test
     strategy:
       fail-fast: false
       matrix:

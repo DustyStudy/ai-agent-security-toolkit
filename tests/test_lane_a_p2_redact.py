@@ -419,7 +419,48 @@ def test_p2_r2_prose_stays(text: str) -> None:
     assert _red(text) == text
 
 
-@pytest.mark.parametrize("unit", ["catalog a/", " auxiliary a/b", "catalog a/b@", "auxiliary=a/"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rman target sys/" + _V + "@p auxiliary sys/" + _V2,
+        "rman target sys/" + _V + "@p auxiliary=sys/" + _V2,
+        "RMAN> connect catalog rcat/" + _V2,
+        "connect auxiliary sys/" + _V2,
+        "rman target sys/" + _V + "@p \\\n  auxiliary sys/" + _V2,
+        "rman target sys/" + _V + "@p catalog rcat/" + _V2 + " nocatalog",
+    ],
+)
+def test_p2_r2_rman_clause_without_db_redacted(text: str) -> None:
+    out = _red(text)
+    assert _V not in out and _V2 not in out, out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "see catalog items/abc@v2 for detail",
+        "Browse the product catalog page at /catalog/items/123@v2",
+        "Use the catalog/control file metadata; auxiliary instance/database dup",
+        "rman notes\nsee catalog items/abc@v2",
+        "the auxiliary input/output@x lines",
+    ],
+)
+def test_p2_r2_clause_without_rman_context_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "catalog a/",
+        " auxiliary a/b",
+        "catalog a/b@",
+        "auxiliary=a/",
+        "rman catalog a/bcde ",
+        "connect auxiliary a/bcdef ",
+        "catalog a/bcdef \\\n",
+    ],
+)
 def test_p2_r2_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)

@@ -648,10 +648,6 @@ _CLI_FLAG = (
     # Oracle: rman target|auxiliary|catalog u/X@db, and SQL*Plus CONNECT u/X as a statement.
     r"|(?i:rman)\b[^\n]{0,200}?[ \t](?i:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
     r"\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
-    # A later rman clause (rman target u/X@a auxiliary u/Y@b): the scan resumes past X, so
-    # the rman above is behind it; auxiliary/catalog u/Y@db stands on its own.
-    r"|(?<![\w-])(?i:auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)\\{0,7}[\"']?"
-    r"[^\s/@\"']{1,128}+/(?=[^\s/@\"']{1,128}+@[^\s\"';])"
     # After SQL> any u/X counts; elsewhere (line start, echo '...' | sqlplus) only u/X@db or
     # u/X as sysdba, so "connect input/output" stays prose. "connect a/b@c" still counts.
     r"|(?m:^)[ \t]*+SQL>[ \t]*+(?i:conn(?:ect)?)[ \t]++[A-Za-z_][\w$#]{0,127}+/"
@@ -742,6 +738,23 @@ _CLI_FLAG = (
     r"|shutdown|ping|version|processlist|variables|kill|create|drop|debug|old-password|password"
     r"|(?:start|stop)-(?:slave|replica))(?![^\s\"';|&])))" + r")"
 )
+# A later rman clause (rman target u/X@a auxiliary u/Y): the scan resumes past X, so the rman
+# above is behind it; _rman_context finds it (or a CONNECT) on the line, and u/Y needs no @db.
+_RMAN_CLAUSE = (
+    r"(?<![\w-])(?i:auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)\\{0,7}[\"']?"
+    r"[^\s/@\"']{1,128}+/(?=[^\s/@\"'])"
+)
+_RMAN_LINE = re.compile(r"(?<![\w-])(?i:rman)(?![\w-])|(?<![\w-])(?i:conn(?:ect)?)[ \t]++\Z")
+
+
+def _rman_context(m: re.Match[str]) -> bool:
+    """The clause is RMAN's: its line (backslash or backtick continuations joined, at most
+    512 characters back) names rman or an RMAN> prompt, or CONNECT comes right before it."""
+    floor = max(0, m.start() - 512)
+    head = re.split(r"(?<![\\`^])(?<![\\`^]\r)\n", m.string[floor : m.start()])[-1]
+    return _RMAN_LINE.search(head) is not None
+
+
 # PowerShell's (and Go flag's) single-dash parameters, any case: -Password x, -AccountPassword
 # (...), -NuGetApiKey x, -Token:x; and the plain text ConvertTo-SecureString turns into one.
 _PS_PARAM = (
@@ -1569,6 +1582,7 @@ _RULES: tuple[_Rule, ...] = (
         group=1,
     ),
     *_assignment_rules("cli_credential", _CLI_FLAG, None),
+    *_assignment_rules("cli_credential", _RMAN_CLAUSE, _rman_context),
     # The rules above read a short dash word (-abc, -sBN, -abcdef db) as the next flag. Outside
     # mysql-family clients (whose --password never takes a value after a blank) any one-dash
     # word of 2+ letters is the value: tool --password -sBN. A single letter (-v) stays a flag,

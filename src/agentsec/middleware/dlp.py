@@ -20,11 +20,11 @@ import re._parser as _sre_parser
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from pathlib import Path
-from types import ModuleType
+from types import MemberDescriptorType, ModuleType
 from typing import Any
 
 from agentsec.middleware.audit import (
@@ -646,12 +646,19 @@ def _plain(value: Any) -> Any:
     if isinstance(value, Enum):
         return [str(value), value.value]  # str(E.K) is "E.K": the value is what is sent
     cls = type(value)
-    attrs = _attrs(value)
+    # Objects reach here only from in-process callers (tool-call JSON cannot make one), so
+    # their attributes are read best effort: a walk that fails or overflows scans the text.
+    try:
+        own = _own_attrs(value)
+        attrs = None if own is None else _attr_dict(own, {id(value)}, 0, [_ATTR_NODES])
+    except Exception:  # noqa: BLE001 - best effort: fall back to the text, as before the walk
+        own, attrs = {}, None
     if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__:
         # The default text is "<O object at 0x...>": walk the attributes, or fail closed
-        if attrs is None:
+        if own is None:
             raise _TooDeep
-        return attrs
+        if attrs is not None:
+            return attrs
     try:
         text = str(value)  # any other object is scanned as its text: unknown types fail closed
     except Exception:  # an object whose __str__/__repr__ raises is not scanned: fail closed
@@ -660,22 +667,70 @@ def _plain(value: Any) -> Any:
     return [text, attrs] if attrs else text
 
 
-def _attrs(value: Any) -> dict[str, Any] | None:
-    """An object's attributes: its __dict__, dataclass fields and properties. None: it has no
-    __dict__ and is not a dataclass (a slotted builtin such as a datetime or a Path)."""
+_ATTR_DEPTH = 4  # bounds of the best-effort attribute walk
+_ATTR_NODES = 500
+
+
+def _own_attrs(value: Any) -> dict[str, Any] | None:
+    """An object's stored attributes: its instance __dict__ and its set __slots__ members (a
+    dataclass's fields are one or the other). Properties and __getattr__ are not called: they
+    run code. None: it stores none (a builtin such as a datetime or a Path)."""
     if isinstance(value, type | ModuleType):
         return None  # a class or module namespace is code, not an argument's data
-    has_dict = hasattr(value, "__dict__")
-    if not has_dict and not is_dataclass(value):
-        return None
-    found = dict(vars(value)) if has_dict else {}
-    if is_dataclass(value):
-        found.update((f.name, getattr(value, f.name)) for f in fields(value))
-    for klass in type(value).__mro__[:-1]:  # not object's own
-        for name, attr in vars(klass).items():
-            if isinstance(attr, property) and name not in found:
-                found[name] = getattr(value, name)  # one that raises fails the scan closed
+    found: dict[str, Any] | None = None
+    try:
+        d = object.__getattribute__(value, "__dict__")
+    except AttributeError:
+        d = None
+    if type(d) is dict:
+        found = dict(d)
+    for klass in type(value).__mro__:
+        slots = vars(klass).get("__slots__", ())
+        for name in [slots] if isinstance(slots, str) else slots:
+            if name.startswith("__") and not name.endswith("__"):
+                name = f"_{klass.__name__.lstrip('_')}{name}"  # a private slot's mangled name
+            desc = vars(klass).get(name)
+            if type(desc) is not MemberDescriptorType:
+                continue
+            try:
+                item = desc.__get__(value, klass)  # the slot's raw read: no user code runs
+            except AttributeError:
+                continue  # an unset slot
+            found = {} if found is None else found
+            found.setdefault(name, item)
     return found
+
+
+def _attr_tree(value: Any, seen: set[int], depth: int, budget: list[int]) -> Any:
+    """``value`` as plain data, reading objects' stored attributes. A value already seen (a
+    cycle) is skipped; past the depth or node bounds this raises, and the caller scans text."""
+    budget[0] -= 1
+    if depth > _ATTR_DEPTH or budget[0] < 0:
+        raise _TooDeep
+    if value is None or isinstance(value, str | int | float):
+        return value
+    if isinstance(value, bytes | bytearray | memoryview):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, Iterator) or id(value) in seen:
+        return None  # an iterator is used up if read; a cycle is read already
+    seen.add(id(value))
+    if isinstance(value, dict):
+        return {k: _attr_tree(v, seen, depth + 1, budget) for k, v in value.items()}
+    if isinstance(value, list | tuple | set | frozenset):
+        return [_attr_tree(v, seen, depth + 1, budget) for v in value]
+    if isinstance(value, Enum):
+        return [str(value), _attr_tree(value.value, seen, depth + 1, budget)]
+    own = _own_attrs(value)
+    cls = type(value)
+    text = None if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__ else str(value)
+    if own is None:
+        return text
+    return [text, _attr_dict(own, seen, depth + 1, budget)]
+
+
+def _attr_dict(own: dict[str, Any], seen: set[int], depth: int, budget: list[int]) -> Any:
+    # ``own`` is a fresh copy, so its id is not added to ``seen`` (a later copy may reuse it)
+    return {k: _attr_tree(v, seen, depth + 1, budget) for k, v in own.items()}
 
 
 def _strings(

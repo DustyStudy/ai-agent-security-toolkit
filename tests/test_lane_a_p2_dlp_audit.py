@@ -119,20 +119,37 @@ class _Named:
         return "Named()"
 
 
-class _Prop:
+class _Slot:
+    __slots__ = ("__val", "unset")
+
     def __init__(self) -> None:
-        self._t = VAL[::-1]
+        self.__val = VAL
+
+    def __str__(self) -> str:
+        return "Slot()"
+
+
+class _Prop:
+    calls = 0
+
+    def __str__(self) -> str:
+        return "Prop()"
 
     @property
     def val(self) -> str:
-        return self._t[::-1]
+        _Prop.calls += 1
+        raise AttributeError("lazy")
+
+    @property
+    def me(self) -> _Prop:
+        return self
 
 
 class _E(enum.Enum):
     K = VAL
 
 
-@pytest.mark.parametrize("obj", [_Box("bob", VAL), _Named(), _Prop(), _E.K])
+@pytest.mark.parametrize("obj", [_Box("bob", VAL), _Named(), _Slot(), _E.K])
 def test_hidden_attributes_scanned(obj: object) -> None:
     assert _act({"c": obj}) == "block"
     assert VAL in " ".join(DlpPolicy().keyed_texts({"c": obj}) or [])
@@ -144,6 +161,26 @@ def test_plain_objects_still_read_as_text() -> None:
 
     assert _act({"p": pathlib.Path("/tmp/x"), "d": datetime.date(2026, 1, 1), "t": int}) is None
     assert _act({"c": _Box("bob", "fine")}) is None
+
+
+def test_attribute_walk_is_best_effort() -> None:
+    import logging
+    import threading
+
+    class _Cyc:
+        def __str__(self) -> str:
+            return "c"
+
+    c = _Cyc()
+    c.me = c  # type: ignore[attr-defined]
+    deep: dict[str, object] = {"v": "fine"}
+    for _ in range(6):
+        deep = {"d": deep}
+    big = _Named()
+    big.val = deep  # type: ignore[assignment]  # past the walk's depth: scan the text, not block
+    for obj in (logging.getLogger("z"), threading.Thread(), c, _Prop(), big):
+        assert _act({"x": obj}) is None
+    assert _Prop.calls == 0  # properties are never read: they run code
 
 
 AV = "Zq" + "9vT" + "mx4" + "Lp"

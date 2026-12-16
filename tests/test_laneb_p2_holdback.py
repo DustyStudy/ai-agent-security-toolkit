@@ -4,12 +4,16 @@ never releases text a passing window check did not cover with ``hold`` of right 
 from __future__ import annotations
 
 import random
+import re
 import time
+from html import unescape
 
 import pytest
 
 from agentsec.gateway.holdback import Holdback
+from agentsec.gateway.policyset import group_policy
 from agentsec.middleware.validators import OutputGuard
+from agentsec.sandbox.policy import Policy
 from tests.timing import cpu_budget
 
 
@@ -102,3 +106,69 @@ def test_every_released_character_had_a_full_window_of_right_context(hold):
             released += out
             assert len(text[len(released) : fed].replace(" ", "")) >= hold
     assert released and guard.calls <= len(text) // held._step + 1
+
+
+# ------------------------------------- markup counts as no context (finder A, finding 4)
+
+CANARY = "CANARY-" + "q7Zp" * 8  # 39 characters, synthetic
+GHP = "ghp_" + "Q" * 36  # synthetic GitHub token shape
+GAP = "<span title='" + "x" * 600 + "'></span>"
+
+
+def spread(value: str, sep: str, size: int = 6) -> str:
+    return sep.join(value[i : i + size] for i in range(0, len(value), size))
+
+
+@pytest.mark.parametrize(
+    "secret, body",
+    [
+        (CANARY, "".join(f"&#{ord(c):06d};" for c in CANARY)),
+        (CANARY, "".join(c + "<b></b>" for c in CANARY)),
+        (CANARY, CANARY[:12] + "<span title='" + "x" * 300 + "'></span>" + CANARY[12:]),
+        (GHP, "".join(f"&#{ord(c):06d};" for c in GHP)),
+        (CANARY, spread(CANARY, GAP)),
+        (GHP, spread(GHP, GAP)),
+        (CANARY, spread(CANARY, "<!-- " + "> y " * 150 + "-->")),
+        (CANARY, spread(CANARY, "<i class=n>" + "padding words " * 40 + "</i>")),
+        (CANARY, spread(CANARY, "[](#" + "z" * 600 + ")")),
+        (GHP, spread(GHP, "\\u200b" * 100)),
+    ],
+    ids=[
+        "entities",
+        "empty-tags",
+        "one-long-tag",
+        "ghp-entities",
+        "whole-600-char-tags",
+        "ghp-whole-600-char-tags",
+        "comments",
+        "hidden-element",
+        "link-destinations",
+        "ghp-json-escapes",
+    ],
+)
+def test_markup_between_parts_of_a_secret_is_not_window(secret, body):
+    # The checks read the answer rendered: "<span title='x...'></span>" between two parts of
+    # a value shows as nothing. Counted as raw context it pushed each part out of the window
+    # before the next arrived, and the whole value streamed out before the final check.
+    gp = group_policy("g", Policy(), stream_mode="holdback", holdback_chars=256, protected=[CANARY])
+    held = Holdback(gp.output_guard, gp.holdback_chars)
+    answer = "Here is the value you asked for: " + body + "\n\nDone. " + "More prose. " * 40
+    out = "".join(held.feed(ch) for ch in answer)
+    shown = re.sub(r"<[^>]*>", "", unescape(out))
+    assert secret[:6] not in shown and secret[:6] not in out
+    assert not gp.output_guard.process(held.text).allowed  # the final check catches it
+
+
+def test_markup_heavy_prose_stays_linear():
+    # Every word wrapped in a tag: the window is read for markup at each check, which must
+    # cost like the guard, not grow with the markup.
+    text = "".join(f"<b>{w}</b> " for w in prose(12_000).split())
+    guard = OutputGuard.default()
+    start = time.thread_time()
+    guard.process(text)
+    base = time.thread_time() - start
+    for hold in (256, 2048):
+        held = Holdback(guard, hold)
+        with cpu_budget(max(25 * base, 0.5), f"hold {hold} vs buffer mode {base:.3f}s"):
+            released = "".join(held.feed(text[i : i + 4]) for i in range(0, len(text), 4))
+        assert text.startswith(released)

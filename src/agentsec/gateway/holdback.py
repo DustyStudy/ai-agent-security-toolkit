@@ -19,7 +19,16 @@ import re
 from bisect import bisect_left
 
 from agentsec.middleware.redact import _fold_char
-from agentsec.middleware.validators import OutputGuard, _parens, _skips, _unescape, css_decoded
+from agentsec.middleware.validators import (
+    _TAG_NAME,
+    _VOID_TAGS,
+    OutputGuard,
+    _hides,
+    _parens,
+    _skips,
+    _unescape,
+    css_decoded,
+)
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
@@ -196,6 +205,69 @@ def _ref_padding(text: str) -> bool:
     )
 
 
+# Markup a reading of the output checks may drop (validators._readings): a backslash escape
+# (markdown, or JSON/repr, any number of levels), a markdown marker, a character reference,
+# a reference link's label.
+_DROPPED = re.compile(
+    r"\\+(?:[xX][0-9a-fA-F]{0,2}|u[0-9a-fA-F]{0,4}|U[0-9a-fA-F]{0,8}|N\{[^}]{0,99}\}?|[0-7]{1,3}|.)?"
+    r"|\]\[[^\]]*\]?|[*~_`\[\]]|" + _CHAR_REF.pattern,
+    re.DOTALL,
+)
+# "<!--", "<![CDATA[", "<?" and "<!x" (validators._MD_HIDDEN): shown as nothing to the closer.
+_HIDDEN_HTML = (("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>"), ("<!", ">"))
+
+
+def _markup(text: str) -> bytearray:
+    """1 for each character of ``text`` that some reading of the output checks may drop: tags,
+    comments, the content of an element that may hide it (any with an attribute, as
+    _rendered's widest reading, and tables, whose text is moved), link destinations, escapes,
+    character references and markdown markers. Unclosed, it runs to the end. Wider than any
+    one reading, which only holds more. Linear: each "<" and "](" is read once."""
+    mask = bytearray(len(text))
+    for m in _DROPPED.finditer(text):
+        mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
+    pos = 0
+    while (i := text.find("](", pos)) != -1:
+        end = _dest_end(text, i + 1, len(text))
+        end = len(text) if end == -1 else end + 1
+        mask[i:end] = b"\x01" * (end - i)
+        pos = end
+    hidden, depth, hidden_name, i = (
+        -1,
+        0,
+        "",
+        text.find("<"),
+    )  # start of the open hiding element, if any
+    while i != -1:
+        opener = next((o for o in _HIDDEN_HTML if text.startswith(o[0], i)), None)
+        if opener is not None:
+            end = text.find(opener[1], i + 2)
+            end = len(text) if end == -1 else end + len(opener[1])
+        else:
+            end = _tag_end(text, i)
+            end = len(text) if end == -1 else end + 1
+            tag = text[i:end]
+            name = m[1].lower() if (m := _TAG_NAME.match(tag)) else ""
+            if hidden == -1:
+                if (
+                    tag[1:2] != "/"
+                    and name not in _VOID_TAGS
+                    and (name == "table" or _hides(tag, name, 2))
+                ):
+                    hidden, depth, hidden_name = i, 1, name
+            elif name == hidden_name:
+                depth += -1 if tag[1:2] == "/" else 1
+                if not depth:
+                    mask[hidden:end] = b"\x01" * (end - hidden)
+                    hidden = -1
+        if hidden == -1:
+            mask[i:end] = b"\x01" * (end - i)
+        i = text.find("<", end)
+    if hidden != -1:
+        mask[hidden:] = b"\x01" * (len(text) - hidden)
+    return mask
+
+
 class Holdback:
     def __init__(self, guard: OutputGuard, hold: int) -> None:
         self._guard = guard
@@ -240,7 +312,13 @@ class Holdback:
         if len(self._seen) <= self._hold or self._count < self._next:
             return ""
         self._next = self._count + self._step
-        behind = self._seen[-self._hold - 1] + 1 - self._base  # hold visible characters after it
+        # Counted as the checks read the text: markup a reading drops (a long empty tag between
+        # two parts of a secret, say) is no context, or the window would hold only part of it.
+        # The tail starts outside markup (see below), so it is read the same way here.
+        mask = _markup(self._tail + self._pending)
+        at = len(self._tail) - self._base
+        shown = [p for p in self._seen if not mask[at + p]]
+        behind = shown[-self._hold - 1] + 1 - self._base if len(shown) > self._hold else 0
         limit = min(behind, unclosed(self._pending, self._fence_open))
         while limit > 0 and self._pending[limit - 1] == "`":
             limit -= 1  # never split a fence, so fence parity stays countable
@@ -264,14 +342,22 @@ class Holdback:
         self._base += limit
         del self._seen[: bisect_left(self._seen, self._base)]
         self._sent.append(out)
-        # Invisible characters dropped and whitespace runs collapsed: 2 * hold characters then
-        # hold at least hold visible ones. A run with a line break ("\n" or a lone "\r") stays
-        # "\n", so ^-anchored rules (reference definitions) see the same line starts as the
-        # final check.
+        # Invisible characters dropped and whitespace runs collapsed, then cut to start at the
+        # 2 * hold-th character from the end that no reading drops: markup does not crowd the
+        # context out, and the cut is never inside markup. Released text ends outside markup
+        # (it ends after a shown character). A run with a line break ("\n" or a lone "\r")
+        # stays "\n", so ^-anchored rules (reference definitions) see the same line starts as
+        # the final check.
         tail = self._tail + out
         if not tail.isascii():
             tail = _visible(tail)
-        self._tail = _SPACES.sub(_one_space, tail)[-2 * self._hold :]
+        tail = _SPACES.sub(_one_space, tail)
+        mask = _markup(tail)
+        keep = [i for i, ch in enumerate(tail) if not mask[i] and not ch.isspace()]
+        cut = keep[-2 * self._hold] if len(keep) >= 2 * self._hold else 0
+        if len(tail) - cut > self._cap:  # markup-heavy: the context would cost too much CPU
+            self.buffering = True
+        self._tail = tail[cut:]
         self._fence_open ^= out.count(FENCE) % 2 == 1
         return out
 

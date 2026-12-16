@@ -365,15 +365,18 @@ def _argv_only(
 def _argv_runs(items: Sequence[Any]) -> list[list[tuple[int, str]]]:
     """Runs of two or more consecutive scalars in ``items`` that hold a string, as (index,
     text), each read as a command line: numbers as their JSON text (["-P", 3306, "--password",
-    x]), bytes as latin-1 text ([b"--password", b"x"] from subprocess). Anything else (None,
-    a dict, a list, a bool) ends a run."""
+    x]), bytes as latin-1 text ([b"--password", b"x"] from subprocess). None is skipped
+    (["--password", None, x] is still "--password x"); anything else (a dict, a list, a bool,
+    an int too long for text) ends a run."""
     runs: list[list[tuple[int, str]]] = [[]]
     for i, v in enumerate(items):
+        if v is None:
+            continue
         if isinstance(v, str):
             runs[-1].append((i, v))
         elif isinstance(v, bytes | bytearray | memoryview):
             runs[-1].append((i, bytes(v).decode("latin-1")))
-        elif isinstance(v, int | float) and not isinstance(v, bool):
+        elif isinstance(v, int | float) and not isinstance(v, bool) and _huge(v) is v:
             runs[-1].append((i, json.dumps(v)))
         elif runs[-1]:
             runs.append([])
@@ -556,9 +559,13 @@ class AuditLogger:
 
     # -- internals ---------------------------------------------------------
     def _clean(self, value: Any, keep: bool = False) -> Any:
+        value = _huge(value)
         if isinstance(value, str):
             return self._clean_str(value, keep)
         if isinstance(value, dict):
+            if self._redact and len(value) > 1 and all(type(k) is int for k in value):
+                # A list stored by index ({0: "mysql", 1: "--password", 2: x}) is argv.
+                value = dict(zip(value, self._argv_list(list(value.values())), strict=True))
             items = list(value.items())
             if self._redact:
                 # dict(scope["headers"]) in ASGI: bytes names and values, read as text like the
@@ -598,9 +605,7 @@ class AuditLogger:
                 raw = None
             if raw is not None:
                 # d.values() is read under its keys, so {"password": x}.values() is still
-                # redacted; a list stored by index ({0: "mysql", 1: "--password", 2: x}) is argv.
-                if self._redact and all(type(k) is int for k in raw):
-                    raw = dict(zip(raw, self._argv_list(list(raw.values())), strict=True))
+                # redacted, and an int-keyed one as argv.
                 return list(self._clean(raw, keep).values())
             value = list(value)  # d.items() as its pairs, not the text "dict_items([...])"
         if isinstance(value, tuple) and hasattr(value, "_asdict"):
@@ -697,12 +702,12 @@ class AuditLogger:
         (["--password", x] as argv); each part's own findings are left to its cleaning."""
 
         def find(text: str) -> list[tuple[int, int, str]]:
-            found = find_sensitive(text, max_scan_chars=len(text), raw=True)
+            found = find_sensitive(text, max_scan_chars=len(text), raw=True, escapes=True)
             if self.detectors:
                 found += find_sensitive(
                     text, max_scan_chars=len(text), extra=self.detectors, builtin=False
                 )
-            return [(f.start, f.end, f.kind) for f in found]
+            return [(f.start, f.end, f.kind) for f in found] + _named_values(text, argv=True)
 
         merged: list[list[Any]] = []
         for a, b, kind in sorted(_argv_only(parts, find)):
@@ -722,26 +727,29 @@ class AuditLogger:
         return out
 
     def _clean_item(self, key: Any, value: Any, keep: bool) -> Any:
+        value = _huge(value)
         if self._redact and value is not None:
-            kind = _key_kind(str(key)[-200:], value)
+            kind = _item_kind(key, value)
             if kind is not None:
                 # {"password": "x"} is the assignment password=x: the whole value goes,
                 # whatever it looks like (short, spaced, or starting like something else).
                 return f"[REDACTED:{kind}]"
-            if _ssn_key(str(key)[-200:]):
+            if _ssn_key(_key_text(key)[-200:]):
                 # {"ssn": "123456789"}: every value under it is read after its label, as DLP.
                 return _ssn_relabel(self._clean(value, keep))
         return self._clean(value, keep)
 
     def _clean_key(self, key: Any) -> str:
-        text = str(key)
+        text = _key_text(key)
         return redact_text(text, raw=True)[0] if self._redact else text
 
     def _clean_data_key(self, key: Any, keep: bool = False) -> str:
         # Custom detectors apply to data, not to the actor, session id or event name: an
         # employee-ID pattern must not erase who did what. A key is read like a value: JSON or
         # repr text in it keeps its labels.
-        text = self._redact_escaped(_relabel_json(str(key))) if self._redact else str(key)
+        text = (
+            self._redact_escaped(_relabel_json(_key_text(key))) if self._redact else _key_text(key)
+        )
         # A key carries content as easily as a value, so it gets the same length policy. The
         # hash stays in the key, so two long keys cannot collapse into one. A literal
         # "sha256:..." key is hashed too, so it cannot pose as another key's hash.
@@ -807,7 +815,7 @@ class AuditLogger:
         spans: list[tuple[int, int, str]] = []
         decoded_hit = False
         for k, level in enumerate(levels):
-            findings = find_sensitive(level, raw=True) + find_sensitive(
+            findings = find_sensitive(level, raw=True, escapes=True) + find_sensitive(
                 level,
                 max_scan_chars=len(level),
                 include_email=True,
@@ -849,6 +857,8 @@ class AuditLogger:
         if self._redact:
             # Data only: the actor (often an address) goes through _clean_key and stays.
             text = self._redact_escaped(_relabel_json(text))
+            # After the label rules, so a value they redact whole is not cut first.
+            text = _redact_spans(text, _named_values(text))
         if not self._log_content and not keep and len(text) > self._preview_chars:
             return {"sha256": _sha256(text), "length": len(text)}
         if len(text) > self._max_field_chars:
@@ -1318,6 +1328,189 @@ def _p_pair(name: str, value: object) -> bool:
 
 _PORT_OR_PATH = re.compile(r"\A[\d.:]+\Z|[/\\]")
 
+_TOKEN = re.compile(r"\S+")
+_SPACE = re.compile(r"\S\s+\S")
+_OUTER = "\"'`()[]{},;"
+_NAME_SEP = re.compile(r"[._\-/:]")
+_SET_VERBS = frozenset({"set", "config", "configure", "put"})
+_ADD_PASSWORD = frozenset({"add-generic-password", "add-internet-password"})
+_REDIS_CLIS = frozenset({"redis-cli", "valkey-cli", "keydb-cli"})
+# Programs whose command lines set credentials by name (a string's first token picks them).
+_CLIS = _REDIS_CLIS | {"aws", "git", "npm", "pnpm", "yarn", "dotenv", "rclone", "vault", "gh"}
+_CLIS |= {"az", "gcloud", "kubectl", "docker", "heroku", "op", "pip", "poetry", "security"}
+_CLIS |= {"helm", "cargo", "gem", "bundle", "composer", "dotnet", "nuget", "twine", "conda"}
+_PREFIXES = frozenset({"sudo", "env", "$", ">", "#", "PS>"})
+_PROGRAM = re.compile(r"[a-z][\w.-]*")
+_SENTENCE = re.compile(r"[.,;?]\s|\.\s*\Z")
+# A flag: -x, --word[=v], or a lowercase Go-style -word[=v] (vault login -method=token).
+_FLAG = re.compile(r"-[A-Za-z]|-[a-z][a-z-]*(?:=\S*)?|--[a-z][\w-]*(?:=\S*)?")
+_VAR = re.compile(r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})")
+_CONTINUATION = re.compile(r"\\\r?\n")
+# Config names that hold a key id or a file path, not a credential (user.signingkey ABCD1234).
+_KEY_REFS = frozenset({"signingkey", "sslkey", "sslcert", "sslcainfo", "sslcapath"})
+
+
+def _base(word: str) -> str:
+    """A program token's name: C:\\redis\\redis-cli.exe is redis-cli."""
+    return re.split(r"[/\\]", word)[-1].lower().removesuffix(".exe")
+
+
+def _key_ref(name: str) -> bool:
+    """``name`` is a config key naming a key id or file (user.signingkey, http.sslKey)."""
+    last = re.split(r"[.:/]", name)[-1].lower().replace("_", "").replace("-", "")
+    return last in _KEY_REFS or last.endswith(("keyid", "keyfile", "keypath", "certfile"))
+
+
+def _operand(token: str) -> bool:
+    """``token`` can be a value: not empty, no flag, no $VAR or ${VAR} placeholder. A quoted
+    token is literal: a quoted -x is a value, and so is a single-quoted $x."""
+    bare = token.strip(_OUTER)
+    if bare == "" or bare.startswith(("REDACTED:", "EMAIL:")):
+        return False
+    if token[:1] == "'" or (token[:1] in '"`' and not bare.startswith("$")):
+        return True
+    if bare.startswith("$"):
+        return not _VAR.fullmatch(token.strip("\"'`,;"))
+    return not _FLAG.fullmatch(bare)
+
+
+def _command_line(words: Iterable[str], line: str) -> int:
+    """``line`` (its tokens ``words``) reads as a command, not prose: its program (after sudo,
+    env, VAR=x or a prompt) is a known CLI or a path, or a lowercase word on a line with no
+    sentence punctuation (1: then only a set verb names a credential); else 0."""
+    for w in words:
+        if w in _PREFIXES or ("=" in w and not w.startswith("-")):
+            continue
+        if _base(w) in _CLIS or re.search(r"[/\\]", w):
+            return 2
+        return int(bool(_PROGRAM.fullmatch(w)) and not _SENTENCE.search(line))
+    return 0
+
+
+def _named_values(text: str, argv: bool = False) -> list[tuple[int, int, str]]:
+    """Spans of the values a command line gives after a credential name, as the argv rule
+    reads ``--password x``: ``aws configure set aws_secret_access_key x``, ``git config
+    user.password x``, ``security add-generic-password ... -w x``, ``redis-cli AUTH [user] x``,
+    ``vault login x``. Tokens split on whitespace; a value is on its name's line (a trailing
+    backslash continues the line).
+
+    A credential name takes the next token only in an ``argv`` (read fail-safe: ["echo",
+    "api_key", "missing"] redacts "missing") or on a line that reads as a command
+    (``_command_line``), so prose ("set the api_key field before calling") is left alone. The
+    value side has no exemption past flags and $VAR: weak passwords (hunter2) are values."""
+    if not _SPACE.search(text) or not (_MAYBE_LABEL.search(text) or "login" in text):
+        return []  # one token (a lone argv part) has no value after it
+    scan = _CONTINUATION.sub(lambda m: " " * len(m.group()), text)
+    toks = [(m.start(), m.end()) for m in _TOKEN.finditer(scan)]
+    words = [text[a:b].strip(_OUTER) for a, b in toks]
+    out: list[tuple[int, int, str]] = []
+    add_pw = redis = False
+    line = 0  # index of the first token on the current line
+    cmd = 2 if argv else 0
+
+    def value(j: int, kind: str, skip: int = 0) -> None:
+        a, b = toks[j]
+        raw = text[a + skip : b]
+        lead = len(raw) - len(raw.lstrip("\"'`"))
+        out.append((a + skip + lead, a + skip + len(raw.rstrip(_OUTER)), kind))
+
+    def operand(j: int) -> bool:
+        return _operand(text[slice(*toks[j])])
+
+    for i, name in enumerate(words):
+        if i == 0 or "\n" in scan[toks[i - 1][1] : toks[i][0]]:
+            line, add_pw, redis = i, False, False
+            if not argv:
+                eol = scan.find("\n", toks[i][0])
+                cmd = _command_line(
+                    itertools.islice(words, i, None), scan[toks[i][0] : eol if eol >= 0 else None]
+                )
+        add_pw = add_pw or name in _ADD_PASSWORD
+        redis = redis or (i > line and _base(words[i - 1]) in _REDIS_CLIS)
+        rest = [
+            j
+            for j in range(i + 1, min(i + 4, len(toks)))
+            if "\n" not in scan[toks[i][1] : toks[j][0]]
+        ]
+        if name.endswith((":", "=")) or name.startswith(("REDACTED:", "EMAIL:")):
+            continue  # labels the text rules read; a placeholder names nothing
+        if add_pw and name.startswith("-w") and len(name) > 2:
+            value(i, "cli_credential", 2)  # -wSECRET, -w'SECRET'
+            continue
+        if not rest:
+            continue
+        # The verb before the name, past any flags (pnpm config set --global password x).
+        k = i - 1
+        while k > max(line, i - 4) and words[k].startswith("-"):
+            k -= 1
+        verb = words[k].lower() if line <= k < i else ""
+        prev = _base(words[i - 1]) if i > line else ""
+        if (name == "AUTH" and i == line) or (name.upper() == "AUTH" and redis):
+            # AUTH [user] password: the last operand, or both when the line runs on.
+            ops = [j for j in rest[:2] if operand(j)]
+            for j in ops if len(rest) > 2 else ops[-1:]:
+                value(j, "cli_credential")
+        elif name == "-w" and add_pw:
+            if operand(rest[0]):
+                value(rest[0], "cli_credential")
+        elif name == "login" and prev == "vault":
+            # vault login [-flags] TOKEN; a method's k=v pairs are no token.
+            ops = [j for j in rest if operand(j)]
+            if ops and "=" not in words[ops[0]]:
+                value(ops[0], "cli_credential")
+        # A credential name takes the next token as its value only when it reads as a config
+        # key: it holds a separator (user.password, _authToken, API_KEY) or follows a set verb.
+        elif (
+            (cmd == 2 or (cmd == 1 and verb in _SET_VERBS))
+            and operand(rest[0])
+            and _MAYBE_LABEL.search(name)
+            and not _key_ref(name)
+            and (_NAME_SEP.search(name) or verb in _SET_VERBS)
+        ):
+            nxt = words[rest[0]]
+            kind = _item_kind(name, nxt)
+            # Two names in a row (password api_key email) are a list of field names.
+            if kind is not None and nxt.lower() not in _FIELD_WORDS and not _credential_key(nxt):
+                value(rest[0], kind)
+    return out
+
+
+def _redact_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
+    """``text`` with each of ``spans`` (in order) replaced by its kind; an overlap is skipped."""
+    if not spans:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for a, b, kind in spans:
+        if a >= cursor and b > a:
+            out.append(text[cursor:a])
+            out.append(f"[REDACTED:{kind}]")
+            cursor = b
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _item_kind(key: Any, value: Any) -> str | None:
+    """``_key_kind`` for a logged key of any type: its text read from both ends (a long key may
+    put the name first), and each element of a tuple key."""
+    names = [_key_text(key)] + ([_key_text(k) for k in key] if isinstance(key, tuple) else [])
+    for name in names:
+        for part in dict.fromkeys((name[-200:], name[:200])):
+            if (kind := _key_kind(part, value)) is not None:
+                return kind
+    return None
+
+
+def _huge(value: Any) -> Any:
+    """``value``, or a placeholder for an int too long for text (json.dumps raises past
+    4300 digits, which would fail the whole record)."""
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 14000:
+        try:
+            str(value)
+        except ValueError:
+            return f"<int: ~{int(value.bit_length() * math.log10(2)) + 1} digits>"
+    return value
+
 
 # Whole words (syntax_id is not a tax id); the long names may also be written glued.
 _SSN_WORDS = frozenset({"ssn", "tin", "taxid", "taxidentification"})
@@ -1462,3 +1655,11 @@ def verify_file(
     if bad:  # the reader stopped there, so name it rather than a checkpoint "truncated"
         return VerifyResult(False, result.records_checked, None, bad[0])
     return result
+
+
+def _key_text(key: Any) -> str:
+    """``str(key)`` with ints too long for text (in a tuple key too) as ``_huge`` placeholders:
+    str() of such an int raises and would lose the whole record."""
+    if isinstance(key, tuple):
+        key = tuple(_huge(k) for k in key)
+    return str(_huge(key))

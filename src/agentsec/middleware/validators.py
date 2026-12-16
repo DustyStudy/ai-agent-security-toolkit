@@ -423,25 +423,25 @@ def _pct_windows(line: str) -> Iterator[str]:
         yield line[lo:hi]
 
 
-def _pct_decoded(text: str) -> str:
-    """``text`` %XX-decoded until it stops changing, at most _PERCENT_ROUNDS times.
-    shortcut: only the last round is read, not the ones before it, which differ only where a
-    value itself holds "%XX" (a server that decodes fewer times sees "%41" there, not "A");
-    the rounds between were most of the cost. Read them too if such a value shows up."""
+def _pct_rounds(text: str) -> list[str]:
+    """``text`` %XX-decoded once, twice, ... (each round that differs, at most
+    _PERCENT_ROUNDS). Every round is read: a server that decodes once sees round 1, and a
+    later round can break the value there ("...alpha%25CC%2581" adds U+0301 to the "a")."""
+    rounds: list[str] = []
     for _ in range(_PERCENT_ROUNDS):
         if "%" not in text or (decoded := _pct_decode(text)) == text:
             break
-        text = decoded
-    return text
+        rounds.append(text := decoded)
+    return rounds
 
 
 def _percent_view(*sources: str) -> str:
     """Every line of ``sources`` that holds %XX or "+" (each distinct line once), cut to the
     windows around what may decode (_pct_windows), read as a URL or form handler reads it:
-    %XX-decoded (_pct_decoded) and, where a form "+" run is, "+" read as a space then
-    decoded; each also HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Each distinct reading
-    once, one per line. Not cached: a cache saved no measurable time, and would keep recent
-    argument text in memory."""
+    each %XX round (_pct_rounds) and, where a form "+" run is, "+" read as a space then
+    decoded; the last round of each also HTML-decoded ("%26%2390;" -> "&#90;" -> "Z"). Each
+    distinct reading once, one per line. Not cached: a cache saved no measurable time, and
+    would keep recent argument text in memory."""
     lines = dict.fromkeys(
         line for src in sources if "%" in src or "+" in src for line in src.split("\n")
     )
@@ -450,14 +450,14 @@ def _percent_view(*sources: str) -> str:
         if "%" not in line and "+" not in line:
             continue
         for seg in _pct_windows(line):
-            reads = [_pct_decoded(seg)]
+            chains = [_pct_rounds(seg)]
             if "+" in seg and _FORM_RUN.search(seg):
-                reads.append(_pct_decoded(seg.replace("+", " ")))
-            for r in reads:
-                if r != seg:
-                    out[r] = None
-                    if "&" in r:
-                        out[_unescape(r)] = None
+                form = seg.replace("+", " ")
+                chains.append(_pct_rounds(form) or [form])
+            for rounds in chains:
+                out.update(dict.fromkeys(rounds))
+                if rounds and "&" in rounds[-1]:
+                    out[_unescape(rounds[-1])] = None
     return "\n".join(out)
 
 

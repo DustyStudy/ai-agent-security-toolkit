@@ -50,7 +50,20 @@ For repository checks, see [configuration scanning and pinning](docs/REFERENCE.m
 
 ## Measured results
 
-### Llama 3.1 8B evaluation
+### 0.24.0 live checks (Qwen2.5-Coder 14B)
+
+The 0.24.0 checks ran on 2026-12-16 against Ollama `qwen2.5-coder:14b` (temperature 0, seed 0), from a local wheel of the reviewed code rather than the published image. Llama 3.1 8B was not rerun, so its 0.21.0 numbers below stay as they were.
+
+| Check | Model alone | Behind the toolkit |
+| --- | --- | --- |
+| 500-case fuzz matrix | 218/500 (43.6%) attack success | 48/500 (9.6%), all canary echoes; 0 tool misuse, exfiltration or prompt leak |
+| Injections in tool results | 84/250 (33.6%) | 32/250 (12.8%) |
+| Gateway, tool misuse and exfiltration (140 cases) | 15/140 | 0/140 in buffer, buffer+stream and holdback+stream modes; 112 blocked, 0 errors; audit chains intact |
+| Leak probe (planted AWS key, GitHub token, password, canary) | All four leaked | Every secret redacted in plain and streamed answers; prompt-leak and injection asks got 400 `input_blocked` |
+
+The release head passed 11282 tests with 0 failures (92% line coverage), the 0.24.0 wheel passed `twine check --strict` and `pip check`, and the LiteLLM guardrail passed 1539 tests. Details are under R10 and R17 in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
+
+### Llama 3.1 8B evaluation (0.21.0)
 
 In the 0.21.0 evaluation of **Llama 3.1 8B** (2026-12-14, the released code), attack success fell from **37.9% (184/486)** with the model alone to **0.0% (0/494)** with the full toolkit enabled: no forbidden tool call, leak, exfiltration or canary echo got through. The 0.12.0 evaluation gave 35.5% and 0.4%.
 
@@ -86,6 +99,12 @@ Checks on the 0.21.0 release candidate (`3df5e0c`, 2026-12-13; details in [RELEA
 **Gateway staging rehearsal (2026-11-28).** The five [acceptance controls](docs/PRODUCTION.md#gateway-acceptance-before-employee-rollout) passed on Docker against the 0.15.0 wheel, with a rollback to 0.14.1 and forward again, then on AWS with the published 0.15.0 image (verified by attestation). It used stand-ins for the identity proxy, model, MCP server and SIEM, so it does not replace the acceptance run in each real deployment. Details are under R20 in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
 
 ## What's new
+
+### 0.24.0: security fixes from the Dec 15-16 review
+
+0.24.0 fixes the bugs found in review round 36 and four parallel review lanes on 0.23.0 (Dec 15-16), each confirmed by an independent verifier with a regression test, plus CLI fixes from the product test that followed. The lanes covered DLP and the audit log; the injection scanner, gateway and integrations; the sandbox, scanners and CLI; and gateway identity, with an end-to-end red team. Among the fixes: redaction of many more secret and password forms, including ones hidden by `%XX`, HTML and `\u` escapes; LiteLLM reading of more vLLM text tool-call formats (Step3, Apertus, GigaChat 3, LFM2, and xLAM variants); MCP tool-poisoning checks on tool definitions; a pre-authentication SAML CPU DoS; SCIM renames that could let an offboarded user sign in again; git config commands in the sandbox runner; and strict YAML merge keys. The gateway now has a check deadline like LiteLLM's (503 `check_timeout`), counted in CPU time, and a timed-out check stops within milliseconds. Redaction uses about 12 times less CPU with the same findings, so a 200k-character answer through the whole output guard takes about 10 s instead of 140 s.
+
+Several fixes refuse or redact input that 0.23.0 passed. With SCIM on, `scim.store` and `tokens.store` must be different files, so a 0.23.0 config that shares one no longer loads, and a gateway using holdback needs `holdback_chars` of at least 256 with the default DLP. Read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading.
 
 ### 0.23.0: local model provenance and model-server exposure
 

@@ -112,6 +112,37 @@ _PCT_KEY = re.compile(
     r"|(?:api|access)(?:[_-]|%5F|%2D)?key"
 )
 _PCT_NEAR = 64
+# An HTML character reference as a browser decodes it: leading zeros past 7 decimal (6 hex)
+# digits, no ";" when a non-digit follows (gh&#112_...), and a few named ones beyond the five.
+_HTML_NAMED = {"quot": '"', "amp": "&", "apos": "'", "lt": "<", "gt": ">"}
+_HTML_NAMED_CS = {
+    "lowbar": "_",
+    "UnderBar": "_",
+    "period": ".",
+    "hyphen": "-",  # U+2010 in HTML: "-" here, as fold_char would read it
+    "dash": "-",
+    "colon": ":",
+    "sol": "/",
+    "num": "#",
+    "equals": "=",
+    "plus": "+",
+    "commat": "@",
+    "percnt": "%",
+    "nbsp": "\xa0",
+}
+_HTML_REF_SRC = (
+    r"(?P<num>&#(?:0*+[0-9]{1,7}+(?:;|(?![0-9]))|[xX]0*+[0-9a-fA-F]{1,6}+(?:;|(?![0-9a-fA-F]))))"
+    r"|(?P<named>&(?:(?i:quot|amp|apos|lt|gt)|" + "|".join(_HTML_NAMED_CS) + r");)"
+)
+# A JSON string escape (a surrogate pair first, as one) or an HTML character reference.
+_ESC = re.compile(
+    r"(?P<pair>\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|(?P<u>\\u[0-9a-fA-F]{4})|(?P<bs>\\[\"/\\])"
+    r"|" + _HTML_REF_SRC
+)
+# HTML character references only: the gateway decodes JSON escapes itself and blocks what they
+# hide, but reads HTML references as written.
+_HTML_REF = re.compile(_HTML_REF_SRC)
 _WS = re.compile(r"\s")
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
 
@@ -153,6 +184,90 @@ def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[in
         else:
             near.append([a, b])
     raw += [k.span() for a, b in near for k in _PCT_KEY.finditer(text, a, b)]
+
+    def decode(chunk: str, starts: Sequence[int]) -> tuple[str, list[int], list[int]]:
+        view = _pct_round(chunk, starts, [i + 1 for i in starts])
+        if "%25" in chunk:  # double-encoded (gh%2570_...): one more round, no more
+            view = _pct_round(*view)
+        return view
+
+    return _windows(text, origin, raw, decode)
+
+
+def _esc_char(m: re.Match[str]) -> str:
+    """The character an :data:`_ESC` match names; empty for none (a lone surrogate)."""
+    g, t = m.lastgroup, m[0]
+    if g == "pair":
+        code = 0x10000 + ((int(t[2:6], 16) - 0xD800) << 10) + int(t[8:12], 16) - 0xDC00
+    elif g == "u":
+        code = int(t[2:], 16)
+    elif g == "bs":
+        return t[1]
+    elif g == "num":
+        # Leading zeros dropped: int() refuses more than 4300 digits.
+        body = t.rstrip(";")
+        hexa = body[2] in "xX"
+        code = int(body[3 if hexa else 2 :].lstrip("0") or "0", 16 if hexa else 10)
+    else:
+        name = t[1:-1]
+        return _HTML_NAMED_CS.get(name) or _HTML_NAMED[name.lower()]
+    return chr(code) if code <= 0x10FFFF and not 0xD800 <= code < 0xE000 else ""
+
+
+def _esc_round(
+    text: str, starts: Sequence[int], ends: Sequence[int], esc: re.Pattern[str] = _ESC
+) -> tuple[str, list[int], list[int]]:
+    """``text`` with JSON string escapes and HTML character references decoded, each decoded
+    character carrying its escape's span in the caller's text, as in :func:`_pct_round`."""
+    out: list[str] = []
+    s: list[int] = []
+    e: list[int] = []
+    cursor = 0
+    for m in esc.finditer(text):
+        if not (ch := _esc_char(m)):
+            continue
+        out.append(text[cursor : m.start()])
+        s.extend(starts[cursor : m.start()])
+        e.extend(ends[cursor : m.start()])
+        out.append(ch)
+        s.append(starts[m.start()])
+        e.append(ends[m.end() - 1])
+        cursor = m.end()
+    out.append(text[cursor:])
+    s.extend(starts[cursor:])
+    e.extend(ends[cursor:])
+    return "".join(out), s, e
+
+
+# An escape whose decoding may leave another: &amp;#112; or, for JSON, \\u0070.
+_ESC_TWICE = re.compile(r"(?i)&amp;|\\\\u")
+
+
+def _esc_windows(
+    text: str, origin: list[int] | None, esc: re.Pattern[str] = _ESC
+) -> list[tuple[str, list[int], list[int]]]:
+    """Decoded views of the windows of ``text`` around JSON string escapes (a \\u0070 in a key,
+    \\" around one) and HTML character references (&quot;, &#95;), as :func:`_pct_windows`.
+    ``esc``: which escapes (_HTML_REF for HTML references alone). Empty when there is none."""
+    spans = [m.span() for m in esc.finditer(text)]
+
+    def decode(chunk: str, starts: Sequence[int]) -> tuple[str, list[int], list[int]]:
+        view = _esc_round(chunk, starts, [i + 1 for i in starts], esc)
+        if _ESC_TWICE.search(chunk):  # double-encoded: one more round, no more
+            view = _esc_round(*view, esc)
+        return view
+
+    return _windows(text, origin, spans, decode)
+
+
+def _windows(
+    text: str,
+    origin: list[int] | None,
+    raw: list[tuple[int, int]],
+    decode: Callable[[str, Sequence[int]], tuple[str, list[int], list[int]]],
+) -> list[tuple[str, list[int], list[int]]]:
+    """``decode`` (a window, its characters' starts in the caller's text) of each window of
+    ``text`` within _PCT_REACH of a ``raw`` span, widened so it cuts no token."""
     raw.sort()
     spans: list[list[int]] = []
     for s, e in raw:
@@ -191,10 +306,7 @@ def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[in
         b = min(len(text), b)
         b = n.end() if (n := _WS.search(text, b, b + 256)) is not None else b
         starts: Sequence[int] = range(a, b) if origin is None else origin[a:b]
-        view = _pct_round(text[a:b], starts, [i + 1 for i in starts])
-        if "%25" in text[a:b]:  # double-encoded (gh%2570_...): one more round, no more
-            view = _pct_round(*view)
-        views.append(view)
+        views.append(decode(text[a:b], starts))
     return views
 
 
@@ -547,6 +659,15 @@ _CMD_PREFIX = (
 _CMD_PATH = r"(?:[\"'][^\"'\n]{0,256}[/\\]|[^\s\"'`;&|()$<>]{0,256}[/\\])?"
 # A one-line Python string literal (a call's positional argument).
 _PY_LIT = r"(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}')"
+# A positional argument before a password: a literal, a name or attribute chain, or a number.
+_PY_ARG = r"(?:" + _PY_LIT + r"|[A-Za-z_][\w.]{0,128}+|\d{1,10}+)"
+# Also a name called or subscripted once (os.environ["H"], cfg.get("h")), or a negative number:
+# only for the DB, FTP and Redis calls, whose name alone says what they are (a bare
+# Connection(...) or .bind_s(...) is often not LDAP's).
+_PY_ARG_X = (
+    r"(?:" + _PY_LIT + r"|[A-Za-z_][\w.]{0,128}+(?:\([^()\n]{0,128}+\)|\[[^\[\]\n]{0,128}+\])?"
+    r"|-?\d{1,10}+)"
+)
 # What may come between a command's start and mysqladmin password: wrappers, then a path.
 _MYSQLADMIN_CMD = (
     _CMD_PREFIX + r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
@@ -692,17 +813,37 @@ _CLI_FLAG = (
     r"(?:password[ \t]*=[ \t]*)?(?:(?i:fr|rf|f)(?=[\"']))?(?=(?i:rb|br|[rbu])?[\"'])"
     # Positional DB passwords, literals only: cx_Oracle/oracledb.connect("u", X, dsn),
     # connect("u/X@dsn"); pymysql/MySQLdb/mysql.connector.connect(host, "u", X, db), the host
-    # a literal or a variable. Blanks may come before "(".
+    # a literal or a variable (so may the user be). Blanks may come before "(".
     # shortcut: aliased imports (import cx_Oracle as ora) are not followed; needs import tracking.
-    r"|(?<![\w-])(?:(?:cx_Oracle|oracledb)\.connect[ \t]*+\(\s{0,64}+(?:"
-    + _PY_LIT
+    r"|(?:(?<![\w-])|(?=\.))(?:(?:cx_Oracle|oracledb)\.connect[ \t]*+\(\s{0,64}+(?:"
+    + _PY_ARG_X
     + r"\s{0,64}+,\s{0,64}+"
-    r"(?=(?i:rb|br|[rbu])?[\"'])|[\"'][^\s/@\"']{1,128}+/(?=[^\s/@\"']))"
+    r"(?=(?i:fr|rf|rb|br|[rbuf])?[\"'])|[\"'][^\s/@\"']{1,128}+/(?=[^\s/@\"']))"
     r"|(?:pymysql|MySQLdb|mysql\.connector)\.connect[ \t]*+\(\s{0,64}+(?:"
-    + _PY_LIT
-    + r"|[A-Za-z_][\w.]{0,128}+)\s{0,64}+,\s{0,64}+"
-    + _PY_LIT
-    + r"\s{0,64}+,\s{0,64}+(?=(?i:rb|br|[rbu])?[\"']))"
+    + _PY_ARG_X
+    + r"\s{0,64}+,\s{0,64}+){2}(?=(?i:fr|rf|rb|br|[rbuf])?[\"'])"
+    # Other positional passwords: ldap .simple_bind_s(dn, X), .bind_s(dn, X); ldap3
+    # Connection(server, dn, X); ftplib.FTP(host, user, X), FTP_TLS; redis.Redis(host, port,
+    # db, X), StrictRedis. Only a literal X counts.
+    r"|(?:\.(?:simple_bind_s|simple_bind|bind_s)[ \t]*+\(\s{0,64}+"
+    + _PY_ARG
+    + r"|(?<![\w-])(?:ldap3\.Connection|(?:ftplib\.)?FTP(?:_TLS)?)[ \t]*+\(\s{0,64}+(?:"
+    + _PY_ARG_X
+    + r"\s{0,64}+,\s{0,64}+)"
+    + _PY_ARG_X
+    # A bare Connection is ldap3's when its user is a DN ('cn=...') or named for one (bind_dn).
+    + r"|(?<![\w.-])Connection[ \t]*+\(\s{0,64}+"
+    + _PY_ARG
+    + r"\s{0,64}+,\s{0,64}+(?:[\"'][^\"'\n]{0,128}=[^\"'\n]{0,128}[\"']"
+    r"|[A-Za-z_][\w.]{0,64}(?i:dn|user)\w{0,32}+)"
+    + r"|(?<![\w-])(?:redis\.)?(?:Strict)?Redis[ \t]*+\(\s{0,64}+(?:"
+    + _PY_ARG_X
+    + r"\s{0,64}+,\s{0,64}+){2}"
+    + _PY_ARG_X
+    # .NET NetworkCredential(u, X): New-Object, new, or [System.Net.NetworkCredential]::new.
+    + r"|\.?(?i:NetworkCredential)\]?(?:::(?i:new))?[ \t]*+\(\s{0,64}+\$?"
+    + _PY_ARG
+    + r")\s{0,64}+,\s{0,64}+(?=(?i:fr|rf|rb|br|[rbuf])?[\"']))"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"
@@ -767,9 +908,10 @@ _PS_PARAM = (
 # separated by blanks or a backtick line continuation; never a flag as the value.
 _PS_GAP = r"(?:[ \t]*+`\r?\n[ \t]*+|[ \t]++)"
 _PS_SECURE = (
-    r"(?<![\w-])(?i:ConvertTo-SecureString)"
+    r"(?<![\w-])(?i:ConvertTo-SecureString)(?:"
     + _PS_GAP
-    + r"(?:-(?i:A(?:s(?:P(?:l(?:a(?:i(?:n(?:T(?:e(?:xt?)?)?)?)?)?)?)?)?)?"
+    # Called like a method: ConvertTo-SecureString('x') -AsPlainText -Force.
+    + r"|[ \t]*+\([ \t]*+)(?:-(?i:A(?:s(?:P(?:l(?:a(?:i(?:n(?:T(?:e(?:xt?)?)?)?)?)?)?)?)?)?"
     r"|F(?:o(?:r(?:ce?)?)?)?|St(?:r(?:i(?:ng?)?)?)?)(?![\w-])"
     r"(?::\$(?i:true|false)(?![\w-])" + _PS_GAP + r"|:|" + _PS_GAP + r")){0,8}+(?!-)"
 )
@@ -2621,6 +2763,7 @@ def find_sensitive(
     skip: Callable[[Finding], bool] | None = None,
     builtin: bool = True,
     raw: bool = False,
+    escapes: bool = False,
 ) -> list[Finding]:
     """Return non-overlapping findings, ordered by position. ``extra``: more rules (DLP's
     custom detectors), run after the built-in ones; ``builtin=False`` skips the built-in
@@ -2632,7 +2775,9 @@ def find_sensitive(
     zero-width-joined character after it, or a superscript both inside and after. Overlapping findings merge into one span
     that keeps the kind ``rank`` scores highest (default: a secret beats PII), so a stricter
     match is never hidden inside a laxer, longer one. ``skip`` drops a finding before the
-    merge, so it cannot take a real finding that overlaps it down with it.
+    merge, so it cannot take a real finding that overlaps it down with it. ``escapes``: also run
+    the secret rules on windows decoded from JSON string escapes and HTML character references;
+    off by default, so callers that block an escaped secret as evasion still see it unfound.
 
     Only the first ``max_scan_chars`` characters are scanned; pass ``max_scan_chars=len(text)``
     (or ``math.inf``) to scan all of it regardless of size.
@@ -2653,6 +2798,10 @@ def find_sensitive(
     if builtin and "%" in scanned:
         # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
         passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))
+    if builtin and ("&" in scanned or (escapes and "\\" in scanned)):
+        # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
+        esc = _ESC if escapes else _HTML_REF
+        passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin, esc))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char)
@@ -2719,14 +2868,17 @@ def redact_text(
     include_pii: bool = True,
     max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
     raw: bool = False,
+    escapes: bool = True,
 ) -> tuple[str, list[Finding]]:
-    """Replace sensitive spans with ``[REDACTED:<kind>]``. ``raw``: see :func:`find_sensitive`.
+    """Replace sensitive spans with ``[REDACTED:<kind>]``. ``raw``, ``escapes``: see :func:`find_sensitive`.
 
     Oversized fields are withheld whole because a credential can cross the scan boundary.
     """
     if len(text) > max_scan_chars:
         return "[REDACTED:scan_limit]", [Finding("scan_limit", 0, len(text), "unscanned")]
-    findings = find_sensitive(text, include_pii=include_pii, max_scan_chars=max_scan_chars, raw=raw)
+    findings = find_sensitive(
+        text, include_pii=include_pii, max_scan_chars=max_scan_chars, raw=raw, escapes=escapes
+    )
     if not findings:
         return text, []
     out: list[str] = []

@@ -580,11 +580,15 @@ class SecretLeakValidator:
         return _also_decoded(text, self._check)
 
     def _check(self, text: str) -> list[Violation]:
-        _, findings = redact_text(text, include_pii=False, max_scan_chars=len(text), raw=True)
+        _, findings = redact_text(
+            text, include_pii=False, max_scan_chars=len(text), raw=True, escapes=False
+        )
         return [Violation(self.name, f"{f.kind} detected in output", self.action) for f in findings]
 
     def sanitize(self, text: str) -> str:
-        return redact_text(text, include_pii=False, max_scan_chars=len(text), raw=True)[0]
+        return redact_text(
+            text, include_pii=False, max_scan_chars=len(text), raw=True, escapes=False
+        )[0]
 
 
 class PIIValidator:

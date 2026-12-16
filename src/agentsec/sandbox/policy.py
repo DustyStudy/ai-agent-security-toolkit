@@ -26,6 +26,10 @@ class PolicyError(ValueError):
     """Raised when a policy document is malformed."""
 
 
+class YamlSyntaxError(PolicyError, yaml.YAMLError):
+    """A document that is not valid YAML; still a yaml.YAMLError for callers that catch that."""
+
+
 class _UniqueKeyLoader(yaml.SafeLoader):
     """Safe YAML that refuses duplicate mapping keys (same check as configscan._YamlLoader)."""
 
@@ -64,8 +68,18 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 
 
 def load_yaml_strict(text: str | bytes | IO[str]) -> Any:
-    """``yaml.safe_load`` that raises PolicyError on a duplicate mapping key."""
-    return yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
+    """``yaml.safe_load`` that raises PolicyError on a duplicate mapping key or bad YAML."""
+    try:
+        return yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
+    except yaml.YAMLError as exc:
+        raise YamlSyntaxError(yaml_error_text(exc)) from exc
+
+
+def yaml_error_text(exc: yaml.YAMLError) -> str:
+    """Error class and position only: YAML's own message quotes the file, which may hold a secret."""
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+    return f"invalid YAML ({type(exc).__name__}){where}"
 
 
 @dataclass
@@ -198,7 +212,8 @@ class Policy:
                     notes.append(f"{name}.{arg_name}: block_private is off (SSRF exposure)")
                 if arg.type == "path" and not arg.roots:
                     notes.append(f"{name}.{arg_name}: path argument without roots")
-                if arg.type == "string" and arg.max_length is None and arg.pattern is None:
+                bounds = (arg.max_length, arg.pattern, arg.enum)
+                if arg.type == "string" and all(b is None for b in bounds):
                     notes.append(f"{name}.{arg_name}: unbounded string argument")
         return notes
 

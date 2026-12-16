@@ -11,6 +11,8 @@ from typing import Any
 
 import yaml
 
+from agentsec.sandbox.policy import yaml_error_text
+
 COMPONENT_TYPES = (
     "user_interface",
     "orchestrator",
@@ -99,7 +101,10 @@ def load_catalog(path: str | Path | None = None) -> list[Threat]:
 
 def load_system(path: str | Path) -> dict[str, Any]:
     with Path(path).open(encoding="utf-8") as fh:
-        spec = yaml.safe_load(fh)
+        try:
+            spec = yaml.safe_load(fh)
+        except yaml.YAMLError as exc:
+            raise SystemSpecError(yaml_error_text(exc)) from exc
     return validate_system(spec)
 
 

@@ -1360,6 +1360,12 @@ def _join_budget(groups: Iterable[tuple[Any, Sequence[str]]]) -> None:
         joins.left = 2 * max(JOIN_RUN_CHARS, JOIN_SCAN_RATIO * size)
 
 
+def _end(m: re.Match[str] | None) -> int:
+    if m is None:  # a pattern with {0,n} always matches
+        raise RuntimeError("reach pattern did not match")
+    return m.end()
+
+
 def _windows(
     parts: Sequence[str],
     reach: int = 1024,
@@ -1409,10 +1415,10 @@ def _windows(
             # At least ``reach`` chars each way: a long value after a short key is scanned with
             # it. Out to the next whole part when that part is short (the same windows recur
             # at nearby joins, so many tiny parts cost no more), else cut mid-part.
-            t = n - ahead.match(rev, n - e).end()
+            t = n - _end(ahead.match(rev, n - e))
             j = bisect.bisect_right(starts, t) - 1
             lo = min(starts[j] if starts[j + 1] - starts[j] <= reach else t, starts[k - 1])
-            t = ahead.match(joined, e).end()
+            t = _end(ahead.match(joined, e))
             j = bisect.bisect_left(starts, t)
             hi = max(starts[j] if starts[j] - starts[j - 1] <= reach else t, starts[k + 1])
             for win in ((lo, e), (e, hi)):

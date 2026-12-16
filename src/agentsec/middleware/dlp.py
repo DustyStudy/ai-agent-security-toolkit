@@ -880,16 +880,21 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
         return tuple(reversed(keys))
 
     # The path as a parent link, built only for a yield: a copy per level is quadratic in depth.
-    stack: list[tuple[Any, Any, bool, int]] = [(None, node, False, 0)]
+    stack: list[tuple[Any, Any, bool, int, int]] = [(None, node, False, 0, 0)]
     while stack:
-        link, value, under, inside = stack.pop()
+        link, value, under, inside, depth = stack.pop()
+        if depth > _SSN_NEST_DEPTH:
+            raise _TooDeep  # decoded JSON this deep: one cap on every platform, not each parser's
         value = _plain(value)
         if isinstance(value, Mapping):
             stack += [
-                ((link, k), v, under or _ssn_key(str(k)[-200:]), inside) for k, v in value.items()
+                ((link, k), v, under or _ssn_key(str(k)[-200:]), inside, depth + (inside > 0))
+                for k, v in value.items()
             ]
         elif isinstance(value, list | tuple):
-            stack += [((link, i), v, under, inside) for i, v in enumerate(value)]
+            stack += [
+                ((link, i), v, under, inside, depth + (inside > 0)) for i, v in enumerate(value)
+            ]
         elif isinstance(value, str):
             if value.lstrip()[:1] in ("{", "["):
                 try:
@@ -901,7 +906,7 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
                 else:
                     if inside >= _SSN_JSON_DEPTH:
                         raise _TooDeep  # JSON past the cap is not read: ssn_late fails closed
-                    stack.append(((link, "(json)"), decoded, under, inside + 1))
+                    stack.append(((link, "(json)"), decoded, under, inside + 1, depth))
                     continue
             if under:
                 yield full(link), f"ssn: {value}"
@@ -913,6 +918,7 @@ _JSON_DEPTH = 4  # JSON inside JSON strings, decoded this deep (as the LiteLLM f
 # ssn_labelled reads as deep as the gateway decodes escapes (outbound.MAX_DECODE_LEVELS), so a
 # body that gate forwards is never blocked here only for its depth.
 _SSN_JSON_DEPTH = 8
+_SSN_NEST_DEPTH = 1000  # nesting read in one body: about where CPython's JSON parser stops
 
 
 def ssn_late(policy: DlpPolicy, node: Any) -> Iterator[tuple[tuple[Any, ...], DlpMatch]]:

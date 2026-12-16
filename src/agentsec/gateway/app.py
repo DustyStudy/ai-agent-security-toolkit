@@ -281,42 +281,55 @@ class _Deadline:
             raise TimeoutError
 
 
-# A held-back stream checks each character in several overlapping windows (about 10-16x one
-# buffer-mode check of the answer, docs/GATEWAY.md): its text grows the deadline this much more.
+# A held-back stream checks each character in several overlapping windows (window / step,
+# ~12x); measured, that is ~150 us of CPU per character, under the 200 us default rate, so the
+# stream's text grows the deadline this much more for headroom on slower machines.
 HOLDBACK_CHECK_FACTOR = 4
+# CPU is the budget; wall time inside checks (waiting for the GIL, a lock, a write) is capped
+# loosely too, so one check cannot keep a worker thread without end under heavy load.
+WALL_FACTOR = 4
 
 
 class _CheckBudget(threading.Event):
     """A check deadline read by checkpoint() (no timer thread): the CPU time the checking thread
     spends inside checks (between resume and pause) against LiteLLM's formula for ``chars``.
     CPU, not wall time: checks are pure Python under the GIL, so other requests checking at the
-    same moment must not use up this one's budget. A stream's checks share one, grown as text
-    arrives, so it never resets and waiting on the upstream does not count."""
+    same moment must not use up this one's budget. Wall time inside checks is capped at
+    WALL_FACTOR times that. A stream's checks share one, grown as text arrives, so it never
+    resets and waiting on the upstream does not count."""
 
     def __init__(self, base: float, per_char: float, chars: int = 0) -> None:
         super().__init__()
         self.base, self.per_char, self.chars = base, per_char, chars
-        self.spent = 0.0
+        self.spent = self.waited = 0.0
         self.since: float | None = None
+        self.since_wall = 0.0
         self.thread = 0
         self.timed_out = False  # its output timeout is audited once
 
     def resume(self) -> None:
         self.since, self.thread = time.thread_time(), threading.get_ident()
+        self.since_wall = time.monotonic()
 
-    def _running(self) -> float:
+    def _running(self) -> tuple[float, float]:
         # thread_time() is per thread: only the thread that resumed can read its own clock.
         if self.since is None or threading.get_ident() != self.thread:
-            return 0.0
-        return max(time.thread_time() - self.since, 0.0)
+            return 0.0, 0.0
+        return max(time.thread_time() - self.since, 0.0), time.monotonic() - self.since_wall
 
     def pause(self) -> None:
         if self.since is not None:
-            self.spent, self.since = self.spent + self._running(), None
+            cpu, wall = self._running()
+            self.spent, self.waited, self.since = self.spent + cpu, self.waited + wall, None
 
     def is_set(self) -> bool:
         limit = max(self.base, min(self.base + self.chars * self.per_char, MAX_CHECK_S))
-        return self.spent + self._running() >= limit or super().is_set()
+        cpu, wall = self._running()
+        return (
+            self.spent + cpu >= limit
+            or self.waited + wall >= WALL_FACTOR * limit
+            or super().is_set()
+        )
 
 
 def _watch(sock: socket.socket | None) -> None:

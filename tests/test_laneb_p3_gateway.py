@@ -39,3 +39,15 @@ def test_check_deadline_counts_this_threads_cpu_not_wall_time():
     assert budget.is_set()
     budget.pause()
     assert budget.spent >= 0.3 and budget.is_set()
+
+
+def test_check_deadline_still_caps_wall_time_inside_checks():
+    # A check that only waits (the GIL, a lock, a write) cannot hold its thread without end.
+    import time
+
+    from agentsec.gateway.app import WALL_FACTOR, _CheckBudget
+
+    budget = _CheckBudget(0.1, 0.0)
+    budget.resume()
+    time.sleep(0.1 * WALL_FACTOR + 0.1)
+    assert budget.spent == 0.0 and budget.is_set()

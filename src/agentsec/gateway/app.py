@@ -97,7 +97,7 @@ from agentsec.integrations.litellm_policy import (
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
-from agentsec.middleware.cancel import CANCEL, Cancelled
+from agentsec.middleware.cancel import CANCEL, Cancelled, checkpoint
 from agentsec.middleware.cef import CefSink
 from agentsec.middleware.dlp import MAX_MATCH_RECORDS, DlpMatch
 from agentsec.middleware.injection import InjectionScanner, spotlight
@@ -2082,27 +2082,29 @@ class Gateway:
         session = Session(id=request_id)  # taint is per request: the history is resent each turn
 
         removed_tools = self._filter_tools(req, log, enforce, gp.policy)
+        # Both screens share one deadline, as LiteLLM's check (same formula): a 200k argument
+        # must not hold a worker thread and a core for minutes. A check stops at a checkpoint.
+        cfg_limit = cfg.dlp_check_timeout_s + len(body) * cfg.dlp_check_s_per_char
+        token = CANCEL.set(_Expiring(max(cfg.dlp_check_timeout_s, min(cfg_limit, MAX_CHECK_S))))
+        stage = "input"
         try:
             blocked = self._screen_messages(req, mw, session)
             if blocked:
                 log.log("gateway_input_blocked", reasons=blocked, enforced=enforce)
                 if enforce:
                     raise HttpError(400, "request blocked by input policy", "input_blocked")
-            # Bounded as LiteLLM's check (same formula): a 200k argument must not hold a
-            # worker thread and a core for minutes. The check stops at its next checkpoint.
-            cfg_limit = cfg.dlp_check_timeout_s + len(body) * cfg.dlp_check_s_per_char
-            token = CANCEL.set(_Expiring(max(cfg.dlp_check_timeout_s, min(cfg_limit, MAX_CHECK_S))))
-            try:
-                self._screen_outbound(req, upstream, log, gp)
-            finally:
-                CANCEL.reset(token)
+            stage = "outbound"
+            self._screen_outbound(req, upstream, log, gp)
         except Cancelled:
-            # As LiteLLM's hooks: a check that times out fails closed in enforce mode only;
-            # monitor mode forwards the request unchanged (the check never wrote it back).
-            log.log(
-                "gateway_check_timeout", stage="outbound", upstream=upstream.name, enforced=enforce
+            # The input screen fails closed in both modes, as on any error. Outbound follows
+            # what its DLP would have done, not the group's mode: forwarded unchanged (the check
+            # never wrote it back) only where it would only have audited.
+            outbound = upstream_policy(
+                gp.dlp, upstream.outbound_on_secret, upstream.outbound_on_pii
             )
-            if enforce:
+            closed = stage == "input" or outbound.strictest("upstream") != "monitor"
+            log.log("gateway_check_timeout", stage=stage, upstream=upstream.name, enforced=closed)
+            if closed:
                 raise HttpError(
                     503, "request check timed out", "check_timeout", audited=True
                 ) from None
@@ -2112,6 +2114,8 @@ class Gateway:
             msg = "request has too many text parts to check"
             log.log("gateway_input_blocked", reasons=[msg], enforced=True)
             raise HttpError(400, msg, stop.reason) from None
+        finally:
+            CANCEL.reset(token)
         if self._budget is not None:
             try:
                 self._budget.check(user)
@@ -2554,6 +2558,7 @@ class Gateway:
         runs: list[tuple[str, list[str]]] = []
 
         def check(where: str, text: str) -> bool:
+            checkpoint()  # the check deadline (see _complete)
             scan = scanner.scan(text)
             if scan.signals or scan.truncated:
                 flagged.append(

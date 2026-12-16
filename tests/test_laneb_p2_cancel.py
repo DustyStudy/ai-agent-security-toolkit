@@ -11,16 +11,19 @@ from typing import Any
 import pytest
 
 import agentsec.gateway.app as gateway_app
-from agentsec.gateway import ConfigError
+from agentsec.gateway import ConfigError, Gateway, load_config
 from agentsec.gateway.config import GatewayConfig
 from agentsec.integrations.litellm_policy import (
     CHECK_S_PER_CHAR,
     Checker,
     PluginConfig,
 )
+from agentsec.middleware.audit import MemorySink
 from agentsec.middleware.cancel import CANCEL, Cancelled, checkpoint
+from tests.conftest import fake_aws_key
 from tests.test_gateway import FakeUpstream, call, chat, gateway, write_config
 from tests.test_litellm_policy import (
+    WHO,
     _chat,
     _request,
     setup,  # noqa: F401  (fixture)
@@ -70,25 +73,86 @@ def test_litellm_policy_keeps_its_names():
     assert litellm_policy._live is checkpoint
 
 
+def app_for(tmp_path, mode: str, on_secret: str = "off"):
+    write_config(tmp_path, TINY, mode=mode)
+    path = tmp_path / "gateway.yaml"
+    if on_secret != "off":
+        text = path.read_text().replace(
+            "model: llama3.1:8b", f"model: llama3.1:8b\n    outbound: {{on_secret: {on_secret}}}"
+        )
+        path.write_text(text)
+    up, sink = FakeUpstream(), MemorySink()
+    return Gateway(load_config(path), transport=up, sink=sink), up, sink
+
+
+SECRET = "key " + fake_aws_key() + " " + "pad " * 500
+
+
 @pytest.mark.parametrize("mode", ["enforce", "monitor"])
-def test_gateway_dlp_check_past_its_deadline_stops(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("on_secret", ["block", "redact", "off"])
+def test_gateway_outbound_timeout_follows_the_outbound_policy(
+    tmp_path, monkeypatch, mode, on_secret
+):
+    """Not the group's mode: a secret outbound DLP would block or redact is never forwarded
+    unchecked, even in a monitor group; where outbound only audits, the request goes on."""
     spin = Spin()
-    monkeypatch.setattr(gateway_app, "labelled", spin)
-    up = FakeUpstream()
-    app, sink = gateway(tmp_path, up, extra=TINY, mode=mode)
+    monkeypatch.setattr(gateway_app, "labelled", spin)  # inside the outbound screen
+    app, up, sink = app_for(tmp_path, mode, on_secret)
     start = time.monotonic()
-    status, body = call(app, body=chat("x" * 2000))
+    status, body = call(app, body=chat(SECRET))
     assert spin.started.is_set()
     # The worker stopped looping within ~1 s of the 0.2 s deadline.
     assert spin.exited.is_set() and spin.exit_at - start < 0.2 + 1.0 * BUDGET_SCALE
-    timeouts = [r for r in sink.records if r["event"] == "gateway_check_timeout"]
-    assert len(timeouts) == 1 and timeouts[0]["data"]["enforced"] == (mode == "enforce")
-    if mode == "enforce":
+    timeouts = [r["data"] for r in sink.records if r["event"] == "gateway_check_timeout"]
+    closed = on_secret != "off"
+    assert timeouts == [{"stage": "outbound", "upstream": "local", "enforced": closed}]
+    if closed:
         assert status == 503 and body["error"]["code"] == "check_timeout"
         assert up.requests == []
-    else:  # as LiteLLM's hooks: a monitor-mode timeout forwards the request unchanged
+    else:  # outbound would only have audited: forwarded unchanged, as LiteLLM's monitor mode
         assert status == 200 and len(up.requests) == 1
-        assert up.requests[0]["messages"][0]["content"] == "x" * 2000
+        assert up.requests[0]["messages"][0]["content"] == SECRET
+
+
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+def test_gateway_input_screen_timeout_fails_closed(tmp_path, monkeypatch, mode):
+    spin = Spin()
+    monkeypatch.setattr(gateway_app, "join_budget", spin)  # inside the input screen
+    app, up, sink = app_for(tmp_path, mode)
+    start = time.monotonic()
+    status, body = call(app, body=chat("hello"))
+    assert spin.exited.is_set() and spin.exit_at - start < 0.2 + 1.0 * BUDGET_SCALE
+    assert status == 503 and body["error"]["code"] == "check_timeout" and up.requests == []
+    timeouts = [r["data"] for r in sink.records if r["event"] == "gateway_check_timeout"]
+    assert timeouts == [{"stage": "input", "upstream": "local", "enforced": True}]
+
+
+def test_gateway_input_screen_checks_the_deadline(tmp_path, monkeypatch):
+    """No patch inside the loop: the input screen's own checkpoint stops it."""
+    real = gateway_app.InjectionScanner.scan
+
+    def slow(self, text):
+        time.sleep(0.05)
+        return real(self, text)
+
+    monkeypatch.setattr(gateway_app.InjectionScanner, "scan", slow)
+    app, up, _ = app_for(tmp_path, "monitor")
+    parts = [{"type": "text", "text": f"part {i} "} for i in range(40)]  # 40 x 0.05 s > 0.2 s
+    start = time.monotonic()
+    status, _ = call(app, body=chat(parts))
+    assert status == 503 and up.requests == []
+    assert time.monotonic() - start < 0.2 + 1.0 * BUDGET_SCALE
+
+
+def test_litellm_monitor_mode_forwards_dlp_hits_anyway(setup):  # noqa: F811
+    """Why the LiteLLM glue needs no outbound rule: in monitor mode a finished check returns no
+    edits and raises nothing even with DLP set to block, so a timeout forwards nothing a
+    finished check would not."""
+    dlp = "categories:\n  credentials: {upstream: block}\n  nhi: {upstream: block}\n"
+    checker = setup(dlp=dlp, agentsec_mode="monitor")
+    assert not checker.enforce and checker.config.dlp.strictest("upstream") == "block"
+    edits, _ = checker.check_request(_chat(SECRET), "acompletion", WHO)
+    assert edits == []
 
 
 def test_gateway_normal_request_is_unaffected(tmp_path):
@@ -157,7 +221,6 @@ def test_litellm_hook_timeout_stops_the_worker(tmp_path, monkeypatch):
 
 def test_gateway_real_scan_of_a_large_request_stops_at_its_deadline(tmp_path):
     # No patch: outbound.py's own checkpoints stop a 144k-char scan at the deadline.
-    up = FakeUpstream()
-    app, sink = gateway(tmp_path, up, extra=TINY)
+    app, up, _ = app_for(tmp_path, "enforce", "block")
     status, body = call(app, body=chat("lorem ipsum dolor " * 8_000))
     assert status == 503 and body["error"]["code"] == "check_timeout" and up.requests == []

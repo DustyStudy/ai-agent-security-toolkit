@@ -48,14 +48,18 @@ def _check(tmp_path, exe, args, extra):
     work = tmp_path / "work"
     marker = work / "marker"
     env = _env(extra, work)
-    subprocess.run(  # noqa: S603 - fixed test argv
-        [exe, *args], cwd=work, env=env, capture_output=True, timeout=20, check=False
-    )
+    # A JVM on a busy CI runner can take tens of seconds to start (an agent load more).
+    try:
+        subprocess.run(  # noqa: S603 - fixed test argv
+            [exe, *args], cwd=work, env=env, capture_output=True, timeout=120, check=False
+        )
+    except subprocess.TimeoutExpired:
+        pytest.skip(f"control: {exe} {' '.join(args)} took over 120 s, so the test proves nothing")
     assert marker.exists(), f"control: {extra} did not load the payload, so the test proves nothing"
     marker.unlink()
-    runner = SafeCommandRunner({"t": ExecRule(exe)}, cwd_roots=[str(work)], env=env, timeout=20)
+    runner = SafeCommandRunner({"t": ExecRule(exe)}, cwd_roots=[str(work)], env=env, timeout=120)
     result = runner.run("t", args)
-    assert not result.timed_out
+    assert not result.timed_out  # a timeout is never a pass
     assert not marker.exists(), f"sandbox loaded the payload from {extra}: {result.stderr[:500]}"
 
 

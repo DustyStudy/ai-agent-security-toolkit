@@ -156,7 +156,8 @@ def test_markup_between_parts_of_a_secret_is_not_window(secret, body):
     out = "".join(held.feed(ch) for ch in answer)
     shown = re.sub(r"<[^>]*>", "", unescape(out))
     assert secret[:6] not in shown and secret[:6] not in out
-    assert not gp.output_guard.process(held.text).allowed  # the final check catches it
+    final = gp.output_guard.process(held.text)  # the final check catches it: withheld,
+    assert not final.allowed or secret not in unescape(final.text)  # or redacted in place
 
 
 def test_markup_heavy_prose_stays_linear():

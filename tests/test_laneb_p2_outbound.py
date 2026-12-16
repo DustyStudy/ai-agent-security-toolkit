@@ -8,7 +8,7 @@ import json
 import pytest
 
 from agentsec.gateway.outbound import escaped
-from agentsec.integrations.litellm_policy import Blocked
+from agentsec.integrations.litellm_policy import Blocked, apply_edits
 from agentsec.middleware.dlp import DEFAULT_DLP
 from tests import test_r36_litellm as r36
 from tests.timing import cpu_budget
@@ -30,15 +30,30 @@ ESCAPED = {
     "named": "token ghp&lowbar;" + GH[4:],
     "json_then_html": "token ghp\\u0026#95;" + GH[4:],
 }
+# The part of each secret that must not reach the upstream.
+SECRET = {
+    "quot": PW,
+    "decimal": "Q" * 15,
+    "hex": "Q" * 15,
+    "named": GH[4:],
+    "json_then_html": GH[4:],
+}
 
 
 @pytest.mark.parametrize("mode", ["redact", "block"])
 @pytest.mark.parametrize("name", ESCAPED)
 def test_html_escaped_secret_is_blocked(tmp_path, name, mode):
+    # Block mode blocks. Redact mode may redact it in place (DLP reads character references
+    # since lane A pass 3) or block it: either way no part of the value goes upstream.
     app, up, sink = app_for(tmp_path, mode)
     status, _ = call(app, body=chat(ESCAPED[name]))
-    assert status == 400 and up.requests == []  # blocked, not redacted and sent
-    assert any(r["event"] == "gateway_outbound_blocked" for r in sink.records)
+    events = {r["event"] for r in sink.records}
+    if mode == "block" or status != 200:
+        assert status == 400 and up.requests == []
+        assert "gateway_outbound_blocked" in events
+    else:
+        assert len(up.requests) == 1 and SECRET[name] not in json.dumps(up.requests, default=str)
+        assert "gateway_outbound_redacted" in events
 
 
 def test_html_escaped_secret_split_across_parts_is_blocked(tmp_path):
@@ -86,10 +101,14 @@ def _dlp(mode):
 @pytest.mark.parametrize("mode", ["redact", "block"])
 @pytest.mark.parametrize("name", ESCAPED)
 def test_litellm_html_escaped_secret_is_blocked(make, name, mode):
+    # As for the gateway: block mode blocks; redact mode blocks or edits the value out.
     data = _chat([{"role": "user", "content": ESCAPED[name]}])
-    with pytest.raises(Blocked) as info:
-        make(_dlp(mode)).check_request(data, "acompletion", WHO)
-    assert info.value.code == "dlp_input"
+    try:
+        apply_edits(data, make(_dlp(mode)).check_request(data, "acompletion", WHO)[0])
+    except Blocked as exc:
+        assert exc.code == "dlp_input"
+    else:
+        assert mode == "redact" and SECRET[name] not in json.dumps(data)
 
 
 def test_litellm_html_escaped_secret_split_across_parts_is_blocked(make):

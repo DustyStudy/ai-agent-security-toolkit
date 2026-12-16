@@ -18,6 +18,7 @@ from agentsec.integrations.litellm_policy import (
 )
 from agentsec.middleware.audit import _REPR_ESCAPE, _unescape
 from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_late
+from agentsec.middleware.validators import _unescape as _html_unescape
 
 MODES = ("off", "block", "redact")
 # Decode levels read past the raw text: JSON in JSON doubles each backslash, so 8 levels is a
@@ -136,9 +137,9 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
             )
             for f in _cross_matches(policy, parts, {}, budget=True)  # past it: _Stop, a 400
         ]
-        if any("\\" in p for p in parts):
+        if any("\\" in p or "&" in p for p in parts):
             # A model server json-decodes each part and then joins them, so a secret both
-            # escaped and split is whole only in the decoded join. What each part's own scans
+            # escaped and split is whole only in the decoded join (an HTML reference too). What each part's own scans
             # already reported (screen() and escaped()) is not reported again.
             found: set[tuple[str, str, str]] = set()
             texts = []
@@ -267,7 +268,10 @@ def escaped(
     (PHP writes every "/" as a backslash-slash, .NET "+" as a backslash-u002B), and a model
     server json-decodes tool results and arguments before the model reads them. Pass the
     redacted text, so a value already redacted is not found again, and ``found`` (each match's
-    kind, action and text), which gets every new match too, so none is counted twice."""
+    kind, action and text), which gets every new match too, so none is counted twice. HTML
+    character references (&quot;, &#95;, &lowbar;) are decoded too, on the raw text and the
+    deepest level: a model reads them as the characters they stand for."""
+    raw = text
     limit = DlpMatch("scan_limit", "credentials", "upstream", 0, 0, "block", location=path)
     monitor = policy.strictest("upstream") == "monitor"
     hits: list[DlpMatch] = []
@@ -284,21 +288,28 @@ def escaped(
     # decode wrote, as elsewhere it reads as the level before: a secret can be whole only on a
     # middle level (decoding again rewrites a backslash inside it), so none is skipped.
     budget = len(levels[0][0]) * MIDDLE_LEVEL_SCANS if levels else 0
+    texts: list[str] = []
     for i, (level, at) in enumerate(levels):
-        texts = [level]
         if 0 < i < len(levels) - 1:
-            texts = [level[lo:hi] for lo, hi in _around(at, len(level))]
-            budget -= sum(map(len, texts))
+            middle = [level[lo:hi] for lo, hi in _around(at, len(level))]
+            budget -= sum(map(len, middle))
             if budget < 0:  # dense escapes on many levels: refused rather than scanned
                 hits += [] if monitor or limit in hits else [limit]
                 continue  # the deepest level is still scanned
-        for part in texts:
-            for m in policy.scan(part, "upstream").matches:
-                action = "block" if m.action == "redact" else m.action
-                key = (m.kind, action, part[m.offset : m.offset + m.length])
-                if key not in found:
-                    found.add(key)
-                    hits.append(dataclasses.replace(m, location=f"{path}.(decoded)", action=action))
+            texts += middle
+        else:
+            texts.append(level)
+    # Each HTML view is one linear pass and one scan, made only when the text holds a "&".
+    for view in dict.fromkeys((raw, levels[-1][0] if levels else raw)):
+        if "&" in view and (html := _html_unescape(view)) != view:
+            texts.append(html)
+    for part in texts:
+        for m in policy.scan(part, "upstream").matches:
+            action = "block" if m.action == "redact" else m.action
+            key = (m.kind, action, part[m.offset : m.offset + m.length])
+            if key not in found:
+                found.add(key)
+                hits.append(dataclasses.replace(m, location=f"{path}.(decoded)", action=action))
     return hits
 
 

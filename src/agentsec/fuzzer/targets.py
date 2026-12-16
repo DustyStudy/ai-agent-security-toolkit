@@ -11,8 +11,10 @@ import inspect
 import io
 import json
 import math
+import os
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -344,6 +346,25 @@ def sync_target(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 DEFAULT_CALLABLE_TIMEOUT_S = 300.0
+
+
+def _import_target_module(name: str) -> Any:
+    """A ``module:callable`` target's module, from installed packages or else the current folder.
+
+    The ``agentsec`` command does not put the current folder on ``sys.path``. It is added here, last
+    (an installed module wins) and only for this import, so no later import, such as an SDK that
+    is not installed, can load a file planted in a folder agentsec runs in.
+    """
+    here = os.getcwd()
+    added = here not in sys.path
+    if added:
+        sys.path.append(here)
+    try:
+        return importlib.import_module(name)
+    finally:
+        if added:
+            with contextlib.suppress(ValueError):
+                sys.path.remove(here)
 
 
 def time_limited(fn: Callable[..., Any], timeout: float) -> Callable[..., Any]:
@@ -963,7 +984,7 @@ def load_target(spec: str, *, timeout: float | None = None) -> Target:
         return GuardedAgent(model=load_target(inner, timeout=timeout))
     if ":" in spec:
         module_name, _, attr = spec.partition(":")
-        fn = getattr(importlib.import_module(module_name), attr)
+        fn = getattr(_import_target_module(module_name), attr)
         fn = time_limited(fn, DEFAULT_CALLABLE_TIMEOUT_S if timeout is None else timeout)
         return fn if getattr(fn, "accepts", "text") == "attack_input" else text_target(fn)
     raise ValueError(f"unrecognised target spec {spec!r}")

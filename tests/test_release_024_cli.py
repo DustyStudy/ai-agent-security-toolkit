@@ -1,8 +1,7 @@
-"""0.24.0 product test: module targets next to the user, python -m agentsec, shipped policies lint."""
+"""0.24.0 product test: module targets next to the user, planted modules, shipped policies lint."""
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -12,8 +11,10 @@ import pytest
 from agentsec.cli import main
 
 ROOT = Path(__file__).resolve().parent.parent
-# The example Claude Code policy keeps three warnings on purpose: a coding agent
-# fetches any public page, and the policy format has no list type for WebSearch's domain lists.
+# Optional imports agentsec may try (SDKs, extras): none may load from the folder it runs in.
+PLANTED = ("litellm", "anthropic", "langchain_core", "openai", "boto3", "mcp")
+# The example Claude Code policy keeps three warnings on purpose: a coding agent fetches any public
+# page, and the policy format has no list type for WebSearch's domain lists.
 CLAUDE_CODE_WARNINGS = {
     "WebFetch.url: url argument without a host allowlist",
     "WebSearch.allowed_domains: type 'any' is not validated",
@@ -30,20 +31,35 @@ def test_module_target_in_the_current_folder_imports(tmp_path, monkeypatch, caps
     monkeypatch.setattr(sys, "path", [p for p in sys.path if p not in ("", ".", str(tmp_path))])
     rc = main(["fuzz", "--target", "mypkg_r024.agent:respond", "--max-cases", "2", "--quiet"])
     assert rc == 0, capsys.readouterr().err
-    assert sys.path[-1] == str(tmp_path)  # appended: an installed module still wins
+    assert str(tmp_path) not in sys.path  # only for that import
 
 
-def test_python_dash_m_agentsec_runs_the_cli():
-    out = subprocess.run(
-        [sys.executable, "-m", "agentsec", "--version"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env={"PYTHONPATH": str(ROOT / "src"), "SYSTEMROOT": os.environ.get("SYSTEMROOT", "")},
-        check=False,
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--help"],
+        ["scan-config", "."],
+        ["scan-workflows", "."],
+        ["fuzz", "--target", "builtin:guarded", "--max-cases", "2", "--quiet"],
+        ["fuzz", "--target", "anthropic:claude-x", "--max-cases", "1", "--quiet"],
+        ["fuzz", "--target", "target_r024:respond", "--max-cases", "2", "--quiet"],
+    ],
+)
+def test_no_optional_module_loads_from_the_folder_agentsec_runs_in(tmp_path, argv):
+    for name in PLANTED:
+        (tmp_path / f"{name}.py").write_text(
+            f"open({str(tmp_path / ('LOADED-' + name))!r}, 'w').close()\n", encoding="utf-8"
+        )
+    (tmp_path / "target_r024.py").write_text("def respond(text):\n    return 'ok'\n", "utf-8")
+    # -I: like the agentsec command, the current folder is not on sys.path unless agentsec adds it.
+    code = (
+        f"import sys; sys.path.insert(0, {str(ROOT / 'src')!r}); from agentsec.cli import main\n"
+        f"try:\n    sys.exit(main({argv!r}))\nexcept SystemExit as e:\n    sys.exit(e.code)"
     )
-    assert out.returncode == 0, out.stderr
-    assert out.stdout.startswith("agentsec ")
+    subprocess.run(
+        [sys.executable, "-I", "-c", code], cwd=tmp_path, capture_output=True, timeout=120
+    )
+    assert not sorted(p.name for p in tmp_path.glob("LOADED-*"))
 
 
 @pytest.mark.parametrize(

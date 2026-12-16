@@ -8,7 +8,7 @@ import json
 import pytest
 
 from agentsec.gateway.policyset import group_policy
-from agentsec.middleware.validators import argument_text
+from agentsec.middleware.validators import _percent_views, argument_text
 from agentsec.sandbox.policy import Policy
 from tests.timing import cpu_budget
 
@@ -47,10 +47,19 @@ def test_ordinary_percent_encoded_url_passes():
     assert allowed("hello%20world%2C%20page%3D2&lang=en%2Dus")
 
 
+def test_code_percent_signs_add_no_decoded_view():
+    # printf formats, SQL LIKE (%ab is an invalid UTF-8 byte) and %20 hide no text: reading
+    # them decoded would only double the scan cost of coding contexts.
+    code = 'printf("%d %s %5.2f%%", a);\nq = "x LIKE \'%ab%\'"\nu = "/a%20b"\n'
+    assert _percent_views(code) == []
+    assert _percent_views(code + "v = %5AEBRA\n") == ["v = ZEBRA"]
+
+
 def test_long_percent_text_stays_linear():
     text = ("%41b%2Dc%25 text+" * 12_500)[:200_000]
     args = {"url": "https://example.com/?q=" + text}
-    # ~8s measured (3.5s before the %XX views; the secret scan dominates); 12s x BUDGET_SCALE
-    # is a 3x margin locally, while a quadratic decode would take minutes.
+    # Worst case: every line hides text, so the whole argument is scanned decoded too. ~8s
+    # measured (3.5s before the %XX views; the secret scan dominates); 12s x BUDGET_SCALE is
+    # a 3x margin locally, while a quadratic decode would take minutes.
     with cpu_budget(12, "200k chars of mixed %XX and text"):
         GP.argument_guard.process(argument_text(json.dumps(args), args))

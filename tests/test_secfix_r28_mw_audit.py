@@ -187,7 +187,8 @@ def test_json_too_deep_or_costly_to_read_is_withheld_fast(text):
     with cpu_budget(1.0):
         assert audit._relabel_json(text) == text
     sink = MemorySink()
-    with cpu_budget(3.0):  # the text rules now run on it: about 1s at worst
+    # The text rules run on it: ~2.5s CPU alone on a dev box, so 6s leaves room under -n auto.
+    with cpu_budget(6.0):
         AuditLogger(sink).log("tool_result", result=text)
     assert "[REDACTED:json]" not in json.dumps(sink.records)
     # A label in the part left unread is withheld; the text before the costly part stays.

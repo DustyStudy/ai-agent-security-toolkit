@@ -104,6 +104,14 @@ _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
 # (%20, %2F, %3A do not count), also double-encoded (%2570).
 _PCT_SUSPECT = re.compile(r"%(?:25)?(?:[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff]|3[0-9Dd]|2[BbDdEe])")
 _PCT_REACH = 1024
+# A credential keyword or header name (separators maybe escaped) next to any escape: the
+# ordinary URL encoding of "Authorization: Bearer ..." or {"password": ...} needs the decoded
+# pass too. Only searched within _PCT_NEAR of an escape, so text without one pays nothing.
+_PCT_KEY = re.compile(
+    r"(?i)pass|pwd|secret|token|bearer|authori[sz]ation|BEGIN"
+    r"|(?:api|access)(?:[_-]|%5F|%2D)?key"
+)
+_PCT_NEAR = 64
 _WS = re.compile(r"\s")
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
 
@@ -136,11 +144,21 @@ def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[in
     escapes, each with its characters' starts and ends in the caller's text (``origin`` maps
     ``text`` back to it, as from :func:`_folded`). Empty when there is no suspicious escape, so
     ordinary percent-encoded text costs no second scan."""
+    raw = [(m.start(), m.end()) for m in _PCT_SUSPECT.finditer(text)]
+    near: list[list[int]] = []
+    for m in _PCT.finditer(text):
+        a, b = max(0, m.start() - _PCT_NEAR), m.end() + _PCT_NEAR
+        if near and a <= near[-1][1]:
+            near[-1][1] = b
+        else:
+            near.append([a, b])
+    raw += [k.span() for a, b in near for k in _PCT_KEY.finditer(text, a, b)]
+    raw.sort()
     spans: list[list[int]] = []
-    for m in _PCT_SUSPECT.finditer(text):
-        a, b = max(0, m.start() - _PCT_REACH), m.end() + _PCT_REACH
+    for s, e in raw:
+        a, b = max(0, s - _PCT_REACH), e + _PCT_REACH
         if spans and a <= spans[-1][1]:
-            spans[-1][1] = b
+            spans[-1][1] = max(spans[-1][1], b)
         else:
             spans.append([a, b])
     if spans:
@@ -527,6 +545,8 @@ _CMD_PREFIX = (
 )
 # A path before a command, quoted ("C:\Program Files\...\") or bare (/usr/bin/).
 _CMD_PATH = r"(?:[\"'][^\"'\n]{0,256}[/\\]|[^\s\"'`;&|()$<>]{0,256}[/\\])?"
+# A one-line Python string literal (a call's positional argument).
+_PY_LIT = r"(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}')"
 # What may come between a command's start and mysqladmin password: wrappers, then a path.
 _MYSQLADMIN_CMD = (
     _CMD_PREFIX + r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
@@ -666,10 +686,23 @@ _CLI_FLAG = (
      + r"|(?:\.login|(?<![\w-])auth[ \t]*=[ \t]*"
     r"|(?<![\w-])(?:HTTPBasicAuth|HTTPDigestAuth|HTTPProxyAuth|BasicAuth|DigestAuth))"
     # The user may also be one call or subscript (get_user(), cfg['user']); either side of
-    # the comma may break the line; X may be an r/b/u literal or an f-string not opening with {.
+    # the comma may break the line; X may be an r/b/u literal or an f-string (_fstring_literal).
     r"\(\s{0,64}+(?:\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'"
     r"|[A-Za-z_][\w.]{0,128}+(?:\([^()\n]{0,128}\)|\[[^\[\]\n]{0,128}\])?)\s{0,64}+,\s{0,64}+"
-    r"(?:password[ \t]*=[ \t]*)?(?:(?i:fr|rf|f)(?=[\"'](?!\{)))?(?=(?i:rb|br|[rbu])?[\"'])"
+    r"(?:password[ \t]*=[ \t]*)?(?:(?i:fr|rf|f)(?=[\"']))?(?=(?i:rb|br|[rbu])?[\"'])"
+    # Positional DB passwords, literals only: cx_Oracle/oracledb.connect("u", X, dsn),
+    # connect("u/X@dsn"); pymysql/MySQLdb/mysql.connector.connect(host, "u", X, db), the host
+    # a literal or a variable. Blanks may come before "(".
+    # shortcut: aliased imports (import cx_Oracle as ora) are not followed; needs import tracking.
+    r"|(?<![\w-])(?:(?:cx_Oracle|oracledb)\.connect[ \t]*+\(\s{0,64}+(?:"
+    + _PY_LIT
+    + r"\s{0,64}+,\s{0,64}+"
+    r"(?=(?i:rb|br|[rbu])?[\"'])|[\"'][^\s/@\"']{1,128}+/(?=[^\s/@\"']))"
+    r"|(?:pymysql|MySQLdb|mysql\.connector)\.connect[ \t]*+\(\s{0,64}+(?:"
+    + _PY_LIT
+    + r"|[A-Za-z_][\w.]{0,128}+)\s{0,64}+,\s{0,64}+"
+    + _PY_LIT
+    + r"\s{0,64}+,\s{0,64}+(?=(?i:rb|br|[rbu])?[\"']))"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"
@@ -705,6 +738,23 @@ _CLI_FLAG = (
     r"|shutdown|ping|version|processlist|variables|kill|create|drop|debug|old-password|password"
     r"|(?:start|stop)-(?:slave|replica))(?![^\s\"';|&])))" + r")"
 )
+# A later rman clause (rman target u/X@a auxiliary u/Y): the scan resumes past X, so the rman
+# above is behind it; _rman_context finds it (or a CONNECT) on the line, and u/Y needs no @db.
+_RMAN_CLAUSE = (
+    r"(?<![\w-])(?i:auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)\\{0,7}[\"']?"
+    r"[^\s/@\"']{1,128}+/(?=[^\s/@\"'])"
+)
+_RMAN_LINE = re.compile(r"(?<![\w-])(?i:rman)(?![\w-])|(?<![\w-])(?i:conn(?:ect)?)[ \t]++\Z")
+
+
+def _rman_context(m: re.Match[str]) -> bool:
+    """The clause is RMAN's: its line (backslash or backtick continuations joined, at most
+    512 characters back) names rman or an RMAN> prompt, or CONNECT comes right before it."""
+    floor = max(0, m.start() - 512)
+    head = re.split(r"(?<![\\`^])(?<![\\`^]\r)\n", m.string[floor : m.start()])[-1]
+    return _RMAN_LINE.search(head) is not None
+
+
 # PowerShell's (and Go flag's) single-dash parameters, any case: -Password x, -AccountPassword
 # (...), -NuGetApiKey x, -Token:x; and the plain text ConvertTo-SecureString turns into one.
 _PS_PARAM = (
@@ -712,7 +762,17 @@ _PS_PARAM = (
     + _NEXT_FLAG
     + ")"
 )
-_PS_SECURE = r"(?<![\w-])(?i:ConvertTo-SecureString)[ \t]+(?:-(?i:String)(?::|[ \t]+))?"
+# -AsPlainText, -Force and -String in any order and number (up to 8) before the value, as any
+# unique prefix PowerShell accepts (-AsP, -Fo, -Str), a switch maybe given :$true or :$false,
+# separated by blanks or a backtick line continuation; never a flag as the value.
+_PS_GAP = r"(?:[ \t]*+`\r?\n[ \t]*+|[ \t]++)"
+_PS_SECURE = (
+    r"(?<![\w-])(?i:ConvertTo-SecureString)"
+    + _PS_GAP
+    + r"(?:-(?i:A(?:s(?:P(?:l(?:a(?:i(?:n(?:T(?:e(?:xt?)?)?)?)?)?)?)?)?)?"
+    r"|F(?:o(?:r(?:ce?)?)?)?|St(?:r(?:i(?:ng?)?)?)?)(?![\w-])"
+    r"(?::\$(?i:true|false)(?![\w-])" + _PS_GAP + r"|:|" + _PS_GAP + r")){0,8}+(?!-)"
+)
 
 
 def _ps_literal(m: re.Match[str]) -> bool:
@@ -987,7 +1047,38 @@ def _not_a_closer(m: re.Match[str]) -> bool:
     """A quoted value holds one, unless its "quote" closed the key's string, or it is a
     reference (see _REFERENCE: "$GITHUB_TOKEN", "${var.db_password}")."""
     value = m.group(1)
-    return re.fullmatch(r"[\s)\]};,]*", value) is None and not _REFERENCE.fullmatch(value)
+    return (
+        re.fullmatch(r"[\s)\]};,]*", value) is None
+        and not _REFERENCE.fullmatch(value)
+        and _fstring_literal(m, 1)
+    )
+
+
+# An f prefix right before the opening quote(s), and an f-string's replacement field (one
+# nested level, {x:{w}}; one cut off by the 4096 cap runs to the end) or its {{ and }}.
+_F_PREFIX = re.compile(r"(?<![\w$])(?i:fr|rf|f)(?:\"{1,3}|'{1,3})\Z")
+_F_FIELD = re.compile(r"\{\{|\}\}|\{(?:[^{}]|\{[^{}]*+\})*+\}?")
+
+
+def _fstring_literal(m: re.Match[str], group: int) -> bool:
+    """A non-f literal holds a value, as does an f-string with no replacement field. With
+    fields ({x} is code), its literal text (fields removed, {{ and }} literal) must still hold
+    a secret-looking run of 8 non-blank characters: f"Bearer {tok}" and f'{u}:{pw}' hold none,
+    f'Zq9vTmx4{x}' and f'{""}Zq9vTmx4' do."""
+    start = m.start(group)
+    if not _F_PREFIX.search(m.string, max(start - 5, 0), start):
+        return True
+    fields = False
+
+    def literal(f: re.Match[str]) -> str:
+        nonlocal fields
+        if f.group() in ("{{", "}}"):
+            return f.group()[0]
+        fields = True
+        return ""
+
+    text = _F_FIELD.sub(literal, m.group(group))
+    return not fields or re.search(r"\S{8}", text) is not None
 
 
 # A mysql-family client in command position: a prompt, bracket or quote ($ , [", sh -c "), then
@@ -1013,10 +1104,13 @@ def _not_a_reference(m: re.Match[str]) -> bool:
     return not _REFERENCE.fullmatch(m.group(1))
 
 
-# A literal's prefix before its quote: Python (password=b'x', rb"x"; not f, whose {x} is code),
-# Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim (@"x"), C/C++ (L"x", u8"x")
-# and Swift raw strings (#"x"#).
-_LITERAL_PREFIX = r"(?>(?i:b?r#{1,255}+|rb|br|u8|[rbul@]|#{1,255}+))?"
+# A literal's prefix before its quote: Python (password=b'x', rb"x", f'x', whose {x} code
+# _fstring_literal vets), Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim
+# (@"x"), C/C++ (L"x", u8"x") and Swift raw strings (#"x"#).
+_LITERAL_PREFIX = (
+    r"(?>(?i:fr|rf|f)(?=[\"'])"
+    r"|(?i:b?r#{1,255}+|rb|br|u8|[rbul@]|#{1,255}+))?"
+)
 # An escape in a quoted value; a backslash line continuation keeps the value going.
 _ESCAPE = r"\\(?:\r?\n|.)"
 
@@ -1080,8 +1174,13 @@ def _assignment_rules(
                 kind,
                 "secret",
                 re.compile(
-                    key + "(" + q + r")(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
+                    key
+                    + _LITERAL_PREFIX
+                    + "("
+                    + q
+                    + r")(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
                 ),
+                check=lambda m: _fstring_literal(m, 2),
                 group=2,
                 rest=re.compile("(?:(?!" + q + r")[^\\]|\\[\s\S])*+"),
             )
@@ -1483,6 +1582,16 @@ _RULES: tuple[_Rule, ...] = (
         group=1,
     ),
     *_assignment_rules("cli_credential", _CLI_FLAG, None),
+    # Value read 128 at most before the context check, the rest only once it passes: a long
+    # line of clauses with no rman on it would otherwise read to its end for every clause.
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(_RMAN_CLAUSE + r"(?!\\{0,7}[\"'])" + _REDACTED + r"([^\s\"'&,;]{4,128}+)"),
+        check=_rman_context,
+        group=1,
+        rest=re.compile(r"[^\s\"'&,;]*+"),
+    ),
     # The rules above read a short dash word (-abc, -sBN, -abcdef db) as the next flag. Outside
     # mysql-family clients (whose --password never takes a value after a blank) any one-dash
     # word of 2+ letters is the value: tool --password -sBN. A single letter (-v) stays a flag,

@@ -22,7 +22,9 @@ import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from enum import Enum
 from pathlib import Path
+from types import MemberDescriptorType, ModuleType
 from typing import Any
 
 from agentsec.middleware.audit import (
@@ -355,7 +357,7 @@ class DlpPolicy:
                 ):
                     return self._too_big("tool_args", "", tool, total)
                 matches += self._matches(text, "tool_args", tool, path)
-        except _TooDeep:
+        except Exception:  # _TooDeep, or an argument that raises when read: fail closed
             return self._too_big("tool_args", "", tool, total)
         return DlpResult("", _strictest(matches), *_cap(matches))
 
@@ -367,7 +369,7 @@ class DlpPolicy:
                 self._argv_text(text) if isinstance(text, _Argv) else text
                 for _, text in _strings(value, "", self.detectors)
             ]
-        except _TooDeep:
+        except Exception:  # _TooDeep, or a value that raises when read: fail closed
             return None
         return [t for t in texts if t is not None]
 
@@ -641,16 +643,101 @@ def _plain(value: Any) -> Any:
         return list(value)
     if isinstance(value, Iterator):  # iterator or generator: reading it would use it up
         raise _TooDeep
+    if isinstance(value, Enum):
+        return [str(value), value.value]  # str(E.K) is "E.K": the value is what is sent
     cls = type(value)
+    # Objects reach here only from in-process callers (tool-call JSON cannot make one), so
+    # their attributes are read best effort: a walk that fails or overflows scans the text.
+    try:
+        own = _own_attrs(value)
+        plain = cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__
+        # An object with its own text has its plain data read, not the objects it links to (a
+        # Logger's manager reaches every logger): those are read as their text.
+        attrs = None if own is None else _attr_dict(own, {id(value)}, 0, [_ATTR_NODES], plain)
+    except Exception:  # noqa: BLE001 - best effort: fall back to the text, as before the walk
+        own, attrs = {}, None
     if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__:
         # The default text is "<O object at 0x...>": walk the attributes, or fail closed
-        if hasattr(value, "__dict__"):
-            return dict(vars(value))
-        raise _TooDeep
+        # (its text says nothing, so a walk that overflowed or failed is not scanned at all)
+        if own is None or attrs is None:
+            raise _TooDeep
+        return attrs
     try:
-        return str(value)  # any other object is scanned as its text: unknown types fail closed
+        text = str(value)  # any other object is scanned as its text: unknown types fail closed
     except Exception:  # an object whose __str__/__repr__ raises is not scanned: fail closed
         raise _TooDeep from None
+    # A custom __str__ or repr=False can hide attributes the tool still reads: scan both
+    return [text, attrs] if attrs else text
+
+
+_ATTR_DEPTH = 16  # bounds of the best-effort attribute walk
+_ATTR_NODES = 2000
+
+
+def _own_attrs(value: Any) -> dict[str, Any] | None:
+    """An object's stored attributes: its instance __dict__ and its set __slots__ members (a
+    dataclass's fields are one or the other). Properties and __getattr__ are not called: they
+    run code. None: it stores none (a builtin such as a datetime or a Path)."""
+    if isinstance(value, type | ModuleType):
+        return None  # a class or module namespace is code, not an argument's data
+    found: dict[str, Any] | None = None
+    try:
+        d = object.__getattribute__(value, "__dict__")
+    except AttributeError:
+        d = None
+    if type(d) is dict:
+        found = dict(d)
+    for klass in type(value).__mro__:
+        slots = vars(klass).get("__slots__", ())
+        for name in [slots] if isinstance(slots, str) else slots:
+            if name.startswith("__") and not name.endswith("__"):
+                name = f"_{klass.__name__.lstrip('_')}{name}"  # a private slot's mangled name
+            desc = vars(klass).get(name)
+            if type(desc) is not MemberDescriptorType:
+                continue
+            try:
+                item = desc.__get__(value, klass)  # the slot's raw read: no user code runs
+            except AttributeError:
+                continue  # an unset slot
+            found = {} if found is None else found
+            found.setdefault(name, item)
+    return found
+
+
+def _attr_tree(value: Any, seen: set[int], depth: int, budget: list[int], objects: bool) -> Any:
+    """``value`` as plain data, reading objects' stored attributes. A value already seen (a
+    cycle) is skipped; past the depth or node bounds this raises, and the caller scans text."""
+    budget[0] -= 1
+    if depth > _ATTR_DEPTH or budget[0] < 0:
+        raise _TooDeep
+    if value is None or isinstance(value, str | int | float):
+        return value
+    if isinstance(value, bytes | bytearray | memoryview):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, Iterator) or id(value) in seen:
+        return None  # an iterator is used up if read; a cycle is read already
+    seen.add(id(value))
+    if isinstance(value, dict):
+        return {k: _attr_tree(v, seen, depth + 1, budget, objects) for k, v in value.items()}
+    if isinstance(value, list | tuple | set | frozenset):
+        return [_attr_tree(v, seen, depth + 1, budget, objects) for v in value]
+    if isinstance(value, Enum):
+        return [str(value), _attr_tree(value.value, seen, depth + 1, budget, objects)]
+    own = _own_attrs(value)
+    cls = type(value)
+    text = None if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__ else str(value)
+    if own is None or text is not None or not objects:
+        # A nested object with its own text is read as that text: walking every one (a Logger's
+        # manager, its handlers...) reaches global registries and other code's data.
+        return text
+    return _attr_dict(own, seen, depth, budget, objects)  # one level per object, not two
+
+
+def _attr_dict(
+    own: dict[str, Any], seen: set[int], depth: int, budget: list[int], objects: bool = True
+) -> Any:
+    # ``own`` is a fresh copy, so its id is not added to ``seen`` (a later copy may reuse it)
+    return {k: _attr_tree(v, seen, depth + 1, budget, objects) for k, v in own.items()}
 
 
 def _strings(
@@ -694,6 +781,20 @@ def _strings(
             yield f"{path}.(joined)", _Argv([t for _, t in run])
 
 
+def _all_pairs(pairs: list[tuple[str, Any]]) -> Any:
+    """A JSON object with every pair kept: json.loads keeps only a duplicate key's last value,
+    so {"note": x, "note": "ok"} hid x. Unique keys give the dict; duplicates give that dict
+    then each shadowed pair as its own {key: value}, so every value is read under its key."""
+    last = {k: i for i, (k, _) in enumerate(pairs)}
+    if len(last) == len(pairs):
+        return dict(pairs)
+    return [dict(pairs), *({k: v} for i, (k, v) in enumerate(pairs) if last[k] != i)]
+
+
+def _json_all_pairs(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_all_pairs)
+
+
 _PAGING = frozenset({"next", "page", "pagination", "continuation", "starting"})
 
 
@@ -709,7 +810,7 @@ def _json_strings(
         if isinstance(text, _Argv) or text.lstrip()[:1] not in ("{", "["):
             continue
         try:
-            decoded = json.loads(text)
+            decoded = _json_all_pairs(text)
         except RecursionError:
             raise _TooDeep from None  # valid JSON nested past the parser's limit: fail closed
         except ValueError:
@@ -898,7 +999,7 @@ def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:
         elif isinstance(value, str):
             if value.lstrip()[:1] in ("{", "["):
                 try:
-                    decoded = json.loads(value)
+                    decoded = _json_all_pairs(value)
                 except RecursionError:
                     raise _TooDeep from None  # nested past the parser's limit: fail closed
                 except ValueError:
@@ -940,7 +1041,7 @@ def ssn_late(policy: DlpPolicy, node: Any) -> Iterator[tuple[tuple[Any, ...], Dl
             for m in found:
                 if not any(a <= m.offset and m.offset + m.length <= b for a, b in seen):
                     yield path, m
-    except _TooDeep:
+    except Exception:  # _TooDeep, or a value that raises when read: fail closed
         if policy.strictest("upstream") in _ACTS:
             yield (), DlpMatch("scan_limit", "unscanned", "upstream", 0, 0, "block")
 

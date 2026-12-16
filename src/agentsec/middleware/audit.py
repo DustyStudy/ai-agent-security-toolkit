@@ -584,11 +584,24 @@ class AuditLogger:
                 )
                 for k, v in items
             )
-        mapping = getattr(value, "mapping", None)
-        if isinstance(value, ValuesView) and isinstance(mapping, Mapping):
-            # d.values() is read under its keys, so {"password": x}.values() is still redacted.
-            return list(self._clean(dict(mapping), keep).values())
         if isinstance(value, KeysView | ValuesView | ItemsView):
+            # dict views carry .mapping; collections.abc views (a Mapping subclass, ChainMap)
+            # only the private _mapping.
+            try:
+                mapping = getattr(value, "mapping", None) or getattr(value, "_mapping", None)
+                raw = (
+                    dict(mapping)
+                    if isinstance(value, ValuesView) and isinstance(mapping, Mapping)
+                    else None
+                )
+            except Exception:  # noqa: BLE001 - an odd view: log it as its list
+                raw = None
+            if raw is not None:
+                # d.values() is read under its keys, so {"password": x}.values() is still
+                # redacted; a list stored by index ({0: "mysql", 1: "--password", 2: x}) is argv.
+                if self._redact and all(type(k) is int for k in raw):
+                    raw = dict(zip(raw, self._argv_list(list(raw.values())), strict=True))
+                return list(self._clean(raw, keep).values())
             value = list(value)  # d.items() as its pairs, not the text "dict_items([...])"
         if isinstance(value, tuple) and hasattr(value, "_asdict"):
             # A NamedTuple is logged as its fields, like a dataclass, so DbCreds.password is
@@ -638,13 +651,7 @@ class AuditLogger:
                     *(self._clean(v, keep) for v in value[2:]),
                 ]
         if self._redact and isinstance(value, list | tuple):
-            runs = _argv_runs(value)
-            if runs:
-                value = list(value)
-                for run in runs:
-                    for (i, text), new in zip(run, self._argv([t for _, t in run]), strict=True):
-                        if new != text:
-                            value[i] = new
+            value = self._argv_list(value)
         if isinstance(value, list | tuple | set | frozenset):
             return [self._clean(v, keep) for v in value]
         if isinstance(value, float) and not math.isfinite(value):
@@ -673,6 +680,17 @@ class AuditLogger:
         # repr() writes a newline as the text "\n": the key after it then has no word
         # boundary, so the rules see the repr with its escapes decoded.
         return self._clean_str(_REPR_ESCAPE.sub(_unescape, repr(value)), keep)
+
+    def _argv_list(self, value: Sequence[Any]) -> Sequence[Any]:
+        """``value`` with what each argv run in it shows as a command line redacted."""
+        runs = _argv_runs(value)
+        if runs:
+            value = list(value)
+            for run in runs:
+                for (i, text), new in zip(run, self._argv([t for _, t in run]), strict=True):
+                    if new != text:
+                        value[i] = new
+        return value
 
     def _argv(self, parts: Sequence[str]) -> list[str]:
         """``parts`` with what only their command line shows redacted in the parts it lies in

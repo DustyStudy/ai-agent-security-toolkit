@@ -3168,3 +3168,7 @@ def redact_text(
         cursor = f.end
     out.append(text[cursor:])
     return "".join(out), findings
+
+
+# At import, not inside the first check: that check may have a deadline (the gateway, LiteLLM).
+_builtin_analysis()

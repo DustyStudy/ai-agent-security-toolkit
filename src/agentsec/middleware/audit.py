@@ -45,6 +45,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Protocol, TypeVar
 
+from agentsec.middleware.cancel import CANCEL
 from agentsec.middleware.redact import (
     _EMAIL,
     DEFAULT_MAX_SCAN_CHARS,
@@ -498,6 +499,15 @@ class AuditLogger:
 
     # -- public API --------------------------------------------------------
     def log(self, event: str, **data: Any) -> dict[str, Any]:
+        # A cancelled check still writes its records (its timeout among them): redaction in here
+        # must not stop at the check's checkpoint and lose the record.
+        token = CANCEL.set(None)
+        try:
+            return self._log(event, **data)
+        finally:
+            CANCEL.reset(token)
+
+    def _log(self, event: str, **data: Any) -> dict[str, Any]:
         head = self._head
         with head.lock:
             record: dict[str, Any] = {

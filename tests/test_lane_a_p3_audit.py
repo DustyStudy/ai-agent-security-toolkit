@@ -161,3 +161,21 @@ def test_huge_int_keys_do_not_lose_the_record(make: Any) -> None:
     for redact in (True, False):
         rec = AuditLogger(MemorySink(), redact=redact).log("tool_result", result={key: "a"})
         assert "digits>" in json.dumps(rec)
+
+
+def test_a_cancelled_check_still_writes_its_audit_record() -> None:
+    import threading
+
+    from agentsec.middleware.cancel import CANCEL
+
+    stop = threading.Event()
+    stop.set()
+    token = CANCEL.set(stop)
+    try:
+        rec = AuditLogger(MemorySink()).log(
+            "gateway_check_timeout", stage="outbound", text="x " * 600
+        )
+    finally:
+        CANCEL.reset(token)
+    assert rec["event"] == "gateway_check_timeout"
+    assert CANCEL.get() is None

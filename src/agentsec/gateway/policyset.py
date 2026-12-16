@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
+from agentsec.middleware.dlp import CATEGORY_OF, DEFAULT_DLP, DlpPolicy
 from agentsec.middleware.validators import (
     DlpValidator,
     OutputGuard,
@@ -75,16 +75,33 @@ def group_policy(
     dlp: DlpPolicy = DEFAULT_DLP,
 ) -> GroupPolicy:
     protected = tuple(protected)
+    # An address can be 254 characters, a credential rule reads up to ~470 characters of
+    # context before its value (the window keeps 2 * hold of it), and a custom detector's
+    # longest match is unknown: a shorter window could release a value before it matches.
+    # The other PII kinds fit in the 32-character minimum.
+    long_kinds = (
+        "email",
+        *dlp.custom_categories,
+        *(k for k in CATEGORY_OF if dlp.category(k) != "pii"),
+    )
     if (
         stream_mode == "holdback"
         and holdback_chars < 256
-        and any(dlp.mode(k, "output") != "monitor" for k in ("email", *dlp.custom_categories))
+        and any(dlp.mode(k, "output") != "monitor" for k in long_kinds)
     ):
-        # An address can be 254 characters: a shorter window could release half of one. A
-        # custom detector's longest match is unknown, so it gets the same floor.
         raise ValueError(
-            "holdback_chars must be at least 256 when email or a custom detector is redacted "
-            "or blocked"
+            "holdback_chars must be at least 256 when email, a credentials or nhi kind (redacted "
+            "by default) or a custom detector is redacted or blocked in answers"
+        )
+    # Protected strings are always blocked in answers; a shorter window releases their start.
+    # Sized by the matched (folded, decomposed) form too: "é" can stream as "e" + U+0301.
+    longest = max(
+        (max(len(p), len(ProtectedStringValidator._norm(p)[0])) for p in protected), default=0
+    )
+    if stream_mode == "holdback" and longest and holdback_chars < max(256, longest):
+        raise ValueError(
+            f"holdback_chars must be at least {max(256, longest)} when protected strings are "
+            f"set (at least 256 and the longest protected string, {longest} characters)"
         )
     # Tool arguments: secrets and protected strings only. PII and links are normal in
     # arguments (an email address for send_email); the policy's argument rules cover those.

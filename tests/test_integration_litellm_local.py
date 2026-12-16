@@ -520,7 +520,7 @@ L4_STREAMS = {
     for route in ("qwen-coder", "messages", "responses")
 }
 # The 150k-context timeout (default 10 s budget), kept cheap: half the context, a 0.1 s base
-# budget, which the per-character budget (CHECK_S_PER_CHAR) raises to about 8 s.
+# budget, which the per-character budget (CHECK_S_PER_CHAR) raises to about 15 s.
 L4_TIMEOUT = {"l4_context_75k": _session("qwen-coder", _go("clean"), file=_code(75_000))}
 # L5: vLLM / Ollama sampling and template params coding clients send.
 L5_PARAMS = {

@@ -51,7 +51,7 @@ def test_a_missing_usage_report_is_charged_max_tokens(tmp_path):
 def test_holdback_streams_ask_upstream_for_usage_but_only_show_it_when_asked(tmp_path):
     stream = FakeStream(["hello"], usage={"total_tokens": 7})
     cfg = write_config(
-        tmp_path, budget(10) + "output:\n  stream_mode: holdback\n  holdback_chars: 32\n"
+        tmp_path, budget(10) + "output:\n  stream_mode: holdback\n  holdback_chars: 256\n"
     )
     app = Gateway(cfg, transport=FakeUpstream(), stream_transport=stream, sink=MemorySink())
     status, text = call(app, body=chat(stream=True))

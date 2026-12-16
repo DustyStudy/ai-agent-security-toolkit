@@ -319,12 +319,13 @@ _BASE64 = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
 # reads (past the detectors' scan limit, in overlapping windows) before it refuses it unread.
 FINAL_MAX_CHARS = 8 * 1024 * 1024
 # A check's time limit: agentsec_check_timeout_s plus this per character of the request or
-# answer (about 100 s more per million: real source code scans at up to ~35 us a character on
-# a laptop, about 2.5x that on a shared CI runner), never past MAX_CHECK_S. Raise it when the
+# answer (about 200 s more per million: real source code scans at up to ~45 us a character on
+# a laptop, about 2x that on a shared CI runner), never past MAX_CHECK_S. Raise it when the
 # detectors grow: round 28's 21 credential rules made each scan about 40% slower, round 30's
-# text rules about 20% more.
-CHECK_S_PER_CHAR = 100e-6
-MAX_CHECK_S = 120.0
+# text rules about 20% more, round 36 about 10% more. Lane B (Dec 15) doubled it: a real 75k
+# coding context took 7.64 s of CI thread CPU against 7.6 s; about 6.3 s of 15 s now.
+CHECK_S_PER_CHAR = 200e-6
+MAX_CHECK_S = 240.0
 # Join windows the gateway allows a request (gateway/outbound.py, which caps parts).
 JOIN_SCAN_CHARS = DEFAULT_MAX_SCAN_CHARS
 # Characters the part joins of one request may add to its scans in the LiteLLM hooks (see
@@ -1359,6 +1360,12 @@ def _join_budget(groups: Iterable[tuple[Any, Sequence[str]]]) -> None:
         joins.left = 2 * max(JOIN_RUN_CHARS, JOIN_SCAN_RATIO * size)
 
 
+def _end(m: re.Match[str] | None) -> int:
+    if m is None:  # a pattern with {0,n} always matches
+        raise RuntimeError("reach pattern did not match")
+    return m.end()
+
+
 def _windows(
     parts: Sequence[str],
     reach: int = 1024,
@@ -1374,7 +1381,8 @@ def _windows(
     MAX_EXTRA_PARTS): the joins add at most :data:`JOIN_RUN_CHARS` or :data:`JOIN_SCAN_RATIO`
     times the text, and within the check's shared budget (:data:`_JOINS`), by halving ``reach``
     (whole adjacent parts are always in), else ``_Stop("too_many_parts")``.
-    shortcut: about ``reach`` chars of whole parts each way; raise it for longer split secrets."""
+    shortcut: about ``reach`` non-whitespace chars of whole parts each way (whitespace runs are
+    in whole, charged to the budget); raise it for longer split secrets."""
     shared = _JOINS.get() if budget else None
     if shared is not None and (hit := shared.seen.get(key := tuple(parts))) is not None:
         return hit
@@ -1394,15 +1402,30 @@ def _windows(
     if shared is not None and shared.left is not None:
         # And out of the request's budget: many small runs do not each get JOIN_RUN_CHARS.
         limit = min(limit, shared.left)
+    n = len(joined)
+    rev = joined[::-1] if glued else ""  # once per run: the backward reach matches on it
     while True:
         wins: set[tuple[int, int]] = set()
         left = limit
+        # ``reach`` non-whitespace chars: padding between a key and its value takes no reach.
+        ahead = re.compile(rf"(?:\s*+\S){{0,{reach}}}")
         for k in glued:
             e = starts[k]
             _live()
-            lo = min(starts[bisect.bisect_left(starts, e - reach)], starts[k - 1])
-            hi = max(starts[bisect.bisect_right(starts, e + reach) - 1], starts[k + 1])
+            # At least ``reach`` chars each way: a long value after a short key is scanned with
+            # it. Out to the next whole part when that part is short (the same windows recur
+            # at nearby joins, so many tiny parts cost no more), else cut mid-part.
+            t = n - _end(ahead.match(rev, n - e))
+            j = bisect.bisect_right(starts, t) - 1
+            lo = min(starts[j] if starts[j + 1] - starts[j] <= reach else t, starts[k - 1])
+            t = _end(ahead.match(joined, e))
+            j = bisect.bisect_left(starts, t)
+            hi = max(starts[j] if starts[j] - starts[j - 1] <= reach else t, starts[k + 1])
             for win in ((lo, e), (e, hi)):
+                # One whole part is that part alone, which every caller scans on its own (or
+                # its audit record's redactor does): a 75k-character part is not scanned twice.
+                if win in ((starts[k - 1], e), (e, starts[k + 1])):
+                    continue
                 if win not in out and win not in wins:
                     wins.add(win)
                     left -= win[1] - win[0]

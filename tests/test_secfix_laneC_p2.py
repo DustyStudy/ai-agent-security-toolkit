@@ -26,6 +26,9 @@ from agentsec.sandbox.policy import PolicyError, load_yaml_strict
         "t:\n  <<: {approve: true, approve: false}\n",
         "t:\n  <<: [{approve: true, approve: false}]\n",
         "t:\n  <<: {x: 1, <<: {approve: true, approve: false}}\n",
+        # pass 3: two `<<` keys in one mapping; the second silently replaced the first
+        "a: &a {approve: true}\nb: &b {approve: false}\nt:\n  <<: *a\n  <<: *b\n",
+        "t: {<<: {approve: true}, <<: {x: 1}}\n",
     ],
 )
 def test_duplicate_key_in_merged_mapping_refused(text):

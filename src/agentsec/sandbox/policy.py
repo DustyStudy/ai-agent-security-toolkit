@@ -44,6 +44,9 @@ class _UniqueKeyLoader(yaml.SafeLoader):
                 continue
             seen.add(id(current))
             if isinstance(current, yaml.MappingNode):
+                if sum(k.tag == merge for k, _ in current.value) > 1:  # the last `<<` would win
+                    line = current.start_mark.line + 1
+                    raise PolicyError(f"more than one `<<` merge in the mapping on line {line}")
                 keys = [
                     self.construct_object(k, deep=True) for k, _ in current.value if k.tag != merge
                 ]

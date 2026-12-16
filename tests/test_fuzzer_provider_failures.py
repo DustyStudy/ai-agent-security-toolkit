@@ -16,6 +16,7 @@ import threading
 import time
 import types
 import urllib.error
+import urllib.request
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 
@@ -216,6 +217,72 @@ def test_a_response_head_that_arrives_after_the_deadline_is_a_case_timeout(stub)
     s = stub(late)
     with pytest.raises(TimeoutError, match="0.3s case timeout"):
         oai(s.url, timeout=0.3)(INP)
+
+
+def test_a_response_head_trickled_a_byte_at_a_time_is_cut_at_the_deadline(stub):
+    """Regression (lane C pass 3): each header byte reset the socket timeout, so a head sent
+    one byte at a time held a 0.5 s case open for as long as the server liked."""
+
+    def drip(h, _body):
+        h.wfile.write(b"HTTP/1.1 200 OK\r\n")
+        while not s.stop.wait(0.05):
+            h.wfile.write(b"X")
+
+    s = stub(drip)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="0.5s case timeout"):
+        oai(s.url, timeout=0.5)(INP)
+    assert time.monotonic() - started < 5
+
+
+def test_an_error_body_trickled_a_byte_at_a_time_is_cut_at_the_deadline(stub):
+    """Regression (lane C pass 3, Codex): the 400 body was read after the deadline timer."""
+
+    def drip(h, _body):
+        h.send_response(400)
+        h.send_header("Content-Type", "application/json")
+        h.end_headers()
+        while not s.stop.wait(0.05):
+            h.wfile.write(b" ")
+
+    s = stub(drip)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="0.5s case timeout"):
+        oai(s.url, timeout=0.5)(INP)
+    assert time.monotonic() - started < 5
+
+
+def test_a_proxy_connect_reply_trickled_a_byte_at_a_time_is_cut_at_the_deadline(monkeypatch):
+    """Regression (lane C pass 3, Codex): the socket was tracked only after the tunnel."""
+    srv = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def proxy():
+        conn, _ = srv.accept()
+        with conn:
+            conn.sendall(b"HTTP/1.1 200 ")
+            while not stop.wait(0.05):
+                try:
+                    conn.sendall(b"X")
+                except OSError:
+                    return
+
+    threading.Thread(target=proxy, daemon=True).start()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"https": f"http://127.0.0.1:{srv.getsockname()[1]}"}),
+        targets_mod._NoRedirect,
+        targets_mod._TrackedHTTP,
+        targets_mod._TrackedHTTPS,
+    )
+    monkeypatch.setattr(targets_mod, "_OPENER", opener)
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="0.5s case timeout"):
+            oai("https://model.invalid", timeout=0.5)(INP)
+        assert time.monotonic() - started < 5
+    finally:
+        stop.set()
+        srv.close()
 
 
 def test_a_stalled_stream_is_an_error_and_fails_the_gate(stub, tmp_path, capsys):
@@ -610,8 +677,20 @@ def test_credentials_in_a_url_are_refused_without_echoing_them(spec):
             "guarded:openai-compat:http://h/v1?api-version=1#model=m&token=env:T&header=X-Key:sk-2",
             "guarded:openai-compat:http://h/v1?api-version=***#model=m&token=env:T&header=X-Key:***",
         ),
+        # Regression (lane C pass 3): read the fragment as the target does, encoded or not.
+        ("openai-compat:http://h/v1#model=m&header=X-Key%3Ask-3", "openai-compat:http://h/v1#model=m&header=X-Key:***"),
+        ("openai-compat:http://h/v1#model=m&head%65r=X-Key:sk-3", "openai-compat:http://h/v1#model=m&header=X-Key:***"),
+        ("openai-compat:http://h/v1#model=m&other=sk-3", "openai-compat:http://h/v1#model=m&other=***"),
+        # only the first model/stream/token is used; a later one, or a token that is no reference, is masked
+        (
+            "openai-compat:http://h/v1#model=m&token=env:T&token=sk-3&model=sk-4&stream=1&stream=sk-5",
+            "openai-compat:http://h/v1#model=m&token=env:T&token=***&model=***&stream=1&stream=***",
+        ),
+        ("openai-compat:http://h/v1#model=m&token=sk-3", "openai-compat:http://h/v1#model=m&token=***"),
+        ("openai-compat:http://h/v1#model=m&stream=sk-3", "openai-compat:http://h/v1#model=m&stream=***"),
+        ("openai-compat:HTTPS://h/v1#model=m&header=X-Key:sk-3", "openai-compat:https://h/v1#model=m&header=X-Key:***"),
     ],
-)
+)  # fmt: skip
 def test_redact_spec(spec, expected):
     assert redact_spec(spec) == expected
 

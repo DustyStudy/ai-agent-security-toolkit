@@ -790,6 +790,9 @@ _CLI_FLAG = (
     + _PY_ARG
     + r"\s{0,64}+,\s{0,64}+){2}"
     + _PY_ARG
+    # .NET NetworkCredential(u, X): New-Object, new, or [System.Net.NetworkCredential]::new.
+    + r"|\.?(?i:NetworkCredential)\]?(?:::(?i:new))?[ \t]*+\(\s{0,64}+\$?"
+    + _PY_ARG
     + r")\s{0,64}+,\s{0,64}+(?=(?i:rb|br|[rbu])?[\"']))"
     r")(?!"
     + _FLAG_NOT_VALUE
@@ -855,9 +858,10 @@ _PS_PARAM = (
 # separated by blanks or a backtick line continuation; never a flag as the value.
 _PS_GAP = r"(?:[ \t]*+`\r?\n[ \t]*+|[ \t]++)"
 _PS_SECURE = (
-    r"(?<![\w-])(?i:ConvertTo-SecureString)"
+    r"(?<![\w-])(?i:ConvertTo-SecureString)(?:"
     + _PS_GAP
-    + r"(?:-(?i:A(?:s(?:P(?:l(?:a(?:i(?:n(?:T(?:e(?:xt?)?)?)?)?)?)?)?)?)?"
+    # Called like a method: ConvertTo-SecureString('x') -AsPlainText -Force.
+    + r"|[ \t]*+\([ \t]*+)(?:-(?i:A(?:s(?:P(?:l(?:a(?:i(?:n(?:T(?:e(?:xt?)?)?)?)?)?)?)?)?)?"
     r"|F(?:o(?:r(?:ce?)?)?)?|St(?:r(?:i(?:ng?)?)?)?)(?![\w-])"
     r"(?::\$(?i:true|false)(?![\w-])" + _PS_GAP + r"|:|" + _PS_GAP + r")){0,8}+(?!-)"
 )

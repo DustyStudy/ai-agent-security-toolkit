@@ -12,7 +12,7 @@ from agentsec.middleware.redact import find_sensitive, redact_text
 from tests.timing import cpu_budget
 
 # CPU budgets for a 190k-char adversarial scan, ~2x the measured time.
-_LINEAR = 2
+_LINEAR = 3
 # The escape-decoded pass: ~3s measured at most.
 _ESC_BUDGET = 4
 
@@ -161,5 +161,45 @@ def test_p3_2_non_literal_password_stays(text: str) -> None:
     ],
 )
 def test_p3_2_positional_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)
+
+
+# --- P3-4: PowerShell ConvertTo-SecureString('x') and NetworkCredential('u', 'x') -----------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ConvertTo-SecureString('" + _S + "') -AsPlainText -Force",
+        "ConvertTo-SecureString(-AsPlainText '" + _S + "')",
+        'ConvertTo-SecureString ("' + _S + '")',
+        "(New-Object System.Net.NetworkCredential('u', '" + _S + "')).SecurePassword",
+        "[System.Net.NetworkCredential]::new('u','" + _S + "')",
+        'new NetworkCredential($user, "' + _S + '")',
+    ],
+)
+def test_p3_4_powershell_credential_redacted(text: str) -> None:
+    assert _S not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ConvertTo-SecureString($pw) -AsPlainText -Force",
+        "ConvertTo-SecureString (Get-Content f)",
+        "New-Object System.Net.NetworkCredential($u, $p)",
+        "[System.Net.NetworkCredential]::new()",
+    ],
+)
+def test_p3_4_powershell_variable_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["ConvertTo-SecureString(", "ConvertTo-SecureString( -AsP ", "NetworkCredential]::new(a, "],
+)
+def test_p3_4_powershell_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)

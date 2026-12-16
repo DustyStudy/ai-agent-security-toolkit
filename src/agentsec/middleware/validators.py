@@ -369,15 +369,21 @@ def _unquoted(text: str, views: list[str]) -> str:
 
 _PCT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
 _PCT_KEEP = frozenset("-_.:/=+%&#;")  # decoded, these can build a value, key or entity
+# A space, tab or line break escaped inside a word: checks that ignore whitespace inside a
+# value ("ZEB RA-CANARY") must see "ZEB%20RA-CANARY" decoded too.
+_PCT_SPACE_IN_WORD = re.compile(r"\w(?:%(?:20|09|0[AaDd]))+\w")
 
 
 def _hides_text(line: str) -> bool:
     """Whether ``line``'s %XX runs decode to something a value can be made of (a letter,
-    digit or one of _PCT_KEEP), or it reads "+" as a space beside a %XX run. "%20", "%d" and
-    SQL's "LIKE '%ab%'" (an invalid UTF-8 byte) do not count."""
+    digit or one of _PCT_KEEP), or to whitespace inside a word, or it reads "+" as a space
+    beside a %XX run. "%d", SQL's "LIKE '%ab%'" (an invalid UTF-8 byte) and a "%20" with
+    whitespace beside it ("a %20b") do not count."""
     runs = _PCT_RUN.findall(line)
     return bool(runs) and (
-        "+" in line or any(c.isalnum() or c in _PCT_KEEP for r in runs for c in unquote(r))
+        "+" in line
+        or any(c.isalnum() or c in _PCT_KEEP for r in runs for c in unquote(r))
+        or _PCT_SPACE_IN_WORD.search(line) is not None
     )
 
 

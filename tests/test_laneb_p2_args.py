@@ -48,11 +48,12 @@ def test_ordinary_percent_encoded_url_passes():
 
 
 def test_code_percent_signs_add_no_decoded_view():
-    # printf formats, SQL LIKE (%ab is an invalid UTF-8 byte) and %20 hide no text: reading
-    # them decoded would only double the scan cost of coding contexts.
-    code = 'printf("%d %s %5.2f%%", a);\nq = "x LIKE \'%ab%\'"\nu = "/a%20b"\n'
+    # printf formats, SQL LIKE (%ab is an invalid UTF-8 byte) and a %20 not inside a word
+    # hide no text: reading them decoded would only double the scan cost of coding contexts.
+    code = 'printf("%d %s %5.2f%%", a);\nq = "x LIKE \'%ab%\'"\nu = "/docs/%20/"\n'
     assert _percent_views(code) == []
     assert _percent_views(code + "v = %5AEBRA\n") == ["v = ZEBRA"]
+    assert _percent_views('u = "/a%20b"\n') == ['u = "/a b"\n'.rstrip("\n")]
 
 
 def test_long_percent_text_stays_linear():
@@ -64,3 +65,14 @@ def test_long_percent_text_stays_linear():
     # quadratic decode at 200k would take many minutes.
     with cpu_budget(32, "200k chars of mixed %XX and text"):
         GP.argument_guard.process(argument_text(json.dumps(args), args))
+
+
+@pytest.mark.parametrize("space", ["%20", "%09", "%0A", "%0D%0A", "%20%20"])
+def test_an_escaped_space_inside_a_protected_string_is_blocked(space):
+    # Codex pass-2 review: the check ignores whitespace inside a value, so "ZEB RA-..." is
+    # blocked; "ZEB%20RA-..." must be read decoded too.
+    assert not allowed(CANARY[:3] + space + CANARY[3:])
+
+
+def test_a_space_escape_beside_whitespace_adds_no_view():
+    assert _percent_views("see the docs at https://x.example/a %20 b") == []

@@ -143,3 +143,80 @@ def test_realistic_answer_same_findings_and_fast() -> None:
     assert _key(find_sensitive(text, raw=True)) == _key(_unfiltered(text, raw=True))
     with cpu_budget(0.5, "find_sensitive on 200k realistic markdown"):
         find_sensitive(text, raw=True)
+
+
+# Operator-written patterns whose first group consumes text after a ^ or a one-char lookbehind:
+# the start search once took the group for zero-width and skipped the text it consumes.
+_GROUP_ANCHORED = (
+    (r"(?m)(^\d+)-tok", "123-tok"),
+    (r"(?m)(?:^ +|(?<=x) +)tok=\w+", "x   tok=abcdef"),
+)
+
+
+def _filler(hit: str) -> str:
+    return "filler words, nothing here. " * 80 + "\n" + hit + "\n" + "more filler text. " * 40
+
+
+@pytest.mark.parametrize(("source", "hit"), _GROUP_ANCHORED)
+def test_extra_rules_run_unfiltered(source: str, hit: str) -> None:
+    rule = redact._Rule("probe", "secret", re.compile(source))
+    text = _filler(hit)
+    got = find_sensitive(text, builtin=False, extra=(rule,))
+    assert [hit.endswith(text[f.start : f.end]) for f in got] == [True]
+    assert rule.pattern not in redact._builtin_analysis()
+
+
+@pytest.mark.parametrize(("source", "hit"), _GROUP_ANCHORED)
+def test_group_anchored_pattern_through_the_filter(source: str, hit: str) -> None:
+    pattern = re.compile(source)
+    text = _filler(hit)
+    low = text.translate(redact._LOWER).lower()
+    search = redact._gate(pattern, *redact._analyze(source, pattern.flags), low, {}, {})
+    assert search is not None
+    m = search(text, 0)
+    assert m is not None and hit.endswith(m.group())
+
+
+def _starts_at_token(low: str, i: int, heads: frozenset[str]) -> bool:
+    for h in heads:
+        if h == redact._AT_0 and i == 0:
+            return True
+        if h[0] == redact._AFTER and i > 0 and low[i - 1] == h[1:]:
+            return True
+        if h[0] not in (redact._AFTER, redact._AT_0) and low.startswith(h, i):
+            return True
+    return False
+
+
+_BUILTIN = (*redact._RULES, *redact._RAW_RULES, redact._EMAIL)
+
+
+def test_most_builtin_rules_get_a_literal() -> None:
+    analysed = redact._builtin_analysis()
+    assert set(analysed) == {r.pattern for r in _BUILTIN}
+    assert sum(need is not None for need, _ in analysed.values()) >= len(analysed) // 2
+
+
+@pytest.mark.parametrize("shard", range(8))
+def test_every_builtin_match_holds_a_derived_literal_and_start(shard: int) -> None:
+    # The analysis itself, not only its effect: every match a built-in rule makes on the test
+    # corpus (as given, and folded as the scan folds it) contains one of the rule's required
+    # literals and starts at one of its start tokens.
+    analysed = redact._builtin_analysis()
+    rng = random.Random(shard)
+    for s in _CORPUS[shard::8]:
+        for text in {t for v in (s, *_mutations(s, rng)) for t in (v, redact._folded(v)[0])}:
+            low = text.translate(redact._LOWER).lower()
+            for rule in _BUILTIN:
+                need, heads = analysed[rule.pattern]
+                if need is None and heads is None:
+                    continue
+                pos = 0
+                while (m := rule.pattern.search(text, pos)) is not None:
+                    piece = low[m.start() : m.end()]
+                    assert need is None or any(n in piece for n in need), (rule.kind, text)
+                    assert heads is None or _starts_at_token(low, m.start(), heads), (
+                        rule.kind,
+                        text,
+                    )
+                    pos = m.start() + 1

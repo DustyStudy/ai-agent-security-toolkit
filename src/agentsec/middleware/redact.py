@@ -2753,6 +2753,13 @@ def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
 # tests/test_lane_a_redact_prefilter.py.
 _LOWER = str.maketrans({"K": "k", "İ": "i", "ı": "i", "ſ": "s"})
 _PREFILTER_ON = True  # tests turn it off to compare against the unfiltered scan
+try:  # private modules: a Python without them scans unfiltered
+    from re import _constants as _c
+    from re import _parser
+
+    _REPEATS = (_c.MAX_REPEAT, _c.MIN_REPEAT, _c.POSSESSIVE_REPEAT)
+except Exception:  # pragma: no cover
+    _PREFILTER_ON = False
 _PREFILTER_MIN = 1024  # shorter texts skip it (tests set 0 to check it on short ones)
 _MAX_SET = 64
 _Lits = frozenset[str] | None
@@ -2777,9 +2784,9 @@ _Memo = dict[int, tuple[_Lits, _Lits]]
 
 
 def _elem(op: Any, av: Any, memo: _Memo) -> tuple[_Lits, _Lits]:
-    """(exact, required) for one parsed element; see _lits."""
-    from re import _constants as c
-
+    """(exact, required) for one parsed element; see _lits. An element not named here is
+    unknown: (None, None), so it never adds a literal or extends a start."""
+    c = _c
     if op is c.LITERAL:
         return (frozenset({chr(av).lower()}) if 1 < av < 128 else None), None
     if op is c.IN:
@@ -2788,6 +2795,8 @@ def _elem(op: Any, av: Any, memo: _Memo) -> tuple[_Lits, _Lits]:
         return None, None
     if op in (c.AT, c.ASSERT, c.ASSERT_NOT):  # zero-width
         return frozenset({""}), None
+    if op not in (c.SUBPATTERN, c.ATOMIC_GROUP, c.BRANCH, *_REPEATS):
+        return None, None
     if id(av) in memo:
         return memo[id(av)]
     exact: _Lits = None
@@ -2802,7 +2811,7 @@ def _elem(op: Any, av: Any, memo: _Memo) -> tuple[_Lits, _Lits]:
             exact = frozenset().union(*(e for e, _ in parts if e is not None))
         if all(r is not None for _, r in parts):
             req = frozenset().union(*(r for _, r in parts if r is not None))
-    elif op in (c.MAX_REPEAT, c.MIN_REPEAT, c.POSSESSIVE_REPEAT):
+    else:  # a repeat
         lo, hi, sub = av
         e, r = _lits(sub, memo)
         if lo >= 1:
@@ -2842,8 +2851,7 @@ def _lits(items: Iterable[tuple[Any, Any]], memo: _Memo) -> tuple[_Lits, _Lits]:
 
 def _starts(items: Iterable[tuple[Any, Any]], memo: _Memo) -> _Lits:
     """A set of lowercase strings every match of a parsed sequence starts with (None: none)."""
-    from re import _constants as c
-
+    c = _c
     run: frozenset[str] = frozenset({""})
     items = list(items)
     for at, (op, av) in enumerate(items):
@@ -2859,7 +2867,7 @@ def _starts(items: Iterable[tuple[Any, Any]], memo: _Memo) -> _Lits:
             head = _starts(av[3], memo)
         elif op is c.ATOMIC_GROUP:
             head = _starts(av, memo)
-        elif op in (c.MAX_REPEAT, c.MIN_REPEAT, c.POSSESSIVE_REPEAT) and av[0] >= 1:
+        elif op in _REPEATS and av[0] >= 1:
             head = _starts(av[2], memo)
         elif op is c.BRANCH:
             heads = [_starts(b, memo) for b in av[1]]
@@ -2881,9 +2889,12 @@ _AFTER, _AT_0 = "\x00", "\x01"
 
 def _anchor(op: Any, av: Any) -> _Lits:
     """Start tokens for a zero-width element that pins where a match starts: ^ (with or
-    without re.M), \\A, a one-character lookbehind; None for any other element."""
-    from re import _constants as c
-
+    without re.M), \\A, a one-character lookbehind, or a group or alternation of such that
+    matches only the empty string; None for any other element (a group that goes on to
+    consume text after its anchor starts where _starts reads its body)."""
+    c = _c
+    if op in (c.SUBPATTERN, c.BRANCH) and _lits([(op, av)], {})[0] != {""}:
+        return None
     if op is c.AT and av in (c.AT_BEGINNING, c.AT_BEGINNING_LINE, c.AT_BEGINNING_STRING):
         return frozenset({_AT_0, _AFTER + "\n"})
     if op is c.ASSERT and av[0] == -1 and len(av[1]) == 1:
@@ -2910,23 +2921,56 @@ def _prefixes(lits: frozenset[str]) -> frozenset[str]:
     return frozenset(kept)
 
 
-def _required(pattern: re.Pattern[str]) -> tuple[_Lits, _Lits]:
+@functools.cache
+def _builtin_analysis() -> dict[re.Pattern[str], tuple[_Lits, _Lits]]:
+    """_analyze for every built-in rule, once. Rules passed in ``extra`` (operator-written
+    DLP detectors, PII matchers) are not in it: they always run unfiltered."""
+    rules = (*_RULES, *_RAW_RULES, _EMAIL)
     # re.ASCII changes no literal: _RAW_RULES share _RULES' analysis.
-    return _analyze(pattern.pattern, pattern.flags & ~re.ASCII)
+    return {r.pattern: _analyze(r.pattern.pattern, r.pattern.flags & ~re.ASCII) for r in rules}
 
 
-@functools.lru_cache(maxsize=4096)
 def _analyze(source: str, flags: int) -> tuple[_Lits, _Lits]:
-    """(one of these is in every match, every match starts with one of these); None: unknown."""
-    from re import _parser
-
+    """(one of these is in every match, every match starts with one of these); None: unknown.
+    Any failure (a parser that changed shape, a deep pattern) gives unknown: the rule runs."""
     try:
         data = _parser.parse(source, flags)
         memo: _Memo = {}
         exact, req = _lits(data, memo)
         return _best([s for s in (exact, req) if s is not None]), _starts(data, memo)
-    except (RecursionError, re.error):
+    except Exception:
         return None, None
+
+
+def _gate(
+    pattern: re.Pattern[str],
+    need: _Lits,
+    heads: _Lits,
+    low: str,
+    seen: dict[str, bool],
+    at: dict[str, list[int] | None],
+) -> Callable[[str, int], re.Match[str] | None] | None:
+    """The search to run for a rule on a text lowered to low: None when no match can be there
+    (none of need in low), a search of only the start positions when they are rare."""
+    if need is not None and not any(
+        seen[s] if s in seen else seen.setdefault(s, s in low) for s in need
+    ):
+        return None
+    if heads is not None:
+        # Every match starts at one of these: try only there (match at a start is what search
+        # tries at it; lookbehinds still see the text before it). Worth it only while the
+        # starts are rare: a match call costs a few chars.
+        lists: list[list[int]] = []
+        total = 0
+        for h in heads:
+            got = at[h] if h in at else at.setdefault(h, _starts_at(low, h))
+            if got is None or (total := total + len(got)) > len(low) // _SPOT_RATE:
+                break
+            lists.append(got)
+        else:
+            spots = sorted({i for s in lists for i in s})
+            return functools.partial(_search_at, pattern, spots)
+    return pattern.search
 
 
 def _search_at(
@@ -3032,27 +3076,13 @@ def find_sensitive(
         for rule in rules:
             if rule.category == "pii" and not include_pii:
                 continue
-            search = rule.pattern.search
-            if filtered:
-                need, heads = _required(rule.pattern)
-                if need is not None and not any(
-                    seen[s] if s in seen else seen.setdefault(s, s in low) for s in need
-                ):
+            search: Callable[[str, int], re.Match[str] | None] = rule.pattern.search
+            known = _builtin_analysis().get(rule.pattern) if filtered else None
+            if known is not None:
+                gated = _gate(rule.pattern, *known, low, seen, at)
+                if gated is None:
                     continue
-                if heads is not None:
-                    # Every match starts at one of these: try only there (match at a start
-                    # is what search tries at it; lookbehinds still see the text before it).
-                    # Worth it only while the starts are rare: a match call costs a few chars.
-                    lists: list[list[int]] = []
-                    total = 0
-                    for h in heads:
-                        got = at[h] if h in at else at.setdefault(h, _starts_at(low, h))
-                        if got is None or (total := total + len(got)) > len(low) // _SPOT_RATE:
-                            break
-                        lists.append(got)
-                    else:
-                        spots = sorted({i for s in lists for i in s})
-                        search = functools.partial(_search_at, rule.pattern, spots)
+                search = gated
             pos = 0
             while (m := search(scanned, pos)) is not None:
                 if rule.check and not rule.check(m):

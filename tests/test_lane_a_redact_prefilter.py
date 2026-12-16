@@ -150,6 +150,16 @@ def test_realistic_answer_same_findings_and_fast() -> None:
 _GROUP_ANCHORED = (
     (r"(?m)(^\d+)-tok", "123-tok"),
     (r"(?m)(?:^ +|(?<=x) +)tok=\w+", "x   tok=abcdef"),
+    (r"(?m)((^a)b)c", "abc"),
+    (r"(?m)(?:(?<=x)|^)tok", "xtok"),
+    (r"(?=\d)\d+-tok", "77-tok"),
+    (r"\bkey\d+", "key42"),
+    (r"(?m)$\nzz\d", "zz9"),
+    (r"(?:^)?xq\d", "xq5"),
+    (r"(?m)(?:^|a)tok\d", "tok7"),
+    (r"(?:(?<=x)|a+)tok\d", "aatok3"),
+    (r"(?m)(?>^\d+)-q", "55-q"),
+    (r"(?m)(?:^){1,2}w\d", "w1"),
 )
 
 
@@ -162,7 +172,8 @@ def test_extra_rules_run_unfiltered(source: str, hit: str) -> None:
     rule = redact._Rule("probe", "secret", re.compile(source))
     text = _filler(hit)
     got = find_sensitive(text, builtin=False, extra=(rule,))
-    assert [hit.endswith(text[f.start : f.end]) for f in got] == [True]
+    want = re.compile(source).search(text)
+    assert want is not None and [(f.start, f.end) for f in got][:1] == [want.span()]
     assert rule.pattern not in redact._builtin_analysis()
 
 
@@ -174,7 +185,8 @@ def test_group_anchored_pattern_through_the_filter(source: str, hit: str) -> Non
     search = redact._gate(pattern, *redact._analyze(source, pattern.flags), low, {}, {})
     assert search is not None
     m = search(text, 0)
-    assert m is not None and hit.endswith(m.group())
+    want = pattern.search(text)
+    assert want is not None and m is not None and m.span() == want.span()
 
 
 def _starts_at_token(low: str, i: int, heads: frozenset[str]) -> bool:
@@ -220,3 +232,15 @@ def test_every_builtin_match_holds_a_derived_literal_and_start(shard: int) -> No
                         text,
                     )
                     pos = m.start() + 1
+
+
+def test_a_parser_that_fails_leaves_rules_unfiltered(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*_a: object, **_k: object) -> object:
+        raise AttributeError("parser changed shape")
+
+    monkeypatch.setattr(redact._parser, "parse", broken)
+    for rule in _BUILTIN:
+        assert redact._analyze(rule.pattern.pattern + "(?#fresh)", rule.pattern.flags) == (
+            None,
+            None,
+        )

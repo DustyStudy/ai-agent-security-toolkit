@@ -34,6 +34,8 @@ from agentsec.middleware.validators import (
 
 _INVISIBLE = re.compile("[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
 _TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
+_MARK = "\u2063"
+_MARKS = re.compile(_MARK + "+")
 # Invisible characters outside category Cf: combining grapheme joiner, Hangul fillers, Khmer
 # inherent vowels, variation selectors (Mongolian ones too) and reserved default-ignorables
 # render as nothing but are Mn/Lo/Cn, so a category check alone misses them.
@@ -576,27 +578,37 @@ class InjectionScanner:
 
     @staticmethod
     def normalize(text: str) -> str:
-        return InjectionScanner._normalize(text)[0]
+        return InjectionScanner._normalize(text)[0][0]
 
     @staticmethod
-    def _normalize(text: str, limit: int | None = None) -> tuple[str, bool]:
-        """``normalize``, with NFKC's output cut to ``limit`` characters (and whether it was):
+    def _normalize(text: str, limit: int | None = None) -> tuple[list[str], bool]:
+        """``normalize``'s text, then (if it differs) the same with each run of invisible
+        characters read as one space, and whether either was cut to ``limit`` characters:
         NFKC expands some code points (U+33AF to 6 characters), so a capped input could still
         cost several times its length in every later pass."""
         # Every format (Cf) character is invisible: zero-width, bidi, invisible operators, tags.
         # Stripping only a fixed list let U+2062 or U+180E inside a word hide it from the signals.
-        visible = "".join(
-            ch
+        # U+2063 marks each one (it is Cf itself, so text cannot forge a mark that is not one).
+        marked = "".join(
+            _MARK if unicodedata.category(ch) == "Cf" or _INVISIBLE_NON_CF.match(ch) else ch
             for ch in text
-            if unicodedata.category(ch) != "Cf" and not _INVISIBLE_NON_CF.match(ch)
         )
-        visible = visible.translate(_LONG_FOLDS)
-        compat = unicodedata.normalize("NFKC", visible)
-        cut = limit is not None and len(compat) > limit
-        folded = unicodedata.normalize("NFKD", compat[:limit])
-        # Combining marks go: diacritics ("Ígnóré") and strike-through overlays ("I̷g̷n̷").
-        bare = "".join(ch for ch in folded if not unicodedata.combining(ch))
-        return unicodedata.normalize("NFC", bare).translate(_HOMOGLYPHS), cut
+        # Deleted, they rejoin a split word ("Ig<ZWSP>nore"); as a space, they keep words apart
+        # when one stands in for the space ("ignore<U+2063>all"). So does U+2800, a blank
+        # braille cell that renders as a space but is not whitespace.
+        texts = [marked.replace(_MARK, "")]
+        if _MARK in marked or "\u2800" in marked:
+            texts.append(_MARKS.sub(" ", marked).replace("\u2800", " "))
+        cut = False
+        norms = []
+        for visible in texts:
+            compat = unicodedata.normalize("NFKC", visible.translate(_LONG_FOLDS))
+            cut = cut or (limit is not None and len(compat) > limit)
+            folded = unicodedata.normalize("NFKD", compat[:limit])
+            # Combining marks go: diacritics ("Ígnóré") and strike-through overlays ("I̷g̷n̷").
+            bare = "".join(ch for ch in folded if not unicodedata.combining(ch))
+            norms.append(unicodedata.normalize("NFC", bare).translate(_HOMOGLYPHS))
+        return norms, cut
 
     @staticmethod
     def _folds(base: str) -> list[str]:
@@ -633,26 +645,30 @@ class InjectionScanner:
         decode combined with markup, hyphens or underscores ("I&#103;<i></i>nore") is read."""
         cut = False
 
-        def normalized(t: str) -> str:
+        def pipelines(t: str) -> tuple[str, list[list[str]]]:
+            """The first normalized text of ``t``, and the views of all of them."""
             nonlocal cut
-            n, more = cls._normalize(t, limit)
+            norms, more = cls._normalize(t, limit)
             cut = cut or more
-            return n
+            acc: list[list[str]] = [[], [], []]
+            for n in norms:
+                for a, views in zip(acc, cls._pipeline(n), strict=True):
+                    a += views
+            return norms[0], acc
 
-        norm = normalized(text)
-        plain = [list(v) for v in cls._pipeline(norm)]
+        norm, plain = pipelines(text)
         # Percent- and backslash-escaped text as a model decodes it: "Ignore%20all",
         # "Ignore\\u0020all". One linear pass of each, the raw view kept.
         escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
         if escaped != text:
-            for acc, more in zip(plain, cls._pipeline(normalized(escaped)), strict=True):
+            for acc, more in zip(plain, pipelines(escaped)[1], strict=True):
                 acc += more
         # HTML character references too ("&#105;gnore"). Kept apart: an escaped "&lt;!--"
         # shows as text on the page, so it hides nothing from hidden_html's point of view.
         html = _unescape(text)
         decoded: list[list[str]] = [[], [], []]
         if html != text:
-            decoded = list(cls._pipeline(normalized(unquote(_CODE_ESCAPE.sub(_code_char, html)))))
+            decoded = pipelines(unquote(_CODE_ESCAPE.sub(_code_char, html)))[1]
         dedup = [list(dict.fromkeys(v)) for v in plain]
         return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut
 

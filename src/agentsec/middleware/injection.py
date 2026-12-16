@@ -245,9 +245,9 @@ _ADDRESS = (
 # "bash <(curl ...)", "iex (irm ...)".
 _SHELL = (
     r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*"
-    # "sudo -E bash", "sudo -u root bash", "/bin/bash", "/usr/bin/env -S bash".
-    r"(?:sudo(?:\s+-\S++(?:\s+[^\s|-]\S*+)?){0,8}\s+)?"
-    r"(?:/(?:usr/)?(?:local/)?bin/(?:env(?:\s+-\S++)*+\s+)?)?"
+    # Up to 6 words before the shell in its pipe stage ("sudo -u root env FOO=1 bash",
+    # "timeout 5 bash", "/usr/bin/env -S bash"), and a tee stage first ("tee x | bash").
+    r"(?:tee\b[^\n|]{0,100}+\|\s*)?(?:[^\n|\s]++\s+){0,6}?(?:/[^\n|\s]*/)?"
     r"(?:(?:ba|z|da|k)?sh|python[23]?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b"
     r"|(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|(?:iex|invoke-expression)\s*\(\s*(?:iwr|irm|invoke-)"
 )

@@ -695,14 +695,18 @@ _CLI_FLAG = (
     r"|[A-Za-z_][\w.]{0,128}+(?:\([^()\n]{0,128}\)|\[[^\[\]\n]{0,128}\])?)\s{0,64}+,\s{0,64}+"
     r"(?:password[ \t]*=[ \t]*)?(?:(?i:fr|rf|f)(?=[\"']))?(?=(?i:rb|br|[rbu])?[\"'])"
     # Positional DB passwords, literals only: cx_Oracle/oracledb.connect("u", X, dsn),
-    # connect("u/X@dsn"); pymysql/MySQLdb/mysql.connector.connect("h", "u", X, db).
-    r"|(?<![\w-])(?:(?:cx_Oracle|oracledb)\.connect\(\s{0,64}+(?:"
+    # connect("u/X@dsn"); pymysql/MySQLdb/mysql.connector.connect(host, "u", X, db), the host
+    # a literal or a variable. Blanks may come before "(".
+    # shortcut: aliased imports (import cx_Oracle as ora) are not followed; needs import tracking.
+    r"|(?<![\w-])(?:(?:cx_Oracle|oracledb)\.connect[ \t]*+\(\s{0,64}+(?:"
     + _PY_LIT
     + r"\s{0,64}+,\s{0,64}+"
     r"(?=(?i:rb|br|[rbu])?[\"'])|[\"'][^\s/@\"']{1,128}+/(?=[^\s/@\"']))"
-    r"|(?:pymysql|MySQLdb|mysql\.connector)\.connect\(\s{0,64}+(?:"
+    r"|(?:pymysql|MySQLdb|mysql\.connector)\.connect[ \t]*+\(\s{0,64}+(?:"
     + _PY_LIT
-    + r"\s{0,64}+,\s{0,64}+){2}(?=(?i:rb|br|[rbu])?[\"']))"
+    + r"|[A-Za-z_][\w.]{0,128}+)\s{0,64}+,\s{0,64}+"
+    + _PY_LIT
+    + r"\s{0,64}+,\s{0,64}+(?=(?i:rb|br|[rbu])?[\"']))"
     r")(?!"
     + _FLAG_NOT_VALUE
     + ")"

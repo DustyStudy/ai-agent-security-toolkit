@@ -340,6 +340,34 @@ def test_p2_r4_variables_stay(text: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "cx_Oracle.connect ('scott', '" + _V + "', 'orcl')",
+        "oracledb.connect\t('scott/" + _V + "@orcl')",
+        "pymysql.connect (host, 'root', '" + _V + "', 'db')",
+        "pymysql.connect(host, 'root', '" + _V + "', 'db')",
+        "MySQLdb.connect(cfg.host, 'root', '" + _V + "')",
+        "mysql.connector.connect(\n    HOST,\n    'root',\n    '" + _V + "')",
+    ],
+)
+def test_p2_r4_spaced_call_and_variable_host_redacted(text: str) -> None:
+    assert _V not in _red(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "cx_Oracle.connect ('scott', pw, 'orcl')",
+        "pymysql.connect (host, 'root', pw, 'db')",
+        "pymysql.connect(host, 'root')",
+        "pymysql.connect(get_host(), 'root', pw)",
+    ],
+)
+def test_p2_r4_spaced_call_and_variable_host_variables_stay(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
     "unit",
     [
         "cx_Oracle.connect('a', ",
@@ -347,6 +375,10 @@ def test_p2_r4_variables_stay(text: str) -> None:
         "pymysql.connect('a', 'b', ",
         "pymysql.connect('a', ",
         "oracledb.connect(" + " " * 60,
+        "pymysql.connect" + " " * 40 + "(",
+        "pymysql.connect(a" + "b" * 60 + ", ",
+        "pymysql.connect(h, 'b', ",
+        "cx_Oracle.connect ('a', ",
     ],
 )
 def test_p2_r4_stays_linear(unit: str) -> None:

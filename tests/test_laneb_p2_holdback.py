@@ -172,3 +172,80 @@ def test_markup_heavy_prose_stays_linear():
         with cpu_budget(max(25 * base, 0.5), f"hold {hold} vs buffer mode {base:.3f}s"):
             released = "".join(held.feed(text[i : i + 4]) for i in range(0, len(text), 4))
         assert text.startswith(released)
+
+
+# --------------------- padding a reading drops counts as no context (bypass review, R-2, R-4)
+
+IMAGE = "![{alt}]({dest})"
+
+
+def stream(secret: str, body: str, pre: str = "Here it is: ") -> tuple[str, Holdback, bool]:
+    gp = group_policy("g", Policy(), stream_mode="holdback", holdback_chars=256, protected=[CANARY])
+    held = Holdback(gp.output_guard, gp.holdback_chars)
+    answer = pre + body + "\n\nDone. " + "More prose here. " * 30
+    out = "".join(held.feed(ch) for ch in answer)
+    return out, held, gp.output_guard.process(held.text).allowed
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # R_2.py: the URL reading decodes "%20" to a space the protected match ignores.
+        "%41" + spread(CANARY, "%20" * 50),
+        "%41" + spread(CANARY, "%20" * 300),
+        "%41" + spread(CANARY, "%2520" * 100),  # decoded twice
+        "%41" + spread(CANARY, "%%320" * 100),  # "%" "2" "0" -> "%20" -> " "
+        "%41" + spread(CANARY, "+" * 300),  # the form reading: "+" is a space
+        # R_5.py: a reading drops a loaded image's alt text.
+        spread(CANARY, IMAGE.format(alt="x" * 600, dest="data:,")),
+        spread(CANARY, IMAGE.format(alt="x" * 600, dest="p.png")),
+        spread(CANARY, IMAGE.format(alt="a picture of the logo " * 30, dest="p.png")),
+        # An image whose "!" or brackets come from markup or a decoding.
+        spread(CANARY, "!<!---->" + "[" + "x" * 600 + "](p.png)"),
+        spread(CANARY, "![" + "x" * 300 + "<!--]-->" + "x" * 300 + "](p.png)"),
+        spread(CANARY, "![" + "x" * 600 + "][r]") + "\n\n[r]: p.png",
+    ],
+    ids=[
+        "pct20-x50",
+        "pct20-x300",
+        "pct2520",
+        "pct-pct-320",
+        "plus",
+        "image-data",
+        "image-png",
+        "image-prose-alt",
+        "image-bang-via-comment",
+        "image-bracket-in-comment",
+        "reference-image",
+    ],
+)
+def test_padding_a_reading_drops_is_not_window(body):
+    out, held, allowed = stream(CANARY, body)
+    assert out == "" and held.buffering
+    assert not allowed  # the final check catches it
+
+
+@pytest.mark.parametrize("gap", [50, 300])
+def test_a_token_split_by_percent_padding_is_not_released_past_buffer_mode(gap):
+    # R_2.py's token rows: no check joins a token split by spaces, so the final check passes
+    # it too and buffer mode would send it all. Holdback may release only then.
+    out, _, allowed = stream(GHP, "%41" + spread(GHP, "%20" * gap))
+    assert out == "" or allowed
+
+
+def test_image_and_percent_heavy_prose_stays_linear():
+    # An image every sentence and "%20" between words: each check reads the window's brackets
+    # and %XX runs once, so cost stays a small multiple of one buffer-mode check.
+    words = prose(12_000).split(". ")
+    images = "".join(f"{s}. ![figure {i} of the report](img/{i}.png) " for i, s in enumerate(words))
+    percent = "%41 " + prose(12_000).replace(" ", "%20")
+    guard = OutputGuard.default()
+    for text in (images, percent):
+        start = time.thread_time()
+        guard.process(text)
+        base = time.thread_time() - start
+        for hold in (256, 2048):
+            held = Holdback(guard, hold)
+            with cpu_budget(max(25 * base, 0.5), f"hold {hold} vs buffer mode {base:.3f}s"):
+                released = "".join(held.feed(text[i : i + 4]) for i in range(0, len(text), 4))
+            assert not held.buffering and released and text.startswith(released)

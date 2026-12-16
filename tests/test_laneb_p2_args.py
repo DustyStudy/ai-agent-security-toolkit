@@ -59,7 +59,8 @@ def test_long_percent_text_stays_linear():
     text = ("%41b%2Dc%25 text+" * 12_500)[:200_000]
     args = {"url": "https://example.com/?q=" + text}
     # Worst case: every line hides text, so the whole argument is scanned decoded too. ~8s
-    # measured (3.5s before the %XX views; the secret scan dominates); 12s x BUDGET_SCALE is
-    # a 3x margin locally, while a quadratic decode would take minutes.
-    with cpu_budget(12, "200k chars of mixed %XX and text"):
+    # serial (3.5s before the %XX views; the secret scan dominates), up to 32s wall under
+    # pytest -n auto. 32s x BUDGET_SCALE is 2x that worst case locally (3x on CI), while a
+    # quadratic decode at 200k would take many minutes.
+    with cpu_budget(32, "200k chars of mixed %XX and text"):
         GP.argument_guard.process(argument_text(json.dumps(args), args))

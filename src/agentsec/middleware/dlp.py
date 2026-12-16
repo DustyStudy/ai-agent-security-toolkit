@@ -20,9 +20,11 @@ import re._parser as _sre_parser
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, date, datetime, timedelta
+from enum import Enum
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from agentsec.middleware.audit import (
@@ -641,16 +643,39 @@ def _plain(value: Any) -> Any:
         return list(value)
     if isinstance(value, Iterator):  # iterator or generator: reading it would use it up
         raise _TooDeep
+    if isinstance(value, Enum):
+        return [str(value), value.value]  # str(E.K) is "E.K": the value is what is sent
     cls = type(value)
+    attrs = _attrs(value)
     if cls.__str__ is object.__str__ and cls.__repr__ is object.__repr__:
         # The default text is "<O object at 0x...>": walk the attributes, or fail closed
-        if hasattr(value, "__dict__"):
-            return dict(vars(value))
-        raise _TooDeep
+        if attrs is None:
+            raise _TooDeep
+        return attrs
     try:
-        return str(value)  # any other object is scanned as its text: unknown types fail closed
+        text = str(value)  # any other object is scanned as its text: unknown types fail closed
     except Exception:  # an object whose __str__/__repr__ raises is not scanned: fail closed
         raise _TooDeep from None
+    # A custom __str__ or repr=False can hide attributes the tool still reads: scan both
+    return [text, attrs] if attrs else text
+
+
+def _attrs(value: Any) -> dict[str, Any] | None:
+    """An object's attributes: its __dict__, dataclass fields and properties. None: it has no
+    __dict__ and is not a dataclass (a slotted builtin such as a datetime or a Path)."""
+    if isinstance(value, type | ModuleType):
+        return None  # a class or module namespace is code, not an argument's data
+    has_dict = hasattr(value, "__dict__")
+    if not has_dict and not is_dataclass(value):
+        return None
+    found = dict(vars(value)) if has_dict else {}
+    if is_dataclass(value):
+        found.update((f.name, getattr(value, f.name)) for f in fields(value))
+    for klass in type(value).__mro__[:-1]:  # not object's own
+        for name, attr in vars(klass).items():
+            if isinstance(attr, property) and name not in found:
+                found[name] = getattr(value, name)  # one that raises fails the scan closed
+    return found
 
 
 def _strings(

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import collections.abc as cabc
+import enum
 import json
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 
 import pytest
 
@@ -97,3 +99,44 @@ def test_unreadable_arguments_block_not_raise(args: object) -> None:
     assert r.action == "block"
     assert {m.kind for m in r.matches} == {"scan_limit"}
     assert DlpPolicy().keyed_texts(args) is None
+
+
+@dataclass
+class _Box:
+    user: str
+    val: str = field(repr=False)
+
+
+class _Named:
+    def __init__(self) -> None:
+        self.val = VAL
+
+    def __str__(self) -> str:
+        return "Named()"
+
+
+class _Prop:
+    def __init__(self) -> None:
+        self._t = VAL[::-1]
+
+    @property
+    def val(self) -> str:
+        return self._t[::-1]
+
+
+class _E(enum.Enum):
+    K = VAL
+
+
+@pytest.mark.parametrize("obj", [_Box("bob", VAL), _Named(), _Prop(), _E.K])
+def test_hidden_attributes_scanned(obj: object) -> None:
+    assert _act({"c": obj}) == "block"
+    assert VAL in " ".join(DlpPolicy().keyed_texts({"c": obj}) or [])
+
+
+def test_plain_objects_still_read_as_text() -> None:
+    import datetime
+    import pathlib
+
+    assert _act({"p": pathlib.Path("/tmp/x"), "d": datetime.date(2026, 1, 1), "t": int}) is None
+    assert _act({"c": _Box("bob", "fine")}) is None

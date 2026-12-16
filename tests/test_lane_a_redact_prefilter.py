@@ -244,3 +244,12 @@ def test_a_parser_that_fails_leaves_rules_unfiltered(monkeypatch: pytest.MonkeyP
             None,
             None,
         )
+
+
+def test_streaming_window_checks_stay_cheap() -> None:
+    # Streaming holdback checks ~250 windows of under 1k chars per answer; each once took ~6 ms.
+    window = ("The deploy finished; see the notes in docs/setup.md for details. " * 12)[:768]
+    find_sensitive(window, raw=True)
+    with cpu_budget(0.6, "250 checks of a 768-char window"):
+        for _ in range(250):
+            find_sensitive(window, raw=True)

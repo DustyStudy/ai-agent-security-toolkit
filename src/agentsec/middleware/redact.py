@@ -2760,7 +2760,7 @@ try:  # private modules: a Python without them scans unfiltered
     _REPEATS = (_c.MAX_REPEAT, _c.MIN_REPEAT, _c.POSSESSIVE_REPEAT)
 except Exception:  # pragma: no cover
     _PREFILTER_ON = False
-_PREFILTER_MIN = 1024  # shorter texts skip it (tests set 0 to check it on short ones)
+_PREFILTER_MIN = 96  # below ~90 chars its fixed cost (~0.6 ms) exceeds the scan it saves; tests set 0
 _MAX_SET = 64
 _Lits = frozenset[str] | None
 

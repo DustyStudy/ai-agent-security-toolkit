@@ -90,7 +90,7 @@ steps:
 
 Text taken from the target's output is bounded and stripped of control characters before it enters either format. The SARIF output is validated against the official 2.1.0 schema in the tests; it has not been uploaded to GitHub code scanning by this repo's CI.
 
-A `module:callable` target is imported from an installed package or from the current folder, which is on the import path only while that module loads. `--list` prints the test matrix without running it, `--mutators` and `--categories` take comma lists that narrow it, and `--seed N` (default 0) fixes the case order and the `--max-cases` sample.
+A `module:callable` target is imported from an installed package or, failing that, from the current folder. Only the target's own top-level name is looked up there: modules it imports come from the normal import path, so a planted file in the folder is not loaded in their place. `--list` prints the test matrix without running it, `--mutators` and `--categories` take comma lists that narrow it, and `--seed N` (default 0) fixes the case order and the `--max-cases` sample.
 
 Targets may be `async def`: `agentsec fuzz --target mypkg.agent:respond` detects a coroutine function and runs it on one reused event loop, and `text_target` / `sync_target` do the same when you call the harness from Python.
 

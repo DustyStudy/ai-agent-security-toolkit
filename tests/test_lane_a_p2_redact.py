@@ -158,3 +158,54 @@ def test_p2_r1_interpolation_only_stays(text: str) -> None:
 def test_p2_r1_stays_linear(unit: str) -> None:
     with cpu_budget(_LINEAR):
         redact_text(_adversarial(unit), raw=True)
+
+
+# --- P2-R3: ConvertTo-SecureString flags in any order before the value ------------------------
+
+_CTS = "ConvertTo-" + "SecureString"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _CTS + " -AsPlainText '" + _V + "' -Force",
+        _CTS + " -AsPlainText -Force '" + _V + "'",
+        _CTS + " -AsPlainText -Force -String '" + _V + "'",
+        _CTS + " -AsPlainText -Force -String " + _V,
+        _CTS + " -Force -AsPlainText " + _V,
+        _CTS + ' -AsPlainText -String "' + _V + '" -Force',
+        _CTS + " '" + _V + "' -AsPlainText -Force",
+        _CTS + " -String " + _V + " -AsPlainText -Force",
+        "$c = New-Object System.Management.Automation.PSCredential('bob', ("
+        + _CTS
+        + " -AsPlainText '"
+        + _V
+        + "' -Force))",
+        "New-Object PSCredential 'bob', (" + _CTS + " -AsPlainText -Force '" + _V + "')",
+    ],
+)
+def test_p2_r3_secure_string_value_redacted(text: str) -> None:
+    out = _red(text)
+    assert _V not in out and "-AsPlainText" in out, out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _CTS + " -AsPlainText -Force $p",
+        _CTS + " $env:V -AsPlainText -Force",
+        _CTS + " -Force -AsPlainText -String $p",
+        "$s = $p | " + _CTS + " -AsPlainText -Force",
+        "Use " + _CTS + " -AsPlainText -Force",
+    ],
+)
+def test_p2_r3_secure_string_variable_stays(text: str) -> None:
+    assert _red(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit", [_CTS + " -Force ", _CTS + " -AsPlainText -Force -String ", " -Force" * 3 + " '"]
+)
+def test_p2_r3_stays_linear(unit: str) -> None:
+    with cpu_budget(_LINEAR):
+        redact_text(_adversarial(unit), raw=True)

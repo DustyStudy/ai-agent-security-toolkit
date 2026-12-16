@@ -730,7 +730,11 @@ _PS_PARAM = (
     + _NEXT_FLAG
     + ")"
 )
-_PS_SECURE = r"(?<![\w-])(?i:ConvertTo-SecureString)[ \t]+(?:-(?i:String)(?::|[ \t]+))?"
+# -AsPlainText, -Force and -String in any order before the value; never a flag as the value.
+_PS_SECURE = (
+    r"(?<![\w-])(?i:ConvertTo-SecureString)[ \t]+"
+    r"(?:-(?i:String|AsPlainText|Force)(?::|[ \t]+)){0,3}+(?!-)"
+)
 
 
 def _ps_literal(m: re.Match[str]) -> bool:

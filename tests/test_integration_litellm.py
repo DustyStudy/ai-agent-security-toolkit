@@ -1605,3 +1605,26 @@ def test_tripwire_passes_answers_to_an_exempted_call_type(guard, tmp_path) -> No
         )
         _pre(g, data)
         _http("final_body_unchecked", 500, _post, g, data, _model_response(content="ok"))
+
+
+def test_a_check_cancelled_while_queued_gives_its_slot_back(guard) -> None:
+    # Lane B pass 3 F-1: the slot was released only by the job itself, so a check cancelled
+    # before a pool thread started it leaked its slot for good; then every check: ChecksBusy.
+    g = guard()
+    free = g._slots._value
+    release = threading.Event()
+    blockers = [g._pool.submit(release.wait) for _ in range(g._pool._max_workers)]
+
+    async def queued_then_cancelled() -> None:
+        task = asyncio.ensure_future(g._thread(lambda: None))
+        await asyncio.sleep(0.05)  # submitted, waiting for a thread
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    for _ in range(3):
+        asyncio.run(queued_then_cancelled())
+    release.set()
+    for b in blockers:
+        b.result(timeout=5)
+    assert g._slots._value == free

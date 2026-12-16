@@ -282,29 +282,59 @@ class _Deadline:
             raise TimeoutError
 
 
+# A held-back stream checks each character in several overlapping windows (window / step,
+# ~12x); measured, that is ~150 us of CPU per character, under the 200 us default rate, so the
+# stream's text grows the deadline this much more for headroom on slower machines.
+HOLDBACK_CHECK_FACTOR = 4
+# CPU is the budget; wall time inside checks (waiting for the GIL, a lock, a write) is capped
+# loosely too, so one check cannot keep a worker thread without end under heavy load.
+WALL_FACTOR = 4
+
+
 class _CheckBudget(threading.Event):
-    """A check deadline read by checkpoint() (no timer thread): the time spent inside checks
-    (between resume and pause) against LiteLLM's formula for ``chars``. A stream's checks share
-    one, grown as text arrives, so it never resets and waiting on the upstream does not count."""
+    """A check deadline read by checkpoint() (no timer thread): the CPU time the checking thread
+    spends inside checks (between resume and pause) against LiteLLM's formula for ``chars``.
+    CPU, not wall time: checks are pure Python under the GIL, so other requests checking at the
+    same moment must not use up this one's budget. Wall time inside checks is capped at
+    WALL_FACTOR times that. A stream's checks share one, grown as text arrives, so it never
+    resets and waiting on the upstream does not count."""
 
     def __init__(self, base: float, per_char: float, chars: int = 0) -> None:
         super().__init__()
         self.base, self.per_char, self.chars = base, per_char, chars
-        self.spent = 0.0
+        self.spent = self.waited = 0.0
         self.since: float | None = None
+        self.since_wall = 0.0
+        self.thread = 0
         self.timed_out = False  # its output timeout is audited once
 
     def resume(self) -> None:
-        self.since = time.monotonic()
+        self.since, self.thread = time.thread_time(), threading.get_ident()
+        self.since_wall = time.monotonic()
+
+    def _running(self) -> tuple[float, float]:
+        if self.since is None:
+            return 0.0, 0.0
+        wall = time.monotonic() - self.since_wall
+        # thread_time() is per thread: another thread cannot read the checking thread's clock,
+        # so it counts wall time instead (never less than the CPU used).
+        if threading.get_ident() != self.thread:
+            return wall, wall
+        return max(time.thread_time() - self.since, 0.0), wall
 
     def pause(self) -> None:
         if self.since is not None:
-            self.spent, self.since = self.spent + time.monotonic() - self.since, None
+            cpu, wall = self._running()
+            self.spent, self.waited, self.since = self.spent + cpu, self.waited + wall, None
 
     def is_set(self) -> bool:
         limit = max(self.base, min(self.base + self.chars * self.per_char, MAX_CHECK_S))
-        now = time.monotonic() - self.since if self.since is not None else 0.0
-        return self.spent + now >= limit or super().is_set()
+        cpu, wall = self._running()
+        return (
+            self.spent + cpu >= limit
+            or self.waited + wall >= WALL_FACTOR * limit
+            or super().is_set()
+        )
 
 
 def _watch(sock: socket.socket | None) -> None:
@@ -2249,7 +2279,7 @@ class Gateway:
                 text = delta.get("content")
                 if text is not None and not isinstance(text, str):
                     raise UpstreamError("stream content is not a string")
-                checks.chars += len(text or "")
+                checks.chars += HOLDBACK_CHECK_FACTOR * len(text or "")
                 out = self._output_check(checks, enforce, log, held.feed, text) if text else ""
                 if out is None:  # monitor mode past the deadline: held for the final check
                     held.buffering, out = True, ""

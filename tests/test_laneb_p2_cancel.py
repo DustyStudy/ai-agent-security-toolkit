@@ -135,7 +135,9 @@ def test_gateway_input_screen_checks_the_deadline(tmp_path, monkeypatch):
     real = gateway_app.InjectionScanner.scan
 
     def slow(self, text):
-        time.sleep(0.05)
+        end = time.thread_time() + 0.05  # CPU: the deadline counts the check's own CPU
+        while time.thread_time() < end:
+            pass
         return real(self, text)
 
     monkeypatch.setattr(gateway_app.InjectionScanner, "scan", slow)

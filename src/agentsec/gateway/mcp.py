@@ -354,7 +354,9 @@ class McpGateway:
     def end_sessions(self, user: str) -> int:
         """Refuse every MCP session ``user`` holds from now on. Returns how many."""
         now = self._clock()
-        ended = [sid for sid, (owner, _) in self._owners.items() if owner == user]
+        ended = [
+            sid for sid, (owner, _) in self._owners.items() if owner.casefold() == user.casefold()
+        ]
         for sid in ended:
             self._ended[sid] = now
         return len(ended)

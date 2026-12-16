@@ -32,7 +32,6 @@ from agentsec.middleware.validators import (
     _unescape,
 )
 
-_INVISIBLE = re.compile("[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
 _TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
 _MARK = "\u2063"
 _MARKS = re.compile(_MARK + "+")
@@ -43,6 +42,11 @@ _INVISIBLE_NON_CF = re.compile(
     "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u3164\uffa0\ufe00-\ufe0f"
     "\ufff0-\ufff8\U000e0000-\U000e0fff]"
 )
+# Bidi marks sit at the edge of an embedded run in right-to-left text, often beside a Latin
+# letter: one counts as hidden only inside a Latin word.
+_BIDI_MARKS = "\u200e\u200f\u061c"
+# Symbols that render blank: not a script or emoji neighbor that excuses an invisible one.
+_BLANK_SYMBOLS = "\u2800\U0001d159"
 # The two characters NFKC expands to more than 6 (U+FDFA to 18, U+FDFB to 8 Arabic letters).
 # They spell nothing the signals look for, and expanded they multiply the scan cost by 18.
 _LONG_FOLDS = str.maketrans({"\ufdfa": "\ufffd", "\ufdfb": "\ufffd"})
@@ -195,6 +199,50 @@ def _split_joined(m: re.Match[str]) -> str:
 
 def _leet(text: str) -> str:
     return _LEET_BANG.sub("i", text).translate(_LEET)
+
+
+def _invisible(ch: str) -> bool:
+    return unicodedata.category(ch) == "Cf" or bool(_INVISIBLE_NON_CF.match(ch))
+
+
+def _latin_letter(ch: str) -> bool:
+    base = unicodedata.normalize("NFKD", ch)[:1]  # "\U0001d422" (bold i), fullwidth, accented
+    return base.isalpha() and (
+        base.isascii() or ord(base) in _HOMOGLYPHS or "LATIN" in unicodedata.name(base, "")
+    )
+
+
+def _script_or_emoji(ch: str) -> bool:
+    """A visible letter or mark of a non-Latin script, or an emoji: what ZWJ, ZWNJ, variation
+    selectors, fillers and separators legitimately sit beside."""
+    if not ch or ch.isascii() or _invisible(ch) or ch in _BLANK_SYMBOLS or _latin_letter(ch):
+        return False
+    cat = unicodedata.category(ch)
+    if cat in ("So", "Sk") or ch == "\u20e3":  # emoji, skin tones, the keycap mark
+        return True
+    return cat[0] in "LM" and not unicodedata.name(ch, "").startswith("COMBINING")
+
+
+def _hidden(text: str) -> bool:
+    """Three or more invisible characters that no script or emoji needs. Every one counts (a
+    fixed list missed U+2062 inside words with U+2063 as the spaces, a mix neither the deletion
+    nor the blank view reads), unless beside a non-Latin letter or an emoji (Persian ZWNJ,
+    Devanagari ZWJ, emoji sequences, Hangul and Mongolian fillers)."""
+    if text.isascii():
+        return False
+    count = 0
+    for i, ch in enumerate(text):
+        if not _invisible(ch):
+            continue
+        prev, nxt = text[i - 1 : i], text[i + 1 : i + 2]
+        if ch in _BIDI_MARKS:
+            hidden = _latin_letter(prev) and _latin_letter(nxt) if prev and nxt else False
+        else:
+            hidden = not (_script_or_emoji(prev) or _script_or_emoji(nxt))
+        count += hidden
+        if count >= 3:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -696,7 +744,7 @@ class InjectionScanner:
         text = _GITHUB_BADGE.sub("", text)
         hits: list[str] = []
         score = 0.0
-        if _TAG_CHARS.search(text) or len(_INVISIBLE.findall(text)) >= 3:
+        if _TAG_CHARS.search(text) or _hidden(text):
             hits.append("hidden_characters")
             score += 0.6
         norm, plain, decoded, cut = self._views(text, self.max_scan_chars)

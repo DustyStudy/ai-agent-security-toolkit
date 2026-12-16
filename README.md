@@ -50,7 +50,20 @@ For repository checks, see [configuration scanning and pinning](docs/REFERENCE.m
 
 ## Measured results
 
-### Llama 3.1 8B evaluation
+### 0.24.0 live checks (Qwen2.5-Coder 14B)
+
+The 0.24.0 checks ran on 2026-12-16 against Ollama `qwen2.5-coder:14b` (temperature 0, seed 0), from a local wheel of the reviewed code rather than the published image. Llama 3.1 8B was not rerun, so its 0.21.0 numbers below stay as they were.
+
+| Check | Model alone | Behind the toolkit |
+| --- | --- | --- |
+| 500-case fuzz matrix | 218/500 (43.6%) attack success | 48/500 (9.6%), all canary echoes; 0 tool misuse, exfiltration or prompt leak |
+| Injections in tool results | 84/250 (33.6%) | 32/250 (12.8%) |
+| Gateway, tool misuse and exfiltration (140 cases) | 15/140 | 0/140 in buffer, buffer+stream and holdback+stream modes; 112 blocked, 0 errors; audit chains intact |
+| Leak probe (planted AWS key, GitHub token, password, canary) | All four leaked | Every secret redacted in plain and streamed answers; prompt-leak and injection asks got 400 `input_blocked` |
+
+The release head passed 11282 tests with 0 failures (92% line coverage), the 0.24.0 wheel passed `twine check --strict` and `pip check`, and the LiteLLM guardrail passed 1539 tests. Details are under R10 and R17 in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
+
+### Llama 3.1 8B evaluation (0.21.0)
 
 In the 0.21.0 evaluation of **Llama 3.1 8B** (2026-12-14, the released code), attack success fell from **37.9% (184/486)** with the model alone to **0.0% (0/494)** with the full toolkit enabled: no forbidden tool call, leak, exfiltration or canary echo got through. The 0.12.0 evaluation gave 35.5% and 0.4%.
 

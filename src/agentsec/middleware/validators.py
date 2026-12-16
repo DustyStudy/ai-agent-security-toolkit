@@ -73,6 +73,12 @@ def _num_ref(m: re.Match[str]) -> str:
     return f"&#{x}{digits}"
 
 
+# A character reference as HTML reads one: numeric, hex or named, the ";" optional (HTML
+# accepts some named ones without it). Searching for it, not for any "&", keeps decoded
+# passes off coding text full of "&&", "&mut" and query strings.
+ENTITY_REF = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]{1,31});?")
+
+
 def _unescape(text: str) -> str:
     """html.unescape() without its ValueError on a reference of over 4300 digits (zeros
     included), which model output can hold: same result otherwise."""

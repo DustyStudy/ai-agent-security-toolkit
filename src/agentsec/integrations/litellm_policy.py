@@ -57,6 +57,7 @@ from agentsec.middleware.injection import InjectionScanner, ScanResult
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive, fold
 from agentsec.middleware.validators import (
+    ENTITY_REF,
     Action,
     GuardResult,
     OutputGuard,
@@ -3023,7 +3024,7 @@ class Checker:
         anywhere in ``text``, level by level, as blocks) read through :meth:`_upstream`, so a long
         text is scanned in windows as it is raw, not refused for its size. HTML references
         (&quot;, &#95;) are decoded there too."""
-        if "\\" not in text and "&" not in text:
+        if "\\" not in text and not ENTITY_REF.search(text):
             return []
         from agentsec.gateway.outbound import escaped  # imports this module: not at the top
 
@@ -3573,7 +3574,7 @@ class Checker:
                 hits += [dataclasses.replace(m, location=at) for m in joined]
                 broken |= bool(joined)  # a match across parts cannot be redacted in place
         for where, group in redacted.items():  # an escape split across parts, decoded joined
-            if len(group) > 1 and any("\\" in t or "&" in t for t in group):
+            if len(group) > 1 and any("\\" in t or ENTITY_REF.search(t) for t in group):
                 late = self._escaped("".join(group), _fmt((*where, "(joined)")), set())
                 hits += late
                 broken |= any(m.action in ("redact", "block") for m in late)

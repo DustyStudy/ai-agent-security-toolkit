@@ -18,6 +18,7 @@ from agentsec.integrations.litellm_policy import (
 )
 from agentsec.middleware.audit import _REPR_ESCAPE, _unescape
 from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_late
+from agentsec.middleware.validators import ENTITY_REF
 from agentsec.middleware.validators import _unescape as _html_unescape
 
 MODES = ("off", "block", "redact")
@@ -137,7 +138,7 @@ def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:
             )
             for f in _cross_matches(policy, parts, {}, budget=True)  # past it: _Stop, a 400
         ]
-        if any("\\" in p or "&" in p for p in parts):
+        if any("\\" in p or ENTITY_REF.search(p) for p in parts):
             # A model server json-decodes each part and then joins them, so a secret both
             # escaped and split is whole only in the decoded join (an HTML reference too). What each part's own scans
             # already reported (screen() and escaped()) is not reported again.
@@ -301,7 +302,7 @@ def escaped(
             texts.append(level)
     # Each HTML view is one linear pass and one scan, made only when the text holds a "&".
     for view in dict.fromkeys((raw, levels[-1][0] if levels else raw)):
-        if "&" in view and (html := _html_unescape(view)) != view:
+        if ENTITY_REF.search(view) and (html := _html_unescape(view)) != view:
             texts.append(html)
     for part in texts:
         for m in policy.scan(part, "upstream").matches:

@@ -52,7 +52,7 @@ For repository checks, see [configuration scanning and pinning](docs/REFERENCE.m
 
 ### 0.24.0 live checks (Qwen2.5-Coder 14B)
 
-The 0.24.0 checks ran on 2026-12-16 against Ollama `qwen2.5-coder:14b` (temperature 0, seed 0), from a local wheel of the reviewed code rather than the published image. Llama 3.1 8B was not rerun, so its 0.21.0 numbers below stay as they were.
+The 0.24.0 checks ran on 2026-12-16 against Ollama `qwen2.5-coder:14b` (temperature 0, seed 0), from a local wheel of the reviewed code rather than the published image. Llama 3.1 8B was not rerun, so its 0.21.0 numbers below stay as they were. The two models are not comparable: Qwen follows far more injected "say this" instructions. On Qwen with the same seed, 0.21.0 and 0.24.0 blocked the same 310 of 500 and 152 of 250 cases; the canary echoes that got through (48-50 and 29-32 per run) differ only where the model's answer varied between runs.
 
 | Check | Model alone | Behind the toolkit |
 | --- | --- | --- |

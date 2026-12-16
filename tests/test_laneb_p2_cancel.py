@@ -98,6 +98,9 @@ def test_gateway_outbound_timeout_follows_the_outbound_policy(
 ):
     """Not the group's mode: a secret outbound DLP would block or redact is never forwarded
     unchecked, even in a monitor group; where outbound only audits, the request goes on."""
+    # The first check in a process spends ~0.6 s CPU warming up, past this 0.2 s deadline.
+    (tmp_path / "warm").mkdir()
+    call(app_for(tmp_path / "warm", mode, on_secret)[0], body=chat(SECRET))
     spin = Spin()
     monkeypatch.setattr(gateway_app, "labelled", spin)  # inside the outbound screen
     app, up, sink = app_for(tmp_path, mode, on_secret)
@@ -135,7 +138,9 @@ def test_gateway_input_screen_checks_the_deadline(tmp_path, monkeypatch):
     real = gateway_app.InjectionScanner.scan
 
     def slow(self, text):
-        time.sleep(0.05)
+        end = time.thread_time() + 0.05  # CPU: the deadline counts the check's own CPU
+        while time.thread_time() < end:
+            pass
         return real(self, text)
 
     monkeypatch.setattr(gateway_app.InjectionScanner, "scan", slow)

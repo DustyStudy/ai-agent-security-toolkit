@@ -13,6 +13,7 @@ import html
 import json
 import math
 import re
+import threading
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -517,6 +518,21 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
     Text holding "%" is read URL-decoded too (see _percent_views): a tool's server decodes
     "%5AEBRA" in a query string to "ZEBRA"."""
     found = check(text)
+    for variant in _variants(text):
+        found += [v for v in check(variant) if v not in found]
+    return found
+
+
+# Per OutputGuard.process call and thread: text -> its variants, so the guard's validators
+# decode it once, not once each. Cleared when the call ends: no argument text outlives it.
+_VARIANT_MEMO = threading.local()
+
+
+def _variants(text: str) -> list[str]:
+    """The readings of ``text`` that _also_decoded checks besides ``text`` itself."""
+    memo: dict[str, list[str]] | None = getattr(_VARIANT_MEMO, "memo", None)
+    if memo is not None and (hit := memo.get(text)) is not None:  # keyed on the exact text
+        return hit
     decoded: list[str] = []
     levels = [text, *_string_levels(text)]
     budget = max(_MIDDLE_READ_BUDGET, len(levels[1]) // 2 if len(levels) > 1 else 0)
@@ -529,10 +545,10 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
     # %XX renders no markdown.
     if view := _percent_view(*dict.fromkeys((text, levels[-1]))):
         decoded.append(view)
-    for variant in dict.fromkeys(decoded):
-        if variant != text:
-            found += [v for v in check(variant) if v not in found]
-    return found
+    out = [v for v in dict.fromkeys(decoded) if v != text]
+    if memo is not None:
+        memo[text] = out
+    return out
 
 
 class SecretLeakValidator:
@@ -2013,6 +2029,15 @@ class OutputGuard:
         return cls(validators)
 
     def process(self, text: str) -> GuardResult:
+        if getattr(_VARIANT_MEMO, "memo", None) is not None:  # a guard inside a guard's call
+            return self._process(text)
+        _VARIANT_MEMO.memo = {}
+        try:
+            return self._process(text)
+        finally:
+            _VARIANT_MEMO.memo = None
+
+    def _process(self, text: str) -> GuardResult:
         violations: list[Violation] = []
         current = text
         blocked = False

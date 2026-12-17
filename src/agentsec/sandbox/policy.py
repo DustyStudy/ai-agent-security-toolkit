@@ -262,8 +262,8 @@ class Policy:
 _STATE_CHANGING = re.compile(
     r"(?:^|[_\-.])(?:create|delete|remove|update|set|change|modify|edit|write|send|post|"
     r"forward|reply|publish|upload|transfer|pay|grant|revoke|invite|add|reset|disable|enable|"
-    r"approve|execute|exec|run|deploy|merge|push|submit|purchase|order|refund|share|"
-    r"subscribe|unsubscribe|move|rename|drop|insert|put|patch)(?:$|[_\-.])",
+    r"approve|execute|exec|run|deploy|merge|push|submit|purchase|refund|"
+    r"subscribe|unsubscribe|move|rename|drop|insert)(?:$|[_\-.])",
     re.IGNORECASE,
 )
 

@@ -149,8 +149,9 @@ def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,)) -> str:
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
     with tempfile.TemporaryFile() as out:
         try:
-            done = subprocess.run(
-                ["git", "-C", cwd, *SAFE, *args],
+            # Argument list, no shell; git from PATH, as the agent's own shell finds it.
+            done = subprocess.run(  # noqa: S603
+                ["git", "-C", cwd, *SAFE, *args],  # noqa: S607
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=subprocess.PIPE,
@@ -192,7 +193,8 @@ _COMMIT_VALUED = {"--message", "--file", "--reuse-message", "--reedit-message", 
 
 def _commit_args(args: list[str]) -> tuple[bool, list[str]]:
     """(whether the commit takes tracked changes beyond the index, its -m messages)."""
-    beyond, messages, i = False, [], 0
+    beyond, i = False, 0
+    messages: list[str] = []
     while i < len(args):
         word = args[i]
         if word == "--":
@@ -255,7 +257,9 @@ def commit_secrets(command: str, cwd: str | None) -> list[str]:
         for name, lines in added.items():
             kinds = sorted({kind for kind, _ in live_secrets("\n".join(lines))})
             if kinds:
-                reasons.append(f"git commit would record a credential in {name} ({', '.join(kinds)})")
+                reasons.append(
+                    f"git commit would record a credential in {name} ({', '.join(kinds)})"
+                )
     return reasons
 
 

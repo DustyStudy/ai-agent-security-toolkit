@@ -217,12 +217,13 @@ def handle(
     path = _state_file(state_dir, session_id)
     call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
     resolver = _resolve_urls(policy, name, None)  # replays no answers: any lookup fails
-    cwd = event.get("cwd")
-    command = call.arguments.get("command") if isinstance(call.arguments, dict) else None
-    shell = event_name == "PreToolUse" and name == "Bash" and isinstance(command, str)
+    cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
+    raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
+    shell = event_name == "PreToolUse" and name == "Bash" and isinstance(raw, str)
+    command: str | None = raw if shell else None
     # Git runs outside the lock: it can take seconds, and every other hook would wait.
-    committed = commit_secrets(command, cwd) if shell else []
-    start = git_snapshot(cwd) if own_remote and isinstance(cwd, str) and not path.exists() else None
+    committed = commit_secrets(command, cwd) if command is not None else []
+    start = git_snapshot(cwd) if own_remote and cwd is not None and not path.exists() else None
     if event_name == "PreToolUse":
         # Resolve only a call nothing else blocks or asks about: a lookup of
         # <data>.attacker.example is itself exfiltration, so a call that taint, DLP or a limit
@@ -242,10 +243,10 @@ def handle(
                 decision = Decision(Verdict.DENY, name, tuple(committed))
             if (
                 own_remote
-                and shell
+                and command is not None
                 and decision.verdict == Verdict.APPROVE
                 and all(r.startswith(_TAINT_PREFIX) for r in decision.reasons)
-                and isinstance(cwd, str)
+                and cwd is not None
                 and own_remote_push(command, cwd, _start_git(path))
             ):
                 # Taint is the only reason to ask, and the push goes to a remote the session

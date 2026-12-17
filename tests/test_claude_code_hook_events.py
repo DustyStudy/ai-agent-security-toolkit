@@ -244,7 +244,9 @@ def tainted(clone: Path, state: Path, *, own_remote: bool = True) -> None:
     assert asks(run(bash("ls", clone), state, own_remote=own_remote))
 
 
-@pytest.mark.parametrize("command", ["git push", "git push origin feature", "git push -u origin HEAD"])
+@pytest.mark.parametrize(
+    "command", ["git push", "git push origin feature", "git push -u origin HEAD"]
+)
 def test_tainted_push_to_own_remote_is_let_through(clone, tmp_path, command):
     state = tmp_path / "state"
     tainted(clone, state)

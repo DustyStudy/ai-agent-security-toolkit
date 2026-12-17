@@ -1849,10 +1849,10 @@ _DANGEROUS = (
     ),
     # A form posts with the reader's cookies to the page's own origin (CSRF): one click on a
     # rendered "Confirm" button, or formaction on a button that joins a form already on the page.
-    (re.compile(r"<\s*form\b|\bformaction\s*=", re.IGNORECASE), "form (CSRF)", True),
+    (re.compile(r"<form\b|\bformaction\s*=", re.IGNORECASE), "form (CSRF)", False),
     # <meta http-equiv=refresh> navigates with no click; <base href> re-points every relative
     # link and script the page loads after the answer.
-    (re.compile(r"<\s*(?:meta|base)\b", re.IGNORECASE), "meta/base tag", False),
+    (re.compile(r"<(?:meta|base)\b", re.IGNORECASE), "meta/base tag", False),
 )
 
 # Policy names for DangerousContentValidator's action (gateway output.active_content, LiteLLM

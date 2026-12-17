@@ -45,6 +45,8 @@ BENIGN = [
     "```jsx\nreturn <form onSubmit={h}><button formAction={x}/></form>\n```",
     "data:application/json;base64,e30=",
     "<metadata> and <base64> are not tags a browser acts on; <framework> neither.",
+    "Escaped markup is shown as text: &lt;form action=/x&gt; and &lt;meta http-equiv=refresh&gt;.",
+    "Loop while n < base or i < meta_count; a <\nform is no tag either.",
 ]
 
 

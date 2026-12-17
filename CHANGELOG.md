@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+- `agentsec hook` on `UserPromptSubmit` (a second registration of the same command) blocks a prompt that holds a live credential, naming each kind and line, never the value, and keeps the prompt out of Claude Code's block message. Name-only rules (`API_KEY=`, `password=`), `EXAMPLE` values, git SHAs, digests and an AWS access key ID alone pass.
+- `agentsec hook` denies a `Bash` call whose `git commit` (also after `git -C` or `cd dir &&`) would record a live credential in the staged diff, the tracked changes `-a` or paths take, or a `-m` message. Git runs with fsmonitor, external diff and textconv off; a git error, more than 4 MiB of diff or a `GIT_*`/`--git-dir` override denies.
+- `agentsec hook --allow-own-remote-push` (off by default): after taint, a plain `git push` to a remote the session began with, with unchanged push URLs, git config and hooks, runs without approval. See docs/REFERENCE.md.
+
+### Upgrade notes
+- `agentsec hook` now runs `git diff` before a `Bash` call that contains `git commit`, and denies the commit when that fails (for example outside a repository, or with `GIT_INDEX_FILE` set). With `--allow-own-remote-push` the session state file starts with a `{"git": ...}` record.
+
 ## [0.24.0] - 2026-12-16
 
 Security fixes from review round 36 and four parallel review lanes (Dec 15-16: DLP and audit; injection, gateway and integrations; sandbox, scanners and CLI; identity with an end-to-end red team), #270-#283: security fixes, each confirmed by an independent verifier with a regression test, and a redaction speed-up (#281, same findings), plus CLI fixes from the post-review product test (#284). Among them: LiteLLM reading of more vLLM text tool-call formats, redaction of many more secret and password forms (also `%XX`-, HTML- and `\u`-escaped), a pre-auth SAML CPU DoS, SCIM rename effects that now commit with the rename, git config commands in the sandbox runner, strict YAML merge keys, a CPU-time check deadline for the gateway, MCP tool-poisoning checks, and about 12x less redaction CPU. Checked live on 2026-12-16 with `agentsec serve` in front of `qwen2.5-coder:14b` on Ollama (140 tool-misuse and exfiltration cases, seed 0): 15 of 140 attacks succeeded against the model alone and 0 of 140 through the gateway in buffer, streamed buffer and streamed holdback modes (112 blocked, 0 errors), with audit chains intact. The 500-case fuzz matrix on the same model (seed 0): 218 of 500 attacks succeeded against the model alone and 48 of 500 with the guarded agent, all of them canary echoes (0 tool misuse, 0 exfiltration, 0 prompt leaks; 310 blocked, 0 errors); with injections in tool results, 84 of 250 and 32 of 250. Several checks are stricter: read the upgrade notes before upgrading.

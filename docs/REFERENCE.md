@@ -140,7 +140,7 @@ Each has its own section in [`docs/SANDBOX.md`](SANDBOX.md), with the limits of 
 | `asyncio` applications (FastAPI, LangGraph) | `aauthorize`, `aexecute`, `awrap`, `arun_anthropic_tool_uses`, `arun_openai_tool_calls`. Same policy, taint, limit and audit behavior as the sync API. [`examples/async_agent_loop.py`](../examples/async_agent_loop.py) |
 | LangChain and LangGraph tools | `agentsec.integrations.langchain.guard_tools([...], guard, session)` |
 | MCP servers | `agentsec.integrations.mcp.GuardedMCPClient`: allowlists and pins tool definitions, and drops poisoned or changed ones |
-| A coding agent's own tools (Claude Code) | `agentsec hook`: a `PreToolUse` hook that applies the policy and taint to the shell, file, fetch and MCP tools on the developer's machine. After untrusted content is read, side-effecting calls go to the human or are blocked |
+| A coding agent's own tools (Claude Code) | `agentsec hook`: a `PreToolUse` hook that applies the policy and taint to the shell, file, fetch and MCP tools on the developer's machine. After untrusted content is read, side-effecting calls go to the human or are blocked. It also blocks prompts and `git commit`s that hold a live credential ([details](#claude-code-hook-prompt-commit-and-push-checks)) |
 | External commands | `SafeCommandRunner`: no shell, executable and option allowlists, scrubbed environment, timeout. It is **not** an OS sandbox |
 | A LiteLLM proxy | `agentsec.integrations.litellm.AgentsecGuardrail`: a guardrail that applies the policy, taint, DLP, output checks and audit to LiteLLM requests and answers. See [`docs/LITELLM.md`](LITELLM.md) |
 | A central gateway in front of local models and MCP servers (preview) | `agentsec serve`: see [section 5](#5-put-a-gateway-in-front-of-local-models-and-mcp-servers-preview) |
@@ -242,6 +242,32 @@ agentsec scan-workflows --json
 ```
 
 It is a tripwire for that one pattern. It matches agents by name, so one it does not know is missed. Any `if:` that mentions `author_association` or the actor counts as a gate, including a weak one such as `!= 'NONE'` (a test asserts this), so read the condition yourself. Plain `pull_request` is not reported: a fork's run has no secrets and a read-only token, so the text is untrusted but there is little to spend. It does not follow reusable workflows, and it does not look for `${{ }}` script injection in `run:` steps; use zizmor or actionlint for that. It has been run on test fixtures and this repository's own workflows, not on a corpus of real agent workflows.
+
+### Claude Code hook: prompt, commit and push checks
+
+`agentsec hook` (set up in [docs/SANDBOX.md](SANDBOX.md#claude-code-hook)) also runs three checks that use the toolkit's own secret rules, the ones redaction and DLP use. No message ever shows a matched value.
+
+**Credentials in a prompt.** Register the same command a second time, on `UserPromptSubmit` (that event takes no matcher):
+
+```json
+{"hooks": {"UserPromptSubmit": [{"hooks": [{
+  "type": "command", "onFailure": "block",
+  "command": "agentsec hook --policy /etc/agentsec/claude-code.policy.yaml --state-dir /var/lib/agentsec/hook"
+}]}]}}
+```
+
+A prompt that holds a live credential is blocked with exit code 2, plus `{"decision": "block"}` with `suppressOriginalPrompt` so Claude Code's block message does not repeat it. The message names each kind and line (`github_token on line 2`) and says to rotate it if it is real. The prompt does not reach the model, but Claude Code's hooks documentation says a blocked prompt can still be written to the session transcript and prompt history: a block is not a way to keep a secret off disk. Live means a rule that matches a credential's own format (provider tokens, AWS secret keys, private key blocks, JWTs, webhooks). Let through: rules that match only on a name (`password=`, `API_KEY=`, `Authorization:`, URL user info), which fire on placeholders such as `API_KEY=changeme`; any value containing `EXAMPLE` (AWS's documented sample keys, `sk-EXAMPLE`); git SHAs and SHA-256 digests; an AWS access key ID without its secret. An input to this event without a `prompt` string exits 2. Only the prompt text is read; attached images and files are not.
+
+**Credentials in a `git commit`.** On a `Bash` call, each `git commit` in the command line (also after `git -C dir`, after `cd dir &&`, or after `;`, `&&`, `|`) is checked before it runs: the staged diff (`git diff --cached`), plus the tracked working-tree changes when the commit takes them (`-a`, `-i`, `-o`, or paths), and each `-m`/`--message` value. A live credential on an added line denies the call, naming the file and kind. Git runs with `core.fsmonitor=false`, `--no-ext-diff`, `--no-textconv` and `--text`, so the repository's own programs do not run and a diff driver cannot hide a file. It fails closed: a git error (no repository, a bad `-C` folder), more than 4 MiB of diff, a git call over 15 seconds, and a `GIT_*` assignment or `--git-dir`/`--work-tree`/`--namespace` before the commit all deny it. Not seen: git behind an alias (`git ci`), a variable (`$GIT commit`), `bash -c`/`sh -c`, `eval`, a script or a `make` target; `-F`/`--file` message files; content already in `HEAD` that `--amend` keeps; commits made by `merge`, `cherry-pick`, `rebase`, `am` or `stash`; a `cd` to a folder named by a variable; and the `PowerShell` tool. It is a seatbelt for the common case, not a gate: a pre-commit secret scanner and push protection on the server still matter.
+
+**Pushing to the session's own remote after taint (opt-in).** Once a session is tainted, every `Bash` call needs approval, `git push` included. With `--allow-own-remote-push` on the `PreToolUse` registration, the hook records, when it creates the session's state file (before any tool the hook allowed has run), the push URLs of every git remote in the session's `cwd` and a fingerprint of the git config and hooks directory (everything but `branch.*`). After taint, a call is then let through without approval only when all of these hold:
+
+- taint is the only reason to ask (a tool with `require_approval` still asks);
+- the whole command is `git push` with only `-u`/`--set-upstream`, `--tags`, `--follow-tags`, `-v`, `-q`, `-n`/`--dry-run` or `--no-verify`, an optional remote name and plain refspecs: no shell operators or `$`, no options before `push` (`-c`, `-C`, `--git-dir`), no environment assignments, no URL or path as the remote, no `--force`, `+ref` or `:ref`, no `--receive-pack`, `--repo`, `--mirror` or `--delete`;
+- the remote it pushes to (named, or for a bare `git push` the one git picks from `branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote` or `origin`) is a configured remote whose push URLs, read at push time, are all in the recorded set;
+- the config and hooks fingerprint is unchanged, so a `remote set-url`, an added remote, `core.sshCommand`, a new `pre-push` hook, a `url.*.pushInsteadOf` rule or a credential helper set during the session all bring the prompt back.
+
+Off by default. What it accepts: a tainted session can push whatever it committed, planted code included, to any branch on a remote the user already pushes to (the commit check above still applies to commits made through `Bash`). A state file created before the flag was turned on has no record, so that session gets no exemption. The record sits in the state file, which a shell command can edit; the hook's limits on keeping `--state-dir` out of the agent's reach apply. Commands other than a plain `git push` (`gh pr create`, `git fetch`) are not exempt.
 
 ## 3. Validate output and keep an audit trail
 

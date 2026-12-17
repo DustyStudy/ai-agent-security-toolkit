@@ -39,9 +39,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agentsec.integrations.claude_code_git import (
+    commit_secrets,
+    git_snapshot,
+    own_remote_push,
+    prompt_secrets,
+)
 from agentsec.middleware.audit import AuditLogger, FileSink
 from agentsec.sandbox import Policy, Session, ToolGuard
-from agentsec.sandbox.guard import Decision, Verdict
+from agentsec.sandbox.guard import _TAINT_PREFIX, Decision, Verdict
 from agentsec.sandbox.policy import dns_check_enabled
 from agentsec.sandbox.validators import Resolver, _default_resolver, check_arg
 from agentsec.types import ToolCall
@@ -50,6 +56,7 @@ BLOCK = 2  # the only exit code Claude Code treats as "do not run the tool"
 # Events that name a tool but have nothing left to gate: the tool has already run.
 NOT_GATED = frozenset({"PostToolUse", "PostToolUseFailure"})
 DNS_TIMEOUT = 5.0  # seconds per host
+SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
 
 
 @dataclass(frozen=True)
@@ -91,8 +98,10 @@ def load_session(path: Path, session_id: str) -> Session:
     session = Session(id=session_id)
     if not path.exists():
         return session
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for i, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
         record = json.loads(line)
+        if i == 0 and isinstance(record, dict) and set(record) == {"git"}:
+            continue  # the session's starting git state (see _start_git)
         name = record["call"]
         if not isinstance(name, str):
             raise ValueError("session state: 'call' must be a string")
@@ -105,6 +114,16 @@ def load_session(path: Path, session_id: str) -> Session:
         if untrusted:
             session.mark_untrusted(name)
     return session
+
+
+def _start_git(path: Path) -> dict[str, Any] | None:
+    """The git state recorded when the session's state file was created, if any."""
+    try:
+        with path.open(encoding="utf-8") as fh:
+            record = json.loads(fh.readline() or "null")
+    except FileNotFoundError:
+        return None
+    return record.get("git") if isinstance(record, dict) and set(record) == {"git"} else None
 
 
 def _resolve(host: str) -> list[str]:
@@ -161,6 +180,7 @@ def handle(
     *,
     audit: str | Path | None = None,
     block_approvals: bool = False,
+    own_remote: bool = False,
 ) -> HookResult:
     """Decide one hook event. Raises on malformed input; the caller must turn that into BLOCK.
 
@@ -169,6 +189,24 @@ def handle(
     record.
     """
     event_name = event.get("hook_event_name")
+    if event_name == "UserPromptSubmit" and "tool_name" not in event:
+        prompt = event.get("prompt")
+        if not isinstance(prompt, str):
+            raise ValueError("UserPromptSubmit input lacks prompt")
+        reason = prompt_secrets(prompt)
+        if reason is None:
+            return HookResult()
+        # Exit code 2 blocks on every version; the JSON keeps the prompt out of the message
+        # Claude Code shows. Neither keeps it out of the transcript file.
+        output = {
+            "decision": "block",
+            "reason": reason,
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "suppressOriginalPrompt": True,
+            },
+        }
+        return HookResult(BLOCK, stdout=json.dumps(output), stderr=reason)
     # Fail closed: an input that names a tool is a call to gate unless its event is known not
     # to be one. A missing or misspelt event name must not wave a tool call through unaudited.
     if event_name != "PreToolUse" and (event_name in NOT_GATED or "tool_name" not in event):
@@ -180,6 +218,13 @@ def handle(
     path = _state_file(state_dir, session_id)
     call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
     resolver = _resolve_urls(policy, name, None)  # replays no answers: any lookup fails
+    cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
+    raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
+    shell = event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str)
+    command: str | None = raw if shell else None
+    # Git runs outside the lock: it can take seconds, and every other hook would wait.
+    committed = commit_secrets(command, cwd) if command is not None else []
+    start = git_snapshot(cwd) if own_remote and cwd is not None and not path.exists() else None
     if event_name == "PreToolUse":
         # Resolve only a call nothing else blocks or asks about: a lookup of
         # <data>.attacker.example is itself exfiltration, so a call that taint, DLP or a limit
@@ -195,6 +240,20 @@ def handle(
         if event_name == "PreToolUse":
             # As ToolGuard does: audit the request, evaluate, and record each DLP finding.
             decision = guard._first_check(call, session, None)
+            if committed and decision.verdict != Verdict.DENY:
+                decision = Decision(Verdict.DENY, name, tuple(committed))
+            if (
+                own_remote
+                and name == "Bash"  # the push parser reads POSIX shell only
+                and command is not None
+                and decision.verdict == Verdict.APPROVE
+                and all(r.startswith(_TAINT_PREFIX) for r in decision.reasons)
+                and cwd is not None
+                and own_remote_push(command, cwd, _start_git(path))
+            ):
+                # Taint is the only reason to ask, and the push goes to a remote the session
+                # began with: the person already trusts that repository with its content.
+                decision = Decision(Verdict.ALLOW, name, ("git push to the session's own remote",))
             if decision.verdict == Verdict.ALLOW:
                 decision = guard._dns_checked(call, decision)  # replays the answers above
         else:
@@ -217,6 +276,9 @@ def handle(
         # Counted and tainted now, before the human answers a prompt and before the tool runs.
         untrusted = guard.policy.tools[name].returns_untrusted
         with path.open("a", encoding="utf-8") as fh:
+            if own_remote and fh.tell() == 0:
+                # Taken before this file existed, so before any tool the hook let through ran.
+                fh.write(json.dumps({"git": start}) + "\n")
             fh.write(json.dumps({"call": name, "untrusted": untrusted}) + "\n")
     if decision.verdict == Verdict.APPROVE:
         reason = f"agentsec policy: {decision.message()}"

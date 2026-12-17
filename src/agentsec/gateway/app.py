@@ -2621,6 +2621,7 @@ class Gateway:
         flagged: list[dict[str, Any]] = []
         records: dict[str, list[str]] = {_ev.PROMPT: [], _ev.UNTRUSTED_INPUT: []}
         runs: list[tuple[str, list[str]]] = []
+        own: list[str] = []
 
         def check(where: str, text: str) -> bool:
             checkpoint()  # the check deadline (see _complete)
@@ -2658,6 +2659,8 @@ class Gateway:
             ):
                 check(f"{where}.fields", text)
             texts = _texts(m.get("content"))
+            if not untrusted:
+                own += texts  # what the caller wrote: composition templates read these
             if _turn(m["role"]) != role:
                 runs.append((where, []))
                 role = _turn(m["role"])
@@ -2691,6 +2694,8 @@ class Gateway:
                 )
                 if mw.block_on_injection:
                     reasons.append(f"{at}: injection signals: {', '.join(joined_scan.signals)}")
+        if self._risk is not None and mw.audit is not None:
+            self._risk.observe_texts(mw.audit, own)
         for event, texts in records.items():
             if texts and mw.audit is not None:
                 mw.audit.log(event, source="request", strings=len(texts), text="\n".join(texts))

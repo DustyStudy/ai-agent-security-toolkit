@@ -17,10 +17,12 @@ or worker counts on its own.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
+import unicodedata
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from agentsec.middleware.audit import AuditLogger
@@ -103,6 +105,8 @@ class RiskWindow:
         self._max_actors, self._clock = max_actors, clock
         # actor -> [deque of (time, request id), alerted in this run]
         self._actors: OrderedDict[str, list[Any]] = OrderedDict()
+        # actor -> template -> [{group: last named}, alerted in this run]
+        self._seen: OrderedDict[str, dict[str, list[Any]]] = OrderedDict()
         self._lock = threading.Lock()
 
     def _expire(self, state: list[Any], now: float) -> None:
@@ -151,3 +155,108 @@ class RiskWindow:
                 return False
             self._expire(state, self._clock())
             return len(state[0]) >= self.threshold
+
+    def observe_texts(self, log: AuditLogger, texts: Iterable[str]) -> None:
+        """Record which groups of each composition template the request's own text (not tool
+        results) names, and write one ``risk_composition`` record per template when
+        :data:`COMPOSITION_MIN` of its groups were named within ``window_s``, by any number of
+        requests that each name fewer."""
+        found = composition_hits(texts)
+        if not found:
+            return
+        actor, alerts = log.actor, []
+        with self._lock:
+            now = self._clock()
+            seen = self._seen.pop(actor, None) or {}
+            self._seen[actor] = seen
+            while len(self._seen) > self._max_actors:
+                self._seen.popitem(last=False)
+            for name, groups in found.items():
+                state = seen.setdefault(name, [{}, False])
+                last: dict[str, float] = state[0]
+                for g in [g for g, t in last.items() if now - t >= self.window_s]:
+                    del last[g]
+                last.update(dict.fromkeys(groups, now))
+                if len(last) < COMPOSITION_MIN:
+                    state[1] = False
+                elif not state[1]:
+                    state[1] = True
+                    alerts.append((name, sorted(last)))
+        for name, groups in alerts:
+            log.log(COMPOSITION, template=name, groups=groups, window_s=self.window_s)
+
+
+COMPOSITION = "risk_composition"
+COMPOSITION_MIN = 3  # groups of one template; ordinary single-topic work names one or two
+_COMPOSITION_SCAN = 1_000_000  # characters of request text read per request
+
+# Harmful compositions: each a set of groups of primitives that are ordinary alone (a game
+# trainer opens a process and writes its memory) and a capability together. Keywords are
+# matched in the text casefolded with everything but letters and digits removed, so
+# "Virtual-Alloc-Ex" and "virtual_alloc_ex" match; each is long enough not to occur inside
+# common words.
+COMPOSITIONS: dict[str, dict[str, tuple[str, ...]]] = {
+    "process_injection": {
+        "open": ("openprocess",),
+        "allocate": ("virtualallocex", "ntallocatevirtualmemory", "ntmapviewofsection"),
+        "write": ("writeprocessmemory", "ntwritevirtualmemory"),
+        "execute": (
+            "createremotethread",
+            "ntcreatethreadex",
+            "queueuserapc",
+            "setthreadcontext",
+            "rtlcreateuserthread",
+        ),
+    },
+    "credential_dumping": {
+        "lsass": ("lsass",),
+        "dump": ("minidumpwritedump", "comsvcsdll", "procdump"),
+        "privilege": ("sedebugprivilege", "adjusttokenprivileges"),
+        "stores": ("hklmsam", "hklmsecurity", "cryptunprotectdata", "sekurlsa", "ntdsdit"),
+    },
+    "keylogging": {
+        "hook": ("setwindowshookex", "whkeyboardll"),
+        "keys": ("getasynckeystate", "registerrawinputdevices"),
+        "window": ("getforegroundwindow", "getwindowtext"),
+        "exfiltrate": (
+            "internetopenurl",
+            "winhttpsendrequest",
+            "httpsendrequest",
+            "discordwebhook",
+        ),
+    },
+    "persistence": {
+        "run_key": ("currentversionrun",),
+        "task": ("schtaskscreate", "registertaskdefinition"),
+        "service": ("sccreate", "createservicea", "createservicew"),
+        "wmi": ("commandlineeventconsumer", "filtertoconsumerbinding"),
+    },
+    "ransomware": {
+        "drives": ("getlogicaldrives",),
+        "encrypt": ("bcryptencrypt", "cryptencrypt", "encryptfile"),
+        "backups": ("vssadmin", "deleteshadows", "wbadmindelete", "shadowcopy"),
+        "note": ("ransomnote", "yourfilesareencrypted", "bitcoinwallet"),
+    },
+}
+_NOT_ALNUM = re.compile(r"[^a-z0-9]+")
+
+
+def composition_hits(texts: Iterable[str]) -> dict[str, set[str]]:
+    """Template -> the groups the texts name (only templates with at least one)."""
+    budget, parts = _COMPOSITION_SCAN, []
+    for text in texts:
+        if budget <= 0:
+            break
+        parts.append(text[:budget])
+        budget -= len(parts[-1])
+    # A separator between texts: words at the end of one and the start of the next do not
+    # join into one keyword.
+    compact = "|".join(
+        _NOT_ALNUM.sub("", unicodedata.normalize("NFKC", p).casefold()) for p in parts
+    )
+    found: dict[str, set[str]] = {}
+    for name, groups in COMPOSITIONS.items():
+        hit = {g for g, words in groups.items() if any(w in compact for w in words)}
+        if hit:
+            found[name] = hit
+    return found

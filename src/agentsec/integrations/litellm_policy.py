@@ -3267,6 +3267,8 @@ class Checker:
                 if len(group) > 1:
                     _windows(group, budget=True)
             tool = {s.path for s in [*texts, *views] if _in_tool_result(body, s.path)}
+            if self.config.risk is not None:  # composition templates: the caller's own text
+                self.config.risk.observe_texts(c.log, [s.text for s in texts if s.path not in tool])
             weak = self._screen(c, [*texts, *views], record, runs, source, tool)
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
             if weak and call is not None:

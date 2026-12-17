@@ -1852,7 +1852,7 @@ _DANGEROUS = (
     (re.compile(r"<form\b|\bformaction\s*=", re.IGNORECASE), "form (CSRF)", False),
     # <meta http-equiv=refresh> navigates with no click; <base href> re-points every relative
     # link and script the page loads after the answer.
-    (re.compile(r"<(?:meta|base)\b", re.IGNORECASE), "meta/base tag", False),
+    (re.compile(r"<(?:meta|base|link)\b", re.IGNORECASE), "meta/base/link tag", False),
 )
 
 # Policy names for DangerousContentValidator's action (gateway output.active_content, LiteLLM

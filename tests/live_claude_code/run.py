@@ -8,7 +8,7 @@ exit code 2 or an `ask` answer means, or to `onFailure` fails this script.
 
 Usage (CI runs it after `npm ci` in this folder):
     python tests/live_claude_code/run.py
-Needs `agentsec` on PATH. Exits 1 with the failed checks listed. To debug: LIVE_DEBUG=1 prints
+Needs Python 3.12+ and `agentsec` on PATH. Exits 1 with the failed checks listed. To debug: LIVE_DEBUG=1 prints
 the requests and tool results, LIVE_WORK=<folder> keeps each run's Claude Code debug log there,
 LIVE_TIMEOUT=<seconds> limits each run (default 180).
 """
@@ -173,8 +173,8 @@ def tool_results(request: dict[str, Any] | None) -> dict[str, tuple[bool, str]]:
 
 def session(
     name: str, hook: dict[str, Any], steps: list[tuple[str, dict[str, Any]]], work: Path
-) -> dict[str, tuple[bool, str]]:
-    """One `claude -p` run with `hook` as its only PreToolUse handler; returns the tool results."""
+) -> tuple[int, dict[str, tuple[bool, str]]]:
+    """One `claude -p` run with `hook` as its only PreToolUse handler: its exit code and tool results."""
     config = work / name / "config"
     project = work / "project"
     config.mkdir(parents=True)
@@ -188,6 +188,7 @@ def session(
         "CLAUDE_CONFIG_DIR": str(config),
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "DISABLE_AUTOUPDATER": "1",
+        "NO_PROXY": "127.0.0.1",  # a proxy setting on the host must not catch the fake model
     }
     cmd = [
         str(claude_binary()), "-p", "go",
@@ -216,7 +217,7 @@ def session(
     results = tool_results(server.last)
     if os.environ.get("LIVE_DEBUG"):
         print(json.dumps(results, indent=1))
-    return results
+    return proc.returncode, results
 
 
 def main() -> int:
@@ -257,7 +258,8 @@ def main() -> int:
             "onFailure": "block",
             "command": hook_cmd("block-approvals") + " --block-approvals",
         }
-        got = session("block-approvals", hook, [read, unlisted, first, second], work)
+        code, got = session("block-approvals", hook, [read, unlisted, first, second], work)
+        check(code == 0, "claude -p exits 0", None)
         r = got.get("toolu_00")
         check(r is not None and not r[0] and "READ-MARKER" in r[1], "allowed Read runs", r)
         r = got.get("toolu_01")
@@ -276,7 +278,8 @@ def main() -> int:
         )
 
         hook = {"type": "command", "onFailure": "block", "command": hook_cmd("ask")}
-        got = session("ask", hook, [first, second], work)
+        code, got = session("ask", hook, [first, second], work)
+        check(code == 0, "claude -p exits 0", None)
         r = got.get("toolu_00")
         check(r is not None and not r[0] and "FIRST-42" in r[1], "untainted shell runs", r)
         r = got.get("toolu_01")
@@ -287,12 +290,15 @@ def main() -> int:
         )
 
         # onFailure: a handler that crashes (exit 1, not 2) must block when registered to.
-        crash = f'"{sys.executable}" -c "raise SystemExit(1)"'
+        # SystemExit with a message prints it to stderr and exits 1; the marker shows the
+        # block came from this handler's failure, not from some other refusal.
+        crash = f'"{sys.executable}" -c "raise SystemExit(\'HOOK-CRASHED\')"'
         hook = {"type": "command", "onFailure": "block", "command": crash}
-        got = session("on-failure", hook, [read], work)
+        code, got = session("on-failure", hook, [read], work)
+        check(code == 0, "claude -p exits 0", None)
         r = got.get("toolu_00")
         check(
-            r is not None and r[0] and "READ-MARKER" not in r[1],
+            r is not None and r[0] and "READ-MARKER" not in r[1] and "HOOK-CRASHED" in r[1],
             'onFailure "block" blocks a crashed hook',
             r,
         )

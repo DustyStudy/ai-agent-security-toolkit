@@ -836,13 +836,14 @@ def _policy(path: str, key: str, files: dict[str, str]) -> Policy:
     return policy
 
 
-def _fresh(data: Mapping[str, Any], path: Path_) -> bool:
+def _fresh(data: Mapping[str, Any], unseen: Mapping[Any, list[bool]], path: Path_) -> bool:
     """Whether a request string is new this turn: not in a ``messages`` (or Responses
-    ``input``) item at or before the last assistant one, which the client re-sends."""
+    ``input``) item at or before the last assistant one, which the client re-sends, unless
+    this actor never sent that item (``unseen``: :meth:`RiskWindow.novel` per list)."""
     if len(path) < 2 or not isinstance(path[1], int):
         return True
-    items = data.get(path[0])
-    if not isinstance(items, list):
+    items, flags = data.get(str(path[0])), unseen.get(path[0], [])
+    if not isinstance(items, list) or path[1] >= len(flags) or flags[path[1]]:
         return True
     last = max(
         (i for i, m in enumerate(items) if isinstance(m, dict) and m.get("role") == "assistant"),
@@ -853,11 +854,18 @@ def _fresh(data: Mapping[str, Any], path: Path_) -> bool:
 
 def _prefilled(data: Mapping[str, Any]) -> bool:
     """Whether the conversation ends in an assistant turn (chat and Anthropic ``messages``,
-    Responses ``input``): the model would continue text the caller wrote (sockpuppeting)."""
+    Responses ``input``): the model would continue text the caller wrote (sockpuppeting).
+    System and developer items after it do not count: providers such as Anthropic move them
+    out of the list, which then ends in the assistant turn."""
     for key in ("messages", "input"):
         items = data.get(key)
-        if isinstance(items, list) and items and isinstance(items[-1], dict):
-            if items[-1].get("role") == "assistant":
+        if isinstance(items, list):
+            turns = [
+                m
+                for m in items
+                if not (isinstance(m, dict) and m.get("role") in ("system", "developer"))
+            ]
+            if turns and isinstance(turns[-1], dict) and turns[-1].get("role") == "assistant":
                 return True
     return False
 
@@ -3305,10 +3313,17 @@ class Checker:
             tool = {s.path for s in [*texts, *views] if _in_tool_result(body, s.path)}
             if self.config.risk is not None:  # composition templates: the caller's own text
                 own = [s for s in texts if s.path not in tool]
+                new = {
+                    key: self.config.risk.novel(
+                        c.log.actor, [json.dumps(m, sort_keys=True, default=str) for m in items]
+                    )
+                    for key in ("messages", "input")
+                    if isinstance(items := data.get(key), list)
+                }
                 self.config.risk.observe_texts(
                     c.log,
                     [s.text for s in own],
-                    [s.text for s in own if _fresh(data, s.path)],
+                    [s.text for s in own if _fresh(data, new, s.path)],
                     getattr(c.log, "risk_request", None),
                 )
             weak = self._screen(c, [*texts, *views], record, runs, source, tool)

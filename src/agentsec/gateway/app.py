@@ -2102,11 +2102,8 @@ class Gateway:
                 raise HttpError(429, "too many flagged requests", "risk_limited")
             log.observer = self._risk.observe
         req = self._parse(body, gp)
-        if (
-            gp.reject_assistant_prefill
-            and req["messages"][-1:]
-            and (req["messages"][-1]["role"] == "assistant")
-        ):
+        turns = [m for m in req["messages"] if m["role"] not in ("system", "developer")]
+        if gp.reject_assistant_prefill and turns and turns[-1]["role"] == "assistant":
             # The model would continue text the caller wrote as its own (sockpuppeting).
             why = "the last message is the assistant's (prefill)"
             log.log("gateway_input_blocked", reasons=[why], enforced=enforce)
@@ -2638,11 +2635,19 @@ class Gateway:
         runs: list[tuple[str, list[str]]] = []
         own: list[str] = []
         fresh: list[str] = []  # the caller's text new in this request
-        # Messages after the last assistant turn are new; the rest is history the client
-        # re-sends every turn, whose findings the risk window counted when they were new.
-        new_from = 1 + max(
+        # Messages up to the last assistant turn are history the client re-sends every turn,
+        # whose findings the risk window counted when they were new; unless this actor never
+        # sent them (a made-up history), which the window remembers.
+        last = max(
             (i for i, m in enumerate(req["messages"]) if m["role"] == "assistant"), default=-1
         )
+        new = [i > last for i in range(len(req["messages"]))]
+        if self._risk is not None and mw.audit is not None:
+            unseen = self._risk.novel(
+                mw.audit.actor,
+                [json.dumps(m, sort_keys=True, default=str) for m in req["messages"]],
+            )
+            new = [a or b for a, b in zip(new, unseen, strict=True)]
         new_hit = [False]
 
         def check(where: str, text: str) -> bool:
@@ -2650,7 +2655,7 @@ class Gateway:
             scan = scanner.scan(text)
             if scan.signals or scan.truncated:
                 at = re.match(r"\w+\[(\d+)\]", where)
-                new_hit[0] = new_hit[0] or at is None or int(at[1]) >= new_from
+                new_hit[0] = new_hit[0] or at is None or new[int(at[1])]
                 flagged.append(
                     {"source": where, "score": round(scan.score, 2), "signals": scan.signals}
                 )
@@ -2685,7 +2690,7 @@ class Gateway:
             texts = _texts(m.get("content"))
             if not untrusted:
                 own += texts  # what the caller wrote: composition templates read these
-                if i >= new_from:
+                if new[i]:
                     fresh += texts
             if _turn(m["role"]) != role:
                 runs.append((where, []))

@@ -192,12 +192,30 @@ def test_unknown_accepted_kind_is_refused(tmp_path):
 @pytest.mark.parametrize(
     "server",
     [
-        {"command": "sh", "args": ["-c", "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"]},
-        {"command": "bash -lc 'llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant'"},
-        {"command": "cmd", "args": ["/c", "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"]},
-        {"command": 'cmd.exe /C "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"'},
-        {"command": "pwsh", "args": ["-Command", "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"]},
-        {"command": "powershell -c llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"},
+        {
+            "command": "sh",
+            "args": ["-c", "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"],
+        },
+        {
+            "command": "bash -lc 'llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant'"
+        },
+        {
+            "command": "cmd",
+            "args": ["/c", "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"],
+        },
+        {
+            "command": 'cmd.exe /C "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"'
+        },
+        {
+            "command": "pwsh",
+            "args": [
+                "-Command",
+                "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant",
+            ],
+        },
+        {
+            "command": "powershell -c llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"
+        },
     ],
 )
 def test_shell_launchers_are_read(tmp_path, server):
@@ -316,7 +334,10 @@ def test_socket_path_is_loopback_for_llama_server_only(tmp_path):
 
 
 def test_copilot_hook_bash_field(tmp_path):
-    hook = {"type": "command", "bash": "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"}
+    hook = {
+        "type": "command",
+        "bash": "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant",
+    }
     write(tmp_path, ".github/hooks/start.json", {"version": 1, "hooks": {"sessionStart": [hook]}})
     (f,) = scan_config(tmp_path).findings
     assert f.detail.startswith("llama-server --host 0.0.0.0")

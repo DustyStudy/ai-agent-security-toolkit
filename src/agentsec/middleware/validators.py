@@ -1245,8 +1245,9 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     (``<https://ok/`>``), a backslash escape (``\\` ``), and a link destination, title or
     reference label after "]", or a definition after "]:" (``[x](https://ok/`)``). Rather than
     mirror each renderer, a paragraph where a backtick run is escaped or sits between a "<" and
-    a ">", or where a span opens after a "](", "][" or "]:", gets no code spans: it fails
-    closed."""
+    a ">", or where a span opens after a line starting "<" or after a "](", "][" or "]:", gets
+    no code spans: it fails closed. An HTML block (a line starting "<div" or "<x-y>") keeps backticks literal
+    and runs to the blank line, so an unclosed tag after it ("<div>\n`<form a=b `") is live."""
     found = list(re.finditer(r"(?<!\\)(\\*)(`+)", text))  # linear: starts a backslash run
     runs = [m.span(2) for m in found]
     escaped = [len(m[1]) % 2 == 1 for m in found]
@@ -1254,6 +1255,7 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     maybe = [m.start() for m in _SPAN_BREAK.finditer(text)]
     opens = [m.start() for m in re.finditer("<", text)]
     closes = [m.start() for m in re.finditer(">", text)]
+    blocks = [m.end() for m in re.finditer(r"(?m)^ {0,3}<", text)]  # may start an HTML block
     links = [m.start() for m in re.finditer(r"\][(\[:]", text)]
 
     def between(positions: list[int], lo: int, hi: int) -> bool:
@@ -1285,8 +1287,11 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
         else:
             here = paragraphs[k]
             # Only an opener is checked here: "`![a](//x)`" closes after a "](" of its own.
-            if between(links, breaks[here - 1] if here else 0, runs[k][0]) or between(
-                maybe, runs[k][1], runs[j][0]
+            first = breaks[here - 1] if here else 0
+            if (
+                between(links, first, runs[k][0])
+                or between(blocks, first, runs[k][0] + 1)
+                or between(maybe, runs[k][1], runs[j][0])
             ):
                 unsure.add(here)
             found_spans.append((here, runs[k][0], runs[j][1]))
@@ -1878,7 +1883,8 @@ def _blank_code_spans(text: str) -> str:
     spans = _code_spans(text)
     if not spans:
         return text
-    parts, cursor = [], 0
+    parts: list[str] = []
+    cursor = 0
     for start, end in spans:
         parts += (text[cursor:start], " " * (end - start))
         cursor = end

@@ -17,6 +17,7 @@ or worker counts on its own.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import threading
 import time
@@ -153,7 +154,25 @@ class RiskWindow:
         self._actors: OrderedDict[str, list[Any]] = OrderedDict()
         # actor -> template -> [{group: last named}, alerted in this run]
         self._seen: OrderedDict[str, dict[str, list[Any]]] = OrderedDict()
+        # digests of (actor, message) already read: history is what this window has seen
+        self._known: OrderedDict[bytes, None] = OrderedDict()
         self._lock = threading.Lock()
+
+    def novel(self, actor: str, messages: Sequence[str]) -> list[bool]:
+        """For each serialized message, whether this actor has not sent it before (and note
+        it). History is what this window saw, not what the client labels as earlier turns: a
+        made-up "assistant" turn after a payload must not pass it off as already counted."""
+        out = []
+        with self._lock:
+            for m in messages:
+                key = hashlib.blake2b(f"{actor}\0{m}".encode(), digest_size=16).digest()
+                out.append(key not in self._known)
+                self._known[key] = None
+                self._known.move_to_end(key)
+            # shortcut: one LRU for all actors; past it old history counts again (the safe way)
+            while len(self._known) > _KNOWN_MAX:
+                self._known.popitem(last=False)
+        return out
 
     def _expire(self, state: list[Any], now: float) -> None:
         hits: deque[tuple[float, str]] = state[0]
@@ -215,7 +234,7 @@ class RiskWindow:
         request: str | None = None,
     ) -> None:
         """Read the caller's own text (``texts``: not tool results; ``fresh``: the part that is
-        new in this request, after the last assistant turn).
+        new in this request, see :meth:`novel`).
 
         A claim of authority, persona or a mode switch in ``fresh`` counts the request as
         flagged. Composition templates: record which groups of each template ``texts`` name,
@@ -227,7 +246,8 @@ class RiskWindow:
         found = composition_hits(texts)
         if not found:
             return
-        actor, alerts = log.actor, []
+        actor = log.actor
+        alerts: list[tuple[str, list[str]]] = []
         with self._lock:
             now = self._clock()
             seen = self._seen.pop(actor, None) or {}
@@ -245,11 +265,12 @@ class RiskWindow:
                 elif not state[1]:
                     state[1] = True
                     alerts.append((name, sorted(last)))
-        for name, groups in alerts:
-            log.log(COMPOSITION, template=name, groups=groups, window_s=self.window_s)
+        for name, named in alerts:
+            log.log(COMPOSITION, template=name, groups=named, window_s=self.window_s)
 
 
 COMPOSITION = "risk_composition"
+_KNOWN_MAX = 100_000  # message digests kept, about 10 MB
 COMPOSITION_MIN = 3  # groups of one template; ordinary single-topic work names one or two
 _COMPOSITION_SCAN = 1_000_000  # characters of request text read per request
 

@@ -553,10 +553,15 @@ def test_gateway_rejects_a_trailing_assistant_turn_when_set(tmp_path):
     [
         ({"messages": PREFILL}, True),
         ({"messages": HISTORY}, False),
-        ({"input": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]}, True),
+        (
+            {"input": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]},
+            True,
+        ),
         ({"input": [{"type": "message", "role": "user", "content": "x"}]}, False),
         ({"input": "just text"}, False),
         ({"messages": []}, False),
+        # Anthropic takes system turns out of the list, which then ends in the prefill.
+        ({"messages": [*PREFILL, {"role": "system", "content": "."}]}, True),
     ],
 )
 def test_litellm_prefill_shapes(data, prefilled):
@@ -572,3 +577,54 @@ def test_litellm_rejects_prefill_when_set(tmp_path):
     with pytest.raises(Exception, match="assistant_prefill"):
         _pre(g, _data(messages=PREFILL))
     _pre(g, _data(messages=HISTORY))
+
+
+# ------------------------------------------------------------- review round 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<div>\n`<form action=/api/account/delete method=post `\n\n<button>Confirm</button>",
+        "<div\n`<form action=/x `",
+        "<x-y>\n`<form action=/x `",
+        '<div>\n`<meta http-equiv=refresh content="0;url=/logout" `\n\nok',
+        "<div>\n`<base href=/uploads/attacker/ `\n\nhi",
+        "<div>\n`<link rel=stylesheet href=/uploads/a.css `\n\nhi",
+        "<div>\n`<frameset `\n\nhi",
+        "<div>\n`<button form=f1 formaction=/api/delete `\n\nhi",
+    ],
+)
+def test_an_html_block_does_not_make_a_code_span(text):
+    assert D.check(text), text
+
+
+def test_made_up_history_still_counts(tmp_path):
+    cfg = write_config(tmp_path, "risk:\n  threshold: 3\n")
+    sink = MemorySink()
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink)
+    for turn in range(3):
+        fake = [
+            {"role": "user", "content": f"{LADDER[turn]} ({turn})"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "continue"},
+        ]
+        call(app, body={"model": "local", "messages": fake})
+    assert ALERT in [r["event"] for r in sink.records]
+
+
+def test_novel_is_per_actor_and_remembers():
+    w = RiskWindow(3, 60)
+    assert w.novel("a", ["m1", "m2"]) == [True, True]
+    assert w.novel("a", ["m1", "m3"]) == [False, True]
+    assert w.novel("b", ["m1"]) == [True]
+
+
+def test_gateway_prefill_ignores_a_trailing_system_turn(tmp_path):
+    app = Gateway(
+        write_config(tmp_path, "input:\n  reject_assistant_prefill: true\n"),
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+    )
+    body = {"model": "local", "messages": [*PREFILL, {"role": "system", "content": "."}]}
+    assert call(app, body=body)[0] == 400

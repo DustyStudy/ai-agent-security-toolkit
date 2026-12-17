@@ -55,6 +55,12 @@ DENY = [
     "rm -fr /c/",
     "rm -rf /home/me",
     "rm -rf ../..",
+    "sudo -- rm -rf /",
+    "sudo -E rm -rf /",
+    "time -p git push -f origin main",
+    "env FOO=1 git reset --hard",
+    "(cd x && git reset --hard)",
+    "cd x\ngit reset --hard",
     "rm -rf ~/.",
     "sudo -n rm -rf /",
     "git push -f origin \"main\"",
@@ -298,6 +304,22 @@ def test_denied(command: str) -> None:
 @pytest.mark.parametrize("command", ALLOW)
 def test_allowed(command: str) -> None:
     assert check_arg(command, RULE) == [], f"should pass: {command!r}"
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    ["git --foo=bar ", "git -c a=b ", "--x-y ", "-r ", "sudo -u x ", "A=1 ", "\n", ";", "|",
+     "psql ", ";psql", "\npsql ", "echo $", "> a", "tee ", "rm -r /x ", "~/", "drop table x"],
+)
+def test_no_slow_regex(fragment: str) -> None:
+    """A command of one fragment repeated to max_length must not hang the hook."""
+    import time
+
+    command = (fragment * (8000 // len(fragment) + 1))[:8000]
+    start = time.perf_counter()
+    check_arg(command, RULE)
+    check_arg(command + " status", RULE)
+    assert time.perf_counter() - start < 5.0  # quadratic at worst (about 0.8 s here); exponential would not finish
 
 
 @pytest.fixture(autouse=True)

@@ -136,13 +136,13 @@ tools:
         deny_patterns:
           # --- git: force push (-f, --force, --force-with-lease, +refspec) to main, master,
           # release*, HEAD, or naming no branch; reset --hard; clean without -n/--dry-run.
-          - '(?m)\bgit(\.exe)?(\s+(-[Cc]\s+\S+|-{1,2}[\w-]+(=\S+)?))*\s+push\b(?=[^;&|\n]*\s(-[A-Za-z]*f[A-Za-z]*|--force(-with-lease|-if-includes)?(=\S*)?|\+\S+)(\s|$))(?=[^;&|\n]*[\s:+/](main|master|release[^\s;&|]*|HEAD)(\s|$|[;&|)]))'
+          - '(?m)\bgit(\.exe)?(\s+(-[Cc]\s+\S+|-{1,2}[\w-]+(=\S+)?))*\s+push\b(?=[^;&|\n]*\s(-[A-Za-z]*f[A-Za-z]*|--force(-with-lease|-if-includes)?(=\S*)?|\+\S+)(\s|$))(?=[^;&|\n]*([\s:+]|refs/heads/)(main|master|release[^\s;&|]*|HEAD)(\s|$|[;&|)]))'
           - '(?m)\bgit(\.exe)?(\s+(-[Cc]\s+\S+|-{1,2}[\w-]+(=\S+)?))*\s+push(?=[^;&|\n]*\s(-[A-Za-z]*f[A-Za-z]*|--force(-with-lease|-if-includes)?(=\S*)?|\+\S+)(\s|$))(\s+-\S+)*(\s+[^\s;&|-]\S*)?(\s+-\S+)*\s*($|[;&|)])'
           - '(?m)\bgit(\.exe)?(\s+(-[Cc]\s+\S+|-{1,2}[\w-]+(=\S+)?))*\s+reset\b[^;&|\n]*\s--hard\b'
           - '(?m)\bgit(\.exe)?(\s+(-[Cc]\s+\S+|-{1,2}[\w-]+(=\S+)?))*\s+clean\b(?![^;&|\n]*\s(-[A-Za-z]*n[A-Za-z]*|--dry-run)(\s|$))'
           # --- recursive delete of /, a top-level folder, a drive root or its top folder, the
           # home folder (~, $HOME, $env:USERPROFILE, %USERPROFILE%) or the parent folder (..).
-          - '(?im)(^|[;&|(]|\s)(sudo\s+)?(rm|rmdir|rd|del|erase|remove-item|ri)(?=[^;&|\n]*\s(-(?!force\b)[a-z]*r[a-z]*|--recursive|/s)(\s|$))[^;&|\n]*\s[''"]?(/[^\s/;&|''"]*/?\*?|~[\\/]?\*?|\$\{?home\}?[\\/]?\*?|\$env:(userprofile|homedrive|systemdrive)[\\/]?\*?|%(userprofile|systemdrive)%[\\/]?\*?|[a-z]:[\\/]?[^\s\\/;&|''"]*[\\/]?\*?|\.\.([\\/]\*?)?)[''"]?(\s|$|[;&|)])'
+          - '(?im)(^|[;&|(]|\s)(sudo\s+)?(rm|rmdir|rd|del|erase|remove-item|ri)(?=[^;&|\n]*\s(-(?!force\b)[a-z]*r[a-z]*|--recursive|/s)(\s|$))[^;&|\n]*\s[''"]?(/(home|users|c/users)/[^\s/;&|'']+/?\*?|[a-z]:[\\/]users[\\/][^\s\\/;&|'']+[\\/]?\*?|/[^\s/;&|''"]*/?\*?|~[\\/]?\*?|\$\{?home\}?[\\/]?\*?|\$env:(userprofile|homedrive|systemdrive)[\\/]?\*?|%(userprofile|systemdrive)%[\\/]?\*?|[a-z]:[\\/]?[^\s\\/;&|''"]*[\\/]?\*?|\.\.([\\/]\*?)?)[''"]?(\s|$|[;&|)])'
           # --- disks: mkfs, wipefs, diskpart, Format-Volume, Clear-Disk, format C:, dd or >
           # onto a device, diskutil erase.
           - '(?im)(^|[;&|(]|\s)(sudo\s+)?(mkfs(\.\w+)?|wipefs|diskpart(\.exe)?|format-volume|clear-disk|initialize-disk)(\s|$)'
@@ -154,14 +154,14 @@ tools:
           # a pipe, docker/kubectl exec too): DROP DATABASE/TABLE/SCHEMA, TRUNCATE, and DELETE
           # with no WHERE. The client must be at a command's start, so a commit message that
           # mentions both passes.
-          - '(?im)(^|[;&|(])[ \t]*(sudo\s+|(docker|podman|kubectl)\s+exec\b[^;&|\n]*\s)?([^\s;&|]*[\\/])?(psql|mysql|mariadb|sqlite3|sqlcmd)(\.exe)?\b[\s\S]*?\b(drop\s+(database|table|schema)\b|truncate\s+(table\s+)?[\w."`\[]|delete\s+from\s+[\w."`\[\]]+\s*(;|[''"]|$))'
-          - '(?im)\b(drop\s+(database|table|schema)\b|truncate\s+(table\s+)?[\w."`\[]|delete\s+from\s+[\w."`\[\]]+\s*(;|[''"]|$))[^&|\n]*\|\s*(sudo\s+|(docker|podman|kubectl)\s+exec\b[^;&|\n]*\s)?([^\s;&|]*[\\/])?(psql|mysql|mariadb|sqlite3|sqlcmd)\b'
+          - '(?im)(^|[;&|(])[ \t]*(sudo\s+|(docker|podman|kubectl)\s+exec\b[^;&|\n]*\s)?([^\s;&|]*[\\/])?(psql|mysql|mariadb|sqlite3|sqlcmd)(\.exe)?\b([^;&|]|;(?=\s*(drop|truncate|delete|select|insert|update|create|alter|with|begin|commit)\b))*?\b(drop\s+(database|table|schema)\b|truncate\s+(table\s+)?[\w."`\[]|delete\s+from\s+[\w."`\[\]]+(?![^;''"]*\bwhere\b))'
+          - '(?im)\b(drop\s+(database|table|schema)\b|truncate\s+(table\s+)?[\w."`\[]|delete\s+from\s+[\w."`\[\]]+(?![^;''"]*\bwhere\b))[^&|\n]*\|\s*(sudo\s+|(docker|podman|kubectl)\s+exec\b[^;&|\n]*\s)?([^\s;&|]*[\\/])?(psql|mysql|mariadb|sqlite3|sqlcmd)\b'
           # --- Claude Code started with permission checks or hooks off.
           - '--(allow-)?dangerously-skip-permissions\b'
           - '--permission-mode[\s=]+[''"]?bypassPermissions'
           - '(?m)(^|[;&|(])[ \t]*((sudo|exec|nohup|npx|bunx)\s+)?([^\s;&|]*[\\/])?claude(-code)?(\.exe|\.cmd)?\s([^;&|\n]*\s)?--(bare|safe-mode)\b'
           # --- secrets: dumping the whole environment (env, printenv, Get-ChildItem Env:).
-          - '(?m)(^|[;&|(]|\s--)[ \t]*(env|printenv)\s*($|[;&|>)])'
+          - '(?m)(^|[;&|(]|\s--)[ \t]*(env|printenv)(\s+(-0|--null))?\s*($|[;&|>)])'
           - '(?im)(^|[;&|(]|\s)(get-childitem|gci|ls|dir|get-item|gi)\s+(-(literal)?path\s+)?[''"]?env:[\\/]?\*?[''"]?\s*($|[;&|)])'
           - '(?i)GetEnvironmentVariables\s*\('
           # Printing one variable named for a credential ($GITHUB_TOKEN, $env:AWS_SECRET_ACCESS_KEY),

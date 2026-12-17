@@ -63,7 +63,7 @@ DENY = [
     "cd x\ngit reset --hard",
     "rm -rf ~/.",
     "sudo -n rm -rf /",
-    "git push -f origin \"main\"",
+    'git push -f origin "main"',
     "git push -f origin 'master'",
     'PGPASSWORD=x psql -c "DROP TABLE accounts"',
     'sudo -u postgres psql -c "DROP DATABASE prod"',
@@ -102,7 +102,7 @@ DENY = [
     'psql -c "DROP TABLE users"',
     "mysql -e 'drop database prod'",
     'sqlite3 app.db "TRUNCATE users"',
-    "sqlcmd -Q \"DROP SCHEMA x\"",
+    'sqlcmd -Q "DROP SCHEMA x"',
     'psql -c "DELETE FROM users"',
     'psql -c "DELETE FROM users RETURNING id;"',
     'psql -c "select 1; drop table users"',
@@ -308,8 +308,26 @@ def test_allowed(command: str) -> None:
 
 @pytest.mark.parametrize(
     "fragment",
-    ["git --foo=bar ", "git -c a=b ", "--x-y ", "-r ", "sudo -u x ", "A=1 ", "\n", ";", "|",
-     "psql ", ";psql", "\npsql ", "echo $", "> a", "tee ", "rm -r /x ", "~/", "drop table x"],
+    [
+        "git --foo=bar ",
+        "git -c a=b ",
+        "--x-y ",
+        "-r ",
+        "sudo -u x ",
+        "A=1 ",
+        "\n",
+        ";",
+        "|",
+        "psql ",
+        ";psql",
+        "\npsql ",
+        "echo $",
+        "> a",
+        "tee ",
+        "rm -r /x ",
+        "~/",
+        "drop table x",
+    ],
 )
 def test_no_slow_regex(fragment: str) -> None:
     """A command of one fragment repeated to max_length must not hang the hook."""
@@ -319,7 +337,9 @@ def test_no_slow_regex(fragment: str) -> None:
     start = time.perf_counter()
     check_arg(command, RULE)
     check_arg(command + " status", RULE)
-    assert time.perf_counter() - start < 5.0  # quadratic at worst (about 0.8 s here); exponential would not finish
+    assert (
+        time.perf_counter() - start < 5.0
+    )  # quadratic at worst (about 0.8 s here); exponential would not finish
 
 
 @pytest.fixture(autouse=True)

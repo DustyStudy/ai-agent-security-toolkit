@@ -57,3 +57,6 @@ f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:gen
 f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:generic-api-key:542
 f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:generic-api-key:551
 f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:generic-api-key:584
+# Synthetic AWS-shaped values in the hook-events tests (PR 292 commit ada7aae), split like the other fixtures and renamed in a later commit so the merged file does not match.
+ada7aae3f5141d7dc4aa465eeee1a8f57133e867:tests/test_claude_code_hook_events.py:generic-api-key:23
+ada7aae3f5141d7dc4aa465eeee1a8f57133e867:tests/test_claude_code_hook_events.py:generic-api-key:26

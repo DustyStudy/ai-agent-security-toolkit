@@ -456,7 +456,12 @@ def cmd_hook(args: argparse.Namespace) -> int:
             raise ValueError("hook input must be a JSON object")
         policy = Policy.from_yaml(args.policy)
         result = handle(
-            event, policy, args.state_dir, audit=args.audit, block_approvals=args.block_approvals
+            event,
+            policy,
+            args.state_dir,
+            audit=args.audit,
+            block_approvals=args.block_approvals,
+            own_remote=args.allow_own_remote_push,
         )
         # Written and flushed inside the try: an "ask" that never reaches Claude Code would
         # otherwise read as "no decision", and a flush error at exit is not exit code 2.
@@ -968,7 +973,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     hk = sub.add_parser(
         "hook",
-        help="Claude Code PreToolUse hook: apply a tool policy and taint tracking (reads stdin).",
+        help=(
+            "Claude Code hook (PreToolUse, UserPromptSubmit): tool policy, taint tracking and "
+            "secret checks (reads stdin)."
+        ),
         # -h/--help (or --h) would print usage and exit 0 before any policy runs, which Claude
         # Code reads as "no decision": an unknown option exits 2 and blocks instead.
         add_help=False,
@@ -982,6 +990,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--block-approvals",
         action="store_true",
         help="Block (exit code 2) a call that needs approval instead of answering 'ask'.",
+    )
+    hk.add_argument(
+        "--allow-own-remote-push",
+        action="store_true",
+        help=(
+            "After taint, let a plain 'git push' to a remote the session began with through "
+            "without approval (see docs/REFERENCE.md)."
+        ),
     )
     hk.set_defaults(func=cmd_hook)
 

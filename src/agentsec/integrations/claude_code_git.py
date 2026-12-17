@@ -1,0 +1,498 @@
+"""The ``agentsec hook`` checks that read text or git state rather than a tool policy.
+
+* :func:`prompt_secrets`: live credentials in a prompt (``UserPromptSubmit``).
+* :func:`commit_secrets`: live credentials in what a ``git commit`` in a Bash command will
+  record (the staged diff, tracked changes with ``-a`` or paths, and ``-m`` messages).
+* :func:`git_snapshot` and :func:`own_remote_push`: whether a Bash command is a plain
+  ``git push`` to a remote the session's repository already had when the session began.
+
+All of them use the toolkit's redaction rules (:func:`~agentsec.middleware.redact.find_sensitive`);
+none of them ever puts a matched value in a message.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shlex
+import subprocess
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+from agentsec.middleware.redact import find_sensitive
+
+GIT_TIMEOUT = 15.0  # seconds per git call; Claude Code's own hook timeout is longer
+MAX_DIFF_BYTES = 4 * 1024 * 1024  # past it a commit is denied, not scanned in part
+# The repository's own programs off: fsmonitor runs a command, quoting would hide a name.
+SAFE = ("-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "color.ui=false")
+# --text: a binary attribute must not hide a text file; --no-relative: diff.relative must not
+# narrow the diff to the cwd while the commit takes the whole index.
+DIFF = ("--text", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0")
+
+# Rules that match on a name (password=, Authorization:) rather than a credential's own
+# format: they fire on placeholders (API_KEY=changeme), so they do not block here. Skipped
+# before the merge, so a real token inside one (Bearer ghp_...) is still found. An access key
+# ID alone is not a credential.
+NOT_LIVE = frozenset(
+    {
+        "aws_access_key_id",
+        "authorization_header",
+        "basic_auth",
+        "bearer_token",
+        "cli_credential",
+        "cookie_header",
+        "password_assignment",
+        "password_hash",
+        "secret_assignment",
+        "url_credentials",
+    }
+)
+
+
+class GitError(RuntimeError):
+    pass
+
+
+def live_secrets(text: str) -> list[tuple[str, int]]:
+    """(kind, 1-based line) of each live credential in ``text``; never the value.
+
+    Let through: AWS's documented sample keys and other ``EXAMPLE`` placeholders, git SHAs and
+    SHA-256 digests (no rule matches a bare hex string), and an access key ID alone.
+    """
+    found = find_sensitive(
+        text,
+        include_pii=False,
+        max_scan_chars=len(text),
+        skip=lambda f: f.kind in NOT_LIVE or "example" in text[f.start : f.end].lower(),
+    )
+    return [(f.kind, text.count("\n", 0, f.start) + 1) for f in found if f.category == "secret"]
+
+
+def prompt_secrets(prompt: str) -> str | None:
+    """The block message for a prompt that holds a live credential, else None."""
+    hits = live_secrets(prompt)
+    if not hits:
+        return None
+    where = ", ".join(f"{kind} on line {line}" for kind, line in hits)
+    return (
+        f"agentsec: prompt blocked, it holds a credential ({where}). It was not sent to the "
+        "model, but Claude Code may already have written it to the session transcript and "
+        "prompt history: if it is real, rotate it. Resend the prompt without it."
+    )
+
+
+# ---------------------------------------------------------------- shell reading
+_OPERATOR = re.compile(r"^[;&|()<>`\n]+$")
+
+
+def _segments(command: str) -> list[list[str]]:
+    """The simple commands of a shell line, split at ; & | ( ) < > and newlines.
+
+    shortcut: no variables, aliases, ``bash -c`` or subshell bodies are followed; a command
+    that hides git behind one of them is not seen (see docs/REFERENCE.md).
+    """
+    command = re.sub(r"\$(?=['\"])", "", command)  # $'..' and $"..": read as plain quotes
+    lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>`\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    out: list[list[str]] = [[]]
+    for word in lex:
+        if _OPERATOR.match(word):
+            out.append([])
+        else:
+            out[-1].append(word)
+    return [s for s in out if s]
+
+
+_GIT = re.compile(r"^(?:.*[\\/])?git(?:\.exe)?$", re.IGNORECASE)
+_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# Global options that take the next word: -C and the ones that move git elsewhere.
+_GLOBAL_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+                  "--exec-path", "--super-prefix"}  # fmt: skip
+
+
+def _git_calls(
+    command: str, cwd: str
+) -> Iterator[tuple[bool, str, list[str], list[str], list[str]]]:
+    """(after another command, cwd, env assignments, global options, git subcommand + args)
+    of each git call.
+
+    A ``cd dir`` before it moves the cwd for the calls after it, and ``-C dir`` for its own.
+    Git counts wherever it is in a simple command, so a wrapper or keyword in front
+    (``env``, ``sudo``, ``time``, ``if``, ``!``) does not hide it.
+    """
+    for n, words in enumerate(_segments(command)):
+        env = []
+        while words and _ASSIGN.match(words[0]):
+            env.append(words.pop(0))
+        if not words:
+            continue
+        if words[0] in ("cd", "pushd") and len(words) == 2:
+            cwd = os.path.join(cwd, words[1])
+            continue
+        at = next((i for i, w in enumerate(words) if _GIT.match(w)), None)
+        if at is None:
+            continue
+        env += [w for w in words[:at] if _ASSIGN.match(w)]  # env A=b git, sudo A=b git
+        words = words[at:]
+        here, options, i = cwd, [], 1
+        while i < len(words) and words[i].startswith("-"):
+            option, eq, value = words[i].partition("=")
+            if words[i].startswith("-C") and len(words[i]) > 2:
+                option, eq, value = "-C", "", words[i][2:]  # -Cdir: git takes it attached
+            elif option in _GLOBAL_VALUED and not eq:
+                i += 1
+                value = words[i] if i < len(words) else ""
+            if option == "-C":
+                here = os.path.join(here, value)
+            options.append(option)
+            i += 1
+        yield n > 0, here, env, options, words[i:]
+
+
+# ---------------------------------------------------------------- git
+def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,)) -> str:
+    """Run git in ``cwd`` with the repository's programs off. Raises GitError on failure."""
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    with tempfile.TemporaryFile() as out:
+        try:
+            # Argument list, no shell; git from PATH, as the agent's own shell finds it.
+            done = subprocess.run(  # noqa: S603
+                ["git", "-C", cwd, *SAFE, *args],  # noqa: S607
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.PIPE,
+                timeout=GIT_TIMEOUT,
+                env=env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise GitError(f"git {args[0]} failed: {type(exc).__name__}") from exc
+        if done.returncode not in ok:
+            err = done.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+            raise GitError(f"git {args[0]} exited {done.returncode}: {err[0][:200]}")
+        if out.tell() > MAX_DIFF_BYTES:
+            raise GitError(f"git {args[0]} output is over {MAX_DIFF_BYTES} bytes")
+        out.seek(0)
+        return out.read().decode("utf-8", "replace")
+
+
+def _added_by_file(diff: str) -> dict[str, list[str]]:
+    """The added lines of a unified diff, by the file they are added to."""
+    files: dict[str, list[str]] = {}
+    name, header = "", False
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            header = True
+        elif header and line.startswith("+++ "):
+            name = line[4:].removeprefix("b/")
+        elif line.startswith("@@"):
+            header = False
+        elif not header and line.startswith("+"):
+            files.setdefault(name, []).append(line[1:])
+    return files
+
+
+def _untracked(cwd: str) -> dict[str, list[str]]:
+    """Untracked, not ignored files, whole, within the same MAX_DIFF_BYTES budget."""
+    files: dict[str, list[str]] = {}
+    total = 0
+    for name in _git(cwd, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
+        path = Path(cwd, name)
+        if not name or not path.is_file() or path.is_symlink():
+            continue
+        total += path.stat().st_size
+        if total > MAX_DIFF_BYTES:
+            raise GitError(f"untracked files are over {MAX_DIFF_BYTES} bytes")
+        files[name] = path.read_bytes().decode("utf-8", "replace").splitlines()
+    return files
+
+
+# Variables that move git to another repository or index, set anywhere in the line.
+_MOVED = (
+    r"GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|NAMESPACE"
+    r"|CEILING_DIRECTORIES|ALTERNATE_OBJECT_DIRECTORIES)\b"
+)
+# VAR=x, export VAR=x, $env:VAR = x, Set-Item Env:VAR.
+_MOVES_GIT = re.compile(rf"\b{_MOVED}\s*\+?=|Env:\\?{_MOVED}", re.IGNORECASE)
+
+_COMMIT_VALUED = {"--message", "--file", "--reuse-message", "--reedit-message", "--fixup",
+                  "--squash", "--author", "--date", "--template", "--cleanup", "--trailer",
+                  "--pathspec-from-file"}  # fmt: skip
+# Options that commit working-tree content the index does not hold (--patch picks it from
+# the worktree, with answers on stdin).
+_BEYOND = ("--all", "--include", "--only", "--patch", "--interactive", "--pathspec-from-file")
+
+
+def _commit_args(args: list[str]) -> tuple[bool, list[str]]:
+    """(whether the commit takes tracked changes beyond the index, its -m messages)."""
+    beyond, i = False, 0
+    messages: list[str] = []
+    while i < len(args):
+        word = args[i]
+        if word == "--":
+            return True, messages
+        option, eq, value = word.partition("=")
+        # git takes any unique prefix of a long option (--pat is --patch, --mess --message).
+        long = len(option) > 2 and option.startswith("--")
+        if long and any(full.startswith(option) for full in _BEYOND):
+            beyond = True
+        valued = long and any(full.startswith(option) for full in _COMMIT_VALUED)
+        if long and "--message".startswith(option):
+            messages.append(value if eq else (args[i + 1] if i + 1 < len(args) else ""))
+        if valued and not eq:
+            i += 1
+        elif re.match(r"^-[^-]", word):
+            for j, letter in enumerate(word[1:], 1):
+                beyond |= letter in "aiop"
+                if letter in "mFcCt":  # takes the rest of the word or the next one
+                    rest = word[j + 1 :]
+                    if not rest:
+                        i += 1
+                        rest = args[i] if i < len(args) else ""
+                    if letter == "m":
+                        messages.append(rest)
+                    break
+        elif not word.startswith("-"):
+            beyond = True  # a path: its worktree content is committed
+        i += 1
+    return beyond, messages
+
+
+def commit_secrets(command: str, cwd: str | None) -> list[str]:
+    """Reasons to deny a Bash ``command`` whose ``git commit`` would record a live credential.
+
+    Fails closed: a git error, an output over MAX_DIFF_BYTES or a git environment override
+    is itself a reason.
+    """
+    reasons: list[str] = []
+    if "commit" not in re.sub(r"[\\'\"$]", "", command):  # c\ommit, co''mmit, co$'mmit'
+        return reasons  # most commands: no parsing, no git
+    if _MOVES_GIT.search(command):
+        # Set anywhere in the line (export, $env:, a prefix): the check would read another
+        # repository or index than the commit does.
+        return ["git commit: a GIT_* repository or index override is not checked for secrets"]
+    try:
+        calls = list(_git_calls(command, cwd or ""))
+    except ValueError:
+        # Unbalanced quotes (a heredoc with an apostrophe): unreadable, so a commit in it
+        # cannot be ruled out.
+        return ["git commit: the command line could not be read to check it for secrets"]
+    for after, here, env, options, sub in calls:
+        if not sub or sub[0] != "commit":
+            continue
+        if cwd is None:
+            reasons.append("git commit: the hook input has no cwd to check it in")
+            continue
+        # The check would read another repository or index than the commit does.
+        moved = [a.split("=")[0] for a in env if a.startswith("GIT_")] + [
+            o for o in options if o in ("--git-dir", "--work-tree", "--namespace")
+        ]
+        if moved:
+            reasons.append(f"git commit with {', '.join(moved)} is not checked for secrets")
+            continue
+        beyond, messages = _commit_args(sub[1:])
+        try:
+            diff = _git(here, "diff", "--cached", *DIFF)
+            if beyond or after:
+                diff += "\n" + _git(here, "diff", *DIFF)
+            # A command before the commit (git add f, echo > f) can stage what the index
+            # does not hold yet: read untracked files whole as well.
+            untracked = _untracked(here) if after else {}
+        except (GitError, OSError) as exc:
+            reasons.append(f"commit secret check failed ({exc})")
+            continue
+        added = _added_by_file(diff)
+        added.update(untracked)
+        for i, message in enumerate(messages):
+            added[f"commit message -m #{i + 1}"] = [message]
+        for name, lines in added.items():
+            kinds = sorted({kind for kind, _ in live_secrets("\n".join(lines))})
+            if kinds:
+                reasons.append(
+                    f"git commit would record a credential in {name} ({', '.join(kinds)})"
+                )
+    return reasons
+
+
+# ---------------------------------------------------------------- own-remote push
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_REF = re.compile(r"^[A-Za-z0-9][\w./-]*(?::[A-Za-z0-9][\w./-]*)?$")
+# No --tags or --follow-tags: only branches go out (a tag or note carries text too).
+_PUSH_FLAGS = frozenset(
+    {"-u", "--set-upstream", "-v", "--verbose", "-q", "--quiet", "-n", "--dry-run",
+     "--no-verify"}
+)  # fmt: skip
+# HTTPS only. Not a local path or file:// (the receiving repository's hooks run here), not
+# ext:: or another remote helper, and not ssh: ~/.ssh/config can redirect the host or run a
+# ProxyCommand, and git's config does not show it.
+_NETWORK_URL = re.compile(r"^https://", re.IGNORECASE)
+# Config that makes a push run a program, or send more than the named branches. Present at
+# all (not only changed) it ends the exemption: the program it names may be a file the agent
+# edited, which the fingerprint does not cover.
+_PUSH_PROGRAM = re.compile(
+    r"^(?:core\.(?:sshcommand|askpass|gitproxy)|gpg\..*program"
+    r"|push\.(?:gpgsign|followtags|recursesubmodules)"
+    r"|hook\..*|remote\..*\.(?:receivepack|uploadpack|vcs|push|mirror))$",
+    re.IGNORECASE,
+)
+_HELPER = re.compile(r"^credential\..*helper$", re.IGNORECASE)
+_HELPER_NAME = re.compile(r"^[A-Za-z0-9_-]*$")  # manager, osxkeychain, cache: not a path
+_SHELL_SYNTAX = re.compile(r"[;&|<>()`$\n{}]")
+# Hooks a push runs. A hook manager's stub (husky, pre-commit, lefthook, git-lfs) reads
+# its real commands from worktree files, so a hook present at all ends the exemption.
+_PUSH_HOOKS = ("pre-push", "reference-transaction")
+# Changed by ordinary work (push -u, checkout --track): left out of the fingerprint.
+_VOLATILE = re.compile(r"^branch\.", re.IGNORECASE)
+
+
+def _push_urls(cwd: str, remote: str) -> list[str]:
+    return _git(cwd, "remote", "get-url", "--push", "--all", remote).split()
+
+
+def git_snapshot(cwd: str) -> dict[str, Any] | None:
+    """The session's starting git state: every remote's push URLs, and a fingerprint of the
+    config and hooks a push runs (core.sshCommand, hooks, credential helpers, ...).
+    None outside a repository."""
+    try:
+        remotes = _git(cwd, "remote").split()
+        urls = sorted({u for r in remotes for u in _push_urls(cwd, r)})
+        return {"push_urls": urls, "fingerprint": _fingerprint(cwd)}
+    except GitError:
+        return None
+
+
+def _fingerprint(cwd: str) -> str:
+    h = hashlib.sha256()
+    for entry in sorted(_git(cwd, "config", "--list", "-z").split("\0")):
+        if not _VOLATILE.match(entry):
+            h.update(entry.encode("utf-8", "surrogatepass") + b"\0")
+    hooks = Path(cwd, _git(cwd, "rev-parse", "--git-path", "hooks").strip())
+    if hooks.is_dir():
+        for hook in sorted(hooks.iterdir()):
+            if hook.is_file() and hook.suffix != ".sample":
+                h.update(hook.name.encode() + b"\0" + hashlib.sha256(hook.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def _outside_helper(value: str, repo: list[Path]) -> bool:
+    """A credential helper that runs an installed program: a bare name (manager), or an
+    absolute path outside the repository with plain arguments (gh's ``!'/path/gh' auth
+    git-credential``). Not a script in the repository or a shell snippet."""
+    if _HELPER_NAME.match(value):
+        return True
+    command = value.removeprefix("!")
+    if _SHELL_SYNTAX.search(command):
+        return False
+    try:
+        word = shlex.split(command, posix=False)[0].strip("'\"")
+    except (ValueError, IndexError):
+        return False
+    if _HELPER_NAME.match(word):
+        return True  # !gh auth git-credential: a program found on PATH
+    program = Path(word)
+    if not program.is_absolute():
+        return False  # ./scripts/helper
+    program = program.resolve()
+    return not any(program.is_relative_to(r) for r in repo)
+
+
+def _runs_programs(cwd: str) -> bool:
+    """Whether a push here would run a program from config or a hook, push tags or notes,
+    or read a legacy remote file (.git/remotes, .git/branches) that config does not show."""
+    repo = [
+        Path(_git(cwd, "rev-parse", "--show-toplevel").strip()).resolve(),
+        Path(_git(cwd, "rev-parse", "--absolute-git-dir").strip()).resolve(),
+    ]
+    for entry in _git(cwd, "config", "--list", "-z").split("\0"):
+        key, _, value = entry.partition("\n")
+        if _PUSH_PROGRAM.match(key):
+            return True
+        if _HELPER.match(key) and not _outside_helper(value, repo):
+            return True
+        if re.match(r"(?i)^branch\..*\.merge$", key) and not value.startswith("refs/heads/"):
+            return True  # push.default=upstream would push to it: a tag or notes ref
+    if (repo[0] / ".gitmodules").exists():
+        return True  # a submodule push runs its own remote and hooks
+    hooks, *legacy = (
+        Path(cwd, _git(cwd, "rev-parse", "--git-path", p).strip())
+        for p in ("hooks", "remotes", "branches")
+    )
+    if any(p.is_file() or (p.is_dir() and any(p.iterdir())) for p in legacy):
+        return True  # git init may leave an empty branches/ folder
+    return any((hooks / name).exists() for name in _PUSH_HOOKS)
+
+
+def _ref_exists(cwd: str, ref: str) -> bool:
+    return bool(_git(cwd, "rev-parse", "--verify", "--quiet", ref, ok=(0, 1)).strip())
+
+
+def _branch_refspec(cwd: str, ref: str) -> bool:
+    """A refspec that pushes a local branch (or HEAD) to a branch: not a tag or note."""
+    src, _, dst = ref.partition(":")
+    if dst and not dst.startswith("refs/heads/"):
+        return False  # git resolves a short name against the remote's refs (notes, tags)
+    if src == "HEAD":
+        return True
+    if src.startswith("refs/"):
+        return src.startswith("refs/heads/") and _ref_exists(cwd, src)
+    # A short name git could read as a tag is refused, even if a branch has it too.
+    return _ref_exists(cwd, f"refs/heads/{src}") and not _ref_exists(cwd, f"refs/tags/{src}")
+
+
+def _plain_push(command: str) -> list[str] | None:
+    """The positional arguments of a command that is one plain ``git push``, else None."""
+    if any(c in command for c in ";&|<>()`$\n\r\\"):
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if words[:2] != ["git", "push"]:
+        return None  # also refuses -C, -c, --git-dir and env assignments before git
+    positional = [w for w in words[2:] if not w.startswith("-")]
+    if any(w not in _PUSH_FLAGS for w in words[2:] if w.startswith("-")):
+        return None  # --force, --receive-pack, --repo, --mirror, --delete, ...
+    if positional and not _NAME.match(positional[0]):
+        return None  # a URL or path in place of a remote name
+    if any(not _REF.match(ref) for ref in positional[1:]):
+        return None  # +force or :delete refspecs; tags and notes: see _branch_refspec
+    return positional
+
+
+def _default_remote(cwd: str) -> str:
+    branch = _git(cwd, "symbolic-ref", "--short", "-q", "HEAD", ok=(0, 1)).strip()
+    keys = [f"branch.{branch}.pushRemote", "remote.pushDefault", f"branch.{branch}.remote"]
+    for key in keys if branch else keys[1:2]:
+        value = _git(cwd, "config", "--get", key, ok=(0, 1)).strip()
+        if value:
+            return value
+    return "origin"
+
+
+def own_remote_push(command: str, cwd: str, start: dict[str, Any] | None) -> bool:
+    """Whether ``command`` is a plain ``git push`` to a remote the repository had at session
+    start, with the same push URLs and the same push-time config and hooks. Read now, so a
+    remote repointed (or a hook planted) after the session began is caught."""
+    args = _plain_push(command)
+    if args is None or not start or not start.get("push_urls"):
+        return False
+    try:
+        remote = args[0] if args else _default_remote(cwd)
+        if remote not in _git(cwd, "remote").split():
+            return False  # pushRemote and friends may name a URL
+        urls = _push_urls(cwd, remote)
+        return (
+            bool(urls)
+            and set(urls) <= set(start["push_urls"])
+            and all(_NETWORK_URL.match(u) for u in urls)
+            and _fingerprint(cwd) == start["fingerprint"]
+            and not _runs_programs(cwd)
+            and all(_branch_refspec(cwd, ref) for ref in args[1:])
+        )
+    except (GitError, OSError):
+        return False

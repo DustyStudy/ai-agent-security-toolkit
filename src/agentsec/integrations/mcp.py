@@ -624,6 +624,8 @@ class GuardedMCPClient:
             if self._taint:
                 self._session.mark_untrusted(f"mcp:{name}")
             result = await self._client.call_tool(name, args, **kwargs)
+            # The raw result: the audit copy below is redacted, which would hide the values.
+            await asyncio.to_thread(self._guard.record_result, name, result, self._session)
             # The guard's tool_result record gets this copy; the caller gets the result itself.
             # Built off the event loop, and not at all past the limits: a hostile result must
             # not stall every other request while only its audit record is redacted.

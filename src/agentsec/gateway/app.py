@@ -2630,12 +2630,20 @@ class Gateway:
 
         cut: set[int] = set()  # runs with a part only a prefix of was screened
         role = None
+        called: dict[str, Any] = {}  # tool_call_id -> tool name, for the data-flow record
         for i, m in enumerate(req["messages"]):
             where = f"{m['role']}[{i}]"
+            for tc in m.get("tool_calls") or () if m["role"] == "assistant" else ():
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and isinstance(tc.get("id"), str):
+                    called[tc["id"]] = fn.get("name")
             untrusted = m["role"] == "tool"
             if untrusted:
                 # Taint whatever the content: an image or an empty list is still a tool result.
                 session.mark_untrusted(f"tool[{i}]")
+                name = called.get(m.get("tool_call_id")) or m.get("name")
+                if mw.guard is not None and isinstance(name, str):
+                    mw.guard.record_result(name, m.get("content"), session)
             for part in m["content"] if isinstance(m.get("content"), list) else []:
                 ref = part.get("image_url") if isinstance(part, dict) else None
                 url = ref.get("url") if isinstance(ref, dict) else ref

@@ -399,6 +399,37 @@ Limits:
 - The dashboard has no instance filter: panels sum over every gateway the data source scrapes.
 - Verified: a test (`tests/test_grafana_examples.py`) checks that both files parse and that every metric and event name in them is one the gateway emits. The rules pass `promtool check rules` (Prometheus 3.5.0) and the original seven rules evaluate without error (the audit-write and SIEM-backlog rules added later were not part of that run). With a gateway in `trusted_header` mode under generated traffic, Grafana 12.1.1 loaded the dashboard from a provisioning file and every panel query returned data through its API, except "Policy expires in", which has no data without a bundle that sets `expires`. Not verified: the panels were not looked at in a browser, the dashboard was not imported through the Import dialog, and no alert was taken to firing. The bundle-rejected, policy-expiry, monitor-mode and OIDC cases were not exercised.
 
+## Active content in answers
+
+An answer a client renders as HTML or markdown can carry markup that runs or submits on the reader's behalf (insecure output handling). `OutputGuard` withholds an answer holding any of: `<script>`, an `on*=` event handler inside a tag, a `javascript:` or `vbscript:` URL, a script-capable `data:` URL (`text/html`, `image/svg+xml`, XML, XHTML), `<iframe>`, `<frame>`, `<frameset>`, `<object>`, `<embed>`, `<applet>`, `<portal>`, a `<form>` or `formaction=` (a click posts with the reader's cookies to the page's own origin: CSRF), `<meta>` (`http-equiv=refresh` navigates with no click) and `<base>` (re-points every relative URL after it). URL schemes are also checked with HTML character references decoded. Images and links to other hosts are the exfiltration checks' job (see `output.allowed_hosts`).
+
+The rule for code answers: markup inside a fenced code block (```` ``` ```` or `~~~`) is code a renderer shows and never runs, so it is not checked; an answer that explains XSS or CSRF with a fenced example passes. Everything else is checked, inline code spans (`` `<script>` ``) included, because the scan cannot know how every client renders them: it fails closed. Set `output.active_content` (in a bundle entry's `output` too) to fit the client:
+
+| Value | Effect |
+|---|---|
+| `block` (default) | The answer is withheld (`dangerous_content` in the `validation` record). |
+| `redact` | The markup's opening is replaced by `[removed]` and the rest delivered. |
+| `warn` | Delivered unchanged and audited. For clients that show answers as plain text (IDE chat panes, terminals) where prose such as "put it in a `<form>`" is common. |
+| `off` | Not checked. Only for clients that never render answers. |
+
+The LiteLLM plugin takes the same values as `agentsec_active_content`.
+
+## Cross-request risk window
+
+Each check judges one request, so a task split into pieces that each look harmless passes every one of them ("capability laundering"). The pieces still leave a trace: many requests from one user that each tripped something small. With a `risk` section the gateway counts, per user, the requests that produced a flagging audit record: `injection_signal`, a refused or held tool call (`tool_decision` other than `allow`), an answer blocked or redacted (`validation` with a `block` or `redact` finding, `gateway_output_changed`), `gateway_input_blocked`, `gateway_tool_calls_withheld`, `gateway_tool_definition_flagged`, `egress_blocked`, or a `dlp_match` other than PII in monitor mode or an allowlisted value. A request counts once however many records it produced. When `threshold` of them fall within `window_s` it writes one `risk_threshold_exceeded` record (with `threshold`, `window_s` and `action`) for the user; it alerts again only after the count has dropped below the threshold.
+
+```yaml
+risk:
+  threshold: 10      # flagged requests (2-1000)
+  window_s: 3600     # rolling window, up to 7 days
+  action: alert      # alert (default) | block
+  max_actors: 10000  # users tracked at once
+```
+
+With `action: block` and the group in enforce mode, the user's next requests get 429 `risk_limited` until enough flagged requests leave the window; other users are not affected. To count topic hits (say, requests about EDR evasion or ransomware), add a DLP custom detector in the `credentials` or `nhi` category with `monitor` on `upstream`: its matches count without changing the request.
+
+Limits: off by default. It sees only what the other checks flag, so a split whose every piece is clean passes. Pieces sent from several users or tokens, through another provider or a local model, or spread wider than the window are out of its reach. It counts chat completions, not MCP endpoint calls. State is per gateway process: a restart forgets it and each replica counts on its own. When more than `max_actors` users are tracked, the least recently flagged is forgotten, so someone holding many identities can push a user's count out.
+
 ## Failure behaviour
 
 | Failure | Result |
@@ -418,6 +449,7 @@ Limits:
 | Rate or concurrency limit | 429 |
 | A user with 32 open MCP sessions opens another | 429 (plain text); `DELETE` a session or let one idle out |
 | User over `limits.tokens_per_user_per_day` | 429 `budget_exceeded` with `Retry-After` (seconds until enough of the oldest spending leaves the 24-hour window); audited as `gateway_budget_exceeded`; nothing is forwarded |
+| User at the `risk` threshold with `action: block` (enforce mode) | 429 `risk_limited` until enough flagged requests leave `risk.window_s`; audited as `gateway_rejected` (within the 429 audit budget); nothing is forwarded |
 | More than `limits.max_connections` (default 1000) connections and requests open | 503 from the HTTP server: plain text, not audited or counted in `/metrics` |
 | More than 8 token verifications in flight (`oidc` mode) | 503 |
 | More than 32 upstream model calls in flight | 503 `busy`, at once (not queued) |

@@ -9,6 +9,7 @@ from typing import Any
 
 from agentsec.middleware.dlp import CATEGORY_OF, DEFAULT_DLP, DlpPolicy
 from agentsec.middleware.validators import (
+    ACTIVE_CONTENT,
     DlpValidator,
     OutputGuard,
     OutputValidator,
@@ -73,8 +74,11 @@ def group_policy(
     holdback_chars: int = 256,
     mcp: Iterable[str] | None = (),
     dlp: DlpPolicy = DEFAULT_DLP,
+    active_content: str = "block",
 ) -> GroupPolicy:
     protected = tuple(protected)
+    if not isinstance(active_content, str) or active_content not in ACTIVE_CONTENT:
+        raise ValueError(f"output.active_content must be one of {', '.join(ACTIVE_CONTENT)}")
     # An address can be 254 characters, a credential rule reads up to ~470 characters of
     # context before its value (the window keeps 2 * hold of it), and a custom detector's
     # longest match is unknown: a shorter window could release a value before it matches.
@@ -116,7 +120,10 @@ def group_policy(
         mode=mode,
         models=None if models is None else frozenset(models),
         output_guard=OutputGuard.default(
-            allowed_hosts=tuple(allowed_hosts), protected=protected, dlp=dlp
+            allowed_hosts=tuple(allowed_hosts),
+            protected=protected,
+            dlp=dlp,
+            active_content=ACTIVE_CONTENT[active_content],
         ),
         argument_guard=OutputGuard(arg_validators),
         block_on_injection=block_on_injection,

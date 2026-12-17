@@ -18,6 +18,7 @@ import functools
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import sys
@@ -58,7 +59,9 @@ from agentsec.middleware.dlp import (
 from agentsec.middleware.injection import _COMPACT, InjectionScanner, ScanResult
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive, fold
+from agentsec.middleware.risk import RiskWindow
 from agentsec.middleware.validators import (
+    ACTIVE_CONTENT,
     ENTITY_REF,
     Action,
     GuardResult,
@@ -103,7 +106,8 @@ _KEYS = frozenset(
         agentsec_policy agentsec_audit_log agentsec_mode agentsec_dlp agentsec_allowed_hosts
         agentsec_block_on_injection agentsec_log_content agentsec_team_policies
         agentsec_single_worker agentsec_unguarded_call_types agentsec_check_timeout_s
-        agentsec_max_stream_bytes
+        agentsec_max_stream_bytes agentsec_active_content agentsec_risk_threshold
+        agentsec_risk_window_s
     """.split()
 )
 
@@ -637,6 +641,7 @@ class PluginConfig:
     unguarded: frozenset[str] = frozenset()
     timeout_s: float = 10.0
     max_stream_bytes: int = 8 * 1024 * 1024
+    risk: RiskWindow | None = None  # flagged requests per actor (alert only)
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any]) -> PluginConfig:
@@ -692,6 +697,11 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
         if not isinstance(flags[key], bool):
             raise AgentsecConfigError(f"agentsec: {key} must be true or false")
     hosts = _str_list(params, "agentsec_allowed_hosts")
+    active = params.get("agentsec_active_content", "block")
+    if not isinstance(active, str) or active not in ACTIVE_CONTENT:
+        raise AgentsecConfigError(
+            f"agentsec: agentsec_active_content must be one of {', '.join(ACTIVE_CONTENT)}"
+        )
     # Either spelling: the request hook gets the proxy's name (transcription), the gate
     # LiteLLM's async one (atranscription).
     listed = {
@@ -707,6 +717,27 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
     timeout = params.get("agentsec_check_timeout_s", 10)
     if isinstance(timeout, bool) or not isinstance(timeout, int | float) or not 0 < timeout <= 120:
         raise AgentsecConfigError("agentsec: agentsec_check_timeout_s must be a number in (0, 120]")
+    risk = None
+    if params.get("agentsec_risk_threshold") is not None:
+        threshold = params["agentsec_risk_threshold"]
+        window = params.get("agentsec_risk_window_s", 3600)
+        if (
+            not isinstance(threshold, int)
+            or isinstance(threshold, bool)
+            or not isinstance(window, int | float)
+            or isinstance(window, bool)
+            or not math.isfinite(window)
+        ):
+            raise AgentsecConfigError(
+                "agentsec: agentsec_risk_threshold must be an integer and "
+                "agentsec_risk_window_s a number"
+            )
+        try:
+            risk = RiskWindow(threshold, float(window))
+        except ValueError as e:
+            raise AgentsecConfigError(f"agentsec: {e}") from None
+    elif "agentsec_risk_window_s" in params:
+        raise AgentsecConfigError("agentsec: agentsec_risk_window_s needs agentsec_risk_threshold")
     cap = params.get("agentsec_max_stream_bytes", 8 * 1024 * 1024)
     if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
         raise AgentsecConfigError("agentsec: agentsec_max_stream_bytes must be a positive integer")
@@ -742,7 +773,10 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
             # A link is audited, not removed: coding answers cite hosts no list can name. An
             # image or other URL a client fetches unasked, or a link holding a key, still is.
             "output_guard": OutputGuard.default(
-                allowed_hosts=hosts, dlp=dlp, links_action=Action.WARN
+                allowed_hosts=hosts,
+                dlp=dlp,
+                links_action=Action.WARN,
+                active_content=ACTIVE_CONTENT[active],
             ),
             # Tool arguments: secrets only, as in the gateway (PII and links are normal).
             "argument_guard": OutputGuard([_ArgSecrets()]),
@@ -750,6 +784,7 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
             "unguarded": unguarded,
             "timeout_s": float(timeout),
             "max_stream_bytes": cap,
+            "risk": risk,
         },
         files,
         flags["agentsec_log_content"],
@@ -3042,6 +3077,8 @@ class Checker:
         )
         if CANCEL.get() is not None:
             log.sink = _LiveSink(log.sink)
+        if self.config.risk is not None:
+            log.observer = self.config.risk.observe
         return log
 
     def _ctx(self, data: Mapping[str, Any], who: Mapping[str, Any]) -> _Ctx:

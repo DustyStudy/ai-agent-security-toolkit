@@ -103,6 +103,7 @@ from agentsec.middleware.cef import CefSink
 from agentsec.middleware.dlp import MAX_MATCH_RECORDS, DlpMatch
 from agentsec.middleware.injection import InjectionScanner, spotlight
 from agentsec.middleware.pipeline import AgentMiddleware
+from agentsec.middleware.risk import RiskWindow
 from agentsec.middleware.siem import BackgroundSink
 from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard, argument_text
 from agentsec.sandbox.adapters import parse_openai_tool_call
@@ -907,6 +908,7 @@ class Gateway:
             if config.tokens_per_user_per_day is None
             else _TokenBudget(config.tokens_per_user_per_day, clock)
         )
+        self._risk = None if config.risk is None else RiskWindow(**config.risk, clock=clock)
         self._preauth_audit = _AuditBudget(PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_PER_MIN, clock)
         self._refused_audit = _AuditBudget(
             PREAUTH_AUDIT_BURST,
@@ -1912,7 +1914,11 @@ class Gateway:
         # its budget.
         if user is None and not self._preauth_audit.allow(peer or ""):
             return
-        if e.code == "rate_limited" and user is not None and not self._limited_audit.allow(user):
+        if (
+            e.code in ("rate_limited", "risk_limited")
+            and user is not None
+            and not self._limited_audit.allow(user)
+        ):
             return
         try:
             self._audit.bind(actor=user).log(
@@ -2091,6 +2097,10 @@ class Gateway:
             actor=user, session_id=request_id, email_key=key, detectors=gp.dlp.detectors
         )
         enforce = gp.mode == "enforce"
+        if self._risk is not None:
+            if enforce and self._risk.blocked(user):
+                raise HttpError(429, "too many flagged requests", "risk_limited")
+            log.observer = self._risk.observe
         req = self._parse(body, gp)
         stream = req.pop("stream")
         include_usage = req.pop("include_usage")

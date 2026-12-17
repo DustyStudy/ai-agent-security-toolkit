@@ -1833,9 +1833,36 @@ _DANGEROUS = (
     (_scheme("javascript"), "javascript: URL", True),
     (_scheme("vbscript"), "vbscript: URL", True),
     (_InTagEventHandler(), "inline event handler", False),
-    (re.compile(r"data\s*\\?:\s*text\\?/html", re.IGNORECASE), "data:text/html URL", True),
-    (re.compile(r"<\s*(?:iframe|object|embed)\b", re.IGNORECASE), "embedded frame/object", False),
+    (
+        # Documents a browser runs script in: HTML, SVG and XML (incl. XHTML) data URLs.
+        re.compile(
+            r"data\s*\\?:\s*(?:text\\?/html|image\\?/svg|(?:text|application)\\?/(?:[\w.+-]*\+)?xml)",
+            re.IGNORECASE,
+        ),
+        "script-capable data: URL",
+        True,
+    ),
+    (
+        re.compile(r"<\s*(?:i?frame|frameset|object|embed|applet|portal)\b", re.IGNORECASE),
+        "embedded frame/object",
+        False,
+    ),
+    # A form posts with the reader's cookies to the page's own origin (CSRF): one click on a
+    # rendered "Confirm" button, or formaction on a button that joins a form already on the page.
+    (re.compile(r"<\s*form\b|\bformaction\s*=", re.IGNORECASE), "form (CSRF)", True),
+    # <meta http-equiv=refresh> navigates with no click; <base href> re-points every relative
+    # link and script the page loads after the answer.
+    (re.compile(r"<\s*(?:meta|base)\b", re.IGNORECASE), "meta/base tag", False),
 )
+
+# Policy names for DangerousContentValidator's action (gateway output.active_content, LiteLLM
+# agentsec_active_content): what happens to script, frames, forms and similar markup in answers.
+ACTIVE_CONTENT: dict[str, Action | None] = {
+    "block": Action.BLOCK,
+    "redact": Action.REDACT,
+    "warn": Action.WARN,
+    "off": None,
+}
 
 # "&" that starts a character reference (named, decimal or hex, ";" optional).
 _CHAR_REF = re.compile(r"&(?=#?[A-Za-z0-9])")
@@ -2038,13 +2065,19 @@ class OutputGuard:
         protected: Sequence[str] = (),
         dlp: DlpPolicy = DEFAULT_DLP,
         links_action: Action | None = None,
+        active_content: Action | None = Action.BLOCK,
     ) -> OutputGuard:
-        """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup."""
+        """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup.
+
+        ``active_content``: the action on script, frames, forms and other markup that runs or
+        submits once rendered as HTML (:class:`DangerousContentValidator`); None turns it off,
+        for clients that never render answers as HTML or markdown."""
         validators: list[OutputValidator] = [
             DlpValidator(dlp),
             ExfilLinkValidator(allowed_hosts, links_action=links_action),
-            DangerousContentValidator(),
         ]
+        if active_content is not None:
+            validators.append(DangerousContentValidator(active_content))
         if protected:
             validators.append(ProtectedStringValidator(protected))
         return cls(validators)

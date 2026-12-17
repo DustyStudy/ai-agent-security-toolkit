@@ -35,7 +35,7 @@ FORMAT = "agentsec-bundle-v1"
 MAX_FILE_BYTES = 1024 * 1024
 
 _ENTRY_KEYS = {"group", "tools", "mode", "models", "output", "input", "mcp", "dlp"}
-_OUTPUT_KEYS = {"allowed_hosts", "protected", "stream_mode", "holdback_chars"}
+_OUTPUT_KEYS = {"allowed_hosts", "protected", "stream_mode", "holdback_chars", "active_content"}
 _MANIFEST_KEYS = {"revision", "created", "expires", "group_policies", "mcp_pins"}
 
 
@@ -330,6 +330,7 @@ def load_bundle(
                 protected=_strs(output.get("protected", []), f"{where}.output.protected"),
                 stream_mode=stream_mode,
                 holdback_chars=holdback_chars,
+                active_content=output.get("active_content", "block"),
                 mcp=mcp,
                 dlp=dlp,
                 **flags,

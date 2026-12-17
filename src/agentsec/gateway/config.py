@@ -18,6 +18,7 @@ from agentsec.gateway.oidc import SUPPORTED_ALGORITHMS, OidcSettings
 from agentsec.gateway.policyset import ANY_GROUP, PolicySet, group_policy, stream_settings
 from agentsec.gateway.tokens import TokenSettings
 from agentsec.middleware.dlp import DlpConfigError, DlpPolicy
+from agentsec.middleware.risk import RiskWindow
 from agentsec.sandbox.policy import Policy, load_yaml_strict
 
 
@@ -118,6 +119,8 @@ class GatewayConfig:
     scim_require_provisioned: bool = False  # set: only users the IdP provisioned get in
     scim_store: str = "scim.db"  # the provisioned-user directory (SQLite)
     saml: Any = None  # SamlSettings when set: /saml/login and /saml/acs mint access tokens
+    # set: RiskWindow arguments (flagged requests per user over a rolling window)
+    risk: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +215,7 @@ _TOP = {
     "policy_hook",
     "scim",
     "saml",
+    "risk",
 }
 _SECTIONS: dict[str, set[str]] = {
     "listen": {
@@ -248,7 +252,7 @@ _SECTIONS: dict[str, set[str]] = {
         "mfa_amr",
         "mfa_acr",
     },
-    "output": {"allowed_hosts", "protected", "stream_mode", "holdback_chars"},
+    "output": {"allowed_hosts", "protected", "stream_mode", "holdback_chars", "active_content"},
     "input": {"block_on_injection", "spotlight_tool_results"},
     "dlp": {"categories", "detectors", "allow", "fingerprint_key"},
     "limits": {
@@ -268,6 +272,7 @@ _SECTIONS: dict[str, set[str]] = {
         "shutdown_timeout_s",
     },
     "audit": {"file", "log_content", "cef_file", "siem"},
+    "risk": {"threshold", "window_s", "action", "max_actors"},
     "siem": {
         "url",
         "format",
@@ -352,6 +357,24 @@ def _positive(section: dict[str, Any], key: str, default: Any, kind: type = int)
     if not math.isfinite(value) or value <= 0:
         raise ConfigError(f"{key} must be a positive finite number")
     return value
+
+
+def _risk(data: dict[str, Any]) -> dict[str, Any] | None:
+    """The ``risk`` section as RiskWindow arguments; absent: no cross-request count."""
+    if data.get("risk") is None:
+        return None
+    risk = _section(data, "risk")
+    args = {
+        "threshold": _positive(risk, "threshold", 10),
+        "window_s": _positive(risk, "window_s", 3600.0, float),
+        "action": _typed(risk.get("action", "alert"), str, "risk.action"),
+        "max_actors": _positive(risk, "max_actors", 10_000),
+    }
+    try:
+        RiskWindow(**args)
+    except ValueError as e:
+        raise ConfigError(str(e)) from None
+    return args
 
 
 def _is_loopback(host: str) -> bool:
@@ -712,6 +735,7 @@ def _single_policy(
             protected=_strs(output.get("protected", []), "output.protected"),
             stream_mode=stream_mode,
             holdback_chars=holdback_chars,
+            active_content=output.get("active_content", "block"),
             mcp=None,  # one policy for everyone: every configured MCP upstream, gated by its keys
             dlp=dlp,
             **flags,
@@ -1080,4 +1104,5 @@ def load_config(
             scim.get("require_provisioned", False), bool, "scim.require_provisioned"
         ),
         saml=_saml(data, base, tokens),
+        risk=_risk(data),
     )

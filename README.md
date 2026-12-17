@@ -6,6 +6,8 @@
 
 A Python toolkit for developers and security teams. Measure how agents respond to prompt injection, enforce which tools they can call, validate what leaves the system, and record decisions in a tamper-evident audit log.
 
+In the 0.21.0 evaluation of Llama 3.1 8B, attack success fell from 37.9% with the model alone to 0.0% with the full toolkit enabled. In the 0.24.0 500-case fuzz matrix on Qwen2.5-Coder 14B, which follows far more injected instructions, 48 of 500 cases (9.6%) still succeeded behind the toolkit; all were canary echoes, with no tool misuse, exfiltration or prompt leak. [Measured results and their limits](#measured-results).
+
 [Quickstart](#quickstart) · [Measured results](#measured-results) · [Production guide](docs/PRODUCTION.md) · [Reference](docs/REFERENCE.md)
 
 [![PyPI](https://img.shields.io/pypi/v/ai-agent-security-toolkit)](https://pypi.org/project/ai-agent-security-toolkit/)

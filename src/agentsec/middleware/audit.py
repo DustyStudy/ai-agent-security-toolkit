@@ -519,7 +519,10 @@ class AuditLogger:
             head.seq += 1
             head.prev_hash = record["hash"]
         if self.observer is not None:
-            self.observer(self, record)
+            try:
+                self.observer(self, record)
+            except Exception:  # noqa: BLE001 - the record is written; the caller goes on
+                _LOG.warning("audit observer failed", exc_info=True)
         return record
 
     def _clean_field(self, key: str, value: Any) -> Any:

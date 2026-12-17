@@ -59,7 +59,7 @@ from agentsec.middleware.dlp import (
 from agentsec.middleware.injection import _COMPACT, InjectionScanner, ScanResult
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive, fold
-from agentsec.middleware.risk import RiskWindow
+from agentsec.middleware.risk import RiskWindow, refused
 from agentsec.middleware.validators import (
     ACTIVE_CONTENT,
     ENTITY_REF,
@@ -107,7 +107,7 @@ _KEYS = frozenset(
         agentsec_block_on_injection agentsec_log_content agentsec_team_policies
         agentsec_single_worker agentsec_unguarded_call_types agentsec_check_timeout_s
         agentsec_max_stream_bytes agentsec_active_content agentsec_risk_threshold
-        agentsec_risk_window_s
+        agentsec_risk_window_s agentsec_reject_assistant_prefill
     """.split()
 )
 
@@ -642,6 +642,7 @@ class PluginConfig:
     timeout_s: float = 10.0
     max_stream_bytes: int = 8 * 1024 * 1024
     risk: RiskWindow | None = None  # flagged requests per actor (alert only)
+    reject_prefill: bool = False  # refuse a request whose last turn is the assistant's
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any]) -> PluginConfig:
@@ -692,6 +693,7 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
         ("agentsec_block_on_injection", True),
         ("agentsec_log_content", False),
         ("agentsec_single_worker", False),
+        ("agentsec_reject_assistant_prefill", False),
     ):
         flags[key] = params.get(key, default)
         if not isinstance(flags[key], bool):
@@ -785,6 +787,7 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
             "timeout_s": float(timeout),
             "max_stream_bytes": cap,
             "risk": risk,
+            "reject_prefill": flags["agentsec_reject_assistant_prefill"],
         },
         files,
         flags["agentsec_log_content"],
@@ -831,6 +834,32 @@ def _load(path: str, key: str, files: dict[str, str], build: Callable[[Any], Any
 def _policy(path: str, key: str, files: dict[str, str]) -> Policy:
     policy: Policy = _load(path, key, files, Policy.from_dict)
     return policy
+
+
+def _fresh(data: Mapping[str, Any], path: Path_) -> bool:
+    """Whether a request string is new this turn: not in a ``messages`` (or Responses
+    ``input``) item at or before the last assistant one, which the client re-sends."""
+    if len(path) < 2 or not isinstance(path[1], int):
+        return True
+    items = data.get(path[0])
+    if not isinstance(items, list):
+        return True
+    last = max(
+        (i for i, m in enumerate(items) if isinstance(m, dict) and m.get("role") == "assistant"),
+        default=-1,
+    )
+    return path[1] > last
+
+
+def _prefilled(data: Mapping[str, Any]) -> bool:
+    """Whether the conversation ends in an assistant turn (chat and Anthropic ``messages``,
+    Responses ``input``): the model would continue text the caller wrote (sockpuppeting)."""
+    for key in ("messages", "input"):
+        items = data.get(key)
+        if isinstance(items, list) and items and isinstance(items[-1], dict):
+            if items[-1].get("role") == "assistant":
+                return True
+    return False
 
 
 def _text(value: Any) -> str | None:
@@ -3078,7 +3107,11 @@ class Checker:
         if CANCEL.get() is not None:
             log.sink = _LiveSink(log.sink)
         if self.config.risk is not None:
-            log.observer = self.config.risk.observe
+            # One count per hook call: the session id comes from a call id the client may
+            # set, so a repeated one must not fold every request into one.
+            risk, nonce = self.config.risk, uuid.uuid4().hex
+            log.observer = lambda lg, rec: risk.observe(lg, rec, nonce)
+            log.risk_request = nonce  # type: ignore[attr-defined]
         return log
 
     def _ctx(self, data: Mapping[str, Any], who: Mapping[str, Any]) -> _Ctx:
@@ -3160,6 +3193,9 @@ class Checker:
                 msg = "this endpoint is not covered by the agentsec guardrail"
                 self._block(c, "unsupported_route", msg, status=403, call_type=call_type)
             return [], _Mark((call_type,))
+        if self.config.reject_prefill and _prefilled(data):
+            msg = "the last message is the assistant's (prefill); end with a user turn"
+            self._block(c, "assistant_prefill", msg)
         edits: list[Edit] = []
         self._params(c, data, call_type)
         sent = self._tools(c, data, edits)
@@ -3268,7 +3304,13 @@ class Checker:
                     _windows(group, budget=True)
             tool = {s.path for s in [*texts, *views] if _in_tool_result(body, s.path)}
             if self.config.risk is not None:  # composition templates: the caller's own text
-                self.config.risk.observe_texts(c.log, [s.text for s in texts if s.path not in tool])
+                own = [s for s in texts if s.path not in tool]
+                self.config.risk.observe_texts(
+                    c.log,
+                    [s.text for s in own],
+                    [s.text for s in own if _fresh(data, s.path)],
+                    getattr(c.log, "risk_request", None),
+                )
             weak = self._screen(c, [*texts, *views], record, runs, source, tool)
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
             if weak and call is not None:
@@ -4036,6 +4078,7 @@ class Checker:
             strings=len(results),
             text=_audit_text(c, [r.text for r in results]),
             delivered=all(r.allowed for r in results),
+            **({"refusal": True} if any(refused(t) for t in texts) else {}),
         )
         found = [v for r in results for v in r.violations]
         matches = [v.detail for v in found if v.detail and v.detail.get("surface") is not None]

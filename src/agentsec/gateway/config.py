@@ -253,7 +253,7 @@ _SECTIONS: dict[str, set[str]] = {
         "mfa_acr",
     },
     "output": {"allowed_hosts", "protected", "stream_mode", "holdback_chars", "active_content"},
-    "input": {"block_on_injection", "spotlight_tool_results"},
+    "input": {"block_on_injection", "spotlight_tool_results", "reject_assistant_prefill"},
     "dlp": {"categories", "detectors", "allow", "fingerprint_key"},
     "limits": {
         "max_body_bytes",
@@ -361,7 +361,7 @@ def _positive(section: dict[str, Any], key: str, default: Any, kind: type = int)
 
 def _risk(data: dict[str, Any]) -> dict[str, Any] | None:
     """The ``risk`` section as RiskWindow arguments; absent: no cross-request count."""
-    if data.get("risk") is None:
+    if "risk" not in data:
         return None
     risk = _section(data, "risk")
     args = {
@@ -724,6 +724,9 @@ def _single_policy(
         ),
         "spotlight_tool_results": _typed(
             inp.get("spotlight_tool_results", False), bool, "spotlight_tool_results"
+        ),
+        "reject_assistant_prefill": _typed(
+            inp.get("reject_assistant_prefill", False), bool, "reject_assistant_prefill"
         ),
     }
     try:

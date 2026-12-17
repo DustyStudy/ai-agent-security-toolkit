@@ -33,6 +33,7 @@ class GroupPolicy:
     argument_guard: OutputGuard
     block_on_injection: bool
     spotlight_tool_results: bool
+    reject_assistant_prefill: bool = False  # a last message from the assistant: 400
     stream_mode: str = "buffer"  # holdback: stream text that is held_chars behind and checked
     holdback_chars: int = 256
     mcp: frozenset[str] | None = frozenset()  # MCP upstreams this group may reach; None: all
@@ -70,6 +71,7 @@ def group_policy(
     protected: Iterable[str] = (),
     block_on_injection: bool = True,
     spotlight_tool_results: bool = False,
+    reject_assistant_prefill: bool = False,
     stream_mode: str = "buffer",
     holdback_chars: int = 256,
     mcp: Iterable[str] | None = (),
@@ -128,6 +130,7 @@ def group_policy(
         argument_guard=OutputGuard(arg_validators),
         block_on_injection=block_on_injection,
         spotlight_tool_results=spotlight_tool_results,
+        reject_assistant_prefill=reject_assistant_prefill,
         stream_mode=stream_mode,
         holdback_chars=holdback_chars,
         mcp=None if mcp is None else frozenset(mcp),

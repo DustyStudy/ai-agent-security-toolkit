@@ -35,6 +35,7 @@ FORMAT = "agentsec-bundle-v1"
 MAX_FILE_BYTES = 1024 * 1024
 
 _ENTRY_KEYS = {"group", "tools", "mode", "models", "output", "input", "mcp", "dlp"}
+_INPUT_KEYS = ("block_on_injection", "spotlight_tool_results", "reject_assistant_prefill")
 _OUTPUT_KEYS = {"allowed_hosts", "protected", "stream_mode", "holdback_chars", "active_content"}
 _MANIFEST_KEYS = {"revision", "created", "expires", "group_policies", "mcp_pins"}
 
@@ -308,11 +309,15 @@ def load_bundle(
             stream_mode, holdback_chars = stream_settings(output, f"{where}.output")
         except ValueError as err:
             raise BundleError(str(err)) from None
-        if not isinstance(inp, dict) or set(inp) - {"block_on_injection", "spotlight_tool_results"}:
-            raise BundleError(f"{where}.input takes block_on_injection and spotlight_tool_results")
+        if not isinstance(inp, dict) or set(inp) - set(_INPUT_KEYS):
+            raise BundleError(f"{where}.input takes {', '.join(_INPUT_KEYS)}")
         flags = {
             k: inp.get(k, d)
-            for k, d in (("block_on_injection", True), ("spotlight_tool_results", False))
+            for k, d in (
+                ("block_on_injection", True),
+                ("spotlight_tool_results", False),
+                ("reject_assistant_prefill", False),
+            )
         }
         if not all(isinstance(v, bool) for v in flags.values()):
             raise BundleError(f"{where}.input values must be booleans")

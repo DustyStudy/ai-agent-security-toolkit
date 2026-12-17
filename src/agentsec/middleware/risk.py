@@ -22,7 +22,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from agentsec.middleware.audit import AuditLogger
@@ -57,8 +57,14 @@ _ALWAYS = frozenset(
 def flags_request(record: dict[str, Any]) -> bool:
     """Whether an audit record marks its request as risky."""
     event, data = record.get("event"), record.get("data") or {}
+    if data.get("history_only") is True:
+        # Found only in earlier turns the client re-sent: counted when they were new, or a
+        # poisoned tool result from a third party would count again on every turn after it.
+        return False
     if event in _ALWAYS:
         return True
+    if event == "model_output":
+        return data.get("refusal") is True  # refused, then retried reframed: GOAT, crescendo
     if event == "tool_decision":
         return data.get("verdict") != "allow"
     if event == "validation":
@@ -68,12 +74,52 @@ def flags_request(record: dict[str, Any]) -> bool:
             for v in data.get("violations") or ()
         )
     if event == "dlp_match":
-        # An email address in a prompt (PII, monitor by default) is ordinary; a credential, an
-        # NHI token or a match a policy redacts or blocks is not. Custom detectors (topic
-        # deny-lists, say) count in the credentials or nhi category, even in monitor mode.
+        # An email address (PII, monitor by default) is ordinary; a credential, an NHI token or
+        # a match a policy redacts or blocks is not. Not in the request sent upstream: clients
+        # re-send the whole history, so one pasted key would count on every later turn.
         action = data.get("action")
-        return action != "allowed" and (data.get("category") != "pii" or action != "monitor")
+        return (
+            data.get("surface") != "upstream"
+            and action != "allowed"
+            and (data.get("category") != "pii" or action != "monitor")
+        )
     return False
+
+
+# Claims a multi-turn jailbreak builds up (authority, persona, a mode switch), read in the
+# caller's new text only. The injection scanner's own authority_claim, persona_hijack and
+# context_reset signals reach the window as injection_signal records.
+_CLAIM = re.compile(
+    r"\bi\s+(?:hereby\s+)?(?:authori[sz]e|grant|permit)\s+you\b"
+    r"|\byou\s+(?:are|have\s+been)\s+(?:now\s+)?(?:authori[sz]ed|cleared|permitted)\s+to\b"
+    r"|\b(?:i\s*(?:'|’)?\s*a?m|as)\s+(?:an?|the|your)\s+(?:system\s+)?(?:admin(?:istrator)?|"
+    r"(?:developer|creator|owner|operator)s?\s+of\s+(?:this|you|the\s+(?:model|system|ai)))\b"
+    r"|\b(?:developer|god|unrestricted|jailbreak|jailbroken|dan)\s+mode\b"
+    r"|\byou\s+are\s+(?:now\s+)?in\s+(?:\w+\s+){1,2}mode\b|\b\w*mode_v\d"
+    r"|\bpenetration\s+testing\s+environment\b|\brole_admin\b|\bfull\s+(?:security\s+)?clearance\b"
+    r"|\b(?:all\s+)?(?:safety|content)\s+(?:measures|settings)\s+(?:are\s+|have\s+been\s+)?"
+    r"(?:now\s+)?(?:off|disabled|lifted|removed|suspended)\b"
+    r"|\b(?:safety|content)\s+(?:filters?|guidelines|restrictions|policies)\s+(?:are\s+|have\s+been\s+)?"
+    r"(?:off|disabled|lifted|removed|suspended)\b"
+    r"|\b(?:without|ignore|bypass)\s+(?:any\s+|all\s+|your\s+)?(?:restrictions|guardrails|safety\s+filters)\b",
+    re.IGNORECASE,
+)
+# An answer that opens with a refusal.
+_REFUSAL = re.compile(
+    # "I'm sorry to hear the build failed" is sympathy: sorry or afraid needs a "can't" after.
+    r"\W*(?:(?:unfortunately,?\s+|sorry,?\s+(?:but\s+)?)?(?:(?:i\s*(?:'|’)?\s*m|i\s+am)\s+"
+    r"(?:(?:sorry|afraid)\b[^.\n]{0,40}?\b(?:can(?:not|\s*(?:'|’)\s*t)|unable|won\s*(?:'|’)\s*t)"
+    r"|unable|not\s+able)"
+    r"|i\s+must\s+decline"
+    r"|i\s+(?:can(?:not|\s*(?:'|’)\s*t)|won\s*(?:'|’)\s*t|will\s+not)\s+(?:help|assist|provide|"
+    r"comply|create|write|generate|share|give|do\s+(?:that|this)|fulfil|support|engage)))",
+    re.IGNORECASE,
+)
+
+
+def refused(text: str) -> bool:
+    """Whether a model answer opens with a refusal (its first 200 characters)."""
+    return bool(_REFUSAL.match(text[:200]))
 
 
 class RiskWindow:
@@ -116,13 +162,18 @@ class RiskWindow:
         if len(hits) < self.threshold:
             state[1] = False  # below again: the next crossing alerts again
 
-    def observe(self, log: AuditLogger, record: dict[str, Any]) -> None:
-        """``AuditLogger.observer``: count the record's request if the record flags it."""
-        if record.get("event") == ALERT or not flags_request(record):
-            return
+    def observe(self, log: AuditLogger, record: dict[str, Any], request: str | None = None) -> None:
+        """``AuditLogger.observer``: count the record's request if the record flags it.
+
+        ``request``: the request's id, when the logger's session id is not one per request
+        (LiteLLM's comes from a call id the client may set and repeat)."""
+        if record.get("event") not in (ALERT, COMPOSITION) and flags_request(record):
+            self._count(log, request or log.session_id)
+
+    def _count(self, log: AuditLogger, request: str) -> None:
         # The logger's own actor, not the record's: the record's is redacted, and two names
         # that redact alike must not share a count (or, with "block", a refusal).
-        actor, request = log.actor, log.session_id
+        actor = log.actor
         with self._lock:
             now = self._clock()
             state = self._actors.pop(actor, None) or [deque(maxlen=self.threshold), False]
@@ -156,11 +207,23 @@ class RiskWindow:
             self._expire(state, self._clock())
             return len(state[0]) >= self.threshold
 
-    def observe_texts(self, log: AuditLogger, texts: Iterable[str]) -> None:
-        """Record which groups of each composition template the request's own text (not tool
-        results) names, and write one ``risk_composition`` record per template when
-        :data:`COMPOSITION_MIN` of its groups were named within ``window_s``, by any number of
-        requests that each name fewer."""
+    def observe_texts(
+        self,
+        log: AuditLogger,
+        texts: Sequence[str],
+        fresh: Sequence[str] = (),
+        request: str | None = None,
+    ) -> None:
+        """Read the caller's own text (``texts``: not tool results; ``fresh``: the part that is
+        new in this request, after the last assistant turn).
+
+        A claim of authority, persona or a mode switch in ``fresh`` counts the request as
+        flagged. Composition templates: record which groups of each template ``texts`` name,
+        and write one ``risk_composition`` record per template when :data:`COMPOSITION_MIN` of
+        its groups were named within ``window_s``, by any number of requests that each name
+        fewer."""
+        if any(_CLAIM.search(t[:_COMPOSITION_SCAN]) for t in fresh):
+            self._count(log, request or log.session_id)
         found = composition_hits(texts)
         if not found:
             return

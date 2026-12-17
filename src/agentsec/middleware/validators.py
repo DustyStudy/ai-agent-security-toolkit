@@ -1836,24 +1836,54 @@ _DANGEROUS = (
     (
         # Documents a browser runs script in: HTML, SVG and XML (incl. XHTML) data URLs.
         re.compile(
-            r"data\s*\\?:\s*(?:text\\?/html|image\\?/svg|(?:text|application)\\?/(?:[\w.+-]*\+)?xml)",
+            r"\bdata\s*\\?:\s*(?:text\\?/html|image\\?/svg|(?:text|application)\\?/(?:[\w.+-]*\+)?xml)",
             re.IGNORECASE,
         ),
         "script-capable data: URL",
         True,
     ),
+    (re.compile(r"<\s*(?:iframe|object|embed)\b", re.IGNORECASE), "embedded frame/object", False),
+)
+
+
+class _InTagFormAttribute(_InTagEventHandler):
+    """``form=`` (an input or button outside any form joins one on the page by its id) and the
+    ``formaction``/``formmethod``/... overrides, inside a tag, read as the event handlers are."""
+
+    _HANDLER = re.compile(r"form(?:action|method|enctype|target)?", re.IGNORECASE)
+
+
+# A tag is open when its name ends at whitespace, "/" or ">" (or the text ends): "<base-button>"
+# and "<metadata>" are other elements. Checked outside code spans as well as fences: these names
+# are common in prose about HTML and JSX ("wrap the inputs in a `<form>`").
+_END = r"(?=[\t\n\f\r />]|$)"
+_DANGEROUS_OUTSIDE_CODE = (
     (
-        re.compile(r"<\s*(?:i?frame|frameset|object|embed|applet|portal)\b", re.IGNORECASE),
+        re.compile(r"<\s*(?:frame|frameset|applet|portal)" + _END, re.IGNORECASE),
         "embedded frame/object",
         False,
     ),
     # A form posts with the reader's cookies to the page's own origin (CSRF): one click on a
-    # rendered "Confirm" button, or formaction on a button that joins a form already on the page.
-    (re.compile(r"<form\b|\bformaction\s*=", re.IGNORECASE), "form (CSRF)", False),
+    # rendered "Confirm" button, or a button that joins a form already on the page.
+    (re.compile(r"<form" + _END, re.IGNORECASE), "form (CSRF)", False),
+    (_InTagFormAttribute(), "form (CSRF)", False),
     # <meta http-equiv=refresh> navigates with no click; <base href> re-points every relative
     # link and script the page loads after the answer.
-    (re.compile(r"<(?:meta|base|link)\b", re.IGNORECASE), "meta/base/link tag", False),
+    (re.compile(r"<(?:meta|base|link)" + _END, re.IGNORECASE), "meta/base/link tag", False),
 )
+
+
+def _blank_code_spans(text: str) -> str:
+    """``text`` with inline code spans blanked (same length): a renderer shows them as text."""
+    spans = _code_spans(text)
+    if not spans:
+        return text
+    parts, cursor = [], 0
+    for start, end in spans:
+        parts += (text[cursor:start], " " * (end - start))
+        cursor = end
+    return "".join(parts) + text[cursor:]
+
 
 # Policy names for DangerousContentValidator's action (gateway output.active_content, LiteLLM
 # agentsec_active_content): what happens to script, frames, forms and similar markup in answers.
@@ -1882,14 +1912,19 @@ class DangerousContentValidator:
     def check(self, text: str) -> list[Violation]:
         text = _outside_fences(text)  # code in a fenced block is shown, never rendered
         decoded = _unescape(text)
-        return [
-            Violation(self.name, f"{label} in output", self.action)
+        prose = _blank_code_spans(text)
+        found = [
+            label
             for pattern, label, check_decoded in _DANGEROUS
             if pattern.search(text) or (check_decoded and pattern.search(decoded))
+        ] + [label for pattern, label, _ in _DANGEROUS_OUTSIDE_CODE if pattern.search(prose)]
+        return [
+            Violation(self.name, f"{label} in output", self.action)
+            for label in dict.fromkeys(found)
         ]
 
     def sanitize(self, text: str) -> str:
-        for pattern, _, _ in _DANGEROUS:
+        for pattern, _, _ in (*_DANGEROUS, *_DANGEROUS_OUTSIDE_CODE):
             text = pattern.sub("[removed]", text)
         decoded = _unescape(text)
         if any(check and pattern.search(decoded) for pattern, _, check in _DANGEROUS):

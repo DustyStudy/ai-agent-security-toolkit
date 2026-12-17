@@ -406,7 +406,7 @@ def test_local_remote_gets_no_exemption(tmp_path):
     "key, value, exempt",
     [
         ("core.sshCommand", "./scripts/ssh-wrapper", False),
-        ("credential.helper", "/tmp/helper", False),
+        ("credential.helper", "scripts/helper", False),  # a relative path
         ("credential.helper", "!f() { cat; }; f", False),
         ("push.followTags", "true", False),
         ("push.recurseSubmodules", "on-demand", False),

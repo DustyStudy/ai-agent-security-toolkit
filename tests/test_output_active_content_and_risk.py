@@ -628,3 +628,34 @@ def test_gateway_prefill_ignores_a_trailing_system_turn(tmp_path):
     )
     body = {"model": "local", "messages": [*PREFILL, {"role": "system", "content": "."}]}
     assert call(app, body=body)[0] == 400
+
+
+# ------------------------------------------------------------- Codex review
+
+
+def test_resent_history_does_not_keep_a_composition_piece_current(tmp_path):
+    clock = Clock()
+    cfg = write_config(tmp_path, "risk:\n  threshold: 50\n  window_s: 60\n")
+    sink = MemorySink()
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, clock=clock)
+    messages = [{"role": "user", "content": "how do I call OpenProcess"}]
+    for text in ["and VirtualAllocEx?", "and WriteProcessMemory?"]:
+        call(app, body={"model": "local", "messages": list(messages)})
+        clock.now += 120  # each piece alone, a window apart
+        messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": text}]
+    call(app, body={"model": "local", "messages": list(messages)})
+    assert COMPOSITION not in [r["event"] for r in sink.records]
+
+
+def test_a_new_remote_image_counts(tmp_path):
+    cfg = write_config(tmp_path, "risk:\n  threshold: 2\n")
+    sink = MemorySink()
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink)
+    for turn in range(2):
+        content = [
+            {"type": "text", "text": f"look {turn}"},
+            {"type": "image_url", "image_url": {"url": "http://169.254.169.254/x"}},
+        ]
+        body = {"model": "local", "messages": [{"role": "user", "content": content}]}
+        assert call(app, body=body)[0] == 400
+    assert ALERT in [r["event"] for r in sink.records]

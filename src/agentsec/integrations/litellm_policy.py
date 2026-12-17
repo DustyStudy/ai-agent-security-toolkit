@@ -3311,8 +3311,8 @@ class Checker:
                 if len(group) > 1:
                     _windows(group, budget=True)
             tool = {s.path for s in [*texts, *views] if _in_tool_result(body, s.path)}
-            if self.config.risk is not None:  # composition templates: the caller's own text
-                own = [s for s in texts if s.path not in tool]
+            old: set[Path_] = set()  # strings re-sent from history the window already read
+            if self.config.risk is not None:
                 new = {
                     key: self.config.risk.novel(
                         c.log.actor, [json.dumps(m, sort_keys=True, default=str) for m in items]
@@ -3320,13 +3320,13 @@ class Checker:
                     for key in ("messages", "input")
                     if isinstance(items := data.get(key), list)
                 }
-                self.config.risk.observe_texts(
+                old = {s.path for s in [*texts, *views] if not _fresh(data, new, s.path)}
+                self.config.risk.observe_texts(  # the caller's own new text
                     c.log,
-                    [s.text for s in own],
-                    [s.text for s in own if _fresh(data, new, s.path)],
+                    [s.text for s in texts if s.path not in tool and s.path not in old],
                     getattr(c.log, "risk_request", None),
                 )
-            weak = self._screen(c, [*texts, *views], record, runs, source, tool)
+            weak = self._screen(c, [*texts, *views], record, runs, source, tool, old)
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
             if weak and call is not None:
                 setattr(call, SCREENED, (*getattr(call, SCREENED, ()), *weak))
@@ -3402,6 +3402,7 @@ class Checker:
         runs: Sequence[Any] = (),
         source: str = "request",
         tool: Collection[Path_] = (),
+        old: Collection[Path_] = (),
     ) -> list[str]:
         """Injection scan of every string, audited as one record per request (not per string,
         which let a request of many short strings write many times its size to the log).
@@ -3409,7 +3410,9 @@ class Checker:
         the prompt-record form of the strings, credentials and SSNs hidden. ``runs``: (path,
         strings) the model reads as one text, also screened joined (:func:`_join_signals`).
         ``tool``: the paths of strings in a tool's result, whose signals count as
-        :func:`_tool_counted` says, and where :data:`_TOOL_ONLY` signals count too."""
+        :func:`_tool_counted` says, and where :data:`_TOOL_ONLY` signals count too. ``old``:
+        paths re-sent from history; findings only there are marked ``history_only``."""
+        new_hit = False
         flagged: list[dict[str, Any]] = []
         reasons: list[str] = []
         cut = []
@@ -3437,15 +3440,18 @@ class Checker:
             if scan.truncated:  # only a prefix was screened
                 cut.append(where)
             if scan.signals or scan.truncated:
+                new_hit = new_hit or s.path not in old
                 flagged.append(
                     {"source": where, "score": round(scan.score, 2), "signals": scan.signals}
                 )
             if flags and self.config.block_on_injection:
                 reasons.append(f"{where}: injection signals: {', '.join(scan.signals)}")
         tool_texts = {s.text for s in texts if s.path in tool}
+        new_texts = {s.text for s in texts if s.path not in old}
         for path, group in runs:
             joined = _join_signals(self.scanner, group, _live, tool_texts)
             if joined is not None:
+                new_hit = new_hit or any(g in new_texts for g in group)
                 at = _fmt((*path, "(joined)"))
                 flagged.append(
                     {"source": at, "score": round(joined.score, 2), "signals": joined.signals}
@@ -3460,6 +3466,7 @@ class Checker:
                 sources=flagged[:_MAX_LISTED],
                 truncated=len(cut),
                 blocked=bool(reasons),
+                **({} if new_hit else {"history_only": True}),
             )
         if cut and self.config.block_on_injection:
             reasons += [f"{where}: scan_limit" for where in cut]
@@ -3468,7 +3475,13 @@ class Checker:
         if reasons:
             more = [f"(+{len(reasons) - _MAX_LISTED} more)"] if len(reasons) > _MAX_LISTED else []
             reasons = reasons[:_MAX_LISTED] + more
-            self._block(c, "injection", "request blocked by input policy", reasons=reasons)
+            self._block(
+                c,
+                "injection",
+                "request blocked by input policy",
+                reasons=reasons,
+                **({} if new_hit or cut else {"history_only": True}),
+            )
         return weak
 
     def _token_input(self, c: _Ctx, call_type: str) -> None:

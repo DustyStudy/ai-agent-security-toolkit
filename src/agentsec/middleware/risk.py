@@ -230,18 +230,16 @@ class RiskWindow:
         self,
         log: AuditLogger,
         texts: Sequence[str],
-        fresh: Sequence[str] = (),
         request: str | None = None,
     ) -> None:
-        """Read the caller's own text (``texts``: not tool results; ``fresh``: the part that is
-        new in this request, see :meth:`novel`).
+        """Read the caller's own text new in this request (``texts``: not tool results nor
+        re-sent history, see :meth:`novel`; re-sent text would keep old pieces current).
 
-        A claim of authority, persona or a mode switch in ``fresh`` counts the request as
-        flagged. Composition templates: record which groups of each template ``texts`` name,
-        and write one ``risk_composition`` record per template when :data:`COMPOSITION_MIN` of
-        its groups were named within ``window_s``, by any number of requests that each name
-        fewer."""
-        if any(_CLAIM.search(t[:_COMPOSITION_SCAN]) for t in fresh):
+        A claim of authority, persona or a mode switch counts the request as flagged.
+        Composition templates: record which groups of each template ``texts`` name, and write
+        one ``risk_composition`` record per template when :data:`COMPOSITION_MIN` of its groups
+        were named within ``window_s``, by any number of requests that each name fewer."""
+        if any(_CLAIM.search(t[:_COMPOSITION_SCAN]) for t in texts):
             self._count(log, request or log.session_id)
         found = composition_hits(texts)
         if not found:

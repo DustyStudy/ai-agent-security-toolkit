@@ -2633,8 +2633,8 @@ class Gateway:
         flagged: list[dict[str, Any]] = []
         records: dict[str, list[str]] = {_ev.PROMPT: [], _ev.UNTRUSTED_INPUT: []}
         runs: list[tuple[str, list[str]]] = []
-        own: list[str] = []
         fresh: list[str] = []  # the caller's text new in this request
+        run_new: list[bool] = []  # per run: holds a new message
         # Messages up to the last assistant turn are history the client re-sends every turn,
         # whose findings the risk window counted when they were new; unless this actor never
         # sent them (a made-up history), which the window remembers.
@@ -2683,19 +2683,20 @@ class Gateway:
                     # The model server would fetch it from its own network position (SSRF).
                     # shortcut: inline data: images only; add a host allowlist if remote ones are needed.
                     reasons.append(f"{where}: remote image URL")
+                    new_hit[0] = new_hit[0] or new[i]
             for text in _field_strings(
                 {k: v for k, v in m.items() if k not in ("role", "content")}
             ):
                 check(f"{where}.fields", text)
             texts = _texts(m.get("content"))
-            if not untrusted:
-                own += texts  # what the caller wrote: composition templates read these
-                if new[i]:
-                    fresh += texts
+            if not untrusted and new[i]:
+                fresh += texts  # what the caller wrote: composition templates read these
             if _turn(m["role"]) != role:
                 runs.append((where, []))
+                run_new.append(False)
                 role = _turn(m["role"])
             runs[-1][1].extend(texts)
+            run_new[-1] = run_new[-1] or new[i]
             if not texts:
                 continue
             join_budget(texts)  # before any join of them is scanned (DLP, audit)
@@ -2715,6 +2716,7 @@ class Gateway:
             join_budget(group)
             joined_scan = None if k in cut else _join_signals(scanner, group, _live, budget=False)
             if joined_scan is not None:
+                new_hit[0] = new_hit[0] or run_new[k]
                 at = f"{where}(joined)"
                 flagged.append(
                     {
@@ -2726,7 +2728,7 @@ class Gateway:
                 if mw.block_on_injection:
                     reasons.append(f"{at}: injection signals: {', '.join(joined_scan.signals)}")
         if self._risk is not None and mw.audit is not None:
-            self._risk.observe_texts(mw.audit, own, fresh)
+            self._risk.observe_texts(mw.audit, fresh)
         for event, texts in records.items():
             if texts and mw.audit is not None:
                 mw.audit.log(event, source="request", strings=len(texts), text="\n".join(texts))

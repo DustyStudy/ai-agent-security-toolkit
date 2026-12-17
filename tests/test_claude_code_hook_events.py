@@ -379,6 +379,7 @@ def test_push_after_remote_is_repointed_or_added_asks(clone, tmp_path):
         "git push origin refs/notes/commits",
         "git push origin refs/tags/v1",
         "git push origin main:refs/tags/x",
+        "git push origin HEAD:commits",  # a short destination may name a notes ref
         "git push origin --tags",
         "git push origin --follow-tags",
         "git push origin nosuchbranch",
@@ -408,6 +409,8 @@ def test_local_remote_gets_no_exemption(tmp_path):
         ("credential.helper", "/tmp/helper", False),
         ("credential.helper", "!f() { cat; }; f", False),
         ("push.followTags", "true", False),
+        ("push.recurseSubmodules", "on-demand", False),
+        ("branch.main.merge", "refs/notes/commits", False),
         ("remote.origin.push", "refs/notes/*", False),
         ("credential.helper", "manager", True),
         ("credential.helper", "!gh auth git-credential", True),
@@ -492,3 +495,17 @@ def test_legacy_remote_file_ends_the_exemption(clone, tmp_path):
     state = tmp_path / "state"
     tainted(clone, state)
     assert asks(run(bash("git push origin main", clone), state, own_remote=True))
+
+
+def test_repository_with_submodules_gets_no_exemption(clone, tmp_path):
+    (clone / ".gitmodules").write_text('[submodule "x"]\n\tpath = x\n\turl = https://h/x.git\n')
+    state = tmp_path / "state"
+    tainted(clone, state)
+    assert asks(run(bash("git push origin main", clone), state, own_remote=True))
+
+
+def test_qualified_branch_destination_keeps_the_exemption(clone, tmp_path):
+    state = tmp_path / "state"
+    tainted(clone, state)
+    result = run(bash("git push origin HEAD:refs/heads/topic", clone), state, own_remote=True)
+    assert result.stdout == ""

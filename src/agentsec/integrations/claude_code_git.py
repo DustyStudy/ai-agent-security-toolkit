@@ -335,7 +335,8 @@ _NETWORK_URL = re.compile(r"^https://", re.IGNORECASE)
 # all (not only changed) it ends the exemption: the program it names may be a file the agent
 # edited, which the fingerprint does not cover.
 _PUSH_PROGRAM = re.compile(
-    r"^(?:core\.(?:sshcommand|askpass|gitproxy)|gpg\..*program|push\.(?:gpgsign|followtags)"
+    r"^(?:core\.(?:sshcommand|askpass|gitproxy)|gpg\..*program"
+    r"|push\.(?:gpgsign|followtags|recursesubmodules)"
     r"|hook\..*|remote\..*\.(?:receivepack|uploadpack|vcs|push|mirror))$",
     re.IGNORECASE,
 )
@@ -413,6 +414,10 @@ def _runs_programs(cwd: str) -> bool:
             return True
         if _HELPER.match(key) and not _outside_helper(value, repo):
             return True
+        if re.match(r"(?i)^branch\..*\.merge$", key) and not value.startswith("refs/heads/"):
+            return True  # push.default=upstream would push to it: a tag or notes ref
+    if (repo[0] / ".gitmodules").exists():
+        return True  # a submodule push runs its own remote and hooks
     hooks, *legacy = (
         Path(cwd, _git(cwd, "rev-parse", "--git-path", p).strip())
         for p in ("hooks", "remotes", "branches")
@@ -429,8 +434,8 @@ def _ref_exists(cwd: str, ref: str) -> bool:
 def _branch_refspec(cwd: str, ref: str) -> bool:
     """A refspec that pushes a local branch (or HEAD) to a branch: not a tag or note."""
     src, _, dst = ref.partition(":")
-    if dst.startswith("refs/") and not dst.startswith("refs/heads/"):
-        return False
+    if dst and not dst.startswith("refs/heads/"):
+        return False  # git resolves a short name against the remote's refs (notes, tags)
     if src == "HEAD":
         return True
     if src.startswith("refs/"):

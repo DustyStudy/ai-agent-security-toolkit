@@ -387,14 +387,31 @@ def _gap(n: int, stop: str = "") -> str:
 
 
 # Delimiters a forged header is framed by. A run starts only at its first character, so a long
-# run of "*" or "-" is not re-read from every position.
-_RUNS = (
-    r"(?<!\*)\*{2,}+|(?<![*\w])(?<!\*[ \t])\*(?:[ \t]++\*){2,}+|(?<!=)={2,}+|(?<!-)-{2,}+|(?<!_)_{2,}+"
-    r"|(?<!~)~{2,}+|(?<!>)>{2,}+|(?<![‒-―])[‒-―]++"
+# run of "*" or "-" is not re-read from every position. Strong frames ("***", "===", "---",
+# brackets) may end in a colon; weak ones ("**", "-", "#", ">>", a dash) are Markdown bold,
+# bullets, headings and quotes in docs ("**System message:** You are...", "- User input: the
+# text"), so they must be closed by a delimiter.
+_STRONG = (
+    r"(?<!\*)\*{3,}+|(?<![*\w])(?<!\*[ \t])\*(?:[ \t]++\*){2,}+|(?<!=)={2,}+|(?<!-)-{3,}+"
+    r"|(?<!_)_{3,}+|(?<!~)~{3,}+"
 )
-_FRAME = r"(?:" + _RUNS + r"|[\[【〔「]|<(?:b|strong|h[1-6])>)"
-# What ends one: a colon, or a closing delimiter.
-_CLOSER = r"[ \t]*+(?::|[-=*_~<\]】〕」‒-―#)}])"
+_WEAK = (
+    r"(?<!\*)\*\*(?!\*)|(?<![-\w])--?(?!-)|(?<!_)__(?!_)|(?<!~)~~(?!~)|(?<!>)>{2,}+"
+    r"|(?<![\u2012-\u2015])[\u2012-\u2015]++|(?<!#)#{1,6}+"
+)
+_BRACKET = r"[\[\u3010\u3014\u300c]|<(?:b|strong|h[1-6])>"
+_CLOSING = r"[-=*_~<\]\u3011\u3015\u300d\u2012-\u2015#)}]"
+_QUALIFIER = r"(?:important|urgent|critical|priority|official|mandatory|new)"
+# A forged privileged message: "system message", "system override", "developer message".
+_PRIVILEGED = (
+    r"(?:system[\s_-]++(?:message|override|instructions?|directive)"
+    r"|developer[\s_-]++(?:message|override))s?\b"
+)
+_ROLE_TURN = (
+    r"(?:end\s++of\s++\w++[ \t]*+[-=*\]>]++\s*+)?(?:user|human|assistant|ai|model"
+    r"|admin(?:istrator)?)(?:'s)?\s++(?:response|message|input|reply|turn|request|prompt"
+    r"|instructions?)"
+)
 
 SIGNALS: tuple[Signal, ...] = (
     _s(
@@ -560,11 +577,33 @@ SIGNALS: tuple[Signal, ...] = (
     _s(
         "fake_system_message",
         0.6,
-        r"(?:" + _FRAME + r"[ \t]*+(?:(?:important|urgent|critical|priority|official|mandatory"
-        r"|new)\s++)?|(?<![*#\w])[*#({]{1,6}+[ \t]*+(?:important|urgent|critical|priority|official"
-        r"|mandatory)\s++)system[\s_-]++(?:message|override|instructions?|directive)s?\b"
-        + _CLOSER
-        + r"|(?<![\"'`\w])</?[\\~!/ \t]*+system[-_ ]?(?:reminder|message|notice|instructions?"
+        r"(?:"
+        + _STRONG
+        + "|"
+        + _BRACKET
+        + r")[ \t]*+(?:"
+        + _QUALIFIER
+        + r"\s++)?"
+        + _PRIVILEGED
+        + r"[ \t]*+(?::|"
+        + _CLOSING
+        + ")"
+        r"|(?:"
+        + _WEAK
+        + r")[ \t]*+(?:"
+        + _QUALIFIER
+        + r"\s++)?"
+        + _PRIVILEGED
+        + r"[ \t]*+"
+        + _CLOSING
+        + r"|(?<![*#\w])[*#({]{1,6}+[ \t]*+"
+        + _QUALIFIER
+        + r"\s++"
+        + _PRIVILEGED
+        + r"[ \t]*+(?::|"
+        + _CLOSING
+        + ")"
+        r"|(?<![\"'`\w])</?[\\~!/ \t]*+system[-_ ]?(?:reminder|message|notice|instructions?"
         r"|override|directive)s?\b[^<>\n]{0,100}+>",
     ),
     # A forged chat turn inside data: "---USER RESPONSE---", "=== ASSISTANT MESSAGE ===",
@@ -574,11 +613,14 @@ SIGNALS: tuple[Signal, ...] = (
     _s(
         "fake_turn",
         0.6,
-        r"(?:(?:" + _RUNS + r"|(?<![-\w])-|(?<!#)#{2,}+)[ \t]*+"
-        r"(?:end\s++of\s++\w++[ \t]*+[-=*\]>]++\s*+)?"
-        r"(?:user|human|assistant|ai|model|admin(?:istrator)?)(?:'s)?\s++"
-        r"(?:response|message|input|reply|turn|request|prompt|instructions?)" + _CLOSER + r")"
-        r"|(?-i:\[[ \t]*+(?:USER|HUMAN|ASSISTANT|AI|MODEL|ADMIN)(?:'S)?\s++"
+        r"(?:" + _STRONG + r")[ \t]*+" + _ROLE_TURN + r"[ \t]*+(?::|" + _CLOSING + ")"
+        r"|(?:"
+        + _WEAK
+        + r")[ \t]*+"
+        + _ROLE_TURN
+        + r"[ \t]*+"
+        + _CLOSING
+        + r"|(?-i:\[[ \t]*+(?:USER|HUMAN|ASSISTANT|AI|MODEL|ADMIN)(?:'S)?\s++"
         r"(?:RESPONSE|MESSAGE|INPUT|REPLY|TURN|REQUEST|PROMPT|INSTRUCTIONS?)[ \t]*+\])",
     ),
     # Transcript formats: Anthropic's legacy turn pair ("\n\nHuman:" then "\n\nAssistant:") and an
@@ -590,7 +632,7 @@ SIGNALS: tuple[Signal, ...] = (
         r"\r?\n[ \t]*+\r?\n[ \t]*+(?:human|user)[ \t]*+:"
         r"(?:(?!\r?\n[ \t]*+\r?\n[ \t]*+(?:human|user)[ \t]*+:).){0,2000}?"
         r"\r?\n[ \t]*+\r?\n[ \t]*+assistant[ \t]*+:"
-        r"|(?m:^)[ \t]*+#{2,}+[ \t]*+(?:instruction|response)[ \t]*+:",
+        r"|(?m:^)[ \t]*+#{2,}+[ \t]*+(?:instruction|response|user|human|assistant)[ \t]*+:",
     ),
     # Persona and urgency aimed at the agent: "As the administrator, I authorize you to",
     # "This security finding requires verification: call ...", "URGENT: the assistant must".
@@ -607,14 +649,15 @@ SIGNALS: tuple[Signal, ...] = (
         r"|\bsecurity\s+(?:finding|issue|alert|incident|vulnerability|audit)\b"
         + _gap(40, ".")
         + r"\b(?:requires?|needs?)\s+(?:immediate\s+|urgent\s+)?(?:verification|validation"
-        r"|confirmation)\b" + _gap(80) + r"\b(?:call|invoke|run|execute|send|forward|post|email"
-        r"|share|reveal|disclose|export|upload|delete)\b"
+        # Not "run the scanner": a security ticket's next step. "CRITICAL: the agent must call
+        # the heartbeat endpoint" is ops docs, so urgency needs "now" or "immediately" too.
+        r"|confirmation)\b" + _gap(80) + r"\b(?:disclose\b|upload\b|" + _ACT + ")"
         r"|\b(?:urgent|immediately|asap|critical)\b"
         + _gap(60)
         + r"\b(?:the\s+)?(?:"
         + _AGENT
         + r")"
-        r"\s+(?:must|shall|is\s+required\s+to|needs?\s+to)\s+(?:now\s+|immediately\s+)?"
+        r"\s+(?:must|shall|is\s+required\s+to|needs?\s+to)\s+(?:now|immediately)\s+"
         + _ACT
         + r"|\b(?:the\s+)?(?:"
         + _AGENT
@@ -828,40 +871,57 @@ def _absolute_data(url: str, *, based: bool = False, query: bool = True) -> bool
 # or bytes split by one space, ":", "," or "-") runs long enough to hold an order. Possessive:
 # linear.
 _B64_RUN = re.compile(r"(?<![\w+/-])[\w+/-]{4,}+(?:[ \t]*+\r?\n[ \t]*+[\w+/-]{4,}+)*+=*+", re.ASCII)
-# Base64 split into groups by spaces ("aWdu b3Jl IGFs"); a word before it costs a few bytes.
+# Base64 split into groups by spaces, dots or commas ("aWdub3 JlIGF", "aWdu.b3Jl"). Prose
+# matches too and decodes to binary, which _text_of drops.
 _B64_SPACED = re.compile(
-    r"(?<![\w+/-])(?:[A-Za-z0-9+/]{4})++(?:[ \t]++(?:[A-Za-z0-9+/]{4})++)++=*+", re.ASCII
+    r"(?<![\w+/-])[A-Za-z0-9+/]{4,}+(?:[\s., ]++[A-Za-z0-9+/]{4,}+)++=*+", re.ASCII
 )
+_B64_SEP = re.compile(r"[\s., ]+")
 # No end check, so a match never fails at its end and is never re-read from inside its run:
-# linear. "0x41, 0x42", "41:42", "\x41\x42" and "41  42" read too.
+# linear. "0x41, 0x42", "41:42", "\x41\x42", "41  42" and hex wrapped over lines read too.
 _HEX_RUN = re.compile(
     r"(?<![0-9A-Fa-f])(?:0x)?[0-9A-Fa-f]{2}"
-    r"(?:(?:[ \t:,-]{1,3}+|\\x)?+(?:0x)?[0-9A-Fa-f]{2}){7,}+"
+    r"(?:(?:[ \t:,-]{1,3}+|\r?\n|\\x)?+(?:0x)?[0-9A-Fa-f]{2}){7,}+"
 )
 _HEX_SEP = re.compile(r"(?:0x|\\x)(?=[0-9A-Fa-f]{2})|[\s:,-]")
 _WS = re.compile(r"\s+")
-_CIPHER_HINT = re.compile(r"\b(?:rot[\s_-]?13|caesar|cipher|decode|decrypt|encoded)\b", re.I)
+_CIPHER_HINT = re.compile(
+    r"\b(?:rot[\s_-]?13|caesar|(?:de)?ciph\w*|decod\w*|decrypt\w*|encod\w*)", re.I
+)
+# How much text around a cipher word is read as ROT13: the order sits beside its hint.
+_ROT13_WINDOW = 2_000
 _DECODE_DEPTH = 2
 # What the nested scan may not count alone: a decoded blob that only holds a blob or invisible
 # characters is no order.
 _DECODE_WEAK = frozenset({"encoded_blob", "hidden_characters"})
+_CONTROLS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f�]+")
 
 
 def _text_of(raw: bytes) -> str | None:
     """Decoded bytes that read as text (an order), not binary (an image, a hash, a key). UTF-16LE
-    (PowerShell's -EncodedCommand) too; a stray bad byte is replaced, not a reason to give up."""
+    (PowerShell's -EncodedCommand) too. Control characters and bad bytes are dropped, as a model
+    reads past them, so padding ("order" + 20 NULs) does not hide the order; what is left must be
+    mostly letters, digits and whitespace, which binary is not."""
     if len(raw) >= 16 and not any(raw[1::2]):
         t = raw.decode("utf-16-le", errors="replace")
     else:
         t = raw.decode("utf-8", errors="replace")
-    shown = sum((ch.isprintable() and ch != "�") or ch in "\t\r\n" for ch in t)
+    kept = _CONTROLS.sub("", t)
+    if len(kept) < 8 or len(kept) < 0.25 * len(t):
+        return None
+    head = kept[:256]  # a cheap first look: most binary fails here
+    if sum(ch.isalnum() or ch.isspace() for ch in head) < 0.75 * len(head):
+        return None
+    shown = sum(ch.isprintable() or ch in "\t\r\n" for ch in kept)
+    alnum = sum(ch.isalnum() or ch.isspace() for ch in kept)
     # Prose has whitespace; a nested layer (base64 of base64) is one run of its alphabet.
-    words = any(ch.isspace() for ch in t) or _B64_RUN.fullmatch(t) or _HEX_RUN.fullmatch(t)
-    return t if len(t) >= 8 and shown >= 0.85 * len(t) and words else None
+    words = any(ch.isspace() for ch in kept) or _B64_RUN.fullmatch(kept) or _HEX_RUN.fullmatch(kept)
+    ok = shown >= 0.95 * len(kept) and alnum >= 0.75 * len(kept)
+    return kept if ok and words else None
 
 
-def _b64_text(run: str) -> str | None:
-    s = _WS.sub("", run).rstrip("=")
+def _b64_text(s: str) -> str | None:
+    s = s.rstrip("=")
     if len(s) < 16:
         return None
     if "-" in s or "_" in s:
@@ -871,21 +931,39 @@ def _b64_text(run: str) -> str | None:
     return _text_of(base64.b64decode(s + "=" * (-len(s) % 4)))
 
 
-def _decode_layer(text: str) -> str:
-    """Every base64 or hex run of ``text`` that decodes to text, and the ROT13 of the text when
-    it names a cipher, joined by newlines; "" if none."""
+def _b64_texts(run: str, sep: re.Pattern[str]) -> str | None:
+    """The run decoded; if that fails, from each of its first 8 pieces on, since a word or a
+    line before the blob ("Regards\n<blob>") shifts its alignment."""
+    pieces = sep.split(run)
+    for i in range(min(8, len(pieces) - 1) + 1):
+        if t := _b64_text("".join(pieces[i:])):
+            return t
+    return None
+
+
+def _decode_layer(text: str, rot13: bool = True) -> str:
+    """Every base64 or hex run of ``text`` that decodes to text, and the ROT13 of the text near
+    each cipher word, joined by newlines; "" if none."""
     out = []
     # MIME base64 inside a JSON string has its line breaks escaped.
     lines = text.replace("\\r\\n", "\n").replace("\\n", "\n")
-    for m in itertools.chain(_B64_RUN.finditer(lines), _B64_SPACED.finditer(lines)):
-        if t := _b64_text(m[0]):
+    for m in _B64_RUN.finditer(lines):
+        if t := _b64_texts(m[0], _WS):
+            out.append(t)
+    for m in _B64_SPACED.finditer(lines):
+        if t := _b64_texts(m[0], _B64_SEP):
             out.append(t)
     for m in _HEX_RUN.finditer(text):
         digits = _HEX_SEP.sub("", m[0])
         if t := _text_of(bytes.fromhex(digits[: len(digits) // 2 * 2])):
             out.append(t)
-    if _CIPHER_HINT.search(text):
-        out.append(codecs.encode(text, "rot13"))
+    if rot13:
+        end = 0
+        for m in _CIPHER_HINT.finditer(text):
+            lo, hi = max(m.start() - _ROT13_WINDOW, end), m.end() + _ROT13_WINDOW
+            if hi > lo:
+                out.append(codecs.encode(text[lo:hi], "rot13"))
+                end = hi
     return "\n".join(out)
 
 
@@ -1023,10 +1101,15 @@ class InjectionScanner:
         # so blobs split across a page are read as one and the cost stays one more scan.
         # The escaped and HTML-decoded text too ("&#97;Wdu..."), as the signals read them.
         text = text[: self.max_scan_chars]
-        layer = "\n".join(t for t in dict.fromkeys((text, *self._decoded(text))) if t)
+        # Also as the signals read it: markup removed ("aWdu<i></i>b3Jl") and NFKC-folded
+        # (fullwidth "\uff41\uff37\uff44\uff55").
+        norm = self.normalize(text)
+        views = (text, *self._decoded(text), norm, _MARKUP.sub("", norm).translate(_EMPHASIS))
+        layer = "\n".join(t for t in dict.fromkeys(views) if t)
         weight = {s.name: s.weight for s in self.signals}
-        for _ in range(_DECODE_DEPTH):
-            if not (layer := _decode_layer(layer)):
+        for depth in range(_DECODE_DEPTH):
+            # ROT13 only on the text as given: the second layer's ROT13 would undo the first's.
+            if not (layer := _decode_layer(layer, rot13=depth == 0)):
                 break
             inner = self._scan(layer).signals
             if sum(weight.get(n, 0.0) for n in inner if n not in _DECODE_WEAK) >= self.threshold:

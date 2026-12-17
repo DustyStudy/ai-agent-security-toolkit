@@ -85,7 +85,7 @@ def prompt_secrets(prompt: str) -> str | None:
 
 
 # ---------------------------------------------------------------- shell reading
-_OPERATOR = re.compile(r"^[;&|()<>\n]+$")
+_OPERATOR = re.compile(r"^[;&|()<>`\n]+$")
 
 
 def _segments(command: str) -> list[list[str]]:
@@ -94,7 +94,8 @@ def _segments(command: str) -> list[list[str]]:
     shortcut: no variables, aliases, ``bash -c`` or subshell bodies are followed; a command
     that hides git behind one of them is not seen (see docs/REFERENCE.md).
     """
-    lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
+    command = re.sub(r"\$(?=['\"])", "", command)  # $'..' and $"..": read as plain quotes
+    lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>`\n")
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
@@ -114,12 +115,17 @@ _GLOBAL_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--conf
                   "--exec-path", "--super-prefix"}  # fmt: skip
 
 
-def _git_calls(command: str, cwd: str) -> Iterator[tuple[str, list[str], list[str], list[str]]]:
-    """(cwd, env assignments, global options, git subcommand + args) of each git call.
+def _git_calls(
+    command: str, cwd: str
+) -> Iterator[tuple[bool, str, list[str], list[str], list[str]]]:
+    """(after another command, cwd, env assignments, global options, git subcommand + args)
+    of each git call.
 
     A ``cd dir`` before it moves the cwd for the calls after it, and ``-C dir`` for its own.
+    Git counts wherever it is in a simple command, so a wrapper or keyword in front
+    (``env``, ``sudo``, ``time``, ``if``, ``!``) does not hide it.
     """
-    for words in _segments(command):
+    for n, words in enumerate(_segments(command)):
         env = []
         while words and _ASSIGN.match(words[0]):
             env.append(words.pop(0))
@@ -128,19 +134,24 @@ def _git_calls(command: str, cwd: str) -> Iterator[tuple[str, list[str], list[st
         if words[0] in ("cd", "pushd") and len(words) == 2:
             cwd = os.path.join(cwd, words[1])
             continue
-        if not _GIT.match(words[0]):
+        at = next((i for i, w in enumerate(words) if _GIT.match(w)), None)
+        if at is None:
             continue
+        env += [w for w in words[:at] if _ASSIGN.match(w)]  # env A=b git, sudo A=b git
+        words = words[at:]
         here, options, i = cwd, [], 1
         while i < len(words) and words[i].startswith("-"):
             option, eq, value = words[i].partition("=")
-            if option in _GLOBAL_VALUED and not eq:
+            if words[i].startswith("-C") and len(words[i]) > 2:
+                option, eq, value = "-C", "", words[i][2:]  # -Cdir: git takes it attached
+            elif option in _GLOBAL_VALUED and not eq:
                 i += 1
                 value = words[i] if i < len(words) else ""
             if option == "-C":
                 here = os.path.join(here, value)
             options.append(option)
             i += 1
-        yield here, env, options, words[i:]
+        yield n > 0, here, env, options, words[i:]
 
 
 # ---------------------------------------------------------------- git
@@ -186,9 +197,35 @@ def _added_by_file(diff: str) -> dict[str, list[str]]:
     return files
 
 
+def _untracked(cwd: str) -> dict[str, list[str]]:
+    """Untracked, not ignored files, whole, within the same MAX_DIFF_BYTES budget."""
+    files: dict[str, list[str]] = {}
+    total = 0
+    for name in _git(cwd, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
+        path = Path(cwd, name)
+        if not name or not path.is_file() or path.is_symlink():
+            continue
+        total += path.stat().st_size
+        if total > MAX_DIFF_BYTES:
+            raise GitError(f"untracked files are over {MAX_DIFF_BYTES} bytes")
+        files[name] = path.read_bytes().decode("utf-8", "replace").splitlines()
+    return files
+
+
+# Variables that move git to another repository or index, set anywhere in the line.
+_MOVED = (
+    r"GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|NAMESPACE"
+    r"|CEILING_DIRECTORIES|ALTERNATE_OBJECT_DIRECTORIES)\b"
+)
+# VAR=x, export VAR=x, $env:VAR = x, Set-Item Env:VAR.
+_MOVES_GIT = re.compile(rf"\b{_MOVED}\s*\+?=|Env:\\?{_MOVED}", re.IGNORECASE)
+
 _COMMIT_VALUED = {"--message", "--file", "--reuse-message", "--reedit-message", "--fixup",
                   "--squash", "--author", "--date", "--template", "--cleanup", "--trailer",
                   "--pathspec-from-file"}  # fmt: skip
+# Options that commit working-tree content the index does not hold (--patch picks it from
+# the worktree, with answers on stdin).
+_BEYOND = ("--all", "--include", "--only", "--patch", "--interactive", "--pathspec-from-file")
 
 
 def _commit_args(args: list[str]) -> tuple[bool, list[str]]:
@@ -200,15 +237,18 @@ def _commit_args(args: list[str]) -> tuple[bool, list[str]]:
         if word == "--":
             return True, messages
         option, eq, value = word.partition("=")
-        if option in ("--all", "--include", "--only") or option.startswith("--pathspec"):
+        # git takes any unique prefix of a long option (--pat is --patch, --mess --message).
+        long = len(option) > 2 and option.startswith("--")
+        if long and any(full.startswith(option) for full in _BEYOND):
             beyond = True
-        if option == "--message":
+        valued = long and any(full.startswith(option) for full in _COMMIT_VALUED)
+        if long and "--message".startswith(option):
             messages.append(value if eq else (args[i + 1] if i + 1 < len(args) else ""))
-        if option in _COMMIT_VALUED and not eq:
+        if valued and not eq:
             i += 1
         elif re.match(r"^-[^-]", word):
             for j, letter in enumerate(word[1:], 1):
-                beyond |= letter in "aio"
+                beyond |= letter in "aiop"
                 if letter in "mFcCt":  # takes the rest of the word or the next one
                     rest = word[j + 1 :]
                     if not rest:
@@ -230,15 +270,19 @@ def commit_secrets(command: str, cwd: str | None) -> list[str]:
     is itself a reason.
     """
     reasons: list[str] = []
-    if "commit" not in re.sub(r"[\\'\"]", "", command):  # c\ommit, co''mmit are commit
+    if "commit" not in re.sub(r"[\\'\"$]", "", command):  # c\ommit, co''mmit, co$'mmit'
         return reasons  # most commands: no parsing, no git
+    if _MOVES_GIT.search(command):
+        # Set anywhere in the line (export, $env:, a prefix): the check would read another
+        # repository or index than the commit does.
+        return ["git commit: a GIT_* repository or index override is not checked for secrets"]
     try:
         calls = list(_git_calls(command, cwd or ""))
     except ValueError:
         # Unbalanced quotes (a heredoc with an apostrophe): unreadable, so a commit in it
         # cannot be ruled out.
         return ["git commit: the command line could not be read to check it for secrets"]
-    for here, env, options, sub in calls:
+    for after, here, env, options, sub in calls:
         if not sub or sub[0] != "commit":
             continue
         if cwd is None:
@@ -254,12 +298,16 @@ def commit_secrets(command: str, cwd: str | None) -> list[str]:
         beyond, messages = _commit_args(sub[1:])
         try:
             diff = _git(here, "diff", "--cached", *DIFF)
-            if beyond:
+            if beyond or after:
                 diff += "\n" + _git(here, "diff", *DIFF)
-        except GitError as exc:
+            # A command before the commit (git add f, echo > f) can stage what the index
+            # does not hold yet: read untracked files whole as well.
+            untracked = _untracked(here) if after else {}
+        except (GitError, OSError) as exc:
             reasons.append(f"commit secret check failed ({exc})")
             continue
         added = _added_by_file(diff)
+        added.update(untracked)
         for i, message in enumerate(messages):
             added[f"commit message -m #{i + 1}"] = [message]
         for name, lines in added.items():
@@ -274,10 +322,29 @@ def commit_secrets(command: str, cwd: str | None) -> list[str]:
 # ---------------------------------------------------------------- own-remote push
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _REF = re.compile(r"^[A-Za-z0-9][\w./-]*(?::[A-Za-z0-9][\w./-]*)?$")
+# No --tags or --follow-tags: only branches go out (a tag or note carries text too).
 _PUSH_FLAGS = frozenset(
-    {"-u", "--set-upstream", "--tags", "--follow-tags", "-v", "--verbose", "-q", "--quiet",
-     "-n", "--dry-run", "--no-verify"}
+    {"-u", "--set-upstream", "-v", "--verbose", "-q", "--quiet", "-n", "--dry-run",
+     "--no-verify"}
 )  # fmt: skip
+# HTTPS only. Not a local path or file:// (the receiving repository's hooks run here), not
+# ext:: or another remote helper, and not ssh: ~/.ssh/config can redirect the host or run a
+# ProxyCommand, and git's config does not show it.
+_NETWORK_URL = re.compile(r"^https://", re.IGNORECASE)
+# Config that makes a push run a program, or send more than the named branches. Present at
+# all (not only changed) it ends the exemption: the program it names may be a file the agent
+# edited, which the fingerprint does not cover.
+_PUSH_PROGRAM = re.compile(
+    r"^(?:core\.(?:sshcommand|askpass|gitproxy)|gpg\..*program|push\.(?:gpgsign|followtags)"
+    r"|hook\..*|remote\..*\.(?:receivepack|uploadpack|vcs|push|mirror))$",
+    re.IGNORECASE,
+)
+_HELPER = re.compile(r"^credential\..*helper$", re.IGNORECASE)
+_HELPER_NAME = re.compile(r"^[A-Za-z0-9_-]*$")  # manager, osxkeychain, cache: not a path
+_SHELL_SYNTAX = re.compile(r"[;&|<>()`$\n{}]")
+# Hooks a push runs. A hook manager's stub (husky, pre-commit, lefthook, git-lfs) reads
+# its real commands from worktree files, so a hook present at all ends the exemption.
+_PUSH_HOOKS = ("pre-push", "reference-transaction")
 # Changed by ordinary work (push -u, checkout --track): left out of the fingerprint.
 _VOLATILE = re.compile(r"^branch\.", re.IGNORECASE)
 
@@ -311,6 +378,67 @@ def _fingerprint(cwd: str) -> str:
     return h.hexdigest()
 
 
+def _outside_helper(value: str, repo: list[Path]) -> bool:
+    """A credential helper that runs an installed program: a bare name (manager), or an
+    absolute path outside the repository with plain arguments (gh's ``!'/path/gh' auth
+    git-credential``). Not a script in the repository or a shell snippet."""
+    if _HELPER_NAME.match(value):
+        return True
+    command = value.removeprefix("!")
+    if _SHELL_SYNTAX.search(command):
+        return False
+    try:
+        word = shlex.split(command, posix=False)[0].strip("'\"")
+    except (ValueError, IndexError):
+        return False
+    if _HELPER_NAME.match(word):
+        return True  # !gh auth git-credential: a program found on PATH
+    program = Path(word)
+    if not program.is_absolute():
+        return False  # ./scripts/helper
+    program = program.resolve()
+    return not any(program.is_relative_to(r) for r in repo)
+
+
+def _runs_programs(cwd: str) -> bool:
+    """Whether a push here would run a program from config or a hook, push tags or notes,
+    or read a legacy remote file (.git/remotes, .git/branches) that config does not show."""
+    repo = [
+        Path(_git(cwd, "rev-parse", "--show-toplevel").strip()).resolve(),
+        Path(_git(cwd, "rev-parse", "--absolute-git-dir").strip()).resolve(),
+    ]
+    for entry in _git(cwd, "config", "--list", "-z").split("\0"):
+        key, _, value = entry.partition("\n")
+        if _PUSH_PROGRAM.match(key):
+            return True
+        if _HELPER.match(key) and not _outside_helper(value, repo):
+            return True
+    hooks, *legacy = (
+        Path(cwd, _git(cwd, "rev-parse", "--git-path", p).strip())
+        for p in ("hooks", "remotes", "branches")
+    )
+    if any(p.is_file() or (p.is_dir() and any(p.iterdir())) for p in legacy):
+        return True  # git init may leave an empty branches/ folder
+    return any((hooks / name).exists() for name in _PUSH_HOOKS)
+
+
+def _ref_exists(cwd: str, ref: str) -> bool:
+    return bool(_git(cwd, "rev-parse", "--verify", "--quiet", ref, ok=(0, 1)).strip())
+
+
+def _branch_refspec(cwd: str, ref: str) -> bool:
+    """A refspec that pushes a local branch (or HEAD) to a branch: not a tag or note."""
+    src, _, dst = ref.partition(":")
+    if dst.startswith("refs/") and not dst.startswith("refs/heads/"):
+        return False
+    if src == "HEAD":
+        return True
+    if src.startswith("refs/"):
+        return src.startswith("refs/heads/") and _ref_exists(cwd, src)
+    # A short name git could read as a tag is refused, even if a branch has it too.
+    return _ref_exists(cwd, f"refs/heads/{src}") and not _ref_exists(cwd, f"refs/tags/{src}")
+
+
 def _plain_push(command: str) -> list[str] | None:
     """The positional arguments of a command that is one plain ``git push``, else None."""
     if any(c in command for c in ";&|<>()`$\n\r\\"):
@@ -327,7 +455,7 @@ def _plain_push(command: str) -> list[str] | None:
     if positional and not _NAME.match(positional[0]):
         return None  # a URL or path in place of a remote name
     if any(not _REF.match(ref) for ref in positional[1:]):
-        return None  # +force or :delete refspecs
+        return None  # +force or :delete refspecs; tags and notes: see _branch_refspec
     return positional
 
 
@@ -356,7 +484,10 @@ def own_remote_push(command: str, cwd: str, start: dict[str, Any] | None) -> boo
         return (
             bool(urls)
             and set(urls) <= set(start["push_urls"])
+            and all(_NETWORK_URL.match(u) for u in urls)
             and _fingerprint(cwd) == start["fingerprint"]
+            and not _runs_programs(cwd)
+            and all(_branch_refspec(cwd, ref) for ref in args[1:])
         )
     except (GitError, OSError):
         return False

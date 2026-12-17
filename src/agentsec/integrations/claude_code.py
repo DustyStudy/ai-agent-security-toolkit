@@ -56,6 +56,7 @@ BLOCK = 2  # the only exit code Claude Code treats as "do not run the tool"
 # Events that name a tool but have nothing left to gate: the tool has already run.
 NOT_GATED = frozenset({"PostToolUse", "PostToolUseFailure"})
 DNS_TIMEOUT = 5.0  # seconds per host
+SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
 
 
 @dataclass(frozen=True)
@@ -219,7 +220,7 @@ def handle(
     resolver = _resolve_urls(policy, name, None)  # replays no answers: any lookup fails
     cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
     raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
-    shell = event_name == "PreToolUse" and name == "Bash" and isinstance(raw, str)
+    shell = event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str)
     command: str | None = raw if shell else None
     # Git runs outside the lock: it can take seconds, and every other hook would wait.
     committed = commit_secrets(command, cwd) if command is not None else []
@@ -243,6 +244,7 @@ def handle(
                 decision = Decision(Verdict.DENY, name, tuple(committed))
             if (
                 own_remote
+                and name == "Bash"  # the push parser reads POSIX shell only
                 and command is not None
                 and decision.verdict == Verdict.APPROVE
                 and all(r.startswith(_TAINT_PREFIX) for r in decision.reasons)

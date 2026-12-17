@@ -2641,9 +2641,13 @@ class Gateway:
             if untrusted:
                 # Taint whatever the content: an image or an empty list is still a tool result.
                 session.mark_untrusted(f"tool[{i}]")
-                name = called.get(m.get("tool_call_id")) or m.get("name")
-                if mw.guard is not None and isinstance(name, str):
-                    mw.guard.record_result(name, m.get("content"), session)
+                call_id = m.get("tool_call_id")
+                name = called.get(call_id) if isinstance(call_id, str) else None
+                name = name or m.get("name")
+                if mw.guard is not None:
+                    # No matching call: recorded under a name no rule has (fail closed).
+                    who = name if isinstance(name, str) else f"tool[{i}]"
+                    mw.guard.record_result(who, m.get("content"), session)
             for part in m["content"] if isinstance(m.get("content"), list) else []:
                 ref = part.get("image_url") if isinstance(part, dict) else None
                 url = ref.get("url") if isinstance(ref, dict) else ref

@@ -30,7 +30,7 @@ import re
 import unicodedata
 from collections.abc import Iterator
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 CHECKS = ("traversal", "sql", "shell", "ssrf")
 ACTIONS = ("off", "approve", "deny")
@@ -42,69 +42,107 @@ _SHINGLE = 5
 _MAX_TEXT = 1_000_000  # characters of one string read per check; the rest is a hit by itself
 
 
+class Unreadable(ValueError):
+    """A value nested or encoded past what the checks read; callers treat it as a hit."""
+
+
+_MAX_DEPTH = 64
+
+
 def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
-    """Every string in a JSON-like value, with whether it is a mapping key."""
-    if depth > 64:
-        yield "", False
-        return
+    """Every string in a JSON-like value (numbers as text), with whether it is a mapping key.
+    Raises :class:`Unreadable` past 64 levels of nesting."""
+    if depth > _MAX_DEPTH:
+        raise Unreadable("nested too deeply to check")
     if isinstance(value, str):
         yield value, False
     elif isinstance(value, dict):
         for k, v in value.items():
-            if isinstance(k, str):
-                yield k, True
+            if k is not None and not isinstance(k, bool):
+                yield str(k), True
             yield from strings(v, depth + 1)
     elif isinstance(value, list | tuple | set | frozenset):
         for v in value:
             yield from strings(v, depth + 1)
-    elif value is not None and not isinstance(value, bool | int | float):
+    elif value is None or isinstance(value, bool):
+        return
+    elif isinstance(value, int | float | bytes | bytearray):
+        yield (value.decode("utf-8", "replace") if isinstance(value, bytes | bytearray)
+               else str(value)), False  # fmt: skip
+    elif callable(getattr(value, "model_dump", None)):  # pydantic (MCP CallToolResult)
+        try:
+            dumped = value.model_dump()
+        except Exception:  # noqa: BLE001 - fall back to the text form
+            dumped = str(value)
+        yield from strings(dumped, depth + 1)
+    elif hasattr(value, "__dict__") and not isinstance(value, type):
+        yield from strings(vars(value), depth + 1)
+    else:
         yield str(value), False
 
 
 _UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+# Slash look-alikes that Windows best-fit code pages turn into "/" or "\\" ("WorstFit").
+_SLASHES = str.maketrans(dict.fromkeys("\\\u2215\u2216\u2044\u29f5\u29f8\u29f9\ufe68\uff3c", "/"))
+_DECODERS = (
+    lambda t: unicodedata.normalize("NFKC", t),
+    unquote,
+    lambda t: t.replace("+", " ") if "+" in t else t,  # form encoding
+    lambda t: re.sub(r"[\t\r\n]", "", t),  # WHATWG URL parsers drop these
+    html.unescape,
+    lambda t: _UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)), t),
+)
+_MAX_READINGS = 32
 
 
 def readings(text: str) -> list[str]:
-    """The text as written and as a receiving parser may decode it: NFKC (fullwidth dots and
-    slashes), percent-decoding (up to three times, also ``+``-free), HTML character references
-    and ``\\u``/``\\x`` escapes."""
+    """The text as written and as a receiving parser may decode it, in any order and
+    repeatedly: NFKC (fullwidth dots and slashes), percent-decoding, HTML character references
+    and ``\\u``/``\\x`` escapes. Raises :class:`Unreadable` past 32 distinct readings."""
     seen = [text]
-
-    def add(t: str) -> None:
-        if t not in seen:
-            seen.append(t)
-
-    for t in list(seen):
-        add(unicodedata.normalize("NFKC", t))
-    for t in list(seen):
-        cur = t
-        for _ in range(3):
-            nxt = unquote(cur)
-            if nxt == cur:
-                break
-            cur = nxt
-            add(cur)
-    for t in list(seen):
-        add(html.unescape(t))
-        add(_UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)), t))
-    return [unicodedata.normalize("NFKC", t) for t in seen]
+    frontier = [text]
+    while frontier:
+        nxt: list[str] = []
+        for t in frontier:
+            for decode in _DECODERS:
+                d = decode(t)
+                if d not in seen:
+                    if len(seen) >= _MAX_READINGS:
+                        raise Unreadable("encoded too many ways to check")
+                    seen.append(d)
+                    nxt.append(d)
+        frontier = nxt
+    return seen
 
 
 # ---------------------------------------------------------------- injection payloads
-_TRAVERSAL = re.compile(r"(?:^|[/;])\.{2,}(?:[/;]|$)|\.\.\.*[/;]|\x00")
+# "(?<!\.)" keeps a long run of dots linear: each run is tried from its first dot only.
+# Overlong UTF-8 dots and slashes (%c0%ae, %c0%af) are refused as written: strict decoders
+# reject them, but legacy ones read "../".
+_TRAVERSAL = re.compile(
+    r"(?:^|[/;])\.{2,}(?:[/;]|$)|(?<!\.)\.{2,}[/;]|\x00"
+    r"|%(?:c0%a[ef]|e0%80%a[ef]|c1%9c|c1%1c|c0%2e|c0%2f|c0%5c)",
+    re.IGNORECASE,
+)
 _SQL = re.compile(
-    r"""['"`)]\s*(?:or|and|\|\||&&)\s*(?:not\s+)?['"(]?\w*['")]?\s*(?:=|<>|!=|<|>|\blike\b|\bis\b)"""
-    r"""|['"`)]\s*(?:or|and)\s+(?:true|false|\d+)\b"""
-    r"|\b(?:or|and)\s+(\d+)\s*=\s*\1\b"
-    r"|\bunion\b(?:\s+(?:all|distinct))?\s+select\b"
-    r"|;\s*(?:drop|delete|insert|update|alter|create|truncate|exec(?:ute)?|shutdown|grant"
-    r"|declare|select)\b"
-    r"""|['"`]\s*(?:--|#|/\*)"""
-    r"|\b(?:sleep|pg_sleep|benchmark|dbms_pipe\.receive_message|load_file)\s*\("
-    r"|\bwaitfor\s+(?:delay|time)\b"
+    r"""['"`)]\s*+(?:or|and|xor|\|\||&&)\s*+(?:not\s++)?['"(]?\w*['")]?\s*+(?:=|<>|!=|<|>|\blike\b|\bis\b)"""
+    r"""|['"`)]\s*+(?:or|and|xor)\s++(?:true|false|\d+)\b"""
+    r"""|['"`]\s*+xor\s*+['"`]"""
+    # Numeric context: 1 OR 2>1, 1 || 1=1, 1 OR 3-2=1, 1 AND (SELECT 1)=1
+    r"|(?:\b(?:or|and|xor)\b|\|\||&&)\s*+\(*+\s*+\d+\s*+(?:[-+*/]\s*+\d+\s*+)?(?:=|<>|!=|<|>)\s*+\d"
+    r"|\b(?:or|and)\s*+\(\s*+select\b"
+    r"|\bunion\b[\s(]*+(?:all\b|distinct(?:row)?\b)?[\s(]*+select\b"
+    r"|;\s*+(?:drop\s++(?:table|database|index|view|user|schema)|delete\s++from|insert\s++into"
+    r"|update\s++\w+\s++set|alter\s++(?:table|user|database)|create\s++(?:table|user|database)"
+    r"|truncate\b|exec(?:ute)?\s|shutdown\b|grant\s|declare\s++@|select\s[^;]{0,200}?\bfrom\b)"
+    r"""|'\s*+(?:--|#|/\*)"""
+    r"|'\s*+(?:group\s++by|order\s++by|having)\b|\bhaving\s++\d+\s*+=\s*+\d+"
+    r"|\b(?:sleep|pg_sleep|benchmark|dbms_pipe\.receive_message|load_file|extractvalue"
+    r"|updatexml|utl_inaddr\.get_host_name)\s*+\("
+    r"|\bwaitfor\s++(?:delay|time)\b"
     r"|\b(?:information_schema|sqlite_master|sqlite_schema|pg_catalog|pg_shadow|mysql\.user"
     r"|xp_cmdshell|sys\.objects|sysobjects)\b"
-    r"|\binto\s+(?:out|dump)file\b",
+    r"|\binto\s++(?:out|dump)file\b",
     re.IGNORECASE,
 )
 _CMDS = (
@@ -113,23 +151,53 @@ _CMDS = (
     r"|cmd(?:\.exe)?|python[0-9.]*|perl|ruby|php|node|ping|nslookup|dig|host|chmod|chown"
     r"|mkfifo|telnet|ssh|scp|base64|xxd|eval|exec|sleep|timeout|echo|printf|touch|cp|mv"
     r"|kill|pkill|crontab|nohup|sudo|su|tftp|ftp|certutil|bitsadmin|mshta|rundll32"
-    r"|regsvr32|wmic|reg|net|sc|schtasks|iex|invoke-expression|invoke-webrequest|iwr|irm)"
+    r"|regsvr32|wmic|reg|net|sc|schtasks|iex|invoke-expression|invoke-webrequest|iwr|irm"
+    r"|sed|awk|find|tar|dd|xargs|git|openssl|busybox|grep|tee|nmap|chattr|systemctl"
+    r"|launchctl|osascript|wscript|cscript|msiexec|start-process)"
 )
+_SEP = r"(?:;|\|\|?|&&?|\r|\n|%0a)[ \t]*+"
 _SHELL = re.compile(
-    r"\$\(|\$\{\s*IFS|\$IFS\b|<\(|>\("
-    r"|`\s*" + _CMDS + r"\b[^`]*`"
-    r"|(?:;|\|\|?|&&?|\r|\n|%0a)\s*" + _CMDS + r"(?=$|[\s;|&<>'\"`])",
+    r"\$\(|\$\{\s*+IFS|\$IFS\b|<\(|>\(|\$'\\[0-7xu]"
+    r"|`\s*+" + _CMDS + r"\b[^`]*`"
+    r"|" + _SEP + _CMDS + r"(?=$|[\s;|&<>'\"`)])"
+    # Absolute or globbed command paths, brace expansion, variable or subshell indirection.
+    r"|" + _SEP + r"(?:/[\w.?*\[\]-]+){2,}"
+    r"|" + _SEP + r"\{\w+,"
+    r"|" + _SEP + r"(?:\$[a-z_0-9]|\(\s*+" + _CMDS + r"\b)",
     re.IGNORECASE,
 )
 
 
+def _strip_sql_comments(t: str) -> str:
+    """``/* ... */`` comments as one space (linear; an unclosed one is kept). A MySQL
+    executable comment ``/*!50000 ... */`` keeps its body, since MySQL runs it."""
+    out: list[str] = []
+    i = 0
+    while (j := t.find("/*", i)) >= 0:
+        k = t.find("*/", j + 2)
+        if k < 0:
+            break
+        out.append(t[i:j])
+        body = t[j + 2 : k]
+        out.append(" " + re.sub(r"^!\d*", "", body) + " " if body.startswith("!") else " ")
+        i = k + 2
+    out.append(t[i:])
+    # "-- x\n" and "# x\n" line comments between keywords (UNION#%0aSELECT).
+    return re.sub(r"(?:--|#)[^\n]*\n", " ", "".join(out))
+
+
 def payload_hits(text: str, check: str) -> bool:
-    for t in readings(text[:_MAX_TEXT]):
-        if check == "traversal" and _TRAVERSAL.search(t.replace("\\", "/")):
+    try:
+        texts = readings(text[:_MAX_TEXT])
+    except Unreadable:
+        return True
+    for t in texts:
+        if check == "traversal" and _TRAVERSAL.search(t.translate(_SLASHES)):
             return True
-        if check == "sql" and _SQL.search(re.sub(r"/\*.*?\*/", " ", t)):
+        if check == "sql" and _SQL.search(_strip_sql_comments(t)):
             return True
-        if check == "shell" and _SHELL.search(t):
+        # Quotes and backslashes inside a word do not stop a shell: c'a't, \cat, "cat".
+        if check == "shell" and (_SHELL.search(t) or _SHELL.search(re.sub(r"['\"\\]", "", t))):
             return True
     return len(text) > _MAX_TEXT
 
@@ -139,10 +207,21 @@ def payload_hits(text: str, check: str) -> bool:
 # on its own), a protocol-relative "//host" after a separator, or a bare dotted IPv4 / bracketed
 # IPv6 / localhost name.
 _URL = re.compile(
-    r"(?:[a-z][a-z0-9+.\-]*:)?(?:/|\\){2}[^\s\"'<>`]+"
+    r"(?<![a-z0-9+.\-])(?:[a-z][a-z0-9+.\-]*:)?(?:/|\\){2}[^\s\"'<>`]+"
     r"|(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#][^\s\"'<>`]*)?(?![\w.])"
     r"|\[[0-9a-f:.]+\](?::\d+)?"
-    r"|(?<![\w.\-])localhost(?:\.[a-z0-9\-.]*)?(?::\d+)?\b",
+    r"|(?<![\w.\-])localhost(?:\.[a-z0-9\-.]*)?(?=[:/])(?::\d+)?"
+    # Short and numeric IPv4 forms (127.1, 0x7f000001, 2130706433), only before a port or path:
+    # bare, they are ordinary numbers.
+    r"|(?<![\w.])(?:0x[0-9a-f]+(?:\.(?:0x[0-9a-f]*|\d+)){0,3}|\d+(?:\.(?:0x[0-9a-f]*|\d+)){1,3}"
+    r"|\d{8,10})(?=[:/])(?::\d+)?"
+    r"(?:/[^\s\"'<>`]*)?",
+    re.IGNORECASE,
+)
+# A fetch scheme that needs no "//": file:/etc/passwd, file:C:/x, data:text/html,..., jar:...
+_SCHEME_ONLY = re.compile(
+    r"(?<![a-z0-9+.\-])(?:file:(?=[/\\]|[a-z]:)|data:(?=[a-z]+/[a-z0-9.+\-]+[;,])"
+    r"|(?:gopher|dict|ldaps?|tftp|jar|netdoc|smb|sftp|phar|expect):(?=\S))",
     re.IGNORECASE,
 )
 _FETCH_SCHEMES = {"http", "https", "ws", "wss", "ftp", "ftps"}
@@ -159,8 +238,14 @@ _HOST_HEADERS = {
     "forwarded",
 }
 _HOST_LINE = re.compile(
-    r"(?:^|[\r\n])\s*(?:" + "|".join(re.escape(h) for h in _HOST_HEADERS) + r")\s*:", re.I
+    r"^[ \t]*(?:" + "|".join(re.escape(h) for h in _HOST_HEADERS) + r")[ \t]*:", re.I | re.M
 )
+# Names that reach internal services without a DNS answer to check: cloud metadata, container
+# and cluster names, and private-use TLDs (RFC 6762 .local, ICANN .internal, .home.arpa).
+_INTERNAL_NAMES = {"metadata", "instance-data", "metadata.google.internal", "kubernetes",
+                   "kubernetes.default", "host.docker.internal", "gateway.docker.internal"}  # fmt: skip
+_INTERNAL_SUFFIXES = (".internal", ".local", ".localdomain", ".svc", ".cluster.local",
+                      ".home.arpa", ".intranet", ".lan")  # fmt: skip
 
 
 def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> list[str]:
@@ -173,9 +258,15 @@ def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> lis
     if _depth > 8:
         return ["URLs nested too deeply to check"]
     out: list[str] = []
-    for t in readings(text[:_MAX_TEXT]) if _depth == 0 else [text]:
+    try:
+        texts = readings(text[:_MAX_TEXT]) if _depth == 0 else [text]
+    except Unreadable as exc:
+        return [str(exc)]
+    for t in texts:
         if _HOST_LINE.search(t):
             out.append("a Host header line")
+        for m in _SCHEME_ONLY.finditer(t):
+            out.append(f"a {m.group(0).lower()} URL")
         for m in _URL.finditer(t):
             url = m.group(0)
             k = url.find("://")
@@ -197,13 +288,18 @@ def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> lis
             if scheme in _DANGER_SCHEMES:
                 out.append(f"a {scheme}: URL")
                 continue
-            if scheme and scheme not in _FETCH_SCHEMES:
-                continue  # mailto:, an application's own scheme
+            # Any other "scheme://host" (redis://, mysql://) gets the same host checks.
             full = url if scheme else ("http:" if url[:1] in "/\\" else "http://") + url
             rule = ArgRule(
                 type="url", schemes=[scheme or "http"], block_private=True, resolve_dns=False
             )
             out += [e for e in check_url(full, rule, resolve=False) if "scheme" not in e]
+            try:
+                host = (urlsplit(full).hostname or "").rstrip(".")
+            except ValueError:
+                host = ""
+            if host in _INTERNAL_NAMES or host.endswith(_INTERNAL_SUFFIXES):
+                out.append(f"host {host!r} is an internal name")
     if len(text) > _MAX_TEXT:
         out.append("too long to check")
     return list(dict.fromkeys(out))
@@ -213,20 +309,52 @@ def host_override(key: str) -> bool:
     return key.strip().lower() in _HOST_HEADERS
 
 
+def host_overrides(value: Any, depth: int = 0) -> list[str]:
+    """Host-routing headers in an argument: a mapping key, or the name of a ``[name, value]``
+    pair (the list-of-pairs header form many HTTP clients take)."""
+    if depth > _MAX_DEPTH:
+        raise Unreadable("nested too deeply to check")
+    out: list[str] = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and host_override(k):
+                out.append(k)
+            out += host_overrides(v, depth + 1)
+    elif isinstance(value, list | tuple):
+        if len(value) == 2 and isinstance(value[0], str) and host_override(value[0]):
+            out.append(value[0])
+        for v in value:
+            out += host_overrides(v, depth + 1)
+    return out
+
+
 # ------------------------------------------------------------------- data flow
 _WORD = re.compile(r"\w+")
 _DATA = re.compile(r"[\w@.+\-]+")
-_DIGITS = re.compile(r"\d[\d\s\-().]{4,}\d")
+# Six or more digits with up to three separators of any kind between them (4111/1111, 123,45).
+_DIGITS = re.compile(r"\d(?:[\W_]{0,3}\d){5,}")
 
 
 def _fp(s: str) -> bytes:
     return hashlib.blake2b(s.encode("utf-8", "surrogatepass"), digest_size=8).digest()
 
 
+def _plain(text: str) -> str:
+    """NFKC, case-folded, without format characters (zero-width), other digits as ASCII."""
+    t = unicodedata.normalize("NFKC", text).casefold()
+    if t.isascii():
+        return t
+    return "".join(
+        str(unicodedata.decimal(c)) if c.isdecimal() and not c.isascii() else c
+        for c in t
+        if unicodedata.category(c) != "Cf"
+    )
+
+
 def fingerprints(text: str) -> set[bytes]:
     """Fingerprints of the data-like tokens and five-word runs in ``text``."""
     out: set[bytes] = set()
-    t = unicodedata.normalize("NFKC", text).casefold()
+    t = _plain(text)
     for m in _DATA.finditer(t):
         tok = m.group(0).strip(".-+")
         if len(tok) >= 6 and any(c.isdigit() or c == "@" for c in tok):
@@ -241,9 +369,24 @@ def fingerprints(text: str) -> set[bytes]:
     return out
 
 
+# Characters of one value read for fingerprints; past it a recording fails closed (overflow).
+MAX_RECORD_CHARS = 4_000_000
+
+
 def value_fingerprints(value: Any) -> set[bytes]:
+    """Fingerprints of every string in ``value``, each decoded as :func:`readings` does, and of
+    all of them joined (a value split across list items or arguments). Raises
+    :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS."""
+    found = list(strings(value))
+    parts = [s for s, _key in found]
+    if sum(map(len, parts)) > MAX_RECORD_CHARS:
+        raise Unreadable("too large to check")
     out: set[bytes] = set()
-    for s, _key in strings(value):
-        for t in readings(s[:_MAX_TEXT]) if len(s) < 100_000 else [s]:
+    texts = list(parts)
+    values = [s for s, key in found if not key]
+    if len(values) > 1:
+        texts += ["".join(values), " ".join(values)]
+    for s in texts:
+        for t in readings(s) if len(s) < 100_000 else [s]:
             out |= fingerprints(t)
     return out

@@ -98,11 +98,18 @@ class Session:
         """Remember what a ``returns_sensitive`` tool returned, so a ``public_sink`` call that
         repeats it is caught (``any_sink``: any ``side_effects`` call too). Integrations that
         see tool results call :meth:`ToolGuard.record_result` instead."""
-        found = argchecks.value_fingerprints(value)
+        try:
+            found = argchecks.value_fingerprints(value)
+        except argchecks.Unreadable:
+            found = None
         with _COMMIT_LOCK:
             if source not in self.sensitive_sources:
                 self.sensitive_sources.append(source)
+            if found is None:  # too deep, too encoded or too large to fingerprint: fail closed
+                self.sensitive_overflow = True
+                return
             target = self.dlp_sensitive if any_sink else self.sensitive
+            found -= target  # a resent history must not count twice toward the cap
             total = len(self.sensitive) + len(self.dlp_sensitive) + len(found)
             if total > argchecks.MAX_FINGERPRINTS:
                 self.sensitive_overflow = True
@@ -363,21 +370,28 @@ class ToolGuard:
         for arg_name, value in call.arguments.items():
             declared = rule.args.get(arg_name)
             kind = declared.type if declared is not None else "any"
+            # A url rule that blocks private hosts has checked the argument's own URL.
+            own_url_checked = kind == "url" and declared is not None and declared.block_private
             hit: dict[str, str] = {}
-            for text, is_key in argchecks.strings(value):
-                for check in active:
-                    if check in hit:
-                        continue
-                    if check == "ssrf":
-                        why = argchecks.ssrf_reasons(text, skip_start=kind == "url" and not is_key)
-                        if is_key and argchecks.host_override(text):
-                            why = [f"a {text!r} header override", *why]
-                        if why:
-                            hit[check] = "; ".join(why[:3])
-                    elif check == "traversal" and kind == "path" and not is_key:
-                        continue  # resolved and checked against its roots
-                    elif argchecks.payload_hits(text, check):
-                        hit[check] = check
+            try:
+                if "ssrf" in active and (headers := argchecks.host_overrides(value)):
+                    hit["ssrf"] = f"a {headers[0]!r} header override"
+                for text, is_key in argchecks.strings(value):
+                    for check in active:
+                        if check in hit:
+                            continue
+                        if check == "ssrf":
+                            why = argchecks.ssrf_reasons(
+                                text, skip_start=own_url_checked and not is_key
+                            )
+                            if why:
+                                hit[check] = "; ".join(why[:3])
+                        elif check == "traversal" and kind == "path" and not is_key:
+                            continue  # resolved and checked against its roots
+                        elif argchecks.payload_hits(text, check):
+                            hit[check] = check
+            except argchecks.Unreadable as exc:
+                hit = dict.fromkeys(active, str(exc))
             for check, detail in hit.items():
                 label = {
                     "traversal": "path traversal",
@@ -396,13 +410,19 @@ class ToolGuard:
         if not (rule.public_sink or rule.side_effects):
             return None
         sources = ", ".join(session.sensitive_sources)
-        if session.sensitive_overflow:
+        if session.sensitive_overflow and (rule.public_sink or self.policy.dataflow.dlp_results):
             return f"{_DATAFLOW_PREFIX} ({sources}); too much was recorded to tell which"
         if not recorded:
             return None
-        for arg_name, value in call.arguments.items():
-            if argchecks.value_fingerprints(value) & recorded:
-                return f"{_DATAFLOW_PREFIX} ({sources}) in argument {arg_name!r}"
+        try:
+            for arg_name, value in call.arguments.items():
+                if argchecks.value_fingerprints(value) & recorded:
+                    return f"{_DATAFLOW_PREFIX} ({sources}) in argument {arg_name!r}"
+            # A value split across arguments ("carlos@" in one, "corp.example" in the next).
+            if len(call.arguments) > 1 and argchecks.value_fingerprints(call.arguments) & recorded:
+                return f"{_DATAFLOW_PREFIX} ({sources}) across the arguments"
+        except argchecks.Unreadable as exc:
+            return f"{_DATAFLOW_PREFIX} ({sources})? the arguments are {exc}"
         return None
 
     def record_result(self, call_name: str, result: Any, session: Session | None = None) -> None:
@@ -413,10 +433,19 @@ class ToolGuard:
         rule = self.policy.tools.get(call_name) if isinstance(call_name, str) else None
         if rule is not None and rule.returns_sensitive:
             session.record_sensitive(call_name, result)
+        elif rule is None and any(r.returns_sensitive for r in self.policy.tools.values()):
+            # A result from a tool the policy does not know (or a gateway history message with
+            # no matching call): it may be what a returns_sensitive tool returned.
+            session.record_sensitive(str(call_name), result)
         if not self.policy.dataflow.dlp_results or self.dlp is None:
             return
         values: list[str] = []
-        for text, _key in argchecks.strings(result):
+        try:
+            texts = [t for t, _key in argchecks.strings(result)]
+        except argchecks.Unreadable:
+            session.record_sensitive(f"dlp:{call_name}", result, any_sink=True)  # overflows
+            return
+        for text in texts:
             for chunk in range(0, len(text), 199_000):  # overlap: a value across a cut
                 part = text[chunk : chunk + 200_000]
                 values += [

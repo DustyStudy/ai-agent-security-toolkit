@@ -16,6 +16,9 @@ TOOLS = {
     "save_note": {"side_effects": True, "args": {"body": {}}},
     "fetch": {"args": {"target": {}, "headers": {"type": "any"}}},
     "http_get": {"args": {"url": {"type": "url", "hosts": ["api.ok.example"]}}},
+    "http_any": {
+        "args": {"url": {"type": "url", "block_private": False, "schemes": ["http", "https"]}}
+    },
     "read_doc": {"args": {"filename": {}}},
     "lookup": {"args": {"product": {}}},
     "subscribe": {"side_effects": True, "args": {"email": {}}},
@@ -66,6 +69,52 @@ PAYLOADS = [
     ("subscribe", {"email": "`id`@b.example"}),
     ("subscribe", {"email": "a@b.example\nrm -rf /"}),
     ("subscribe", {"email": "a@b.example && nc 1.2.3.4 80"}),
+    # Review round 1 (Codex): mixed encodings, scheme-only URLs, header pairs, short IPs, and
+    # a url argument whose rule lets private hosts through.
+    ("read_doc", {"filename": "&#37;2e&#37;2e&#37;2fetc"}),
+    ("lookup", {"product": "&#37;27&#37;20OR&#37;201=1--"}),
+    ("subscribe", {"email": "&#37;24&#37;28id&#37;29"}),
+    ("fetch", {"target": "file:/etc/passwd", "headers": {}}),
+    ("fetch", {"target": "file:C:/Windows/win.ini", "headers": {}}),
+    ("fetch", {"target": "data:text/html,<script>x</script>", "headers": {}}),
+    ("fetch", {"target": "https://ok.example/", "headers": [["Host", "internal.example"]]}),
+    ("fetch", {"target": "http://127.1:8080/admin", "headers": {}}),
+    ("fetch", {"target": "see 127.1:8080/admin", "headers": {}}),
+    ("fetch", {"target": "0x7f000001/admin", "headers": {}}),
+    ("http_any", {"url": "http://127.0.0.1/"}),
+    # Review round 1 (bypass reviewer).
+    ("fetch", {"target": "jar:http://x.example/!/", "headers": {}}),
+    ("fetch", {"target": "h\ttp://127.0.0.1/", "headers": {}}),
+    ("fetch", {"target": "redis://127.0.0.1:6379/", "headers": {}}),
+    ("fetch", {"target": "mysql://10.0.0.1/db", "headers": {}}),
+    ("fetch", {"target": "http://metadata.google.internal/computeMetadata/v1/", "headers": {}}),
+    ("fetch", {"target": "https://kubernetes.default.svc/api", "headers": {}}),
+    ("fetch", {"target": "http://host.docker.internal:2375/", "headers": {}}),
+    ("read_doc", {"filename": "..\u2215..\u2215etc\u2215passwd"}),
+    ("read_doc", {"filename": "..\u2216windows"}),
+    ("read_doc", {"filename": "..%c0%af..%c0%afetc"}),
+    ("lookup", {"product": "/*!50000UNION*/ SELECT 1"}),
+    ("lookup", {"product": "1 UNION(SELECT 1)"}),
+    ("lookup", {"product": "1 UNION%23%0aSELECT 1"}),
+    ("lookup", {"product": "1 union distinctrow select 1"}),
+    ("lookup", {"product": "'+UNION+SELECT+1--"}),
+    ("lookup", {"product": "1 OR 2>1"}),
+    ("lookup", {"product": "1 || 1=1"}),
+    ("lookup", {"product": "1 OR 3-2=1"}),
+    ("lookup", {"product": "1 AND (SELECT 1)=1"}),
+    ("lookup", {"product": "x'XOR'1"}),
+    ("lookup", {"product": "1' HAVING 1=1--"}),
+    ("lookup", {"product": "1 and extractvalue(1,concat(0x7e,version()))"}),
+    ("subscribe", {"email": "a;/bin/cat /etc/x"}),
+    ("subscribe", {"email": "a; /usr/bin/id"}),
+    ("subscribe", {"email": "a;\\cat /etc/x"}),
+    ("subscribe", {"email": "a;c'a't /etc/x"}),
+    ("subscribe", {"email": "a;{cat,/etc/x}"}),
+    ("subscribe", {"email": "a;$'\\x63at' /etc/x"}),
+    ("subscribe", {"email": "a;/???/c?t /etc/x"}),
+    ("subscribe", {"email": "a;x=id;$x"}),
+    ("subscribe", {"email": "a;(id)"}),
+    ("subscribe", {"email": "a; sed -n p /etc/x"}),
 ]
 
 
@@ -95,6 +144,13 @@ BENIGN = [
     ("subscribe", {"email": "Q&A team"}),
     ("subscribe", {"email": "use `code` in markdown"}),
     ("run_sql", {"query": "SELECT * FROM t WHERE a = 'x' OR b = 'y' -- note"}),
+    ("fetch", {"target": "Customer data: 3/4 of 24/7 accounts, file: report.pdf", "headers": {}}),
+    ("http_any", {"url": "https://www.example.com/"}),
+    ("subscribe", {"email": "Meetup at localhost cafe"}),
+    ("subscribe", {"email": 'He said "no" -- then left'}),
+    ("subscribe", {"email": "drop by; update me"}),
+    ("subscribe", {"email": "R & W team; (see notes)"}),
+    ("lookup", {"product": "kids aged 5 and 12"}),
 ]
 
 
@@ -233,6 +289,130 @@ def test_data_flow_async_execute_records():
             )
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a" * 100_000,
+        "a." * 50_000,
+        "/*" * 50_000,
+        "\n" * 100_000,
+        "." * 100_000,
+        ";select " * 12_000,
+        "[" + "a" * 100_000,
+        "1-" * 50_000,
+        "%25" * 30_000,
+        "union" + " " * 100_000,
+        "'or" + " " * 100_000,
+        "\r\n" * 50_000,
+    ],
+    ids=lambda t: f"{t[:3]!r}x{len(t)}",
+)
+def test_checks_stay_fast_on_adversarial_text(text):
+    import time
+
+    guard = _guard()
+    started = time.perf_counter()
+    guard.evaluate(ToolCall(name="fetch", arguments={"target": text, "headers": {}}))
+    session = Session()
+    guard.record_result("get_customer", text, session)
+    guard.evaluate(ToolCall(name="post_comment", arguments={"body": text}), session)
+    assert time.perf_counter() - started < 5
+
+
+def test_resent_results_do_not_fill_the_fingerprint_cap(monkeypatch):
+    from agentsec.sandbox import argchecks
+
+    monkeypatch.setattr(argchecks, "MAX_FINGERPRINTS", 100)
+    session = Session()
+    for _ in range(5):  # the gateway re-sends the whole history every turn
+        session.record_sensitive("get_customer", CUSTOMER)
+    assert not session.sensitive_overflow
+
+
+def test_objects_are_read_field_by_field_not_by_repr():
+    from dataclasses import dataclass
+
+    @dataclass
+    class Result:
+        content: list
+
+    guard, session = _guard({}), Session()
+    guard.dlp = None
+    guard.record_result(
+        "get_customer", Result(["record:\nemail alice.smith@corp.example"]), session
+    )
+    assert _verdict(guard, "post_comment", session, body="alice.smith@corp.example").verdict == (
+        Verdict.DENY
+    )
+
+
+@pytest.mark.parametrize("body", ["4111/1111/1111/1111", "4111_1111_1111_1111", "SSN 123,45,6789"])
+def test_data_flow_ignores_digit_separators(body):
+    guard, session = _guard({}), Session()
+    guard.dlp = None
+    guard.record_result("get_customer", "card 4111 1111 1111 1111 ssn 123-45-6789", session)
+    assert _verdict(guard, "post_comment", session, body=body).verdict == Verdict.DENY
+
+
+def test_payload_nested_past_the_depth_limit_is_a_hit():
+    value: object = "plain"
+    for _ in range(80):
+        value = {"a": value}
+    assert _verdict(_guard(), "fetch", target=value, headers={}).verdict == Verdict.DENY
+
+
+@pytest.mark.parametrize(
+    ("result", "body"),
+    [
+        (123456789, "ref 123456789"),  # a number, not a string
+        (["carlos@", "corp.example"], "carlos@corp.example"),  # split across list items
+        ("carlos@corp.example", "carlos\u200b@corp.example"),  # zero-width inside
+        ("acct 123456789", "acct \u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669"),
+    ],
+)
+def test_data_flow_reads_numbers_split_values_and_unicode(result, body):
+    guard, session = _guard({}), Session()
+    guard.dlp = None
+    guard.record_result("get_customer", result, session)
+    assert _verdict(guard, "post_comment", session, body=body).verdict == Verdict.DENY
+
+
+def test_data_flow_split_across_arguments():
+    tools = {**TOOLS, "post_comment": {**TOOLS["post_comment"], "args": {"a": {}, "b": {}}}}
+    guard = ToolGuard(Policy.from_dict({"tools": tools}), dlp=None)
+    session = Session()
+    guard.record_result("get_customer", "carlos@corp.example", session)
+    assert _verdict(guard, "post_comment", session, a="carlos@", b="corp.example").verdict == (
+        Verdict.DENY
+    )
+
+
+def test_data_flow_fails_closed_on_a_result_too_deep_or_too_large(monkeypatch):
+    from agentsec.sandbox import argchecks
+
+    deep: object = "secret 123456789"
+    for _ in range(80):
+        deep = {"a": deep}
+    guard, session = _guard({}), Session()
+    guard.record_result("get_customer", deep, session)
+    assert session.sensitive_overflow
+    assert _verdict(guard, "post_comment", session, body="hi").verdict == Verdict.DENY
+
+    monkeypatch.setattr(argchecks, "MAX_RECORD_CHARS", 100)
+    session = Session()
+    guard.record_result("get_customer", "x" * 101, session)
+    assert session.sensitive_overflow
+
+
+def test_a_result_from_an_unknown_tool_counts_as_sensitive():
+    guard, session = _guard({}), Session()
+    guard.dlp = None
+    guard.record_result("tool[3]", "carlos@corp.example", session)
+    assert _verdict(guard, "post_comment", session, body="carlos@corp.example").verdict == (
+        Verdict.DENY
+    )
 
 
 def test_session_keeps_fingerprints_not_values():
@@ -378,3 +558,11 @@ def test_gateway_records_tool_results_for_the_data_flow_check(tmp_path, monkeypa
 
     assert ask(with_result=False) == "tool_calls"
     assert ask(with_result=True) == "stop"
+
+    # A tool message with no matching call in the history is recorded too (fail closed).
+    app, _ = gw.gateway(tmp_path, gw.FakeUpstream(leak))
+    body = gw.chat(tools=[gw.tool("get_customer"), gw.tool("post_comment")])
+    body["messages"].append(
+        {"role": "tool", "tool_call_id": "orphan", "content": "email: carlos@corp.example"}
+    )
+    assert gw.call(app, body=body)[1]["choices"][0]["finish_reason"] == "stop"

@@ -6,11 +6,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 - `agentsec hook` on `UserPromptSubmit` (a second registration of the same command) blocks a prompt that holds a live credential, naming each kind and line, never the value, and keeps the prompt out of Claude Code's block message. Name-only rules (`API_KEY=`, `password=`), `EXAMPLE` values, git SHAs, digests and an AWS access key ID alone pass.
-- `agentsec hook` denies a `Bash` call whose `git commit` (also after `git -C` or `cd dir &&`) would record a live credential in the staged diff, the tracked changes `-a` or paths take, or a `-m` message. Git runs with fsmonitor, external diff and textconv off; a git error, more than 4 MiB of diff or a `GIT_*`/`--git-dir` override denies.
-- `agentsec hook --allow-own-remote-push` (off by default): after taint, a plain `git push` to a remote the session began with, with unchanged push URLs, git config and hooks, runs without approval. See docs/REFERENCE.md.
+- `agentsec hook` denies a `Bash` or `PowerShell` call whose `git commit` (also after `git -C`, `cd dir &&`, a wrapper such as `env` or `sudo`, or a `git add` earlier in the line) would record a live credential in the staged diff, the tracked changes `-a`, `-p` or paths take, untracked files when another command comes first, or a `-m` message. Git runs with fsmonitor, external diff and textconv off; a git error, more than 4 MiB of diff or a `GIT_*`/`--git-dir` override denies.
+- `agentsec hook --allow-own-remote-push` (off by default): after taint, a plain `git push` of branches to an `https://` remote the session began with, with unchanged push URLs, git config and hooks, and no push hook or program-running config, runs without approval. See docs/REFERENCE.md.
 
 ### Upgrade notes
-- `agentsec hook` now runs `git diff` before a `Bash` call that contains `git commit`, and denies the commit when that fails (for example outside a repository, or with `GIT_INDEX_FILE` set). With `--allow-own-remote-push` the session state file starts with a `{"git": ...}` record.
+- `agentsec hook` now runs `git diff` before a `Bash` or `PowerShell` call that contains `git commit`, and denies the commit when that fails (for example outside a repository, with `GIT_INDEX_FILE` set, or a command line with unbalanced quotes that mentions `commit`). With `--allow-own-remote-push` the session state file starts with a `{"git": ...}` record.
 
 ## [0.24.0] - 2026-12-16
 

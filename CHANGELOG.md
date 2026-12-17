@@ -14,8 +14,6 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Upgrade notes
 - `agentsec hook` now runs `git diff` before a `Bash` or `PowerShell` call that contains `git commit`, and denies the commit when that fails (for example outside a repository, with `GIT_INDEX_FILE` set, or a command line with unbalanced quotes that mentions `commit`). With `--allow-own-remote-push` the session state file starts with a `{"git": ...}` record.
-
-### Upgrade notes
 - A policy copied from the example now denies the shell commands above, also in a clean session; delete a pattern you need.
 
 ## [0.24.0] - 2026-12-16

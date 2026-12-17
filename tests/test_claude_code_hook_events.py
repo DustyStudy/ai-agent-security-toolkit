@@ -20,10 +20,10 @@ pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 GH_TOKEN = "gh" + "p_" + "R8xK2mP9qL4vN7tB1cW5" + "yZ3hJ6fD0gS2eA8u"
 AWS_ID = "AK" + "IA" + "Z3MHALF4" + "JQXK2P7R"
-AWS_SECRET = "Zk8sP2qLm9Rt4Vx7" + "Yb1Nc3Hd6Jf0Ga5We8Qu2Io4"
+AWS_SK = "Zk8sP2qLm9Rt4Vx7" + "Yb1Nc3Hd6Jf0Ga5We8Qu2Io4"
 AWS_KEY_NAME = "aws_secret_" + "access_key"
 AWS_SAMPLE_ID = "AK" + "IA" + "IOSFODNN7" + "EXAMPLE"
-AWS_SAMPLE_SECRET = "wJalrXUtnFEMI/K7MD" + "ENG/bPxRfiCY" + "EXAMPLEKEY"
+AWS_SAMPLE_SK = "wJalrXUtnFEMI/K7MD" + "ENG/bPxRfiCY" + "EXAMPLEKEY"
 
 POLICY = Policy.from_dict(
     {
@@ -104,15 +104,15 @@ def test_prompt_with_live_token_is_blocked_by_kind_and_line_never_value(tmp_path
 
 
 def test_prompt_with_aws_key_pair_is_blocked(tmp_path):
-    result = run(prompt_event(f"{AWS_ID}\n{AWS_KEY_NAME}={AWS_SECRET}"), tmp_path)
+    result = run(prompt_event(f"{AWS_ID}\n{AWS_KEY_NAME}={AWS_SK}"), tmp_path)
     assert result.exit_code == BLOCK and "aws_secret_access_key on line 2" in result.stderr
-    assert AWS_SECRET not in result.stderr + result.stdout
+    assert AWS_SK not in result.stderr + result.stdout
 
 
 @pytest.mark.parametrize(
     "prompt",
     [
-        f"the docs use {AWS_SAMPLE_ID} and {AWS_KEY_NAME} = {AWS_SAMPLE_SECRET}",
+        f"the docs use {AWS_SAMPLE_ID} and {AWS_KEY_NAME} = {AWS_SAMPLE_SK}",
         "set OPENAI_API_KEY=sk-EXAMPLE in .env",
         "API_KEY=changeme",
         "fixed in 3c612ae9b1f0d2e4a5c6b7d8e9f0a1b2c3d4e5f6",
@@ -169,7 +169,7 @@ def test_commit_of_staged_token_is_denied_with_file_and_kind(repo, tmp_path, com
 
 
 def test_commit_all_scans_tracked_changes_and_plain_commit_does_not(repo, tmp_path):
-    (repo / "README").write_text(f"{AWS_KEY_NAME}={AWS_SECRET}\n")  # tracked, not staged
+    (repo / "README").write_text(f"{AWS_KEY_NAME}={AWS_SK}\n")  # tracked, not staged
     state = tmp_path / "state"
     assert run(bash("git commit -am wip", repo), state).exit_code == BLOCK
     assert run(bash("git commit -a -m wip", repo), state).exit_code == BLOCK

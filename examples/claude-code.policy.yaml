@@ -11,7 +11,7 @@
 #   }]}]}}
 #
 # Add --block-approvals to the command to block, not ask, when a call needs approval.
-# Use it in auto mode too: no doc says a person, not a classifier, answers a hook's "ask" there.
+# In auto mode a hook's "ask" still goes to the prompt (Claude Code hooks docs); use the flag where nobody answers it.
 version: 1
 
 # Once the session has fetched web content, called an MCP tool or run a shell command, shell

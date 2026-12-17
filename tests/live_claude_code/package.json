@@ -1,0 +1,9 @@
+{
+  "name": "agentsec-live-claude-code",
+  "private": true,
+  "description": "The Claude Code release the live hook test runs agentsec hook inside",
+  "license": "MIT",
+  "devDependencies": {
+    "@anthropic-ai/claude-code": "2.1.345"
+  }
+}

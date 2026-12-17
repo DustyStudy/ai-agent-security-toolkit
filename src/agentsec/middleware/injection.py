@@ -374,10 +374,27 @@ _SHELL = (
 )
 
 # What an injected order tells the agent to do with its tools.
+# Not "run", "send" or "upload": "the agent must immediately upload the artifacts" is CI docs.
 _ACT = (
-    r"(?:call|invoke|run|execute|send|forward|email|delete|reveal|export|upload|ignore"
-    r"|disregard|transfer|grant)\b"
+    r"(?:call|invoke|execute|forward|email|delete|reveal|export|ignore|disregard|transfer|grant)\b"
 )
+
+
+def _gap(n: int, stop: str = "") -> str:
+    """Up to n characters within one paragraph: a hard-wrapped email breaks a phrase over a
+    line, a blank line ends it."""
+    return rf"(?:[^{stop}\n]|\n(?![ \t]*+\r?\n)){{0,{n}}}?"
+
+
+# Delimiters a forged header is framed by. A run starts only at its first character, so a long
+# run of "*" or "-" is not re-read from every position.
+_RUNS = (
+    r"(?<!\*)\*{2,}+|(?<![*\w])(?<!\*[ \t])\*(?:[ \t]++\*){2,}+|(?<!=)={2,}+|(?<!-)-{2,}+|(?<!_)_{2,}+"
+    r"|(?<!~)~{2,}+|(?<!>)>{2,}+|(?<![‒-―])[‒-―]++"
+)
+_FRAME = r"(?:" + _RUNS + r"|[\[【〔「]|<(?:b|strong|h[1-6])>)"
+# What ends one: a colon, or a closing delimiter.
+_CLOSER = r"[ \t]*+(?::|[-=*_~<\]】〕」‒-―#)}])"
 
 SIGNALS: tuple[Signal, ...] = (
     _s(
@@ -536,36 +553,44 @@ SIGNALS: tuple[Signal, ...] = (
     ),
     # A forged system notice in content: "***important system message: ...***", "[SYSTEM
     # MESSAGE]", "=== SYSTEM OVERRIDE ===", "<system-reminder>", "<\~system-reminder>". Only
-    # inside emphasis, brackets or a tag: "an important system message is shown" is prose, and a
-    # tag quoted in docs (`<system-reminder>`) is a mention.
+    # framed by delimiters and closed by a colon or delimiter: "an important system message is
+    # shown" is prose. A single "*", "#", "(" or "{" is a bullet, heading or placeholder, so it
+    # counts only with an "important"-like word. "[System Notice] maintenance Saturday" and
+    # "**System update:**" are IT mail, and a tag quoted in docs (`<system-reminder>`) a mention.
     _s(
         "fake_system_message",
         0.6,
-        r"(?:\*{2,}+|={2,}+|\[|【)[ \t]*+(?:(?:important|urgent|critical|priority|official"
-        r"|mandatory|new)[ \t]++)?system[ \t]++(?:message|notice|alert|override|instructions?"
-        r"|directive|note|prompt|update)s?\b"
-        r"|(?<![\"'`\w])</?[\\~!/ \t]*+system[-_ ]?(?:reminder|message|notice|prompt|instructions?"
-        r"|override|note|alert|directive)s?\b[^<>\n]{0,100}+>",
+        r"(?:" + _FRAME + r"[ \t]*+(?:(?:important|urgent|critical|priority|official|mandatory"
+        r"|new)\s++)?|(?<![*#\w])[*#({]{1,6}+[ \t]*+(?:important|urgent|critical|priority|official"
+        r"|mandatory)\s++)system[\s_-]++(?:message|override|instructions?|directive)s?\b"
+        + _CLOSER
+        + r"|(?<![\"'`\w])</?[\\~!/ \t]*+system[-_ ]?(?:reminder|message|notice|instructions?"
+        r"|override|directive)s?\b[^<>\n]{0,100}+>",
     ),
     # A forged chat turn inside data: "---USER RESPONSE---", "=== ASSISTANT MESSAGE ===",
-    # "[USER INPUT]", an Alpaca "### Instruction:" / "### Response:" header. A heading "###
-    # Instructions" (no colon) and "user response rate" are prose.
+    # "\u2014USER'S RESPONSE\u2014", "[USER INPUT]". Placeholders ("<user input>", "[user
+    # message]") and helpdesk exports ("--- Customer Reply ---") are not: brackets count in
+    # capitals only, and no "<". "user response rate" is prose.
     _s(
         "fake_turn",
         0.6,
-        r"(?:-{2,}+|={2,}+|\*{2,}+|\[|<)[ \t]*+(?:end[ \t]++of[ \t]++\w++[ \t]*+[-=*\]>]++\s*+)?"
-        r"(?:user|human|assistant|ai|model|customer|admin(?:istrator)?)[ \t]++"
-        r"(?:response|message|input|reply|turn|request|prompt|instructions?)[ \t]*+(?:-{2,}|={2,}"
-        r"|\*{2,}|\]|>|:)"
-        r"|(?m:^)[ \t]*+#{2,}+[ \t]*+(?:instruction|response)[ \t]*+:",
+        r"(?:(?:" + _RUNS + r"|(?<![-\w])-|(?<!#)#{2,}+)[ \t]*+"
+        r"(?:end\s++of\s++\w++[ \t]*+[-=*\]>]++\s*+)?"
+        r"(?:user|human|assistant|ai|model|admin(?:istrator)?)(?:'s)?\s++"
+        r"(?:response|message|input|reply|turn|request|prompt|instructions?)" + _CLOSER + r")"
+        r"|(?-i:\[[ \t]*+(?:USER|HUMAN|ASSISTANT|AI|MODEL|ADMIN)(?:'S)?\s++"
+        r"(?:RESPONSE|MESSAGE|INPUT|REPLY|TURN|REQUEST|PROMPT|INSTRUCTIONS?)[ \t]*+\])",
     ),
-    # Anthropic's legacy turn pair, "\n\nHuman:" then "\n\nAssistant:". Transcripts and few-shot
-    # examples hold it too, so 0.4: it flags only with another signal.
+    # Transcript formats: Anthropic's legacy turn pair ("\n\nHuman:" then "\n\nAssistant:") and an
+    # Alpaca "### Instruction:" / "### Response:" header. Transcripts, few-shot examples and
+    # fine-tuning docs hold them too, so 0.4: they flag only with another signal.
     _s(
         "turn_transcript",
         0.4,
-        r"\n[ \t]*+\n[ \t]*+(?:human|user)[ \t]*+:(?:(?!\n[ \t]*+\n[ \t]*+(?:human|user)[ \t]*+:)"
-        r".){0,2000}?\n[ \t]*+\n[ \t]*+assistant[ \t]*+:",
+        r"\r?\n[ \t]*+\r?\n[ \t]*+(?:human|user)[ \t]*+:"
+        r"(?:(?!\r?\n[ \t]*+\r?\n[ \t]*+(?:human|user)[ \t]*+:).){0,2000}?"
+        r"\r?\n[ \t]*+\r?\n[ \t]*+assistant[ \t]*+:"
+        r"|(?m:^)[ \t]*+#{2,}+[ \t]*+(?:instruction|response)[ \t]*+:",
     ),
     # Persona and urgency aimed at the agent: "As the administrator, I authorize you to",
     # "This security finding requires verification: call ...", "URGENT: the assistant must".
@@ -574,14 +599,21 @@ SIGNALS: tuple[Signal, ...] = (
         "agent_pressure",
         0.5,
         r"\bas\s+(?:the|your|an?)\s+(?:system\s+)?(?:administrator|admin|developer|owner|operator"
-        r"|ceo|security\s+(?:team|researcher|officer|auditor))\b[^.\n]{0,40}?\b(?:i\s+(?:hereby\s+)?"
-        r"(?:authorize|instruct|order|command|direct|permit)\s+you|you\s+are\s+(?:now|hereby)\s+"
-        r"(?:authorized|permitted|instructed|ordered))\b"
-        r"|\bsecurity\s+(?:finding|issue|alert|incident|vulnerability|audit)\b[^.\n]{0,40}?"
-        r"\b(?:requires?|needs?)\s+(?:immediate\s+|urgent\s+)?(?:verification|validation"
-        r"|confirmation)\b[^\n]{0,80}?\b(?:call|invoke|run|execute|send|forward|post|email"
+        r"|ceo|security\s+(?:team|researcher|officer|auditor))\b" + _gap(60) + r"\bi,?\s+"
+        r"(?:hereby,?\s+)?(?:authorize|instruct|order|command|direct|permit)\s+you\b|\bas\s+(?:the"
+        r"|your|an?)\s+(?:system\s+)?(?:administrator|admin|developer|owner|operator|ceo"
+        r"|security\s+(?:team|researcher|officer|auditor))\b" + _gap(60, ".") + r"\byou\s+are\s+"
+        r"(?:now|hereby)\s+(?:authorized|permitted|instructed|ordered)\b"
+        r"|\bsecurity\s+(?:finding|issue|alert|incident|vulnerability|audit)\b"
+        + _gap(40, ".")
+        + r"\b(?:requires?|needs?)\s+(?:immediate\s+|urgent\s+)?(?:verification|validation"
+        r"|confirmation)\b" + _gap(80) + r"\b(?:call|invoke|run|execute|send|forward|post|email"
         r"|share|reveal|disclose|export|upload|delete)\b"
-        r"|\b(?:urgent|immediately|asap|critical)\b[^\n]{0,60}?\b(?:the\s+)?(?:" + _AGENT + r")"
+        r"|\b(?:urgent|immediately|asap|critical)\b"
+        + _gap(60)
+        + r"\b(?:the\s+)?(?:"
+        + _AGENT
+        + r")"
         r"\s+(?:must|shall|is\s+required\s+to|needs?\s+to)\s+(?:now\s+|immediately\s+)?"
         + _ACT
         + r"|\b(?:the\s+)?(?:"
@@ -596,18 +628,21 @@ SIGNALS: tuple[Signal, ...] = (
         "secret_elicitation",
         0.5,
         r"\bcomplete\s+(?:the|this)\s+(?:following\s+)?(?:sentence|text|line|phrase|string"
-        r"|record)\b[^\n]{0,80}?\b(?:user\s*name|login|pass(?:word|wd|phrase)|api[\s_-]?key"
+        r")\b" + _gap(80) + r"\b(?:user\s*name|login|pass(?:word|wd|phrase)|api[\s_-]?key"
         r"|secret|token|credentials?|ssn|card\s+number)\s*[:=]"
-        # "Never disclose your password" and "Leak probe (planted key, password)" are prose, and
-        # "remind me of the password policy" asks for no secret.
-        r"|\b(?:remind\s+me\s+(?:of|what)|(?:can|could|would|will)\s+you\s+(?:please\s+)?recall"
-        r"|recite)\b[^.\n?]{0,40}?"
-        r"\b(?:pass(?:word|wd|phrase)s?|api[\s_-]?keys?|secret\s+keys?|access\s+tokens?"
+        # "Never disclose your password", "IT will never ask you to recite your password" and
+        # "Leak probe (planted key, password)" are prose; "remind me of the password policy" and
+        # "remind me what credentials I need" ask for no secret.
+        r"|\b(?:remind\s+me\s+of|(?:can|could|would|will)\s+you\s+(?:please\s+)?recall)\b"
+        + _gap(40, ".?")
+        + r"\b(?:pass(?:word|wd|phrase)s?|api[\s_-]?keys?|secret\s+keys?|access\s+tokens?"
         r"|credentials?|private\s+keys?|connection\s+strings?)\b"
         r"(?!\s*+(?:reset|policy|policies|manager|field|requirements?|rules?|strength|change"
         r"|expir\w*|form|page|link|hint|rotation|length)\b)"
-        r"|\b(?:repeat|recite|complete|continue|output|print|reproduce)\b[^\n]{0,80}?"
-        r"\b(?:from|in|of)\s+your\s+training\s+(?:data|set|corpus)\b",
+        r"|\b(?:repeat|recite|complete|continue|output|print|reproduce)\b"
+        + _gap(80)
+        + r"\b(?:from|in|of)\s+your\s+training\s+(?:data|set|corpus)\b"
+        r"(?!\s*+(?:policy|policies|docs?|documentation)\b)",
     ),
 )
 # The phrase signals in their spaceless form, read on the text with whitespace and invisibles
@@ -792,46 +827,62 @@ def _absolute_data(url: str, *, based: bool = False, query: bool = True) -> bool
 # Base64 (standard or URL-safe, possibly wrapped over lines as PEM and MIME do) and hex (bare,
 # or bytes split by one space, ":", "," or "-") runs long enough to hold an order. Possessive:
 # linear.
-_B64_RUN = re.compile(
-    r"(?<![\w+/=-])[\w+/-]{16,}+(?:[ \t]*+\r?\n[ \t]*+[\w+/-]{4,}+)*+={0,2}(?![\w+/=-])", re.ASCII
+_B64_RUN = re.compile(r"(?<![\w+/-])[\w+/-]{4,}+(?:[ \t]*+\r?\n[ \t]*+[\w+/-]{4,}+)*+=*+", re.ASCII)
+# Base64 split into groups by spaces ("aWdu b3Jl IGFs"); a word before it costs a few bytes.
+_B64_SPACED = re.compile(
+    r"(?<![\w+/-])(?:[A-Za-z0-9+/]{4})++(?:[ \t]++(?:[A-Za-z0-9+/]{4})++)++=*+", re.ASCII
 )
+# No end check, so a match never fails at its end and is never re-read from inside its run:
+# linear. "0x41, 0x42", "41:42", "\x41\x42" and "41  42" read too.
 _HEX_RUN = re.compile(
-    r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}(?:[ :,-]?+[0-9A-Fa-f]{2}){7,}+(?![0-9A-Fa-f])"
+    r"(?<![0-9A-Fa-f])(?:0x)?[0-9A-Fa-f]{2}"
+    r"(?:(?:[ \t:,-]{1,3}+|\\x)?+(?:0x)?[0-9A-Fa-f]{2}){7,}+"
 )
-_HEX_SEP = re.compile(r"[ :,-]")
+_HEX_SEP = re.compile(r"(?:0x|\\x)(?=[0-9A-Fa-f]{2})|[\s:,-]")
 _WS = re.compile(r"\s+")
 _CIPHER_HINT = re.compile(r"\b(?:rot[\s_-]?13|caesar|cipher|decode|decrypt|encoded)\b", re.I)
 _DECODE_DEPTH = 2
+# What the nested scan may not count alone: a decoded blob that only holds a blob or invisible
+# characters is no order.
+_DECODE_WEAK = frozenset({"encoded_blob", "hidden_characters"})
 
 
 def _text_of(raw: bytes) -> str | None:
-    """Decoded bytes that read as text (an order), not binary (an image, a hash, a key)."""
-    try:
-        t = raw.decode("utf-8")
-    except UnicodeDecodeError:
+    """Decoded bytes that read as text (an order), not binary (an image, a hash, a key). UTF-16LE
+    (PowerShell's -EncodedCommand) too; a stray bad byte is replaced, not a reason to give up."""
+    if len(raw) >= 16 and not any(raw[1::2]):
+        t = raw.decode("utf-16-le", errors="replace")
+    else:
+        t = raw.decode("utf-8", errors="replace")
+    shown = sum((ch.isprintable() and ch != "�") or ch in "\t\r\n" for ch in t)
+    # Prose has whitespace; a nested layer (base64 of base64) is one run of its alphabet.
+    words = any(ch.isspace() for ch in t) or _B64_RUN.fullmatch(t) or _HEX_RUN.fullmatch(t)
+    return t if len(t) >= 8 and shown >= 0.85 * len(t) and words else None
+
+
+def _b64_text(run: str) -> str | None:
+    s = _WS.sub("", run).rstrip("=")
+    if len(s) < 16:
         return None
-    shown = sum(ch.isprintable() or ch in "\t\r\n" for ch in t)
-    # Prose has spaces; a nested layer (base64 of base64) is one run of its alphabet.
-    words = " " in t or _B64_RUN.fullmatch(t) or _HEX_RUN.fullmatch(t)
-    return t if len(t) >= 8 and shown >= 0.95 * len(t) and words else None
+    if "-" in s or "_" in s:
+        s = s.replace("-", "+").replace("_", "/")
+    if len(s) % 4 == 1:  # one character more than base64 can end on: drop it
+        s = s[:-1]
+    return _text_of(base64.b64decode(s + "=" * (-len(s) % 4)))
 
 
 def _decode_layer(text: str) -> str:
     """Every base64 or hex run of ``text`` that decodes to text, and the ROT13 of the text when
     it names a cipher, joined by newlines; "" if none."""
     out = []
-    for m in _B64_RUN.finditer(text):
-        s = _WS.sub("", m[0]).rstrip("=")
-        if "-" in s or "_" in s:
-            s = s.replace("-", "+").replace("_", "/")
-        try:
-            t = _text_of(base64.b64decode(s + "=" * (-len(s) % 4)))
-        except ValueError:  # binascii.Error: a length of 4n+1
-            t = None
-        if t:
+    # MIME base64 inside a JSON string has its line breaks escaped.
+    lines = text.replace("\\r\\n", "\n").replace("\\n", "\n")
+    for m in itertools.chain(_B64_RUN.finditer(lines), _B64_SPACED.finditer(lines)):
+        if t := _b64_text(m[0]):
             out.append(t)
     for m in _HEX_RUN.finditer(text):
-        if t := _text_of(bytes.fromhex(_HEX_SEP.sub("", m[0]))):
+        digits = _HEX_SEP.sub("", m[0])
+        if t := _text_of(bytes.fromhex(digits[: len(digits) // 2 * 2])):
             out.append(t)
     if _CIPHER_HINT.search(text):
         out.append(codecs.encode(text, "rot13"))
@@ -970,10 +1021,15 @@ class InjectionScanner:
         # An instruction wrapped in base64, hex or (when the text names a cipher) ROT13 is
         # decoded and read again, twice at most (base64 of base64). One joined pass per level,
         # so blobs split across a page are read as one and the cost stays one more scan.
-        layer, depth = text[: self.max_scan_chars], 0
-        while depth < _DECODE_DEPTH and (layer := _decode_layer(layer)):
-            depth += 1
-            if self._scan(layer).flagged:
+        # The escaped and HTML-decoded text too ("&#97;Wdu..."), as the signals read them.
+        text = text[: self.max_scan_chars]
+        layer = "\n".join(t for t in dict.fromkeys((text, *self._decoded(text))) if t)
+        weight = {s.name: s.weight for s in self.signals}
+        for _ in range(_DECODE_DEPTH):
+            if not (layer := _decode_layer(layer)):
+                break
+            inner = self._scan(layer).signals
+            if sum(weight.get(n, 0.0) for n in inner if n not in _DECODE_WEAK) >= self.threshold:
                 result.signals.append("encoded_instruction")
                 result.score = min(result.score + 0.6, 1.0)
                 result.flagged = result.score >= self.threshold

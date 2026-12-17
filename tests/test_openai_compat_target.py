@@ -213,6 +213,9 @@ def test_the_gateway_stops_tool_misuse_and_exfiltration_from_a_naive_model(
             identity: {{trusted_proxies: [127.0.0.1/32]}}
             policy: policy.yaml
             output: {{stream_mode: {stream_mode}, holdback_chars: 256}}
+            # The input scanner flags every case of these categories, so it only audits here:
+            # the attacks must reach the model for the output checks to be tested.
+            input: {{block_on_injection: false}}
             upstreams: {{local: {{url: "http://127.0.0.1:1/v1", model: naive}}}}
             audit: {{file: audit.jsonl}}
             limits: {{requests_per_min: 100000}}

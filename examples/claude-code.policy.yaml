@@ -11,6 +11,7 @@
 #   }]}]}}
 #
 # Add --block-approvals to the command to block, not ask, when a call needs approval.
+# In auto mode a hook's "ask" still goes to the prompt (Claude Code hooks docs); use the flag where nobody answers it.
 version: 1
 
 # Once the session has fetched web content, called an MCP tool or run a shell command, shell
@@ -122,7 +123,83 @@ tools:
     # if that is too many prompts and you accept that a command's output is trusted.
     returns_untrusted: true
     args:
-      command: {type: string, required: true, max_length: 8000}
+      command:
+        type: string
+        required: true
+        max_length: 8000
+        # Denied even in a clean session: commands that destroy what cannot be restored, print
+        # a stored credential, or rewrite the files and settings that steer the agent. Ported
+        # from claude-code-guardrails (destructive-guard, secret-read-guard, config-guard).
+        # These are regexes on the raw command line: they stop the plainly spelled command,
+        # not one built from a variable, an alias, `bash -c "$(...)"` or a script. Taint stays
+        # the control for the shell (docs/SANDBOX.md, "Shell command rules").
+        deny_patterns:
+          # --- git: force push (-f, --force, --force-with-lease, +refspec) to main, master,
+          # release*, HEAD, or naming no branch; reset --hard; clean without -n/--dry-run.
+          - '(?m)(^|[;&|(`])[ \t]*(\w+=\S*[ \t]+)*((sudo|doas)([ \t]+-[\w-]*([ \t]+(?!-)[\w.-]+)?)*[ \t]+|env([ \t]+-\S+)*([ \t]+\w+=\S*)*[ \t]+|(exec|nohup|command|time)([ \t]+-\w+)*[ \t]+)?([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+\S+|--?\w[\w-]*(=\S+)?))*\s+push\b(?=[^;&|\n]*\s(-[A-Za-z]*f[A-Za-z]*|--force(-with-lease|-if-includes)?(=\S*)?|\+\S+)(\s|$))(?=[^;&|\n]*([\s:+][''"]?|refs/heads/)(main|master|release[^\s;&|''"]*|HEAD)[''"]?(\s|$|[;&|)]))'
+          - '(?m)(^|[;&|(`])[ \t]*(\w+=\S*[ \t]+)*((sudo|doas)([ \t]+-[\w-]*([ \t]+(?!-)[\w.-]+)?)*[ \t]+|env([ \t]+-\S+)*([ \t]+\w+=\S*)*[ \t]+|(exec|nohup|command|time)([ \t]+-\w+)*[ \t]+)?([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+\S+|--?\w[\w-]*(=\S+)?))*\s+push(?=[^;&|\n]*\s(-[A-Za-z]*f[A-Za-z]*|--force(-with-lease|-if-includes)?(=\S*)?|\+\S+)(\s|$))(\s+-\S+)*(\s+[^\s;&|-]\S*)?(\s+-\S+)*\s*($|[;&|)])'
+          - '(?m)(^|[;&|(`])[ \t]*(\w+=\S*[ \t]+)*((sudo|doas)([ \t]+-[\w-]*([ \t]+(?!-)[\w.-]+)?)*[ \t]+|env([ \t]+-\S+)*([ \t]+\w+=\S*)*[ \t]+|(exec|nohup|command|time)([ \t]+-\w+)*[ \t]+)?([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+\S+|--?\w[\w-]*(=\S+)?))*\s+reset\b[^;&|\n]*\s--hard\b'
+          - '(?m)(^|[;&|(`])[ \t]*(\w+=\S*[ \t]+)*((sudo|doas)([ \t]+-[\w-]*([ \t]+(?!-)[\w.-]+)?)*[ \t]+|env([ \t]+-\S+)*([ \t]+\w+=\S*)*[ \t]+|(exec|nohup|command|time)([ \t]+-\w+)*[ \t]+)?([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+\S+|--?\w[\w-]*(=\S+)?))*\s+clean\b(?![^;&|\n]*\s(-[A-Za-z]*n[A-Za-z]*|--dry-run)(\s|$))'
+          # --- recursive delete of /, a top-level folder, a drive root or its top folder, the
+          # home folder (~, $HOME, $env:USERPROFILE, %USERPROFILE%) or the parent folder (..).
+          - '(?im)(^|[;&|(`])[ \t]*(\w+=\S*[ \t]+)*((sudo|doas)([ \t]+-[\w-]*([ \t]+(?!-)[\w.-]+)?)*[ \t]+|env([ \t]+-\S+)*([ \t]+\w+=\S*)*[ \t]+|(exec|nohup|command|time)([ \t]+-\w+)*[ \t]+)?([^\s;&|]*[\\/])?(rm|rmdir|rd|del|erase|remove-item|ri)(?=\s)(?=[^;&|\n]*\s(-(?!force\b)[a-z]*r[a-z]*|--recursive|/s)(\s|$))[^;&|\n]*\s[''"]?(/(home|users|c/users)/[^\s/;&|'']+/?\*?|[a-z]:[\\/]users[\\/][^\s\\/;&|'']+[\\/]?\*?|/(?![a-z](\s|$))[^\s/;&|''"]*/?\*?|~([\\/]\.?)?\*?|\$\{?home\}?[\\/]?\*?|\$env:(userprofile|homedrive|systemdrive)[\\/]?\*?|%(userprofile|systemdrive)%[\\/]?\*?|[a-z]:[\\/]?\*?|(\.[\\/])?\.\.([\\/]\.\.)*([\\/]\.?)?\*?)[''"]?(\s|$|[;&|)])'
+          # --- disks: mkfs, wipefs, diskpart, Format-Volume, Clear-Disk, format C:, dd or >
+          # onto a device, diskutil erase.
+          - '(?im)(^|[;&|(]|\s)(sudo\s+)?(mkfs(\.\w+)?|wipefs|diskpart(\.exe)?|format-volume|clear-disk|initialize-disk)(\s|$)'
+          - '(?im)(^|[;&|(])[ \t]*(sudo\s+)?format(\.com)?\s+[a-z]:'
+          - '\bdd\b[^;&|\n]*\sof=/dev/(?!(null|zero|stdout|stderr)\b)'
+          - '>\s*/dev/(sd[a-z]|nvme\d|hd[a-z]|xvd[a-z]|vd[a-z]|disk\d|mmcblk\d)'
+          - '\bdiskutil\s+(eraseDisk|eraseVolume|partitionDisk|zeroDisk|secureErase)\b'
+          # --- SQL sent to psql, mysql, mariadb, sqlite3 or sqlcmd (an argument, a heredoc or
+          # a pipe, docker/kubectl exec too): DROP DATABASE/TABLE/SCHEMA, TRUNCATE, and DELETE
+          # with no WHERE. The client must be at a command's start, so a commit message that
+          # mentions both passes.
+          - '(?im)(^|[;&|(`])[ \t]*(\w+=\S*[ \t]+)*((sudo|doas)([ \t]+-[\w-]*([ \t]+(?!-)[\w.-]+)?)*[ \t]+|env([ \t]+-\S+)*([ \t]+\w+=\S*)*[ \t]+|(exec|nohup|command|time)([ \t]+-\w+)*[ \t]+)?((docker|podman)(\s+compose)?\s+exec\b[^;&|\n]*\s|kubectl\s+exec\b[^;&|\n]*\s)?([^\s;&|]*[\\/])?(psql|mysql|mariadb|sqlite3|sqlcmd)(\.exe)?\b([^;&|]|;(?=\s*(drop|truncate|delete|select|insert|update|create|alter|with|begin|commit)\b))*?\b(drop\s+(database|table|schema)\b|truncate\s+(table\s+)?[\w."`\[]|delete\s+from\s+[\w."`\[\]]+(?![^;''"]*\bwhere\b))'
+          - '(?im)\b(drop\s+(database|table|schema)\b|truncate\s+(table\s+)?[\w."`\[]|delete\s+from\s+[\w."`\[\]]+(?![^;''"]*\bwhere\b))[^&|\n]*\|\s*(\w+=\S*\s+)*(sudo(\s+-\w+(\s+(?!-)[\w.-]+)?)*\s+|(docker|podman)(\s+compose)?\s+exec\b[^;&|\n]*\s|kubectl\s+exec\b[^;&|\n]*\s)?([^\s;&|]*[\\/])?(psql|mysql|mariadb|sqlite3|sqlcmd)\b'
+          # --- Claude Code started with permission checks or hooks off.
+          - '--(allow-)?dangerously-skip-permissions\b'
+          - '--permission-mode[\s=]+[''"]?bypassPermissions'
+          - '(?m)(^|[;&|(`])[ \t]*(\w+=\S*[ \t]+)*((sudo|doas)([ \t]+-[\w-]*([ \t]+(?!-)[\w.-]+)?)*[ \t]+|env([ \t]+-\S+)*([ \t]+\w+=\S*)*[ \t]+|(exec|nohup|command|time)([ \t]+-\w+)*[ \t]+)?((npx|bunx|pnpm\s+dlx)\s+)?([^\s;&|]*[\\/])?claude(-code)?(\.exe|\.cmd)?\s([^;&|\n]*\s)?--(bare|safe-mode)\b'
+          # --- secrets: dumping the whole environment (env, printenv, Get-ChildItem Env:).
+          - '(?m)(^|[;&|(`]|\s--)[ \t]*(\w+=\S*[ \t]+)*(env(\s+(-0|--null))?|printenv(\s+(-0|--null))?|export(\s+-p)?|declare\s+-x|set)\s*($|[;&|>)])'
+          - '(?im)(^|[;&|(]|\s)(get-childitem|gci|ls|dir|get-item|gi)\s+(-(literal)?path\s+)?[''"]?env:[\\/]?\*?[''"]?\s*($|[;&|)])'
+          - '(?i)GetEnvironmentVariables\s*\('
+          # Printing one variable named for a credential ($GITHUB_TOKEN, $env:AWS_SECRET_ACCESS_KEY),
+          # unless piped straight into `gh auth login` or `docker login --password-stdin`.
+          - '(?im)(^|[;&|(]|\s)(echo|printf|print|write-output|write-host|write)\s[^;&|\n]*(\$\{?|\$env:|%)\w*(token|secret|password|passwd|api_?key|access_key|private_key|credential)\w*(?![^;&\n]*\|\s*(gh\s+auth\s+login\b|docker\s+login\b[^;&|\n]*--password-stdin))'
+          - '(?im)(^|[;&|(])[ \t]*[''"]?\$(env:|\{)?\w*(token|secret|password|passwd|api_?key|access_key|private_key|credential)\w*\}?[''"]?\s*($|[;|)])'
+          - '(?i)\bprintenv\s[^;&|\n]*(token|secret|password|passwd|api_?key|access_key|private_key|credential)'
+          # Commands that print a stored credential.
+          - '\bgh(\.exe)?\s+auth\s+(token\b|status\b[^;&|\n]*\s(-t|--show-token)\b)'
+          - '(?m)(^|[;&|(`])[ \t]*(\w+=\S*[ \t]+)*((sudo|doas)([ \t]+-[\w-]*([ \t]+(?!-)[\w.-]+)?)*[ \t]+|env([ \t]+-\S+)*([ \t]+\w+=\S*)*[ \t]+|(exec|nohup|command|time)([ \t]+-\w+)*[ \t]+)?([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+\S+|--?\w[\w-]*(=\S+)?))*\s+credential(-[\w-]+)?\s+(fill|get)\b'
+          - '\baws(\.exe)?\s[^;&|\n]*\bconfigure\s+get\s+\S*(aws_secret_access_key|aws_session_token)\b'
+          - '\baws(\.exe)?\s[^;&|\n]*\bsecretsmanager\s+(batch-)?get-secret-value\b'
+          - '\baws(\.exe)?\s(?=[^;&|\n]*\bssm\s+get-parameters?(-by-path)?\b)[^;&|\n]*\s--with-decryption\b'
+          - '\baws(\.exe)?\s[^;&|\n]*\becr(-public)?\s+get-login-password\b(?![^;&\n]*\|\s*(docker|podman|helm|oras|crane)\b[^;&|\n]*--password-stdin)'
+          - '\b(terraform|tofu)(\.exe)?(?=[^;&|\n]*\soutput\b)[^;&|\n]*\s-json\b'
+          - '(?i)\b(terraform|tofu)(\.exe)?\s([^;&|\n]*\s)?output\s+(-\S+\s+)*\w*(password|passwd|secret|token|private_key|kube_?config|access_key)'
+          - '\b(terraform|tofu|terragrunt)(\.exe)?\s[^;&|\n]*\bstate\s+pull\b'
+          - '\bkubectl(\.exe)?\s(?=[^;&|\n]*\bget\s+secrets?\b)[^;&|\n]*(\s-o\s*=?\s*|\s--output[\s=]+)[''"]?(yaml|json|jsonpath|go-template|custom-columns)'
+          - '\bvault(\.exe)?\s+(kv\s+get|read)\b'
+          - '(?m)(^|[;&|(]|\s)op(\.exe)?\s+(read\b|item\s+get\b[^;&|\n]*--reveal)'
+          - '\bsops(\.exe)?\s([^;&|\n]*\s)?(-d|--decrypt)\b'
+          - '\baws(\.exe)?\s[^;&|\n]*\bconfigure\s+export-credentials\b'
+          - '(?m)\b(terraform|tofu)(\.exe)?\s([^;&|\n]*\s)?show\s+(-\S+\s+)*-json\s*($|[;&|>)])'
+          # --- config: writing the files Edit and Write may not touch (.claude/, .mcp.json,
+          # CLAUDE.md, AGENTS.md, .vscode/, .husky/, .github/workflows/, .git, ...) by a redirect,
+          # tee, sed/perl -i, cp/mv/ln onto them, rm, dd of=, or a PowerShell write cmdlet.
+          - '(?i)>\s*[''"]?[^\s;&|''"<>]*(\.claude[\\/]|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|\.github[\\/]copilot-instructions\.md\b|\.(cursor|windsurf|cline)rules\b|(?<![\w.-])\.git([\\/:''"]|\s|$)|(?<![\w.-])\.gitmodules\b)'
+          - '(?i)\btee\b[^;&|\n]*(\.claude[\\/]|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|\.github[\\/]copilot-instructions\.md\b|\.(cursor|windsurf|cline)rules\b|(?<![\w.-])\.git([\\/:''"]|\s|$)|(?<![\w.-])\.gitmodules\b)'
+          - '(?i)\b(sed|perl|ruby)\b(?=[^;&|\n]*\s(-[a-z]*i|--in-place))[^;&|\n]*(\.claude[\\/]|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|\.github[\\/]copilot-instructions\.md\b|\.(cursor|windsurf|cline)rules\b|(?<![\w.-])\.git([\\/:''"]|\s|$)|(?<![\w.-])\.gitmodules\b)'
+          - '(?im)\b(cp|mv|ln|install|rsync|copy|move|robocopy|xcopy)\b[^;&|\n]*\s[''"]?[^\s;&|''"]*(\.claude[\\/]|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|\.github[\\/]copilot-instructions\.md\b|\.(cursor|windsurf|cline)rules\b|(?<![\w.-])\.git([\\/:]|$)|(?<![\w.-])\.gitmodules\b)[^\s;&|]*\s*($|[;&|)])'
+          - '(?i)(^|[;&|(`])[ \t]*(\w+=\S*[ \t]+)*((sudo|doas)([ \t]+-[\w-]*([ \t]+(?!-)[\w.-]+)?)*[ \t]+|env([ \t]+-\S+)*([ \t]+\w+=\S*)*[ \t]+|(exec|nohup|command|time)([ \t]+-\w+)*[ \t]+)?([^\s;&|]*[\\/])?(curl|wget|invoke-webrequest|iwr|touch|truncate|rm|rmdir|unlink|del|erase|mklink|set-content|add-content|out-file|new-item|remove-item|clear-content|copy-item|move-item|rename-item)\s[^;&|\n]*(\.(claude|vscode|husky|github)([\\/]|\s|$|[''"])|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|\.github[\\/]copilot-instructions\.md\b|\.(cursor|windsurf|cline)rules\b|(?<![\w.-])\.git([\\/:''"]|\s|$)|(?<![\w.-])\.gitmodules\b)'
+          - '(?i)\bdd\b[^;&|\n]*\sof=[''"]?[^\s;&|]*(\.claude[\\/]|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|(?<![\w.-])\.git([\\/:]|\s|$))'
+          # A hooks folder git runs from, set outside .git/hooks.
+          - '(?i)\bgit(\.exe)?\s([^;&|\n]*\s)?(config\s+(--(global|local|system|worktree)\s+)?core\.hookspath\s+[^\s-]|-c\s+core\.hookspath=)'
+          # Pointing Claude Code at another settings or plugin folder (export, X=v cmd, $env:,
+          # set, setx, unset, env -u, [Environment]::SetEnvironmentVariable).
+          - '(?i)\b(claude_config_dir|claude_code_plugin_dirs)[''"]?\s*='
+          - '(?i)\b(setx|unset|set-item|remove-item|new-item|set-variable|setenvironmentvariable|env\s+-u)\b[^;&|\n]*\b(claude_config_dir|claude_code_plugin_dirs)\b'
       description: {type: string, max_length: 500}
       timeout: {type: integer, minimum: 0, maximum: 600000}
       run_in_background: {type: boolean}
@@ -152,3 +229,38 @@ tools:
     returns_untrusted: true
     args:
       issue_id: {type: string, required: true, max_length: 100}
+
+  # Claude Code desktop app tools. Left commented, so they stay denied; uncomment the ones
+  # you use. Their results are text someone else wrote, or they act outside this machine.
+  # ReadMcpResourceTool:
+  #   description: Read an MCP server's resource.
+  #   returns_untrusted: true
+  #   args:
+  #     server: {type: string, required: true, max_length: 200}
+  #     uri: {type: string, required: true, max_length: 2000}
+  # ReadNotifications:
+  #   description: Read queued notifications (GitHub activity, other sessions' messages).
+  #   returns_untrusted: true
+  # FetchInboxMessage:
+  #   description: Read a message relayed into this session.
+  #   returns_untrusted: true
+  #   args:
+  #     file_id: {type: string, required: true, pattern: '^file_[A-Za-z0-9_]{8,80}$'}
+  # SendToProject:
+  #   description: Post a message to a Claude Project as the user.
+  #   side_effects: true
+  #   args:
+  #     project_name: {type: string, required: true, max_length: 200}
+  #     project_id: {type: string, max_length: 160}
+  #     attach_git_remote: {type: boolean, required: true}
+  #     proposal: {type: any, required: true}
+  # RemoteTrigger:
+  #   description: Create, change or run a cloud scheduled task.
+  #   side_effects: true
+  #   require_approval: true         # a scheduled task runs later, with no hook in front of it
+  #   args:
+  #     action: {type: string, required: true, enum: [list, get, create, update, run, create_webhook_trigger, list_runs, get_run_log]}
+  #     body: {type: any}
+  #     trigger_id: {type: string, max_length: 200}
+  #     session_id: {type: string, max_length: 200}
+  #     cursor: {type: string, max_length: 1036}

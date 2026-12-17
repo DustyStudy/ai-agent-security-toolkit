@@ -61,7 +61,7 @@ class ToolDenied(PermissionError):
 
 
 _TAINT_PREFIX = "session has ingested untrusted content"
-_DATAFLOW_PREFIX = "arguments repeat data a returns_sensitive tool returned"
+_DATAFLOW_PREFIX = "arguments repeat sensitive data a tool returned"
 
 
 @dataclass
@@ -83,6 +83,9 @@ class Session:
     # Write-back data flow: fingerprints of what returns_sensitive tools returned (never the
     # values), and whether recording stopped at the cap (then every public sink is a hit).
     sensitive: set[bytes] = field(default_factory=set, repr=False)
+    # Values DLP found in tool results (dataflow.dlp_results): these gate every side_effects
+    # tool, not only public sinks.
+    dlp_sensitive: set[bytes] = field(default_factory=set, repr=False)
     sensitive_sources: list[str] = field(default_factory=list)
     sensitive_overflow: bool = False
 
@@ -91,17 +94,20 @@ class Session:
         if source not in self.taint_sources:
             self.taint_sources.append(source)
 
-    def record_sensitive(self, source: str, value: Any) -> None:
+    def record_sensitive(self, source: str, value: Any, *, any_sink: bool = False) -> None:
         """Remember what a ``returns_sensitive`` tool returned, so a ``public_sink`` call that
-        repeats it is caught. Integrations that see tool results call this for such tools."""
+        repeats it is caught (``any_sink``: any ``side_effects`` call too). Integrations that
+        see tool results call :meth:`ToolGuard.record_result` instead."""
         found = argchecks.value_fingerprints(value)
         with _COMMIT_LOCK:
             if source not in self.sensitive_sources:
                 self.sensitive_sources.append(source)
-            if len(self.sensitive) + len(found) > argchecks.MAX_FINGERPRINTS:
+            target = self.dlp_sensitive if any_sink else self.sensitive
+            total = len(self.sensitive) + len(self.dlp_sensitive) + len(found)
+            if total > argchecks.MAX_FINGERPRINTS:
                 self.sensitive_overflow = True
                 return
-            self.sensitive |= found
+            target |= found
 
 
 Approver = Callable[[ToolCall, Decision], bool | Awaitable[bool]]
@@ -384,21 +390,42 @@ class ToolGuard:
         return out
 
     def _dataflow_reason(self, call: ToolCall, rule: ToolRule, session: Session) -> str | None:
-        if not rule.public_sink or not (session.sensitive or session.sensitive_overflow):
+        recorded = session.dlp_sensitive if rule.side_effects else set()
+        if rule.public_sink:
+            recorded = recorded | session.sensitive
+        if not (rule.public_sink or rule.side_effects):
             return None
         sources = ", ".join(session.sensitive_sources)
         if session.sensitive_overflow:
             return f"{_DATAFLOW_PREFIX} ({sources}); too much was recorded to tell which"
+        if not recorded:
+            return None
         for arg_name, value in call.arguments.items():
-            if argchecks.value_fingerprints(value) & session.sensitive:
+            if argchecks.value_fingerprints(value) & recorded:
                 return f"{_DATAFLOW_PREFIX} ({sources}) in argument {arg_name!r}"
         return None
 
     def record_result(self, call_name: str, result: Any, session: Session | None = None) -> None:
-        """Record a tool's result for the write-back check if its rule is ``returns_sensitive``."""
+        """Record a tool's result for the write-back check: all of it if the tool is
+        ``returns_sensitive``, and with ``dataflow.dlp_results`` what DLP finds in any
+        tool's result (an SSN, a card number, a key; not emails or allowlisted values)."""
+        session = session or self.default_session
         rule = self.policy.tools.get(call_name) if isinstance(call_name, str) else None
         if rule is not None and rule.returns_sensitive:
-            (session or self.default_session).record_sensitive(call_name, result)
+            session.record_sensitive(call_name, result)
+        if not self.policy.dataflow.dlp_results or self.dlp is None:
+            return
+        values: list[str] = []
+        for text, _key in argchecks.strings(result):
+            for chunk in range(0, len(text), 199_000):  # overlap: a value across a cut
+                part = text[chunk : chunk + 200_000]
+                values += [
+                    part[m.offset : m.offset + m.length]
+                    for m in self.dlp.find(part, "tool_results")
+                    if m.action != "allowed" and m.kind != "email"  # emails are everywhere
+                ]
+        if values:
+            session.record_sensitive(f"dlp:{call_name}", values, any_sink=True)
 
     def _taint_reason(self, rule: ToolRule, session: Session) -> str | None:
         if self.policy.taint.enabled and session.tainted and rule.side_effects:

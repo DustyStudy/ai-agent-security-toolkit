@@ -138,6 +138,10 @@ class TaintPolicy:
 class DataflowPolicy:
     # What to do with a public_sink call that repeats a returns_sensitive tool's output.
     action: str = "deny"  # "deny" | "approve"
+    # Also record what DLP finds (but emails) in any tool's result, and refuse a side_effects
+    # call (a file write, a request, a message) that repeats it. Off: it stops an agent that
+    # files PII into a CRM as its job.
+    dlp_results: bool = False
 
 
 @dataclass
@@ -222,11 +226,15 @@ class Policy:
         sinks = [n for n, r in self.tools.items() if r.allow and r.public_sink]
         if sources and not sinks:
             notes.append("returns_sensitive tools but no public_sink tool: data flow is unchecked")
-        if sinks and not sources:
+        if sinks and not sources and not self.dataflow.dlp_results:
             notes.append("public_sink tools but no returns_sensitive tool: data flow is unchecked")
         for name, rule in self.tools.items():
             if not rule.allow:
                 continue
+            if not rule.require_approval and _HOST_CONTROL.search(_snake(name)):
+                notes.append(
+                    f"{name}: runs commands or writes the registry without require_approval"
+                )
             if not rule.side_effects and looks_state_changing(name):
                 notes.append(
                     f"{name}: name looks state-changing but side_effects is false, so taint "
@@ -268,9 +276,21 @@ _STATE_CHANGING = re.compile(
 )
 
 
+# Tools that hand the model the host: a shell, a command runner, the Windows registry.
+_HOST_CONTROL = re.compile(
+    r"shell|command|registry|powershell"
+    r"|(?:^|[_\-.])(?:bash|pwsh|cmd|exec|execute|terminal|reg)(?:$|[_\-.])",
+    re.IGNORECASE,
+)
+
+
 def looks_state_changing(name: str) -> bool:
     """Whether a tool name has a write/send/delete verb as a word (snake, kebab or camel case)."""
-    return bool(_STATE_CHANGING.search(re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)))
+    return bool(_STATE_CHANGING.search(_snake(name)))
+
+
+def _snake(name: str) -> str:
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
 
 
 def dns_check_enabled(rule: ArgRule) -> bool:
@@ -313,7 +333,7 @@ _KINDS: dict[str, tuple[Callable[[Any], bool], str]] = {
 }
 _FIELD_KINDS: dict[str, dict[str, str]] = {
     "TaintPolicy": {"enabled": "bool", "action": "str"},
-    "DataflowPolicy": {"action": "str"},
+    "DataflowPolicy": {"action": "str", "dlp_results": "bool"},
     "FilesPolicy": {"read_roots": "strs", "write_roots": "strs", "deny_patterns": "strs"},
     "ToolRule": {
         "name": "str",

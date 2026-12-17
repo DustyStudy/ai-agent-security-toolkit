@@ -230,7 +230,15 @@ def commit_secrets(command: str, cwd: str | None) -> list[str]:
     is itself a reason.
     """
     reasons: list[str] = []
-    for here, env, options, sub in _git_calls(command, cwd or ""):
+    if "commit" not in re.sub(r"[\\'\"]", "", command):  # c\ommit, co''mmit are commit
+        return reasons  # most commands: no parsing, no git
+    try:
+        calls = list(_git_calls(command, cwd or ""))
+    except ValueError:
+        # Unbalanced quotes (a heredoc with an apostrophe): unreadable, so a commit in it
+        # cannot be ruled out.
+        return ["git commit: the command line could not be read to check it for secrets"]
+    for here, env, options, sub in calls:
         if not sub or sub[0] != "commit":
             continue
         if cwd is None:

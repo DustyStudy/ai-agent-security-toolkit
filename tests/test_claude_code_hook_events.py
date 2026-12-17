@@ -145,6 +145,8 @@ def stage(repo: Path, name: str, text: str) -> None:
         ("git -C repo commit -m wip", "parent"),
         ("cd repo && git commit -qm 'wip'", "parent"),
         ("npm test; git commit --message=wip", "repo"),
+        ("git c\\ommit -m wip", "repo"),
+        ("git 'com'mit -m wip", "repo"),
     ],
 )
 def test_commit_of_staged_token_is_denied_with_file_and_kind(repo, tmp_path, command, where):
@@ -217,6 +219,11 @@ def test_commit_check_runs_no_repository_program(repo, tmp_path):
 def test_other_git_commands_are_not_checked(tmp_path):
     # Not a repo, but nothing commits: no git call, no denial.
     assert run(bash("git status && git log -1", tmp_path), tmp_path / "state").exit_code == 0
+    # Unbalanced quotes do not block a command that cannot commit...
+    assert run(bash("cat <<'EOF'\nit's\nEOF", tmp_path), tmp_path / "state").exit_code == 0
+    # ...but do block one that might.
+    result = run(bash("git commit -m \"it's", tmp_path), tmp_path / "state")
+    assert result.exit_code == BLOCK and "could not be read" in result.stderr
 
 
 # ------------------------------------------------------------------ own-remote push

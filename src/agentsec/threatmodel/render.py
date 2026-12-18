@@ -205,6 +205,11 @@ def _esc(text: str) -> str:
 
 # translate maps each character once, so an escaped "\[" in the input cannot unescape "[".
 _MD_ESCAPES = str.maketrans({c: "\\" + c for c in "\\|[]!`~"})
+# Bidi controls and zero-width characters would let a name or owner read differently than it is.
+_INVISIBLE: dict[int, None] = dict.fromkeys(
+    [*range(0x200B, 0x2010), *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0xFEFF]
+)
+_MD_ESCAPES.update(_INVISIBLE)
 
 
 def _flat(text: str) -> str:
@@ -216,7 +221,10 @@ def _flat(text: str) -> str:
 def _mm(text: str) -> str:
     """Escape text for a double-quoted mermaid label: a bare quote would end the label, and
     mermaid decodes ``#60;``-style entity codes, so ``#`` and ``&`` cannot be left to form one."""
-    text = text.replace("#", "#35;").replace("&", "#38;").replace("|", "\\|")
+    text = text.translate(_INVISIBLE)
+    # "%" too: a "%%{init: ...}%%" directive is found anywhere in the diagram text.
+    text = text.replace("#", "#35;").replace("&", "#38;").replace("%", "#37;")
+    text = text.replace("|", "\\|")
     return _flat(text).replace('"', "#quot;").replace("`", "#96;")
 
 

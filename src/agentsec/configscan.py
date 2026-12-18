@@ -1348,6 +1348,8 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
             data = tomllib.loads(strict)
         elif path.suffix.lower() in _YAML_SUFFIXES:
             data = _load_yaml(strict)
+        elif path.name.casefold().endswith(".code-workspace"):
+            data = _load_jsonc(strict)  # VS Code reads workspace files as JSON with comments
         else:
             data = json.loads(strict, object_pairs_hook=_no_duplicates)
         _check_agentsec_hook(scan, rel, data)

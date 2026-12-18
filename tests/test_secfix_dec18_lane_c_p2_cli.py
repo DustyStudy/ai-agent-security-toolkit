@@ -52,6 +52,30 @@ def test_code_workspace_is_inventoried_and_pinned(tmp_path):
     assert "proj.code-workspace#settings" in scan_config(ws).items
 
 
+def test_code_workspace_with_comments_parses(tmp_path):
+    # VS Code reads workspace files as JSON with comments and trailing commas.
+    ws = tmp_path / "proj.code-workspace"
+    ws.write_text('// team workspace\n{"folders": [{"path": "."},], "settings": {}}\n', "utf-8")
+    scan = scan_config(tmp_path)
+    assert "proj.code-workspace#settings" in scan.items
+    assert not [f for f in scan.findings if f.kind == "unparsed"]
+
+
+def test_threatmodel_mermaid_directive_and_invisible_chars_neutralised():
+    out = _render(
+        {
+            "name": "x",
+            "components": [
+                {"id": "ui", "type": "user_interface", "name": "%%{init: {'theme':'dark'}}%%"},
+                {"id": "llm", "type": "llm", "name": "\u202egnp.exe", "owner": "a\u200bb"},
+            ],
+            "data_flows": [{"from": "ui", "to": "llm", "data": "x"}],
+        }
+    )
+    mermaid = out.split("```mermaid")[1].split("```")[0]
+    assert "%%" not in mermaid and "\u202e" not in out and "\u200b" not in out
+
+
 def test_near_miss_names_not_inventoried(tmp_path):
     (tmp_path / "code-workspace.txt").write_text("{}", encoding="utf-8")
     (tmp_path / "settings.json").write_text("{}", encoding="utf-8")  # not under .vscode

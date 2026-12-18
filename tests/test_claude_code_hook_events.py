@@ -209,6 +209,9 @@ def test_token_in_commit_message_is_denied(repo, tmp_path):
         "builtin cd ../B && git commit -m x",
         "command cd ../B && cd . && git commit -m x",
         "(cd ../B && git commit -m x)",
+        "npm test && cd ../B && git commit -m x",  # the commit runs only if the cd did
+        "a || b && cd ../B && git commit -m x",
+        "cd ../B >/dev/null && git commit -m x",
     ],
 )
 def test_folder_change_before_commit_is_followed(tmp_path, command):
@@ -231,6 +234,9 @@ def test_folder_change_before_commit_is_followed(tmp_path, command):
         "Pop-Location; git commit -m x",
         "cd a b && git commit -m x",
         "false && cd ../B; git commit -m x",  # a cd that may not have run
+        "true && cd ../B && true; git commit -m x",
+        "a || cd ../B && git commit -m x",
+        "true && cd ../B || git commit -m x",
         "test -d x || cd ../B; git commit -m x",
         "if true; then cd ../B; fi; git commit -m x",
         "cd ../B & git commit -m x",

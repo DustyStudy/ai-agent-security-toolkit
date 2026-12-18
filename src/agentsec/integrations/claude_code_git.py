@@ -181,41 +181,48 @@ def _git_calls(
     """(after another command, cwd, env assignments, global options, git subcommand + args)
     of each git call.
 
-    Only a folder change that surely runs before the calls after it is followed: ``cd dir``
-    (``pushd``, ``Set-Location``, ``sl``, ...) first in the line, after ``;``, a newline or
-    another such change and ``&&``. It holds until the ``( ... )`` or backtick subshell it
-    is in closes. Any other folder change (after ``||``, ``|``, ``&``, a command and ``&&``;
-    before ``|`` or ``&``; under ``if``/``then``; or to a folder not known: ``cd`` alone,
-    ``~``, ``-``, ``$x``, ``popd``) makes the cwd None. ``-C dir`` moves the cwd for its own call. Git counts
-    wherever it is in a simple command, so a wrapper or keyword in front (``env``,
-    ``sudo``, ``time``, ``if``, ``!``) does not hide it.
+    A folder change (``cd dir``, ``pushd``, ``Set-Location``, ``sl``, ...) is followed when
+    it surely runs before the calls after it: first in the line or a subshell, after ``;``,
+    ``&`` or a newline; or after ``&&``, for the calls joined to it by ``&&`` only (in
+    ``x && cd dir && git commit`` the commit runs only if the cd did). It holds until the
+    ``( ... )`` or backtick subshell it is in closes. Any other folder change (after ``||``
+    or ``|``; before ``|`` or ``&``; under ``if``/``then``; one after ``&&`` once a ``;``,
+    ``||``, ``|``, ``&`` or newline follows it; or to a folder not known: ``cd`` alone,
+    ``~``, ``-``, ``$x``, ``popd``) makes the cwd None. ``-C dir`` moves the cwd for its own
+    call. Git counts wherever it is in a simple command, so a wrapper or keyword in front
+    (``env``, ``sudo``, ``time``, ``if``, ``!``) does not hide it.
     """
-    stack: list[str | None] = []
+    stack: list[tuple[str | None, bool]] = []
     here_: str | None = cwd
-    tick = sure = False  # sure: the previous command was a followed folder change
+    tick = chain = False  # chain: here_ holds only while the commands are joined by &&
     segments = _segments(command)
     for n, (ops, words) in enumerate(segments):
-        fresh = n == 0
-        for op in ops:
+        fresh, sep = n == 0, ""
+        for op in re.findall(r"&&|\|\||[^&|]|[&|]", ops):
             if op == "(" or (op == "`" and not tick):
-                stack.append(here_)
-                fresh = True  # first in a subshell
+                stack.append((here_, chain))
+                fresh, chain = True, False  # first in a subshell
             elif op in ")`":
-                here_ = stack.pop() if stack else here_
+                here_, chain = stack.pop() if stack else (here_, chain)
+            elif op not in "<>":  # a redirection joins nothing
+                sep = op
+                if chain and op != "&&":
+                    here_, chain = None, False
             tick ^= op == "`"
-        sep = re.sub(r"[()`]", "", ops)
-        fresh |= set(sep) <= {";", "\n"} or (sure and sep == "&&")
+        fresh |= sep in (";", "\n", "&")
         env = []
         while words and _ASSIGN.match(words[0]):
             env.append(words.pop(0))
         if not words:
             continue
         moves, keyword, target = _folder_change(words)
-        after = re.sub(r"[()`]", "", segments[n + 1][0]) if n + 1 < len(segments) else ""
-        piped = after[:1] in ("&", "|") and after[:2] not in ("&&", "||")  # runs apart
-        sure = moves and fresh and not keyword and not piped and target is not None
         if moves:
-            here_ = _move(here_, target) if sure and target is not None else None
+            after = re.sub(r"[()`]", "", segments[n + 1][0]) if n + 1 < len(segments) else ""
+            piped = after[:1] in ("&", "|") and after[:2] not in ("&&", "||")  # runs apart
+            if keyword or piped or target is None or not (fresh or sep == "&&"):
+                here_, chain = None, False
+            else:
+                here_, chain = _move(here_, target), chain or not fresh
             continue
         at = next((i for i, w in enumerate(words) if _GIT.match(w)), None)
         if at is None:

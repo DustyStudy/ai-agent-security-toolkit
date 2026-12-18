@@ -144,6 +144,28 @@ def _uses_cygwin_runtime(path: str) -> bool:
 # '--x)'), so that whole set is refused and a backslash stays literal.
 # CR and LF split words there, but list2cmdline does not quote them, so 'x\n-c' becomes two arguments.
 _WINDOWS_REPARSED = re.compile(r"""[*?\[\]{}()'"\r\n]|^[@~]""")
+# A native launcher that forwards to a batch file (scoop's shim.exe -> tool.cmd) hands the
+# arguments to cmd.exe, which runs `x&cmd` and strips `^` (`-^-output` arrives as `--output`).
+_CMD_METACHARS = re.compile(r"[&|<>^]")
+# cmd.exe expands %NAME% (also %NAME:~0,1% and %NAME:a=b%) when NAME is defined: these plus the
+# child's environment. An undefined one stays literal, so `--format=%H %s` is left alone.
+_CMD_DYNAMIC_VARS = frozenset({
+    "CD", "DATE", "TIME", "RANDOM", "ERRORLEVEL", "CMDEXTVERSION", "CMDCMDLINE",
+    "HIGHESTNUMANODENUMBER", "__APPDIR__", "__CD__",
+})  # fmt: skip
+
+
+def _cmd_expands(arg: str, env: Mapping[str, str]) -> bool:
+    """True if cmd.exe would replace a %NAME% in ``arg`` with a variable's value."""
+    defined = _CMD_DYNAMIC_VARS | {k.upper() for k in env}
+    # Every pair of % signs, not only adjacent ones: cmd rescans after a literal one.
+    marks = [i for i, c in enumerate(arg) if c == "%"]
+    # A name starting with "=" is one of cmd's hidden per-drive directories (%=C:%).
+    return any(
+        arg[i + 1 : j].startswith("=") or arg[i + 1 : j].split(":", 1)[0].upper() in defined
+        for n, i in enumerate(marks)
+        for j in marks[n + 1 :]
+    )
 
 
 try:
@@ -424,13 +446,15 @@ _LOAD_FLAGS = {
     "JDK_JAVA_OPTIONS": _JAVA_LOAD_FLAGS,
 }
 # Git runs commands that the repository's own config names (.git/config is agent-writable in
-# cwd_roots). Config given in the environment outranks it; each value here is what git does
-# without the setting, so normal use is unchanged. diff.external has no such value (empty
+# cwd_roots). Config given in the environment outranks it; most values here are what git does
+# without the setting, so normal use is unchanged. The editors are ":", which git never starts
+# (there is no terminal anyway), and submodule recursion is off: a submodule's own config is
+# not listed below. diff.external has no such value (empty
 # fails), so diff, log, show, blame, annotate, whatchanged, reflog show and stash list/show get
 # --no-ext-diff --no-textconv instead, and cat-file and grep may not ask for textconv or
 # filters. range-diff (its inner log takes no flags from us) and difftool/mergetool (they run
 # the config's tool command) are refused, and so is commit -v (its diff takes no --no-textconv).
-# Filter and merge drivers can't be listed.
+# Per-name keys (filter and merge drivers, tar formats, remotes) are listed before each command.
 # Config-defined hooks (hook.<name>.command, git 2.54+) ignore core.hooksPath, so every
 # githooks(5) event is also switched off with hook.<event>.enabled.
 _GIT_HOOK_EVENTS = (
@@ -450,6 +474,12 @@ _GIT_SAFE_CONFIG = (
     ("commit.gpgSign", "false"),
     ("tag.gpgSign", "false"),
     ("commit.verbose", "false"),
+    ("core.editor", ":"),
+    ("sequence.editor", ":"),
+    ("fetch.recurseSubmodules", "false"),
+    ("push.recurseSubmodules", "no"),
+    ("submodule.recurse", "false"),
+    ("diff.ignoreSubmodules", "dirty"),
     *((f"hook.{event}.enabled", "false") for event in _GIT_HOOK_EVENTS),
 )
 _GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatchanged")
@@ -458,6 +488,98 @@ _GIT_REFLOG_NO_DIFF = ("list", "expire", "delete", "exists", "drop", "write")
 # hook run --allow-unknown-hook-name runs a config hook under any event name.
 _GIT_REFUSED_SUBCOMMANDS = ("range-diff", "difftool", "mergetool", "hook")
 _GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
+# Global options allowed before the subcommand, exact spelling only: none changes what git runs
+# or which repository and config it reads. Any other option there is refused.
+_GIT_HARMLESS_GLOBALS = frozenset({
+    "-P", "--no-pager", "--no-replace-objects", "--no-optional-locks", "--no-advice",
+    "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+})  # fmt: skip
+# Repository config that names a command (or a transport that runs one) under a name the agent
+# picks, so the environment can't pin it: archive runs tar.<format>.command (tgz and tar.gz too,
+# and a format picked by -o x.<format>), fetch/ls-remote/pull/clone run remote.<name>.uploadpack,
+# push runs receivepack, and a partial clone fetches lazily from any subcommand. Before each git
+# command the runner lists the config and refuses if local or worktree scope (includes too) sets one.
+_GIT_CONFIG_LISTING = (
+    "config", "--show-scope", "-z", "--get-regexp",
+    r"^(tar|remote|url|core|credential|submodule|filter|merge|diff|gpg|pager|trailer"
+    r"|interactive|browser|man|web|extensions|alias)\.",
+)  # fmt: skip
+# Refused for every subcommand: filters run on changed files (status, diff, add), merge drivers
+# in merge/rebase/stash, trailer commands in commit --trailer.
+_GIT_COMMAND_KEYS = re.compile(
+    r"tar\..+\.command|remote\..+\.(uploadpack|receivepack|vcs)|url\.ext::.*"
+    r"|core\.alternaterefscommand|submodule\..+\.update|filter\..+\.(clean|smudge|process)"
+    r"|merge\..+\.driver|pager\..+"
+    r"|trailer\..+\.(command|cmd)|interactive\.difffilter|(browser|man)\..+\.(cmd|path)"
+    r"|web\.browser"
+)
+# Transport commands: refused for subcommands that reach a remote (and all, in a partial clone).
+_GIT_NETWORK_KEYS = re.compile(r"core\.(sshcommand|gitproxy|askpass)|credential\.(.+\.)?helper")
+_GIT_NETWORK_SUBCOMMANDS = frozenset({
+    "fetch", "pull", "push", "ls-remote", "clone", "submodule", "remote", "maintenance",
+    "fetch-pack", "send-pack",
+})  # fmt: skip
+# Signing programs: refused for subcommands that sign or verify, and for a signature format
+# (%G?, %(signature)) or --show-signature (log.showSignature is pinned off).
+_GIT_GPG_KEYS = re.compile(r"gpg\.program|gpg\..+\.program|gpg\.ssh\.defaultkeycommand")
+_GIT_SIGNING_SUBCOMMANDS = frozenset({
+    "commit", "tag", "merge", "pull", "rebase", "cherry-pick", "revert", "am", "push",
+    "verify-commit", "verify-tag", "commit-tree", "for-each-ref", "fmt-merge-msg",
+})  # fmt: skip
+# Diff drivers: refused unless the subcommand gets --no-ext-diff --no-textconv.
+_GIT_DIFF_KEYS = re.compile(r"diff\.external|diff\..+\.(command|textconv)")
+# The stock values `git lfs install --local` writes; any other filter command is refused.
+_GIT_LFS_FILTER = {
+    "filter.lfs.clean": "git-lfs clean -- %f",
+    "filter.lfs.smudge": "git-lfs smudge -- %f",
+    "filter.lfs.process": "git-lfs filter-process",
+}
+_GIT_BOOLEANS = ("", "true", "false", "yes", "no", "on", "off", "1", "0")
+
+
+def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
+    """The first repository-scope key in ``git config --show-scope -z`` output that would run
+    a command for ``git *args``."""
+    fields = listing.decode("utf-8", "replace").split("\0")
+    local = []
+    for scope, item in zip(fields[::2], fields[1::2], strict=False):
+        key, _, value = item.partition("\n")
+        if scope in ("local", "worktree"):
+            local.append((key.lower(), value))
+    partial = any(
+        k == "extensions.partialclone"
+        or (
+            re.fullmatch(r"remote\..+\.promisor", k) and v.lower() in ("", "true", "yes", "on", "1")
+        )
+        for k, v in local
+    )
+    sub, rest = (args[0], args[1:]) if args else ("", ())
+    network = partial or sub in _GIT_NETWORK_SUBCOMMANDS
+    signs = (
+        sub in _GIT_SIGNING_SUBCOMMANDS
+        or _git_option(rest, "--show-signature")
+        or any("%G" in a or "%(signature" in a for a in rest)
+    )
+    for key, value in local:
+        if signs and _GIT_GPG_KEYS.fullmatch(key):
+            return key
+        # An alias ("!cmd" runs a command); git only consults it when no builtin has the name.
+        if sub and key == f"alias.{sub.lower()}":
+            return key
+        if _GIT_COMMAND_KEYS.fullmatch(key):
+            benign = (
+                # submodule update runs submodule.<name>.update = !<command>; merge etc. are fine
+                (key.startswith("submodule.") and not value.startswith("!"))
+                or (key.startswith("pager.") and value.lower() in _GIT_BOOLEANS)
+                or _GIT_LFS_FILTER.get(key) == value
+            )
+            if not benign:
+                return key
+        if network and _GIT_NETWORK_KEYS.fullmatch(key):
+            return key
+        if _GIT_DIFF_KEYS.fullmatch(key) and not _git_shows_diffs(args):
+            return key
+    return None
 
 
 def _git_convert_option(a: str) -> bool:
@@ -475,19 +597,50 @@ def _git_shows_diffs(args: Sequence[str]) -> bool:
     )
 
 
-def _git_commit_verbose(args: Sequence[str]) -> bool:
-    """``git *args`` is a commit asking for -v/--verbose, whose diff runs textconv."""
-    if not args or args[0] != "commit":
-        return False
-    for a in args[1:]:
+def _git_option(args: Sequence[str], long: str, short: str = "", takes_value: str = "") -> bool:
+    """``args`` (after the subcommand) pass ``long``, an abbreviation of it, or ``short`` in a
+    short cluster; ``takes_value`` letters take the rest of their word (-msave, -Fv)."""
+    for a in args:
         if a in ("--", "--end-of-options"):
             return False
-        long = a.split("=", 1)[0]
-        # In a short cluster, a value-taking letter (-msave, -Fv) takes the rest of the word.
-        cluster = re.split("[mFcCtuS]", a[1:], maxsplit=1)[0] if a[:1] == "-" != a[1:2] else ""
-        if (len(long) > 5 and "--verbose".startswith(long)) or "v" in cluster:
-            return True
+        name = a.split("=", 1)[0]
+        if a[:2] == "--" and len(name) > 2 and long.startswith(name):
+            return True  # an ambiguous prefix is an error in git, so refusing it costs nothing
+        if short and a[:1] == "-" != a[1:2]:
+            for c in a[1:]:
+                if c == short:
+                    return True
+                if c in takes_value:
+                    break
     return False
+
+
+# Short options of commit and status whose value is the rest of the word.
+_GIT_VERBOSE_VALUES = {"commit": "mFcCtuS", "status": "uM"}
+
+
+def _git_verbose(args: Sequence[str]) -> bool:
+    """``git *args`` is a commit or status asking for -v/--verbose, whose diff runs textconv."""
+    values = _GIT_VERBOSE_VALUES.get(args[0]) if args else None
+    return values is not None and _git_option(args[1:], "--verbose", "v", values)
+
+
+def _git_runs_option_command(args: Sequence[str]) -> bool:
+    """``git *args`` passes an option whose value is a command (or config naming one) to run,
+    or works in another repository (a submodule, archive --remote) whose config isn't listed."""
+    sub, rest = (args[0], args[1:]) if args else ("", ())
+    words = [a for a in rest if not a.startswith("-")]
+    return (
+        any(_git_option(rest, o) for o in ("--upload-pack", "--receive-pack", "--exec"))
+        or _git_option(rest, "--recurse-submodules")
+        or (sub == "archive" and _git_option(rest, "--remote"))
+        # submodule update/foreach/sync run git, or a command, inside each submodule
+        or (sub == "submodule" and words[:1] not in ([], ["status"]))
+        or (sub in ("ls-remote", "clone") and _git_option(rest, "", "u", "objc"))
+        or (sub == "rebase" and _git_option(rest, "", "x", "sXCS"))
+        or (sub == "clone" and _git_option(rest, "--config", "c", "obju"))
+        or (sub in ("clone", "init") and _git_option(rest, "--template"))
+    )
 
 
 def _git_no_convert(args: list[str]) -> list[str]:
@@ -497,16 +650,47 @@ def _git_no_convert(args: list[str]) -> list[str]:
     return [*args[:end], *_GIT_NO_CONVERT, *_GIT_NO_CONVERT, *args[end:]]
 
 
-def _git_env(base: Mapping[str, str]) -> dict[str, str]:
-    """``base`` plus GIT_CONFIG_COUNT entries for _GIT_SAFE_CONFIG, after any the caller set."""
+def _git_env(
+    base: Mapping[str, str], pairs: Sequence[tuple[str, str]] = _GIT_SAFE_CONFIG
+) -> dict[str, str]:
+    """``base`` plus GIT_CONFIG_COUNT entries for ``pairs``, after any already set."""
     out = dict(base)
     count = next((k for k in out if k.upper() == "GIT_CONFIG_COUNT"), "GIT_CONFIG_COUNT")
     n = int(out.get(count) or 0)
-    for i, (key, value) in enumerate(_GIT_SAFE_CONFIG, n):
+    for i, (key, value) in enumerate(pairs, n):
         out[f"GIT_CONFIG_KEY_{i}"] = key
         out[f"GIT_CONFIG_VALUE_{i}"] = value
-    out[count] = str(n + len(_GIT_SAFE_CONFIG))
+    out[count] = str(n + len(pairs))
     return out
+
+
+# A submodule's own config is never listed, and the superproject's status/diff run `git status`
+# inside each submodule (its filters) unless told to ignore its work tree. diff.ignoreSubmodules
+# is pinned to dirty, but submodule.<name>.ignore (in .gitmodules or .git/config) outranks it,
+# so it is pinned per name too.
+_GIT_SUBMODULE_CAP = 64
+
+
+def _git_submodule_names(keys: Sequence[str]) -> set[str]:
+    """The <name> of every submodule.<name>.<var> in ``keys`` (case kept: names are)."""
+    return {
+        k[len("submodule.") : k.rindex(".")]
+        for k in keys
+        if k[:10].lower() == "submodule." and k.count(".") >= 2
+    }
+
+
+def _git_ignore_submodules_off(args: Sequence[str]) -> bool:
+    """``git *args`` passes --ignore-submodules=none/untracked, which looks inside submodules.
+    A bare --ignore-submodules means all."""
+    for a in args[1:]:
+        if a in ("--", "--end-of-options"):
+            return False
+        name, _, value = a.partition("=")
+        if len(name) > 2 and "--ignore-submodules".startswith(name):
+            if value.lower() not in ("", "dirty", "all"):
+                return True
+    return False
 
 
 def _safe_entry(entry: str, roots: Sequence[str]) -> bool:
@@ -1065,6 +1249,11 @@ class SafeCommandRunner:
                         f"argument {a!r} has a wildcard, bracket, brace, parenthesis, quote, line break or leading @/~ that a "
                         "Cygwin/MSYS program would re-parse after this check"
                     )
+                if _CMD_METACHARS.search(a) or _cmd_expands(a, self._env):
+                    raise CommandDenied(
+                        f"argument {a!r} has a cmd.exe metacharacter (& | < > ^) or a %variable% "
+                        "that a launcher forwarding to a batch file would run or rewrite"
+                    )
 
         if rule.cwd is not None or rule.exact_args is not None:
             # An exact command is only as fixed as the directory its relative arguments and
@@ -1080,26 +1269,87 @@ class SafeCommandRunner:
             raise CommandDenied("working directory escapes allowed roots")
 
         child_env = None
+        git_globals: list[str] = []
         if os.path.splitext(os.path.basename(exe))[0].lower() == "git":
             child_env = _git_env(self._env)
+            # Every check below reads args[0] as the subcommand, so only global options that
+            # change nothing git runs or reads may come first (-c, -C, --exec-path, --git-dir
+            # and the rest would undo the checks or leave cwd_roots).
+            n = 0
+            while n < len(args) and args[n] in _GIT_HARMLESS_GLOBALS:
+                n += 1
+            if n < len(args) and args[n].startswith("-"):
+                raise CommandDenied(f"git global option {args[n]!r} may not be used")
+            git_globals, args = args[:n], args[n:]
             if args and args[0] in _GIT_REFUSED_SUBCOMMANDS:
                 raise CommandDenied(
                     f"git {args[0]} may not run: it runs commands from repository config"
                 )
-            if _git_commit_verbose(args):
-                raise CommandDenied("git commit -v may not run: its diff runs textconv drivers")
+            if _git_verbose(args):
+                raise CommandDenied(f"git {args[0]} -v may not run: its diff runs textconv drivers")
+            if _git_runs_option_command(args):
+                raise CommandDenied(f"git {args[0]} may not take an option that runs a command")
             if _git_shows_diffs(args):
                 # diff.<driver>.command and textconv also come from agent-writable config.
                 args = _git_no_convert(args)
             elif args and args[0] in ("cat-file", "grep") and any(map(_git_convert_option, args)):
                 # grep refuses options after its pattern, so these two can't take ours last.
                 raise CommandDenied(f"git {args[0]} may not run textconv or filter drivers")
-        argv = [argv0, *args]
-        if self._prefix:  # the prefix cds to workdir; unshare then starts argv0 by path
-            run = self._run_bounded([*self._prefix, workdir, *argv], workdir, child_env=child_env)
-        else:  # exec the checked file itself, whatever happens to the link later
-            run = self._run_bounded(argv, workdir, executable=exe, child_env=child_env)
-        out, err, code, timed_out, overflow = run
+
+        def start(argv: list[str]) -> tuple[bytes, bytes, int, bool, bool]:
+            if self._prefix:  # the prefix cds to workdir; unshare then starts argv0 by path
+                return self._run_bounded(
+                    [*self._prefix, workdir, *argv], workdir, child_env=child_env
+                )
+            # exec the checked file itself, whatever happens to the link later
+            return self._run_bounded(argv, workdir, executable=exe, child_env=child_env)
+
+        if child_env is not None:
+            # git config only reads config files; it runs no fsmonitor, hook or driver.
+            # shortcut: config written between this check and the command is not seen; a
+            # concurrent writer in cwd_roots can race it. Keep .git outside cwd_roots if so.
+            out, err, code, timed_out, overflow = start([argv0, *_GIT_CONFIG_LISTING])
+            if code not in (0, 1) or timed_out or overflow:  # 1: no key matched
+                raise CommandDenied(
+                    "git may not run: its config could not be listed: "
+                    + err[-300:].decode("utf-8", "replace")
+                )
+            key = _git_command_key(out, args)
+            if key is not None:
+                raise CommandDenied(f"git may not run: the repository config sets {key}")
+            if _git_ignore_submodules_off(args):
+                raise CommandDenied("git may not look inside submodules (--ignore-submodules)")
+            fields = out.decode("utf-8", "replace").split("\0")
+            names = _git_submodule_names([f.partition("\n")[0] for f in fields[1::2]])
+            top = start([argv0, "rev-parse", "--show-toplevel"])
+            if top[2] == 0:  # not 0: no work tree, so no submodule to look into
+                gitmodules = os.path.join(top[0].decode("utf-8", "replace").strip(), ".gitmodules")
+                # git reads .gitmodules from the work tree, else the index, else HEAD.
+                sources = (
+                    [["-f", gitmodules]]
+                    if os.path.isfile(gitmodules)
+                    else [["--blob", ":.gitmodules"], ["--blob", "HEAD:.gitmodules"]]
+                )
+                for source in sources:
+                    listing = [argv0, "config", *source, "-z", "--name-only", "--get-regexp"]
+                    sub_out, sub_err, code, timed_out, overflow = start([*listing, r"^submodule\."])
+                    if code in (0, 1) and not (timed_out or overflow):
+                        names |= _git_submodule_names(
+                            sub_out.decode("utf-8", "replace").split("\0")
+                        )
+                        break
+                    if source[0] == "-f" or timed_out or overflow:
+                        raise CommandDenied(
+                            "git may not run: .gitmodules could not be listed: "
+                            + sub_err[-300:].decode("utf-8", "replace")
+                        )
+            if len(names) > _GIT_SUBMODULE_CAP:
+                raise CommandDenied(f"git may not run: more than {_GIT_SUBMODULE_CAP} submodules")
+            child_env = _git_env(
+                child_env, [(f"submodule.{n}.ignore", "dirty") for n in sorted(names)]
+            )
+        argv = [argv0, *git_globals, *args]
+        out, err, code, timed_out, overflow = start(argv)
 
         limit = self.max_output_bytes
         truncated = overflow or len(out) > limit or len(err) > limit

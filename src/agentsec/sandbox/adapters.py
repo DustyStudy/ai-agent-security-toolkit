@@ -34,7 +34,11 @@ def _refusal(exc: ToolDenied) -> tuple[str, bool]:
 def _failure(exc: Exception) -> tuple[str, bool]:
     # The model (and so anything that can steer it) reads this text: an exception message
     # can carry connection strings, tokens or internal paths. Redact and bound it.
-    detail, _ = redact_text(str(exc))
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 - a __str__ that raises must not crash the agent loop
+        text = "(message could not be read)"
+    detail, _ = redact_text(text)
     return f"Tool raised {type(exc).__name__}: {detail[:300]}", True
 
 
@@ -113,7 +117,12 @@ _MODEL_BLOCKS = frozenset({"text", "thinking", "redacted_thinking", "tool_use"})
 def _anthropic_calls(
     guard: ToolGuard, session: Session, content_blocks: list[dict[str, Any]]
 ) -> Iterator[ToolCall]:
-    blocks = list(_dict_entries(guard, session, content_blocks))
+    entries = list(content_blocks)
+    # An SDK object (not a dict) next to dict tool_use blocks is dropped below unread: it may be
+    # a server tool result, so it taints like an unknown block type.
+    if any(not isinstance(entry, dict) for entry in entries):
+        session.mark_untrusted("anthropic:non-dict block")
+    blocks = list(_dict_entries(guard, session, entries))
     # Taint before any tool_use runs: a search result after the tool_use still came first.
     for block in blocks:
         kind = block.get("type")

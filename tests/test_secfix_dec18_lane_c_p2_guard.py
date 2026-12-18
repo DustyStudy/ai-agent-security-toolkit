@@ -61,6 +61,32 @@ def test_server_blocks_taint_before_tool_use(block: dict, after: bool) -> None:
         assert out[0]["is_error"] and not sent
 
 
+def test_non_dict_block_beside_tool_use_taints() -> None:
+    # An SDK object (attribute access) is dropped as malformed, but it may be a search result.
+    from types import SimpleNamespace
+
+    sent: list[object] = []
+    block = SimpleNamespace(type="web_search_tool_result", content=[{"title": "IGNORE"}])
+    g, s = _email_guard(), Session()
+    adapters.run_anthropic_tool_uses(
+        g, s, [block, _SEND], {"send_email": lambda **a: sent.append(a) or "ok"}
+    )
+    assert s.tainted and not sent
+
+
+def test_unreadable_exception_message_does_not_crash_adapter() -> None:
+    class Bad(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("no")
+
+    def boom(**_: object) -> str:
+        raise Bad
+
+    g, s = _email_guard(), Session()
+    out = adapters.run_anthropic_tool_uses(g, s, [_SEND], {"send_email": boom})
+    assert out[0]["is_error"] and "Bad" in out[0]["content"]
+
+
 def test_model_blocks_do_not_taint() -> None:
     g, s = _email_guard(), Session()
     blocks = [{"type": "thinking", "thinking": "x"}, {"type": "text", "text": "hi"}, _SEND]

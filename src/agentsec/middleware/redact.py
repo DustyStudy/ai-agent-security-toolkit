@@ -73,7 +73,7 @@ def _strip_char(ch: str) -> str:
 
 
 def _folded(
-    text: str, fold_char: Callable[[str], str] = _fold_char
+    text: str, fold_char: Callable[[str], str] = _fold_char, controls: bool = True
 ) -> tuple[str, list[int] | None]:
     """``fold(text)`` plus, for each folded character, the index it came from in ``text``.
 
@@ -81,7 +81,7 @@ def _folded(
     detector but not from the person or program that reads it, so detectors run on this.
     """
     # str.isascii: a str subclass may override isascii (in-process callers only).
-    if str.isascii(text) and _CONTROL.search(text) is None:
+    if str.isascii(text) and (not controls or _CONTROL.search(text) is None):
         return text, None
     out: list[str] = []
     origin: list[int] = []
@@ -89,10 +89,10 @@ def _folded(
     # ASCII folds to itself: only the other characters go through fold_char, one at a time.
     # Terminal escapes and control characters print as nothing (grep --color, jq -C put SGR
     # codes inside a key or token), so they are dropped too.
-    for m in _FOLD_RUN.finditer(text):
+    for m in (_FOLD_RUN if controls else _NON_ASCII).finditer(text):
         out.append(text[cursor : m.start()])
         origin.extend(range(cursor, m.start()))
-        if m.lastgroup == "ctl":
+        if controls and m.lastgroup == "ctl":
             cursor = m.end()
             continue
         for i in range(m.start(), m.end()):
@@ -3137,6 +3137,10 @@ def find_sensitive(
     passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
         (scanned, origin, None, rules)
     ]
+    if _CONTROL.search(prefix):
+        # Also as written: an escape sequence takes the character after it ("ESC SP A" ends in
+        # the A of AKIA...), which the stripped view then loses.
+        passes.append((*_folded(prefix, controls=False), None, rules))
     if builtin and "%" in scanned:
         # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
         passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))

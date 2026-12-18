@@ -133,3 +133,9 @@ def test_str_subclass_methods_not_trusted(tmp_path: Path) -> None:
     hidden = "token " + GH[:10] + "\u200b" + GH[10:]
     AuditLogger(FileSink(path)).log("tool_request", arguments={"x": _LyingStr(hidden)})
     assert GH[10:] not in path.read_text()
+
+
+@pytest.mark.parametrize("lead", [ESC + " ", ESC + "[", ESC + "(", ESC])
+def test_escape_before_a_token_does_not_take_its_first_letter(lead: str) -> None:
+    text = "x " + lead + AK + " y"
+    assert AK not in redact_text(text)[0]

@@ -394,6 +394,29 @@ def test_powershell_backtick_continuation_is_joined(tmp_path: Path) -> None:
     assert handle(event, policy, tmp_path / "state").exit_code == BLOCK
 
 
+@pytest.mark.parametrize(
+    "tool, command",
+    [
+        # bash: \\ is an escaped backslash, so the newline after it ends the command.
+        ("Bash", "echo a\\\\\ngit push --force origin main"),
+        # PowerShell: `` is an escaped backtick; a backslash-newline is no continuation.
+        ("PowerShell", "echo a``\ngit push --force origin main"),
+        ("PowerShell", "echo a\\\ngit push --force origin main"),
+    ],
+)
+def test_only_the_shells_own_continuation_is_joined(tmp_path: Path, tool: str, command: str):
+    rule = {"type": "string", "deny_patterns": [r"(?m)^git\s+push\s+--force"]}
+    policy = Policy.from_dict({"version": 1, "tools": {tool: {"args": {"command": rule}}}})
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "join",
+        "tool_name": tool,
+        "tool_input": {"command": command},
+        "tool_use_id": "toolu_1",
+    }
+    assert handle(event, policy, tmp_path / "state").exit_code == BLOCK
+
+
 def test_hook_denies_before_taint(tmp_path: Path) -> None:
     """A clean, untainted session: the rule blocks; the look-alike runs with no prompt."""
     workspace = tmp_path / "project"

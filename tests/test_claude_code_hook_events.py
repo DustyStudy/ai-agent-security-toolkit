@@ -261,19 +261,138 @@ def test_subshell_folder_change_ends_with_the_subshell(tmp_path):
         assert reasons == ["git commit would record a credential in cfg.txt (github_token)"]
 
 
-def test_folder_change_into_a_clean_repo_passes(tmp_path):
-    stage(init_repo(tmp_path / "A"), "cfg.txt", f"token={GH_TOKEN}\n")
+def test_folder_change_between_clean_repos_passes_and_the_start_folder_is_read_too(tmp_path):
+    init_repo(tmp_path / "A")
     stage(init_repo(tmp_path / "B"), "ok.txt", "fine\n")
-    for command in ("Set-Location ../B; git commit -m x", "cd -P ../B && git -C . commit -m x"):
+    commands = ("Set-Location ../B; git commit -m x", "cd -P ../B && git -C . commit -m x")
+    for command in commands:
         assert claude_code_git.commit_secrets(command, str(tmp_path / "A")) == []
+    # Over-scan: the folder the hook starts in is read even when the commit seems to leave it.
+    stage(tmp_path / "A", "cfg.txt", f"token={GH_TOKEN}\n")
+    for command in commands:
+        assert claude_code_git.commit_secrets(command, str(tmp_path / "A")) == [
+            "git commit would record a credential in cfg.txt (github_token)"
+        ]
 
 
 def test_line_continuation_does_not_hide_commit(repo):
     stage(repo, "c.py", f'T = "{GH_TOKEN}"\n')
-    for command in ("git \\\ncommit -m wip", "git com\\\r\nmit -m wip", "git `\ncommit -m wip"):
-        assert claude_code_git.commit_secrets(command, str(repo)) == [
+    for command, tool in (
+        ("git \\\ncommit -m wip", "Bash"),
+        ("git com\\\r\nmit -m wip", "Bash"),
+        ("git `\ncommit -m wip", "PowerShell"),
+        ("git co`mmit -m wip", "PowerShell"),  # a backtick escape: commit to PowerShell
+    ):
+        assert claude_code_git.commit_secrets(command, str(repo), tool) == [
             "git commit would record a credential in c.py (github_token)"
         ]
+
+
+BS = "\\"
+
+
+@pytest.mark.parametrize(
+    "cwd, command, tool",
+    [
+        # The cd runs only when it fails: the commit runs where the hook starts.
+        ("S", "cd ../C || git commit -m x", "Bash"),
+        # cmd and PowerShell read cd.. as cd ..
+        ("S/inner", "cd..; git commit -m x", "PowerShell"),
+        # A lone CR ends a line in PowerShell.
+        ("C", "Set-Location ../S\rgit commit -m x", "PowerShell"),
+        ("S", "git status\rgit commit -m x", "PowerShell"),
+        # A location set in a script block holds for the whole runspace.
+        ("C", "& {cd ../S}; git commit -m x", "PowerShell"),
+        ("C", "if ($true) {Set-Location ../S}; git commit -m x", "PowerShell"),
+        # \\ is an escaped backslash in bash; backslash-newline is no continuation in PowerShell.
+        ("C", f"echo a{BS}{BS}\ncd ../S; git commit -m x", "Bash"),
+        ("C", f"Write-Output a{BS}\ncd ../S\ngit commit -m x", "PowerShell"),
+        ("C", "echo a``\ncd ../S\ngit commit -m x", "PowerShell"),
+        # Text bash never runs: a comment, a here-doc body, an uncalled function.
+        ("S", "echo x #; cd ../C\ngit commit -m x", "Bash"),
+        ("S", "cat <<END\ncd ../C\nEND\ngit commit -m x", "Bash"),
+        ("S", "f() { cd ../C; }; git commit -m x", "Bash"),
+        # A folder change run by a function or as code.
+        ("C", "function f { cd ../S; }; f; git commit -m x", "Bash"),
+        ("C", "eval cd ../S; git commit -m x", "Bash"),
+        ("C", "iex 'cd ../S'; git commit -m x", "PowerShell"),
+        ("C", "& {cd $env:S}; git commit -m x", "PowerShell"),
+        ("C", "& {Pop-Location}; git commit -m x", "PowerShell"),
+    ],
+)
+def test_misread_folder_change_still_reads_the_folder_the_commit_runs_in(
+    tmp_path, cwd, command, tool
+):
+    stage(init_repo(tmp_path / "S"), "cfg.txt", f"token={GH_TOKEN}\n")
+    init_repo(tmp_path / "S" / "inner")
+    init_repo(tmp_path / "C")
+    reasons = claude_code_git.commit_secrets(command, str(tmp_path / cwd), tool)
+    assert reasons and all("cfg.txt" in r or "does not follow" in r for r in reasons), reasons
+
+
+@pytest.mark.parametrize(
+    "command, tool",
+    [
+        ("cd ../B 2>/dev/null && git commit -m x", "Bash"),
+        ("cd ../B &>/dev/null; git commit -m x", "Bash"),
+        ("cd ../B 2>&1 && git commit -m x", "Bash"),
+        ("Set-Location -Path:../B; git commit -m x", "PowerShell"),
+        ("Set-Location ../B -ErrorAction Stop; git commit -m x", "PowerShell"),
+        ("Set-Location ../B -ErrorAction:Stop; git commit -m x", "PowerShell"),
+        ("cd /d ../B && git commit -m x", "PowerShell"),
+    ],
+)
+def test_folder_change_with_redirect_or_option_is_followed(tmp_path, command, tool):
+    init_repo(tmp_path / "A")
+    init_repo(tmp_path / "B")
+    assert claude_code_git.commit_secrets(command, str(tmp_path / "A"), tool) == []
+    stage(tmp_path / "B", "cfg.txt", f"token={GH_TOKEN}\n")
+    assert claude_code_git.commit_secrets(command, str(tmp_path / "A"), tool) == [
+        "git commit would record a credential in cfg.txt (github_token)"
+    ]
+
+
+def test_too_many_folders_deny(tmp_path):
+    init_repo(tmp_path / "A")
+    for i in range(9):
+        (tmp_path / "A" / f"d{i}").mkdir()
+    few = "; ".join(f"(cd d{i} && ls)" for i in range(3)) + "; git commit -m x"
+    assert claude_code_git.commit_secrets(few, str(tmp_path / "A")) == []
+    many = "; ".join(f"(cd d{i} && ls)" for i in range(9)) + "; git commit -m x"
+    [reason] = claude_code_git.commit_secrets(many, str(tmp_path / "A"))
+    assert "more than 8 folders" in reason
+
+
+def test_folder_scan_and_joins_stay_linear():
+    import time
+
+    n = 200_000
+    texts = [
+        "cd " * (n // 3),
+        "cd -x " * (n // 6),
+        'cd "' * (n // 4),
+        "cd '" * (n // 4),
+        "cd" + " " * n + "x",
+        "{cd" * (n // 3),
+        '"' * n,
+        BS * n + "\n",
+        "`" * n + "\n",
+    ]
+    for text in texts:
+        start = time.perf_counter()
+        claude_code_git._chdir_targets(text)
+        claude_code_git.join_lines(text, "Bash")
+        claude_code_git.join_lines(text, "PowerShell")
+        claude_code_git._shell_text(text, "PowerShell")
+        assert time.perf_counter() - start < 2.0, text[:10]
+    # Past 256 folder-change words the rest are not read, so the commit is not followed.
+    assert claude_code_git._chdir_targets("cd a; " * 257)[2]
+    assert not claude_code_git._chdir_targets("cd a; " * 256)[2]
+
+
+def test_cd_backslash_and_cd_dotdot_name_a_folder():
+    for text, target in (("cd..", ".."), (f"cd{BS}", BS), ("chdir..\\x", "..\\x")):
+        assert target in claude_code_git._chdir_targets(text)[0]
 
 
 def pem(seed: int) -> str:

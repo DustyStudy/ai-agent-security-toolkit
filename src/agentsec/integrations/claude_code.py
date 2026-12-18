@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sys
 import threading
 from collections.abc import Iterator, Mapping
@@ -49,6 +48,7 @@ from typing import Any
 from agentsec.integrations.claude_code_git import (
     commit_secrets,
     git_snapshot,
+    join_lines,
     own_remote_push,
     prompt_secrets,
 )
@@ -68,9 +68,6 @@ DNS_TIMEOUT = 5.0  # seconds per host
 _MAX_PIECES = 4  # more pieces of a long tool result scanned after the first (see _scan_result)
 _OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across a cut is read
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
-# Line continuations the shell deletes before it reads words, even inside a word
-# (git \<newline>push): removed before the policy's patterns see the command.
-_CONTINUATION = {"Bash": re.compile(r"\\\r?\n"), "PowerShell": re.compile(r"`\r?\n")}
 
 
 @dataclass(frozen=True)
@@ -302,18 +299,20 @@ def handle(
     state_dir = Path(state_dir)
     path = _state_file(state_dir, session_id)
     call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
-    joined = _CONTINUATION.get(name) if event_name == "PreToolUse" else None
     raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
-    if joined and isinstance(raw, str):
-        # Inside quotes a continuation is kept, so this can only make a rule match more.
-        call = ToolCall(name, {**call.arguments, "command": joined.sub("", raw)}, id=call.id)
+    if event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str):
+        # The shell deletes a line continuation before it reads words, even inside a word
+        # (git \<newline>push), so the policy's patterns see the command without them. Each
+        # shell's own only: in bash \\<newline> is an escaped backslash and a newline, and
+        # PowerShell joins only after a backtick; a newline wrongly removed hides a command.
+        call = ToolCall(name, {**call.arguments, "command": join_lines(raw, name)}, id=call.id)
     resolver = _resolve_urls(policy, name, None)  # replays no answers: any lookup fails
     cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
     raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
     shell = event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str)
     command: str | None = raw if shell else None
     # Git runs outside the lock: it can take seconds, and every other hook would wait.
-    committed = commit_secrets(command, cwd) if command is not None else []
+    committed = commit_secrets(command, cwd, name) if command is not None else []
     start = git_snapshot(cwd) if own_remote and cwd is not None and not path.exists() else None
     if event_name == "PreToolUse":
         # Resolve only a call nothing else blocks or asks about: a lookup of

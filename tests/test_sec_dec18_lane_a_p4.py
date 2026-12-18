@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 
 from agentsec.middleware.siem import MAX_UDP_BYTES, BackgroundSink, SyslogSink
 
@@ -31,6 +32,41 @@ def test_big_json_record_over_udp_goes_as_its_stub() -> None:
     body = json.loads(got[got.index(b"{") :])
     assert body["seq"] == 9 and body["hash"] == "f" * 64 and body["prev_hash"] == "0" * 64
     assert body["data"]["verdict"] == "deny" and body["data"]["siem_stub"] is True
+
+
+def test_huge_ints_do_not_push_the_udp_stub_past_the_limit() -> None:
+    # Opus re-attack: a 4000-digit int in data filled the stub and the datagram was cut.
+    rec = {**REC, "data": {"verdict": "deny", **{f"n{i}": 10**4000 for i in range(32)}}}
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.bind(("127.0.0.1", 0))
+    rx.settimeout(5)
+    try:
+        SyslogSink(f"udp://127.0.0.1:{rx.getsockname()[1]}", format="json").write(rec)
+        got = rx.recv(65536)
+    finally:
+        rx.close()
+    body = json.loads(got[got.index(b"{") :])
+    assert body["hash"] == "f" * 64 and body["data"]["verdict"] == "deny"
+
+
+class _Slow:
+    def __init__(self) -> None:
+        self.sent: list[int] = []
+
+    def write(self, record: dict) -> None:
+        time.sleep(1.5)
+        self.sent.append(record["seq"])
+
+
+def test_close_mid_send_does_not_count_the_record_in_flight() -> None:
+    slow = _Slow()
+    sink = BackgroundSink(slow)
+    for i in range(3):
+        sink.write({"seq": i})
+    time.sleep(0.1)  # seq 0 is in flight
+    sink.close(timeout_s=0.2)
+    time.sleep(2.0)
+    assert slow.sent == [0] and sink.dropped == 2
 
 
 class _Down:

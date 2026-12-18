@@ -85,7 +85,8 @@ def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, 
         if isinstance(k, str)
         and len(k) <= 64
         and (
-            isinstance(v, bool | int | float)
+            isinstance(v, bool | float)
+            or (isinstance(v, int) and -(2**63) <= v < 2**63)  # a 4000-digit int filled UDP
             or (text and isinstance(v, str) and k in _STUB_TEXT_KEYS)
         )
         and (text or (k.isascii() and k.isidentifier()))
@@ -415,7 +416,7 @@ class BackgroundSink:
                         e,
                     )
                     if self._closed:
-                        return
+                        return self._count_unsent()
                     self._wait(backoff)
                     backoff = min(backoff * 2, self._max_backoff)
                     continue
@@ -432,7 +433,7 @@ class BackgroundSink:
             except Exception:  # noqa: BLE001 - keep the record, back off and retry
                 _LOG.exception("SIEM delivery via %s failed", type(self._sink).__name__)
                 if self._closed:
-                    return
+                    return self._count_unsent()
                 self._wait(backoff)  # new records do not cut the backoff short
                 backoff = min(backoff * 2, self._max_backoff)
                 continue
@@ -462,12 +463,22 @@ class BackgroundSink:
             self._cond.notify_all()
         self._stop.set()
         self._thread.join(timeout_s)
+        if self._thread.is_alive():
+            # Mid-send: the worker owns the head record and counts what is left when it ends.
+            with self._cond:
+                while len(self._pending) > 1:
+                    self._pending.pop()
+                    self.dropped += 1
+            return
+        self._count_unsent()
+        getattr(self._sink, "close", lambda: None)()
+
+    def _count_unsent(self) -> None:
         with self._cond:
             if self._pending:  # the collector was down: counted, not left queued unseen
                 _LOG.warning("SIEM delivery closed with %d records unsent", len(self._pending))
                 self.dropped += len(self._pending)
                 self._pending.clear()
-        getattr(self._sink, "close", lambda: None)()
 
     @property
     def backlog(self) -> int:

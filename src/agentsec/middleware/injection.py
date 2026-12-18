@@ -1307,6 +1307,33 @@ def _decode_layer(text: str, rot13: bool = True) -> str:
     return "\n".join(out)
 
 
+_MAX_PIECES = 2  # past this much expansion, the rest is cut (truncated): bounded cost
+_PIECE_OVERLAP = 1_000
+
+
+def _nfkc_pieces(text: str, limit: int) -> list[str]:
+    """``text`` as is, or in overlapping pieces whose NFKC form each fits ``limit`` when the
+    whole one does not (at most _MAX_PIECES; the last is cut by the scan as before)."""
+    if len(unicodedata.normalize("NFKC", text.translate(_LONG_FOLDS))) <= limit:
+        return [text]
+    budget = limit * 9 // 10  # composition across a cut can differ from the per-character sum
+    pieces: list[str] = []
+    start = 0
+    while start < len(text) and len(pieces) < _MAX_PIECES:
+        used, end = 0, start
+        while end < len(text):
+            used += len(unicodedata.normalize("NFKC", text[end].translate(_LONG_FOLDS)))
+            if used > budget:
+                break
+            end += 1
+        if end >= len(text) or len(pieces) == _MAX_PIECES - 1:
+            pieces.append(text[start:])
+            break
+        pieces.append(text[start:end])
+        start = max(end - _PIECE_OVERLAP, start + 1)
+    return pieces
+
+
 @dataclass
 class ScanResult:
     score: float
@@ -1439,6 +1466,21 @@ class InjectionScanner:
         return escaped, unquote(_CODE_ESCAPE.sub(_code_char, html)) if html != text else None
 
     def scan(self, text: str) -> ScanResult:
+        pieces = _nfkc_pieces(text[: self.max_scan_chars], self.max_scan_chars)
+        if len(pieces) > 1:
+            # Compatibility characters expand under NFKC (U+33AF to 6), so 40k of them would put
+            # an order past the normalized cut. Read in pieces instead, each under the limit.
+            parts = [self._scan_whole(p) for p in pieces]
+            score = max(p.score for p in parts)
+            return ScanResult(
+                score=score,
+                signals=list(dict.fromkeys(s for p in parts for s in p.signals)),
+                flagged=score >= self.threshold,
+                truncated=len(text) > self.max_scan_chars or any(p.truncated for p in parts),
+            )
+        return self._scan_whole(text)
+
+    def _scan_whole(self, text: str) -> ScanResult:
         result = self._scan(text)
         # An instruction wrapped in base64, hex or (when the text names a cipher) ROT13 is
         # decoded and read again, twice at most (base64 of base64). One joined pass per level,

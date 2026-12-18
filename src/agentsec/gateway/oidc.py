@@ -16,6 +16,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from agentsec.gateway.tokens import name_key
+
 # Asymmetric only. HS* would let anyone holding the (public) JWKS mint tokens if a key were ever
 # loaded as an HMAC secret, and "none" is not a signature.
 SUPPORTED_ALGORITHMS = frozenset(
@@ -108,9 +110,9 @@ class OidcVerifier:
         self._clock = clock
         self._lock = threading.Lock()
         self._keys: dict[str, tuple[Any, Any]] = {}  # kid -> (PyJWK, the JWK's own "alg")
-        # casefolded user -> time of a session revocation: tokens issued at or before it are
-        # refused, in any letter case of the name (as the disabled list and SCIM match it).
-        self.revoked_before: dict[str, float] = {}
+        # user -> time of a session revocation: tokens issued at or before it are refused, in
+        # any letter case or Unicode form of the name (as the disabled list and SCIM match it).
+        self.revoked_before: dict[str, float] = _ByName()
         self._fetched_at: float | None = None
         self._last_attempt = -math.inf
 
@@ -211,7 +213,7 @@ class OidcVerifier:
         iat = claims.get("iat")
         if not isinstance(iat, int | float) or not math.isfinite(iat):
             raise TokenRejected("claim 'iat' must be a number")  # PyJWT accepts "123" too
-        cutoff = self.revoked_before.get(user.casefold())
+        cutoff = self.revoked_before.get(user)
         # iat is the IdP's clock, cutoff the gateway's: allow the same skew, failing safe.
         if cutoff is not None and iat <= cutoff + s.leeway_s:
             raise TokenRejected("token issued before the user's sessions were revoked")
@@ -221,6 +223,16 @@ class OidcVerifier:
         if s.require_mfa and not _signed_in_with_mfa(claims, s):
             raise MfaRequired(user, "sign-in did not use multi-factor authentication")
         return user, tuple(g for g in raw_groups if g), float(iat)
+
+
+class _ByName(dict[str, float]):
+    """Keyed by ``name_key`` whatever form of the name a caller writes or reads with."""
+
+    def __setitem__(self, user: str, when: float) -> None:
+        super().__setitem__(name_key(user), when)
+
+    def get(self, user: str, default: Any = None) -> Any:
+        return super().get(name_key(user), default)
 
 
 def _signed_in_with_mfa(claims: dict[str, Any], s: OidcSettings) -> bool:

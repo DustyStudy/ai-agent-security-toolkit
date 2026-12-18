@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agentsec.gateway.tokens import name_key
+
 USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
 LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
 PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
@@ -61,7 +63,8 @@ OnRename = Callable[[str, str], None]  # (old userName, new userName)
 
 
 def _key(user_name: str) -> str:
-    return user_name.casefold()  # SCIM userName is case-insensitive (RFC 7643 section 4.1.1)
+    # SCIM userName is case-insensitive (RFC 7643 section 4.1.1); NFC like the token store.
+    return name_key(user_name)
 
 
 def _bool(value: Any) -> bool:
@@ -92,6 +95,14 @@ class ScimDirectory:
             os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
         self._db = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
         self._db.executescript(_SCHEMA)
+        # Directories from before NFC keys: rekey, or a decomposed userName would not be found.
+        # OR IGNORE: a user saved in both forms keeps the NFC row's key; the other is left over.
+        self._db.create_function("name_key", 1, name_key, deterministic=True)
+        with self._db:
+            self._db.execute(
+                "UPDATE OR IGNORE scim_users SET user_key = name_key(user_name) "
+                "WHERE user_key != name_key(user_name)"
+            )
         self._lock = threading.RLock()  # patch holds it across read, change and write
         # Sign-in checks read on their own connection: a write holds self._lock while its
         # rename hook waits on the token store, and must not stall every sign-in meanwhile.
@@ -292,7 +303,7 @@ class ScimDirectory:
                 )
             except sqlite3.IntegrityError:
                 raise ScimError(409, "userName already exists", "uniqueness") from None
-            if on_rename is not None and before_name.casefold() != user_name.casefold():
+            if on_rename is not None and _key(before_name) != _key(user_name):
                 # Before the commit: had the rename been stored and its effects (carrying a
                 # disable, disabling the old name) then failed, the IdP's retry would see no
                 # rename and never apply them. If they raise, the rename rolls back.

@@ -238,6 +238,27 @@ _ENV_KEYS = (
 )
 
 
+# Review 7: the environment wins both ways, so true there turns auth on over a false file.
+def test_r7_milvus_env_true_overrides_file(tmp_path: Path) -> None:
+    compose = (
+        "services:\n  milvus:\n    image: milvusdb/milvus:v2.4.0\n    environment:\n"
+        "      COMMON_SECURITY_AUTHORIZATIONENABLED: 'true'\n{extra}"
+        "    volumes:\n      - ./conf/milvus.yaml:/milvus/configs/milvus.yaml\n"
+    )
+    off = "common:\n  security:\n    authorizationEnabled: false\n    defaultRootPassword: Str0ngRootPw\n"
+    files = {"docker-compose.yml": compose.format(extra=""), "conf/milvus.yaml": off}
+    service = [d for i, d in _vdb(tmp_path / "a", files) if "#services." in i]
+    assert service == []
+    # Still reported: auth on with the default root password, and env on with nothing mounted.
+    files["conf/milvus.yaml"] = off.replace("Str0ngRootPw", "Milvus")
+    service = [d for i, d in _vdb(tmp_path / "b", files) if "#services." in i]
+    assert service and "default password" in service[0]
+    bare = "services:\n  milvus:\n    image: milvusdb/milvus\n    environment:\n      COMMON_SECURITY_AUTHORIZATIONENABLED: 'true'\n"
+    assert _vdb(tmp_path / "c", {"docker-compose.yml": bare})
+    with_pw = bare + "      COMMON_SECURITY_DEFAULTROOTPASSWORD: Str0ngRootPw\n"
+    assert _vdb(tmp_path / "d", {"docker-compose.yml": with_pw}) == []
+
+
 # V3: Compose merges docker-compose.override.yml unasked, and resolves extends.
 _KEYED_COMPOSE = """
 services:

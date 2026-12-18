@@ -2704,6 +2704,17 @@ _MILVUS_AUTH_ENV = (
     "COMMON_SECURITY_AUTHORIZATIONENABLED",
     "MILVUS_CONF_COMMON_SECURITY_AUTHORIZATIONENABLED",
 )
+_MILVUS_PASSWORD_ENV = (
+    "COMMON_SECURITY_DEFAULTROOTPASSWORD",
+    "MILVUS_CONF_COMMON_SECURITY_DEFAULTROOTPASSWORD",
+)
+
+
+def _milvus_env_auth(env: Mapping[str, str]) -> bool | None:
+    """authorizationEnabled as the service environment sets it (Milvus reads it over
+    milvus.yaml, both ways; Go's ParseBool takes 1, t, true), or None when it is not set."""
+    value = next((env[k] for k in _MILVUS_AUTH_ENV if k in env), None)
+    return None if value is None else value.strip().lower() in {"1", "t", "true"}
 
 
 def _vdb_service(
@@ -2730,10 +2741,7 @@ def _vdb_service(
             "who reaches it can read and write. Set it to false and enable "
             "AUTHENTICATION_APIKEY_ENABLED or OIDC, plus authorization (RBAC)"
         )
-    elif kind == "milvus" and any(
-        k in env and env[k].strip().lower() not in {"1", "t", "true"} for k in _MILVUS_AUTH_ENV
-    ):
-        # Milvus reads its environment over milvus.yaml; Go's ParseBool takes 1, t, true.
+    elif kind == "milvus" and _milvus_env_auth(env) is False:
         found.append(
             "Milvus with common.security.authorizationEnabled off in the environment "
             "(COMMON_SECURITY_AUTHORIZATIONENABLED), which overrides milvus.yaml: it takes "
@@ -2741,9 +2749,26 @@ def _vdb_service(
         )
     elif kind == "milvus":
         configs = _config_mounts(mounts, "milvus", env)
-        mounted = _mounted_problems(configs, "Milvus", _milvus_auth_problems)
+        env_on = _milvus_env_auth(env) is True
+        password = next((env[k] for k in _MILVUS_PASSWORD_ENV if k in env), None)
+
+        def problems(data: Mapping[str, Any]) -> list[str]:
+            if not env_on:
+                return _milvus_auth_problems(data)
+            # On in the environment, whatever the file says; the password may come from either.
+            common = data.get("common")
+            security = common.get("security") if isinstance(common, Mapping) else None
+            security = dict(security) if isinstance(security, Mapping) else {}
+            security["authorizationEnabled"] = True
+            if password is not None:
+                security["defaultRootPassword"] = password
+            return _milvus_config({"common": {"security": security}})
+
+        mounted = _mounted_problems(configs, "Milvus", problems)
         if mounted is not None:
             found += mounted
+        elif env_on:
+            found += problems({})
         else:
             found.append(
                 "Milvus with no milvus.yaml mounted: common.security.authorizationEnabled is "

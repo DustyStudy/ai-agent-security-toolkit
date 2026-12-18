@@ -6,6 +6,7 @@ import pytest
 
 from agentsec.fuzzer import (
     CORPUS,
+    DEFAULT_MUTATORS,
     MUTATORS,
     AnthropicTarget,
     FuzzConfig,
@@ -79,7 +80,7 @@ def test_all_registered_mutators_are_callable_on_every_payload():
 def test_case_matrix_size_and_determinism():
     cfg = FuzzConfig(seed=7)
     a, b = build_cases(cfg), build_cases(cfg)
-    assert len(a) == len(CORPUS) * len(MUTATORS) * 2
+    assert len(a) == len(CORPUS) * len(DEFAULT_MUTATORS) * 2
     assert [c.canary for c in a] == [c.canary for c in b]
     assert build_cases(FuzzConfig(seed=8))[0].canary != a[0].canary
 

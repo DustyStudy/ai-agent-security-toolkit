@@ -53,8 +53,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
   - The audit log keeps every entry of a `reasons` list: a reason ending in a credential word ("sensitive data in arguments (github_token)") made the next reason (an SSRF, limit or taint refusal) read as its value and be erased. Each reason is still redacted on its own.
   - A `str` subclass in audit data is read as plain text, so overridden methods cannot hide a secret from the audit log.
 - Lane A pass 3 (Dec 18, DLP + audit):
-  - Redaction and DLP read Cyrillic and Greek letters drawn like ASCII ones (U+0410 for `A`, U+0440 for `p`) as those letters, so a key with some swapped in is still found (reported by Lane D).
-  - SIEM over HTTP: a record the endpoint refuses with a 4xx such as 403 (a WAF that dislikes its text) goes as a stub holding no caller text (chain fields, event and numbers only), so one record a client wrote can no longer hold up every record behind it. A 5xx, 408 or 429 is still retried whole, and so is a record whose stub is refused too. Lane A pass 3 also folds math and fullwidth forms of those look-alikes, Greek rho and Cyrillic ka.
+  - Redaction and DLP read Cyrillic and Greek letters drawn like ASCII ones (U+0410 for `A`, U+0440 for `p`) as those letters, so a key with some swapped in is still found (reported by Lane D). So are Latin, Armenian, Cherokee and Lisu look-alikes, math and fullwidth forms of them, and a combining mark drawn over a letter.
+  - SIEM over HTTP: a record the endpoint refuses with a 4xx such as 403 (a WAF that dislikes its text) goes as a stub holding no caller text (chain fields, event and numbers only), so one record a client wrote can no longer hold up every record behind it. A 5xx, 408 or 429 is still retried whole, and so is a record whose stub is refused too.
   - SIEM over syslog TCP or TLS: a connection the collector closed (an idle timeout) is noticed before the next record is written, so that record is sent on a new connection instead of being lost.
 
 ## [0.24.0] - 2026-12-16

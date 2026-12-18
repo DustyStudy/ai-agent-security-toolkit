@@ -62,13 +62,22 @@ def live_secrets(text: str) -> list[tuple[str, int]]:
     Let through: AWS's documented sample keys and other ``EXAMPLE`` placeholders, git SHAs and
     SHA-256 digests (no rule matches a bare hex string), and an access key ID alone.
     """
+    return [(kind, first) for kind, first, _ in _live_spans(text)]
+
+
+def _live_spans(text: str) -> list[tuple[str, int, int]]:
+    """(kind, first line, last line) of each live credential in ``text``, 1-based."""
     found = find_sensitive(
         text,
         include_pii=False,
         max_scan_chars=len(text),
         skip=lambda f: f.kind in NOT_LIVE or "example" in text[f.start : f.end].lower(),
     )
-    return [(f.kind, text.count("\n", 0, f.start) + 1) for f in found if f.category == "secret"]
+    return [
+        (f.kind, text.count("\n", 0, f.start) + 1, text.count("\n", 0, f.end) + 1)
+        for f in found
+        if f.category == "secret"
+    ]
 
 
 def prompt_secrets(prompt: str) -> str | None:
@@ -255,20 +264,60 @@ def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,)) -> str:
         return out.read().decode("utf-8", "replace")
 
 
-def _added_by_file(diff: str) -> dict[str, list[str]]:
-    """The added lines of a unified diff, by the file they are added to."""
-    files: dict[str, list[str]] = {}
-    name, header = "", False
-    for line in diff.splitlines():
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
+
+
+def _added_by_file(diff: str) -> dict[str, dict[int, str]]:
+    """The added lines of a unified diff by their 1-based line number in the new file, by
+    the file they are added to."""
+    files: dict[str, dict[int, str]] = {}
+    name, header, number = "", False, 0
+    for line in diff.split("\n"):  # git counts lines at \n only
+        hunk = _HUNK.match(line)
         if line.startswith("diff --git "):
             header = True
         elif header and line.startswith("+++ "):
             name = line[4:].removeprefix("b/")
-        elif line.startswith("@@"):
-            header = False
+        elif hunk:
+            header, number = False, int(hunk[1])
         elif not header and line.startswith("+"):
-            files.setdefault(name, []).append(line[1:])
+            files.setdefault(name, {})[number] = line[1:]
+            number += 1
+        elif not header and line.startswith(" "):
+            number += 1
     return files
+
+
+# An added line that is bare base64, as in the body of a PEM key: alone it matches no rule.
+_BARE_BASE64 = re.compile(r"^[A-Za-z0-9+/=]{40,}\s*$")
+
+
+def _whole_file_hits(cwd: str, diff: str, staged: bool) -> dict[str, set[str]]:
+    """The kinds of live credential in the whole new content of each changed file that
+    touch an added line. A key whose body is replaced keeps its BEGIN and END lines, so the
+    added lines alone hold bare base64 that no rule matches. Read only for a file with a
+    bare base64 line added; from the index (``git show :path``) or, for ``staged=False``,
+    the worktree. Raises GitError past MAX_DIFF_BYTES in all."""
+    hits: dict[str, set[str]] = {}
+    total, top = 0, ""
+    for name, lines in _added_by_file(diff).items():
+        if not any(_BARE_BASE64.match(text) for text in lines.values()):
+            continue
+        if staged:
+            text = _git(cwd, "show", f":{name}")  # :path is read from the top of the repo
+        else:
+            top = top or _git(cwd, "rev-parse", "--show-toplevel").strip()
+            path = Path(top, name)
+            if not path.is_file() or path.is_symlink():
+                continue
+            text = path.read_bytes().decode("utf-8", "replace")
+        total += len(text)
+        if total > MAX_DIFF_BYTES:
+            raise GitError(f"changed files are over {MAX_DIFF_BYTES} bytes")
+        for kind, first, last in _live_spans(text):
+            if any(first <= n <= last for n in lines):
+                hits.setdefault(name, set()).add(kind)
+    return hits
 
 
 def _untracked(cwd: str) -> dict[str, list[str]]:
@@ -378,21 +427,32 @@ def commit_secrets(command: str, cwd: str | None) -> list[str]:
             continue
         beyond, messages = _commit_args(sub[1:])
         try:
-            diff = _git(here, "diff", "--cached", *DIFF)
+            diffs = [_git(here, "diff", "--cached", *DIFF)]
             if beyond or after:
-                diff += "\n" + _git(here, "diff", *DIFF)
+                diffs.append(_git(here, "diff", *DIFF))
+            hits: dict[str, set[str]] = {}
+            for staged, diff in zip((True, False), diffs, strict=False):
+                for name, found in _whole_file_hits(here, diff, staged).items():
+                    hits.setdefault(name, set()).update(found)
             # A command before the commit (git add f, echo > f) can stage what the index
             # does not hold yet: read untracked files whole as well.
             untracked = _untracked(here) if after else {}
         except (GitError, OSError) as exc:
             reasons.append(f"commit secret check failed ({exc})")
             continue
-        added = _added_by_file(diff)
+        added: dict[str, list[str]] = {}
+        for diff in diffs:
+            for name, numbered in _added_by_file(diff).items():
+                added.setdefault(name, []).extend(numbered.values())
         added.update(untracked)
         for i, message in enumerate(messages):
             added[f"commit message -m #{i + 1}"] = [message]
+        for name in hits:
+            added.setdefault(name, [])
         for name, lines in added.items():
-            kinds = sorted({kind for kind, _ in live_secrets("\n".join(lines))})
+            kinds = sorted(
+                {kind for kind, _ in live_secrets("\n".join(lines))} | hits.get(name, set())
+            )
             if kinds:
                 reasons.append(
                     f"git commit would record a credential in {name} ({', '.join(kinds)})"

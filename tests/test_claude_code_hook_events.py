@@ -270,6 +270,38 @@ def test_line_continuation_does_not_hide_commit(repo):
         ]
 
 
+def pem(seed: int) -> str:
+    import base64
+    import random
+
+    rng = random.Random(seed)
+    body = base64.b64encode(bytes(rng.randrange(256) for _ in range(1190))).decode()
+    kind = "RSA " + "PRIV" + "ATE KEY"
+    lines = [body[i : i + 64] for i in range(0, len(body), 64)]
+    return f"-----BEGIN {kind}-----\n" + "\n".join(lines) + f"\n-----END {kind}-----\n"
+
+
+@pytest.mark.parametrize("command", ["git commit -am rotate", "git add key.pem && git commit -m r"])
+def test_key_body_replaced_in_place_is_denied(repo, command):
+    stage(repo, "key.pem", pem(1))
+    git(repo, "commit", "-qm", "fixture key")
+    (repo / "key.pem").write_text(pem(2))  # BEGIN and END lines unchanged
+    assert claude_code_git.commit_secrets(command, str(repo)) == [
+        "git commit would record a credential in key.pem (private_key_block)"
+    ]
+    git(repo, "add", "key.pem")
+    assert claude_code_git.commit_secrets("git commit -m r", str(repo)) == [
+        "git commit would record a credential in key.pem (private_key_block)"
+    ]
+
+
+def test_edit_beside_an_old_key_is_not_charged_to_it(repo):
+    stage(repo, "key.pem", "notes\n\n" + pem(1))
+    git(repo, "commit", "-qm", "fixture key")
+    (repo / "key.pem").write_text("Q" * 50 + "\n\n" + pem(1))  # bare base64 line added
+    assert claude_code_git.commit_secrets("git commit -am notes", str(repo)) == []
+
+
 def test_commit_of_placeholder_env_example_passes(repo, tmp_path):
     stage(repo, ".env.example", "OPENAI_API_KEY=sk-EXAMPLE\nAPI_KEY=changeme\nDB_PASSWORD=\n")
     stage(repo, "sample.py", f'KEY_ID = "{AWS_SAMPLE_ID}"\n')

@@ -465,9 +465,10 @@ _GIT_HOOK_EVENTS = (
     "sendemail-validate", "fsmonitor-watchman", "post-index-change", "p4-changelist",
     "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit",
 )  # fmt: skip
+_NULL_PROGRAM = os.devnull if os.name == "posix" else "\\\\.\\NUL"
 _GIT_SAFE_CONFIG = (
     ("core.fsmonitor", "false"),
-    ("core.hooksPath", os.devnull if os.name == "posix" else "\\\\.\\NUL"),
+    ("core.hooksPath", _NULL_PROGRAM),
     ("core.pager", "cat"),
     ("protocol.ext.allow", "never"),
     ("log.showSignature", "false"),
@@ -480,6 +481,12 @@ _GIT_SAFE_CONFIG = (
     ("push.recurseSubmodules", "no"),
     ("submodule.recurse", "false"),
     ("diff.ignoreSubmodules", "dirty"),
+    # --submodule=diff runs `git diff` inside the submodule, with its config and without ours.
+    ("diff.submodule", "short"),
+    # A %G format can come from config (format.pretty, pretty.<name>), so no signing program
+    # runs at all: verifying reports no signature, signing fails.
+    *((f"gpg{fmt}.program", _NULL_PROGRAM) for fmt in ("", ".openpgp", ".x509", ".ssh")),
+    ("gpg.ssh.defaultKeyCommand", ""),
     *((f"hook.{event}.enabled", "false") for event in _GIT_HOOK_EVENTS),
 )
 _GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatchanged")
@@ -625,6 +632,21 @@ def _git_verbose(args: Sequence[str]) -> bool:
     return values is not None and _git_option(args[1:], "--verbose", "v", values)
 
 
+def _git_submodule_diff(args: Sequence[str]) -> bool:
+    """``args`` pass --submodule with a value other than short or log (diff runs `git diff`
+    inside the submodule). Its value takes "="; a following "diff" is refused anyway."""
+    for i, a in enumerate(args):
+        if a in ("--", "--end-of-options"):
+            return False
+        name, eq, value = a.partition("=")
+        if len(name) > 2 and "--submodule".startswith(name):
+            if value.lower() not in ("", "short", "log"):
+                return True
+            if not eq and args[i + 1 : i + 2] and args[i + 1].lower() == "diff":
+                return True
+    return False
+
+
 def _git_runs_option_command(args: Sequence[str]) -> bool:
     """``git *args`` passes an option whose value is a command (or config naming one) to run,
     or works in another repository (a submodule, archive --remote) whose config isn't listed."""
@@ -634,6 +656,7 @@ def _git_runs_option_command(args: Sequence[str]) -> bool:
         any(_git_option(rest, o) for o in ("--upload-pack", "--receive-pack", "--exec"))
         or _git_option(rest, "--recurse-submodules")
         or (sub == "archive" and _git_option(rest, "--remote"))
+        or _git_submodule_diff(rest)
         # submodule update/foreach/sync run git, or a command, inside each submodule
         or (sub == "submodule" and words[:1] not in ([], ["status"]))
         or (sub in ("ls-remote", "clone") and _git_option(rest, "", "u", "objc"))

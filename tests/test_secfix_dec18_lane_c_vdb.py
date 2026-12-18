@@ -178,3 +178,99 @@ def test_v7_milvus_env_turns_auth_off(tmp_path: Path) -> None:
 
 
 _ENV_KEYS = ("COMMON_SECURITY_AUTHORIZATIONENABLED", "MILVUS_CONF_COMMON_SECURITY_AUTHORIZATIONENABLED")
+
+
+# V3: Compose merges docker-compose.override.yml unasked, and resolves extends.
+_KEYED_COMPOSE = """
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.12.0
+    environment:
+      QDRANT__SERVICE__API_KEY: Zq81-long-random-real-key
+"""
+
+
+def test_v3_override_blanks_key(tmp_path: Path) -> None:
+    for i, (over, env) in enumerate(
+        [
+            ("docker-compose.override.yml", 'QDRANT__SERVICE__API_KEY: ""'),
+            ("compose.override.yaml", "QDRANT__SERVICE__API_KEY:"),
+        ]
+    ):
+        files = {
+            "docker-compose.yml": _KEYED_COMPOSE,
+            over: f"services:\n  qdrant:\n    environment:\n      {env}\n",
+        }
+        found = _vdb(tmp_path / f"a{i}", files)
+        assert [item for item, _ in found] == [f"docker-compose.yml+{over}#services.qdrant"]
+    # Near-miss: an override that only adds ports keeps the key.
+    files = {
+        "docker-compose.yml": _KEYED_COMPOSE,
+        "docker-compose.override.yml": "services:\n  qdrant:\n    ports: ['6333:6333']\n",
+    }
+    assert _vdb(tmp_path / "b", files) == []
+
+
+def test_v3_override_replaces_mount_and_list_env(tmp_path: Path) -> None:
+    base = """
+    services:
+      qdrant:
+        image: qdrant/qdrant:v1.12.0
+        volumes:
+          - ./keyed.yaml:/qdrant/config/production.yaml
+    """
+    over = """
+    services:
+      qdrant:
+        volumes:
+          - ./empty.yaml:/qdrant/config/production.yaml
+    """
+    files = {
+        "compose.yaml": base,
+        "compose.override.yml": over,
+        "keyed.yaml": _KEYED,
+        "empty.yaml": "service: {}\n",
+    }
+    assert _vdb(tmp_path / "a", files)
+    # Near-miss: a list-form override environment that sets a key.
+    over = "services:\n  qdrant:\n    environment:\n      - QDRANT__SERVICE__API_KEY=Zq81-long-key\n"
+    files = {"compose.yaml": _KEYED_COMPOSE.replace("Zq81-long-random-real-key", '""'), "compose.override.yml": over}
+    assert _vdb(tmp_path / "b", files) == []
+
+
+def test_v3_extends_blanks_key(tmp_path: Path) -> None:
+    files = {
+        "docker-compose.yml": """
+        services:
+          base:
+            image: qdrant/qdrant:v1.12.0
+            environment:
+              QDRANT__SERVICE__API_KEY: Zq81-long-random-real-key
+          open:
+            extends: base
+            environment:
+              QDRANT__SERVICE__API_KEY: ""
+          other:
+            extends: {file: common/base.yml, service: q}
+            environment:
+              QDRANT__SERVICE__API_KEY: ""
+          kept:
+            extends: base
+          loop1: {extends: loop2}
+          loop2: {extends: loop1}
+        """,
+        "common/base.yml": _KEYED_COMPOSE.replace("qdrant:\n", "q:\n", 1),
+    }
+    items = {item for item, _ in _vdb(tmp_path, files)}
+    assert items == {"docker-compose.yml#services.open", "docker-compose.yml#services.other"}
+
+
+def test_v3_extends_file_outside_root_not_read(tmp_path: Path) -> None:
+    # The same extends inside the root is followed; outside the scan root it is not read.
+    open_qdrant = "services:\n  qdrant:\n    image: qdrant/qdrant:v1.12.0\n"
+    child = "services:\n  q:\n    extends: {file: ../../outside.yml, service: qdrant}\n"
+    _tree(tmp_path, {"outside.yml": open_qdrant, "root/app/docker-compose.yml": child})
+    found = scan_vector_dbs(tmp_path / "root")
+    assert [f.item for f in found] == []
+    found = scan_vector_dbs(tmp_path)  # now inside: the extended service is reported
+    assert "root/app/docker-compose.yml#services.q" in [f.item for f in found]

@@ -2383,8 +2383,9 @@ def _dotenv(text: str) -> dict[str, str]:
 
 def _bind_mounts(service: Mapping[str, Any], base: Path) -> list[tuple[str, Path | None]]:
     """Each bind mount's container path, with its host path when that exists (relative
-    paths from the compose file's folder). Top-level entries only: never walked."""
-    out: list[tuple[str, Path | None]] = []
+    paths from the compose file's folder). Top-level entries only: never walked. A later
+    mount on the same target replaces an earlier one, as an override file's does."""
+    out: dict[str, Path | None] = {}
     volumes = service.get("volumes")
     for v in volumes if isinstance(volumes, list) else []:
         if isinstance(v, str):
@@ -2403,8 +2404,8 @@ def _bind_mounts(service: Mapping[str, Any], base: Path) -> list[tuple[str, Path
             with contextlib.suppress(OSError, ValueError):
                 candidate = (base / os.path.expanduser(source)).resolve()
                 host = candidate if candidate.exists() else None
-        out.append((target.rstrip("/") or "/", host))
-    return out
+        out[target.rstrip("/") or "/"] = host
+    return list(out.items())
 
 
 def _config_mounts(
@@ -2480,19 +2481,99 @@ def _compose_env(service: Mapping[str, Any], base: Path) -> dict[str, str]:
         name = ref.get("path") if isinstance(ref, Mapping) else ref
         if isinstance(name, str):
             env.update(_dotenv(_read_small(base / name) or ""))
+    env.update({k: "" if v is None else str(v) for k, v in _env_map(service).items()})
+    project = _dotenv(_read_small(base / ".env") or "")
+    return {k: _interpolated(v, project) for k, v in env.items()}
+
+
+def _env_map(service: Mapping[str, Any]) -> dict[str, Any]:
+    """A service's ``environment`` (a mapping or ``KEY=value`` list) as a mapping."""
     # Scalars only: str() of an aliased list would expand a YAML alias bomb.
     raw = service.get("environment", {})
     if isinstance(raw, Mapping):
-        for k, v in raw.items():
-            if v is None or isinstance(v, _VDB_SCALARS):
-                env[str(k)] = "" if v is None else str(v)
-    elif isinstance(raw, list):
-        for item in raw:
-            if isinstance(item, str):
-                k, _, v = item.partition("=")
-                env[k] = v
-    project = _dotenv(_read_small(base / ".env") or "")
-    return {k: _interpolated(v, project) for k, v in env.items()}
+        return {str(k): v for k, v in raw.items() if v is None or isinstance(v, _VDB_SCALARS)}
+    if isinstance(raw, list):
+        return dict(item.partition("=")[::2] for item in raw if isinstance(item, str))
+    return {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else [] if value is None else [value]
+
+
+def _merged_service(base: Any, over: Any) -> Any:
+    """Compose's merge of one service: ``environment`` per key, ``volumes`` and ``env_file``
+    appended (a later mount on the same target wins in _bind_mounts), other keys replaced."""
+    if not isinstance(base, Mapping) or not isinstance(over, Mapping):
+        return base if over is None else over
+    out = dict(base)
+    for k, v in over.items():
+        if k == "environment":
+            out[k] = {**_env_map(base), **_env_map(over)}
+        elif k in ("volumes", "env_file"):
+            out[k] = _as_list(base.get(k)) + _as_list(v)
+        else:
+            out[k] = v
+    return out
+
+
+# Compose reads the first of these next to the first of _COMPOSE_BASES, unasked.
+_COMPOSE_BASES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+_COMPOSE_OVERRIDES = (
+    "compose.override.yml",
+    "compose.override.yaml",
+    "docker-compose.override.yml",
+    "docker-compose.override.yaml",
+)
+_EXTENDS_DEPTH = 4  # also what stops a cycle
+
+
+def _compose_services(path: Path, root: Path, cache: dict[Path, Any]) -> Any:
+    """The ``services`` mapping of the compose file at ``path``, when it is inside ``root``
+    and parses; else None."""
+    with contextlib.suppress(OSError, ValueError):
+        path = path.resolve()
+    if path not in cache:
+        cache[path] = None
+        if _within((os.path.realpath(root),), str(path)):
+            text = _read_small(path)
+            with contextlib.suppress(ValueError, RecursionError, yaml.YAMLError):
+                data = _vdb_yaml(text) if text else None
+                services = data.get("services") if isinstance(data, Mapping) else None
+                cache[path] = services if isinstance(services, Mapping) else None
+    return cache[path]
+
+
+def _extended(
+    services: Mapping[str, Any],
+    name: str,
+    base: Path,
+    root: Path,
+    cache: dict[Path, Any],
+    depth: int = 0,
+) -> Any:
+    """A service with its ``extends:`` (same file, or ``file:`` inside ``root``) merged in."""
+    service = services.get(name)
+    ext = service.get("extends") if isinstance(service, Mapping) else None
+    if ext is None or depth >= _EXTENDS_DEPTH:
+        return service
+    if isinstance(ext, str):
+        parent_name, file = ext, None
+    elif isinstance(ext, Mapping):
+        parent_name, file = ext.get("service"), ext.get("file")
+    else:
+        return service
+    if not isinstance(parent_name, str):
+        return service
+    if isinstance(file, str):
+        # shortcut: the parent's relative volume and env_file paths are read from this file's
+        # folder, not its own; upgrade if extends across folders turns up in practice.
+        found = _compose_services(base / file, root, cache)
+        if found is None:
+            return service
+        services = found
+    parent = _extended(services, parent_name, base, root, cache, depth + 1)
+    return _merged_service(parent, {k: v for k, v in service.items() if k != "extends"})
 
 
 _INTERPOLATION = re.compile(r"\$(?:\{(\w+)(?:(:?)([-?])([^}]*))?\}|(\w+))")
@@ -2625,7 +2706,7 @@ def _qdrant_config(data: Mapping[str, Any], named: bool = False) -> list[str]:
     return []
 
 
-def _vdb_file(path: Path, rel: str) -> list[ConfigFinding]:
+def _vdb_file(path: Path, rel: str, root: Path | None = None) -> list[ConfigFinding]:
     name = path.name.casefold()
     compose = bool(_VDB_COMPOSE.fullmatch(path.name))
     dotenv = name == ".env" or name.endswith(".env") or name.startswith(".env.")
@@ -2651,13 +2732,17 @@ def _vdb_file(path: Path, rel: str) -> list[ConfigFinding]:
         # Any YAML with a services mapping is read as Compose: docker-compose-dev.yml, a
         # stack file, qdrant-compose.yml. Valid YAML can still be a recursive alias.
         compose = compose or isinstance(data.get("services"), Mapping)
-        return _vdb_findings(data, rel, path, compose)
+        if path.name in _COMPOSE_OVERRIDES and any(
+            (path.parent / b).is_file() for b in _COMPOSE_BASES
+        ):
+            compose = False  # read as merged into its base file
+        return _vdb_findings(data, rel, path, compose, root or path.parent)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError) as exc:
         return [ConfigFinding(rel, "unparsed", f"not valid: {type(exc).__name__}")]
 
 
 def _vdb_findings(
-    data: Mapping[str, Any], rel: str, path: Path, compose: bool
+    data: Mapping[str, Any], rel: str, path: Path, compose: bool, root: Path
 ) -> list[ConfigFinding]:
     qdrant = "qdrant" in rel.casefold()
     found = [
@@ -2666,7 +2751,19 @@ def _vdb_findings(
     ]
     services = data.get("services") if compose else None
     project = _dotenv(_read_small(path.parent / ".env") or "")
-    for sname, service in services.items() if isinstance(services, Mapping) else ():
+    cache: dict[Path, Any] = {}
+    if isinstance(services, Mapping) and path.name in _COMPOSE_BASES:
+        for name in _COMPOSE_OVERRIDES:
+            over = _compose_services(path.parent / name, root, cache)
+            if over is not None:
+                services = {
+                    **services,
+                    **{k: _merged_service(services.get(k), v) for k, v in over.items()},
+                }
+                rel = f"{rel}+{name}"
+                break
+    for sname in services if isinstance(services, Mapping) else ():
+        service = _extended(services, sname, path.parent, root, cache)
         image = service.get("image") if isinstance(service, Mapping) else None
         # image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.12.0} names its image through Compose.
         image = _interpolated(image, project) if isinstance(image, str) else None
@@ -2700,5 +2797,5 @@ def scan_vector_dbs(root: str | Path) -> list[ConfigFinding]:
         for name in sorted(filenames):
             path = Path(dirpath, name)
             if not path.is_symlink():
-                findings += _vdb_file(path, path.relative_to(root).as_posix())
+                findings += _vdb_file(path, path.relative_to(root).as_posix(), root)
     return findings

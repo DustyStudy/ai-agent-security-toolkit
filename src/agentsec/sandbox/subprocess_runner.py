@@ -996,6 +996,11 @@ def _denied_spelling(arg: str, denied: str) -> bool:
         name = arg.split("=", 1)[0]
         # getopt_long accepts any unambiguous prefix, so "--outp" means "--output".
         return len(name) > 2 and denied.startswith(name)
+    if len(denied) > 2 and denied[0] == "-" and denied[1] != "-":
+        # A single-dash long name ("-Command"): pwsh takes any prefix in any case, and
+        # "-Command:value". Shorter prefixes ("-C") may mean another parameter; that fails closed.
+        name = arg.split(":", 1)[0].lower()
+        return arg.startswith("-") and len(name) > 1 and denied.lower().startswith(name)
     if len(denied) == 2 and denied[0] == "-" and denied[1] != "-":
         if not arg.startswith("-") or arg.startswith("--"):
             return False
@@ -1014,7 +1019,12 @@ _DASH_LIKE = re.compile("^[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]+")
 
 
 def _ascii_dashes(arg: str) -> str:
-    """``arg`` with its leading run of dash-like characters spelled as ASCII '-'."""
+    """``arg`` as the option checks read it: leading whitespace dropped (pwsh skips it), a
+    leading run of dash-like characters spelled as ASCII '-' and, on Windows, a leading '/'
+    read as '-' (pwsh and many native tools take "/c" for "-c")."""
+    arg = arg.lstrip() or arg
+    if sys.platform == "win32" and arg.startswith("/") and not arg.startswith("//"):
+        arg = "-" + arg[1:]
     return _DASH_LIKE.sub(lambda m: "-" * len(m.group()), arg, count=1)
 
 
@@ -1045,6 +1055,7 @@ def check_options(args: list[str], rule: ExecRule) -> None:
         return
     # allowed_subcommands already pins the first argument to an exact value.
     start = 1 if rule.allowed_subcommands is not None else 0
+    allowed = [_ascii_dashes(o) for o in rule.allowed_options]  # read as the args are
     after_option = False
     for a in args[start:]:
         if a == "--" and "--" in rule.allowed_options:
@@ -1057,7 +1068,7 @@ def check_options(args: list[str], rule: ExecRule) -> None:
             after_option = False
             continue
         after_option = _is_option_like(a)
-        if after_option and not _option_allowed(a, rule.allowed_options):
+        if after_option and not _option_allowed(a, allowed):
             raise CommandDenied(f"option {a!r} is not in allowed_options")
 
 
@@ -1185,7 +1196,7 @@ class SafeCommandRunner:
                     f"starting it looks up a link in {bad}, inside cwd_roots"
                 )
             if rule.allowed_options is not None and not all(
-                isinstance(o, str) and _is_option_like(o) and "=" not in o
+                isinstance(o, str) and _is_option_like(_ascii_dashes(o)) and "=" not in o
                 for o in rule.allowed_options
             ):
                 raise ValueError(
@@ -1376,7 +1387,7 @@ class SafeCommandRunner:
         # Option checks see dash look-alikes as "-"; an allowed "\u2013NoProfile" still passes.
         dashed = [_ascii_dashes(a) for a in args]
         for a, d_a in zip(args, dashed, strict=True):
-            if any(_denied_spelling(d_a, d) for d in rule.deny_args):
+            if any(_denied_spelling(d_a, _ascii_dashes(d)) for d in rule.deny_args):
                 raise CommandDenied(f"argument {a!r} is denied")
             if rule.arg_pattern is not None and not re.fullmatch(rule.arg_pattern, a):
                 raise CommandDenied(f"argument {a!r} does not match allowed pattern")

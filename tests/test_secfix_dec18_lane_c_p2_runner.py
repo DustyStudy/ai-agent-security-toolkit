@@ -42,6 +42,42 @@ def test_dash_lookalike_checked_by_allowed_options(tmp_path, dash):
         r.run("py", [dash + dash + "output=x"])
 
 
+@pytest.mark.parametrize("arg", [" -c", "\t-c", "\u00a0\u2013c", " \u2013c", "\n-c"])
+def test_leading_whitespace_option_is_checked(tmp_path, arg):
+    # pwsh skips leading whitespace, so " -c" is -c to it.
+    with pytest.raises(CommandDenied):
+        _runner(tmp_path, deny_args=["-c"]).run("py", [arg, "x"])
+    with pytest.raises(CommandDenied):
+        _runner(tmp_path, allowed_options=["-NoProfile"]).run("py", [arg, "x"])
+
+
+@pytest.mark.parametrize("arg", ["-Comm", "-COMMAND", "\u2013comm", "-Command:x", "-C"])
+def test_single_dash_long_deny_matches_pwsh_prefixes(tmp_path, arg):
+    with pytest.raises(CommandDenied, match="denied"):
+        _runner(tmp_path, deny_args=["-Command"]).run("py", [arg, "x"])
+
+
+def test_single_dash_long_deny_near_miss(tmp_path):
+    # Not a prefix of -Command: still runs.
+    script = tmp_path / "s.py"
+    script.write_text("pass\n")
+    res = _runner(tmp_path, deny_args=["-Command"]).run("py", [str(script), "-Commandx"])
+    assert res.returncode == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="'/' options are a Windows convention")
+def test_slash_options_checked_on_windows(tmp_path):
+    for arg in ("/c", "/Command", "/ec"):
+        with pytest.raises(CommandDenied):
+            _runner(tmp_path, deny_args=["-c", "-Command", "-ec"]).run("py", [arg, "x"])
+        with pytest.raises(CommandDenied, match="allowed_options"):
+            _runner(tmp_path, allowed_options=["-NoProfile"]).run("py", [arg, "x"])
+    # A "/Q" the rule lists is allowed, in either spelling of the rule.
+    for listed in ("/Q", "-Q"):
+        r = _runner(tmp_path, allowed_options=["-c", listed])
+        assert r.run("py", ["-c", "pass", "/Q"]).returncode == 0
+
+
 def test_plain_data_with_inner_dash_still_runs(tmp_path):
     r = _runner(tmp_path, allowed_options=["-c"])
     res = r.run("py", ["-c", "import sys", "a\u2013b"])

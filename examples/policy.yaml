@@ -10,6 +10,14 @@ taint:
   enabled: true
   action: deny
 
+# Content checks on every string argument: "../" in a file name, SQL or shell injection,
+# internal/metadata URLs and open-redirect targets. Free text can trip sql/shell, so those ask.
+arg_checks:
+  traversal: deny
+  ssrf: deny
+  sql: approve
+  shell: approve
+
 max_total_calls: 40
 
 tools:

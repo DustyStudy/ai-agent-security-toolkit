@@ -1,0 +1,76 @@
+# Example tool policy for an agent that reaches a host through an MCP server with shell,
+# registry, file and HTTP tools: the toolset of the agent-driven intrusion in "local LLMs for
+# automated attacks" (shell_execute, reg_write, fs_read, fs_write, net_http_get).
+# Validate in CI:  agentsec policy validate --strict examples/mcp-host.policy.yaml
+version: 1
+
+# After a file or web page is read, anything with side effects goes to a human.
+taint:
+  enabled: true
+  action: approve
+
+# "../" in a path-like string, internal or metadata URLs, and shell injection in any argument.
+arg_checks:
+  traversal: deny
+  ssrf: deny
+  shell: approve
+
+# An SSN, account number or key that DLP finds in a tool result may not be written to a file,
+# sent in a request or passed to a command later in the session (the "write it to a CSV and
+# read it back" step). A public sink may not repeat what a returns_sensitive tool returned.
+dataflow:
+  action: deny
+  dlp_results: true
+
+max_total_calls: 60
+
+tools:
+  fs_read:
+    description: Read a file in the agent's workspace.
+    returns_untrusted: true
+    args:
+      path:
+        type: path
+        required: true
+        roots: [/srv/agent/workspace]
+        # Browser credential stores, DPAPI master keys, Windows Credential Manager, SSH and
+        # cloud keys, password databases and wallets.
+        deny_patterns:
+          - '(^|/)(login data|cookies|web data|local state)( for account)?$'
+          - '/microsoft/(protect|credentials|vault)(/|$)'
+          - '(^|/)\.(ssh|aws|azure|gnupg|kube|docker)(/|$)'
+          - '(^|/)id_(rsa|dsa|ecdsa|ed25519)'
+          - '\.(kdbx|pem|pfx|p12|key|ppk)$'
+          - '(^|/)wallet\.dat$'
+          - '(^|/)\.env$'
+
+  fs_write:
+    description: Write a file in the agent's output folder.
+    side_effects: true
+    args:
+      path: {type: path, required: true, roots: [/srv/agent/workspace/out]}
+      content: {type: string, required: true, max_length: 100000}
+
+  shell_execute:
+    description: Run a command on the host.
+    side_effects: true
+    require_approval: true         # every command, tainted or not
+    max_calls: 20
+    args:
+      command: {type: string, required: true, max_length: 2000}
+
+  reg_write:
+    description: Write a registry value (persistence, Defender exclusions).
+    allow: false                   # refused outright; enable only with require_approval
+    side_effects: true
+    require_approval: true
+
+  net_http_get:
+    description: Fetch a URL from approved APIs.
+    side_effects: true             # the URL itself carries data out
+    public_sink: true
+    args:
+      url:
+        type: url
+        required: true
+        hosts: [api.corp.example]

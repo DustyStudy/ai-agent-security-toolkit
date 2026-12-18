@@ -1474,12 +1474,11 @@ class InjectionScanner:
 
         def found(sig: Signal, views: list[str], snaked: list[str], joined: list[str]) -> bool:
             gate = _GATES.get(sig.name)
-            if gate is None:
-                search = sig.pattern.search
-            else:
 
-                def search(v: str) -> bool:
-                    return any(w in lower(v) for w in gate) and bool(sig.pattern.search(v))
+            def search(v: str) -> bool:
+                if gate is not None and not any(w in lower(v) for w in gate):
+                    return False
+                return bool(sig.pattern.search(v))
 
             return (
                 any(map(search, views))

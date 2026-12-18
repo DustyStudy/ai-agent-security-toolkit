@@ -30,7 +30,7 @@ def test_lookalike_letters_do_not_hide_a_token(secret: str, table: dict[str, str
     out = redact_text(text)[0]
     assert hidden not in out
     assert out.startswith("key ") and out.endswith(" end")
-    assert DlpPolicy().scan_args("tool", {"x": text}) is not None
+    assert DlpPolicy().scan_args({"x": text}, "tool").blocked
 
 
 @pytest.mark.parametrize(

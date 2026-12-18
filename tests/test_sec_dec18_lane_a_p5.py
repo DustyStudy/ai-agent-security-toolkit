@@ -25,6 +25,8 @@ def _rand(n: int, chars: str = string.ascii_letters + string.digits) -> str:
 HEX = "0123456789abcdef"
 TOKENS = {
     "groq": "gs" + "k_" + _rand(52),
+    "groq_48": "gs" + "k_" + _rand(48),  # Codex review: Groq bodies of 48 too
+    "flyio": "Fly" + "V1 fm2_" + _rand(80) + "==",  # Codex review: current Fly.io form
     "docker": "dckr" + "_pat_" + _rand(27),
     "xai": "xa" + "i-" + _rand(80),
     "perplexity": "pp" + "lx-" + _rand(48),
@@ -37,7 +39,8 @@ TOKENS = {
     "neon": "na" + "pi_" + "".join(_R.choice(HEX) for _ in range(64)),
     "alibaba_id": "LT" + "AI" + _rand(20),
     "telegram": "1234567" + "89:AA" + _rand(33, string.ascii_letters + string.digits + "_-"),
-    "discord_bot": "MT" + "k4" + _rand(22) + "." + "GxYz12" + "." + _rand(38),
+    # The first part is the base64 of the bot's numeric id.
+    "discord_bot": "MTIzNDU2" + "Nzg5MDEyMzQ1Njc4" + "." + "GxYz12" + "." + _rand(38),
     "entra_secret": "ab" + "c8Q~" + _rand(34),
     "cloudflare_origin": "v1" + ".0-" + "ab" * 12 + "-" + "cd" * 73,
 }
@@ -56,7 +59,7 @@ def test_bare_token_is_found(name: str, shape: str) -> None:
     token = TOKENS[name]
     text = shape.format(t=token)
     assert token not in redact_text(text)[0], name
-    assert DlpPolicy().scan_args("tool", {"x": text}) is not None
+    assert DlpPolicy().scan_args({"x": text}, "tool").blocked
 
 
 def test_discord_webhook_and_telegram_url() -> None:
@@ -66,10 +69,11 @@ def test_discord_webhook_and_telegram_url() -> None:
         + _rand(68, string.ascii_letters + "_-0123456789")
     )
     tg = "https://api.telegram.org/bot" + TOKENS["telegram"] + "/getMe"
-    for url in (hook, tg):
+    long_hook = hook + "more"  # Codex review: a longer token is redacted whole
+    for url in (hook, tg, long_hook):
         out = redact_text("curl " + url)[0]
         assert url not in out and "[REDACTED" in out
-        assert DlpPolicy().scan_args("http", {"url": url}) is not None
+        assert DlpPolicy().scan_args({"url": url}, "http").blocked
 
 
 @pytest.mark.parametrize(
@@ -117,6 +121,9 @@ def test_ssn_behind_joined_key_names(text: str) -> None:
         "q = 'abc1Q~short'",
         "SKIP_THIS_LINE_FOR_NOW and LTAI is a word",
         '{"socialSecurity": true, "tin": "none"}',
+        # Codex review: an id and a hex hash, a dotted build name.
+        "run 12345678:AAabcdef0123456789abcdef0123456789a done",
+        "MyAppRelease20261218BuildA.Logger.0123456789abcdef0123456789abcdef",
     ],
 )
 def test_no_false_positive(text: str) -> None:

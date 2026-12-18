@@ -437,6 +437,15 @@ class _Rule:
     rest: re.Pattern[str] | Callable[[re.Match[str]], re.Pattern[str]] | None = None
 
 
+def _discord_id(match: re.Match[str]) -> bool:
+    """A Discord bot token's first part decodes to the bot's numeric user id."""
+    head = match.group(0).split(".", 1)[0]
+    try:
+        return base64.b64decode(head + "=" * (-len(head) % 4), altchars=b"-_").isdigit()
+    except ValueError:
+        return False
+
+
 def _b64_head(text: str) -> bytes:
     """The first bytes a (possibly line-wrapped) base64 run decodes to, leading blanks
     stripped (b"" if it does not decode). 512 bytes: a PEM header can run past 96."""
@@ -2434,7 +2443,7 @@ _RULES: tuple[_Rule, ...] = (
             r"|NRAK-(?=[A-Z]{0,26}[0-9])[A-Z0-9]{27}"
             # Groq, Docker Hub, xAI, Perplexity, Replicate, LangSmith, Pinecone, Tavily,
             # Postman, Sentry, Notion, Neon, Netlify, Fly.io, PlanetScale, Alibaba key id.
-            r"|gsk_[A-Za-z0-9]{52}"
+            r"|gsk_[A-Za-z0-9]{48,52}"
             r"|dckr_pat_[A-Za-z0-9_-]{27,}+"
             r"|xai-" + _mixed("A-Za-z0-9") + r"[A-Za-z0-9]{80}"
             r"|pplx-[A-Za-z0-9]{48}"
@@ -2448,6 +2457,7 @@ _RULES: tuple[_Rule, ...] = (
             r"|napi_[a-z0-9]{64}"
             r"|nfp_[A-Za-z0-9]{36}"
             r"|fo1_[A-Za-z0-9_-]{43}"
+            r"|FlyV1[ \t]++fm[12][ar]?_[A-Za-z0-9+/=_,-]{20,}+"  # current Fly.io tokens
             r"|pscale_(?:tkn|pw|oauth)_[A-Za-z0-9_.-]{43}"
             r"|LTAI" + _mixed("A-Za-z0-9") + r"[A-Za-z0-9]{12,20}"
             # Airtable, Terraform Cloud, Square, Mapbox secret, Cloudflare Origin CA.
@@ -2517,20 +2527,25 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "discord_webhook",
         "secret",
-        re.compile(r"discord(?:app)?\.com/api/webhooks/([0-9]{5,20}/[A-Za-z0-9_-]{60,68})"),
+        re.compile(r"discord(?:app)?\.com/api/webhooks/([0-9]{5,20}/[A-Za-z0-9_-]{60,}+)"),
         group=1,
     ),
     # Telegram bot token (id:AA...); "bot" glued before it in an API URL.
     _Rule(
         "telegram_bot_token",
         "secret",
-        re.compile(r"(?<![0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{32,33}(?![A-Za-z0-9_-])"),
+        re.compile(
+            r"(?<![0-9])[0-9]{8,10}:AA"
+            + _mixed("A-Za-z0-9_-")
+            + r"[A-Za-z0-9_-]{32,33}(?![A-Za-z0-9_-])"
+        ),
     ),
     # Discord bot token: base64 user id (M, N or O), 6-char timestamp, HMAC.
     _Rule(
         "discord_bot_token",
         "secret",
-        re.compile(
+        check=_discord_id,
+        pattern=re.compile(
             r"(?<![A-Za-z0-9_.-])[MNO]"
             + _mixed("A-Za-z0-9_-")
             + r"[A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}(?![A-Za-z0-9_.-])"

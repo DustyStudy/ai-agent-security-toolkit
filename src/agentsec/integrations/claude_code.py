@@ -86,9 +86,10 @@ def unquoted(command: str) -> str:
             i += 2
             continue
         ansi = command.startswith("$'", i)
-        quote = "'" if ansi else c
+        dollar = ansi or command.startswith('$"', i)  # $"..." is a double-quoted string
+        quote = command[i + 1] if dollar else c
         if quote in ("'", '"'):
-            i += 2 if ansi else 1
+            i += 2 if dollar else 1
             while i < n and command[i] != quote:
                 if command[i] == "\\" and (quote == '"' or ansi):
                     i += 1  # an escaped character inside "..." or $'...'

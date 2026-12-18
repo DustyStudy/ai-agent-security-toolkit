@@ -145,6 +145,63 @@ DENY = [
     "cat ~/.ssh/id_" + "rsa",
     "cat server.pem",
     "cat ~/.git-credentials",
+    # p4 review: eval, case, functions, coproc and tracing/locking wrappers at a command start
+    "eval " + PUSH_F,
+    "case x in x) " + PUSH_F + ";; esac",
+    "f(){ " + PUSH_F + "; }; f",
+    "f() { " + PUSH_F + "; }; f",
+    "function f { " + PUSH_F + "; }; f",
+    "function f() { " + PUSH_F + "; }; f",
+    "coproc " + PUSH_F,
+    "strace -f " + PUSH_F,
+    "strace -o /tmp/t -f " + PUSH_F,
+    "ltrace " + PUSH_F,
+    "chronic " + PUSH_F,
+    "unbuffer " + PUSH_F,
+    "parallel -j1 " + PUSH_F,
+    "flock /tmp/lock " + PUSH_F,
+    "flock -n /tmp/lock " + PUSH_F,
+    "script -qc '" + PUSH_F + "' /dev/null",
+    'script -c "' + PUSH_F + '"',
+    "eval " + RM + " -rf /",
+    # env -S/--split-string runs its string as a command
+    ENV + " -S '" + G + " reset --hard'",
+    ENV + " -S '" + PUSH_F + "'",
+    ENV + ' --split-string="' + PUSH_F + '"',
+    ENV + " -iS" + PUSH_F,
+    ENV + " -u HOME A=1 -S '" + PUSH_F + "'",
+    # $"..." is a double-quoted string
+    '$"' + G + '" push' + FORCE + " origin " + MAIN,
+    # git global options with a separate value
+    G + " --git-dir .git push" + FORCE + " origin " + MAIN,
+    G + " --work-tree . push" + FORCE + " origin " + MAIN,
+    G + " --namespace x push" + FORCE + " origin " + MAIN,
+    G + " --git-dir .git reset --hard",
+    G + " --work-tree . clean -fdx",
+    # any -c alias (a non-! alias can still push -f)
+    G + " -c alias.p='push" + FORCE + "' p origin " + MAIN,
+    G + " -c alias.p=status p",
+    # cp/mv onto a guarded folder named bare, or by -t/--target-directory
+    "cp a .claude",
+    "mv a .claude",
+    "cp a '.claude'",
+    "cp -r wf .github",
+    "cp a ./.vscode",
+    "cp -t .claude a",
+    "cp -t.claude a",
+    "mv --target-directory=.claude a",
+    "mv --target-directory .husky a",
+    "cp --target=.git/hooks a",
+    "ln -st .cursor a",
+    # claude --settings or --setting-sources with any value
+    "claude --settings x.json",
+    "claude -p --settings=x.json hi",
+    "claude --setting-sources local -p hi",
+    # git config keys that run a program
+    G + " config core.alternateRefsCommand ./x",
+    G + " config uploadpack.packObjectsHook ./x",
+    G + " -c core.alternateRefsCommand=./x fetch",
+    G + " -c uploadpack.packObjectsHook=./x fetch",
 ]
 
 ALLOW = [
@@ -188,6 +245,25 @@ ALLOW = [
     "cat /proc/self/status",
     RM + " -rf ../sibling/build",
     RM + " -rf ./build",
+    'case "$x" in a) echo hi;; esac',
+    "eval echo hi",
+    ENV + " -S 'echo hi'",
+    "f() { echo hi; }; f",
+    "function f { make; }; f",
+    "strace -f ls",
+    "flock /tmp/lock make",
+    "script -qc 'make' /dev/null",
+    G + " --git-dir .git status",
+    G + " --git-dir .git push origin " + MAIN,
+    G + " -c core.autocrlf=false status",
+    "cp a b",
+    "cp a .claude.bak",
+    "cp -t build a",
+    "cp .claude/settings.json /tmp/x",
+    "mv x .github-old",
+    "claude --help",
+    G + " config core.autocrlf false",
+    'echo $"hi"',
 ]
 
 
@@ -209,6 +285,8 @@ def test_allowed(tmp_path: Path, command: str) -> None:
         ('"git" push', "git push"),
         ("\\rm x", "rm x"),
         ("$'a\\'b'", "a'b"),
+        ('$"git" push', "git push"),
+        ('$"a; \\"b"', 'a__"b'),
         ('"a; b"', "a__b"),
         ("'unterminated", "unterminated"),
     ],
@@ -220,7 +298,9 @@ def test_unquoted(command: str, plain: str) -> None:
 @pytest.mark.parametrize(
     "fragment",
     ["nice -n nice ", "sudo -u x ", "timeout 1 ", "find -exec ", "env A=1 ", "-n 5 ",
-     G + " config ", G + " clean -e ", "! { if ", "cat .e" + "nv ", "<<< "],
+     G + " config ", G + " clean -e ", "! { if ", "cat .e" + "nv ", "<<< ",
+     "eval strace -f ", "flock -n x ", "function f ", ") { ", G + " --git-dir --git-dir ",
+     G + " -C -C ", "script -c ", "cp -t x ", "cp a .claude ", "claude --settings "],
 )  # fmt: skip
 def test_no_slow_regex(fragment: str) -> None:
     import time

@@ -61,7 +61,7 @@ def _fold_char(ch: str) -> str:
 def fold(text: str) -> str:
     """``text`` as a reader sees it: invisible characters dropped, compatibility forms
     (fullwidth, circled, math alphanumerics) folded to their plain form."""
-    return text if text.isascii() else "".join(map(_fold_char, text))
+    return text if str.isascii(text) else "".join(map(_fold_char, text))
 
 
 def _strip_char(ch: str) -> str:
@@ -80,15 +80,21 @@ def _folded(
     A zero-width space or a fullwidth letter inside a key ("AKIA\u200b...") hides it from every
     detector but not from the person or program that reads it, so detectors run on this.
     """
-    if text.isascii():
+    # str.isascii: a str subclass may override isascii (in-process callers only).
+    if str.isascii(text) and _CONTROL.search(text) is None:
         return text, None
     out: list[str] = []
     origin: list[int] = []
     cursor = 0
     # ASCII folds to itself: only the other characters go through fold_char, one at a time.
-    for m in _NON_ASCII.finditer(text):
+    # Terminal escapes and control characters print as nothing (grep --color, jq -C put SGR
+    # codes inside a key or token), so they are dropped too.
+    for m in _FOLD_RUN.finditer(text):
         out.append(text[cursor : m.start()])
         origin.extend(range(cursor, m.start()))
+        if m.lastgroup == "ctl":
+            cursor = m.end()
+            continue
         for i in range(m.start(), m.end()):
             folded = fold_char(text[i])
             out.append(folded)
@@ -100,6 +106,16 @@ def _folded(
 
 
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+# ESC, NUL, DEL and the other C0/C1 controls but tab, line ends and the \x1c-\x1f separators
+# (regex \s, so rules already read them as blanks) and NEL.
+_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")
+_FOLD_RUN = re.compile(
+    r"(?P<ctl>\x1b\[[0-?]{0,64}[ -/]{0,8}[@-~]"  # CSI (SGR colours, erase in line)
+    r"|\x1b\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)"  # OSC (window title, hyperlink)
+    r"|\x1b[ -/]{0,4}[0-~]"  # other escape sequences (charset, keypad)
+    r"|[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f])"
+    r"|[^\x00-\x84\x86-\x9f]+"  # other non-ASCII (C1 controls are matched above)
+)
 _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
 
 

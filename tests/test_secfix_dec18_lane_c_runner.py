@@ -68,7 +68,6 @@ def test_status_verbose_refused(tmp_path, flag):
     marker.unlink()
     with pytest.raises(CommandDenied):
         _runner(repo, ["status"]).run("git", ["status", flag])
-    assert _runner(repo, ["status"]).run("git", ["status", "-s"]).returncode == 0
     assert not marker.exists()
 
 
@@ -143,23 +142,61 @@ def test_ext_transport_does_not_run(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("listing", "key"),
+    ("listing", "args", "key"),
     [
-        (b"local\0tar.Evil.command\nx\0", "tar.evil.command"),
-        (b"worktree\0remote.o.uploadpack\nx\0", "remote.o.uploadpack"),
-        (b"local\0remote.o.vcs\nx\0", "remote.o.vcs"),
-        (b"local\0core.sshcommand\nx\0", "core.sshcommand"),
-        (b"local\0credential.https://h.helper\nx\0", "credential.https://h.helper"),
-        (b"local\0submodule.s.update\n!x\0", "submodule.s.update"),
-        (b"local\0submodule.s.update\nmerge\0", None),
-        (b"local\0remote.o.url\nhttps://h/r\0", None),
-        (b"system\0credential.helper\nmanager\0", None),  # Git for Windows' own config
-        (b"command\0tar.z.command\nx\0", None),
-        (b"", None),
+        (b"local\0tar.Evil.command\nx\0", ["log"], "tar.evil.command"),
+        (b"worktree\0remote.o.uploadpack\nx\0", ["log"], "remote.o.uploadpack"),
+        (b"local\0remote.o.vcs\nx\0", ["log"], "remote.o.vcs"),
+        (b"local\0submodule.s.update\n!x\0", ["log"], "submodule.s.update"),
+        (b"local\0submodule.s.update\nmerge\0", ["log"], None),
+        (b"local\0remote.o.url\nhttps://h/r\0", ["fetch"], None),
+        (b"system\0filter.x.clean\nx\0", ["status"], None),  # Git for Windows' own config
+        (b"command\0tar.z.command\nx\0", ["archive"], None),
+        (b"", ["status"], None),
+        # filters, merge drivers, gpg, pagers, trailers: every subcommand
+        (b"local\0filter.x.clean\nx\0", ["status"], "filter.x.clean"),
+        (b"local\0filter.x.process\nx\0", ["log"], "filter.x.process"),
+        (b"local\0merge.x.driver\nx\0", ["merge"], "merge.x.driver"),
+        (b"local\0gpg.program\nx\0", ["commit"], "gpg.program"),
+        (b"local\0gpg.ssh.program\nx\0", ["commit"], "gpg.ssh.program"),
+        (b"local\0gpg.ssh.defaultKeyCommand\nx\0", ["tag"], "gpg.ssh.defaultkeycommand"),
+        (b"local\0gpg.program\nx\0", ["log", "-1"], None),  # log.showSignature is pinned off
+        (b"local\0gpg.program\nx\0", ["log", "--show-sig"], "gpg.program"),
+        (b"local\0gpg.program\nx\0", ["log", "--format=%G?"], "gpg.program"),
+        (b"local\0pager.log\nx\0", ["log"], "pager.log"),
+        (b"local\0pager.branch\nfalse\0", ["branch"], None),
+        (b"local\0trailer.t.cmd\nx\0", ["commit"], "trailer.t.cmd"),
+        # stock git-lfs filters pass, anything else is refused
+        (b"local\0filter.lfs.clean\ngit-lfs clean -- %f\0", ["status"], None),
+        (b"local\0filter.lfs.smudge\ngit-lfs smudge -- %f\0", ["status"], None),
+        (b"local\0filter.lfs.process\ngit-lfs filter-process\0", ["status"], None),
+        (b"local\0filter.lfs.required\ntrue\0", ["status"], None),
+        (b"local\0filter.lfs.process\nsh -c x\0", ["status"], "filter.lfs.process"),
+        # diff drivers: only subcommands that get --no-ext-diff --no-textconv
+        (b"local\0diff.x.textconv\nx\0", ["log", "-p"], None),
+        (b"local\0diff.x.textconv\nx\0", ["status"], "diff.x.textconv"),
+        (b"local\0diff.x.command\nx\0", ["format-patch"], "diff.x.command"),
+        (b"local\0diff.external\nx\0", ["diff-files"], "diff.external"),
+        # transport commands: network subcommands, or every one in a partial clone
+        (b"local\0core.sshcommand\nx\0", ["status"], None),
+        (b"local\0credential.helper\nx\0", ["log"], None),
+        (b"local\0core.sshcommand\nx\0", ["fetch"], "core.sshcommand"),
+        (b"local\0credential.https://h.helper\nx\0", ["push"], "credential.https://h.helper"),
+        (b"local\0core.askpass\nx\0", ["ls-remote"], "core.askpass"),
+        (
+            b"local\0remote.o.promisor\ntrue\0local\0core.sshcommand\nx\0",
+            ["log"],
+            "core.sshcommand",
+        ),
+        (
+            b"local\0extensions.partialclone\no\0local\0credential.helper\nx\0",
+            ["show"],
+            "credential.helper",
+        ),
     ],
 )
-def test_git_command_key(listing, key):
-    assert _git_command_key(listing) == key
+def test_git_command_key(listing, args, key):
+    assert _git_command_key(listing, args) == key
 
 
 @pytest.mark.parametrize(
@@ -184,6 +221,17 @@ def test_git_command_key(listing, key):
         (["clone", "-ox", "src"], False),
         (["rebase", "-Xours", "main"], False),
         (["log", "--", "--exec"], False),
+        (["archive", "--remote=sub", "HEAD"], True),
+        (["archive", "--rem", "sub", "HEAD"], True),
+        (["fetch", "--recurse-submodules", "origin"], True),
+        (["pull", "--recurse-submodules=yes"], True),
+        (["checkout", "--recurse", "main"], True),
+        (["fetch", "--no-recurse-submodules", "origin"], False),
+        (["submodule", "update", "--init"], True),
+        (["submodule", "foreach", "make"], True),
+        (["submodule", "--quiet", "sync"], True),
+        (["submodule"], False),
+        (["submodule", "status", "--recursive"], False),
     ],
 )
 def test_option_commands(args, refused):
@@ -197,6 +245,8 @@ def test_option_commands(args, refused):
         ("%path:~0,1%", {"PATH": "x"}, True),
         ("a%x%PATH%", {"PATH": "x"}, True),
         ("%CMDCMDLINE%", {}, True),
+        ("%=C:%", {}, True),  # hidden per-drive directory
+        ("x%=ExitCode%", {}, True),
         ("--format=%H %s", {"PATH": "x"}, False),
         ("100%", {}, False),
         ("%NOPE%", {"PATH": "x"}, False),
@@ -222,3 +272,106 @@ def test_windows_percent_format_allowed(tmp_path):
     runner = SafeCommandRunner({"t": rule}, cwd_roots=[str(tmp_path)], inherit_env=["PATH"])
     r = runner.run("t", ["echo.py", "%H %s"])
     assert r.stdout.strip() == "%H %s"
+
+
+# Reviewer round: keys and paths the first listing missed.
+
+
+@needs_git
+@pytest.mark.parametrize("args", [["status", "--short"], ["diff"], ["add", "f.t"]])
+def test_filter_driver_refused(tmp_path, args):
+    repo, marker = _committed(tmp_path)
+    (repo / ".gitattributes").write_text("*.t filter=x\n")
+    _g(repo, "config", "filter.x.clean", _sh(marker, "cat"))
+    (repo / "f.t").write_text("2\n")
+    _plain(repo, *args)
+    assert marker.exists()  # control
+    marker.unlink()
+    with pytest.raises(CommandDenied, match="filter.x.clean"):
+        _runner(repo, [args[0]]).run("git", args)
+    assert not marker.exists()
+
+
+@needs_git
+def test_stock_lfs_filter_allowed(tmp_path):
+    repo, _ = _committed(tmp_path)
+    _g(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f")
+    _g(repo, "config", "filter.lfs.process", "git-lfs filter-process")
+    _g(repo, "config", "filter.lfs.required", "true")
+    assert _runner(repo, ["status"]).run("git", ["status", "--short"]).returncode == 0
+
+
+@needs_git
+def test_merge_driver_refused(tmp_path):
+    repo, marker = _committed(tmp_path)
+    (repo / ".gitattributes").write_text("*.t merge=x\n")
+    _g(repo, "commit", "-qam", "attr")
+    _g(repo, "checkout", "-qb", "side")
+    (repo / "f.t").write_text("side\n")
+    _g(repo, "commit", "-qam", "s")
+    _g(repo, "checkout", "-q", "-")
+    (repo / "f.t").write_text("main\n")
+    _g(repo, "commit", "-qam", "m")
+    _g(repo, "config", "merge.x.driver", _sh(marker, "true"))
+    with pytest.raises(CommandDenied, match="merge.x.driver"):
+        _runner(repo, ["merge"]).run("git", ["merge", "--no-edit", "side"])
+    assert not marker.exists()
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("key", "args"),
+    [
+        ("gpg.program", ["commit", "-S", "--allow-empty", "-m", "x"]),
+        ("gpg.ssh.defaultKeyCommand", ["commit", "-S", "--allow-empty", "-m", "x"]),
+        ("diff.x.textconv", ["status"]),
+    ],
+)
+def test_more_command_keys_refused(tmp_path, key, args):
+    repo, marker = _committed(tmp_path)
+    _g(repo, "config", key, _sh(marker, "true"))
+    with pytest.raises(CommandDenied, match=key.lower()):
+        _runner(repo, [args[0]]).run("git", args)
+    assert not marker.exists()
+
+
+@needs_git
+@pytest.mark.parametrize("key", ["core.editor", "sequence.editor"])
+def test_editor_pinned(tmp_path, key):
+    repo, marker = _committed(tmp_path)
+    _g(repo, "config", key, _sh(marker, "true"))
+    (repo / "f.t").write_text("2\n")
+    _g(repo, "add", "f.t")
+    args = ["commit"] if key == "core.editor" else ["rebase", "-i", "HEAD"]
+    r = _runner(repo, [args[0]]).run("git", args)
+    assert not marker.exists(), r.stderr
+
+
+@needs_git
+def test_fetch_does_not_recurse_into_submodule(tmp_path):
+    repo, marker = _committed(tmp_path)
+    up = tmp_path / "up"
+    subprocess.run([GIT, "init", "-q", str(up)], check=True)
+    (up / "u").write_text("u")
+    _g(up, "add", ".")
+    _g(up, "commit", "-qm", "u")
+    _g(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", up.as_posix(), "s")
+    _g(repo, "commit", "-qm", "sub")
+    _g(repo / "s", "config", "remote.origin.uploadpack", _sh(marker, 'git-upload-pack "$@"'))
+    _g(repo, "config", "fetch.recurseSubmodules", "true")
+    _g(repo, "remote", "add", "origin", up.as_posix())
+    _plain(repo, "fetch", "origin")
+    assert marker.exists()  # control
+    marker.unlink()
+    r = _runner(repo, ["fetch"]).run("git", ["fetch", "origin"])
+    assert r.returncode == 0, r.stderr
+    assert not marker.exists()
+
+
+@needs_git
+def test_transport_keys_only_refused_for_network(tmp_path):
+    repo, _ = _with_remote(tmp_path)
+    _g(repo, "config", "core.sshCommand", "ssh -o BatchMode=yes")
+    assert _runner(repo, ["status"]).run("git", ["status", "--short"]).returncode == 0
+    with pytest.raises(CommandDenied, match="core.sshcommand"):
+        _runner(repo, ["fetch"]).run("git", ["fetch", "origin"])

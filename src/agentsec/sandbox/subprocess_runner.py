@@ -160,8 +160,9 @@ def _cmd_expands(arg: str, env: Mapping[str, str]) -> bool:
     defined = _CMD_DYNAMIC_VARS | {k.upper() for k in env}
     # Every pair of % signs, not only adjacent ones: cmd rescans after a literal one.
     marks = [i for i, c in enumerate(arg) if c == "%"]
+    # A name starting with "=" is one of cmd's hidden per-drive directories (%=C:%).
     return any(
-        arg[i + 1 : j].split(":", 1)[0].upper() in defined
+        arg[i + 1 : j].startswith("=") or arg[i + 1 : j].split(":", 1)[0].upper() in defined
         for n, i in enumerate(marks)
         for j in marks[n + 1 :]
     )
@@ -445,13 +446,15 @@ _LOAD_FLAGS = {
     "JDK_JAVA_OPTIONS": _JAVA_LOAD_FLAGS,
 }
 # Git runs commands that the repository's own config names (.git/config is agent-writable in
-# cwd_roots). Config given in the environment outranks it; each value here is what git does
-# without the setting, so normal use is unchanged. diff.external has no such value (empty
+# cwd_roots). Config given in the environment outranks it; most values here are what git does
+# without the setting, so normal use is unchanged. The editors are ":", which git never starts
+# (there is no terminal anyway), and submodule recursion is off: a submodule's own config is
+# not listed below. diff.external has no such value (empty
 # fails), so diff, log, show, blame, annotate, whatchanged, reflog show and stash list/show get
 # --no-ext-diff --no-textconv instead, and cat-file and grep may not ask for textconv or
 # filters. range-diff (its inner log takes no flags from us) and difftool/mergetool (they run
 # the config's tool command) are refused, and so is commit -v (its diff takes no --no-textconv).
-# Filter and merge drivers can't be listed.
+# Per-name keys (filter and merge drivers, tar formats, remotes) are listed before each command.
 # Config-defined hooks (hook.<name>.command, git 2.54+) ignore core.hooksPath, so every
 # githooks(5) event is also switched off with hook.<event>.enabled.
 _GIT_HOOK_EVENTS = (
@@ -471,6 +474,11 @@ _GIT_SAFE_CONFIG = (
     ("commit.gpgSign", "false"),
     ("tag.gpgSign", "false"),
     ("commit.verbose", "false"),
+    ("core.editor", ":"),
+    ("sequence.editor", ":"),
+    ("fetch.recurseSubmodules", "false"),
+    ("push.recurseSubmodules", "no"),
+    ("submodule.recurse", "false"),
     *((f"hook.{event}.enabled", "false") for event in _GIT_HOOK_EVENTS),
 )
 _GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatchanged")
@@ -485,25 +493,81 @@ _GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
 # push runs receivepack, and a partial clone fetches lazily from any subcommand. Before each git
 # command the runner lists the config and refuses if local or worktree scope (includes too) sets one.
 _GIT_CONFIG_LISTING = (
-    "config", "--show-scope", "-z", "--get-regexp", r"^(tar|remote|url|core|credential|submodule)\.",
+    "config", "--show-scope", "-z", "--get-regexp",
+    r"^(tar|remote|url|core|credential|submodule|filter|merge|diff|gpg|pager|trailer"
+    r"|interactive|browser|man|web|extensions)\.",
 )  # fmt: skip
+# Refused for every subcommand: filters run on changed files (status, diff, add), merge drivers
+# in merge/rebase/stash, trailer commands in commit --trailer.
 _GIT_COMMAND_KEYS = re.compile(
     r"tar\..+\.command|remote\..+\.(uploadpack|receivepack|vcs)|url\.ext::.*"
-    r"|core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\.(.+\.)?helper"
+    r"|core\.alternaterefscommand|submodule\..+\.update|filter\..+\.(clean|smudge|process)"
+    r"|merge\..+\.driver|pager\..+"
+    r"|trailer\..+\.(command|cmd)|interactive\.difffilter|(browser|man)\..+\.(cmd|path)"
+    r"|web\.browser"
 )
+# Transport commands: refused for subcommands that reach a remote (and all, in a partial clone).
+_GIT_NETWORK_KEYS = re.compile(r"core\.(sshcommand|gitproxy|askpass)|credential\.(.+\.)?helper")
+_GIT_NETWORK_SUBCOMMANDS = frozenset({
+    "fetch", "pull", "push", "ls-remote", "clone", "submodule", "remote", "maintenance",
+    "fetch-pack", "send-pack",
+})  # fmt: skip
+# Signing programs: refused for subcommands that sign or verify, and for a signature format
+# (%G?, %(signature)) or --show-signature (log.showSignature is pinned off).
+_GIT_GPG_KEYS = re.compile(r"gpg\.program|gpg\..+\.program|gpg\.ssh\.defaultkeycommand")
+_GIT_SIGNING_SUBCOMMANDS = frozenset({
+    "commit", "tag", "merge", "pull", "rebase", "cherry-pick", "revert", "am", "push",
+    "verify-commit", "verify-tag", "commit-tree", "for-each-ref", "fmt-merge-msg",
+})  # fmt: skip
+# Diff drivers: refused unless the subcommand gets --no-ext-diff --no-textconv.
+_GIT_DIFF_KEYS = re.compile(r"diff\.external|diff\..+\.(command|textconv)")
+# The stock values `git lfs install --local` writes; any other filter command is refused.
+_GIT_LFS_FILTER = {
+    "filter.lfs.clean": "git-lfs clean -- %f",
+    "filter.lfs.smudge": "git-lfs smudge -- %f",
+    "filter.lfs.process": "git-lfs filter-process",
+}
+_GIT_BOOLEANS = ("", "true", "false", "yes", "no", "on", "off", "1", "0")
 
 
-def _git_command_key(listing: bytes) -> str | None:
-    """The first repository-scope key in ``git config --show-scope -z`` output that runs a command."""
+def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
+    """The first repository-scope key in ``git config --show-scope -z`` output that would run
+    a command for ``git *args``."""
     fields = listing.decode("utf-8", "replace").split("\0")
+    local = []
     for scope, item in zip(fields[::2], fields[1::2], strict=False):
         key, _, value = item.partition("\n")
-        key = key.lower()
-        if scope in ("local", "worktree") and (
-            _GIT_COMMAND_KEYS.fullmatch(key)
-            # submodule update runs submodule.<name>.update = !<command> from .git/config
-            or (re.fullmatch(r"submodule\..+\.update", key) and value.startswith("!"))
-        ):
+        if scope in ("local", "worktree"):
+            local.append((key.lower(), value))
+    partial = any(
+        k == "extensions.partialclone"
+        or (
+            re.fullmatch(r"remote\..+\.promisor", k) and v.lower() in ("", "true", "yes", "on", "1")
+        )
+        for k, v in local
+    )
+    sub, rest = (args[0], args[1:]) if args else ("", ())
+    network = partial or sub in _GIT_NETWORK_SUBCOMMANDS
+    signs = (
+        sub in _GIT_SIGNING_SUBCOMMANDS
+        or _git_option(rest, "--show-signature")
+        or any("%G" in a or "%(signature" in a for a in rest)
+    )
+    for key, value in local:
+        if signs and _GIT_GPG_KEYS.fullmatch(key):
+            return key
+        if _GIT_COMMAND_KEYS.fullmatch(key):
+            benign = (
+                # submodule update runs submodule.<name>.update = !<command>; merge etc. are fine
+                (key.startswith("submodule.") and not value.startswith("!"))
+                or (key.startswith("pager.") and value.lower() in _GIT_BOOLEANS)
+                or _GIT_LFS_FILTER.get(key) == value
+            )
+            if not benign:
+                return key
+        if network and _GIT_NETWORK_KEYS.fullmatch(key):
+            return key
+        if _GIT_DIFF_KEYS.fullmatch(key) and not _git_shows_diffs(args):
             return key
     return None
 
@@ -552,10 +616,16 @@ def _git_verbose(args: Sequence[str]) -> bool:
 
 
 def _git_runs_option_command(args: Sequence[str]) -> bool:
-    """``git *args`` passes an option whose value is a command (or config naming one) to run."""
+    """``git *args`` passes an option whose value is a command (or config naming one) to run,
+    or works in another repository (a submodule, archive --remote) whose config isn't listed."""
     sub, rest = (args[0], args[1:]) if args else ("", ())
+    words = [a for a in rest if not a.startswith("-")]
     return (
         any(_git_option(rest, o) for o in ("--upload-pack", "--receive-pack", "--exec"))
+        or _git_option(rest, "--recurse-submodules")
+        or (sub == "archive" and _git_option(rest, "--remote"))
+        # submodule update/foreach/sync run git, or a command, inside each submodule
+        or (sub == "submodule" and words[:1] not in ([], ["status"]))
         or (sub in ("ls-remote", "clone") and _git_option(rest, "", "u", "objc"))
         or (sub == "rebase" and _git_option(rest, "", "x", "sXCS"))
         or (sub == "clone" and _git_option(rest, "--config", "c", "obju"))
@@ -1193,7 +1263,7 @@ class SafeCommandRunner:
                     "git may not run: its config could not be listed: "
                     + err[-300:].decode("utf-8", "replace")
                 )
-            key = _git_command_key(out)
+            key = _git_command_key(out, args)
             if key is not None:
                 raise CommandDenied(f"git may not run: the repository config sets {key}")
         argv = [argv0, *args]

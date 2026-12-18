@@ -155,9 +155,14 @@ def test_commit_verbose_refused_and_textconv_not_run(tmp_path):
     (repo / "f.t").write_text("4\n")
     with pytest.raises(CommandDenied):
         _runner(repo, ["commit"]).run("git", ["commit", "--dry-run", "-v", "-a"])
-    _g(repo, "config", "commit.verbose", "true")  # repo config can't turn it back on
-    _runner(repo, ["commit"]).run("git", ["commit", "--dry-run", "-a"])
+    # A repo textconv driver now refuses commit outright; without one, check commit.verbose.
+    with pytest.raises(CommandDenied, match="diff.x.textconv"):
+        _runner(repo, ["commit"]).run("git", ["commit", "--dry-run", "-a"])
     assert not marker.exists()
+    _g(repo, "config", "--unset", "diff.x.textconv")
+    _g(repo, "config", "commit.verbose", "true")  # repo config can't turn it back on
+    r = _runner(repo, ["commit"]).run("git", ["commit", "--dry-run", "-a"])
+    assert "f.t" in r.stdout and "diff --git" not in r.stdout
 
 
 @pytest.mark.parametrize(

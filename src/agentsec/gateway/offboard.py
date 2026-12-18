@@ -82,9 +82,10 @@ def parse_events(text: str) -> list[tuple[str, str, str]]:
         )
     out: list[tuple[str, str, str]] = []
     users = doc.get("disabled_users", [])
-    if not isinstance(users, list) or not all(isinstance(u, str) and u for u in users):
+    if not isinstance(users, list) or not all(isinstance(u, str) and u.strip() for u in users):
         raise OffboardError('"disabled_users" must be a list of non-empty strings')
-    out += [("user", u, "") for u in users]
+    # Stripped: token owners never carry surrounding spaces, so " alice" would match nobody.
+    out += [("user", u.strip(), "") for u in users]
     pairs = doc.get("removed_groups", [])
     if not isinstance(pairs, list):
         raise OffboardError('"removed_groups" must be a list of {"user", "group"} objects')
@@ -92,10 +93,10 @@ def parse_events(text: str) -> list[tuple[str, str, str]]:
         if (
             not isinstance(p, dict)
             or set(p) != {"user", "group"}
-            or not all(isinstance(v, str) and v for v in p.values())
+            or not all(isinstance(v, str) and v.strip() for v in p.values())
         ):
             raise OffboardError('"removed_groups" must be a list of {"user", "group"} objects')
-        out.append(("group", p["user"], p["group"]))
+        out.append(("group", p["user"].strip(), p["group"].strip()))
     return out
 
 

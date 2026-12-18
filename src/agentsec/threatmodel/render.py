@@ -204,12 +204,14 @@ def _esc(text: str) -> str:
 
 
 # translate maps each character once, so an escaped "\[" in the input cannot unescape "[".
-_MD_ESCAPES = str.maketrans({c: "\\" + c for c in "\\|[]!`~"})
 # Bidi controls and zero-width characters would let a name or owner read differently than it is.
-_INVISIBLE: dict[int, None] = dict.fromkeys(
+_INVISIBLE: dict[int, str | None] = dict.fromkeys(
     [*range(0x200B, 0x2010), *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0xFEFF]
 )
-_MD_ESCAPES.update(_INVISIBLE)
+_MD_ESCAPES: dict[int, str | None] = {
+    **{ord(c): "\\" + c for c in "\\|[]!`~"},
+    **_INVISIBLE,
+}
 
 
 def _flat(text: str) -> str:

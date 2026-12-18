@@ -27,6 +27,15 @@ def test_a_verified_or_unstated_email_is_accepted():
     assert v.verify(token(email=EMAIL))[0] == EMAIL
 
 
+def test_require_email_verified_refuses_a_missing_claim():
+    v = verifier(user_claim="email", require_email_verified=True)
+    with pytest.raises(TokenRejected, match="email_verified"):
+        v.verify(token(email=EMAIL))
+    assert v.verify(token(email=EMAIL, email_verified=True))[0] == EMAIL
+    # A user claim that is not an address does not need it.
+    assert verifier(require_email_verified=True).verify(token())[0] == "alice"
+
+
 def test_other_user_claims_ignore_email_verified():
     assert verifier().verify(token(email=EMAIL, email_verified=False))[0] == "alice"
 

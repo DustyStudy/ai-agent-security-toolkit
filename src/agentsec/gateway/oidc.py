@@ -54,6 +54,8 @@ class OidcSettings:
     require_mfa: bool = False  # set: the sign-in must show MFA in `amr` or `acr`
     mfa_amr: tuple[str, ...] = ("mfa",)  # RFC 8176 values, any one is enough
     mfa_acr: tuple[str, ...] = ()  # acr values that mean MFA at your IdP
+    # set: an address as the user name needs email_verified true; off, a missing claim passes
+    require_email_verified: bool = False
 
 
 def fetch_jwks(url: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -204,9 +206,10 @@ class OidcVerifier:
         ):
             raise TokenRejected(f"claim {s.user_claim!r} is missing or not a usable string")
         # An IdP that says the address is unverified (self-registration, social sign-up) lets
-        # anyone claim alice@corp: never take it as the identity. Absent: the IdP must verify.
+        # anyone claim alice@corp: never take it as the identity. Absent: refused only with
+        # require_email_verified (Entra ID access tokens never carry the claim).
         # Also an address in another claim (Keycloak's email-as-username, preferred_username).
-        verified = claims.get("email_verified", True)
+        verified = claims.get("email_verified", None if s.require_email_verified else True)
         as_email = s.user_claim.casefold() == "email" or "@" in user
         if as_email and verified is not True and verified != "true":
             raise TokenRejected("claim 'email' is not verified (email_verified)")

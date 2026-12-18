@@ -802,3 +802,36 @@ def test_a_header_waiting_on_a_long_next_line_is_still_read():
     # A "|" header waits for its next line; one too long to carry holds the rest.
     text = f"user|{_COL}\n" + "y" * 9_000 + "\n" + f"admin|{_PW}\n\n" + "".join(words(200))
     assert _PW not in released_by(OutputGuard.default(), text, hold=256)
+
+
+_LONG = "".join(chr(65 + (i * 7) % 26) + str(i % 10) for i in range(350))  # 700 characters
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ALTER USER app IDENTIFIED BY '{}';",
+        "<" + _COL + ">{}</" + _COL + ">",
+        "<table><tr><td>" + _COL.title() + "</td><td>{}</td></tr></table>",
+        '{{"d": "{}", "e": "AQAB", "kty": "RSA"}}',  # "kty" last: far after the member
+    ],
+    ids=["sql", "xml", "html-row", "jwk-kty-last"],
+)
+def test_a_value_read_only_once_closed_is_never_released_early(value):
+    text = value.format(_LONG) + "\n\n" + "".join(words(200))
+    guard = OutputGuard.default()
+    assert guard.process(text).text != text  # the final check finds it
+    assert _LONG[:100] not in released_by(guard, text, hold=256)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        ("Your " + _COL + "'s strength matters. ") * 60,
+        '{"d": "2024-01-01", "id": 7} ' * 60,
+        ("<p>Reset your " + _COL + " from settings.</p> ") * 40,
+    ],
+    ids=["apostrophe", "short-json-member", "html-prose"],
+)
+def test_text_that_only_mentions_a_credential_still_streams(text):
+    assert len(released_by(OutputGuard.default(), text, hold=256)) > len(text) // 2

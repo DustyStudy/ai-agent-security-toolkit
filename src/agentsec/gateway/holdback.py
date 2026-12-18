@@ -93,6 +93,15 @@ def _table_header(text: str) -> bool:
     return False
 
 
+def _loose_header(line: str) -> bool:
+    """Whether a line too long to read whole could head a table with a credential column: a
+    table separator and a credential name anywhere in it (fail closed)."""
+    return any(
+        any(c in r for c in "|,\t;") and _HEADER_LABEL.search(r) is not None
+        for r in _readings(line)
+    )
+
+
 _TH = re.compile(r"<th(?:\s[^<>]{0,256})?>", re.IGNORECASE)
 _TAGS = re.compile(r"<[^<>]{0,256}>")
 
@@ -568,12 +577,17 @@ class Holdback:
         # once one is released (the window soon drops it, and its spaces are collapsed), the
         # rest of the answer waits for the final check. A "|" line is read with the next one
         # (a Markdown delimiter row), so the last complete one waits a line. A line too long
-        # to carry is held as if it were one.
+        # to carry is read with the line before it, then only its last 8192 characters are
+        # kept; one that could head a table (a separator and a credential name) holds the rest.
         lines = (self._line + out).split("\n")
         done = len(lines) - (2 if len(lines) > 1 and "|" in lines[-2] else 1)
         self._line = "\n".join(lines[done:])
-        if len(self._line) > 8192 or _table_header("\n".join(lines[: done + 1])):
+        if _table_header("\n".join(lines[: done + 1])):
             self.buffering = True
+        elif len(self._line) > 8192:
+            if _table_header(self._line) or _loose_header(self._line.rsplit("\n", 1)[-1]):
+                self.buffering = True
+            self._line = self._line[-8192:]
         # Invisible characters dropped and whitespace runs collapsed, then cut to start at the
         # 2 * hold-th character from the end that no reading drops: markup does not crowd the
         # context out, and the cut is never inside markup. Released text ends outside markup

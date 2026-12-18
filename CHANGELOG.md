@@ -72,6 +72,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
   - Write-back check: a sensitive value glued to other text (`__email__`, `xKEY`) or sent as an argument name was not found; argument names are also checked by `arg_checks` now; a file-like result (`io.StringIO`) recorded nothing instead of failing closed (Medium).
   - `scan-workflows`: a local action reached through a link out of the repository read as clean, local `docker` and `node` actions were not read, and `using: Composite` was not followed (Medium).
   - `scan-config`: dev container files (`.devcontainer.json`, `.devcontainer/**/devcontainer.json`), `.tabnine/`, `mcp_servers.json`, `.continuerc.json` and `.vs/mcp.json` are inventoried and pinned (Medium).
+- Fix security bugs from the Dec 18 lane C review, pass 4:
+  - Sandbox runner: an argument that reads as `--` only after the look-alike normalisation (` --`, two en dashes, `/-` on Windows) ended the `allowed_options` check, while the program still read the options after it (High; came with the pass 2 normalisation). Only a literal `--` ends the check now.
+  - Write-back check: an object result was recorded by its fields, not the text the model is shown, so a `uuid.UUID`, an IP address object or a pydantic field excluded from `model_dump()` could be repeated to a public sink; a value split across arguments in reverse order or across argument names was not joined (Medium).
+  - `scan-config`: a llama-server line that hid an option, the program or the image behind a shell escape or expansion (`--ho\st`, `$'--host'`, `--{host,host}`, `^`, a backtick, `$IMG`) read as clean; backslashes are now removed as sh does and words the scanner cannot work out are reported (Medium).
+  - `scan-workflows`: a workflow containing NEL, LS or PS (read as line breaks by PyYAML, so a gate could appear to exist) is reported as not checked (Low).
 
 ### Upgrade notes
 - `agentsec_retrieval_policy` changes the context the model reads (fenced chunks, caps) and drops context it cannot match to LiteLLM's search results, so it is opt-in; put agentsec first in `guardrails` when you turn it on. Without it nothing changes.

@@ -814,8 +814,9 @@ _LONG = "".join(chr(65 + (i * 7) % 26) + str(i % 10) for i in range(350))  # 700
         "<" + _COL + ">{}</" + _COL + ">",
         "<table><tr><td>" + _COL.title() + "</td><td>{}</td></tr></table>",
         '{{"d": "{}", "e": "AQAB", "kty": "RSA"}}',  # "kty" last: far after the member
+        '{{\\"d\\": \\"{}\\", \\"e\\": \\"AQAB\\", \\"kty\\": \\"RSA\\"}}',  # escaped in a string
     ],
-    ids=["sql", "xml", "html-row", "jwk-kty-last"],
+    ids=["sql", "xml", "html-row", "jwk-kty-last", "jwk-escaped"],
 )
 def test_a_value_read_only_once_closed_is_never_released_early(value):
     text = value.format(_LONG) + "\n\n" + "".join(words(200))

@@ -87,8 +87,10 @@ _OPEN_VALUE = re.compile(
     r"|(?i:pass\w*|pwd|secret\w*|token|api[_ -]?key)\W{0,8}(?i:</t[dh]>\s*<td|</dt>\s*<dd)"
     r"(?:\s[^<>]{0,256})?>(?:\s|<[^<>]{0,256}>)*+[^\s<]*+\Z"
     # A JWK private member (d p q dp dq qi k): its "kty" may come after the window.
-    r"|(?:[\"'](?:d|p|q|dp|dq|qi|k)[\"']|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k)"
-    r"|[{,][ \t]*+(?:d|p|q|dp|dq|qi|k))[ \t]*:[ \t]*+(?:[\"'])?[A-Za-z0-9_-]{16}"
+    # (also escaped inside a JSON string: {\"d\": \"...\"}).
+    r"|(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
+    r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k)"
+    r"|[{,][ \t]*+(?:d|p|q|dp|dq|qi|k))[ \t]*:[ \t]*+(?:\\{0,7}[\"'])?[A-Za-z0-9_-]{16}"
 )
 
 

@@ -1057,8 +1057,10 @@ def check_options(args: list[str], rule: ExecRule) -> None:
     start = 1 if rule.allowed_subcommands is not None else 0
     allowed = [_ascii_dashes(o) for o in rule.allowed_options]  # read as the args are
     after_option = False
-    for a in args[start:]:
-        if a == "--" and "--" in rule.allowed_options:
+    for raw in args[start:]:
+        # Only a literal "--" ends options for the program: " --" or two en dashes read as
+        # "--" below but reach it as a positional, and options after them are still parsed.
+        if raw == "--" and "--" in rule.allowed_options:
             if not after_option:
                 return
             # Right after an option, "--" may be that option's value, not the end of options:
@@ -1067,9 +1069,10 @@ def check_options(args: list[str], rule: ExecRule) -> None:
             # after it are still checked.
             after_option = False
             continue
+        a = _ascii_dashes(raw)  # dash look-alikes, leading space, Windows "/" read as "-"
         after_option = _is_option_like(a)
         if after_option and not _option_allowed(a, allowed):
-            raise CommandDenied(f"option {a!r} is not in allowed_options")
+            raise CommandDenied(f"option {raw!r} is not in allowed_options")
 
 
 @dataclass
@@ -1398,7 +1401,7 @@ class SafeCommandRunner:
                 raise CommandDenied(f"argument {a!r} is denied")
             if rule.arg_pattern is not None and not re.fullmatch(rule.arg_pattern, a):
                 raise CommandDenied(f"argument {a!r} does not match allowed pattern")
-        check_options(dashed, rule)
+        check_options(args, rule)
         # The operator's own exact_args are trusted; other arguments a rule checks are not.
         checks_args = rule.exact_args is None and (
             rule.allowed_options is not None or bool(rule.deny_args) or rule.arg_pattern is not None

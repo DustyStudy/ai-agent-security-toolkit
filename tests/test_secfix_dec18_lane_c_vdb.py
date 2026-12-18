@@ -149,6 +149,32 @@ def test_v2_run_mode_skips_production_yaml(tmp_path: Path) -> None:
         assert _vdb(tmp_path / f"b{i}", {"docker-compose.yml": compose, "keyed.yaml": _KEYED}) == []
 
 
+# Codex 1: mounted configs layer (Qdrant config, $RUN_MODE, local; Milvus milvus, user):
+# the last file that sets the key wins, an empty one included.
+def test_c1_layered_mounted_configs(tmp_path: Path) -> None:
+    folder = "services:\n  q:\n    image: qdrant/qdrant\n    volumes: ['./conf:/qdrant/config']\n"
+    empty = 'service:\n  api_key: ""\n'
+    layers = {
+        "later-empty": ({"config.yaml": _KEYED, "production.yaml": empty}, True),
+        "local-empty": ({"production.yaml": _KEYED, "local.yaml": empty}, True),
+        "later-key": ({"config.yaml": empty, "production.yaml": _KEYED}, False),
+        "other-key": ({"config.yaml": _KEYED, "local.yaml": "log_level: INFO\n"}, False),
+    }
+    for label, (confs, open_) in layers.items():
+        files = {"docker-compose.yml": folder, **{f"conf/{n}": b for n, b in confs.items()}}
+        assert bool(_vdb(tmp_path / label, files)) == open_, label
+    milvus = (
+        "services:\n  m:\n    image: milvusdb/milvus\n    volumes:\n"
+        "      - ./m.yaml:/milvus/configs/milvus.yaml\n      - ./u.yaml:/milvus/configs/user.yaml\n"
+    )
+    on = "common:\n  security:\n    authorizationEnabled: true\n    defaultRootPassword: Str0ngRootPw\n"
+    off = "common:\n  security:\n    authorizationEnabled: false\n"
+    for label, m, u, open_ in (("user-off", on, off, True), ("user-on", off, on, False)):
+        files = {"docker-compose.yml": milvus, "m.yaml": m, "u.yaml": u}
+        service = [i for i, _ in _vdb(tmp_path / label, files) if "#services." in i]
+        assert bool(service) == open_, label  # user-on: user.yaml wins over milvus.yaml
+
+
 # V4: Weaviate's "enabled"/"on" and pydantic's "t"/"y" read as true.
 def test_v4_truthy_spellings(tmp_path: Path) -> None:
     for i, word in enumerate(["enabled", "on", "ENABLED"]):

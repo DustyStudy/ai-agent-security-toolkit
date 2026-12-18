@@ -27,6 +27,7 @@ from itertools import pairwise
 
 from agentsec.sandbox.validators import (
     _MAX_PATH,
+    _win32_dos_path,
     has_win32_trailing_dot_or_space,
     path_within_roots,
 )
@@ -910,11 +911,54 @@ def _start_in_job(proc: subprocess.Popen[bytes]) -> int | None:
     return job
 
 
-def _close_job(job: int | None) -> None:
-    if job:
+def _close_handle(handle: int | None) -> None:
+    if handle:
         import ctypes
 
-        ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(job))  # kills what is left in it
+        # For the job this also kills what is left in it (KILL_ON_JOB_CLOSE).
+        ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(handle))
+
+
+def _hold_dir(path: str) -> int:
+    """Open directory ``path`` without FILE_SHARE_DELETE and require it to be ``path``.
+
+    While the handle is open nobody can rename the directory or one above it, so it cannot
+    be swapped for a junction between the roots check and CreateProcess. ``path`` must be
+    resolved; the handle's final path is compared, not a second lookup of the string.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    # FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES (an attributes-only handle is exempt from sharing
+    # checks); share read|write only; OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS
+    handle = k32.CreateFileW(path, 0x1 | 0x80, 0x1 | 0x2, None, 3, 0x02000000, None)
+    if not handle or handle == wintypes.HANDLE(-1).value:
+        raise CommandDenied("working directory is being changed; try again")
+    buf = ctypes.create_unicode_buffer(32768)
+    n = k32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0)
+    final = _win32_dos_path(buf.value)
+    if not n or n >= len(buf) or os.path.normcase(final) != os.path.normcase(path):
+        _close_handle(handle)
+        raise CommandDenied("working directory changed after it was checked")
+    return int(handle)
 
 
 def _kill_tree(proc: subprocess.Popen[bytes], job: int | None = None) -> None:
@@ -1231,22 +1275,30 @@ class SafeCommandRunner:
         before ``max_output_bytes`` is ever consulted.
         """
         limit = self.max_output_bytes
-        proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False, allowlisted binary
-            argv,
-            executable=executable,
-            cwd=workdir,
-            env=self._env if child_env is None else child_env,
-            # Never hand the child our stdin: under an MCP stdio server it is the JSON-RPC
-            # channel, and a command that reads stdin would steal protocol frames.
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            # Own process group, so a timeout or overflow can kill what the command spawned.
-            start_new_session=sys.platform != "win32",
-            # Windows: suspended until it is in the Job Object _start_in_job makes.
-            creationflags=0x4 if sys.platform == "win32" else 0,  # CREATE_SUSPENDED
-        )
+        # Windows: keep the checked cwd from being swapped for a junction until the child has
+        # it. The child opens its own cwd handle only during startup, after resume, so this is
+        # held until the run ends; the child's own handle blocks renames for as long anyway.
+        held = _hold_dir(workdir) if sys.platform == "win32" else None
+        try:
+            proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False, allowlisted binary
+                argv,
+                executable=executable,
+                cwd=workdir,
+                env=self._env if child_env is None else child_env,
+                # Never hand the child our stdin: under an MCP stdio server it is the JSON-RPC
+                # channel, and a command that reads stdin would steal protocol frames.
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+                # Own process group, so a timeout or overflow can kill what the command spawned.
+                start_new_session=sys.platform != "win32",
+                # Windows: suspended until it is in the Job Object _start_in_job makes.
+                creationflags=0x4 if sys.platform == "win32" else 0,  # CREATE_SUSPENDED
+            )
+        except BaseException:
+            _close_handle(held)
+            raise
         job = _start_in_job(proc) if sys.platform == "win32" else None
         buffers = {"out": bytearray(), "err": bytearray()}
         overflow = threading.Event()
@@ -1286,7 +1338,8 @@ class SafeCommandRunner:
             for t in threads:
                 t.join(timeout=5)
         finally:
-            _close_job(job)
+            _close_handle(job)
+            _close_handle(held)
             for t, stream in zip(threads, (proc.stdout, proc.stderr), strict=True):
                 # A reader still blocked after the join (a surviving grandchild holds the pipe
                 # open) keeps its pipe: close() would wait on the lock that read holds. That

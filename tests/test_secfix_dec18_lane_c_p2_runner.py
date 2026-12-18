@@ -69,3 +69,34 @@ def test_orphaned_grandchild_dies_with_run_windows(tmp_path):
 def test_timeout_still_kills_windows(tmp_path):
     res = _runner(tmp_path, timeout=1).run("py", ["-c", "import time; time.sleep(30)"])
     assert res.timed_out
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="cwd hold is Windows-only")
+def test_held_cwd_cannot_be_swapped_windows(tmp_path):
+    from agentsec.sandbox import subprocess_runner as sr
+
+    d = os.path.realpath(tmp_path / "sub")
+    os.mkdir(d)
+    h = sr._hold_dir(d)
+    try:
+        with pytest.raises(OSError):
+            os.rename(d, d + "2")
+    finally:
+        sr._close_handle(h)
+    os.rename(d, d + "2")  # free again once released
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows-only")
+def test_hold_refuses_a_path_that_now_leads_elsewhere_windows(tmp_path):
+    import subprocess
+
+    from agentsec.sandbox import subprocess_runner as sr
+
+    target = tmp_path / "outside"
+    target.mkdir()
+    junc = os.path.join(os.path.realpath(tmp_path), "junc")
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", junc, str(target)], check=True, capture_output=True
+    )
+    with pytest.raises(CommandDenied, match="changed"):
+        sr._hold_dir(junc)

@@ -282,6 +282,10 @@ def load_bundle(
         group, tools = e.get("group"), e.get("tools")
         if not isinstance(group, str) or not group:
             raise BundleError(f"{where}.group must be a group name or '{ANY_GROUP}'")
+        # The first matching entry wins: one no user can ever reach is a misordered bundle that
+        # would silently drop its (often stricter) policy.
+        if any(g.group in (group, ANY_GROUP) for g in groups):
+            raise BundleError(f"{where}: group {group!r} is never used (an earlier entry wins)")
         if not isinstance(tools, str) or tools not in contents:
             raise BundleError(f"{where}.tools must name a signed policy file")
         if tools not in parsed:

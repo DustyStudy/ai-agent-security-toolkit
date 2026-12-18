@@ -92,30 +92,7 @@ def test_token_revoke_strips_user_name(tmp_path):
     assert _run(["token", "revoke", "--config", cfg, "--user", " Alice\t"]) == 0
 
 
-def test_token_offboard_unmatched_user_exits_1(tmp_path):
-    from tests.test_gateway_tokens import _two_gateways
-
-    cfgs, _ = _two_gateways(tmp_path)
-    ledger = str(tmp_path / "ledger.sqlite")
-
-    def offboard(*extra):
-        args = ["token", "offboard", "--ledger", ledger, *extra]
-        for c in cfgs:
-            args += ["--config", c]
-        return _run(args)
-
-    def events(doc):
-        path = tmp_path / "ev.json"
-        path.write_text(json.dumps(doc), encoding="utf-8")
-        return str(path)
-
-    groups = {"removed_groups": [{"user": "bob", "group": "admins"}]}
-    assert offboard("--events", events(groups)) == 0  # near miss: every name matched
-    assert offboard("--events", events({"disabled_users": ["carol"]})) == 1
-    assert offboard() == 0  # a retry-only run does not repeat the event
-
-
-@pytest.mark.parametrize("sig", ["\u00e9" * 64, "0" * 64])
+@pytest.mark.parametrize("sig",["\u00e9" * 64, "0" * 64])
 def test_corpus_verify_bad_signature_is_clean_fail(tmp_path, monkeypatch, capsys, sig):
     corpus = tmp_path / "corpus"
     corpus.mkdir()

@@ -53,8 +53,11 @@ class Unreadable(ValueError):
 _MAX_DEPTH = 64
 
 
-def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
+def strings(value: Any, depth: int = 0, shown: bool = True) -> Iterator[tuple[str, bool]]:
     """Every string in a JSON-like value (numbers as text), with whether it is a mapping key.
+    An object outside any other object is also read as ``str()``: adapters show the model
+    ``json.dumps(result, default=str)``, which may differ from its fields (a UUID's hex, an
+    IP address, a pydantic field excluded from ``model_dump()``).
     Raises :class:`Unreadable` past 64 levels of nesting."""
     if depth > _MAX_DEPTH:
         raise Unreadable("nested too deeply to check")
@@ -64,10 +67,10 @@ def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
         for k, v in value.items():
             if k is not None and not isinstance(k, bool):
                 yield str(k), True
-            yield from strings(v, depth + 1)
+            yield from strings(v, depth + 1, shown)
     elif isinstance(value, list | tuple | set | frozenset):
         for v in value:
-            yield from strings(v, depth + 1)
+            yield from strings(v, depth + 1, shown)
     elif value is None or isinstance(value, bool):
         return
     elif isinstance(value, int | float):
@@ -75,7 +78,18 @@ def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
     elif isinstance(value, bytes | bytearray | memoryview):
         yield bytes(value).decode("utf-8", "replace"), False
     else:
-        yield from strings(_fields(value), depth + 1)
+        held = _fields(value)
+        if shown and not isinstance(held, str):
+            # Only the outermost object: str() of it already holds the reprs inside, so
+            # reading each nested object's str() again would cost depth times the text.
+            try:
+                text = str(value)
+            except Exception as exc:  # noqa: BLE001 - a hostile __str__ fails closed
+                raise Unreadable(f"unreadable {type(value).__name__}") from exc
+            if len(text) > MAX_RECORD_CHARS:
+                raise Unreadable("too large to check")
+            yield text, False
+        yield from strings(held, depth + 1, False)
 
 
 def _fields(value: Any) -> Any:
@@ -633,6 +647,15 @@ def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
     values = [s for s, key in found if not key]
     if len(values) > 1:
         texts += ["".join(values), " ".join(values)]
+    if inner is not None:
+        # Checking: the pieces also in reverse order, and with the mapping keys (a name under
+        # allow_extra_args may hold a piece). shortcut: other orders of 3+ pieces are not tried
+        # (n! readings); upgrade if a sink takes many short free-form arguments.
+        if len(values) > 1:
+            texts += ["".join(values[::-1]), " ".join(values[::-1])]
+        if len(parts) > len(values) and len(parts) > 1:
+            texts += ["".join(parts), "".join(parts[::-1])]
+        texts = list(dict.fromkeys(texts))
     for s in texts:
         # Every length is decoded: padding past a cutoff must not hide "carlos%40corp".
         for t in readings(s) if len(s) < _LONG else _long_readings(s):

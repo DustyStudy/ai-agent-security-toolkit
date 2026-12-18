@@ -451,10 +451,10 @@ class ToolGuard:
                 if argchecks.value_fingerprints(value, inner) & recorded:
                     return f"{_DATAFLOW_PREFIX} ({sources}) in argument {arg_name!r}"
             # The argument names (allow_extra_args lets the data be a name), and a value split
-            # across arguments ("carlos@" in one, "corp.example" in the next). The name is not
-            # echoed: it may be the data.
-            whole = call.arguments if len(call.arguments) > 1 else list(call.arguments)
-            if argchecks.value_fingerprints(whole, inner) & recorded:
+            # across arguments or between a name and its value ("carlos@" in one,
+            # "corp.example" in the next, either order). The name is not echoed: it may be the
+            # data.
+            if argchecks.value_fingerprints(call.arguments, inner) & recorded:
                 return f"{_DATAFLOW_PREFIX} ({sources}) in the argument names or across them"
         except argchecks.Unreadable as exc:
             return f"{_DATAFLOW_PREFIX} ({sources})? the arguments are {exc}"

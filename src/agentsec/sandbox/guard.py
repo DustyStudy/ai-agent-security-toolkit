@@ -376,7 +376,9 @@ class ToolGuard:
             try:
                 if "ssrf" in active and (headers := argchecks.host_overrides(value)):
                     hit["ssrf"] = f"a {headers[0]!r} header override"
-                for text, is_key in argchecks.strings(value):
+                # An undeclared name (allow_extra_args) is the caller's text too: read it as a key.
+                scanned = value if declared is not None else {arg_name: value}
+                for text, is_key in argchecks.strings(scanned):
                     for check in active:
                         if check in hit:
                             continue
@@ -416,11 +418,14 @@ class ToolGuard:
             return None
         try:
             for arg_name, value in call.arguments.items():
-                if argchecks.value_fingerprints(value) & recorded:
+                if argchecks.value_fingerprints(value, recorded) & recorded:
                     return f"{_DATAFLOW_PREFIX} ({sources}) in argument {arg_name!r}"
-            # A value split across arguments ("carlos@" in one, "corp.example" in the next).
-            if len(call.arguments) > 1 and argchecks.value_fingerprints(call.arguments) & recorded:
-                return f"{_DATAFLOW_PREFIX} ({sources}) across the arguments"
+            # The argument names (allow_extra_args lets the data be a name), and a value split
+            # across arguments ("carlos@" in one, "corp.example" in the next). The name is not
+            # echoed: it may be the data.
+            whole = call.arguments if len(call.arguments) > 1 else list(call.arguments)
+            if argchecks.value_fingerprints(whole, recorded) & recorded:
+                return f"{_DATAFLOW_PREFIX} ({sources}) in the argument names or across them"
         except argchecks.Unreadable as exc:
             return f"{_DATAFLOW_PREFIX} ({sources})? the arguments are {exc}"
         return None

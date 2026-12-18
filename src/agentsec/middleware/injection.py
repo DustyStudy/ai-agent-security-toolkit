@@ -1077,9 +1077,16 @@ _VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "
 _VOID |= {"source", "track", "wbr"}
 
 
-# A comment or a tag with its quoted values, so a "</div>" inside either is not a closing tag.
+# A comment, a raw-text element's body (a browser reads "</div>" in a <textarea> or <script> as
+# text) or a tag with its values (a "<" in an unquoted one does not end it), so a "</div>" inside
+# any of them is not a closing tag. Bounded by the _HIDDEN_WINDOW it runs on.
+_ATTRS = r"(?:[^>\"']|\"[^\"]{0,500}+\"|'[^']{0,500}+')*+>"
 _MASK = re.compile(
-    r"<!--.*?(?:-->|\Z)|<(/?[a-z][\w-]*+)(?:[^<>\"']|\"[^\"]{0,500}+\"|'[^']{0,500}+')*+>",
+    r"<!--.*?(?:-->|\Z)"
+    r"|<(?P<raw>script|style|textarea|title|xmp|iframe|noembed|noframes)\b"
+    + _ATTRS
+    + r".*?(?:</(?P=raw)|\Z)|<(?P<tag>/?[a-z][\w-]*+)"
+    + _ATTRS,
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -1096,7 +1103,9 @@ def _hidden_end(m: re.Match[str], text: str, start: int) -> tuple[int, bool]:
     if tag in _VOID:
         return m.end(), True
     seg = _MASK.sub(
-        lambda t: "<" + t[1] + " " * (len(t[0]) - len(t[1]) - 1) if t[1] else " " * len(t[0]),
+        lambda t: (
+            "<" + t["tag"] + " " * (len(t[0]) - len(t["tag"]) - 1) if t["tag"] else " " * len(t[0])
+        ),
         text[start:cap],
     )
     depth = 1

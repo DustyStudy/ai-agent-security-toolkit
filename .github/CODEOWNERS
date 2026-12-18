@@ -1,5 +1,32 @@
 # CODEOWNERS — auto-assign reviewers on PRs.
-# Solo-maintained project today; update this if the repo ever gains
-# additional maintainers.
+# Solo-maintained project today, so the ruleset does not require code-owner review (the
+# owner can't approve their own PR). The paths below document what needs a careful look;
+# require code-owner review once a second maintainer exists.
 
 *   @DustyStudy
+
+# CI, release and workflow hardening
+/.github/                         @DustyStudy
+
+# Claude agent setup: Stop hook, its settings and the checks it runs, review rules
+/.claude/                         @DustyStudy
+/scripts/check.sh                 @DustyStudy
+/REVIEW.md                        @DustyStudy
+
+# Dependencies and what ships: hash-pinned locks, their generator, package metadata, image
+/pyproject.toml                   @DustyStudy
+/requirements/                    @DustyStudy
+/scripts/lock.py                  @DustyStudy
+/Dockerfile                       @DustyStudy
+
+# Staging rehearsal: makes signing keys, signed bundles and access tokens for a gateway
+/scripts/staging-rehearsal/       @DustyStudy
+
+# The guards and detectors users rely on, and the tests that prove they still catch things
+# (a weakened test lets a broken guard pass)
+/src/agentsec/middleware/         @DustyStudy
+/src/agentsec/sandbox/            @DustyStudy
+/src/agentsec/integrations/       @DustyStudy
+/src/agentsec/gateway/            @DustyStudy
+/tests/                           @DustyStudy
+/fuzz/                            @DustyStudy

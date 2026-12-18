@@ -470,6 +470,9 @@ def _percent_views(text: str) -> list[str]:
     return [view] if view else []
 
 
+_RLO_RUN = re.compile("\u202e([^\u202c\u2069\r\n]*)")  # up to its PDF, PDI or line end
+
+
 def _readings(text: str) -> list[str]:
     """The decoded and rendered readings of ``text`` (see _also_decoded)."""
     decoded: list[str] = []
@@ -477,6 +480,9 @@ def _readings(text: str) -> list[str]:
         decoded += [fostered, *_readings(fostered)]  # "123-45-<table><td>x</td>6789</table>"
     if "&" in text:
         decoded.append(_unescape(text))
+    if "\u202e" in (shown := decoded[-1] if "&" in text else text):
+        # A right-to-left override shows its run backwards: "\u202e<key reversed>" shows the key.
+        decoded.append(_RLO_RUN.sub(lambda m: m[1][::-1], shown))
     if "\\" in text:
         decoded.append(_MD_ESCAPE.sub(r"\1", text))
         if "&" in text:

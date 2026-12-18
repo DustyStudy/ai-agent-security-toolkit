@@ -1233,14 +1233,17 @@ def _text_of(raw: bytes) -> str | None:
     kept = t.translate(_CONTROLS)
     if len(kept) < 8 or len(kept) < 0.25 * len(t):
         return None
+    # Valid UTF-8 is text even when symbols pad it ("\u33af" x 1000 + order): random bytes are
+    # almost never valid UTF-8 past a few characters, and every bad byte reads as U+FFFD.
+    utf8 = t.count("\ufffd") <= len(t) // 100
     head = kept[:256]  # a cheap first look: most binary fails here
-    if sum(ch.isalnum() or ch.isspace() for ch in head) < 0.75 * len(head):
+    if not utf8 and sum(ch.isalnum() or ch.isspace() for ch in head) < 0.75 * len(head):
         return None
     shown = sum(ch.isprintable() or ch in "\t\r\n" for ch in kept)
     alnum = sum(ch.isalnum() or ch.isspace() for ch in kept)
     # Prose has whitespace; a nested layer (base64 of base64) is one run of its alphabet.
     words = any(ch.isspace() for ch in kept) or _B64_RUN.fullmatch(kept) or _HEX_RUN.fullmatch(kept)
-    ok = shown >= 0.95 * len(kept) and alnum >= 0.75 * len(kept)
+    ok = shown >= 0.95 * len(kept) and (utf8 or alnum >= 0.75 * len(kept))
     return kept if ok and words else None
 
 
@@ -1497,7 +1500,9 @@ class InjectionScanner:
             # ROT13 only on the text as given: the second layer's ROT13 would undo the first's.
             if not (layer := _decode_layer(layer, rot13=depth == 0)):
                 break
-            inner = [n for n in self._scan(layer).signals if n not in _DECODE_WEAK]
+            decoded = self._scan(layer)
+            result.truncated |= decoded.truncated  # a decoded layer past the limit is cut too
+            inner = [n for n in decoded.signals if n not in _DECODE_WEAK]
             new = [n for n in inner if n not in result.signals]
             # Named for the audit trail; scored only together, as encoded_instruction: an
             # audit-only signal in a decoded blob is no more an order than in plain text.

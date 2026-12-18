@@ -60,6 +60,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
   - SIEM over UDP: a JSON record past the datagram limit goes as its stub instead of being cut, so the SIEM still gets its `seq`, `hash`, `prev_hash` and verdict (JSON puts `data` first, so the cut removed them).
   - SIEM background delivery counts the records still queued at `close()` (the collector was down) and any written after it in `dropped`, and logs them, instead of keeping them unseen.
   - SIEM background delivery drops and counts a record that cannot be rendered (an int past Python's digit limit) instead of retrying it forever ahead of every later record; a full backlog no longer evicts, and counts as dropped, the record being sent; a stub sent after a content refusal keeps its verdict, action, kind and code, cut to plain characters.
+- Lane A pass 5 (Dec 18, DLP + audit):
+  - Redaction, DLP and the audit log find these bare, in a log line, an error message, a call argument or a URL: Groq `gsk_`, Docker Hub `dckr_pat_`, xAI `xai-`, Perplexity `pplx-`, Replicate `r8_`, LangSmith `lsv2_`, Pinecone `pcsk_`, Tavily `tvly-`, Postman `PMAK-`, Sentry `sntrys_`, Notion `ntn_`, Neon `napi_`, Netlify `nfp_`, Fly.io `fo1_`, PlanetScale `pscale_`, Airtable, Terraform Cloud `atlasv1`, Square, Mapbox `sk.eyJ` and Cloudflare Origin CA keys, Alibaba `LTAI` key ids, Telegram and Discord bot tokens, Discord webhook URLs and Entra ID client secrets (`Q~`).
+  - Header and query names `Ocp-Apim-Subscription-Key`, `x-functions-key`, `X-Amz-Signature`, `X-Goog-Signature` and a query `Signature=` (CloudFront signed URLs) are credential names; `ssh-keygen -N`/`-P` passphrases are redacted; an SSN behind `social_security_number` or `socialSecurityNumber` is found.
 
 ## [0.24.0] - 2026-12-16
 

@@ -596,6 +596,9 @@ _CREDENTIAL_NAME = (
     + _NOT_PAGING
     + "token"
     r"|account[ \t_.-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
+    # Ocp-Apim-Subscription-Key, x-functions-key; X-Amz-/X-Goog-Signature and a query
+    # string's Signature= (CloudFront) sign a URL that works until it expires.
+    r"|(?:subscription|functions?)[ \t_-]?key|x-(?:amz|goog)-signature|(?<=[?&])signature"
     # A PIN is 4-12 digits (pin = "GPIO17" names a pin); fetch's credentials: "include",
     # "same-origin" and "omit" are a request mode (the word alone: include.x is a value).
     r"|pin(?=" + _AUTH_SEP + r"\d{4,12}(?![\w.-]))"
@@ -761,6 +764,11 @@ _CLI_FLAG = (
     + r"|"
     + _EDGE_START
     + r"(?:sqlcmd|bcp|osql|isql)\b[^\n]{0,200}?[\s\"']-P(?:[ \t]+|"
+    + _ARGV_SEP
+    + r")"
+    + r"|"
+    + _EDGE_START
+    + r"ssh-keygen\b[^\n]{0,200}?[\s\"']-[NP](?:[ \t]+|"
     + _ARGV_SEP
     + r")"
     + r"|"
@@ -2424,6 +2432,31 @@ _RULES: tuple[_Rule, ...] = (
             r"|(?:api_org_|glsa_)" + _mixed("A-Za-z0-9_") + r"[A-Za-z0-9_]{30,}+"
             r"|glc_eyJ[A-Za-z0-9+/_=-]{20,}+"  # Grafana Cloud: base64 of a JSON object
             r"|NRAK-(?=[A-Z]{0,26}[0-9])[A-Z0-9]{27}"
+            # Groq, Docker Hub, xAI, Perplexity, Replicate, LangSmith, Pinecone, Tavily,
+            # Postman, Sentry, Notion, Neon, Netlify, Fly.io, PlanetScale, Alibaba key id.
+            r"|gsk_[A-Za-z0-9]{52}"
+            r"|dckr_pat_[A-Za-z0-9_-]{27,}+"
+            r"|xai-" + _mixed("A-Za-z0-9") + r"[A-Za-z0-9]{80}"
+            r"|pplx-[A-Za-z0-9]{48}"
+            r"|r8_" + _mixed("A-Za-z0-9") + r"[A-Za-z0-9]{37}"
+            r"|lsv2_(?:pt|sk)_[a-f0-9]{32}_[a-f0-9]{10}"
+            r"|pcsk_[A-Za-z0-9]{5,8}_[A-Za-z0-9]{50,}+"
+            r"|tvly-(?:dev-|prod-)?[A-Za-z0-9]{32}"
+            r"|PMAK-[a-f0-9]{24}-[a-f0-9]{34}"
+            r"|sntrys_[A-Za-z0-9+/=_]{100,}+"
+            r"|ntn_[0-9]{11}[A-Za-z0-9]{35}"
+            r"|napi_[a-z0-9]{64}"
+            r"|nfp_[A-Za-z0-9]{36}"
+            r"|fo1_[A-Za-z0-9_-]{43}"
+            r"|pscale_(?:tkn|pw|oauth)_[A-Za-z0-9_.-]{43}"
+            r"|LTAI" + _mixed("A-Za-z0-9") + r"[A-Za-z0-9]{12,20}"
+            # Airtable, Terraform Cloud, Square, Mapbox secret, Cloudflare Origin CA.
+            r"|pat[A-Za-z0-9]{14}\.[a-f0-9]{64}"
+            r"|[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,}+"
+            r"|EAAA" + _mixed("A-Za-z0-9_-") + r"[A-Za-z0-9_-]{60}"
+            r"|sq0(?:atp|csp)-[A-Za-z0-9_-]{22,43}"
+            r"|sk\.eyJ[A-Za-z0-9_-]{20,}+\.[A-Za-z0-9_-]{22}"
+            r"|v1\.0-[a-f0-9]{24}-[a-f0-9]{146}"
             r"|(?i:SSWS)[ \t]++00[A-Za-z0-9_-]{38,}+)" + _EDGE_END
         ),
     ),
@@ -2479,6 +2512,37 @@ _RULES: tuple[_Rule, ...] = (
             + r"hooks\.slack(?:-gov)?\.com/((?:services|workflows|triggers)/[A-Za-z0-9/_-]+)"
         ),
         group=1,
+    ),
+    # Discord webhooks too: the id and token in the path are the credential.
+    _Rule(
+        "discord_webhook",
+        "secret",
+        re.compile(r"discord(?:app)?\.com/api/webhooks/([0-9]{5,20}/[A-Za-z0-9_-]{60,68})"),
+        group=1,
+    ),
+    # Telegram bot token (id:AA...); "bot" glued before it in an API URL.
+    _Rule(
+        "telegram_bot_token",
+        "secret",
+        re.compile(r"(?<![0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{32,33}(?![A-Za-z0-9_-])"),
+    ),
+    # Discord bot token: base64 user id (M, N or O), 6-char timestamp, HMAC.
+    _Rule(
+        "discord_bot_token",
+        "secret",
+        re.compile(
+            r"(?<![A-Za-z0-9_.-])[MNO]"
+            + _mixed("A-Za-z0-9_-")
+            + r"[A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}(?![A-Za-z0-9_.-])"
+        ),
+    ),
+    # Entra ID (Azure AD) client secret: 3 characters, a digit, "Q~", then 31-34 more.
+    _Rule(
+        "azure_client_secret",
+        "secret",
+        re.compile(
+            r"(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])"
+        ),
     ),
     _Rule("anthropic_api_key", "secret", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}+")),
     _Rule("google_oauth_token", "secret", re.compile(r"ya29\.[A-Za-z0-9_-]{20,}+")),
@@ -2603,7 +2667,7 @@ _RULES: tuple[_Rule, ...] = (
         re.compile(
             r"(?i)"
             + _EDGE_START
-            + r"(?:ssn|social security(?: number| no\.?)?|tin)"
+            + r"(?:ssn|social[ _-]?security(?:[ _-]?(?:number|no\.?))?|tin)"
             + _EDGE_END
             + r"[^\d\n]{0,20}?"
             r"(?<!\d)((?!000|666|9\d\d)\d{3}(?!00)\d{2}(?!0000)\d{4})(?!\d)"

@@ -69,6 +69,8 @@ AGENT_DIRS = frozenset(
         ".openhands",
         ".qwen",
         ".roo",
+        # Tabnine: guidelines/*.md instructions and mcp_servers.json.
+        ".tabnine",
         ".trae",
         ".windsurf",
         ".zed",
@@ -111,8 +113,18 @@ _INSTRUCTION_SUFFIXES = (".instructions.md", ".prompt.md", ".chatmode.md", ".age
 _INSTRUCTION_PREFIXES = (".roorules-", ".clinerules-", ".kilocoderules-")
 # Crush starts the commands under the mcp and lsp keys of crush.json.
 _CONFIG_ANYWHERE = frozenset(
-    {".mcp.json", ".claude.json", "opencode.json", ".aider.conf.yml", "crush.json", ".crush.json"}
+    {
+        ".mcp.json",
+        ".claude.json",
+        "opencode.json",
+        ".aider.conf.yml",
+        "crush.json",
+        ".crush.json",
+        ".continuerc.json",  # Continue's per-workspace config overrides
+    }
 )
+# Read as JSON with comments: a VS Code workspace file and a dev container definition.
+_JSONC_SUFFIXES = (".code-workspace", "devcontainer.json")
 # settings.json can point the agent at other instruction files and auto-approve its tools;
 # tasks.json can run a command when the folder opens.
 _CONFIG_IN_VSCODE = frozenset({"mcp.json", "settings.json", "tasks.json"})
@@ -124,6 +136,7 @@ _CONFIG_IN_AGENT_DIR = frozenset(
         "settings.local.json",
         "hooks.json",
         "config.toml",
+        "mcp_servers.json",  # .tabnine/mcp_servers.json
     }
 )
 # Pinned whole, not per entry: OpenCode's JSONC (its comments are not JSON) and Aider's model
@@ -410,6 +423,12 @@ def _classify(parts: tuple[str, ...]) -> str | None:
         # A VS Code workspace file holds the same "settings" (MCP servers) and "tasks" (one can
         # run on folderOpen) as .vscode/settings.json and tasks.json, wherever it lives.
         or name.endswith(".code-workspace")
+        # A dev container runs initializeCommand on the host and postCreateCommand and the like
+        # in the container, and its customizations.vscode.settings hold MCP servers too.
+        or name == ".devcontainer.json"
+        or (name == "devcontainer.json" and ".devcontainer" in above[-2:])
+        # Visual Studio's solution-level MCP servers.
+        or (name == "mcp.json" and above[-1:] == [".vs"])
         or (name.endswith(".json") and above[-2:] == [".github", "hooks"])
         or (in_agent_dir and name.endswith(_YAML_SUFFIXES))
         # A custom command (.gemini/commands/x.toml) is a prompt the agent runs by name.
@@ -1348,8 +1367,8 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
             data = tomllib.loads(strict)
         elif path.suffix.lower() in _YAML_SUFFIXES:
             data = _load_yaml(strict)
-        elif path.name.casefold().endswith(".code-workspace"):
-            data = _load_jsonc(strict)  # VS Code reads workspace files as JSON with comments
+        elif path.name.casefold().endswith(_JSONC_SUFFIXES):
+            data = _load_jsonc(strict)  # VS Code reads these as JSON with comments
         else:
             data = json.loads(strict, object_pairs_hook=_no_duplicates)
         _check_agentsec_hook(scan, rel, data)

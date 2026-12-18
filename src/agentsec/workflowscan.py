@@ -112,7 +112,7 @@ def _ungated_agent(job: Mapping[Any, Any], repo: Path | None = None) -> str | No
 
 _ACTION_DEPTH = 3  # local actions calling local actions
 _ACTION_READS = 50  # action files read for one job: many steps each calling actions fan out
-_UNCHECKED = "a local action too deep, unreadable or not valid YAML: not checked"
+_UNCHECKED = "a local action linked out, too deep, unreadable or not valid YAML: not checked"
 _YAML_ERRORS = (
     ValueError,
     yaml.YAMLError,
@@ -145,17 +145,20 @@ def _agent_in(
 def _local_action_agent(
     uses: str, repo: Path | None, depth: int, seen: frozenset[str], budget: list[int]
 ) -> str | None:
-    """The agent step of the composite action at ``uses: ./path``, read from the repository
-    (never through a link out of it), following its own local actions a few levels. Past
-    that depth or read budget it says so, rather than reading as clean; a cycle is clean
+    """The agent the local action at ``uses: ./path`` runs: a composite action's step (its own
+    local actions followed a few levels), a docker action's image, entrypoints, args or
+    Dockerfile, or a node action's scripts, read from the repository. A link out of it, or
+    past that depth or read budget, says so rather than reading as clean; a cycle is clean
     (GitHub fails it)."""
     if repo is None or not uses.startswith("./"):
         return None
     rel = uses[2:].strip().rstrip("/")
     folder = repo / rel
     real = os.path.realpath(folder)
-    if real in seen or _through_link(repo, rel) or not _within((os.path.realpath(repo),), real):
+    if real in seen:
         return None
+    if _through_link(repo, rel) or not _within((os.path.realpath(repo),), real):
+        return _UNCHECKED  # not read, so not known to be clean
     if depth >= _ACTION_DEPTH or budget[0] <= 0:
         return _UNCHECKED
     budget[0] -= 1
@@ -170,7 +173,17 @@ def _local_action_agent(
     if text is None:  # unreadable, over the size limit or not UTF-8
         return _UNCHECKED
     runs = action.get("runs") if isinstance(action, Mapping) else None
-    if not isinstance(runs, Mapping) or runs.get("using") != "composite":
+    if not isinstance(runs, Mapping):
+        return None
+    using = runs.get("using")
+    using = using.casefold() if isinstance(using, str) else ""  # GitHub accepts Composite
+    if using == "docker":
+        return _docker_agent(runs, repo, rel)
+    if using.startswith("node"):
+        # Its JavaScript is read like a run: script, by name: one that names no agent is clean.
+        scripts = [runs[k] for k in ("pre", "main", "post") if k in runs]
+        return next((f for f in (_file_agent(s, repo, rel) for s in scripts) if f), None)
+    if using != "composite":
         return None
     for step in _steps(runs):
         if _gated({}, step):  # the same author check as a workflow step's own if:
@@ -179,6 +192,37 @@ def _local_action_agent(
         if found is not None:
             return found
     return None
+
+
+def _docker_agent(runs: Mapping[Any, Any], repo: Path, rel: str) -> str | None:
+    """A docker action's image, entrypoints or args that name an agent, or the agent its
+    local Dockerfile names."""
+    image = runs.get("image")
+    args = runs.get("args")
+    values = [image, runs.get("entrypoint"), runs.get("pre-entrypoint")]
+    values += [runs.get("post-entrypoint"), *(args if isinstance(args, list) else [args])]
+    for value in values:
+        if isinstance(value, str) and _AGENT.search(value):
+            return value
+    if isinstance(image, str) and not image.startswith("docker://"):
+        return _file_agent(image, repo, rel)  # a Dockerfile in the action's folder
+    return None
+
+
+def _file_agent(name: Any, repo: Path, rel: str) -> str | None:
+    """``name`` (relative to the action at ``repo/rel``) when its text names an agent; a file
+    that cannot be read from inside the repository is not checked."""
+    if not isinstance(name, str):
+        return _UNCHECKED
+    ref = f"{rel}/{name}"
+    real = os.path.realpath(repo / ref)
+    if _through_link(repo, ref) or not _within((os.path.realpath(repo),), real):
+        return _UNCHECKED
+    text = _read_small(repo / ref)
+    if text is None:
+        return _UNCHECKED
+    found = _AGENT.search(text)
+    return f"{name}: {found.group(0)}" if found else None
 
 
 def _gated(job: Mapping[Any, Any], step: Mapping[Any, Any]) -> bool:

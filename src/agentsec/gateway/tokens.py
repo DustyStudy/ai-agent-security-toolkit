@@ -243,9 +243,10 @@ class TokenStore:
                             f"{user} was removed from {sorted(removed)}; sign in again"
                         )
                 live = self._db.execute(
-                    "SELECT COUNT(*) FROM tokens WHERE user = ? AND revoked IS NULL "
+                    # Every letter case: revoke, disable and list treat them as one user.
+                    "SELECT COUNT(*) FROM tokens WHERE fold(user) = ? AND revoked IS NULL "
                     "AND expires > ?",
-                    (user, now),
+                    (user.casefold(), now),
                 ).fetchone()[0]
                 if live >= max_per_user:
                     raise TokenError(f"at most {max_per_user} live tokens per user; revoke one")
@@ -253,10 +254,10 @@ class TokenStore:
                 # newest max_per_user go now, or tokens of a tiny TTL (or issue-and-revoke)
                 # grow the table, every listing and every revoke for the 7 days before pruning.
                 self._db.execute(
-                    "DELETE FROM tokens WHERE id IN (SELECT id FROM tokens WHERE user = ? "
+                    "DELETE FROM tokens WHERE id IN (SELECT id FROM tokens WHERE fold(user) = ? "
                     "AND (revoked IS NOT NULL OR expires <= ?) "
                     "ORDER BY created DESC LIMIT -1 OFFSET ?)",
-                    (user, now, max_per_user),
+                    (user.casefold(), now, max_per_user),
                 )
                 self._db.execute(
                     "INSERT INTO tokens (id, user, groups, hash, name, created, expires, mfa) "
@@ -270,8 +271,9 @@ class TokenStore:
             self._db.execute("COMMIT")
         return info, token
 
-    def revoke(self, token_id: str, *, user: str | None = None) -> bool:
-        """Revoke one token; with ``user``, only if it is theirs. False if nothing changed."""
+    def revoke(self, token_id: str, *, user: str | None = None, any_case: bool = False) -> bool:
+        """Revoke one token; with ``user``, only if it is theirs (``any_case``: in any letter
+        case, as ``list`` and the cap count it). False if nothing changed."""
         now = self._clock()
         with self._lock, self._db:
             if user is None:
@@ -280,9 +282,10 @@ class TokenStore:
                     (now, token_id),
                 )
             else:
+                where, args = _user_match(user, any_case)
                 cur = self._db.execute(
-                    "UPDATE tokens SET revoked = ? WHERE id = ? AND user = ? AND revoked IS NULL",
-                    (now, token_id, user),
+                    f"UPDATE tokens SET revoked = ? WHERE id = ? AND {where} AND revoked IS NULL",  # noqa: S608 - fixed text
+                    (now, token_id, *args),
                 )
             return cur.rowcount > 0
 

@@ -760,7 +760,11 @@ class ToolGuard:
             raise ToolDenied(decision)
         rule = self.policy.tools[call.name]
         call = self._pin_paths(call, rule, session)
-        result = fn(**call.arguments)
+        try:
+            result = fn(**call.arguments)
+        except Exception as exc:
+            self._record_failure(call.name, exc, session)
+            raise
         if inspect.isawaitable(result):
             # Calling an async tool from the sync path would hand the model a coroutine
             # object as if it were the tool's output, and the tool would never run.
@@ -791,16 +795,29 @@ class ToolGuard:
             raise ToolDenied(decision)
         rule = self.policy.tools[call.name]
         call = self._pin_paths(call, rule, session)
-        if _is_coroutine_callable(fn):
-            result = await fn(**call.arguments)
-        else:
-            result = await asyncio.to_thread(fn, **call.arguments)
-            if inspect.isawaitable(result):
-                result = await result
+        try:
+            if _is_coroutine_callable(fn):
+                result = await fn(**call.arguments)
+            else:
+                result = await asyncio.to_thread(fn, **call.arguments)
+                if inspect.isawaitable(result):
+                    result = await result
+        except Exception as exc:
+            await asyncio.to_thread(self._record_failure, call.name, exc, session)
+            raise
         await asyncio.to_thread(self.record_result, call.name, result, session)
         # Off the event loop: redacting a large result for the record takes seconds.
         await asyncio.to_thread(self._audit, "tool_result", session, tool=call.name, result=result)
         return result
+
+    def _record_failure(self, call_name: str, exc: Exception, session: Session) -> None:
+        # Callers (the adapters among them) hand exception text to the model, so it is a result
+        # of the tool too: a returns_sensitive tool must not launder its data through a raise.
+        try:
+            text: Any = f"{type(exc).__name__}: {exc}"
+        except Exception:  # noqa: BLE001 - unprintable: record the object, which fails closed
+            text = exc
+        self.record_result(call_name, text, session)
 
     def _pin_paths(self, call: ToolCall, rule: ToolRule, session: Session) -> ToolCall:
         """Hand the tool the symlink-free path the guard checked, re-checked just before the call.

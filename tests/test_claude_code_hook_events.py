@@ -193,6 +193,75 @@ def test_token_in_commit_message_is_denied(repo, tmp_path):
     assert result.exit_code == BLOCK and GH_TOKEN not in result.stderr
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd ../B && git commit -m x",
+        "Set-Location ../B; git commit -m x",
+        "set-location -Path ../B; git commit -m x",
+        "Set-Location -LiteralPath ../B; git commit -m x",
+        "Push-Location ../B; git commit -m x",
+        "sl ../B; git commit -m x",
+        "CD ../B\ngit commit -m x",
+        "chdir ../B && git commit -m x",
+        "cd -P ../B && git commit -m x",
+        "cd -- ../B && git commit -m x",
+        "builtin cd ../B && git commit -m x",
+        "command cd ../B && cd . && git commit -m x",
+        "(cd ../B && git commit -m x)",
+    ],
+)
+def test_folder_change_before_commit_is_followed(tmp_path, command):
+    init_repo(tmp_path / "A")
+    stage(init_repo(tmp_path / "B"), "cfg.txt", f"token={GH_TOKEN}\n")
+    reasons = claude_code_git.commit_secrets(command, str(tmp_path / "A"))
+    assert reasons == ["git commit would record a credential in cfg.txt (github_token)"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd && git commit -m x",
+        "cd ~ && git commit -m x",
+        "cd - && git commit -m x",
+        "cd $D && git commit -m x",
+        "Set-Location ${D}; git commit -m x",
+        "Set-Location $env:D; git commit -m x",
+        "popd; git commit -m x",
+        "Pop-Location; git commit -m x",
+        "cd a b && git commit -m x",
+        "false && cd ../B; git commit -m x",  # a cd that may not have run
+        "test -d x || cd ../B; git commit -m x",
+        "if true; then cd ../B; fi; git commit -m x",
+        "cd ../B & git commit -m x",
+        "echo | cd ../B; git commit -m x",
+    ],
+)
+def test_folder_change_the_hook_cannot_follow_denies(tmp_path, command):
+    init_repo(tmp_path / "A")
+    init_repo(tmp_path / "B")
+    [reason] = claude_code_git.commit_secrets(command, str(tmp_path / "A"))
+    assert "folder change the hook does not follow" in reason
+
+
+def test_subshell_folder_change_ends_with_the_subshell(tmp_path):
+    stage(init_repo(tmp_path / "A"), "cfg.txt", f"token={GH_TOKEN}\n")
+    init_repo(tmp_path / "A" / "vendor")
+    for command in (
+        "(cd vendor && git status) ; git commit -m wip",
+        "echo `cd vendor`; git commit -m wip",
+    ):
+        reasons = claude_code_git.commit_secrets(command, str(tmp_path / "A"))
+        assert reasons == ["git commit would record a credential in cfg.txt (github_token)"]
+
+
+def test_folder_change_into_a_clean_repo_passes(tmp_path):
+    stage(init_repo(tmp_path / "A"), "cfg.txt", f"token={GH_TOKEN}\n")
+    stage(init_repo(tmp_path / "B"), "ok.txt", "fine\n")
+    for command in ("Set-Location ../B; git commit -m x", "cd -P ../B && git -C . commit -m x"):
+        assert claude_code_git.commit_secrets(command, str(tmp_path / "A")) == []
+
+
 def test_commit_of_placeholder_env_example_passes(repo, tmp_path):
     stage(repo, ".env.example", "OPENAI_API_KEY=sk-EXAMPLE\nAPI_KEY=changeme\nDB_PASSWORD=\n")
     stage(repo, "sample.py", f'KEY_ID = "{AWS_SAMPLE_ID}"\n')

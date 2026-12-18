@@ -88,8 +88,9 @@ def prompt_secrets(prompt: str) -> str | None:
 _OPERATOR = re.compile(r"^[;&|()<>`\n]+$")
 
 
-def _segments(command: str) -> list[list[str]]:
-    """The simple commands of a shell line, split at ; & | ( ) < > and newlines.
+def _segments(command: str) -> list[tuple[str, list[str]]]:
+    """The simple commands of a shell line, split at ; & | ( ) < > and newlines, each with
+    the operators before it.
 
     shortcut: no variables, aliases, ``bash -c`` or subshell bodies are followed; a command
     that hides git behind one of them is not seen (see docs/REFERENCE.md).
@@ -99,13 +100,15 @@ def _segments(command: str) -> list[list[str]]:
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
-    out: list[list[str]] = [[]]
+    out: list[tuple[str, list[str]]] = [("", [])]
     for word in lex:
-        if _OPERATOR.match(word):
-            out.append([])
+        if not _OPERATOR.match(word):
+            out[-1][1].append(word)
+        elif out[-1][1]:
+            out.append((word, []))
         else:
-            out[-1].append(word)
-    return [s for s in out if s]
+            out[-1] = (out[-1][0] + word, [])
+    return [s for s in out if s[1]]
 
 
 _GIT = re.compile(r"^(?:.*[\\/])?git(?:\.exe)?$", re.IGNORECASE)
@@ -115,31 +118,96 @@ _GLOBAL_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--conf
                   "--exec-path", "--super-prefix"}  # fmt: skip
 
 
+# Folder changes (bash, cmd and PowerShell names and aliases, any case), the words in front
+# that do not hide one, and the bash/PowerShell switches that leave the target alone.
+_CHDIR = {"cd", "pushd", "chdir", "set-location", "sl", "push-location"}
+_CHDIR_BACK = {"popd", "pop-location"}  # back to a folder the hook does not track
+_CHDIR_PREFIX = {"builtin", "command", "!", "{", "time"}
+_CHDIR_IF = {"if", "then", "elif", "else", "do", "while", "until"}  # runs only maybe
+_CHDIR_SWITCH = {"-p", "-l", "-e", "-@", "--", "-passthru"}
+
+
+def _folder_change(words: list[str]) -> tuple[bool, bool, str | None]:
+    """(whether ``words`` changes folder, whether under a keyword, the one folder it goes
+    to or None if not known)."""
+    keyword = False
+    while words and words[0].lower() in _CHDIR_PREFIX | _CHDIR_IF:
+        keyword |= words[0].lower() in _CHDIR_IF
+        words = words[1:]
+    name = words[0].lower() if words else ""
+    if name in _CHDIR_BACK:
+        return True, keyword, None
+    if name not in _CHDIR:
+        return False, keyword, None
+    targets, i = [], 1
+    while i < len(words):
+        word = words[i].lower()
+        if word in ("-path", "-literalpath"):
+            i += 1
+            targets.append(words[i] if i < len(words) else "")
+        elif word not in _CHDIR_SWITCH:
+            targets.append(words[i])
+        i += 1
+    # No folder (home), ~, - (the last one), a variable, an option or several: not followed.
+    if len(targets) != 1 or not targets[0] or targets[0][0] in "~-" or "$" in targets[0]:
+        return True, keyword, None
+    return True, keyword, targets[0]
+
+
+def _move(base: str | None, target: str) -> str | None:
+    if os.path.isabs(target):
+        return target
+    return None if base is None else os.path.join(base, target)
+
+
 def _git_calls(
     command: str, cwd: str
-) -> Iterator[tuple[bool, str, list[str], list[str], list[str]]]:
+) -> Iterator[tuple[bool, str | None, list[str], list[str], list[str]]]:
     """(after another command, cwd, env assignments, global options, git subcommand + args)
     of each git call.
 
-    A ``cd dir`` before it moves the cwd for the calls after it, and ``-C dir`` for its own.
-    Git counts wherever it is in a simple command, so a wrapper or keyword in front
-    (``env``, ``sudo``, ``time``, ``if``, ``!``) does not hide it.
+    Only a folder change that surely runs before the calls after it is followed: ``cd dir``
+    (``pushd``, ``Set-Location``, ``sl``, ...) first in the line, after ``;``, a newline or
+    another such change and ``&&``. It holds until the ``( ... )`` or backtick subshell it
+    is in closes. Any other folder change (after ``||``, ``|``, ``&``, a command and ``&&``;
+    before ``|`` or ``&``; under ``if``/``then``; or to a folder not known: ``cd`` alone,
+    ``~``, ``-``, ``$x``, ``popd``) makes the cwd None. ``-C dir`` moves the cwd for its own call. Git counts
+    wherever it is in a simple command, so a wrapper or keyword in front (``env``,
+    ``sudo``, ``time``, ``if``, ``!``) does not hide it.
     """
-    for n, words in enumerate(_segments(command)):
+    stack: list[str | None] = []
+    here_: str | None = cwd
+    tick = sure = False  # sure: the previous command was a followed folder change
+    segments = _segments(command)
+    for n, (ops, words) in enumerate(segments):
+        fresh = n == 0
+        for op in ops:
+            if op == "(" or (op == "`" and not tick):
+                stack.append(here_)
+                fresh = True  # first in a subshell
+            elif op in ")`":
+                here_ = stack.pop() if stack else here_
+            tick ^= op == "`"
+        sep = re.sub(r"[()`]", "", ops)
+        fresh |= set(sep) <= {";", "\n"} or (sure and sep == "&&")
         env = []
         while words and _ASSIGN.match(words[0]):
             env.append(words.pop(0))
         if not words:
             continue
-        if words[0] in ("cd", "pushd") and len(words) == 2:
-            cwd = os.path.join(cwd, words[1])
+        moves, keyword, target = _folder_change(words)
+        after = re.sub(r"[()`]", "", segments[n + 1][0]) if n + 1 < len(segments) else ""
+        piped = after[:1] in ("&", "|") and after[:2] not in ("&&", "||")  # runs apart
+        sure = moves and fresh and not keyword and not piped and target is not None
+        if moves:
+            here_ = _move(here_, target) if sure and target is not None else None
             continue
         at = next((i for i, w in enumerate(words) if _GIT.match(w)), None)
         if at is None:
             continue
         env += [w for w in words[:at] if _ASSIGN.match(w)]  # env A=b git, sudo A=b git
         words = words[at:]
-        here, options, i = cwd, [], 1
+        here, options, i = here_, [], 1
         while i < len(words) and words[i].startswith("-"):
             option, eq, value = words[i].partition("=")
             if words[i].startswith("-C") and len(words[i]) > 2:
@@ -148,7 +216,7 @@ def _git_calls(
                 i += 1
                 value = words[i] if i < len(words) else ""
             if option == "-C":
-                here = os.path.join(here, value)
+                here = _move(here, value)
             options.append(option)
             i += 1
         yield n > 0, here, env, options, words[i:]
@@ -287,6 +355,12 @@ def commit_secrets(command: str, cwd: str | None) -> list[str]:
             continue
         if cwd is None:
             reasons.append("git commit: the hook input has no cwd to check it in")
+            continue
+        if here is None:
+            reasons.append(
+                "git commit after a folder change the hook does not follow (in a condition, "
+                "a pipe or the background, or to ~, -, a variable or popd): not checked"
+            )
             continue
         # The check would read another repository or index than the commit does.
         moved = [a.split("=")[0] for a in env if a.startswith("GIT_")] + [

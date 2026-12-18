@@ -635,6 +635,9 @@ _LLAMA_VERBOSITY = ("-lv", "--verbosity", "--log-verbosity", "LLAMA_ARG_LOG_VERB
 _LLAMA_TOOLS: tuple[str, ...] = ("--tools", "LLAMA_ARG_TOOLS", "-ag", "--agent", "LLAMA_ARG_AGENT")
 _LLAMA_TOOLS += ("--ui-mcp-proxy", "--webui-mcp-proxy", "LLAMA_ARG_UI_MCP_PROXY")
 _LLAMA_FALSE = frozenset({"", "0", "false", "off", "disabled"})
+# Assistant prefill (on by default): a request ending in an assistant turn has the model
+# continue text the caller wrote (sockpuppeting). --no-prefill-assistant turns it off.
+_LLAMA_PREFILL = ("--prefill-assistant", "--no-prefill-assistant", "LLAMA_ARG_PREFILL_ASSISTANT")
 # Every llama-server option that takes the next word as its value, and every one that does
 # not, from `llama-server --help` (build 9994). A valued option takes the next word whatever
 # it is (`--alias --api-key` names the model "--api-key"); an option in neither list is read
@@ -762,7 +765,14 @@ _PWSH_ENV_EQ = re.compile(r"\$env:[A-Za-z_]\w*=", re.IGNORECASE)
 # The environment variables the llama-server rules read.
 _LLAMA_ENV_NAMES = frozenset(
     n
-    for names in (_LLAMA_HOST, _LLAMA_KEY_ENV, _LLAMA_DOWNLOAD, _LLAMA_VERBOSITY, _LLAMA_TOOLS)
+    for names in (
+        _LLAMA_HOST,
+        _LLAMA_KEY_ENV,
+        _LLAMA_DOWNLOAD,
+        _LLAMA_VERBOSITY,
+        _LLAMA_TOOLS,
+        _LLAMA_PREFILL,
+    )
     for n in names
     if n.startswith("LLAMA_")
 )
@@ -1123,12 +1133,14 @@ def _llama_findings(
 
 
 def _llama_rules(opts: _Env, published: list[str] | None) -> Iterator[str]:
+    shared = False  # others can reach it: then prefill is theirs to use
     if published is None:
         # --host takes a comma-separated list; any address beyond loopback exposes the server.
         for flag in _LLAMA_HOST:
             hosts = [h for v in opts.get(flag, []) for h in v.split(",")]
             bad = [h for h in hosts if not _loopback(h, socket=True)]
             if bad:
+                shared = True
                 yield (
                     f"llama-server {flag} {show(','.join(bad), 60)} listens beyond this "
                     "machine: anyone who reaches the port can use the model. Bind 127.0.0.1"
@@ -1138,6 +1150,7 @@ def _llama_rules(opts: _Env, published: list[str] | None) -> Iterator[str]:
         # who reaches it is the published port.
         bad = [p for p in published if not _loopback(_published_host(p))]
         if bad:
+            shared = True
             yield (
                 f"llama-server container publishes {show(','.join(bad) or '-P', 60)} beyond "
                 "this machine: anyone who reaches the port can use the model. Publish on "
@@ -1167,6 +1180,18 @@ def _llama_rules(opts: _Env, published: list[str] | None) -> Iterator[str]:
                 "file writes) or the web UI's MCP CORS proxy: whoever reaches the port, or any "
                 "text the model reads, can drive them"
             )
+    env_off = all(
+        v.strip().casefold() in _LLAMA_FALSE for v in opts.get("LLAMA_ARG_PREFILL_ASSISTANT", ["1"])
+    )
+    if shared and (
+        "--prefill-assistant" in opts or not ("--no-prefill-assistant" in opts or env_off)
+    ):
+        yield (
+            "llama-server prefills the assistant (the default): a request whose last message "
+            "is the assistant's has the model continue text the caller wrote, which steers "
+            "it past its refusals (sockpuppeting) for anyone who reaches the port. Pass "
+            "--no-prefill-assistant"
+        )
     verbosity = [f for f in _LLAMA_VERBOSITY if any(_verbose_level(v) for v in opts.get(f, []))]
     for flag in [*(f for f in _LLAMA_VERBOSE if f in opts), *verbosity]:
         yield (

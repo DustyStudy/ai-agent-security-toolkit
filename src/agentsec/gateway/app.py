@@ -103,6 +103,7 @@ from agentsec.middleware.cef import CefSink
 from agentsec.middleware.dlp import MAX_MATCH_RECORDS, DlpMatch
 from agentsec.middleware.injection import InjectionScanner, spotlight
 from agentsec.middleware.pipeline import AgentMiddleware
+from agentsec.middleware.risk import RiskWindow
 from agentsec.middleware.siem import BackgroundSink
 from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard, argument_text
 from agentsec.sandbox.adapters import parse_openai_tool_call
@@ -907,6 +908,7 @@ class Gateway:
             if config.tokens_per_user_per_day is None
             else _TokenBudget(config.tokens_per_user_per_day, clock)
         )
+        self._risk = None if config.risk is None else RiskWindow(**config.risk, clock=clock)
         self._preauth_audit = _AuditBudget(PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_PER_MIN, clock)
         self._refused_audit = _AuditBudget(
             PREAUTH_AUDIT_BURST,
@@ -1912,7 +1914,11 @@ class Gateway:
         # its budget.
         if user is None and not self._preauth_audit.allow(peer or ""):
             return
-        if e.code == "rate_limited" and user is not None and not self._limited_audit.allow(user):
+        if (
+            e.code in ("rate_limited", "risk_limited")
+            and user is not None
+            and not self._limited_audit.allow(user)
+        ):
             return
         try:
             self._audit.bind(actor=user).log(
@@ -2091,7 +2097,18 @@ class Gateway:
             actor=user, session_id=request_id, email_key=key, detectors=gp.dlp.detectors
         )
         enforce = gp.mode == "enforce"
+        if self._risk is not None:
+            if enforce and self._risk.blocked(user):
+                raise HttpError(429, "too many flagged requests", "risk_limited")
+            log.observer = self._risk.observe
         req = self._parse(body, gp)
+        turns = [m for m in req["messages"] if m["role"] not in ("system", "developer")]
+        if gp.reject_assistant_prefill and turns and turns[-1]["role"] == "assistant":
+            # The model would continue text the caller wrote as its own (sockpuppeting).
+            why = "the last message is the assistant's (prefill)"
+            log.log("gateway_input_blocked", reasons=[why], enforced=enforce)
+            if enforce:
+                raise HttpError(400, why + "; end with a user turn", "assistant_prefill")
         stream = req.pop("stream")
         include_usage = req.pop("include_usage")
         log.log(
@@ -2137,9 +2154,14 @@ class Gateway:
         token = CANCEL.set(checks)
         stage = "input"
         try:
-            blocked = self._screen_messages(req, mw, session)
+            blocked, old = self._screen_messages(req, mw, session)
             if blocked:
-                log.log("gateway_input_blocked", reasons=blocked, enforced=enforce)
+                log.log(
+                    "gateway_input_blocked",
+                    reasons=blocked,
+                    enforced=enforce,
+                    **({"history_only": True} if old else {}),
+                )
                 if enforce:
                     raise HttpError(400, "request blocked by input policy", "input_blocked")
             stage = "outbound"
@@ -2597,7 +2619,7 @@ class Gateway:
 
     def _screen_messages(
         self, req: dict[str, Any], mw: AgentMiddleware, session: Session
-    ) -> list[str]:
+    ) -> tuple[list[str], bool]:
         """Injection screen of every string the model reads: content parts, each run of a
         role's text the model reads as one (a message's parts, consecutive same-role messages)
         also joined, and the other fields a chat template renders (``name``, history
@@ -2611,11 +2633,26 @@ class Gateway:
         flagged: list[dict[str, Any]] = []
         records: dict[str, list[str]] = {_ev.PROMPT: [], _ev.UNTRUSTED_INPUT: []}
         runs: list[tuple[str, list[str]]] = []
+        fresh: list[str] = []  # the caller's text new in this request
+        run_new: list[bool] = []  # per run: holds a new message
+        # Messages up to the last assistant turn are history the client re-sends every turn,
+        # whose findings the risk window counted when they were new; unless this actor never
+        # sent them (a made-up history), which the window remembers.
+        last = max(
+            (i for i, m in enumerate(req["messages"]) if m["role"] == "assistant"), default=-1
+        )
+        new = [i > last for i in range(len(req["messages"]))]
+        if self._risk is not None and mw.audit is not None:
+            unseen = self._risk.novel(mw.audit.actor, req["messages"])
+            new = [a or b for a, b in zip(new, unseen, strict=True)]
+        new_hit = [False]
 
         def check(where: str, text: str) -> bool:
             checkpoint()  # the check deadline (see _complete)
             scan = scanner.scan(text)
             if scan.signals or scan.truncated:
+                at = re.match(r"\w+\[(\d+)\]", where)
+                new_hit[0] = new_hit[0] or at is None or new[int(at[1])]
                 flagged.append(
                     {"source": where, "score": round(scan.score, 2), "signals": scan.signals}
                 )
@@ -2630,12 +2667,24 @@ class Gateway:
 
         cut: set[int] = set()  # runs with a part only a prefix of was screened
         role = None
+        called: dict[str, Any] = {}  # tool_call_id -> tool name, for the data-flow record
         for i, m in enumerate(req["messages"]):
             where = f"{m['role']}[{i}]"
+            for tc in m.get("tool_calls") or () if m["role"] == "assistant" else ():
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and isinstance(tc.get("id"), str):
+                    called[tc["id"]] = fn.get("name")
             untrusted = m["role"] == "tool"
             if untrusted:
                 # Taint whatever the content: an image or an empty list is still a tool result.
                 session.mark_untrusted(f"tool[{i}]")
+                call_id = m.get("tool_call_id")
+                name = called.get(call_id) if isinstance(call_id, str) else None
+                name = name or m.get("name")
+                if mw.guard is not None:
+                    # No matching call: recorded under a name no rule has (fail closed).
+                    who = name if isinstance(name, str) else f"tool[{i}]"
+                    mw.guard.record_result(who, m.get("content"), session)
             for part in m["content"] if isinstance(m.get("content"), list) else []:
                 ref = part.get("image_url") if isinstance(part, dict) else None
                 url = ref.get("url") if isinstance(ref, dict) else ref
@@ -2643,15 +2692,20 @@ class Gateway:
                     # The model server would fetch it from its own network position (SSRF).
                     # shortcut: inline data: images only; add a host allowlist if remote ones are needed.
                     reasons.append(f"{where}: remote image URL")
+                    new_hit[0] = new_hit[0] or new[i]
             for text in _field_strings(
                 {k: v for k, v in m.items() if k not in ("role", "content")}
             ):
                 check(f"{where}.fields", text)
             texts = _texts(m.get("content"))
+            if not untrusted and new[i]:
+                fresh += texts  # what the caller wrote: composition templates read these
             if _turn(m["role"]) != role:
                 runs.append((where, []))
+                run_new.append(False)
                 role = _turn(m["role"])
             runs[-1][1].extend(texts)
+            run_new[-1] = run_new[-1] or new[i]
             if not texts:
                 continue
             join_budget(texts)  # before any join of them is scanned (DLP, audit)
@@ -2671,6 +2725,7 @@ class Gateway:
             join_budget(group)
             joined_scan = None if k in cut else _join_signals(scanner, group, _live, budget=False)
             if joined_scan is not None:
+                new_hit[0] = new_hit[0] or run_new[k]
                 at = f"{where}(joined)"
                 flagged.append(
                     {
@@ -2681,6 +2736,8 @@ class Gateway:
                 )
                 if mw.block_on_injection:
                     reasons.append(f"{at}: injection signals: {', '.join(joined_scan.signals)}")
+        if self._risk is not None and mw.audit is not None:
+            self._risk.observe_texts(mw.audit, fresh)
         for event, texts in records.items():
             if texts and mw.audit is not None:
                 mw.audit.log(event, source="request", strings=len(texts), text="\n".join(texts))
@@ -2690,10 +2747,11 @@ class Gateway:
                 flagged=len(flagged),
                 sources=flagged[:_MAX_LISTED],
                 blocked=bool(reasons),
+                **({} if new_hit[0] else {"history_only": True}),
             )
         if len(reasons) > _MAX_LISTED:
             reasons = [*reasons[:_MAX_LISTED], f"(+{len(reasons) - _MAX_LISTED} more)"]
-        return reasons
+        return reasons, bool(reasons) and not new_hit[0]
 
     def _screen_outbound(
         self, req: dict[str, Any], upstream: Upstream, log: AuditLogger, gp: GroupPolicy

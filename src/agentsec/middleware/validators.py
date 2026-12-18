@@ -1235,6 +1235,12 @@ def _css_unescape(text: str) -> str:
     return _CSS_ESCAPE.sub(char, _CSS_NEWLINE.sub("\n", text))
 
 
+# A line start, inside any block quote or list item, where an HTML block may begin.
+_CONTAINER = r"(?m)^(?:[ \t]*(?:>|[-+*]|\d{1,9}[.)])(?=[ \t]|$))*[ \t]*"
+_HTML_BLOCK = re.compile(_CONTAINER + "<")
+_HTML_BLOCK_LONG = re.compile(_CONTAINER + r"<(?:(?:pre|script|style|textarea)\b|[!?])", re.I)
+
+
 def _code_spans(text: str) -> list[tuple[int, int]]:
     """CommonMark code spans: a backtick run closes at the next run of the same length in the
     same paragraph. A span never crosses a blank line: a stray backtick two paragraphs apart
@@ -1245,8 +1251,11 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     (``<https://ok/`>``), a backslash escape (``\\` ``), and a link destination, title or
     reference label after "]", or a definition after "]:" (``[x](https://ok/`)``). Rather than
     mirror each renderer, a paragraph where a backtick run is escaped or sits between a "<" and
-    a ">", or where a span opens after a "](", "][" or "]:", gets no code spans: it fails
-    closed."""
+    a ">", or where a span opens after a line starting "<" (also in a quote or list item) or
+    after a "](", "][" or "]:", gets no code spans: it fails closed. After a line starting
+    "<pre", "<script", "<style", "<textarea", "<!" or "<?" (an HTML block that may run past a
+    blank line) no span counts. An HTML block (a line starting "<div" or "<x-y>") keeps backticks literal
+    and runs to the blank line, so an unclosed tag after it ("<div>\n`<form a=b `") is live."""
     found = list(re.finditer(r"(?<!\\)(\\*)(`+)", text))  # linear: starts a backslash run
     runs = [m.span(2) for m in found]
     escaped = [len(m[1]) % 2 == 1 for m in found]
@@ -1254,6 +1263,12 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     maybe = [m.start() for m in _SPAN_BREAK.finditer(text)]
     opens = [m.start() for m in re.finditer("<", text)]
     closes = [m.start() for m in re.finditer(">", text)]
+    blocks = [m.end() for m in _HTML_BLOCK.finditer(text)]  # may start an HTML block
+    # One that may run past a blank line (types 1-5: <pre>, <!--, <?...): none after it.
+    if raw := _HTML_BLOCK_LONG.search(text):
+        text_end = raw.end()
+    else:
+        text_end = len(text) + 1
     links = [m.start() for m in re.finditer(r"\][(\[:]", text)]
 
     def between(positions: list[int], lo: int, hi: int) -> bool:
@@ -1285,13 +1300,20 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
         else:
             here = paragraphs[k]
             # Only an opener is checked here: "`![a](//x)`" closes after a "](" of its own.
-            if between(links, breaks[here - 1] if here else 0, runs[k][0]) or between(
-                maybe, runs[k][1], runs[j][0]
+            first = breaks[here - 1] if here else 0
+            if (
+                between(links, first, runs[k][0])
+                or between(blocks, first, runs[k][0] + 1)
+                or between(maybe, runs[k][1], runs[j][0])
             ):
                 unsure.add(here)
             found_spans.append((here, runs[k][0], runs[j][1]))
             k = j + 1
-    return [(start, stop) for here, start, stop in found_spans if here not in unsure]
+    return [
+        (start, stop)
+        for here, start, stop in found_spans
+        if here not in unsure and start < text_end
+    ]
 
 
 def _md_target(text: str, pos: int, dests: list[str], refs: list[str]) -> bool:
@@ -1833,9 +1855,67 @@ _DANGEROUS = (
     (_scheme("javascript"), "javascript: URL", True),
     (_scheme("vbscript"), "vbscript: URL", True),
     (_InTagEventHandler(), "inline event handler", False),
-    (re.compile(r"data\s*\\?:\s*text\\?/html", re.IGNORECASE), "data:text/html URL", True),
+    (
+        # Documents a browser runs script in: HTML, SVG and XML (incl. XHTML) data URLs.
+        re.compile(
+            r"\bdata\s*\\?:\s*(?:text\\?/html|image\\?/svg|(?:text|application)\\?/(?:[\w.+-]*\+)?xml)",
+            re.IGNORECASE,
+        ),
+        "script-capable data: URL",
+        True,
+    ),
     (re.compile(r"<\s*(?:iframe|object|embed)\b", re.IGNORECASE), "embedded frame/object", False),
 )
+
+
+class _InTagFormAttribute(_InTagEventHandler):
+    """``form=`` (an input or button outside any form joins one on the page by its id) and the
+    ``formaction``/``formmethod``/... overrides, inside a tag, read as the event handlers are."""
+
+    _HANDLER = re.compile(r"form(?:action|method|enctype|target)?", re.IGNORECASE)
+
+
+# A tag is open when its name ends at whitespace, "/" or ">" (or the text ends): "<base-button>"
+# and "<metadata>" are other elements. Checked outside code spans as well as fences: these names
+# are common in prose about HTML and JSX ("wrap the inputs in a `<form>`").
+_END = r"(?=[\t\n\f\r />]|$)"
+_DANGEROUS_OUTSIDE_CODE = (
+    (
+        re.compile(r"<\s*(?:frame|frameset|applet|portal)" + _END, re.IGNORECASE),
+        "embedded frame/object",
+        False,
+    ),
+    # A form posts with the reader's cookies to the page's own origin (CSRF): one click on a
+    # rendered "Confirm" button, or a button that joins a form already on the page.
+    (re.compile(r"<form" + _END, re.IGNORECASE), "form (CSRF)", False),
+    (_InTagFormAttribute(), "form (CSRF)", False),
+    # <meta http-equiv=refresh> navigates with no click; <base href> re-points every relative
+    # link and script the page loads after the answer.
+    (re.compile(r"<(?:meta|base|link)" + _END, re.IGNORECASE), "meta/base/link tag", False),
+)
+
+
+def _blank_code_spans(text: str) -> str:
+    """``text`` with inline code spans blanked (same length): a renderer shows them as text."""
+    spans = _code_spans(text)
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        parts += (text[cursor:start], " " * (end - start))
+        cursor = end
+    return "".join(parts) + text[cursor:]
+
+
+# Policy names for DangerousContentValidator's action (gateway output.active_content, LiteLLM
+# agentsec_active_content): what happens to script, frames, forms and similar markup in answers.
+ACTIVE_CONTENT: dict[str, Action | None] = {
+    "block": Action.BLOCK,
+    "redact": Action.REDACT,
+    "warn": Action.WARN,
+    "off": None,
+}
 
 # "&" that starts a character reference (named, decimal or hex, ";" optional).
 _CHAR_REF = re.compile(r"&(?=#?[A-Za-z0-9])")
@@ -1855,14 +1935,19 @@ class DangerousContentValidator:
     def check(self, text: str) -> list[Violation]:
         text = _outside_fences(text)  # code in a fenced block is shown, never rendered
         decoded = _unescape(text)
-        return [
-            Violation(self.name, f"{label} in output", self.action)
+        prose = _blank_code_spans(text)
+        found = [
+            label
             for pattern, label, check_decoded in _DANGEROUS
             if pattern.search(text) or (check_decoded and pattern.search(decoded))
+        ] + [label for pattern, label, _ in _DANGEROUS_OUTSIDE_CODE if pattern.search(prose)]
+        return [
+            Violation(self.name, f"{label} in output", self.action)
+            for label in dict.fromkeys(found)
         ]
 
     def sanitize(self, text: str) -> str:
-        for pattern, _, _ in _DANGEROUS:
+        for pattern, _, _ in (*_DANGEROUS, *_DANGEROUS_OUTSIDE_CODE):
             text = pattern.sub("[removed]", text)
         decoded = _unescape(text)
         if any(check and pattern.search(decoded) for pattern, _, check in _DANGEROUS):
@@ -2038,13 +2123,19 @@ class OutputGuard:
         protected: Sequence[str] = (),
         dlp: DlpPolicy = DEFAULT_DLP,
         links_action: Action | None = None,
+        active_content: Action | None = Action.BLOCK,
     ) -> OutputGuard:
-        """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup."""
+        """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup.
+
+        ``active_content``: the action on script, frames, forms and other markup that runs or
+        submits once rendered as HTML (:class:`DangerousContentValidator`); None turns it off,
+        for clients that never render answers as HTML or markdown."""
         validators: list[OutputValidator] = [
             DlpValidator(dlp),
             ExfilLinkValidator(allowed_hosts, links_action=links_action),
-            DangerousContentValidator(),
         ]
+        if active_content is not None:
+            validators.append(DangerousContentValidator(active_content))
         if protected:
             validators.append(ProtectedStringValidator(protected))
         return cls(validators)

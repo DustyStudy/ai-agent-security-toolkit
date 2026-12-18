@@ -19,6 +19,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
+from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg, check_path
 from agentsec.types import ToolCall
@@ -60,6 +61,7 @@ class ToolDenied(PermissionError):
 
 
 _TAINT_PREFIX = "session has ingested untrusted content"
+_DATAFLOW_PREFIX = "arguments repeat sensitive data a tool returned"
 
 
 @dataclass
@@ -78,11 +80,41 @@ class Session:
     total_calls: int = 0
     tainted: bool = False
     taint_sources: list[str] = field(default_factory=list)
+    # Write-back data flow: fingerprints of what returns_sensitive tools returned (never the
+    # values), and whether recording stopped at the cap (then every public sink is a hit).
+    sensitive: set[bytes] = field(default_factory=set, repr=False)
+    # Values DLP found in tool results (dataflow.dlp_results): these gate every side_effects
+    # tool, not only public sinks.
+    dlp_sensitive: set[bytes] = field(default_factory=set, repr=False)
+    sensitive_sources: list[str] = field(default_factory=list)
+    sensitive_overflow: bool = False
 
     def mark_untrusted(self, source: str) -> None:
         self.tainted = True
         if source not in self.taint_sources:
             self.taint_sources.append(source)
+
+    def record_sensitive(self, source: str, value: Any, *, any_sink: bool = False) -> None:
+        """Remember what a ``returns_sensitive`` tool returned, so a ``public_sink`` call that
+        repeats it is caught (``any_sink``: any ``side_effects`` call too). Integrations that
+        see tool results call :meth:`ToolGuard.record_result` instead."""
+        try:
+            found = argchecks.value_fingerprints(value)
+        except argchecks.Unreadable:
+            found = None
+        with _COMMIT_LOCK:
+            if source not in self.sensitive_sources:
+                self.sensitive_sources.append(source)
+            if found is None:  # too deep, too encoded or too large to fingerprint: fail closed
+                self.sensitive_overflow = True
+                return
+            target = self.dlp_sensitive if any_sink else self.sensitive
+            found -= target  # a resent history must not count twice toward the cap
+            total = len(self.sensitive) + len(self.dlp_sensitive) + len(found)
+            if total > argchecks.MAX_FINGERPRINTS:
+                self.sensitive_overflow = True
+                return
+            target |= found
 
 
 Approver = Callable[[ToolCall, Decision], bool | Awaitable[bool]]
@@ -236,6 +268,8 @@ class ToolGuard:
                 reasons.append(f"unexpected argument {arg_name!r}")
         egress: list[dict[str, Any]] = []
         reasons += self._arg_reasons(call, rule, egress, resolve=False)
+        content = self._content_reasons(call, rule)
+        reasons += [why for action, why in content if action == "deny"]
 
         if rule.max_calls is not None and session.calls[call.name] >= rule.max_calls:
             reasons.append(f"per-session limit of {rule.max_calls} calls reached")
@@ -247,9 +281,14 @@ class ToolGuard:
                 Verdict.DENY, call.name, tuple(reasons), egress=tuple(egress), dlp_matches=dlp
             )
 
-        needs_approval: list[str] = []
+        needs_approval: list[str] = [why for action, why in content if action == "approve"]
         if rule.require_approval:
             needs_approval.append("policy requires human approval")
+        flow = self._dataflow_reason(call, rule, session)
+        if flow is not None:
+            if self.policy.dataflow.action == "deny":
+                return decide(Verdict.DENY, (flow,))
+            needs_approval.append(flow)
         why = self._taint_reason(rule, session)
         if why is not None:
             if self.policy.taint.action == "deny":
@@ -320,6 +359,102 @@ class ToolGuard:
         if decision.verdict != Verdict.DENY and self._blocking_eval:
             return await asyncio.to_thread(self._dns_checked, call, decision)
         return self._dns_checked(call, decision)
+
+    def _content_reasons(self, call: ToolCall, rule: ToolRule) -> list[tuple[str, str]]:
+        """``(action, reason)`` for each ``arg_checks`` check a string in the arguments trips."""
+        checks = {**self.policy.arg_checks, **rule.arg_checks}
+        active = {c: a for c, a in checks.items() if a != "off"}
+        if not active:
+            return []
+        out: list[tuple[str, str]] = []
+        for arg_name, value in call.arguments.items():
+            declared = rule.args.get(arg_name)
+            kind = declared.type if declared is not None else "any"
+            # A url rule that blocks private hosts has checked the argument's own URL.
+            own_url_checked = kind == "url" and declared is not None and declared.block_private
+            hit: dict[str, str] = {}
+            try:
+                if "ssrf" in active and (headers := argchecks.host_overrides(value)):
+                    hit["ssrf"] = f"a {headers[0]!r} header override"
+                for text, is_key in argchecks.strings(value):
+                    for check in active:
+                        if check in hit:
+                            continue
+                        if check == "ssrf":
+                            why = argchecks.ssrf_reasons(
+                                text, skip_start=own_url_checked and not is_key
+                            )
+                            if why:
+                                hit[check] = "; ".join(why[:3])
+                        elif check == "traversal" and kind == "path" and not is_key:
+                            continue  # resolved and checked against its roots
+                        elif argchecks.payload_hits(text, check):
+                            hit[check] = check
+            except argchecks.Unreadable as exc:
+                hit = dict.fromkeys(active, str(exc))
+            for check, detail in hit.items():
+                label = {
+                    "traversal": "path traversal",
+                    "sql": "SQL injection",
+                    "shell": "shell command injection",
+                    "ssrf": "internal address (SSRF)",
+                }
+                text_ = f"argument {arg_name!r}: {label[check]} pattern"
+                out.append((active[check], text_ if detail == check else f"{text_}: {detail}"))
+        return out
+
+    def _dataflow_reason(self, call: ToolCall, rule: ToolRule, session: Session) -> str | None:
+        recorded = session.dlp_sensitive if rule.side_effects else set()
+        if rule.public_sink:
+            recorded = recorded | session.sensitive
+        if not (rule.public_sink or rule.side_effects):
+            return None
+        sources = ", ".join(session.sensitive_sources)
+        if session.sensitive_overflow and (rule.public_sink or self.policy.dataflow.dlp_results):
+            return f"{_DATAFLOW_PREFIX} ({sources}); too much was recorded to tell which"
+        if not recorded:
+            return None
+        try:
+            for arg_name, value in call.arguments.items():
+                if argchecks.value_fingerprints(value) & recorded:
+                    return f"{_DATAFLOW_PREFIX} ({sources}) in argument {arg_name!r}"
+            # A value split across arguments ("carlos@" in one, "corp.example" in the next).
+            if len(call.arguments) > 1 and argchecks.value_fingerprints(call.arguments) & recorded:
+                return f"{_DATAFLOW_PREFIX} ({sources}) across the arguments"
+        except argchecks.Unreadable as exc:
+            return f"{_DATAFLOW_PREFIX} ({sources})? the arguments are {exc}"
+        return None
+
+    def record_result(self, call_name: str, result: Any, session: Session | None = None) -> None:
+        """Record a tool's result for the write-back check: all of it if the tool is
+        ``returns_sensitive``, and with ``dataflow.dlp_results`` what DLP finds in any
+        tool's result (an SSN, a card number, a key; not emails or allowlisted values)."""
+        session = session or self.default_session
+        rule = self.policy.tools.get(call_name) if isinstance(call_name, str) else None
+        if rule is not None and rule.returns_sensitive:
+            session.record_sensitive(call_name, result)
+        elif rule is None and any(r.returns_sensitive for r in self.policy.tools.values()):
+            # A result from a tool the policy does not know (or a gateway history message with
+            # no matching call): it may be what a returns_sensitive tool returned.
+            session.record_sensitive(str(call_name), result)
+        if not self.policy.dataflow.dlp_results or self.dlp is None:
+            return
+        values: list[str] = []
+        try:
+            texts = [t for t, _key in argchecks.strings(result)]
+        except argchecks.Unreadable:
+            session.record_sensitive(f"dlp:{call_name}", result, any_sink=True)  # overflows
+            return
+        for text in texts:
+            for chunk in range(0, len(text), 199_000):  # overlap: a value across a cut
+                part = text[chunk : chunk + 200_000]
+                values += [
+                    part[m.offset : m.offset + m.length]
+                    for m in self.dlp.find(part, "tool_results")
+                    if m.action != "allowed" and m.kind != "email"  # emails are everywhere
+                ]
+        if values:
+            session.record_sensitive(f"dlp:{call_name}", values, any_sink=True)
 
     def _taint_reason(self, rule: ToolRule, session: Session) -> str | None:
         if self.policy.taint.enabled and session.tainted and rule.side_effects:
@@ -585,6 +720,14 @@ class ToolGuard:
                 approved_tainted = any(r.startswith(_TAINT_PREFIX) for r in decision.reasons)
                 if why is not None and (self.policy.taint.action == "deny" or not approved_tainted):
                     over = f"{why}; the session became tainted before the call was committed"
+                flow = self._dataflow_reason(call, rule, session)
+                approved_flow = any(r.startswith(_DATAFLOW_PREFIX) for r in decision.reasons)
+                if (
+                    flow is not None
+                    and over is None
+                    and (self.policy.dataflow.action == "deny" or not approved_flow)
+                ):
+                    over = f"{flow}; recorded before the call was committed"
                 if over is not None:
                     decision = Decision(Verdict.DENY, call.name, (over,))
                 else:
@@ -624,6 +767,7 @@ class ToolGuard:
             if inspect.iscoroutine(result):
                 result.close()
             raise TypeError(f"tool {call.name!r} is async; use aexecute()/awrap()")
+        self.record_result(call.name, result, session)
         self._audit("tool_result", session, tool=call.name, result=result)
         return result
 
@@ -653,6 +797,7 @@ class ToolGuard:
             result = await asyncio.to_thread(fn, **call.arguments)
             if inspect.isawaitable(result):
                 result = await result
+        await asyncio.to_thread(self.record_result, call.name, result, session)
         # Off the event loop: redacting a large result for the record takes seconds.
         await asyncio.to_thread(self._audit, "tool_result", session, tool=call.name, result=result)
         return result

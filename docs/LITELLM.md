@@ -107,6 +107,10 @@ Check the policy before you deploy: `agentsec policy validate --strict /etc/agen
 | `agentsec_unguarded_call_types` | list of strings | `[]` | Call types let through unchecked (audited `litellm_unguarded`). Cannot name a checked call type. |
 | `agentsec_check_timeout_s` | number in (0, 120] | `10` | Base time bound for one check. Each check also gets 200 seconds per million characters of the request or answer it reads (a 1,000,000-character coding context: 210 s with the default), up to 240 s in all. Longer fails closed in enforce mode (500 `internal_error`); in monitor mode it is audited and the call passes. See [Long contexts](#long-contexts). |
 | `agentsec_max_stream_bytes` | positive integer | `8388608` (8 MiB) | Largest streamed answer that is buffered and checked. |
+| `agentsec_active_content` | `block`, `redact`, `warn` or `off` | `block` | What happens to script, event handlers, frames, forms, `<meta>`/`<base>` and script-capable URLs in answers outside fenced code. See "Active content in answers" in docs/GATEWAY.md. |
+| `agentsec_risk_threshold` | integer 2-1000 | unset (off) | Write one `risk_threshold_exceeded` audit record when this many requests from one actor (user, key alias or key hash) were flagged by another check within `agentsec_risk_window_s`; also turns on composition templates (`risk_composition` when one actor's requests name 3 groups of one template). Alert only; per worker process. Files, batches and fine-tuning call types are refused (`unsupported_route`) unless listed in `agentsec_unguarded_call_types`. See "Cross-request risk window" in docs/GATEWAY.md. |
+| `agentsec_risk_window_s` | number, at most 604800 | `3600` | The rolling window for `agentsec_risk_threshold`. |
+| `agentsec_reject_assistant_prefill` | bool | `false` | Refuse (400 `assistant_prefill`) a request whose last `messages` or `input` item is the assistant's. See "Assistant prefill" in docs/GATEWAY.md. |
 
 Any other `agentsec_*` key stops startup, so a typo cannot drop a control.
 

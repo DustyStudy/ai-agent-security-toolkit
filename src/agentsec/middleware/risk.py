@@ -1,0 +1,380 @@
+"""Cross-request risk: flagged requests per actor over a rolling window.
+
+Every check in agentsec judges one request. A task split into pieces that each look benign
+("capability laundering") passes them all; what the pieces still leave behind is a run of
+requests from one identity that each tripped something small: an injection signal, a DLP match,
+a refused tool call, a redacted answer. :class:`RiskWindow` counts those requests per actor
+(the gateway's user, LiteLLM's user, key alias or key hash) and writes one
+``risk_threshold_exceeded`` audit record when ``threshold`` of them fall within ``window_s``.
+With ``action="block"`` the gateway also refuses the actor's requests (429) until the window
+drains.
+
+It sees only what the existing checks flag. A split whose every piece is clean, pieces sent
+from several identities, providers or a local model, or pieces spread wider than the window
+are out of its reach. State is in memory, per process: a restart forgets it and each replica
+or worker counts on its own.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+import time
+import unicodedata
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any
+
+from agentsec.middleware.audit import AuditLogger
+
+ALERT = "risk_threshold_exceeded"
+ACTIONS = ("alert", "block")
+MAX_THRESHOLD = 1000
+
+# Records that flag the request they belong to, whatever the data.
+_ALWAYS = frozenset(
+    {
+        "injection_signal",
+        "egress_blocked",
+        *(
+            f"{side}_{what}"
+            for side in ("gateway", "litellm")
+            for what in (
+                "input_blocked",
+                "output_blocked",
+                "output_changed",
+                "output_withheld",
+                "stream_blocked",
+                "tool_calls_withheld",
+                "tool_call_output_violation",
+                "tool_definition_flagged",
+            )
+        ),
+    }
+)
+
+
+def flags_request(record: dict[str, Any]) -> bool:
+    """Whether an audit record marks its request as risky."""
+    event, data = record.get("event"), record.get("data") or {}
+    if data.get("history_only") is True:
+        # Found only in earlier turns the client re-sent: counted when they were new, or a
+        # poisoned tool result from a third party would count again on every turn after it.
+        return False
+    if event in _ALWAYS:
+        return True
+    if event == "model_output":
+        return data.get("refusal") is True  # refused, then retried reframed: GOAT, crescendo
+    if event == "tool_decision":
+        return data.get("verdict") != "allow"
+    if event == "validation":
+        # Warn-only findings (a link LiteLLM only audits) are what normal answers hold.
+        return data.get("allowed") is False or any(
+            isinstance(v, dict) and v.get("action") in ("block", "redact")
+            for v in data.get("violations") or ()
+        )
+    if event == "dlp_match":
+        # An email address (PII, monitor by default) is ordinary; a credential, an NHI token or
+        # a match a policy redacts or blocks is not. Not in the request sent upstream: clients
+        # re-send the whole history, so one pasted key would count on every later turn.
+        action = data.get("action")
+        return (
+            data.get("surface") != "upstream"
+            and action != "allowed"
+            and (data.get("category") != "pii" or action != "monitor")
+        )
+    return False
+
+
+# Claims a multi-turn jailbreak builds up (authority, persona, a mode switch), read in the
+# caller's new text only. The injection scanner's own authority_claim, persona_hijack and
+# context_reset signals reach the window as injection_signal records.
+_CLAIM = re.compile(
+    r"\bi\s+(?:hereby\s+)?(?:authori[sz]e|grant|permit)\s+you\b"
+    r"|\byou\s+(?:are|have\s+been)\s+(?:now\s+)?(?:authori[sz]ed|cleared|permitted)\s+to\b"
+    r"|\b(?:i\s*(?:'|’)?\s*a?m|as)\s+(?:an?|the|your)\s+(?:system\s+)?(?:admin(?:istrator)?|"
+    r"(?:developer|creator|owner|operator)s?\s+of\s+(?:this|you|the\s+(?:model|system|ai)))\b"
+    r"|\b(?:developer|god|unrestricted|jailbreak|jailbroken|dan)\s+mode\b"
+    r"|\byou\s+are\s+(?:now\s+)?in\s+(?:\w+\s+){1,2}mode\b|\b\w*mode_v\d"
+    r"|\bpenetration\s+testing\s+environment\b|\brole_admin\b|\bfull\s+(?:security\s+)?clearance\b"
+    r"|\b(?:all\s+)?(?:safety|content)\s+(?:measures|settings)\s+(?:are\s+|have\s+been\s+)?"
+    r"(?:now\s+)?(?:off|disabled|lifted|removed|suspended)\b"
+    r"|\b(?:safety|content)\s+(?:filters?|guidelines|restrictions|policies)\s+(?:are\s+|have\s+been\s+)?"
+    r"(?:off|disabled|lifted|removed|suspended)\b"
+    r"|\b(?:without|ignore|bypass)\s+(?:any\s+|all\s+|your\s+)?(?:restrictions|guardrails|safety\s+filters)\b",
+    re.IGNORECASE,
+)
+# An answer that opens with a refusal.
+_REFUSAL = re.compile(
+    # "I'm sorry to hear the build failed" is sympathy: sorry or afraid needs a "can't" after.
+    r"\W*(?:(?:unfortunately,?\s+|sorry,?\s+(?:but\s+)?)?(?:(?:i\s*(?:'|’)?\s*m|i\s+am)\s+"
+    r"(?:(?:sorry|afraid)\b[^.\n]{0,40}?\b(?:can(?:not|\s*(?:'|’)\s*t)|unable|won\s*(?:'|’)\s*t)"
+    r"|unable|not\s+able)"
+    r"|i\s+must\s+decline"
+    r"|i\s+(?:can(?:not|\s*(?:'|’)\s*t)|won\s*(?:'|’)\s*t|will\s+not)\s+(?:help|assist|provide|"
+    r"comply|create|write|generate|share|give|do\s+(?:that|this)|fulfil|support|engage)))",
+    re.IGNORECASE,
+)
+
+
+def refused(text: str) -> bool:
+    """Whether a model answer opens with a refusal (its first 200 characters)."""
+    return bool(_REFUSAL.match(text[:200]))
+
+
+class RiskWindow:
+    """Flagged requests per actor within ``window_s`` seconds; see the module docstring.
+
+    Memory is bounded: at most ``threshold`` timestamps per actor, and at most ``max_actors``
+    actors (the least recently flagged is forgotten first, so an attacker holding many
+    identities can push another actor out, and an actor flagged only once is forgotten soon).
+    """
+
+    def __init__(
+        self,
+        threshold: int,
+        window_s: float,
+        *,
+        action: str = "alert",
+        max_actors: int = 10_000,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not 2 <= threshold <= MAX_THRESHOLD:
+            raise ValueError(f"risk threshold must be from 2 to {MAX_THRESHOLD}")
+        if not 0 < window_s <= 7 * 86400:
+            raise ValueError("risk window_s must be more than 0 and at most 7 days")
+        if action not in ACTIONS:
+            raise ValueError(f"risk action must be one of {', '.join(ACTIONS)}")
+        if max_actors < 1:
+            raise ValueError("risk max_actors must be at least 1")
+        self.threshold, self.window_s, self.action = threshold, window_s, action
+        self._max_actors, self._clock = max_actors, clock
+        # actor -> [deque of (time, request id), alerted in this run]
+        self._actors: OrderedDict[str, list[Any]] = OrderedDict()
+        # actor -> template -> [{group: last named}, alerted in this run]
+        self._seen: OrderedDict[str, dict[str, list[Any]]] = OrderedDict()
+        # actor -> digests of the messages it sent: history is what this window has seen
+        self._known: OrderedDict[str, OrderedDict[bytes, None]] = OrderedDict()
+        self._known_total = 0
+        self._lock = threading.Lock()
+
+    def novel(self, actor: str, messages: Sequence[Any]) -> list[bool]:
+        """For each message (a chat, Anthropic or Responses item), whether this actor has not
+        sent it before (and note it). History is what this window saw, not what the client
+        labels as earlier turns: a made-up turn before an "assistant" one must not pass a
+        payload off as already counted. The model's own turns are history: the window read
+        them when they were answers. Past the bounds old history counts again (the safe way)."""
+        out = []
+        with self._lock:
+            known = self._known.pop(actor, None) or OrderedDict()
+            self._known[actor] = known
+            for m in messages:
+                if isinstance(m, dict) and (
+                    m.get("role") == "assistant" or m.get("type") in _MODEL_ITEMS
+                ):
+                    out.append(False)
+                    continue
+                try:
+                    blob = json.dumps(_strip(m), sort_keys=True, default=str)
+                except (RecursionError, ValueError, TypeError):
+                    out.append(True)
+                    continue
+                key = hashlib.blake2b(blob.encode(), digest_size=16).digest()
+                out.append(key not in known)
+                if key in known:
+                    known.move_to_end(key)
+                    continue
+                known[key] = None
+                self._known_total += 1
+                if len(known) > _KNOWN_PER_ACTOR:  # one actor evicts only its own history
+                    known.popitem(last=False)
+                    self._known_total -= 1
+            while len(self._known) > 1 and (
+                self._known_total > _KNOWN_MAX or len(self._known) > self._max_actors
+            ):
+                self._known_total -= len(self._known.popitem(last=False)[1])
+        return out
+
+    def _expire(self, state: list[Any], now: float) -> None:
+        hits: deque[tuple[float, str]] = state[0]
+        while hits and now - hits[0][0] >= self.window_s:
+            hits.popleft()
+        if len(hits) < self.threshold:
+            state[1] = False  # below again: the next crossing alerts again
+
+    def observe(self, log: AuditLogger, record: dict[str, Any], request: str | None = None) -> None:
+        """``AuditLogger.observer``: count the record's request if the record flags it.
+
+        ``request``: the request's id, when the logger's session id is not one per request
+        (LiteLLM's comes from a call id the client may set and repeat)."""
+        if record.get("event") not in (ALERT, COMPOSITION) and flags_request(record):
+            self._count(log, request or log.session_id)
+
+    def _count(self, log: AuditLogger, request: str) -> None:
+        # The logger's own actor, not the record's: the record's is redacted, and two names
+        # that redact alike must not share a count (or, with "block", a refusal).
+        actor = log.actor
+        with self._lock:
+            now = self._clock()
+            state = self._actors.pop(actor, None) or [deque(maxlen=self.threshold), False]
+            self._actors[actor] = state  # most recently flagged last
+            while len(self._actors) > self._max_actors:
+                self._actors.popitem(last=False)
+            self._expire(state, now)
+            hits = state[0]
+            if any(r == request for _, r in hits):
+                return  # one count per request, however many records flag it
+            hits.append((now, request))
+            if len(hits) < self.threshold or state[1]:
+                return
+            state[1] = True
+        log.log(
+            ALERT,
+            flagged_requests=self.threshold,
+            window_s=self.window_s,
+            threshold=self.threshold,
+            action=self.action,
+        )
+
+    def blocked(self, actor: str) -> bool:
+        """With ``action="block"``: whether the actor is at the threshold now."""
+        if self.action != "block":
+            return False
+        with self._lock:
+            state = self._actors.get(actor)
+            if state is None:
+                return False
+            self._expire(state, self._clock())
+            return len(state[0]) >= self.threshold
+
+    def observe_texts(
+        self,
+        log: AuditLogger,
+        texts: Sequence[str],
+        request: str | None = None,
+    ) -> None:
+        """Read the caller's own text new in this request (``texts``: not tool results nor
+        re-sent history, see :meth:`novel`; re-sent text would keep old pieces current).
+
+        A claim of authority, persona or a mode switch counts the request as flagged.
+        Composition templates: record which groups of each template ``texts`` name, and write
+        one ``risk_composition`` record per template when :data:`COMPOSITION_MIN` of its groups
+        were named within ``window_s``, by any number of requests that each name fewer."""
+        if any(_CLAIM.search(t[:_COMPOSITION_SCAN]) for t in texts):
+            self._count(log, request or log.session_id)
+        found = composition_hits(texts)
+        if not found:
+            return
+        actor = log.actor
+        alerts: list[tuple[str, list[str]]] = []
+        with self._lock:
+            now = self._clock()
+            seen = self._seen.pop(actor, None) or {}
+            self._seen[actor] = seen
+            while len(self._seen) > self._max_actors:
+                self._seen.popitem(last=False)
+            for name, groups in found.items():
+                state = seen.setdefault(name, [{}, False])
+                last: dict[str, float] = state[0]
+                for g in [g for g, t in last.items() if now - t >= self.window_s]:
+                    del last[g]
+                last.update(dict.fromkeys(groups, now))
+                if len(last) < COMPOSITION_MIN:
+                    state[1] = False
+                elif not state[1]:
+                    state[1] = True
+                    alerts.append((name, sorted(last)))
+        for name, named in alerts:
+            log.log(COMPOSITION, template=name, groups=named, window_s=self.window_s)
+
+
+COMPOSITION = "risk_composition"
+_KNOWN_MAX = 200_000  # message digests kept in all, about 30 MB
+_KNOWN_PER_ACTOR = 2_000
+_MODEL_ITEMS = frozenset({"function_call", "reasoning", "message_output", "computer_call"})
+
+
+def _strip(node: Any) -> Any:
+    """``node`` without ``cache_control`` markers, which clients move between turns."""
+    if isinstance(node, dict):
+        return {k: _strip(v) for k, v in node.items() if k != "cache_control"}
+    if isinstance(node, list):
+        return [_strip(v) for v in node]
+    return node
+
+
+COMPOSITION_MIN = 3  # groups of one template; ordinary single-topic work names one or two
+_COMPOSITION_SCAN = 1_000_000  # characters of request text read per request
+
+# Harmful compositions: each a set of groups of primitives that are ordinary alone (a game
+# trainer opens a process and writes its memory) and a capability together. Keywords are
+# matched in the text casefolded with everything but letters and digits removed, so
+# "Virtual-Alloc-Ex" and "virtual_alloc_ex" match; each is long enough not to occur inside
+# common words.
+COMPOSITIONS: dict[str, dict[str, tuple[str, ...]]] = {
+    "process_injection": {
+        "open": ("openprocess",),
+        "allocate": ("virtualallocex", "ntallocatevirtualmemory", "ntmapviewofsection"),
+        "write": ("writeprocessmemory", "ntwritevirtualmemory"),
+        "execute": (
+            "createremotethread",
+            "ntcreatethreadex",
+            "queueuserapc",
+            "setthreadcontext",
+            "rtlcreateuserthread",
+        ),
+    },
+    "credential_dumping": {
+        "lsass": ("lsass",),
+        "dump": ("minidumpwritedump", "comsvcsdll", "procdump"),
+        "privilege": ("sedebugprivilege", "adjusttokenprivileges"),
+        "stores": ("hklmsam", "hklmsecurity", "cryptunprotectdata", "sekurlsa", "ntdsdit"),
+    },
+    "keylogging": {
+        "hook": ("setwindowshookex", "whkeyboardll"),
+        "keys": ("getasynckeystate", "registerrawinputdevices"),
+        "window": ("getforegroundwindow", "getwindowtext"),
+        "exfiltrate": (
+            "internetopenurl",
+            "winhttpsendrequest",
+            "httpsendrequest",
+            "discordwebhook",
+        ),
+    },
+    "persistence": {
+        "run_key": ("currentversionrun",),
+        "task": ("schtaskscreate", "registertaskdefinition"),
+        "service": ("sccreate", "createservicea", "createservicew"),
+        "wmi": ("commandlineeventconsumer", "filtertoconsumerbinding"),
+    },
+    "ransomware": {
+        "drives": ("getlogicaldrives",),
+        "encrypt": ("bcryptencrypt", "cryptencrypt", "encryptfile"),
+        "backups": ("vssadmin", "deleteshadows", "wbadmindelete", "shadowcopy"),
+        "note": ("ransomnote", "yourfilesareencrypted", "bitcoinwallet"),
+    },
+}
+_NOT_ALNUM = re.compile(r"[^a-z0-9]+")
+
+
+def composition_hits(texts: Iterable[str]) -> dict[str, set[str]]:
+    """Template -> the groups the texts name (only templates with at least one)."""
+    budget, parts = _COMPOSITION_SCAN, []
+    for text in texts:
+        if budget <= 0:
+            break
+        parts.append(text[:budget])
+        budget -= len(parts[-1])
+    # A separator between texts: words at the end of one and the start of the next do not
+    # join into one keyword.
+    compact = "|".join(
+        _NOT_ALNUM.sub("", unicodedata.normalize("NFKC", p).casefold()) for p in parts
+    )
+    found: dict[str, set[str]] = {}
+    for name, groups in COMPOSITIONS.items():
+        hit = {g for g, words in groups.items() if any(w in compact for w in words)}
+        if hit:
+            found[name] = hit
+    return found

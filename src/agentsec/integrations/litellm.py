@@ -301,7 +301,17 @@ class AgentsecGuardrail(CustomGuardrail):
                 if joined:  # every kept chunk as one text: a split instruction is seen whole
                     whole = {**data, "messages": [{"role": "user", "content": joined}]}
                     check = functools.partial(self._checker.check_request, source="retrieved")
-                    await self._thread(check, whole, "acompletion", who, size=len(joined))
+                    found, _ = await self._thread(
+                        check, whole, "acompletion", who, size=len(joined)
+                    )
+                    # Edits (enforce mode only; monitor mode's check recorded the finding): a
+                    # value split across chunks maps to no one chunk, so the context is refused.
+                    if found:
+                        code = "retrieved_split_finding"
+                        rec = functools.partial(record, code=code, enforced=True)
+                        await self._thread(rec, "litellm_input_blocked")
+                        msg = "retrieved context holds a value split across chunks"
+                        raise Blocked(code, msg)
             check = functools.partial(self._checker.check_request, source="retrieved")
             edits, _ = await self._thread(check, data, "acompletion", who, size=_chars(data))
             apply_edits(data, edits)

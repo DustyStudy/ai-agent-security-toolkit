@@ -130,6 +130,37 @@ def test_no_false_positive(text: str) -> None:
     assert not [f for f in find_sensitive(text) if f.category == "secret"]
 
 
+# Opus re-attack: a later command's flag is no passphrase; function keys and billing ids are
+# no credential; a query template is no signature.
+@pytest.mark.parametrize(
+    "text",
+    [
+        'ssh-keygen -R "[localhost]:2222"; scp -P 2222 f host:',
+        "ssh-keygen -R gitlab.local && sftp -P 2200 admin@gitlab.local",
+        "ssh-keygen -R bastion; ssh -f -N deploy@bastion.example.com",
+        "ssh-keygen -lf key.pub | grep -P 'SHA256:x'",
+        "sqlcmd -S db -Q x; scp -P 2222 f host:",
+        "const functionKey = e.key;",
+        "function_key = event.keyCode",
+        "user.subscription_key = subscription.id",
+        "url = base + '?signature={signature}'",
+        "?signature=RSA-SHA256",
+    ],
+)
+def test_reattack_no_false_positive(text: str) -> None:
+    assert not [f for f in find_sensitive(text) if f.category == "secret"], text
+
+
+def test_ssh_keygen_change_passphrase_redacts_both() -> None:
+    out = redact_text("ssh-keygen -p -f k -P 'Old8pass!x' -N 'New9pass!y'")[0]
+    assert "Old8pass" not in out and "New9pass" not in out
+
+
+def test_versioned_discord_webhook() -> None:
+    url = "https://discord.com/api/v10/web" + "hooks/123456789012345678/" + _rand(68)
+    assert url not in redact_text(url)[0]
+
+
 def test_new_rules_stay_linear() -> None:
     for chunk in ("M" + "a1" * 12 + ".", "123456789:AA", "abc1Q~", "pat" + "a" * 14 + ".", "EAAA1"):
         text = chunk * (150_000 // len(chunk))

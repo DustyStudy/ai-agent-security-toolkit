@@ -607,7 +607,8 @@ _CREDENTIAL_NAME = (
     r"|account[ \t_.-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
     # Ocp-Apim-Subscription-Key, x-functions-key; X-Amz-/X-Goog-Signature and a query
     # string's Signature= (CloudFront) sign a URL that works until it expires.
-    r"|(?:subscription|functions?)[ \t_-]?key|x-(?:amz|goog)-signature|(?<=[?&])signature"
+    r"|ocp-apim-subscription-key|subscription[ \t-]key|x-functions-key"
+    r"|x-(?:amz|goog)-signature|(?<=[?&])signature(?![ \t]*=[ \t]*(?:\{|(?i:rsa|sha|hmac)))"
     # A PIN is 4-12 digits (pin = "GPIO17" names a pin); fetch's credentials: "include",
     # "same-origin" and "omit" are a request mode (the word alone: include.x is a value).
     r"|pin(?=" + _AUTH_SEP + r"\d{4,12}(?![\w.-]))"
@@ -772,12 +773,12 @@ _CLI_FLAG = (
     # sqlcmd, bcp: -P is the password.
     + r"|"
     + _EDGE_START
-    + r"(?:sqlcmd|bcp|osql|isql)\b[^\n]{0,200}?[\s\"']-P(?:[ \t]+|"
+    + r"(?:sqlcmd|bcp|osql|isql)\b[^\n;&|]{0,200}?[\s\"']-P(?:[ \t]+|"
     + _ARGV_SEP
     + r")"
     + r"|"
     + _EDGE_START
-    + r"ssh-keygen\b[^\n]{0,200}?[\s\"']-[NP](?:[ \t]+|"
+    + r"ssh-keygen\b[^\n;&|]{0,200}?[\s\"']-[NP](?:[ \t]+|"
     + _ARGV_SEP
     + r")"
     + r"|"
@@ -1808,6 +1809,16 @@ _RULES: tuple[_Rule, ...] = (
         group=1,
         rest=re.compile(r"[^\s\"'&,;]*+"),
     ),
+    # ssh-keygen -p -P OLD -N NEW: the flag rule takes the first passphrase, this the last.
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(
+            _EDGE_START + r"ssh-keygen\b[^\n;&|]{0,200}[\s\"']-[NP][ \t]++[\"']?"
+            r"((?<=[\"'])[^\"'\n]{1,256}|(?<![\"'])[^\s\"';&|]{1,256})"
+        ),
+        group=1,
+    ),
     # The rules above read a short dash word (-abc, -sBN, -abcdef db) as the next flag. Outside
     # mysql-family clients (whose --password never takes a value after a blank) any one-dash
     # word of 2+ letters is the value: tool --password -sBN. A single letter (-v) stays a flag,
@@ -2527,7 +2538,9 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "discord_webhook",
         "secret",
-        re.compile(r"discord(?:app)?\.com/api/webhooks/([0-9]{5,20}/[A-Za-z0-9_-]{60,}+)"),
+        re.compile(
+            r"discord(?:app)?\.com/api/(?:v[0-9]{1,2}/)?webhooks/([0-9]{5,20}/[A-Za-z0-9_-]{60,}+)"
+        ),
         group=1,
     ),
     # Telegram bot token (id:AA...); "bot" glued before it in an API URL.
@@ -2535,7 +2548,7 @@ _RULES: tuple[_Rule, ...] = (
         "telegram_bot_token",
         "secret",
         re.compile(
-            r"(?<![0-9])[0-9]{8,10}:AA"
+            r"(?<![0-9])[0-9]{8,12}:AA"
             + _mixed("A-Za-z0-9_-")
             + r"[A-Za-z0-9_-]{32,33}(?![A-Za-z0-9_-])"
         ),
@@ -2556,7 +2569,7 @@ _RULES: tuple[_Rule, ...] = (
         "azure_client_secret",
         "secret",
         re.compile(
-            r"(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])"
+            r"(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.-]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])"
         ),
     ),
     _Rule("anthropic_api_key", "secret", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}+")),

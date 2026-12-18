@@ -62,15 +62,16 @@ def _fold_char(ch: str) -> str:
 # in AKIA) still reads, and is retyped, as the key. Only the secret scan reads them this way.
 _CONFUSABLE = dict(
     zip(
-        "АВЕКМНОРСТХаеорсухЅѕІіЈјԚԛԜԝһԁҮΑΒΕΖΗΙΚΜΝΟΡΤΥΧοιν",
-        "ABEKMHOPCTXaeopcyxSsIiJjQqWwhdYABEZHIKMNOPTYXoiv",
+        "АВЕКМНОРСТХаеорсухЅѕІіЈјԚԛԜԝһԁҮкΑΒΕΖΗΙΚΜΝΟΡΤΥΧοινρκυ",
+        "ABEKMHOPCTXaeopcyxSsIiJjQqWwhdYkABEZHIKMNOPTYXoivpku",
         strict=True,
     )
 )
 
 
 def _scan_fold_char(ch: str) -> str:
-    return _CONFUSABLE.get(ch) or _fold_char(ch)
+    # After NFKC, so a math or fullwidth form of a look-alike (U+1D6A8) maps too.
+    return "".join(_CONFUSABLE.get(c, c) for c in _fold_char(ch))
 
 
 def fold(text: str) -> str:

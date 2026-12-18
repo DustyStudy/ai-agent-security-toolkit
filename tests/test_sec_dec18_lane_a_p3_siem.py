@@ -40,19 +40,43 @@ def _http_server(status_for: Callable[[bytes], int]) -> tuple[HTTPServer, list[b
     return srv, bodies
 
 
-@pytest.mark.parametrize("status", [403, 500, 503])
-def test_http_content_refusal_sends_the_stub(status: int) -> None:
+@pytest.mark.parametrize("status", [403, 406])
+@pytest.mark.parametrize(
+    "rec",
+    [
+        REC,
+        # Codex review: text the ordinary stub keeps (action, actor, event) is left out.
+        {**REC, "actor": "<script>", "data": {"action": "<script>", "<script>": 1}},
+        {**REC, "event": "<script>"},
+    ],
+)
+def test_http_content_refusal_sends_a_bare_stub(status: int, rec: dict) -> None:
     srv, bodies = _http_server(lambda b: status if b"<script>" in b else 200)
     sink = HttpSink(f"http://127.0.0.1:{srv.server_port}/")
     try:
-        with pytest.raises(urllib.error.HTTPError):
-            sink.write(REC)  # the first refusal may be an outage: retried whole
-        sink.write(REC)  # the retry is refused again: its stub goes instead
+        sink.write(rec)
         sink.write({**REC, "seq": 8, "data": {}})
     finally:
         srv.shutdown()
-    assert len(bodies) == 4 and b"<script>" not in bodies[2]
-    assert b"siem_stub" in bodies[2] and b"siem_stub" not in bodies[3]
+    assert len(bodies) == 3 and b"<script>" not in bodies[1]
+    assert b"siem_stub" in bodies[1] and b'"seq":7' in bodies[1]
+    assert b"siem_stub" not in bodies[2]
+
+
+@pytest.mark.parametrize("status", [500, 503, 429])
+def test_http_outage_retries_the_record_whole(status: int) -> None:
+    # Codex review: 503, 503, 200 must not swap a deliverable record for its stub.
+    answers = [status, status]
+    srv, bodies = _http_server(lambda b: answers.pop(0) if answers else 200)
+    sink = HttpSink(f"http://127.0.0.1:{srv.server_port}/")
+    try:
+        for _ in range(2):
+            with pytest.raises(urllib.error.HTTPError):
+                sink.write(REC)
+        sink.write(REC)
+    finally:
+        srv.shutdown()
+    assert len(bodies) == 3 and all(b"<script>" in b for b in bodies)
 
 
 def test_http_endpoint_down_still_raises() -> None:

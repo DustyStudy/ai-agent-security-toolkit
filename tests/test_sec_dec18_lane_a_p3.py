@@ -49,3 +49,17 @@ def test_lookalike_fold_linear() -> None:
     start = time.process_time()
     find_sensitive("\u0410\u041a\u0406" * 70_000)
     assert time.process_time() - start < 5
+
+
+# Codex review: a math form NFKC folds to a look-alike (U+1D6A8 to Greek Alpha), Greek rho.
+@pytest.mark.parametrize("table", [{"A": "\U0001d6a8"}, {"p": "\u03c1"}])
+def test_lookalike_after_nfkc_and_greek_rho(table: dict[str, str]) -> None:
+    for secret in (AK, GH):
+        hidden = _swap(secret, table)
+        assert hidden not in redact_text("key " + hidden + " end")[0]
+
+
+def test_cyrillic_ka_in_a_token_body() -> None:
+    hidden = "gh" + "p_" + ("\u043a3xQ9zB") * 6
+    out = redact_text("key " + hidden + " end")[0]
+    assert hidden not in out and out.startswith("key ") and out.endswith(" end")

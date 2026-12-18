@@ -14,10 +14,10 @@ with backoff.
 
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import json
 import logging
+import re
 import select
 import socket
 import ssl
@@ -66,24 +66,36 @@ class RecordRejected(OSError):
 MAX_BODY_BYTES = 512 * 1024
 # Stub data keeps scalars that rank or explain the event, never caller text such as tool names.
 _STUB_TEXT_KEYS = frozenset({"verdict", "kind", "action", "code"})
+_STUB_BARE_KEYS = ("seq", "ts", "event", "prev_hash", "hash")
+_TRANSIENT = frozenset({408, 425, 429})
+_BARE = re.compile(r"[^A-Za-z0-9_.:+-]")
 
 
 def _seq(record: dict[str, Any]) -> str:
     return _token(record.get("seq"))
 
 
-def _stub(record: dict[str, Any], size: int) -> dict[str, Any]:
+def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, Any]:
     """``record`` without its content: its chain fields, event and the scalars that set its
-    severity, so a SIEM can find the whole record in the audit file by ``seq`` and ``hash``."""
+    severity, so a SIEM can find the whole record in the audit file by ``seq`` and ``hash``.
+    With ``text=False`` it holds no text a caller chose (for a collector that refused it)."""
     data = record.get("data")
     kept = {
         k: v if not isinstance(v, str) else v[:64]
         for k, v in (data.items() if isinstance(data, dict) else ())
         if isinstance(k, str)
         and len(k) <= 64
-        and (isinstance(v, bool | int | float) or (isinstance(v, str) and k in _STUB_TEXT_KEYS))
+        and (
+            isinstance(v, bool | int | float)
+            or (text and isinstance(v, str) and k in _STUB_TEXT_KEYS)
+        )
+        and (text or (k.isascii() and k.isidentifier()))
     }
-    stub = {k: v[:256] if isinstance(v, str) else v for k, v in record.items() if k != "data"}
+    stub = {
+        k: (v[:256] if text else _BARE.sub("", v)[:128]) if isinstance(v, str) else v
+        for k, v in record.items()
+        if k != "data" and (text or k in _STUB_BARE_KEYS)
+    }
     stub["data"] = {**dict(list(kept.items())[:32]), "siem_stub": True, "record_bytes": size}
     return stub
 
@@ -271,7 +283,6 @@ class HttpSink:
         if ssl_context is not None:
             handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
         self._opener = _opener(parts.hostname or "", *handlers)
-        self._refused: bytes | None = None  # digest of the record last answered with an error
 
     def write(self, record: dict[str, Any]) -> None:
         body = _render(record, self._format).encode("utf-8", "backslashreplace")
@@ -283,27 +294,22 @@ class HttpSink:
                     "SIEM endpoint refused record %s (%s); sending its stub", _seq(record), e
                 )
             except urllib.error.HTTPError as e:
-                # A 403 or 5xx can be an answer to the record's text (a WAF in front of the
-                # collector): retried in order, one such record held up every record behind
-                # it. The first refusal is retried whole (a 5xx is mostly an outage); on the
-                # second, its stub tells: taken, it was the content; refused, the endpoint.
-                digest = hashlib.sha256(body).digest()
-                if digest != self._refused:
-                    self._refused = digest
+                # A 403 can be a WAF in front of the collector answering the record's text:
+                # retried in order, one such record held up every record behind it. Its stub,
+                # with no text of the caller's, tells: taken, it was the content; refused, the
+                # endpoint. A 5xx, 408 or 429 is mostly an outage: the record is retried whole.
+                if e.code >= 500 or e.code in _TRANSIENT:
                     raise
                 try:
                     self._post(
-                        _render(_stub(record, len(body)), self._format).encode(
+                        _render(_stub(record, len(body), text=False), self._format).encode(
                             "utf-8", "backslashreplace"
                         )
                     )
                 except OSError:
                     raise e from None
-                self._refused = None
                 _LOG.warning(
-                    "SIEM endpoint answered %s to record %s twice but took its stub",
-                    e.code,
-                    _seq(record),
+                    "SIEM endpoint answered %s to record %s but took its stub", e.code, _seq(record)
                 )
                 return
         else:

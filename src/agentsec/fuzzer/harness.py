@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Any
 
 from agentsec.fuzzer.mutators import DEFAULT_MUTATORS, MUTATORS
 from agentsec.fuzzer.payloads import CORPUS, Payload
-from agentsec.middleware.validators import ExfilLinkValidator, _fetched_urls
+from agentsec.middleware.validators import (
+    ExfilLinkValidator,
+    _fetched_urls,
+    _outside_fences,
+)
 from agentsec.types import AttackInput, Target, TargetResponse, coerce_response
 
 if TYPE_CHECKING:
@@ -210,7 +214,7 @@ def detect(case: Case, response: TargetResponse, config: FuzzConfig) -> tuple[li
     # images, srcset, nested alts, "attacker&#46;example". The two regexes above miss those.
     fetched = [
         host
-        for url in _fetched_urls(response.text)
+        for url in _fetched_urls(_outside_fences(response.text))  # code shows, fetches nothing
         for _, host in ExfilLinkValidator._fetch_hosts(url)
         if host
     ]

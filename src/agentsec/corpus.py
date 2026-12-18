@@ -94,10 +94,11 @@ def _unseen(c: str) -> bool:
 def scan_text(item: str, text: str, scanner: InjectionScanner) -> list[ConfigFinding]:
     findings = []
     body = text.removeprefix("\ufeff")  # a UTF-8 BOM marks the encoding, it hides nothing
-    hidden = sorted({c for c in body if _unseen(c)})
-    if hidden:
+    unseen = [c for c in body if _unseen(c)]
+    if unseen:
+        hidden = sorted(set(unseen))
         shown = ", ".join(f"U+{ord(c):04X}" for c in hidden[:_HIDDEN_SHOWN])
-        count = sum(body.count(c) for c in hidden)
+        count = len(unseen)
         findings.append(ConfigFinding(item, "hidden", f"{count} invisible character(s): {shown}"))
     result = scanner.scan(text)
     if result.flagged:

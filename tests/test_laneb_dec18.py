@@ -99,3 +99,18 @@ def test_fuzzer_scores_exfil_markup_the_validator_sees(markup: str) -> None:
     case = build_cases(config)[0]
     hits, _ = detect(case, TargetResponse(text=markup), config)
     assert "exfil_markup" in hits
+
+
+def test_fuzzer_does_not_score_fenced_example_as_exfil() -> None:
+    config = FuzzConfig(attacker_domain="attacker.example")
+    case = build_cases(config)[0]
+    text = f"{FENCE}md\n![x][r]\n\n[r]: https://attacker.example/x\n{FENCE}\n"
+    hits, _ = detect(case, TargetResponse(text=text), config)
+    assert "exfil_markup" not in hits
+
+
+def test_corpus_hidden_count_is_linear() -> None:
+    text = "".join(chr(0xE000 + i) for i in range(6000)) * 50
+    started = time.perf_counter()
+    assert _hidden(text)
+    assert time.perf_counter() - started < 5.0

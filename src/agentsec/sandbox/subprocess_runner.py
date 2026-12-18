@@ -23,6 +23,7 @@ import sys
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import pairwise
 
 from agentsec.sandbox.validators import (
     _MAX_PATH,
@@ -162,7 +163,7 @@ def _cmd_expands(arg: str, env: Mapping[str, str]) -> bool:
     marks = [i for i, c in enumerate(arg) if c == "%"]
     # A name holding a "%" is never defined, so for each % only the text up to the next %
     # (or up to a ":" before it) can name a variable: linear, not every pair of % signs.
-    for i, k in zip(marks, marks[1:]):
+    for i, k in pairwise(marks):
         if arg[i + 1 : i + 2] == "=":  # one of cmd's hidden per-drive directories (%=C:%)
             return True
         colon = arg.find(":", i + 1, k)

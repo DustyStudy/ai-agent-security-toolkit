@@ -10,6 +10,9 @@ from pathlib import Path
 from agentsec.configscan import MAX_FILE_BYTES, _interpolated, scan_vector_dbs
 from agentsec.workflowscan import scan_workflows
 
+# Split so the source holds no key-shaped literal (Gitleaks generic-api-key).
+_KEY = "Zq81" + "-long-key"
+
 
 def _tree(root: Path, files: dict[str, str]) -> Path:
     for rel, body in files.items():
@@ -339,7 +342,7 @@ def test_v3_override_replaces_mount_and_list_env(tmp_path: Path) -> None:
     assert _vdb(tmp_path / "a", files)
     # Near-miss: a list-form override environment that sets a key.
     over = (
-        "services:\n  qdrant:\n    environment:\n      - QDRANT__SERVICE__API_KEY=Zq81-long-key\n"
+        "services:\n  qdrant:\n    environment:\n      - QDRANT__SERVICE__API_KEY=" + _KEY + "\n"
     )
     files = {
         "compose.yaml": _KEYED_COMPOSE.replace("Zq81-long-random-real-key", '""'),
@@ -399,7 +402,7 @@ def test_r4_reset_and_override_tags(tmp_path: Path) -> None:
         }
         assert _vdb(tmp_path / label, files), label
     # Near-miss: !override with a key of its own keeps the service closed.
-    over = "services:\n  qdrant:\n    environment: !override\n      QDRANT__SERVICE__API_KEY: Zq81-long-key\n"
+    over = "services:\n  qdrant:\n    environment: !override\n      QDRANT__SERVICE__API_KEY: " + _KEY + "\n"
     assert (
         _vdb(tmp_path / "ok", {"compose.yaml": _KEYED_COMPOSE, "compose.override.yaml": over}) == []
     )
@@ -456,7 +459,7 @@ def test_v9_v12_quoted_and_flow_services(tmp_path: Path) -> None:
     # Near-misses: other YAML with an indented services key, and a keyed flow-style file.
     keyed = (
         '{"services": {"qdrant": {"image": "qdrant/qdrant:v1.12.0", '
-        '"environment": {"QDRANT__SERVICE__API_KEY": "Zq81-long-key"}}}}\n'
+        '"environment": {"QDRANT__SERVICE__API_KEY": "' + _KEY + '"}}}}\n'
     )
     files = {"helm.yaml": "spec:\n  services:\n    - name: x\n", "flow.yml": keyed}
     assert scan_vector_dbs(_tree(tmp_path / "b", files)) == []

@@ -111,7 +111,7 @@ Limits:
 
 ### Shell command rules
 
-Without them the hook checks nothing in a shell command before taint but its length. The example policy puts `deny_patterns` on `Bash.command`, ported from [claude-code-guardrails](https://github.com/DustyStudy/claude-code-guardrails)' destructive-guard, secret-read-guard and config-guard. A match is a denial (exit code 2), in a clean session too. Each rule has a test that it denies the command and one that it lets through the ordinary command that looks like it (`tests/test_claude_code_shell_rules.py`).
+Without them the hook checks nothing in a shell command before taint but its length. The example policy puts `deny_patterns` on `Bash.command`, ported from [claude-code-guardrails](https://github.com/DustyStudy/claude-code-guardrails)' destructive-guard, secret-read-guard and config-guard. A match is a denial (exit code 2), in a clean session too. The hook first removes line continuations (backslash-newline for Bash, backtick-newline for PowerShell), which the shell deletes even inside a word. Each rule has a test that it denies the command and one that it lets through the ordinary command that looks like it (`tests/test_claude_code_shell_rules.py`).
 
 | Denied | Still runs |
 |---|---|

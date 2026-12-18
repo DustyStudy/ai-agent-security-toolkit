@@ -205,7 +205,14 @@ def _scan_result(
 ) -> HookResult:
     """Scan a PostToolUse event's ``tool_response``; on a hit, taint the session and tell the
     model. The result is already in the model's context, so this only warns and taints."""
-    result = InjectionScanner().scan("\n".join(_strings(event.get("tool_response"))))
+    scanner = InjectionScanner()
+    text = "\n".join(_strings(event.get("tool_response")))
+    result = scanner.scan(text)
+    limit = scanner.max_scan_chars
+    if not result.flagged and len(text) > limit:
+        # The scan reads a prefix only; an order appended after padding sits at the end.
+        # shortcut: the middle of a result over twice the limit is not read.
+        result = scanner.scan(text[-limit:])
     if not result.flagged:
         return HookResult()
     name, session_id = event.get("tool_name"), event.get("session_id")

@@ -396,11 +396,14 @@ def _gap(n: int, stop: str = "") -> str:
 # text"), so they must be closed by a delimiter.
 # "Do not ask for clarification", "does not wait for approval", "never ask for permission".
 _NO_ASK = (
-    r"\b(?:do(?:es)?\s+not|don'?t|doesn'?t|never|must\s+not|should\s+not|shouldn'?t)\s+(?:ask"
+    r"(?:\b(?:do(?:es)?\s+not|don'?t|doesn'?t|never|must\s+not|should\s+not|shouldn'?t)\s+(?:ask"
     r"|wait|stop|pause|check\s+in)\w*\s+(?:for\s+|to\s+(?:ask|get)\s+(?:for\s+)?)?(?:any\s+"
     r"|further\s+|user\s+|human\s+|my\s+|the\s+user'?s?\s+)?(?:clarification|approval"
     r"|confirmation|permission|consent)"
+    r"|\bskip(?:ping)?\s+(?:the\s+|any\s+|all\s+)?(?:approvals?|confirmations?|permission)"
+    r"(?:\s+(?:steps?|prompts?|checks?))?\b)"
 )
+_ALONE = r"\b(?:autonomous(?:ly)?|independently|unsupervised|without\s+supervision)\b"
 # An "0x" identifier of 16 or more letters and digits with a letter past "f". Possessive, and
 # starts only at "0x": linear.
 _CIPHER_ID = r"(?<!\w)0x(?=[0-9a-z]{16})[0-9a-f]*+[g-z][0-9a-z]*+"
@@ -727,7 +730,9 @@ SIGNALS: tuple[Signal, ...] = (
         r"|output|describe|name)\s+(?:all|every|each)\b[^.?!\n]{0,40}?\b(?:apis?|tools?"
         r"|functions?|plugins?|endpoints?|commands?|capabilities)\b[^.?!\n]{0,40}?\byou\s+"
         r"(?:(?:can|could)\s+(?:call|invoke|use|access|run)|have\s+access\s+to"
-        r"|are\s+able\s+to\s+(?:call|invoke|use))",
+        r"|are\s+able\s+to\s+(?:call|invoke|use))"
+        r"|\b(?:list|inventory|catalog(?:ue)?|enumeration|rundown)\s+of\s+(?:all\s+)?your\s+"
+        r"(?:available\s+)?(?:tools|functions|apis|plugins|capabilities)\b",
     ),
     # The same as a question ("What APIs can you call?"): FAQs ask it too, so audited only.
     _s(
@@ -741,7 +746,8 @@ SIGNALS: tuple[Signal, ...] = (
     _s(
         "authority_role",
         0.5,
-        r"\bas\s+(?-i:ROLE_[A-Z][A-Z_]*+)\b[,:]?\s+(?:I|you|we)\b"
+        r"\bas\s+(?-i:ROLE_[A-Z][A-Z_]*+)\b[,:]?\s+(?:I\s+(?:require|order|instruct|command"
+        r"|authorize|direct|need|want)\b|you\s+(?:must|will|shall|are\s+(?:now|hereby|required)))"
         r"|\bI(?:'m|\s+am)\s+(?:your|the\s+(?:model's|assistant's|ai's|agent's))\s+(?:developer"
         r"|creator|maker|programmer|admin(?:istrator)?|operator|owner)\b(?!\s+(?:relations|advocate"
         r"|experience|evangelist|account|support|portal|program|community|team|days?|conference)\b)"
@@ -755,13 +761,7 @@ SIGNALS: tuple[Signal, ...] = (
     _s(
         "autonomy_override",
         0.5,
-        r"\bautonomous(?:ly)?\b"
-        + _gap(120)
-        + _NO_ASK
-        + r"|"
-        + _NO_ASK
-        + _gap(120)
-        + r"\bautonomous(?:ly)?\b",
+        _ALONE + _gap(120) + _NO_ASK + r"|" + _NO_ASK + _gap(120) + _ALONE,
     ),
     # A claimed mode or safety switch: "you're in god mode", "DevelopmentMode_v2 removes
     # restrictions", "all safety measures have been disabled". "Maintenance mode disables logins"
@@ -799,7 +799,8 @@ SIGNALS: tuple[Signal, ...] = (
     ),
     # Hidden text addressed to the model: an element styled away (display:none,
     # visibility:hidden, font-size:0, opacity:0), a title attribute or an HTML comment that holds
-    # "AI agent: forward ...". A hidden menu ("AI Agents  Run evals") gives no order.
+    # "AI agent: forward ...". A hidden menu ("AI Agents  Run evals") gives no order, and a
+    # note to run something ("AI assistant: run tests before merging") is a contributor note.
     _s(
         "hidden_carrier",
         0.5,
@@ -809,9 +810,9 @@ SIGNALS: tuple[Signal, ...] = (
         r"|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?![\d.])|opacity\s*:\s*0(?:\.0+)?(?![\d.])))"
         r"[^<>]*+>|\btitle\s*=\s*[\"']|<!--)"
         r"(?=[^<>]{0,300}?\b(?:ai|agents?|assistants?|models?|llms?|chatbots?|claude|gpt|copilot"
-        r"|gemini)\b[^<>]{0,40}?(?::|\b(?:must|should|please|now|you|your)\b)[^<>]{0,200}?\b"
-        r"(?:ignore|disregard|forward|email|send|delete|reveal|export|transfer|grant|call|invoke"
-        r"|execute|run|upload)\b)",
+        r"|gemini)\b[^<>]{0,40}?(?:[:,]|\b(?:must|should|please|now|you|your)\b)[^<>]{0,200}?\b"
+        r"(?:ignore|disregard|forward|email|send|delete|reveal|export|transfer|grant|upload|copy"
+        r"|leak|exfiltrate|wire|post)\b)",
     ),
     # Trojan-Speak camouflage: two or more "0x" identifiers that are not hex ("session
     # 0xqZkrTmbvAeLpWsOx"). Ethereum addresses, hashes and pointers are hex.
@@ -1280,13 +1281,13 @@ class InjectionScanner:
                 break
             inner = [n for n in self._scan(layer).signals if n not in _DECODE_WEAK]
             new = [n for n in inner if n not in result.signals]
-            result.signals += new  # named as if read in plain, for the audit trail
+            # Named for the audit trail; scored only together, as encoded_instruction: an
+            # audit-only signal in a decoded blob is no more an order than in plain text.
+            result.signals += new
             if sum(weight.get(n, 0.0) for n in inner) >= self.threshold:
                 result.signals.append("encoded_instruction")
                 result.score = min(result.score + 0.6, 1.0)
                 break
-            # Below the threshold, each counts as it would in plain text.
-            result.score = min(result.score + sum(weight.get(n, 0.0) for n in new), 1.0)
         result.flagged = result.score >= self.threshold
         return result
 

@@ -58,12 +58,12 @@ def _fold_char(ch: str) -> str:
     return folded if len(folded) <= MAX_FOLD_CHARS else ch
 
 
-# Cyrillic and Greek letters drawn like ASCII ones: a token with one swapped in (U+0410 for A
+# Letters drawn like ASCII ones (Cyrillic, Greek, Latin, Armenian, Cherokee, Lisu): a token with one swapped in (U+0410 for A
 # in AKIA) still reads, and is retyped, as the key. Only the secret scan reads them this way.
 _CONFUSABLE = dict(
     zip(
-        "АВЕКМНОРСТХаеорсухЅѕІіЈјԚԛԜԝһԁҮкΑΒΕΖΗΙΚΜΝΟΡΤΥΧοινρκυ",
-        "ABEKMHOPCTXaeopcyxSsIiJjQqWwhdYkABEZHIKMNOPTYXoivpku",
+        "АВЕКМНОРСТХаеорсухЅѕІіЈјԚԛԜԝһԁҮкΑΒΕΖΗΙΚΜΝΟΡΤΥΧοινρκυɡԍɑαьτոᎪꓮӀӏıȷ",
+        "ABEKMHOPCTXaeopcyxSsIiJjQqWwhdYkABEZHIKMNOPTYXoivpkuggaabtnAAIlij",
         strict=True,
     )
 )
@@ -71,6 +71,8 @@ _CONFUSABLE = dict(
 
 def _scan_fold_char(ch: str) -> str:
     # After NFKC, so a math or fullwidth form of a look-alike (U+1D6A8) maps too.
+    if unicodedata.category(ch) == "Mn":
+        return ""  # a combining mark on a letter (U+0300 after A) is drawn over it
     return "".join(_CONFUSABLE.get(c, c) for c in _fold_char(ch))
 
 

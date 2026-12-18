@@ -59,6 +59,27 @@ def test_lookalike_after_nfkc_and_greek_rho(table: dict[str, str]) -> None:
         assert hidden not in redact_text("key " + hidden + " end")[0]
 
 
+# Opus re-attack: Latin, Armenian, Cherokee, Lisu forms, and a combining mark on a letter.
+@pytest.mark.parametrize(
+    "table",
+    [
+        {"g": "\u0261"},
+        {"g": "\u050d"},
+        {"a": "\u0251"},
+        {"A": "\u13aa"},
+        {"A": "\ua4ee"},
+        {"I": "\u04c0"},
+        {"A": "A\u0300"},
+        {"I": "I\u0323"},
+    ],
+)
+def test_more_lookalikes_and_combining_marks(table: dict[str, str]) -> None:
+    for secret in (AK, GH):
+        hidden = _swap(secret, table)
+        out = redact_text("key " + hidden + " end")[0]
+        assert hidden not in out and out.startswith("key ") and out.endswith(" end")
+
+
 def test_cyrillic_ka_in_a_token_body() -> None:
     hidden = "gh" + "p_" + ("\u043a3xQ9zB") * 6
     out = redact_text("key " + hidden + " end")[0]

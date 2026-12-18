@@ -18,7 +18,6 @@ import ipaddress
 import json
 import logging
 import re
-import select
 import socket
 import ssl
 import threading
@@ -224,19 +223,20 @@ def _open(sock: socket.socket) -> bool:
     that closes between this check and the send can still take one record (only an
     acknowledging protocol such as RELP closes that).
     """
+    # A non-blocking read, not select(): select refuses a descriptor past 1023 on Linux.
+    timeout = sock.gettimeout()
     try:
-        if not select.select([sock], [], [], 0)[0]:
-            return True
-        timeout = sock.gettimeout()
         sock.setblocking(False)
-        try:
-            return sock.recv(4096) != b""  # TLS: a session ticket is read, not returned
-        finally:
-            sock.settimeout(timeout)
+        return sock.recv(4096) != b""  # TLS: a session ticket is read, not returned
     except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
         return True
-    except (OSError, ValueError):
+    except OSError:
         return False
+    finally:
+        try:
+            sock.settimeout(timeout)
+        except OSError:
+            pass
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

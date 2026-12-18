@@ -295,7 +295,11 @@ class AgentsecGuardrail(CustomGuardrail):
                     checker.record(event, data, who, **fields)
 
                 fenced = functools.partial(fence_retrieved, policy, data["messages"], call, who)
-                data["messages"] = await self._thread(fenced, record, size=_chars(data))
+                data["messages"], joined = await self._thread(fenced, record, size=_chars(data))
+                if joined:  # every kept chunk as one text: a split instruction is seen whole
+                    whole = {**data, "messages": [{"role": "user", "content": joined}]}
+                    check = functools.partial(self._checker.check_request, source="retrieved")
+                    await self._thread(check, whole, "acompletion", who, size=len(joined))
             check = functools.partial(self._checker.check_request, source="retrieved")
             edits, _ = await self._thread(check, data, "acompletion", who, size=_chars(data))
             apply_edits(data, edits)

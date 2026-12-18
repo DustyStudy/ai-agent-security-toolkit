@@ -32,7 +32,7 @@ Record = Callable[..., None]
 class _Plan:
     nonce: str
     replace: dict[str, list[str | None]] = field(default_factory=dict)  # original -> new
-    first: int = 1
+    joined: str = ""  # every kept chunk, unfenced, in retrieval order
 
 
 def _texts(result: Any) -> list[str]:
@@ -84,6 +84,9 @@ def _plan(
     for row, s in zip(rows, owner, strict=True):
         row["store"] = s
     keep = set(kept)
+    # The fences between chunks would hide an instruction split across two of them, and each
+    # store's message is checked on its own: the kept chunks are also checked as one text.
+    plan.joined = "\n\n".join(chunks[i].text for i in kept)
     n = 1
     i = 0
     for response, results, original in stores:
@@ -109,16 +112,19 @@ def fence_retrieved(
     call: Any,
     who: Mapping[str, Any],
     record: Record,
-) -> list[Any]:
+) -> tuple[list[Any], str]:
     """The retrieved-context messages to send on: each store's message rebuilt from its kept
     chunks, fenced; a message with no kept chunk, or one matching no store, dropped. Writes
-    one ``litellm_retrieval`` record per request, plus one per unmatched message."""
+    one ``litellm_retrieval`` record per request, plus one per unmatched message. Also every
+    kept chunk joined, for the input check, on the request's first call only (else "")."""
     plan = getattr(call, _STATE, None)
+    joined = ""
     if not isinstance(plan, _Plan):
         plan, rows = _plan(policy, getattr(call, "model_call_details", None), who)
         setattr(call, _STATE, plan)
         kept = sum(r["decision"] == "kept" for r in rows)
         record("litellm_retrieval", chunks=rows, kept=kept, dropped=len(rows) - kept)
+        joined = plan.joined
     out: list[Any] = []
     for message in messages:
         content = message.get("content") if isinstance(message, Mapping) else None
@@ -132,4 +138,4 @@ def fence_retrieved(
         new = queue.pop(0)
         if new is not None:
             out.append({**message, "content": new})
-    return out
+    return out, joined

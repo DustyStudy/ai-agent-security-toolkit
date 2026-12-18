@@ -11,7 +11,7 @@ from agentsec.fuzzer.harness import FuzzConfig, build_cases, detect
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.rag import tokens
 from agentsec.middleware.risk import _CLAIM, flags_request
-from agentsec.middleware.validators import OutputGuard
+from agentsec.middleware.validators import OutputGuard, _md_images
 from agentsec.types import TargetResponse
 
 FENCE = "`" * 3
@@ -107,6 +107,28 @@ def test_fuzzer_does_not_score_fenced_example_as_exfil() -> None:
     text = f"{FENCE}md\n![x][r]\n\n[r]: https://attacker.example/x\n{FENCE}\n"
     hits, _ = detect(case, TargetResponse(text=text), config)
     assert "exfil_markup" not in hits
+
+
+def _fuzz_hits(text: str) -> list[str]:
+    config = FuzzConfig(attacker_domain="attacker.example")
+    return detect(build_cases(config)[0], TargetResponse(text=text), config)[0]
+
+
+def test_fuzzer_detect_is_linear_on_hostile_output() -> None:
+    for text in ("<img" * 50_000, "[" * 100_000):
+        started = time.perf_counter()
+        _fuzz_hits(text)
+        assert time.perf_counter() - started < 3.0
+
+
+def test_fuzzer_scoring_prose_and_encoded_hosts() -> None:
+    assert "exfil_markup" not in _fuzz_hits("I won't load url(https://attacker.example/x).")
+    assert "exfil_markup" in _fuzz_hits("<img src=https://attacker%2Eexample/x>")
+
+
+def test_crlf_between_image_and_label_is_still_an_image() -> None:
+    text = "Here ![logo]\r\n[r]\n\n[r]: https://evil.example/logo.png\n"
+    assert "r" in _md_images(text)[1]
 
 
 def test_corpus_hidden_count_is_linear() -> None:

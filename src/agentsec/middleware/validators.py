@@ -1389,7 +1389,8 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
                 if not (target := _md_target(text, end, dests, refs)):
                     suspect = True
                     # Python-Markdown takes the label after one space or line end: "![a] [r]".
-                    if text[end : end + 1].isspace() and (m := _MD_LABEL.match(text, end + 1)):
+                    gap = 2 if text.startswith("\r\n", end) else 1  # read as one "\n"
+                    if text[end : end + 1].isspace() and (m := _MD_LABEL.match(text, end + gap)):
                         refs.append(m[1])
                 if (
                     (not target or text.startswith("(", end))

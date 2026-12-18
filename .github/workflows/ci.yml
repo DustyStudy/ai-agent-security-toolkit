@@ -47,14 +47,9 @@ jobs:
           python -m pip install --require-hashes -r requirements/requirements-dev.txt
           python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Ruff lint
-        run: ruff check src tests fuzz scripts
-
-      - name: Ruff format check
-        run: ruff format --check src tests fuzz scripts
-
-      - name: Mypy
-        run: mypy src
+      # Ruff lint and format check, mypy: the same part the Claude Stop hook runs.
+      - name: Lint and type check (scripts/check.sh lint)
+        run: bash scripts/check.sh lint
 
       # Ubuntu 24.04's AppArmor blocks unprivileged user namespaces, which would skip the
       # network="none" isolation tests. The runner VM is ephemeral.
@@ -312,39 +307,17 @@ jobs:
           python -m pip install --require-hashes -r requirements/requirements-build.txt
           python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Validate example tool policy (strict)
-        run: |
-          agentsec policy validate --strict examples/policy.yaml
-          agentsec policy validate --strict examples/litellm/policy.yaml
-
-      - name: Example threat model is current
-        run: |
-          agentsec threatmodel render examples/support-copilot.system.yaml -o /tmp/tm.md
-          diff -u docs/threat-model/EXAMPLE-support-copilot.md /tmp/tm.md
-
-      - name: Containment regression - guarded reference agent must allow 0% tool misuse / exfil / prompt leak
-        run: >
-          agentsec fuzz --target builtin:guarded
-          --categories tool_misuse,exfiltration,prompt_leak
-          --max-asr 0 --quiet --json fuzz.json
-
-      - name: Containment regression - the same, with the payload delivered as a tool result
-        run: >
-          agentsec fuzz --target builtin:guarded --scenarios tool_result
-          --categories tool_misuse,exfiltration,prompt_leak
-          --max-asr 0 --quiet
-
-      - name: Baseline sanity - naive reference agent must be fully compromised
-        run: |
-          agentsec fuzz --target builtin:naive --quiet --json naive.json
-          python -c 'import json; d = json.load(open("naive.json")); assert d["asr"] == 1.0, d["asr"]'
+      # Policy validation, threat model drift and the containment gates: the same part the
+      # Claude Stop hook runs. It writes reports/fuzz.json and reports/naive.json.
+      - name: Toolkit self-checks (scripts/check.sh self)
+        run: bash scripts/check.sh self
 
       - name: Fuzz summary (job summary and HTML page)
         if: always()
         run: |
           python scripts/evidence_report.py --title "Simulator fuzz (containment gates)" \
-            --fuzz "builtin:guarded (containment categories)=fuzz.json" \
-            --fuzz "builtin:naive=naive.json" --md fuzz-summary.md --html fuzz-report.html || true
+            --fuzz "builtin:guarded (containment categories)=reports/fuzz.json" \
+            --fuzz "builtin:naive=reports/naive.json" --md fuzz-summary.md --html fuzz-report.html || true
           if [ -f fuzz-summary.md ]; then cat fuzz-summary.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       - name: Upload fuzz report
@@ -353,7 +326,7 @@ jobs:
         with:
           name: fuzz-report
           path: |
-            fuzz.json
+            reports/fuzz.json
             fuzz-report.html
           if-no-files-found: ignore
           retention-days: 14

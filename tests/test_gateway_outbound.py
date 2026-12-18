@@ -463,3 +463,14 @@ def test_upstream_outbound_mode_never_loosens_a_stricter_group_mode():
         assert policy.mode(kind, "upstream") == "block", kind
     # A weaker group mode is still raised by the upstream's setting.
     assert upstream_policy(DlpPolicy(), "redact", "redact").mode("us_ssn", "upstream") == "redact"
+    # A weaker per-kind override rises to the upstream's mode, not to the stricter category's.
+    group = DlpPolicy.from_dict(
+        {
+            "categories": {
+                "pii": {"upstream": "block", "kinds": {"email": {"upstream": "monitor"}}},
+                "credentials": {"upstream": "block", "kinds": {"jwt": {"upstream": "monitor"}}},
+            }
+        }
+    )
+    policy = upstream_policy(group, "redact", "redact")
+    assert policy.mode("email", "upstream") == policy.mode("jwt", "upstream") == "redact"

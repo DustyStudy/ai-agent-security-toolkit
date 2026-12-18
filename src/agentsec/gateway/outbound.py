@@ -78,20 +78,21 @@ def upstream_policy(dlp: DlpPolicy, cred_mode: str, pii_mode: str) -> DlpPolicy:
         stricter("credentials", cred_mode)
         stricter("nhi", cred_mode)
         for kind, override in kinds.items():
-            # on_secret beats a weaker per-kind override, never a stricter one.
+            # on_secret raises a weaker per-kind override to its own mode (not to the
+            # category's, which may be stricter than both), never lowers a stricter one.
             mode = override.get("upstream")
             if (
                 dlp.category(kind) in ("credentials", "nhi")
                 and mode
                 and _RANK[mode] < _RANK[cred_mode]
             ):
-                override.pop("upstream")
+                override["upstream"] = cred_mode
     if pii_mode != "off":
         stricter("pii", pii_mode)
         for kind, override in kinds.items():
             mode = override.get("upstream")
             if dlp.category(kind) == "pii" and mode and _RANK[mode] < _RANK[pii_mode]:
-                override.pop("upstream")
+                override["upstream"] = pii_mode
     return dataclasses.replace(dlp, modes=modes, kind_modes=kinds)
 
 

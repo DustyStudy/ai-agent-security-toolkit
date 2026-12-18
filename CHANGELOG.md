@@ -32,8 +32,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec scan-config --vector-db` (off by default): Qdrant without an API key, Weaviate with anonymous access, Milvus without authorization or with the default root password, Chroma 1.x (no built-in auth) or older Chroma without an auth provider, and example credentials from the products' docs, in compose, `.env` and config files.
 
 ### Security
-- `agentsec hook` PostToolUse scan: padding a tool result with characters that NFKC expands (`㎯`, `ⅷ`) under the 200,000-character limit cut the normalized scan short, so an order after it was never read and the session was not tainted (Medium). A scan that reads only part of its text now taints the session (`scan_truncated`), as the gateway and the LiteLLM plugin already refuse it.
-- Gateway: an upstream's `outbound.on_secret` / `on_pii` replaced the group's `upstream` mode even when the group's was stricter, so a group `block` became `redact` for that upstream (Low). The stricter of the two now applies.
+- `agentsec hook` PostToolUse scan: padding a tool result with characters that NFKC expands (`㎯`, `ⅷ`) under the 200,000-character limit cut the normalized scan short, so an order after it was never read and the session was not tainted (Medium). A span the normalized scan cut short is now read again in pieces short enough that NFKC cannot cut them (at most 18-fold, `ﷺ`); one still cut taints the session (`scan_truncated`).
+- Gateway: an upstream's `outbound.on_secret` / `on_pii` replaced the group's `upstream` mode even when the group's was stricter, so a group `block` became `redact` for that upstream (Low). The stricter of the two now applies, per category and per kind.
 - Gateway bundles: a `group_policies` entry no user can reach (a repeated group, or any entry after `*`) was accepted and silently ignored, since the first match wins (Low). Such a bundle is now refused.
 
 ### Upgrade notes

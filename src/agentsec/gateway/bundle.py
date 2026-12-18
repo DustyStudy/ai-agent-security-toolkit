@@ -25,7 +25,13 @@ from typing import Any
 
 import yaml
 
-from agentsec.gateway.policyset import ANY_GROUP, PolicySet, group_policy, stream_settings
+from agentsec.gateway.policyset import (
+    ANY_GROUP,
+    GroupPolicy,
+    PolicySet,
+    group_policy,
+    stream_settings,
+)
 from agentsec.middleware.dlp import DlpPolicy
 from agentsec.sandbox.policy import Policy, PolicyError, load_yaml_strict
 
@@ -274,7 +280,8 @@ def load_bundle(
     entries = manifest.get("group_policies")
     if not isinstance(entries, list) or not entries:
         raise BundleError("group_policies must be a non-empty list")
-    groups, parsed = [], {}
+    groups: list[GroupPolicy] = []
+    parsed = {}
     for i, e in enumerate(entries):
         where = f"group_policies[{i}]"
         if not isinstance(e, dict) or set(e) - _ENTRY_KEYS:

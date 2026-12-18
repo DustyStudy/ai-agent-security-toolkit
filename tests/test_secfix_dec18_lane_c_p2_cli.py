@@ -92,7 +92,7 @@ def test_token_revoke_strips_user_name(tmp_path):
     assert _run(["token", "revoke", "--config", cfg, "--user", " Alice\t"]) == 0
 
 
-@pytest.mark.parametrize("sig",["\u00e9" * 64, "0" * 64])
+@pytest.mark.parametrize("sig", ["\u00e9" * 64, "0" * 64])
 def test_corpus_verify_bad_signature_is_clean_fail(tmp_path, monkeypatch, capsys, sig):
     corpus = tmp_path / "corpus"
     corpus.mkdir()

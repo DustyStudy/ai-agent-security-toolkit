@@ -132,11 +132,12 @@ class ScimDirectory:
         return tuple(row)
 
     @staticmethod
-    def _clean(data: Any) -> tuple[str, bool, dict[str, Any]]:
+    def _clean(data: Any) -> tuple[str, bool | None, dict[str, Any]]:
         if not isinstance(data, dict):
             raise ScimError(400, "body must be a JSON object", "invalidSyntax")
         user_name = _user_name(data.get("userName"))
-        active = _bool(data.get("active", True))
+        # None: left out. A PUT then keeps the stored value, so a profile update never reactivates.
+        active = _bool(data["active"]) if "active" in data else None
         doc = {k: data[k] for k in _FIELDS if k in data and k not in ("userName", "active")}
         for k in ("externalId", "displayName"):
             if k in doc and not isinstance(doc[k], str):
@@ -144,7 +145,8 @@ class ScimDirectory:
         return user_name, active, doc
 
     def create(self, data: Any, base: str) -> tuple[dict[str, Any], str, bool]:
-        user_name, active, doc = self._clean(data)
+        user_name, given, doc = self._clean(data)
+        active = given is not False
         now, rid = self._clock(), uuid.uuid4().hex
         with self._lock, self._db:
             try:
@@ -262,7 +264,7 @@ class ScimDirectory:
         self,
         rid: str,
         user_name: str,
-        active: bool,
+        active: bool | None,
         doc: dict[str, Any],
         base: str,
         on_rename: OnRename | None = None,
@@ -272,6 +274,7 @@ class ScimDirectory:
                 self._db.execute("BEGIN IMMEDIATE")  # the read below is part of the write
             before = self._row(rid)
             before_name, was_active = str(before[1]), bool(before[3])
+            active = was_active if active is None else active
             try:
                 self._db.execute(
                     "UPDATE scim_users SET user_name = ?, user_key = ?, active = ?, doc = ?,"

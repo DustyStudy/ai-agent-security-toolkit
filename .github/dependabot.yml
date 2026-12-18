@@ -42,3 +42,18 @@ updates:
     ignore:
       - dependency-name: "python"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  # The Claude Code release the live hook test runs in (.github/workflows/claude-code-hook.yml).
+  # Each bump PR runs `agentsec hook` inside the new release, so a hook contract change fails
+  # before merge. The platform packages are claude-code's exact-pinned optional deps, so npm
+  # moves them in the same lockfile update; the group keeps any of them in that one PR too.
+  - package-ecosystem: "npm"
+    cooldown:
+      default-days: 7
+    directory: "/tests/live_claude_code"
+    schedule:
+      interval: "weekly"
+    groups:
+      claude-code:
+        patterns: ["@anthropic-ai/claude-code*"]
+    open-pull-requests-limit: 5

@@ -133,7 +133,7 @@ What the guard enforces:
 
 `agentsec policy validate` also notes a tool whose name has a write, send or delete verb (`create_email_forwarding_rule`, `deleteUser`) but no `side_effects`, since taint does not gate it, a shell, command or registry tool that neither `require_approval` nor taint (`side_effects` with taint on) gates, and a policy with `returns_sensitive` tools but no `public_sink` tool or the reverse.
 
-Drop-in helpers for the tool-calling wire formats: `run_anthropic_tool_uses` and `run_openai_tool_calls` turn model tool requests into results, with denials returned as error text the model can read. See the complete loop in [`examples/agent_loop.py`](../examples/agent_loop.py).
+Drop-in helpers for the tool-calling wire formats: `run_anthropic_tool_uses` and `run_openai_tool_calls` turn model tool requests into results, with denials returned as error text the model can read. Server-run tool blocks in the Anthropic content (web search, web fetch, MCP connector results) taint the session before any tool runs; for OpenAI hosted search, taint the session yourself (see [SANDBOX.md](SANDBOX.md#async-applications)). See the complete loop in [`examples/agent_loop.py`](../examples/agent_loop.py).
 
 ### Async, LangChain, LangGraph, MCP and subprocesses
 

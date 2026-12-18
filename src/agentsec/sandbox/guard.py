@@ -88,6 +88,10 @@ class Session:
     dlp_sensitive: set[bytes] = field(default_factory=set, repr=False)
     sensitive_sources: list[str] = field(default_factory=list)
     sensitive_overflow: bool = False
+    # The last write-back answer: (call, recorded set sizes, reason), for the commit re-check.
+    flow_memo: tuple[Any, tuple[int, int], str | None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def mark_untrusted(self, source: str) -> None:
         self.tainted = True
@@ -416,15 +420,28 @@ class ToolGuard:
             return f"{_DATAFLOW_PREFIX} ({sources}); too much was recorded to tell which"
         if not recorded:
             return None
+        # The commit re-check of the same call reuses this answer when nothing was recorded
+        # since (the sets only grow), so a large call is not fingerprinted twice.
+        state = (len(session.sensitive), len(session.dlp_sensitive))
+        memo = session.flow_memo
+        if memo is not None and memo[0] is call and memo[1] == state:
+            return memo[2]
+        why = self._dataflow_hit(call, recorded, sources)
+        session.flow_memo = (call, state, why)
+        return why
+
+    @staticmethod
+    def _dataflow_hit(call: ToolCall, recorded: set[bytes], sources: str) -> str | None:
+        inner = argchecks.Inner(recorded)  # one budget for every argument of the call
         try:
             for arg_name, value in call.arguments.items():
-                if argchecks.value_fingerprints(value, recorded) & recorded:
+                if argchecks.value_fingerprints(value, inner) & recorded:
                     return f"{_DATAFLOW_PREFIX} ({sources}) in argument {arg_name!r}"
             # The argument names (allow_extra_args lets the data be a name), and a value split
             # across arguments ("carlos@" in one, "corp.example" in the next). The name is not
             # echoed: it may be the data.
             whole = call.arguments if len(call.arguments) > 1 else list(call.arguments)
-            if argchecks.value_fingerprints(whole, recorded) & recorded:
+            if argchecks.value_fingerprints(whole, inner) & recorded:
                 return f"{_DATAFLOW_PREFIX} ({sources}) in the argument names or across them"
         except argchecks.Unreadable as exc:
             return f"{_DATAFLOW_PREFIX} ({sources})? the arguments are {exc}"

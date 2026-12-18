@@ -503,44 +503,76 @@ _DATA_MARK = re.compile(r"[\d@]")
 _NOT_DIGIT = re.compile(r"\D")
 
 
-# A recorded data token up to this long is also found inside a longer token ("__key__",
-# "xKEY"). Recording adds a marker per (length, offset of its first digit or "@", either way
-# round); a check slides a window of each marked length over its tokens, anchored on their
-# digits and "@", so the cost follows the marks in the text, not its length squared.
+# A recorded data token of _INNER_MIN to _INNER_MAX characters is also found inside a longer
+# token ("__key__", "xKEY"). Recording adds markers: the offset of its first digit or "@", its
+# first _INNER_MIN characters with that offset, and its length, also read reversed. A check
+# takes each digit or "@" of a token as that first mark (only offsets reaching back no further
+# than the previous mark), so it hashes about one prefix per character; only a recorded prefix
+# tries the recorded lengths.
+_INNER_MIN = 10
 _INNER_MAX = 128
-_INNER = {_fp(f"n:{n}:{o}"): (n, o) for n in range(6, _INNER_MAX + 1) for o in range(n)}
-_MAX_WINDOWS = 2_000_000  # windows one check may hash; past it the check fails closed
+_OFFSETS = {_fp(f"o:{o}"): o for o in range(_INNER_MAX)}
+_LENGTHS = {_fp(f"l:{n}"): n for n in range(_INNER_MIN, _INNER_MAX + 1)}
+_PROBES = 100_000  # hashes one call may spend on inner matching; past it, it fails closed
 
 
-def _keys(
-    text: str,
-    out: set[str],
-    inner: list[tuple[int, int]] | None = None,
-    spent: list[int] | None = None,
-) -> None:
+class Inner:
+    """What one check looks for inside longer tokens, with a budget every argument of the
+    call shares. Built from what the session recorded."""
+
+    def __init__(self, recorded: set[bytes]) -> None:
+        self.recorded = recorded
+        self.offsets = sorted(o for f, o in _OFFSETS.items() if f in recorded)
+        self.lengths = sorted(n for f, n in _LENGTHS.items() if f in recorded)
+        self.left = _PROBES
+        self.seen: set[str] = set()  # tokens already searched: a repeat adds no new hit
+
+    def _spend(self) -> None:
+        self.left -= 1
+        if self.left < 0:
+            raise Unreadable("too many data tokens to check")
+
+    def windows(self, k: str, out: set[str]) -> None:
+        """Add the windows of ``k`` that may be a recorded token."""
+        if len(k) <= _INNER_MIN or not self.offsets or k in self.seen:
+            return
+        self.seen.add(k)
+        prev = -1
+        for m in _DATA_MARK.finditer(k):
+            p = m.start()
+            for o in self.offsets:
+                if o >= p - prev:
+                    break  # the window would hold an earlier mark, so p is not its first
+                s = p - o
+                if s + _INNER_MIN > len(k):
+                    continue
+                self._spend()
+                if _fp(f"g:{o}:{k[s : s + _INNER_MIN]}") not in self.recorded:
+                    continue
+                for n in self.lengths:
+                    if s + n > len(k):
+                        break
+                    self._spend()
+                    out.add("t:" + _either_way(k[s : s + n]))
+            prev = p
+
+
+def _keys(text: str, out: set[str], inner: Inner | None = None) -> None:
     """Add to ``out`` what :func:`fingerprints` hashes (collected first, so a repeat across
-    readings or within the text is hashed once). ``inner`` None records (adds the length
-    markers); otherwise it is the recorded (length, offset) pairs to look for inside tokens."""
+    readings or within the text is hashed once). Without ``inner`` it records (adds the
+    markers); with it, also the windows of longer tokens that may be a recorded token."""
     t = _plain(text)
     toks = {m.strip(".-+") for m in _DATA.findall(t)}
     data = [k for k in toks if len(k) >= 6 and _DATA_MARK.search(k)]
     out.update("t:" + _either_way(k) for k in data)
-    if inner is None:
-        for k in data:
-            if len(k) <= _INNER_MAX:
-                for w in (k, k[::-1]):
-                    out.add(f"n:{len(k)}:{_DATA_MARK.search(w).start()}")  # type: ignore[union-attr]
-    elif inner:
-        for k in data:
-            marks = [m.start() for m in _DATA_MARK.finditer(k)]
-            if spent is not None:
-                spent[0] += len(marks) * len(inner)
-                if spent[0] > _MAX_WINDOWS:
-                    raise Unreadable("too many data tokens to check")
-            for p in marks:
-                for n, o in inner:
-                    if n < len(k) and 0 <= p - o <= len(k) - n:
-                        out.add("t:" + _either_way(k[p - o : p - o + n]))
+    for k in data:
+        if inner is not None:
+            inner.windows(k, out)
+        elif _INNER_MIN <= len(k) <= _INNER_MAX:
+            out.add(f"l:{len(k)}")
+            for w in (k, k[::-1]):
+                o = _DATA_MARK.search(w).start()  # type: ignore[union-attr]
+                out.update((f"o:{o}", f"g:{o}:{w[:_INNER_MIN]}"))
     runs = {_NOT_DIGIT.sub("", m) for m in _DIGITS.findall(t)}
     out.update("d:" + _either_way(d) for d in runs if len(d) >= 6)
     words = _WORD.findall(t)
@@ -586,14 +618,12 @@ def _decoded_runs(text: str) -> Iterator[str]:
 MAX_RECORD_CHARS = 4_000_000
 
 
-def value_fingerprints(value: Any, recorded: set[bytes] | None = None) -> set[bytes]:
+def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
     """Fingerprints of every string in ``value``, each decoded as :func:`readings` does, and of
     all of them joined (a value split across list items or arguments). Raises
     :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS.
-    To record, leave ``recorded`` out; to check, pass what was recorded, so a recorded token
-    is also found inside a longer one."""
-    inner = None if recorded is None else [v for f, v in _INNER.items() if f in recorded]
-    spent = [0]
+    To record, leave ``inner`` out; to check, pass an :class:`Inner` of what was recorded (one
+    per call, shared by its arguments), so a recorded token is also found in a longer one."""
     found = list(strings(value))
     parts = [s for s, _key in found]
     if sum(map(len, parts)) > MAX_RECORD_CHARS:
@@ -607,9 +637,9 @@ def value_fingerprints(value: Any, recorded: set[bytes] | None = None) -> set[by
         # Every length is decoded: padding past a cutoff must not hide "carlos%40corp".
         for t in readings(s) if len(s) < _LONG else _long_readings(s):
             keys: set[str] = set()  # hashed per text, so memory stays one text's worth
-            _keys(t, keys, inner, spent)
+            _keys(t, keys, inner)
             for decoded in _decoded_runs(t):
-                _keys(decoded, keys, inner, spent)
+                _keys(decoded, keys, inner)
             out.update(map(_fp, keys))
     return out
 

@@ -69,8 +69,14 @@ def upstream_policy(dlp: DlpPolicy, cred_mode: str, pii_mode: str) -> DlpPolicy:
         return dlp
     modes = {k: dict(v) for k, v in dlp.modes.items()}
     kinds = {k: dict(v) for k, v in dlp.kind_modes.items()}
+
+    def stricter(cat: str, mode: str) -> None:
+        # An upstream tightens a group's mode, never loosens it.
+        modes[cat]["upstream"] = max(modes[cat]["upstream"], mode, key=_RANK.__getitem__)
+
     if cred_mode != "off":
-        modes["credentials"]["upstream"] = modes["nhi"]["upstream"] = cred_mode
+        stricter("credentials", cred_mode)
+        stricter("nhi", cred_mode)
         for kind, override in kinds.items():
             # on_secret beats a weaker per-kind override, never a stricter one.
             mode = override.get("upstream")
@@ -81,10 +87,11 @@ def upstream_policy(dlp: DlpPolicy, cred_mode: str, pii_mode: str) -> DlpPolicy:
             ):
                 override.pop("upstream")
     if pii_mode != "off":
-        modes["pii"]["upstream"] = pii_mode
+        stricter("pii", pii_mode)
         for kind, override in kinds.items():
-            if dlp.category(kind) == "pii":
-                override.pop("upstream", None)
+            mode = override.get("upstream")
+            if dlp.category(kind) == "pii" and mode and _RANK[mode] < _RANK[pii_mode]:
+                override.pop("upstream")
     return dataclasses.replace(dlp, modes=modes, kind_modes=kinds)
 
 

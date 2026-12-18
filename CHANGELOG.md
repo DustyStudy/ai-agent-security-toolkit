@@ -39,6 +39,15 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec hook` now runs `git diff` before a `Bash` or `PowerShell` call that contains `git commit`, and denies the commit when that fails (for example outside a repository, with `GIT_INDEX_FILE` set, or a command line with unbalanced quotes that mentions `commit`). With `--allow-own-remote-push` the session state file starts with a `{"git": ...}` record.
 - A policy copied from the example now denies the shell commands above, also in a clean session; delete a pattern you need.
 - `agentsec policy validate --strict` fails on the new lint notes: a state-changing tool name without `side_effects` (mark it, or rename a tool that only reads) and a shell, command or registry tool that neither `require_approval` nor taint (`side_effects` with taint on) gates.
+- DLP blocks tool calls (`tool_args`, default `block`) that carry the newly detected token shapes and dotted credential names listed under Security; audit and SIEM records redact them. CEF field order changed (`cs3`/`cs4` now follow `externalId`); parsers that read CEF by key are unaffected.
+
+### Security
+- Lane A pass 1 (Dec 18, DLP + audit):
+  - Redaction and DLP catch fixed-prefix tokens that leaked when no credential key name came before them (`vault login <token>`, CLI output, prose): HashiCorp Vault `hvs.`/`hvb.`/`hvr.`, Stripe and Svix `whsec_`, Pulumi `pul-`, Doppler `dp.pt.`/`dp.st.`/..., Linear `lin_api_`/`lin_oauth_`, Supabase `sbp_`/`sb_secret_`, Hugging Face `api_org_`, Atlassian `ATATT3`/`ATCTT3`, Bitbucket `ATBB`, Figma `figd_`, Grafana `glsa_`/`glc_`, New Relic `NRAK-`, Heroku `HRKU-`, Okta `SSWS 00...`, and GitLab `glcbt-`, `gloas-`, `glptt-`, `glagent-`, `glimt-`, `glffct-`, `glsoat-`, `glwt-`, `glrtr-`. Prefixes a code identifier could share need a token-like body (a digit and both letter cases), so `api_org_getMembers` passes.
+  - A PEM private key header in any case or with tabs or doubled spaces (`-----begin private key-----`) is redacted with its body.
+  - Dotted credential key names in Java `.properties`, Spring and Hadoop files (`jwt.secret.key=`, `fs.s3a.secret.key`, `aws.secret.access.key`, `fs.azure.account.key.<account>.blob.core.windows.net`) and Hadoop XML with `<value>` before `<name>` are redacted.
+  - CEF puts the record hash and previous hash right after the sequence number, ahead of the actor, tool and reasons, so a syslog UDP datagram cut at 8,192 bytes keeps them; the cut no longer splits a UTF-8 character.
+  - `verify_records` with a checkpoint whose hash holds non-ASCII text reports a mismatch instead of raising `TypeError`.
 
 ## [0.24.0] - 2026-12-16
 

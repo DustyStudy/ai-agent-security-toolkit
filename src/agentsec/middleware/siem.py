@@ -177,7 +177,8 @@ class SyslogSink:
                 if self._sock is None:
                     self._sock = self._connect()
                 if self.scheme == "udp":
-                    self._sock.send(msg[:MAX_UDP_BYTES])
+                    # Cut on a character boundary: half a UTF-8 sequence made the datagram invalid.
+                    self._sock.send(msg[:MAX_UDP_BYTES].decode("utf-8", "ignore").encode())
                 else:
                     self._sock.sendall(b"%d %s" % (len(msg), msg))
             except OSError:

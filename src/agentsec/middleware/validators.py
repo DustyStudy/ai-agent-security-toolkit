@@ -1236,7 +1236,12 @@ def _css_unescape(text: str) -> str:
 
 
 # A line start, inside any block quote or list item, where an HTML block may begin.
-_CONTAINER = r"(?m)^(?:[ \t]*(?:>|[-+*]|\d{1,9}[.)])(?=[ \t]|$))*[ \t]*"
+# Also a footnote definition ("[^1]: <pre>") and a leading BOM, as _MD_REF_DEF reads them; ">"
+# needs no space after it.
+_CONTAINER = (
+    r"(?m)^\ufeff?(?:[ \t]*(?:>|[-+*](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$)"
+    r"|\[\^(?:\\[\s\S]|[^\[\]\\]){1,999}\]:))*[ \t]*"
+)
 _HTML_BLOCK = re.compile(_CONTAINER + "<")
 _HTML_BLOCK_LONG = re.compile(_CONTAINER + r"<(?:(?:pre|script|style|textarea)\b|[!?])", re.I)
 

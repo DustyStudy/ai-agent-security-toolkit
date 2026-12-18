@@ -28,6 +28,25 @@ def test_html_block_in_a_list_item_is_not_a_fence(opener: str, inner: str) -> No
     assert result.violations and (not result.allowed or "evil.example" not in result.text)
 
 
+@pytest.mark.parametrize("opener", ["See note.[^1]\n\n[^1]: <pre>\n\n    ", "\ufeff<pre>\n\n"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"{FENCE}\n{{i}}<img src=x onerror=alert(1)>\n{{i}}{FENCE}\n",
+        "`<form action=/account/delete method=post><button>Go</button></form>`\n",
+    ],
+)
+def test_footnote_or_bom_pre_block_is_not_code(opener: str, body: str) -> None:
+    indent = "    " if opener.startswith("See") else ""
+    text = opener + body.replace("{i}", indent)
+    assert not OutputGuard.default().process(text).allowed
+
+
+def test_footnote_with_a_real_fenced_example_passes() -> None:
+    text = f"See note.[^1]\n\n[^1]: Example:\n\n    {FENCE}html\n    <img src=x onerror=alert(1)>\n    {FENCE}\n"
+    assert OutputGuard.default().process(text).allowed
+
+
 def test_fence_in_a_list_item_is_still_code() -> None:
     text = f"- step one:\n\n  {FENCE}html\n  <img src=x onerror=alert(1)>\n  {FENCE}\n"
     assert OutputGuard.default().process(text).allowed

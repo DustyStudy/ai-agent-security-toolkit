@@ -244,6 +244,10 @@ def _scan_file(path: Path, rel: str) -> list[ConfigFinding]:
         if len(raw) > MAX_FILE_BYTES:
             return [ConfigFinding(rel, "unparsed", f"over {MAX_FILE_BYTES} bytes")]
         text = raw.decode("utf-8-sig").replace("\r\n", "\n")
+        # PyYAML (YAML 1.1) breaks lines at NEL, LS and PS; GitHub's YAML 1.2 reader does not,
+        # so the two can see different steps (an `if:` only one of them reads).
+        if any(c in text for c in "\x85\u2028\u2029"):
+            return [ConfigFinding(rel, "unparsed", "NEL, LS or PS character: not checked")]
         workflow = yaml.safe_load(text)
     # One file PyYAML fails on (`!!bool maybe` is a KeyError) must not hide the others' results.
     except (OSError, *_YAML_ERRORS) as exc:

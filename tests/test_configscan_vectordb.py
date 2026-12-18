@@ -118,11 +118,12 @@ def test_broken_compose_is_unparsed_not_skipped(tmp_path: Path) -> None:
     (tmp_path / "docker-compose.yml").write_text("services: [\n", encoding="utf-8")
     (f,) = scan_vector_dbs(tmp_path)
     assert f.kind == "unparsed"
-    # Valid YAML with a recursive alias (Codex pass 1): unparsed, never a crash.
+    # Valid YAML with a recursive alias (Codex pass 1): never a crash; the volumes are not
+    # walked, so Milvus counts as having no config mounted.
     loop = "services:\n  m:\n    image: milvusdb/milvus\n    volumes: &v [*v]\n"
     (tmp_path / "docker-compose.yml").write_text(loop, encoding="utf-8")
     (f,) = scan_vector_dbs(tmp_path)
-    assert f.kind == "unparsed"
+    assert f.kind == "vectordb" and "no milvus.yaml mounted" in f.detail
 
 
 def _qdrant_key(tmp_path: Path, value: str, project_env: str | None = None) -> bool:
@@ -155,10 +156,65 @@ def test_mounted_qdrant_config_and_env_variants(tmp_path: Path) -> None:
         "    volumes: ['./qdrant.yaml:/qdrant/config/production.yaml']\n"
     )
     (tmp_path / "compose.yaml").write_text(compose, encoding="utf-8")
+    (tmp_path / "qdrant.yaml").write_text("service:\n  api_key: " + "w" * 32 + "\n")
     (tmp_path / ".env.local").write_text(
         "AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true\n", encoding="utf-8"
     )
     assert {f.item for f in scan_vector_dbs(tmp_path)} == {".env.local"}
+
+
+QDRANT_MOUNT = (
+    "services:\n  q:\n    image: qdrant/qdrant\n"
+    "    volumes: ['./conf/production.yaml:/qdrant/config/production.yaml']\n"
+)
+
+
+def test_mounted_config_must_turn_auth_on(tmp_path: Path) -> None:
+    # Pass-2 review: a mounted config that only tunes storage left Qdrant and Milvus open.
+    (tmp_path / "conf").mkdir()
+    conf = tmp_path / "conf" / "production.yaml"
+    conf.write_text("log_level: INFO\nstorage:\n  storage_path: /s\n", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text(QDRANT_MOUNT, encoding="utf-8")
+    found = scan_vector_dbs(tmp_path / "docker-compose.yml")
+    assert len(found) == 1 and "sets no service.api_key" in found[0].detail
+    conf.write_text("service:\n  api_key: " + "w" * 32 + "\n", encoding="utf-8")
+    assert scan_vector_dbs(tmp_path / "docker-compose.yml") == []
+    # Mounted from outside the folder: cannot be checked, so reported.
+    outside = QDRANT_MOUNT.replace("./conf/production.yaml", "/srv/elsewhere/q.yaml")
+    (tmp_path / "docker-compose.yml").write_text(outside, encoding="utf-8")
+    (f,) = scan_vector_dbs(tmp_path / "docker-compose.yml")
+    assert "could not be read here" in f.detail
+    milvus = (
+        "services:\n  m:\n    image: milvusdb/milvus\n"
+        "    volumes: ['./milvus.yaml:/milvus/configs/milvus.yaml']\n"
+    )
+    (tmp_path / "docker-compose.yml").write_text(milvus, encoding="utf-8")
+    (tmp_path / "milvus.yaml").write_text("etcd:\n  endpoints: [etcd:2379]\n", encoding="utf-8")
+    (f,) = scan_vector_dbs(tmp_path / "docker-compose.yml")
+    assert "authorizationEnabled" in f.detail
+
+
+def test_compose_named_otherwise_and_interpolated_image(tmp_path: Path) -> None:
+    # Pass-2 review: docker-compose-dev.yml, a stack file and ${IMAGE:-...} were not read.
+    for name in ("docker-compose-dev.yml", "docker-stack.yml", "qdrant-compose.yml"):
+        (tmp_path / name).write_text("services:\n  q:\n    image: qdrant/qdrant\n")
+    image = "services:\n  q:\n    image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.12.0}\n"
+    (tmp_path / "deploy.yaml").write_text(image, encoding="utf-8")
+    found = {f.item.partition("#")[0] for f in scan_vector_dbs(tmp_path)}
+    assert found == {
+        "docker-compose-dev.yml",
+        "docker-stack.yml",
+        "qdrant-compose.yml",
+        "deploy.yaml",
+    }
+
+
+def test_env_inline_comments(tmp_path: Path) -> None:
+    # Pass-2 review: "KEY= # set me" is empty to Compose, and "true # dev only" is true.
+    assert _qdrant_key(tmp_path, "${QDRANT_KEY}", "QDRANT_KEY= # set me before deploying\n")
+    assert not _qdrant_key(tmp_path, "${QDRANT_KEY}", "QDRANT_KEY='" + "k#" * 16 + "'\n")
+    (tmp_path / ".env").write_text("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true # dev only\n")
+    assert [f.item for f in scan_vector_dbs(tmp_path / ".env")] == [".env"]
 
 
 def test_qdrant_config_without_storage(tmp_path: Path) -> None:

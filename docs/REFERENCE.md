@@ -216,7 +216,7 @@ A server shared on a LAN on purpose, behind an API key, can be accepted like an 
 | Chroma (`chromadb/chroma`) | Any 1.x or untagged image: Chroma 1.0 removed built-in authentication, so put an authenticating proxy in front. Before 1.0, no `CHROMA_SERVER_AUTHN_PROVIDER`. Also `CHROMA_ALLOW_RESET` true. |
 | Any | An API key or credential variable holding an example value from the product's docs (`my-admin-key`, `user-a-key`, `chr0m4t0k3n`, ...). |
 
-It reads settings, not the network: a service reachable only from its own compose network is still reported. A compose file that does not parse is `unparsed`.
+Any YAML file with a top-level `services` mapping is read as Compose, whatever its name; `image: ${VAR:-qdrant/qdrant}` is resolved first, and `.env` values the way Compose reads them (an unquoted value ends at ` #`). A Qdrant or Milvus config bind-mounted into the container (`/qdrant/config/...`, `.../milvus.yaml`, `.../user.yaml`) is read from the host path: the service passes when one mounted file turns authentication on, and a file outside the scanned folder is reported as not checkable. It reads settings, not the network: a service reachable only from its own compose network is still reported. A compose file that does not parse is `unparsed`.
 
 ### Scan and approve RAG documents before ingestion
 

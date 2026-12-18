@@ -25,7 +25,7 @@ import re
 import stat
 import tempfile
 import tomllib
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
@@ -2319,13 +2319,87 @@ def _truthy(value: Any) -> bool:
 
 
 def _dotenv(text: str) -> dict[str, str]:
-    """``KEY=value`` lines, quotes stripped: enough to read settings names and flags."""
+    """``KEY=value`` lines as Compose reads them: a quoted value up to its closing quote, an
+    unquoted one up to a `` #`` comment."""
     env: dict[str, str] = {}
     for line in text.splitlines():
         k, eq, v = line.strip().removeprefix("export ").partition("=")
         if eq and not k.startswith("#"):
-            env[k.strip()] = v.strip().strip("'\"")
+            v = v.strip()
+            if v[:1] in ("'", '"'):
+                v = v[1:].split(v[0], 1)[0]
+            else:
+                v = re.split(r"(?:^|\s)#", v, maxsplit=1)[0].strip()
+            env[k.strip()] = v
     return env
+
+
+def _bind_mounts(service: Mapping[str, Any], base: Path) -> list[tuple[str, Path | None]]:
+    """Each bind mount's container path, with its host file when that is a readable file
+    (relative paths from the compose file's folder). Top-level entries only: never walked."""
+    out: list[tuple[str, Path | None]] = []
+    volumes = service.get("volumes")
+    for v in volumes if isinstance(volumes, list) else []:
+        if isinstance(v, str):
+            parts = v.split(":")
+            if len(parts) >= 3 and len(parts[0]) == 1:  # a Windows drive letter: C:\x:/target
+                parts = [f"{parts[0]}:{parts[1]}", *parts[2:]]
+            source, target = (parts[0], parts[1]) if len(parts) >= 2 else (None, None)
+        elif isinstance(v, Mapping):
+            source, target = v.get("source"), v.get("target")
+        else:
+            continue
+        if not isinstance(target, str):
+            continue
+        host = None
+        if isinstance(source, str) and source:
+            with contextlib.suppress(OSError, ValueError):
+                candidate = (base / os.path.expanduser(source)).resolve()
+                host = candidate if candidate.is_file() else None
+        out.append((target, host))
+    return out
+
+
+def _mounted_problems(
+    mounts: list[tuple[str, Path | None]], what: str, problems: Callable[[Any], list[str]]
+) -> list[str] | None:
+    """None when nothing is mounted; [] when one mounted config file turns authentication on;
+    else what they leave open. A config that cannot be read here (outside the folder, a
+    directory) cannot be checked: reported."""
+    if not mounts:
+        return None
+    found: list[str] = []
+    for target, host in mounts:
+        if host is None:
+            found.append(f"{what} config mounted at {show(target, 60)} could not be read here")
+            continue
+        try:
+            raw = host.read_bytes()[: MAX_FILE_BYTES + 1]
+            data = yaml.safe_load(raw.decode("utf-8-sig")) if len(raw) <= MAX_FILE_BYTES else None
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError):
+            data = None
+        open_ = problems(data if isinstance(data, Mapping) else {})
+        if not open_:
+            return []
+        found += open_
+    return found
+
+
+def _qdrant_key_problems(data: Mapping[str, Any]) -> list[str]:
+    service = data.get("service")
+    key = service.get("api_key") if isinstance(service, Mapping) else None
+    if not isinstance(key, str) or not key.strip():
+        return ["Qdrant's mounted config sets no service.api_key: every request is accepted"]
+    if key.strip() in _VDB_EXAMPLE_KEYS:
+        return ["Qdrant service.api_key is an example key from its docs: replace it"]
+    return []
+
+
+def _milvus_auth_problems(data: Mapping[str, Any]) -> list[str]:
+    common = data.get("common")
+    if not (isinstance(common, Mapping) and isinstance(common.get("security"), Mapping)):
+        return ["Milvus's mounted config does not set common.security.authorizationEnabled"]
+    return _milvus_config(data)
 
 
 def _compose_env(service: Mapping[str, Any], base: Path) -> dict[str, str]:
@@ -2380,13 +2454,16 @@ def _vdb_example_keys(env: Mapping[str, str]) -> list[str]:
 
 
 def _vdb_service(
-    kind: str, image: str, service: Mapping[str, Any], env: Mapping[str, str]
+    kind: str, image: str, service: Mapping[str, Any], env: Mapping[str, str], base: Path
 ) -> list[str]:
-    found = []
-    # A config file mounted over Qdrant's own may set service.api_key: that file is checked
-    # when it is under the scanned folder, not the service.
-    mounted = "/qdrant/config" in json.dumps(service.get("volumes", []), default=str)
-    if kind == "qdrant" and not mounted and not env.get("QDRANT__SERVICE__API_KEY", "").strip():
+    found: list[str] = []
+    mounts = _bind_mounts(service, base)
+    if kind == "qdrant" and not env.get("QDRANT__SERVICE__API_KEY", "").strip():
+        # A config mounted over Qdrant's own may set service.api_key: it is read and checked.
+        qdrant = [m for m in mounts if m[0].startswith("/qdrant/config/")]
+        mounted = _mounted_problems(qdrant, "Qdrant", _qdrant_key_problems)
+        if mounted is not None:
+            return mounted + _vdb_example_keys(env)
         found.append(
             "Qdrant with no QDRANT__SERVICE__API_KEY: it accepts every request from anyone "
             "who can reach it. Set an API key (and enable TLS); a ${VAR} not set in the "
@@ -2399,8 +2476,11 @@ def _vdb_service(
             "AUTHENTICATION_APIKEY_ENABLED or OIDC, plus authorization (RBAC)"
         )
     elif kind == "milvus":
-        volumes = json.dumps(service.get("volumes", []), default=str)
-        if "milvus.yaml" not in volumes and "user.yaml" not in volumes:
+        configs = [m for m in mounts if m[0].endswith(("/milvus.yaml", "/user.yaml"))]
+        mounted = _mounted_problems(configs, "Milvus", _milvus_auth_problems)
+        if mounted is not None:
+            found += mounted
+        else:
             found.append(
                 "Milvus with no milvus.yaml mounted: common.security.authorizationEnabled is "
                 "false by default, so it takes requests without credentials. Mount a "
@@ -2474,13 +2554,15 @@ def _vdb_file(path: Path, rel: str) -> list[ConfigFinding]:
             if _truthy(env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "false")):
                 details.append("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED true: Weaviate is open")
             return [ConfigFinding(rel, "vectordb", d) for d in details]
-        if not compose and not re.search(r"^(?:common|service)\s*:", text, re.MULTILINE):
+        if not compose and not re.search(r"^(?:common|services?)\s*:", text, re.MULTILINE):
             return []  # most YAML in a repo is none of these: not parsed at all
         # Compose files use anchors and aliases, which the pinning loader refuses: read only.
         data = yaml.safe_load(text)
         if not isinstance(data, dict):
             raise ValueError("top level is not a mapping")
-        # Valid YAML can still be a recursive alias the checks cannot walk.
+        # Any YAML with a services mapping is read as Compose: docker-compose-dev.yml, a
+        # stack file, qdrant-compose.yml. Valid YAML can still be a recursive alias.
+        compose = compose or isinstance(data.get("services"), Mapping)
         return _vdb_findings(data, rel, path, compose)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError) as exc:
         return [ConfigFinding(rel, "unparsed", f"not valid: {type(exc).__name__}")]
@@ -2495,15 +2577,20 @@ def _vdb_findings(
         for d in _milvus_config(data) + _qdrant_config(data, qdrant)
     ]
     services = data.get("services") if compose else None
+    project: dict[str, str] = {}
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        project = _dotenv((path.parent / ".env").read_text(encoding="utf-8"))
     for sname, service in services.items() if isinstance(services, Mapping) else ():
         image = service.get("image") if isinstance(service, Mapping) else None
+        # image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.12.0} names its image through Compose.
+        image = _interpolated(image, project) if isinstance(image, str) else None
         for kind, pattern in _VDB_IMAGES.items():
             if isinstance(image, str) and pattern.search(image):
                 env = _compose_env(service, path.parent)
                 item = f"{rel}#services.{sname}"
                 found += [
                     ConfigFinding(item, "vectordb", d)
-                    for d in _vdb_service(kind, image, service, env)
+                    for d in _vdb_service(kind, image, service, env, path.parent)
                 ]
     return found
 
@@ -2518,7 +2605,11 @@ def scan_vector_dbs(root: str | Path) -> list[ConfigFinding]:
     if root.is_file():
         return _vdb_file(root, root.name)
     findings: list[ConfigFinding] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def unreadable(exc: OSError) -> None:
+        raise exc  # a folder it cannot list would hide its files: the run fails (exit 2)
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
         dirnames[:] = sorted(d for d in dirnames if d not in _VDB_SKIP_DIRS)
         for name in sorted(filenames):
             path = Path(dirpath, name)

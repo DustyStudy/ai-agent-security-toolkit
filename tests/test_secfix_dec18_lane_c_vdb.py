@@ -4,9 +4,10 @@ review, lane C). Each attack shape has a benign near-miss that must stay clean."
 from __future__ import annotations
 
 import textwrap
+import time
 from pathlib import Path
 
-from agentsec.configscan import scan_vector_dbs
+from agentsec.configscan import _interpolated, scan_vector_dbs
 from agentsec.workflowscan import scan_workflows
 
 
@@ -20,6 +21,45 @@ def _tree(root: Path, files: dict[str, str]) -> Path:
 
 def _vdb(root: Path, files: dict[str, str]) -> list[tuple[str, str]]:
     return [(f.item, f.detail) for f in scan_vector_dbs(_tree(root, files)) if f.kind == "vectordb"]
+
+
+# Review 1: interpolation is one linear pass, even over unclosed ${ repeats.
+def test_r1_interpolation_linear_on_1mb_values() -> None:
+    project = {"A": "x"}
+    for value in ("${" * 500_000, "${A:-" * 200_000, "${A}" * 250_000, "$" * 1_000_000):
+        start = time.perf_counter()
+        _interpolated(value, project)
+        assert time.perf_counter() - start < 1.5, value[:10]
+
+
+# Review 5: nested defaults resolve; Compose's other forms behave as Compose does.
+def test_r5_nested_and_other_forms(tmp_path: Path) -> None:
+    project = {"S": "v", "E": ""}
+    cases = {
+        "${A:-${B:-qdrant/qdrant}}": "qdrant/qdrant",
+        "${A:-${S}}": "v",
+        "${E-d}": "",
+        "${E:-d}": "d",
+        "${S:+on}": "on",
+        "${U+on}": "",
+        "$$S": "$S",
+        "${A:-x": "${A:-x",  # never closes: as written
+    }
+    for value, want in cases.items():
+        assert _interpolated(value, project) == want, value
+    found = _vdb(
+        tmp_path, {"docker-compose.yml": "services:\n  q:\n    image: ${A:-${B:-qdrant/qdrant}}\n"}
+    )
+    assert found
+
+
+# Review 6: a required (:?) tag left unset is an unknown tag: worst case.
+def test_r6_required_chroma_tag(tmp_path: Path) -> None:
+    compose = "services:\n  c:\n    image: chromadb/chroma:${TAG:?set}\n"
+    assert _vdb(tmp_path / "a", {"docker-compose.yml": compose})
+    # Near-miss: TAG set to a 0.x release with a provider.
+    compose += "    environment:\n      CHROMA_SERVER_AUTHN_PROVIDER: x.TokenAuthenticationServerProvider\n"
+    assert _vdb(tmp_path / "b", {"docker-compose.yml": compose, ".env": "TAG=0.5.5\n"}) == []
 
 
 # V1: an image name or tag built from ${VAR} is still recognised.

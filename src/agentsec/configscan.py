@@ -2283,7 +2283,7 @@ _VDB_IMAGES = {
     "qdrant": re.compile(r"(?:^|/)qdrant/qdrant(?:[:@]|$)"),
     "weaviate": re.compile(r"(?:^|/)semitechnologies/weaviate(?:[:@]|$)"),
     "milvus": re.compile(r"(?:^|/)milvusdb/milvus(?:[:@]|$)"),
-    "chroma": re.compile(r"(?:^|/)(?:chromadb/chroma|chroma-core/chroma)(?::([\w.-]*))?(?:@|$)"),
+    "chroma": re.compile(r"(?:^|/)(?:chromadb/chroma|chroma-core/chroma)(?::([^@/\s]*))?(?:@|$)"),
 }
 # Example keys from the products' own docs and charts, copied into real deployments.
 _VDB_EXAMPLE_KEYS = frozenset(
@@ -2581,25 +2581,70 @@ def _extended(
     return _merged_service(parent, {k: v for k, v in service.items() if k != "extends"})
 
 
-_INTERPOLATION = re.compile(r"\$(?:\{(\w+)(?:(:?)([-?])([^}]*))?\}|(\w+))")
+_VAR_NAME = re.compile(r"\w+")
+_INTERPOLATION_DEPTH = 8
 
 
 def _interpolated(value: str, project: Mapping[str, str]) -> str:
-    """A value with each Compose ``${NAME}`` (anywhere in it) read from the project's ``.env``
-    as Compose does; unset there, it may be empty at deploy time, so it reads as empty (and
-    ``${A}${B}`` with both unset is empty). ``${NAME:?err}`` stops Compose when unset, so it
-    counts as set."""
+    """A value with each Compose ``${NAME}`` (anywhere in it, defaults nested) read from the
+    project's ``.env`` as Compose does; unset there, it may be empty at deploy time, so it
+    reads as empty (and ``${A}${B}`` with both unset is empty). ``${NAME:?err}`` stops Compose
+    when unset, so it counts as set. A ``${`` that never closes leaves the value as written.
+    One pass, left to right: linear in the value's length."""
+    text, end = _compose_interpolate(value, 0, project, 0)
+    return value if end < 0 else text
 
-    def one(match: re.Match[str]) -> str:
-        name = match.group(1) or match.group(5)
-        if match.group(3) == "?":
-            return project.get(name) or "<required>"
-        found = project.get(name, "")
-        if match.group(3) == "-" and (not found if match.group(2) else name not in project):
-            return match.group(4)
-        return found
 
-    return _INTERPOLATION.sub(one, value)
+def _compose_interpolate(s: str, i: int, project: Mapping[str, str], depth: int) -> tuple[str, int]:
+    """The text from ``i`` up to the ``}`` closing this level (any depth but 0) or the end,
+    and the index after it; -1 when a nested ``${`` never closes."""
+    parts: list[str] = []
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "}" and depth:
+            return "".join(parts), i + 1
+        if c != "$" or i + 1 == n:
+            parts.append(c)
+            i += 1
+            continue
+        if s[i + 1] == "$":  # Compose's escape for a literal $
+            parts.append("$")
+            i += 2
+            continue
+        braced = s[i + 1] == "{"
+        name = _VAR_NAME.match(s, i + 2 if braced else i + 1)
+        if name is None or (braced and depth >= _INTERPOLATION_DEPTH):
+            parts.append(c)
+            i += 1
+            continue
+        j, key = name.end(), name.group()
+        if not braced:
+            parts.append(project.get(key, ""))
+            i = j
+            continue
+        op = s[j : j + 2] if s[j : j + 2] in (":-", ":?", ":+") else s[j : j + 1]
+        if op not in (":-", ":?", ":+", "-", "?", "+", "}"):
+            parts.append(c)
+            i += 1
+            continue
+        if op == "}":
+            default, i = "", j + 1
+        else:
+            default, i = _compose_interpolate(s, j + len(op), project, depth + 1)
+            if i < 0:
+                return "", -1
+        found, has = project.get(key, ""), key in project
+        is_set = bool(found) if op.startswith(":") else has
+        if op.endswith("?"):
+            parts.append(found if is_set else "<required>")
+        elif op.endswith("-"):
+            parts.append(found if is_set else default)
+        elif op.endswith("+"):
+            parts.append(default if is_set else "")
+        else:
+            parts.append(found)
+    return "".join(parts), (-1 if depth else n)
 
 
 def _vdb_example_keys(env: Mapping[str, str]) -> list[str]:

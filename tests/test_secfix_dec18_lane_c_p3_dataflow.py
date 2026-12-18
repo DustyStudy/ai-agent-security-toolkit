@@ -199,3 +199,15 @@ def test_commit_does_not_fingerprint_the_call_again() -> None:
     finally:
         argchecks.value_fingerprints = real  # type: ignore[assignment]
     assert calls == 2  # the body, then the argument names: once, not again at commit
+
+
+def test_memo_is_not_reused_after_the_arguments_change() -> None:
+    # Codex: an approver or DNS await lies between the check and the commit; arguments changed
+    # in between must be checked again, not given the earlier clean answer.
+    guard = ToolGuard(POLICY, dlp=None)
+    s = _session(guard)
+    rule = POLICY.tools["post_comment"]
+    call = ToolCall("post_comment", {"body": "hello there"})
+    assert guard._dataflow_reason(call, rule, s) is None
+    call.arguments["body"] = "mail carlos.mendez@corp.example"
+    assert guard._dataflow_reason(call, rule, s) is not None

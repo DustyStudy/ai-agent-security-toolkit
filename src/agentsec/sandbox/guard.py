@@ -7,6 +7,7 @@ import copy
 import functools
 import hashlib
 import inspect
+import json
 import math
 import threading
 import time
@@ -64,6 +65,14 @@ _TAINT_PREFIX = "session has ingested untrusted content"
 _DATAFLOW_PREFIX = "arguments repeat sensitive data a tool returned"
 
 
+def _arguments_digest(arguments: Any) -> bytes | None:
+    try:
+        text = json.dumps(arguments, sort_keys=True, ensure_ascii=False, allow_nan=True)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+
+
 @dataclass
 class Session:
     """Per-conversation state: call counters and the untrusted-content taint flag.
@@ -88,8 +97,9 @@ class Session:
     dlp_sensitive: set[bytes] = field(default_factory=set, repr=False)
     sensitive_sources: list[str] = field(default_factory=list)
     sensitive_overflow: bool = False
-    # The last write-back answer: (call, recorded set sizes, reason), for the commit re-check.
-    flow_memo: tuple[Any, tuple[int, int], str | None] | None = field(
+    # The last write-back answer: (call, recorded set sizes and argument digest, reason), for
+    # the commit re-check.
+    flow_memo: tuple[Any, tuple[int, int, bytes], str | None] | None = field(
         default=None, repr=False, compare=False
     )
 
@@ -421,13 +431,16 @@ class ToolGuard:
         if not recorded:
             return None
         # The commit re-check of the same call reuses this answer when nothing was recorded
-        # since (the sets only grow), so a large call is not fingerprinted twice.
-        state = (len(session.sensitive), len(session.dlp_sensitive))
+        # since (the sets only grow) and the arguments are unchanged (an approver or DNS await
+        # lies between the two), so a large call is not fingerprinted twice. Arguments that do
+        # not serialise to JSON are always checked again.
+        digest = _arguments_digest(call.arguments)
         memo = session.flow_memo
-        if memo is not None and memo[0] is call and memo[1] == state:
+        state = (len(session.sensitive), len(session.dlp_sensitive), digest or b"")
+        if digest is not None and memo is not None and memo[0] is call and memo[1] == state:
             return memo[2]
         why = self._dataflow_hit(call, recorded, sources)
-        session.flow_memo = (call, state, why)
+        session.flow_memo = (call, state, why) if digest is not None else None
         return why
 
     @staticmethod

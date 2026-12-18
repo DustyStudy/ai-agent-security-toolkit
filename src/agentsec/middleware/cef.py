@@ -213,14 +213,15 @@ def format_cef(
         fields.append(("deviceExternalId", record["session_id"]))
     if "verdict" in data:
         fields.append(("act", data["verdict"]))
-    if "tool" in data:
-        fields += [("cs1", data["tool"]), ("cs1Label", "tool")]
-    if data.get("reasons"):
-        fields += [("cs2", "; ".join(map(str, data["reasons"]))), ("cs2Label", "reasons")]
+    # The chain hashes before any caller-chosen text: a cut datagram (UDP) keeps them.
     if record.get("hash"):
         fields += [("cs3", record["hash"]), ("cs3Label", "recordHash")]
     if record.get("prev_hash"):
         fields += [("cs4", record["prev_hash"]), ("cs4Label", "previousHash")]
+    if "tool" in data:
+        fields += [("cs1", data["tool"]), ("cs1Label", "tool")]
+    if data.get("reasons"):
+        fields += [("cs2", "; ".join(map(str, data["reasons"]))), ("cs2Label", "reasons")]
     if data.get("tool_session"):
         fields += [("cs5", data["tool_session"]), ("cs5Label", "guardSession")]
     fields.append(("msg", data))

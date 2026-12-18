@@ -2285,7 +2285,11 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "gitlab_token",
         "secret",
-        re.compile(r"gl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}"),
+        # Also CI build, OAuth app secret, pipeline trigger, agent, incoming mail, feature flag
+        # client and SCIM tokens.
+        re.compile(
+            r"gl(?:pat|rt|dt|ft|cbt|oas|ptt|agent|imt|ffct|soat)-[A-Za-z0-9_-]{20,}"
+        ),
     ),
     _Rule(
         "sendgrid_api_key",
@@ -2325,6 +2329,31 @@ _RULES: tuple[_Rule, ...] = (
         "tailscale_key",
         "secret",
         re.compile(r"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+"),
+    ),
+    # Fixed-prefix tokens that leaked when they stood alone (argv, CLI output, prose): only a
+    # credential key name caught them before. Vault service/batch/recovery tokens, Stripe
+    # webhook signing secrets, Pulumi, Doppler, Linear, Supabase, Hugging Face org, Atlassian,
+    # Figma, Grafana service account, New Relic user key, Heroku, Okta SSWS.
+    _Rule(
+        "vendor_token",
+        "secret",
+        re.compile(
+            _EDGE_START
+            + r"(?:hv[sbr]\.[A-Za-z0-9_-]{20,}+"
+            r"|whsec_[A-Za-z0-9+/=]{24,}+"
+            r"|pul-[a-f0-9]{40}"
+            r"|dp\.(?:pt|st|sa|ct|scim|audit)\.[A-Za-z0-9]{40,}+"
+            r"|lin_api_[A-Za-z0-9]{40,}+"
+            r"|sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{20,}+"
+            r"|api_org_[A-Za-z0-9]{30,}+"
+            r"|ATATT3[A-Za-z0-9_=-]{32,}+"
+            r"|figd_[A-Za-z0-9_-]{32,}+"
+            r"|glsa_[A-Za-z0-9_]{32,}+"
+            r"|NRAK-[A-Z0-9]{27}"
+            r"|HRKU-[A-Za-z0-9_-]{20,}+"
+            r"|SSWS[ \t]++00[A-Za-z0-9_-]{38,}+)"
+            + _EDGE_END
+        ),
     ),
     # A JWK's private members (RSA d p q dp dq qi, EC/OKP d, oct k), only near a "kty": JSON
     # (also escaped inside a string), a Python repr ('d': ...), YAML (d: ...) or a JS/YAML flow
@@ -2409,9 +2438,11 @@ _RULES: tuple[_Rule, ...] = (
         # Also RFC 4716 (SSH2) armor, a PuTTY .ppk file's private lines and MAC, and an age
         # secret key.
         re.compile(
-            r"-----BEGIN ++(?:[A-Z0-9]+ ++)*PRIVATE KEY(?: BLOCK)?-----"
+            # Any case and spacing: a hand-edited "-----begin  private\tkey-----" kept its body.
+            r"(?i:-----BEGIN[ \t]++(?:[A-Z0-9]+[ \t]++)*PRIVATE[ \t]++KEY(?:[ \t]++BLOCK)?-----)"
             r"[\s\S]*?"
-            r"(?:-----END ++(?:[A-Z0-9]+ ++)*PRIVATE KEY(?: BLOCK)?-----|\Z)"
+            r"(?:(?i:-----END[ \t]++(?:[A-Z0-9]+[ \t]++)*PRIVATE[ \t]++KEY(?:[ \t]++BLOCK)?-----)"
+            r"|\Z)"
             # "-" only inside a label word: a word able to take "----" ran each header on to
             # the next one, a rescan of the rest of the text per header.
             r"|(?i:---- BEGIN (?:[A-Z0-9]++(?:-[A-Z0-9]++)*+ ){0,8}PRIVATE KEY ----)[\s\S]*?"

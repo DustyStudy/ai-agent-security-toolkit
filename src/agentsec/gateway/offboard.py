@@ -96,7 +96,8 @@ def parse_events(text: str) -> list[tuple[str, str, str]]:
             or not all(isinstance(v, str) and v.strip() for v in p.values())
         ):
             raise OffboardError('"removed_groups" must be a list of {"user", "group"} objects')
-        out.append(("group", p["user"].strip(), p["group"].strip()))
+        # The group stays as sent: OIDC keeps groups unstripped and revoke_group matches exactly.
+        out.append(("group", p["user"].strip(), p["group"]))
     return out
 
 

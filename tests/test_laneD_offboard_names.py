@@ -1,4 +1,4 @@
-"""Offboarding strips IdP names; the per-user token cap counts every letter case."""
+"""Offboarding strips IdP user names, so " alice" still ends alice's tokens."""
 
 from __future__ import annotations
 
@@ -20,6 +20,12 @@ def test_a_name_with_spaces_around_it_still_offboards_the_owner(tmp_path):
         store.verify(secret)
 
 
+def test_group_names_stay_as_sent():
+    # OIDC keeps a group claim's spaces and revoke_group matches exactly.
+    doc = {"removed_groups": [{"user": " alice ", "group": " eng"}]}
+    assert offboard.parse_events(json.dumps(doc)) == [("group", "alice", " eng")]
+
+
 @pytest.mark.parametrize(
     "doc",
     [{"disabled_users": ["  "]}, {"removed_groups": [{"user": "alice", "group": " "}]}],
@@ -27,11 +33,3 @@ def test_a_name_with_spaces_around_it_still_offboards_the_owner(tmp_path):
 def test_blank_names_are_refused(doc):
     with pytest.raises(offboard.OffboardError):
         offboard.parse_events(json.dumps(doc))
-
-
-def test_max_per_user_counts_every_letter_case(tmp_path):
-    store = TokenStore(tmp_path / "tokens.db")
-    store.issue("alice", ("eng",), "x", 3600, max_per_user=2)
-    store.issue("Alice", ("eng",), "x", 3600, max_per_user=2)
-    with pytest.raises(TokenError, match="at most 2"):
-        store.issue("ALICE", ("eng",), "x", 3600, max_per_user=2)

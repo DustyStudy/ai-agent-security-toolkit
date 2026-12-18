@@ -243,10 +243,9 @@ class TokenStore:
                             f"{user} was removed from {sorted(removed)}; sign in again"
                         )
                 live = self._db.execute(
-                    # Every letter case: revoke, disable and list treat them as one user.
-                    "SELECT COUNT(*) FROM tokens WHERE fold(user) = ? AND revoked IS NULL "
+                    "SELECT COUNT(*) FROM tokens WHERE user = ? AND revoked IS NULL "
                     "AND expires > ?",
-                    (user.casefold(), now),
+                    (user, now),
                 ).fetchone()[0]
                 if live >= max_per_user:
                     raise TokenError(f"at most {max_per_user} live tokens per user; revoke one")

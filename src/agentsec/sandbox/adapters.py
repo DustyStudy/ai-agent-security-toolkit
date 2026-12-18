@@ -129,7 +129,7 @@ def _anthropic_calls(
         if not (isinstance(kind, str) and kind in _MODEL_BLOCKS):
             source = f"anthropic:{kind if isinstance(kind, str) else 'unknown'}"
             session.mark_untrusted(source)
-            guard._audit("untrusted_content", session, source=source, content=block)
+            guard._audit("untrusted_input", session, source=source, content=block)
     for block in blocks:
         if block.get("type") != "tool_use":
             continue

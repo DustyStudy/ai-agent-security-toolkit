@@ -217,16 +217,21 @@ def _scan_result(
     # shortcut: past _MAX_PIECES pieces the middle of a result is not read (a hook has a time
     # limit); raise it if tool results that large are common.
     starts = list(range(limit - _OVERLAP, len(text) - limit, limit - _OVERLAP))[:_MAX_PIECES]
+    # A scan that read only part of its text (NFKC expands "㎯" to 6 characters, so padding
+    # under the raw limit can push an order past the normalized one) counts as a hit, as in
+    # the gateway and the LiteLLM plugin.
+    cut = result.truncated and len(text) <= limit  # a longer one is read in pieces below
     for start in [*starts, max(0, len(text) - limit)] if len(text) > limit else []:
         if result.flagged:
             break
         result = scanner.scan(text[start : start + limit])
-    if not result.flagged:
+        cut = cut or result.truncated
+    if not result.flagged and not cut:
         return HookResult()
     name, session_id = event.get("tool_name"), event.get("session_id")
     if not (isinstance(name, str) and isinstance(session_id, str) and session_id):
         raise ValueError("hook input lacks tool_name or session_id")
-    signals = ", ".join(result.signals)
+    signals = ", ".join(result.signals) if result.flagged else "scan_truncated"
     state_dir = Path(state_dir)
     with _locked(state_dir / ".lock"):
         source = f"{name} result read as prompt injection ({signals})"

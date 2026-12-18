@@ -112,7 +112,7 @@ def _ungated_agent(job: Mapping[Any, Any], repo: Path | None = None) -> str | No
 
 _ACTION_DEPTH = 3  # local actions calling local actions
 _ACTION_READS = 50  # action files read for one job: many steps each calling actions fan out
-_UNCHECKED = "local actions nested deeper than this scan follows: not checked"
+_UNCHECKED = "a local action too deep, unreadable or not valid YAML: not checked"
 _YAML_ERRORS = (
     ValueError,
     yaml.YAMLError,
@@ -159,11 +159,16 @@ def _local_action_agent(
     if depth >= _ACTION_DEPTH or budget[0] <= 0:
         return _UNCHECKED
     budget[0] -= 1
-    text = _read_small(folder / "action.yml") or _read_small(folder / "action.yaml")
+    file = next((f for f in (folder / "action.yml", folder / "action.yaml") if f.exists()), None)
+    if file is None:
+        return None  # not an action (a reusable workflow, a typo): GitHub fails it
+    text = _read_small(file)
     try:
         action = yaml.safe_load(text) if text else None
     except _YAML_ERRORS:
-        return None
+        return _UNCHECKED
+    if text is None:  # unreadable, over the size limit or not UTF-8
+        return _UNCHECKED
     runs = action.get("runs") if isinstance(action, Mapping) else None
     if not isinstance(runs, Mapping) or runs.get("using") != "composite":
         return None

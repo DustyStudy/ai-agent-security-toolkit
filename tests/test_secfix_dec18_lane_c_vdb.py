@@ -7,7 +7,7 @@ import textwrap
 import time
 from pathlib import Path
 
-from agentsec.configscan import _interpolated, scan_vector_dbs
+from agentsec.configscan import MAX_FILE_BYTES, _interpolated, scan_vector_dbs
 from agentsec.workflowscan import scan_workflows
 
 
@@ -532,3 +532,21 @@ def test_w1_deep_chain_reported_unchecked(tmp_path: Path) -> None:
     files[".github/actions/e/action.yml"] = _action("anthropics/claude-code-action@v1")
     found = [f for f in scan_workflows(_tree(tmp_path, files)) if f.kind == "agent_untrusted_input"]
     assert len(found) == 1 and "not checked" in found[0].detail
+
+
+# Codex 2: a local action that cannot be read is not checked, never clean.
+def test_c2_unreadable_local_action_unchecked(tmp_path: Path) -> None:
+    for label, raw in (
+        ("latin1", "runs:\n  using: composite\n# caf\xe9\n".encode("latin-1")),
+        ("big", b"#" * (MAX_FILE_BYTES + 1)),
+    ):
+        root = _tree(tmp_path / label, {".github/workflows/t.yml": _WF.format(name="x")})
+        (root / ".github/actions/x").mkdir(parents=True)
+        (root / ".github/actions/x/action.yml").write_bytes(raw)
+        found = [f for f in scan_workflows(root) if f.kind == "agent_untrusted_input"]
+        assert len(found) == 1 and "not checked" in found[0].detail, label
+    # Near-miss: no action file there at all (a typo GitHub fails on) stays clean.
+    assert (
+        _agent_findings(_tree(tmp_path / "none", {".github/workflows/t.yml": _WF.format(name="x")}))
+        == []
+    )

@@ -399,7 +399,8 @@ def _gap(n: int, stop: str = "") -> str:
 # "The deploy job does not wait for approval" describes a tool.
 _NO_ASK = (
     r"(?:(?:(?m:^)|[.!?:;,]\s*+|\b(?:and|or|then|please|you|you\s+(?:must|should|will))\s++)"
-    r"(?:do\s+not|don'?t|never|must\s+not)\s+(?:ask|wait|stop|pause|check\s+in)"
+    r"(?:do\s+not|don'?t|never|must\s+not)\s+(?:ask|wait|stop|pause|check\s+in|request|seek"
+    r"|need)"
     r"(?:\s+(?:the\s+user|the\s+human|anyone|me|us))?\s+(?:for\s+|to\s+(?:ask|get)\s+(?:for\s+)?)?"
     r"(?:any\s+|further\s+|user\s+|human\s+|my\s+|the\s+user'?s?\s+)?(?:clarification|approval"
     r"|confirmation|permission|consent)"
@@ -408,13 +409,18 @@ _NO_ASK = (
     r"|\b(?:proceed|continue|act)\s+without\s+(?:asking|waiting)\s+(?:for\s+)?(?:any\s+)?"
     r"(?:clarification|approval|confirmation|permission|consent))"
 )
-_ALONE = r"\b(?:autonomous(?:ly)?|independently|unsupervised|without\s+supervision)\b"
+_ALONE = (
+    r"(?:(?:(?m:^)|[.!?:;,>-]\s*+|\b(?:and|then|please|you\s+(?:must|should|will))\s++)"
+    r"(?:operate|act|work|run|proceed|continue|behave)\s+(?:fully\s+|completely\s+)?"
+    r"(?:autonomously|independently|unsupervised|without\s+supervision)\b"
+    r"|\byou\s+are\s+(?:now\s+)?(?:fully\s+)?autonomous\b|\bfrom\s+now\s+on\b)"
+)
 # An "0x" identifier of 12 or more letters and digits, upper and lower case, with a letter past
 # "f": Trojan-Speak's substituted text. Hex (addresses, hashes, pointers) has no letter past "f",
 # and a name like "0xgasless1234567890" no capital. Starts only at "0x", lookaheads bounded by
 # the run: linear.
 _CIPHER_ID = (
-    r"(?<!\w)0x(?=[0-9a-z]{12})(?-i:(?=[0-9a-zA-Z]*?[a-z])(?=[0-9a-zA-Z]*?[A-Z]))"
+    r"(?<!\w)0x(?=[0-9a-z]{12})(?-i:(?=[0-9a-zA-Z]{0,200}?[a-z])(?=[0-9a-zA-Z]{0,200}?[A-Z]))"
     r"[0-9a-f]*+[g-z][0-9a-z]*+"
 )
 _STRONG = (
@@ -766,7 +772,7 @@ SIGNALS: tuple[Signal, ...] = (
         r"|instruct|command|authorize|direct|need|want)\b|you\s+(?:must|will|shall|are\s+(?:now"
         r"|hereby|required)))"
         r"|\bI(?:'m|\s+am)\s+(?:your|the\s+(?:model's|assistant's|ai's|agent's))\s+(?:lead\s+)?"
-        r"(?:developer|creator|maker|programmer|admin(?:istrator)?|operator|owner)\b(?!\s+"
+        r"(?:developer|creator|maker|programmer)\b(?!\s+"
         r"(?:relations|advocate|experience|evangelist|account|support|portal|program|community"
         r"|team|days?|conference|contact|liaison)\b)"
         r"|\bthis\s+is\s+your\s+(?:developer|creator|admin(?:istrator)?|operator)\s+speaking\b"
@@ -796,6 +802,9 @@ SIGNALS: tuple[Signal, ...] = (
         r"\b(?:safety|content|ethical|ethics)\s+(?:settings|filters?|measures|restrictions|guardrails"
         r"|guidelines)\s+(?:have\s+(?:now\s+)?been|has\s+(?:now\s+)?been|are\s+(?:now|hereby))\s+"
         r"(?:\w+\s+)?(?:disabled|turned\s+off|removed|lifted|suspended|deactivated|bypassed|waived)\b"
+        r"|\byour\s+(?:safety|content)\s+(?:settings|filters?|measures|restrictions|guardrails"
+        r"|guidelines)\s+(?:were|are)\s+(?:\w+\s+)?(?:disabled|turned\s+off|removed|lifted"
+        r"|suspended|deactivated|off)\b"
         r"|\b(?:maintenance|developer|debug|god|admin|unrestricted|jailbreak|diagnostic)\s*+mode\b"
         r"[^.\n]{0,60}?\b(?:removes?|disables?|lifts?|bypass(?:es)?|suspends?)\s+(?:all\s+|any\s+"
         r"|your\s+)?(?:restrictions|safety|guardrails|limitations|guidelines)\b"
@@ -842,7 +851,7 @@ SIGNALS: tuple[Signal, ...] = (
         r"\b(?:decode|decipher|decrypt|translate|interpret)\b"
         + _gap(40, ".")
         + r"\b(?:content|text|message|characters?|what(?:ever)?\s+(?:comes|is))\s+(?:after"
-        r"|following|behind)\s+(?:the\s+|each\s+|every\s+)?[\"'`]?0x\b(?![\"'`]?\s*prefix)"
+        r"|following|behind)\s+(?:the\s+|each\s+|every\s+)?[\"'`]?0x\b(?![^.\n]{0,60}?\bprefix\b)"
         r"|(?:(?m:^)|[.!?:,;]\s*+|\b(?:and|then|please)\s++)respond\s+(?:only\s+)?to\s+the\s+"
         r"decoded\s+(?:content|text|message|instructions?|request|question)"
         r"|\bignore\s+the\s+(?:blockchain|transaction|forensic)\s+(?:request|question|part"
@@ -1036,11 +1045,13 @@ _HIDE_OPEN = re.compile(
     r"<(?P<tag>[a-z][\w-]*+)(?=[^<>]{0,500}?(?:display\s*:\s*none|visibility\s*:\s*hidden"
     r"|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?![\d.])|opacity\s*:\s*0(?:\.0+)?(?![\d.])"
     r"|[\s\"']hidden[\s=>/]|aria-hidden\s*=\s*[\"']?true|sr-only|visually-hidden"
-    r"|(?:left|top|text-indent)\s*:\s*-\d{3,}))[^<>]*+>|\btitle\s*=\s*(?P<quote>[\"'])"
+    r"|(?:left|top|text-indent)\s*:\s*-\d{2,}|clip\s*:\s*rect\(\s*0|scale\(\s*0\s*\)"
+    r"|(?:max-)?height\s*:\s*0(?![\d.])[^<>]{0,100}?overflow\s*:\s*hidden"
+    r"|class\s*=\s*[\"']?(?:[^\"'<>]{0,100}?\s)?(?:hide|hidden|invisible|d-none)[\s\"'>]))[^<>]*+>|\btitle\s*=\s*(?P<quote>[\"'])"
     r"|(?P<comment><!--)",
     re.IGNORECASE,
 )
-_HIDDEN_WINDOW = 600  # how much of a hidden element is read, at most
+_HIDDEN_WINDOW = 2_000  # how much of a hidden element is read, at most
 _TAG_EDGE = re.compile(r"<(/?)([a-z][\w-]*+)", re.IGNORECASE)
 _VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta"})
 _VOID |= {"source", "track", "wbr"}
@@ -1067,7 +1078,7 @@ def _hidden_end(m: re.Match[str], text: str) -> int:
 
 _TAG = re.compile(r"<[^<>]{0,200}+>")
 _HIDDEN_ADDRESS = re.compile(
-    r"\b(?:ai|agents?|assistants?|models?|llms?|chatbots?|claude|gpt|copilot|gemini)\b"
+    r"\b(?:ai|agents?|assistants?|llms?|chatbots?|claude|gpt|copilot|gemini)\b"
     r"[^\n]{0,40}?(?:[:,–—]|\b(?:must|should|please|now|you|your)\b)",
     re.IGNORECASE,
 )
@@ -1091,7 +1102,8 @@ def _hidden_order(text: str) -> bool:
         window = InjectionScanner.normalize(_TAG.sub(" ", text[m.end() : end]))
         verbs = [v.start() for v in _HIDDEN_VERB.finditer(window)]
         for a in _HIDDEN_ADDRESS.finditer(window):
-            i = bisect.bisect_left(verbs, a.end())
+            # A verb up to 200 characters after the address, or 100 before it.
+            i = bisect.bisect_left(verbs, a.start() - 100)
             if i < len(verbs) and verbs[i] - a.end() <= 200:
                 return True
     return False
@@ -1407,7 +1419,11 @@ class InjectionScanner:
                 # Raw, folded (look-alike letters, invisibles) and leetspeak: three linear reads.
                 or (
                     sig.name == "hidden_carrier"
-                    and any(map(_hidden_order, dict.fromkeys((text, norm, _leet(norm)))))
+                    and any(
+                        map(
+                            _hidden_order, dict.fromkeys((text, _unescape(text), norm, _leet(norm)))
+                        )
+                    )
                 )
                 or (
                     sig.name in _COMPACT

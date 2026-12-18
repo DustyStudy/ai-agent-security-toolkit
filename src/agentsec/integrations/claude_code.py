@@ -208,7 +208,8 @@ def _scan_result(
     """Scan a PostToolUse event's ``tool_response``; on a hit, taint the session and tell the
     model. The result is already in the model's context, so this only warns and taints."""
     scanner = InjectionScanner()
-    text = "\n".join(_strings(event.get("tool_response")))
+    # A failed call's error text ("error") can carry an order as well (an MCP error body).
+    text = "\n".join(_strings([event.get("tool_response"), event.get("error")]))
     result = scanner.scan(text)
     limit = scanner.max_scan_chars
     # The scan reads a prefix only: the rest is read in overlapping pieces, up to _MAX_PIECES
@@ -282,7 +283,7 @@ def handle(
             },
         }
         return HookResult(BLOCK, stdout=json.dumps(output), stderr=reason)
-    if event_name == "PostToolUse" and "tool_name" in event:
+    if event_name in NOT_GATED and "tool_name" in event:
         return _scan_result(event, state_dir, audit)
     # Fail closed: an input that names a tool is a call to gate unless its event is known not
     # to be one. A missing or misspelt event name must not wave a tool call through unaudited.

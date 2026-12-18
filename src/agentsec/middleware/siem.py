@@ -185,6 +185,10 @@ class SyslogSink:
 
     def write(self, record: dict[str, Any]) -> None:
         msg = self.message(record)
+        if self.scheme == "udp" and len(msg) > MAX_UDP_BYTES:
+            # Cut, a big record lost its chain fields and verdict (JSON sorts "data" first):
+            # its stub of fixed shape goes instead, as over HTTP; the audit file has it whole.
+            msg = self.message(_stub(record, len(msg)))
         with self._lock:
             try:
                 if self._sock is not None and self.scheme != "udp" and not _open(self._sock):
@@ -376,6 +380,9 @@ class BackgroundSink:
 
     def write(self, record: dict[str, Any]) -> None:
         with self._cond:
+            if self._closed:
+                self.dropped += 1  # no worker left to send it
+                return
             if len(self._pending) >= self._max:
                 self._pending.popleft()
                 self.dropped += 1
@@ -455,6 +462,11 @@ class BackgroundSink:
             self._cond.notify_all()
         self._stop.set()
         self._thread.join(timeout_s)
+        with self._cond:
+            if self._pending:  # the collector was down: counted, not left queued unseen
+                _LOG.warning("SIEM delivery closed with %d records unsent", len(self._pending))
+                self.dropped += len(self._pending)
+                self._pending.clear()
         getattr(self._sink, "close", lambda: None)()
 
     @property

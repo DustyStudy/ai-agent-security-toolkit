@@ -204,6 +204,32 @@ Commands are read only from the fields an agent runs: `command` with its `args` 
 
 A server shared on a LAN on purpose, behind an API key, can be accepted like an injection finding (`--accept <item> --reason ...`). The acceptance records the kinds it covers (`"kinds": "modelserver"`) and lasts while the entry is unchanged, so an entry accepted for an injection finding still blocks on a new `modelserver` finding and the reverse. An acceptance written before this release, with no `kinds`, covers `injection` only. Hook scripts pinned whole (`.claude/hooks/start.sh`) and instruction files are not read for these rules; nor are a llama-server started under another name or image, `docker run --network host`, docker-compose files, an Ollama Modelfile, or a systemd unit.
 
+#### Vector databases
+
+`agentsec scan-config --vector-db` (off by default) also reads compose files (`docker-compose*.yml`, `compose*.yaml`, with their `env_file`s), `.env` files and Qdrant or Milvus config files for a self-hosted vector database run with authentication off, reported as `vectordb` (blocking; not pinned, and not acceptable with `--accept`):
+
+| Product | Reported when |
+|---|---|
+| Qdrant (`qdrant/qdrant`) | No `QDRANT__SERVICE__API_KEY` on the service, or a config file (`service` and `storage` sections) with no `service.api_key`. |
+| Weaviate (`semitechnologies/weaviate`, also from `cr.weaviate.io`) | `AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED` true or unset (its default is true). |
+| Milvus (`milvusdb/milvus`) | A service with no `milvus.yaml` or `user.yaml` mounted, a config with `common.security.authorizationEnabled` false, or one that keeps `defaultRootPassword` at its default `Milvus`. |
+| Chroma (`chromadb/chroma`) | Any 1.x or untagged image: Chroma 1.0 removed built-in authentication, so put an authenticating proxy in front. Before 1.0, no `CHROMA_SERVER_AUTHN_PROVIDER`. Also `CHROMA_ALLOW_RESET` true. |
+| Any | An API key or credential variable holding an example value from the product's docs (`my-admin-key`, `user-a-key`, `chr0m4t0k3n`, ...). |
+
+It reads settings, not the network: a service reachable only from its own compose network is still reported. A compose file that does not parse is `unparsed`.
+
+### Scan and approve RAG documents before ingestion
+
+`agentsec corpus` checks the documents a RAG pipeline indexes (OWASP RAG Security Cheat Sheet, document intake):
+
+```bash
+agentsec corpus scan ./kb                                                    # exit 1 on a finding
+agentsec corpus pin ./kb --manifest kb-manifest.json --key env:CORPUS_KEY     # after review
+agentsec corpus verify ./kb --manifest kb-manifest.json --key env:CORPUS_KEY  # in CI, before indexing
+```
+
+`scan` runs the injection scanner over every file and reports `injection` and `hidden` findings (zero-width characters, bidi controls, Unicode tag characters: what a reader cannot see and a model reads). A file that is binary, not UTF-8 or over 16 MiB is a finding (`unparsed`, `oversized`), never skipped: convert PDFs and office files to text first and scan that. Links are findings, not followed. `pin` writes a manifest of each file's size and SHA-256, signed with HMAC-SHA256 under the key (`env:NAME` or `file:/path`, at least 32 bytes, never stored), and only when the scan is clean. `verify` checks the signature first (a manifest edited to approve another file, or signed with another key, exits 1), then scans again and reports `changed`, `new` (not in the manifest) and `removed` files. Exit codes: 0 clean, 1 findings, 2 usage or read errors (also no files found). A file is read once, so the bytes scanned are the bytes hashed.
+
 ### Pin and verify local model files
 
 A model runtime parses a GGUF or safetensors file before anything else looks at it, and llama.cpp's GGUF parser has had memory-safety CVEs. A file swapped on disk, or pulled at run time with `-hf`, is then never reviewed. `agentsec model pin` records the size and SHA-256 of every model file under the paths given; `agentsec model verify` exits 1 when one was added (`new`), changed (`changed`) or removed (`removed`) since:

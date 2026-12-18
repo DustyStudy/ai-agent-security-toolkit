@@ -380,9 +380,18 @@ class McpGateway:
     def _sweep(self) -> None:
         now = self._clock()
         idle = self._config.mcp_session_idle_s
-        stale = [u for u, s in self._states.items() if now - s.last_used > idle]
-        # Over capacity, only untainted state goes: evicting a tainted user would reset
-        # their taint. Users are authenticated, so tainted state is bounded by the users.
+        # Only untainted state goes, idle or over capacity: evicting a tainted user would reset
+        # their taint (wait out the idle time, come back clean). An idle tainted user's
+        # upstream connections still close. Users are authenticated, so tainted state is
+        # bounded by the users.
+        for st in self._states.values():
+            if now - st.last_used > idle and st.session.tainted:
+                st.close()
+        stale = [
+            u
+            for u, st in self._states.items()
+            if now - st.last_used > idle and not st.session.tainted
+        ]
         clean = sorted(
             (u for u, st in self._states.items() if u not in stale and not st.session.tainted),
             key=lambda u: self._states[u].last_used,
@@ -675,7 +684,9 @@ class McpGateway:
             elif isinstance(block, t.EmbeddedResource) and isinstance(
                 block.resource, t.TextResourceContents
             ):
-                resource = block.resource.model_copy(update={"text": clean(block.resource.text)})
+                text = clean(block.resource.text)
+                text = spotlight(text, source="a tool result") if mark else text
+                resource = block.resource.model_copy(update={"text": text})
                 block = block.model_copy(update={"resource": resource})
             content.append(block)
         structured = result.structured_content

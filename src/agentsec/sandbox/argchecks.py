@@ -522,15 +522,21 @@ def fingerprints(text: str) -> set[bytes]:
     return set(map(_fp, keys))
 
 
-# A base64 (standard or URL-safe) or hex run long enough to hold a value worth hiding.
-_ENCODED_RUN = re.compile(r"[A-Za-z0-9+/_\-]{16,}")
+# A base64 (standard or URL-safe, also wrapped across lines) or hex run long enough to hold a
+# value worth hiding, and hex written in groups ("6a 64 6f 65", "6a:64:6f:65").
+_ENCODED_RUN = re.compile(r"[A-Za-z0-9+/_\-]{16,}(?:=*+\r?\n[A-Za-z0-9+/_\-]++)*+")
+_SPLIT_HEX = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{2,}+(?:[ :\-][0-9a-fA-F]{2,}+){2,}+")
 _URLSAFE = str.maketrans("-_", "+/")
 
 
 def _decoded_runs(text: str) -> Iterator[str]:
     """The base64 and hex runs in ``text``, decoded (never longer than ``text``)."""
+    for m in _SPLIT_HEX.finditer(text):
+        run = re.sub(r"[ :\-]", "", m.group(0))
+        if len(run) % 2 == 0 and len(run) >= 16:
+            yield bytes.fromhex(run).decode("utf-8", "replace")
     for m in _ENCODED_RUN.finditer(text):
-        run = m.group(0)
+        run = re.sub(r"[=\r\n]", "", m.group(0))
         if len(run) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in run):
             yield bytes.fromhex(run).decode("utf-8", "replace")
         b64 = run.translate(_URLSAFE)

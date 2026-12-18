@@ -103,13 +103,16 @@ def _ungated_agent(job: Mapping[Any, Any], repo: Path | None = None) -> str | No
     """
     for step in (job, *_steps(job)):
         if not _gated(job, step):
-            found = _agent_in(step, repo, 0)
+            found = _agent_in(step, repo, 0, frozenset(), [_ACTION_READS])
             if found is not None:
-                return found
+                # First, so the shortened detail keeps it.
+                return f"{_UNCHECKED}: {found}" if found.endswith(_UNCHECKED) else found
     return None
 
 
-_ACTION_DEPTH = 3  # local actions calling local actions; also what stops a cycle
+_ACTION_DEPTH = 3  # local actions calling local actions
+_ACTION_READS = 50  # action files read for one job: many steps each calling actions fan out
+_UNCHECKED = "local actions nested deeper than this scan follows: not checked"
 _YAML_ERRORS = (
     ValueError,
     yaml.YAMLError,
@@ -122,7 +125,9 @@ _YAML_ERRORS = (
 )
 
 
-def _agent_in(step: Mapping[Any, Any], repo: Path | None, depth: int) -> str | None:
+def _agent_in(
+    step: Mapping[Any, Any], repo: Path | None, depth: int, seen: frozenset[str], budget: list[int]
+) -> str | None:
     """The step's ``uses:`` or ``run:`` when it names an agent, or the local composite action
     it calls when one of that action's steps does."""
     for key in ("uses", "run"):
@@ -131,22 +136,29 @@ def _agent_in(step: Mapping[Any, Any], repo: Path | None, depth: int) -> str | N
             continue
         if _AGENT.search(value):
             return value
-        inner = _local_action_agent(value, repo, depth) if key == "uses" else None
+        inner = _local_action_agent(value, repo, depth, seen, budget) if key == "uses" else None
         if inner is not None:
             return f"{value} -> {inner}"
     return None
 
 
-def _local_action_agent(uses: str, repo: Path | None, depth: int) -> str | None:
+def _local_action_agent(
+    uses: str, repo: Path | None, depth: int, seen: frozenset[str], budget: list[int]
+) -> str | None:
     """The agent step of the composite action at ``uses: ./path``, read from the repository
-    (never through a link out of it), following its own local actions a few levels."""
-    if repo is None or not uses.startswith("./") or depth >= _ACTION_DEPTH:
+    (never through a link out of it), following its own local actions a few levels. Past
+    that depth or read budget it says so, rather than reading as clean; a cycle is clean
+    (GitHub fails it)."""
+    if repo is None or not uses.startswith("./"):
         return None
     rel = uses[2:].strip().rstrip("/")
     folder = repo / rel
-    top = (os.path.realpath(repo),)
-    if _through_link(repo, rel) or not _within(top, os.path.realpath(folder)):
+    real = os.path.realpath(folder)
+    if real in seen or _through_link(repo, rel) or not _within((os.path.realpath(repo),), real):
         return None
+    if depth >= _ACTION_DEPTH or budget[0] <= 0:
+        return _UNCHECKED
+    budget[0] -= 1
     text = _read_small(folder / "action.yml") or _read_small(folder / "action.yaml")
     try:
         action = yaml.safe_load(text) if text else None
@@ -156,7 +168,7 @@ def _local_action_agent(uses: str, repo: Path | None, depth: int) -> str | None:
     if not isinstance(runs, Mapping) or runs.get("using") != "composite":
         return None
     for step in _steps(runs):
-        found = _agent_in(step, repo, depth + 1)
+        found = _agent_in(step, repo, depth + 1, seen | {real}, budget)
         if found is not None:
             return found
     return None

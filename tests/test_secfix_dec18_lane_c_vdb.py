@@ -495,3 +495,14 @@ def test_w1_local_composite_action(tmp_path: Path) -> None:
     }
     _tree(tmp_path, {"outside/action.yml": _action("anthropics/claude-code-action@v1")})
     assert _agent_findings(_tree(tmp_path / "b", files)) == []
+
+
+# Review: a chain deeper than the scan follows is reported as not checked, never clean.
+def test_w1_deep_chain_reported_unchecked(tmp_path: Path) -> None:
+    chain = "abcde"
+    files = {".github/workflows/t.yml": _WF.format(name="a")}
+    for here, nxt in zip(chain, chain[1:], strict=False):
+        files[f".github/actions/{here}/action.yml"] = _action(f"./.github/actions/{nxt}")
+    files[".github/actions/e/action.yml"] = _action("anthropics/claude-code-action@v1")
+    found = [f for f in scan_workflows(_tree(tmp_path, files)) if f.kind == "agent_untrusted_input"]
+    assert len(found) == 1 and "not checked" in found[0].detail

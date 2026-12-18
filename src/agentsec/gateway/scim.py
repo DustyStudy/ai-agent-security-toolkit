@@ -135,6 +135,15 @@ class ScimDirectory:
     def _clean(data: Any) -> tuple[str, bool | None, dict[str, Any]]:
         if not isinstance(data, dict):
             raise ScimError(400, "body must be a JSON object", "invalidSyntax")
+        # SCIM attribute names are case-insensitive (RFC 7643 2.1): "Active": false deactivates.
+        fields: dict[str, Any] = {}
+        for k, v in data.items():
+            name = next((f for f in _FIELDS if f.lower() == str(k).strip().lower()), None)
+            if name in fields:
+                raise ScimError(400, f"{name} given twice", "invalidSyntax")
+            if name is not None:
+                fields[name] = v
+        data = fields
         user_name = _user_name(data.get("userName"))
         # None: left out. A PUT then keeps the stored value, so a profile update never reactivates.
         active = _bool(data["active"]) if "active" in data else None

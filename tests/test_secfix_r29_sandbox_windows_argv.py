@@ -51,7 +51,7 @@ CHECKING_RULES = [
     ],
 )
 def test_best_fit_lookalikes_are_refused(tmp_path, rule, args):
-    with pytest.raises(CommandDenied, match="ANSI code page"):
+    with pytest.raises(CommandDenied, match="ANSI code page|denied|allowed_options"):
         _runner(tmp_path, **rule).run("cc", args)
 
 

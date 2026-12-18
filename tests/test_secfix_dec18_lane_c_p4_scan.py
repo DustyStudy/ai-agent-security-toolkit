@@ -94,3 +94,72 @@ def test_workflow_without_them_is_read_as_before(tmp_path):
     assert _workflow(tmp_path, HEAD + STEP.format(sep="\n")) == []
     found = _workflow(tmp_path / "b", HEAD + "      - run: npx claude -p hi\n")
     assert [k for k, _ in found] == ["agent_untrusted_input"]
+
+
+# Round 2: a substitution glued to a word, an opaque program with llama-only options, and
+# the docker image as the first positional only.
+@pytest.mark.parametrize(
+    "script",
+    [
+        "llama-$(echo server) --host 0.0.0.0 --api-key-file /k --no-prefill-assistant",
+        "llama-`echo server` --host 0.0.0.0 --api-key-file /k --no-prefill-assistant",
+        "$(echo llama)-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant",
+        'S=llama-server; "$S" --host 0.0.0.0 --api-key-file /k --no-prefill-assistant',
+        "$S --host 0.0.0.0 -m /m/model.gguf --api-key k",
+        "$S --host 0.0.0.0 -ngl 99 --api-key k",
+        "LLAMA_ARG_HOST=0.0.0.0 $S --port 8080",
+    ],
+)
+def test_opaque_program_read_as_llama_server(tmp_path, script):
+    found = _modelserver(tmp_path, ["sh", "-c", script])
+    assert any(d.startswith("llama-server line holds") for d in found), found
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "$CMD --host 0.0.0.0",
+        '"$EDITOR" file',
+        "$EDITOR notes.gguf",
+        "echo $(echo server) --host 0.0.0.0",
+        "llama-server --host 127.0.0.1 --api-key-file /k --no-prefill-assistant $(cat extra)",
+    ],
+)
+def test_opaque_without_llama_sign_stays_clean(tmp_path, script):
+    assert _modelserver(tmp_path, ["sh", "-c", script]) == []
+
+
+def test_glued_substitution_still_runs_as_its_own_line(tmp_path):
+    found = _modelserver(tmp_path, ["sh", "-c", "x$(llama-server --host 0.0.0.0)"])
+    assert any(d.startswith("llama-server --host 0.0.0.0 listens") for d in found)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        f"docker run -p 8080:8080 alpine echo {IMAGE}",
+        f"docker run -p 8080:8080 --rm alpine echo {IMAGE}",
+        f"docker run -p 8080:8080 --name x alpine echo {IMAGE}",
+        "docker run -p 8080:8080 alpine echo $IMG",
+    ],
+)
+def test_image_is_the_first_positional_only(tmp_path, script):
+    assert _modelserver(tmp_path, ["sh", "-c", script]) == []
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        f"docker run -p 8080:8080 {IMAGE} --api-key k",
+        f"docker run -p 8080:8080 --name x {IMAGE} --api-key k",
+        f"docker run --rm -it -p 8080:8080 {IMAGE} --api-key k",
+    ],
+)
+def test_image_after_options_still_found(tmp_path, script):
+    found = _modelserver(tmp_path, ["sh", "-c", script])
+    assert any("container publishes 8080:8080" in d for d in found), found
+
+
+def test_opaque_first_positional_image_still_reported(tmp_path):
+    found = _modelserver(tmp_path, ["sh", "-c", "docker run -p 8080:8080 $IMG --api-key k"])
+    assert any("$IMG" in d for d in found), found

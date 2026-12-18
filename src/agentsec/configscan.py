@@ -937,15 +937,32 @@ def _split_command(text: str, dialect: str = "") -> list[list[str]]:
     # A space, not nothing: in cmd and PowerShell a trailing \ is a path (cd C:\llama\).
     text = _CONTINUATION.sub(" ", text)
     token = _SH_TOKEN if dialect == "sh" else _WIN_TOKEN if dialect else _SHELL_TOKEN
-    for word, separator in token.findall(text):
+    # A substitution glued to a word (llama-$(echo server), `x`-server) is part of that word:
+    # the word is kept as one opaque word, the substitution as "$(…)" (its text is its own line).
+    last: tuple[list[str], int] | None = None  # the outer word a token starting at `end` joins
+    after: tuple[list[str], str] | None = None  # a substitution no word precedes: $(…)-server
+    end = -1
+    glued: list[tuple[list[str], int] | None] = [None]  # per nesting level
+    for match in token.finditer(text):
+        word, separator = match.groups()
+        joins = last if match.start() == end else None
+        starts = after if match.start() == end else None
+        last = after = None
         if separator in ("(", "$(") or (separator == "`" and openers[-1] != "`"):
             nested.append([])
             openers.append(separator)
+            glued.append(joins if separator != "(" else None)
+            if separator != "(" and joins:
+                _glue(joins, "$(…)" if separator == "$(" else "`…`")
         elif separator in (")", "`"):
             # A nested command is its own line; the words around it stay on the outer one.
             if len(nested) > 1:
                 lines.append(nested.pop())
-                openers.pop()
+                target = glued.pop()
+                if openers.pop() != "(":
+                    end = match.end()
+                    last = target
+                    after = None if target else (nested[-1], "$(…)" if separator == ")" else "`…`")
         elif separator:
             lines.append(nested[-1])
             nested[-1] = []
@@ -955,9 +972,27 @@ def _split_command(text: str, dialect: str = "") -> list[list[str]]:
             if dialect != "cmd" and "'" in head:
                 head = re.sub(r"'[^']*'?", "", head)
             item.opaque = bool(_OPAQUE[dialect].search(head))
-            nested[-1].append(item)
+            if joins:
+                _glue(joins, item)
+                last = joins
+            else:
+                if starts:
+                    item = _Word(starts[1] + item)
+                    item.opaque = True
+                nested[-1].append(item)
+                last = (nested[-1], len(nested[-1]) - 1)
+            end = match.end()
     lines += reversed(nested)
     return [line for line in lines if line]
+
+
+def _glue(target: tuple[list[str], int], piece: str) -> None:
+    """Append ``piece`` to the word at ``target``, which then counts as opaque."""
+    words, index = target
+    # Past 200 characters the text stops growing, so a long chain of pieces stays linear.
+    word = _Word(words[index] + piece if len(words[index]) < 200 else words[index])
+    word.opaque = True
+    words[index] = word
 
 
 def _program(word: str) -> str:
@@ -1117,24 +1152,44 @@ def _docker_options(words: list[str]) -> list[tuple[str, str]]:
     split at the first ``=``, and a cluster of one-letter options (``-dp 8080:8080``,
     ``-p8080:8080``) whose first value-taking letter takes the rest of the word or the next.
     A word that is not an option or its value is ("", word)."""
-    options: list[tuple[str, str]] = []
-    rest = iter(words)
-    for word in rest:
+    return [(name, value) for name, value, _ in _docker_parse(words)]
+
+
+def _docker_parse(words: list[str]) -> list[tuple[str, str, int]]:
+    """_docker_options with the index of the word each value came from."""
+    options: list[tuple[str, str, int]] = []
+    i = 0
+    while i < len(words):
+        word, i = words[i], i + 1
         if not word.startswith("-"):
-            options.append(("", word))
+            options.append(("", word, i - 1))
         elif word.startswith("--"):
             name, eq, value = word.partition("=")
-            if not eq and name in ("--publish", "--env"):
-                value = next(rest, "")
-            options.append((name, value))
+            if not eq and name in ("--publish", "--env") and i < len(words):
+                value, i = words[i], i + 1
+            options.append((name, value, i - 1))
         else:
             for j, letter in enumerate(word[1:], 2):
                 if letter in _DOCKER_VALUED:
-                    value = word[j:].removeprefix("=") if j < len(word) else next(rest, "")
-                    options.append(("-" + letter, value))
+                    if j < len(word):
+                        value = word[j:].removeprefix("=")
+                    elif i < len(words):
+                        value, i = words[i], i + 1
+                    else:
+                        value = ""
+                    options.append(("-" + letter, value, i - 1))
                     break
-                options.append(("-" + letter, ""))
+                options.append(("-" + letter, "", i - 1))
     return options
+
+
+# docker/podman run's long options that take no value; any other --name without "=" may take
+# the next word, so the word after it may be its value or the image.
+_DOCKER_SWITCHES = frozenset(
+    "--detach --interactive --tty --rm --init --privileged --read-only --publish-all "
+    "--no-healthcheck --oom-kill-disable --sig-proxy --disable-content-trust --quiet --help "
+    "--replace --rmi --env-host --http-proxy --read-only-tmpfs --use-api-socket".split()
+)
 
 
 def _verbose_level(value: str) -> bool:
@@ -1156,21 +1211,68 @@ def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None, list[str
     for i, word in enumerate(words):
         if _LLAMA_SERVER.fullmatch(re.split(r"[/\\]", word)[-1]):
             return words[i + 1 :], None, []
-    words = _command(words)[1]  # sudo docker run ...
-    if words and _opaque(words[0]) and "llama" in _LOOSE.sub("", words[0]).lower():
-        return words[1:], None, [words[0]]
+    assigns, words = _command(words)  # sudo docker run ...
+    if words and _opaque(words[0]):
+        named = "llama" in _LOOSE.sub("", words[0]).lower()
+        if named or _llama_signs(assigns, words[1:]):
+            return words[1:], None, [words[0]]
     if words and _program(words[0]) in ("docker", "podman") and "run" in words:
-        for i, word in enumerate(words):
-            if _LLAMA_IMAGE.fullmatch(word):
-                options = _docker_options(words[:i])
-                unread = [v for o, v in options if not o and _opaque(v)]
-                return words[i + 1 :], _published(options), unread
+        # The image is docker run's first positional word; the words after it are the
+        # container's command. A word after a --name docker may read as a value is also
+        # taken as the image when it is one.
+        run = words.index("run") + 1
+        parsed = _docker_parse(words[run:])
+        unread: list[str] = []
+        for k, (name, value, index) in enumerate(parsed):
+            if name:
+                continue
+            options = [(o, v) for o, v, _ in parsed[:k]]
+            if _LLAMA_IMAGE.fullmatch(value):
+                unread += [v for o, v in options if not o and _opaque(v)]
+                return words[run + index + 1 :], _published(options), list(dict.fromkeys(unread))
+            if _opaque(value):
+                unread.append(value)
+                continue  # $'-p' may be an option: the word after it may still be the image
+            option, given, _ = parsed[k - 1] if k else ("", "", 0)
+            if _opaque(given) and not option:
+                continue  # the value of $'-p' 8080:8080
+            if not option.startswith("--") or given or option in _DOCKER_SWITCHES:
+                break
         # The image is not worked out (docker run -p 8080:8080 $IMG): fail closed if published.
-        options = _docker_options(words[words.index("run") + 1 :])
-        unread = [v for o, v in options if not o and _opaque(v)]
+        options = _docker_options(words[run:])
         if unread and _published(options):
             return [], _published(options), unread
     return None
+
+
+# Options and settings only llama-server (llama.cpp) reads, so an opaque program word with
+# one of them ("$S" --api-key-file /k) is read as llama-server.
+# shortcut: a fixed list of llama.cpp-only names; a launch using only generic options
+# ("$CMD --host 0.0.0.0 --port 8080") is not read as llama-server.
+_LLAMA_SIGNS = frozenset(
+    "--api-key-file --no-prefill-assistant --prefill-assistant -ngl --n-gpu-layers --gpu-layers "
+    "--mmproj --mmproj-url -mmu -hf -hfr --hf-repo -hff --hf-file --jinja --chat-template-file "
+    "-ctk -ctv --cache-type-k --cache-type-v -ncmoe --n-cpu-moe --cpu-moe -ot --override-tensor "
+    "--models-dir --models-preset --ui-mcp-proxy --webui-mcp-proxy --no-webui".split()
+)
+
+
+def _llama_signs(assigns: list[str], args: list[str]) -> bool:
+    """Whether a line's NAME=value prefixes or arguments carry a llama-server-only sign: an
+    option in _LLAMA_SIGNS, a .gguf model file, or a LLAMA_ARG_* / LLAMA_API_KEY setting."""
+    if any(a.upper().startswith(("LLAMA_ARG_", "LLAMA_API_KEY")) for a in assigns):
+        return True
+    previous = ""
+    for word in args:
+        name, eq, _ = word.partition("=")
+        name = name.replace("_", "-") if name.startswith("--") else name
+        if name in _LLAMA_SIGNS:
+            return True
+        # A .gguf model as an option's value: -m m.gguf, --model=m.gguf.
+        if word.casefold().endswith(".gguf") and (eq or previous.startswith("-")):
+            return True
+        previous = word
+    return False
 
 
 def _llama_opts(

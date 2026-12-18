@@ -80,7 +80,17 @@ def test_offboard_deadline_must_be_positive_finite(tmp_path, bad):
     assert not ledger.exists()
 
 
-@pytest.mark.parametrize("sig", ["\u00e9" * 64, "0" * 64])
+def test_token_revoke_strips_user_name(tmp_path):
+    from tests.test_gateway_tokens import gateway, issue
+
+    app, _, _ = gateway(tmp_path)
+    cfg = str(tmp_path / "gateway.yaml")
+    assert issue(app)[0] == 201  # issued to alice
+    assert _run(["token", "revoke", "--config", cfg, "--user", " alice2 "]) == 1  # near miss
+    assert _run(["token", "revoke", "--config", cfg, "--user", " Alice\t"]) == 0
+
+
+@pytest.mark.parametrize("sig",["\u00e9" * 64, "0" * 64])
 def test_corpus_verify_bad_signature_is_clean_fail(tmp_path, monkeypatch, capsys, sig):
     corpus = tmp_path / "corpus"
     corpus.mkdir()

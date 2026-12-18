@@ -811,6 +811,8 @@ def cmd_token(args: argparse.Namespace) -> int:
 
     # No issue command: a token is issued only after an SSO sign-in (POST /tokens). Revocations
     # are recorded in the store; the gateway's audit chain belongs to the gateway process.
+    if args.user is not None:
+        args.user = args.user.strip()  # a pasted " alice" must not revoke nothing
     if args.action == "list":
         for t in store.list(user=args.user, any_case=True):
             state = "revoked" if t.revoked else "live"

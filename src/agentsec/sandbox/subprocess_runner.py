@@ -497,8 +497,12 @@ _GIT_SAFE_CONFIG = (
 _GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatchanged")
 # reflog's other subcommands reject diff options; bare "git reflog [<opts>]" is "reflog show".
 _GIT_REFLOG_NO_DIFF = ("list", "expire", "delete", "exists", "drop", "write")
-# hook run --allow-unknown-hook-name runs a config hook under any event name.
-_GIT_REFUSED_SUBCOMMANDS = ("range-diff", "difftool", "mergetool", "hook")
+# hook run --allow-unknown-hook-name runs a config hook under any event name; filter-branch
+# runs its --*-filter shell commands; send-email runs sendemail.sendmailCmd/smtpServer and the
+# --*-cmd options; imap-send runs imap.tunnel.
+_GIT_REFUSED_SUBCOMMANDS = (
+    "range-diff", "difftool", "mergetool", "hook", "filter-branch", "send-email", "imap-send",
+)  # fmt: skip
 _GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
 # Global options allowed before the subcommand, exact spelling only: none changes what git runs
 # or which repository and config it reads. Any other option there is refused.
@@ -666,6 +670,9 @@ def _git_runs_option_command(args: Sequence[str]) -> bool:
         or (sub == "submodule" and words[:1] not in ([], ["status"]))
         or (sub in ("ls-remote", "clone") and _git_option(rest, "", "u", "objc"))
         or (sub == "rebase" and _git_option(rest, "", "x", "sXCS"))
+        # grep -O[<cmd>] / --open-files-in-pager[=<cmd>] runs <cmd> on the matching files
+        or (sub == "grep" and _git_option(rest, "--open-files-in-pager", "O", "ABCefm"))
+        or (sub == "bisect" and words[:1] == ["run"])
         or (sub == "clone" and _git_option(rest, "--config", "c", "obju"))
         or (sub in ("clone", "init") and _git_option(rest, "--template"))
     )
@@ -988,19 +995,31 @@ def _kill_tree(proc: subprocess.Popen[bytes], job: int | None = None) -> None:
         proc.kill()
 
 
+# pwsh's documented parameter aliases that are not a prefix of the long name (about_Pwsh), so
+# denying the long name also denies them. -CommandWithArgs (-cwa) is a parameter of its own.
+_PWSH_ALIASES = {"-encodedcommand": "-ec", "-executionpolicy": "-ep", "-workingdirectory": "-wd"}
+
+
 def _denied_spelling(arg: str, denied: str) -> bool:
     """True if ``arg`` is ``denied`` or a spelling a program would parse as that option."""
     if arg == denied:
         return True
     if denied.startswith("--") and arg.startswith("--"):
-        name = arg.split("=", 1)[0]
+        # Node reads "_" in a flag name as "-" ("--inspect_brk"); elsewhere this fails closed.
+        name = arg.split("=", 1)[0].replace("_", "-")
         # getopt_long accepts any unambiguous prefix, so "--outp" means "--output".
-        return len(name) > 2 and denied.startswith(name)
+        return len(name) > 2 and denied.replace("_", "-").startswith(name)
     if len(denied) > 2 and denied[0] == "-" and denied[1] != "-":
-        # A single-dash long name ("-Command"): pwsh takes any prefix in any case, and
-        # "-Command:value". Shorter prefixes ("-C") may mean another parameter; that fails closed.
+        # A single-dash long name ("-Command"): pwsh takes any prefix in any case, one or two
+        # dashes ("--command") and "-Command:value". Shorter prefixes ("-C") may mean another
+        # parameter; that fails closed.
         name = arg.split(":", 1)[0].lower()
-        return arg.startswith("-") and len(name) > 1 and denied.lower().startswith(name)
+        name = name[1:] if name.startswith("--") else name
+        return (
+            arg.startswith("-")
+            and len(name) > 1
+            and (denied.lower().startswith(name) or _PWSH_ALIASES.get(denied.lower()) == name)
+        )
     if len(denied) == 2 and denied[0] == "-" and denied[1] != "-":
         if not arg.startswith("-") or arg.startswith("--"):
             return False

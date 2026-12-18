@@ -481,56 +481,145 @@ _BIDI_OPEN = {
     "\u2068": (True, False, False),  # FSI (read as LRI)
 }
 _BIDI_PARAGRAPH = re.compile("([\n\r\u2029\x1c-\x1e\x85])")
-_BIDI_DEPTH = 16  # deeper levels are ignored (UAX #9 stops at 125): bounds the reorder passes
+_BIDI_DEPTH = 125  # UAX #9 max_depth: a client applies an override nested this deep
+_BIDI_CONTROL = re.compile("[\u061c\u200f\u202a-\u202e\u2066-\u2069]")
+_BIDI_NEUTRAL = frozenset(("B", "S", "WS", "ON", "BN", "LRI", "RLI", "FSI", "PDI"))
 
 
-def _bidi_line(line: str) -> str:
-    """One paragraph in the order a bidi client shows it, for the explicit controls only: an
-    override's run is reversed (a nested one back again), embeddings keep Latin text in order."""
+def _bidi_rtl(text: str) -> bool:
+    """Whether a bidi client could show ``text`` in an order other than as stored."""
+    return bool(_BIDI_CONTROL.search(text)) or not text.isascii() and any(
+        unicodedata.bidirectional(c) in ("R", "AL", "AN") for c in text
+    )
+
+
+def _bidi_strong_rtl(text: str) -> bool:
+    return not text.isascii() and any(unicodedata.bidirectional(c) in ("R", "AL") for c in text)
+
+
+def _bidi_resolve(types: list[str], level: int) -> list[int]:
+    """W1-W7, N1-N2 and I1-I2 over one run at explicit ``level``: each character's level."""
+    edge = "R" if level % 2 else "L"
+    if len(set(types)) == 1 and types[0] in ("L", "R"):  # an override's run: one direction
+        return [level + (types[0] == ("L" if level % 2 else "R"))] * len(types)
+    strong = edge
+    for i, t in enumerate(types):  # W1-W3, W7 left to right
+        if t == "NSM":
+            t = types[i - 1] if i else edge
+        if t in ("EN", "EN*") and strong == "AL":
+            t = "AN"
+        elif t in ("EN", "EN*") and strong == "L":
+            t = "EN*"  # W7: shown as L, kept apart until the number rules are done
+        if t in ("L", "R", "AL"):
+            strong = t
+        types[i] = "R" if t == "AL" else t
+    n = len(types)
+    num = lambda t: "EN" if t == "EN*" else t  # noqa: E731
+    for i in range(1, n - 1):  # W4
+        a, b = num(types[i - 1]), num(types[i + 1])
+        if types[i] in ("ES", "CS") and a == b == "EN" or types[i] == "CS" and a == b == "AN":
+            types[i] = types[i - 1]
+    for order in (range(n), range(n - 1, -1, -1)):  # W5
+        near = None
+        for i in order:
+            if types[i] == "ET" and near:
+                types[i] = near
+            near = types[i] if num(types[i]) == "EN" else near if types[i] == "ET" else None
+    types = ["L" if t == "EN*" else "ON" if t in ("ES", "ET", "CS") else t for t in types]  # W6
+    out: list[int] = []
+    i = 0
+    while i < n:
+        t = types[i]
+        if t in _BIDI_NEUTRAL:  # N1, N2: a neutral run takes the direction around it
+            j = i
+            while j < n and types[j] in _BIDI_NEUTRAL:
+                j += 1
+            before = ("R" if types[i - 1] in ("R", "EN", "AN") else "L") if i else edge
+            after = ("R" if types[j] in ("R", "EN", "AN") else "L") if j < n else edge
+            t = before if before == after else edge
+            out += [level + (t == ("L" if level % 2 else "R"))] * (j - i)
+            i = j
+            continue
+        if level % 2:  # I2
+            out.append(level + (t in ("L", "EN", "AN")))
+        else:  # I1
+            out.append(level + (t == "R") + 2 * (t in ("EN", "AN")))
+        i += 1
+    return out
+
+
+def _bidi_line(line: str, base: int = 0) -> str:
+    """One paragraph in the order a bidi client shows it at paragraph level ``base``: the
+    explicit controls, then the weak, neutral and implicit rules in each level's run (an
+    isolate is read as an embedding), then L2. The controls themselves show as nothing."""
     chars: list[str] = []
-    levels: list[int] = []
-    stack = [(0, None, False)]  # (level, override direction or None, isolate)
+    types: list[str] = []
+    explicit: list[int] = []
+    stack = [(base, None, False)]  # (level, override direction or None, isolate)
+    over = 0  # openers past max_depth: their closers close nothing real
     for ch in line:
         if (opened := _BIDI_OPEN.get(ch)) is not None:
             isolate, rtl, override = opened
             level = stack[-1][0]
             level = level + 1 + ((level % 2 == 1) == rtl)  # the next odd (rtl) or even level
-            if level <= _BIDI_DEPTH:
+            if level <= _BIDI_DEPTH and not over:
                 stack.append((level, rtl if override else None, isolate))
-        elif ch == "\u202c":  # PDF: closes an embedding or override, never an isolate
-            if len(stack) > 1 and not stack[-1][2]:
-                stack.pop()
-        elif ch == "\u2069":  # PDI: closes the innermost isolate and what it holds, if any
-            if any(s[2] for s in stack[1:]):
+            else:
+                over += 1
+        elif ch in ("\u202c", "\u2069"):  # PDF closes an embedding or override, PDI an isolate
+            if over:
+                over -= 1
+            elif ch == "\u202c":
+                if len(stack) > 1 and not stack[-1][2]:
+                    stack.pop()
+            elif any(s[2] for s in stack[1:]):
                 while not stack.pop()[2]:
                     pass
         else:
             level, rtl, _ = stack[-1]
-            if rtl is None:  # no override: a strong letter's own direction (I1, I2)
-                kind = unicodedata.bidirectional(ch)
-                if kind == "L" and level % 2 or kind in ("R", "AL") and not level % 2:
-                    level += 1
             chars.append(ch)
-            levels.append(level)
-    top = max(levels, default=0)
-    for k in range(top, 0, -1):  # L2: reverse every run at level k or higher, highest first
-        i = 0
-        while i < len(levels):
-            if levels[i] < k:
-                i += 1
-                continue
-            j = i
-            while j < len(levels) and levels[j] >= k:
-                j += 1
-            chars[i:j], levels[i:j] = chars[i:j][::-1], levels[i:j][::-1]
-            i = j
-    return "".join(chars)
+            types.append(unicodedata.bidirectional(ch) if rtl is None else "R" if rtl else "L")
+            explicit.append(level)
+    levels: list[int] = []
+    i = 0
+    while i < len(explicit):
+        j = i
+        while j < len(explicit) and explicit[j] == explicit[i]:
+            j += 1
+        levels += _bidi_resolve(types[i:j], explicit[i])
+        i = j
+    # L2 reverses the runs at each level from the highest down to 1. Levels with none between
+    # them reverse the same runs, so a gap of two reverses a run twice (no change): only each
+    # gap's parity counts, and the levels compress to that.
+    rank: dict[int, int] = {}
+    last = prev = 0
+    for lv in sorted(set(levels)):
+        rank[lv] = last = last + (lv - prev) % 2 if rank else lv % 2
+        prev = lv
+    shown = "".join(chars)
+    marks = "".join(chr(0x100 + rank[lv]) for lv in levels)  # a level as a character
+    for k in range(max(rank.values(), default=0), 0, -1):
+        spans = [m.span() for m in re.finditer(f"[{chr(0x100 + k)}-\U0010ffff]+", marks)]
+        out, out_marks, at = [], [], 0
+        for i, j in spans:
+            out += (shown[at:i], shown[i:j][::-1])
+            out_marks += (marks[at:i], marks[i:j][::-1])
+            at = j
+        shown, marks = "".join(out) + shown[at:], "".join(out_marks) + marks[at:]
+    return shown
 
 
-def _bidi_shown(text: str) -> str:
-    return "".join(
-        p if _BIDI_PARAGRAPH.fullmatch(p) else _bidi_line(p) for p in _BIDI_PARAGRAPH.split(text)
-    )
+def _bidi_shown(text: str) -> list[str]:
+    """``text`` as a bidi client shows it at left-to-right paragraph level and, when it holds a
+    right-to-left letter or mark, at right-to-left level too (a client may take the level from
+    the first strong letter, or be set right-to-left)."""
+    parts = _BIDI_PARAGRAPH.split(text)
+    rtl = [not i % 2 and _bidi_rtl(p) for i, p in enumerate(parts)]
+    shown = ["".join(_bidi_line(p) if r else p for p, r in zip(parts, rtl))]
+    held = [r and _bidi_strong_rtl(p) for p, r in zip(parts, rtl)]
+    if any(held):
+        shown.append("".join(_bidi_line(p, 1) if h else p for p, h in zip(parts, held)))
+    return shown
 
 
 def _readings(text: str) -> list[str]:
@@ -557,10 +646,11 @@ def _readings(text: str) -> list[str]:
                 decoded += (shown, bare, _drop_underscores(bare))
                 if "![" in shown:  # a loaded image ("![-](data:...)", a pixel) shows no alt
                     decoded.append(re.sub(r"[*~]+", "", _link_texts(shown, alt=False)))
-    # An override shows its run backwards: "\u202e<key reversed>\u202c" shows the key. Read
-    # every reading so (markup, entities, escapes removed) as a bidi client shows it.
+    # A bidi client reorders what it shows: "\u202e<key reversed>\u202c" shows the key, and so
+    # does "\u202b<second half>\u200f<first half>\u202c". Read every reading so (markup,
+    # entities, escapes removed) as a bidi client shows it.
     return decoded + [
-        _bidi_shown(r) for r in dict.fromkeys((text, *decoded)) if "\u202d" in r or "\u202e" in r
+        shown for r in dict.fromkeys((text, *decoded)) if _bidi_rtl(r) for shown in _bidi_shown(r)
     ]
 
 

@@ -1229,6 +1229,8 @@ def _text_of(raw: bytes) -> str | None:
     utf8 = False
     if len(raw) >= 16 and not any(raw[1::2]):
         t = raw.decode("utf-16-le", errors="replace")
+        # Its padding ("#" x 40 banner) is ASCII too: text when nearly all of it is.
+        utf8 = sum(" " <= ch <= "~" or ch in "\t\r\n" for ch in t) >= 0.95 * len(t)
     else:
         t = raw.decode("utf-8", errors="replace")
         utf8 = t.count("\ufffd") <= len(t) // 100
@@ -1479,7 +1481,13 @@ class InjectionScanner:
         # Also as the signals read it: markup removed ("aWdu<i></i>b3Jl") and NFKC-folded
         # (fullwidth "\uff41\uff37\uff44\uff55").
         norm = self._normalize(text, self.max_scan_chars)[0][0]  # cut: U+33AF x 200k is 1.2M
-        views = (text, *self._decoded(text), norm, _MARKUP.sub("", norm).translate(_EMPHASIS))
+        norms = [norm]
+        if tail is not None:  # fullwidth base64 past that cut is folded only in the tail's
+            (tail_norm, *_), cut = self._normalize(tail, self.max_scan_chars)
+            norms.append(tail_norm)
+            result.truncated |= cut
+        views = (text, *self._decoded(text))
+        views += (*norms, *(_MARKUP.sub("", n).translate(_EMPHASIS) for n in norms))
         layer = "\n".join(t for t in dict.fromkeys(views) if t)
         for depth in range(_DECODE_DEPTH):
             # ROT13 only on the text as given: the second layer's ROT13 would undo the first's.

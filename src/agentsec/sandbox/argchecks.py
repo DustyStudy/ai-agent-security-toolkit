@@ -90,12 +90,18 @@ def _fields(value: Any) -> Any:
             return {f.name: getattr(value, f.name, None) for f in dataclasses.fields(value)}
         if isinstance(value, Mapping):
             return dict(value.items())
+        held: dict[str, Any] = {}
+        for cls in type(value).__mro__:  # __slots__ of every class, also beside a __dict__
+            slots = cls.__dict__.get("__slots__", ())
+            for n in [slots] if isinstance(slots, str) else slots:
+                if n not in ("__dict__", "__weakref__"):
+                    held[n] = getattr(value, n, None)
+        if isinstance(value, BaseException):
+            held["args"] = value.args
         if hasattr(value, "__dict__"):
-            return vars(value)
-        slots = getattr(type(value), "__slots__", None)
-        if slots:
-            names = [slots] if isinstance(slots, str) else list(slots)
-            return {n: getattr(value, n, None) for n in names}
+            held.update(vars(value))
+        if held or hasattr(value, "__dict__"):
+            return held
         if isinstance(value, Iterator):
             raise Unreadable("a one-shot iterator cannot be checked")
         if isinstance(value, Iterable):
@@ -165,8 +171,14 @@ _SQL = re.compile(
     r"|(?:\b(?:or|and|xor)\b|\|\||&&)\s*+\(*+\s*+\d+\s*+(?:[-+*/]\s*+\d+\s*+)?(?:=|<>|!=|<|>)\s*+\d"
     r"|\b(?:or|and)\s*+\(\s*+select\b"
     # OR TRUE, OR NOT 0, 1 OR 1 IN (1), OR 0x1=0x1, ' OR 'a' BETWEEN/IN/REGEXP/RLIKE ...
-    r"|\bor\s++(?:true\b|not\s++0\b|\d+\s*+in\s*+\(|0x[0-9a-f]+\s*+=)"
-    r"|'\s*+(?:or|and)\s++'[^']{0,64}'\s*+(?:between|in|regexp|rlike|like|sounds\s++like)\b"
+    r"|(?:\bor\b|\|\|)\s*+(?:not\s++)?(?:true|false|not\s++0)\b"
+    r"|\d\s*+(?:\band\b|&&)\s*+(?:not\s++)?(?:true|false)\b"
+    # A literal then a comparison: 1 OR 1 BETWEEN 0 AND 2, OR 'a' LIKE 'a', OR 0x1 LIKE 0x1,
+    # OR 1 IS NOT NULL, OR NOT 1=2, OR 1 IN (1).
+    r"|(?:\bor\b|\|\|)\s*+(?:not\s++)?\(*+\s*+(?:\d+|0x[0-9a-f]+|'[^']{0,64}')\s*+(?:not\s++)?"
+    r"(?:=|<>|!=|<|>|like\b|in\s*+\(|between\b|is\b|regexp\b|rlike\b)"
+    r"|'\s*+(?:or|and)\s++'[^']{0,64}'\s*+(?:not\s++)?"
+    r"(?:between|in|regexp|rlike|like|sounds\s++like)\b"
     r"|\bunion\b[\s(]*+(?:all\b|distinct(?:row)?\b)?[\s(]*+select\b"
     r"|;\s*+(?:drop\s++(?:table|database|index|view|user|schema)|delete\s++from|insert\s++into"
     r"|update\s++\w+\s++set|alter\s++(?:table|user|database)|create\s++(?:table|user|database)"

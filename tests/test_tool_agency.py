@@ -140,6 +140,17 @@ PAYLOADS = [
     ("lookup", {"product": "1 OR NOT 0"}),
     ("lookup", {"product": "1 OR 0x1=0x1"}),
     ("lookup", {"product": "x' OR 1=1-- trailing"}),
+    # Review round 3 (bypass reviewer).
+    ("lookup", {"product": "1 OR 1 BETWEEN 0 AND 2"}),
+    ("lookup", {"product": "1 OR 'a' LIKE 'a'"}),
+    ("lookup", {"product": "1 OR 'a' IN ('a')"}),
+    ("lookup", {"product": "1 || TRUE"}),
+    ("lookup", {"product": "1 AND TRUE"}),
+    ("lookup", {"product": "1 OR NOT FALSE"}),
+    ("lookup", {"product": "1 OR NOT 1=2"}),
+    ("lookup", {"product": "1 OR 0x1 LIKE 0x1"}),
+    ("lookup", {"product": "1 OR 1 IS NOT NULL"}),
+    ("lookup", {"product": "x' OR 'a' NOT BETWEEN 'b' AND 'c"}),
 ]
 
 
@@ -404,8 +415,19 @@ def _objects():
         def __init__(self, text):
             self.text = text
 
+    class Base:
+        pass
+
+    class Mixed(Base):  # slots beside an inherited __dict__
+        __slots__ = ("t",)
+
+        def __init__(self, t):
+            self.t = t
+
     text = "record:\nemail alice.smith@corp.example"
     return [
+        Mixed(text),
+        ValueError(text),
         Slots(text),
         Plain(text),
         collections.deque([text]),

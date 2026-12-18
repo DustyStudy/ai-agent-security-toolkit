@@ -18,6 +18,7 @@ or worker counts on its own.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import threading
 import time
@@ -154,24 +155,46 @@ class RiskWindow:
         self._actors: OrderedDict[str, list[Any]] = OrderedDict()
         # actor -> template -> [{group: last named}, alerted in this run]
         self._seen: OrderedDict[str, dict[str, list[Any]]] = OrderedDict()
-        # digests of (actor, message) already read: history is what this window has seen
-        self._known: OrderedDict[bytes, None] = OrderedDict()
+        # actor -> digests of the messages it sent: history is what this window has seen
+        self._known: OrderedDict[str, OrderedDict[bytes, None]] = OrderedDict()
+        self._known_total = 0
         self._lock = threading.Lock()
 
-    def novel(self, actor: str, messages: Sequence[str]) -> list[bool]:
-        """For each serialized message, whether this actor has not sent it before (and note
-        it). History is what this window saw, not what the client labels as earlier turns: a
-        made-up "assistant" turn after a payload must not pass it off as already counted."""
+    def novel(self, actor: str, messages: Sequence[Any]) -> list[bool]:
+        """For each message (a chat, Anthropic or Responses item), whether this actor has not
+        sent it before (and note it). History is what this window saw, not what the client
+        labels as earlier turns: a made-up turn before an "assistant" one must not pass a
+        payload off as already counted. The model's own turns are history: the window read
+        them when they were answers. Past the bounds old history counts again (the safe way)."""
         out = []
         with self._lock:
+            known = self._known.pop(actor, None) or OrderedDict()
+            self._known[actor] = known
             for m in messages:
-                key = hashlib.blake2b(f"{actor}\0{m}".encode(), digest_size=16).digest()
-                out.append(key not in self._known)
-                self._known[key] = None
-                self._known.move_to_end(key)
-            # shortcut: one LRU for all actors; past it old history counts again (the safe way)
-            while len(self._known) > _KNOWN_MAX:
-                self._known.popitem(last=False)
+                if isinstance(m, dict) and (
+                    m.get("role") == "assistant" or m.get("type") in _MODEL_ITEMS
+                ):
+                    out.append(False)
+                    continue
+                try:
+                    blob = json.dumps(_strip(m), sort_keys=True, default=str)
+                except (RecursionError, ValueError, TypeError):
+                    out.append(True)
+                    continue
+                key = hashlib.blake2b(blob.encode(), digest_size=16).digest()
+                out.append(key not in known)
+                if key in known:
+                    known.move_to_end(key)
+                    continue
+                known[key] = None
+                self._known_total += 1
+                if len(known) > _KNOWN_PER_ACTOR:  # one actor evicts only its own history
+                    known.popitem(last=False)
+                    self._known_total -= 1
+            while len(self._known) > 1 and (
+                self._known_total > _KNOWN_MAX or len(self._known) > self._max_actors
+            ):
+                self._known_total -= len(self._known.popitem(last=False)[1])
         return out
 
     def _expire(self, state: list[Any], now: float) -> None:
@@ -268,7 +291,20 @@ class RiskWindow:
 
 
 COMPOSITION = "risk_composition"
-_KNOWN_MAX = 100_000  # message digests kept, about 10 MB
+_KNOWN_MAX = 200_000  # message digests kept in all, about 30 MB
+_KNOWN_PER_ACTOR = 2_000
+_MODEL_ITEMS = frozenset({"function_call", "reasoning", "message_output", "computer_call"})
+
+
+def _strip(node: Any) -> Any:
+    """``node`` without ``cache_control`` markers, which clients move between turns."""
+    if isinstance(node, dict):
+        return {k: _strip(v) for k, v in node.items() if k != "cache_control"}
+    if isinstance(node, list):
+        return [_strip(v) for v in node]
+    return node
+
+
 COMPOSITION_MIN = 3  # groups of one template; ordinary single-topic work names one or two
 _COMPOSITION_SCAN = 1_000_000  # characters of request text read per request
 

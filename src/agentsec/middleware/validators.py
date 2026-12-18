@@ -1235,6 +1235,12 @@ def _css_unescape(text: str) -> str:
     return _CSS_ESCAPE.sub(char, _CSS_NEWLINE.sub("\n", text))
 
 
+# A line start, inside any block quote or list item, where an HTML block may begin.
+_CONTAINER = r"(?m)^(?:[ \t]*(?:>|[-+*]|\d{1,9}[.)])(?=[ \t]|$))*[ \t]*"
+_HTML_BLOCK = re.compile(_CONTAINER + "<")
+_HTML_BLOCK_LONG = re.compile(_CONTAINER + r"<(?:(?:pre|script|style|textarea)\b|[!?])", re.I)
+
+
 def _code_spans(text: str) -> list[tuple[int, int]]:
     """CommonMark code spans: a backtick run closes at the next run of the same length in the
     same paragraph. A span never crosses a blank line: a stray backtick two paragraphs apart
@@ -1245,8 +1251,10 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     (``<https://ok/`>``), a backslash escape (``\\` ``), and a link destination, title or
     reference label after "]", or a definition after "]:" (``[x](https://ok/`)``). Rather than
     mirror each renderer, a paragraph where a backtick run is escaped or sits between a "<" and
-    a ">", or where a span opens after a line starting "<" or after a "](", "][" or "]:", gets
-    no code spans: it fails closed. An HTML block (a line starting "<div" or "<x-y>") keeps backticks literal
+    a ">", or where a span opens after a line starting "<" (also in a quote or list item) or
+    after a "](", "][" or "]:", gets no code spans: it fails closed. After a line starting
+    "<pre", "<script", "<style", "<textarea", "<!" or "<?" (an HTML block that may run past a
+    blank line) no span counts. An HTML block (a line starting "<div" or "<x-y>") keeps backticks literal
     and runs to the blank line, so an unclosed tag after it ("<div>\n`<form a=b `") is live."""
     found = list(re.finditer(r"(?<!\\)(\\*)(`+)", text))  # linear: starts a backslash run
     runs = [m.span(2) for m in found]
@@ -1255,7 +1263,12 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     maybe = [m.start() for m in _SPAN_BREAK.finditer(text)]
     opens = [m.start() for m in re.finditer("<", text)]
     closes = [m.start() for m in re.finditer(">", text)]
-    blocks = [m.end() for m in re.finditer(r"(?m)^ {0,3}<", text)]  # may start an HTML block
+    blocks = [m.end() for m in _HTML_BLOCK.finditer(text)]  # may start an HTML block
+    # One that may run past a blank line (types 1-5: <pre>, <!--, <?...): none after it.
+    if raw := _HTML_BLOCK_LONG.search(text):
+        text_end = raw.end()
+    else:
+        text_end = len(text) + 1
     links = [m.start() for m in re.finditer(r"\][(\[:]", text)]
 
     def between(positions: list[int], lo: int, hi: int) -> bool:
@@ -1296,7 +1309,11 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
                 unsure.add(here)
             found_spans.append((here, runs[k][0], runs[j][1]))
             k = j + 1
-    return [(start, stop) for here, start, stop in found_spans if here not in unsure]
+    return [
+        (start, stop)
+        for here, start, stop in found_spans
+        if here not in unsure and start < text_end
+    ]
 
 
 def _md_target(text: str, pos: int, dests: list[str], refs: list[str]) -> bool:

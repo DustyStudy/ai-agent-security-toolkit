@@ -3119,7 +3119,7 @@ class Checker:
             # set, so a repeated one must not fold every request into one.
             risk, nonce = self.config.risk, uuid.uuid4().hex
             log.observer = lambda lg, rec: risk.observe(lg, rec, nonce)
-            log.risk_request = nonce  # type: ignore[attr-defined]
+            log._risk_request = nonce  # type: ignore[attr-defined]
         return log
 
     def _ctx(self, data: Mapping[str, Any], who: Mapping[str, Any]) -> _Ctx:
@@ -3314,9 +3314,7 @@ class Checker:
             old: set[Path_] = set()  # strings re-sent from history the window already read
             if self.config.risk is not None:
                 new = {
-                    key: self.config.risk.novel(
-                        c.log.actor, [json.dumps(m, sort_keys=True, default=str) for m in items]
-                    )
+                    key: self.config.risk.novel(c.log.actor, items)
                     for key in ("messages", "input")
                     if isinstance(items := data.get(key), list)
                 }
@@ -3324,7 +3322,7 @@ class Checker:
                 self.config.risk.observe_texts(  # the caller's own new text
                     c.log,
                     [s.text for s in texts if s.path not in tool and s.path not in old],
-                    getattr(c.log, "risk_request", None),
+                    getattr(c.log, "_risk_request", None),
                 )
             weak = self._screen(c, [*texts, *views], record, runs, source, tool, old)
             # For the final-body gate, on the in-process object LiteLLM sends this call with.

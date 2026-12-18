@@ -2643,10 +2643,7 @@ class Gateway:
         )
         new = [i > last for i in range(len(req["messages"]))]
         if self._risk is not None and mw.audit is not None:
-            unseen = self._risk.novel(
-                mw.audit.actor,
-                [json.dumps(m, sort_keys=True, default=str) for m in req["messages"]],
-            )
+            unseen = self._risk.novel(mw.audit.actor, req["messages"])
             new = [a or b for a, b in zip(new, unseen, strict=True)]
         new_hit = [False]
 

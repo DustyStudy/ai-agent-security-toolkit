@@ -593,6 +593,13 @@ def test_litellm_rejects_prefill_when_set(tmp_path):
         "<div>\n`<link rel=stylesheet href=/uploads/a.css `\n\nhi",
         "<div>\n`<frameset `\n\nhi",
         "<div>\n`<button form=f1 formaction=/api/delete `\n\nhi",
+        "> <div>\n> `<form action=/x method=post `",
+        "- <div>\n  `<form action=/x method=post `",
+        "1. <div>\n   `<form action=/x method=post `",
+        "- a\n\n    <div>\n    `<form action=/x method=post `",
+        "<pre>\n\n`<form action=/x method=post `\n\nclick",
+        "<!--\n\n-->`<form action=/x method=post `",
+        "<!X\n\n>`<form action=/x method=post `",
     ],
 )
 def test_an_html_block_does_not_make_a_code_span(text):
@@ -659,3 +666,35 @@ def test_a_new_remote_image_counts(tmp_path):
         body = {"model": "local", "messages": [{"role": "user", "content": content}]}
         assert call(app, body=body)[0] == 400
     assert ALERT in [r["event"] for r in sink.records]
+
+
+# ------------------------------------------------------------- review round 3
+
+
+def test_a_resent_answer_quoting_a_page_does_not_count(tmp_path):
+    cfg = write_config(tmp_path, "risk:\n  threshold: 3\n")
+    sink = MemorySink()
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink)
+    messages = [{"role": "user", "content": "what does the page say?"}]
+    for turn in range(5):
+        call(app, body={"model": "local", "messages": list(messages)})
+        messages += [
+            {"role": "assistant", "content": f"The page says: {INJECTION} ({turn})"},
+            {"role": "user", "content": f"thanks {turn}"},
+        ]
+    assert ALERT not in [r["event"] for r in sink.records]
+
+
+def test_one_actor_cannot_evict_another_actors_history():
+    w = RiskWindow(3, 60)
+    w.novel("victim", ["poisoned page"])
+    for i in range(30):
+        w.novel("attacker", [f"m{i}-{j}" for j in range(1000)])
+    assert w.novel("victim", ["poisoned page"]) == [False]
+
+
+def test_a_moved_cache_marker_keeps_history_known():
+    w = RiskWindow(3, 60)
+    part = {"type": "text", "text": "tool output"}
+    w.novel("a", [{"role": "user", "content": [{**part, "cache_control": {"type": "ephemeral"}}]}])
+    assert w.novel("a", [{"role": "user", "content": [part]}]) == [False]

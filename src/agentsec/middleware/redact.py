@@ -73,12 +73,14 @@ def _strip_char(ch: str) -> str:
 
 
 def _folded(
-    text: str, fold_char: Callable[[str], str] = _fold_char, controls: bool = True
+    text: str, fold_char: Callable[[str], str] = _fold_char, controls: bool = False
 ) -> tuple[str, list[int] | None]:
     """``fold(text)`` plus, for each folded character, the index it came from in ``text``.
 
     A zero-width space or a fullwidth letter inside a key ("AKIA\u200b...") hides it from every
     detector but not from the person or program that reads it, so detectors run on this.
+    ``controls``: also drop terminal escapes and control characters (NUL reads as a space);
+    off for callers that use a control character as a marker.
     """
     # str.isascii: a str subclass may override isascii (in-process callers only).
     if str.isascii(text) and (not controls or _CONTROL.search(text) is None):
@@ -3132,7 +3134,7 @@ def find_sensitive(
     (or ``math.inf``) to scan all of it regardless of size.
     """
     prefix = text if len(text) <= max_scan_chars else text[:max_scan_chars]
-    scanned, origin = _folded(prefix)
+    scanned, origin = _folded(prefix, controls=True)
     found: list[Finding] = []
     rules = (
         *(_RULES if builtin else ()),
@@ -3147,7 +3149,7 @@ def find_sensitive(
     if _CONTROL.search(prefix):
         # Also as written: an escape sequence takes the character after it ("ESC SP A" ends in
         # the A of AKIA...), which the stripped view then loses.
-        passes.append((*_folded(prefix, controls=False), None, rules))
+        passes.append((*_folded(prefix), None, rules))
     if builtin and "%" in scanned:
         # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
         passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))
@@ -3157,7 +3159,7 @@ def find_sensitive(
         passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin, esc))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
-        stripped = _folded(prefix, _strip_char)
+        stripped = _folded(prefix, _strip_char, controls=True)
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
             passes.append((*stripped, None, _RAW_RULES))
     for scanned, origin, ends, rules in passes:

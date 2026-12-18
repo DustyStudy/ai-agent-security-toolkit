@@ -1310,7 +1310,14 @@ class SafeCommandRunner:
         except BaseException:
             _close_handle(held)
             raise
-        job = _start_in_job(proc) if sys.platform == "win32" else None
+        try:
+            job = _start_in_job(proc) if sys.platform == "win32" else None
+        except BaseException:
+            # A ctypes failure there must not leave a suspended child or the cwd hold open.
+            proc.kill()
+            proc.wait()
+            _close_handle(held)
+            raise
         buffers = {"out": bytearray(), "err": bytearray()}
         overflow = threading.Event()
 

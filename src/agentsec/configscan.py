@@ -2312,12 +2312,15 @@ _VDB_KEY_NAMES = (
 _VDB_COMPOSE = re.compile(r"(?:docker-)?compose(?:\.[\w-]+)*\.ya?ml", re.IGNORECASE)
 _VDB_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__"})
 _VDB_TRUE = frozenset({"true", "1", "yes", "on"})
+# For "is it open" checks: Weaviate's entcfg.Enabled (on, enabled, 1, true) and pydantic's bool
+# (t, y, yes, on, 1, true) for Chroma. Wider reads as open more often, never less.
+_VDB_OPEN_TRUE = _VDB_TRUE | {"enabled", "t", "y"}
 
 
 _VDB_SCALARS = (str, int, float, bool)
 # Where each image reads its config; Qdrant also reads $RUN_MODE.yaml (production by default).
 _VDB_CONFIGS = {
-    "qdrant": ("/qdrant/config", ("config.yaml", "production.yaml", "local.yaml")),
+    "qdrant": ("/qdrant/config", ("config.yaml", "local.yaml")),
     "milvus": ("/milvus/configs", ("milvus.yaml", "user.yaml")),
 }
 
@@ -2357,9 +2360,9 @@ def _read_small(path: Path) -> str | None:
         return None
 
 
-def _truthy(value: Any) -> bool:
+def _truthy(value: Any, true: frozenset[str] = _VDB_TRUE) -> bool:
     # Scalars only: str() of an aliased list would expand a YAML alias bomb.
-    return isinstance(value, _VDB_SCALARS) and str(value).strip().strip("'\"").lower() in _VDB_TRUE
+    return isinstance(value, _VDB_SCALARS) and str(value).strip().strip("'\"").lower() in true
 
 
 def _dotenv(text: str) -> dict[str, str]:
@@ -2521,6 +2524,12 @@ def _vdb_example_keys(env: Mapping[str, str]) -> list[str]:
     ]
 
 
+_MILVUS_AUTH_ENV = (
+    "COMMON_SECURITY_AUTHORIZATIONENABLED",
+    "MILVUS_CONF_COMMON_SECURITY_AUTHORIZATIONENABLED",
+)
+
+
 def _vdb_service(
     kind: str, image: str, service: Mapping[str, Any], env: Mapping[str, str], base: Path
 ) -> list[str]:
@@ -2537,11 +2546,22 @@ def _vdb_service(
             "who can reach it. Set an API key (and enable TLS); a ${VAR} not set in the "
             "project .env counts as empty, so write ${VAR:?} to make Compose refuse to start"
         )
-    elif kind == "weaviate" and _truthy(env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "true")):
+    elif kind == "weaviate" and _truthy(
+        env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "true"), _VDB_OPEN_TRUE
+    ):
         found.append(
             "Weaviate with AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED true (its default): anyone "
             "who reaches it can read and write. Set it to false and enable "
             "AUTHENTICATION_APIKEY_ENABLED or OIDC, plus authorization (RBAC)"
+        )
+    elif kind == "milvus" and any(
+        k in env and env[k].strip().lower() not in {"1", "t", "true"} for k in _MILVUS_AUTH_ENV
+    ):
+        # Milvus reads its environment over milvus.yaml; Go's ParseBool takes 1, t, true.
+        found.append(
+            "Milvus with common.security.authorizationEnabled off in the environment "
+            "(COMMON_SECURITY_AUTHORIZATIONENABLED), which overrides milvus.yaml: it takes "
+            "requests without credentials"
         )
     elif kind == "milvus":
         configs = _config_mounts(mounts, "milvus", env)
@@ -2566,7 +2586,7 @@ def _vdb_service(
             )
         elif not provider:
             found.append("Chroma with no CHROMA_SERVER_AUTHN_PROVIDER: no authentication")
-        if _truthy(env.get("CHROMA_ALLOW_RESET", env.get("ALLOW_RESET", "false"))):
+        if _truthy(env.get("CHROMA_ALLOW_RESET", env.get("ALLOW_RESET", "false")), _VDB_OPEN_TRUE):
             found.append("Chroma with CHROMA_ALLOW_RESET true: any client can wipe the database")
     return found + _vdb_example_keys(env)
 
@@ -2619,7 +2639,7 @@ def _vdb_file(path: Path, rel: str) -> list[ConfigFinding]:
         if dotenv:
             env = _dotenv(text)
             details = _vdb_example_keys(env)
-            if _truthy(env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "false")):
+            if _truthy(env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "false"), _VDB_OPEN_TRUE):
                 details.append("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED true: Weaviate is open")
             return [ConfigFinding(rel, "vectordb", d) for d in details]
         if not compose and not re.search(r"^(?:common|services?)\s*:", text, re.MULTILINE):

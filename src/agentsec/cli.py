@@ -349,6 +349,10 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
     findings = blocking + pin_findings
+    if not scan.items and not blocking and (args.update_pins or Path(args.path).is_file()):
+        # A wrong path must not pass, and an empty pin file would pin nothing.
+        print(f"error: no agent configuration found in {show(str(args.path))}", file=sys.stderr)
+        return 2
 
     def rows(found: list[ConfigFinding]) -> list[dict[str, str]]:
         # An item id holds names from the scanned files, so it is redacted and escaped too.

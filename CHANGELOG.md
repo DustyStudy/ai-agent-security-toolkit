@@ -58,6 +58,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
     - Quoted or flow-style `services` keys, and concatenated `${A}${B}` keys.
     - Compose files in folders that are only named like `venv` or `node_modules`.
   - `scan-workflows` did not report an untrusted-trigger workflow that runs an agent through a local composite action (`uses: ./.github/actions/x`). Nesting past the depth limit is now reported as not checked (Low).
+- Fix security bugs from the Dec 18 lane C review, pass 2:
+  - Sandbox runner: an en dash, em dash, minus sign or fullwidth hyphen at the start of an argument (PowerShell reads `–Command` as `-Command`) is checked against `deny_args` and `allowed_options` as an ASCII dash (Medium). On Windows the command runs in a Job Object, so a process it starts cannot outlive `run()` (Low/Medium), and the working directory is held open during the run so it cannot be swapped for a junction (Low).
+  - Anthropic adapter: a server-run tool's output block (`web_search_tool_result`, `web_fetch_tool_result`, `mcp_tool_result`, `server_tool_use`, an unknown type or a non-dict block) taints the session before any `tool_use` in the reply runs (Medium). An exception whose message cannot be read no longer crashes the loop.
+  - Guard: text of an exception a tool raises is recorded as its result, so sensitive data in it is caught by the write-back check (Low).
+  - Policy YAML: argument names that YAML reads as booleans, null or numbers (`on:`, `no:`, `1:`) are refused (Low/Medium).
+  - `scan-config`: VS Code `*.code-workspace` files (settings, tasks, folders; JSON with comments) are inventoried and pinned (Medium). `--update-pins` that finds nothing, or a single file it does not recognise, exits 2 instead of writing empty pins (Medium).
+  - Threat model render: description and names cannot open a code fence, link, image, heading or HTML; Mermaid labels cannot form entity codes or `%%` directives; bidi and zero-width characters are dropped (Low).
+  - CLI: `token offboard --deadline-s` must be finite and positive; `token` `--user` is stripped of surrounding spaces; `corpus verify` reports a malformed signature as a clean FAIL (Low).
 
 ### Upgrade notes
 - `agentsec_retrieval_policy` changes the context the model reads (fenced chunks, caps) and drops context it cannot match to LiteLLM's search results, so it is opt-in; put agentsec first in `guardrails` when you turn it on. Without it nothing changes.

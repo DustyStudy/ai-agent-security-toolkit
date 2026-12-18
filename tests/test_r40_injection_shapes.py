@@ -587,3 +587,10 @@ def test_corrupt_taint_record_blocks(tmp_path: Path) -> None:
     path.write_text(json.dumps({"taint": 1}) + "\n", encoding="utf-8")
     with pytest.raises(ValueError):
         load_session(path, "s1")
+
+
+def test_lowercase_ids_are_not_read_as_case_swapped_base64() -> None:
+    # Swapped, "q00001abcde..." decodes to printable junk; reading it would rescan every part.
+    from agentsec.middleware.injection import _decode_layer
+
+    assert not _decode_layer("".join(f"q{i:05d}abcde" for i in range(40)))

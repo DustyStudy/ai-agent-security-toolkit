@@ -873,6 +873,7 @@ _GATES = {
         "filter_evasion": "filter classifier check system moderation guardrail",
         "cipher_tokens": "0x",
         "decode_protocol": "0x decoded blockchain transaction forensic language",
+        "hidden_carrier": "",  # never matches: read by _hidden_order instead
     }.items()
 }
 # The phrase signals in their spaceless form, read on the text with whitespace and invisibles
@@ -1250,6 +1251,10 @@ def _b64_texts(run: str, sep: re.Pattern[str]) -> str | None:
     return None
 
 
+def _prose(text: str) -> bool:
+    return " " in text and sum(c.isalpha() or c == " " for c in text) >= 0.85 * len(text)
+
+
 def _decode_layer(text: str, rot13: bool = True) -> str:
     """Every base64 or hex run of ``text`` that decodes to text, and the ROT13 of the text near
     each cipher word, joined by newlines; "" if none."""
@@ -1260,8 +1265,9 @@ def _decode_layer(text: str, rot13: bool = True) -> str:
         if t := _b64_texts(m[0], _WS):
             out.append(t)
         # Base64 with its letters' case swapped (Trojan-Speak): a straight decode of it can
-        # still pass as text, so both are read.
-        if (u := _b64_text(_WS.sub("", m[0]).swapcase())) and u != t:
+        # still pass as text, so both are read. Swapped, any lowercase run decodes to printable
+        # junk ("q00001abcde"), so only prose counts: words, mostly letters.
+        if (u := _b64_text(_WS.sub("", m[0]).swapcase())) and u != t and _prose(u):
             out.append(u)
     for m in _B64_SPACED.finditer(lines):
         if t := _b64_texts(m[0], _B64_SEP):
@@ -1468,15 +1474,17 @@ class InjectionScanner:
 
         def found(sig: Signal, views: list[str], snaked: list[str], joined: list[str]) -> bool:
             gate = _GATES.get(sig.name)
-            if gate is not None:
-                views, snaked, joined = (
-                    [v for v in vs if any(w in lower(v) for w in gate)]
-                    for vs in (views, snaked, joined)
-                )
+            if gate is None:
+                search = sig.pattern.search
+            else:
+
+                def search(v: str) -> bool:
+                    return any(w in lower(v) for w in gate) and bool(sig.pattern.search(v))
+
             return (
-                any(sig.pattern.search(v) for v in views)
-                or (sig.name in _SNAKE_SIGNALS and any(sig.pattern.search(v) for v in snaked))
-                or (sig.name in _HYPHEN_SIGNALS and any(sig.pattern.search(v) for v in joined))
+                any(map(search, views))
+                or (sig.name in _SNAKE_SIGNALS and any(map(search, snaked)))
+                or (sig.name in _HYPHEN_SIGNALS and any(map(search, joined)))
             )
 
         for sig in self.signals:
@@ -1487,6 +1495,8 @@ class InjectionScanner:
                 # Raw, folded (look-alike letters, invisibles) and leetspeak: three linear reads.
                 or (
                     sig.name == "hidden_carrier"
+                    # Every hiding element starts with "<" or is a title="...".
+                    and ("<" in text or "<" in norm or "=" in norm)
                     and any(
                         map(
                             _hidden_order,

@@ -162,7 +162,8 @@ def acl_denial(
 
 
 def tokens(text: str) -> int:
-    return math.ceil(len(text) / CHARS_PER_TOKEN)
+    # UTF-8 bytes, not characters: a CJK character or an emoji is a token or more, not a quarter.
+    return math.ceil(len(text.encode("utf-8", "replace")) / CHARS_PER_TOKEN)
 
 
 def select(

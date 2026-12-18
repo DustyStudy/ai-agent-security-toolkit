@@ -1388,6 +1388,9 @@ def _md_images(text: str) -> tuple[list[str], list[str]]:
                 # ("![r](not a link)"): the label is added after any "(", which fails closed.
                 if not (target := _md_target(text, end, dests, refs)):
                     suspect = True
+                    # Python-Markdown takes the label after one space or line end: "![a] [r]".
+                    if text[end : end + 1].isspace() and (m := _MD_LABEL.match(text, end + 1)):
+                        refs.append(m[1])
                 if (
                     (not target or text.startswith("(", end))
                     and t.start() - start <= 999
@@ -1401,9 +1404,10 @@ _LINE = re.compile(r"([^\r\n]*)(\r\n|\r|\n|$)")
 # Up to 3 spaces, or more after a blank line (a fence in a list item, or indented code).
 _FENCE_OPEN = re.compile(r"( *)(`{3,}(?=[^`]*\Z)|~{3,})")
 _FENCE_LIKE = re.compile(r"```|~~~")
-# A line that may start an HTML block, or open a <style> whose CSS runs on through the code
-# a renderer writes after it (code is HTML-escaped, but CSS needs no "<").
-_FENCE_STOP = re.compile(r"\s*<|.*<style", re.IGNORECASE)
+# A line that may start an HTML block, also inside a list item or block quote ("- <div>"),
+# or open a <style> whose CSS runs on through the code a renderer writes after it (code is
+# HTML-escaped, but CSS needs no "<").
+_FENCE_STOP = re.compile(_CONTAINER.removeprefix("(?m)^") + "<|.*<style", re.IGNORECASE)
 # A table's delimiter row (|---|:--:|): the rows after it, up to a blank line, are the table's.
 _TABLE_RULE = re.compile(r" {0,3}\|?(?:[ \t]*:?-+:?[ \t]*\|)+(?:[ \t]*:?-+:?[ \t]*)?")
 

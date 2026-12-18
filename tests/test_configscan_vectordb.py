@@ -118,6 +118,43 @@ def test_broken_compose_is_unparsed_not_skipped(tmp_path: Path) -> None:
     (tmp_path / "docker-compose.yml").write_text("services: [\n", encoding="utf-8")
     (f,) = scan_vector_dbs(tmp_path)
     assert f.kind == "unparsed"
+    # Valid YAML with a recursive alias (Codex pass 1): unparsed, never a crash.
+    loop = "services:\n  m:\n    image: milvusdb/milvus\n    volumes: &v [*v]\n"
+    (tmp_path / "docker-compose.yml").write_text(loop, encoding="utf-8")
+    (f,) = scan_vector_dbs(tmp_path)
+    assert f.kind == "unparsed"
+
+
+def _qdrant_key(tmp_path: Path, value: str, project_env: str | None = None) -> bool:
+    """Whether a Qdrant service with this API key value is reported."""
+    compose = f"services:\n  q:\n    image: qdrant/qdrant\n    environment:\n      QDRANT__SERVICE__API_KEY: '{value}'\n"
+    (tmp_path / "compose.yaml").write_text(compose, encoding="utf-8")
+    env = tmp_path / ".env"
+    if project_env is None:
+        env.unlink(missing_ok=True)
+    else:
+        env.write_text(project_env, encoding="utf-8")
+    return any("compose.yaml" in f.item for f in scan_vector_dbs(tmp_path / "compose.yaml"))
+
+
+def test_compose_interpolation(tmp_path: Path) -> None:
+    # Codex pass 1: ${VAR} unset where Compose reads it may be empty at deploy time.
+    assert _qdrant_key(tmp_path, "${QDRANT_KEY}")
+    assert _qdrant_key(tmp_path, "$QDRANT_KEY")
+    assert _qdrant_key(tmp_path, "${QDRANT_KEY:-}")
+    assert not _qdrant_key(tmp_path, "${QDRANT_KEY}", "QDRANT_KEY=" + "z" * 32 + "\n")
+    assert not _qdrant_key(tmp_path, "${QDRANT_KEY:?set the Qdrant key}")
+    assert not _qdrant_key(tmp_path, "${QDRANT_KEY:-" + "d" * 32 + "}")
+    assert _qdrant_key(tmp_path, "${QDRANT_KEY:-}", "QDRANT_KEY=\n")
+
+
+def test_qdrant_config_without_storage(tmp_path: Path) -> None:
+    (tmp_path / "qdrant").mkdir()
+    (tmp_path / "qdrant" / "production.yaml").write_text("service:\n  http_port: 6333\n")
+    (tmp_path / "grpc.yaml").write_text("service:\n  grpc_port: 6334\n")
+    (tmp_path / "web.yaml").write_text("service:\n  http_port: 8080\n")  # not Qdrant's
+    found = {f.item for f in scan_vector_dbs(tmp_path)}
+    assert found == {"qdrant/production.yaml", "grpc.yaml"}
 
 
 def test_cli_flag_is_opt_in_and_blocks(tmp_path: Path, capsys) -> None:

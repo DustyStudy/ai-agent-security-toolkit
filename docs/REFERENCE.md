@@ -210,7 +210,7 @@ A server shared on a LAN on purpose, behind an API key, can be accepted like an 
 
 | Product | Reported when |
 |---|---|
-| Qdrant (`qdrant/qdrant`) | No `QDRANT__SERVICE__API_KEY` on the service, or a config file (`service` and `storage` sections) with no `service.api_key`. |
+| Qdrant (`qdrant/qdrant`) | No `QDRANT__SERVICE__API_KEY` on the service, or a config file (a `service` section with `grpc_port`, or with `http_port` beside a `storage` section or under a path naming Qdrant) with no `service.api_key`. A `${VAR}` the project `.env` does not set counts as empty; `${VAR:?message}` counts as set, since Compose then refuses to start without it. |
 | Weaviate (`semitechnologies/weaviate`, also from `cr.weaviate.io`) | `AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED` true or unset (its default is true). |
 | Milvus (`milvusdb/milvus`) | A service with no `milvus.yaml` or `user.yaml` mounted, a config with `common.security.authorizationEnabled` false, or one that keeps `defaultRootPassword` at its default `Milvus`. |
 | Chroma (`chromadb/chroma`) | Any 1.x or untagged image: Chroma 1.0 removed built-in authentication, so put an authenticating proxy in front. Before 1.0, no `CHROMA_SERVER_AUTHN_PROVIDER`. Also `CHROMA_ALLOW_RESET` true. |
@@ -228,7 +228,7 @@ agentsec corpus pin ./kb --manifest kb-manifest.json --key env:CORPUS_KEY     # 
 agentsec corpus verify ./kb --manifest kb-manifest.json --key env:CORPUS_KEY  # in CI, before indexing
 ```
 
-`scan` runs the injection scanner over every file and reports `injection` and `hidden` findings (zero-width characters, bidi controls, Unicode tag characters: what a reader cannot see and a model reads). A file that is binary, not UTF-8 or over 16 MiB is a finding (`unparsed`, `oversized`), never skipped: convert PDFs and office files to text first and scan that. Links are findings, not followed. `pin` writes a manifest of each file's size and SHA-256, signed with HMAC-SHA256 under the key (`env:NAME` or `file:/path`, at least 32 bytes, never stored), and only when the scan is clean. `verify` checks the signature first (a manifest edited to approve another file, or signed with another key, exits 1), then scans again and reports `changed`, `new` (not in the manifest) and `removed` files. Exit codes: 0 clean, 1 findings, 2 usage or read errors (also no files found). A file is read once, so the bytes scanned are the bytes hashed.
+`scan` runs the injection scanner over every file and reports `injection` and `hidden` findings (zero-width characters, bidi controls, Unicode tag characters: what a reader cannot see and a model reads). A file that is binary, not UTF-8 or over 16 MiB is a finding (`unparsed`, `oversized`), never skipped: convert PDFs and office files to text first and scan that. Links are findings, not followed. `pin` writes a manifest of each file's size and SHA-256, signed with HMAC-SHA256 under the key (`env:NAME` or `file:/path`, at least 32 bytes, never stored), and only when the scan is clean. `verify` checks the signature first (a manifest edited to approve another file, or signed with another key, exits 1), then scans again and reports `changed`, `new` (not in the manifest) and `removed` files. Exit codes: 0 clean, 1 findings, 2 usage or read errors (also no files found). A file is read once, so the bytes scanned are the bytes hashed. `verify` vouches for the files as they were when it ran: index from a copy nobody can write between `verify` and ingestion (a CI artifact, a read-only snapshot).
 
 ### Pin and verify local model files
 

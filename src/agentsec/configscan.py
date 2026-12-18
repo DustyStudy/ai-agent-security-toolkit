@@ -2346,7 +2346,29 @@ def _compose_env(service: Mapping[str, Any], base: Path) -> dict[str, str]:
         for item in raw:
             k, _, v = str(item).partition("=")
             env[k] = v
-    return env
+    project: dict[str, str] = {}
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        project = _dotenv((base / ".env").read_text(encoding="utf-8"))
+    return {k: _interpolated(v, project) for k, v in env.items()}
+
+
+_INTERPOLATION = re.compile(r"\$(?:\{(\w+)(?:(:?)([-?])([^}]*))?\}|(\w+))")
+
+
+def _interpolated(value: str, project: Mapping[str, str]) -> str:
+    """A value that is one Compose ``${NAME}``, read from the project's ``.env`` as Compose
+    does; unset there, it may be empty at deploy time, so it reads as empty. ``${NAME:?err}``
+    stops Compose when unset, so it counts as set."""
+    match = _INTERPOLATION.fullmatch(value.strip())
+    if not match:
+        return value
+    name = match.group(1) or match.group(5)
+    if match.group(3) == "?":
+        return project.get(name) or "<required>"
+    found = project.get(name, "")
+    if match.group(3) == "-" and (not found if match.group(2) else name not in project):
+        return match.group(4)
+    return found
 
 
 def _vdb_example_keys(env: Mapping[str, str]) -> list[str]:
@@ -2364,7 +2386,8 @@ def _vdb_service(
     if kind == "qdrant" and not env.get("QDRANT__SERVICE__API_KEY", "").strip():
         found.append(
             "Qdrant with no QDRANT__SERVICE__API_KEY: it accepts every request from anyone "
-            "who can reach it. Set an API key (and enable TLS)"
+            "who can reach it. Set an API key (and enable TLS); a ${VAR} not set in the "
+            "project .env counts as empty, so write ${VAR:?} to make Compose refuse to start"
         )
     elif kind == "weaviate" and _truthy(env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "true")):
         found.append(
@@ -2412,11 +2435,16 @@ def _milvus_config(data: Mapping[str, Any]) -> list[str]:
     return []
 
 
-def _qdrant_config(data: Mapping[str, Any]) -> list[str]:
+def _qdrant_config(data: Mapping[str, Any], named: bool = False) -> list[str]:
+    """A Qdrant config: a ``service`` section with Qdrant's ``grpc_port``, or its ``http_port``
+    or ``host`` in a file with a ``storage`` section or under a path naming Qdrant."""
     service = data.get("service")
-    if not (isinstance(service, Mapping) and isinstance(data.get("storage"), Mapping)):
+    if not isinstance(service, Mapping):
         return []
-    if not {"http_port", "grpc_port", "api_key", "host"} & set(service):
+    likely = named or isinstance(data.get("storage"), Mapping)
+    if "grpc_port" not in service and not (
+        likely and {"http_port", "host", "api_key"} & set(service)
+    ):
         return []
     key = service.get("api_key")
     if not isinstance(key, str) or not key.strip():
@@ -2449,9 +2477,20 @@ def _vdb_file(path: Path, rel: str) -> list[ConfigFinding]:
         data = yaml.safe_load(text)
         if not isinstance(data, dict):
             raise ValueError("top level is not a mapping")
+        # Valid YAML can still be a recursive alias the checks cannot walk.
+        return _vdb_findings(data, rel, path, compose)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError) as exc:
         return [ConfigFinding(rel, "unparsed", f"not valid: {type(exc).__name__}")]
-    found = [ConfigFinding(rel, "vectordb", d) for d in _milvus_config(data) + _qdrant_config(data)]
+
+
+def _vdb_findings(
+    data: Mapping[str, Any], rel: str, path: Path, compose: bool
+) -> list[ConfigFinding]:
+    qdrant = "qdrant" in rel.casefold()
+    found = [
+        ConfigFinding(rel, "vectordb", d)
+        for d in _milvus_config(data) + _qdrant_config(data, qdrant)
+    ]
     services = data.get("services") if compose else None
     for sname, service in services.items() if isinstance(services, Mapping) else ():
         image = service.get("image") if isinstance(service, Mapping) else None

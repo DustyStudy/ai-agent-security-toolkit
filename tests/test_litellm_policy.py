@@ -5564,6 +5564,17 @@ def test_tool_tags_refuse_in_server_tool_and_call_results(setup) -> None:
     _request(setup(), args, "aresponses")
 
 
+def test_a_result_key_inside_call_arguments_is_not_a_tool_result() -> None:
+    from agentsec.integrations.litellm_policy import _in_tool_result
+
+    call = {"functionCall": {"name": "x", "args": {"functionResponse": {"t": "v"}}}}
+    result = {"functionResponse": {"name": "x", "response": {"t": "v"}}}
+    body = {"contents": [{"role": "model", "parts": [call]}, {"role": "user", "parts": [result]}]}
+    assert not _in_tool_result(body, ("contents", 0, "parts", 0, "functionCall", "args",
+                                      "functionResponse", "t"))  # fmt: skip
+    assert _in_tool_result(body, ("contents", 1, "parts", 0, "functionResponse", "response", "t"))
+
+
 def test_tool_tags_refuse_in_a_tool_result_only(setup) -> None:
     """In a tool's result the tags would end it and start a forged one; in a user's or the
     assistant's own text they are prose about code."""

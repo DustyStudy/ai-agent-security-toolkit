@@ -1606,12 +1606,17 @@ def _in_tool_result(node: Any, path: Path_) -> bool:
     one: a tool or function message, a Responses ``*_output`` item or ``mcp_call`` /
     ``code_interpreter_call`` output, an Anthropic ``tool_result`` block (a server tool's
     too), a Converse ``toolResult`` or a Gemini ``functionResponse``."""
+    prev: Any = None
     for key in path:
         if isinstance(node, dict):
             kind = node.get("type")
             if node.get("role") in ("tool", "function") or _is_tool_result(node):
                 return True
-            if (isinstance(kind, str) and kind.endswith("_output")) or key in _RESULT_KEYS:
+            if isinstance(kind, str) and kind.endswith("_output"):
+                return True
+            # A result key on a content block or part (a list's item), not one inside a
+            # call's arguments ({"functionCall": {"args": {"functionResponse": ...}}}).
+            if key in _RESULT_KEYS and isinstance(prev, int):
                 return True
             if isinstance(kind, str) and key in _CALL_RESULTS.get(kind, ()):
                 return True
@@ -1620,6 +1625,7 @@ def _in_tool_result(node: Any, path: Path_) -> bool:
             node = node[key]
         else:
             return False
+        prev = key
     return False
 
 

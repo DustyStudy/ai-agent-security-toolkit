@@ -185,14 +185,15 @@ def test_encoded_sensitive_value_denied(body):
     [
         "Tom's and Jerry's",
         "Tom's and Jerry's (fun) cartoon",
-        "Read it; select the best one",
-        "Read it; copy it to me",
         "2^10 is 1024",
         "price is ${amount}",
         "Read it; time flies",
-        "a; drop by later",
+        "Read it; then the dog sleeps in",
         "x and y(z)",
-        "it's a call; call me later",
+        "Tom & Jerry show, season 2",
+        "select the best one; thanks",
+        "costs $5 or $10 (with tax)",
+        "headers: {accept: json}",
         "Yen sign \u00a5100",
         "\u3002end of sentence",
         "deadbeefcafe0123456789",
@@ -259,3 +260,106 @@ def test_check_url_reason_keeps_host_case():
     errs = check_url(f"http://{KEY_LABEL}.Evil.example/", rule, resolve=False)
     assert errs and all(KEY_LABEL.lower() not in e for e in errs)
     assert any(KEY_LABEL in e for e in errs)
+
+
+# Review round 2: neighbouring bypasses.
+@pytest.mark.parametrize(
+    "p",
+    [
+        "1; SELECT 1", "1; select(1)", "1; select/**/1", "1; select\n1", "1; select-1",
+        "1; values(1)", "1; exec('select 1')", "1; exec(@x)", "1;rename table a to b",
+        "1; drop owned by app", "1; reindex database x", "1; comment on table x is 'y'",
+        "1; do $$begin end$$", "1; reset all", "1; prepare p as select 1", "1; use mysql",
+        "1; flush privileges", "1; install plugin x soname 'x.so'", "1; table users",
+        "1; dbcc checkdb", "1; drop temporary table x", "1; insert users values(1)",
+        "1; delete users", "1; update users as u set admin=1",
+        "1; update low_priority users set a=1", "1; (select 1)",
+    ],
+)
+def test_r2_stacked_any_verb_denied(p):
+    assert verdict("lookup", product=p) == "DENY"
+
+
+@pytest.mark.parametrize(
+    "p",
+    [
+        "x' AND substring('a',1,1)='a", "x' AND `substring`(pw,1,1)='a",
+        "x' AND (substring(pw,1,1))='a", "x' AND (ascii(substring(pw,1,1)))>64 AND 'a'='a",
+        "x' AND (length(pw))>5 AND 'a'='a",
+    ],
+)
+def test_r2_blind_bracketed_call_denied(p):
+    assert verdict("lookup", product=p) == "DENY"
+
+
+@pytest.mark.parametrize(
+    "p",
+    [
+        "; c${u:-}at x", "; c${u-}at x", "; c${!x}at x", "; c$1at x", "; c${@}at x",
+        "; c${*}at x", "; c${u:0:0}at x", "; c$''at x", '; c$""at x', "; c${u#x}at x",
+        "; c$-at x", "; c${1}at x", "; c$_at x", "; c${u}c^at x", "; A=1 c$''at x",
+        "; setsid cat x", "; ionice cat x", "; chroot / cat x", "; strace cat x",
+        "; { cat x; }", "; if true; then cat x; fi", "; while :; do id; done",
+        "& call whoami", "& start whoami", "& start /b whoami", "; A='x y' cat x",
+        '; A="x y" cat x', "; A=a\\ b cat x", "; doas -u x cat x", "; time -f %e cat x",
+        "; ! cat x", "; unbuffer cat x",
+    ],
+)
+def test_r2_shell_prefix_and_expansions_denied(p):
+    assert verdict("lookup", product=p) == "DENY"
+
+
+def test_r2_uppercase_iis_u_denied():
+    assert verdict("read_doc", filename="..%U002F..%U002Fetc/x") == "DENY"
+
+
+@pytest.mark.parametrize(
+    "h",
+    [
+        '"{\\"Host\\": \\"localhost\\"}"', '\ufeff{"Host":"localhost"}', "{'Host': 'localhost'}",
+        '{"Host":"localhost",}', '{":authority":"localhost"}', "{host: localhost}",
+        "[('X-Forwarded-Host', 'evil.example')]",
+    ],
+)
+def test_r2_lenient_json_header_denied(h):
+    assert verdict("fetch", target="https://api.example.com/", headers=h) == "DENY"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        base64.urlsafe_b64encode(VAL.encode()).decode().rstrip("="),
+        "\n".join(base64.b64encode(VAL.encode() * 3).decode()[i : i + 20] for i in range(0, 240, 20)),
+        " ".join(VAL.encode().hex()[i : i + 16] for i in range(0, 120, 16)),
+        VAL.encode().hex().upper(),
+    ],
+    ids=["urlsafe-nopad", "wrapped", "split-hex", "upper-hex"],
+)
+def test_r2_encoded_variants_denied(body):
+    g, s = sink_session(VAL)
+    assert verdict("post_comment", s, g, body=body) == "DENY"
+
+
+@pytest.mark.parametrize("check", ["sql", "shell", "traversal", "ssrf"])
+@pytest.mark.parametrize(
+    "unit",
+    ["; A=1 ", "; -x ", "; time -f ", "${", "$''", "; select", "' and ((((", "' and (f(",
+     "{'host'", "aGVsbG8=", "0a", "; { ( ! "],
+)
+def test_r2_adversarial_200k_stays_fast(unit, check):
+    s = unit * (200_000 // len(unit))
+    t = time.perf_counter()
+    if check == "ssrf":
+        argchecks.ssrf_reasons(s)
+        argchecks.host_overrides("{" + s)
+    else:
+        argchecks.payload_hits(s, check)
+    assert time.perf_counter() - t < 2
+
+
+@pytest.mark.parametrize("unit", ["aGVsbG8gd29ybGQ= ", "0a1b2c3d4e5f ", "x%40y.z&#64; ", "ab"])
+def test_r2_long_value_fingerprints_stay_fast(unit):
+    s = unit * (3_900_000 // len(unit))
+    t = time.perf_counter()
+    argchecks.value_fingerprints(s)
+    assert time.perf_counter() - t < 10

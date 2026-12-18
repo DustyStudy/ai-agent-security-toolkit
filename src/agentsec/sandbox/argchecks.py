@@ -117,7 +117,7 @@ def _fields(value: Any) -> Any:
 
 
 # \uXXXX, \xXX and IIS %uXXXX escapes.
-_UNICODE_ESCAPE = re.compile(r"(?:\\|%)u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+_UNICODE_ESCAPE = re.compile(r"(?:\\u|%[uU])([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
 # Slash look-alikes that Windows best-fit code pages turn into "/" or "\\" ("WorstFit"); the
 # yen and won signs are the backslash of the Japanese and Korean code pages (cp932, cp949).
 _SLASHES = str.maketrans(

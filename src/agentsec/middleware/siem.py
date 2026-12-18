@@ -14,9 +14,11 @@ with backoff.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import logging
+import select
 import socket
 import ssl
 import threading
@@ -174,6 +176,8 @@ class SyslogSink:
         msg = self.message(record)
         with self._lock:
             try:
+                if self._sock is not None and self.scheme != "udp" and not _open(self._sock):
+                    self.close_locked()
                 if self._sock is None:
                     self._sock = self._connect()
                 if self.scheme == "udp":
@@ -198,6 +202,29 @@ class SyslogSink:
 
     def last_record(self) -> dict[str, Any] | None:
         return None
+
+
+def _open(sock: socket.socket) -> bool:
+    """False if the collector has closed this stream (an idle timeout, a restart).
+
+    A send into a socket the peer closed still succeeds once, so that record was lost unseen;
+    a collector sends nothing, so a readable socket with no data left is a closed one. A peer
+    that closes between this check and the send can still take one record (only an
+    acknowledging protocol such as RELP closes that).
+    """
+    try:
+        if not select.select([sock], [], [], 0)[0]:
+            return True
+        timeout = sock.gettimeout()
+        sock.setblocking(False)
+        try:
+            return sock.recv(4096) != b""  # TLS: a session ticket is read, not returned
+        finally:
+            sock.settimeout(timeout)
+    except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -244,6 +271,7 @@ class HttpSink:
         if ssl_context is not None:
             handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
         self._opener = _opener(parts.hostname or "", *handlers)
+        self._refused: bytes | None = None  # digest of the record last answered with an error
 
     def write(self, record: dict[str, Any]) -> None:
         body = _render(record, self._format).encode("utf-8", "backslashreplace")
@@ -254,6 +282,30 @@ class HttpSink:
                 _LOG.warning(
                     "SIEM endpoint refused record %s (%s); sending its stub", _seq(record), e
                 )
+            except urllib.error.HTTPError as e:
+                # A 403 or 5xx can be an answer to the record's text (a WAF in front of the
+                # collector): retried in order, one such record held up every record behind
+                # it. The first refusal is retried whole (a 5xx is mostly an outage); on the
+                # second, its stub tells: taken, it was the content; refused, the endpoint.
+                digest = hashlib.sha256(body).digest()
+                if digest != self._refused:
+                    self._refused = digest
+                    raise
+                try:
+                    self._post(
+                        _render(_stub(record, len(body)), self._format).encode(
+                            "utf-8", "backslashreplace"
+                        )
+                    )
+                except OSError:
+                    raise e from None
+                self._refused = None
+                _LOG.warning(
+                    "SIEM endpoint answered %s to record %s twice but took its stub",
+                    e.code,
+                    _seq(record),
+                )
+                return
         else:
             _LOG.warning("SIEM record %s is %d bytes; sending its stub", _seq(record), len(body))
         # A record's size and content are the caller's to choose (a request's tool names, say),

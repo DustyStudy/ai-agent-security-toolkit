@@ -301,6 +301,34 @@ def test_v3_override_replaces_mount_and_list_env(tmp_path: Path) -> None:
     assert _vdb(tmp_path / "b", files) == []
 
 
+# Review 2/3: the override is scanned alone unless it was really merged into a base.
+def test_r2_r3_override_scanned_when_not_merged(tmp_path: Path) -> None:
+    open_q = "services:\n  q:\n    image: qdrant/qdrant\n"
+    cases = {
+        "no-services": (
+            {"compose.yaml": "name: app\n", "compose.override.yaml": open_q},
+            "compose.override.yaml",
+        ),
+        "invalid": (
+            {"docker-compose.yml": "services: [\n", "docker-compose.override.yml": open_q},
+            "docker-compose.override.yml",
+        ),
+        "case": (
+            {"Compose.yaml": _KEYED_COMPOSE, "compose.override.yml": open_q},
+            "Compose.yaml+compose.override.yml",
+        ),
+    }
+    for label, (files, item) in cases.items():
+        found = _vdb(tmp_path / label, files)
+        assert [i.partition("#")[0] for i, _ in found] == [item], label
+    # Near-miss: a keyed base whose override only adds ports, base name in another case.
+    files = {
+        "Docker-Compose.yml": _KEYED_COMPOSE,
+        "docker-compose.override.yml": "services:\n  qdrant:\n    ports: ['6333:6333']\n",
+    }
+    assert _vdb(tmp_path / "ok", files) == []
+
+
 def test_v3_extends_blanks_key(tmp_path: Path) -> None:
     files = {
         "docker-compose.yml": """

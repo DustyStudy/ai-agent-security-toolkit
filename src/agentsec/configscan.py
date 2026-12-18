@@ -2549,6 +2549,25 @@ def _compose_services(path: Path, root: Path, cache: dict[Path, Any]) -> Any:
     return cache[path]
 
 
+def _compose_pair(folder: Path, root: Path, cache: dict[Path, Any]) -> tuple[str, str] | None:
+    """The base compose file and the override Compose merges into it, as named in ``folder``,
+    when both parse with a ``services`` mapping. Names match in any case (Windows and macOS
+    find ``Compose.yaml``); a linked base counts as absent, as the walk never reads it. With
+    no pair, the override is scanned on its own."""
+    try:
+        names = {n.casefold(): n for n in sorted(os.listdir(folder))}
+    except OSError:
+        return None
+    over = next((names[o] for o in _COMPOSE_OVERRIDES if o in names), None)
+    if over is None or _compose_services(folder / over, root, cache) is None:
+        return None
+    for b in _COMPOSE_BASES:
+        base = folder / names[b] if b in names else None
+        if base and not base.is_symlink() and _compose_services(base, root, cache) is not None:
+            return names[b], over
+    return None
+
+
 def _extended(
     services: Mapping[str, Any],
     name: str,
@@ -2782,11 +2801,11 @@ def _vdb_file(path: Path, rel: str, root: Path | None = None) -> list[ConfigFind
         # Any YAML with a services mapping is read as Compose: docker-compose-dev.yml, a
         # stack file, qdrant-compose.yml. Valid YAML can still be a recursive alias.
         compose = compose or isinstance(data.get("services"), Mapping)
-        if path.name in _COMPOSE_OVERRIDES and any(
-            (path.parent / b).is_file() for b in _COMPOSE_BASES
-        ):
+        root = root or path.parent
+        pair = _compose_pair(path.parent, root, {}) if name in _COMPOSE_OVERRIDES else None
+        if pair is not None and pair[1] == path.name:
             compose = False  # read as merged into its base file
-        return _vdb_findings(data, rel, path, compose, root or path.parent)
+        return _vdb_findings(data, rel, path, compose, root)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError) as exc:
         return [ConfigFinding(rel, "unparsed", f"not valid: {type(exc).__name__}")]
 
@@ -2802,16 +2821,11 @@ def _vdb_findings(
     services = data.get("services") if compose else None
     project = _dotenv(_read_small(path.parent / ".env") or "")
     cache: dict[Path, Any] = {}
-    if isinstance(services, Mapping) and path.name in _COMPOSE_BASES:
-        for name in _COMPOSE_OVERRIDES:
-            over = _compose_services(path.parent / name, root, cache)
-            if over is not None:
-                services = {
-                    **services,
-                    **{k: _merged_service(services.get(k), v) for k, v in over.items()},
-                }
-                rel = f"{rel}+{name}"
-                break
+    pair = _compose_pair(path.parent, root, cache) if isinstance(services, Mapping) else None
+    if pair is not None and pair[0] == path.name:
+        over = _compose_services(path.parent / pair[1], root, cache)
+        services = {**services, **{k: _merged_service(services.get(k), v) for k, v in over.items()}}
+        rel = f"{rel}+{pair[1]}"
     for sname in services if isinstance(services, Mapping) else ():
         service = _extended(services, sname, path.parent, root, cache)
         image = service.get("image") if isinstance(service, Mapping) else None

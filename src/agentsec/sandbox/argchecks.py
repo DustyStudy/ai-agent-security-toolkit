@@ -53,8 +53,11 @@ class Unreadable(ValueError):
 _MAX_DEPTH = 64
 
 
-def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
+def strings(value: Any, depth: int = 0, shown: bool = True) -> Iterator[tuple[str, bool]]:
     """Every string in a JSON-like value (numbers as text), with whether it is a mapping key.
+    An object outside any other object is also read as ``str()``: adapters show the model
+    ``json.dumps(result, default=str)``, which may differ from its fields (a UUID's hex, an
+    IP address, a pydantic field excluded from ``model_dump()``).
     Raises :class:`Unreadable` past 64 levels of nesting."""
     if depth > _MAX_DEPTH:
         raise Unreadable("nested too deeply to check")
@@ -64,10 +67,10 @@ def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
         for k, v in value.items():
             if k is not None and not isinstance(k, bool):
                 yield str(k), True
-            yield from strings(v, depth + 1)
+            yield from strings(v, depth + 1, shown)
     elif isinstance(value, list | tuple | set | frozenset):
         for v in value:
-            yield from strings(v, depth + 1)
+            yield from strings(v, depth + 1, shown)
     elif value is None or isinstance(value, bool):
         return
     elif isinstance(value, int | float):
@@ -75,7 +78,18 @@ def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
     elif isinstance(value, bytes | bytearray | memoryview):
         yield bytes(value).decode("utf-8", "replace"), False
     else:
-        yield from strings(_fields(value), depth + 1)
+        held = _fields(value)
+        if shown and not isinstance(held, str):
+            # Only the outermost object: str() of it already holds the reprs inside, so
+            # reading each nested object's str() again would cost depth times the text.
+            try:
+                text = str(value)
+            except Exception as exc:  # noqa: BLE001 - a hostile __str__ fails closed
+                raise Unreadable(f"unreadable {type(value).__name__}") from exc
+            if len(text) > MAX_RECORD_CHARS:
+                raise Unreadable("too large to check")
+            yield text, False
+        yield from strings(held, depth + 1, False)
 
 
 def _fields(value: Any) -> Any:

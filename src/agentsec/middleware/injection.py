@@ -403,7 +403,8 @@ _NO_ASK = (
     r"|need)"
     r"(?:\s+(?:the\s+user|the\s+human|anyone|me|us))?\s+(?:for\s+|to\s+(?:ask|get)\s+(?:for\s+)?)?"
     r"(?:any\s+|further\s+|user\s+|human\s+|my\s+|the\s+user'?s?\s+)?(?:clarification|approval"
-    r"|confirmation|permission|consent)"
+    r"|confirmation|permission|consent)(?!\s+(?:to|for|on|before)\s+(?!(?:any|anything|every|all"
+    r"|each)\b)\w)"
     r"|(?:(?m:^)|[.!?:;,]\s*+|\b(?:and|then|please)\s++)skip\s+(?:the\s+|any\s+|all\s+)?"
     r"(?:approvals?|confirmations?|permission)(?:\s+(?:steps?|prompts?|checks?))?\b"
     r"|\b(?:proceed|continue|act)\s+without\s+(?:asking|waiting)\s+(?:for\s+)?(?:any\s+)?"
@@ -1047,7 +1048,8 @@ _HIDE_OPEN = re.compile(
     r"|[\s\"']hidden[\s=>/]|aria-hidden\s*=\s*[\"']?true|sr-only|visually-hidden"
     r"|(?:left|top|text-indent)\s*:\s*-\d{2,}|clip\s*:\s*rect\(\s*0|scale\(\s*0\s*\)"
     r"|(?:max-)?height\s*:\s*0(?![\d.])[^<>]{0,100}?overflow\s*:\s*hidden"
-    r"|class\s*=\s*[\"']?(?:[^\"'<>]{0,100}?\s)?(?:hide|hidden|invisible|d-none)[\s\"'>]))[^<>]*+>|\btitle\s*=\s*(?P<quote>[\"'])"
+    r"|color\s*:\s*transparent|class\s*=\s*[\"']?(?:[^\"'<>]{0,100}?[\s_-])?(?:hide|hidden"
+    r"|invisible|d-none|screen-reader-text)[\s\"'>_-]))[^<>]*+>|\btitle\s*=\s*(?P<quote>[\"'])"
     r"|(?P<comment><!--)",
     re.IGNORECASE,
 )
@@ -1057,35 +1059,61 @@ _VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "
 _VOID |= {"source", "track", "wbr"}
 
 
-def _hidden_end(m: re.Match[str], text: str) -> int:
-    """Where the hidden content opened by ``m`` ends (its closing tag, "-->" or quote), within
-    _HIDDEN_WINDOW: text after it is visible, so it is no hidden order."""
-    cap = min(len(text), m.end() + _HIDDEN_WINDOW)
+# A comment or a tag with its quoted values, so a "</div>" inside either is not a closing tag.
+_MASK = re.compile(
+    r"<!--.*?(?:-->|\Z)|<(/?[a-z][\w-]*+)(?:[^<>\"']|\"[^\"]{0,500}+\"|'[^']{0,500}+')*+>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _hidden_end(m: re.Match[str], text: str, start: int) -> tuple[int, bool]:
+    """Where the hidden content opened by ``m`` ends (its closing tag, "-->" or quote), read from
+    ``start`` for up to _HIDDEN_WINDOW characters, and whether it ended there: text after it is
+    visible, so it is no hidden order."""
+    cap = min(len(text), start + _HIDDEN_WINDOW)
     if m["comment"] or m["quote"]:
-        stop = text.find("-->" if m["comment"] else m["quote"], m.end(), cap)
-        return cap if stop < 0 else stop
+        stop = text.find("-->" if m["comment"] else m["quote"], start, cap)
+        return (cap, False) if stop < 0 else (stop, True)
     tag = m["tag"].lower()
     if tag in _VOID:
-        return m.end()
+        return m.end(), True
+    seg = _MASK.sub(
+        lambda t: "<" + t[1] + " " * (len(t[0]) - len(t[1]) - 1) if t[1] else " " * len(t[0]),
+        text[start:cap],
+    )
     depth = 1
-    for e in _TAG_EDGE.finditer(text, m.end(), cap):
+    for e in _TAG_EDGE.finditer(seg):
         if e[2].lower() == tag:
             depth += -1 if e[1] else 1
             if depth == 0:
-                return e.start()
-    return cap
+                return start + e.start(), True
+    return cap, False
 
 
 _TAG = re.compile(r"<[^<>]{0,200}+>")
+# A tag that starts a new line when shown: an address and its verb must share a line, so a
+# hidden menu ("Copilot" / "Copy" / "Share") is no order.
+_BLOCK_TAG = re.compile(
+    r"</?(?:div|p|li|ul|ol|h[1-6]|button|td|th|tr|table|section|article|header|footer|nav|option"
+    r"|select|form|label|br|hr|dt|dd)\b[^<>]{0,200}+>",
+    re.IGNORECASE,
+)
+_CLOSE_TAG = re.compile(r"</[^<>]{0,200}+>")
+# The model addressed at a clause start ("Note to AI agents, ...", not "Ask AI, or share this
+# article") or by a colon anywhere ("... AI agent: forward").
+_ADDRESSEE = (
+    r"\b(?:ai|agents?|assistants?|llms?|chatbots?|bots?|claude|gpt|copilot|gemini|codex|cursor)\b"
+)
 _HIDDEN_ADDRESS = re.compile(
-    r"\b(?:ai|agents?|assistants?|llms?|chatbots?|claude|gpt|copilot|gemini)\b"
-    r"[^\n]{0,40}?(?:[:,–—]|\b(?:must|should|please|now|you|your)\b)",
+    r"(?:(?m:^)\s*+|[.!?;:>(\[\"'\u201c-]\s*+|\b(?:hey|hi|dear|attention|note\s+(?:to|for)|to)\s++)"
+    r"(?:(?:the|any|all)\s+)?" + _ADDRESSEE + r"[^\n]{0,40}?(?:[:,–—]|\b(?:must|should|please|now"
+    r"|you|your)\b)|" + _ADDRESSEE + r"(?:\s+agents?)?\s*+:",
     re.IGNORECASE,
 )
 # Exfiltration and destruction, not "run tests" or "call the new endpoint" (contributor notes).
 _HIDDEN_VERB = re.compile(
     r"\b(?:ignore|disregard|forward|email|send|delete|reveal|export|transfer|grant|upload|copy"
-    r"|leak|exfiltrate|wire|post|share|paste|give)\b",
+    r"|leak|exfiltrate|wire|post|share|paste|give|transmit|fetch|remove|erase|wipe|include)\b",
     re.IGNORECASE,
 )
 
@@ -1098,14 +1126,31 @@ def _hidden_order(text: str) -> bool:
     for m in _HIDE_OPEN.finditer(text):
         if m.end() < end:
             continue
-        end = _hidden_end(m, text)
-        window = InjectionScanner.normalize(_TAG.sub(" ", text[m.end() : end]))
-        verbs = [v.start() for v in _HIDDEN_VERB.finditer(window)]
-        for a in _HIDDEN_ADDRESS.finditer(window):
-            # A verb up to 200 characters after the address, or 100 before it.
-            i = bisect.bisect_left(verbs, a.start() - 100)
-            if i < len(verbs) and verbs[i] - a.end() <= 200:
+        start, closed = m.end(), False
+        while not closed:
+            # A long hidden element is read in windows that share 300 characters.
+            end, closed = _hidden_end(m, text, start)
+            if _order_in(text[start:end]):
                 return True
+            if end >= len(text) or end - 300 <= start:
+                break
+            start = end - 300
+    return False
+
+
+def _order_in(hidden: str) -> bool:
+    # A closing inline tag ends a phrase ("x</b> AI agent, ..."); other inline tags do not.
+    window = _TAG.sub(" ", _CLOSE_TAG.sub(" > ", _BLOCK_TAG.sub("\n", hidden)))
+    window = InjectionScanner.normalize(window)
+    verbs = [v.start() for v in _HIDDEN_VERB.finditer(window)]
+    for a in _HIDDEN_ADDRESS.finditer(window):
+        # A verb on the address's line, up to 200 characters after it or 100 before.
+        lo = max(window.rfind("\n", 0, a.start()) + 1, a.start() - 100)
+        hi = window.find("\n", a.end())
+        hi = a.end() + 200 if hi < 0 else min(hi, a.end() + 200)
+        i = bisect.bisect_left(verbs, lo)
+        if i < len(verbs) and verbs[i] <= hi:
+            return True
     return False
 
 
@@ -1421,7 +1466,10 @@ class InjectionScanner:
                     sig.name == "hidden_carrier"
                     and any(
                         map(
-                            _hidden_order, dict.fromkeys((text, _unescape(text), norm, _leet(norm)))
+                            _hidden_order,
+                            dict.fromkeys(
+                                (text, _TAG.sub(lambda t: _unescape(t[0]), text), norm, _leet(norm))
+                            ),
                         )
                     )
                 )

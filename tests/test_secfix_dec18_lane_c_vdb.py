@@ -274,3 +274,45 @@ def test_v3_extends_file_outside_root_not_read(tmp_path: Path) -> None:
     assert [f.item for f in found] == []
     found = scan_vector_dbs(tmp_path)  # now inside: the extended service is reported
     assert "root/app/docker-compose.yml#services.q" in [f.item for f in found]
+
+
+# V9/V12: a quoted or flow-style services key on a file not named like compose.
+def test_v9_v12_quoted_and_flow_services(tmp_path: Path) -> None:
+    shapes = {
+        "quoted.yml": '"services":\n  qdrant:\n    image: qdrant/qdrant:v1.12.0\n',
+        "single.yml": "'services':\n  qdrant:\n    image: qdrant/qdrant:v1.12.0\n",
+        "flow.yml": '{"services": {"qdrant": {"image": "qdrant/qdrant:v1.12.0"}}}\n',
+        "pretty.yaml": '{\n  "services": {\n    "qdrant": {"image": "qdrant/qdrant:v1.12.0"}\n  }\n}\n',
+    }
+    for i, (name, body) in enumerate(shapes.items()):
+        assert _vdb(tmp_path / f"a{i}", {name: body}), name
+    # Near-misses: other YAML with an indented services key, and a keyed flow-style file.
+    keyed = (
+        '{"services": {"qdrant": {"image": "qdrant/qdrant:v1.12.0", '
+        '"environment": {"QDRANT__SERVICE__API_KEY": "Zq81-long-key"}}}}\n'
+    )
+    files = {"helm.yaml": "spec:\n  services:\n    - name: x\n", "flow.yml": keyed}
+    assert scan_vector_dbs(_tree(tmp_path / "b", files)) == []
+
+
+# V11: a folder only named venv or node_modules is walked; real installs are not.
+def test_v11_dependency_dirs_by_content(tmp_path: Path) -> None:
+    open_qdrant = "services:\n  qdrant:\n    image: qdrant/qdrant:v1.12.0\n"
+    files = {
+        "venv/docker-compose.yml": open_qdrant,
+        ".venv/compose.yml": open_qdrant,
+        "node_modules/docker-compose.yml": open_qdrant,
+        "node_modules/fake/compose.yaml": open_qdrant,
+    }
+    items = {item.partition("#")[0] for item, _ in _vdb(tmp_path / "a", files)}
+    assert items == set(files)
+    # Near-misses: a real virtualenv and an installed package are not read.
+    files = {
+        "venv/pyvenv.cfg": "home = /usr/bin\n",
+        "venv/docker-compose.yml": open_qdrant,
+        "node_modules/pkg/package.json": "{}\n",
+        "node_modules/pkg/docker-compose.yml": open_qdrant,
+        "node_modules/@scope/pkg/package.json": "{}\n",
+        "node_modules/@scope/pkg/compose.yaml": open_qdrant,
+    }
+    assert _vdb(tmp_path / "b", files) == []

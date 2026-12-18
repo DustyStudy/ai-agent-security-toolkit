@@ -2310,7 +2310,12 @@ _VDB_KEY_NAMES = (
     "CHROMA_SERVER_AUTH_CREDENTIALS",
 )
 _VDB_COMPOSE = re.compile(r"(?:docker-)?compose(?:\.[\w-]+)*\.ya?ml", re.IGNORECASE)
-_VDB_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__"})
+_VDB_SKIP_DIRS = frozenset({".git", "__pycache__"})
+# A top-level services/common key, bare or quoted, in block or flow (JSON) style.
+_VDB_TOP_KEY = re.compile(
+    r"""^(?:\{[ \t]*)?["']?(?:common|services?)["']?[ \t]*:|^[ \t]+"(?:common|services?)"[ \t]*:""",
+    re.MULTILINE,
+)
 _VDB_TRUE = frozenset({"true", "1", "yes", "on"})
 # For "is it open" checks: Weaviate's entcfg.Enabled (on, enabled, 1, true) and pydantic's bool
 # (t, y, yes, on, 1, true) for Chroma. Wider reads as open more often, never less.
@@ -2723,7 +2728,7 @@ def _vdb_file(path: Path, rel: str, root: Path | None = None) -> list[ConfigFind
             if _truthy(env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "false"), _VDB_OPEN_TRUE):
                 details.append("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED true: Weaviate is open")
             return [ConfigFinding(rel, "vectordb", d) for d in details]
-        if not compose and not re.search(r"^(?:common|services?)\s*:", text, re.MULTILINE):
+        if not compose and not _VDB_TOP_KEY.search(text):
             return []  # most YAML in a repo is none of these: not parsed at all
         # Compose files use anchors and aliases, which the pinning loader refuses: read only.
         data = _vdb_yaml(text)
@@ -2778,6 +2783,19 @@ def _vdb_findings(
     return found
 
 
+def _vdb_skip(root: Path, parent: str, name: str) -> bool:
+    """Folders not walked: .git, caches, and installed dependencies, by what they hold rather
+    than their name (a folder only named venv or node_modules could hide a compose file): a
+    virtualenv has pyvenv.cfg, and a package under node_modules has package.json."""
+    if name in _VDB_SKIP_DIRS:
+        return True
+    path = os.path.join(parent, name)
+    if name in (".venv", "venv"):
+        return os.path.isfile(os.path.join(path, "pyvenv.cfg"))
+    in_modules = name == "node_modules" or "node_modules" in Path(parent).relative_to(root).parts
+    return in_modules and os.path.isfile(os.path.join(path, "package.json"))
+
+
 def scan_vector_dbs(root: str | Path) -> list[ConfigFinding]:
     """Compose files, ``.env`` files and Qdrant or Milvus config files under ``root`` that run
     a vector database with authentication off or an example credential (``vectordb``
@@ -2793,7 +2811,7 @@ def scan_vector_dbs(root: str | Path) -> list[ConfigFinding]:
         raise exc  # a folder it cannot list would hide its files: the run fails (exit 2)
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
-        dirnames[:] = sorted(d for d in dirnames if d not in _VDB_SKIP_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if not _vdb_skip(root, dirpath, d))
         for name in sorted(filenames):
             path = Path(dirpath, name)
             if not path.is_symlink():

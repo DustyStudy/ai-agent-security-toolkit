@@ -256,6 +256,16 @@ def test_cmd_expands(arg, env, expands):
     assert _cmd_expands(arg, env) is expands
 
 
+def test_cmd_expands_is_linear_in_percent_signs():
+    # Every pair of % signs was examined (cubic with the substring copies).
+    import time
+
+    start = time.perf_counter()
+    assert _cmd_expands("%a" * 100_000, {"PATH": "x"}) is False
+    assert _cmd_expands("%a" * 100_000 + "%PATH%", {"PATH": "x"}) is True
+    assert time.perf_counter() - start < 1.0
+
+
 @pytest.mark.skipif(os.name != "nt", reason="cmd.exe re-parsing is Windows-only")
 @pytest.mark.parametrize("arg", ["x&echo hi", "a|b", "a>b", "a<b", "-^-output=x", "%PATH%"])
 def test_windows_cmd_metachars_refused(tmp_path, arg):

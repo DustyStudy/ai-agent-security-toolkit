@@ -160,12 +160,15 @@ def _cmd_expands(arg: str, env: Mapping[str, str]) -> bool:
     defined = _CMD_DYNAMIC_VARS | {k.upper() for k in env}
     # Every pair of % signs, not only adjacent ones: cmd rescans after a literal one.
     marks = [i for i, c in enumerate(arg) if c == "%"]
-    # A name starting with "=" is one of cmd's hidden per-drive directories (%=C:%).
-    return any(
-        arg[i + 1 : j].startswith("=") or arg[i + 1 : j].split(":", 1)[0].upper() in defined
-        for n, i in enumerate(marks)
-        for j in marks[n + 1 :]
-    )
+    # A name holding a "%" is never defined, so for each % only the text up to the next %
+    # (or up to a ":" before it) can name a variable: linear, not every pair of % signs.
+    for i, k in zip(marks, marks[1:]):
+        if arg[i + 1 : i + 2] == "=":  # one of cmd's hidden per-drive directories (%=C:%)
+            return True
+        colon = arg.find(":", i + 1, k)
+        if arg[i + 1 : k if colon < 0 else colon].upper() in defined:
+            return True
+    return False
 
 
 try:

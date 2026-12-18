@@ -647,6 +647,15 @@ def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
     values = [s for s, key in found if not key]
     if len(values) > 1:
         texts += ["".join(values), " ".join(values)]
+    if inner is not None:
+        # Checking: the pieces also in reverse order, and with the mapping keys (a name under
+        # allow_extra_args may hold a piece). shortcut: other orders of 3+ pieces are not tried
+        # (n! readings); upgrade if a sink takes many short free-form arguments.
+        if len(values) > 1:
+            texts += ["".join(values[::-1]), " ".join(values[::-1])]
+        if len(parts) > len(values) and len(parts) > 1:
+            texts += ["".join(parts), "".join(parts[::-1])]
+        texts = list(dict.fromkeys(texts))
     for s in texts:
         # Every length is decoded: padding past a cutoff must not hide "carlos%40corp".
         for t in readings(s) if len(s) < _LONG else _long_readings(s):

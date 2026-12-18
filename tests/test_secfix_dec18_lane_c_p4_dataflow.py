@@ -70,3 +70,33 @@ def test_unrelated_values_after_an_object_result_still_pass() -> None:
     other = uuid.UUID("12345678-1234-5678-1234-567812345678")
     assert _verdict(guard, s, "post_comment", {"body": f"ticket {other}"}) == "allow"
     assert _verdict(guard, s, "post_comment", {"body": "Thanks, fixed in 2.4.1"}) == "allow"
+
+
+SPLIT = {"key": "AKIAIOSFODNN7EXAMPLE", "acct": "4929-1234-5678-9012"}
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("post_comment", {"title": "AKIAIOSFOD", "body": "NN7EXAMPLE"}),
+        ("post_comment", {"title": "NN7EXAMPLE", "body": "AKIAIOSFOD"}),
+        ("submit_form", {"AKIAIOSFOD": "NN7EXAMPLE"}),
+        ("submit_form", {"AKIAIOSFOD": "", "NN7EXAMPLE": ""}),
+        ("submit_form", {"p": ["NN7EXAMPLE", "AKIAIOSFOD"]}),
+        ("post_comment", {"title": "5678-9012", "body": "4929-1234"}),
+    ],
+)
+def test_a_split_value_is_found_in_either_order_and_across_names(
+    tool: str, args: dict[str, object]
+) -> None:
+    guard = ToolGuard(POLICY, dlp=None)
+    assert _verdict(guard, _session(guard, SPLIT), tool, args) == "deny"
+
+
+def test_ordinary_split_arguments_after_a_sensitive_result_pass() -> None:
+    guard = ToolGuard(POLICY, dlp=None)
+    s = _session(guard, SPLIT)
+    assert _verdict(guard, s, "post_comment", {"title": "Release 2.4", "body": "Fixed #1234"}) == (
+        "allow"
+    )
+    assert _verdict(guard, s, "submit_form", {"order": "A-100234", "qty": ["3", "7"]}) == "allow"

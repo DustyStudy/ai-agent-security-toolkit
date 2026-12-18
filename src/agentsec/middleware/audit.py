@@ -1571,6 +1571,10 @@ class VerifyResult:
     reason: str = ""
 
 
+def _b(text: str) -> bytes:
+    return text.encode("utf-8", "backslashreplace")
+
+
 def verify_records(
     records: Iterable[dict[str, Any]], checkpoint: Mapping[str, Any] | None = None
 ) -> VerifyResult:
@@ -1603,7 +1607,8 @@ def verify_records(
         if compute_hash(body) != claimed:
             return VerifyResult(False, checked, seq, "record contents do not match hash")
         if want_seq is not None and seq == want_seq:
-            if not hmac.compare_digest(str(claimed), want_hash or ""):
+            # Bytes: compare_digest raises TypeError on a non-ASCII str (a hand-edited checkpoint).
+            if not hmac.compare_digest(_b(str(claimed)), _b(want_hash or "")):
                 return VerifyResult(False, checked, seq, "record does not match the checkpoint")
             want_seq = None
         prev = str(claimed)

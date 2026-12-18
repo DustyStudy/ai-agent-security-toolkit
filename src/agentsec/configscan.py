@@ -786,6 +786,8 @@ def _opaque(word: str) -> bool:
 def _sh_word(word: str) -> str:
     """A word as sh passes it: quotes removed, a backslash outside single quotes dropped
     before the character it escapes (in "..." only before $ ` " \\ and a line break)."""
+    if not re.search(r"[\\'\"]", word):
+        return word
     out = []
     for single, double, escaped, plain in _SH_PART.findall(word):
         out.append(single or re.sub(r'\\([$`"\\\n])', r"\1", double) or escaped or plain)
@@ -950,7 +952,8 @@ def _split_command(text: str, dialect: str = "") -> list[list[str]]:
         else:
             item = _Word(_sh_word(word) if dialect == "sh" else _unquote(word))
             head = word.split("=", 1)[0]
-            head = head if dialect == "cmd" else re.sub(r"'[^']*'?", "", head)
+            if dialect != "cmd" and "'" in head:
+                head = re.sub(r"'[^']*'?", "", head)
             item.opaque = bool(_OPAQUE[dialect].search(head))
             nested[-1].append(item)
     lines += reversed(nested)

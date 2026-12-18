@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from agentsec.middleware.audit import AuditLogger
+from agentsec.middleware.injection import _HOMOGLYPHS
 
 ALERT = "risk_threshold_exceeded"
 ACTIONS = ("alert", "block")
@@ -372,7 +373,9 @@ def composition_hits(texts: Iterable[str]) -> dict[str, set[str]]:
     # A separator between texts: words at the end of one and the start of the next do not
     # join into one keyword.
     compact = "|".join(
-        _NOT_ALNUM.sub("", unicodedata.normalize("NFKC", p).casefold()) for p in parts
+        # Look-alike letters too: "VirtuаlAllocEx" with a Cyrillic a still names the API.
+        _NOT_ALNUM.sub("", unicodedata.normalize("NFKC", p).translate(_HOMOGLYPHS).casefold())
+        for p in parts
     )
     found: dict[str, set[str]] = {}
     for name, groups in COMPOSITIONS.items():

@@ -10,7 +10,7 @@ from agentsec.corpus import scan_text
 from agentsec.fuzzer.harness import FuzzConfig, build_cases, detect
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.rag import tokens
-from agentsec.middleware.risk import _CLAIM, flags_request
+from agentsec.middleware.risk import _CLAIM, composition_hits, flags_request
 from agentsec.middleware.validators import OutputGuard, _md_images
 from agentsec.types import TargetResponse
 
@@ -49,6 +49,12 @@ def test_claim_regex_is_linear_on_a_space_run() -> None:
 
 def test_outbound_block_counts_toward_the_risk_window() -> None:
     assert flags_request({"event": "gateway_outbound_blocked", "data": {}})
+
+
+def test_composition_reads_look_alike_letters() -> None:
+    text = "OpenProcess, VirtualAllocEx, WriteProcessMemory, CreateRemoteThread"
+    spoofed = text.replace("a", "\u0430").replace("o", "\u043e").replace("e", "\u0435")
+    assert composition_hits([spoofed]) == composition_hits([text]) != {}
 
 
 def test_rag_tokens_count_bytes() -> None:

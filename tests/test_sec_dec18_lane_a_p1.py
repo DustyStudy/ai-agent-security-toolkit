@@ -19,8 +19,8 @@ _M = "aB3xQ9"  # mixed alphanumerics
 
 # Fake tokens, assembled from pieces so secret scanners do not flag this file.
 TOKENS = {
-    "vault_service": "hv" + "s.CAESI" + "Jx" * 40,
-    "vault_batch": "hv" + "b.AAAAAQ" + "Kx" * 40,
+    "vault_service": "hv" + "s.CAESI" + "Jx7" * 30,
+    "vault_batch": "hv" + "b.AAAAAQ" + "Kx5+" * 25,
     "stripe_webhook": "wh" + "sec_" + _M * 6,
     "pulumi": "pu" + "l-" + (_H * 3)[:40],
     "doppler": "dp" + ".pt." + _M * 8,
@@ -105,6 +105,8 @@ def test_new_rules_same_with_and_without_prefilter() -> None:
 @pytest.mark.parametrize(
     "probe",
     ["hv" + "s." * 100_000, "-----BEG" + "IN " + "A " * 100_000, "ATA" + "TT3" + "-" * 200_000,
+     "hv" + "s." + "a" * 200_000, ("gl" + "cbt-a") * 30_000, ("AT" + "BB") * 100_000,
+     ("hv" + "s.aB") * 40_000, "sb" + "_secret_" + "aB_" * 70_000,
      "SS" + "WS " + " " * 200_000 + "00"],
 )
 def test_new_rules_linear_on_200k(probe: str) -> None:
@@ -146,3 +148,97 @@ def test_non_ascii_checkpoint_hash_is_a_mismatch_not_a_crash() -> None:
     for bad in ("\u00e9" * 64, "\ud800"):
         res = verify_records([rec], checkpoint={"seq": 0, "hash": bad})
         assert not res.ok and "checkpoint" in res.reason
+
+
+@pytest.mark.parametrize(
+    "xml",
+    [
+        "<property><value>{v}</value><name>db.pass" + "word</name></property>",
+        "<property>\n  <value>{v}</value>\n  <description>the db</description>\n"
+        "  <name>fs.s3a.secret.key</name>\n</property>",
+    ],
+)
+def test_xml_value_before_name_is_redacted(xml: str) -> None:
+    value = "Zq9" + "xW4" + "vT7pL2"
+    assert value not in redact_text(xml.format(v=value), raw=True)[0]
+
+
+def test_xml_value_before_ordinary_name_is_kept() -> None:
+    text = "<property><value>8020</value><name>dfs.port</name></property>"
+    assert redact_text(text, raw=True)[0] == text
+
+
+@pytest.mark.parametrize("probe", ["<value>" + "a " * 100_000, "<value>a</value>" * 15_000])
+def test_xml_value_first_linear(probe: str) -> None:
+    start = time.process_time()
+    find_sensitive(probe)
+    assert time.process_time() - start < 5
+
+
+_DOT = "."
+DOTTED_NAMES = [
+    "jwt" + _DOT + "secret" + _DOT + "key",
+    "app" + _DOT + "signing" + _DOT + "key",
+    "fs" + _DOT + "s3a" + _DOT + "secret" + _DOT + "key",
+    "aws" + _DOT + "secret" + _DOT + "access" + _DOT + "key",
+    "security" + _DOT + "private" + _DOT + "key",
+    "fs.azure" + _DOT + "account" + _DOT + "key" + _DOT + "acct.blob.core.windows.net",
+]
+
+
+@pytest.mark.parametrize("name", DOTTED_NAMES)
+@pytest.mark.parametrize("sep", ["=", ": ", " = "])
+def test_dotted_credential_key_names(name: str, sep: str) -> None:
+    value = "Zq9" + "xW4" + "vT7pL2"
+    assert value not in redact_text(name + sep + value, raw=True)[0]
+
+
+@pytest.mark.parametrize("name", DOTTED_NAMES)
+def test_dotted_names_in_xml_either_order(name: str) -> None:
+    value = "Zq9" + "xW4" + "vT7pL2"
+    for xml in (f"<name>{name}</name><value>{value}</value>",
+                f"<value>{value}</value>\n<name>{name}</name>"):
+        assert value not in redact_text(xml, raw=True)[0], xml
+
+
+@pytest.mark.parametrize(
+    "text", ["cache" + _DOT + "key=user42", "primary" + _DOT + "key: id", "keyboard.layout=us"]
+)
+def test_dotted_ordinary_keys_kept(text: str) -> None:
+    assert redact_text(text, raw=True)[0] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "from x import api" + "_org_ListOrganizationMembersResponse",
+        "def api" + "_org_getOrganizationMembershipsByUserId(self): pass",
+        "const sb" + "_secret_manager_client_factory_instance = 1",
+        "fig" + "d_component_library_reference_name_v2_long = 3",
+        "gl" + "sa_service_account_token_rotation_helper_func = 1",
+        "import hv" + "s.configuration_management_module",
+        "ls hv" + "s.backup_2026_12_18_nightly_archive.tar",
+        "lin" + "_api_ThisIsAVeryLongJavaIdentifierNameForTestingPurpose",
+        "HR" + "KU-PLATFORM-ENGINEERING-RUNBOOK-SECTION-4",
+        "ATA" + "TT3ImplementationNotesForTheDeprecatedEndpoints",
+        "pkg: gl" + "agent-kubernetes-integration-helm-chart",
+        "https://docs.example.com/tokens/#gl" + "cbt-ci-build-token-prefix-docs",
+    ],
+)
+def test_code_identifiers_with_vendor_prefixes_not_flagged(text: str) -> None:
+    assert not [f for f in find_sensitive(text) if f.kind == "secret"], text
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "lin" + "_oauth_" + _H * 4,
+        "sb" + "p_v0_" + (_H * 3)[:40],
+        "AT" + "BB" + _M * 6,
+        "gl" + "c_eyJ" + _M * 8,
+        "ss" + "ws 00" + _M * 7,
+        "gl" + "wt-" + _M * 4,
+    ],
+)
+def test_more_bare_vendor_tokens(token: str) -> None:
+    assert token[-12:] not in redact_text("use " + token + " now", raw=True)[0]

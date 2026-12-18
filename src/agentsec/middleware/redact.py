@@ -552,7 +552,7 @@ _CREDENTIAL_NAME = (
     + r"(?i:api[ \t_-]?key|client[_-]?secret|secret|(?:access|auth|refresh|identity)?[_-]?"
     + _NOT_PAGING
     + "token"
-    r"|account[ \t_-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
+    r"|account[ \t_.-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
     # A PIN is 4-12 digits (pin = "GPIO17" names a pin); fetch's credentials: "include",
     # "same-origin" and "omit" are a request mode (the word alone: include.x is a value).
     r"|pin(?=" + _AUTH_SEP + r"\d{4,12}(?![\w.-]))"
@@ -567,7 +567,10 @@ _CREDENTIAL_NAME = (
     + r"(?=[,;})\]]*[ \t]*(?:\r?\n|\Z))))"
     # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key,
     # WordPress AUTH_KEY ...
-    r"|(?:private|secret|signing|encryption|master|auth|(?:secret[ \t_-]?)?access)[ \t_-]?key"
+    # Dotted too, as Java .properties and Hadoop write them (jwt.secret.key, fs.s3a.secret.key).
+    r"|(?:private|secret|signing|encryption|master|auth|(?:secret[ \t_.-]?)?access)[ \t_.-]?key"
+    # fs.azure.account.key.<account>.blob.core.windows.net
+    r"|account\.key\.[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}"
     # Secrets Manager's SecretString/SecretBinary hold the secret itself.
     r"|secret[_-]?(?:string|binary)"
     # A Docker config.json "auth" and npm's _auth hold padded base64 user:password, so only
@@ -589,6 +592,12 @@ _CREDENTIAL_FIELD = _CREDENTIAL_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL + 
 # and __Cookie: ...__ had no boundary and those rules missed them.
 _EDGE_START = r"(?<![A-Za-z0-9])"
 _EDGE_END = r"(?![A-Za-z0-9])"
+
+
+def _mixed(chars: str) -> str:
+    """Lookaheads: the next run of ``chars`` (first 256) holds a digit, an upper and a lower
+    case letter, as a random token body does and a code identifier (getOrgMembers) does not."""
+    return "".join(rf"(?=[{chars}]{{0,256}}?[{c}])" for c in ("0-9", "A-Z", "a-z"))
 
 # Command lines give the secret after a space, with no "=" or ":" for the rules above to key
 # on: --password X, sshpass -p X, mysql -pX, docker login -p X. "-p" stays case-sensitive
@@ -1925,6 +1934,19 @@ _RULES: tuple[_Rule, ...] = (
                 1,
                 _TAG_REST,
             ),
+            (  # The same with the value first: <value>v</value><name>x.password</name>
+                re.compile(
+                    r"(?i:<value>)[ \t]*"
+                    + _REDACTED
+                    + r"([^<\s](?:[^<\n]{0,4094}[^<\s])?)(?=[ \t]*(?i:</value>)\s*"
+                    r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)\s*)?"
+                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?"
+                    + name
+                    + r"[ \t]*(?i:</name>))"
+                ),
+                1,
+                _TAG_REST,
+            ),
             (  # Adjacent literals in a call: define('DB_PASSWORD', 'x'), Header.Set("Authorization", "x")
                 re.compile(
                     r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)[\w.:/-]{0,64}?"
@@ -2286,9 +2308,12 @@ _RULES: tuple[_Rule, ...] = (
         "gitlab_token",
         "secret",
         # Also CI build, OAuth app secret, pipeline trigger, agent, incoming mail, feature flag
-        # client and SCIM tokens.
+        # client, SCIM, workspace and routable runner tokens; those newer prefixes need a digit
+        # in the body, so a kebab-case slug after the prefix is not one.
         re.compile(
-            r"gl(?:pat|rt|dt|ft|cbt|oas|ptt|agent|imt|ffct|soat)-[A-Za-z0-9_-]{20,}"
+            r"gl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}"
+            r"|gl(?:cbt|oas|ptt|agent|imt|ffct|soat|wt|rtr)-(?=[A-Za-z_-]{0,64}[0-9])"
+            r"[A-Za-z0-9_-]{20,}+"
         ),
     ),
     _Rule(
@@ -2339,19 +2364,27 @@ _RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(
             _EDGE_START
-            + r"(?:hv[sbr]\.[A-Za-z0-9_-]{20,}+"
+            # Bodies a code identifier could also fill need a digit and both letter cases.
+            + r"(?:hv[sbr]\."
+            + _mixed(r"A-Za-z0-9_+/=-")
+            + r"[A-Za-z0-9_+/=-]{20,}+"
             r"|whsec_[A-Za-z0-9+/=]{24,}+"
             r"|pul-[a-f0-9]{40}"
             r"|dp\.(?:pt|st|sa|ct|scim|audit)\.[A-Za-z0-9]{40,}+"
-            r"|lin_api_[A-Za-z0-9]{40,}+"
-            r"|sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{20,}+"
-            r"|api_org_[A-Za-z0-9]{30,}+"
-            r"|ATATT3[A-Za-z0-9_=-]{32,}+"
-            r"|figd_[A-Za-z0-9_-]{32,}+"
-            r"|glsa_[A-Za-z0-9_]{32,}+"
-            r"|NRAK-[A-Z0-9]{27}"
-            r"|HRKU-[A-Za-z0-9_-]{20,}+"
-            r"|SSWS[ \t]++00[A-Za-z0-9_-]{38,}+)"
+            r"|lin_oauth_[a-f0-9]{64}"
+            r"|lin_api_"
+            + _mixed("A-Za-z0-9")
+            + r"[A-Za-z0-9]{32,}+"
+            r"|sbp_(?:v0_)?[a-f0-9]{40}"
+            r"|(?:sb_secret_|figd_|ATATT3|ATCTT3|ATBB|HRKU-)"
+            + _mixed(r"A-Za-z0-9_=-")
+            + r"[A-Za-z0-9_=-]{20,}+"
+            r"|(?:api_org_|glsa_)"
+            + _mixed("A-Za-z0-9_")
+            + r"[A-Za-z0-9_]{30,}+"
+            r"|glc_eyJ[A-Za-z0-9+/_=-]{20,}+"  # Grafana Cloud: base64 of a JSON object
+            r"|NRAK-(?=[A-Z]{0,26}[0-9])[A-Z0-9]{27}"
+            r"|(?i:SSWS)[ \t]++00[A-Za-z0-9_-]{38,}+)"
             + _EDGE_END
         ),
     ),

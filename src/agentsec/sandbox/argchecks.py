@@ -194,7 +194,7 @@ _SQL = re.compile(
     r"(?:between|in|regexp|rlike|like|sounds\s++like)\b"
     r"|\bunion\b[\s(]*+(?:all\b|distinct(?:row)?\b)?[\s(]*+select\b"
     # A stacked statement: ";" then any SQL statement verb, in any form ("; select(1)",
-    # "; delete users"). Prose like "Read it; select one" is refused too.
+    # "; delete users"), unless an English pronoun or article follows ("; update me").
     r"|;[\s(]*+(?:select|insert|update|delete|replace|merge|upsert|values|table|with|drop"
     r"|create|alter|truncate|rename|comment|grant|revoke|deny|exec|execute|call|do|declare"
     r"|set|reset|show|describe|explain|use|copy|load|load_extension|attach|detach|pragma"
@@ -202,6 +202,8 @@ _SQL = re.compile(
     r"|deallocate|begin|commit|rollback|savepoint|kill|shutdown|backup|restore|bulk"
     r"|dbcc|waitfor|checkpoint|listen|notify|discard|refresh|purge|optimize|repair|import"
     r"|cache|change|xa|signal|resignal|raiserror|throw|openrowset|reconfigure|(?:sp|xp)_\w+)\b"
+    r"(?![ \t]++(?:me|you|us|them|him|her|it|the|a|an|my|your|our|their|this|that|these"
+    r"|those|by|up|out|in|to|for|of|and|or|please|later|here|there|now|again|soon)\b)"
     r"""|'\s*+(?:--|#|/\*)"""
     r"|'\s*+(?:group\s++by|order\s++by|having)\b|\bhaving\s++\d+\s*+=\s*+\d+"
     r"|\b(?:sleep|pg_sleep|benchmark|dbms_pipe\.receive_message|load_file|extractvalue"

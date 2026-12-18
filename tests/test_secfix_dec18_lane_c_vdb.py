@@ -341,9 +341,7 @@ def test_v3_override_replaces_mount_and_list_env(tmp_path: Path) -> None:
     }
     assert _vdb(tmp_path / "a", files)
     # Near-miss: a list-form override environment that sets a key.
-    over = (
-        "services:\n  qdrant:\n    environment:\n      - QDRANT__SERVICE__API_KEY=" + _KEY + "\n"
-    )
+    over = "services:\n  qdrant:\n    environment:\n      - QDRANT__SERVICE__API_KEY=" + _KEY + "\n"
     files = {
         "compose.yaml": _KEYED_COMPOSE.replace("Zq81-long-random-real-key", '""'),
         "compose.override.yml": over,
@@ -402,7 +400,11 @@ def test_r4_reset_and_override_tags(tmp_path: Path) -> None:
         }
         assert _vdb(tmp_path / label, files), label
     # Near-miss: !override with a key of its own keeps the service closed.
-    over = "services:\n  qdrant:\n    environment: !override\n      QDRANT__SERVICE__API_KEY: " + _KEY + "\n"
+    over = (
+        "services:\n  qdrant:\n    environment: !override\n      QDRANT__SERVICE__API_KEY: "
+        + _KEY
+        + "\n"
+    )
     assert (
         _vdb(tmp_path / "ok", {"compose.yaml": _KEYED_COMPOSE, "compose.override.yaml": over}) == []
     )

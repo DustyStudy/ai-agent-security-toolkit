@@ -906,7 +906,8 @@ _RAW_ONLY = frozenset({"hidden_html", "fake_system_tag"})
 # What the nested scan may not count alone: a decoded blob that only holds a blob or invisible
 # characters is no order.
 _DECODE_WEAK = frozenset({"encoded_blob", "hidden_characters"})
-_CONTROLS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f�]+")
+# Control characters (not tab or line breaks) and U+FFFD, deleted with str.translate.
+_CONTROLS = dict.fromkeys([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F, 0xFFFD])
 
 
 def _text_of(raw: bytes) -> str | None:
@@ -918,7 +919,7 @@ def _text_of(raw: bytes) -> str | None:
         t = raw.decode("utf-16-le", errors="replace")
     else:
         t = raw.decode("utf-8", errors="replace")
-    kept = _CONTROLS.sub("", t)
+    kept = t.translate(_CONTROLS)
     if len(kept) < 8 or len(kept) < 0.25 * len(t):
         return None
     head = kept[:256]  # a cheap first look: most binary fails here

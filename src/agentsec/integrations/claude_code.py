@@ -211,21 +211,28 @@ def _scan_result(
     # A failed call's error text ("error") can carry an order as well (an MCP error body).
     text = "\n".join(_strings([event.get("tool_response"), event.get("error")]))
     limit = scanner.max_scan_chars
+    weight = {s.name: s.weight for s in scanner.signals}
 
     def scan(span: str) -> tuple[ScanResult, bool]:
         """(result, whether part of ``span`` went unread). NFKC can expand a character up to
         18-fold ("ﷺ"), so a span within the raw limit can still be cut after normalising
         (padding of "㎯" pushing an order past it): such a span is read again in pieces short
-        enough that normalising cannot cut them."""
+        enough that normalising cannot cut them. The pieces' signals are scored together, as
+        the whole span would have been, so splitting cannot drop a combined hit."""
         result = scanner.scan(span)
         if result.flagged or not result.truncated:
             return result, False
         step = limit // 18
+        seen: dict[str, None] = {}
         for start in range(0, len(span), step - _OVERLAP):
             result = scanner.scan(span[start : start + step])
             if result.flagged or result.truncated:
                 return result, result.truncated
-        return result, False
+            seen.update(dict.fromkeys(result.signals))
+        score = sum(weight.get(n, 0.0) for n in seen)
+        return ScanResult(
+            score=score, signals=list(seen), flagged=score >= scanner.threshold
+        ), False
 
     result, cut = scan(text[:limit])  # every span within the raw limit, so a cut is NFKC's
     # The first scan reads a prefix only: the rest is read in overlapping pieces, up to _MAX_PIECES

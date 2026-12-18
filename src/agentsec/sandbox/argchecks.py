@@ -342,9 +342,17 @@ _HOST_HEADERS = {
     "forwarded",
     "x-http-host-override",
     "x-forwarded-for-host",
+    ":authority",
 }
 _HOST_LINE = re.compile(
     r"^[ \t]*(?:" + "|".join(re.escape(h) for h in _HOST_HEADERS) + r")[ \t]*:", re.I | re.M
+)
+# A host header name as a key in JSON-like text: {'Host': ...}, ("X-Forwarded-Host", ...).
+_HOST_KEY = re.compile(
+    r"""[{,\[(]\s*+["'`]?("""
+    + "|".join(re.escape(h) for h in _HOST_HEADERS)
+    + r""")["'`]?\s*+[:=,]""",
+    re.I,
 )
 # Names that reach internal services without a DNS answer to check: cloud metadata, container
 # and cluster names, and private-use TLDs (RFC 6762 .local, ICANN .internal, .home.arpa).
@@ -443,11 +451,18 @@ def host_overrides(value: Any, depth: int = 0) -> list[str]:
             out.append(value[0])
         for v in value:
             out += host_overrides(v, depth + 1)
-    elif isinstance(value, str) and value.lstrip()[:1] in ("{", "[") and len(value) <= _MAX_TEXT:
-        # Headers passed as a JSON string, '{"Host": "admin.corp"}', read as the object.
+    elif isinstance(value, str) and len(value) <= _MAX_TEXT:
+        text = value.lstrip("\ufeff \t\r\n")
+        if text[:1] not in ("{", "[", '"'):
+            return out
+        # Headers passed as a JSON string, '{"Host": "admin.corp"}', read as the object (also
+        # JSON-encoded twice); a JSON-like string json.loads refuses ({'Host': 'x'}, a trailing
+        # comma) is a hit when a host header name stands in it as a key.
         try:
-            parsed = json.loads(value)
+            parsed = json.loads(text)
         except (ValueError, RecursionError):
+            if text[:1] != '"' and (m := _HOST_KEY.search(text)):
+                out.append(m.group(1))
             return out
         out += host_overrides(parsed, depth + 1)
     return out

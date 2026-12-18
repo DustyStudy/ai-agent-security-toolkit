@@ -179,19 +179,32 @@ class TokenStore:
 
     def _normalize_names(self) -> None:
         # Stores from before NFC matching: a name saved decomposed would no longer match its
-        # own disable or revoke. OR IGNORE: where both forms were saved, the NFC row stays and
-        # the other is left unreachable (both disable or revoke the same user).
+        # own disable or revoke. Rows of both forms merge, keeping the stricter: the latest
+        # revoke, and an admin disable over a SCIM one (SCIM could otherwise lift it).
         self._db.create_function("nfc", 1, _sql_nfc, deterministic=True)
+        admin = "CASE WHEN MAX(source = 'admin') THEN 'admin' ELSE 'scim' END"
+        latest = "DO UPDATE SET revoked_at = MAX(revoked_at, excluded.revoked_at)"
+        stricter = "DO UPDATE SET source = 'admin' WHERE excluded.source = 'admin'"
+        merges = (  # (table, name column, the select of merged rows, conflict target, update)
+            ("disabled_users", "user", f"nfc(user), MIN(disabled_at), {admin}", "user", stricter),
+            ("disabled_any_case", "user_key", f"fold(user_key), MIN(disabled_at), {admin}",
+             "user_key", stricter),
+            ("revoked_users", "user_key", "fold(user_key), MAX(revoked_at)", "user_key", latest),
+            ("revoked_groups", "user_key", "fold(user_key), grp, MAX(revoked_at)",
+             "user_key, grp", latest),
+        )  # fmt: skip
         with self._db:
+            self._db.execute("BEGIN IMMEDIATE")  # one migration at a time across processes
             self._db.execute("UPDATE tokens SET user = nfc(user) WHERE user != nfc(user)")
-            self._db.execute(
-                "UPDATE OR IGNORE disabled_users SET user = nfc(user) WHERE user != nfc(user)"
-            )
-            for table in ("disabled_any_case", "revoked_users", "revoked_groups"):
+            for table, col, select, target, update in merges:
+                norm = "nfc" if col == "user" else "fold"
+                stale = f"{col} != {norm}({col})"
+                group = f"{norm}({col})" + (", grp" if table == "revoked_groups" else "")
                 self._db.execute(
-                    f"UPDATE OR IGNORE {table} SET user_key = fold(user_key) "  # noqa: S608 - fixed text
-                    "WHERE user_key != fold(user_key)"
+                    f"INSERT INTO {table} SELECT {select} FROM {table} WHERE {stale} "  # noqa: S608 - fixed text
+                    f"GROUP BY {group} ON CONFLICT ({target}) {update}"
                 )
+                self._db.execute(f"DELETE FROM {table} WHERE {stale}")  # noqa: S608 - fixed text
 
     def _add_column(self, table: str, column: str, spec: str) -> None:
         def present() -> bool:

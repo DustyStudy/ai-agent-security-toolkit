@@ -82,3 +82,40 @@ def test_offboarding_a_composed_name_ends_a_decomposed_owner(tmp_path):
     assert out.revoked == 1
     with pytest.raises(TokenError):
         store.verify(secret)
+
+
+def _old_store(path, *rows):
+    TokenStore(path).issue("seed", ("eng",), "x", 3600, 5)
+    with sqlite3.connect(path) as db:  # rows as a store from before NFC matching wrote them
+        for sql, args in rows:
+            db.execute(sql, args)
+
+
+def test_migration_keeps_the_later_revoke_of_both_forms(tmp_path):
+    path = tmp_path / "t.db"
+    ins = "INSERT INTO revoked_users (user_key, revoked_at) VALUES (?, ?)"
+    _old_store(path, (ins, (NFC, 100.0)), (ins, (NFD, 200.0)))
+    with pytest.raises(TokenError):
+        TokenStore(path, clock=lambda: 300.0).issue(NFC, (), "x", 3600, 5, identified_at=150.0)
+
+
+def test_migration_keeps_an_admin_disable_over_a_scim_one(tmp_path):
+    path = tmp_path / "t.db"
+    ins = "INSERT INTO disabled_any_case (user_key, disabled_at, source) VALUES (?, 1, ?)"
+    _old_store(path, (ins, (NFC, "scim")), (ins, (NFD, "admin")))
+    store = TokenStore(path)
+    store.enable_user(NFC, any_case=True, source="scim")
+    assert store.is_user_disabled(NFD)
+
+
+def test_scim_migration_keeps_a_deactivation_of_either_form(tmp_path):
+    path = tmp_path / "s.db"
+    d = ScimDirectory(path)
+    d.create({"userName": NFC}, "/scim/v2")
+    d.create({"userName": "placeholder", "active": False}, "/scim/v2")
+    with sqlite3.connect(path) as db:  # the old directory held both forms under casefold keys
+        db.execute(
+            "UPDATE scim_users SET user_name = ?, user_key = ? WHERE user_name = 'placeholder'",
+            (NFD, NFD.casefold()),
+        )
+    assert ScimDirectory(path).status(NFC) is False

@@ -96,12 +96,21 @@ class ScimDirectory:
         self._db = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
         self._db.executescript(_SCHEMA)
         # Directories from before NFC keys: rekey, or a decomposed userName would not be found.
-        # OR IGNORE: a user saved in both forms keeps the NFC row's key; the other is left over.
+        # A user saved in both forms keeps one keyed row, inactive if either was; the leftover
+        # is deactivated so a later rekey (after the kept row is deleted) cannot revive it.
         self._db.create_function("name_key", 1, name_key, deterministic=True)
         with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
             self._db.execute(
                 "UPDATE OR IGNORE scim_users SET user_key = name_key(user_name) "
                 "WHERE user_key != name_key(user_name)"
+            )
+            self._db.execute(
+                "UPDATE scim_users SET active = 0 WHERE user_key IN (SELECT name_key(user_name) "
+                "FROM scim_users WHERE user_key != name_key(user_name) AND active = 0)"
+            )
+            self._db.execute(
+                "UPDATE scim_users SET active = 0 WHERE user_key != name_key(user_name)"
             )
         self._lock = threading.RLock()  # patch holds it across read, change and write
         # Sign-in checks read on their own connection: a write holds self._lock while its

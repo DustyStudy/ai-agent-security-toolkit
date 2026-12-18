@@ -55,12 +55,12 @@ def _doc_id(result: Mapping[str, Any]) -> str | None:
 
 
 def _plan(
-    policy: RetrievalPolicy, details: Any, who: Mapping[str, Any]
+    policy: RetrievalPolicy, details: Any, who: Mapping[str, Any], enforce: bool
 ) -> tuple[_Plan, list[dict[str, Any]]]:
     plan = _Plan(new_nonce())
     responses = details.get("search_results") if isinstance(details, dict) else None
     if not isinstance(responses, list) or not all(isinstance(r, dict) for r in responses):
-        if isinstance(details, dict) and "search_results" in details:
+        if enforce and isinstance(details, dict) and "search_results" in details:
             details["search_results"] = []  # a shape this code cannot filter: not sent on
         return plan, []
     stores: list[tuple[dict[str, Any], list[Any], str]] = []
@@ -97,7 +97,8 @@ def _plan(
                     texts.append(chunks[i].text)
                     survivors.append(r)
                 i += 1
-        response["data"] = survivors  # what LiteLLM later copies into the answer
+        if enforce:
+            response["data"] = survivors  # what LiteLLM later copies into the answer
         if original:
             plan.replace.setdefault(original, []).append(
                 fence(texts, plan.nonce, n) if texts else None
@@ -112,18 +113,21 @@ def fence_retrieved(
     call: Any,
     who: Mapping[str, Any],
     record: Record,
+    enforce: bool = True,
 ) -> tuple[list[Any], str]:
     """The retrieved-context messages to send on: each store's message rebuilt from its kept
     chunks, fenced; a message with no kept chunk, or one matching no store, dropped. Writes
     one ``litellm_retrieval`` record per request, plus one per unmatched message. Also every
-    kept chunk joined, for the input check, on the request's first call only (else "")."""
+    kept chunk joined, for the input check, on the request's first call only (else "").
+    ``enforce`` false (monitor mode): every decision is recorded, nothing is changed."""
     plan = getattr(call, _STATE, None)
     joined = ""
     if not isinstance(plan, _Plan):
-        plan, rows = _plan(policy, getattr(call, "model_call_details", None), who)
+        plan, rows = _plan(policy, getattr(call, "model_call_details", None), who, enforce)
         setattr(call, _STATE, plan)
         kept = sum(r["decision"] == "kept" for r in rows)
-        record("litellm_retrieval", chunks=rows, kept=kept, dropped=len(rows) - kept)
+        dropped = len(rows) - kept
+        record("litellm_retrieval", chunks=rows, kept=kept, dropped=dropped, enforced=enforce)
         joined = plan.joined
     out: list[Any] = []
     for message in messages:
@@ -133,9 +137,9 @@ def fence_retrieved(
             text = content if isinstance(content, str) else repr(content)
             digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
             row = {"doc": None, "sha256": digest, "decision": "unmatched"}
-            record("litellm_retrieval", chunks=[row], kept=0, dropped=1)
+            record("litellm_retrieval", chunks=[row], kept=0, dropped=1, enforced=enforce)
             continue
         new = queue.pop(0)
         if new is not None:
             out.append({**message, "content": new})
-    return out, joined
+    return (out if enforce else list(messages)), joined

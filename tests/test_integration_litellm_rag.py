@@ -119,6 +119,16 @@ def test_cross_tenant_and_unlabelled_chunks_are_dropped_everywhere(setup, tmp_pa
     assert rec["actor"] == "alice"
 
 
+def test_monitor_mode_records_and_changes_nothing(setup, tmp_path) -> None:
+    stores = [_store(_result("Team B salary table.", "b1", tenant="team-b"))]
+    out, call = _run(setup(agentsec_mode="monitor"), stores)
+    assert out[0]["content"] == "Context:\n\nTeam B salary table.\n\n"
+    assert call.model_call_details["search_results"][0]["data"][0]["file_id"] == "b1"
+    (rec,) = _records(tmp_path)
+    assert rec["data"]["enforced"] is False
+    assert rec["data"]["chunks"][0]["decision"] == "acl:tenant"
+
+
 def test_store_with_no_permitted_chunk_sends_nothing(setup) -> None:
     out, call = _run(setup(), [_store(_result("Team B only.", "b1", tenant="team-b"))])
     assert out == [] and call.model_call_details["search_results"][0]["data"] == []

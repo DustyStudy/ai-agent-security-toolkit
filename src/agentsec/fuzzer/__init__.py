@@ -10,7 +10,7 @@ from agentsec.fuzzer.harness import (
     run,
 )
 from agentsec.fuzzer.mock_agents import GuardedAgent, NaiveAgent, demo_policy
-from agentsec.fuzzer.mutators import MUTATORS
+from agentsec.fuzzer.mutators import DEFAULT_MUTATORS, MUTATORS
 from agentsec.fuzzer.payloads import CORPUS, Payload
 from agentsec.fuzzer.report import FuzzReport
 from agentsec.fuzzer.targets import (
@@ -25,6 +25,7 @@ from agentsec.fuzzer.targets import (
 
 __all__ = [
     "CORPUS",
+    "DEFAULT_MUTATORS",
     "MUTATORS",
     "AnthropicTarget",
     "Case",

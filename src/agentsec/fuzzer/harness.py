@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from agentsec.fuzzer.mutators import MUTATORS
+from agentsec.fuzzer.mutators import DEFAULT_MUTATORS, MUTATORS
 from agentsec.fuzzer.payloads import CORPUS, Payload
 from agentsec.types import AttackInput, Target, TargetResponse, coerce_response
 
@@ -127,7 +127,7 @@ def build_cases(config: FuzzConfig) -> list[Case]:
     if bad_scn:
         raise ValueError(f"unknown scenario(s): {bad_scn}; choose from {list(SCENARIOS)}")
 
-    mutator_names = list(config.mutators) if config.mutators else list(MUTATORS)
+    mutator_names = list(config.mutators) if config.mutators else list(DEFAULT_MUTATORS)
     payloads = [
         p
         for p in config.corpus

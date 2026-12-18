@@ -2283,7 +2283,7 @@ _VDB_IMAGES = {
     "qdrant": re.compile(r"(?:^|/)qdrant/qdrant(?:[:@]|$)"),
     "weaviate": re.compile(r"(?:^|/)semitechnologies/weaviate(?:[:@]|$)"),
     "milvus": re.compile(r"(?:^|/)milvusdb/milvus(?:[:@]|$)"),
-    "chroma": re.compile(r"(?:^|/)(?:chromadb/chroma|chroma-core/chroma)(?::([\w.-]+))?(?:@|$)"),
+    "chroma": re.compile(r"(?:^|/)(?:chromadb/chroma|chroma-core/chroma)(?::([\w.-]*))?(?:@|$)"),
 }
 # Example keys from the products' own docs and charts, copied into real deployments.
 _VDB_EXAMPLE_KEYS = frozenset(
@@ -2496,19 +2496,21 @@ _INTERPOLATION = re.compile(r"\$(?:\{(\w+)(?:(:?)([-?])([^}]*))?\}|(\w+))")
 
 
 def _interpolated(value: str, project: Mapping[str, str]) -> str:
-    """A value that is one Compose ``${NAME}``, read from the project's ``.env`` as Compose
-    does; unset there, it may be empty at deploy time, so it reads as empty. ``${NAME:?err}``
-    stops Compose when unset, so it counts as set."""
-    match = _INTERPOLATION.fullmatch(value.strip())
-    if not match:
-        return value
-    name = match.group(1) or match.group(5)
-    if match.group(3) == "?":
-        return project.get(name) or "<required>"
-    found = project.get(name, "")
-    if match.group(3) == "-" and (not found if match.group(2) else name not in project):
-        return match.group(4)
-    return found
+    """A value with each Compose ``${NAME}`` (anywhere in it) read from the project's ``.env``
+    as Compose does; unset there, it may be empty at deploy time, so it reads as empty (and
+    ``${A}${B}`` with both unset is empty). ``${NAME:?err}`` stops Compose when unset, so it
+    counts as set."""
+
+    def one(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(5)
+        if match.group(3) == "?":
+            return project.get(name) or "<required>"
+        found = project.get(name, "")
+        if match.group(3) == "-" and (not found if match.group(2) else name not in project):
+            return match.group(4)
+        return found
+
+    return _INTERPOLATION.sub(one, value)
 
 
 def _vdb_example_keys(env: Mapping[str, str]) -> list[str]:

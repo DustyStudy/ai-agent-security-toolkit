@@ -111,6 +111,7 @@ Check the policy before you deploy: `agentsec policy validate --strict /etc/agen
 | `agentsec_risk_threshold` | integer 2-1000 | unset (off) | Write one `risk_threshold_exceeded` audit record when this many requests from one actor (user, key alias or key hash) were flagged by another check within `agentsec_risk_window_s`; also turns on composition templates (`risk_composition` when one actor's requests name 3 groups of one template). Alert only; per worker process. Files, batches and fine-tuning call types are refused (`unsupported_route`) unless listed in `agentsec_unguarded_call_types`. See "Cross-request risk window" in docs/GATEWAY.md. |
 | `agentsec_risk_window_s` | number, at most 604800 | `3600` | The rolling window for `agentsec_risk_threshold`. |
 | `agentsec_reject_assistant_prefill` | bool | `false` | Refuse (400 `assistant_prefill`) a request whose last `messages` or `input` item is the assistant's. See "Assistant prefill" in docs/GATEWAY.md. |
+| `agentsec_retrieval_policy` | path | unset (off) | Retrieval policy YAML for vector-store context: per-chunk access check, chunk and token caps, fences, `litellm_retrieval` audit. See [Retrieved context](#retrieved-context-rag). |
 
 Any other `agentsec_*` key stops startup, so a typo cannot drop a control.
 
@@ -327,6 +328,36 @@ Two more check the fake's eventstream framing with botocore's decoder and that n
 - **Images and documents.** Converse and invoke image and document blocks come from inline `data:` URIs, which are refused (`attachment`; at the gate `media`) while upstream DLP redacts or blocks, as the shipped `dlp.yaml` does for `credentials` and `nhi`. So every multimodal Bedrock request is refused under it. To allow them, set those categories' `upstream` to `monitor` (then they pass, audited `litellm_input_unscanned`) and accept that their content is not scanned. A remote image URL is refused whatever the DLP setting: LiteLLM's Converse mapper would download it on the proxy.
 - **Monitor mode first.** In monitor mode a streamed answer over `agentsec_max_stream_bytes` is audited and streamed on unchecked, a secret in it included (enforce refuses it with `stream_too_large`). Size the cap to your longest answers before you switch to enforce.
 - **Streamed `/v1/messages` on invoke Claude.** Works; `message_stop`'s `usage` and `amazon-bedrock-invocationMetrics` are read and their strings output-checked. Bedrock's response headers on streamed answers are not checked (see [Security notes](#security-notes)).
+
+## Retrieved context (RAG)
+
+Off by default: without `agentsec_retrieval_policy`, vector-store context is only checked as input (see Taint). With it, these controls from the OWASP RAG Security Cheat Sheet apply to every context message a LiteLLM vector store adds:
+
+```yaml
+# /etc/agentsec/retrieval.yaml
+max_chunks: 5        # per request, across stores (default 5)
+max_tokens: 4000     # per request, estimated as characters / 4 (default 4000)
+acl:
+  require: [tenant]  # chunks without these fields are dropped (the default; [] to allow)
+  keys:              # metadata attribute names (these are the defaults)
+    tenant: tenant
+    users: allowed_users
+    roles: allowed_roles
+    classification: classification
+  classification:
+    levels: [public, internal, confidential]   # lowest first
+    clearance: {proxy_admin: confidential}     # LiteLLM user_role -> highest level
+    default: public                            # for any other role; unset: none
+```
+
+- **Per-chunk access check.** LiteLLM hands the guardrail one message per store, the chunk texts joined, with no metadata. The chunks themselves, with their `attributes` (Bedrock KB metadata, OpenAI file attributes), are on the call's logging object, set before the guardrail runs; agentsec reads them there and matches each message to its store by its exact text. A chunk's `tenant` must name the caller's LiteLLM team (a list shares the document with each team listed, so whoever writes the metadata decides; keep ingestion trusted), `allowed_users` its authenticated user id (never a key alias), `allowed_roles` its `user_role`, and `classification` must be a listed level at or below the role's clearance. Identity comes from the authenticated key only. A field a chunk carries is always enforced; a field in `require` must be there. A value of another type, an empty list or an unlisted level denies. Denied chunks are also removed from the `search_results` LiteLLM copies into the answer's `provider_specific_fields`.
+- **Caps.** Chunks past `max_chunks` or `max_tokens` (in retrieval order, after the access check) are dropped and audited, never cut. Tokens are counted on the text as sent (after folding).
+- **Retries and monitor mode.** A second search on the same call (LiteLLM replacing `search_results`) is filtered again. In `agentsec_mode: monitor` every decision is recorded (`enforced: false`) and nothing is changed.
+- **Fences.** Each kept chunk is sent between `[[AGENTSEC RETRIEVED DATA n BEGIN id=<random>]]` and `[[... END id=<random>]]` markers, followed by a short note that the fenced text is data, not instructions. The id is new for each request; in the chunk text, invisible characters are dropped, fullwidth forms folded, `[[`/`]]` split and the word `agentsec` broken, so a chunk can neither close its fence nor forge one. The kept chunks of all stores are also checked joined, in retrieval order, so an injection split across two chunks is still refused.
+- **Audit.** One `litellm_retrieval` record per request (document ids, hashes, decisions; see [Audit events](#audit-events)).
+- **Fails closed.** A context message that matches no search result (another guardrail changed it first, or a LiteLLM version builds it differently) is dropped and audited `unmatched`; search results of an unknown shape are cleared. Put agentsec first in `guardrails` when you use this. Tested with LiteLLM 1.113.4's `VectorStorePreCallHook`.
+
+Known limits: LiteLLM's RAG query route (`litellm/rag/rag_query.py`) and the Responses `file_search` emulation (see Bedrock operator guidance) build context without this hook; agentsec controls neither the embedding model nor the vector store, so embedding inversion, poisoning at the store and the store's own access control are out of scope. Scan documents before ingestion with `agentsec corpus` and check vector database deployments with `agentsec scan-config --vector-db` (docs/REFERENCE.md).
 
 ## Amazon SageMaker
 
@@ -682,6 +713,7 @@ One hash-chained JSONL file per worker. Each record has an `actor` (the key's us
 | `litellm_start` | A worker loaded the guardrail: mode, each policy file with its SHA-256, lint warnings. |
 | `litellm_request` | Every call: team, `key_hash`, end user, role, model, call type, policy used, mode. |
 | `litellm_unguarded` | A call type listed in `agentsec_unguarded_call_types` passed unchecked. |
+| `litellm_retrieval` | With `agentsec_retrieval_policy`: one per request with vector-store context. `chunks` lists each retrieved chunk's `doc` (file id or file name), `sha256`, estimated `tokens`, `store` index and `decision` (`kept`, `acl:<reason>`, `cap:max_chunks`, `cap:max_tokens`); `kept` and `dropped` counts. Never chunk text. An extra record with decision `unmatched` for a context message that was dropped because it matched no search result. |
 | `litellm_input_blocked` | A request check refused the request (`code`, `enforced`). |
 | `litellm_tools_removed` / `litellm_tool_definition_flagged` | Tool definitions removed; definitions that look like injection. |
 | `litellm_input_unscanned` | Input that cannot be scanned (attachments, file ids, token ids) passed while DLP only monitors. |

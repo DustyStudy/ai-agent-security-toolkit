@@ -570,7 +570,8 @@ _CREDENTIAL_NAME = (
     # Dotted too, as Java .properties and Hadoop write them (jwt.secret.key, fs.s3a.secret.key).
     r"|(?:private|secret|signing|encryption|master|auth|(?:secret[ \t_.-]?)?access)[ \t_.-]?key"
     # fs.azure.account.key.<account>.blob.core.windows.net
-    r"|account\.key\.[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}"
+    # (only a storage host, so a URL path holding "account.key.x=" is not one)
+    r"|account\.key\.[\w-]{1,63}\.(?:blob|dfs|file|queue|table)\.core\.[\w.-]{1,48}"
     # Secrets Manager's SecretString/SecretBinary hold the secret itself.
     r"|secret[_-]?(?:string|binary)"
     # A Docker config.json "auth" and npm's _auth hold padded base64 user:password, so only
@@ -2372,9 +2373,9 @@ _RULES: tuple[_Rule, ...] = (
             r"|pul-[a-f0-9]{40}"
             r"|dp\.(?:pt|st|sa|ct|scim|audit)\.[A-Za-z0-9]{40,}+"
             r"|lin_oauth_[a-f0-9]{64}"
-            r"|lin_api_"
+            r"|lin_api_"  # exactly 40, so a longer camelCase name with digits is not one
             + _mixed("A-Za-z0-9")
-            + r"[A-Za-z0-9]{32,}+"
+            + r"[A-Za-z0-9]{40}"
             r"|sbp_(?:v0_)?[a-f0-9]{40}"
             r"|(?:sb_secret_|figd_|ATATT3|ATCTT3|ATBB|HRKU-)"
             + _mixed(r"A-Za-z0-9_=-")

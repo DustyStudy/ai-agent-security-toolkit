@@ -24,7 +24,7 @@ TOKENS = {
     "stripe_webhook": "wh" + "sec_" + _M * 6,
     "pulumi": "pu" + "l-" + (_H * 3)[:40],
     "doppler": "dp" + ".pt." + _M * 8,
-    "linear": "lin" + "_api_" + _M * 7,
+    "linear": "lin" + "_api_" + _M * 6 + "aB3x",
     "supabase_mgmt": "sb" + "p_" + (_H * 3)[:40],
     "supabase_secret": "sb" + "_secret_" + _M * 5,
     "hf_org": "api" + "_org_" + _M * 6,
@@ -117,10 +117,11 @@ def test_new_rules_linear_on_200k(probe: str) -> None:
 
 def test_cef_puts_chain_hashes_before_caller_text() -> None:
     rec = {"seq": 3, "event": "tool_decision", "hash": "h" * 64, "prev_hash": "p" * 64,
+           "actor": "a" * 9000, "session_id": "s" * 9000,
            "data": {"tool": "x" * 50, "reasons": ["r"]}}
     line = format_cef(rec)
     assert line.index("cs3=") < line.index("cs1=")
-    assert line.index("cs4=") < line.index("cs2=")
+    assert line.index("cs4=") < line.index("suser=") < line.index("cs2=")
 
 
 def test_udp_cut_keeps_valid_utf8_and_hashes() -> None:
@@ -242,3 +243,14 @@ def test_code_identifiers_with_vendor_prefixes_not_flagged(text: str) -> None:
 )
 def test_more_bare_vendor_tokens(token: str) -> None:
     assert token[-12:] not in redact_text("use " + token + " now", raw=True)[0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "const lin" + "_api_GetUserV2WithAuthAndScopeName1234567890 = 1",
+        "https://docs.example.org/account" + _DOT + "key" + _DOT + "readme=published",
+    ],
+)
+def test_codex_false_positives_kept(text: str) -> None:
+    assert redact_text(text, raw=True)[0] == text

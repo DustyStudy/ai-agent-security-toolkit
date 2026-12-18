@@ -54,6 +54,7 @@ def _hidden(text: str) -> bool:
         ("id " + AK[:8] + "\x7f" + AK[8:], AK[8:]),
         ("tok " + GH[:10] + "\x0e" + GH[10:], GH[10:]),
         ("tok " + GH[:10] + "\x9b" + GH[10:], GH[10:]),
+        ("id " + AK[:8] + "\x9b31m" + AK[8:], AK[8:]),
         ("tok " + GH[:10] + ESC + "]0;x\x07" + GH[10:], GH[10:]),
         ("pass" + "\x7f" + "word=" + PW, PW),
     ],

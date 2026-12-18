@@ -499,10 +499,16 @@ _GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatch
 _GIT_REFLOG_NO_DIFF = ("list", "expire", "delete", "exists", "drop", "write")
 # hook run --allow-unknown-hook-name runs a config hook under any event name; filter-branch
 # runs its --*-filter shell commands; send-email runs sendemail.sendmailCmd/smtpServer and the
-# --*-cmd options; imap-send runs imap.tunnel.
+# --*-cmd options; imap-send runs imap.tunnel; daemon listens and runs --access-hook;
+# instaweb starts a web server and browser it names.
 _GIT_REFUSED_SUBCOMMANDS = (
     "range-diff", "difftool", "mergetool", "hook", "filter-branch", "send-email", "imap-send",
+    "daemon", "instaweb",
 )  # fmt: skip
+# Subcommand spelling: Windows finds libexec scripts (git-<name>) case-insensitively, so
+# "Filter-Branch" would get past the lists above, and "--" names internal helpers
+# (difftool--helper, submodule--helper foreach, web--browse) that run commands.
+_GIT_SUBCOMMAND_NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 _GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
 # Global options allowed before the subcommand, exact spelling only: none changes what git runs
 # or which repository and config it reads. Any other option there is refused.
@@ -518,7 +524,7 @@ _GIT_HARMLESS_GLOBALS = frozenset({
 _GIT_CONFIG_LISTING = (
     "config", "--show-scope", "-z", "--get-regexp",
     r"^(tar|remote|url|core|credential|submodule|filter|merge|diff|gpg|pager|trailer"
-    r"|interactive|browser|man|web|extensions|alias)\.",
+    r"|interactive|browser|man|web|extensions|alias|difftool|mergetool)\.",
 )  # fmt: skip
 # Refused for every subcommand: filters run on changed files (status, diff, add), merge drivers
 # in merge/rebase/stash, trailer commands in commit --trailer.
@@ -527,7 +533,7 @@ _GIT_COMMAND_KEYS = re.compile(
     r"|core\.alternaterefscommand|submodule\..+\.update|filter\..+\.(clean|smudge|process)"
     r"|merge\..+\.driver|pager\..+"
     r"|trailer\..+\.(command|cmd)|interactive\.difffilter|(browser|man)\..+\.(cmd|path)"
-    r"|web\.browser"
+    r"|web\.browser|(difftool|mergetool)\..+\.(cmd|path)"
 )
 # Transport commands: refused for subcommands that reach a remote (and all, in a partial clone).
 _GIT_NETWORK_KEYS = re.compile(r"core\.(sshcommand|gitproxy|askpass)|credential\.(.+\.)?helper")
@@ -1489,6 +1495,11 @@ class SafeCommandRunner:
             if n < len(args) and args[n].startswith("-"):
                 raise CommandDenied(f"git global option {args[n]!r} may not be used")
             git_globals, args = args[:n], args[n:]
+            if args and not _GIT_SUBCOMMAND_NAME.fullmatch(args[0]):
+                raise CommandDenied(
+                    f"git subcommand {args[0]!r} may not run: only lowercase names without "
+                    "'--' are allowed"
+                )
             if args and args[0] in _GIT_REFUSED_SUBCOMMANDS:
                 raise CommandDenied(
                     f"git {args[0]} may not run: it runs commands from repository config"

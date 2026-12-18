@@ -1083,7 +1083,10 @@ _HIDE_OPEN = re.compile(
     r"|invisible|d-none|screen-reader-text)[\s\"'>_-]))[^<>]*+>|\btitle\s*=\s*(?P<quote>[\"'])"
     r"|(?P<comment><!--)"
     # A markdown link reference definition's title shows nowhere: "[//]: # (order)".
-    r"|(?m:^)[ \t]{0,3}\[[^\]\n]{1,99}\]:[ \t]*(?:<[^<>\n]*>|\S++)\s{1,9}?(?P<mdq>[\"'(])",
+    # In a quote or list item too, the destination or title on the next line.
+    r"|(?m:^)(?:[ \t]{0,3}+(?:>|[-*+](?=[ \t])|\d{1,9}+[.)](?=[ \t]))[ \t]*+)*+"
+    r"[ \t]{0,3}\[(?:\\.|[^\\\[\]]){1,999}\]:[ \t]*\n?[ \t]*(?:<[^<>\n]*>|\S++)"
+    r"[ \t]*\n?[ \t]*(?P<mdq>[\"'(])",
     re.IGNORECASE,
 )
 _HIDDEN_WINDOW = 2_000  # how much of a hidden element is read, at most
@@ -1095,7 +1098,7 @@ _VOID |= {"source", "track", "wbr"}
 # text) or a tag with its values (a "<" in an unquoted one does not end it), so a "</div>" inside
 # any of them is not a closing tag. Bounded by the _HIDDEN_WINDOW it runs on.
 # Quoted values as long as the window: a longer one cannot hold a close the window reads.
-_ATTRS = r"(?:[^>\"']|\"[^\"]{0,2000}+\"|'[^']{0,2000}+'){0,300}+>"
+_ATTRS = r"(?:[^>\"']++|\"[^\"]{0,2000}+\"|'[^']{0,2000}+'){0,300}+>"
 _MASK = re.compile(
     r"<!--.*?(?:-->|\Z)"
     r"|<[?!][^>]*+>?|</(?![a-z])[^>]*+>?"  # bogus comments: "<?x </div>", "</3 </div>"
@@ -1110,7 +1113,7 @@ _MASK = re.compile(
 
 # An open tag read as a browser does: quoted values may hold "<" or ">".
 _OPEN_TAG = re.compile(
-    r"<[a-z][\w-]*+(?:[^<>\"']|\"[^\"]{0,2000}+\"|'[^']{0,2000}+'){0,300}+>", re.IGNORECASE
+    r"<[a-z][\w-]*+(?:[^<>\"']++|\"[^\"]{0,2000}+\"|'[^']{0,2000}+'){0,300}+>", re.IGNORECASE
 )
 _CSS_COMMENT = re.compile(r"/\*[\s\S]*?(?:\*/|\Z)")  # unclosed: to the end, so linear
 
@@ -1133,7 +1136,16 @@ def _hidden_end(m: re.Match[str], text: str, start: int) -> tuple[int, bool]:
     ``start`` for up to _HIDDEN_WINDOW characters, and whether it ended there: text after it is
     visible, so it is no hidden order."""
     cap = min(len(text), start + _HIDDEN_WINDOW)
-    if close := m["comment"] and "-->" or m["quote"] or m["mdq"] and m["mdq"].replace("(", ")"):
+    if m["mdq"]:  # a title ends at its unescaped close, and nothing follows it on the line
+        close = m["mdq"].replace("(", ")")
+        stop = text.find(close, start, cap)
+        while stop > 0 and (len(text[:stop]) - len(text[:stop].rstrip("\\"))) % 2:
+            stop = text.find(close, stop + 1, cap)
+        if stop < 0:
+            return cap, False
+        rest = text[stop + 1 : stop + 202].split("\n", 1)[0]
+        return (stop, True) if not rest.strip() else (start, True)  # else a visible line
+    if close := m["comment"] and "-->" or m["quote"]:
         stop = text.find(close, start, cap)
         return (cap, False) if stop < 0 else (stop, True)
     tag = m["tag"].lower()

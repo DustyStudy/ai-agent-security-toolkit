@@ -1700,8 +1700,12 @@ def test_parenthesis_heavy_image_urls_do_not_stall_the_exfil_signal():
         "![a](https://" + "(x)" * 66_000,
         "![a](https://" + "\\(" * 100_000,
     )
+    # Linear: each shape doubles from 50k to 100k to 200k characters. Quiet, on a dev machine,
+    # the slowest takes 1.7 s CPU at 200k, and 200k of prose 1.2 s: the scanner's own cost, not
+    # the parentheses. 1.0 s sat under that and failed every full run; the quadratic stall this
+    # guards against took minutes.
     for text in texts:
-        with cpu_budget(1.0, text[:40]):
+        with cpu_budget(3.0, text[:40]):
             scanner.scan(text)
 
 

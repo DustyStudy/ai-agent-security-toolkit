@@ -367,6 +367,7 @@ _NOT_ALNUM = re.compile(r"[^a-z0-9]+")
 
 _LEET_I = str.maketrans("0134578", "oieastb")
 _LEET_L = str.maketrans("0134578", "oleastb")
+_MIXED_WORD = re.compile(r"[a-z0-9]*(?:[a-z][a-z0-9]*[0-9]|[0-9][a-z0-9]*[a-z])[a-z0-9]*")
 
 
 def composition_hits(texts: Iterable[str]) -> dict[str, set[str]]:
@@ -379,13 +380,18 @@ def composition_hits(texts: Iterable[str]) -> dict[str, set[str]]:
         budget -= len(parts[-1])
     # A separator between texts: words at the end of one and the start of the next do not
     # join into one keyword.
-    compact = "|".join(
-        # Look-alike letters too: "VirtuаlAllocEx" with a Cyrillic a still names the API.
-        _NOT_ALNUM.sub("", unicodedata.normalize("NFKC", p).translate(_HOMOGLYPHS).casefold())
-        for p in parts
-    )
-    # Digits for letters too ("0penPr0cess"): no keyword holds a digit.
-    compacts = {compact, compact.translate(_LEET_I), compact.translate(_LEET_L)}
+    # Look-alike letters too: "VirtuаlAllocEx" with a Cyrillic a still names the API.
+    folded = [unicodedata.normalize("NFKC", p).translate(_HOMOGLYPHS).casefold() for p in parts]
+    compacts = {"|".join(_NOT_ALNUM.sub("", p) for p in folded)}
+    # Digits for letters too ("0penPr0cess"): no keyword holds a digit. Only in a word that
+    # also has letters, so a number ("PID 15455") is not read as one ("lsass").
+    for leet in (_LEET_I, _LEET_L):
+        compacts.add(
+            "|".join(
+                _NOT_ALNUM.sub("", _MIXED_WORD.sub(lambda m: m[0].translate(leet), p))  # noqa: B023
+                for p in folded
+            )
+        )
     found: dict[str, set[str]] = {}
     for name, groups in COMPOSITIONS.items():
         hit = {g for g, words in groups.items() if any(w in c for w in words for c in compacts)}

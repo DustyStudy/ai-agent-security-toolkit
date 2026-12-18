@@ -478,7 +478,7 @@ _BIDI_OPEN = {
     "\u202e": (False, True, True),  # RLO
     "\u2066": (True, False, False),  # LRI
     "\u2067": (True, True, False),  # RLI
-    "\u2068": (True, False, False),  # FSI (read as LRI)
+    "\u2068": (True, False, False),  # FSI: its direction is found per P2/P3
 }
 _BIDI_PARAGRAPH = re.compile("([\n\r\u2029\x1c-\x1e\x85])")
 _BIDI_DEPTH = 125  # UAX #9 max_depth: a client applies an override nested this deep
@@ -550,6 +550,23 @@ def _bidi_resolve(types: list[str], level: int, sos: str, eos: str) -> list[int]
     return out
 
 
+def _fsi_directions(line: str) -> dict[int, bool]:
+    """Each FSI's direction (P2/P3): right-to-left when the first strong character before
+    its PDI, nested isolates skipped, is R or AL (an RLM or ALM too). One pass."""
+    found: dict[int, bool] = {}
+    open_isolates: list[int] = []
+    for at, ch in enumerate(line):
+        if ch in "\u2066\u2067\u2068":
+            open_isolates.append(at)
+        elif ch == "\u2069":
+            if open_isolates:
+                open_isolates.pop()
+        elif open_isolates and line[top := open_isolates[-1]] == "\u2068" and top not in found:
+            if (kind := unicodedata.bidirectional(ch)) in ("L", "R", "AL"):
+                found[top] = kind != "L"
+    return found
+
+
 def _bidi_line(line: str, base: int = 0) -> str:
     """One paragraph in the order a bidi client shows it at paragraph level ``base``: the
     explicit controls, then the weak, neutral and implicit rules in each level's run (an
@@ -559,9 +576,11 @@ def _bidi_line(line: str, base: int = 0) -> str:
     explicit: list[int] = []
     stack = [(base, None, False)]  # (level, override direction or None, isolate)
     over = 0  # openers past max_depth: their closers close nothing real
-    for ch in line:
+    fsi_rtl = _fsi_directions(line) if "\u2068" in line else {}
+    for at, ch in enumerate(line):
         if (opened := _BIDI_OPEN.get(ch)) is not None:
             isolate, rtl, override = opened
+            rtl = fsi_rtl.get(at, rtl)
             level = stack[-1][0]
             level = level + 1 + ((level % 2 == 1) == rtl)  # the next odd (rtl) or even level
             if level <= _BIDI_DEPTH and not over:

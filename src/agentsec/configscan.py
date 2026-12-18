@@ -2342,11 +2342,11 @@ class _Reset:
 _RESET = _Reset()
 
 
-class _OverrideDict(dict):  # type: ignore[type-arg]
+class _OverrideDict(dict):
     """Compose ``!override`` on a mapping: it replaces what it merges over."""
 
 
-class _OverrideList(list):  # type: ignore[type-arg]
+class _OverrideList(list):
     """Compose ``!override`` on a sequence: it replaces what it merges over."""
 
 
@@ -2357,8 +2357,8 @@ def _plain_tag(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> Any:
         value = loader.construct_mapping(node, deep=True)
         return _OverrideDict(value) if suffix == "override" else value
     if isinstance(node, yaml.SequenceNode):
-        value = loader.construct_sequence(node, deep=True)
-        return _OverrideList(value) if suffix == "override" else value
+        items = loader.construct_sequence(node, deep=True)
+        return _OverrideList(items) if suffix == "override" else items
     return loader.construct_scalar(node)  # type: ignore[arg-type]
 
 
@@ -2439,7 +2439,8 @@ def _config_mounts(
     folder over its config folder (each config file in it; with none, the folder itself,
     which reads as an empty config). Other mounts are never read by the server: ignored.
     In the order the server layers them, later ones overriding earlier."""
-    folder, names = _VDB_CONFIGS[kind]
+    folder, base_names = _VDB_CONFIGS[kind]
+    names: tuple[str, ...] = base_names
     if kind == "qdrant":
         names = (names[0], f"{env.get('RUN_MODE', '').strip() or 'production'}.yaml", names[1])
     out: list[tuple[str, Path | None]] = []
@@ -2461,8 +2462,10 @@ def _layered(base: Mapping[str, Any], over: Mapping[str, Any], depth: int = 3) -
     out = dict(base)
     for k, v in over.items():
         old = out.get(k)
-        both = isinstance(old, Mapping) and isinstance(v, Mapping) and depth > 1
-        out[k] = _layered(old, v, depth - 1) if both else v
+        if isinstance(old, Mapping) and isinstance(v, Mapping) and depth > 1:
+            out[k] = _layered(old, v, depth - 1)
+        else:
+            out[k] = v
     return out
 
 
@@ -2617,9 +2620,13 @@ def _extended(
 ) -> Any:
     """A service with its ``extends:`` (same file, or ``file:`` inside ``root``) merged in."""
     service = services.get(name)
-    ext = service.get("extends") if isinstance(service, Mapping) else None
+    if not isinstance(service, Mapping):
+        return service
+    ext = service.get("extends")
     if ext is None or depth >= _EXTENDS_DEPTH:
         return service
+    parent_name: Any
+    file: Any
     if isinstance(ext, str):
         parent_name, file = ext, None
     elif isinstance(ext, Mapping):
@@ -2886,11 +2893,13 @@ def _vdb_findings(
     project = _dotenv(_read_small(path.parent / ".env") or "")
     cache: dict[Path, Any] = {}
     pair = _compose_pair(path.parent, root, cache) if isinstance(services, Mapping) else None
-    if pair is not None and pair[0] == path.name:
+    if isinstance(services, Mapping) and pair is not None and pair[0] == path.name:
         over = _compose_services(path.parent / pair[1], root, cache)
         services = {**services, **{k: _merged_service(services.get(k), v) for k, v in over.items()}}
         rel = f"{rel}+{pair[1]}"
-    for sname in services if isinstance(services, Mapping) else ():
+    if not isinstance(services, Mapping):
+        services = {}
+    for sname in services:
         service = _extended(services, sname, path.parent, root, cache)
         image = service.get("image") if isinstance(service, Mapping) else None
         # image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.12.0} names its image through Compose.

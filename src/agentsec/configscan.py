@@ -14,6 +14,7 @@ Keep the pin file where the agent cannot write and require review for changes to
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import functools
 import hashlib
@@ -2270,3 +2271,215 @@ def load_pins(path: str | Path) -> dict[str, str]:
 def load_accepted(path: str | Path) -> dict[str, dict[str, str]]:
     """Accepted injection false positives from a pin file: item id to :func:`acceptance`."""
     return _load(path, "accepted")
+
+
+# ---------------------------------------------------------------------------- vector DBs
+# Self-hosted vector stores ship with authentication off (OWASP RAG cheat sheet §7). Names
+# from each product's docs: Qdrant service.api_key / QDRANT__SERVICE__API_KEY; Weaviate
+# AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED (default true); Milvus
+# common.security.authorizationEnabled (default false) and defaultRootPassword (default
+# "Milvus"); Chroma 1.x has no built-in auth at all (a proxy must add it).
+_VDB_IMAGES = {
+    "qdrant": re.compile(r"(?:^|/)qdrant/qdrant(?:[:@]|$)"),
+    "weaviate": re.compile(r"(?:^|/)semitechnologies/weaviate(?:[:@]|$)"),
+    "milvus": re.compile(r"(?:^|/)milvusdb/milvus(?:[:@]|$)"),
+    "chroma": re.compile(r"(?:^|/)(?:chromadb/chroma|chroma-core/chroma)(?::([\w.-]+))?(?:@|$)"),
+}
+# Example keys from the products' own docs and charts, copied into real deployments.
+_VDB_EXAMPLE_KEYS = frozenset(
+    {
+        "my-admin-key",
+        "my-read-only-key",
+        "your_secret_api_key_here",
+        "user-a-key",
+        "user-b-key",
+        "jane-secret-key",
+        "ian-secret-key",
+        "readOnly-plainText-API-Key",
+        "admin-plainText-API-Key",
+        "chr0m4t0k3n",
+        "test-token",
+        "admin:admin",
+    }
+)
+_VDB_KEY_NAMES = (
+    "QDRANT__SERVICE__API_KEY",
+    "QDRANT__SERVICE__READ_ONLY_API_KEY",
+    "AUTHENTICATION_APIKEY_ALLOWED_KEYS",
+    "CHROMA_SERVER_AUTHN_CREDENTIALS",
+    "CHROMA_SERVER_AUTH_CREDENTIALS",
+)
+_VDB_COMPOSE = re.compile(r"(?:docker-)?compose(?:\.[\w-]+)*\.ya?ml", re.IGNORECASE)
+_VDB_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__"})
+_VDB_TRUE = frozenset({"true", "1", "yes", "on"})
+
+
+def _truthy(value: Any) -> bool:
+    return str(value).strip().strip("'\"").lower() in _VDB_TRUE
+
+
+def _dotenv(text: str) -> dict[str, str]:
+    """``KEY=value`` lines, quotes stripped: enough to read settings names and flags."""
+    env: dict[str, str] = {}
+    for line in text.splitlines():
+        k, eq, v = line.strip().removeprefix("export ").partition("=")
+        if eq and not k.startswith("#"):
+            env[k.strip()] = v.strip().strip("'\"")
+    return env
+
+
+def _compose_env(service: Mapping[str, Any], base: Path) -> dict[str, str]:
+    """A compose service's environment: its ``env_file`` files (when readable), then
+    ``environment`` (a mapping or ``KEY=value`` list), which wins."""
+    env: dict[str, str] = {}
+    refs = service.get("env_file", [])
+    refs = [refs] if isinstance(refs, str | Mapping) else refs if isinstance(refs, list) else []
+    for ref in refs:
+        name = ref.get("path") if isinstance(ref, Mapping) else ref
+        if isinstance(name, str):
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                env.update(_dotenv((base / name).read_text(encoding="utf-8")))
+    raw = service.get("environment", {})
+    if isinstance(raw, Mapping):
+        env.update({str(k): "" if v is None else str(v) for k, v in raw.items()})
+    elif isinstance(raw, list):
+        for item in raw:
+            k, _, v = str(item).partition("=")
+            env[k] = v
+    return env
+
+
+def _vdb_example_keys(env: Mapping[str, str]) -> list[str]:
+    return [
+        f"{name} holds an example key from the product's docs: replace it with a secret"
+        for name in _VDB_KEY_NAMES
+        if any(v.strip() in _VDB_EXAMPLE_KEYS for v in env.get(name, "").split(","))
+    ]
+
+
+def _vdb_service(
+    kind: str, image: str, service: Mapping[str, Any], env: Mapping[str, str]
+) -> list[str]:
+    found = []
+    if kind == "qdrant" and not env.get("QDRANT__SERVICE__API_KEY", "").strip():
+        found.append(
+            "Qdrant with no QDRANT__SERVICE__API_KEY: it accepts every request from anyone "
+            "who can reach it. Set an API key (and enable TLS)"
+        )
+    elif kind == "weaviate" and _truthy(env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "true")):
+        found.append(
+            "Weaviate with AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED true (its default): anyone "
+            "who reaches it can read and write. Set it to false and enable "
+            "AUTHENTICATION_APIKEY_ENABLED or OIDC, plus authorization (RBAC)"
+        )
+    elif kind == "milvus":
+        volumes = json.dumps(service.get("volumes", []), default=str)
+        if "milvus.yaml" not in volumes and "user.yaml" not in volumes:
+            found.append(
+                "Milvus with no milvus.yaml mounted: common.security.authorizationEnabled is "
+                "false by default, so it takes requests without credentials. Mount a "
+                "milvus.yaml that sets it to true"
+            )
+    elif kind == "chroma":
+        match = _VDB_IMAGES["chroma"].search(image)
+        tag = (match.group(1) if match else None) or "latest"
+        provider = env.get("CHROMA_SERVER_AUTHN_PROVIDER") or env.get("CHROMA_SERVER_AUTH_PROVIDER")
+        if not tag.startswith("0."):
+            found.append(
+                f"Chroma {show(tag, 30)} has no built-in authentication (removed in 1.0; the "
+                "CHROMA_SERVER_AUTHN_* settings do nothing): publish its port only behind an "
+                "authenticating proxy, never directly"
+            )
+        elif not provider:
+            found.append("Chroma with no CHROMA_SERVER_AUTHN_PROVIDER: no authentication")
+        if _truthy(env.get("CHROMA_ALLOW_RESET", env.get("ALLOW_RESET", "false"))):
+            found.append("Chroma with CHROMA_ALLOW_RESET true: any client can wipe the database")
+    return found + _vdb_example_keys(env)
+
+
+def _milvus_config(data: Mapping[str, Any]) -> list[str]:
+    common = data.get("common")
+    security = common.get("security") if isinstance(common, Mapping) else None
+    if not isinstance(security, Mapping):
+        return []
+    if not _truthy(security.get("authorizationEnabled", False)):
+        return ["Milvus common.security.authorizationEnabled is false: no credentials needed"]
+    if str(security.get("defaultRootPassword", "Milvus")) == "Milvus":
+        return [
+            "Milvus root keeps the default password Milvus: set "
+            "common.security.defaultRootPassword (or change it with update_password)"
+        ]
+    return []
+
+
+def _qdrant_config(data: Mapping[str, Any]) -> list[str]:
+    service = data.get("service")
+    if not (isinstance(service, Mapping) and isinstance(data.get("storage"), Mapping)):
+        return []
+    if not {"http_port", "grpc_port", "api_key", "host"} & set(service):
+        return []
+    key = service.get("api_key")
+    if not isinstance(key, str) or not key.strip():
+        return ["Qdrant config with no service.api_key: every request is accepted"]
+    if key.strip() in _VDB_EXAMPLE_KEYS:
+        return ["Qdrant service.api_key is an example key from its docs: replace it"]
+    return []
+
+
+def _vdb_file(path: Path, rel: str) -> list[ConfigFinding]:
+    name = path.name.casefold()
+    compose = bool(_VDB_COMPOSE.fullmatch(path.name))
+    dotenv = name == ".env" or name.endswith(".env")
+    if not (compose or dotenv or name.endswith(_YAML_SUFFIXES)):
+        return []
+    try:
+        raw = path.read_bytes()
+        if len(raw) > MAX_FILE_BYTES:
+            return [ConfigFinding(rel, "oversized", f"over {MAX_FILE_BYTES} bytes")]
+        text = raw.decode("utf-8-sig")
+        if dotenv:
+            env = _dotenv(text)
+            details = _vdb_example_keys(env)
+            if _truthy(env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "false")):
+                details.append("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED true: Weaviate is open")
+            return [ConfigFinding(rel, "vectordb", d) for d in details]
+        if not compose and not re.search(r"^(?:common|service)\s*:", text, re.MULTILINE):
+            return []  # most YAML in a repo is none of these: not parsed at all
+        # Compose files use anchors and aliases, which the pinning loader refuses: read only.
+        data = yaml.safe_load(text)
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a mapping")
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError) as exc:
+        return [ConfigFinding(rel, "unparsed", f"not valid: {type(exc).__name__}")]
+    found = [ConfigFinding(rel, "vectordb", d) for d in _milvus_config(data) + _qdrant_config(data)]
+    services = data.get("services") if compose else None
+    for sname, service in services.items() if isinstance(services, Mapping) else ():
+        image = service.get("image") if isinstance(service, Mapping) else None
+        for kind, pattern in _VDB_IMAGES.items():
+            if isinstance(image, str) and pattern.search(image):
+                env = _compose_env(service, path.parent)
+                item = f"{rel}#services.{sname}"
+                found += [
+                    ConfigFinding(item, "vectordb", d)
+                    for d in _vdb_service(kind, image, service, env)
+                ]
+    return found
+
+
+def scan_vector_dbs(root: str | Path) -> list[ConfigFinding]:
+    """Compose files, ``.env`` files and Qdrant or Milvus config files under ``root`` that run
+    a vector database with authentication off or an example credential (``vectordb``
+    findings). A compose or config file that does not parse is ``unparsed``, never skipped."""
+    root = Path(root)
+    if not root.exists():
+        raise FileNotFoundError(f"no such file or directory: {root}")
+    if root.is_file():
+        return _vdb_file(root, root.name)
+    findings: list[ConfigFinding] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _VDB_SKIP_DIRS)
+        for name in sorted(filenames):
+            path = Path(dirpath, name)
+            if not path.is_symlink():
+                findings += _vdb_file(path, path.relative_to(root).as_posix())
+    return findings

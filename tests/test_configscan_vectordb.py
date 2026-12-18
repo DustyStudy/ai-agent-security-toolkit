@@ -1,0 +1,132 @@
+"""``scan-config --vector-db``: vector databases deployed with authentication off (RAG §7)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from agentsec.cli import main
+from agentsec.configscan import scan_vector_dbs
+
+OPEN_COMPOSE = """
+x-common: &common
+  restart: always
+services:
+  qdrant:
+    <<: *common
+    image: qdrant/qdrant:v1.15.0
+    ports: ["6333:6333"]
+  weaviate:
+    image: cr.weaviate.io/semitechnologies/weaviate:1.32.0
+    environment:
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: 'true'
+  milvus:
+    image: milvusdb/milvus:v2.6.0
+  chroma:
+    image: chromadb/chroma:1.0.15
+    environment:
+      - CHROMA_SERVER_AUTHN_PROVIDER=chromadb.auth.token_authn.TokenAuthenticationServerProvider
+      - CHROMA_ALLOW_RESET=TRUE
+  app:
+    image: python:3.12
+"""
+
+CLOSED_COMPOSE = """
+services:
+  qdrant:
+    image: qdrant/qdrant
+    env_file: [qdrant.env]
+  weaviate:
+    image: semitechnologies/weaviate
+    environment:
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "false"
+      AUTHENTICATION_APIKEY_ENABLED: "true"
+  milvus:
+    image: milvusdb/milvus:v2.6.0
+    volumes: ["./milvus.yaml:/milvus/configs/milvus.yaml"]
+  legacy-chroma:
+    image: chromadb/chroma:0.5.23
+    environment:
+      CHROMA_SERVER_AUTHN_PROVIDER: chromadb.auth.token_authn.TokenAuthenticationServerProvider
+"""
+
+
+def _by_item(findings) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for f in findings:
+        assert f.kind == "vectordb", f
+        out.setdefault(f.item, []).append(f.detail)
+    return out
+
+
+def test_open_deployments_are_flagged(tmp_path: Path) -> None:
+    (tmp_path / "docker-compose.yml").write_text(OPEN_COMPOSE, encoding="utf-8")
+    found = _by_item(scan_vector_dbs(tmp_path))
+    assert set(found) == {
+        "docker-compose.yml#services.qdrant",
+        "docker-compose.yml#services.weaviate",
+        "docker-compose.yml#services.milvus",
+        "docker-compose.yml#services.chroma",
+    }
+    assert "QDRANT__SERVICE__API_KEY" in found["docker-compose.yml#services.qdrant"][0]
+    chroma = " ".join(found["docker-compose.yml#services.chroma"])
+    # Chroma 1.x ignores the old auth provider setting: still no authentication.
+    assert "no built-in authentication" in chroma and "ALLOW_RESET" in chroma
+
+
+def test_unset_weaviate_anonymous_access_defaults_to_open(tmp_path: Path) -> None:
+    compose = "services:\n  w:\n    image: semitechnologies/weaviate:1.30.0\n"
+    (tmp_path / "compose.yaml").write_text(compose, encoding="utf-8")
+    assert list(_by_item(scan_vector_dbs(tmp_path))) == ["compose.yaml#services.w"]
+
+
+def test_closed_deployments_pass(tmp_path: Path) -> None:
+    (tmp_path / "compose.yaml").write_text(CLOSED_COMPOSE, encoding="utf-8")
+    (tmp_path / "qdrant.env").write_text("QDRANT__SERVICE__API_KEY=" + "q" * 32, encoding="utf-8")
+    milvus = "common:\n  security:\n    authorizationEnabled: true\n    defaultRootPassword: x\n"
+    (tmp_path / "milvus.yaml").write_text(milvus, encoding="utf-8")
+    assert scan_vector_dbs(tmp_path) == []
+
+
+def test_example_keys_and_config_files(tmp_path: Path) -> None:
+    compose = (
+        "services:\n  q:\n    image: qdrant/qdrant\n    environment:\n"
+        "      QDRANT__SERVICE__API_KEY: my-admin-key\n"
+    )
+    (tmp_path / "docker-compose.prod.yml").write_text(compose, encoding="utf-8")
+    (tmp_path / "weaviate.env").write_text(
+        "AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true\n"
+        "AUTHENTICATION_APIKEY_ALLOWED_KEYS=user-a-key,user-b-key\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "milvus.yaml").write_text("common:\n  security:\n    authorizationEnabled: false\n")
+    (tmp_path / "user.yaml").write_text("common:\n  security:\n    authorizationEnabled: true\n")
+    (tmp_path / "config.yaml").write_text(
+        "service:\n  http_port: 6333\nstorage:\n  storage_path: ./storage\n", encoding="utf-8"
+    )
+    (tmp_path / "unrelated.yaml").write_text("service: [1, 2]\n", encoding="utf-8")
+    found = _by_item(scan_vector_dbs(tmp_path))
+    assert "example key" in found["docker-compose.prod.yml#services.q"][0]
+    assert len(found["weaviate.env"]) == 2
+    assert "authorizationEnabled is false" in found["milvus.yaml"][0]
+    assert "default password Milvus" in found["user.yaml"][0]
+    assert "no service.api_key" in found["config.yaml"][0]
+    assert "unrelated.yaml" not in found
+
+
+def test_broken_compose_is_unparsed_not_skipped(tmp_path: Path) -> None:
+    (tmp_path / "docker-compose.yml").write_text("services: [\n", encoding="utf-8")
+    (f,) = scan_vector_dbs(tmp_path)
+    assert f.kind == "unparsed"
+
+
+def test_cli_flag_is_opt_in_and_blocks(tmp_path: Path, capsys) -> None:
+    (tmp_path / "docker-compose.yml").write_text(OPEN_COMPOSE, encoding="utf-8")
+    assert main(["scan-config", str(tmp_path), "--json"]) == 0  # off by default
+    capsys.readouterr()
+    assert main(["scan-config", str(tmp_path), "--vector-db", "--json"]) == 1
+    kinds = {f["kind"] for f in json.loads(capsys.readouterr().out)["findings"]}
+    assert kinds == {"vectordb"}
+    pins = tmp_path / "pins.json"
+    args = ["scan-config", str(tmp_path), "--vector-db", "--pins", str(pins), "--update-pins"]
+    assert main(args) == 1 and not pins.exists()

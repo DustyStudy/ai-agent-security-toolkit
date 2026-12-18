@@ -24,6 +24,7 @@ from agentsec.configscan import (
     load_pins,
     save_pins,
     scan_config,
+    scan_vector_dbs,
     show,
     split_accepted,
 )
@@ -340,6 +341,12 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
         fingerprint = scan.items[item_id].fingerprint
         accepted[item_id] = acceptance(fingerprint, args.reason, tuple(sorted(kinds)))
     blocking, waived = split_accepted(scan, accepted)
+    if args.vector_db:  # blocking: also stops --update-pins
+        try:
+            blocking += scan_vector_dbs(args.path)
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     findings = blocking + pin_findings
 
     def rows(found: list[ConfigFinding]) -> list[dict[str, str]]:
@@ -983,6 +990,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--reason",
         metavar="TEXT",
         help="With --accept: why the finding is a false positive. Stored in the pin file.",
+    )
+    sc.add_argument(
+        "--vector-db",
+        action="store_true",
+        help="Also flag Qdrant, Weaviate, Milvus and Chroma deployments (compose, .env, config "
+        "files) with authentication off or an example credential. Not pinned or acceptable.",
     )
     sc.add_argument("--json", action="store_true", help="Print findings as JSON.")
     sc.set_defaults(func=cmd_scan_config)

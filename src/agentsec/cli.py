@@ -1202,7 +1202,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--events",
         help='JSON file, or - for stdin: {"disabled_users": [], "removed_groups": []}; omit to only retry',
     )
-    to.add_argument("--deadline-s", type=float, help="override tokens.offboarding_deadline_s")
+    to.add_argument("--deadline-s", type=_seconds, help="override tokens.offboarding_deadline_s")
     to.add_argument("--metrics-file", help="write Prometheus textfile metrics here")
     to.set_defaults(func=cmd_token_offboard)
     return p

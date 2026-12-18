@@ -69,3 +69,12 @@ def test_zero_items_single_file_or_update_pins_exits_2(tmp_path, capsys):
     agents = tmp_path / "AGENTS.md"
     agents.write_text("Use tabs.\n", encoding="utf-8")
     assert _run(["scan-config", str(agents)]) == 0
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-1", "0"])
+def test_offboard_deadline_must_be_positive_finite(tmp_path, bad):
+    # Rejected by the parser, before any config or ledger is read.
+    ledger = tmp_path / "ledger.sqlite"
+    argv = ["token", "offboard", "--config", str(tmp_path / "g.yaml"), "--ledger", str(ledger)]
+    assert _run([*argv, "--deadline-s", bad]) == 2
+    assert not ledger.exists()

@@ -2335,11 +2335,30 @@ class _VdbLoader(yaml.SafeLoader):
     as plain values instead of failing."""
 
 
+class _Reset:
+    """Compose ``!reset``: the key is removed from what it merges over."""
+
+
+_RESET = _Reset()
+
+
+class _OverrideDict(dict):  # type: ignore[type-arg]
+    """Compose ``!override`` on a mapping: it replaces what it merges over."""
+
+
+class _OverrideList(list):  # type: ignore[type-arg]
+    """Compose ``!override`` on a sequence: it replaces what it merges over."""
+
+
 def _plain_tag(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> Any:
+    if suffix == "reset":
+        return _RESET
     if isinstance(node, yaml.MappingNode):
-        return loader.construct_mapping(node, deep=True)
+        value = loader.construct_mapping(node, deep=True)
+        return _OverrideDict(value) if suffix == "override" else value
     if isinstance(node, yaml.SequenceNode):
-        return loader.construct_sequence(node, deep=True)
+        value = loader.construct_sequence(node, deep=True)
+        return _OverrideList(value) if suffix == "override" else value
     return loader.construct_scalar(node)  # type: ignore[arg-type]
 
 
@@ -2508,13 +2527,20 @@ def _as_list(value: Any) -> list[Any]:
 
 def _merged_service(base: Any, over: Any) -> Any:
     """Compose's merge of one service: ``environment`` per key, ``volumes`` and ``env_file``
-    appended (a later mount on the same target wins in _bind_mounts), other keys replaced."""
+    appended (a later mount on the same target wins in _bind_mounts), other keys replaced.
+    ``!reset`` removes a key (or one environment entry), ``!override`` replaces it whole."""
     if not isinstance(base, Mapping) or not isinstance(over, Mapping):
         return base if over is None else over
     out = dict(base)
     for k, v in over.items():
-        if k == "environment":
-            out[k] = {**_env_map(base), **_env_map(over)}
+        if v is _RESET:
+            out.pop(k, None)
+        elif isinstance(v, _OverrideDict | _OverrideList):
+            out[k] = v
+        elif k == "environment":
+            env = {**_env_map(base), **_env_map(over)}
+            dropped = {n for n, x in v.items() if x is _RESET} if isinstance(v, Mapping) else set()
+            out[k] = {n: x for n, x in env.items() if n not in dropped}
         elif k in ("volumes", "env_file"):
             out[k] = _as_list(base.get(k)) + _as_list(v)
         else:

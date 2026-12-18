@@ -329,6 +329,35 @@ def test_r2_r3_override_scanned_when_not_merged(tmp_path: Path) -> None:
     assert _vdb(tmp_path / "ok", files) == []
 
 
+# Review 4: Compose !reset and !override in an override file drop what the base set.
+def test_r4_reset_and_override_tags(tmp_path: Path) -> None:
+    mounted = (
+        "services:\n  qdrant:\n    image: qdrant/qdrant\n    volumes:\n"
+        "      - ./keyed.yaml:/qdrant/config/production.yaml\n"
+    )
+    attacks = {
+        "env-reset": (_KEYED_COMPOSE, "    environment: !reset {}\n"),
+        "env-override": (_KEYED_COMPOSE, "    environment: !override\n      FOO: bar\n"),
+        "entry-reset": (
+            _KEYED_COMPOSE,
+            "    environment:\n      QDRANT__SERVICE__API_KEY: !reset null\n",
+        ),
+        "volumes-reset": (mounted, "    volumes: !reset []\n"),
+    }
+    for label, (base, over) in attacks.items():
+        files = {
+            "compose.yaml": base,
+            "compose.override.yaml": "services:\n  qdrant:\n" + over,
+            "keyed.yaml": _KEYED,
+        }
+        assert _vdb(tmp_path / label, files), label
+    # Near-miss: !override with a key of its own keeps the service closed.
+    over = "services:\n  qdrant:\n    environment: !override\n      QDRANT__SERVICE__API_KEY: Zq81-long-key\n"
+    assert (
+        _vdb(tmp_path / "ok", {"compose.yaml": _KEYED_COMPOSE, "compose.override.yaml": over}) == []
+    )
+
+
 def test_v3_extends_blanks_key(tmp_path: Path) -> None:
     files = {
         "docker-compose.yml": """

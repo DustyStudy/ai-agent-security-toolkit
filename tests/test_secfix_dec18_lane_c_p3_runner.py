@@ -123,3 +123,67 @@ def test_node_underscore_flag_denied(arg):
 @pytest.mark.parametrize("arg", ["--no_warnings", "--title=a_b", "--trace_warnings", "app.js"])
 def test_node_underscore_near_miss(arg):
     assert not any(_denied_spelling(arg, d) for d in NODE_DENY)
+
+
+def _git_runner(tmp_path):
+    return SafeCommandRunner(
+        {"git": ExecRule(executable=GIT)},
+        cwd_roots=[str(tmp_path)],
+        inherit_env=["PATH", "SystemRoot"],
+        timeout=20,
+    )
+
+
+@pytest.mark.skipif(GIT is None, reason="git not installed")
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["Filter-Branch", "-f", "--tree-filter", "true"],
+        ["Submodule", "foreach", "true"],
+        ["LOG"],
+        ["difftool--helper", "a", "b"],
+        ["mergetool--lib"],
+        ["submodule--helper", "foreach", "true"],
+        ["web--browse", "http://x.invalid"],
+        ["merge-one-file-"],
+        ["\u017fubmodule", "foreach", "true"],  # long s: a case-insensitive lookup may fold it
+        ["submodule.", "foreach", "true"],  # Windows drops a trailing dot from a file name
+    ],
+)
+def test_git_subcommand_spelling_refused(tmp_path, args):
+    with pytest.raises(CommandDenied, match="lowercase"):
+        _git_runner(tmp_path).run("git", args)
+
+
+@pytest.mark.skipif(GIT is None, reason="git not installed")
+@pytest.mark.parametrize("sub", ["daemon", "instaweb"])
+def test_git_daemon_instaweb_refused(tmp_path, sub):
+    with pytest.raises(CommandDenied, match="repository config"):
+        _git_runner(tmp_path).run("git", [sub])
+
+
+@pytest.mark.skipif(GIT is None, reason="git not installed")
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["version"],
+        ["rev-parse", "--git-dir"],
+        ["log", "--format=x--y", "-1"],
+        ["log", "a--b"],
+        ["for-each-ref", "refs/heads/a--b"],
+        ["merge-base", "--is-ancestor", "a--b", "HEAD"],
+    ],
+)
+def test_git_lowercase_subcommand_near_miss(tmp_path, args):
+    r = _git_runner(tmp_path)
+    r.run("git", ["init", "-q"])
+    r.run("git", args)  # may exit non-zero (no commits yet) but is not refused
+
+
+@pytest.mark.skipif(GIT is None, reason="git not installed")
+def test_git_local_difftool_cmd_refused(tmp_path):
+    r = _git_runner(tmp_path)
+    r.run("git", ["init", "-q"])
+    r.run("git", ["config", "difftool.x.cmd", "true"])
+    with pytest.raises(CommandDenied, match="difftool.x.cmd"):
+        r.run("git", ["status"])

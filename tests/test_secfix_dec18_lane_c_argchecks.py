@@ -230,3 +230,32 @@ def test_deep_json_string_headers_bounded():
     for s in ("{" * 200_000, "[" * 200_000, '{"a":' * 40_000):
         argchecks.host_overrides(s)
     assert time.perf_counter() - t < 1
+
+
+# 9. Reasons show the host as written, so a key-shaped label is not lowercased past redaction.
+KEY_LABEL = "AK" + "IA" + "Q3ZT7XEXAMPLEXX"  # made-up key-shaped ID
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        f"http://{KEY_LABEL}.exfil.internal/x",
+        f"http://{KEY_LABEL}.svc:80/",
+        f"see http://user@{KEY_LABEL}.local/",
+    ],
+)
+def test_reason_does_not_lowercase_host(target):
+    d = guard().evaluate(ToolCall(name="fetch", arguments={"target": target}), Session())
+    assert d.verdict.name == "DENY"
+    assert KEY_LABEL.lower() not in " ".join(d.reasons)
+    assert KEY_LABEL in " ".join(d.reasons)
+
+
+def test_check_url_reason_keeps_host_case():
+    from agentsec.sandbox.policy import ArgRule
+    from agentsec.sandbox.validators import check_url
+
+    rule = ArgRule(type="url", schemes=["http"], hosts=["example.com"], block_private=True)
+    errs = check_url(f"http://{KEY_LABEL}.Evil.example/", rule, resolve=False)
+    assert errs and all(KEY_LABEL.lower() not in e for e in errs)
+    assert any(KEY_LABEL in e for e in errs)

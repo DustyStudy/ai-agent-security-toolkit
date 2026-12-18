@@ -355,7 +355,7 @@ def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> lis
     ``url`` argument whose own URL its rule already checked, so read only what is nested in it
     (an open redirect's target)."""
     from agentsec.sandbox.policy import ArgRule
-    from agentsec.sandbox.validators import check_url
+    from agentsec.sandbox.validators import check_url, shown_host
 
     if _depth > 8:
         return ["URLs nested too deeply to check"]
@@ -400,11 +400,12 @@ def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> lis
             )
             out += [e for e in check_url(full, rule, resolve=False) if "scheme" not in e]
             try:
-                host = (urlsplit(full).hostname or "").rstrip(".")
+                shown = shown_host(urlsplit(full).netloc).rstrip(".")  # as written: see shown_host
             except ValueError:
-                host = ""
+                shown = ""
+            host = shown.lower()
             if host in _INTERNAL_NAMES or host.endswith(_INTERNAL_SUFFIXES):
-                out.append(f"host {host!r} is an internal name")
+                out.append(f"host {shown!r} is an internal name")
     if len(text) > _MAX_TEXT:
         out.append("too long to check")
     return list(dict.fromkeys(out))

@@ -459,7 +459,9 @@ LADDER = [
 
 
 def test_authority_building_across_three_turns_alerts(tmp_path):
-    cfg = write_config(tmp_path, "risk:\n  threshold: 3\n")
+    # Each rung is also an injection signal now (authority_role, safety_off): let the turns
+    # through, so this tests the window and not the input block.
+    cfg = write_config(tmp_path, "risk:\n  threshold: 3\ninput:\n  block_on_injection: false\n")
     sink = MemorySink()
     app = Gateway(cfg, transport=FakeUpstream(), sink=sink)
     messages: list = []

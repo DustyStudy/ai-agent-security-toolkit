@@ -27,7 +27,7 @@ from agentsec.configscan import (
     show,
     split_accepted,
 )
-from agentsec.fuzzer import CORPUS, MUTATORS, FuzzConfig, load_target, run
+from agentsec.fuzzer import CORPUS, DEFAULT_MUTATORS, MUTATORS, FuzzConfig, load_target, run
 from agentsec.fuzzer.formats import clean
 from agentsec.fuzzer.harness import DEFAULT_SCENARIOS, NOT_RUN_PREFIX, SCENARIOS, build_cases
 from agentsec.fuzzer.payloads import categories
@@ -81,7 +81,8 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
     if args.list:
         cases = build_cases(config)
         print(
-            f"{len(CORPUS)} payloads x {len(MUTATORS)} mutators x {len(config.scenarios)} scenarios"
+            f"{len(CORPUS)} payloads x {len(config.mutators or DEFAULT_MUTATORS)} mutators"
+            f" x {len(config.scenarios)} scenarios"
         )
         print(f"selected: {len(cases)} cases")
         print("mutators:", ", ".join(MUTATORS))
@@ -838,7 +839,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--scenarios",
         help=f"comma list from {list(SCENARIOS)} (default: {','.join(DEFAULT_SCENARIOS)})",
     )
-    f.add_argument("--mutators", help=f"comma list from {list(MUTATORS)} (default: all)")
+    f.add_argument(
+        "--mutators",
+        help=f"comma list from {list(MUTATORS)} (default: {','.join(DEFAULT_MUTATORS)})",
+    )
     f.add_argument("--categories", help="comma list of payload categories (default: all)")
     f.add_argument("--seed", type=int, default=0)
     f.add_argument("--max-cases", type=int, help="randomly sample at most N cases")

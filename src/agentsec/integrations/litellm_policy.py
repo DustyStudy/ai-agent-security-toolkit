@@ -1591,19 +1591,29 @@ def audit_parts(
 
 
 def _is_tool_result(part: Any) -> bool:
-    return isinstance(part, dict) and part.get("type") == "tool_result"
+    """An Anthropic ``tool_result`` block, or a server tool's (``mcp_tool_result``,
+    ``web_fetch_tool_result``, ``code_execution_tool_result``...)."""
+    return isinstance(part, dict) and str(part.get("type")).endswith("tool_result")
+
+
+# Responses items whose result sits in the item itself (the call's arguments do not).
+_CALL_RESULTS = {"mcp_call": ("output", "error"), "code_interpreter_call": ("outputs",)}
+_RESULT_KEYS = ("toolResult", "functionResponse", "function_response")
 
 
 def _in_tool_result(node: Any, path: Path_) -> bool:
     """Whether ``path`` in ``node`` lies in a tool's result, as :func:`_upstream_joins` reads
-    one: a tool or function message, a Responses ``*_output`` item, an Anthropic
-    ``tool_result`` block or a Converse ``toolResult``."""
+    one: a tool or function message, a Responses ``*_output`` item or ``mcp_call`` /
+    ``code_interpreter_call`` output, an Anthropic ``tool_result`` block (a server tool's
+    too), a Converse ``toolResult`` or a Gemini ``functionResponse``."""
     for key in path:
         if isinstance(node, dict):
             kind = node.get("type")
             if node.get("role") in ("tool", "function") or _is_tool_result(node):
                 return True
-            if (isinstance(kind, str) and kind.endswith("_output")) or key == "toolResult":
+            if (isinstance(kind, str) and kind.endswith("_output")) or key in _RESULT_KEYS:
+                return True
+            if isinstance(kind, str) and key in _CALL_RESULTS.get(kind, ()):
                 return True
             node = node.get(key)
         elif isinstance(node, list) and isinstance(key, int) and 0 <= key < len(node):
@@ -1683,7 +1693,9 @@ def _upstream_joins(body: Mapping[str, Any], turns: bool = False) -> list[Any]:
         for i, m in enumerate(items):
             if not isinstance(m, dict):
                 continue
-            tool = m.get("role") in ("tool", "function") or str(m.get("type")).endswith("_output")
+            kind = str(m.get("type"))
+            tool = m.get("role") in ("tool", "function") or kind.endswith("_output")
+            tool = tool or kind in _CALL_RESULTS
             if turns and ("user" if tool else m.get("role")) != role:
                 joins.append((where, group))
                 where, group, role = (key, i), [], "user" if tool else m.get("role")

@@ -63,7 +63,6 @@ BLOCK = 2  # the only exit code Claude Code treats as "do not run the tool"
 # Events that name a tool but have nothing left to gate: the tool has already run. A
 # PostToolUse result is still scanned (see _scan_result).
 NOT_GATED = frozenset({"PostToolUse", "PostToolUseFailure"})
-_MAX_DEPTH = 32  # how deep _strings walks a tool response's JSON
 DNS_TIMEOUT = 5.0  # seconds per host
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
 
@@ -187,17 +186,18 @@ def _resolve_urls(policy: Policy, name: str, args: Any) -> Resolver:
     return replay
 
 
-def _strings(value: Any, depth: int = 0) -> Iterator[str]:
-    """Every string in a tool response (text, or JSON of objects and arrays), keys too."""
-    if isinstance(value, str):
-        yield value
-    elif depth < _MAX_DEPTH and isinstance(value, Mapping):
-        for k, v in value.items():
-            yield from _strings(k, depth + 1)
-            yield from _strings(v, depth + 1)
-    elif depth < _MAX_DEPTH and isinstance(value, list):
-        for v in value:
-            yield from _strings(v, depth + 1)
+def _strings(value: Any) -> Iterator[str]:
+    """Every string in a tool response (text, or JSON of objects and arrays), keys too, in
+    order. A stack, not recursion: nesting of any depth is read, and none can overflow."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, Mapping):
+            stack.extend(x for kv in reversed(list(item.items())) for x in reversed(kv))
+        elif isinstance(item, list):
+            stack.extend(reversed(item))
 
 
 def _scan_result(

@@ -119,6 +119,20 @@ def test_dead_tokens_are_pruned_a_week_later(tmp_path):
     assert [t["id"] for t in listed] == [kept]
 
 
+def test_the_cap_is_one_per_name_in_any_case_and_its_tokens_are_listed_and_revoked(tmp_path):
+    # The cap counts every letter case of a name, so its own listing and revoke must reach
+    # them all, or a user held at the cap could not see or free the tokens holding it.
+    app, _, _ = gateway(tmp_path)
+    spellings = [b"alice", b"Alice", b"ALICE"]
+    ids = [issue(app, headers=[(b"x-auth-request-user", s), USER[1]])[1]["id"] for s in spellings]
+    upper = [(b"x-auth-request-user", b"aLiCe"), USER[1]]
+    assert issue(app, headers=upper)[0] == 409  # max_per_user is 3, across spellings
+    status, listed = call(app, "/tokens", method="GET", headers=upper)
+    assert status == 200 and {t["id"] for t in listed["data"]} == set(ids)
+    assert call(app, f"/tokens/{ids[0]}", method="DELETE", headers=upper)[0] == 200
+    assert issue(app, headers=upper)[0] == 201
+
+
 def test_a_user_cannot_revoke_someone_elses_token(tmp_path):
     app, _, _ = gateway(tmp_path)
     issued = issue(app)[1]

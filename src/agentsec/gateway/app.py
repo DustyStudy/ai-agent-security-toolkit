@@ -1466,7 +1466,9 @@ class Gateway:
         path, method = scope["path"], scope["method"]
         log = self._audit.bind(actor=user, session_id=request_id)
         if path == "/tokens" and method == "GET":
-            listed = await self._off_loop(self._control_pool, lambda: tokens.list(user=user))
+            listed = await self._off_loop(
+                self._control_pool, lambda: tokens.list(user=user, any_case=True)
+            )
             self._log_request("gateway_tokens_listed", user, groups, policies, gp, request_id)
             await self._json(send, 200, {"data": [t.public() for t in listed]}, request_id)
             return
@@ -1509,7 +1511,7 @@ class Gateway:
         if path.startswith("/tokens/") and method == "DELETE":
             target = path[len("/tokens/") :]
             done = await self._off_loop(
-                self._control_pool, lambda: tokens.revoke(target, user=user)
+                self._control_pool, lambda: tokens.revoke(target, user=user, any_case=True)
             )
             if not done:
                 raise HttpError(404, "no such token", "not_found")  # also someone else's

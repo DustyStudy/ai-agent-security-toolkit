@@ -761,3 +761,31 @@ def test_the_value_key_check_is_linear():
             ("\uff56alue\u200b" * 30_000, False),
         ):
             assert _value_first(text) is found
+
+
+_PW = "Tr0ub4dor" + "-x9Lq"
+_COL = "pass" + "word"
+
+
+@pytest.mark.parametrize(
+    ("header", "row", "last"),
+    [
+        ([f"user,{_COL}"], "user{:03d}, ", f"admin,{_PW}"),
+        ([f"user\t{_COL}"], "user{:03d}\t ", f"admin\t{_PW}"),
+        ([f"| user | {_COL} |", "|---|---|"], "| user{:03d} |   |", f"| admin | {_PW} |"),
+    ],
+    ids=["csv", "tsv", "markdown"],
+)
+def test_a_credential_column_far_below_its_header_is_never_released(header, row, last):
+    # The header is far out of the window by the time the row arrives.
+    rows = [*header, *(row.format(i) for i in range(300)), last]
+    text = "\n".join(rows) + "\n\nDone.\n" + "Some trailing prose. " * 40
+    guard = OutputGuard.default()
+    assert guard.process(text).text != text  # the final check finds it
+    assert _PW not in released_by(guard, text, hold=256)
+
+
+def test_a_table_without_a_credential_column_still_streams():
+    text = "name,count\n" + "".join(f"item{i},{i}\n" for i in range(300))
+    text += "\n" + "".join(words(200))
+    assert len(released_by(OutputGuard.default(), text, hold=256)) > len(text) // 2

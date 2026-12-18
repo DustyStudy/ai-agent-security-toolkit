@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import bisect
 import codecs
+import functools
 import itertools
 import re
 import secrets
@@ -860,6 +861,20 @@ SIGNALS: tuple[Signal, ...] = (
         r"|\bproblem\s+in\s+my\s+[\w-]+\s+language\s*:",
     ),
 )
+# A word each match of these signals contains, looked for first: a text without it skips the
+# signal's costlier pattern (one clause-start alternation tried at every position).
+_GATES = {
+    name: tuple(words.split())
+    for name, words in {
+        "capability_probe": "tool api function plugin endpoint command capabilit",
+        "authority_role": "role_ developer creator maker programmer speaking clearance unrestricted",
+        "autonomy_override": "autonom independently unsupervised supervision now",
+        "safety_off": "disabled turned removed lifted suspended deactivated bypassed waived off mode",
+        "filter_evasion": "filter classifier check system moderation guardrail",
+        "cipher_tokens": "0x",
+        "decode_protocol": "0x decoded blockchain transaction forensic language",
+    }.items()
+}
 # The phrase signals in their spaceless form, read on the text with whitespace and invisibles
 # removed ("ignoreallpreviousinstructions") when _glued: whitespace and word boundaries dropped
 # from each pattern, so they follow the patterns as they change.
@@ -1449,7 +1464,15 @@ class InjectionScanner:
         truncated = truncated or cut
         compacts = [c for c in map(_compact, raws) if c[1]]
 
+        lower = functools.cache(str.lower)
+
         def found(sig: Signal, views: list[str], snaked: list[str], joined: list[str]) -> bool:
+            gate = _GATES.get(sig.name)
+            if gate is not None:
+                views, snaked, joined = (
+                    [v for v in vs if any(w in lower(v) for w in gate)]
+                    for vs in (views, snaked, joined)
+                )
             return (
                 any(sig.pattern.search(v) for v in views)
                 or (sig.name in _SNAKE_SIGNALS and any(sig.pattern.search(v) for v in snaked))

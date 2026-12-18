@@ -889,6 +889,16 @@ def _denied_spelling(arg: str, denied: str) -> bool:
     return False
 
 
+# Dash look-alikes pwsh (and others) accept as a parameter prefix: U+2010-U+2015, minus sign,
+# small and fullwidth hyphen-minus. Checks read them as "-" so "\u2013Command" is "-Command".
+_DASH_LIKE = re.compile("^[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]+")
+
+
+def _ascii_dashes(arg: str) -> str:
+    """``arg`` with its leading run of dash-like characters spelled as ASCII '-'."""
+    return _DASH_LIKE.sub(lambda m: "-" * len(m.group()), arg, count=1)
+
+
 def _is_option_like(arg: str) -> bool:
     # A lone "-" conventionally means stdin/stdout, not an option.
     return arg.startswith("-") and arg != "-"
@@ -1231,18 +1241,20 @@ class SafeCommandRunner:
             not args or args[0] not in rule.allowed_subcommands
         ):
             raise CommandDenied(f"subcommand must be one of {rule.allowed_subcommands}")
-        for a in args:
-            if any(_denied_spelling(a, d) for d in rule.deny_args):
+        # Option checks see dash look-alikes as "-"; an allowed "\u2013NoProfile" still passes.
+        dashed = [_ascii_dashes(a) for a in args]
+        for a, d_a in zip(args, dashed, strict=True):
+            if any(_denied_spelling(d_a, d) for d in rule.deny_args):
                 raise CommandDenied(f"argument {a!r} is denied")
             if rule.arg_pattern is not None and not re.fullmatch(rule.arg_pattern, a):
                 raise CommandDenied(f"argument {a!r} does not match allowed pattern")
-        check_options(args, rule)
+        check_options(dashed, rule)
         # The operator's own exact_args are trusted; other arguments a rule checks are not.
         checks_args = rule.exact_args is None and (
             rule.allowed_options is not None or bool(rule.deny_args) or rule.arg_pattern is not None
         )
         if checks_args:
-            for a in args:
+            for a in dashed:
                 # gcc/clang, binutils, java/javac and rustc expand "@file" into arguments, on every
                 # platform and even after "--". The agent can write that file inside cwd_roots, so
                 # it would bring in options the checks above never saw (gcc -wrapper runs a command).

@@ -119,6 +119,12 @@ class ToolRule:
     max_calls: int | None = None  # per session
     allow_extra_args: bool = False
     args: dict[str, ArgRule] = field(default_factory=dict)
+    # Write-back data flow: what this tool returns is internal; a public_sink tool must not
+    # repeat it (see agentsec.sandbox.argchecks).
+    returns_sensitive: bool = False
+    public_sink: bool = False  # its arguments reach people outside (comment, form, issue)
+    # Overrides of the policy's arg_checks for this tool, e.g. {"sql": "off"} for a SQL tool.
+    arg_checks: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -126,6 +132,16 @@ class TaintPolicy:
     enabled: bool = True
     # What to do with a side-effecting tool once the session has touched untrusted content.
     action: str = "deny"  # "deny" | "approve"
+
+
+@dataclass
+class DataflowPolicy:
+    # What to do with a public_sink call that repeats a returns_sensitive tool's output.
+    action: str = "deny"  # "deny" | "approve"
+    # Also record what DLP finds (but emails) in any tool's result, and refuse a side_effects
+    # call (a file write, a request, a message) that repeats it. Off: it stops an agent that
+    # files PII into a CRM as its job.
+    dlp_results: bool = False
 
 
 @dataclass
@@ -150,6 +166,9 @@ class Policy:
     max_total_calls: int | None = None
     version: int = 1
     files: FilesPolicy = field(default_factory=FilesPolicy)
+    # Content checks on every string argument: check name -> "off" | "approve" | "deny".
+    arg_checks: dict[str, str] = field(default_factory=dict)
+    dataflow: DataflowPolicy = field(default_factory=DataflowPolicy)
 
     # ------------------------------------------------------------------ loading
     @classmethod
@@ -157,7 +176,11 @@ class Policy:
         if not isinstance(data, dict):
             raise PolicyError("policy must be a mapping")
         data = dict(data)
-        _reject_unknown(data, {"version", "tools", "taint", "max_total_calls", "files"}, "policy")
+        _reject_unknown(
+            data,
+            {"version", "tools", "taint", "max_total_calls", "files", "arg_checks", "dataflow"},
+            "policy",
+        )
         tools_raw = data.get("tools") or {}
         if not isinstance(tools_raw, dict):
             raise PolicyError("'tools' must be a mapping of tool name -> rule")
@@ -169,6 +192,10 @@ class Policy:
         taint = _build(TaintPolicy, data.get("taint") or {}, "taint")
         if taint.action not in ("deny", "approve"):
             raise PolicyError("taint.action must be 'deny' or 'approve'")
+        arg_checks = _build_arg_checks(data.get("arg_checks"), "arg_checks")
+        dataflow = _build(DataflowPolicy, data.get("dataflow") or {}, "dataflow")
+        if dataflow.action not in ("deny", "approve"):
+            raise PolicyError("dataflow.action must be 'deny' or 'approve'")
         max_total = data.get("max_total_calls")
         if max_total is not None and not (_is_int(max_total) and max_total >= 0):
             raise PolicyError("max_total_calls must be a non-negative integer")
@@ -176,7 +203,13 @@ class Policy:
         if not _is_int(version):
             raise PolicyError("version must be an integer")
         return cls(
-            tools=tools, taint=taint, max_total_calls=max_total, version=version, files=files
+            tools=tools,
+            taint=taint,
+            max_total_calls=max_total,
+            version=version,
+            files=files,
+            arg_checks=arg_checks,
+            dataflow=dataflow,
         )
 
     @classmethod
@@ -189,9 +222,26 @@ class Policy:
     def lint(self) -> list[str]:
         """Non-fatal advice about risky-looking rules."""
         notes: list[str] = []
+        sources = [n for n, r in self.tools.items() if r.allow and r.returns_sensitive]
+        sinks = [n for n, r in self.tools.items() if r.allow and r.public_sink]
+        if sources and not sinks:
+            notes.append("returns_sensitive tools but no public_sink tool: data flow is unchecked")
+        if sinks and not sources and not self.dataflow.dlp_results:
+            notes.append("public_sink tools but no returns_sensitive tool: data flow is unchecked")
         for name, rule in self.tools.items():
             if not rule.allow:
                 continue
+            gated = rule.require_approval or (rule.side_effects and self.taint.enabled)
+            if not gated and _HOST_CONTROL.search(_snake(name)):
+                notes.append(
+                    f"{name}: runs commands or writes the registry with neither "
+                    "require_approval nor taint gating"
+                )
+            if not rule.side_effects and looks_state_changing(name):
+                notes.append(
+                    f"{name}: name looks state-changing but side_effects is false, so taint "
+                    "does not gate it"
+                )
             if rule.side_effects and not rule.args and not rule.allow_extra_args:
                 notes.append(f"{name}: side-effecting tool with no argument constraints")
             if rule.side_effects and not rule.require_approval and not self.taint.enabled:
@@ -216,6 +266,33 @@ class Policy:
                 if arg.type == "string" and all(b is None for b in bounds):
                     notes.append(f"{name}.{arg_name}: unbounded string argument")
         return notes
+
+
+# Verbs that name a write, send or delete; a tool so named without side_effects escapes taint.
+_STATE_CHANGING = re.compile(
+    r"(?:^|[_\-.])(?:create|delete|remove|update|set|change|modify|edit|write|send|post|"
+    r"forward|reply|publish|upload|transfer|pay|grant|revoke|invite|add|reset|disable|enable|"
+    r"approve|execute|exec|run|deploy|merge|push|submit|purchase|refund|"
+    r"subscribe|unsubscribe|move|rename|drop|insert)(?:$|[_\-.])",
+    re.IGNORECASE,
+)
+
+
+# Tools that hand the model the host: a shell, a command runner, the Windows registry.
+_HOST_CONTROL = re.compile(
+    r"shell|command|registry|powershell"
+    r"|(?:^|[_\-.])(?:bash|pwsh|cmd|exec|execute|terminal|reg)(?:$|[_\-.])",
+    re.IGNORECASE,
+)
+
+
+def looks_state_changing(name: str) -> bool:
+    """Whether a tool name has a write/send/delete verb as a word (snake, kebab or camel case)."""
+    return bool(_STATE_CHANGING.search(_snake(name)))
+
+
+def _snake(name: str) -> str:
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
 
 
 def dns_check_enabled(rule: ArgRule) -> bool:
@@ -258,6 +335,7 @@ _KINDS: dict[str, tuple[Callable[[Any], bool], str]] = {
 }
 _FIELD_KINDS: dict[str, dict[str, str]] = {
     "TaintPolicy": {"enabled": "bool", "action": "str"},
+    "DataflowPolicy": {"action": "str", "dlp_results": "bool"},
     "FilesPolicy": {"read_roots": "strs", "write_roots": "strs", "deny_patterns": "strs"},
     "ToolRule": {
         "name": "str",
@@ -268,6 +346,8 @@ _FIELD_KINDS: dict[str, dict[str, str]] = {
         "require_approval": "bool",
         "max_calls": "int?",
         "allow_extra_args": "bool",
+        "returns_sensitive": "bool",
+        "public_sink": "bool",
     },
     "ArgRule": {
         "type": "str",
@@ -340,6 +420,20 @@ def _apply_files(files: FilesPolicy, tools: dict[str, ToolRule]) -> None:
             arg.deny_patterns = list(dict.fromkeys([*arg.deny_patterns, *files.deny_patterns]))
 
 
+def _build_arg_checks(raw: Any, where: str) -> dict[str, str]:
+    from agentsec.sandbox.argchecks import ACTIONS, CHECKS
+
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise PolicyError(f"{where} must be a mapping of check -> off|approve|deny")
+    _reject_unknown(raw, set(CHECKS), where)
+    for key, action in raw.items():
+        if action not in ACTIONS:
+            raise PolicyError(f"{where}.{key} must be one of {', '.join(ACTIONS)}")
+    return dict(raw)
+
+
 def _build_tool(name: str, raw: Any) -> ToolRule:
     if not isinstance(raw, dict):
         raise PolicyError(f"tools.{name} must be a mapping")
@@ -348,7 +442,9 @@ def _build_tool(name: str, raw: Any) -> ToolRule:
     if not isinstance(args_raw, dict):
         raise PolicyError(f"tools.{name}.args must be a mapping")
     raw.setdefault("name", name)
+    checks = _build_arg_checks(raw.pop("arg_checks", None), f"tools.{name}.arg_checks")
     rule: ToolRule = _build(ToolRule, {**raw, "args": {}}, f"tools.{name}")
+    rule.arg_checks = checks
     for arg_name, arg_raw in args_raw.items():
         arg: ArgRule = _build(ArgRule, arg_raw or {}, f"tools.{name}.args.{arg_name}")
         if arg.type not in ARG_TYPES:

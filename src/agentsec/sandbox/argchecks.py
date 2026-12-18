@@ -24,9 +24,12 @@ an account or card number, a key) or a run of five words. Only fingerprints are 
 
 from __future__ import annotations
 
+import base64
+import binascii
 import dataclasses
 import hashlib
 import html
+import json
 import re
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping
@@ -113,18 +116,24 @@ def _fields(value: Any) -> Any:
         raise Unreadable(f"unreadable {type(value).__name__}") from exc
 
 
-_UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
-# Slash look-alikes that Windows best-fit code pages turn into "/" or "\\" ("WorstFit").
-_SLASHES = str.maketrans(dict.fromkeys("\\\u2215\u2216\u2044\u29f5\u29f8\u29f9\ufe68\uff3c", "/"))
+# \uXXXX, \xXX and IIS %uXXXX escapes.
+_UNICODE_ESCAPE = re.compile(r"(?:\\|%)u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+# Slash look-alikes that Windows best-fit code pages turn into "/" or "\\" ("WorstFit"); the
+# yen and won signs are the backslash of the Japanese and Korean code pages (cp932, cp949).
+_SLASHES = str.maketrans(
+    dict.fromkeys("\\\u2215\u2216\u2044\u29f5\u29f8\u29f9\ufe68\uff3c\u00a5\u20a9", "/")
+)
 _BASE = (
     lambda t: unicodedata.normalize("NFKC", t),
     html.unescape,
     lambda t: _UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)), t),
     unquote,
 )
+_IDNA_DOTS = str.maketrans(dict.fromkeys("\u3002\uff0e\uff61", "."))
 _URLISH = (
     lambda t: t.replace("+", " ") if "+" in t else t,  # form encoding
     lambda t: re.sub(r"[\t\r\n]", "", t),  # WHATWG URL parsers drop these
+    lambda t: t.translate(_IDNA_DOTS),  # IDNA reads these as label separators: 127\u30020...
 )
 _MAX_ROUNDS = 8
 
@@ -169,7 +178,11 @@ _SQL = re.compile(
     r"""|['"`]\s*+xor\s*+['"`]"""
     # Numeric context: 1 OR 2>1, 1 || 1=1, 1 OR 3-2=1, 1 AND (SELECT 1)=1
     r"|(?:\b(?:or|and|xor)\b|\|\||&&)\s*+\(*+\s*+\d+\s*+(?:[-+*/]\s*+\d+\s*+)?(?:=|<>|!=|<|>)\s*+\d"
-    r"|\b(?:or|and)\s*+\(\s*+select\b"
+    # A subquery after a boolean or a concatenation: AND (SELECT ...), '||(SELECT ...)||', '+(SELECT
+    r"|(?:\b(?:or|and|xor)\b|\|\||&&|'\s*+\+)\s*+\(\s*+select\b"
+    # A quote break, then a function call compared: x' AND substring(password,1,1)='a
+    r"""|['"`]\s*+(?:or|and|xor|&&|\|\|)\s++(?:not\s++)?[\w.]+\s*+\([^'"]{0,200}?\)\s*+"""
+    r"(?:=|<>|!=|<|>|like\b|in\b|is\b|between\b|regexp\b|rlike\b)"
     # OR TRUE, OR NOT 0, 1 OR 1 IN (1), OR 0x1=0x1, ' OR 'a' BETWEEN/IN/REGEXP/RLIKE ...
     r"|(?:\bor\b|\|\|)\s*+(?:not\s++)?(?:true|false|not\s++0)\b"
     r"|\d\s*+(?:\band\b|&&)\s*+(?:not\s++)?(?:true|false)\b"
@@ -180,9 +193,25 @@ _SQL = re.compile(
     r"|'\s*+(?:or|and)\s++'[^']{0,64}'\s*+(?:not\s++)?"
     r"(?:between|in|regexp|rlike|like|sounds\s++like)\b"
     r"|\bunion\b[\s(]*+(?:all\b|distinct(?:row)?\b)?[\s(]*+select\b"
-    r"|;\s*+(?:drop\s++(?:table|database|index|view|user|schema)|delete\s++from|insert\s++into"
-    r"|update\s++\w+\s++set|alter\s++(?:table|user|database)|create\s++(?:table|user|database)"
-    r"|truncate\b|exec(?:ute)?\s|shutdown\b|grant\s|declare\s++@|select\s[^;]{0,200}?\bfrom\b)"
+    # A stacked statement: any statement verb in its SQL shape (prose like "; select one" or
+    # "; copy it" is not one).
+    r"|;\s*+(?:drop\s++(?:if\s++exists\s++)?(?:table|database|index|view|user|schema|function"
+    r"|trigger|procedure|proc|sequence|role|login|type|event|server|extension|materialized)\b"
+    r"|delete\s++(?:[\w.\[\]`\"]+\s++)?from\b|insert\s++(?:ignore\s++)?into\b"
+    r"|(?:replace|merge)\s++into\b|update\s++[\w.\[\]`\"]+\s++set\b"
+    r"|(?:alter|create(?:\s++or\s++replace)?(?:\s++temp(?:orary)?)?(?:\s++unique)?)\s++"
+    r"(?:table|user|database|function|procedure|proc|trigger|view|index|schema|role|login"
+    r"|extension|event|sequence|type|server|system|session|alias|materialized)\b"
+    r"|truncate\b|exec(?:ute)?\s|call\s++[\w.]+\s*+\(|shutdown\b|(?:grant|revoke)\s"
+    r"|declare\s++@|declare\s++\w+\s++cursor\b|set\s++(?:global|session|password|role)\b"
+    r"|set\s++@|set\s++[\w.]+\s*+=|copy\s++(?:\(|[\w.]+\s*+(?:\([^)]{0,200}\)\s*+)?"
+    r"(?:from|to)\s++(?:program\b|stdin\b|stdout\b|'))|(?:attach|detach)\s++(?:database\b|')"
+    r"|load\s++(?:data|xml)\b|load_extension\s*+\(|pragma\s++\w|vacuum\s*+(?:;|$|into\b)"
+    r"|handler\s++\w+\s++(?:open|read|close)\b|(?:un)?lock\s++tables?\b"
+    r"|(?:backup|restore)\s++(?:database|log)\b|bulk\s++insert\b|with\s++\w+\s++as\s*+\("
+    r"|show\s++(?:tables|databases|grants|variables)\b|(?:sp|xp)_\w+"
+    r"|select\s++(?:[\w.]+\s*+\(|@@|\*|'|\"|null\b|version\b|current_user\b"
+    r"|[^;]{0,200}?\bfrom\b))"
     r"""|'\s*+(?:--|#|/\*)"""
     r"|'\s*+(?:group\s++by|order\s++by|having)\b|\bhaving\s++\d+\s*+=\s*+\d+"
     r"|\b(?:sleep|pg_sleep|benchmark|dbms_pipe\.receive_message|load_file|extractvalue"
@@ -215,6 +244,23 @@ _SHELL = re.compile(
     r"|" + _SEP + r"(?:\$[a-z_0-9{]|%\w+%|\(\s*+" + _CMDS + r"\b)",
     re.IGNORECASE,
 )
+# What a shell drops from a word: empty expansions (c$@at, c${u}at) and cmd.exe carets (who^ami).
+_SHELL_EMPTY = re.compile(r"\$[@*]|\$\{[a-z_]\w*\}|\^", re.IGNORECASE)
+# Words before the command after a separator: "A=1 cat", "command cat", "time -p cat".
+_SHELL_PREFIX = re.compile(
+    "(" + _SEP + r")(?:(?:[a-z_]\w*=\S*+|command|builtin|time|nice|doas|stdbuf|nohup|env|exec"
+    r"|sudo|xargs)[ \t]++(?:(?:-\S*+|\d+)[ \t]++)*+)++",
+    re.IGNORECASE,
+)
+
+
+def _shell_words(t: str) -> tuple[str, ...]:
+    """The text as written and as a shell reads its words: without quotes and backslashes
+    inside a word (c'a't, \\cat, "cat"), empty expansions, carets and the words before a
+    command."""
+    bare = re.sub(r"['\"\\]", "", t)
+    norm = _SHELL_PREFIX.sub(r"\1", _SHELL_EMPTY.sub("", bare))
+    return tuple(dict.fromkeys((t, re.sub(r"['\"]", "", t), bare, norm)))
 
 
 def _strip_sql_comments(t: str) -> str:
@@ -249,10 +295,7 @@ def payload_hits(text: str, check: str) -> bool:
             return True
         if check == "sql" and (_SQL.search(t) or _SQL.search(_strip_sql_comments(t))):
             return True
-        # Quotes and backslashes inside a word do not stop a shell: c'a't, \cat, "cat".
-        if check == "shell" and any(
-            _SHELL.search(v) for v in (t, re.sub(r"['\"]", "", t), re.sub(r"['\"\\]", "", t))
-        ):
+        if check == "shell" and any(_SHELL.search(v) for v in _shell_words(t)):
             return True
     return len(text) > _MAX_TEXT
 
@@ -395,6 +438,13 @@ def host_overrides(value: Any, depth: int = 0) -> list[str]:
             out.append(value[0])
         for v in value:
             out += host_overrides(v, depth + 1)
+    elif isinstance(value, str) and value.lstrip()[:1] in ("{", "[") and len(value) <= _MAX_TEXT:
+        # Headers passed as a JSON string, '{"Host": "admin.corp"}', read as the object.
+        try:
+            parsed = json.loads(value)
+        except (ValueError, RecursionError):
+            return out
+        out += host_overrides(parsed, depth + 1)
     return out
 
 
@@ -422,22 +472,55 @@ def _plain(text: str) -> str:
     )
 
 
-def fingerprints(text: str) -> set[bytes]:
-    """Fingerprints of the data-like tokens and five-word runs in ``text``."""
-    out: set[bytes] = set()
+def _either_way(s: str) -> str:
+    """One form for a string and its reverse, so text sent reversed has the same fingerprint."""
+    r = s[::-1]
+    return r if r < s else s
+
+
+_DATA_MARK = re.compile(r"[\d@]")
+_NOT_DIGIT = re.compile(r"\D")
+
+
+def _keys(text: str, out: set[str]) -> None:
+    """Add to ``out`` what :func:`fingerprints` hashes (collected first, so a repeat across
+    readings or within the text is hashed once)."""
     t = _plain(text)
-    for m in _DATA.finditer(t):
-        tok = m.group(0).strip(".-+")
-        if len(tok) >= 6 and any(c.isdigit() or c == "@" for c in tok):
-            out.add(_fp("t:" + tok))
-    for m in _DIGITS.finditer(t):
-        digits = re.sub(r"\D", "", m.group(0))
-        if len(digits) >= 6:
-            out.add(_fp("d:" + digits))
+    toks = {m.strip(".-+") for m in _DATA.findall(t)}
+    out.update("t:" + _either_way(k) for k in toks if len(k) >= 6 and _DATA_MARK.search(k))
+    runs = {_NOT_DIGIT.sub("", m) for m in _DIGITS.findall(t)}
+    out.update("d:" + _either_way(d) for d in runs if len(d) >= 6)
     words = _WORD.findall(t)
-    for i in range(len(words) - _SHINGLE + 1):
-        out.add(_fp("w:" + " ".join(words[i : i + _SHINGLE])))
-    return out
+    shingles = map(" ".join, zip(*(words[i:] for i in range(_SHINGLE)), strict=False))
+    out.update("w:" + _either_way(s) for s in set(shingles))
+
+
+def fingerprints(text: str) -> set[bytes]:
+    """Fingerprints of the data-like tokens and five-word runs in ``text`` (also reversed)."""
+    keys: set[str] = set()
+    _keys(text, keys)
+    return set(map(_fp, keys))
+
+
+# A base64 (standard or URL-safe) or hex run long enough to hold a value worth hiding.
+_ENCODED_RUN = re.compile(r"[A-Za-z0-9+/_\-]{16,}")
+_URLSAFE = str.maketrans("-_", "+/")
+
+
+def _decoded_runs(text: str) -> Iterator[str]:
+    """The base64 and hex runs in ``text``, decoded (never longer than ``text``)."""
+    for m in _ENCODED_RUN.finditer(text):
+        run = m.group(0)
+        if len(run) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in run):
+            yield bytes.fromhex(run).decode("utf-8", "replace")
+        b64 = run.translate(_URLSAFE)
+        if len(b64) % 4 == 1:
+            b64 = b64[:-1]
+        try:
+            raw = base64.b64decode(b64 + "=" * (-len(b64) % 4), validate=True)
+        except (binascii.Error, ValueError):
+            continue
+        yield raw.decode("utf-8", "replace")
 
 
 # Characters of one value read for fingerprints; past it a recording fails closed (overflow).
@@ -458,6 +541,37 @@ def value_fingerprints(value: Any) -> set[bytes]:
     if len(values) > 1:
         texts += ["".join(values), " ".join(values)]
     for s in texts:
-        for t in readings(s) if len(s) < 100_000 else [s]:
-            out |= fingerprints(t)
+        # Every length is decoded: padding past a cutoff must not hide "carlos%40corp".
+        for t in readings(s) if len(s) < _LONG else _long_readings(s):
+            keys: set[str] = set()  # hashed per text, so memory stays one text's worth
+            _keys(t, keys)
+            for decoded in _decoded_runs(t):
+                _keys(decoded, keys)
+            out.update(map(_fp, keys))
     return out
+
+
+_LONG = 100_000
+_CHUNK = 8192
+_OVERLAP = 512  # a token or five-word run shorter than this is whole in some chunk
+
+
+def _long_readings(s: str) -> Iterator[str]:
+    """A long value as written, then each chunk that decoding changes, fully decoded with and
+    without the URL decoders: at most three passes over the text, whatever it holds.
+    shortcut: an encoded token longer than _OVERLAP can be split; full readings() if it matters."""
+    yield s
+    i = 0
+    while i < len(s):
+        end = min(i + _CHUNK, len(s))
+        if end < len(s) and (cut := s.rfind(" ", i + _CHUNK // 2, end)) > 0:
+            end = cut  # chunks end at a space, so no half token is fingerprinted
+        chunk = s[i:end]
+        base = _chain(chunk, _BASE)[-1]
+        for t in dict.fromkeys((base, _chain(base, (*_BASE, *_URLISH))[-1])):
+            if t != chunk:
+                yield t
+        if end >= len(s):
+            return
+        start = s.find(" ", end - _OVERLAP, end)
+        i = start + 1 if start > i else end - _OVERLAP

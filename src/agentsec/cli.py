@@ -452,7 +452,7 @@ def cmd_corpus(args: argparse.Namespace) -> int:
         if args.action == "verify":
             try:
                 manifest = load_manifest(args.manifest, key)
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:  # TypeError: a non-ASCII signature
                 print(f"FAIL {exc}", file=sys.stderr)
                 return 1
             count, findings = verify_corpus(args.paths, manifest)

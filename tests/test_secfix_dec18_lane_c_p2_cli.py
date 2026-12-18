@@ -78,3 +78,21 @@ def test_offboard_deadline_must_be_positive_finite(tmp_path, bad):
     argv = ["token", "offboard", "--config", str(tmp_path / "g.yaml"), "--ledger", str(ledger)]
     assert _run([*argv, "--deadline-s", bad]) == 2
     assert not ledger.exists()
+
+
+@pytest.mark.parametrize("sig", ["\u00e9" * 64, "0" * 64])
+def test_corpus_verify_bad_signature_is_clean_fail(tmp_path, monkeypatch, capsys, sig):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.txt").write_text("hello", encoding="utf-8")
+    monkeypatch.setenv("P2_CORPUS_KEY", "k" * 40)
+    manifest = tmp_path / "m.json"
+    base = ["--manifest", str(manifest), "--key", "env:P2_CORPUS_KEY"]
+    assert _run(["corpus", "pin", str(corpus), *base]) == 0
+    assert _run(["corpus", "verify", str(corpus), *base]) == 0  # near miss: untouched manifest
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data["hmac_sha256"] = sig
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    capsys.readouterr()
+    assert _run(["corpus", "verify", str(corpus), *base]) == 1
+    assert "FAIL" in capsys.readouterr().err

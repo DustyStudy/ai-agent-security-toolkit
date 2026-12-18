@@ -147,3 +147,33 @@ def test_oidc_cutoff_map_is_not_a_dict():
     v.revoked_before[SHARP.casefold()] = 7.0  # app.py writes user.casefold()
     assert v.revoked_before.get(SHARP) == 7.0
     assert not hasattr(v.revoked_before, "update")
+
+
+IOTA = "\u03b1\u0345\u0301@corp.example"  # decomposed alpha, iota subscript, acute
+
+
+def test_name_key_is_canonical_caseless():
+    assert name_key(IOTA) == name_key(unicodedata.normalize("NFC", IOTA))
+    from agentsec.gateway.tokens import owner_key
+
+    assert name_key(owner_key("\u1fbc\u0342")) == name_key("\u1fbc\u0342")
+
+
+def test_an_old_casefold_key_of_an_iota_name_still_disables_and_revokes(tmp_path):
+    path = tmp_path / "t.db"
+    _old_store(  # an older release keyed casefold() of the name as sent
+        path,
+        ("INSERT INTO disabled_any_case (user_key, disabled_at) VALUES (?, 1)", (IOTA.casefold(),)),
+        ("INSERT INTO revoked_users (user_key, revoked_at) VALUES (?, 200)", (IOTA.casefold(),)),
+    )
+    store = TokenStore(path, clock=lambda: 300.0)
+    assert store.is_user_disabled(IOTA)
+    store.enable_user(IOTA, any_case=True, source="scim")  # SCIM lifts no admin disable
+    with pytest.raises(TokenError, match="revoked|disabled"):
+        store.issue(IOTA, (), "x", 3600, 5, identified_at=150.0)
+
+
+def test_oidc_cutoff_of_a_casefolded_iota_name_holds():
+    v = OidcVerifier(OidcSettings(issuer="i", audience="a", jwks_url="https://x/j"), fetch=None)
+    v.revoked_before[IOTA.casefold()] = 9.0  # app.py writes user.casefold()
+    assert v.revoked_before.get(IOTA) == 9.0

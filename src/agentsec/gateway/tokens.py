@@ -124,8 +124,20 @@ def _nfc(user: str) -> str:
 def name_key(user: str) -> str:
     """The form a name is matched in when letter case does not count (Unicode caseless)."""
     # For names that match in any letter case, as SCIM userName does (RFC 7643 section 4.1.1):
-    # the IdP's directory and its sign-in can differ in case. NFC again: casefold can decompose.
-    return _nfc(_nfc(user).casefold())
+    # the IdP's directory and its sign-in can differ in case. Unicode canonical caseless
+    # matching (D145): NFD before casefold, or a mark it moves (iota subscript) splits forms.
+    nfd = unicodedata.normalize("NFD", user)
+    return _nfc(unicodedata.normalize("NFD", nfd.casefold()))
+
+
+def name_keys(user: str) -> tuple[str, str, str, str]:
+    """``name_key`` and the keys older releases stored for ``user``; match any of them."""
+    # Also the keys stores from before this release wrote: casefold() of the name as the IdP
+    # sent it (as given, composed or decomposed), which for a few names (iota subscript) differs
+    # from the key. Fails closed.
+    nfc, nfd = unicodedata.normalize("NFC", user), unicodedata.normalize("NFD", user)
+    old = name_key(user.casefold()), name_key(nfc.casefold()), name_key(nfd.casefold())
+    return name_key(user), *old
 
 
 def owner_key(user: str) -> str:
@@ -155,8 +167,8 @@ def _user_match(user: str, any_case: bool) -> tuple[str, tuple[str, ...]]:
 
 
 def _owner_match(user: str, any_case: bool) -> tuple[str, tuple[str, ...]]:
-    if any_case:
-        return "owner_fold(user) = ?", (owner_key(user),)
+    if any_case:  # both: never reaches a name a disable of ``user`` would not
+        return "owner_fold(user) = ? AND fold(user) = ?", (owner_key(user), name_key(user))
     return "user = ?", (_nfc(user),)
 
 
@@ -256,7 +268,7 @@ class TokenStore:
         ``disable_user`` of the name (any letter case) at or after then refuses the token, as
         does a ``revoke_group`` of one of ``groups`` for the name.
         """
-        user = _nfc(user)
+        sent, user = user, _nfc(user)  # checks also match the keys older stores made of `sent`
         now = self._clock()
         token = PREFIX + secrets.token_urlsafe(32)
         info = TokenInfo(
@@ -287,21 +299,22 @@ class TokenStore:
                         f"DELETE FROM {table} WHERE revoked_at < ?",  # noqa: S608 - fixed text
                         (now - PRUNE_AFTER_S,),
                     )
-                if self._disabled(user):
+                if self._disabled(sent):
                     raise TokenError(f"user {user} is disabled; no token can be issued")
                 if (
                     identified_at is not None
                     and self._db.execute(
-                        "SELECT 1 FROM revoked_users WHERE user_key = ? AND revoked_at >= ?",
-                        (name_key(user), identified_at),
+                        "SELECT 1 FROM revoked_users WHERE user_key IN (?, ?, ?, ?) AND revoked_at >= ?",
+                        (*name_keys(sent), identified_at),
                     ).fetchone()
                 ):
                     raise SessionRevoked(f"sessions of {user} were revoked; sign in again")
                 if identified_at is not None and groups:
                     removed = {
                         g for (g,) in self._db.execute(
-                            "SELECT grp FROM revoked_groups WHERE user_key = ? AND revoked_at >= ?",
-                            (name_key(user), identified_at),
+                            "SELECT grp FROM revoked_groups WHERE user_key IN (?, ?, ?, ?) "
+                            "AND revoked_at >= ?",
+                            (*name_keys(sent), identified_at),
                         )
                     } & set(groups)  # fmt: skip
                     if removed:
@@ -310,9 +323,9 @@ class TokenStore:
                         )
                 live = self._db.execute(
                     # Every letter case, as the owner lists and revokes them (owner_key).
-                    "SELECT COUNT(*) FROM tokens WHERE owner_fold(user) = ? AND revoked IS NULL "
-                    "AND expires > ?",
-                    (owner_key(user), now),
+                    "SELECT COUNT(*) FROM tokens WHERE owner_fold(user) = ? AND fold(user) = ? "
+                    "AND revoked IS NULL AND expires > ?",
+                    (owner_key(user), name_key(user), now),
                 ).fetchone()[0]
                 if live >= max_per_user:
                     raise TokenError(f"at most {max_per_user} live tokens per user; revoke one")
@@ -321,9 +334,9 @@ class TokenStore:
                 # grow the table, every listing and every revoke for the 7 days before pruning.
                 self._db.execute(
                     "DELETE FROM tokens WHERE id IN (SELECT id FROM tokens WHERE owner_fold(user) = ? "
-                    "AND (revoked IS NOT NULL OR expires <= ?) "
+                    "AND fold(user) = ? AND (revoked IS NOT NULL OR expires <= ?) "
                     "ORDER BY created DESC LIMIT -1 OFFSET ?)",
-                    (owner_key(user), now, max_per_user),
+                    (owner_key(user), name_key(user), now, max_per_user),
                 )
                 self._db.execute(
                     "INSERT INTO tokens (id, user, groups, hash, name, created, expires, mfa) "
@@ -427,8 +440,9 @@ class TokenStore:
             self._db.execute("BEGIN IMMEDIATE")
             row = self._db.execute(
                 "SELECT 1 FROM disabled_users WHERE user = ? AND source = 'admin' "
-                "UNION ALL SELECT 1 FROM disabled_any_case WHERE user_key = ? AND source = 'admin'",
-                (_nfc(old), name_key(old)),
+                "UNION ALL SELECT 1 FROM disabled_any_case WHERE user_key IN (?, ?, ?, ?) "
+                "AND source = 'admin'",
+                (_nfc(old), *name_keys(old)),
             ).fetchone()
             now = self._clock()
             if row is not None:
@@ -465,8 +479,8 @@ class TokenStore:
     def _disabled(self, user: str) -> bool:
         row = self._db.execute(
             "SELECT 1 FROM disabled_users WHERE user = ? "
-            "UNION ALL SELECT 1 FROM disabled_any_case WHERE user_key = ?",
-            (_nfc(user), name_key(user)),
+            "UNION ALL SELECT 1 FROM disabled_any_case WHERE user_key IN (?, ?, ?, ?)",
+            (_nfc(user), *name_keys(user)),
         ).fetchone()
         return row is not None
 

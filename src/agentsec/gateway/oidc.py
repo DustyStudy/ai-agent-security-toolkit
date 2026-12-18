@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from agentsec.gateway.tokens import name_key
+from agentsec.gateway.tokens import name_key, name_keys
 
 # Asymmetric only. HS* would let anyone holding the (public) JWKS mint tokens if a key were ever
 # loaded as an HMAC secret, and "none" is not a signature.
@@ -241,7 +241,10 @@ class _ByName:
         self._by_key[name_key(user)] = when
 
     def get(self, user: str, default: Any = None) -> Any:
-        return self._by_key.get(name_key(user), default)
+        # Also the casefolded name's key: app.py writes user.casefold(), whose key differs
+        # for a few names (iota subscript). The latest matching cutoff holds.
+        found = [self._by_key[k] for k in set(name_keys(user)) if k in self._by_key]
+        return max(found) if found else default
 
 
 def _signed_in_with_mfa(claims: dict[str, Any], s: OidcSettings) -> bool:

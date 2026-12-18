@@ -2325,7 +2325,7 @@ _VDB_OPEN_TRUE = _VDB_TRUE | {"enabled", "t", "y"}
 _VDB_SCALARS = (str, int, float, bool)
 # Where each image reads its config; Qdrant also reads $RUN_MODE.yaml (production by default).
 _VDB_CONFIGS = {
-    "qdrant": ("/qdrant/config", ("config.yaml", "local.yaml")),
+    "qdrant": ("/qdrant/config", ("config.yaml", "local.yaml")),  # $RUN_MODE.yaml between
     "milvus": ("/milvus/configs", ("milvus.yaml", "user.yaml")),
 }
 
@@ -2437,10 +2437,11 @@ def _config_mounts(
 ) -> list[tuple[str, Path | None]]:
     """The mounts the image reads its config from: a file at one of its config paths, or a
     folder over its config folder (each config file in it; with none, the folder itself,
-    which reads as an empty config). Other mounts are never read by the server: ignored."""
+    which reads as an empty config). Other mounts are never read by the server: ignored.
+    In the order the server layers them, later ones overriding earlier."""
     folder, names = _VDB_CONFIGS[kind]
     if kind == "qdrant":
-        names = (*names, f"{env.get('RUN_MODE', '').strip() or 'production'}.yaml")
+        names = (names[0], f"{env.get('RUN_MODE', '').strip() or 'production'}.yaml", names[1])
     out: list[tuple[str, Path | None]] = []
     for target, host in mounts:
         if target in {f"{folder}/{n}" for n in names}:
@@ -2450,18 +2451,32 @@ def _config_mounts(
             out += [m for m in files if m[1].is_file()] or [(folder, host)]
         elif target == folder:
             out.append((folder, None))
+    layer = {f"{folder}/{n}": i for i, n in enumerate(names)}
+    return sorted(out, key=lambda m: layer.get(m[0], -1))
+
+
+def _layered(base: Mapping[str, Any], over: Mapping[str, Any], depth: int = 3) -> dict[str, Any]:
+    """``over`` merged into ``base`` as the servers layer config files: mappings key by key
+    (a few levels: service.api_key, common.security.*), anything else replaced."""
+    out = dict(base)
+    for k, v in over.items():
+        old = out.get(k)
+        both = isinstance(old, Mapping) and isinstance(v, Mapping) and depth > 1
+        out[k] = _layered(old, v, depth - 1) if both else v
     return out
 
 
 def _mounted_problems(
     mounts: list[tuple[str, Path | None]], what: str, problems: Callable[[Any], list[str]]
 ) -> list[str] | None:
-    """None when nothing is mounted; [] when one mounted config file turns authentication on;
-    else what they leave open. A config that cannot be read here (outside the folder, a
-    directory) cannot be checked: reported."""
+    """None when nothing is mounted; else what the mounted config files leave open, read as
+    one config layered in mount order (a later file's key wins, an empty one included). A
+    config that cannot be read here (outside the folder, a directory) cannot be checked and
+    could override the others: reported."""
     if not mounts:
         return None
     found: list[str] = []
+    merged: dict[str, Any] = {}
     for target, host in mounts:
         if host is None:
             found.append(f"{what} config mounted at {show(target, 60)} could not be read here")
@@ -2471,11 +2486,9 @@ def _mounted_problems(
             data = _vdb_yaml(text) if text else None
         except (ValueError, RecursionError, yaml.YAMLError):
             data = None
-        open_ = problems(data if isinstance(data, Mapping) else {})
-        if not open_:
-            return []
-        found += open_
-    return found
+        merged = _layered(merged, data if isinstance(data, Mapping) else {})
+    # None read: the unreadable ones are the whole report.
+    return found + problems(merged) if len(found) < len(mounts) else found
 
 
 def _qdrant_key_problems(data: Mapping[str, Any]) -> list[str]:

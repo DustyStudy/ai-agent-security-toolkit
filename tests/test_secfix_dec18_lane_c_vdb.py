@@ -7,7 +7,7 @@ import textwrap
 import time
 from pathlib import Path
 
-from agentsec.configscan import _interpolated, scan_vector_dbs
+from agentsec.configscan import MAX_FILE_BYTES, _interpolated, scan_vector_dbs
 from agentsec.workflowscan import scan_workflows
 
 
@@ -147,6 +147,32 @@ def test_v2_run_mode_skips_production_yaml(tmp_path: Path) -> None:
     ):
         compose = _QDRANT_RUNMODE.format(mode=mode, target=target)
         assert _vdb(tmp_path / f"b{i}", {"docker-compose.yml": compose, "keyed.yaml": _KEYED}) == []
+
+
+# Codex 1: mounted configs layer (Qdrant config, $RUN_MODE, local; Milvus milvus, user):
+# the last file that sets the key wins, an empty one included.
+def test_c1_layered_mounted_configs(tmp_path: Path) -> None:
+    folder = "services:\n  q:\n    image: qdrant/qdrant\n    volumes: ['./conf:/qdrant/config']\n"
+    empty = 'service:\n  api_key: ""\n'
+    layers = {
+        "later-empty": ({"config.yaml": _KEYED, "production.yaml": empty}, True),
+        "local-empty": ({"production.yaml": _KEYED, "local.yaml": empty}, True),
+        "later-key": ({"config.yaml": empty, "production.yaml": _KEYED}, False),
+        "other-key": ({"config.yaml": _KEYED, "local.yaml": "log_level: INFO\n"}, False),
+    }
+    for label, (confs, open_) in layers.items():
+        files = {"docker-compose.yml": folder, **{f"conf/{n}": b for n, b in confs.items()}}
+        assert bool(_vdb(tmp_path / label, files)) == open_, label
+    milvus = (
+        "services:\n  m:\n    image: milvusdb/milvus\n    volumes:\n"
+        "      - ./m.yaml:/milvus/configs/milvus.yaml\n      - ./u.yaml:/milvus/configs/user.yaml\n"
+    )
+    on = "common:\n  security:\n    authorizationEnabled: true\n    defaultRootPassword: Str0ngRootPw\n"
+    off = "common:\n  security:\n    authorizationEnabled: false\n"
+    for label, m, u, open_ in (("user-off", on, off, True), ("user-on", off, on, False)):
+        files = {"docker-compose.yml": milvus, "m.yaml": m, "u.yaml": u}
+        service = [i for i, _ in _vdb(tmp_path / label, files) if "#services." in i]
+        assert bool(service) == open_, label  # user-on: user.yaml wins over milvus.yaml
 
 
 # V4: Weaviate's "enabled"/"on" and pydantic's "t"/"y" read as true.
@@ -506,3 +532,34 @@ def test_w1_deep_chain_reported_unchecked(tmp_path: Path) -> None:
     files[".github/actions/e/action.yml"] = _action("anthropics/claude-code-action@v1")
     found = [f for f in scan_workflows(_tree(tmp_path, files)) if f.kind == "agent_untrusted_input"]
     assert len(found) == 1 and "not checked" in found[0].detail
+
+
+# Codex 2: a local action that cannot be read is not checked, never clean.
+def test_c2_unreadable_local_action_unchecked(tmp_path: Path) -> None:
+    for label, raw in (
+        ("latin1", "runs:\n  using: composite\n# caf\xe9\n".encode("latin-1")),
+        ("big", b"#" * (MAX_FILE_BYTES + 1)),
+    ):
+        root = _tree(tmp_path / label, {".github/workflows/t.yml": _WF.format(name="x")})
+        (root / ".github/actions/x").mkdir(parents=True)
+        (root / ".github/actions/x/action.yml").write_bytes(raw)
+        found = [f for f in scan_workflows(root) if f.kind == "agent_untrusted_input"]
+        assert len(found) == 1 and "not checked" in found[0].detail, label
+    # Near-miss: no action file there at all (a typo GitHub fails on) stays clean.
+    assert (
+        _agent_findings(_tree(tmp_path / "none", {".github/workflows/t.yml": _WF.format(name="x")}))
+        == []
+    )
+
+
+# Codex 3: an inner composite step with an author gate is gated, as a workflow step is.
+def test_c3_inner_step_gate(tmp_path: Path) -> None:
+    gated = (
+        "runs:\n  using: composite\n  steps:\n"
+        "    - if: github.actor == 'trusted-user'\n      uses: anthropics/claude-code-action@v1\n"
+    )
+    files = {".github/workflows/t.yml": _WF.format(name="g"), ".github/actions/g/action.yml": gated}
+    assert _agent_findings(_tree(tmp_path / "a", files)) == []
+    # Still reported: an ungated agent step after the gated one.
+    files[".github/actions/g/action.yml"] = gated + "    - run: claude -p hi\n"
+    assert _agent_findings(_tree(tmp_path / "b", files)) == [".github/workflows/t.yml#triage"]

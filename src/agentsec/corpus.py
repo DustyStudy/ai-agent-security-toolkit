@@ -42,20 +42,34 @@ def _files(paths: list[str | Path]) -> tuple[dict[str, Path], list[ConfigFinding
             listed = [(given.name, given)]
         else:
             listed = []
-            for dirpath, dirnames, filenames in os.walk(given):
+            # A folder that cannot be listed stops the scan: its files would go unreported.
+            for dirpath, dirnames, filenames in os.walk(given, onerror=_raise):
                 for name in sorted(dirnames + filenames):
                     path = Path(dirpath, name)
                     rel = path.relative_to(given).as_posix()
-                    if path.is_symlink():
+                    if _linked(path):
                         findings.append(ConfigFinding(rel, "link", "links are not followed"))
                     elif name in filenames:
                         listed.append((rel, path))
-                dirnames[:] = [d for d in dirnames if not Path(dirpath, d).is_symlink()]
+                dirnames[:] = [d for d in dirnames if not _linked(Path(dirpath, d))]
         for rel, path in listed:
             if rel in found:
                 raise ValueError(f"{rel} is found under two of the paths given")
             found[rel] = path
     return found, findings
+
+
+def _raise(exc: OSError) -> None:
+    raise exc
+
+
+def _linked(path: Path) -> bool:
+    """A symlink, or a Windows junction (not a symlink to ``is_symlink``)."""
+    junction = getattr(os.path, "isjunction", None)  # Python 3.12+; 3.11 reads the attribute
+    if junction is None:
+        st = os.lstat(path)
+        return path.is_symlink() or bool(getattr(st, "st_reparse_tag", 0))
+    return path.is_symlink() or bool(junction(path))
 
 
 def _read(path: Path) -> bytes | None:

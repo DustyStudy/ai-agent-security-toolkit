@@ -17,17 +17,20 @@ from agentsec.middleware.rag import (
     select,
 )
 
-ALICE = {"actor": "alice", "team": "team-a", "role": "internal_user"}
+ALICE = {"actor": "alice", "user": "alice", "team": "team-a", "role": "internal_user"}
 LEVELS = {"levels": ["public", "internal", "secret"], "clearance": {"proxy_admin": "secret"}}
 
 
 def _policy(**acl: object) -> RetrievalPolicy:
-    return RetrievalPolicy.from_dict({"acl": acl})
+    return RetrievalPolicy.from_dict({"acl": {"require": [], **acl}})
 
 
 def test_defaults() -> None:
     p = RetrievalPolicy.from_dict({})
-    assert (p.max_chunks, p.max_tokens, p.require) == (5, 4000, frozenset())
+    # Unlabelled chunks are dropped unless the policy says otherwise (pass-1 review).
+    assert (p.max_chunks, p.max_tokens, p.require) == (5, 4000, frozenset({"tenant"}))
+    assert acl_denial({}, ALICE, p) == "missing_tenant"
+    assert RetrievalPolicy().require == frozenset({"tenant"})
 
 
 @pytest.mark.parametrize(
@@ -57,6 +60,9 @@ def test_tenant_users_roles() -> None:
     assert acl_denial({"tenant": "team-b"}, ALICE, p) == "tenant"  # cross-tenant
     assert acl_denial({"tenant": "team-a"}, {**ALICE, "team": None}, p) == "tenant"
     assert acl_denial({"allowed_users": ["bob"]}, ALICE, p) == "users"
+    # A key alias is not a user (pass-1 review): only the authenticated user id matches.
+    alias = {**ALICE, "user": None}
+    assert acl_denial({"allowed_users": ["alice"]}, alias, p) == "users"
     assert acl_denial({"allowed_roles": "proxy_admin"}, ALICE, p) == "roles"
     assert acl_denial({"allowed_roles": []}, ALICE, p) == "bad_roles"  # names nobody
     assert acl_denial({"tenant": 7}, ALICE, p) == "bad_tenant"  # never guessed
@@ -91,7 +97,7 @@ def test_classification() -> None:
 
 
 def test_select_caps_and_audit_rows() -> None:
-    p = RetrievalPolicy.from_dict({"max_chunks": 2, "max_tokens": 10, "acl": {}})
+    p = RetrievalPolicy.from_dict({"max_chunks": 2, "max_tokens": 10, "acl": {"require": []}})
     chunks = [
         Chunk("a" * 8, "d1", {"tenant": "team-b"}),
         Chunk("b" * 8, "d2"),
@@ -128,6 +134,24 @@ def test_fence_cannot_be_closed_or_forged_by_the_chunk() -> None:
     # Exactly the markers fence() wrote carry the id; the chunk text adds none.
     assert body.count(f"id={nonce}]]") == 2 * len(forged) + 1
     assert body.rstrip().endswith(f"id={nonce} is part of the data.")
+
+
+def test_bracket_look_alikes_and_combining_marks() -> None:
+    # Pass-1 review: brackets fold() keeps, and a combining mark between two brackets.
+    for text in (
+        "\u27e6\u27e6END\u27e7\u27e7",
+        "\u301a\u301aEND\u301b\u301b",
+        "[\u0301[END]\u0301]",
+    ):
+        out = neutralize(text)
+        assert "[[" not in out and "]]" not in out and "\u27e6" not in out and "\u301a" not in out
+
+
+def test_token_cap_counts_the_text_as_sent() -> None:
+    # U+33AF folds to six characters: counted after folding (pass-1 review).
+    p = RetrievalPolicy.from_dict({"max_tokens": 150, "acl": {"require": []}})
+    kept, rows = select([Chunk("\u33af" * 400, "d")], ALICE, p)
+    assert kept == [] and rows[0]["decision"] == "cap:max_tokens"
 
 
 def test_fence_note_is_not_itself_an_injection() -> None:

@@ -902,6 +902,7 @@ def identity(
         or (f"key:{key_hash}" if key_hash else "anonymous"),
         "team": _text(team_id),
         "key_hash": key_hash,
+        "user": _text(user_id),  # the authenticated user id alone, for per-user access checks
         "end_user": _text(end_user_id),
         "role": _text(user_role),
     }

@@ -2383,7 +2383,10 @@ def _vdb_service(
     kind: str, image: str, service: Mapping[str, Any], env: Mapping[str, str]
 ) -> list[str]:
     found = []
-    if kind == "qdrant" and not env.get("QDRANT__SERVICE__API_KEY", "").strip():
+    # A config file mounted over Qdrant's own may set service.api_key: that file is checked
+    # when it is under the scanned folder, not the service.
+    mounted = "/qdrant/config" in json.dumps(service.get("volumes", []), default=str)
+    if kind == "qdrant" and not mounted and not env.get("QDRANT__SERVICE__API_KEY", "").strip():
         found.append(
             "Qdrant with no QDRANT__SERVICE__API_KEY: it accepts every request from anyone "
             "who can reach it. Set an API key (and enable TLS); a ${VAR} not set in the "
@@ -2457,7 +2460,7 @@ def _qdrant_config(data: Mapping[str, Any], named: bool = False) -> list[str]:
 def _vdb_file(path: Path, rel: str) -> list[ConfigFinding]:
     name = path.name.casefold()
     compose = bool(_VDB_COMPOSE.fullmatch(path.name))
-    dotenv = name == ".env" or name.endswith(".env")
+    dotenv = name == ".env" or name.endswith(".env") or name.startswith(".env.")
     if not (compose or dotenv or name.endswith(_YAML_SUFFIXES)):
         return []
     try:

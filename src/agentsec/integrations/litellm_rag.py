@@ -33,6 +33,7 @@ class _Plan:
     nonce: str
     replace: dict[str, list[str | None]] = field(default_factory=dict)  # original -> new
     joined: str = ""  # every kept chunk, unfenced, in retrieval order
+    source: Any = None  # the search_results list this plan filtered
 
 
 def _texts(result: Any) -> list[str]:
@@ -59,9 +60,10 @@ def _plan(
 ) -> tuple[_Plan, list[dict[str, Any]]]:
     plan = _Plan(new_nonce())
     responses = details.get("search_results") if isinstance(details, dict) else None
+    plan.source = responses
     if not isinstance(responses, list) or not all(isinstance(r, dict) for r in responses):
         if enforce and isinstance(details, dict) and "search_results" in details:
-            details["search_results"] = []  # a shape this code cannot filter: not sent on
+            details["search_results"] = plan.source = []  # a shape this code cannot filter
         return plan, []
     stores: list[tuple[dict[str, Any], list[Any], str]] = []
     chunks: list[Chunk] = []
@@ -122,8 +124,12 @@ def fence_retrieved(
     ``enforce`` false (monitor mode): every decision is recorded, nothing is changed."""
     plan = getattr(call, _STATE, None)
     joined = ""
-    if not isinstance(plan, _Plan):
-        plan, rows = _plan(policy, getattr(call, "model_call_details", None), who, enforce)
+    details = getattr(call, "model_call_details", None)
+    current = details.get("search_results") if isinstance(details, dict) else None
+    # A second search on the same call (a retry) replaces search_results: planned again, or
+    # its unfiltered chunks would reach the answer.
+    if not isinstance(plan, _Plan) or current is not plan.source:
+        plan, rows = _plan(policy, details, who, enforce)
         setattr(call, _STATE, plan)
         kept = sum(r["decision"] == "kept" for r in rows)
         dropped = len(rows) - kept

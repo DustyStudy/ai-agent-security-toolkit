@@ -19,6 +19,7 @@ import hashlib
 import math
 import re
 import secrets
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -51,11 +52,12 @@ class Chunk:
 @dataclass(frozen=True)
 class RetrievalPolicy:
     """Caps and the per-chunk access rule. ``require``: the ACL fields every chunk must carry
-    (a chunk without one is dropped). A field a chunk does carry is always enforced."""
+    (a chunk without one is dropped; ``tenant`` unless the policy says otherwise). A field a
+    chunk does carry is always enforced."""
 
     max_chunks: int = 5
     max_tokens: int = 4000
-    require: frozenset[str] = frozenset()
+    require: frozenset[str] = frozenset({"tenant"})
     keys: Mapping[str, str] = field(default_factory=lambda: dict(_DEFAULT_KEYS))
     levels: tuple[str, ...] = ()  # classification levels, lowest first
     clearance: Mapping[str, str] = field(default_factory=dict)  # caller role -> highest level
@@ -72,7 +74,7 @@ class RetrievalPolicy:
         if not isinstance(acl, Mapping):
             raise RetrievalPolicyError("acl must be a mapping")
         _only(acl, {"require", "keys", "classification"}, "acl")
-        require = acl.get("require", [])
+        require = acl.get("require", ["tenant"])
         if not isinstance(require, list) or not set(require) <= set(ACL_FIELDS):
             raise RetrievalPolicyError(f"acl.require must be a list of: {', '.join(ACL_FIELDS)}")
         keys = acl.get("keys", {})
@@ -128,10 +130,11 @@ def _values(value: Any) -> list[str] | None:
 def acl_denial(
     metadata: Mapping[str, Any] | None, caller: Mapping[str, Any], policy: RetrievalPolicy
 ) -> str | None:
-    """Why ``caller`` (``team``, ``actor`` and ``role``, as :func:`identity` gives them) may
-    not see a chunk with this metadata, or None when it may. Tenant is the caller's team."""
+    """Why ``caller`` (``team``, ``user`` and ``role``, as :func:`identity` gives them) may
+    not see a chunk with this metadata, or None when it may. Tenant is the caller's team;
+    users match the authenticated user id only, never a key alias."""
     meta = metadata if isinstance(metadata, Mapping) else {}
-    want = {"tenant": caller.get("team"), "users": caller.get("actor"), "roles": caller.get("role")}
+    want = {"tenant": caller.get("team"), "users": caller.get("user"), "roles": caller.get("role")}
     for name in ACL_FIELDS:
         raw = meta.get(policy.keys[name])
         if raw is None:
@@ -171,7 +174,7 @@ def select(
     rows: list[dict[str, Any]] = []
     used = 0
     for i, chunk in enumerate(chunks):
-        cost = tokens(chunk.text)
+        cost = tokens(neutralize(chunk.text))  # as sent: folding can lengthen it
         denial = acl_denial(chunk.metadata, caller, policy)
         if denial is not None:
             decision = f"acl:{denial}"
@@ -202,8 +205,15 @@ def neutralize(text: str) -> str:
     """Chunk text that cannot pass for a fence: invisible characters dropped and fullwidth or
     other compatibility forms folded (so no look-alike survives), ``[[`` and ``]]`` split, and
     the marker word broken."""
-    text = _PAIR.sub(lambda m: m.group() + " ", fold(text))
-    return _WORD.sub("agent-sec", text)
+    out: list[str] = []
+    for ch in fold(text):
+        kind = unicodedata.category(ch)
+        if kind == "Mn" and out and out[-1] in "[]":
+            continue  # a combining mark would keep "[" and "[" apart for the pair rule only
+        if not ch.isascii() and kind in ("Ps", "Pe"):
+            ch = "(" if kind == "Ps" else ")"  # ⟦ 〚 and other brackets: no look-alike fence
+        out.append(ch)
+    return _WORD.sub("agent-sec", _PAIR.sub(lambda m: m.group() + " ", "".join(out)))
 
 
 def new_nonce() -> str:

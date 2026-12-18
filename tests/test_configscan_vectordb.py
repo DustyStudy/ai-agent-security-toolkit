@@ -148,6 +148,19 @@ def test_compose_interpolation(tmp_path: Path) -> None:
     assert _qdrant_key(tmp_path, "${QDRANT_KEY:-}", "QDRANT_KEY=\n")
 
 
+def test_mounted_qdrant_config_and_env_variants(tmp_path: Path) -> None:
+    # Pass-1 review: a mounted config may hold the key; .env.local is an env file too.
+    compose = (
+        "services:\n  q:\n    image: qdrant/qdrant\n"
+        "    volumes: ['./qdrant.yaml:/qdrant/config/production.yaml']\n"
+    )
+    (tmp_path / "compose.yaml").write_text(compose, encoding="utf-8")
+    (tmp_path / ".env.local").write_text(
+        "AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true\n", encoding="utf-8"
+    )
+    assert {f.item for f in scan_vector_dbs(tmp_path)} == {".env.local"}
+
+
 def test_qdrant_config_without_storage(tmp_path: Path) -> None:
     (tmp_path / "qdrant").mkdir()
     (tmp_path / "qdrant" / "production.yaml").write_text("service:\n  http_port: 6333\n")

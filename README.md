@@ -173,6 +173,8 @@ The scanner and output checks are pattern-based and can miss variants. The libra
 
 See [contributing](CONTRIBUTING.md) for local setup and [project health](docs/REFERENCE.md#project-health) for CI and supply-chain checks. Report vulnerabilities through the [security policy](SECURITY.md).
 
+`bash scripts/check.sh` runs the fast checks (ruff, mypy, the CLI's self-checks). This repo's own `.claude/settings.json` runs it as a Stop hook for Claude Code sessions working on agentsec in the cloud (`CLAUDE_CODE_REMOTE=true`), and denies Claude's Edit tool on the hook, the settings and `scripts/check.sh`; that is a guardrail only, CI is the gate. It is separate from `agentsec hook`, the Claude Code integration agentsec ships for your projects ([docs/SANDBOX.md](docs/SANDBOX.md)). Review rules for Claude Code Review are in [REVIEW.md](REVIEW.md). The dev lock is built for Linux; on Windows install it with `--no-deps`.
+
 ## License
 
 [MIT](LICENSE)

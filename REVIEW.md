@@ -24,7 +24,7 @@ Report these as Important, each with the file and line that show it:
 ## Skip
 
 - Lockfiles (`requirements/*.txt`) line by line: check only that the change came from `python scripts/lock.py` and the `.in` / `pyproject.toml` change that caused it.
-- Generated files: `docs/threat-model/EXAMPLE-*.md`, `docs/evidence/`, fuzz corpora, coverage and test reports.
+- Generated files: `docs/threat-model/EXAMPLE-*.md`, `docs/evidence/`, new fuzz corpus inputs, coverage and test reports (a removed corpus input or seed is under Important).
 - Anything ruff, mypy or CI already checks (formatting, types, a stale lock), unless the PR weakens that check (see Important).
 
 ## Nits

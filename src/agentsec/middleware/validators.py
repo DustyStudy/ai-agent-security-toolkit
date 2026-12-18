@@ -497,15 +497,17 @@ def _bidi_strong_rtl(text: str) -> bool:
     return not text.isascii() and any(unicodedata.bidirectional(c) in ("R", "AL") for c in text)
 
 
-def _bidi_resolve(types: list[str], level: int) -> list[int]:
-    """W1-W7, N1-N2 and I1-I2 over one run at explicit ``level``: each character's level."""
+def _bidi_resolve(types: list[str], level: int, sos: str, eos: str) -> list[int]:
+    """W1-W7, N1-N2 and I1-I2 over one run at explicit ``level``: each character's level.
+    ``sos``/``eos``: the direction at its edges (X10), from the higher of its level and the
+    level beside it, so a neutral between two embeddings takes theirs."""
     edge = "R" if level % 2 else "L"
     if len(set(types)) == 1 and types[0] in ("L", "R"):  # an override's run: one direction
         return [level + (types[0] == ("L" if level % 2 else "R"))] * len(types)
-    strong = edge
+    strong = sos
     for i, t in enumerate(types):  # W1-W3, W7 left to right
         if t == "NSM":
-            t = types[i - 1] if i else edge
+            t = types[i - 1] if i else sos
         if t in ("EN", "EN*") and strong == "AL":
             t = "AN"
         elif t in ("EN", "EN*") and strong == "L":
@@ -534,8 +536,8 @@ def _bidi_resolve(types: list[str], level: int) -> list[int]:
             j = i
             while j < n and types[j] in _BIDI_NEUTRAL:
                 j += 1
-            before = ("R" if types[i - 1] in ("R", "EN", "AN") else "L") if i else edge
-            after = ("R" if types[j] in ("R", "EN", "AN") else "L") if j < n else edge
+            before = ("R" if types[i - 1] in ("R", "EN", "AN") else "L") if i else sos
+            after = ("R" if types[j] in ("R", "EN", "AN") else "L") if j < n else eos
             t = before if before == after else edge
             out += [level + (t == ("L" if level % 2 else "R"))] * (j - i)
             i = j
@@ -586,7 +588,9 @@ def _bidi_line(line: str, base: int = 0) -> str:
         j = i
         while j < len(explicit) and explicit[j] == explicit[i]:
             j += 1
-        levels += _bidi_resolve(types[i:j], explicit[i])
+        side = (explicit[i - 1] if i else base, explicit[j] if j < len(explicit) else base)
+        sos, eos = ("R" if max(explicit[i], lv) % 2 else "L" for lv in side)
+        levels += _bidi_resolve(types[i:j], explicit[i], sos, eos)
         i = j
     # L2 reverses the runs at each level from the highest down to 1. Levels with none between
     # them reverse the same runs, so a gap of two reverses a run twice (no change): only each
@@ -616,6 +620,12 @@ def _bidi_shown(text: str) -> list[str]:
     parts = _BIDI_PARAGRAPH.split(text)
     rtl = [not i % 2 and _bidi_rtl(p) for i, p in enumerate(parts)]
     shown = ["".join(_bidi_line(p) if r else p for p, r in zip(parts, rtl))]
+    # A backstop for what the reading above models wrong: a client shows the pieces between
+    # controls in some order, and a split value is most often pieces swapped end to end.
+    if any(_BIDI_CONTROL.search(p) for p, r in zip(parts, rtl) if r):
+        shown.append(
+            "".join("".join(_BIDI_CONTROL.split(p)[::-1]) if r else p for p, r in zip(parts, rtl))
+        )
     held = [r and _bidi_strong_rtl(p) for p, r in zip(parts, rtl)]
     if any(held):
         shown.append("".join(_bidi_line(p, 1) if h else p for p, h in zip(parts, held)))

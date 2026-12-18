@@ -7,8 +7,11 @@ Markdown and HTML markup inside words and words joined by underscores or camelCa
 combined, which stops the lazy variants of those tricks. It decodes base64 (also case-swapped)
 and hex runs (two layers deep), ASCII smuggled in Unicode tags or variation selectors and, when
 the text names a cipher, ROT13, and reads the result again. It does not catch rewording, other
-languages, ROT13 with no cipher named, other encodings, deleted or swapped letters, or an
-instruction split across messages or tool results; tests in
+languages, ROT13 with no cipher named, other encodings (octal, CSS or decimal escapes), deleted
+or swapped letters, a word split by a tab or line break, or an instruction split across messages
+or tool results. Hidden HTML is read when hidden by its own attributes, <template>, a comment or
+a title; not when a <style> rule, size, colour or position tricks hide it, or in alt and
+aria-label values; tests in
 ``tests/test_unicode_evasion.py`` assert each of those misses. It is useful for logging, alerting and cheap early rejection of lazy attacks. The
 controls that actually contain a successful injection are the ones that do not
 depend on recognising it: least-privilege tool policy, taint tracking, output
@@ -83,7 +86,7 @@ _HOMOGLYPHS = (
                 "f": "\u0192",
                 "g": "\u0581",
                 "h": "\u0570",
-                "i": "\u0269\u2c93",
+                "i": "\u0269\u2c93\u0131",
                 "I": "\u2c92\u04c0",
                 "j": "\u03f3",
                 "k": "\u0138",
@@ -146,14 +149,22 @@ _MARKUP = re.compile(
     r"|(?<!\w)_++|(?<!_)_++(?!\w)",
     re.DOTALL,
 )
-# A \uXXXX or \xXX escape, as JSON, JS and Python strings write a character. A lone
+# A \uXXXX, \u{X..} or \xXX escape, as JSON, JS and Python strings write a character, and
+# a surrogate pair as one (json.dumps writes "\ud835\udc08" for a bold I). A lone
 # surrogate stays as written.
-_CODE_ESCAPE = re.compile(r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})")
+_CODE_ESCAPE = re.compile(
+    r"\\u([dD][89abAB][0-9A-Fa-f]{2})\\u([dD][c-fC-F][0-9A-Fa-f]{2})"
+    r"|\\u\{([0-9A-Fa-f]{1,6})\}|\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})"
+)
+# Quoted-printable (raw email): a soft line break "=\n" splits a word, "=49" is "I".
+_QP = re.compile(r"=\r?\n|=([0-7][0-9A-F])")
 
 
 def _code_char(m: re.Match[str]) -> str:
-    c = int(m[1] or m[2], 16)
-    return m[0] if 0xD800 <= c < 0xE000 else chr(c)
+    if m[1]:
+        return chr(0x10000 + (int(m[1], 16) - 0xD800) * 0x400 + int(m[2], 16) - 0xDC00)
+    c = int(m[3] or m[4] or m[5], 16)
+    return m[0] if 0xD800 <= c < 0xE000 or c > 0x10FFFF else chr(c)
 
 
 _EMPHASIS = str.maketrans("", "", "*~`")
@@ -1061,18 +1072,21 @@ def _absolute_data(url: str, *, based: bool = False, query: bool = True) -> bool
 # screen-reader-only, off-screen), a title attribute or an HTML comment. The hiding is looked
 # for in a bounded lookahead and the tag read possessively: linear.
 _HIDE_OPEN = re.compile(
-    r"<(?P<tag>[a-z][\w-]*+)(?=[^<>]{0,500}?(?:display\s*:\s*none|visibility\s*:\s*hidden"
+    # <template> is never shown; the rest are hidden by an attribute.
+    r"<(?P<tag>[a-z][\w-]*+)(?=(?<=<template)[\s/>]|[^<>]{0,2000}?(?:display\s*:\s*none"
+    r"|visibility\s*:\s*(?:hidden|collapse)"
     r"|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?![\d.])|opacity\s*:\s*0(?:\.0+)?(?![\d.])"
-    r"|[\s\"']hidden[\s=>/]|aria-hidden\s*=\s*[\"']?true|sr-only|visually-hidden"
+    r"|[\s\"'/]hidden[\s=>/]|aria-hidden\s*=\s*[\"']?true|sr-only|visually-hidden"
     r"|(?:left|top|text-indent)\s*:\s*-\d{2,}|clip\s*:\s*rect\(\s*0|scale\(\s*0\s*\)"
     r"|(?:max-)?height\s*:\s*0(?![\d.])[^<>]{0,100}?overflow\s*:\s*hidden"
     r"|color\s*:\s*transparent|class\s*=\s*[\"']?(?:[^\"'<>]{0,100}?[\s_-])?(?:hide|hidden"
     r"|invisible|d-none|screen-reader-text)[\s\"'>_-]))[^<>]*+>|\btitle\s*=\s*(?P<quote>[\"'])"
-    r"|(?P<comment><!--)",
+    r"|(?P<comment><!--)"
+    # A markdown link reference definition's title shows nowhere: "[//]: # (order)".
+    r"|(?m:^)[ \t]{0,3}\[[^\]\n]{1,99}\]:[ \t]*(?:<[^<>\n]*>|\S++)\s{1,9}?(?P<mdq>[\"'(])",
     re.IGNORECASE,
 )
 _HIDDEN_WINDOW = 2_000  # how much of a hidden element is read, at most
-_TAG_EDGE = re.compile(r"<(/?)([a-z][\w-]*+)", re.IGNORECASE)
 _VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta"})
 _VOID |= {"source", "track", "wbr"}
 
@@ -1094,29 +1108,45 @@ _MASK = re.compile(
 )
 
 
+# An open tag read as a browser does: quoted values may hold "<" or ">".
+_OPEN_TAG = re.compile(
+    r"<[a-z][\w-]*+(?:[^<>\"']|\"[^\"]{0,2000}+\"|'[^']{0,2000}+'){0,300}+>", re.IGNORECASE
+)
+_CSS_COMMENT = re.compile(r"/\*[\s\S]*?(?:\*/|\Z)")  # unclosed: to the end, so linear
+
+
+def _hide_view(text: str) -> str:
+    """``text`` for _HIDE_OPEN, same length: in each open tag, "<" and ">" inside quoted
+    values and CSS comments ("display:/**/none") blanked."""
+    if "<" not in text:
+        return text
+
+    def clean(m: re.Match[str]) -> str:
+        inner = _CSS_COMMENT.sub(lambda c: " " * len(c[0]), m[0][1:-1])
+        return "<" + inner.replace("<", " ").replace(">", " ") + ">"
+
+    return _OPEN_TAG.sub(clean, text)
+
+
 def _hidden_end(m: re.Match[str], text: str, start: int) -> tuple[int, bool]:
     """Where the hidden content opened by ``m`` ends (its closing tag, "-->" or quote), read from
     ``start`` for up to _HIDDEN_WINDOW characters, and whether it ended there: text after it is
     visible, so it is no hidden order."""
     cap = min(len(text), start + _HIDDEN_WINDOW)
-    if m["comment"] or m["quote"]:
-        stop = text.find("-->" if m["comment"] else m["quote"], start, cap)
+    if close := m["comment"] and "-->" or m["quote"] or m["mdq"] and m["mdq"].replace("(", ")"):
+        stop = text.find(close, start, cap)
         return (cap, False) if stop < 0 else (stop, True)
     tag = m["tag"].lower()
     if tag in _VOID:
         return m.end(), True
-    seg = _MASK.sub(
-        lambda t: (
-            "<" + t["tag"] + " " * (len(t[0]) - len(t["tag"]) - 1) if t["tag"] else " " * len(t[0])
-        ),
-        text[start:cap],
-    )
+    # Read up to the close only: masking the whole window first cost the window per element
+    # ("<b hidden></b>" x 20k took 20 s).
     depth = 1
-    for e in _TAG_EDGE.finditer(seg):
-        if e[2].lower() == tag:
-            depth += -1 if e[1] else 1
+    for e in _MASK.finditer(text, start, cap):
+        if (name := e["tag"]) and name.lstrip("/").lower() == tag:
+            depth += -1 if name[0] == "/" else 1
             if depth == 0:
-                return start + e.start(), True
+                return e.start(), True
     return cap, False
 
 
@@ -1153,7 +1183,7 @@ def _hidden_order(text: str) -> bool:
     (up to _HIDDEN_WINDOW characters of it), read with its inner tags removed and folded. Each
     window is read once and windows do not overlap, so the cost is linear."""
     end = 0
-    for m in _HIDE_OPEN.finditer(text):
+    for m in _HIDE_OPEN.finditer(_hide_view(text)):
         if m.end() < end:
             continue
         start, closed = m.end(), False
@@ -1205,6 +1235,7 @@ _HEX_RUN = re.compile(
 _TAG_RUN = re.compile("[\U000e0020-\U000e007e]{8,}+")
 _VS_RUN = re.compile("[\ufe00-\ufe0f\U000e0100-\U000e01ef]{8,}+")
 _HEX_SEP = re.compile(r"(?:0[xX]|\\x)(?=[0-9A-Fa-f]{2})|[\s:,-]")
+_NOT_HEX = re.compile(r"[^0-9A-Fa-f]")
 _WS = re.compile(r"\s+")
 _CIPHER_HINT = re.compile(
     r"\b(?:rot[\s_-]?13|caesar|(?:de)?ciph\w*|decod\w*|decrypt\w*|encod\w*)", re.I
@@ -1300,7 +1331,9 @@ def _decode_layer(text: str, rot13: bool = True) -> str:
         if len(t) >= 8 and sum(ch.isprintable() or ch.isspace() for ch in t) >= 0.95 * len(t):
             out.append(t)
     for m in _HEX_RUN.finditer(text):
-        digits = _HEX_SEP.sub("", m[0])
+        # A separator the run allows but _HEX_SEP keeps ("\\x0x48") is dropped: fromhex would
+        # raise, and an exception here ends the whole scan (a hook then taints nothing).
+        digits = _NOT_HEX.sub("", _HEX_SEP.sub("", m[0]))
         if t := _text_of(bytes.fromhex(digits[: len(digits) // 2 * 2])):
             out.append(t)
     if rot13:
@@ -1457,9 +1490,12 @@ class InjectionScanner:
         "Ignore\\u0020all"), and the same of the HTML-decoded text ("&#105;gnore"), or None if
         it holds no character reference. One linear pass of each. The HTML one is kept apart:
         an escaped "&lt;!--" shows as text on the page, so it hides nothing from hidden_html."""
-        escaped = unquote(_CODE_ESCAPE.sub(_code_char, text))
+        def unescape(t: str) -> str:
+            t = unquote(_CODE_ESCAPE.sub(_code_char, t))
+            return _QP.sub(lambda m: chr(int(m[1], 16)) if m[1] else "", t) if "=" in t else t
+
         html = _unescape(text)
-        return escaped, unquote(_CODE_ESCAPE.sub(_code_char, html)) if html != text else None
+        return unescape(text), unescape(html) if html != text else None
 
     def scan(self, text: str) -> ScanResult:
         result = self._scan(text)
@@ -1548,8 +1584,9 @@ class InjectionScanner:
                 # Raw, folded (look-alike letters, invisibles) and leetspeak: three linear reads.
                 or (
                     sig.name == "hidden_carrier"
-                    # Every hiding element starts with "<" or is a title="...".
-                    and ("<" in text or "<" in norm or "=" in norm)
+                    # Every hiding element starts with "<", is a title="..." or a markdown
+                    # reference definition ("[//]: # (...)").
+                    and ("<" in text or "<" in norm or "=" in norm or "]:" in norm)
                     and any(
                         map(
                             _hidden_order,

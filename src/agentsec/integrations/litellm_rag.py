@@ -1,0 +1,135 @@
+"""``agentsec_retrieval_policy``: per-chunk access checks, caps and fences for the context a
+LiteLLM vector store retrieved. Usage and limits: docs/LITELLM.md (Retrieved context).
+
+LiteLLM 1.113.4 passes the guardrail one message per vector store, ``"Context:\\n\\n"`` plus
+every chunk's text, with no metadata. The chunks themselves, with their ``attributes`` (where
+the ACL metadata is), ``file_id`` and ``filename``, are on the call's logging object
+(``model_call_details["search_results"]``), set before the guardrail runs. The plan is built
+from those once per request, and each message is matched to its store's chunks by its exact
+text. A message that matches nothing (another guardrail changed it first, or a LiteLLM shape
+this code does not know) is dropped and audited, never passed unfenced.
+
+LiteLLM later copies ``search_results`` into the answer (``provider_specific_fields``), so a
+dropped chunk is removed from there too, or it would reach the client anyway.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from agentsec.middleware.rag import Chunk, RetrievalPolicy, fence, new_nonce, select
+
+PREFIX = "Context:\n\n"  # LiteLLM's VectorStorePreCallHook.CONTENT_PREFIX_STRING
+_STATE = "_agentsec_retrieval"
+
+Record = Callable[..., None]
+
+
+@dataclass
+class _Plan:
+    nonce: str
+    replace: dict[str, list[str | None]] = field(default_factory=dict)  # original -> new
+    first: int = 1
+
+
+def _texts(result: Any) -> list[str]:
+    """A result's text parts, as LiteLLM's ``_context_message`` reads them."""
+    content = result.get("content") if isinstance(result, Mapping) else None
+    if not isinstance(content, list | tuple):
+        return []
+    return [
+        t
+        for item in content
+        if isinstance(item, Mapping) and isinstance(t := item.get("text"), str) and t
+    ]
+
+
+def _doc_id(result: Mapping[str, Any]) -> str | None:
+    for key in ("file_id", "filename"):
+        if isinstance(value := result.get(key), str) and value:
+            return value
+    return None
+
+
+def _plan(
+    policy: RetrievalPolicy, details: Any, who: Mapping[str, Any]
+) -> tuple[_Plan, list[dict[str, Any]]]:
+    plan = _Plan(new_nonce())
+    responses = details.get("search_results") if isinstance(details, dict) else None
+    if not isinstance(responses, list) or not all(isinstance(r, dict) for r in responses):
+        if isinstance(details, dict) and "search_results" in details:
+            details["search_results"] = []  # a shape this code cannot filter: not sent on
+        return plan, []
+    stores: list[tuple[dict[str, Any], list[Any], str]] = []
+    chunks: list[Chunk] = []
+    owner: list[int] = []
+    for s, response in enumerate(responses):
+        data = response.get("data")
+        results = list(data) if isinstance(data, list) else []
+        texts = [t for r in results for t in _texts(r)]
+        original = PREFIX + "".join(f"{t}\n\n" for t in texts) if texts else ""
+        stores.append((response, results, original))
+        for r in results:
+            if parts := _texts(r):
+                meta = r.get("attributes") if isinstance(r, Mapping) else None
+                doc = _doc_id(r) if isinstance(r, Mapping) else None
+                chunks.append(
+                    Chunk("\n\n".join(parts), doc, meta if isinstance(meta, Mapping) else {})
+                )
+                owner.append(s)
+    kept, rows = select(chunks, who, policy)
+    for row, s in zip(rows, owner, strict=True):
+        row["store"] = s
+    keep = set(kept)
+    n = 1
+    i = 0
+    for response, results, original in stores:
+        texts, survivors = [], []
+        for r in results:
+            if _texts(r):
+                if i in keep:
+                    texts.append(chunks[i].text)
+                    survivors.append(r)
+                i += 1
+        response["data"] = survivors  # what LiteLLM later copies into the answer
+        if original:
+            plan.replace.setdefault(original, []).append(
+                fence(texts, plan.nonce, n) if texts else None
+            )
+        n += len(texts)
+    return plan, rows
+
+
+def fence_retrieved(
+    policy: RetrievalPolicy,
+    messages: Sequence[Any],
+    call: Any,
+    who: Mapping[str, Any],
+    record: Record,
+) -> list[Any]:
+    """The retrieved-context messages to send on: each store's message rebuilt from its kept
+    chunks, fenced; a message with no kept chunk, or one matching no store, dropped. Writes
+    one ``litellm_retrieval`` record per request, plus one per unmatched message."""
+    plan = getattr(call, _STATE, None)
+    if not isinstance(plan, _Plan):
+        plan, rows = _plan(policy, getattr(call, "model_call_details", None), who)
+        setattr(call, _STATE, plan)
+        kept = sum(r["decision"] == "kept" for r in rows)
+        record("litellm_retrieval", chunks=rows, kept=kept, dropped=len(rows) - kept)
+    out: list[Any] = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, Mapping) else None
+        queue = plan.replace.get(content) if isinstance(content, str) else None
+        if not queue:
+            text = content if isinstance(content, str) else repr(content)
+            digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+            row = {"doc": None, "sha256": digest, "decision": "unmatched"}
+            record("litellm_retrieval", chunks=[row], kept=0, dropped=1)
+            continue
+        new = queue.pop(0)
+        if new is not None:
+            out.append({**message, "content": new})
+    return out

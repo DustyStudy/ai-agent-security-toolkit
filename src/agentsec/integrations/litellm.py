@@ -47,6 +47,7 @@ from agentsec.integrations.litellm_policy import (
     identity,
     remember,
 )
+from agentsec.integrations.litellm_rag import fence_retrieved
 from agentsec.middleware import redact as redact_rules
 
 __all__ = ["AgentsecConfigError", "AgentsecGuardrail"]
@@ -287,6 +288,14 @@ class AgentsecGuardrail(CustomGuardrail):
         async def work() -> None:
             if not isinstance(who, dict):
                 raise RuntimeError("retrieved context for a request the request hook never saw")
+            if (policy := self._checker.config.retrieval) is not None:
+                checker = self._checker
+
+                def record(event: str, **fields: Any) -> None:
+                    checker.record(event, data, who, **fields)
+
+                fenced = functools.partial(fence_retrieved, policy, data["messages"], call, who)
+                data["messages"] = await self._thread(fenced, record, size=_chars(data))
             check = functools.partial(self._checker.check_request, source="retrieved")
             edits, _ = await self._thread(check, data, "acompletion", who, size=_chars(data))
             apply_edits(data, edits)

@@ -58,6 +58,7 @@ from agentsec.middleware.dlp import (
 )
 from agentsec.middleware.injection import _COMPACT, InjectionScanner, ScanResult
 from agentsec.middleware.pipeline import AgentMiddleware
+from agentsec.middleware.rag import RetrievalPolicy
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive, fold
 from agentsec.middleware.risk import RiskWindow, refused
 from agentsec.middleware.validators import (
@@ -98,6 +99,7 @@ KEEP_FIELDS = frozenset(
     """
         reasons reason error validators signals policy_rev groups token_id code team
         key_hash route call_type stage status files warnings paths sources role policy mode
+        chunks kept dropped
     """.split()
 )
 _PLAIN_KEY = re.compile(r"[\w-]{1,32}")
@@ -107,7 +109,7 @@ _KEYS = frozenset(
         agentsec_block_on_injection agentsec_log_content agentsec_team_policies
         agentsec_single_worker agentsec_unguarded_call_types agentsec_check_timeout_s
         agentsec_max_stream_bytes agentsec_active_content agentsec_risk_threshold
-        agentsec_risk_window_s agentsec_reject_assistant_prefill
+        agentsec_risk_window_s agentsec_reject_assistant_prefill agentsec_retrieval_policy
     """.split()
 )
 
@@ -643,6 +645,7 @@ class PluginConfig:
     max_stream_bytes: int = 8 * 1024 * 1024
     risk: RiskWindow | None = None  # flagged requests per actor (alert only)
     reject_prefill: bool = False  # refuse a request whose last turn is the assistant's
+    retrieval: RetrievalPolicy | None = None  # vector-store context: ACL, caps, fences
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any]) -> PluginConfig:
@@ -761,6 +764,12 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
     policy = _policy(params["agentsec_policy"], "agentsec_policy", files)
     team_policies = {t: _policy(p, f"agentsec_team_policies.{t}", files) for t, p in teams.items()}
     dlp = DEFAULT_DLP
+    retrieval = None
+    if params.get("agentsec_retrieval_policy") is not None:
+        path = params["agentsec_retrieval_policy"]
+        if not isinstance(path, str):
+            raise AgentsecConfigError("agentsec: agentsec_retrieval_policy must be a file path")
+        retrieval = _load(path, "agentsec_retrieval_policy", files, RetrievalPolicy.from_dict)
     if params.get("agentsec_dlp") is not None:
         path = params["agentsec_dlp"]
         if not isinstance(path, str):
@@ -788,6 +797,7 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
             "max_stream_bytes": cap,
             "risk": risk,
             "reject_prefill": flags["agentsec_reject_assistant_prefill"],
+            "retrieval": retrieval,
         },
         files,
         flags["agentsec_log_content"],

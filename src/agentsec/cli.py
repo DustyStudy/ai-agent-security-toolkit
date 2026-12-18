@@ -427,6 +427,53 @@ def cmd_model(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_corpus(args: argparse.Namespace) -> int:
+    """Exit 0 clean, 1 findings (or a bad manifest signature), 2 usage or read errors."""
+    from agentsec.corpus import load_manifest, save_manifest, scan_corpus, verify_corpus
+
+    try:
+        key = resolve_key(args.key) if args.action != "scan" else b""
+    except (DlpConfigError, OSError) as exc:
+        print(f"error: --key: {exc}", file=sys.stderr)
+        return 2
+    try:
+        if args.action == "verify":
+            try:
+                manifest = load_manifest(args.manifest, key)
+            except ValueError as exc:
+                print(f"FAIL {exc}", file=sys.stderr)
+                return 1
+            count, findings = verify_corpus(args.paths, manifest)
+        else:
+            entries, findings = scan_corpus(args.paths)
+            count = len(entries)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    rows = [{"item": show(f.item), "kind": f.kind, "detail": show(f.detail)} for f in findings]
+    if args.json:
+        print(json.dumps({"files": count, "findings": rows}, indent=2))
+    else:
+        for row in rows:
+            print(f"{row['kind'].upper():<10} {row['item']}: {row['detail']}")
+        print(f"{count} file(s), {len(findings)} finding(s)")
+    if findings:
+        if args.action == "pin":
+            print("manifest not written: fix the findings above first", file=sys.stderr)
+        return 1
+    if not count:
+        print("error: no files found", file=sys.stderr)  # a wrong path must not pass
+        return 2
+    if args.action == "pin":
+        try:
+            save_manifest(args.manifest, entries, key)
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"approved {count} file(s) into {args.manifest}", file=sys.stderr)
+    return 0
+
+
 def cmd_scan_workflows(args: argparse.Namespace) -> int:
     from agentsec.workflowscan import scan_workflows, workflow_files
 
@@ -960,6 +1007,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--source", help="Where the files came from (e.g. hf.co/ORG/REPO), stored on each entry."
     )
     mo.set_defaults(func=cmd_model)
+
+    co = sub.add_parser(
+        "corpus", help="Scan RAG documents before ingestion; sign and verify their manifest."
+    )
+    co_sub = co.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("scan", "Exit 1 if a document holds injection signals or hidden characters."),
+        ("pin", "Scan, then write a signed SHA-256 manifest of the approved documents."),
+        ("verify", "Exit 1 if a document was changed, added or removed since it was pinned."),
+    ):
+        cp = co_sub.add_parser(action, help=help_text)
+        cp.add_argument("paths", nargs="+", metavar="PATH", help="Document file or folder.")
+        cp.add_argument("--json", action="store_true", help="Print findings as JSON.")
+        if action != "scan":
+            cp.add_argument("--manifest", required=True, help="Corpus manifest (JSON).")
+            cp.add_argument(
+                "--key",
+                required=True,
+                help="HMAC key (32+ bytes) as env:NAME or file:/path; never stored",
+            )
+    co.set_defaults(func=cmd_corpus)
 
     sw = sub.add_parser(
         "scan-workflows",

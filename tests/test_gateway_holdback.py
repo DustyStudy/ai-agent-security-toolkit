@@ -773,8 +773,15 @@ _COL = "pass" + "word"
         ([f"user,{_COL}"], "user{:03d}, ", f"admin,{_PW}"),
         ([f"user\t{_COL}"], "user{:03d}\t ", f"admin\t{_PW}"),
         ([f"| user | {_COL} |", "|---|---|"], "| user{:03d} |   |", f"| admin | {_PW} |"),
+        ([f"user,{_COL[:4]}\u200b{_COL[4:]}"], "user{:03d}, ", f"admin,{_PW}"),
+        (["user,\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44"], "user{:03d}, ", f"admin,{_PW}"),
+        (
+            [f"<table><tr><th>user</th><th>\n{_COL}\n</th></tr>"],
+            "<tr><td>user{:03d}</td><td></td></tr>",
+            f"<tr><td>admin</td><td>{_PW}</td></tr></table>",
+        ),
     ],
-    ids=["csv", "tsv", "markdown"],
+    ids=["csv", "tsv", "markdown", "zero-width", "fullwidth", "html"],
 )
 def test_a_credential_column_far_below_its_header_is_never_released(header, row, last):
     # The header is far out of the window by the time the row arrives.
@@ -789,3 +796,9 @@ def test_a_table_without_a_credential_column_still_streams():
     text = "name,count\n" + "".join(f"item{i},{i}\n" for i in range(300))
     text += "\n" + "".join(words(200))
     assert len(released_by(OutputGuard.default(), text, hold=256)) > len(text) // 2
+
+
+def test_a_header_waiting_on_a_long_next_line_is_still_read():
+    # A "|" header waits for its next line; one too long to carry holds the rest.
+    text = f"user|{_COL}\n" + "y" * 9_000 + "\n" + f"admin|{_PW}\n\n" + "".join(words(200))
+    assert _PW not in released_by(OutputGuard.default(), text, hold=256)

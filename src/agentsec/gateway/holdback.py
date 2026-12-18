@@ -70,6 +70,45 @@ def _credential_header(line: str, nxt: str) -> bool:
     return any(_HEADER_LABEL.fullmatch(line, a, b) for a, b in _table_cells(line, kind))
 
 
+def _readings(text: str) -> list[str]:
+    """``text`` as the detectors read it: folded, HTML-decoded, percent-decoded, and with the
+    JSON string escapes of a table quoted inside a string read as line breaks and tabs."""
+    readings = [fold(text)]
+    if "&" in readings[0]:
+        readings.append(fold(_unescape(readings[0])))
+    if "%" in readings[0]:
+        readings.append(fold(unquote(readings[0])))
+    if "\\" in readings[0]:
+        escaped = readings[0].replace("\\r", "").replace("\\n", "\n")
+        readings.append(escaped.replace("\\t", "\t"))
+    return readings
+
+
+def _table_header(text: str) -> bool:
+    """Whether a complete line of ``text`` heads a table with a credential column."""
+    for reading in _readings(text):
+        lines = reading.split("\n")
+        if any(_credential_header(lines[i], lines[i + 1]) for i in range(len(lines) - 1)):
+            return True
+    return False
+
+
+_TH = re.compile(r"<th(?:\s[^<>]{0,256})?>", re.IGNORECASE)
+_TAGS = re.compile(r"<[^<>]{0,256}>")
+
+
+def _html_header(text: str) -> bool:
+    """Whether ``text`` has an HTML header cell naming a credential column, read loosely
+    (fail closed): up to 300 characters after the <th>, tags dropped."""
+    if not any(c in text for c in "<&%"):
+        return False
+    for reading in _readings(text):
+        for m in _TH.finditer(reading):
+            if _HEADER_LABEL.search(_TAGS.sub(" ", reading[m.end() : m.end() + 300])):
+                return True
+    return False
+
+
 def _one_space(run: re.Match[str]) -> str:
     return "\n" if "\n" in run[0] or "\r" in run[0] else " "
 
@@ -528,13 +567,13 @@ class Holdback:
         # A credential column's header names the values in every row below it, however far:
         # once one is released (the window soon drops it, and its spaces are collapsed), the
         # rest of the answer waits for the final check. A "|" line is read with the next one
-        # (a Markdown delimiter row), so the last complete one waits a line.
+        # (a Markdown delimiter row), so the last complete one waits a line. A line too long
+        # to carry is held as if it were one.
         lines = (self._line + out).split("\n")
         done = len(lines) - (2 if len(lines) > 1 and "|" in lines[-2] else 1)
-        if any(_credential_header(lines[i], lines[i + 1]) for i in range(done)):
+        self._line = "\n".join(lines[done:])
+        if len(self._line) > 8192 or _table_header("\n".join(lines[: done + 1])):
             self.buffering = True
-        # shortcut: a header line over 8192 characters is not read, raise this if one shows up.
-        self._line = "\n".join(lines[done:])[-8192:]
         # Invisible characters dropped and whitespace runs collapsed, then cut to start at the
         # 2 * hold-th character from the end that no reading drops: markup does not crowd the
         # context out, and the cut is never inside markup. Released text ends outside markup
@@ -553,6 +592,8 @@ class Holdback:
         if mask is None or len(tail) - cut > self._cap:
             self.buffering = True
         self._tail = tail[cut:]
+        if _html_header(self._tail):  # an HTML <th> row: the same, and its cells span lines
+            self.buffering = True
         self._fence_open ^= out.count(FENCE) % 2 == 1
         return out
 

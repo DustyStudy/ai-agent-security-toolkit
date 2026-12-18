@@ -114,7 +114,7 @@ class OidcVerifier:
         self._keys: dict[str, tuple[Any, Any]] = {}  # kid -> (PyJWK, the JWK's own "alg")
         # user -> time of a session revocation: tokens issued at or before it are refused, in
         # any letter case or Unicode form of the name (as the disabled list and SCIM match it).
-        self.revoked_before: dict[str, float] = _ByName()
+        self.revoked_before = _ByName()
         self._fetched_at: float | None = None
         self._last_attempt = -math.inf
 
@@ -228,14 +228,23 @@ class OidcVerifier:
         return user, tuple(g for g in raw_groups if g), float(iat)
 
 
-class _ByName(dict[str, float]):
-    """Keyed by ``name_key`` whatever form of the name a caller writes or reads with."""
+class _ByName:
+    """Keyed by ``name_key`` whatever form of the name a caller writes or reads with.
+
+    Not a dict: a dict method this class does not define (update, setdefault) would skip it.
+    """
+
+    def __init__(self) -> None:
+        self._by_key: dict[str, float] = {}
 
     def __setitem__(self, user: str, when: float) -> None:
-        super().__setitem__(name_key(user), when)
+        self._by_key[name_key(user)] = when
 
     def get(self, user: str, default: Any = None) -> Any:
-        return super().get(name_key(user), default)
+        # Also the casefolded key: app.py writes user.casefold(), which differs for some names.
+        keys = {name_key(user), name_key(user.casefold())}
+        found = [v for k in keys if (v := self._by_key.get(k)) is not None]
+        return max(found) if found else default
 
 
 def _signed_in_with_mfa(claims: dict[str, Any], s: OidcSettings) -> bool:

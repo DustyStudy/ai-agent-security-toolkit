@@ -479,6 +479,7 @@ _GIT_SAFE_CONFIG = (
     ("fetch.recurseSubmodules", "false"),
     ("push.recurseSubmodules", "no"),
     ("submodule.recurse", "false"),
+    ("diff.ignoreSubmodules", "dirty"),
     *((f"hook.{event}.enabled", "false") for event in _GIT_HOOK_EVENTS),
 )
 _GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatchanged")
@@ -487,6 +488,12 @@ _GIT_REFLOG_NO_DIFF = ("list", "expire", "delete", "exists", "drop", "write")
 # hook run --allow-unknown-hook-name runs a config hook under any event name.
 _GIT_REFUSED_SUBCOMMANDS = ("range-diff", "difftool", "mergetool", "hook")
 _GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
+# Global options allowed before the subcommand, exact spelling only: none changes what git runs
+# or which repository and config it reads. Any other option there is refused.
+_GIT_HARMLESS_GLOBALS = frozenset({
+    "-P", "--no-pager", "--no-replace-objects", "--no-optional-locks", "--no-advice",
+    "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+})  # fmt: skip
 # Repository config that names a command (or a transport that runs one) under a name the agent
 # picks, so the environment can't pin it: archive runs tar.<format>.command (tgz and tar.gz too,
 # and a format picked by -o x.<format>), fetch/ls-remote/pull/clone run remote.<name>.uploadpack,
@@ -495,7 +502,7 @@ _GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
 _GIT_CONFIG_LISTING = (
     "config", "--show-scope", "-z", "--get-regexp",
     r"^(tar|remote|url|core|credential|submodule|filter|merge|diff|gpg|pager|trailer"
-    r"|interactive|browser|man|web|extensions)\.",
+    r"|interactive|browser|man|web|extensions|alias)\.",
 )  # fmt: skip
 # Refused for every subcommand: filters run on changed files (status, diff, add), merge drivers
 # in merge/rebase/stash, trailer commands in commit --trailer.
@@ -555,6 +562,9 @@ def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
     )
     for key, value in local:
         if signs and _GIT_GPG_KEYS.fullmatch(key):
+            return key
+        # An alias ("!cmd" runs a command); git only consults it when no builtin has the name.
+        if sub and key == f"alias.{sub.lower()}":
             return key
         if _GIT_COMMAND_KEYS.fullmatch(key):
             benign = (
@@ -640,16 +650,47 @@ def _git_no_convert(args: list[str]) -> list[str]:
     return [*args[:end], *_GIT_NO_CONVERT, *_GIT_NO_CONVERT, *args[end:]]
 
 
-def _git_env(base: Mapping[str, str]) -> dict[str, str]:
-    """``base`` plus GIT_CONFIG_COUNT entries for _GIT_SAFE_CONFIG, after any the caller set."""
+def _git_env(
+    base: Mapping[str, str], pairs: Sequence[tuple[str, str]] = _GIT_SAFE_CONFIG
+) -> dict[str, str]:
+    """``base`` plus GIT_CONFIG_COUNT entries for ``pairs``, after any already set."""
     out = dict(base)
     count = next((k for k in out if k.upper() == "GIT_CONFIG_COUNT"), "GIT_CONFIG_COUNT")
     n = int(out.get(count) or 0)
-    for i, (key, value) in enumerate(_GIT_SAFE_CONFIG, n):
+    for i, (key, value) in enumerate(pairs, n):
         out[f"GIT_CONFIG_KEY_{i}"] = key
         out[f"GIT_CONFIG_VALUE_{i}"] = value
-    out[count] = str(n + len(_GIT_SAFE_CONFIG))
+    out[count] = str(n + len(pairs))
     return out
+
+
+# A submodule's own config is never listed, and the superproject's status/diff run `git status`
+# inside each submodule (its filters) unless told to ignore its work tree. diff.ignoreSubmodules
+# is pinned to dirty, but submodule.<name>.ignore (in .gitmodules or .git/config) outranks it,
+# so it is pinned per name too.
+_GIT_SUBMODULE_CAP = 64
+
+
+def _git_submodule_names(keys: Sequence[str]) -> set[str]:
+    """The <name> of every submodule.<name>.<var> in ``keys`` (case kept: names are)."""
+    return {
+        k[len("submodule.") : k.rindex(".")]
+        for k in keys
+        if k[:10].lower() == "submodule." and k.count(".") >= 2
+    }
+
+
+def _git_ignore_submodules_off(args: Sequence[str]) -> bool:
+    """``git *args`` passes --ignore-submodules=none/untracked, which looks inside submodules.
+    A bare --ignore-submodules means all."""
+    for a in args[1:]:
+        if a in ("--", "--end-of-options"):
+            return False
+        name, _, value = a.partition("=")
+        if len(name) > 2 and "--ignore-submodules".startswith(name):
+            if value.lower() not in ("", "dirty", "all"):
+                return True
+    return False
 
 
 def _safe_entry(entry: str, roots: Sequence[str]) -> bool:
@@ -1228,8 +1269,18 @@ class SafeCommandRunner:
             raise CommandDenied("working directory escapes allowed roots")
 
         child_env = None
+        git_globals: list[str] = []
         if os.path.splitext(os.path.basename(exe))[0].lower() == "git":
             child_env = _git_env(self._env)
+            # Every check below reads args[0] as the subcommand, so only global options that
+            # change nothing git runs or reads may come first (-c, -C, --exec-path, --git-dir
+            # and the rest would undo the checks or leave cwd_roots).
+            n = 0
+            while n < len(args) and args[n] in _GIT_HARMLESS_GLOBALS:
+                n += 1
+            if n < len(args) and args[n].startswith("-"):
+                raise CommandDenied(f"git global option {args[n]!r} may not be used")
+            git_globals, args = args[:n], args[n:]
             if args and args[0] in _GIT_REFUSED_SUBCOMMANDS:
                 raise CommandDenied(
                     f"git {args[0]} may not run: it runs commands from repository config"
@@ -1266,7 +1317,38 @@ class SafeCommandRunner:
             key = _git_command_key(out, args)
             if key is not None:
                 raise CommandDenied(f"git may not run: the repository config sets {key}")
-        argv = [argv0, *args]
+            if _git_ignore_submodules_off(args):
+                raise CommandDenied("git may not look inside submodules (--ignore-submodules)")
+            fields = out.decode("utf-8", "replace").split("\0")
+            names = _git_submodule_names([f.partition("\n")[0] for f in fields[1::2]])
+            top = start([argv0, "rev-parse", "--show-toplevel"])
+            if top[2] == 0:  # not 0: no work tree, so no submodule to look into
+                gitmodules = os.path.join(top[0].decode("utf-8", "replace").strip(), ".gitmodules")
+                # git reads .gitmodules from the work tree, else the index, else HEAD.
+                sources = (
+                    [["-f", gitmodules]]
+                    if os.path.isfile(gitmodules)
+                    else [["--blob", ":.gitmodules"], ["--blob", "HEAD:.gitmodules"]]
+                )
+                for source in sources:
+                    listing = [argv0, "config", *source, "-z", "--name-only", "--get-regexp"]
+                    sub_out, sub_err, code, timed_out, overflow = start([*listing, r"^submodule\."])
+                    if code in (0, 1) and not (timed_out or overflow):
+                        names |= _git_submodule_names(
+                            sub_out.decode("utf-8", "replace").split("\0")
+                        )
+                        break
+                    if source[0] == "-f" or timed_out or overflow:
+                        raise CommandDenied(
+                            "git may not run: .gitmodules could not be listed: "
+                            + sub_err[-300:].decode("utf-8", "replace")
+                        )
+            if len(names) > _GIT_SUBMODULE_CAP:
+                raise CommandDenied(f"git may not run: more than {_GIT_SUBMODULE_CAP} submodules")
+            child_env = _git_env(
+                child_env, [(f"submodule.{n}.ignore", "dirty") for n in sorted(names)]
+            )
+        argv = [argv0, *git_globals, *args]
         out, err, code, timed_out, overflow = start(argv)
 
         limit = self.max_output_bytes

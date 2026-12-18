@@ -375,3 +375,177 @@ def test_transport_keys_only_refused_for_network(tmp_path):
     assert _runner(repo, ["status"]).run("git", ["status", "--short"]).returncode == 0
     with pytest.raises(CommandDenied, match="core.sshcommand"):
         _runner(repo, ["fetch"]).run("git", ["fetch", "origin"])
+
+
+# The superproject's status/diff ran `git status` inside a submodule, and with it a filter
+# planted in the submodule's own config, which the listing never sees.
+
+
+def _submodule_with_filter(tmp_path):
+    repo, marker = _committed(tmp_path)
+    up = tmp_path / "up"
+    subprocess.run([GIT, "init", "-q", str(up)], check=True)
+    (up / "u.txt").write_text("u\n")
+    _g(up, "add", ".")
+    _g(up, "commit", "-qm", "u")
+    _g(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", up.as_posix(), "s")
+    _g(repo, "commit", "-qm", "sub")
+    sub = repo / "s"
+    (sub / ".gitattributes").write_text("*.txt filter=x\n")
+    (sub / "u.txt").write_text("v\n")
+    _g(sub, "config", "filter.x.clean", _sh(marker, "cat"))
+    return repo, marker
+
+
+def _ignore_none_in_gitmodules(repo):
+    with (repo / ".gitmodules").open("a") as f:
+        f.write("\tignore = none\n")
+
+
+def _drop_local_section(repo):
+    _g(repo, "config", "--remove-section", "submodule.s")
+    _ignore_none_in_gitmodules(repo)
+
+
+def _gitmodules_only_in_index(repo):
+    _ignore_none_in_gitmodules(repo)
+    _g(repo, "add", ".gitmodules")
+    (repo / ".gitmodules").unlink()
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "plant",
+    [
+        lambda repo: None,
+        _ignore_none_in_gitmodules,
+        lambda repo: _g(repo, "config", "submodule.s.ignore", "untracked"),
+        _drop_local_section,
+        _gitmodules_only_in_index,
+    ],
+    ids=["default", "gitmodules-none", "local-untracked", "no-local-keys", "index-gitmodules"],
+)
+@pytest.mark.parametrize("args", [["status", "--short"], ["diff"]])
+def test_submodule_filter_does_not_run(tmp_path, plant, args):
+    repo, marker = _submodule_with_filter(tmp_path)
+    plant(repo)
+    _plain(repo, *args)
+    assert marker.exists()  # control
+    marker.unlink()
+    r = _runner(repo, [args[0]]).run("git", args)
+    assert r.returncode == 0, r.stderr
+    assert not marker.exists()
+
+
+@needs_git
+def test_ignore_submodules_none_refused(tmp_path):
+    repo, marker = _submodule_with_filter(tmp_path)
+    for flag in ("--ignore-submodules=none", "--ignore-sub=untracked"):
+        with pytest.raises(CommandDenied, match="submodules"):
+            _runner(repo, ["status"]).run("git", ["status", flag])
+    r = _runner(repo, ["status"]).run("git", ["status", "--ignore-submodules"])
+    assert r.returncode == 0, r.stderr
+    assert not marker.exists()
+
+
+@needs_git
+def test_normal_submodule_status_runs(tmp_path):
+    repo, _ = _committed(tmp_path)
+    up = tmp_path / "up"
+    subprocess.run([GIT, "init", "-q", str(up)], check=True)
+    (up / "u.txt").write_text("u\n")
+    _g(up, "add", ".")
+    _g(up, "commit", "-qm", "u")
+    _g(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", up.as_posix(), "s")
+    r = _runner(repo, ["status"]).run("git", ["status", "--short"])
+    assert r.returncode == 0, r.stderr
+    assert "s" in r.stdout
+
+
+def test_submodule_names_and_cap():
+    from agentsec.sandbox.subprocess_runner import _git_submodule_names
+
+    keys = ["submodule.A.b.url", "submodule.x.path", "core.bare", "submodule.y", ""]
+    assert _git_submodule_names(keys) == {"A.b", "x"}
+
+
+@needs_git
+def test_too_many_submodule_names_refused(tmp_path):
+    repo, _ = _committed(tmp_path)
+    (repo / ".gitmodules").write_text(
+        "".join(f'[submodule "m{i}"]\n\tpath = m{i}\n' for i in range(65))
+    )
+    with pytest.raises(CommandDenied, match="more than 64"):
+        _runner(repo, ["status"]).run("git", ["status"])
+
+
+# Lane D: a git global option before the subcommand moved it off args[0], which every git check
+# reads, when the rule has no allowed_subcommands.
+
+
+def _open_runner(repo):
+    return SafeCommandRunner(
+        {"git": ExecRule(executable="git", deny_args=["--output"])},
+        cwd_roots=[str(repo)],
+        inherit_env=["PATH", "SystemRoot"],
+    )
+
+
+@needs_git
+@pytest.mark.parametrize("prefix", [[], ["--no-pager"], ["-P"], ["--no-pager", "-P"]])
+def test_harmless_global_option_keeps_checks(tmp_path, prefix):
+    repo, marker = _committed(tmp_path)
+    (repo / "f.t").write_text("2\n")
+    _g(repo, "config", "diff.external", _sh(marker, "true"))
+    _plain(repo, "diff")
+    assert marker.exists()  # control
+    marker.unlink()
+    r = _open_runner(repo).run("git", [*prefix, "diff"])
+    assert r.returncode == 0, r.stderr
+    assert r.argv[1 : 1 + len(prefix)] == prefix
+    assert not marker.exists()
+    with pytest.raises(CommandDenied, match="hook"):
+        _open_runner(repo).run("git", [*prefix, "hook", "run", "x"])
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-c", "alias.zz=!true", "zz"],
+        ["-calias.zz=!true", "zz"],
+        ["--config-env=alias.zz=X", "zz"],
+        ["--exec-path=/tmp", "zz"],
+        ["--exec-path", "/tmp", "zz"],
+        ["--exec", "zz"],
+        ["-C", "..", "status"],
+        ["--git-dir=..", "status"],
+        ["--work-tree=..", "status"],
+        ["--namespace=x", "status"],
+        ["--super-prefix=x", "status"],
+        ["--list-cmds=main"],
+        ["-p", "log"],
+        ["--paginate", "log"],
+        ["--bare", "log"],
+        ["--no-pag", "diff"],
+        ["--no-pager", "--html-path"],
+    ],
+)
+def test_other_global_options_refused(tmp_path, args):
+    repo, _ = _committed(tmp_path)
+    with pytest.raises(CommandDenied, match="global option"):
+        _open_runner(repo).run("git", args)
+
+
+@needs_git
+def test_repo_alias_refused(tmp_path):
+    repo, marker = _committed(tmp_path)
+    _g(repo, "config", "alias.zz", f"!{_sh(marker, 'true')}")
+    _g(repo, "config", "alias.st", "status")
+    with pytest.raises(CommandDenied, match="alias.zz"):
+        _open_runner(repo).run("git", ["zz"])
+    # Fail closed: an alias named like the subcommand is refused even for a builtin, which wins.
+    with pytest.raises(CommandDenied, match="alias.st"):
+        _open_runner(repo).run("git", ["st"])
+    assert _open_runner(repo).run("git", ["status"]).returncode == 0
+    assert not marker.exists()

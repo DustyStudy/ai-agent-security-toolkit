@@ -27,6 +27,7 @@ from itertools import pairwise
 
 from agentsec.sandbox.validators import (
     _MAX_PATH,
+    _win32_dos_path,
     has_win32_trailing_dot_or_space,
     path_within_roots,
 )
@@ -846,11 +847,127 @@ def _option_loads_unsafe_code(name: str, value: str, roots: Sequence[str]) -> bo
     return False
 
 
-def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
+def _start_in_job(proc: subprocess.Popen[bytes]) -> int | None:
+    """Put the suspended ``proc`` in a kill-on-close Job Object, then resume it.
+
+    Everything the command starts inherits the job, so terminating or closing it also ends
+    grandchildren whose parent already exited, which taskkill /T cannot find. Returns the job
+    handle, or None (the process still runs, killed by taskkill only) if the system refused.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", Basic),
+            ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    resume = ctypes.WinDLL("ntdll").NtResumeProcess
+    resume.argtypes = [wintypes.HANDLE]
+    handle = int(proc._handle)  # type: ignore[attr-defined]
+    job = None
+    try:
+        job = k32.CreateJobObjectW(None, None)
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if job and not (
+            # 9: JobObjectExtendedLimitInformation. Nested jobs need Windows 8 or later.
+            k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+            and k32.AssignProcessToJobObject(job, handle)
+        ):
+            k32.CloseHandle(job)
+            job = None
+    finally:
+        resume(handle)  # created suspended, so it could start nothing outside the job
+    return job
+
+
+def _close_handle(handle: int | None) -> None:
+    if handle:
+        import ctypes
+
+        # For the job this also kills what is left in it (KILL_ON_JOB_CLOSE).
+        ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(handle))
+
+
+def _hold_dir(path: str) -> int:
+    """Open directory ``path`` without FILE_SHARE_DELETE and require it to be ``path``.
+
+    While the handle is open nobody can rename the directory or one above it, so it cannot
+    be swapped for a junction between the roots check and CreateProcess. ``path`` must be
+    resolved; the handle's final path is compared, not a second lookup of the string.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    # FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES (an attributes-only handle is exempt from sharing
+    # checks); share read|write only; OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS
+    handle = k32.CreateFileW(path, 0x1 | 0x80, 0x1 | 0x2, None, 3, 0x02000000, None)
+    if not handle or handle == wintypes.HANDLE(-1).value:
+        raise CommandDenied("working directory is being changed; try again")
+    buf = ctypes.create_unicode_buffer(32768)
+    n = k32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0)
+    final = _win32_dos_path(buf.value)
+    if not n or n >= len(buf) or os.path.normcase(final) != os.path.normcase(path):
+        _close_handle(handle)
+        raise CommandDenied("working directory changed after it was checked")
+    return int(handle)
+
+
+def _kill_tree(proc: subprocess.Popen[bytes], job: int | None = None) -> None:
     """Kill ``proc`` and the processes it started, not just the direct child."""
     if sys.platform == "win32":
-        # shortcut: taskkill /T walks the tree from the parent's PID, so grandchildren orphaned
-        # after the parent exited survive; use a Job Object if that matters on Windows.
+        if job:
+            import ctypes
+
+            ctypes.WinDLL("kernel32").TerminateJobObject(ctypes.c_void_p(job), 1)
         if proc.poll() is None:
             # Full path: a bare "taskkill" would be looked up on PATH and the cwd.
             taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
@@ -862,7 +979,9 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
             )
     else:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)  # the child leads its own session/group
+            # The child leads its own session/group. A descendant that calls setsid() leaves
+            # it and survives (documented limit; the Linux no-network namespace covers it).
+            os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass  # group already gone
     if proc.poll() is None:
@@ -887,6 +1006,16 @@ def _denied_spelling(arg: str, denied: str) -> bool:
         # an attached value ("-ofile.c" for a denied "-c"); that fails closed.
         return denied[1] in arg[1:]
     return False
+
+
+# Dash look-alikes pwsh (and others) accept as a parameter prefix: U+2010-U+2015, minus sign,
+# small and fullwidth hyphen-minus. Checks read them as "-" so "\u2013Command" is "-Command".
+_DASH_LIKE = re.compile("^[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]+")
+
+
+def _ascii_dashes(arg: str) -> str:
+    """``arg`` with its leading run of dash-like characters spelled as ASCII '-'."""
+    return _DASH_LIKE.sub(lambda m: "-" * len(m.group()), arg, count=1)
 
 
 def _is_option_like(arg: str) -> bool:
@@ -1146,20 +1275,31 @@ class SafeCommandRunner:
         before ``max_output_bytes`` is ever consulted.
         """
         limit = self.max_output_bytes
-        proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False, allowlisted binary
-            argv,
-            executable=executable,
-            cwd=workdir,
-            env=self._env if child_env is None else child_env,
-            # Never hand the child our stdin: under an MCP stdio server it is the JSON-RPC
-            # channel, and a command that reads stdin would steal protocol frames.
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            # Own process group, so a timeout or overflow can kill what the command spawned.
-            start_new_session=sys.platform != "win32",
-        )
+        # Windows: keep the checked cwd from being swapped for a junction until the child has
+        # it. The child opens its own cwd handle only during startup, after resume, so this is
+        # held until the run ends; the child's own handle blocks renames for as long anyway.
+        held = _hold_dir(workdir) if sys.platform == "win32" else None
+        try:
+            proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False, allowlisted binary
+                argv,
+                executable=executable,
+                cwd=workdir,
+                env=self._env if child_env is None else child_env,
+                # Never hand the child our stdin: under an MCP stdio server it is the JSON-RPC
+                # channel, and a command that reads stdin would steal protocol frames.
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+                # Own process group, so a timeout or overflow can kill what the command spawned.
+                start_new_session=sys.platform != "win32",
+                # Windows: suspended until it is in the Job Object _start_in_job makes.
+                creationflags=0x4 if sys.platform == "win32" else 0,  # CREATE_SUSPENDED
+            )
+        except BaseException:
+            _close_handle(held)
+            raise
+        job = _start_in_job(proc) if sys.platform == "win32" else None
         buffers = {"out": bytearray(), "err": bytearray()}
         overflow = threading.Event()
 
@@ -1177,7 +1317,7 @@ class SafeCommandRunner:
                         buf.extend(chunk[:room])
                     if len(buf) > limit:
                         overflow.set()
-                        _kill_tree(proc)  # stop the producers; keep draining until pipe closes
+                        _kill_tree(proc, job)  # stop the producers; keep draining until pipe closes
 
         threads = [
             threading.Thread(target=pump, args=(proc.stdout, "out"), daemon=True),
@@ -1193,11 +1333,13 @@ class SafeCommandRunner:
                 timed_out = True
             # Also after a normal exit: background children it left behind must not outlive the
             # call or hold the output pipes open past the timeout.
-            _kill_tree(proc)
+            _kill_tree(proc, job)
             proc.wait()
             for t in threads:
                 t.join(timeout=5)
         finally:
+            _close_handle(job)
+            _close_handle(held)
             for t, stream in zip(threads, (proc.stdout, proc.stderr), strict=True):
                 # A reader still blocked after the join (a surviving grandchild holds the pipe
                 # open) keeps its pipe: close() would wait on the lock that read holds. That
@@ -1231,18 +1373,20 @@ class SafeCommandRunner:
             not args or args[0] not in rule.allowed_subcommands
         ):
             raise CommandDenied(f"subcommand must be one of {rule.allowed_subcommands}")
-        for a in args:
-            if any(_denied_spelling(a, d) for d in rule.deny_args):
+        # Option checks see dash look-alikes as "-"; an allowed "\u2013NoProfile" still passes.
+        dashed = [_ascii_dashes(a) for a in args]
+        for a, d_a in zip(args, dashed, strict=True):
+            if any(_denied_spelling(d_a, d) for d in rule.deny_args):
                 raise CommandDenied(f"argument {a!r} is denied")
             if rule.arg_pattern is not None and not re.fullmatch(rule.arg_pattern, a):
                 raise CommandDenied(f"argument {a!r} does not match allowed pattern")
-        check_options(args, rule)
+        check_options(dashed, rule)
         # The operator's own exact_args are trusted; other arguments a rule checks are not.
         checks_args = rule.exact_args is None and (
             rule.allowed_options is not None or bool(rule.deny_args) or rule.arg_pattern is not None
         )
         if checks_args:
-            for a in args:
+            for a in dashed:
                 # gcc/clang, binutils, java/javac and rustc expand "@file" into arguments, on every
                 # platform and even after "--". The agent can write that file inside cwd_roots, so
                 # it would bring in options the checks above never saw (gcc -wrapper runs a command).

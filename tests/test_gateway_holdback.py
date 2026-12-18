@@ -717,6 +717,7 @@ _APAD = "".join(f' a{i}="ordinary description text number {i}"' for i in range(8
         '{"value"\u200b: "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
         '{"&#118;alue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
         '{"&#x76;alue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"%76alue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
         ('{"value": "PW"' + _PAD + ', "name": "DB_PASSWORD"}').replace('"', "&quot;"),
         # An attribute a name can still follow inside its tag.
         '<input value="PW"' + _APAD + ' name="db_password" id="q">',

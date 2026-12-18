@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
+from urllib.parse import unquote
 
 from agentsec.middleware.redact import _fold_char, fold
 from agentsec.middleware.validators import (
@@ -67,6 +68,8 @@ def _value_first(window: str) -> bool:
     readings = [fold(window)]
     if "&" in readings[0]:
         readings.append(fold(_unescape(readings[0])))
+    if "%" in readings[0]:  # the secret rules also read percent-decoded windows ("%76alue")
+        readings.append(fold(unquote(readings[0])))
     for text in readings:
         pos = 0
         while m := _VALUE_KEY.search(text, pos):

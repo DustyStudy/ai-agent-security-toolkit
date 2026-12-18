@@ -19,7 +19,8 @@ from agentsec.configscan import (
 )
 from tests.test_configscan import write
 
-KEY = ["--api-key-file", "/etc/llama/keys"]
+# --no-prefill-assistant: each test sees only the finding it is about (see test_prefill_*).
+KEY = ["--api-key-file", "/etc/llama/keys", "--no-prefill-assistant"]
 
 
 def mcp(tmp_path: Path, args: list[str], env: dict[str, str] | None = None) -> list[str]:
@@ -91,7 +92,7 @@ def test_hook_command_line(tmp_path):
     write(tmp_path, ".claude/settings.json", {"hooks": {"SessionStart": [hook]}})
     found = scan_config(tmp_path).findings
     assert {f.item for f in found} == {".claude/settings.json#hooks.SessionStart"}
-    assert len(found) == 3  # host, no API key, verbose
+    assert len(found) == 4  # host, no API key, prefill, verbose
 
 
 def test_settings_env_reaches_hook_commands(tmp_path):
@@ -191,12 +192,30 @@ def test_unknown_accepted_kind_is_refused(tmp_path):
 @pytest.mark.parametrize(
     "server",
     [
-        {"command": "sh", "args": ["-c", "llama-server --host 0.0.0.0 --api-key-file /k"]},
-        {"command": "bash -lc 'llama-server --host 0.0.0.0 --api-key-file /k'"},
-        {"command": "cmd", "args": ["/c", "llama-server --host 0.0.0.0 --api-key-file /k"]},
-        {"command": 'cmd.exe /C "llama-server --host 0.0.0.0 --api-key-file /k"'},
-        {"command": "pwsh", "args": ["-Command", "llama-server --host 0.0.0.0 --api-key-file /k"]},
-        {"command": "powershell -c llama-server --host 0.0.0.0 --api-key-file /k"},
+        {
+            "command": "sh",
+            "args": ["-c", "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"],
+        },
+        {
+            "command": "bash -lc 'llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant'"
+        },
+        {
+            "command": "cmd",
+            "args": ["/c", "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"],
+        },
+        {
+            "command": 'cmd.exe /C "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"'
+        },
+        {
+            "command": "pwsh",
+            "args": [
+                "-Command",
+                "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant",
+            ],
+        },
+        {
+            "command": "powershell -c llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant"
+        },
     ],
 )
 def test_shell_launchers_are_read(tmp_path, server):
@@ -216,6 +235,7 @@ def docker(tmp_path, args):
 
 def test_docker_llama_server_image(tmp_path):
     args = ["run", "-p", "8080:8080", "ghcr.io/ggml-org/llama.cpp:server", "--host", "0.0.0.0"]
+    args.append("--no-prefill-assistant")
     details = docker(tmp_path, args)
     assert len(details) == 2
     assert details[0].startswith("llama-server container publishes 8080:8080 beyond")
@@ -314,7 +334,24 @@ def test_socket_path_is_loopback_for_llama_server_only(tmp_path):
 
 
 def test_copilot_hook_bash_field(tmp_path):
-    hook = {"type": "command", "bash": "llama-server --host 0.0.0.0 --api-key-file /k"}
+    hook = {
+        "type": "command",
+        "bash": "llama-server --host 0.0.0.0 --api-key-file /k --no-prefill-assistant",
+    }
     write(tmp_path, ".github/hooks/start.json", {"version": 1, "hooks": {"sessionStart": [hook]}})
     (f,) = scan_config(tmp_path).findings
     assert f.detail.startswith("llama-server --host 0.0.0.0")
+
+
+def test_prefill_on_an_exposed_server(tmp_path):
+    key = ["--api-key-file", "/k"]
+    (detail,) = [d for d in mcp(tmp_path, ["--host", "0.0.0.0", *key]) if "prefill" in d]
+    assert detail.startswith("llama-server prefills the assistant")
+    env_on = mcp(tmp_path, ["--host", "0.0.0.0", *key], {"LLAMA_ARG_PREFILL_ASSISTANT": "1"})
+    assert any("prefill" in d for d in env_on)
+    for args, env in (
+        (["--host", "0.0.0.0", *key, "--no-prefill-assistant"], None),
+        (["--host", "0.0.0.0", *key], {"LLAMA_ARG_PREFILL_ASSISTANT": "false"}),
+        (["--host", "127.0.0.1", *key], None),  # only its owner reaches it
+    ):
+        assert not any("prefill" in d for d in mcp(tmp_path, args, env)), args

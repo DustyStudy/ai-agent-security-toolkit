@@ -9,6 +9,7 @@ from typing import Any
 
 from agentsec.middleware.dlp import CATEGORY_OF, DEFAULT_DLP, DlpPolicy
 from agentsec.middleware.validators import (
+    ACTIVE_CONTENT,
     DlpValidator,
     OutputGuard,
     OutputValidator,
@@ -32,6 +33,7 @@ class GroupPolicy:
     argument_guard: OutputGuard
     block_on_injection: bool
     spotlight_tool_results: bool
+    reject_assistant_prefill: bool = False  # a last message from the assistant: 400
     stream_mode: str = "buffer"  # holdback: stream text that is held_chars behind and checked
     holdback_chars: int = 256
     mcp: frozenset[str] | None = frozenset()  # MCP upstreams this group may reach; None: all
@@ -69,12 +71,16 @@ def group_policy(
     protected: Iterable[str] = (),
     block_on_injection: bool = True,
     spotlight_tool_results: bool = False,
+    reject_assistant_prefill: bool = False,
     stream_mode: str = "buffer",
     holdback_chars: int = 256,
     mcp: Iterable[str] | None = (),
     dlp: DlpPolicy = DEFAULT_DLP,
+    active_content: str = "block",
 ) -> GroupPolicy:
     protected = tuple(protected)
+    if not isinstance(active_content, str) or active_content not in ACTIVE_CONTENT:
+        raise ValueError(f"output.active_content must be one of {', '.join(ACTIVE_CONTENT)}")
     # An address can be 254 characters, a credential rule reads up to ~470 characters of
     # context before its value (the window keeps 2 * hold of it), and a custom detector's
     # longest match is unknown: a shorter window could release a value before it matches.
@@ -116,11 +122,15 @@ def group_policy(
         mode=mode,
         models=None if models is None else frozenset(models),
         output_guard=OutputGuard.default(
-            allowed_hosts=tuple(allowed_hosts), protected=protected, dlp=dlp
+            allowed_hosts=tuple(allowed_hosts),
+            protected=protected,
+            dlp=dlp,
+            active_content=ACTIVE_CONTENT[active_content],
         ),
         argument_guard=OutputGuard(arg_validators),
         block_on_injection=block_on_injection,
         spotlight_tool_results=spotlight_tool_results,
+        reject_assistant_prefill=reject_assistant_prefill,
         stream_mode=stream_mode,
         holdback_chars=holdback_chars,
         mcp=None if mcp is None else frozenset(mcp),

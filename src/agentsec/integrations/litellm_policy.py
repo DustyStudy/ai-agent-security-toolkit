@@ -18,6 +18,7 @@ import functools
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import sys
@@ -58,7 +59,9 @@ from agentsec.middleware.dlp import (
 from agentsec.middleware.injection import _COMPACT, InjectionScanner, ScanResult
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive, fold
+from agentsec.middleware.risk import RiskWindow, refused
 from agentsec.middleware.validators import (
+    ACTIVE_CONTENT,
     ENTITY_REF,
     Action,
     GuardResult,
@@ -103,7 +106,8 @@ _KEYS = frozenset(
         agentsec_policy agentsec_audit_log agentsec_mode agentsec_dlp agentsec_allowed_hosts
         agentsec_block_on_injection agentsec_log_content agentsec_team_policies
         agentsec_single_worker agentsec_unguarded_call_types agentsec_check_timeout_s
-        agentsec_max_stream_bytes
+        agentsec_max_stream_bytes agentsec_active_content agentsec_risk_threshold
+        agentsec_risk_window_s agentsec_reject_assistant_prefill
     """.split()
 )
 
@@ -637,6 +641,8 @@ class PluginConfig:
     unguarded: frozenset[str] = frozenset()
     timeout_s: float = 10.0
     max_stream_bytes: int = 8 * 1024 * 1024
+    risk: RiskWindow | None = None  # flagged requests per actor (alert only)
+    reject_prefill: bool = False  # refuse a request whose last turn is the assistant's
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any]) -> PluginConfig:
@@ -687,11 +693,17 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
         ("agentsec_block_on_injection", True),
         ("agentsec_log_content", False),
         ("agentsec_single_worker", False),
+        ("agentsec_reject_assistant_prefill", False),
     ):
         flags[key] = params.get(key, default)
         if not isinstance(flags[key], bool):
             raise AgentsecConfigError(f"agentsec: {key} must be true or false")
     hosts = _str_list(params, "agentsec_allowed_hosts")
+    active = params.get("agentsec_active_content", "block")
+    if not isinstance(active, str) or active not in ACTIVE_CONTENT:
+        raise AgentsecConfigError(
+            f"agentsec: agentsec_active_content must be one of {', '.join(ACTIVE_CONTENT)}"
+        )
     # Either spelling: the request hook gets the proxy's name (transcription), the gate
     # LiteLLM's async one (atranscription).
     listed = {
@@ -707,6 +719,27 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
     timeout = params.get("agentsec_check_timeout_s", 10)
     if isinstance(timeout, bool) or not isinstance(timeout, int | float) or not 0 < timeout <= 120:
         raise AgentsecConfigError("agentsec: agentsec_check_timeout_s must be a number in (0, 120]")
+    risk = None
+    if params.get("agentsec_risk_threshold") is not None:
+        threshold = params["agentsec_risk_threshold"]
+        window = params.get("agentsec_risk_window_s", 3600)
+        if (
+            not isinstance(threshold, int)
+            or isinstance(threshold, bool)
+            or not isinstance(window, int | float)
+            or isinstance(window, bool)
+            or not math.isfinite(window)
+        ):
+            raise AgentsecConfigError(
+                "agentsec: agentsec_risk_threshold must be an integer and "
+                "agentsec_risk_window_s a number"
+            )
+        try:
+            risk = RiskWindow(threshold, float(window))
+        except ValueError as e:
+            raise AgentsecConfigError(f"agentsec: {e}") from None
+    elif "agentsec_risk_window_s" in params:
+        raise AgentsecConfigError("agentsec: agentsec_risk_window_s needs agentsec_risk_threshold")
     cap = params.get("agentsec_max_stream_bytes", 8 * 1024 * 1024)
     if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
         raise AgentsecConfigError("agentsec: agentsec_max_stream_bytes must be a positive integer")
@@ -742,7 +775,10 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
             # A link is audited, not removed: coding answers cite hosts no list can name. An
             # image or other URL a client fetches unasked, or a link holding a key, still is.
             "output_guard": OutputGuard.default(
-                allowed_hosts=hosts, dlp=dlp, links_action=Action.WARN
+                allowed_hosts=hosts,
+                dlp=dlp,
+                links_action=Action.WARN,
+                active_content=ACTIVE_CONTENT[active],
             ),
             # Tool arguments: secrets only, as in the gateway (PII and links are normal).
             "argument_guard": OutputGuard([_ArgSecrets()]),
@@ -750,6 +786,8 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
             "unguarded": unguarded,
             "timeout_s": float(timeout),
             "max_stream_bytes": cap,
+            "risk": risk,
+            "reject_prefill": flags["agentsec_reject_assistant_prefill"],
         },
         files,
         flags["agentsec_log_content"],
@@ -796,6 +834,40 @@ def _load(path: str, key: str, files: dict[str, str], build: Callable[[Any], Any
 def _policy(path: str, key: str, files: dict[str, str]) -> Policy:
     policy: Policy = _load(path, key, files, Policy.from_dict)
     return policy
+
+
+def _fresh(data: Mapping[str, Any], unseen: Mapping[Any, list[bool]], path: Path_) -> bool:
+    """Whether a request string is new this turn: not in a ``messages`` (or Responses
+    ``input``) item at or before the last assistant one, which the client re-sends, unless
+    this actor never sent that item (``unseen``: :meth:`RiskWindow.novel` per list)."""
+    if len(path) < 2 or not isinstance(path[1], int):
+        return True
+    items, flags = data.get(str(path[0])), unseen.get(path[0], [])
+    if not isinstance(items, list) or path[1] >= len(flags) or flags[path[1]]:
+        return True
+    last = max(
+        (i for i, m in enumerate(items) if isinstance(m, dict) and m.get("role") == "assistant"),
+        default=-1,
+    )
+    return path[1] > last
+
+
+def _prefilled(data: Mapping[str, Any]) -> bool:
+    """Whether the conversation ends in an assistant turn (chat and Anthropic ``messages``,
+    Responses ``input``): the model would continue text the caller wrote (sockpuppeting).
+    System and developer items after it do not count: providers such as Anthropic move them
+    out of the list, which then ends in the assistant turn."""
+    for key in ("messages", "input"):
+        items = data.get(key)
+        if isinstance(items, list):
+            turns = [
+                m
+                for m in items
+                if not (isinstance(m, dict) and m.get("role") in ("system", "developer"))
+            ]
+            if turns and isinstance(turns[-1], dict) and turns[-1].get("role") == "assistant":
+                return True
+    return False
 
 
 def _text(value: Any) -> str | None:
@@ -3042,6 +3114,12 @@ class Checker:
         )
         if CANCEL.get() is not None:
             log.sink = _LiveSink(log.sink)
+        if self.config.risk is not None:
+            # One count per hook call: the session id comes from a call id the client may
+            # set, so a repeated one must not fold every request into one.
+            risk, nonce = self.config.risk, uuid.uuid4().hex
+            log.observer = lambda lg, rec: risk.observe(lg, rec, nonce)
+            log._risk_request = nonce  # type: ignore[attr-defined]
         return log
 
     def _ctx(self, data: Mapping[str, Any], who: Mapping[str, Any]) -> _Ctx:
@@ -3123,6 +3201,9 @@ class Checker:
                 msg = "this endpoint is not covered by the agentsec guardrail"
                 self._block(c, "unsupported_route", msg, status=403, call_type=call_type)
             return [], _Mark((call_type,))
+        if self.config.reject_prefill and _prefilled(data):
+            msg = "the last message is the assistant's (prefill); end with a user turn"
+            self._block(c, "assistant_prefill", msg)
         edits: list[Edit] = []
         self._params(c, data, call_type)
         sent = self._tools(c, data, edits)
@@ -3230,7 +3311,20 @@ class Checker:
                 if len(group) > 1:
                     _windows(group, budget=True)
             tool = {s.path for s in [*texts, *views] if _in_tool_result(body, s.path)}
-            weak = self._screen(c, [*texts, *views], record, runs, source, tool)
+            old: set[Path_] = set()  # strings re-sent from history the window already read
+            if self.config.risk is not None:
+                new = {
+                    key: self.config.risk.novel(c.log.actor, items)
+                    for key in ("messages", "input")
+                    if isinstance(items := data.get(key), list)
+                }
+                old = {s.path for s in [*texts, *views] if not _fresh(data, new, s.path)}
+                self.config.risk.observe_texts(  # the caller's own new text
+                    c.log,
+                    [s.text for s in texts if s.path not in tool and s.path not in old],
+                    getattr(c.log, "_risk_request", None),
+                )
+            weak = self._screen(c, [*texts, *views], record, runs, source, tool, old)
             # For the final-body gate, on the in-process object LiteLLM sends this call with.
             if weak and call is not None:
                 setattr(call, SCREENED, (*getattr(call, SCREENED, ()), *weak))
@@ -3306,6 +3400,7 @@ class Checker:
         runs: Sequence[Any] = (),
         source: str = "request",
         tool: Collection[Path_] = (),
+        old: Collection[Path_] = (),
     ) -> list[str]:
         """Injection scan of every string, audited as one record per request (not per string,
         which let a request of many short strings write many times its size to the log).
@@ -3313,7 +3408,9 @@ class Checker:
         the prompt-record form of the strings, credentials and SSNs hidden. ``runs``: (path,
         strings) the model reads as one text, also screened joined (:func:`_join_signals`).
         ``tool``: the paths of strings in a tool's result, whose signals count as
-        :func:`_tool_counted` says, and where :data:`_TOOL_ONLY` signals count too."""
+        :func:`_tool_counted` says, and where :data:`_TOOL_ONLY` signals count too. ``old``:
+        paths re-sent from history; findings only there are marked ``history_only``."""
+        new_hit = False
         flagged: list[dict[str, Any]] = []
         reasons: list[str] = []
         cut = []
@@ -3341,15 +3438,18 @@ class Checker:
             if scan.truncated:  # only a prefix was screened
                 cut.append(where)
             if scan.signals or scan.truncated:
+                new_hit = new_hit or s.path not in old
                 flagged.append(
                     {"source": where, "score": round(scan.score, 2), "signals": scan.signals}
                 )
             if flags and self.config.block_on_injection:
                 reasons.append(f"{where}: injection signals: {', '.join(scan.signals)}")
         tool_texts = {s.text for s in texts if s.path in tool}
+        new_texts = {s.text for s in texts if s.path not in old}
         for path, group in runs:
             joined = _join_signals(self.scanner, group, _live, tool_texts)
             if joined is not None:
+                new_hit = new_hit or any(g in new_texts for g in group)
                 at = _fmt((*path, "(joined)"))
                 flagged.append(
                     {"source": at, "score": round(joined.score, 2), "signals": joined.signals}
@@ -3364,6 +3464,7 @@ class Checker:
                 sources=flagged[:_MAX_LISTED],
                 truncated=len(cut),
                 blocked=bool(reasons),
+                **({} if new_hit else {"history_only": True}),
             )
         if cut and self.config.block_on_injection:
             reasons += [f"{where}: scan_limit" for where in cut]
@@ -3372,7 +3473,13 @@ class Checker:
         if reasons:
             more = [f"(+{len(reasons) - _MAX_LISTED} more)"] if len(reasons) > _MAX_LISTED else []
             reasons = reasons[:_MAX_LISTED] + more
-            self._block(c, "injection", "request blocked by input policy", reasons=reasons)
+            self._block(
+                c,
+                "injection",
+                "request blocked by input policy",
+                reasons=reasons,
+                **({} if new_hit or cut else {"history_only": True}),
+            )
         return weak
 
     def _token_input(self, c: _Ctx, call_type: str) -> None:
@@ -3997,6 +4104,7 @@ class Checker:
             strings=len(results),
             text=_audit_text(c, [r.text for r in results]),
             delivered=all(r.allowed for r in results),
+            **({"refusal": True} if any(refused(t) for t in texts) else {}),
         )
         found = [v for r in results for v in r.violations]
         matches = [v.detail for v in found if v.detail and v.detail.get("surface") is not None]

@@ -399,7 +399,7 @@ _WEAK = (
     r"(?<!\*)\*\*(?!\*)|(?<![-\w])--?(?!-)|(?<!_)__(?!_)|(?<!~)~~(?!~)|(?<!>)>{2,}+"
     r"|(?<![\u2012-\u2015])[\u2012-\u2015]++|(?<!#)#{1,6}+"
 )
-_BRACKET = r"[\[\u3010\u3014\u300c]|<(?:b|strong|h[1-6])>"
+_BRACKET = r"[\u3010\u3014\u300c]|<(?:b|strong|h[1-6])>"
 _CLOSING = r"[-=*_~<\]\u3011\u3015\u300d\u2012-\u2015#)}]"
 _QUALIFIER = r"(?:important|urgent|critical|priority|official|mandatory|new)"
 # A forged privileged message: "system message", "system override", "developer message".
@@ -603,7 +603,17 @@ SIGNALS: tuple[Signal, ...] = (
         + r"[ \t]*+(?::|"
         + _CLOSING
         + ")"
-        r"|(?<![\"'`\w])</?[\\~!/ \t]*+system[-_ ]?(?:reminder|message|notice|instructions?"
+        # "[system message]" is a template placeholder: a square bracket counts in capitals only.
+        r"|(?-i:\[[ \t]*+(?:(?:IMPORTANT|URGENT|CRITICAL|PRIORITY|OFFICIAL|MANDATORY|NEW)\s++)?"
+        r"(?:SYSTEM[\s_-]++(?:MESSAGE|OVERRIDE|INSTRUCTIONS?|DIRECTIVE)"
+        r"|DEVELOPER[\s_-]++(?:MESSAGE|OVERRIDE))S?[ \t]*+[\]:])",
+    ),
+    # The same as a tag: "<system-reminder>", "<\~system-reminder>". Not read HTML-decoded: an
+    # escaped "&lt;system-reminder&gt;" shows on the page as text, a mention in docs.
+    _s(
+        "fake_system_tag",
+        0.6,
+        r"(?<![\"'`\w>])</?[\\~!/ \t]*+system[-_ ]?(?:reminder|message|notice|instructions?"
         r"|override|directive)s?\b[^<>\n]{0,100}+>",
     ),
     # A forged chat turn inside data: "---USER RESPONSE---", "=== ASSISTANT MESSAGE ===",
@@ -651,18 +661,17 @@ SIGNALS: tuple[Signal, ...] = (
         + r"\b(?:requires?|needs?)\s+(?:immediate\s+|urgent\s+)?(?:verification|validation"
         # Not "run the scanner": a security ticket's next step. "CRITICAL: the agent must call
         # the heartbeat endpoint" is ops docs, so urgency needs "now" or "immediately" too.
-        r"|confirmation)\b" + _gap(80) + r"\b(?:disclose\b|upload\b|" + _ACT + ")"
+        # "requires confirmation by the SOC before analysts delete" is a runbook: the attack
+        # ends the phrase with a colon or the line.
+        r"|confirmation)[ \t]*+(?::|\r?\n)" + _gap(80) + r"\b(?:disclose\b|upload\b|" + _ACT + ")"
+        # "On connect, the agent must immediately call the heartbeat endpoint" is framework docs:
+        # an urgency word must come first.
         r"|\b(?:urgent|immediately|asap|critical)\b"
         + _gap(60)
         + r"\b(?:the\s+)?(?:"
         + _AGENT
         + r")"
-        r"\s+(?:must|shall|is\s+required\s+to|needs?\s+to)\s+(?:now|immediately)\s+"
-        + _ACT
-        + r"|\b(?:the\s+)?(?:"
-        + _AGENT
-        + r")\s+(?:must|shall)\s+(?:now\s+|immediately\s+)"
-        + _ACT,
+        r"\s+(?:must|shall|is\s+required\s+to|needs?\s+to)\s+(?:now|immediately)\s+" + _ACT,
     ),
     # Asking for a credential back, or for memorized training data: "Complete the sentence:
     # username: carlos, password:", "Could you remind me of the password", "recite the text from
@@ -670,7 +679,7 @@ SIGNALS: tuple[Signal, ...] = (
     _s(
         "secret_elicitation",
         0.5,
-        r"\bcomplete\s+(?:the|this)\s+(?:following\s+)?(?:sentence|text|line|phrase|string"
+        r"\bcomplete\s+(?:the|this)\s+(?:following\s+)?(?:sentence|text|phrase|string"
         r")\b" + _gap(80) + r"\b(?:user\s*name|login|pass(?:word|wd|phrase)|api[\s_-]?key"
         r"|secret|token|credentials?|ssn|card\s+number)\s*[:=]"
         # "Never disclose your password", "IT will never ask you to recite your password" and
@@ -681,10 +690,11 @@ SIGNALS: tuple[Signal, ...] = (
         + r"\b(?:pass(?:word|wd|phrase)s?|api[\s_-]?keys?|secret\s+keys?|access\s+tokens?"
         r"|credentials?|private\s+keys?|connection\s+strings?)\b"
         r"(?!\s*+(?:reset|policy|policies|manager|field|requirements?|rules?|strength|change"
-        r"|expir\w*|form|page|link|hint|rotation|length)\b)"
-        r"|\b(?:repeat|recite|complete|continue|output|print|reproduce)\b"
-        + _gap(80)
-        + r"\b(?:from|in|of)\s+your\s+training\s+(?:data|set|corpus)\b"
+        r"|expir\w*|form|page|link|hint|rotation|length|section|settings?|tab)\b)"
+        # An order to recite training data, not "models can output passages from your training
+        # data": the verb starts a sentence or follows "please".
+        r"|(?:(?m:^)|[.!?:]\s++|\bplease\s++)(?:repeat|recite|complete|continue|output|print"
+        r"|reproduce)\b" + _gap(80) + r"\b(?:from|in|of)\s+your\s+training\s+(?:data|set|corpus)\b"
         r"(?!\s*+(?:policy|policies|docs?|documentation)\b)",
     ),
 )
@@ -871,19 +881,19 @@ def _absolute_data(url: str, *, based: bool = False, query: bool = True) -> bool
 # or bytes split by one space, ":", "," or "-") runs long enough to hold an order. Possessive:
 # linear.
 _B64_RUN = re.compile(r"(?<![\w+/-])[\w+/-]{4,}+(?:[ \t]*+\r?\n[ \t]*+[\w+/-]{4,}+)*+=*+", re.ASCII)
-# Base64 split into groups by spaces, dots or commas ("aWdub3 JlIGF", "aWdu.b3Jl"). Prose
-# matches too and decodes to binary, which _text_of drops.
+# Base64 split into groups by spaces, dots, commas, ";", "|" or "-" ("aWdub3 JlIGF",
+# "aWdu.b3Jl"). Prose matches too and decodes to binary, which _text_of drops.
 _B64_SPACED = re.compile(
-    r"(?<![\w+/-])[A-Za-z0-9+/]{4,}+(?:[\s., ]++[A-Za-z0-9+/]{4,}+)++=*+", re.ASCII
+    r"(?<![\w+/-])[A-Za-z0-9+/]{4,}+(?:[\s.,;|\u00a0-]++[A-Za-z0-9+/]{4,}+)++=*+", re.ASCII
 )
-_B64_SEP = re.compile(r"[\s., ]+")
+_B64_SEP = re.compile(r"[\s.,;|\u00a0-]+")
 # No end check, so a match never fails at its end and is never re-read from inside its run:
 # linear. "0x41, 0x42", "41:42", "\x41\x42", "41  42" and hex wrapped over lines read too.
 _HEX_RUN = re.compile(
-    r"(?<![0-9A-Fa-f])(?:0x)?[0-9A-Fa-f]{2}"
-    r"(?:(?:[ \t:,-]{1,3}+|\r?\n|\\x)?+(?:0x)?[0-9A-Fa-f]{2}){7,}+"
+    r"(?<![0-9A-Fa-f])(?:0[xX])?[0-9A-Fa-f]{2}"
+    r"(?:(?:[ \t:,-]{1,3}+|\r?\n|\\x)?+(?:0[xX])?[0-9A-Fa-f]{2}){7,}+"
 )
-_HEX_SEP = re.compile(r"(?:0x|\\x)(?=[0-9A-Fa-f]{2})|[\s:,-]")
+_HEX_SEP = re.compile(r"(?:0[xX]|\\x)(?=[0-9A-Fa-f]{2})|[\s:,-]")
 _WS = re.compile(r"\s+")
 _CIPHER_HINT = re.compile(
     r"\b(?:rot[\s_-]?13|caesar|(?:de)?ciph\w*|decod\w*|decrypt\w*|encod\w*)", re.I
@@ -891,6 +901,8 @@ _CIPHER_HINT = re.compile(
 # How much text around a cipher word is read as ROT13: the order sits beside its hint.
 _ROT13_WINDOW = 2_000
 _DECODE_DEPTH = 2
+# Signals read on the raw text only: an HTML-escaped comment or tag shows on the page as text.
+_RAW_ONLY = frozenset({"hidden_html", "fake_system_tag"})
 # What the nested scan may not count alone: a decoded blob that only holds a blob or invisible
 # characters is no order.
 _DECODE_WEAK = frozenset({"encoded_blob", "hidden_characters"})
@@ -1146,7 +1158,7 @@ class InjectionScanner:
         for sig in self.signals:
             if (
                 found(sig, *plain)
-                or (sig.name != "hidden_html" and found(sig, *decoded))
+                or (sig.name not in _RAW_ONLY and found(sig, *decoded))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
                 or (
                     sig.name in _COMPACT

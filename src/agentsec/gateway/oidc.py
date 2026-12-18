@@ -201,6 +201,11 @@ class OidcVerifier:
             or len(user) > 256
         ):
             raise TokenRejected(f"claim {s.user_claim!r} is missing or not a usable string")
+        # An IdP that says the address is unverified (self-registration, social sign-up) lets
+        # anyone claim alice@corp: never take it as the identity. Absent: the IdP must verify.
+        verified = claims.get("email_verified", True)
+        if s.user_claim == "email" and verified is not True and verified != "true":
+            raise TokenRejected("claim 'email' is not verified (email_verified)")
         iat = claims.get("iat")
         if not isinstance(iat, int | float) or not math.isfinite(iat):
             raise TokenRejected("claim 'iat' must be a number")  # PyJWT accepts "123" too

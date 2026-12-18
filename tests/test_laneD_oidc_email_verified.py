@@ -29,3 +29,14 @@ def test_a_verified_or_unstated_email_is_accepted():
 
 def test_other_user_claims_ignore_email_verified():
     assert verifier().verify(token(email=EMAIL, email_verified=False))[0] == "alice"
+
+
+def test_another_claim_carrying_the_unverified_email_is_refused():
+    v = verifier(user_claim="preferred_username")
+    tok = token(email=EMAIL, preferred_username="Alice@Corp.Example", email_verified=False)
+    with pytest.raises(TokenRejected, match="email_verified"):
+        v.verify(tok)
+    with pytest.raises(TokenRejected, match="email_verified"):  # no email claim at all
+        v.verify(token(preferred_username=EMAIL, email_verified=False))
+    with pytest.raises(TokenRejected, match="email_verified"):
+        verifier(user_claim="Email").verify(token(Email=EMAIL, email_verified=False))

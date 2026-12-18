@@ -88,6 +88,11 @@ def prompt_secrets(prompt: str) -> str | None:
 _OPERATOR = re.compile(r"^[;&|()<>`\n]+$")
 
 
+# A line continuation: bash's backslash-newline (removed even inside a word) and
+# PowerShell's backtick-newline.
+_CONTINUATION = re.compile(r"[\\`]\r?\n")
+
+
 def _segments(command: str) -> list[tuple[str, list[str]]]:
     """The simple commands of a shell line, split at ; & | ( ) < > and newlines, each with
     the operators before it.
@@ -95,6 +100,7 @@ def _segments(command: str) -> list[tuple[str, list[str]]]:
     shortcut: no variables, aliases, ``bash -c`` or subshell bodies are followed; a command
     that hides git behind one of them is not seen (see docs/REFERENCE.md).
     """
+    command = _CONTINUATION.sub("", command)
     command = re.sub(r"\$(?=['\"])", "", command)  # $'..' and $"..": read as plain quotes
     lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>`\n")
     lex.whitespace = " \t\r"
@@ -338,7 +344,8 @@ def commit_secrets(command: str, cwd: str | None) -> list[str]:
     is itself a reason.
     """
     reasons: list[str] = []
-    if "commit" not in re.sub(r"[\\'\"$]", "", command):  # c\ommit, co''mmit, co$'mmit'
+    # c\ommit, co''mmit, co$'mmit', com\<newline>mit
+    if "commit" not in re.sub(r"[\\'\"$]", "", _CONTINUATION.sub("", command)):
         return reasons  # most commands: no parsing, no git
     if _MOVES_GIT.search(command):
         # Set anywhere in the line (export, $env:, a prefix): the check would read another

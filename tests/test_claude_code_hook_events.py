@@ -262,6 +262,14 @@ def test_folder_change_into_a_clean_repo_passes(tmp_path):
         assert claude_code_git.commit_secrets(command, str(tmp_path / "A")) == []
 
 
+def test_line_continuation_does_not_hide_commit(repo):
+    stage(repo, "c.py", f'T = "{GH_TOKEN}"\n')
+    for command in ("git \\\ncommit -m wip", "git com\\\r\nmit -m wip", "git `\ncommit -m wip"):
+        assert claude_code_git.commit_secrets(command, str(repo)) == [
+            "git commit would record a credential in c.py (github_token)"
+        ]
+
+
 def test_commit_of_placeholder_env_example_passes(repo, tmp_path):
     stage(repo, ".env.example", "OPENAI_API_KEY=sk-EXAMPLE\nAPI_KEY=changeme\nDB_PASSWORD=\n")
     stage(repo, "sample.py", f'KEY_ID = "{AWS_SAMPLE_ID}"\n')

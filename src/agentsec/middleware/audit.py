@@ -472,6 +472,9 @@ class AuditLogger:
         self.sink = sink
         self.session_id = session_id or uuid.uuid4().hex
         self.actor = actor
+        # Called with (logger, record) after each record is written, outside the chain lock:
+        # cross-request checks (agentsec.middleware.risk) read the signals as they are logged.
+        self.observer: Callable[[AuditLogger, dict[str, Any]], None] | None = None
         self._redact = redact
         self._log_content = log_content
         self._preview_chars = preview_chars
@@ -515,7 +518,12 @@ class AuditLogger:
             self.sink.write(record)
             head.seq += 1
             head.prev_hash = record["hash"]
-            return record
+        if self.observer is not None:
+            try:
+                self.observer(self, record)
+            except Exception:  # noqa: BLE001 - the record is written; the caller goes on
+                _LOG.warning("audit observer failed", exc_info=True)
+        return record
 
     def _clean_field(self, key: str, value: Any) -> Any:
         try:

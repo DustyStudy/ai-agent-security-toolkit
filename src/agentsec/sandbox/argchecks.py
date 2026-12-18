@@ -237,22 +237,31 @@ _SHELL = re.compile(
     r"|" + _SEP + r"(?:\$[a-z_0-9{]|%\w+%|\(\s*+" + _CMDS + r"\b)",
     re.IGNORECASE,
 )
-# What a shell drops from a word: empty expansions (c$@at, c${u}at) and cmd.exe carets (who^ami).
-_SHELL_EMPTY = re.compile(r"\$[@*]|\$\{[a-z_]\w*\}|\^", re.IGNORECASE)
-# Words before the command after a separator: "A=1 cat", "command cat", "time -p cat".
-_SHELL_PREFIX = re.compile(
-    "(" + _SEP + r")(?:(?:[a-z_]\w*=\S*+|command|builtin|time|nice|doas|stdbuf|nohup|env|exec"
-    r"|sudo|xargs)[ \t]++(?:(?:-\S*+|\d+)[ \t]++)*+)++",
+# What a shell drops from a word: empty or unset expansions (c$@at, c${u:-}at, c$1at, c$''at)
+# and cmd.exe carets (who^ami).
+_SHELL_EMPTY = re.compile(r"""\$(?:\{[^{}\s]{0,64}\}|[0-9@*#?!$_-]|''|"")|\^""")
+# An assignment's quoted or escaped value (A='x y', A=a\ b) as one word.
+_SHELL_ASSIGN = re.compile(
+    r"""\b([a-z_]\w*=)(?:'[^'\n]{0,256}'|"[^"\n]{0,256}"|(?:\\.|[^\s;|&'"\\])++)""", re.I
+)
+# A command after a separator behind an assignment, a wrapper (doas -u x, time -f %e, chroot /),
+# a shell keyword or grouping ({, !, then, do) or cmd.exe call/start: a listed command among
+# the next seven words.
+_SHELL_WRAPPED = re.compile(
+    _SEP + r"(?:[a-z_]\w*=\S*+|command|builtin|time|nice|ionice|doas|sudo|stdbuf|nohup|env|exec"
+    r"|xargs|setsid|chroot|strace|ltrace|unbuffer|timeout|taskset|chrt|flock|caffeinate|call"
+    r"|start|then|else|elif|do|if|while|until|[{(!])[ \t]++(?:[^\s;|&]++[ \t]++){0,6}"
+    + _CMDS
+    + r"(?=$|[\s;|&<>`)])",
     re.IGNORECASE,
 )
 
 
 def _shell_words(t: str) -> tuple[str, ...]:
     """The text as written and as a shell reads its words: without quotes and backslashes
-    inside a word (c'a't, \\cat, "cat"), empty expansions, carets and the words before a
-    command."""
+    inside a word (c'a't, \\cat, "cat"), empty expansions and carets."""
     bare = re.sub(r"['\"\\]", "", t)
-    norm = _SHELL_PREFIX.sub(r"\1", _SHELL_EMPTY.sub("", bare))
+    norm = re.sub(r"['\"\\]", "", _SHELL_ASSIGN.sub(r"\1x", _SHELL_EMPTY.sub("", t)))
     return tuple(dict.fromkeys((t, re.sub(r"['\"]", "", t), bare, norm)))
 
 
@@ -288,7 +297,9 @@ def payload_hits(text: str, check: str) -> bool:
             return True
         if check == "sql" and (_SQL.search(t) or _SQL.search(_strip_sql_comments(t))):
             return True
-        if check == "shell" and any(_SHELL.search(v) for v in _shell_words(t)):
+        if check == "shell" and any(
+            _SHELL.search(v) or _SHELL_WRAPPED.search(v) for v in _shell_words(t)
+        ):
             return True
     return len(text) > _MAX_TEXT
 

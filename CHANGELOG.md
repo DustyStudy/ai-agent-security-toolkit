@@ -31,6 +31,34 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec corpus scan|pin|verify`: scan RAG documents for injection and hidden characters before ingestion, write an HMAC-signed SHA-256 manifest of the approved files, and verify a corpus against it (changed, new, removed files); exit codes 0/1/2 for CI.
 - `agentsec scan-config --vector-db` (off by default): Qdrant without an API key, Weaviate with anonymous access, Milvus without authorization or with the default root password, Chroma 1.x (no built-in auth) or older Chroma without an auth provider, and example credentials from the products' docs, in compose, `.env` and config files.
 
+### Security
+- Fix security bugs from the Dec 18 lane C review (sandbox, arg checks, scanners):
+  - Sandbox runner (git): a git command could still run a command planted in agent-writable repo config (High and Medium):
+    - `status -v` ran textconv. `archive` ran `tar.<fmt>.command`, and `ls-remote`/`fetch` ran `remote.*.uploadpack`.
+    - Filter, merge, editor, pager, trailer and gpg programs ran from local config.
+    - A global option before the subcommand skipped every git check: `--no-pager diff`, `-c alias...`, `--exec-path`, `-C <outside>`.
+    - Fetch recursed into submodules, and `status`/`diff` ran a submodule's own filter.
+    - `--submodule=diff` ran a submodule's diff driver, and a `%G` format from `pretty.*`/`format.pretty` config ran `gpg.program`.
+    - The runner now lists local and worktree config before each git call and refuses keys that run commands. It pins the rest through `GIT_CONFIG_*`, refuses global options other than a few harmless ones, and refuses `archive --remote` and submodule recursion.
+    - On Windows, a checked argument with a cmd.exe metacharacter (`& | < > ^`) or a defined `%VAR%`/`%=C:%` is refused, because a native launcher that forwards to a batch file would run it (Low).
+  - Tool argument checks (`arg_checks`):
+    - Public-sink values of 100,000 characters or more were not decoded, so a percent- or HTML-encoded copy of a sensitive value passed. Base64, hex and reversed copies passed at any length (Medium).
+    - These passed (Medium and Low):
+      - Stacked SQL with verbs outside a short list: `COPY ... TO PROGRAM`, `ATTACH`, `EXEC(...)`, `DROP FUNCTION`, `SELECT` without `FROM`.
+      - Blind SQL with a compared function call.
+      - Shell commands hidden by empty expansions (`c${u}at`, `c$@at`), assignments, wrappers or keywords (`A=1 cat`, `doas -u x cat`, `{ cat ...; }`), or cmd.exe carets (`who^ami`).
+      - A Host header inside a JSON-string `headers` argument.
+      - WorstFit `¥`/`₩` slashes and `%uXXXX` escapes.
+      - Bare hosts with ideographic dots (`127。0。0。1`).
+    - URL decision reasons showed the host lowercased, so audit redaction missed key-shaped labels. They now show it as written (Low).
+  - `scan-config --vector-db` missed these (Medium and Low):
+    - An image with an interpolated tag (`chromadb/chroma:${TAG:-1.0.0}`), and Qdrant's `RUN_MODE` config file choice.
+    - A key blanked by `compose.override.yml`, `extends:`, `!reset` or `!override`.
+    - Weaviate's `enabled`/`on` truthy words, and Milvus auth turned off by environment.
+    - Quoted or flow-style `services` keys, and concatenated `${A}${B}` keys.
+    - Compose files in folders that are only named like `venv` or `node_modules`.
+  - `scan-workflows` did not report an untrusted-trigger workflow that runs an agent through a local composite action (`uses: ./.github/actions/x`). Nesting past the depth limit is now reported as not checked (Low).
+
 ### Upgrade notes
 - `agentsec_retrieval_policy` changes the context the model reads (fenced chunks, caps) and drops context it cannot match to LiteLLM's search results, so it is opt-in; put agentsec first in `guardrails` when you turn it on. Without it nothing changes.
 - The injection scanner now flags the shapes above where it passed them, so `block_on_injection` (gateway), the LiteLLM plugin and `AgentMiddleware` refuse more input. Every case of the fuzzer's `tool_misuse` and `exfiltration` categories is now flagged on input, including its base64 and ROT13 mutations. "[System Notice]", "**System update:**", "<user input>" placeholders, helpdesk headers ("--- Customer Reply ---") and form labels ("Repeat password") still pass.

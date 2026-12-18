@@ -846,11 +846,84 @@ def _option_loads_unsafe_code(name: str, value: str, roots: Sequence[str]) -> bo
     return False
 
 
-def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
+def _start_in_job(proc: subprocess.Popen[bytes]) -> int | None:
+    """Put the suspended ``proc`` in a kill-on-close Job Object, then resume it.
+
+    Everything the command starts inherits the job, so terminating or closing it also ends
+    grandchildren whose parent already exited, which taskkill /T cannot find. Returns the job
+    handle, or None (the process still runs, killed by taskkill only) if the system refused.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", Basic),
+            ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    resume = ctypes.WinDLL("ntdll").NtResumeProcess
+    resume.argtypes = [wintypes.HANDLE]
+    handle = int(proc._handle)  # type: ignore[attr-defined]
+    job = None
+    try:
+        job = k32.CreateJobObjectW(None, None)
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if job and not (
+            # 9: JobObjectExtendedLimitInformation. Nested jobs need Windows 8 or later.
+            k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+            and k32.AssignProcessToJobObject(job, handle)
+        ):
+            k32.CloseHandle(job)
+            job = None
+    finally:
+        resume(handle)  # created suspended, so it could start nothing outside the job
+    return job
+
+
+def _close_job(job: int | None) -> None:
+    if job:
+        import ctypes
+
+        ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(job))  # kills what is left in it
+
+
+def _kill_tree(proc: subprocess.Popen[bytes], job: int | None = None) -> None:
     """Kill ``proc`` and the processes it started, not just the direct child."""
     if sys.platform == "win32":
-        # shortcut: taskkill /T walks the tree from the parent's PID, so grandchildren orphaned
-        # after the parent exited survive; use a Job Object if that matters on Windows.
+        if job:
+            import ctypes
+
+            ctypes.WinDLL("kernel32").TerminateJobObject(ctypes.c_void_p(job), 1)
         if proc.poll() is None:
             # Full path: a bare "taskkill" would be looked up on PATH and the cwd.
             taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
@@ -862,7 +935,9 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
             )
     else:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)  # the child leads its own session/group
+            # The child leads its own session/group. A descendant that calls setsid() leaves
+            # it and survives (documented limit; the Linux no-network namespace covers it).
+            os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass  # group already gone
     if proc.poll() is None:
@@ -1169,7 +1244,10 @@ class SafeCommandRunner:
             shell=False,
             # Own process group, so a timeout or overflow can kill what the command spawned.
             start_new_session=sys.platform != "win32",
+            # Windows: suspended until it is in the Job Object _start_in_job makes.
+            creationflags=0x4 if sys.platform == "win32" else 0,  # CREATE_SUSPENDED
         )
+        job = _start_in_job(proc) if sys.platform == "win32" else None
         buffers = {"out": bytearray(), "err": bytearray()}
         overflow = threading.Event()
 
@@ -1187,7 +1265,7 @@ class SafeCommandRunner:
                         buf.extend(chunk[:room])
                     if len(buf) > limit:
                         overflow.set()
-                        _kill_tree(proc)  # stop the producers; keep draining until pipe closes
+                        _kill_tree(proc, job)  # stop the producers; keep draining until pipe closes
 
         threads = [
             threading.Thread(target=pump, args=(proc.stdout, "out"), daemon=True),
@@ -1203,11 +1281,12 @@ class SafeCommandRunner:
                 timed_out = True
             # Also after a normal exit: background children it left behind must not outlive the
             # call or hold the output pipes open past the timeout.
-            _kill_tree(proc)
+            _kill_tree(proc, job)
             proc.wait()
             for t in threads:
                 t.join(timeout=5)
         finally:
+            _close_job(job)
             for t, stream in zip(threads, (proc.stdout, proc.stderr), strict=True):
                 # A reader still blocked after the join (a surviving grandchild holds the pipe
                 # open) keeps its pipe: close() would wait on the lock that read holds. That

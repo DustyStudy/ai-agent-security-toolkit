@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 import pytest
 
@@ -45,3 +46,26 @@ def test_plain_data_with_inner_dash_still_runs(tmp_path):
     r = _runner(tmp_path, allowed_options=["-c"])
     res = r.run("py", ["-c", "import sys", "a\u2013b"])
     assert res.returncode == 0
+
+
+_SPAWN = (
+    "import subprocess, sys\n"
+    'code = \'import sys, time; time.sleep(3); open(sys.argv[1], "w").write("alive")\'\n'
+    "subprocess.Popen([sys.executable, '-c', code, sys.argv[1]], start_new_session=True,\n"
+    "                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Job Object kill is Windows-only")
+def test_orphaned_grandchild_dies_with_run_windows(tmp_path):
+    marker = tmp_path / "orphan_marker.txt"
+    res = _runner(tmp_path).run("py", ["-c", _SPAWN, str(marker)])
+    assert res.returncode == 0
+    time.sleep(5)
+    assert not marker.exists(), "a grandchild of the command outlived run()"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Job Object kill is Windows-only")
+def test_timeout_still_kills_windows(tmp_path):
+    res = _runner(tmp_path, timeout=1).run("py", ["-c", "import time; time.sleep(30)"])
+    assert res.timed_out

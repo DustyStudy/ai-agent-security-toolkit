@@ -474,7 +474,7 @@ def check_url(
     addrs: list[str] | None = None  # set once the host was resolved, shared with the blocklist
     try:
         parts = urlsplit(value)
-        host = parts.hostname
+        host = parts.hostname and shown_host(parts.netloc)
         parts.port  # noqa: B018 - raises ValueError on a malformed port
     except ValueError:
         return ["not a valid URL"]
@@ -485,7 +485,7 @@ def check_url(
     if not host:
         errors.append("URL has no host")
         return errors
-    ascii_host = _ascii_host(host)
+    ascii_host = _ascii_host(host.lower())
     if ascii_host is None:
         errors.append(f"host {host!r} is not a valid hostname")
         return errors
@@ -514,6 +514,14 @@ def check_url(
             )
         )
     return errors
+
+
+def shown_host(netloc: str) -> str:
+    """The host of a URL authority as written, for messages: ``urlsplit().hostname`` lowercases
+    it, and a lowercased secret (an AWS key ID in a label) escapes case-sensitive redaction."""
+    host = netloc.rpartition("@")[2]  # the same steps as urllib's SplitResult.hostname
+    _, bracket, inside = host.partition("[")
+    return inside.partition("]")[0] if bracket else host.partition(":")[0]
 
 
 def _resolve(

@@ -31,6 +31,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec corpus scan|pin|verify`: scan RAG documents for injection and hidden characters before ingestion, write an HMAC-signed SHA-256 manifest of the approved files, and verify a corpus against it (changed, new, removed files); exit codes 0/1/2 for CI.
 - `agentsec scan-config --vector-db` (off by default): Qdrant without an API key, Weaviate with anonymous access, Milvus without authorization or with the default root password, Chroma 1.x (no built-in auth) or older Chroma without an auth provider, and example credentials from the products' docs, in compose, `.env` and config files.
 
+### Security
+- Gateway: with `output.stream_mode: holdback`, a value-first name/value credential (`{"value": "<pw>", ...8 other fields..., "name": "DB_PASSWORD"}`, and the YAML, `key=` and `<value>` forms) was released to the client before its name arrived and was only flagged after delivery (Medium). A `value`/`parameter_value` key in the checked window now holds the rest of the answer for the final check.
+
 ### Upgrade notes
 - `agentsec_retrieval_policy` changes the context the model reads (fenced chunks, caps) and drops context it cannot match to LiteLLM's search results, so it is opt-in; put agentsec first in `guardrails` when you turn it on. Without it nothing changes.
 - The injection scanner now flags the shapes above where it passed them, so `block_on_injection` (gateway), the LiteLLM plugin and `AgentMiddleware` refuse more input. Every case of the fuzzer's `tool_misuse` and `exfiltration` categories is now flagged on input, including its base64 and ROT13 mutations. "[System Notice]", "**System update:**", "<user input>" placeholders, helpdesk headers ("--- Customer Reply ---") and form labels ("Repeat password") still pass.

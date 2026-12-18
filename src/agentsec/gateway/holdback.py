@@ -46,6 +46,11 @@ def _one_space(run: re.Match[str]) -> str:
 # So does any <style>: in <svg> or <math> its text is HTML-decoded, and "&#000...117;" (any
 # number of zeros) pads the opener itself ("url(") apart, past what one window can decode.
 _CSS_FETCH = re.compile(r"url\(|@import|image-set\(|<style", re.IGNORECASE)
+# A value-first name/value pair ("value": x, ..., "name": "DB_PASSWORD") is redacted only once
+# its name arrives, which can be far past the window: a value key sends the rest to the final check.
+_VALUE_KEY = re.compile(
+    r"(?<![\w-])(?:parameter[_-]?)?value(?:\\{0,7}[\"'])?[ \t]*[:=]|<value\b", re.IGNORECASE
+)
 
 
 def unclosed(text: str, fence_open: bool) -> int:
@@ -451,6 +456,7 @@ class Holdback:
             or checked.violations
             or checked.text != window
             or _CSS_FETCH.search(css_decoded(window))
+            or _VALUE_KEY.search(window)
             or _ref_padding(window)
         ):
             self.buffering = True  # something to redact or block: the final check decides

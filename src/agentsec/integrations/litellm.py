@@ -176,6 +176,43 @@ def _chars(node: Any) -> int:
     return total
 
 
+def _split_finding(
+    check: Callable[..., Any], whole: dict[str, Any], joined: str, who: dict[str, Any]
+) -> bool:
+    """True when the joined kept chunks still need an edit after each chunk is redacted on its
+    own: a value split across chunks. The chunks are read from the filtered search results
+    (enforce mode leaves only the kept ones there); ones that do not rebuild ``joined`` count."""
+    call = whole.get("litellm_logging_obj")
+    details = getattr(call, "model_call_details", None)
+    stores = details.get("search_results") if isinstance(details, dict) else None
+    chunks = [
+        "\n\n".join(parts)
+        for store in (stores if isinstance(stores, list) else [])
+        for r in (store.get("data") if isinstance(store, dict) else None) or []
+        if isinstance(r, dict)
+        and isinstance(content := r.get("content"), list)
+        and (
+            parts := [
+                t
+                for c in content
+                if isinstance(c, dict) and isinstance(t := c.get("text"), str) and t
+            ]
+        )
+    ]
+    if "\n\n".join(chunks) != joined:
+        return True
+    texts: list[str] = []
+    for chunk in chunks:  # one check each: the check joins adjacent messages itself
+        one = {**whole, "messages": [{"role": "user", "content": chunk}]}
+        edits, _ = check(one, "acompletion", who)
+        apply_edits(one, edits)
+        if not isinstance(text := one["messages"][0].get("content"), str):
+            return True
+        texts.append(text)
+    again = {**whole, "messages": [{"role": "user", "content": "\n\n".join(texts)}]}
+    return bool(check(again, "acompletion", who)[0])
+
+
 def _size(view: Any) -> int:
     if isinstance(view, bytes):
         return len(view)
@@ -304,9 +341,12 @@ class AgentsecGuardrail(CustomGuardrail):
                     found, _ = await self._thread(
                         check, whole, "acompletion", who, size=len(joined)
                     )
-                    # Edits (enforce mode only; monitor mode's check recorded the finding): a
-                    # value split across chunks maps to no one chunk, so the context is refused.
-                    if found:
+                    # Edits come in enforce mode only (monitor mode's check recorded the finding).
+                    # One that the chunks' own redactions do not cover is a value split across
+                    # chunks: it maps to no one chunk, so the context is refused.
+                    uncovered = functools.partial(_split_finding, check, whole, joined, who)
+                    split = bool(found) and await self._thread(uncovered, size=2 * len(joined))
+                    if split:
                         code = "retrieved_split_finding"
                         rec = functools.partial(record, code=code, enforced=True)
                         await self._thread(rec, "litellm_input_blocked")

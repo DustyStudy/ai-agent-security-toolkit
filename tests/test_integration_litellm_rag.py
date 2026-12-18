@@ -22,6 +22,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth  # noqa: E
 
 from agentsec.integrations.litellm import AgentsecGuardrail  # noqa: E402
 from agentsec.integrations.litellm_gate import CHECKED, PASSED  # noqa: E402
+from tests.conftest import fake_aws_key  # noqa: E402
 
 POLICY = str(Path(__file__).resolve().parents[1] / "examples" / "litellm" / "policy.yaml")
 KEY = UserAPIKeyAuth(user_id="alice", team_id="team-a", api_key="ab" * 32)
@@ -280,6 +281,23 @@ def test_secret_split_across_chunks_monitor_mode_records_it(setup, tmp_path) -> 
     records = [r for r in map(json.loads, lines) if r["event"] == "litellm_outbound_redacted"]
     assert records and all(r["data"]["enforced"] is False for r in records)
     assert value not in "\n".join(lines)
+
+
+@pytest.mark.parametrize("pii", [False, True])
+def test_value_inside_one_chunk_is_redacted_not_refused(setup, tmp_path, pii: bool) -> None:
+    # The joined check finds it too, but the chunk's own redaction covers it.
+    if pii:
+        (tmp_path / "dlp.yaml").write_text(
+            "categories:\n  pii: {upstream: redact, kinds: {email: {upstream: redact}}}\n",
+            encoding="utf-8",
+        )
+        dlp, value = str(tmp_path / "dlp.yaml"), "jane.roe" + "@northwind-traders.com"
+    else:
+        dlp, value = DLP, fake_aws_key()
+    stores = [_store(_result(f"Contact: {value} today.", "v1"), _result("Ships in 2 days.", "a2"))]
+    out, _ = _run(setup(OPEN, agentsec_dlp=dlp), stores)
+    assert value not in out[0]["content"] and "[REDACTED:" in out[0]["content"]
+    assert "Ships in 2 days." in out[0]["content"]
 
 
 def test_clean_chunks_with_dlp_are_unchanged(setup) -> None:

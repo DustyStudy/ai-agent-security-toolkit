@@ -51,7 +51,7 @@ from agentsec.integrations.claude_code_git import (
     own_remote_push,
     prompt_secrets,
 )
-from agentsec.middleware.audit import AuditLogger, FileSink
+from agentsec.middleware.audit import INJECTION_SIGNAL, AuditLogger, FileSink
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.sandbox import Policy, Session, ToolGuard
 from agentsec.sandbox.guard import _TAINT_PREFIX, Decision, Verdict
@@ -226,7 +226,7 @@ def _scan_result(
             fh.write(json.dumps({"taint": source}) + "\n")
         if audit:
             AuditLogger(FileSink(audit), actor="claude-code").log(
-                "injection_detected",
+                INJECTION_SIGNAL,
                 tool_session=session_id,
                 tool=name,
                 score=result.score,

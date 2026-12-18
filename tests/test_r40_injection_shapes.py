@@ -413,7 +413,7 @@ def test_post_tool_use_injection_taints_and_warns(tmp_path: Path) -> None:
     )
     assert verify_file(audit).ok
     records = [json.loads(line) for line in audit.read_text().splitlines()]
-    assert records[0]["event"] == "injection_detected"
+    assert records[0]["event"] == "injection_signal"
     # A taint record counts no call toward a limit.
     path = next(p for p in state.iterdir() if p.suffix == ".jsonl")
     assert load_session(path, "s1").total_calls == 2

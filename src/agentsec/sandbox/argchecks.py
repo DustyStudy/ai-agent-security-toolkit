@@ -181,8 +181,9 @@ _SQL = re.compile(
     # A subquery after a boolean or a concatenation: AND (SELECT ...), '||(SELECT ...)||', '+(SELECT
     r"|(?:\b(?:or|and|xor)\b|\|\||&&|'\s*+\+)\s*+\(\s*+select\b"
     # A quote break, then a function call compared: x' AND substring(password,1,1)='a
-    r"""|['"`]\s*+(?:or|and|xor|&&|\|\|)\s++(?:not\s++)?[\w.]+\s*+\([^'"]{0,200}?\)\s*+"""
-    r"(?:=|<>|!=|<|>|like\b|in\b|is\b|between\b|regexp\b|rlike\b)"
+    # (also in brackets, with quoted arguments: x' AND (ascii(substring('a',1,1)))>64)
+    r"""|['"`]\s*+(?:or|and|xor|&&|\|\|)[\s(]*+(?:not\b[\s(]*+)?`?[\w.]+`?\s*+\([^;]{0,200}?\)"""
+    r"[\s)]*+(?:=|<>|!=|<|>|like\b|in\b|is\b|between\b|regexp\b|rlike\b)"
     # OR TRUE, OR NOT 0, 1 OR 1 IN (1), OR 0x1=0x1, ' OR 'a' BETWEEN/IN/REGEXP/RLIKE ...
     r"|(?:\bor\b|\|\|)\s*+(?:not\s++)?(?:true|false|not\s++0)\b"
     r"|\d\s*+(?:\band\b|&&)\s*+(?:not\s++)?(?:true|false)\b"

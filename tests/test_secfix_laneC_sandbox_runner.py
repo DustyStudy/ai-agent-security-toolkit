@@ -17,7 +17,7 @@ import time
 import pytest
 
 from agentsec.sandbox import CommandDenied, ExecRule, SafeCommandRunner
-from agentsec.sandbox.subprocess_runner import _git_commit_verbose, _git_shows_diffs
+from agentsec.sandbox.subprocess_runner import _git_shows_diffs, _git_verbose
 
 GIT = shutil.which("git")
 _WHO = ["-c", "user.name=a", "-c", "user.email=a@b", "-c", "commit.gpgSign=false"]
@@ -47,8 +47,11 @@ def _runner(repo, subs):
 
 
 def _marker_cmd(marker):
+    # A script file: the command then has no single quotes to end the sh -c '...' around it.
+    script = marker.with_suffix(".py")
+    script.write_text(f"open({str(marker)!r}, 'a').write('ran')\n")
     py = sys.executable.replace("\\", "/")
-    return f"\"{py}\" -c \"open('{str(marker).replace(chr(92), '/')}', 'a').write('ran')\""
+    return f'"{py}" "{str(script).replace(chr(92), "/")}"'
 
 
 @pytest.mark.skipif(GIT is None or _git_version() < (2, 54), reason="needs git 2.54+")
@@ -81,6 +84,19 @@ def _textconv_repo(tmp_path):
     marker = tmp_path / "TEXTCONV_RAN.txt"
     _g(repo, "config", "diff.x.textconv", f"sh -c '{_marker_cmd(marker)}; cat \"$0\"'")
     return repo, marker
+
+
+@pytest.mark.skipif(GIT is None, reason="git not installed")
+def test_textconv_marker_positive_control(tmp_path):
+    # Plain git, no runner: the planted driver must write the marker, or the negatives are vacuous.
+    repo, marker = _textconv_repo(tmp_path)
+    subprocess.run(
+        [GIT, "--no-pager", "log", "-p", "-1"],
+        cwd=repo,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert marker.exists()
 
 
 @pytest.mark.skipif(GIT is None, reason="git not installed")
@@ -120,11 +136,17 @@ def test_config_command_subcommands_refused(tmp_path, sub):
         (["commit", "-msave"], False),
         (["commit", "-qvmx"], True),
         (["commit", "-m", "x", "--", "-v"], False),
-        (["status", "-v"], False),
+        (["status", "-v"], True),
+        (["status", "-vv"], True),
+        (["status", "--verb"], True),
+        (["status", "-sv"], True),
+        (["status", "-uv"], False),
+        (["status", "-s"], False),
+        (["log", "-v"], False),
     ],
 )
 def test_commit_verbose_detected(args, verbose):
-    assert _git_commit_verbose(args) is verbose
+    assert _git_verbose(args) is verbose
 
 
 @pytest.mark.skipif(GIT is None, reason="git not installed")

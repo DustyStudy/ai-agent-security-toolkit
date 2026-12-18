@@ -25,7 +25,7 @@ import re
 import stat
 import tempfile
 import tomllib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
@@ -753,6 +753,45 @@ _ASSIGNMENT = re.compile(r"(?:\$env:)?([A-Za-z_]\w*)=(.*)", re.DOTALL | re.IGNOR
 _SHELL_TOKEN = re.compile(
     r"""((?:"[^"]*"?|'[^']*'?|\$(?!\()|[^\s"';&|()`$])+)|([;&|\n\r()`]|\$\()"""
 )
+# The same for a script sh runs (a backslash escapes the next character, also in "..."), and
+# for one cmd or PowerShell runs (a backtick is PowerShell's escape, not a substitution).
+_SH_TOKEN = re.compile(
+    r"""((?:\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"?|'[^']*'?|\$(?!\()|[^\s"';&|()`$\\])+)"""
+    r"""|([;&|\n\r()`]|\$\()"""
+)
+_WIN_TOKEN = re.compile(r"""((?:"[^"]*"?|'[^']*'?|\$(?!\()|[^\s"';&|()$])+)|([;&|\n\r()]|\$\()""")
+_LOOSE = re.compile(r"[\\'\"$`^{}]")  # quoting and expansion characters
+_SH_PART = re.compile(r"""'([^']*)'?|"((?:\\[\s\S]|[^"\\])*)"?|\\([\s\S])|([^'"\\]+)""")
+# What the shell would still change in a word and agentsec does not work out: a variable,
+# $'...', a brace list, cmd's ^ and %VAR%, PowerShell's backtick; with the shell unknown, also a
+# backslash. Read outside single quotes (cmd has none), before the first "=".
+_OPAQUE = {
+    "": re.compile(r"[$\\]|\{[^}]*(?:,|\.\.)[^}]*\}"),
+    "sh": re.compile(r"\$|\{[^}]*(?:,|\.\.)[^}]*\}"),
+    "cmd": re.compile(r"[\^%]"),
+    "pwsh": re.compile(r"[`$]"),
+}
+
+
+class _Word(str):
+    """A shell word as the shell passes it; ``opaque`` when it holds a construct in _OPAQUE."""
+
+    opaque = False
+
+
+def _opaque(word: str) -> bool:
+    return getattr(word, "opaque", False)
+
+
+def _sh_word(word: str) -> str:
+    """A word as sh passes it: quotes removed, a backslash outside single quotes dropped
+    before the character it escapes (in "..." only before $ ` " \\ and a line break)."""
+    out = []
+    for single, double, escaped, plain in _SH_PART.findall(word):
+        out.append(single or re.sub(r'\\([$`"\\\n])', r"\1", double) or escaped or plain)
+    return "".join(out)
+
+
 # docker run's one-letter options that take a value (-p, -e, -v ...); the rest are switches.
 _DOCKER_VALUED = frozenset("acehlmpuvw")
 # Config keys that hold a program to run: "command" (MCP servers, hooks, VS Code tasks, with
@@ -883,16 +922,20 @@ def _published_host(spec: str) -> str:
     return parts[0] if len(parts) == 3 else ""
 
 
-def _split_command(text: str) -> list[list[str]]:
+def _split_command(text: str, dialect: str = "") -> list[list[str]]:
     """A command string as command lines of unquoted words, split at separators outside
-    quotes, so ``echo 'a; llama-server'`` is one line of two words."""
+    quotes, so ``echo 'a; llama-server'`` is one line of two words. ``dialect`` is the shell
+    that runs it (sh, cmd, pwsh), "" when unknown; each word is a _Word."""
     lines: list[list[str]] = []
     nested: list[list[str]] = [[]]  # the line being read at each nesting level
     openers = [""]
+    if dialect == "sh":
+        text = re.sub(r"\\\r?\n", "", text)  # sh joins the two lines into one word
     # A continued line is one command line; a backtick there is not a substitution opener.
     # A space, not nothing: in cmd and PowerShell a trailing \ is a path (cd C:\llama\).
     text = _CONTINUATION.sub(" ", text)
-    for word, separator in _SHELL_TOKEN.findall(text):
+    token = _SH_TOKEN if dialect == "sh" else _WIN_TOKEN if dialect else _SHELL_TOKEN
+    for word, separator in token.findall(text):
         if separator in ("(", "$(") or (separator == "`" and openers[-1] != "`"):
             nested.append([])
             openers.append(separator)
@@ -905,7 +948,11 @@ def _split_command(text: str) -> list[list[str]]:
             lines.append(nested[-1])
             nested[-1] = []
         else:
-            nested[-1].append(_unquote(word))
+            item = _Word(_sh_word(word) if dialect == "sh" else _unquote(word))
+            head = word.split("=", 1)[0]
+            head = head if dialect == "cmd" else re.sub(r"'[^']*'?", "", head)
+            item.opaque = bool(_OPAQUE[dialect].search(head))
+            nested[-1].append(item)
     lines += reversed(nested)
     return [line for line in lines if line]
 
@@ -919,7 +966,7 @@ def _pwsh_env(words: list[str]) -> list[str]:
     """PowerShell's ``$env:NAME = value`` and ``${env:NAME}=value`` as one ``$env:NAME=value``."""
     out: list[str] = []
     for word in words:
-        word = _PWSH_BRACED.sub(r"$\1", word)
+        word = _PWSH_BRACED.sub(r"$\1", word) if "${" in word else word  # keeps a _Word
         if out and word.startswith("=") and _PWSH_ENV_EQ.fullmatch(out[-1] + "="):
             out[-1] += word  # $env:X ='v' and $env:X = 'v'
         elif out and _PWSH_ENV_EQ.fullmatch(out[-1]):
@@ -963,9 +1010,9 @@ def _command(words: list[str]) -> tuple[list[str], list[str]]:
     return assigns, words[i:]
 
 
-def _shell_script(words: list[str]) -> str | None:
-    """The command string a shell launcher runs: ``sh -c "..."``, ``cmd /c ...``,
-    ``pwsh -Command ...``, also behind ``X=1`` words and wrappers (``nohup sh -c``)."""
+def _shell_script(words: list[str]) -> tuple[str, str] | None:
+    """The command string a shell launcher runs and the shell (sh, cmd, pwsh): ``sh -c "..."``,
+    ``cmd /c ...``, ``pwsh -Command ...``, also behind ``X=1`` words and wrappers (``nohup sh -c``)."""
     words = _command(words)[1]
     if not words:
         return None
@@ -973,13 +1020,13 @@ def _shell_script(words: list[str]) -> str | None:
     if program in _POSIX_SHELLS:
         for i, word in enumerate(rest):
             if re.fullmatch(r"-[a-z]*c[a-z]*", word):  # -c, -lc, -ec
-                return rest[i + 1] if i + 1 < len(rest) else None
+                return (rest[i + 1], "sh") if i + 1 < len(rest) else None
             if not word.startswith("-"):
                 return None
     elif program in _REST_SHELLS:
         for i, word in enumerate(rest):
             if word.casefold() in _REST_SHELLS[program]:
-                return " ".join(rest[i + 1 :])
+                return " ".join(rest[i + 1 :]), "cmd" if program == "cmd" else "pwsh"
     return None
 
 
@@ -994,9 +1041,9 @@ def _expand_shells(
     for words in lines:
         yield words, scope
         script = _shell_script(words)
-        if script:
+        if script and script[0]:
             inner = {**scope, **prefix} if (prefix := _env_of(_command(words)[0])) else scope
-            yield from _expand_shells(_split_command(script), inner, depth + 1)
+            yield from _expand_shells(_split_command(*script), inner, depth + 1)
 
 
 def _env_of(assigns: list[str]) -> _Env:
@@ -1065,16 +1112,19 @@ def _assignments(words: list[str], env: _Env) -> tuple[_Env, _Env]:
 def _docker_options(words: list[str]) -> list[tuple[str, str]]:
     """docker's options as (name, value), read as its flag parser reads them: ``--name=value``
     split at the first ``=``, and a cluster of one-letter options (``-dp 8080:8080``,
-    ``-p8080:8080``) whose first value-taking letter takes the rest of the word or the next."""
+    ``-p8080:8080``) whose first value-taking letter takes the rest of the word or the next.
+    A word that is not an option or its value is ("", word)."""
     options: list[tuple[str, str]] = []
     rest = iter(words)
     for word in rest:
-        if word.startswith("--"):
+        if not word.startswith("-"):
+            options.append(("", word))
+        elif word.startswith("--"):
             name, eq, value = word.partition("=")
             if not eq and name in ("--publish", "--env"):
                 value = next(rest, "")
             options.append((name, value))
-        elif word.startswith("-"):
+        else:
             for j, letter in enumerate(word[1:], 2):
                 if letter in _DOCKER_VALUED:
                     value = word[j:].removeprefix("=") if j < len(word) else next(rest, "")
@@ -1090,33 +1140,50 @@ def _verbose_level(value: str) -> bool:
     return not value.strip().isdigit() or len(digits) > 1 or digits >= "4"
 
 
-def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None] | None:
-    """(llama-server's arguments, docker -p specs) when the line runs llama-server: directly
-    (specs None) or as a llama.cpp server image in ``docker run`` / ``podman run``."""
+def _published(options: list[tuple[str, str]]) -> list[str]:
+    published = [v for o, v in options if o in ("-p", "--publish", "-P")]
+    return published + [""] * any(o == "--publish-all" for o, _ in options)
+
+
+def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None, list[str]] | None:
+    """(llama-server's arguments, docker -p specs, words not worked out) when the line runs
+    llama-server: directly (specs None) or as a llama.cpp server image in ``docker run`` /
+    ``podman run``. A program or image word the shell still changes (``$'llama-server'``,
+    ``$IMG``) may be the server: the line is read as one, with that word reported."""
     for i, word in enumerate(words):
         if _LLAMA_SERVER.fullmatch(re.split(r"[/\\]", word)[-1]):
-            return words[i + 1 :], None
+            return words[i + 1 :], None, []
     words = _command(words)[1]  # sudo docker run ...
+    if words and _opaque(words[0]) and "llama" in _LOOSE.sub("", words[0]).lower():
+        return words[1:], None, [words[0]]
     if words and _program(words[0]) in ("docker", "podman") and "run" in words:
         for i, word in enumerate(words):
             if _LLAMA_IMAGE.fullmatch(word):
                 options = _docker_options(words[:i])
-                published = [v for o, v in options if o in ("-p", "--publish", "-P")]
-                published += [""] * any(o == "--publish-all" for o, _ in options)
-                return words[i + 1 :], published
+                unread = [v for o, v in options if not o and _opaque(v)]
+                return words[i + 1 :], _published(options), unread
+        # The image is not worked out (docker run -p 8080:8080 $IMG): fail closed if published.
+        options = _docker_options(words[words.index("run") + 1 :])
+        unread = [v for o, v in options if not o and _opaque(v)]
+        if unread and _published(options):
+            return [], _published(options), unread
     return None
 
 
 def _llama_opts(
     args: list[str], env: Mapping[str, list[str]], unknown_valued: bool
-) -> tuple[_Env, list[str]]:
-    """llama-server's options as name -> values, and the options it does not know.
-    ``unknown_valued`` decides whether an unknown option takes the next word."""
+) -> tuple[_Env, list[str], list[str]]:
+    """llama-server's options as name -> values, the options it does not know, and the words
+    not worked out in an option's place. ``unknown_valued`` decides whether an unknown option
+    takes the next word."""
     opts: _Env = {k: list(env[k]) for k in _LLAMA_ENV_NAMES if env.get(k)}
     unknown: list[str] = []
+    unread: list[str] = []
     i = 0
     while i < len(args):
         word, i = args[i], i + 1
+        if _opaque(word):
+            unread.append(word)  # $'--host', --{host,x}=: a value is skipped before here
         name, eq, value = word.partition("=")
         if not name.startswith("-"):
             continue
@@ -1135,16 +1202,28 @@ def _llama_opts(
             value = args[i] if i < len(args) else ""
             i += 2 if name == "--control-vector-layer-range" else 1
         opts.setdefault(name, []).append(value)
-    return opts, unknown
+    return opts, unknown, unread
 
 
 def _llama_findings(
-    args: list[str], published: list[str] | None, env: Mapping[str, list[str]]
+    args: list[str],
+    published: list[str] | None,
+    env: Mapping[str, list[str]],
+    unread: Iterable[str] = (),
 ) -> Iterator[str]:
-    opts, unknown = _llama_opts(args, env, unknown_valued=False)
+    opts, unknown, odd = _llama_opts(args, env, unknown_valued=False)
+    other_opts, _, other_odd = _llama_opts(args, env, unknown_valued=True)
+    # Reported when no reading of the unknown options makes the word a value.
+    unread = [*unread, *(w for w in odd if w in other_odd)]
+    if unread:
+        yield (
+            f"llama-server line holds {show(' '.join(dict.fromkeys(unread)), 60)}: an escape, "
+            "expansion or variable agentsec does not work out, in the place of the program, "
+            "image or an option, so what runs and with which options is unknown. Write it plainly"
+        )
     found = dict.fromkeys(_llama_rules(opts, published))
     if unknown:
-        other = dict.fromkeys(_llama_rules(_llama_opts(args, env, True)[0], published))
+        other = dict.fromkeys(_llama_rules(other_opts, published))
         if other.keys() != found.keys():
             yield (
                 f"llama-server {show(' '.join(dict.fromkeys(unknown)), 60)} is not an option "
@@ -1256,13 +1335,14 @@ def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any)
                 latest[n] = values[-1]
         found = _llama_args(words)
         if found is not None:
-            if found[1] is None:  # every NAME=value before llama-server, whatever wraps it
-                before = words[: len(words) - len(found[0]) - 1]
+            args, published, unread = found
+            if published is None:  # every NAME=value before llama-server, whatever wraps it
+                before = words[: len(words) - len(args) - 1]
                 own = _merge(own, _env_of([w for w in before if _ASSIGNMENT.fullmatch(w)]))
             own = {n: own.get(n, []) + scope.get(n, []) for n in _LLAMA_ENV_NAMES}
             line_env = _merge(llama_shared, own, pending, {n: [v] for n, v in latest.items()})
             pending = {}
-            details.update(dict.fromkeys(_llama_findings(*found, line_env)))
+            details.update(dict.fromkeys(_llama_findings(args, published, line_env, unread)))
     for host in env.get("OLLAMA_HOST", []):
         if _ollama_var(host) and not _loopback(_ollama_host(_ollama_var(host))):
             details[

@@ -76,6 +76,22 @@ def test_threatmodel_mermaid_directive_and_invisible_chars_neutralised():
     assert "%%" not in mermaid and "\u202e" not in out and "\u200b" not in out
 
 
+def test_threatmodel_entity_reference_cannot_spell_bidi_override():
+    out = _render(
+        {
+            "name": "x",
+            "description": "see &#x202e;txt.exe",
+            "components": [
+                {"id": "ui", "type": "user_interface", "name": "a &#x202e;fdp.exe"},
+                {"id": "llm", "type": "llm", "name": "C & co"},
+            ],
+            "data_flows": [{"from": "ui", "to": "llm", "data": "x"}],
+        }
+    )
+    assert "&#x202e;" not in out and "&amp;#x202e;" in out
+    assert "C &amp; co" in out  # near miss: a plain & still reads as &
+
+
 def test_near_miss_names_not_inventoried(tmp_path):
     (tmp_path / "code-workspace.txt").write_text("{}", encoding="utf-8")
     (tmp_path / "settings.json").write_text("{}", encoding="utf-8")  # not under .vscode

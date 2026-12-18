@@ -210,6 +210,7 @@ _INVISIBLE: dict[int, str | None] = dict.fromkeys(
 )
 _MD_ESCAPES: dict[int, str | None] = {
     **{ord(c): "\\" + c for c in "\\|[]!`~"},
+    ord("&"): "&amp;",  # "&#x202e;" would render as a bidi override, like the ones _INVISIBLE drops
     **_INVISIBLE,
 }
 

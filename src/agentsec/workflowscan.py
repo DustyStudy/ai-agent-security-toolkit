@@ -8,7 +8,8 @@ meet: a trigger an outsider controls, a step that runs an agent, and no check on
 is.
 
 This is a tripwire for one pattern, by name. It does not know every agent, cannot judge
-whether an ``if:`` condition is a real gate, and does not follow reusable workflows. It does
+whether an ``if:`` condition is a real gate, and does not follow reusable workflows (local
+composite actions, ``uses: ./...``, are followed a few levels). It does
 not look for script injection through ``${{ }}`` in ``run:`` steps; use a workflow linter such
 as zizmor or actionlint for that.
 """
@@ -24,7 +25,7 @@ from typing import Any
 
 import yaml
 
-from agentsec.configscan import ConfigFinding, _through_link, show
+from agentsec.configscan import ConfigFinding, _read_small, _through_link, _within, show
 
 MAX_FILE_BYTES = 1_000_000
 
@@ -93,17 +94,71 @@ def _write_access(permissions: Any) -> str:
     return "all" if permissions == "write-all" else "none"
 
 
-def _ungated_agent(job: Mapping[Any, Any]) -> str | None:
-    """The first ``uses:`` or ``run:`` (of the job or a step) that names an agent with no gate.
+def _ungated_agent(job: Mapping[Any, Any], repo: Path | None = None) -> str | None:
+    """The first ``uses:`` or ``run:`` (of the job or a step) that names an agent with no gate,
+    or a local composite action (``uses: ./...``) under ``repo`` whose steps run one.
 
     Every match is checked: a gated step that only mentions an agent must not cover a later
     step that runs one.
     """
     for step in (job, *_steps(job)):
-        for key in ("uses", "run"):
-            value = step.get(key)
-            if isinstance(value, str) and _AGENT.search(value) and not _gated(job, step):
-                return value
+        if not _gated(job, step):
+            found = _agent_in(step, repo, 0)
+            if found is not None:
+                return found
+    return None
+
+
+_ACTION_DEPTH = 3  # local actions calling local actions; also what stops a cycle
+_YAML_ERRORS = (
+    ValueError,
+    yaml.YAMLError,
+    RecursionError,
+    # PyYAML's constructors leak these for a standard tag on a value it does not fit.
+    LookupError,
+    AttributeError,
+    TypeError,
+    OverflowError,
+)
+
+
+def _agent_in(step: Mapping[Any, Any], repo: Path | None, depth: int) -> str | None:
+    """The step's ``uses:`` or ``run:`` when it names an agent, or the local composite action
+    it calls when one of that action's steps does."""
+    for key in ("uses", "run"):
+        value = step.get(key)
+        if not isinstance(value, str):
+            continue
+        if _AGENT.search(value):
+            return value
+        inner = _local_action_agent(value, repo, depth) if key == "uses" else None
+        if inner is not None:
+            return f"{value} -> {inner}"
+    return None
+
+
+def _local_action_agent(uses: str, repo: Path | None, depth: int) -> str | None:
+    """The agent step of the composite action at ``uses: ./path``, read from the repository
+    (never through a link out of it), following its own local actions a few levels."""
+    if repo is None or not uses.startswith("./") or depth >= _ACTION_DEPTH:
+        return None
+    rel = uses[2:].strip().rstrip("/")
+    folder = repo / rel
+    top = (os.path.realpath(repo),)
+    if _through_link(repo, rel) or not _within(top, os.path.realpath(folder)):
+        return None
+    text = _read_small(folder / "action.yml") or _read_small(folder / "action.yaml")
+    try:
+        action = yaml.safe_load(text) if text else None
+    except _YAML_ERRORS:
+        return None
+    runs = action.get("runs") if isinstance(action, Mapping) else None
+    if not isinstance(runs, Mapping) or runs.get("using") != "composite":
+        return None
+    for step in _steps(runs):
+        found = _agent_in(step, repo, depth + 1)
+        if found is not None:
+            return found
     return None
 
 
@@ -127,18 +182,8 @@ def _scan_file(path: Path, rel: str) -> list[ConfigFinding]:
             return [ConfigFinding(rel, "unparsed", f"over {MAX_FILE_BYTES} bytes")]
         text = raw.decode("utf-8-sig").replace("\r\n", "\n")
         workflow = yaml.safe_load(text)
-    except (
-        OSError,
-        ValueError,
-        yaml.YAMLError,
-        RecursionError,
-        # PyYAML's constructors leak these for a standard tag on a value it does not fit
-        # (`!!bool maybe` is a KeyError); one such file must not hide the others' results.
-        LookupError,
-        AttributeError,
-        TypeError,
-        OverflowError,
-    ) as exc:
+    # One file PyYAML fails on (`!!bool maybe` is a KeyError) must not hide the others' results.
+    except (OSError, *_YAML_ERRORS) as exc:
         return [ConfigFinding(rel, "unparsed", f"cannot read: {type(exc).__name__}")]
     jobs = workflow.get("jobs") if isinstance(workflow, Mapping) else None
     if not isinstance(jobs, Mapping):
@@ -149,11 +194,15 @@ def _scan_file(path: Path, rel: str) -> list[ConfigFinding]:
     # Read from the text, not the parsed data: a file built from nested YAML aliases is small
     # to parse and enormous to walk.
     secrets = sorted(set(_SECRET.findall(text)) - {"GITHUB_TOKEN"})
+    # Local actions (uses: ./...) are read from the repository holding .github/workflows.
+    folder = path.parent
+    in_repo = (folder.name, folder.parent.name) == ("workflows", ".github")
+    repo = folder.parent.parent if in_repo else None
     findings = []
     for name, job in jobs.items():
         if not isinstance(job, Mapping):
             continue
-        step = _ungated_agent(job)
+        step = _ungated_agent(job, repo)
         if step is None:
             continue
         permissions = job["permissions"] if "permissions" in job else workflow.get("permissions")

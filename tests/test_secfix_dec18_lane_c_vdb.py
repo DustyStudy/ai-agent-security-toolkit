@@ -75,7 +75,10 @@ def test_v10_concatenated_key_unset(tmp_path: Path) -> None:
     """
     assert _vdb(tmp_path / "a", {"docker-compose.yml": compose})
     # Near-miss: one half set in .env gives a key.
-    assert _vdb(tmp_path / "b", {"docker-compose.yml": compose, ".env": "KEY_PREFIX=Zq81-long\n"}) == []
+    assert (
+        _vdb(tmp_path / "b", {"docker-compose.yml": compose, ".env": "KEY_PREFIX=Zq81-long\n"})
+        == []
+    )
 
 
 # V2: Qdrant reads config/$RUN_MODE.yaml, so production.yaml only counts in production mode.
@@ -96,7 +99,11 @@ def test_v2_run_mode_skips_production_yaml(tmp_path: Path) -> None:
     assert _vdb(tmp_path / "a", {"docker-compose.yml": compose, "keyed.yaml": _KEYED})
     # Near-misses: the file for the mode in use, or production.yaml in production mode.
     for i, (mode, target) in enumerate(
-        [("development", "development.yaml"), ("production", "production.yaml"), ("dev", "local.yaml")]
+        [
+            ("development", "development.yaml"),
+            ("production", "production.yaml"),
+            ("dev", "local.yaml"),
+        ]
     ):
         compose = _QDRANT_RUNMODE.format(mode=mode, target=target)
         assert _vdb(tmp_path / f"b{i}", {"docker-compose.yml": compose, "keyed.yaml": _KEYED}) == []
@@ -155,7 +162,9 @@ def test_v4_truthy_spellings(tmp_path: Path) -> None:
 
 
 # V7: Milvus environment overrides milvus.yaml.
-_MILVUS_YAML = "common:\n  security:\n    authorizationEnabled: true\n    defaultRootPassword: Str0ngRootPw\n"
+_MILVUS_YAML = (
+    "common:\n  security:\n    authorizationEnabled: true\n    defaultRootPassword: Str0ngRootPw\n"
+)
 
 
 def test_v7_milvus_env_turns_auth_off(tmp_path: Path) -> None:
@@ -169,15 +178,24 @@ def test_v7_milvus_env_turns_auth_off(tmp_path: Path) -> None:
           - ./milvus.yaml:/milvus/configs/milvus.yaml
     """
     for i, key in enumerate(_ENV_KEYS):
-        files = {"docker-compose.yml": compose.format(key=key, value="false"), "milvus.yaml": _MILVUS_YAML}
+        files = {
+            "docker-compose.yml": compose.format(key=key, value="false"),
+            "milvus.yaml": _MILVUS_YAML,
+        }
         found = _vdb(tmp_path / f"a{i}", files)
         assert found and "overrides milvus.yaml" in found[0][1]
     # Near-miss: the environment agrees with milvus.yaml.
-    files = {"docker-compose.yml": compose.format(key=_ENV_KEYS[0], value="true"), "milvus.yaml": _MILVUS_YAML}
+    files = {
+        "docker-compose.yml": compose.format(key=_ENV_KEYS[0], value="true"),
+        "milvus.yaml": _MILVUS_YAML,
+    }
     assert _vdb(tmp_path / "b", files) == []
 
 
-_ENV_KEYS = ("COMMON_SECURITY_AUTHORIZATIONENABLED", "MILVUS_CONF_COMMON_SECURITY_AUTHORIZATIONENABLED")
+_ENV_KEYS = (
+    "COMMON_SECURITY_AUTHORIZATIONENABLED",
+    "MILVUS_CONF_COMMON_SECURITY_AUTHORIZATIONENABLED",
+)
 
 
 # V3: Compose merges docker-compose.override.yml unasked, and resolves extends.
@@ -233,8 +251,13 @@ def test_v3_override_replaces_mount_and_list_env(tmp_path: Path) -> None:
     }
     assert _vdb(tmp_path / "a", files)
     # Near-miss: a list-form override environment that sets a key.
-    over = "services:\n  qdrant:\n    environment:\n      - QDRANT__SERVICE__API_KEY=Zq81-long-key\n"
-    files = {"compose.yaml": _KEYED_COMPOSE.replace("Zq81-long-random-real-key", '""'), "compose.override.yml": over}
+    over = (
+        "services:\n  qdrant:\n    environment:\n      - QDRANT__SERVICE__API_KEY=Zq81-long-key\n"
+    )
+    files = {
+        "compose.yaml": _KEYED_COMPOSE.replace("Zq81-long-random-real-key", '""'),
+        "compose.override.yml": over,
+    }
     assert _vdb(tmp_path / "b", files) == []
 
 
@@ -316,3 +339,41 @@ def test_v11_dependency_dirs_by_content(tmp_path: Path) -> None:
         "node_modules/@scope/pkg/compose.yaml": open_qdrant,
     }
     assert _vdb(tmp_path / "b", files) == []
+
+
+# W1: an untrusted-trigger workflow calling a local composite action that runs an agent.
+_WF = """
+on: issues
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/{name}
+"""
+
+
+def _action(*steps: str) -> str:
+    return "runs:\n  using: composite\n  steps:\n" + "".join(f"    - uses: {s}\n" for s in steps)
+
+
+def _agent_findings(root: Path) -> list[str]:
+    return [f.item for f in scan_workflows(root) if f.kind == "agent_untrusted_input"]
+
+
+def test_w1_local_composite_action(tmp_path: Path) -> None:
+    files = {
+        ".github/workflows/t.yml": _WF.format(name="outer"),
+        ".github/actions/outer/action.yml": _action("./.github/actions/inner"),
+        ".github/actions/inner/action.yaml": _action("anthropics/claude-code-action@v1"),
+    }
+    assert _agent_findings(_tree(tmp_path / "a", files)) == [".github/workflows/t.yml#triage"]
+    # Near-misses: a composite action with no agent, a looping action, a path out of the repo.
+    files = {
+        ".github/workflows/t.yml": _WF.format(name="lint")
+        + "      - uses: ./.github/actions/loop\n      - uses: ./../outside\n",
+        ".github/actions/lint/action.yml": _action("actions/setup-node@v4"),
+        ".github/actions/loop/action.yml": _action("./.github/actions/loop"),
+    }
+    _tree(tmp_path, {"outside/action.yml": _action("anthropics/claude-code-action@v1")})
+    assert _agent_findings(_tree(tmp_path / "b", files)) == []

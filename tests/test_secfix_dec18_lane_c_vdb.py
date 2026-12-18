@@ -550,3 +550,16 @@ def test_c2_unreadable_local_action_unchecked(tmp_path: Path) -> None:
         _agent_findings(_tree(tmp_path / "none", {".github/workflows/t.yml": _WF.format(name="x")}))
         == []
     )
+
+
+# Codex 3: an inner composite step with an author gate is gated, as a workflow step is.
+def test_c3_inner_step_gate(tmp_path: Path) -> None:
+    gated = (
+        "runs:\n  using: composite\n  steps:\n"
+        "    - if: github.actor == 'trusted-user'\n      uses: anthropics/claude-code-action@v1\n"
+    )
+    files = {".github/workflows/t.yml": _WF.format(name="g"), ".github/actions/g/action.yml": gated}
+    assert _agent_findings(_tree(tmp_path / "a", files)) == []
+    # Still reported: an ungated agent step after the gated one.
+    files[".github/actions/g/action.yml"] = gated + "    - run: claude -p hi\n"
+    assert _agent_findings(_tree(tmp_path / "b", files)) == [".github/workflows/t.yml#triage"]

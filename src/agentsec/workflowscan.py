@@ -173,6 +173,8 @@ def _local_action_agent(
     if not isinstance(runs, Mapping) or runs.get("using") != "composite":
         return None
     for step in _steps(runs):
+        if _gated({}, step):  # the same author check as a workflow step's own if:
+            continue
         found = _agent_in(step, repo, depth + 1, seen | {real}, budget)
         if found is not None:
             return found

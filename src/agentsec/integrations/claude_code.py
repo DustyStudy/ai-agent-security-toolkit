@@ -64,6 +64,8 @@ BLOCK = 2  # the only exit code Claude Code treats as "do not run the tool"
 # PostToolUse result is still scanned (see _scan_result).
 NOT_GATED = frozenset({"PostToolUse", "PostToolUseFailure"})
 DNS_TIMEOUT = 5.0  # seconds per host
+_MAX_PIECES = 4  # more pieces of a long tool result scanned after the first (see _scan_result)
+_OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across a cut is read
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
 
 
@@ -209,10 +211,15 @@ def _scan_result(
     text = "\n".join(_strings(event.get("tool_response")))
     result = scanner.scan(text)
     limit = scanner.max_scan_chars
-    if not result.flagged and len(text) > limit:
-        # The scan reads a prefix only; an order appended after padding sits at the end.
-        # shortcut: the middle of a result over twice the limit is not read.
-        result = scanner.scan(text[-limit:])
+    # The scan reads a prefix only: the rest is read in overlapping pieces, up to _MAX_PIECES
+    # more, and always the end, where an order appended after padding sits.
+    # shortcut: past _MAX_PIECES pieces the middle of a result is not read (a hook has a time
+    # limit); raise it if tool results that large are common.
+    starts = list(range(limit - _OVERLAP, len(text) - limit, limit - _OVERLAP))[:_MAX_PIECES]
+    for start in [*starts, max(0, len(text) - limit)] if len(text) > limit else []:
+        if result.flagged:
+            break
+        result = scanner.scan(text[start : start + limit])
     if not result.flagged:
         return HookResult()
     name, session_id = event.get("tool_name"), event.get("session_id")

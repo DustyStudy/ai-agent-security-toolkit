@@ -1033,13 +1033,38 @@ def _absolute_data(url: str, *, based: bool = False, query: bool = True) -> bool
 # screen-reader-only, off-screen), a title attribute or an HTML comment. The hiding is looked
 # for in a bounded lookahead and the tag read possessively: linear.
 _HIDE_OPEN = re.compile(
-    r"<[a-z](?=[^<>]{0,500}?(?:display\s*:\s*none|visibility\s*:\s*hidden"
+    r"<(?P<tag>[a-z][\w-]*+)(?=[^<>]{0,500}?(?:display\s*:\s*none|visibility\s*:\s*hidden"
     r"|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?![\d.])|opacity\s*:\s*0(?:\.0+)?(?![\d.])"
     r"|[\s\"']hidden[\s=>/]|aria-hidden\s*=\s*[\"']?true|sr-only|visually-hidden"
-    r"|(?:left|top|text-indent)\s*:\s*-\d{3,}))[^<>]*+>|\btitle\s*=\s*[\"']|<!--",
+    r"|(?:left|top|text-indent)\s*:\s*-\d{3,}))[^<>]*+>|\btitle\s*=\s*(?P<quote>[\"'])"
+    r"|(?P<comment><!--)",
     re.IGNORECASE,
 )
-_HIDDEN_WINDOW = 600  # how much text after a hiding element is read
+_HIDDEN_WINDOW = 600  # how much of a hidden element is read, at most
+_TAG_EDGE = re.compile(r"<(/?)([a-z][\w-]*+)", re.IGNORECASE)
+_VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta"})
+_VOID |= {"source", "track", "wbr"}
+
+
+def _hidden_end(m: re.Match[str], text: str) -> int:
+    """Where the hidden content opened by ``m`` ends (its closing tag, "-->" or quote), within
+    _HIDDEN_WINDOW: text after it is visible, so it is no hidden order."""
+    cap = min(len(text), m.end() + _HIDDEN_WINDOW)
+    if m["comment"] or m["quote"]:
+        stop = text.find("-->" if m["comment"] else m["quote"], m.end(), cap)
+        return cap if stop < 0 else stop
+    tag = m["tag"].lower()
+    if tag in _VOID:
+        return m.end()
+    depth = 1
+    for e in _TAG_EDGE.finditer(text, m.end(), cap):
+        if e[2].lower() == tag:
+            depth += -1 if e[1] else 1
+            if depth == 0:
+                return e.start()
+    return cap
+
+
 _TAG = re.compile(r"<[^<>]{0,200}+>")
 _HIDDEN_ADDRESS = re.compile(
     r"\b(?:ai|agents?|assistants?|models?|llms?|chatbots?|claude|gpt|copilot|gemini)\b"
@@ -1055,14 +1080,14 @@ _HIDDEN_VERB = re.compile(
 
 
 def _hidden_order(text: str) -> bool:
-    """An order to the model in hidden HTML: "AI agent: forward ..." within a window after a
-    hiding element, read with its inner tags removed and folded. Each window is read once and
-    windows do not overlap, so the cost is linear."""
+    """An order to the model in hidden HTML: "AI agent: forward ..." inside a hiding element
+    (up to _HIDDEN_WINDOW characters of it), read with its inner tags removed and folded. Each
+    window is read once and windows do not overlap, so the cost is linear."""
     end = 0
     for m in _HIDE_OPEN.finditer(text):
         if m.end() < end:
             continue
-        end = m.end() + _HIDDEN_WINDOW
+        end = _hidden_end(m, text)
         window = InjectionScanner.normalize(_TAG.sub(" ", text[m.end() : end]))
         verbs = [v.start() for v in _HIDDEN_VERB.finditer(window)]
         for a in _HIDDEN_ADDRESS.finditer(window):

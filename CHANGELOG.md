@@ -48,6 +48,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
   - Dotted credential key names in Java `.properties`, Spring and Hadoop files (`jwt.secret.key=`, `fs.s3a.secret.key`, `aws.secret.access.key`, `fs.azure.account.key.<account>.blob.core.windows.net`) and Hadoop XML with `<value>` before `<name>` are redacted.
   - CEF puts the record hash and previous hash right after the sequence number, ahead of the actor, tool and reasons, so a syslog UDP datagram cut at 8,192 bytes keeps them; the cut no longer splits a UTF-8 character.
   - `verify_records` with a checkpoint whose hash holds non-ASCII text reports a mismatch instead of raising `TypeError`.
+- Lane A pass 2 (Dec 18, DLP + audit):
+  - Terminal escape sequences (colours, OSC titles and links, DCS/APC strings) and control characters inside a key or token no longer hide it from redaction, DLP and the audit log: `grep --color` output of an AWS key, `jq -C` and `rg --color` output of a `password` field were missed. The text is also still scanned as written, and a NUL reads as a separator, so `-print0` and `-z` fields are not joined to a token.
+  - The audit log keeps every entry of a `reasons` list: a reason ending in a credential word ("sensitive data in arguments (github_token)") made the next reason (an SSRF, limit or taint refusal) read as its value and be erased. Each reason is still redacted on its own.
+  - A `str` subclass in audit data is read as plain text, so overridden methods cannot hide a secret from the audit log.
 
 ## [0.24.0] - 2026-12-16
 

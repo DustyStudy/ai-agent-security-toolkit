@@ -48,12 +48,14 @@ def _hidden(text: str) -> bool:
             PW,
         ),
         # NUL, DEL, SO, a lone ESC, C1 controls and an OSC title inside a token.
-        ("id " + AK[:8] + "\x00" + AK[8:], AK[8:]),
+        ("id " + AK[:8] + "\x01" + AK[8:], AK[8:]),
+        ("tok " + GH[:10] + ESC + "Pq#0;2" + ESC + "\\" + GH[10:], GH[10:]),
+        ("tok " + GH[:10] + "\x9d0;t\x9c" + GH[10:], GH[10:]),
         ("id " + AK[:8] + "\x7f" + AK[8:], AK[8:]),
         ("tok " + GH[:10] + "\x0e" + GH[10:], GH[10:]),
         ("tok " + GH[:10] + "\x9b" + GH[10:], GH[10:]),
         ("tok " + GH[:10] + ESC + "]0;x\x07" + GH[10:], GH[10:]),
-        ("pass" + "\x00" + "word=" + PW, PW),
+        ("pass" + "\x7f" + "word=" + PW, PW),
     ],
 )
 def test_control_characters_do_not_hide_a_secret(text: str, secret: str) -> None:
@@ -139,3 +141,9 @@ def test_str_subclass_methods_not_trusted(tmp_path: Path) -> None:
 def test_escape_before_a_token_does_not_take_its_first_letter(lead: str) -> None:
     text = "x " + lead + AK + " y"
     assert AK not in redact_text(text)[0]
+
+
+def test_nul_separated_fields_are_not_joined_to_a_token() -> None:
+    out = redact_text("X=" + GH + "\x00HOME=/root\x00README.md")[0]
+    assert GH not in out
+    assert out.endswith("\x00HOME=/root\x00README.md")

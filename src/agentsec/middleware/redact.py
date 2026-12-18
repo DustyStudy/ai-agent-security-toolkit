@@ -93,6 +93,9 @@ def _folded(
         out.append(text[cursor : m.start()])
         origin.extend(range(cursor, m.start()))
         if controls and m.lastgroup == "ctl":
+            if m.group() == "\x00":  # a field separator (find -print0, git -z), not a join
+                out.append(" ")
+                origin.append(m.start())
             cursor = m.end()
             continue
         for i in range(m.start(), m.end()):
@@ -112,6 +115,8 @@ _CONTROL = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")
 _FOLD_RUN = re.compile(
     r"(?P<ctl>\x1b\[[0-?]{0,64}[ -/]{0,8}[@-~]"  # CSI (SGR colours, erase in line)
     r"|\x1b\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)"  # OSC (window title, hyperlink)
+    r"|\x1b[P_^X][^\x1b\x9c]{0,4096}(?:\x1b\\|\x9c)"  # DCS, APC, PM, SOS strings
+    r"|[\x90\x98\x9d\x9e\x9f][^\x1b\x9c\x07]{0,4096}(?:\x07|\x1b\\|\x9c)"  # their 8-bit forms
     r"|\x1b[ -/]{0,4}[0-~]"  # other escape sequences (charset, keypad)
     r"|[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f])"
     r"|[^\x00-\x84\x86-\x9f]+"  # other non-ASCII (C1 controls are matched above)

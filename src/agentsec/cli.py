@@ -833,7 +833,8 @@ def cmd_token(args: argparse.Namespace) -> int:
 
 
 def cmd_token_offboard(args: argparse.Namespace) -> int:
-    """Exit 0: nothing overdue; 1: bad input, an unreadable config or a missing store;
+    """Exit 0: nothing overdue; 1: bad input, an unreadable config, a missing store or an event
+    that matched no token;
     3: a revocation is pending past its deadline."""
     from agentsec.gateway import offboard
     from agentsec.gateway.config import ConfigError
@@ -879,7 +880,8 @@ def cmd_token_offboard(args: argparse.Namespace) -> int:
         print(f"token offboard: token store {store} does not exist on this host", file=sys.stderr)
     for ev in offboard.audit_events(out):
         print(json.dumps(ev), file=sys.stderr)
-    return 3 if out.overdue else 1 if unread or out.missing else 0
+    # A named user that matched nothing may be a typo: the real account keeps its tokens.
+    return 3 if out.overdue else 1 if unread or out.missing or out.unmatched else 0
 
 
 def build_parser() -> argparse.ArgumentParser:

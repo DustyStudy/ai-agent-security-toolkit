@@ -59,7 +59,7 @@ def test_a_disabled_user_cannot_mint_or_use_tokens_until_enabled(tmp_path, capsy
     cfg = str(tmp_path / "gateway.yaml")
     old = issue(app)[1]["token"]
     ev = _events(tmp_path, {"disabled_users": ["alice", "carol"]})
-    assert _offboard(tmp_path, [cfg], "--events", ev) == 0
+    assert _offboard(tmp_path, [cfg], "--events", ev) == 1  # carol matched no token
     assert issue(app)[0] == 403  # no new token after offboarding
     assert call(app, body=chat(), headers=bearer(old), peer="10.0.0.9")[0] == 401
 
@@ -89,7 +89,7 @@ def test_a_disabled_user_cannot_mint_or_use_tokens_until_enabled(tmp_path, capsy
 def test_an_event_that_matches_no_token_warns_and_counts_are_per_event(tmp_path, capsys):
     cfgs, _ = _two_gateways(tmp_path)
     doc = {"disabled_users": ["carol"], "removed_groups": [{"user": "bob", "group": "admins"}]}
-    assert _offboard(tmp_path, cfgs, "--events", _events(tmp_path, doc)) == 0
+    assert _offboard(tmp_path, cfgs, "--events", _events(tmp_path, doc)) == 1
     captured = capsys.readouterr()
     assert "user carol: revoked 0 token(s)" in captured.out
     assert "user bob, group admins: revoked 2 token(s)" in captured.out

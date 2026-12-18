@@ -572,6 +572,19 @@ def test_lint_flags_state_changing_names_and_one_sided_data_flow():
     assert "no public_sink tool" in text
 
 
+def test_lint_flags_host_control_tools_only_when_ungated():
+    def notes(rule, taint=True):
+        return "\n".join(
+            Policy.from_dict({"taint": {"enabled": taint}, "tools": {"shell_execute": rule}}).lint()
+        )
+
+    msg = "shell_execute: runs commands"
+    assert msg in notes({})
+    assert msg in notes({"side_effects": True}, taint=False)
+    assert msg not in notes({"side_effects": True})
+    assert msg not in notes({"require_approval": True}, taint=False)
+
+
 # ------------------------------------------- MCP host toolset (agent-driven intrusion replay)
 def _host_policy(tmp_path):
     from pathlib import Path

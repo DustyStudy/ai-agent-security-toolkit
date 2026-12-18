@@ -231,9 +231,11 @@ class Policy:
         for name, rule in self.tools.items():
             if not rule.allow:
                 continue
-            if not rule.require_approval and _HOST_CONTROL.search(_snake(name)):
+            gated = rule.require_approval or (rule.side_effects and self.taint.enabled)
+            if not gated and _HOST_CONTROL.search(_snake(name)):
                 notes.append(
-                    f"{name}: runs commands or writes the registry without require_approval"
+                    f"{name}: runs commands or writes the registry with neither "
+                    "require_approval nor taint gating"
                 )
             if not rule.side_effects and looks_state_changing(name):
                 notes.append(

@@ -24,11 +24,12 @@ an account or card number, a key) or a run of five words. Only fingerprints are 
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import html
 import re
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -66,53 +67,85 @@ def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
             yield from strings(v, depth + 1)
     elif value is None or isinstance(value, bool):
         return
-    elif isinstance(value, int | float | bytes | bytearray):
-        yield (value.decode("utf-8", "replace") if isinstance(value, bytes | bytearray)
-               else str(value)), False  # fmt: skip
-    elif callable(getattr(value, "model_dump", None)):  # pydantic (MCP CallToolResult)
-        try:
-            dumped = value.model_dump()
-        except Exception:  # noqa: BLE001 - fall back to the text form
-            dumped = str(value)
-        yield from strings(dumped, depth + 1)
-    elif hasattr(value, "__dict__") and not isinstance(value, type):
-        yield from strings(vars(value), depth + 1)
-    else:
+    elif isinstance(value, int | float):
         yield str(value), False
+    elif isinstance(value, bytes | bytearray | memoryview):
+        yield bytes(value).decode("utf-8", "replace"), False
+    else:
+        yield from strings(_fields(value), depth + 1)
+
+
+def _fields(value: Any) -> Any:
+    """What an object holds, as plain containers: ``model_dump()`` (pydantic, the MCP
+    ``CallToolResult``), dataclass fields (slots too), ``__slots__``, ``vars()``, a mapping's
+    items, a re-iterable collection (deque, dict views). A one-shot iterator is not consumed
+    (the caller still needs it): it raises :class:`Unreadable`. Otherwise ``str()``."""
+    if isinstance(value, type):
+        return str(value)
+    try:
+        dump = getattr(value, "model_dump", None)
+        if callable(dump):
+            return dump()
+        if dataclasses.is_dataclass(value):
+            return {f.name: getattr(value, f.name, None) for f in dataclasses.fields(value)}
+        if isinstance(value, Mapping):
+            return dict(value.items())
+        if hasattr(value, "__dict__"):
+            return vars(value)
+        slots = getattr(type(value), "__slots__", None)
+        if slots:
+            names = [slots] if isinstance(slots, str) else list(slots)
+            return {n: getattr(value, n, None) for n in names}
+        if isinstance(value, Iterator):
+            raise Unreadable("a one-shot iterator cannot be checked")
+        if isinstance(value, Iterable):
+            return list(value)
+        return str(value)
+    except Unreadable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a hostile __getattr__ or __str__ fails closed
+        raise Unreadable(f"unreadable {type(value).__name__}") from exc
 
 
 _UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
 # Slash look-alikes that Windows best-fit code pages turn into "/" or "\\" ("WorstFit").
 _SLASHES = str.maketrans(dict.fromkeys("\\\u2215\u2216\u2044\u29f5\u29f8\u29f9\ufe68\uff3c", "/"))
-_DECODERS = (
+_BASE = (
     lambda t: unicodedata.normalize("NFKC", t),
-    unquote,
-    lambda t: t.replace("+", " ") if "+" in t else t,  # form encoding
-    lambda t: re.sub(r"[\t\r\n]", "", t),  # WHATWG URL parsers drop these
     html.unescape,
     lambda t: _UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)), t),
+    unquote,
 )
-_MAX_READINGS = 32
+_URLISH = (
+    lambda t: t.replace("+", " ") if "+" in t else t,  # form encoding
+    lambda t: re.sub(r"[\t\r\n]", "", t),  # WHATWG URL parsers drop these
+)
+_MAX_ROUNDS = 8
+
+
+def _chain(text: str, decoders: tuple[Any, ...]) -> list[str]:
+    """Each step of applying ``decoders`` in turn, repeated until nothing changes."""
+    out: list[str] = []
+    for _ in range(_MAX_ROUNDS):
+        before = text
+        for decode in decoders:
+            text = decode(text)
+            out.append(text)
+        if text == before:
+            return out
+    raise Unreadable("encoded too many times to check")
 
 
 def readings(text: str) -> list[str]:
-    """The text as written and as a receiving parser may decode it, in any order and
-    repeatedly: NFKC (fullwidth dots and slashes), percent-decoding, HTML character references
-    and ``\\u``/``\\x`` escapes. Raises :class:`Unreadable` past 32 distinct readings."""
-    seen = [text]
-    frontier = [text]
-    while frontier:
-        nxt: list[str] = []
-        for t in frontier:
-            for decode in _DECODERS:
-                d = decode(t)
-                if d not in seen:
-                    if len(seen) >= _MAX_READINGS:
-                        raise Unreadable("encoded too many ways to check")
-                    seen.append(d)
-                    nxt.append(d)
-        frontier = nxt
-    return seen
+    """The text as written and as a receiving parser may decode it: each decoder alone, and
+    all of them in turn until nothing changes (so HTML inside percent inside HTML is read):
+    NFKC (fullwidth dots and slashes), HTML character references, ``\\u``/``\\x`` escapes,
+    percent-decoding, then also ``+`` as a space and tabs and newlines dropped. Raises
+    :class:`Unreadable` for text still changing after 8 rounds."""
+    found = [text, *(d(text) for d in (*_BASE, *_URLISH))]
+    found += (steps := _chain(text, _BASE))
+    found += _chain(steps[-1], (*_BASE, *_URLISH))
+    return list(dict.fromkeys(found))
 
 
 # ---------------------------------------------------------------- injection payloads
@@ -131,6 +164,9 @@ _SQL = re.compile(
     # Numeric context: 1 OR 2>1, 1 || 1=1, 1 OR 3-2=1, 1 AND (SELECT 1)=1
     r"|(?:\b(?:or|and|xor)\b|\|\||&&)\s*+\(*+\s*+\d+\s*+(?:[-+*/]\s*+\d+\s*+)?(?:=|<>|!=|<|>)\s*+\d"
     r"|\b(?:or|and)\s*+\(\s*+select\b"
+    # OR TRUE, OR NOT 0, 1 OR 1 IN (1), OR 0x1=0x1, ' OR 'a' BETWEEN/IN/REGEXP/RLIKE ...
+    r"|\bor\s++(?:true\b|not\s++0\b|\d+\s*+in\s*+\(|0x[0-9a-f]+\s*+=)"
+    r"|'\s*+(?:or|and)\s++'[^']{0,64}'\s*+(?:between|in|regexp|rlike|like|sounds\s++like)\b"
     r"|\bunion\b[\s(]*+(?:all\b|distinct(?:row)?\b)?[\s(]*+select\b"
     r"|;\s*+(?:drop\s++(?:table|database|index|view|user|schema)|delete\s++from|insert\s++into"
     r"|update\s++\w+\s++set|alter\s++(?:table|user|database)|create\s++(?:table|user|database)"
@@ -161,9 +197,10 @@ _SHELL = re.compile(
     r"|`\s*+" + _CMDS + r"\b[^`]*`"
     r"|" + _SEP + _CMDS + r"(?=$|[\s;|&<>'\"`)])"
     # Absolute or globbed command paths, brace expansion, variable or subshell indirection.
-    r"|" + _SEP + r"(?:/[\w.?*\[\]-]+){2,}"
+    r"|" + _SEP + r"(?:[a-z]:)?(?:[/\\]++[\w.?*\[\]:-]+){2,}"
+    r"|" + _SEP + r"(?:\.{1,2}|~)[/\\]"
     r"|" + _SEP + r"\{\w+,"
-    r"|" + _SEP + r"(?:\$[a-z_0-9]|\(\s*+" + _CMDS + r"\b)",
+    r"|" + _SEP + r"(?:\$[a-z_0-9{]|%\w+%|\(\s*+" + _CMDS + r"\b)",
     re.IGNORECASE,
 )
 
@@ -182,8 +219,12 @@ def _strip_sql_comments(t: str) -> str:
         out.append(" " + re.sub(r"^!\d*", "", body) + " " if body.startswith("!") else " ")
         i = k + 2
     out.append(t[i:])
-    # "-- x\n" and "# x\n" line comments between keywords (UNION#%0aSELECT).
-    return re.sub(r"(?:--|#)[^\n]*\n", " ", "".join(out))
+    text = "".join(out)
+    if "--" not in text and "#" not in text:
+        return text
+    # "-- x\n" and "# x\n" line comments between keywords (UNION#%0aSELECT): each line cut at
+    # its comment, the lines joined by spaces. Linear, unlike a regex scan to the newline.
+    return " ".join(re.split(r"--|#", line, maxsplit=1)[0] for line in text.split("\n"))
 
 
 def payload_hits(text: str, check: str) -> bool:
@@ -194,10 +235,12 @@ def payload_hits(text: str, check: str) -> bool:
     for t in texts:
         if check == "traversal" and _TRAVERSAL.search(t.translate(_SLASHES)):
             return True
-        if check == "sql" and _SQL.search(_strip_sql_comments(t)):
+        if check == "sql" and (_SQL.search(t) or _SQL.search(_strip_sql_comments(t))):
             return True
         # Quotes and backslashes inside a word do not stop a shell: c'a't, \cat, "cat".
-        if check == "shell" and (_SHELL.search(t) or _SHELL.search(re.sub(r"['\"\\]", "", t))):
+        if check == "shell" and any(
+            _SHELL.search(v) for v in (t, re.sub(r"['\"]", "", t), re.sub(r"['\"\\]", "", t))
+        ):
             return True
     return len(text) > _MAX_TEXT
 
@@ -208,6 +251,8 @@ def payload_hits(text: str, check: str) -> bool:
 # IPv6 / localhost name.
 _URL = re.compile(
     r"(?<![a-z0-9+.\-])(?:[a-z][a-z0-9+.\-]*:)?(?:/|\\){2}[^\s\"'<>`]+"
+    # http:host, http:/host: WHATWG parsers read a special scheme's host without the slashes.
+    r"|(?<![a-z0-9+.\-])(?:https?|wss?|ftps?):[/\\]?(?![/\\\s])[^\s\"'<>`]+"
     r"|(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#][^\s\"'<>`]*)?(?![\w.])"
     r"|\[[0-9a-f:.]+\](?::\d+)?"
     r"|(?<![\w.\-])localhost(?:\.[a-z0-9\-.]*)?(?=[:/])(?::\d+)?"
@@ -236,6 +281,8 @@ _HOST_HEADERS = {
     "x-original-url",
     "x-rewrite-url",
     "forwarded",
+    "x-http-host-override",
+    "x-forwarded-for-host",
 }
 _HOST_LINE = re.compile(
     r"^[ \t]*(?:" + "|".join(re.escape(h) for h in _HOST_HEADERS) + r")[ \t]*:", re.I | re.M
@@ -269,6 +316,9 @@ def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> lis
             out.append(f"a {m.group(0).lower()} URL")
         for m in _URL.finditer(t):
             url = m.group(0)
+            short = re.match(r"(https?|wss?|ftps?):[/\\]?(?![/\\])", url, re.IGNORECASE)
+            if short:
+                url = short.group(1) + "://" + url[short.end() :]
             k = url.find("://")
             after = url[k + 3 :] if k >= 0 else url[2:] if url[:1] in "/\\" else ""
             # Past the authority: a URL in this one's path or query, an open redirect's target.
@@ -319,9 +369,17 @@ def host_overrides(value: Any, depth: int = 0) -> list[str]:
         for k, v in value.items():
             if isinstance(k, str) and host_override(k):
                 out.append(k)
+            # {"name": "Host", "value": ...}: the HAR, Postman and OpenAPI header shape.
+            if (
+                isinstance(k, str)
+                and k.lower() in ("name", "key", "header", "field")
+                and isinstance(v, str)
+                and host_override(v)
+            ):
+                out.append(v)
             out += host_overrides(v, depth + 1)
     elif isinstance(value, list | tuple):
-        if len(value) == 2 and isinstance(value[0], str) and host_override(value[0]):
+        if value and isinstance(value[0], str) and host_override(value[0]) and len(value) > 1:
             out.append(value[0])
         for v in value:
             out += host_overrides(v, depth + 1)
@@ -331,8 +389,9 @@ def host_overrides(value: Any, depth: int = 0) -> list[str]:
 # ------------------------------------------------------------------- data flow
 _WORD = re.compile(r"\w+")
 _DATA = re.compile(r"[\w@.+\-]+")
-# Six or more digits with up to three separators of any kind between them (4111/1111, 123,45).
-_DIGITS = re.compile(r"\d(?:[\W_]{0,3}\d){5,}")
+# Six or more digits with up to four other characters between them (4111/1111, 123,45,
+# 4111x1111, 4111 -- 1111).
+_DIGITS = re.compile(r"\d(?:\D{0,4}\d){5,}")
 
 
 def _fp(s: str) -> bytes:

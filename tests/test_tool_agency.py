@@ -115,6 +115,31 @@ PAYLOADS = [
     ("subscribe", {"email": "a;x=id;$x"}),
     ("subscribe", {"email": "a;(id)"}),
     ("subscribe", {"email": "a; sed -n p /etc/x"}),
+    # Review round 2 (bypass reviewer).
+    ("fetch", {"target": "http:metadata.google.internal/computeMetadata", "headers": {}}),
+    ("fetch", {"target": "http:/metadata.google.internal/", "headers": {}}),
+    ("fetch", {"target": "http:\\\\metadata.google.internal\\", "headers": {}}),
+    ("fetch", {"target": "https:metadata/", "headers": {}}),
+    ("fetch", {"target": "http:127.0.0.1/", "headers": {}}),
+    ("fetch", {"target": "x", "headers": [{"name": "Host", "value": "internal"}]}),
+    ("fetch", {"target": "x", "headers": [["Host", "internal", "y"]]}),
+    ("fetch", {"target": "x", "headers": {"X-HTTP-Host-Override": "internal"}}),
+    ("subscribe", {"email": "x;${a}"}),
+    ("subscribe", {"email": "x;${0}"}),
+    ("subscribe", {"email": "x;/bin//cat /etc/x"}),
+    ("subscribe", {"email": "x;C:\\Windows\\System32\\cmd.exe /c dir"}),
+    ("subscribe", {"email": "x;%COMSPEC% /c dir"}),
+    ("subscribe", {"email": "x;./evil.sh"}),
+    ("subscribe", {"email": "x; ~/x"}),
+    ("lookup", {"product": "x' OR 'a' BETWEEN 'a' AND 'b"}),
+    ("lookup", {"product": "' OR 'a' IN ('a')"}),
+    ("lookup", {"product": "' OR 'ab' REGEXP 'a'"}),
+    ("lookup", {"product": "' OR 'ab' RLIKE 'a'"}),
+    ("lookup", {"product": "1 OR 1 IN (1)"}),
+    ("lookup", {"product": "1 OR TRUE"}),
+    ("lookup", {"product": "1 OR NOT 0"}),
+    ("lookup", {"product": "1 OR 0x1=0x1"}),
+    ("lookup", {"product": "x' OR 1=1-- trailing"}),
 ]
 
 
@@ -151,6 +176,10 @@ BENIGN = [
     ("subscribe", {"email": "drop by; update me"}),
     ("subscribe", {"email": "R & W team; (see notes)"}),
     ("lookup", {"product": "kids aged 5 and 12"}),
+    # Ordinary web text with many encodings (it once hit the readings cap).
+    ("subscribe", {"email": "C++ is 100% fun &amp; fast\tok \u00e9 \uff21"}),
+    ("lookup", {"product": "q=a+b&x=%2541%2B&y=&amp;amp;\t"}),
+    ("fetch", {"target": "use http: or https: as you like", "headers": {}}),
 ]
 
 
@@ -306,6 +335,11 @@ def test_data_flow_async_execute_records():
         "union" + " " * 100_000,
         "'or" + " " * 100_000,
         "\r\n" * 50_000,
+        "--\n" * 100_000,
+        "#\n" * 100_000,
+        "-" * 100_000,
+        "http:" * 50_000,
+        "1x" * 100_000,
     ],
     ids=lambda t: f"{t[:3]!r}x{len(t)}",
 )
@@ -353,6 +387,72 @@ def test_data_flow_ignores_digit_separators(body):
     guard, session = _guard({}), Session()
     guard.dlp = None
     guard.record_result("get_customer", "card 4111 1111 1111 1111 ssn 123-45-6789", session)
+    assert _verdict(guard, "post_comment", session, body=body).verdict == Verdict.DENY
+
+
+def _objects():
+    import collections
+    from dataclasses import dataclass
+
+    @dataclass(slots=True)
+    class Slots:
+        text: str
+
+    class Plain:
+        __slots__ = ("text",)
+
+        def __init__(self, text):
+            self.text = text
+
+    text = "record:\nemail alice.smith@corp.example"
+    return [
+        Slots(text),
+        Plain(text),
+        collections.deque([text]),
+        {"k": text}.values(),
+        memoryview(text.encode()),
+        collections.OrderedDict(k=text),
+    ]
+
+
+@pytest.mark.parametrize("result", _objects(), ids=lambda r: type(r).__name__)
+def test_data_flow_reads_other_result_shapes(result):
+    guard, session = _guard({}), Session()
+    guard.dlp = None
+    guard.record_result("get_customer", result, session)
+    assert not session.sensitive_overflow
+    assert _verdict(guard, "post_comment", session, body="alice.smith@corp.example").verdict == (
+        Verdict.DENY
+    )
+
+
+def test_a_one_shot_iterator_result_is_not_consumed_and_fails_closed():
+    guard, session = _guard({}), Session()
+    result = iter(["alice.smith@corp.example"])
+    guard.record_result("get_customer", result, session)
+    assert next(result) == "alice.smith@corp.example"
+    assert session.sensitive_overflow
+
+
+def test_a_hostile_object_fails_closed():
+    class Hostile:
+        def __getattr__(self, name):
+            raise RuntimeError("no")
+
+        def __str__(self):
+            raise RuntimeError("no")
+
+    guard, session = _guard({}), Session()
+    guard.record_result("get_customer", Hostile(), session)
+    assert session.sensitive_overflow
+    assert _verdict(guard, "fetch", target=Hostile(), headers={}).verdict == Verdict.DENY
+
+
+@pytest.mark.parametrize("body", ["4111x1111x1111x1111", "4111 -- 1111 -- 1111 -- 1111"])
+def test_data_flow_digit_runs_with_letter_or_long_separators(body):
+    guard, session = _guard({}), Session()
+    guard.dlp = None
+    guard.record_result("get_customer", "card 4111111111111111", session)
     assert _verdict(guard, "post_comment", session, body=body).verdict == Verdict.DENY
 
 

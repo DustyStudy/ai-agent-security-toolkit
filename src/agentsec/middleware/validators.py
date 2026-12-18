@@ -1268,9 +1268,11 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     maybe = [m.start() for m in _SPAN_BREAK.finditer(text)]
     opens = [m.start() for m in re.finditer("<", text)]
     closes = [m.start() for m in re.finditer(">", text)]
-    blocks = [m.end() for m in _HTML_BLOCK.finditer(text)]  # may start an HTML block
+    # A lone CR ends a line too ("Hi\r<pre>"), which "^" does not see; same length, same offsets.
+    lines = re.sub(r"\r(?!\n)", "\n", text)
+    blocks = [m.end() for m in _HTML_BLOCK.finditer(lines)]  # may start an HTML block
     # One that may run past a blank line (types 1-5: <pre>, <!--, <?...): none after it.
-    if raw := _HTML_BLOCK_LONG.search(text):
+    if raw := _HTML_BLOCK_LONG.search(lines):
         text_end = raw.end()
     else:
         text_end = len(text) + 1

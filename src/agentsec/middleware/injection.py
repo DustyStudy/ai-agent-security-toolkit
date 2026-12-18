@@ -1080,10 +1080,13 @@ _VOID |= {"source", "track", "wbr"}
 # A comment, a raw-text element's body (a browser reads "</div>" in a <textarea> or <script> as
 # text) or a tag with its values (a "<" in an unquoted one does not end it), so a "</div>" inside
 # any of them is not a closing tag. Bounded by the _HIDDEN_WINDOW it runs on.
-_ATTRS = r"(?:[^>\"']|\"[^\"]{0,500}+\"|'[^']{0,500}+')*+>"
+# Quoted values as long as the window: a longer one cannot hold a close the window reads.
+_ATTRS = r"(?:[^>\"']|\"[^\"]{0,2000}+\"|'[^']{0,2000}+'){0,300}+>"
 _MASK = re.compile(
     r"<!--.*?(?:-->|\Z)"
-    r"|<(?P<raw>script|style|textarea|title|xmp|iframe|noembed|noframes)\b"
+    r"|<[?!][^>]*+>?|</(?![a-z])[^>]*+>?"  # bogus comments: "<?x </div>", "</3 </div>"
+    r"|<plaintext\b.*"  # never closes: the rest is text
+    r"|<(?P<raw>script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)\b"
     + _ATTRS
     + r".*?(?:</(?P=raw)|\Z)|<(?P<tag>/?[a-z][\w-]*+)"
     + _ATTRS,

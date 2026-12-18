@@ -549,3 +549,103 @@ def test_repo_alias_refused(tmp_path):
         _open_runner(repo).run("git", ["st"])
     assert _open_runner(repo).run("git", ["status"]).returncode == 0
     assert not marker.exists()
+
+
+# Second review: --submodule=diff ran `git diff` inside a submodule with its own config, and a
+# %G format from config (format.pretty, pretty.<name>) ran gpg.program.
+
+
+@pytest.mark.parametrize(
+    ("args", "refused"),
+    [
+        (["diff", "--submodule=diff"], True),
+        (["diff", "--submodule=DIFF"], True),
+        (["log", "-p", "--sub=diff"], True),
+        (["show", "--submodule", "diff"], True),
+        (["diff-files", "-p", "--submodule=diff"], True),
+        (["format-patch", "--submod=diff", "-1"], True),
+        (["diff", "--submodule"], False),
+        (["diff", "--submodule=log"], False),
+        (["diff", "--submodule=short"], False),
+        (["diff", "--", "--submodule=diff"], False),
+    ],
+)
+def test_submodule_diff_option(args, refused):
+    assert _git_runs_option_command(args) is refused
+
+
+@needs_git
+@pytest.mark.parametrize("args", [["diff", "HEAD~1"], ["log", "-p", "-1"], ["show", "HEAD"]])
+def test_submodule_diff_config_pinned(tmp_path, args):
+    repo, marker = _committed(tmp_path)
+    up = tmp_path / "up"
+    subprocess.run([GIT, "init", "-q", str(up)], check=True)
+    (up / "u.txt").write_text("u\n")
+    _g(up, "add", ".")
+    _g(up, "commit", "-qm", "u")
+    _g(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", up.as_posix(), "s")
+    _g(repo, "commit", "-qm", "sub")
+    sub = repo / "s"
+    (sub / "u.txt").write_text("v\n")
+    _g(sub, "commit", "-qam", "v")
+    _g(repo, "commit", "-qam", "bump")
+    _g(sub, "config", "diff.external", _sh(marker, "true"))
+    _g(repo, "config", "diff.submodule", "diff")
+    _plain(repo, *args)
+    assert marker.exists()  # control
+    marker.unlink()
+    r = _runner(repo, [args[0]]).run("git", args)
+    assert r.returncode == 0, r.stderr
+    assert not marker.exists()
+
+
+@needs_git
+@pytest.mark.skipif(os.name != "posix", reason="gpg.program is run directly, not through sh")
+@pytest.mark.parametrize(
+    ("config", "args"),
+    [
+        (("pretty.sig", "%G?"), ["log", "-1", "--format=sig"]),
+        (("format.pretty", "%G?"), ["log", "-1"]),
+    ],
+)
+def test_gpg_program_pinned(tmp_path, config, args):
+    repo, marker = _committed(tmp_path)
+    raw = subprocess.run([GIT, "-C", str(repo), "cat-file", "commit", "HEAD"], capture_output=True)
+    head, body = raw.stdout.split(b"\n\n", 1)
+    sig = b"gpgsig -----BEGIN PGP SIGNATURE-----\n iQ==\n -----END PGP SIGNATURE-----\n"
+    signed = subprocess.run(
+        [GIT, "-C", str(repo), "hash-object", "--literally", "-t", "commit", "-w", "--stdin"],
+        input=head + b"\n" + sig + b"\n" + body,
+        capture_output=True,
+        check=True,
+    )
+    _g(repo, "update-ref", "HEAD", signed.stdout.decode().strip())
+    gpg = tmp_path / "gpg.sh"
+    gpg.write_text(f'#!/bin/sh\necho ran > "{marker.as_posix()}"\n')
+    gpg.chmod(0o755)
+    _g(repo, "config", "gpg.program", gpg.as_posix())
+    _g(repo, "config", *config)
+    _plain(repo, *args)
+    assert marker.exists()  # control
+    marker.unlink()
+    r = _runner(repo, ["log"]).run("git", args)
+    assert r.returncode == 0, r.stderr
+    assert not marker.exists()
+
+
+@needs_git
+def test_commit_still_works_with_gpg_pins(tmp_path):
+    repo, _ = _committed(tmp_path)
+    (repo / "f.t").write_text("2\n")
+    rule = ExecRule(executable="git", allowed_subcommands=["commit"])
+    runner = SafeCommandRunner(
+        {"git": rule},
+        cwd_roots=[str(repo)],
+        env={"GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@b"}
+        | {"GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@b"},
+        inherit_env=["PATH", "SystemRoot"],
+    )
+    r = runner.run("git", ["commit", "-qam", "x"])
+    assert r.returncode == 0, r.stderr
+    r = runner.run("git", ["commit", "-S", "--allow-empty", "-m", "y"])
+    assert r.returncode != 0  # no signing program runs

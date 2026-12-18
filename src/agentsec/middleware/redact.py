@@ -58,6 +58,21 @@ def _fold_char(ch: str) -> str:
     return folded if len(folded) <= MAX_FOLD_CHARS else ch
 
 
+# Cyrillic and Greek letters drawn like ASCII ones: a token with one swapped in (U+0410 for A
+# in AKIA) still reads, and is retyped, as the key. Only the secret scan reads them this way.
+_CONFUSABLE = dict(
+    zip(
+        "АВЕКМНОРСТХаеорсухЅѕІіЈјԚԛԜԝһԁҮΑΒΕΖΗΙΚΜΝΟΡΤΥΧοιν",
+        "ABEKMHOPCTXaeopcyxSsIiJjQqWwhdYABEZHIKMNOPTYXoiv",
+        strict=True,
+    )
+)
+
+
+def _scan_fold_char(ch: str) -> str:
+    return _CONFUSABLE.get(ch) or _fold_char(ch)
+
+
 def fold(text: str) -> str:
     """``text`` as a reader sees it: invisible characters dropped, compatibility forms
     (fullwidth, circled, math alphanumerics) folded to their plain form."""
@@ -3134,7 +3149,7 @@ def find_sensitive(
     (or ``math.inf``) to scan all of it regardless of size.
     """
     prefix = text if len(text) <= max_scan_chars else text[:max_scan_chars]
-    scanned, origin = _folded(prefix, controls=True)
+    scanned, origin = _folded(prefix, _scan_fold_char, controls=True)
     found: list[Finding] = []
     rules = (
         *(_RULES if builtin else ()),

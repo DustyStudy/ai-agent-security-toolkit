@@ -1,6 +1,6 @@
 # Threat model: Support Copilot
 
-Customer-support assistant embedded in the agent console. It reads incoming tickets and the public help-center, drafts replies, looks up the customer's order in the CRM, and can issue refunds up to a limit after agent approval.
+> Customer-support assistant embedded in the agent console. It reads incoming tickets and the public help-center, drafts replies, looks up the customer's order in the CRM, and can issue refunds up to a limit after agent approval.
 
 - **Owner:** support-platform-team
 - **Data classification:** confidential

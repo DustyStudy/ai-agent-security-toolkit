@@ -198,21 +198,36 @@ def _esc(text: str) -> str:
 
     The system description is an input file (often from a repo or a pull request) and the
     result is published as a document, so it must not be able to end a cell, start a heading
-    or row, or smuggle in raw HTML.
+    or row, or smuggle in raw HTML, a link, an image (a tracking beacon) or a code span.
     """
+    return _flat(text.translate(_MD_ESCAPES))
+
+
+# translate maps each character once, so an escaped "\[" in the input cannot unescape "[".
+_MD_ESCAPES = str.maketrans({c: "\\" + c for c in "\\|[]!`~"})
+
+
+def _flat(text: str) -> str:
     return (
-        text.replace("|", "\\|")
-        .replace("\r", " ")
-        .replace("\n", " ")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .strip()
+        text.replace("\r", " ").replace("\n", " ").replace("<", "&lt;").replace(">", "&gt;").strip()
     )
 
 
 def _mm(text: str) -> str:
-    """Escape text for a double-quoted mermaid label: a bare quote would end the label."""
-    return _esc(text).replace('"', "#quot;")
+    """Escape text for a double-quoted mermaid label: a bare quote would end the label, and
+    mermaid decodes ``#60;``-style entity codes, so ``#`` and ``&`` cannot be left to form one."""
+    text = text.replace("#", "#35;").replace("&", "#38;").replace("|", "\\|")
+    return _flat(text).replace('"', "#quot;").replace("`", "#96;")
+
+
+def _description(text: str) -> list[str]:
+    """The system description as a blockquote: its emphasis and lists still render, but no line
+    can open a code fence, a heading, raw HTML, a link or an image that reaches past it."""
+    out = []
+    for line in text.strip().splitlines():
+        line = line.translate(_MD_ESCAPES).replace("<", "&lt;").replace("#", "\\#")
+        out.append(f"> {line}".rstrip())
+    return out
 
 
 def _mermaid(spec: dict[str, Any]) -> str:
@@ -241,8 +256,7 @@ def render_markdown(spec: dict[str, Any], catalog: list[Threat] | None = None) -
     comps = spec["components"]
     lines = [f"# Threat model: {_esc(str(spec['name']))}", ""]
     if spec.get("description"):
-        # Multi-line markdown is intended here, so keep newlines but never raw HTML.
-        lines += [str(spec["description"]).strip().replace("<", "&lt;"), ""]
+        lines += [*_description(str(spec["description"])), ""]
     meta = [
         ("Owner", spec.get("owner")),
         ("Data classification", spec.get("data_classification")),

@@ -407,6 +407,9 @@ def _classify(parts: tuple[str, ...]) -> str | None:
         or (name == ".env" and not in_agent_dir)  # .gemini/.env is pinned whole
         or (in_agent_dir and name in _CONFIG_IN_AGENT_DIR)
         or (name in _CONFIG_IN_VSCODE and above[-1:] == [".vscode"])
+        # A VS Code workspace file holds the same "settings" (MCP servers) and "tasks" (one can
+        # run on folderOpen) as .vscode/settings.json and tasks.json, wherever it lives.
+        or name.endswith(".code-workspace")
         or (name.endswith(".json") and above[-2:] == [".github", "hooks"])
         or (in_agent_dir and name.endswith(_YAML_SUFFIXES))
         # A custom command (.gemini/commands/x.toml) is a prompt the agent runs by name.

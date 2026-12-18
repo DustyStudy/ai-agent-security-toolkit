@@ -470,7 +470,67 @@ def _percent_views(text: str) -> list[str]:
     return [view] if view else []
 
 
-_RLO_RUN = re.compile("\u202e([^\u202c\u2069\r\n]*)")  # up to its PDF, PDI or line end
+# Explicit bidi controls (UAX #9 X1-X10): opener -> (isolate, right-to-left, override).
+_BIDI_OPEN = {
+    "\u202a": (False, False, False),  # LRE
+    "\u202b": (False, True, False),  # RLE
+    "\u202d": (False, False, True),  # LRO
+    "\u202e": (False, True, True),  # RLO
+    "\u2066": (True, False, False),  # LRI
+    "\u2067": (True, True, False),  # RLI
+    "\u2068": (True, False, False),  # FSI (read as LRI)
+}
+_BIDI_PARAGRAPH = re.compile("([\n\r\u2029\x1c-\x1e\x85])")
+_BIDI_DEPTH = 16  # deeper levels are ignored (UAX #9 stops at 125): bounds the reorder passes
+
+
+def _bidi_line(line: str) -> str:
+    """One paragraph in the order a bidi client shows it, for the explicit controls only: an
+    override's run is reversed (a nested one back again), embeddings keep Latin text in order."""
+    chars: list[str] = []
+    levels: list[int] = []
+    stack = [(0, None, False)]  # (level, override direction or None, isolate)
+    for ch in line:
+        if (opened := _BIDI_OPEN.get(ch)) is not None:
+            isolate, rtl, override = opened
+            level = stack[-1][0]
+            level = level + 1 + ((level % 2 == 1) == rtl)  # the next odd (rtl) or even level
+            if level <= _BIDI_DEPTH:
+                stack.append((level, rtl if override else None, isolate))
+        elif ch == "\u202c":  # PDF: closes an embedding or override, never an isolate
+            if len(stack) > 1 and not stack[-1][2]:
+                stack.pop()
+        elif ch == "\u2069":  # PDI: closes the innermost isolate and what it holds, if any
+            if any(s[2] for s in stack[1:]):
+                while not stack.pop()[2]:
+                    pass
+        else:
+            level, rtl, _ = stack[-1]
+            if rtl is None:  # no override: a strong letter's own direction (I1, I2)
+                kind = unicodedata.bidirectional(ch)
+                if kind == "L" and level % 2 or kind in ("R", "AL") and not level % 2:
+                    level += 1
+            chars.append(ch)
+            levels.append(level)
+    top = max(levels, default=0)
+    for k in range(top, 0, -1):  # L2: reverse every run at level k or higher, highest first
+        i = 0
+        while i < len(levels):
+            if levels[i] < k:
+                i += 1
+                continue
+            j = i
+            while j < len(levels) and levels[j] >= k:
+                j += 1
+            chars[i:j], levels[i:j] = chars[i:j][::-1], levels[i:j][::-1]
+            i = j
+    return "".join(chars)
+
+
+def _bidi_shown(text: str) -> str:
+    return "".join(
+        p if _BIDI_PARAGRAPH.fullmatch(p) else _bidi_line(p) for p in _BIDI_PARAGRAPH.split(text)
+    )
 
 
 def _readings(text: str) -> list[str]:
@@ -480,9 +540,6 @@ def _readings(text: str) -> list[str]:
         decoded += [fostered, *_readings(fostered)]  # "123-45-<table><td>x</td>6789</table>"
     if "&" in text:
         decoded.append(_unescape(text))
-    if "\u202e" in (shown := decoded[-1] if "&" in text else text):
-        # A right-to-left override shows its run backwards: "\u202e<key reversed>" shows the key.
-        decoded.append(_RLO_RUN.sub(lambda m: m[1][::-1], shown))
     if "\\" in text:
         decoded.append(_MD_ESCAPE.sub(r"\1", text))
         if "&" in text:
@@ -500,7 +557,11 @@ def _readings(text: str) -> list[str]:
                 decoded += (shown, bare, _drop_underscores(bare))
                 if "![" in shown:  # a loaded image ("![-](data:...)", a pixel) shows no alt
                     decoded.append(re.sub(r"[*~]+", "", _link_texts(shown, alt=False)))
-    return decoded
+    # An override shows its run backwards: "\u202e<key reversed>\u202c" shows the key. Read
+    # every reading so (markup, entities, escapes removed) as a bidi client shows it.
+    return decoded + [
+        _bidi_shown(r) for r in dict.fromkeys((text, *decoded)) if "\u202d" in r or "\u202e" in r
+    ]
 
 
 # --------------------------------------------------------------------------- validators

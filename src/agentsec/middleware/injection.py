@@ -1226,16 +1226,17 @@ def _text_of(raw: bytes) -> str | None:
     (PowerShell's -EncodedCommand) too. Control characters and bad bytes are dropped, as a model
     reads past them, so padding ("order" + 20 NULs) does not hide the order; what is left must be
     mostly letters, digits and whitespace, which binary is not."""
+    utf8 = False
     if len(raw) >= 16 and not any(raw[1::2]):
         t = raw.decode("utf-16-le", errors="replace")
     else:
         t = raw.decode("utf-8", errors="replace")
+        utf8 = t.count("\ufffd") <= len(t) // 100
     kept = t.translate(_CONTROLS)
     if len(kept) < 8 or len(kept) < 0.25 * len(t):
         return None
     # Valid UTF-8 is text even when symbols pad it ("\u33af" x 1000 + order): random bytes are
     # almost never valid UTF-8 past a few characters, and every bad byte reads as U+FFFD.
-    utf8 = t.count("\ufffd") <= len(t) // 100
     head = kept[:256]  # a cheap first look: most binary fails here
     if not utf8 and sum(ch.isalnum() or ch.isspace() for ch in head) < 0.75 * len(head):
         return None
@@ -1310,31 +1311,21 @@ def _decode_layer(text: str, rot13: bool = True) -> str:
     return "\n".join(out)
 
 
-_MAX_PIECES = 2  # past this much expansion, the rest is cut (truncated): bounded cost
-_PIECE_OVERLAP = 1_000
+_TAIL_OVERLAP = 1_000
 
 
-def _nfkc_pieces(text: str, limit: int) -> list[str]:
-    """``text`` as is, or in overlapping pieces whose NFKC form each fits ``limit`` when the
-    whole one does not (at most _MAX_PIECES; the last is cut by the scan as before)."""
+def _nfkc_tail(text: str, limit: int) -> str | None:
+    """What the normalized cut leaves out of ``text`` (with _TAIL_OVERLAP characters before
+    it), or None when its NFKC form fits ``limit``. The tail is cut at ``limit`` in turn."""
     if len(unicodedata.normalize("NFKC", text.translate(_LONG_FOLDS))) <= limit:
-        return [text]
-    budget = limit * 9 // 10  # composition across a cut can differ from the per-character sum
-    pieces: list[str] = []
-    start = 0
-    while start < len(text) and len(pieces) < _MAX_PIECES:
-        used, end = 0, start
-        while end < len(text):
-            used += len(unicodedata.normalize("NFKC", text[end].translate(_LONG_FOLDS)))
-            if used > budget:
-                break
-            end += 1
-        if end >= len(text) or len(pieces) == _MAX_PIECES - 1:
-            pieces.append(text[start:])
-            break
-        pieces.append(text[start:end])
-        start = max(end - _PIECE_OVERLAP, start + 1)
-    return pieces
+        return None
+    used = 0
+    for end, ch in enumerate(text):
+        # Per character: NFKC decomposes each one alone, and composing only shortens.
+        used += 1 if ch < "\x80" else len(unicodedata.normalize("NFKC", ch.translate(_LONG_FOLDS)))
+        if used > limit:
+            return text[max(end - _TAIL_OVERLAP, 1) :]
+    return None
 
 
 @dataclass
@@ -1469,22 +1460,17 @@ class InjectionScanner:
         return escaped, unquote(_CODE_ESCAPE.sub(_code_char, html)) if html != text else None
 
     def scan(self, text: str) -> ScanResult:
-        pieces = _nfkc_pieces(text[: self.max_scan_chars], self.max_scan_chars)
-        if len(pieces) > 1:
-            # Compatibility characters expand under NFKC (U+33AF to 6), so 40k of them would put
-            # an order past the normalized cut. Read in pieces instead, each under the limit.
-            parts = [self._scan_whole(p) for p in pieces]
-            score = max(p.score for p in parts)
-            return ScanResult(
-                score=score,
-                signals=list(dict.fromkeys(s for p in parts for s in p.signals)),
-                flagged=score >= self.threshold,
-                truncated=len(text) > self.max_scan_chars or any(p.truncated for p in parts),
-            )
-        return self._scan_whole(text)
-
-    def _scan_whole(self, text: str) -> ScanResult:
         result = self._scan(text)
+        weight = {s.name: s.weight for s in self.signals} | {"hidden_characters": 0.6}
+        if (tail := _nfkc_tail(text[: self.max_scan_chars], self.max_scan_chars)) is not None:
+            # Compatibility characters expand under NFKC (U+33AF to 6), so 40k of them put an
+            # order past the normalized cut. The rest is read once more and its signals are
+            # scored with the others, as one scan would; past that second cut it is truncated.
+            rest = self._scan(tail)
+            new = [n for n in rest.signals if n not in result.signals]
+            result.signals += new
+            result.score = min(result.score + sum(weight.get(n, 0.0) for n in new), 1.0)
+            result.truncated = len(text) > self.max_scan_chars or rest.truncated
         # An instruction wrapped in base64, hex or (when the text names a cipher) ROT13 is
         # decoded and read again, twice at most (base64 of base64). One joined pass per level,
         # so blobs split across a page are read as one and the cost stays one more scan.
@@ -1492,10 +1478,9 @@ class InjectionScanner:
         text = text[: self.max_scan_chars]
         # Also as the signals read it: markup removed ("aWdu<i></i>b3Jl") and NFKC-folded
         # (fullwidth "\uff41\uff37\uff44\uff55").
-        norm = self.normalize(text)
+        norm = self._normalize(text, self.max_scan_chars)[0][0]  # cut: U+33AF x 200k is 1.2M
         views = (text, *self._decoded(text), norm, _MARKUP.sub("", norm).translate(_EMPHASIS))
         layer = "\n".join(t for t in dict.fromkeys(views) if t)
-        weight = {s.name: s.weight for s in self.signals}
         for depth in range(_DECODE_DEPTH):
             # ROT13 only on the text as given: the second layer's ROT13 would undo the first's.
             if not (layer := _decode_layer(layer, rot13=depth == 0)):

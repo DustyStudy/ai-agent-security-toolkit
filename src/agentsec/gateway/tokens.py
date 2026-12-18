@@ -124,21 +124,24 @@ def _nfc(user: str) -> str:
 def name_key(user: str) -> str:
     """The form a name is matched in when letter case does not count (Unicode caseless)."""
     # For names that match in any letter case, as SCIM userName does (RFC 7643 section 4.1.1):
-    # the IdP's directory and its sign-in can differ in case. lower(), not casefold(): casefold
-    # also joins different names ("strasse" and the German sharp-s spelling). NFC already maps
-    # the Kelvin and Angstrom signs to K and the A with ring.
+    # the IdP's directory and its sign-in can differ in case. NFC again: casefold can decompose.
+    return _nfc(_nfc(user).casefold())
+
+
+def owner_key(user: str) -> str:
+    """The form a name is matched in when a user acts on their own tokens in any letter case."""
+    # lower(), not casefold(): casefold also joins different names ("strasse" and the German
+    # sharp-s spelling), and one must not list, revoke or count the other's tokens. Disables and
+    # revokes use name_key: matching more there only fails closed.
     return _nfc(_nfc(user).lower())
-
-
-def _keys(user: str) -> tuple[str, str]:
-    # The key, and the one rows written before this release used (casefold), so a disable or
-    # revoke saved then still holds. Those rows (legacy = 1, set when the column was added, or
-    # by an older gateway sharing the file) may also hold for a look-alike name: fails closed.
-    return name_key(user), _nfc(_nfc(user).casefold())
 
 
 def _fold(user: str | None) -> str | None:
     return name_key(user) if isinstance(user, str) else user
+
+
+def _owner_fold(user: str | None) -> str | None:
+    return owner_key(user) if isinstance(user, str) else user
 
 
 def _sql_nfc(user: str | None) -> str | None:
@@ -148,6 +151,12 @@ def _sql_nfc(user: str | None) -> str | None:
 def _user_match(user: str, any_case: bool) -> tuple[str, tuple[str, ...]]:
     if any_case:
         return "fold(user) = ?", (name_key(user),)
+    return "user = ?", (_nfc(user),)
+
+
+def _owner_match(user: str, any_case: bool) -> tuple[str, tuple[str, ...]]:
+    if any_case:
+        return "owner_fold(user) = ?", (owner_key(user),)
     return "user = ?", (_nfc(user),)
 
 
@@ -176,14 +185,13 @@ class TokenStore:
                 os.close(fd)
             self._db = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
         self._db.create_function("fold", 1, _fold, deterministic=True)
+        self._db.create_function("owner_fold", 1, _owner_fold, deterministic=True)
         self._db.executescript(_SCHEMA)
         # Stores from before MFA tracking: their tokens count as issued without MFA. Stores
         # from before disable sources: every disable counts as an admin one (fails closed).
         self._add_column("tokens", "mfa", "INTEGER NOT NULL DEFAULT 0")
         self._add_column("disabled_users", "source", "TEXT NOT NULL DEFAULT 'admin'")
         self._add_column("disabled_any_case", "source", "TEXT NOT NULL DEFAULT 'admin'")
-        for table in ("disabled_any_case", "revoked_users", "revoked_groups"):
-            self._add_column(table, "legacy", "INTEGER NOT NULL DEFAULT 1")
         self._normalize_names()
         self._lock = threading.Lock()
         self._clock = clock
@@ -194,19 +202,14 @@ class TokenStore:
         # revoke, and an admin disable over a SCIM one (SCIM could otherwise lift it).
         self._db.create_function("nfc", 1, _sql_nfc, deterministic=True)
         admin = "CASE WHEN MAX(source = 'admin') THEN 'admin' ELSE 'scim' END"
-        keep = "legacy = MAX(legacy, excluded.legacy)"
-        latest = f"DO UPDATE SET revoked_at = MAX(revoked_at, excluded.revoked_at), {keep}"
-        admin_wins = "source = CASE WHEN excluded.source = 'admin' THEN 'admin' ELSE source END"
-        stricter = f"DO UPDATE SET {admin_wins}"
-        stricter_flagged = f"DO UPDATE SET {admin_wins}, {keep}"
+        latest = "DO UPDATE SET revoked_at = MAX(revoked_at, excluded.revoked_at)"
+        stricter = "DO UPDATE SET source = 'admin' WHERE excluded.source = 'admin'"
         merges = (  # (table, name column, the select of merged rows, conflict target, update)
             ("disabled_users", "user", f"nfc(user), MIN(disabled_at), {admin}", "user", stricter),
-            ("disabled_any_case", "user_key",
-             f"fold(user_key), MIN(disabled_at), {admin}, MAX(legacy)",
-             "user_key", stricter_flagged),
-            ("revoked_users", "user_key", "fold(user_key), MAX(revoked_at), MAX(legacy)", "user_key",
-             latest),
-            ("revoked_groups", "user_key", "fold(user_key), grp, MAX(revoked_at), MAX(legacy)",
+            ("disabled_any_case", "user_key", f"fold(user_key), MIN(disabled_at), {admin}",
+             "user_key", stricter),
+            ("revoked_users", "user_key", "fold(user_key), MAX(revoked_at)", "user_key", latest),
+            ("revoked_groups", "user_key", "fold(user_key), grp, MAX(revoked_at)",
              "user_key, grp", latest),
         )  # fmt: skip
         with self._db:
@@ -289,17 +292,16 @@ class TokenStore:
                 if (
                     identified_at is not None
                     and self._db.execute(
-                        "SELECT 1 FROM revoked_users WHERE (user_key = ? OR (legacy = 1 AND user_key = ?)) AND revoked_at >= ?",
-                        (*_keys(user), identified_at),
+                        "SELECT 1 FROM revoked_users WHERE user_key = ? AND revoked_at >= ?",
+                        (name_key(user), identified_at),
                     ).fetchone()
                 ):
                     raise SessionRevoked(f"sessions of {user} were revoked; sign in again")
                 if identified_at is not None and groups:
                     removed = {
                         g for (g,) in self._db.execute(
-                            "SELECT grp FROM revoked_groups WHERE (user_key = ? OR (legacy = 1 AND user_key = ?)) "
-                            "AND revoked_at >= ?",
-                            (*_keys(user), identified_at),
+                            "SELECT grp FROM revoked_groups WHERE user_key = ? AND revoked_at >= ?",
+                            (name_key(user), identified_at),
                         )
                     } & set(groups)  # fmt: skip
                     if removed:
@@ -307,10 +309,10 @@ class TokenStore:
                             f"{user} was removed from {sorted(removed)}; sign in again"
                         )
                 live = self._db.execute(
-                    # Every letter case: revoke, disable and list treat them as one user.
-                    "SELECT COUNT(*) FROM tokens WHERE fold(user) = ? AND revoked IS NULL "
+                    # Every letter case, as the owner lists and revokes them (owner_key).
+                    "SELECT COUNT(*) FROM tokens WHERE owner_fold(user) = ? AND revoked IS NULL "
                     "AND expires > ?",
-                    (name_key(user), now),
+                    (owner_key(user), now),
                 ).fetchone()[0]
                 if live >= max_per_user:
                     raise TokenError(f"at most {max_per_user} live tokens per user; revoke one")
@@ -318,10 +320,10 @@ class TokenStore:
                 # newest max_per_user go now, or tokens of a tiny TTL (or issue-and-revoke)
                 # grow the table, every listing and every revoke for the 7 days before pruning.
                 self._db.execute(
-                    "DELETE FROM tokens WHERE id IN (SELECT id FROM tokens WHERE fold(user) = ? "
+                    "DELETE FROM tokens WHERE id IN (SELECT id FROM tokens WHERE owner_fold(user) = ? "
                     "AND (revoked IS NOT NULL OR expires <= ?) "
                     "ORDER BY created DESC LIMIT -1 OFFSET ?)",
-                    (name_key(user), now, max_per_user),
+                    (owner_key(user), now, max_per_user),
                 )
                 self._db.execute(
                     "INSERT INTO tokens (id, user, groups, hash, name, created, expires, mfa) "
@@ -336,8 +338,9 @@ class TokenStore:
         return info, token
 
     def revoke(self, token_id: str, *, user: str | None = None, any_case: bool = False) -> bool:
-        """Revoke one token; with ``user``, only if it is theirs (``any_case``: in any letter
-        case, as ``list`` and the cap count it). False if nothing changed."""
+        """Revoke one token; with ``user``, only if it is theirs. ``any_case``: in any letter
+        case by ``owner_key``, as ``list(as_owner=True)`` and the cap count them. False if
+        nothing changed."""
         now = self._clock()
         with self._lock, self._db:
             if user is None:
@@ -346,7 +349,7 @@ class TokenStore:
                     (now, token_id),
                 )
             else:
-                where, args = _user_match(user, any_case)
+                where, args = _owner_match(user, any_case)
                 cur = self._db.execute(
                     f"UPDATE tokens SET revoked = ? WHERE id = ? AND {where} AND revoked IS NULL",  # noqa: S608 - fixed text
                     (now, token_id, *args),
@@ -367,7 +370,7 @@ class TokenStore:
     def _mark_revoked(self, user: str, now: float) -> None:
         # In the revoking transaction: an issue() identified before it then cannot insert.
         self._db.execute(
-            "INSERT INTO revoked_users (user_key, revoked_at, legacy) VALUES (?, ?, 0) ON CONFLICT "
+            "INSERT INTO revoked_users (user_key, revoked_at) VALUES (?, ?) ON CONFLICT "
             "(user_key) DO UPDATE SET revoked_at = MAX(revoked_at, excluded.revoked_at)",
             (name_key(user), now),
         )
@@ -397,8 +400,7 @@ class TokenStore:
         )
         if any_case:
             self._db.execute(
-                "INSERT INTO disabled_any_case (user_key, disabled_at, source, legacy) "
-                "VALUES (?, ?, ?, 0) "
+                "INSERT INTO disabled_any_case (user_key, disabled_at, source) VALUES (?, ?, ?) "
                 "ON CONFLICT (user_key) DO UPDATE SET source = 'admin' "
                 "WHERE excluded.source = 'admin'",
                 (name_key(user), now, source),
@@ -425,9 +427,8 @@ class TokenStore:
             self._db.execute("BEGIN IMMEDIATE")
             row = self._db.execute(
                 "SELECT 1 FROM disabled_users WHERE user = ? AND source = 'admin' "
-                "UNION ALL SELECT 1 FROM disabled_any_case WHERE (user_key = ? OR (legacy = 1 AND user_key = ?)) "
-                "AND source = 'admin'",
-                (_nfc(old), *_keys(old)),
+                "UNION ALL SELECT 1 FROM disabled_any_case WHERE user_key = ? AND source = 'admin'",
+                (_nfc(old), name_key(old)),
             ).fetchone()
             now = self._clock()
             if row is not None:
@@ -464,8 +465,8 @@ class TokenStore:
     def _disabled(self, user: str) -> bool:
         row = self._db.execute(
             "SELECT 1 FROM disabled_users WHERE user = ? "
-            "UNION ALL SELECT 1 FROM disabled_any_case WHERE (user_key = ? OR (legacy = 1 AND user_key = ?))",
-            (_nfc(user), *_keys(user)),
+            "UNION ALL SELECT 1 FROM disabled_any_case WHERE user_key = ?",
+            (_nfc(user), name_key(user)),
         ).fetchone()
         return row is not None
 
@@ -481,7 +482,7 @@ class TokenStore:
         with self._lock, self._db:
             # In the revoking transaction, like _mark_revoked; the cutoff is any letter case.
             self._db.execute(
-                "INSERT INTO revoked_groups (user_key, grp, revoked_at, legacy) VALUES (?, ?, ?, 0) "
+                "INSERT INTO revoked_groups (user_key, grp, revoked_at) VALUES (?, ?, ?) "
                 "ON CONFLICT (user_key, grp) DO UPDATE SET "
                 "revoked_at = MAX(revoked_at, excluded.revoked_at)",
                 (name_key(user), group, now),
@@ -519,13 +520,19 @@ class TokenStore:
                     self._db.execute("UPDATE tokens SET last_used = ? WHERE id = ?", (now, info.id))
         return info
 
-    def list(self, *, user: str | None = None, any_case: bool = False) -> list[TokenInfo]:
-        """``any_case`` (the admin CLI) lists the tokens ``revoke_user(any_case=True)`` reaches."""
+    def list(
+        self, *, user: str | None = None, any_case: bool = False, as_owner: bool = False
+    ) -> list[TokenInfo]:
+        """``any_case`` (the admin CLI) lists the tokens ``revoke_user(any_case=True)`` reaches.
+
+        ``as_owner``: the user's own tokens in any letter case (``owner_key``), as ``revoke``
+        with ``any_case`` and the cap match them; for a signed-in user listing their tokens.
+        """
         with self._lock:
             if user is None:
                 rows = self._db.execute("SELECT * FROM tokens ORDER BY created").fetchall()
             else:
-                where, args = _user_match(user, any_case)
+                where, args = _owner_match(user, True) if as_owner else _user_match(user, any_case)
                 rows = self._db.execute(
                     f"SELECT * FROM tokens WHERE {where} ORDER BY created",  # noqa: S608 - fixed SQL
                     args,

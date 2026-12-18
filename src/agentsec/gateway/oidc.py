@@ -241,10 +241,7 @@ class _ByName:
         self._by_key[name_key(user)] = when
 
     def get(self, user: str, default: Any = None) -> Any:
-        # Also the casefolded key: app.py writes user.casefold(), which differs for some names.
-        keys = {name_key(user), name_key(user.casefold())}
-        found = [v for k in keys if (v := self._by_key.get(k)) is not None]
-        return max(found) if found else default
+        return self._by_key.get(name_key(user), default)
 
 
 def _signed_in_with_mfa(claims: dict[str, Any], s: OidcSettings) -> bool:

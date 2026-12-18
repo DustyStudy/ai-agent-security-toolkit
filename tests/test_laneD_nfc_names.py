@@ -125,35 +125,24 @@ SHARP = "stra\u00dfe@corp.example"  # casefold() gives "strasse": a different us
 PLAIN = "strasse@corp.example"
 
 
-def test_case_matching_does_not_join_sharp_s_and_ss(tmp_path):
+def test_owner_actions_do_not_join_sharp_s_and_ss(tmp_path):
     store = TokenStore(tmp_path / "t.db")
-    theirs = store.issue(SHARP, ("eng",), "x", 3600, 5)[0]
-    assert store.list(user=PLAIN, any_case=True) == []
+    theirs = store.issue(SHARP, ("eng",), "x", 3600, 1)[0]
+    assert store.list(user=PLAIN, as_owner=True) == []
     assert not store.revoke(theirs.id, user=PLAIN, any_case=True)
+    store.issue(PLAIN, ("eng",), "x", 3600, 1)  # the cap of 1 counts only their own
+    upper = "STRA\u00dfE@CORP.example"
+    assert [t.id for t in store.list(user=upper, as_owner=True)] == [theirs.id]
+
+
+def test_a_disable_still_covers_the_casefolded_name(tmp_path):
+    # Fails closed: disables match by name_key (casefold), as before this release.
+    store = TokenStore(tmp_path / "t.db")
     store.disable_user(PLAIN, any_case=True)
-    assert not store.is_user_disabled(SHARP)
-    assert name_key("STRA\u00dfE@CORP.example") == name_key(SHARP)  # still any letter case
-    assert name_key("\u212a") == name_key("k")  # Kelvin sign: NFC maps it to K
-
-
-def test_a_disable_or_revoke_keyed_by_casefold_before_the_upgrade_still_holds(tmp_path):
-    path = tmp_path / "t.db"
-    _old_store(
-        path,
-        (
-            "INSERT INTO disabled_any_case (user_key, disabled_at) VALUES (?, 1)",
-            (SHARP.casefold(),),
-        ),
-        ("INSERT INTO revoked_users (user_key, revoked_at) VALUES (?, 200)", (SHARP.casefold(),)),
-    )
-    store = TokenStore(path, clock=lambda: 300.0)
     assert store.is_user_disabled(SHARP)
-    store.enable_user(PLAIN, any_case=True)  # the legacy row is the shared one
-    with pytest.raises(TokenError, match="revoked"):
-        store.issue(SHARP, (), "x", 3600, 5, identified_at=150.0)
 
 
-def test_oidc_cutoff_written_casefolded_reaches_the_name_and_is_not_a_dict():
+def test_oidc_cutoff_map_is_not_a_dict():
     v = OidcVerifier(OidcSettings(issuer="i", audience="a", jwks_url="https://x/j"), fetch=None)
     v.revoked_before[SHARP.casefold()] = 7.0  # app.py writes user.casefold()
     assert v.revoked_before.get(SHARP) == 7.0

@@ -39,8 +39,13 @@ TOKENS = {
     "gitlab_trigger": "gl" + "ptt-" + (_H * 3)[:40],
 }
 
-CONTEXTS = ("vault login {t}", "Ready! Your webhook signing secret is {t} (^C to quit)",
-            "echo {t} | tool login", "{t}", "got '{t}'.")
+CONTEXTS = (
+    "vault login {t}",
+    "Ready! Your webhook signing secret is {t} (^C to quit)",
+    "echo {t} | tool login",
+    "{t}",
+    "got '{t}'.",
+)
 
 
 @pytest.mark.parametrize("name", sorted(TOKENS))
@@ -104,10 +109,17 @@ def test_new_rules_same_with_and_without_prefilter() -> None:
 
 @pytest.mark.parametrize(
     "probe",
-    ["hv" + "s." * 100_000, "-----BEG" + "IN " + "A " * 100_000, "ATA" + "TT3" + "-" * 200_000,
-     "hv" + "s." + "a" * 200_000, ("gl" + "cbt-a") * 30_000, ("AT" + "BB") * 100_000,
-     ("hv" + "s.aB") * 40_000, "sb" + "_secret_" + "aB_" * 70_000,
-     "SS" + "WS " + " " * 200_000 + "00"],
+    [
+        "hv" + "s." * 100_000,
+        "-----BEG" + "IN " + "A " * 100_000,
+        "ATA" + "TT3" + "-" * 200_000,
+        "hv" + "s." + "a" * 200_000,
+        ("gl" + "cbt-a") * 30_000,
+        ("AT" + "BB") * 100_000,
+        ("hv" + "s.aB") * 40_000,
+        "sb" + "_secret_" + "aB_" * 70_000,
+        "SS" + "WS " + " " * 200_000 + "00",
+    ],
 )
 def test_new_rules_linear_on_200k(probe: str) -> None:
     start = time.process_time()
@@ -116,9 +128,15 @@ def test_new_rules_linear_on_200k(probe: str) -> None:
 
 
 def test_cef_puts_chain_hashes_before_caller_text() -> None:
-    rec = {"seq": 3, "event": "tool_decision", "hash": "h" * 64, "prev_hash": "p" * 64,
-           "actor": "a" * 9000, "session_id": "s" * 9000,
-           "data": {"tool": "x" * 50, "reasons": ["r"]}}
+    rec = {
+        "seq": 3,
+        "event": "tool_decision",
+        "hash": "h" * 64,
+        "prev_hash": "p" * 64,
+        "actor": "a" * 9000,
+        "session_id": "s" * 9000,
+        "data": {"tool": "x" * 50, "reasons": ["r"]},
+    }
     line = format_cef(rec)
     assert line.index("cs3=") < line.index("cs1=")
     assert line.index("cs4=") < line.index("suser=") < line.index("cs2=")
@@ -128,9 +146,14 @@ def test_udp_cut_keeps_valid_utf8_and_hashes() -> None:
     rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     rx.bind(("127.0.0.1", 0))
     rx.settimeout(5)
-    rec = {"seq": 1, "ts": "2026-12-18T00:00:00+00:00", "event": "tool_decision",
-           "hash": "a" * 64, "prev_hash": "b" * 64,
-           "data": {"tool": "\U0001f600" * 1023, "reasons": ["\U0001f600" * 1023] * 3}}
+    rec = {
+        "seq": 1,
+        "ts": "2026-12-18T00:00:00+00:00",
+        "event": "tool_decision",
+        "hash": "a" * 64,
+        "prev_hash": "b" * 64,
+        "data": {"tool": "\U0001f600" * 1023, "reasons": ["\U0001f600" * 1023] * 3},
+    }
     try:
         SyslogSink(f"udp://127.0.0.1:{rx.getsockname()[1]}").write(rec)
         msg = rx.recv(65536)
@@ -197,8 +220,10 @@ def test_dotted_credential_key_names(name: str, sep: str) -> None:
 @pytest.mark.parametrize("name", DOTTED_NAMES)
 def test_dotted_names_in_xml_either_order(name: str) -> None:
     value = "Zq9" + "xW4" + "vT7pL2"
-    for xml in (f"<name>{name}</name><value>{value}</value>",
-                f"<value>{value}</value>\n<name>{name}</name>"):
+    for xml in (
+        f"<name>{name}</name><value>{value}</value>",
+        f"<value>{value}</value>\n<name>{name}</name>",
+    ):
         assert value not in redact_text(xml, raw=True)[0], xml
 
 

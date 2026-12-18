@@ -600,6 +600,7 @@ def _mixed(chars: str) -> str:
     case letter, as a random token body does and a code identifier (getOrgMembers) does not."""
     return "".join(rf"(?=[{chars}]{{0,256}}?[{c}])" for c in ("0-9", "A-Z", "a-z"))
 
+
 # Command lines give the secret after a space, with no "=" or ":" for the rules above to key
 # on: --password X, sshpass -p X, mysql -pX, docker login -p X. "-p" stays case-sensitive
 # (mysql -P is the port), and a following "-" is the next flag, not a value. The gap after
@@ -1941,9 +1942,7 @@ _RULES: tuple[_Rule, ...] = (
                     + _REDACTED
                     + r"([^<\s](?:[^<\n]{0,4094}[^<\s])?)(?=[ \t]*(?i:</value>)\s*"
                     r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)\s*)?"
-                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?"
-                    + name
-                    + r"[ \t]*(?i:</name>))"
+                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?" + name + r"[ \t]*(?i:</name>))"
                 ),
                 1,
                 _TAG_REST,
@@ -2374,19 +2373,15 @@ _RULES: tuple[_Rule, ...] = (
             r"|dp\.(?:pt|st|sa|ct|scim|audit)\.[A-Za-z0-9]{40,}+"
             r"|lin_oauth_[a-f0-9]{64}"
             r"|lin_api_"  # exactly 40, so a longer camelCase name with digits is not one
-            + _mixed("A-Za-z0-9")
-            + r"[A-Za-z0-9]{40}"
+             + _mixed("A-Za-z0-9") + r"[A-Za-z0-9]{40}"
             r"|sbp_(?:v0_)?[a-f0-9]{40}"
             r"|(?:sb_secret_|figd_|ATATT3|ATCTT3|ATBB|HRKU-)"
             + _mixed(r"A-Za-z0-9_=-")
             + r"[A-Za-z0-9_=-]{20,}+"
-            r"|(?:api_org_|glsa_)"
-            + _mixed("A-Za-z0-9_")
-            + r"[A-Za-z0-9_]{30,}+"
+            r"|(?:api_org_|glsa_)" + _mixed("A-Za-z0-9_") + r"[A-Za-z0-9_]{30,}+"
             r"|glc_eyJ[A-Za-z0-9+/_=-]{20,}+"  # Grafana Cloud: base64 of a JSON object
             r"|NRAK-(?=[A-Z]{0,26}[0-9])[A-Z0-9]{27}"
-            r"|(?i:SSWS)[ \t]++00[A-Za-z0-9_-]{38,}+)"
-            + _EDGE_END
+            r"|(?i:SSWS)[ \t]++00[A-Za-z0-9_-]{38,}+)" + _EDGE_END
         ),
     ),
     # A JWK's private members (RSA d p q dp dq qi, EC/OKP d, oct k), only near a "kty": JSON

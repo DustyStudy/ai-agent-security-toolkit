@@ -2314,8 +2314,52 @@ _VDB_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache_
 _VDB_TRUE = frozenset({"true", "1", "yes", "on"})
 
 
+_VDB_SCALARS = (str, int, float, bool)
+# Where each image reads its config; Qdrant also reads $RUN_MODE.yaml (production by default).
+_VDB_CONFIGS = {
+    "qdrant": ("/qdrant/config", ("config.yaml", "production.yaml", "local.yaml")),
+    "milvus": ("/milvus/configs", ("milvus.yaml", "user.yaml")),
+}
+
+
+class _VdbLoader(yaml.SafeLoader):
+    """Safe YAML that reads unknown local tags (Compose ``!reset``, CloudFormation ``!Ref``)
+    as plain values instead of failing."""
+
+
+def _plain_tag(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    return loader.construct_scalar(node)  # type: ignore[arg-type]
+
+
+_VdbLoader.add_multi_constructor("!", _plain_tag)
+
+
+def _vdb_yaml(text: str) -> Any:
+    """The first YAML document (a Compose file has one; later ones are not read)."""
+    return next(yaml.load_all(text, Loader=_VdbLoader), None)  # noqa: S506 - a SafeLoader
+
+
+def _read_small(path: Path) -> str | None:
+    """A regular file's text, or None when it is missing, not a regular file (a FIFO or
+    /dev/zero would never end), over MAX_FILE_BYTES or not UTF-8."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            raw = handle.read(MAX_FILE_BYTES + 1)
+        return raw.decode("utf-8-sig") if len(raw) <= MAX_FILE_BYTES else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def _truthy(value: Any) -> bool:
-    return str(value).strip().strip("'\"").lower() in _VDB_TRUE
+    # Scalars only: str() of an aliased list would expand a YAML alias bomb.
+    return isinstance(value, _VDB_SCALARS) and str(value).strip().strip("'\"").lower() in _VDB_TRUE
 
 
 def _dotenv(text: str) -> dict[str, str]:
@@ -2335,8 +2379,8 @@ def _dotenv(text: str) -> dict[str, str]:
 
 
 def _bind_mounts(service: Mapping[str, Any], base: Path) -> list[tuple[str, Path | None]]:
-    """Each bind mount's container path, with its host file when that is a readable file
-    (relative paths from the compose file's folder). Top-level entries only: never walked."""
+    """Each bind mount's container path, with its host path when that exists (relative
+    paths from the compose file's folder). Top-level entries only: never walked."""
     out: list[tuple[str, Path | None]] = []
     volumes = service.get("volumes")
     for v in volumes if isinstance(volumes, list) else []:
@@ -2355,8 +2399,29 @@ def _bind_mounts(service: Mapping[str, Any], base: Path) -> list[tuple[str, Path
         if isinstance(source, str) and source:
             with contextlib.suppress(OSError, ValueError):
                 candidate = (base / os.path.expanduser(source)).resolve()
-                host = candidate if candidate.is_file() else None
-        out.append((target, host))
+                host = candidate if candidate.exists() else None
+        out.append((target.rstrip("/") or "/", host))
+    return out
+
+
+def _config_mounts(
+    mounts: list[tuple[str, Path | None]], kind: str, env: Mapping[str, str]
+) -> list[tuple[str, Path | None]]:
+    """The mounts the image reads its config from: a file at one of its config paths, or a
+    folder over its config folder (each config file in it; with none, the folder itself,
+    which reads as an empty config). Other mounts are never read by the server: ignored."""
+    folder, names = _VDB_CONFIGS[kind]
+    if kind == "qdrant":
+        names = (*names, f"{env.get('RUN_MODE', '').strip() or 'production'}.yaml")
+    out: list[tuple[str, Path | None]] = []
+    for target, host in mounts:
+        if target in {f"{folder}/{n}" for n in names}:
+            out.append((target, host if host is not None and host.is_file() else None))
+        elif target == folder and host is not None and host.is_dir():
+            files = [(f"{folder}/{n}", host / n) for n in dict.fromkeys(names)]
+            out += [m for m in files if m[1].is_file()] or [(folder, host)]
+        elif target == folder:
+            out.append((folder, None))
     return out
 
 
@@ -2373,10 +2438,10 @@ def _mounted_problems(
         if host is None:
             found.append(f"{what} config mounted at {show(target, 60)} could not be read here")
             continue
+        text = _read_small(host) if host.is_file() else None
         try:
-            raw = host.read_bytes()[: MAX_FILE_BYTES + 1]
-            data = yaml.safe_load(raw.decode("utf-8-sig")) if len(raw) <= MAX_FILE_BYTES else None
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError):
+            data = _vdb_yaml(text) if text else None
+        except (ValueError, RecursionError, yaml.YAMLError):
             data = None
         open_ = problems(data if isinstance(data, Mapping) else {})
         if not open_:
@@ -2411,18 +2476,19 @@ def _compose_env(service: Mapping[str, Any], base: Path) -> dict[str, str]:
     for ref in refs:
         name = ref.get("path") if isinstance(ref, Mapping) else ref
         if isinstance(name, str):
-            with contextlib.suppress(OSError, UnicodeDecodeError):
-                env.update(_dotenv((base / name).read_text(encoding="utf-8")))
+            env.update(_dotenv(_read_small(base / name) or ""))
+    # Scalars only: str() of an aliased list would expand a YAML alias bomb.
     raw = service.get("environment", {})
     if isinstance(raw, Mapping):
-        env.update({str(k): "" if v is None else str(v) for k, v in raw.items()})
+        for k, v in raw.items():
+            if v is None or isinstance(v, _VDB_SCALARS):
+                env[str(k)] = "" if v is None else str(v)
     elif isinstance(raw, list):
         for item in raw:
-            k, _, v = str(item).partition("=")
-            env[k] = v
-    project: dict[str, str] = {}
-    with contextlib.suppress(OSError, UnicodeDecodeError):
-        project = _dotenv((base / ".env").read_text(encoding="utf-8"))
+            if isinstance(item, str):
+                k, _, v = item.partition("=")
+                env[k] = v
+    project = _dotenv(_read_small(base / ".env") or "")
     return {k: _interpolated(v, project) for k, v in env.items()}
 
 
@@ -2460,7 +2526,7 @@ def _vdb_service(
     mounts = _bind_mounts(service, base)
     if kind == "qdrant" and not env.get("QDRANT__SERVICE__API_KEY", "").strip():
         # A config mounted over Qdrant's own may set service.api_key: it is read and checked.
-        qdrant = [m for m in mounts if m[0].startswith("/qdrant/config/")]
+        qdrant = _config_mounts(mounts, "qdrant", env)
         mounted = _mounted_problems(qdrant, "Qdrant", _qdrant_key_problems)
         if mounted is not None:
             return mounted + _vdb_example_keys(env)
@@ -2476,7 +2542,7 @@ def _vdb_service(
             "AUTHENTICATION_APIKEY_ENABLED or OIDC, plus authorization (RBAC)"
         )
     elif kind == "milvus":
-        configs = [m for m in mounts if m[0].endswith(("/milvus.yaml", "/user.yaml"))]
+        configs = _config_mounts(mounts, "milvus", env)
         mounted = _mounted_problems(configs, "Milvus", _milvus_auth_problems)
         if mounted is not None:
             found += mounted
@@ -2510,7 +2576,7 @@ def _milvus_config(data: Mapping[str, Any]) -> list[str]:
         return []
     if not _truthy(security.get("authorizationEnabled", False)):
         return ["Milvus common.security.authorizationEnabled is false: no credentials needed"]
-    if str(security.get("defaultRootPassword", "Milvus")) == "Milvus":
+    if security.get("defaultRootPassword", "Milvus") == "Milvus":
         return [
             "Milvus root keeps the default password Milvus: set "
             "common.security.defaultRootPassword (or change it with update_password)"
@@ -2557,7 +2623,7 @@ def _vdb_file(path: Path, rel: str) -> list[ConfigFinding]:
         if not compose and not re.search(r"^(?:common|services?)\s*:", text, re.MULTILINE):
             return []  # most YAML in a repo is none of these: not parsed at all
         # Compose files use anchors and aliases, which the pinning loader refuses: read only.
-        data = yaml.safe_load(text)
+        data = _vdb_yaml(text)
         if not isinstance(data, dict):
             raise ValueError("top level is not a mapping")
         # Any YAML with a services mapping is read as Compose: docker-compose-dev.yml, a
@@ -2577,9 +2643,7 @@ def _vdb_findings(
         for d in _milvus_config(data) + _qdrant_config(data, qdrant)
     ]
     services = data.get("services") if compose else None
-    project: dict[str, str] = {}
-    with contextlib.suppress(OSError, UnicodeDecodeError):
-        project = _dotenv((path.parent / ".env").read_text(encoding="utf-8"))
+    project = _dotenv(_read_small(path.parent / ".env") or "")
     for sname, service in services.items() if isinstance(services, Mapping) else ():
         image = service.get("image") if isinstance(service, Mapping) else None
         # image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.12.0} names its image through Compose.

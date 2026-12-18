@@ -226,6 +226,61 @@ def test_qdrant_config_without_storage(tmp_path: Path) -> None:
     assert found == {"qdrant/production.yaml", "grpc.yaml"}
 
 
+def test_only_config_paths_the_server_reads(tmp_path: Path) -> None:
+    # Pass-3 review: a key in a file Qdrant never reads passed; a mounted folder did not.
+    keyed = "service:\n  api_key: " + "w" * 32 + "\n"
+    (tmp_path / "notes.yaml").write_text(keyed, encoding="utf-8")
+    compose = tmp_path / "compose.yaml"
+    for target in ("/qdrant/config/notes-unused.yaml", "/qdrant/config/development.yaml"):
+        compose.write_text(
+            QDRANT_MOUNT.replace("./conf/production.yaml", "./notes.yaml").replace(
+                "/qdrant/config/production.yaml", target
+            ),
+            encoding="utf-8",
+        )
+        (f,) = scan_vector_dbs(compose)
+        assert "no QDRANT__SERVICE__API_KEY" in f.detail
+    # RUN_MODE=development makes development.yaml the one read.
+    dev = compose.read_text(encoding="utf-8") + "    environment: [RUN_MODE=development]\n"
+    compose.write_text(dev, encoding="utf-8")
+    assert scan_vector_dbs(compose) == []
+    (tmp_path / "qconf").mkdir()
+    folder = "services:\n  q:\n    image: qdrant/qdrant\n    volumes: ['./qconf:/qdrant/config/']\n"
+    compose.write_text(folder, encoding="utf-8")
+    (f,) = scan_vector_dbs(compose)
+    assert "sets no service.api_key" in f.detail
+    (tmp_path / "qconf" / "production.yaml").write_text(keyed, encoding="utf-8")
+    assert scan_vector_dbs(compose) == []
+    milvus = (
+        "services:\n  m:\n    image: milvusdb/milvus\n    volumes: ['./m.yaml:/tmp/milvus.yaml']\n"
+    )
+    compose.write_text(milvus, encoding="utf-8")
+    (tmp_path / "m.yaml").write_text(
+        "common:\n  security:\n    authorizationEnabled: true\n    defaultRootPassword: "
+        + "p" * 20
+        + "\n",
+        encoding="utf-8",
+    )
+    (f,) = scan_vector_dbs(compose)
+    assert "no milvus.yaml mounted" in f.detail
+
+
+def test_tags_documents_and_alias_bombs(tmp_path: Path) -> None:
+    # Pass-3 review: valid YAML must not block as unparsed, and aliases must not expand.
+    (tmp_path / "compose.override.yaml").write_text(
+        "services:\n  q:\n    image: qdrant/qdrant\n    ports: !reset []\n", encoding="utf-8"
+    )
+    (tmp_path / "serverless.yml").write_text("service: x\nrole: !Ref Role\n", encoding="utf-8")
+    (tmp_path / "app.yaml").write_text("services: {}\n---\nkind: Service\n", encoding="utf-8")
+    lol = "x: &l0 [a, a, a, a, a, a, a, a, a, a]\n"
+    for i in range(1, 12):
+        lol += f"l{i}: &l{i} [" + ", ".join([f"*l{i - 1}"] * 10) + "]\n"
+    bomb = lol + "services:\n  q:\n    image: qdrant/qdrant\n    environment: [*l11]\n"
+    (tmp_path / "docker-compose.yml").write_text(bomb, encoding="utf-8")
+    found = {(f.item.partition("#")[0], f.kind) for f in scan_vector_dbs(tmp_path)}
+    assert found == {("compose.override.yaml", "vectordb"), ("docker-compose.yml", "vectordb")}
+
+
 def test_cli_flag_is_opt_in_and_blocks(tmp_path: Path, capsys) -> None:
     (tmp_path / "docker-compose.yml").write_text(OPEN_COMPOSE, encoding="utf-8")
     assert main(["scan-config", str(tmp_path), "--json"]) == 0  # off by default

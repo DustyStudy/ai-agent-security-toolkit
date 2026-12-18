@@ -80,14 +80,14 @@ def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, 
     With ``text=False`` it holds no text a caller chose (for a collector that refused it)."""
     data = record.get("data")
     kept = {
-        k: v if not isinstance(v, str) else v[:64]
+        k: v if not isinstance(v, str) else v[:64] if text else _BARE.sub("", v)[:32]
         for k, v in (data.items() if isinstance(data, dict) else ())
         if isinstance(k, str)
         and len(k) <= 64
         and (
             isinstance(v, bool | float)
             or (isinstance(v, int) and -(2**63) <= v < 2**63)  # a 4000-digit int filled UDP
-            or (text and isinstance(v, str) and k in _STUB_TEXT_KEYS)
+            or (isinstance(v, str) and k in _STUB_TEXT_KEYS)
         )
         and (text or (k.isascii() and k.isidentifier()))
     }
@@ -101,9 +101,14 @@ def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, 
 
 
 def _render(record: dict[str, Any], fmt: str) -> str:
-    if fmt == "cef":
-        return format_cef(record)
-    return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+    try:
+        if fmt == "cef":
+            return format_cef(record)
+        return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+    except (ValueError, TypeError, RecursionError) as e:
+        # Retrying cannot help (an int past the digit limit, reasons not a list): dropped and
+        # counted, so it does not hold up every record behind it.
+        raise RecordRejected(f"record cannot be rendered ({type(e).__name__})") from None
 
 
 def _token(value: Any, limit: int = 32) -> str:
@@ -189,7 +194,10 @@ class SyslogSink:
         if self.scheme == "udp" and len(msg) > MAX_UDP_BYTES:
             # Cut, a big record lost its chain fields and verdict (JSON sorts "data" first):
             # its stub of fixed shape goes instead, as over HTTP; the audit file has it whole.
-            msg = self.message(_stub(record, len(msg)))
+            size = len(msg)
+            msg = self.message(_stub(record, size))
+            if len(msg) > MAX_UDP_BYTES:
+                msg = self.message(_stub(record, size, text=False))
         with self._lock:
             try:
                 if self._sock is not None and self.scheme != "udp" and not _open(self._sock):
@@ -374,6 +382,7 @@ class BackgroundSink:
         self._wait = sleep or self._stop.wait
         self._last_ok = clock()
         self._closed = False
+        self._inflight: dict[str, Any] | None = None
         self.dropped = 0
         self._rejected_in_a_row = 0
         self._thread = threading.Thread(target=self._run, name="agentsec-siem", daemon=True)
@@ -384,8 +393,10 @@ class BackgroundSink:
             if self._closed:
                 self.dropped += 1  # no worker left to send it
                 return
-            if len(self._pending) >= self._max:
-                self._pending.popleft()
+            # The head being sent is the worker's: it is neither counted nor dropped here.
+            busy = bool(self._pending) and self._pending[0] is self._inflight
+            if len(self._pending) - busy >= self._max and len(self._pending) > busy:
+                del self._pending[1 if busy else 0]
                 self.dropped += 1
             self._pending.append(record)
             self._cond.notify()
@@ -402,7 +413,7 @@ class BackgroundSink:
                     self._cond.wait()
                 if not self._pending:
                     return
-                record = self._pending[0]
+                record = self._inflight = self._pending[0]
             try:
                 self._sink.write(record)
             except RecordRejected as e:
@@ -464,11 +475,12 @@ class BackgroundSink:
         self._stop.set()
         self._thread.join(timeout_s)
         if self._thread.is_alive():
-            # Mid-send: the worker owns the head record and counts what is left when it ends.
+            # Mid-send: the worker owns its record and counts what is left when it ends.
             with self._cond:
-                while len(self._pending) > 1:
-                    self._pending.pop()
-                    self.dropped += 1
+                keep = [r for r in self._pending if r is self._inflight]
+                self.dropped += len(self._pending) - len(keep)
+                self._pending.clear()
+                self._pending.extend(keep)
             return
         self._count_unsent()
         getattr(self._sink, "close", lambda: None)()

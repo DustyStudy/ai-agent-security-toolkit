@@ -59,6 +59,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Lane A pass 4 (Dec 18, DLP + audit):
   - SIEM over UDP: a JSON record past the datagram limit goes as its stub instead of being cut, so the SIEM still gets its `seq`, `hash`, `prev_hash` and verdict (JSON puts `data` first, so the cut removed them).
   - SIEM background delivery counts the records still queued at `close()` (the collector was down) and any written after it in `dropped`, and logs them, instead of keeping them unseen.
+  - SIEM background delivery drops and counts a record that cannot be rendered (an int past Python's digit limit) instead of retrying it forever ahead of every later record; a full backlog no longer evicts, and counts as dropped, the record being sent; a stub sent after a content refusal keeps its verdict, action, kind and code, cut to plain characters.
 
 ## [0.24.0] - 2026-12-16
 

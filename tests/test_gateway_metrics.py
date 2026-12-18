@@ -243,3 +243,25 @@ def test_readyz_fails_and_counter_rises_when_the_audit_file_is_unwritable(tmp_pa
     assert status == 503 and "audit_unwritable" in body
     assert call(app, body=chat())[0] >= 500
     assert metric(admin(app, "/metrics")[1], "agentsec_gateway_audit_write_failures_total") >= 1
+
+
+def test_closing_the_gateway_delivers_what_the_siem_feed_still_holds(tmp_path):
+    import threading
+
+    from agentsec.middleware.siem import BackgroundSink
+
+    gate, got = threading.Event(), []
+
+    class Slow:
+        def write(self, record):
+            gate.wait(5)
+            got.append(record)
+
+    app = Gateway(write_config(tmp_path), transport=FakeUpstream())
+    feed = BackgroundSink(Slow())
+    app.metrics.delivery = [feed]
+    for i in range(3):
+        feed.write({"seq": i})
+    gate.set()
+    app.close(5)
+    assert [r["seq"] for r in got] == [0, 1, 2] and feed.backlog == 0 and feed._closed

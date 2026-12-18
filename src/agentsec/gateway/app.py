@@ -1615,6 +1615,16 @@ class Gateway:
 
     # ------------------------------------------------------------------ admin
 
+    def close(self, timeout_s: float = 5.0) -> None:
+        """At shutdown: deliver what the SIEM feeds still hold (up to ``timeout_s`` each),
+        then stop them. Their workers are daemon threads, so records still queued at exit
+        were lost uncounted."""
+        for sink in self.metrics.delivery:
+            if isinstance(sink, BackgroundSink):
+                sink.close(timeout_s)
+            elif callable(close := getattr(sink, "close", None)):
+                close()
+
     async def admin(self, scope: Scope, receive: Receive, send: Send) -> None:
         """The admin listener: /healthz, /readyz, /metrics, /dashboard, /evidence/. Loopback only.
 

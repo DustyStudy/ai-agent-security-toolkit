@@ -20,6 +20,9 @@ fuzz*.json
 fuzz*.md
 !docs/sample-fuzz-report.md
 *.local.yaml
+# profiler dumps (cProfile) carry local paths
+*.out
+*.prof
 .env
 
 .DS_Store

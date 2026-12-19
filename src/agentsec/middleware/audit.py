@@ -250,7 +250,7 @@ def _parse(line: bytes) -> Any:
     """The JSON value on ``line``, or ``_NOT_JSON``."""
     try:
         return json.loads(line.decode("utf-8", "replace"))
-    except ValueError:  # JSONDecodeError, or an integer too long to convert
+    except (ValueError, RecursionError):  # bad JSON, an int too long, nesting too deep
         return _NOT_JSON
 
 
@@ -455,6 +455,31 @@ class _Unset:
     pass
 
 
+@functools.lru_cache(maxsize=8)
+def _env_chain_key(spec: str) -> bytes | None:
+    """The chain key ``AGENTSEC_AUDIT_KEY`` names, loaded once (a ``kms:`` key is a KMS call)."""
+    from agentsec.middleware.anchor import load_chain_key  # imports this module
+
+    return load_chain_key(spec) if spec else None
+
+
+# One Anchoring per audit file and configuration, so loggers made per request or per call on
+# one file share its cadence instead of each counting from zero and never anchoring.
+_ENV_ANCHORING: dict[tuple[str, tuple[tuple[str, str], ...]], Any] = {}
+
+
+def _env_anchoring(file_key: str) -> Any:
+    from agentsec.middleware.anchor import anchoring_from_env  # imports this module
+
+    env = tuple(
+        sorted((k, v) for k, v in os.environ.items() if k.startswith("AGENTSEC_AUDIT_ANCHOR_"))
+    ) + (("AGENTSEC_AUDIT_SIGNING_KEY", os.environ.get("AGENTSEC_AUDIT_SIGNING_KEY", "")),)
+    with _HEADS_LOCK:
+        if (file_key, env) not in _ENV_ANCHORING:
+            _ENV_ANCHORING[file_key, env] = anchoring_from_env()
+        return _ENV_ANCHORING[file_key, env]
+
+
 _UNSET = _Unset()  # bind(): keep this logger's email key
 
 
@@ -484,6 +509,10 @@ class AuditLogger:
             The actor, session id and event name are never changed.
         detectors: DLP custom detectors (``DlpPolicy.detectors``): their matches in logged
             values and keys become ``[REDACTED:<kind>]``, like the built-in ones.
+        chain_key, anchoring: HMAC chain key and :class:`~agentsec.middleware.anchor.Anchoring`.
+            Left out, a logger on a file takes them from ``AGENTSEC_AUDIT_KEY`` and the
+            ``AGENTSEC_AUDIT_ANCHOR_*`` variables, so every component that writes an audit file
+            honours them; pass None to opt out.
     """
 
     def __init__(
@@ -500,11 +529,17 @@ class AuditLogger:
         clock: Callable[[], datetime] | None = None,
         email_key: bytes | None = None,
         detectors: tuple[_Rule, ...] = (),
-        chain_key: bytes | None = None,
+        chain_key: bytes | None | _Unset = _UNSET,
         agent_id: str | None = None,
         replica_id: str | None = None,
-        anchoring: Any = None,
+        anchoring: Any = _UNSET,
     ) -> None:
+        file_key = getattr(sink, "chain_key", None)
+        if isinstance(chain_key, _Unset):
+            spec = os.environ.get("AGENTSEC_AUDIT_KEY") or ""
+            chain_key = _env_chain_key(spec) if file_key else None
+        if isinstance(anchoring, _Unset):
+            anchoring = _env_anchoring(str(file_key)) if file_key else None
         if chain_key is not None and len(chain_key) < MIN_CHAIN_KEY_BYTES:
             raise ValueError(f"chain_key must be at least {MIN_CHAIN_KEY_BYTES} bytes")
         self._chain_key = chain_key
@@ -1803,7 +1838,7 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
                     continue
                 try:
                     record = json.loads(line)
-                except ValueError:  # JSONDecodeError, or an integer too long to convert
+                except (ValueError, RecursionError):  # bad JSON, a huge int, deep nesting
                     bad.append(f"line {lineno} is not valid JSON")
                     return
                 text = line[:-2] if line.endswith("\r\n") else line.removesuffix("\n")

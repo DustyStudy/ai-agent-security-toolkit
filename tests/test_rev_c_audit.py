@@ -8,7 +8,13 @@ import pytest
 
 from agentsec import cli
 from agentsec.middleware.anchor import Anchoring, WormDirAnchor, generate_signing_key
-from agentsec.middleware.audit import AuditLogger, FileSink, compute_hash, verify_file
+from agentsec.middleware.audit import (
+    AuditLogger,
+    FileSink,
+    MemorySink,
+    compute_hash,
+    verify_file,
+)
 
 KEY = bytes(range(32))
 
@@ -134,3 +140,39 @@ def test_disagreeing_checkpoints_fail(tmp_path):
     cps = [{"seq": 1, "hash": rec["hash"]}, {"seq": 1, "hash": "0" * 64}]
     assert not verify_file(p, checkpoint=cps, keys=KEY).ok
     assert verify_file(p, checkpoint=cps[:1], keys=KEY).ok
+
+
+def test_components_honour_the_audit_key_and_anchor_env(tmp_path, monkeypatch):
+    # Built-in components (gateway, hooks, PDP, LiteLLM) build AuditLogger(FileSink(path))
+    # without a key: AGENTSEC_AUDIT_KEY and AGENTSEC_AUDIT_ANCHOR_* must still apply.
+    from agentsec.middleware import audit
+
+    audit._env_chain_key.cache_clear()
+    audit._ENV_ANCHORING.clear()
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "env:REV_C_KEY")
+    monkeypatch.setenv("AGENTSEC_AUDIT_ANCHOR_DIR", str(tmp_path / "worm"))
+    monkeypatch.setenv("AGENTSEC_AUDIT_ANCHOR_EVERY", "2")
+    p = tmp_path / "a.jsonl"
+    for i in range(4):  # one logger per call, as the PDP and the hook do
+        AuditLogger(FileSink(p), actor="x").log("tool_decision", tool=f"t{i}", verdict="allow")
+    assert all(r["alg"] == "hmac-sha256" for r in _rows(p))
+    assert sorted(f.name for f in (tmp_path / "worm" / "default").glob("*.json")) == [
+        "000000000001.json",
+        "000000000003.json",
+    ]
+    argv = ["audit", "verify", str(p), "--checkpoint", str(tmp_path / "worm" / "default")]
+    assert cli.main(argv) == 0
+    # Opting out, and sinks with no file, stay unkeyed.
+    assert "alg" not in AuditLogger(MemorySink()).log("x")
+    assert "alg" not in AuditLogger(FileSink(tmp_path / "b.jsonl"), chain_key=None).log("x")
+    audit._env_chain_key.cache_clear()
+    audit._ENV_ANCHORING.clear()
+
+
+def test_deeply_nested_line_is_reported_not_raised(tmp_path):
+    p = tmp_path / "a.jsonl"
+    p.write_text("[" * 100_000 + "]" * 100_000 + "\n", encoding="utf-8")
+    r = verify_file(p)
+    assert not r.ok and r.status == "broken"
+    with pytest.raises(ValueError, match="not a valid record"):
+        AuditLogger(FileSink(p))

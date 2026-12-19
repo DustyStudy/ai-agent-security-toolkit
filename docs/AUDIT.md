@@ -87,6 +87,10 @@ Anchors are stored as `<replica_id>/<seq:012d>.json`. A checkpoint holds `seq`, 
 `key_id`, `ts` and the signature: no record content, so the public Rekor log sees nothing sensitive.
 A failed anchor is logged at ERROR and counted (`Anchoring.failures`); the record is already written
 and the agent is not interrupted. Call `logger.anchoring.anchor(logger)` at shutdown to anchor the tail.
+Every component that writes an audit file (gateway, Claude Code hook, LiteLLM guardrail, PDP) picks up
+`AGENTSEC_AUDIT_KEY` and these variables: an `AuditLogger` on a file reads them unless given
+`chain_key=`/`anchoring=` (None opts out). The cadence is counted per process and file. The Claude
+Code hook runs one process per tool call, so set `AGENTSEC_AUDIT_ANCHOR_EVERY=1` there.
 
 **S3:** create the bucket with Object Lock enabled. Give the agent role only `s3:PutObject` and
 `s3:PutObjectRetention` on the prefix: no delete, no `s3:BypassGovernanceRetention`.

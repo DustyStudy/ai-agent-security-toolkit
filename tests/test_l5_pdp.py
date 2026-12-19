@@ -739,3 +739,29 @@ def test_lone_surrogates_cannot_be_bound(engine):
         "ci", {"tool": "lookup", "arguments": {"q": "\ud800"}, "session_id": "s"}
     )
     assert out["action"] == "allow" and "credential" not in out
+
+
+def test_verifier_refuses_unusable_clock_or_leeway(key):
+    priv, pub = key
+    tok = cr.mint_credential(priv, "t", {}, now=1000, ttl_s=10)
+    for kw in ({"now": float("nan")}, {"now": 5000, "leeway_s": float("nan")}, {"leeway_s": -1}):
+        with pytest.raises(cr.CredentialError, match="usable"):
+            cr.verify_credential(tok, pub, "t", {}, **{"now": 1001, **kw})
+
+
+def test_envoy_partial_body_flag_needs_one_false_copy(server):
+    for flags in (b"false\r\nx-envoy-auth-partial-body: true", b"maybe"):
+        raw = json.dumps(rpc("lookup")).encode()
+        s = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
+        s.sendall(
+            b"POST /envoy/ext_authz/mcp HTTP/1.1\r\nHost: x\r\n"
+            + f"{ENVOY_TOKEN_HEADER}: {TOKEN}\r\nmcp-session-id: m1\r\n".encode()
+            + b"x-envoy-auth-partial-body: "
+            + flags
+            + f"\r\nContent-Length: {len(raw)}\r\n\r\n".encode()
+            + raw
+        )
+        assert s.recv(100).split(b" ")[1] == b"403"
+        s.close()
+    ok = {**ENVOY, "x-envoy-auth-partial-body": "false"}
+    assert req(server, "POST", "/envoy/ext_authz/mcp", rpc("lookup"), ok)[0] == 200

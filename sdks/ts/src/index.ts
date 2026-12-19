@@ -203,6 +203,10 @@ export function verifyCredential(
   if ((exp as number) - (iat as number) > MAX_TTL_S || (exp as number) <= (iat as number)) {
     throw new CredentialError("credential lifetime exceeds the maximum");
   }
+  // NaN compares false to everything: the expiry checks below would pass.
+  if (!Number.isFinite(now) || !(leeway >= 0 && leeway <= MAX_TTL_S)) {
+    throw new CredentialError("verifier clock or leeway is not a usable number");
+  }
   if (now >= (exp as number) + leeway) throw new CredentialError("credential expired");
   if ((iat as number) > now + leeway) throw new CredentialError("credential issued in the future");
   if (claims.iss !== "agentsec-pdp" || claims.aud !== (opts.audience ?? "agentsec-tools")) {

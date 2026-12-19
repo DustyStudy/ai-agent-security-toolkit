@@ -279,7 +279,8 @@ class _Handler(BaseHTTPRequestHandler):
         ):
             self._send(200, decision("allow", None, []))  # no message to inspect
             return
-        if self.headers.get("x-envoy-auth-partial-body", "").lower() == "true":
+        partial = [v.lower() for v in self.headers.get_all("x-envoy-auth-partial-body") or []]
+        if partial not in ([], ["false"]):  # a client's "false" before Envoy's "true" included
             self._fail(
                 403, "pdp.partial_body", "Envoy sent part of the body; raise max_request_bytes"
             )

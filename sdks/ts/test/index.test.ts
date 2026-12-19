@@ -44,6 +44,13 @@ test("credential vector verifies and its rejects fail", () => {
   assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now + 112, replay: one }), /already used/);
 });
 
+test("verifier refuses an unusable clock or leeway", () => {
+  const c = V.credential;
+  for (const o of [{ nowS: NaN }, { nowS: c.now + 1e6, leewayS: NaN }, { nowS: c.now, leewayS: -1 }]) {
+    assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, o), /usable/);
+  }
+});
+
 test("lone surrogates cannot be bound", () => {
   // Hashed as UTF-8 they would equal U+FFFD: a credential for "\ufffd" would verify "\ud800".
   assert.throws(() => canonicalJson({ p: "\ud800" }), /surrogate/);

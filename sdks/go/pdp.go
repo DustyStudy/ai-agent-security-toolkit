@@ -425,6 +425,10 @@ func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any
 	if aud == "" {
 		aud = defaultAud
 	}
+	// NaN compares false to everything: the expiry checks below would pass.
+	if math.IsNaN(now) || math.IsInf(now, 0) || !(leeway >= 0 && leeway <= MaxTTL) {
+		return nil, refuse("verifier clock or leeway is not a usable number")
+	}
 	if now >= float64(exp)+leeway {
 		return nil, refuse("credential expired")
 	}

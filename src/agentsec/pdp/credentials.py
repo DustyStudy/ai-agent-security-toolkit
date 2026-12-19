@@ -279,6 +279,9 @@ def verify_credential(
         raise CredentialError("credential lacks iat/exp")
     if exp - iat > MAX_TTL_S or exp <= iat:
         raise CredentialError("credential lifetime exceeds the maximum")
+    if not (math.isfinite(t) and 0 <= leeway_s <= MAX_TTL_S):
+        # NaN compares false to everything: the expiry checks below would pass.
+        raise CredentialError("verifier clock or leeway is not a usable number")
     if t >= exp + leeway_s:
         raise CredentialError("credential expired")
     if iat > t + leeway_s:

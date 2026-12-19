@@ -223,6 +223,9 @@ class Session:
     dlp_sensitive: set[bytes] = field(default_factory=set, repr=False)
     sensitive_sources: list[str] = field(default_factory=list)
     sensitive_overflow: bool = False
+    # How many of the fingerprints in sensitive/dlp_sensitive are chunk windows: they have
+    # their own budget (argchecks.MAX_WINDOWS) and never set sensitive_overflow.
+    sensitive_windows: int = field(default=0, repr=False)
     # The last write-back answer: (call, recorded set sizes and argument digest, reason), for
     # the commit re-check.
     flow_memo: tuple[Any, tuple[int, int, bytes], str | None] | None = field(
@@ -256,8 +259,9 @@ class Session:
         """Remember what a ``returns_sensitive`` tool returned, so a ``public_sink`` call that
         repeats it is caught (``any_sink``: any ``side_effects`` call too). Integrations that
         see tool results call :meth:`ToolGuard.record_result` instead."""
+        windows: set[bytes] = set()
         try:
-            found = argchecks.value_fingerprints(value)
+            found = argchecks.value_fingerprints(value, windows=windows)
         except argchecks.Unreadable:
             found = None
         with _COMMIT_LOCK:
@@ -268,11 +272,15 @@ class Session:
                 return
             target = self.dlp_sensitive if any_sink else self.sensitive
             found -= target  # a resent history must not count twice toward the cap
-            total = len(self.sensitive) + len(self.dlp_sensitive) + len(found)
-            if total > argchecks.MAX_FINGERPRINTS:
+            kept = len(self.sensitive) + len(self.dlp_sensitive) - self.sensitive_windows
+            if kept + len(found) > argchecks.MAX_FINGERPRINTS:
                 self.sensitive_overflow = True
                 return
             target |= found
+            windows -= target
+            if self.sensitive_windows + len(windows) <= argchecks.MAX_WINDOWS:
+                target |= windows
+                self.sensitive_windows += len(windows)
 
 
 Approver = Callable[[ToolCall, Decision], bool | Awaitable[bool]]

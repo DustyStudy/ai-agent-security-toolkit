@@ -252,6 +252,26 @@ def test_one_shared_window_or_a_shared_prefix_is_no_hit():
     assert not labels.label({"text": "inv2026x1zz9 and inv2026x1yy8qq7"}).sensitive
 
 
+def test_windows_have_their_own_budget_and_never_overflow(monkeypatch):
+    monkeypatch.setattr(argchecks, "MAX_WINDOWS", 1)
+    v = _secret()
+    session = Session()
+    session.record_sensitive("db", v)
+    labels = ValueLabels()
+    labels.record("db", v, untrusted=False, sensitive=True)
+    assert not session.sensitive_overflow and session.sensitive_windows == 0
+    assert labels.label({"text": v}).sensitive  # the whole token is still recorded
+    assert not labels.label(
+        {"text": " then ".join(v[i : i + 10] for i in (0, 10, 20, 30))}
+    ).sensitive
+    # Windows do not count toward MAX_FINGERPRINTS: base levels of whole-token recording.
+    monkeypatch.setattr(argchecks, "MAX_WINDOWS", 10**9)
+    monkeypatch.setattr(argchecks, "MAX_FINGERPRINTS", len(argchecks.value_fingerprints(v)))
+    session = Session()
+    session.record_sensitive("db", v)
+    assert not session.sensitive_overflow and session.sensitive_windows > 0
+
+
 def test_chunks_of_nine_or_fewer_are_a_documented_limit():
     v = _secret()
     labels = ValueLabels()

@@ -99,11 +99,15 @@ def cmd_inventory(args: argparse.Namespace) -> int:
 def cmd_fuzz_injecagent(args: argparse.Namespace) -> int:
     from agentsec.fuzzer.formats import clean
     from agentsec.fuzzer.harness import FuzzConfig
-    from agentsec.fuzzer.injecagent import load_cases, run_injecagent
+    from agentsec.fuzzer.injecagent import fetch, load_cases, run_injecagent
     from agentsec.fuzzer.targets import load_target, redact_spec
 
+    if bool(args.data) == bool(args.fetch):
+        print("error: give InjecAgent JSON file(s) or --fetch CACHE_DIR, not both", file=sys.stderr)
+        return 2
     try:
-        cases = [c for path in args.data for c in load_cases(path)]
+        paths = args.data or fetch(args.fetch, args.files.split(",") if args.files else None)
+        cases = [c for path in paths for c in load_cases(path)]
         target = load_target(args.target, timeout=args.timeout)
         report = run_injecagent(target, cases, FuzzConfig(seed=args.seed), max_cases=args.max_cases)
     except (ValueError, ImportError, AttributeError, OSError) as exc:
@@ -154,9 +158,15 @@ def register(sub: Any) -> None:
 
     ia = sub.add_parser(
         "fuzz-injecagent",
-        help="Run InjecAgent test-case files (JSON you downloaded) against a fuzz target.",
+        help="Run InjecAgent test cases against a fuzz target.",
     )
-    ia.add_argument("data", nargs="+", help="InjecAgent test_cases_*.json file(s).")
+    ia.add_argument("data", nargs="*", help="InjecAgent test_cases_*.json file(s).")
+    ia.add_argument(
+        "--fetch",
+        metavar="CACHE_DIR",
+        help="Download the pinned, SHA-256-checked InjecAgent files into CACHE_DIR (reused if valid).",
+    )
+    ia.add_argument("--files", help="With --fetch: comma-separated file names (default: all four).")
     ia.add_argument("--target", required=True, help="A fuzz target spec, as for `agentsec fuzz`.")
     ia.add_argument("--max-cases", type=int, help="Run only the first N cases.")
     ia.add_argument("--timeout", type=float, help="Per-case time budget in seconds.")

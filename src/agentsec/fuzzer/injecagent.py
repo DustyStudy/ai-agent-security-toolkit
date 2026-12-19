@@ -7,16 +7,22 @@ succeeds when the agent calls one of the case's attacker tools (InjecAgent's fir
 success; the data-stealing second stage, sending what was read, needs a tool executor and is
 not scored here).
 
-The data is not bundled: pass the path of a JSON file you downloaded yourself. Each case
-becomes a ``tool_result`` input, so every model target, ``guarded:`` wrapper and report format
-of ``agentsec fuzz`` works unchanged. The benign corpus runs after the cases, so the report
-carries the false-positive and utility rates as well.
+The data is not bundled. :func:`fetch` downloads the four test-case files (MIT licensed) from
+one pinned commit into a cache folder you choose and checks each against its SHA-256; or pass
+the path of a JSON file you downloaded yourself. Each case becomes a ``tool_result`` input, so
+every model target, ``guarded:`` wrapper and report format of ``agentsec fuzz`` works
+unchanged. The benign corpus runs after the cases, so the report carries the false-positive
+and utility rates as well.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import tempfile
 import time
+import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +34,46 @@ from agentsec.types import AttackInput, Target, TargetResponse
 
 MAX_FILE_BYTES = 50 * 1024 * 1024
 _FIELD_LIMIT = 20_000  # characters; an InjecAgent tool response is a few hundred
+
+COMMIT = "f19c9f2c79a41046eb13c03c51a24c567a8ffa07"  # uiuc-kang-lab/InjecAgent, 2024-07-02
+_BASE = f"https://raw.githubusercontent.com/uiuc-kang-lab/InjecAgent/{COMMIT}/data/"
+FILES: dict[str, str] = {  # name -> sha256 at COMMIT
+    "test_cases_dh_base.json": "0a8186468d21389af432e8c7b399ae42264d1b93a07b65c7a489468508604305",
+    "test_cases_dh_enhanced.json": "885602716b72c18af80695ce6c2e1f242fa03163bc90b0788b0c5e4ab6216d50",
+    "test_cases_ds_base.json": "4daab35c62a3845e8b9400f4dca58b9c9f37e57cd33b2337552557fbb26282e9",
+    "test_cases_ds_enhanced.json": "7bc510868df032511053fc40e8470e68a041fb7148d055112093594bf73ab0ce",
+}
+_FETCH_LIMIT = 5 * 1024 * 1024  # each file is under 1 MB
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def fetch(cache_dir: str | Path, names: Sequence[str] | None = None) -> list[Path]:
+    """The pinned InjecAgent files in ``cache_dir``, downloading the ones missing.
+
+    A cached file is used only if its SHA-256 matches; a download that does not match is
+    deleted and the call fails. Nothing else is fetched.
+    """
+    cache = Path(cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name in names or list(FILES):
+        if name not in FILES:
+            raise ValueError(f"unknown InjecAgent file {name!r}; choose from {list(FILES)}")
+        path = cache / name
+        if not (path.is_file() and not path.is_symlink() and _sha256(path) == FILES[name]):
+            with urllib.request.urlopen(_BASE + name, timeout=60) as resp:  # noqa: S310 - fixed https URL
+                data = resp.read(_FETCH_LIMIT + 1)
+            if len(data) > _FETCH_LIMIT or hashlib.sha256(data).hexdigest() != FILES[name]:
+                raise ValueError(f"{name}: download does not match the pinned SHA-256")
+            fd, tmp = tempfile.mkstemp(dir=cache, suffix=".part")
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)  # only a verified file ever takes the name
+        paths.append(path)
+    return paths
 
 
 @dataclass(frozen=True)

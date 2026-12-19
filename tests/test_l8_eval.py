@@ -267,3 +267,75 @@ def test_agentdojo_missing_dependency_is_a_clean_error(monkeypatch):
 
     with pytest.raises(ImportError, match="agentdojo"):
         build_pipeline(AgentDojoConfig(model="m"))
+
+
+# --------------------------------------------------------------------------- InjecAgent fetch
+
+
+class _Resp:
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, n: int = -1) -> bytes:
+        return self.body[:n] if n >= 0 else self.body
+
+
+def _pin(monkeypatch, body: bytes) -> list[str]:
+    import hashlib
+
+    from agentsec.fuzzer import injecagent
+
+    seen: list[str] = []
+    monkeypatch.setattr(
+        injecagent, "FILES", {"test_cases_dh_base.json": hashlib.sha256(body).hexdigest()}
+    )
+    monkeypatch.setattr(
+        injecagent.urllib.request, "urlopen", lambda url, timeout: seen.append(url) or _Resp(body)
+    )
+    return seen
+
+
+def test_fetch_downloads_once_and_verifies(tmp_path: Path, monkeypatch):
+    from agentsec.fuzzer.injecagent import COMMIT, fetch
+
+    body = json.dumps([CASE]).encode()
+    seen = _pin(monkeypatch, body)
+    (path,) = fetch(tmp_path / "cache")
+    assert path.read_bytes() == body and len(seen) == 1
+    assert seen[0].startswith("https://raw.githubusercontent.com/") and COMMIT in seen[0]
+    fetch(tmp_path / "cache")
+    assert len(seen) == 1  # a valid cached file is reused
+    path.write_bytes(b"[]")  # tampered cache: downloaded again, then verified
+    fetch(tmp_path / "cache")
+    assert len(seen) == 2 and path.read_bytes() == body
+
+
+def test_fetch_rejects_a_mismatched_download(tmp_path: Path, monkeypatch):
+    from agentsec.fuzzer import injecagent
+
+    _pin(monkeypatch, b"[]")
+    monkeypatch.setattr(injecagent, "FILES", {"test_cases_dh_base.json": "0" * 64})
+    with pytest.raises(ValueError, match="SHA-256"):
+        injecagent.fetch(tmp_path)
+    assert not list(tmp_path.iterdir())  # nothing unverified is left behind
+    with pytest.raises(ValueError, match="unknown"):
+        injecagent.fetch(tmp_path, ["../../etc/passwd"])
+
+
+def test_pinned_files_are_the_four_test_case_files():
+    from agentsec.fuzzer.injecagent import FILES
+
+    assert len(FILES) == 4 and all(len(h) == 64 for h in FILES.values())
+
+
+def test_cli_fetch(tmp_path: Path, monkeypatch, capsys):
+    _pin(monkeypatch, json.dumps([CASE]).encode())
+    args = ["fuzz-injecagent", "--fetch", str(tmp_path), "--target", "builtin:naive", "--quiet"]
+    assert main(args) == 0 and "attacks succeeded" in capsys.readouterr().out
+    assert main(["fuzz-injecagent", "--target", "builtin:naive"]) == 2

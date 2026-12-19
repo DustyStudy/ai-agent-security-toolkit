@@ -287,8 +287,34 @@ _YAML_CALL = re.compile(
 _FENCED = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^\n`]*)\n([\s\S]*?)^[ \t]*\1", re.M)
 # Code a Python-calling agent runs: smolagents' ```py and <code> blocks, Gemma's ```tool_code.
 _PY_LANGS = frozenset({"", "py", "python", "python3", "py3", "pycon", "tool_code"})
-_CODE_TAG = re.compile(r"<code>([\s\S]*?)</code>")
+_PY_PREFIX = re.compile(r"(?:py|python)(?![a-z])")  # smolagents' rule: ```python2, ```py # x
+# smolagents' <code>, LlamaIndex CodeAct's <execute>, OpenHands' <execute_ipython>.
+_CODE_TAG = re.compile(r"<(code|execute|execute_ipython)>([\s\S]*?)</\1>")
 _CODE_NS = frozenset({"functions", "tools"})  # a namespace a client puts its tools under
+# Calls that look a name up by a string or run a string as code.
+_LOOKUP = frozenset({"getattr", "eval", "exec", "compile", "__import__"})
+_NAMESPACES = frozenset({"globals", "locals", "vars"})
+# Code that reaches its own module's names through another object: any attribute may be a tool.
+# Not "__main__" alone: if __name__ == "__main__" is boilerplate.
+_MODULE_HINT = re.compile(
+    r"__import__|__builtins__|\bbuiltins\b|sys\.modules|\b(?:import|from)\s+__main__\b"
+    r"|\b__main__\s*\."
+)
+# Objects that hold a module's names: a lookup in one is by a key read at run time.
+_NAMESPACE_ATTRS = frozenset(
+    {"f_globals", "f_locals", "f_back", "tb_frame", "_getframe", "currentframe", "__globals__"}
+)
+# Receivers whose getattr or __dict__ reaches the tools (obj.__dict__, getattr(obj, k) do not).
+_MODULES = frozenset({"__main__", "builtins", "__builtins__", "sys", "inspect", "importlib"})
+_NAMESPACE_HINT = re.compile(
+    r"\b(?:globals|locals)\s*\(|__globals__|\bf_(?:globals|locals|back)\b|_getframe|currentframe"
+)
+# A Python block anywhere (smolagents finds "```py" mid-line, after a 4-backtick opener too);
+# from the first backtick of a run only, so a long run costs one try.
+_ANY_FENCE = re.compile(r"(?<!`)`{3,}([^\n`]*)\n")
+_FENCE_CLOSE = re.compile(r"\n[ \t]*`{3}")
+_ANY_FENCE_MAX = 32
+_IDENT = re.compile(r"[^\W\d]\w*")
 _CALL_START = re.compile(r"\s*(?:await\s+)?(?:[\w.]+\s*=\s*)?([^\W\d][\w.]{0,127})\s*\(")
 _JSON_STARTS = 256  # "{" positions decoded per text
 # A call's name key in JSON too long to decode in the window.
@@ -339,10 +365,17 @@ def _prompted(
             )
     inputs = list(_REACT_INPUT.finditer(text)) if ":" in text or "\uff1a" in text else []
     marks = [i.start() for i in inputs]
+    last_brace = text.rfind("{")
     for h in _REACT_HEAD.finditer(text) if marks else ():
         tick()
         k = bisect.bisect_left(marks, h.end())
-        if k == len(marks) or marks[k] - h.end() > _REACT_GAP:
+        if k == len(marks):
+            continue
+        if marks[k] - h.end() > _REACT_GAP:
+            # LlamaIndex reads any gap: past the bound, a call by the head's name, unreadable.
+            far = _REACT_NAME.match(text, h.end())
+            if far is not None and ok(far.group(1)):
+                out.append((far.group(1), _UNPARSED))
             continue
         gap = text[h.end() : marks[k]]
         nm = _REACT_NAME.match(gap)
@@ -353,7 +386,7 @@ def _prompted(
         rest = text[inputs[k].end() : inputs[k].end() + _WINDOW]
         # LangChain looks up the whole name; LlamaIndex its first word, only with a {...} input.
         one = not gap[nm.end() :].strip().strip("\"'`*").strip()
-        if not (one or "{" in rest):
+        if not (one or "{" in rest or last_brace > inputs[k].end()):
             continue
         brace = rest.find("{")
         args: Any = _UNPARSED
@@ -413,14 +446,49 @@ def _prompted(
     for m in _FENCED.finditer(text):
         tick()
         lang = m.group(2).strip().casefold()
-        if lang in _PY_LANGS:
+        if lang in _PY_LANGS or _PY_PREFIX.match(lang):
             gemma = lang == "tool_code" and (known is None or not prose)
             if add(_code_calls(m.group(3), code_ok, gemma)):
                 return list(uniq.values())[: MAX_OPENERS + 1]
+    at, seen = 0, 0
+    py_blocks: list[str] = []
+    while (opener := _ANY_FENCE.search(text, at)) is not None:
+        lang = opener.group(1).strip().casefold()
+        close = _FENCE_CLOSE.search(text, opener.end() - 1)
+        if close is None:
+            break
+        at = close.end()
+        if not (lang in _PY_LANGS or _PY_PREFIX.match(lang)):
+            continue
+        seen += 1
+        if seen > _ANY_FENCE_MAX:
+            # More blocks than are read (and joined): unreadable, for a client that runs code.
+            if known is not None:
+                add([_BROKEN])
+            break
+        tick()
+        py_blocks.append(text[opener.end() : close.start()])
+        if add(_code_calls(py_blocks[-1], code_ok, False)):
+            return list(uniq.values())[: MAX_OPENERS + 1]
+    tag_blocks: list[str] = []
     for m in _CODE_TAG.finditer(text):
         tick()
-        if add(_code_calls(m.group(1), code_ok, False)):
+        tag_blocks.append(m.group(2))
+        if add(_code_calls(m.group(2), code_ok, False)):
             return list(uniq.values())[: MAX_OPENERS + 1]
+    # smolagents runs its blocks as one program (<code> ones, else the ```py ones, joined): a
+    # string opened in one block and closed in the next hides a call from each alone.
+    for blocks in (tag_blocks, py_blocks):
+        if len(blocks) > 1:
+            tick()
+            joined = "\n\n".join(b.strip() for b in blocks)
+            if add(_code_calls(joined, code_ok, False, False)):
+                return list(uniq.values())[: MAX_OPENERS + 1]
+    # A whole answer that parses as Python (smolagents runs it): one tree, so an alias on one
+    # line and its call on the next are read together.
+    whole = known is not None and "\n" in text.strip() and ("(" in text or "=" in text)
+    if whole and add(_code_calls(text, code_ok, False, False)):
+        return list(uniq.values())[: MAX_OPENERS + 1]
     # Bare lines outside fences (REPL prompts stripped): each that holds a known call.
     if known is not None:
         for line in _FENCED.sub("\n", text).splitlines():
@@ -474,10 +542,28 @@ def _code_calls(
         open_ = head is not None and src.count("(") > src.count(")") and ok(head.group(1))
         return [(head.group(1), _UNPARSED)] if head and open_ else []
     out: list[tuple[str, Any]] = []
+    called: set[int] = set()  # the func nodes of calls (ast.walk visits a call before its func)
+    variables: set[int] | None = None  # computed for the first name ok() takes
+    module = _MODULE_HINT.search(src) is not None
+    namespace = module or _NAMESPACE_HINT.search(src) is not None
     for node in ast.walk(tree):
-        bound = node.value if isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr) else None
-        if isinstance(bound, ast.Name) and ok(bound.id):
-            out.append((bound.id, _UNPARSED))  # f = run_shell; f(...): a call by another name
+        if isinstance(node, ast.Call):
+            called.add(id(node.func))
+        # A tool taken as a value (f = run_shell, [run_shell][0], lambda: run_shell,
+        # getattr(tools, "run_shell")) can be called under another name: unreadable.
+        ref = None
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            ref = node.id
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            ref = f"{node.value.id}.{node.attr}"
+        if isinstance(node, ast.Attribute) and module:
+            # __import__("__main__").run_shell(...), sys.modules[...].run_shell(...): called or not
+            out += [(node.attr, _UNPARSED)] if ok(node.attr) else []
+        if ref is not None and id(node) not in called and ok(ref):
+            variables = _variables(tree) if variables is None else variables
+            if id(node) not in variables:
+                out.append((ref, _UNPARSED))
+        out += _looked_up(node, ok, namespace)
         if not isinstance(node, ast.Call):
             continue
         name = node.func.id if isinstance(node.func, ast.Name) else None
@@ -492,6 +578,143 @@ def _code_calls(
         if len(out) > MAX_OPENERS:
             break
     return out
+
+
+def _looked_up(node: ast.AST, ok: Callable[[str], bool], namespace: bool) -> list[tuple[str, Any]]:
+    """A tool named by a string: ``getattr(tools, "run_shell")``, ``globals()["run_shell"]``,
+    ``eval("run_shell")``, ``exec("run_shell(...)")``. A name built at run time there
+    (``globals()["run_" + "shell"]``, ``eval(code)``) cannot be read: unreadable markup; so is
+    ``getattr``/``__dict__`` on a module or tools object, or in code that holds a namespace
+    (``namespace``: globals(), frames, ``__import__``)."""
+    keys: list[ast.expr] = []
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _LOOKUP:
+        keys = node.args[1:2] if node.func.id == "getattr" else node.args[:1]
+    elif isinstance(node, ast.Subscript):
+        base = node.value
+        if isinstance(base, ast.Call) and isinstance(base.func, ast.Name):
+            keys = [node.slice] if base.func.id in _NAMESPACES else []
+        elif isinstance(base, ast.Attribute) and base.attr == "__dict__":
+            keys = [node.slice] if namespace or _receiver(base.value) in _MODULES | _CODE_NS else []
+    out: list[tuple[str, Any]] = []
+    if (
+        isinstance(node, ast.Name)
+        and node.id in _NAMESPACES - {"vars"}
+        or isinstance(node, ast.Attribute)
+        and (
+            node.attr in _NAMESPACE_ATTRS
+            or node.attr == "__dict__"
+            and (namespace or _receiver(node.value) in _MODULES | _CODE_NS)
+        )
+        or isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "vars"
+        and not node.args
+    ):
+        return [_BROKEN]
+    for key in keys:
+        if not isinstance(key, ast.Constant):
+            # getattr(obj, name) is everyday code; on a module, tools or a namespace it is not.
+            getattr_ = isinstance(node, ast.Call) and getattr(node.func, "id", "") == "getattr"
+            on = _receiver(node.args[0]) if getattr_ and isinstance(node, ast.Call) else ""
+            out += [_BROKEN] if not getattr_ or namespace or on in _MODULES | _CODE_NS else []
+        elif isinstance(key.value, str):
+            out += [(w, _UNPARSED) for w in _IDENT.findall(key.value) if ok(w)][:MAX_OPENERS]
+    return out
+
+
+def _receiver(node: ast.AST) -> str:
+    """The name an expression starts from (``sys`` in ``sys.modules["x"]``), else ""."""
+    while isinstance(node, ast.Attribute | ast.Subscript | ast.Call):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _variables(tree: ast.AST) -> set[int]:
+    """The ``ast.Name`` loads of a ``for`` target in its loop body, a parameter in its function
+    (or lambda) body, or a comprehension variable in its comprehension (``for search in qs:
+    print(search)``): a variable there, not the tool of that name. Nothing else binds a name
+    for this, since a binding that may not run (a branch, a class body, a bare annotation)
+    leaves the tool under its name. Defaults, decorators, annotations and loop and
+    comprehension sources are read outside, as Python runs them."""
+    out: set[int] = set()
+    todo: list[tuple[ast.AST, frozenset[str]]] = []
+    if isinstance(tree, ast.Module):
+        assigned: set[str] = set()
+        # del takes a top-level variable back: the name may reach the tool again.
+        deleted = {
+            t.id
+            for x in ast.walk(tree)
+            if isinstance(x, ast.Delete)
+            for t in x.targets
+            if isinstance(t, ast.Name)
+        }
+        for stmt in tree.body:
+            todo.append((stmt, frozenset(assigned)))
+            if isinstance(stmt, ast.Assign | ast.AnnAssign) and stmt.value is not None:
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                assigned |= {t.id for t in targets if isinstance(t, ast.Name)} - deleted
+    else:
+        todo.append((tree, frozenset()))
+    while todo:
+        node, bound = todo.pop()
+        inner: list[ast.AST] = []
+        names: set[str] = set()
+        outer: list[ast.AST] = []
+        if isinstance(node, ast.For | ast.AsyncFor):
+            names = {t.id for t in ast.walk(node.target) if isinstance(t, ast.Name)}
+            inner, outer = list(node.body), [node.target, node.iter, *node.orelse]
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            a = node.args
+            params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
+            names = {x.arg for x in params if x is not None}
+            inner = list(node.body) if isinstance(node.body, list) else [node.body]
+            outer = [*a.defaults, *(d for d in a.kw_defaults if d is not None)]
+            outer += [x.annotation for x in params if x is not None and x.annotation]
+            if not isinstance(node, ast.Lambda):
+                outer += [*node.decorator_list, *([node.returns] if node.returns else [])]
+        elif isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp):
+            gens = node.generators
+            names = {t.id for g in gens for t in ast.walk(g.target) if isinstance(t, ast.Name)}
+            elts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            inner = [*elts, *(c for g in gens for c in g.ifs)]
+            outer = [g.iter for g in gens]
+        else:
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in bound:
+                out.add(id(node))
+            todo += [(c, bound) for c in ast.iter_child_nodes(node)]
+            continue
+        todo += [(c, bound) for c in outer]
+        todo += [(c, bound | names) for c in inner]
+    # A name a function declares global or nonlocal is the module's (or outer) binding.
+    if not out:
+        return out
+    shared = {
+        n for x in ast.walk(tree) if isinstance(x, ast.Global | ast.Nonlocal) for n in x.names
+    }
+    if not shared:
+        return out
+    name_of = {id(n): n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    return {i for i in out if name_of.get(i) not in shared}
+
+
+def without_code(text: str) -> str:
+    """``text`` without its Python code blocks (fences and ``<code>``/``<execute>`` tags whose
+    body parses as Python and is not JSON): the calls left are written as calls, not as code."""
+
+    def code(body: str) -> bool:
+        try:
+            json.loads(body)
+            return False
+        except ValueError:
+            pass
+        try:
+            ast.parse(body.strip())
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return False
+        return True
+
+    text = _FENCED.sub(lambda m: "\n" if code(m.group(3)) else m.group(0), text)
+    return _CODE_TAG.sub(lambda m: "\n" if code(m.group(2)) else m.group(0), text)
 
 
 def _llama4(stripped: str) -> list[tuple[str, Any]]:

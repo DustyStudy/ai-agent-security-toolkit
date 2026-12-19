@@ -65,7 +65,7 @@ _TARGET_ARG = re.compile(
 _FETCH_TOOL = re.compile(
     r"(?:^|[_\-.])(?:fetch|http|https|request|requests|curl|wget|download|browse|browser|"
     r"navigate|scrape|crawl|web|url|uri|visit|httpget|httppost|webfetch|urlfetch|fetchurl|"
-    r"geturl|openurl|webget)(?:$|[_\-.])",
+    r"geturl|openurl|webget|fetcher|downloader|scraper|crawler|browser)\d*(?:$|[_\-.])",
     re.IGNORECASE,
 )
 # An argument that is text the tool writes or sends, not a target, even when it holds a URL.
@@ -126,7 +126,15 @@ def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
     if isinstance(value, str):
         # Quotes, brackets and invisible characters around it do not stop a client reading it.
         bare = value.strip().strip("\"'`<>[](){}\u200b\u200c\u200d\u2060\ufeff").strip()
-        return not _CONTENT_ARG.search(_snake(arg)) and bool(_URL_VALUE.fullmatch(bare))
+        if _CONTENT_ARG.search(_snake(arg)):
+            return False
+        if value.lstrip()[:1] in ("{", "["):
+            # A JSON config in a string (spec='{"url": ...}') is read by the tool as a mapping.
+            try:
+                return holds_target(arg, json.loads(value), depth + 1)
+            except (ValueError, RecursionError):
+                pass
+        return bool(_URL_VALUE.fullmatch(bare))
     if isinstance(value, dict):
         return any(
             isinstance(k, str)

@@ -482,6 +482,7 @@ _BIDI_OPEN = {
     "\u2067": (True, True, False),  # RLI
     "\u2068": (True, False, False),  # FSI: its direction is found per P2/P3
 }
+_BIDI_EXPLICIT = re.compile("[\u202a-\u202e\u2066-\u2069]")  # an opener, PDF or PDI
 _BIDI_PARAGRAPH = re.compile("([\n\r\u2029\x1c-\x1e\x85])")
 _BIDI_DEPTH = 125  # UAX #9 max_depth: a client applies an override nested this deep
 _BIDI_CONTROL = re.compile("[\u061c\u200f\u202a-\u202e\u2066-\u2069]")
@@ -523,7 +524,8 @@ def _bidi_resolve(types: list[str], level: int, sos: str, eos: str) -> list[int]
         types[i] = "R" if t == "AL" else t
     n = len(types)
     num = lambda t: "EN" if t == "EN*" else t  # noqa: E731
-    for i in range(1, n - 1):  # W4
+    # W4 in order (a changed separator is the next one's neighbour); only separators change.
+    for i in [k for k in range(1, n - 1) if types[k] in ("ES", "CS")]:
         a, b = num(types[i - 1]), num(types[i + 1])
         if types[i] in ("ES", "CS") and a == b == "EN" or types[i] == "CS" and a == b == "AN":
             types[i] = types[i - 1]
@@ -532,7 +534,8 @@ def _bidi_resolve(types: list[str], level: int, sos: str, eos: str) -> list[int]
         for i in order:
             if types[i] == "ET" and near:
                 types[i] = near
-            near = types[i] if num(types[i]) == "EN" else near if types[i] == "ET" else None
+            t = types[i]
+            near = t if t in ("EN", "EN*") else near if t == "ET" else None
     types = ["L" if t == "EN*" else "ON" if t in ("ES", "ET", "CS") else t for t in types]  # W6
     out: list[int] = []
     i = 0
@@ -584,6 +587,10 @@ def _bidi_line(line: str, base: int = 0) -> str:
     stack: list[tuple[int, bool | None, bool]] = [(base, None, False)]
     over = 0  # openers past max_depth: their closers close nothing real
     fsi_rtl = _fsi_directions(line) if "\u2068" in line else {}
+    if not _BIDI_EXPLICIT.search(line):
+        # No explicit control: every character at the paragraph level, read in one C pass.
+        chars, types = list(line), list(map(unicodedata.bidirectional, line))
+        explicit, line = [base] * len(chars), ""
     for at, ch in enumerate(line):
         if not at & 4095:
             checkpoint()

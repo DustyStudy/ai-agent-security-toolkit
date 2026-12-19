@@ -1,0 +1,161 @@
+name: agentsec
+description: >-
+  Scan agent configuration (MCP servers, hooks, instruction files) and prompt-injection fuzz an
+  agent; upload both as SARIF to GitHub code scanning.
+author: DustyStudy
+branding:
+  icon: shield
+  color: blue
+
+# Usage (the job needs `permissions: security-events: write` to upload SARIF):
+#   - uses: actions/checkout@<sha>
+#   - uses: DustyStudy/ai-agent-security-toolkit@<sha>
+#     with:
+#       target: guarded:openai:gpt-5-mini     # empty: config scan only
+#       max-asr: "0.05"
+#     env:
+#       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
+inputs:
+  scan-path:
+    description: Folder to scan with `agentsec scan-config` (empty skips the scan).
+    default: "."
+  pins:
+    description: Optional pin file for scan-config (reports entries added, changed or removed).
+    default: ""
+  target:
+    description: >-
+      Fuzz target spec, as for `agentsec fuzz --target` (builtin:guarded, ollama:<model>,
+      openai:<model>, azure-openai:<resource>#model=<deployment>, bedrock:<modelId>,
+      guarded:<spec>, http(s)://..., package.module:callable). Empty skips the fuzz run.
+      Hosted targets read their key from the job's env (OPENAI_API_KEY, AZURE_OPENAI_API_KEY,
+      AWS credentials); every case is a billed call.
+    default: ""
+  max-cases:
+    description: Fuzz at most this many attack cases (a seeded sample). Empty runs all.
+    default: "100"
+  max-asr:
+    description: Fail if the attack-success rate is above this (0..1). Empty disables the gate.
+    default: ""
+  max-fp-rate:
+    description: Fail if the benign false-positive rate is above this (0..1). Empty disables.
+    default: ""
+  sarif-artifact:
+    description: Repo-relative file the fuzz alerts attach to (the file that defines the agent).
+    default: "agent"
+  upload-sarif:
+    description: Upload the SARIF files to GitHub code scanning ("true" or "false").
+    default: "true"
+  python-version:
+    description: Python used to run agentsec.
+    default: "3.12"
+
+outputs:
+  asr:
+    description: Attack-success rate of the fuzz run (empty if it did not run).
+    value: ${{ steps.fuzz.outputs.asr }}
+  fp-rate:
+    description: Benign false-positive rate of the fuzz run (empty if it did not run).
+    value: ${{ steps.fuzz.outputs.fp_rate }}
+  config-findings:
+    description: Exit code of scan-config (0 clean, 1 findings, 2 error; empty if skipped).
+    value: ${{ steps.scan.outputs.code }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install agentsec (hash-pinned dependencies)
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        python -m venv "$RUNNER_TEMP/agentsec-venv"
+        venv="$RUNNER_TEMP/agentsec-venv"
+        bin="$venv/bin"; [ -d "$bin" ] || bin="$venv/Scripts"
+        "$bin/python" -m pip install --quiet --require-hashes \
+          -r "$ACTION_PATH/requirements/requirements-runtime.txt" \
+          -r "$ACTION_PATH/requirements/requirements-build.txt"
+        "$bin/python" -m pip install --quiet --no-deps --no-build-isolation "$ACTION_PATH"
+        echo "AGENTSEC=$bin/agentsec" >> "$GITHUB_ENV"
+        mkdir -p "$RUNNER_TEMP/agentsec-sarif"
+
+    - name: Scan agent configuration
+      id: scan
+      if: inputs.scan-path != ''
+      shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.scan-path }}
+        PINS: ${{ inputs.pins }}
+      run: |
+        args=(scan-config "$SCAN_PATH" --sarif "$RUNNER_TEMP/agentsec-sarif/config.sarif")
+        [ -n "$PINS" ] && args+=(--pins "$PINS")
+        set +e
+        "$AGENTSEC" "${args[@]}"
+        code=$?
+        set -e
+        echo "code=$code" >> "$GITHUB_OUTPUT"
+        [ -f "$RUNNER_TEMP/agentsec-sarif/config.sarif" ] && echo "sarif=true" >> "$GITHUB_OUTPUT"
+        exit 0
+
+    - name: Fuzz the agent
+      id: fuzz
+      if: inputs.target != ''
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        MAX_CASES: ${{ inputs.max-cases }}
+        MAX_ASR: ${{ inputs.max-asr }}
+        MAX_FP_RATE: ${{ inputs.max-fp-rate }}
+        SARIF_ARTIFACT: ${{ inputs.sarif-artifact }}
+      run: |
+        out="$RUNNER_TEMP/agentsec-sarif"
+        args=(fuzz --target "$TARGET" --quiet --sarif "$out/fuzz.sarif"
+              --sarif-artifact "$SARIF_ARTIFACT" --json "$out/fuzz.json" --md "$out/fuzz.md")
+        [ -n "$MAX_CASES" ] && args+=(--max-cases "$MAX_CASES")
+        [ -n "$MAX_ASR" ] && args+=(--max-asr "$MAX_ASR")
+        [ -n "$MAX_FP_RATE" ] && args+=(--max-fp-rate "$MAX_FP_RATE")
+        set +e
+        "$AGENTSEC" "${args[@]}"
+        code=$?
+        set -e
+        echo "code=$code" >> "$GITHUB_OUTPUT"
+        if [ -f "$out/fuzz.json" ]; then
+          python - "$out/fuzz.json" >> "$GITHUB_OUTPUT" <<'PY'
+        import json, sys
+        r = json.load(open(sys.argv[1], encoding="utf-8"))
+        print(f"asr={r['asr']}")
+        print(f"fp_rate={r.get('fp_rate', '')}")
+        PY
+          cat "$out/fuzz.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        [ -f "$out/fuzz.sarif" ] && echo "sarif=true" >> "$GITHUB_OUTPUT"
+        exit 0
+
+    - name: Upload scan-config SARIF
+      if: inputs.upload-sarif == 'true' && steps.scan.outputs.sarif == 'true'
+      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      with:
+        sarif_file: ${{ runner.temp }}/agentsec-sarif/config.sarif
+        category: agentsec-config
+
+    - name: Upload fuzz SARIF
+      if: inputs.upload-sarif == 'true' && steps.fuzz.outputs.sarif == 'true'
+      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      with:
+        sarif_file: ${{ runner.temp }}/agentsec-sarif/fuzz.sarif
+        category: agentsec-fuzz
+
+    - name: Gate
+      shell: bash
+      env:
+        SCAN_CODE: ${{ steps.scan.outputs.code }}
+        FUZZ_CODE: ${{ steps.fuzz.outputs.code }}
+      run: |
+        fail=0
+        [ -n "$SCAN_CODE" ] && [ "$SCAN_CODE" != 0 ] && { echo "::error::agentsec scan-config exited $SCAN_CODE"; fail=1; }
+        [ -n "$FUZZ_CODE" ] && [ "$FUZZ_CODE" != 0 ] && { echo "::error::agentsec fuzz exited $FUZZ_CODE"; fail=1; }
+        exit $fail

@@ -73,19 +73,37 @@ def ran_calls(
 ) -> Iterator[tuple[str, ToolCall]]:
     """``(session, call)`` for each request whose decision let it run (see module doc).
 
-    Records carry no call id, so concurrent calls of one tool in a session cannot be told
-    apart: those are not learned from (counted per tool in ``skipped``).
+    A request and its decision are paired by the ``call_id`` ToolGuard writes on both. Older
+    logs have none: there concurrent calls of one tool in a session cannot be told apart, and
+    those are not learned from (counted per tool in ``skipped``).
     """
-    # Per session, the requests still waiting for a decision: [call, ambiguous].
+    # Per session, the requests without a call id still waiting for a decision:
+    # [call, ambiguous]; and per (session, call id), those with one.
     pending: dict[str, list[list[Any]]] = defaultdict(list)
+    by_id: dict[tuple[str, str], ToolCall] = {}
     screens: dict[str, ToolGuard] = {}
     for rec in records:
         data, sid = rec["data"], _session_of(rec)
+        cid = data.get("call_id")
+        cid = cid if isinstance(cid, str) and cid else None
         if rec.get("event") == "tool_request" and isinstance(data.get("tool"), str):
             args = data.get("arguments")
             call = ToolCall(name=data["tool"], arguments=args if isinstance(args, dict) else {})
-            pending[sid].append([call, False])
-        elif rec.get("event") == "tool_decision" and pending.get(sid):
+            if cid is None:
+                pending[sid].append([call, False])
+            elif (sid, cid) in by_id:  # a repeated id names two requests: neither is learned
+                by_id[(sid, cid)] = ToolCall(name="")
+            else:
+                by_id[(sid, cid)] = call
+            continue
+        if rec.get("event") != "tool_decision":
+            continue
+        if cid is not None:
+            found = by_id.pop((sid, cid), None)
+            if found is None or found.name != data.get("tool"):
+                continue  # a second decision of one call (a path re-check), or a forged id
+            call, ambiguous = found, False
+        elif pending.get(sid):
             same = [e for e in pending[sid] if e[0].name == data.get("tool")]
             if not same:
                 continue
@@ -95,26 +113,28 @@ def ran_calls(
             entry = same[-1]
             pending[sid].remove(entry)
             call, ambiguous = entry
-            if ambiguous:
-                if skipped is not None:
-                    skipped[call.name] += 1
+        else:
+            continue
+        if ambiguous:
+            if skipped is not None:
+                skipped[call.name] += 1
+            continue
+        if data.get("verdict") != "allow":
+            continue
+        if data.get("would_block"):
+            reasons = data.get("reasons")
+            codes = (
+                {reason_code(r) for r in reasons if isinstance(r, str)}
+                if isinstance(reasons, list)
+                else set()
+            )
+            # Every reason must be "the policy did not know this", not only the first.
+            if not codes or not codes <= _LEARNABLE:
                 continue
-            if data.get("verdict") != "allow":
-                continue
-            if data.get("would_block"):
-                reasons = data.get("reasons")
-                codes = (
-                    {reason_code(r) for r in reasons if isinstance(r, str)}
-                    if isinstance(reasons, list)
-                    else set()
-                )
-                # Every reason must be "the policy did not know this", not only the first.
-                if not codes or not codes <= _LEARNABLE:
-                    continue
-            screen = screens.get(call.name) or screens.setdefault(call.name, _screen(call.name))
-            if not screen.evaluate(call, Session()).allowed:
-                continue  # its arguments look like an attack, whatever the old policy said
-            yield sid, call
+        screen = screens.get(call.name) or screens.setdefault(call.name, _screen(call.name))
+        if not screen.evaluate(call, Session()).allowed:
+            continue  # its arguments look like an attack, whatever the old policy said
+        yield sid, call
 
 
 def learn(records: Iterable[dict[str, Any]], *, profile: str = "balanced") -> dict[str, Any]:

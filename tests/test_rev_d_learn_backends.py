@@ -85,7 +85,7 @@ def test_only_shallow_paths_learn_no_path_arg(tmp_path):
     assert "path" not in p["tools"]["read_file"]["args"]
 
 
-def test_concurrent_calls_of_one_tool_are_not_learned(tmp_path):
+def test_concurrent_calls_of_one_tool_are_paired_by_call_id(tmp_path):
     log = tmp_path / "audit.jsonl"
     policy = Policy.from_dict({"profile": "balanced", "tools": {
         "read_file": {"require_approval": True, "args": {"path": {"type": "string"}}}}})  # fmt: skip
@@ -94,7 +94,7 @@ def test_concurrent_calls_of_one_tool_are_not_learned(tmp_path):
 
     async def human(call: ToolCall, decision: Any) -> bool:
         # Answer only once both requests are logged, the good one first: the log then reads
-        # req good, req bad, allow, deny with no id tying a decision to its request.
+        # req good, req bad, allow, deny; only the call id ties a decision to its request.
         if call.arguments["path"] == good:
             await second_asked.wait()
             return True
@@ -116,7 +116,12 @@ def test_concurrent_calls_of_one_tool_are_not_learned(tmp_path):
               if r["event"] in ("tool_request", "tool_decision")]  # fmt: skip
     assert events == [("tool_request", None), ("tool_request", None),
                       ("tool_decision", "allow"), ("tool_decision", "deny")]  # fmt: skip
-    assert learn(read_records(log))["tools"] == {}
+    ids = [r["data"].get("call_id") for r in read_records(log)
+           if r["event"] in ("tool_request", "tool_decision")]  # fmt: skip
+    assert ids[0] != ids[1] and ids[2:] == ids[:2] and all(ids)
+    rule = learn(read_records(log))["tools"]["read_file"]
+    assert rule["args"]["path"]["roots"] == [str(tmp_path / "work")]  # the denied one: not
+    assert "description" not in rule  # nothing skipped as ambiguous
 
 
 def test_sequential_calls_are_still_learned(tmp_path):

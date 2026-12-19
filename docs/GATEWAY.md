@@ -364,6 +364,28 @@ audit:
 - Delivery runs in a background thread per feed, so a slow or unreachable SIEM never delays a request. A failed record is retried, in order, after 1, 2, 4 ... up to 60 seconds. An HTTPS record over 512 KB, or one the collector refuses as such (400, 413 or 422), is sent as a stub instead (its `seq`, `hash`, `prev_hash`, `event` and the flags that set its severity, with `data.siem_stub: true` and `data.record_bytes`; the audit file has the whole record), so a client cannot make records that hold up the feed. If the stub is refused too, the record is dropped from the feed and logged as a warning, so it cannot hold up the records behind it, and counted in `agentsec_gateway_siem_dropped_records_total`. After 10 such refusals in a row the collector is taken to be misconfigured: records are kept and retried, so the backlog metric rises. Auth errors, 404, 429 and 5xx are retried. A SIEM `auth` or `policy_hook.auth` secret holding a line break or other control character stops `serve` at start-up (`serve --check` does not read secrets). Watch `agentsec_gateway_siem_backlog_records` (see [Metrics](#metrics-and-readiness)). The backlog is in memory: a restart, or an outage longer than 100,000 records, loses the undelivered tail from the feed but never from the audit file, which you can re-ship.
 - The loader checks every entry at start-up (URL, format, auth reference, certificate files) and refuses to start on a mistake.
 
+### Plugin audit sinks
+
+An installed package can offer an audit sink under the `agentsec.sinks` entry point group. The gateway loads it only when config names it:
+
+```yaml
+plugins:
+  allow: [agentsec.sinks:acme]   # <group>:<name>; only agentsec.sinks is accepted here
+```
+
+- A plugin sink gets a copy of each record, delivered from a background thread like a SIEM feed (`write(record)`). The hash-chained audit file stays the record.
+- If an allowed plugin is not installed, or is claimed by two packages, the gateway does not start.
+- Other plugin groups (scanners, approvers and the like) are refused here rather than ignored.
+
+## Security profile
+
+`profile: strict | balanced | monitor` (or `AGENTSEC_PROFILE`; the default is `balanced`) fills in what config leaves out:
+
+- The policy `mode`: `monitor` under the monitor profile, otherwise `enforce`. A bundle group's `mode` works the same way.
+- The tool policy's `profile`, which sets its argument checks, call budgets, rate limit and approval timeout. Under monitor, tool calls the policy would refuse are allowed and recorded with `would_block: true` and a `reason_code`.
+
+An explicit `mode`, or a `profile` key in the tool policy file, always wins. An unknown profile stops the gateway at start-up. `agentsec profile [name]` lists every setting a profile turns on.
+
 ## Testing the gateway with the fuzzer
 
 `agentsec fuzz` can attack the gateway like any OpenAI-compatible endpoint, so you can compare the attack-success rate with and without it:

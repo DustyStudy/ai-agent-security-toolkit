@@ -34,6 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
+from agentsec import plugins
 from agentsec.gateway.bundle import (
     MANIFEST,
     MAX_FILE_BYTES,
@@ -906,6 +907,12 @@ class Gateway:
             except ValueError as e:  # a secret that is not a header value; never named
                 raise ConfigError(f"audit.siem: {e}") from None
             delivery += [BackgroundSink(f) for f in feeds]
+            # Plugin sinks are copies, like the SIEM feeds: the chained file stays the record.
+            try:
+                found = plugins.load("agentsec.sinks", config.sink_plugins)
+            except plugins.PluginError as e:
+                raise ConfigError(f"plugins: {e}") from None
+            delivery += [BackgroundSink(plugins.instance(obj)) for obj in found.values()]
             if delivery:
                 sink = TeeSink(sink, *delivery)
         self.metrics = Metrics()
@@ -917,6 +924,7 @@ class Gateway:
             actor="gateway",
             log_content=config.log_content,
             keep_fields=AUDIT_KEEP_FIELDS,
+            replica_id=config.replica_id,
         )
         self._policies = config.policies
         self._reload_lock = threading.Lock()
@@ -1353,6 +1361,7 @@ class Gateway:
                     bundle.public_key,
                     upstreams=set(self.config.upstreams),
                     mcp_upstreams=set(self.config.mcp_upstreams),
+                    profile=self.config.profile,
                 )
                 if new.revision == current.revision:
                     self._bundle_seen = seen  # the bundle already in force

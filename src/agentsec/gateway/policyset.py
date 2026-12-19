@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from agentsec import profiles
 from agentsec.middleware.dlp import CATEGORY_OF, DEFAULT_DLP, DlpPolicy
 from agentsec.middleware.validators import (
     ACTIVE_CONTENT,
@@ -16,9 +17,25 @@ from agentsec.middleware.validators import (
     ProtectedStringValidator,
     SecretLeakValidator,
 )
-from agentsec.sandbox.policy import Policy
+from agentsec.sandbox.policy import Policy, load_yaml_strict
 
 ANY_GROUP = "*"
+
+
+def default_mode(profile: str) -> str:
+    """A policy group's ``mode`` when config leaves it out: ``monitor`` under that profile."""
+    return "enforce" if profiles.enforcing(profile) else "monitor"
+
+
+def tool_policy(raw: bytes | str, profile: str) -> Policy:
+    """A tool policy YAML file, with ``profile`` filled in when the file names none, so the
+    profile's argument checks, budgets and approval timeout apply (an explicit key wins)."""
+    data = load_yaml_strict(raw)
+    if isinstance(data, dict):
+        data.setdefault("profile", profile)
+    return Policy.from_dict(data)
+
+
 STREAM_MODES = {"buffer", "holdback"}
 HOLDBACK_MIN, HOLDBACK_MAX = 32, 8192
 

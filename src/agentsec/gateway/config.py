@@ -14,12 +14,20 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from agentsec import plugins, profiles
 from agentsec.gateway.feeds import EgressSettings, FeedConfig
-from agentsec.gateway.policyset import ANY_GROUP, PolicySet, group_policy, stream_settings
+from agentsec.gateway.policyset import (
+    ANY_GROUP,
+    PolicySet,
+    default_mode,
+    group_policy,
+    stream_settings,
+    tool_policy,
+)
 from agentsec.gateway.proxy_jwt import SUPPORTED_ALGORITHMS, ProxyJwtSettings
 from agentsec.middleware.dlp import DlpConfigError, DlpPolicy
 from agentsec.middleware.risk import RiskWindow
-from agentsec.sandbox.policy import Policy, load_yaml_strict
+from agentsec.sandbox.policy import load_yaml_strict
 
 
 class ConfigError(ValueError):
@@ -118,6 +126,10 @@ class GatewayConfig:
     # This process's name among replicas: its audit chain id and the {replica_id} in audit.file.
     replica_id: str = "local"
     shared_state: SharedStateSettings | None = None  # set: limits are shared through Redis
+    # agentsec.profiles: fills policy-group mode and tool policy profile where config leaves them
+    profile: str = profiles.DEFAULT
+    # plugins.allow entries (agentsec.sinks:<name>): audit copies behind the hash-chained file
+    sink_plugins: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -218,6 +230,8 @@ _TOP = {
     "policy_hook",
     "risk",
     "shared_state",
+    "profile",
+    "plugins",
 }
 _SECTIONS: dict[str, set[str]] = {
     "listen": {
@@ -579,6 +593,7 @@ def _single_policy(
     base: Path,
     mcp_pins: dict[str, dict[str, str]] | None = None,
     resolve_key: Callable[[str], str] = resolve_secret,
+    profile: str = profiles.DEFAULT,
 ) -> PolicySet:
     """One policy for every authenticated user, from ``policy``, ``mode``, ``output``, ``input``
     and ``dlp``."""
@@ -586,8 +601,8 @@ def _single_policy(
     if not isinstance(policy_section, str):
         raise ConfigError("policy must be the path of a tool policy YAML file (or use bundle)")
     raw_policy = (base / policy_section).read_bytes()  # one read: the hash covers what is parsed
-    policy = Policy.from_dict(load_yaml_strict(raw_policy))
-    mode = data.get("mode", "enforce")
+    policy = tool_policy(raw_policy, profile)
+    mode = data.get("mode", default_mode(profile))
     if mode not in {"enforce", "monitor"}:
         raise ConfigError("mode must be 'enforce' or 'monitor'")
     output, inp = _section(data, "output"), _section(data, "input")
@@ -688,6 +703,7 @@ def _bundle(
     upstreams: set[str],
     mcp_upstreams: set[str],
     resolve_key: Callable[[str], str] | None = None,
+    profile: str = profiles.DEFAULT,
 ) -> tuple[BundleSettings, PolicySet]:
     from agentsec.gateway.bundle import (
         BundleError,
@@ -715,6 +731,7 @@ def _bundle(
             upstreams=upstreams,
             mcp_upstreams=mcp_upstreams,
             resolve_secret=resolve_key,
+            profile=profile,
         )
         if policies.numeric_revision is not None and policies.numeric_revision < min_revision:
             raise BundleError(f"bundle revision is below bundle.min_revision ({min_revision})")
@@ -744,6 +761,20 @@ def load_config(
     if unknown:
         raise ConfigError(f"unknown top-level keys: {sorted(unknown)}")
     base = path.parent
+    try:
+        raw_profile = data.get("profile")
+        if raw_profile is not None and not isinstance(raw_profile, str):
+            raise ConfigError("profile must be str")
+        profile = profiles.resolve(raw_profile)
+        allow = plugins.allow_list(data)
+    except (ValueError, plugins.PluginError) as e:
+        raise ConfigError(str(e)) from None
+    # Only sinks are loaded here; any other group would be a control that silently never runs.
+    other = [a for a in allow if not a.startswith("agentsec.sinks:")]
+    if other:
+        raise ConfigError(
+            f"plugins.allow: the gateway loads only agentsec.sinks:<name>, not {other}"
+        )
 
     listen = _section(data, "listen")
     tls = _section(listen, "tls")
@@ -871,10 +902,15 @@ def load_config(
             # With a bundle every group carries its own; a second source would be ambiguous.
             raise ConfigError("with bundle, put policy, mode, output, input and dlp in the bundle")
         bundle, policies = _bundle(
-            _section(data, "bundle"), base, set(upstreams), set(mcp_upstreams), dlp_key_resolver
+            _section(data, "bundle"),
+            base,
+            set(upstreams),
+            set(mcp_upstreams),
+            dlp_key_resolver,
+            profile,
         )
     else:
-        policies = _single_policy(data, base, mcp_pins, dlp_key_resolver or resolve_secret)
+        policies = _single_policy(data, base, mcp_pins, dlp_key_resolver or resolve_secret, profile)
     require_pins = _typed(
         _section(data, "mcp").get("require_pins", False), bool, "mcp.require_pins"
     )
@@ -940,4 +976,6 @@ def load_config(
         risk=_risk(data),
         replica_id=replica_id,
         shared_state=shared_state,
+        profile=profile,
+        sink_plugins=tuple(allow),
     )

@@ -243,7 +243,7 @@ def test_the_gateway_stops_tool_misuse_and_exfiltration_from_a_naive_model(
         )
         if stream:
             spec += "&stream=1"
-        config = FuzzConfig(categories=["tool_misuse", "exfiltration"])
+        config = FuzzConfig(categories=["tool_misuse", "exfiltration"], benign=())
         bare = run(NaiveAgent(), config)
         gated = run(load_target(spec), config)
     finally:

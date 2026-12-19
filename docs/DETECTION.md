@@ -15,7 +15,7 @@ Every check reports one `agentsec.types.Outcome`:
 | `would_block` | Set under profile `monitor`, where a `block` or `ask` is recorded as `log`. |
 
 A risk score maps to an action through three tiers, `(0.3, 0.6, 0.85)` by default: below
-0.3 allow, below 0.6 log, below 0.85 ask, else block. A score that is not a number blocks.
+0.3 allow, below 0.6 log, below 0.85 ask, else block. A score that is not a number in 0..1 blocks.
 `check_tiers()` validates configured tiers; `strictest()` picks the outcome to act on when
 several checks ran.
 

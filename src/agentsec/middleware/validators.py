@@ -1862,7 +1862,17 @@ _ANY_URL = re.compile(
     r"(?<![a-z0-9+.-])https?:[^\x00-\x20<>\"'`]+|(?<![\w.@/-])www\.[^\x00-\x20<>\"'`]+",
     re.IGNORECASE,
 )
-_HOST_TAIL = ").,;:!?]}*_~"  # prose punctuation after a bare URL is not part of its host
+# What GFM drops from the end of an autolink: never part of the URL a click follows.
+_PROSE_TAIL = ".,;:!?)"
+_EMPHASIS_TAIL = "*_~"
+# A URL whose authority ends before its end ("https://h/", "www.h?x"): trimming its tail
+# cannot touch the host.
+_SCHEME_SLASHES = re.compile(r"(?:https?:)?[/\\]*", re.IGNORECASE)
+
+
+def _has_path(url: str) -> bool:
+    rest = url[_SCHEME_SLASHES.match(url).end() :]  # type: ignore[union-attr]  # always matches
+    return any(c in rest for c in "/\\?#")
 
 
 class EgressAllowlistValidator(ExfilLinkValidator):
@@ -1887,13 +1897,18 @@ class EgressAllowlistValidator(ExfilLinkValidator):
         super().__init__(allowed, action=action, links_action=action)
 
     def _bad_hosts(self, url: str) -> list[str | None]:
-        return [
-            host
-            for host in super()._bad_hosts(url)
-            # "https://ok.com)." in prose: the ")." is not the host. A host that still fails
-            # with it trimmed is reported as written.
-            if host is None or not _host_allowed(host.rstrip(_HOST_TAIL), self.allowed_hosts)
-        ]
+        bad = super()._bad_hosts(url)
+        # "(see https://ok.com)." in prose: the ")." is not part of the link. Trimmed from the
+        # URL, never from a parsed host ("https://ok.com_/x" goes to "ok.com_"). Emphasis
+        # marks only after a path, where they cannot reach the host.
+        # shortcut: a host-final ")" or "," is trimmed even inside an HTML attribute; such a
+        # host resolves only on a private resolver. Read the URL's source if that matters.
+        trimmed = url.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL)
+        if not _has_path(trimmed):
+            trimmed = url.rstrip(_PROSE_TAIL)
+        if bad and trimmed != url and not super()._bad_hosts(trimmed):
+            return []
+        return bad
 
     def _external_urls(self, text: str) -> tuple[list[str], list[str]]:
         images, links = super()._external_urls(text)

@@ -43,6 +43,35 @@ def test_userinfo_trick_and_encoded_only_url_withheld():
     assert not r.allowed
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://ok.com_/x",
+        "https://ok.com~/x",
+        "https://ok.com*/x",
+        "https://ok.com!/@evil.example",
+        "https://ok.com_",
+        "https://ok.com~",
+        '<a href="https://ok.com_">x</a>',
+        "**https://ok.com_**",
+    ],
+)
+def test_host_never_trimmed_after_parse(text):
+    """A browser goes to "ok.com_", not ok.com (Codex review, Dec 19)."""
+    assert EgressAllowlistValidator(["ok.com"]).check(text)
+
+
+def test_prose_tail_trimmed_from_url_only():
+    v = EgressAllowlistValidator(["ok.com"])
+    for text in (
+        "(https://ok.com).",
+        "https://ok.com/a_**",
+        "**https://ok.com/**",
+        "https://ok.com.",
+    ):
+        assert not v.check(text), text
+
+
 def test_empty_allowlist_blocks_every_url_and_warn_refused():
     assert EgressAllowlistValidator([]).check("https://ok.com/")
     with pytest.raises(ValueError):

@@ -1621,10 +1621,13 @@ class Gateway:
         then stop them. Their workers are daemon threads, so records still queued at exit
         were lost uncounted."""
         for sink in self.metrics.delivery:
-            if isinstance(sink, BackgroundSink):
-                sink.close(timeout_s)
-            elif callable(close := getattr(sink, "close", None)):
-                close()
+            try:  # one failing feed must not keep the others from delivering
+                if isinstance(sink, BackgroundSink):
+                    sink.close(timeout_s)
+                elif callable(close := getattr(sink, "close", None)):
+                    close()
+            except Exception as e:  # noqa: BLE001 - shutdown goes on; logged by type only
+                _LOG.error("closing an audit delivery sink failed: %s", type(e).__name__)
 
     async def admin(self, scope: Scope, receive: Receive, send: Send) -> None:
         """The admin listener: /healthz, /readyz, /metrics, /dashboard, /evidence/. Loopback only.

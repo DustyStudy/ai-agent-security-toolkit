@@ -265,3 +265,21 @@ def test_closing_the_gateway_delivers_what_the_siem_feed_still_holds(tmp_path):
     gate.set()
     app.close(5)
     assert [r["seq"] for r in got] == [0, 1, 2] and feed.backlog == 0 and feed._closed
+
+
+def test_one_feed_failing_to_close_does_not_skip_the_others(tmp_path):
+    closed = []
+
+    class Bad:
+        def close(self):
+            closed.append("bad")
+            raise OSError("down")
+
+    class Good:
+        def close(self):
+            closed.append("good")
+
+    app = Gateway(write_config(tmp_path), transport=FakeUpstream())
+    app.metrics.delivery = [Bad(), Good()]
+    app.close(0)
+    assert closed == ["bad", "good"]

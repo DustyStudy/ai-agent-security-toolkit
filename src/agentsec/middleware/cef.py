@@ -80,6 +80,7 @@ _EVENTS: dict[str, str] = {
     "model_output": "Model output screened",
     "tool_request": "Tool call requested",
     "tool_decision": "Tool call decision",
+    "pdp_decision": "Policy decision point answer",
     "tool_result": "Tool call result",
     "approval": "Human approval",
     "validation": "Output validation",
@@ -167,6 +168,8 @@ def severity(event: str, data: dict[str, Any]) -> int:
         return 6 if data.get("withheld") else 1
     if event == "tool_decision":
         return {"deny": 6, "needs_approval": 5}.get(str(data.get("verdict")), 3)
+    if event == "pdp_decision":  # same scale as the guard's tool_decision
+        return {"block": 6, "ask": 5}.get(str(data.get("action")), 3)
     if event == "approval":
         return 3 if data.get("approved") is True else 5
     if event == "mcp_tool_finding":

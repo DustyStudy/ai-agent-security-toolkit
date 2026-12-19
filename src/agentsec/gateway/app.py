@@ -2698,8 +2698,10 @@ class Gateway:
                 # Taint whatever the content: an image or an empty list is still a tool result.
                 session.mark_untrusted(f"tool[{i}]")
                 call_id = m.get("tool_call_id")
-                name = called.get(call_id) if isinstance(call_id, str) else None
-                name = name or m.get("name")
+                # The message's own name only when its id matches no call: a call whose name is
+                # empty must not let the result claim another tool's name.
+                mapped = isinstance(call_id, str) and call_id in called
+                name = called[call_id] if mapped else m.get("name")
                 if mw.guard is not None:
                     # No matching call: recorded under a name no rule has (fail closed).
                     who = name if isinstance(name, str) else f"tool[{i}]"

@@ -87,6 +87,26 @@ def test_openai_agents_refuses_unreadable_arguments(bad):
     assert "refused" in asyncio.run(tool.on_invoke_tool(None, bad)) and RAN == []
 
 
+@dataclass
+class FakeToolContext:
+    tool_call_id: str
+    tool_arguments: str
+
+
+def test_openai_agents_tool_context_holds_checked_arguments():
+    guard, _ = _guard()
+    seen: list[str] = []
+
+    async def invoke(ctx: Any, args: str) -> str:
+        seen.append(ctx.tool_arguments)
+        return "ok"
+
+    tool = openai_agents.guard_tool(FakeFunctionTool("add", invoke), guard, Session())
+    raw = '{"a": 1, "b": 2, "a": 3}'  # duplicate key: the guard sees a=3
+    asyncio.run(tool.on_invoke_tool(FakeToolContext("c1", raw), raw))
+    assert json.loads(seen[0]) == {"a": 3, "b": 2} and seen[0] != raw
+
+
 def test_openai_agents_rejects_non_function_tools():
     guard, _ = _guard()
     with pytest.raises(TypeError):
@@ -252,11 +272,17 @@ def test_semantic_kernel_install():
 
 # ---------------------------------------------------------------- Bedrock Agents
 
+SESSIONS: dict[str, Session] = {}  # stands in for a store every Lambda shares
 
-def _fn_event(function: str, session: str = "s1", **args: str) -> dict[str, Any]:
+
+def _session_for(event: dict[str, Any]) -> Session:
+    return SESSIONS.setdefault(event["sessionId"], Session())
+
+
+def _fn_event(group: str, function: str, session: str = "s1", **args: str) -> dict[str, Any]:
     return {
         "messageVersion": "1.0",
-        "actionGroup": "ag",
+        "actionGroup": group,
         "function": function,
         "sessionId": session,
         "parameters": [{"name": k, "type": "string", "value": v} for k, v in args.items()],
@@ -264,55 +290,88 @@ def _fn_event(function: str, session: str = "s1", **args: str) -> dict[str, Any]
     }
 
 
-def _bedrock_policy_guard() -> ToolGuard:
+def _bedrock_guard() -> ToolGuard:
     policy = Policy.from_dict(
         {
             "tools": {
-                "search": {"returns_untrusted": True, "args": {"query": {"type": "string"}}},
-                "send_email": {"side_effects": True, "args": {"to": {"type": "string"}}},
-                "POST /orders": {"args": {"item": {"type": "string"}, "qty": {"type": "string"}}},
+                "web.search": {"returns_untrusted": True, "args": {"query": {"type": "string"}}},
+                "mail.send_email": {"side_effects": True, "args": {"to": {"type": "string"}}},
+                "orders.POST /orders": {
+                    "args": {"item": {"type": "string"}, "qty": {"type": "string"}}
+                },
             }
         }
     )
     return ToolGuard(policy)
 
 
-@bedrock_agents.guard_action_group(_bedrock_policy_guard())
-def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+def _handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     args = {p["name"]: p["value"] for p in event.get("parameters", [])}
     RAN.append((event.get("function") or event["apiPath"], args))
     return {"messageVersion": "1.0", "response": {"functionResponse": {"responseBody": {}}}}
 
 
-def test_bedrock_function_details_and_per_session_taint():
-    assert "responseState" not in json.dumps(handler(_fn_event("search", query="q"), None))
-    denied = handler(_fn_event("send_email", to="a@b.c"), None)  # session s1 is tainted
+# Two action groups, two Lambdas (two guards), one shared session store.
+web_lambda = bedrock_agents.guard_action_group(_bedrock_guard(), session_for=_session_for)(_handler)
+mail_lambda = bedrock_agents.guard_action_group(_bedrock_guard(), session_for=_session_for)(
+    _handler
+)
+
+
+@pytest.fixture(autouse=True)
+def _sessions():
+    SESSIONS.clear()
+
+
+def test_bedrock_taint_crosses_action_group_lambdas():
+    ok = web_lambda(_fn_event("web", "search", query="q"), None)
+    assert "responseState" not in json.dumps(ok)
+    denied = mail_lambda(_fn_event("mail", "send_email", to="a@b.c"), None)
     fr = denied["response"]["functionResponse"]
     assert fr["responseState"] == "REPROMPT" and "refused" in fr["responseBody"]["TEXT"]["body"]
     assert denied["sessionAttributes"] == {"k": "v"}
-    handler(_fn_event("send_email", session="s2", to="a@b.c"), None)  # fresh session
+    mail_lambda(_fn_event("mail", "send_email", session="s2", to="a@b.c"), None)  # clean session
     assert [n for n, _ in RAN] == ["search", "send_email"]
 
 
-def test_bedrock_api_schema_and_unknown_tool():
-    event = {
-        "actionGroup": "ag",
+def test_bedrock_policy_name_includes_action_group():
+    denied = web_lambda(_fn_event("admin", "search", query="q"), None)  # admin.search: unlisted
+    assert denied["response"]["functionResponse"]["responseState"] == "REPROMPT"
+    assert RAN == []
+
+
+def _api_event(content: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "actionGroup": "orders",
         "apiPath": "/orders",
         "httpMethod": "POST",
         "sessionId": "s3",
-        "requestBody": {
-            "content": {"application/json": {"properties": [{"name": "item", "value": "pen"}]}}
-        },
+        "requestBody": {"content": content},
         "parameters": [{"name": "qty", "value": "2"}],
     }
-    handler(event, None)
+
+
+def test_bedrock_api_schema_and_unknown_path():
+    event = _api_event({"application/json": {"properties": [{"name": "item", "value": "pen"}]}})
+    web_lambda(event, None)
     assert RAN == [("/orders", {"qty": "2"})]
-    denied = handler({**event, "apiPath": "/admin"}, None)
+    denied = web_lambda({**event, "apiPath": "/admin"}, None)
     assert denied["response"]["httpStatusCode"] == 403 and len(RAN) == 1
 
 
-def test_bedrock_duplicate_argument_refused():
-    event = _fn_event("search", query="q")
-    event["parameters"].append({"name": "query", "value": "other"})
-    assert handler(event, None)["response"]["functionResponse"]["responseState"] == "REPROMPT"
+def test_bedrock_unchecked_body_media_type_refused():
+    event = _api_event({"text/plain": {"properties": [{"name": "item", "value": "x"}]}})
+    assert web_lambda(event, None)["response"]["httpStatusCode"] == 403
     assert RAN == []
+
+
+def test_bedrock_duplicate_argument_refused():
+    event = _fn_event("web", "search", query="q")
+    event["parameters"].append({"name": "query", "value": "other"})
+    assert web_lambda(event, None)["response"]["functionResponse"]["responseState"] == "REPROMPT"
+    assert RAN == []
+
+
+def test_bedrock_session_for_is_required():
+    with pytest.raises(TypeError):
+        bedrock_agents.guard_action_group(_bedrock_guard())  # type: ignore[call-arg]

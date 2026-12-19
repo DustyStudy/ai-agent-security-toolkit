@@ -65,6 +65,8 @@ crew.kickoff()
 
 Policy names are the CrewAI tool names. CrewAI's hooks apply to the whole process, so every crew in it shares `session`. Run one conversation per process, or call `CrewAIGuard.before` and `.after` from your own hooks. The model sees CrewAI's generic "blocked by hook" text, and the reason goes to the audit log.
 
+CrewAI runs the tool itself, so two things depend on CrewAI behaviour this integration cannot check. A tool that raises is recorded for the write-back check only if CrewAI calls the after-hook for it. Pinned path arguments reach the tool only because CrewAI passes `ctx.tool_input` through as given. Where either matters, wrap the tools with `agentsec.integrations.langchain` instead.
+
 ## Semantic Kernel
 
 ```python
@@ -80,19 +82,22 @@ Policy names are SK's fully qualified names, `<plugin>-<function>` (for example 
 ```python
 from agentsec.integrations.bedrock_agents import guard_action_group
 
-@guard_action_group(guard)
+def load_session(event):
+    ...  # return the Session for event["sessionId"] from a store every action group shares
+
+@guard_action_group(guard, session_for=load_session)
 def lambda_handler(event, context):
     ...  # your action group, unchanged
 ```
 
+`session_for` is required. Action groups usually run in separate Lambdas and containers, so the session has to live in a store they all share, keyed by `sessionId`. Otherwise a web fetch in one action group would not taint a send in another.
+
 Policy names:
 
-- Function-details action groups: the `function` name.
-- OpenAPI action groups: `"<METHOD> <apiPath>"`, for example `"POST /orders"`.
+- Function-details action groups: `"<actionGroup>.<function>"`, for example `"mail.send_email"`.
+- OpenAPI action groups: `"<actionGroup>.<METHOD> <apiPath>"`, for example `"orders.POST /orders"`.
 
-You can set your own with `name=lambda event: ...`. Arguments are the event's `parameters` plus its JSON `requestBody` properties, as the strings Bedrock sends, so declare them as `string`. A refused call returns `REPROMPT` (function details) or HTTP 403 (OpenAPI) with the reason, and your handler does not run.
-
-Taint and limits are kept per Bedrock `sessionId` inside the warm Lambda container. A new container starts the session clean. To keep state elsewhere, pass `session_for=lambda event: ...`.
+You can set your own with `name=lambda event: ...`. Arguments are the event's `parameters` plus its JSON `requestBody` properties, as the strings Bedrock sends, so declare them as `string`. A request body in any other media type is refused, because the guard cannot check it. A refused call returns `REPROMPT` (function details) or HTTP 403 (OpenAPI) with the reason, and your handler does not run.
 
 Bedrock Guardrails (the managed content filter) runs inside AWS and has no hook for this toolkit. Use it alongside, not instead.
 

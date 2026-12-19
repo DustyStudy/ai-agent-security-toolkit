@@ -17,6 +17,7 @@ have no ``on_invoke_tool`` and are refused with ``TypeError``; guard MCP servers
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 from collections.abc import Iterable
@@ -54,7 +55,12 @@ def guard_tool(
             return "Tool call refused: arguments must be a JSON object"
 
         async def call(**arguments: Any) -> Any:
-            return await original(ctx, json.dumps(arguments))
+            checked = json.dumps(arguments)
+            run_ctx = ctx
+            if hasattr(ctx, "tool_arguments"):  # ToolContext: the tool may read the raw JSON
+                run_ctx = copy.copy(ctx)
+                object.__setattr__(run_ctx, "tool_arguments", checked)
+            return await original(run_ctx, checked)
 
         call_id = getattr(ctx, "tool_call_id", "") or ""
         try:

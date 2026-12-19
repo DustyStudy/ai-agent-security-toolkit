@@ -7,24 +7,26 @@ agent why, and your handler never runs::
 
     from agentsec.integrations.bedrock_agents import guard_action_group
 
-    @guard_action_group(guard)
+    @guard_action_group(guard, session_for=load_session)
     def handler(event, context):
         ...
 
-Policy tool names: the ``function`` for function-details action groups, ``"<METHOD> <apiPath>"``
-(``"POST /orders"``) for OpenAPI ones; pass ``name=`` to choose your own. Arguments are the
-event's ``parameters`` and JSON ``requestBody`` properties, as the strings Bedrock sends.
+Policy tool names: ``"<actionGroup>.<function>"`` for function-details action groups,
+``"<actionGroup>.<METHOD> <apiPath>"`` (``"orders.POST /orders"``) for OpenAPI ones; pass
+``name=`` to choose your own. Arguments are the event's ``parameters`` and JSON
+``requestBody`` properties, as the strings Bedrock sends. A body in any other media type is
+refused, since the guard could not check it.
 
-Sessions: by default one :class:`Session` per Bedrock ``sessionId``, kept in this Lambda
-container (taint and limits carry across calls only while the same warm container serves the
-session). Pass ``session_for`` to keep them elsewhere.
+``session_for(event) -> Session`` is required. Each Lambda invocation is a separate process
+moment, often in a different container or a different action group's Lambda, so taint from one
+tool (a web fetch) only stops a later side-effecting tool if the session lives somewhere all of
+them share: a store keyed by the event's ``sessionId``.
 """
 
 from __future__ import annotations
 
 import copy
 import json
-from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
@@ -34,11 +36,11 @@ from agentsec.types import ToolCall
 
 __all__ = ["guard_action_group"]
 
-_MAX_SESSIONS = 1024
-
 
 def _body_props(event: dict[str, Any]) -> list[dict[str, Any]]:
     content = (event.get("requestBody") or {}).get("content") or {}
+    if set(content) - {"application/json"}:
+        raise ValueError(f"request body media types {sorted(content)} are not checked")
     return (content.get("application/json") or {}).get("properties") or []
 
 
@@ -59,9 +61,10 @@ def _with_arguments(event: dict[str, Any], arguments: dict[str, Any]) -> dict[st
 
 
 def _default_name(event: dict[str, Any]) -> str:
+    group = event.get("actionGroup", "")
     if event.get("function"):
-        return str(event["function"])
-    return f"{event.get('httpMethod', '')} {event.get('apiPath', '')}"
+        return f"{group}.{event['function']}"
+    return f"{group}.{event.get('httpMethod', '')} {event.get('apiPath', '')}"
 
 
 def _refused(event: dict[str, Any], message: str) -> dict[str, Any]:
@@ -90,22 +93,10 @@ def _refused(event: dict[str, Any], message: str) -> dict[str, Any]:
 def guard_action_group(
     guard: ToolGuard,
     *,
+    session_for: Callable[[dict[str, Any]], Session],
     name: Callable[[dict[str, Any]], str] = _default_name,
-    session_for: Callable[[dict[str, Any]], Session] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator for an action group Lambda handler ``handler(event, context)``."""
-    sessions: OrderedDict[str, Session] = OrderedDict()
-
-    def by_session_id(event: dict[str, Any]) -> Session:
-        sid = str(event.get("sessionId") or "")
-        if sid not in sessions:
-            sessions[sid] = Session()
-            if len(sessions) > _MAX_SESSIONS:
-                sessions.popitem(last=False)
-        sessions.move_to_end(sid)
-        return sessions[sid]
-
-    pick = session_for or by_session_id
 
     def decorate(handler: Callable[..., Any]) -> Callable[..., Any]:
         def wrapped(event: dict[str, Any], context: Any) -> Any:
@@ -118,7 +109,7 @@ def guard_action_group(
                 return handler(_with_arguments(event, allowed), context)
 
             try:
-                return guard.execute(ToolCall(name(event), arguments), run, pick(event))
+                return guard.execute(ToolCall(name(event), arguments), run, session_for(event))
             except ToolDenied as exc:
                 return _refused(event, refusal(exc))
 

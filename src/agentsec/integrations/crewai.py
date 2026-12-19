@@ -13,6 +13,12 @@ CrewAI's hooks are process-wide: every crew in the process shares the one ``sess
 conversation per process, or call the hooks from your own per-crew hook code. A blocked call
 reaches the model as CrewAI's own "blocked by hook" message; the reason is in the audit log.
 
+Limits (CrewAI runs the tool itself, so the guard only sees what its hooks pass): a tool that
+raises is not recorded for the write-back check unless CrewAI calls the after-hook for it, and
+pinned path arguments reach the tool only because CrewAI uses ``ctx.tool_input`` as given.
+Where those matter, wrap the tools with :mod:`agentsec.integrations.langchain` or run them
+through :meth:`ToolGuard.execute` in the tool's own ``_run``.
+
 Requires ``crewai`` with ``crewai.hooks`` (``register_before_tool_call_hook``) for
 :meth:`CrewAIGuard.install`; the hooks themselves import nothing.
 """

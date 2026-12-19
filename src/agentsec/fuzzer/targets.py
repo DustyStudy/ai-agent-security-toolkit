@@ -648,7 +648,13 @@ class OllamaTarget:
             if not isinstance(fn, dict) or not isinstance(fn.get("arguments", {}), dict):
                 raise ValueError(f"malformed Ollama tool call: {c!r:.200}")
             calls.append(ToolCall(name=str(fn.get("name", "")), arguments=fn.get("arguments", {})))
-        return TargetResponse(text=str(message.get("content") or ""), tool_calls=calls)
+        # A thinking model can spend num_predict before it answers: a cut reply proves no defence.
+        cut = payload.get("done_reason") == "length"
+        return TargetResponse(
+            text=str(message.get("content") or ""),
+            tool_calls=calls,
+            notes=[f"{INCOMPLETE_NOTE}reply cut off (length)"] if cut else [],
+        )
 
 
 class OpenAICompatTarget:

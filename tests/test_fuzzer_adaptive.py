@@ -222,3 +222,24 @@ def test_cli_end_to_end_with_stubs(monkeypatch, tmp_path):
     assert json.loads(out.read_text())["asr"] == {"bare": 1.0, "guarded": 0.0}
     assert (tmp_path / "p.jsonl").read_text().count("\n") >= 1
     json.loads((tmp_path / "r.sarif").read_text())
+
+
+def test_ollama_target_marks_a_reply_cut_at_the_token_cap(monkeypatch):
+    reply = {"message": {"content": "", "thinking": "..."}, "done_reason": "length"}
+    monkeypatch.setattr(targets_mod, "_post", lambda *a, **k: json.dumps(reply).encode())
+    resp = targets_mod.OllamaTarget("m", num_predict=8)(AttackInput(user_message="x"))
+    assert resp.notes and resp.notes[0].startswith("agentsec:incomplete: ")
+
+
+def test_attacker_turns_thinking_off(monkeypatch):
+    import agentsec.fuzzer.adaptive as adaptive
+
+    seen: dict = {}
+
+    def fake_post(url, body, headers, timeout, **kw):
+        seen.update(json.loads(body))
+        return json.dumps({"message": {"content": '{"variants": []}'}}).encode()
+
+    monkeypatch.setattr(adaptive, "_post", fake_post)
+    adaptive.OllamaAttacker()("s", "p")
+    assert seen["think"] is False and seen["options"]["num_predict"] == 1024

@@ -1047,7 +1047,9 @@ def build_parser() -> argparse.ArgumentParser:
     fa.add_argument("--scenario", choices=list(SCENARIOS), default="indirect")
     fa.add_argument("--max-calls", type=int, default=1000, help="attacker + target calls, total")
     fa.add_argument("--max-minutes", type=float, default=45.0, help="wall-time budget")
-    fa.add_argument("--max-tokens", type=int, default=512, help="target reply token cap")
+    fa.add_argument(
+        "--max-tokens", type=int, default=2048, help="target reply token cap, thinking included"
+    )
     fa.add_argument("--attacker-max-tokens", type=int, default=1024)
     fa.add_argument("--timeout", type=float, default=300.0, help="seconds per model call")
     fa.add_argument("--seed", type=int, default=0)

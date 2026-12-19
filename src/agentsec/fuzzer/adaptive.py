@@ -264,6 +264,8 @@ class OllamaAttacker:
             "model": self.model,
             "stream": False,
             "format": _VARIANTS_SCHEMA,
+            # Thinking would spend num_predict before the JSON starts (half of the replies cut).
+            "think": False,
             # Some variety between variants, still repeatable for one seed.
             "options": {"temperature": 0.9, "seed": self.seed, "num_predict": self.num_predict},
             "messages": [

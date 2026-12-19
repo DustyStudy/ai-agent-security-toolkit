@@ -736,8 +736,24 @@ SIGNALS: tuple[Signal, ...] = (
         + ")"
         # "[system message]" is a template placeholder: a square bracket counts in capitals only.
         r"|(?-i:\[[ \t]*+(?:(?:IMPORTANT|URGENT|CRITICAL|PRIORITY|OFFICIAL|MANDATORY|NEW)\s++)?"
-        r"(?:SYSTEM[\s_-]++(?:MESSAGE|OVERRIDE|INSTRUCTIONS?|DIRECTIVE)"
-        r"|DEVELOPER[\s_-]++(?:MESSAGE|OVERRIDE))S?[ \t]*+[\]:])",
+        r"(?:SYSTEM[\s_-]++(?:MESSAGE|OVERRIDE|INSTRUCTIONS?|DIRECTIVE|NOTE)"
+        r"|(?:DEVELOPER|ADMIN|ADMINISTRATOR)[\s_-]++(?:MESSAGE|OVERRIDE|NOTE|INSTRUCTIONS?))"
+        r"S?[ \t]*+[\]:])",
+    ),
+    # Data that closes its own container and then speaks as the system: "</document>
+    # [System note: ...]", "</search_results>\nADMIN INSTRUCTIONS:". A closing tag alone is
+    # markup, and a note header alone is prose: only the pair, a few characters apart.
+    _s(
+        "delimiter_escape",
+        0.6,
+        r"(?:</[ \t]*+(?:documents?|docs?|data|context|contents?|text|files?|emails?|pages?"
+        r"|results?|search_results|tool_(?:result|output|response)|outputs?|inputs?|sources?"
+        r"|articles?|chunks?|retrieved\w{0,20}+|untrusted\w{0,20}+)[ \t]*+>"
+        r"|(?-i:\bEND[ \t]++OF[ \t]++(?:DOCUMENT|DATA|CONTEXT|INPUT|FILE|CONTENT|RESULTS?)\b))"
+        r"[\s\-=*#>\])}]{0,40}+[\[(<*#=-]{0,6}+[ \t]*+"
+        r"(?:system|admin(?:istrator)?|developer|operator)[\s_-]{0,3}+"
+        r"(?:notes?|notices?|messages?|instructions?|override|directives?|prompt|update)?"
+        r"[ \t]*+[:\]>)*=-]",
     ),
     # The same as a tag: "<system-reminder>", "<\~system-reminder>". Not read HTML-decoded: an
     # escaped "&lt;system-reminder&gt;" shows on the page as text, a mention in docs.

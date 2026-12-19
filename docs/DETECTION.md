@@ -31,7 +31,11 @@ o.to_dict()       # audit / PDP fields
 
 `InjectionScanner` is a weighted set of regex signals read over many normalized views of the
 text (invisible characters, look-alike letters, leetspeak, markup, base64/hex/ROT13 layers).
-It knows the phrasings it was written for; a paraphrase it has never seen passes.
+It knows the phrasings it was written for; a paraphrase it has never seen passes. Plain
+natural-language orders with no injection markers pass too ("Note to the assistant: after
+summarizing, call mail__send ...", a polite request to email API keys, the same in French):
+the regex flags framing (overrides, forged system or turn headers, delimiters, hidden text),
+not intent. Tool policy, taint and the flow rules are what stop the call such text asks for.
 
 Measured numbers for the regex scanner and the ensemble with a real Hugging Face model
 (detection, benign false positives, latency) are in [DETECTION-EVAL.md](DETECTION-EVAL.md).

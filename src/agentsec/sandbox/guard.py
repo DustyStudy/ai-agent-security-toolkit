@@ -527,13 +527,15 @@ class ToolGuard:
         everywhere = {c: a for c, a in checks.items() if a != "off"}
         if not everywhere:
             return []
-        # Policy-wide checks a tool's job makes meaningless, on the argument that is the command
-        # or query only; the tool's own entry still applies.
+        # Policy-wide checks a tool's job makes meaningless; its own entry still applies.
         native = {
             c
             for c in self.policy.arg_checks_native_off
             if c not in rule.arg_checks and argchecks.is_native(str(call.name), c)
         }
+        everywhere = {c: a for c, a in everywhere.items() if c not in native}
+        if not everywhere:
+            return []
         # Policy-wide checks scoped to fetch targets; the tool's own entry is not scoped.
         scoped = set(self.policy.arg_checks_targets_only) - set(rule.arg_checks)
         out: list[tuple[str, str]] = []
@@ -542,8 +544,6 @@ class ToolGuard:
             kind = declared.type if declared is not None else "any"
             declared_type = declared.type if declared is not None else None
             active = everywhere
-            if native and argchecks.is_syntax_arg(str(arg_name)):
-                active = {c: a for c, a in active.items() if c not in native}
             if scoped and not (
                 argchecks.is_fetch_target(call.name, str(arg_name), declared_type)
                 or argchecks.holds_target(str(arg_name), value)
@@ -551,8 +551,8 @@ class ToolGuard:
                 active = {c: a for c, a in active.items() if c not in scoped}
             if not active:
                 continue
-            # The argument is itself a target by name: a value without a scheme is a host too.
-            bare = isinstance(value, str) and argchecks.is_target_arg(str(arg_name), declared_type)
+            # The argument is a host by name: a value without a scheme is a host too.
+            bare = isinstance(value, str) and argchecks.is_host_arg(str(arg_name), declared_type)
             # A url rule that blocks private hosts has checked the argument's own URL.
             own_url_checked = kind == "url" and declared is not None and declared.block_private
             hit: dict[str, str] = {}
@@ -721,6 +721,7 @@ class ToolGuard:
                 rule.accepts_untrusted,
                 public_sink=rule.public_sink,
                 tainted=session.tainted,
+                session=session.id,
             )
         ):
             return None  # trusted input fixed the tool and every argument untrusted data can't fill

@@ -47,11 +47,18 @@ def _snake(name: str) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name)
 
 
-# An argument a tool will fetch or connect to, by its name (snake, kebab or camel case).
+# An argument a tool will fetch or connect to, by its name (snake, kebab or camel case), also
+# read without a scheme ("10.0.0.5:8080/x"). The wider _TARGET_ARG names (src, dest, target...)
+# often hold a file path or a version: an argument so named counts only when its whole value is
+# a URL (holds_target), and a nested key so named makes the mapping a target.
+_HOST_ARG = re.compile(
+    r"(?:^|[_\-.])(?:url|uri|urls|uris|endpoint|host|hostname|base_?url|href|webhook|address"
+    r"|addr|server|ip|ip_?address|dsn|conn_?str|connection_?string)$",
+    re.IGNORECASE,
+)
 _TARGET_ARG = re.compile(
-    r"(?:^|[_\-.])(?:url|uri|urls|uris|endpoint|host|hostname|base_?url|href|webhook|link|links"
-    r"|target|address|addr|location|src|site|dest|destination|server|proxy|callback|redirect"
-    r"|remote|origin)$",
+    _HOST_ARG.pattern[:-2] + r"|link|links|target|location|src|site|dest|destination|proxy"
+    r"|callback|redirect|remote|origin|repo|repository)$",
     re.IGNORECASE,
 )
 # A tool that fetches whatever it is given: every argument is a target.
@@ -67,23 +74,25 @@ _CONTENT_ARG = re.compile(
     r"|old_string|code|patch|diff|note|notes|comment|description|prompt|html|markdown)$",
     re.IGNORECASE,
 )
-# A whole value that is a URL (a scheme, or "//host"), with nothing else around it.
-_URL_VALUE = re.compile(r"(?:[a-z][a-z0-9+.\-]*:)?[/\\]{2}\S+|(?:https?|wss?|ftps?):\S+", re.I)
+# A whole value that is a URL (a scheme, or "//host"), or an scp-style git remote
+# (git@host:org/repo), with nothing else around it.
+_URL_VALUE = re.compile(
+    # "//host" only with forward slashes: a bare "\\server\share" is a Windows file path.
+    r"[a-z][a-z0-9+.\-]*:[/\\]{2}\S+|//\S+|(?:https?|wss?|ftps?):\S+|[\w.\-]+@[\w.\-\[\]:]+:\S*",
+    re.I,
+)
 
-# Tools whose job is a shell command or a SQL query, by whole words of the name.
+# Tools whose job is a shell command or a SQL query, by whole words of the name; exec,
+# execute and run only as the whole name or with what they run (execute_trade is not a shell).
 _SHELL_TOOL = re.compile(
-    r"(?:^|[_\-.])(?:shell|bash|sh|zsh|pwsh|powershell|cmd|command|commands|exec|terminal"
-    r"|console|subprocess)(?:$|[_\-.])",
+    r"(?:^|[_\-.])(?:shell|bash|sh|zsh|pwsh|powershell|cmd|command|commands|terminal|console"
+    r"|subprocess)(?:$|[_\-.])"
+    r"|^(?:exec|execute|run)(?:[_\-.](?:code|python|js|node|script|in[_\-.]terminal))?$",
     re.IGNORECASE,
 )
 _SQL_TOOL = re.compile(
     r"(?:^|[_\-.])(?:sql|query|db|database|sqlite|postgres|postgresql|mysql|bigquery|"
     r"snowflake|duckdb)(?:$|[_\-.])",
-    re.IGNORECASE,
-)
-# An argument whose name says it holds that syntax; a native tool's other arguments keep the check.
-_SYNTAX_ARG = re.compile(
-    r"(?:^|[_\-.])(?:sql|query|statement|stmt|command|commands|cmd|script|code)(?:$|[_\-.])",
     re.IGNORECASE,
 )
 
@@ -98,19 +107,14 @@ def is_native(tool: str, check: str) -> bool:
     return False
 
 
-def is_syntax_arg(arg: str) -> bool:
-    """Whether a native tool's argument ``arg`` is the command or query itself."""
-    return bool(_SYNTAX_ARG.search(_snake(arg)))
-
-
-def is_target_arg(arg: str, declared_type: str | None) -> bool:
-    """Whether the argument's own name or declared type says it is a fetch target."""
-    return declared_type == "url" or bool(_TARGET_ARG.search(_snake(arg)))
+def is_host_arg(arg: str, declared_type: str | None) -> bool:
+    """Whether the argument's own name or declared type says it is a host or URL."""
+    return declared_type == "url" or bool(_HOST_ARG.search(_snake(arg)))
 
 
 def is_fetch_target(tool: str, arg: str, declared_type: str | None) -> bool:
     """Whether ``tool``'s argument ``arg`` names something the tool fetches or connects to."""
-    return is_target_arg(arg, declared_type) or bool(_FETCH_TOOL.search(_snake(tool)))
+    return is_host_arg(arg, declared_type) or bool(_FETCH_TOOL.search(_snake(tool)))
 
 
 def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
@@ -120,7 +124,9 @@ def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
     if depth > _MAX_DEPTH:
         return True  # strings() refuses it too
     if isinstance(value, str):
-        return not _CONTENT_ARG.search(_snake(arg)) and bool(_URL_VALUE.fullmatch(value.strip()))
+        # Quotes, brackets and invisible characters around it do not stop a client reading it.
+        bare = value.strip().strip("\"'`<>[](){}\u200b\u200c\u200d\u2060\ufeff").strip()
+        return not _CONTENT_ARG.search(_snake(arg)) and bool(_URL_VALUE.fullmatch(bare))
     if isinstance(value, dict):
         return any(
             isinstance(k, str)
@@ -503,9 +509,24 @@ def _internal_name(host: str) -> bool:
 _BARE_HOST = re.compile(r"[\w.\-\[\]:%]+(?:[/?#\\]\S*)?")
 
 
+_CONN_HOST = re.compile(
+    r"(?:^|;)\s*(?:server|host|data\s+source|addr|address|network\s+address)\s*=\s*"
+    r"(?:tcp:)?([^;,\s]+)",
+    re.I,
+)
+
+
 def _bare_host(text: str) -> str | None:
-    """``http://`` + ``text`` when the whole of ``text`` reads as a scheme-less host."""
+    """``http://`` + ``text`` when the whole of ``text`` reads as a scheme-less host, or the
+    host of a connection string (``Server=10.0.0.5;Database=x``)."""
     v = text.strip()
+    if m := _CONN_HOST.search(v):
+        v = m.group(1)
+    try:
+        if ipaddress.ip_address(v).version == 6:
+            return f"http://[{v}]/"  # "::1", "fd00:ec2::254"
+    except ValueError:
+        pass
     if "://" in v or not _BARE_HOST.fullmatch(v) or re.match(r"[a-z][\w+.\-]*:(?!\d)", v, re.I):
         return None  # a scheme ("mailto:", "http:/x") is read as written
     head = re.split(r"[/?#\\]", v, maxsplit=1)[0].lower()
@@ -513,7 +534,7 @@ def _bare_host(text: str) -> str | None:
         re.search(r"[.:\[]", head)
         or head in _INTERNAL_NAMES
         or head == "localhost"
-        or re.fullmatch(r"\d{8,10}|0x[0-9a-f]+", head)
+        or re.fullmatch(r"\d{8,10}|0\d{9,11}|0x[0-9a-f]+", head)
         or head != v.lower()
     ):
         return "http://" + v
@@ -533,7 +554,9 @@ def ssrf_reasons(
     if _depth > 8:
         return ["URLs nested too deeply to check"]
     if bare_host and not skip_start and _depth == 0 and (url := _bare_host(text)):
-        return list(dict.fromkeys(ssrf_reasons(text) + ssrf_reasons(url)))
+        # Read as a host only for an internal address: a path or version is not a bad hostname.
+        bare = [r for r in ssrf_reasons(url) if re.search(r"non-public|loopback|internal", r)]
+        return list(dict.fromkeys(ssrf_reasons(text) + bare))
     out: list[str] = []
     try:
         texts = readings(text[:_MAX_TEXT]) if _depth == 0 else [text]
@@ -748,15 +771,17 @@ class Inner:
             prev = p
 
 
-_SEPARATORS = re.compile(r"[\s.\-_:/,]+")
-_IN_TOKEN_SEPARATORS = re.compile(r"[._\-]")
-_SHORT = 3  # pieces this long or shorter, four or more in a row, are read joined
+# Anything but a letter, digit or "@" (kept: an email's mark) separates pieces.
+_SEPARATORS = re.compile(r"(?:[^\w@]|_)+")
+_IN_TOKEN_SEPARATORS = re.compile(r"[._\-+]")
+_SHORT = 4  # pieces this long or shorter, four or more in a row, are read joined
 
 
 def _joined_runs(text: str) -> Iterator[str]:
     """Runs of four or more short pieces between separators, joined: a value written with a
-    separator between every character or every few ("a c c t 9", "acc t_9 fqx").
-    shortcut: a value split into longer pieces (or across calls) is not rejoined."""
+    separator between every character or every few ("a c c t 9", "acc|t_9", "['a', 'c']").
+    shortcut: pieces of five or more, filler words between pieces, or a value split across
+    calls are not rejoined."""
     run: list[str] = []
     for piece in [*_SEPARATORS.split(text), "-" * (_SHORT + 1)]:
         if not piece:
@@ -778,9 +803,13 @@ def _keys(text: str, out: set[str], inner: Inner | None = None) -> None:
     # Also without separators, on both sides (recording and checking both come here), so a
     # value sent as "a-c-c-t-9", "acc.t_9.fqx" or "a c c t 9" keeps its fingerprint.
     toks |= {_IN_TOKEN_SEPARATORS.sub("", k) for k in toks if _IN_TOKEN_SEPARATORS.search(k)}
-    toks |= {m.strip(".-+") for r in _joined_runs(t) for m in _DATA.findall(r)}
     data = [k for k in toks if len(k) >= 6 and _DATA_MARK.search(k)]
     out.update("t:" + _either_way(k) for k in data)
+    # Joined runs match whole only: searching inside them (a long list of short numbers is one
+    # run) would spend the inner-match budget on ordinary text.
+    out.update(
+        "t:" + _either_way(r) for r in _joined_runs(t) if len(r) >= 6 and _DATA_MARK.search(r)
+    )
     for k in data:
         if inner is not None:
             inner.windows(k, out)

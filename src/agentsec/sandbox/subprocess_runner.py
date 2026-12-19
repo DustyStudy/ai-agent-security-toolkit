@@ -493,6 +493,9 @@ _GIT_SAFE_CONFIG = (
     *((f"gpg{fmt}.program", _NULL_PROGRAM) for fmt in ("", ".openpgp", ".x509", ".ssh")),
     ("gpg.ssh.defaultKeyCommand", ""),
     *((f"hook.{event}.enabled", "false") for event in _GIT_HOOK_EVENTS),
+    # A local-path or file:// remote starts receive-pack/upload-pack as a child that drops the
+    # GIT_CONFIG_* pins above, so it would run the target repository's hooks and config.
+    ("protocol.file.allow", "never"),
 )
 _GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatchanged")
 # reflog's other subcommands reject diff options; bare "git reflog [<opts>]" is "reflog show".
@@ -539,7 +542,7 @@ _GIT_COMMAND_KEYS = re.compile(
 _GIT_NETWORK_KEYS = re.compile(r"core\.(sshcommand|gitproxy|askpass)|credential\.(.+\.)?helper")
 _GIT_NETWORK_SUBCOMMANDS = frozenset({
     "fetch", "pull", "push", "ls-remote", "clone", "submodule", "remote", "maintenance",
-    "fetch-pack", "send-pack",
+    "fetch-pack", "send-pack", "request-pull", "credential",
 })  # fmt: skip
 # Signing programs: refused for subcommands that sign or verify, and for a signature format
 # (%G?, %(signature)) or --show-signature (log.showSignature is pinned off).
@@ -1544,6 +1547,29 @@ class SafeCommandRunner:
             fields = out.decode("utf-8", "replace").split("\0")
             names = _git_submodule_names([f.partition("\n")[0] for f in fields[1::2]])
             top = start([argv0, "rev-parse", "--show-toplevel"])
+            # core.worktree or a .git file (gitdir:) in agent-writable files can move the work
+            # tree or repository outside cwd_roots; a GIT_DIR the caller set in env is trusted.
+            dirs = start(
+                [
+                    argv0,
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--absolute-git-dir",
+                    "--git-common-dir",
+                ]
+            )
+            if top[2] == 0 and dirs[2] != 0:  # git older than 2.31 has no --path-format
+                raise CommandDenied("git may not run: its git directory could not be found")
+            places = [top[0]] if top[2] == 0 else []
+            if dirs[2] == 0 and "GIT_DIR" not in child_env:
+                places += dirs[0].splitlines()
+            for place in places:
+                path = place.decode("utf-8", "replace").strip()
+                if not path_within_roots(os.path.normpath(path), self.cwd_roots)[0]:
+                    raise CommandDenied(
+                        f"git may not run: its work tree or git directory {path!r} is outside "
+                        "the allowed roots"
+                    )
             if top[2] == 0:  # not 0: no work tree, so no submodule to look into
                 gitmodules = os.path.join(top[0].decode("utf-8", "replace").strip(), ".gitmodules")
                 # git reads .gitmodules from the work tree, else the index, else HEAD.

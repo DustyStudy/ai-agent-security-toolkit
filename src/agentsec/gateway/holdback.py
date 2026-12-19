@@ -20,7 +20,15 @@ import re
 from bisect import bisect_left
 from urllib.parse import unquote
 
-from agentsec.middleware.redact import _fold_char, fold
+from agentsec.middleware.redact import (
+    _CSV_HEADER_CELL,
+    _DELIM_ROW,
+    _HEADER_LABEL,
+    _PSV_HEADER_CELL,
+    _fold_char,
+    _table_cells,
+    fold,
+)
 from agentsec.middleware.validators import (
     _TAG_NAME,
     _VOID_TAGS,
@@ -36,6 +44,78 @@ from agentsec.middleware.validators import (
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
+
+
+def _credential_header(line: str, nxt: str) -> bool:
+    """Whether ``line`` heads a table with a credential column, read as redact's
+    _table_findings reads it (``nxt`` is the line after, for a Markdown delimiter row)."""
+    bare = line.rstrip("\r")
+    if "|" in line:
+        if not (
+            _DELIM_ROW.fullmatch(nxt.strip())
+            or all(_PSV_HEADER_CELL.fullmatch(c) for c in bare.strip(" \t|").split("|"))
+        ):
+            return False
+        kind = "md"
+    elif "\t" in line or "," in line or ";" in line:
+        sep = "\t" if "\t" in line else "," if "," in line else ";"
+        parts = bare.split(sep)
+        if parts[-1].strip() == "" and len(parts) > 1:
+            parts.pop()
+        if len(parts) < 2 or not all(_CSV_HEADER_CELL.fullmatch(c) for c in parts):
+            return False
+        kind = "tsv" if sep == "\t" else sep
+    else:
+        return False
+    return any(_HEADER_LABEL.fullmatch(line, a, b) for a, b in _table_cells(line, kind))
+
+
+def _readings(text: str) -> list[str]:
+    """``text`` as the detectors read it: folded, HTML-decoded, percent-decoded, and with the
+    JSON string escapes of a table quoted inside a string read as line breaks and tabs."""
+    readings = [fold(text)]
+    if "&" in readings[0]:
+        readings.append(fold(_unescape(readings[0])))
+    if "%" in readings[0]:
+        readings.append(fold(unquote(readings[0])))
+    if "\\" in readings[0]:
+        escaped = readings[0].replace("\\r", "").replace("\\n", "\n")
+        readings.append(escaped.replace("\\t", "\t"))
+    return readings
+
+
+def _table_header(text: str) -> bool:
+    """Whether a complete line of ``text`` heads a table with a credential column."""
+    for reading in _readings(text):
+        lines = reading.split("\n")
+        if any(_credential_header(lines[i], lines[i + 1]) for i in range(len(lines) - 1)):
+            return True
+    return False
+
+
+def _loose_header(line: str) -> bool:
+    """Whether a line too long to read whole could head a table with a credential column: a
+    table separator and a credential name anywhere in it (fail closed)."""
+    return any(
+        any(c in r for c in "|,\t;") and _HEADER_LABEL.search(r) is not None
+        for r in _readings(line)
+    )
+
+
+_TH = re.compile(r"<th(?:\s[^<>]{0,256})?>", re.IGNORECASE)
+_TAGS = re.compile(r"<[^<>]{0,256}>")
+
+
+def _html_header(text: str) -> bool:
+    """Whether ``text`` has an HTML header cell naming a credential column, read loosely
+    (fail closed): up to 300 characters after the <th>, tags dropped."""
+    if not any(c in text for c in "<&%"):
+        return False
+    for reading in _readings(text):
+        for m in _TH.finditer(reading):
+            if _HEADER_LABEL.search(_TAGS.sub(" ", reading[m.end() : m.end() + 300])):
+                return True
+    return False
 
 
 def _one_space(run: re.Match[str]) -> str:
@@ -431,6 +511,7 @@ class Holdback:
         self._next = 0  # _count at which the next check runs
         self._overflow: list[str] = []  # once buffering: everything else, unjoined
         self._fence_open = False  # whether the released text ends inside a code fence
+        self._line = ""  # released text after the last line read for a table header
         self.buffering = False
 
     def feed(self, piece: str) -> str:
@@ -492,6 +573,21 @@ class Holdback:
         self._base += limit
         del self._seen[: bisect_left(self._seen, self._base)]
         self._sent.append(out)
+        # A credential column's header names the values in every row below it, however far:
+        # once one is released (the window soon drops it, and its spaces are collapsed), the
+        # rest of the answer waits for the final check. A "|" line is read with the next one
+        # (a Markdown delimiter row), so the last complete one waits a line. A line too long
+        # to carry is read with the line before it, then only its last 8192 characters are
+        # kept; one that could head a table (a separator and a credential name) holds the rest.
+        lines = (self._line + out).split("\n")
+        done = len(lines) - (2 if len(lines) > 1 and "|" in lines[-2] else 1)
+        self._line = "\n".join(lines[done:])
+        if _table_header("\n".join(lines[: done + 1])):
+            self.buffering = True
+        elif len(self._line) > 8192:
+            if _table_header(self._line) or _loose_header(self._line.rsplit("\n", 1)[-1]):
+                self.buffering = True
+            self._line = self._line[-8192:]
         # Invisible characters dropped and whitespace runs collapsed, then cut to start at the
         # 2 * hold-th character from the end that no reading drops: markup does not crowd the
         # context out, and the cut is never inside markup. Released text ends outside markup
@@ -510,6 +606,8 @@ class Holdback:
         if mask is None or len(tail) - cut > self._cap:
             self.buffering = True
         self._tail = tail[cut:]
+        if _html_header(self._tail):  # an HTML <th> row: the same, and its cells span lines
+            self.buffering = True
         self._fence_open ^= out.count(FENCE) % 2 == 1
         return out
 

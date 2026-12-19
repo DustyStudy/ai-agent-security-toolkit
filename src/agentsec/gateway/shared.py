@@ -99,8 +99,14 @@ class SharedState:
         self._call(run)
 
     def release(self, user: str) -> None:
+        key = self._key("active", user)
         try:
-            self._r.decr(self._key("active", user))
+            n = int(self._r.decr(key))
+            if n < 0:
+                # The key expired under a long request, so DECR made a free slot (no TTL).
+                # Undone, not deleted: a slot taken in between stays counted.
+                self._r.incrby(key, -n)
+                self._r.expire(key, ACTIVE_TTL_S)
         except Exception:  # noqa: BLE001 - the key expires; the next acquire still counts
             _LOG.warning("shared state: could not release a request slot", exc_info=True)
 

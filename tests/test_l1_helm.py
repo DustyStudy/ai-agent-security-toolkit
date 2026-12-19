@@ -71,6 +71,19 @@ def test_more_than_one_replica_needs_redis():
     assert "redis.existingSecret" in e.value.stderr
 
 
+@pytest.mark.parametrize(
+    "state", ["config.mcp_upstreams.docs.url=https://d/mcp", "config.risk.threshold=5"]
+)
+def test_per_replica_state_needs_user_affinity(state):
+    # MCP taint and the risk window live in one pod: a user spread across pods sheds them.
+    shape = ("replicaCount=2", "redis.existingSecret=r", state)
+    with pytest.raises(subprocess.CalledProcessError) as e:
+        render(*shape)
+    assert "userAffinity" in e.value.stderr
+    assert kind(render(*shape, "userAffinity=true"), "StatefulSet")["spec"]["replicas"] == 2
+    assert kind(render(state), "StatefulSet")["spec"]["replicas"] == 1  # one pod: nothing split
+
+
 def test_a_network_policy_must_name_its_peers():
     with pytest.raises(subprocess.CalledProcessError) as e:
         render("networkPolicy.enabled=true")

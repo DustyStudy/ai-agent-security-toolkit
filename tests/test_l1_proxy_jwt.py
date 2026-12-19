@@ -342,6 +342,18 @@ def test_non_finite_numbers_are_refused_in_config(tmp_path, value):
         load_config(tmp_path / "g.yaml")
 
 
+def test_a_key_cache_shorter_than_two_fetch_cooldowns_is_refused(tmp_path):
+    # Keys expiring before the next fetch is allowed refuse every token part of each minute.
+    (tmp_path / "policy.yaml").write_text(POLICY)
+    (tmp_path / "g.yaml").write_text(
+        f"identity: {{mode: proxy_jwt, proxy_jwt: {{header: h, issuer: '{ISS}', audience: a, "
+        "jwks_url: 'https://i/j', jwks_cache_s: 30}}\npolicy: policy.yaml\n"
+        "upstreams: {local: {url: 'http://127.0.0.1:1/v1'}}\naudit: {file: a.jsonl}\n"
+    )
+    with pytest.raises(ConfigError, match="jwks_cache_s must be at least 120"):
+        load_config(tmp_path / "g.yaml")
+
+
 def test_a_failed_login_is_audited_once(tmp_path):
     app, sink = oidc_gateway(tmp_path)
     call(app, body=chat(), headers=bearer("not.a.jwt"))

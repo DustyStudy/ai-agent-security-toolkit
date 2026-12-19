@@ -217,3 +217,22 @@ def test_a_charge_redis_missed_is_added_before_the_next_check():
     with pytest.raises(HttpError) as e:
         budget.check("alice")
     assert e.value.code == "budget_exceeded"
+
+
+def test_a_release_after_the_count_expired_frees_no_extra_slot():
+    # A request held past ACTIVE_TTL_S: its release must not DECR a missing key to -1.
+    from agentsec.gateway.shared import ACTIVE_TTL_S
+
+    r = FakeRedis()
+    s = SharedState(r, clock=lambda: r.now)
+    for _ in range(2):
+        s.acquire("mallory", 1000, 2)
+    r.now += ACTIVE_TTL_S + 1
+    for _ in range(2):
+        s.release("mallory")
+    s.acquire("mallory", 1000, 2)
+    s.acquire("mallory", 1000, 2)
+    with pytest.raises(Limited):
+        s.acquire("mallory", 1000, 2)
+    key = next(k for k in r.data if ":active:" in k)
+    assert key in r.ttl  # never left without an expiry

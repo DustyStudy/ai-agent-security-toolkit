@@ -1,6 +1,9 @@
 {{- if and (gt (int .Values.replicaCount) 1) (not .Values.redis.existingSecret) }}
 {{- fail "replicaCount > 1 needs redis.existingSecret: without shared state each replica enforces only its own share of every user's limits" }}
 {{- end }}
+{{- if and (gt (int .Values.replicaCount) 1) (or .Values.config.mcp_upstreams (hasKey .Values.config "risk")) (not .Values.userAffinity) }}
+{{- fail "replicaCount > 1 with mcp_upstreams or risk needs userAffinity: true: MCP taint and the risk window are per replica, so a user spread across pods sheds them. Route each user to one pod at the proxy or ingress (hash on the identity), then set userAffinity" }}
+{{- end }}
 {{- $admin := default dict .Values.config.admin }}
 {{- $listen := default dict .Values.config.listen }}
 {{- $port := default 8443 $listen.port }}

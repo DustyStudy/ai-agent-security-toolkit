@@ -206,3 +206,21 @@ def test_a_peer_that_matches_everything_is_refused(peers):
     for s in (*SIDECAR, *SECRET, PEERS[1]):
         good += ["--set", s]
     assert subprocess.run(good, capture_output=True, text=True, timeout=60).returncode == 0
+
+
+def test_extra_volumes_reach_the_pod():
+    """A sidecar's config file (oauth2-proxy's alpha config) is mounted from extraVolumes."""
+    sts = kind(
+        render(
+            "extraVolumes[0].name=proxy-config",
+            "extraVolumes[0].configMap.name=oauth2-proxy-alpha",
+            "sidecars[0].volumeMounts[0].name=proxy-config",
+            "sidecars[0].volumeMounts[0].mountPath=/etc/oauth2-proxy",
+        ),
+        "StatefulSet",
+    )
+    pod = sts["spec"]["template"]["spec"]
+    vols = {v["name"]: v for v in pod["volumes"]}
+    assert vols["proxy-config"]["configMap"]["name"] == "oauth2-proxy-alpha"
+    assert {"config", "policy", "tmp"} <= set(vols)  # the chart's own stay
+    assert pod["containers"][1]["volumeMounts"][0]["mountPath"] == "/etc/oauth2-proxy"

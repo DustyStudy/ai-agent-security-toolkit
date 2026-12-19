@@ -619,6 +619,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
             print(f"invalid gateway config: egress: {e}", file=sys.stderr)
             return 2
     if args.check:
+        from agentsec.gateway.app import check_startup
+
+        try:
+            check_startup(config)  # what serve refuses at start-up, without connecting
+        except ConfigError as e:
+            print(f"invalid gateway config: {e}", file=sys.stderr)
+            return 2
         print(f"config ok: {len(config.upstreams)} upstream(s), policy {config.policies.revision}")
         return 0
     if config.bundle is not None and config.bundle.state_file is not None:

@@ -174,12 +174,14 @@ identity:
   user_header: X-Auth-Request-User      # default
   groups_header: X-Auth-Request-Groups  # default
   allowed_groups: []                    # empty: any user the proxy authenticated
+  header_secret: env:AGENTSEC_PROXY_SECRET  # the proxy sends it in X-Agentsec-Proxy-Secret
 ```
 
 - The headers count only when the TCP peer is loopback (127.0.0.0/8, `::1` or an IPv4-mapped loopback address). That means a proxy in the same pod, on the same host, or in the same network namespace (`docker run --network container:<gateway>`). A request from any other peer gets 401, whatever headers it carries, and is audited as `gateway_auth_failed`. There is no peer list to configure, so there is no network range to get wrong.
 - The proxy must overwrite these headers on every request, never pass a client's copy through. oauth2-proxy, nginx and Envoy forward an IdP name as UTF-8; a value that is not valid UTF-8 gets a 401.
 - A missing, empty, repeated, non-printable or over-256-character user header, or a repeated groups header, gets a 401. Groups are one comma-separated value.
 - Anything else in the same pod or on the same host is also a loopback peer. Run nothing there that you do not trust to name users.
+- `kubectl port-forward` connects from inside the pod, so it is a loopback peer too, as is every other container in the pod. Set `identity.header_secret: env:NAME` (32+ visible ASCII characters, e.g. `openssl rand -hex 32`) and have the proxy send it in `X-Agentsec-Proxy-Secret` on every request (oauth2-proxy alpha config `injectRequestHeaders` with `fromEnv`; Envoy `request_headers_to_add`; nginx `proxy_set_header`). The gateway then refuses identity headers from a loopback peer without exactly one matching copy. Without it, the gateway logs a warning at start-up, and anyone with `pods/portforward` or `pods/exec` in the namespace can act as any user. `proxy_jwt` and `mtls` have no such gap.
 
 ### `proxy_jwt`: the proxy's signed assertion
 
@@ -238,6 +240,7 @@ audit:
 
 - **Shared limits.** With `shared_state`, `limits.requests_per_min` (fixed one-minute windows), `limits.concurrent_requests` and `limits.tokens_per_user_per_day` are counted across all replicas. The daily budget uses 24 hourly buckets, so its window moves in steps of up to an hour. User names are hashed in Redis keys. A token-budget charge that fails after the answer was sent is logged and not counted.
 - **Redis is a dependency.** If Redis does not answer within 1 second, the request gets 503 `shared_state_unavailable`: the gateway fails closed rather than lifting the limits. The URL can hold a password, so a literal URL in the config is refused: use `env:NAME` or `file:/path`.
+- **TLS to Redis.** `shared_state.redis` must be `rediss://` (TLS) for any host that is not loopback; `redis://` off the host, and `ssl_cert_reqs` / `ssl_check_hostname` URL options, are refused at start-up unless `shared_state.allow_plaintext_redis: true`.
 - **Replica ids.** The id is `shared_state.replica_id`, else the environment variable `AGENTSEC_REPLICA_ID`, else the host name (a pod's name in Kubernetes). It must match `[A-Za-z0-9][A-Za-z0-9._-]{0,62}`.
 - **One audit chain per replica.** `{replica_id}` in `audit.file` is replaced by the id, so each replica writes its own hash chain (`audit-gw-1.jsonl`). Two processes must never append to one chain. Verify each file as its own chain with `agentsec audit verify`.
 - **Id leases.** With Redis, a replica claims its id with a lease (`SET NX`, renewed every `lease_s / 3`). A second live replica with the same id refuses to start. A replica that loses its lease makes `/readyz` answer 503 `replica_lease_lost`, so the orchestrator takes it out of rotation. The lease is released on shutdown.
@@ -256,14 +259,20 @@ Without `shared_state`, limits are per process as before, and the supported depl
 - **Each user on one pod.** MCP taint and the risk window are kept per replica, so a user whose requests spread across pods would shed them. With `replicaCount` above 1 and `config.mcp_upstreams` or `config.risk` set, the chart refuses to render unless `userAffinity: true`. Set it only after the proxy or ingress routes each user to one pod (a consistent hash on the identity header); the chart cannot check that routing. `replicaCount` must be a whole number.
 - A pod that runs as uid 10001 with a read-only root filesystem, all capabilities dropped, seccomp `RuntimeDefault` and no service account token.
 - **Probes.** Liveness is `GET /healthz` on the main listener. When `config.admin.port` is set, readiness runs `/readyz` on the loopback admin listener through an exec probe inside the pod (the kubelet cannot reach a loopback listener), so a lost replica lease takes the pod out of service.
-- `sidecars`: the identity proxy, as a container in the pod, so it reaches the gateway on `127.0.0.1`. An optional `networkPolicy` and `podDisruptionBudget` are in `values.yaml`.
+- `sidecars`: the identity proxy, as a container in the pod, so it reaches the gateway on `127.0.0.1`; `extraVolumes` adds pod volumes for it (its config file). A `podDisruptionBudget` is in `values.yaml`.
+- A **NetworkPolicy, on by default**: ingress only from `networkPolicy.ingressFrom` on `targetPort`; egress only to DNS, `egress.upstreams` (`upstreamPorts`, default 443), `egress.redis` (with Redis), `egress.jwks` (proxy_jwt) and `egress.extra` (the sidecar's IdP, SIEM, policy hook, S3/Rekor anchors, KMS). The chart refuses to render until these peers are named, and refuses a peer that matches everything. Peers are NetworkPolicy `from`/`to` entries (namespaceSelector, podSelector, ipBlock), not host names. Set `networkPolicy.enabled: false` only when another layer does this job.
+- In header mode the chart requires a sidecar and `config.identity.header_secret` (or `headerMode.allowAnyLoopbackPeer: true`).
 
 Install with a Redis secret and an oauth2-proxy sidecar. This is a sketch: set the proxy's provider, redirect URL and account rules for your IdP, and check which headers your proxy version sends to its upstream (they must be the ones named in `identity.user_header` and `groups_header`).
 
 ```bash
 kubectl create secret generic gateway-redis --from-file=url=redis-url.txt   # one line: rediss://...
+kubectl create secret generic gateway-proxy --from-literal=secret="$(openssl rand -hex 32)"
+kubectl create configmap oauth2-proxy-alpha --from-file=alpha.yaml   # below
 helm install gateway ./deploy/helm/agentsec-gateway -f my-values.yaml
 ```
+
+`helm install` with no values fails to render on purpose: the NetworkPolicy peers and, in header mode, the sidecar and its secret must be named.
 
 ```yaml
 # my-values.yaml
@@ -273,19 +282,58 @@ redis: {existingSecret: gateway-redis}
 targetPort: 4180                         # the Service sends traffic to the proxy, not the gateway
 config:
   listen: {allowed_hosts: [llm-gateway.corp.example]}
-  identity: {mode: header}               # the proxy below is a loopback peer
+  identity:                              # the proxy below is a loopback peer
+    mode: header
+    header_secret: env:AGENTSEC_PROXY_SECRET
   upstreams:
     local: {url: http://ollama.models.svc:11434/v1, model: "llama3.1:8b"}
+env:
+  - name: AGENTSEC_PROXY_SECRET
+    valueFrom: {secretKeyRef: {name: gateway-proxy, key: secret}}
 sidecars:
   - name: oauth2-proxy
     image: quay.io/oauth2-proxy/oauth2-proxy:<pinned version>
-    args: [--http-address=0.0.0.0:4180, --upstream=http://127.0.0.1:8443, --set-xauthrequest=true,
-           --provider=oidc, --oidc-issuer-url=https://idp.corp.example, --email-domain=corp.example]
+    args: [--http-address=0.0.0.0:4180, --alpha-config=/etc/oauth2-proxy/alpha.yaml,
+           --email-domain=corp.example]
+    env:
+      - name: AGENTSEC_PROXY_SECRET
+        valueFrom: {secretKeyRef: {name: gateway-proxy, key: secret}}
     envFrom: [{secretRef: {name: oauth2-proxy}}]   # client id and secret, cookie secret
+    volumeMounts: [{name: proxy-config, mountPath: /etc/oauth2-proxy, readOnly: true}]
     ports: [{containerPort: 4180}]
+extraVolumes:
+  - name: proxy-config
+    configMap: {name: oauth2-proxy-alpha}
 networkPolicy:
   enabled: true
   ingressFrom: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress}}}]
+  egress:
+    upstreams: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: models}}}]
+    upstreamPorts: [11434]
+    redis: [{podSelector: {matchLabels: {app: redis}}}]
+    extra:                               # the sidecar's IdP (OIDC discovery and tokens)
+      - to: [{ipBlock: {cidr: 203.0.113.10/32}}]
+        ports: [{protocol: TCP, port: 443}]
+```
+
+```yaml
+# alpha.yaml: oauth2-proxy's alpha config (it replaces --upstream and --set-xauthrequest;
+# check the fields against your oauth2-proxy version)
+upstreamConfig:
+  upstreams: [{id: gateway, path: /, uri: "http://127.0.0.1:8443"}]
+providers:
+  - id: oidc
+    provider: oidc
+    clientID: <client id>
+    clientSecretFile: /etc/oauth2-proxy-secrets/client-secret   # or set it from the Secret
+    oidcConfig: {issuerURL: "https://idp.corp.example"}
+injectRequestHeaders:
+  - name: X-Auth-Request-User
+    values: [{claimSource: {claim: email}}]
+  - name: X-Auth-Request-Groups
+    values: [{claimSource: {claim: groups}}]
+  - name: X-Agentsec-Proxy-Secret
+    values: [{secretSource: {fromEnv: AGENTSEC_PROXY_SECRET}}]
 ```
 
 - With a proxy elsewhere, set `proxy_jwt` or `mtls` in `config.identity`, leave `sidecars` empty and leave `targetPort` at 8443. For `mtls`, mount the certificates and CA yourself and set `probes.scheme: HTTPS`.

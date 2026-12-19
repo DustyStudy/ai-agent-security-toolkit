@@ -861,6 +861,38 @@ def _tool_fields(tool: dict[str, Any]) -> dict[str, Any]:
     return {"type": "function", "function": out}
 
 
+def header_secret(config: GatewayConfig) -> bytes | None:
+    """``identity.header_secret``, read and checked: ConfigError if unreadable or too weak."""
+    if config.header_secret_ref is None:
+        return None
+    secret = startup_secret(config.header_secret_ref, "identity.header_secret").strip()
+    if len(secret) < MIN_HEADER_SECRET_CHARS or not _KEY_CHARS.fullmatch(secret):
+        raise ConfigError(
+            f"identity.header_secret must be at least {MIN_HEADER_SECRET_CHARS} "
+            "visible ASCII characters (openssl rand -hex 32)"
+        )
+    return secret.encode("ascii")
+
+
+def check_startup(config: GatewayConfig) -> None:
+    """The start-up checks :class:`Gateway` makes, without opening the audit file or connecting
+    to Redis, for ``agentsec serve --check``: the header secret, the Redis URL, the audit chain
+    key (``AGENTSEC_AUDIT_KEY``; a ``kms:`` key is fetched) and the anchoring variables.
+    ConfigError for any that ``serve`` would refuse."""
+    from agentsec.middleware.anchor import anchoring_from_env, load_chain_key
+
+    header_secret(config)
+    if config.shared_state is not None:
+        config.shared_state.url()
+    try:
+        key = load_chain_key(os.environ.get("AGENTSEC_AUDIT_KEY") or None)
+        if key is not None and len(key) < _ev.MIN_CHAIN_KEY_BYTES:
+            raise ValueError(f"chain_key must be at least {_ev.MIN_CHAIN_KEY_BYTES} bytes")
+        anchoring_from_env()
+    except (ValueError, OSError, ImportError) as e:
+        raise ConfigError(f"audit ({config.audit_file}): {e}") from None
+
+
 class Gateway:
     """ASGI app. ``transport`` is replaceable so tests can stand in for the upstream."""
 
@@ -944,16 +976,8 @@ class Gateway:
             # paths, never key material.
             raise ConfigError(f"audit ({config.audit_file}): {e}") from None
         # header mode: the shared secret a sidecar proves itself with; read once, here.
-        self._header_secret: bytes | None = None
-        if config.header_secret_ref is not None:
-            secret = startup_secret(config.header_secret_ref, "identity.header_secret").strip()
-            if len(secret) < MIN_HEADER_SECRET_CHARS or not _KEY_CHARS.fullmatch(secret):
-                raise ConfigError(
-                    f"identity.header_secret must be at least {MIN_HEADER_SECRET_CHARS} "
-                    "visible ASCII characters (openssl rand -hex 32)"
-                )
-            self._header_secret = secret.encode("ascii")
-        elif config.identity_mode == "header":
+        self._header_secret = header_secret(config)
+        if self._header_secret is None and config.identity_mode == "header":
             _LOG.warning(
                 "identity mode header without identity.header_secret: every loopback peer can "
                 "name any user, including `kubectl port-forward` to this pod and any other "

@@ -80,6 +80,8 @@ envFrom: []
 # Leave empty with identity.mode proxy_jwt or mtls, where the proxy runs elsewhere. Required in
 # header mode: without it no request carries an identity the gateway accepts.
 sidecars: []
+# Pod volumes for the sidecars, e.g. a ConfigMap with oauth2-proxy's alpha config.
+extraVolumes: []
 headerMode:
   # true: header mode without identity.header_secret. Every loopback peer (kubectl
   # port-forward, other containers in the pod) can then name any user; see config.identity.

@@ -199,3 +199,22 @@ def test_strict_and_explicit_ssrf_check_everything():
     assert own.evaluate(_call("edit_file", new=CODE)).reason_code == "arg.ssrf"
     with pytest.raises(PolicyError, match="arg_checks_targets_only"):
         Policy.from_dict({"arg_checks_targets_only": ["xss"]})
+
+
+def test_decision_outcome_maps_to_shared_type():
+    from agentsec.sandbox.guard import REMEDIATION
+    from agentsec.types import REASON_CODE, Action
+
+    assert all(REASON_CODE.match(code) for code in REMEDIATION)
+    tools = {"fetch": {"args": {"url": {"type": "string"}}}}
+    guard = ToolGuard(Policy.from_dict({"tools": tools}))
+    assert guard.evaluate(_call("fetch", url="https://example.com")).outcome.action == Action.ALLOW
+    ask = guard.evaluate(_call("fetch", url="http://169.254.169.254/")).outcome
+    assert (ask.action, ask.reason_code, ask.blocks) == (Action.ASK, "arg.ssrf", True)
+    assert ask.remediation and ask.to_dict()["action"] == "ask"
+    block = guard.evaluate(_call("shell", cmd="id")).outcome
+    assert block.action == Action.BLOCK and block.reason_code == "tool.undeclared"
+    monitor = ToolGuard(Policy.from_dict({"profile": "monitor", "tools": tools}))
+    d = monitor.authorize(_call("shell", cmd="id"))
+    assert d.allowed and d.outcome.action == Action.LOG and d.outcome.would_block
+    assert d.outcome.reason_code == "tool.undeclared" and not d.outcome.blocks

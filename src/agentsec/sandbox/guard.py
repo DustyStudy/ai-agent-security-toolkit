@@ -25,7 +25,7 @@ from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
 from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg, check_path
-from agentsec.types import ToolCall
+from agentsec.types import Action, Outcome, ToolCall
 
 if TYPE_CHECKING:
     from agentsec.flow.plan import PlanState
@@ -79,8 +79,22 @@ class Decision:
         code = self.reason_code
         return None if code is None else REMEDIATION.get(code, REMEDIATION["tool.denied"])
 
+    @property
+    def outcome(self) -> Outcome:
+        """This decision in the shared :class:`agentsec.types.Outcome` shape (audit, PDP)."""
+        if self.verdict == Verdict.ALLOW and not self.would_block:
+            return Outcome(Action.ALLOW)
+        enforced = Action.ASK if self.verdict == Verdict.APPROVE else Action.BLOCK
+        code = self.reason_code or "tool.denied"
+        out = Outcome(enforced, code, self.remediation or "", _OUTCOME_RISK[enforced])
+        return out.monitored() if self.would_block else out
+
     def message(self) -> str:
         return "; ".join(self.reasons) or self.verdict.value
+
+
+# Guard verdicts are rules, not scores: a fixed risk inside each action's default tier.
+_OUTCOME_RISK = {Action.ASK: 0.75, Action.BLOCK: 1.0}
 
 
 class ToolDenied(PermissionError):

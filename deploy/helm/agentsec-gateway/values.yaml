@@ -7,7 +7,7 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/dustystudy/agentsec-gateway
+  repository: ghcr.io/dustystudy/ai-agent-security-toolkit
   tag: ""  # default: the chart's appVersion
   digest: ""  # set (sha256:...) to pin; wins over tag
   pullPolicy: IfNotPresent

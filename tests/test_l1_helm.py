@@ -75,3 +75,14 @@ def test_a_network_policy_must_name_its_peers():
     with pytest.raises(subprocess.CalledProcessError) as e:
         render("networkPolicy.enabled=true")
     assert "ingressFrom" in e.value.stderr
+
+
+def test_mtls_probes_need_no_client_certificate():
+    gw = kind(render("config.identity.mode=mtls"), "StatefulSet")["spec"]["template"]["spec"][
+        "containers"
+    ][0]
+    assert gw["livenessProbe"]["tcpSocket"] == {"port": "gateway"}
+    assert "exec" in gw["readinessProbe"]
+    with pytest.raises(subprocess.CalledProcessError) as e:
+        render("config.identity.mode=mtls", "config.admin=null")
+    assert "admin.port" in e.value.stderr

@@ -1,6 +1,6 @@
 # Design: agentsec gateway
 
-Status: phases 1 and 2 implemented in 0.6.0, phase 3 (MCP gateway and access tokens for IDE clients) in 0.7.0, the container image in 0.8.0 (published from 0.8.1); all in preview. SAML sign-in, SCIM provisioning, data-loss prevention, egress blocklist feeds, SIEM feeds and the admin dashboard shipped after that and are not described here: [docs/GATEWAY.md](../GATEWAY.md) is the reference for what is built, and where this design record differs, GATEWAY.md is right. Owner: TBD.
+Status: phases 1 and 2 implemented in 0.6.0, phase 3 (MCP gateway) in 0.7.0, the container image in 0.8.0 (published from 0.8.1); all in preview. Data-loss prevention, egress blocklist feeds and SIEM feeds shipped after that and are not described here. **0.26.0 removed the gateway's own identity features** (SAML sign-in, SCIM provisioning, OIDC bearer tokens, access tokens, offboarding, session revocation, the admin dashboard): sign-in, MFA, provisioning and revocation belong to the identity-aware proxy or IdP in front, and the gateway only verifies who that proxy says the user is. It also added shared state in Redis for several replicas, and a Helm chart. Where those parts of this design record differ, [docs/GATEWAY.md](../GATEWAY.md) is right. Owner: TBD.
 
 ## Problem
 
@@ -24,7 +24,7 @@ Both guarantees depend on the network. The gateway is a control only if model se
 
 1. `agentsec serve`: an OpenAI-compatible `/v1/chat/completions` proxy (streaming and `tool_calls` included) in front of local model servers.
 2. A single sanctioned MCP endpoint in front of approved upstream MCP servers, for Claude Code, Cursor and Continue.
-3. Per-user identity from SSO, recorded in every audit record, with policy per group.
+3. Per-user identity from an identity-aware proxy in front (SSO happens there), recorded in every audit record, with policy per group.
 4. Signed policy bundles, hot reload, the policy revision in every audit record, and a monitor (dry-run) mode.
 5. Operable: SIEM feed, metrics, health checks, a container image, TLS, and failure behaviour defined for every failure mode.
 
@@ -43,9 +43,9 @@ The gateway sees every prompt, holds upstream credentials and decides policy, so
 
 | Threat | Mitigation |
 |---|---|
-| **Auth bypass** (missing/forged token, `alg: none`, HS256 signed with the RSA public key, wrong `iss`/`aud`, expired token) | Every route except `/healthz` requires authentication; the exceptions are `/saml/login` and `/saml/acs` (the sign-in itself, when SAML is on) and `/scim/v2`, which takes its own bearer secret. Accept only an allowlist of algorithms (RS256, ES256 by default). Require `iss`, `aud`, `exp`; ±60 s clock skew. JWKS comes only from the configured issuer. An unknown `kid` triggers at most one JWKS refresh per minute, then denies. |
-| **Identity header spoofing** (client sends `X-Forwarded-User` itself) | `trusted_header` is the default `identity.mode`, and config load fails unless `trusted_proxies` is set. The header is accepted only if the TCP peer is in `trusted_proxies` (CIDRs), preferably with mTLS from the proxy. From any other peer the header is stripped and the request is denied. A request with the header repeated is rejected. JWT and header modes cannot both be on for one listener. |
-| **Fail-open auth, public-route confusion, self-service privilege escalation** (the bug classes behind the 2026 AI-gateway CVEs: a rejected credential or a failing verifier treated as anonymous, `/mcp?.well-known` or `/healthz/../mcp` matched as a public route, a token request that sets its own groups) | Identity is established before routing and every failure raises: there is no anonymous identity. Routes are matched as exact paths, and only `GET /healthz` is public (with SAML on, `/saml/login` and `/saml/acs` are reachable before sign-in, and `/scim/v2` takes its own bearer secret). `POST /tokens` accepts `name` and `ttl_days` only; user, groups and the lifetime cap come from the sign-in and the config, and a token cannot manage tokens. Pinned by `tests/test_gateway_bypass_regressions.py`. |
+| **Auth bypass** (missing/forged identity, `alg: none`, HS256 signed with the RSA public key, wrong `iss`/`aud`, expired assertion) | Every route except `GET /healthz` requires authentication. In `proxy_jwt` mode only an allowlist of asymmetric algorithms is accepted (RS256, ES256 by default); `iss`, `aud`, `exp` and `iat` are required, with at most 300 s of clock skew. The JWKS comes only from the configured URL (https), at most one fetch a minute, and at most 8 verifications run at once. |
+| **Identity header spoofing** (client sends `X-Forwarded-User` itself) | `header` is the default `identity.mode`. The headers count only when the TCP peer is loopback, which means a proxy sidecar in the same pod, host or network namespace; any other peer gets 401. With `mtls`, only a connection whose client certificate (from the configured CA) has one CN on `allowed_cns` may send them. A request with the header repeated is rejected. With `proxy_jwt`, plain identity headers are ignored and are a config error. The modes are exclusive: there is one identity source per listener. |
+| **Fail-open auth, public-route confusion** (the bug classes behind the 2026 AI-gateway CVEs: a rejected credential or a failing verifier treated as anonymous, `/mcp?.well-known` or `/healthz/../mcp` matched as a public route) | Identity is established before routing and every failure raises: there is no anonymous identity. Routes are matched as exact paths, and only `GET /healthz` is public. Pinned by `tests/test_gateway_bypass_regressions.py`. |
 | **Request smuggling / desync** (CL+TE, duplicate `Content-Length`, obs-fold) | One strict HTTP/1.1 parser (h11 via the ASGI server), with ambiguous framing rejected. The gateway never forwards raw bytes: it parses the JSON body and **builds a new upstream request** from an allowlist of fields, and drops hop-by-hop headers and the client's `Authorization`. |
 | **SSRF through the gateway** (client-chosen upstream) | The `model` field selects an entry from `upstreams` by exact name. No URL or host from the client is ever used. An unknown model returns 404. |
 | **Sensitive data at rest in logs** | `log_content: false` by default (unlike the library default), so long prompt and response fields are stored as SHA-256 and length. `redact: true` always on. Audit storage gets its own access controls; it holds sensitive data either way. |
@@ -58,14 +58,14 @@ The gateway sees every prompt, holds upstream credentials and decides policy, so
 | **Indirect injection or secrets in an MCP tool result** | The result is scanned (text blocks, resource text, `structuredContent`, `_meta`) before the client sees it; a flagged result is withheld or spotlighted per group, secrets are redacted, and an oversized, binary or unreadable result is withheld. A heuristic scan, so taint still applies to every result. |
 | **MCP rug pull** (an approved upstream changes a tool's description or schema after review) | Signed or configured `ToolPins` per upstream; `mcp.require_pins: true` refuses to start, or to reload a bundle, with an unpinned upstream. Without pins the gateway pins each tool in memory on first listing (trust on first use, until restart), names the unpinned upstreams in `gateway_start`, and blocks a later change like a pin mismatch. |
 | **Admin surface exposure** | Metrics and readiness are on a separate admin listener bound to `127.0.0.1`. There is no remote admin API; reload uses a signal or a file watch. |
-| **Gateway compromise** | Non-root, read-only filesystem container; no shell needed at runtime; egress only to upstreams, IdP JWKS and the SIEM. The audit file is append-only storage outside the container (PRODUCTION.md applies). |
+| **Gateway compromise** | Non-root, read-only filesystem container; no shell needed at runtime; egress only to upstreams, the proxy's JWKS (`proxy_jwt` mode), Redis (`shared_state`) and the SIEM. The audit file is append-only storage outside the container (PRODUCTION.md applies). |
 
 ## Architecture
 
 ```
  client (app / IDE)            agentsec gateway                              upstreams
  ─────────────────  HTTPS   ┌─────────────────────────────────────────┐
-  POST /v1/chat/... ───────►│ 1 authn (JWT | trusted header)          │
+  POST /v1/chat/... ───────►│ 1 authn (header | proxy JWT | mTLS)     │
                             │ 2 resolve group -> PolicySet (rev N)    │
                             │ 3 rate/concurrency limits               │
                             │ 4 parse + rebuild request (allowlist)   │
@@ -129,7 +129,7 @@ What happens to a secret mid-stream:
 | Policy CI | `agentsec policy validate/check` | Accept bundles |
 | Testing | fuzzer, `HttpTarget`, `OllamaTarget` | **New** `OpenAICompatTarget` |
 
-New code: the HTTP/ASGI app, authentication, bundle verification and reload, the SSE driver, the MCP server facade, metrics, and the CLI commands. This needs optional extras, so the base install keeps its two dependencies: `[gateway]` (an ASGI server and a JWT library with `cryptography`), plus `[mcp]` for the MCP endpoint and `[saml]` for SAML sign-in.
+New code: the HTTP/ASGI app, authentication, bundle verification and reload, the SSE driver, the MCP server facade, metrics, and the CLI commands. This needs optional extras, so the base install keeps its two dependencies: `[gateway]` (an ASGI server and a JWT library with `cryptography`), plus `[mcp]` for the MCP endpoint and `[redis]` for shared state across replicas.
 
 ## Config schema
 
@@ -138,10 +138,11 @@ The shipped schema is in [examples/gateway.yaml](../../examples/gateway.yaml) an
 The YAML sketch that stood here in the original design used keys that were renamed or never built, so it was removed. The decisions it recorded still hold:
 
 - **Listener.** `listen` has `host`, `port`, `tls` (`cert_file`, `key_file`), `tls_terminated_by_proxy`, `allowed_hosts`, `allowed_origins` and `allowed_clients`. A non-loopback host needs `tls` or `tls_terminated_by_proxy: true`. The admin listener is the separate `admin` section.
-- **Identity.** One source per listener. `identity.mode` is `trusted_header` (`user_header`, `groups_header` and `trusted_proxies` sit directly under `identity`) or `oidc` (an `oidc` section with `issuer`, `audience`, `algorithms`, `user_claim`, `groups_claim`, `jwks_cache_s`).
+- **Identity.** One source per listener. `identity.mode` is `header` (the default: `user_header` and `groups_header` count from a loopback peer only), `proxy_jwt` (a `proxy_jwt` section with `header`, `issuer`, `audience`, `jwks_url`, `algorithms`, `user_claim`, `groups_claim`, `jwks_cache_s`, `leeway_s`) or `mtls` (an `mtls` section with `ca_file` and `allowed_cns`, which needs `listen.tls`). `allowed_groups` applies in every mode. Removed in 0.26.0: `oidc` and `trusted_header` modes, `trusted_proxies`, `allowed_domains`, `block_personal_domains`, and the `tokens`, `saml` and `scim` sections.
 - **Upstreams.** `upstreams` is a map by name with `url`, `model`, `api_key` and `outbound`. `mcp_upstreams` entries have `url`, `auth` and `pins`. Credentials (`api_key`, `auth`) are given as `env:NAME` or `file:/path` references; literals are rejected.
 - **Policy.** `policy:` is one tool-policy file whose SHA-256 is `policy_rev`. A signed bundle is the `bundle` section instead: `dir`, `public_key_file`, `min_revision`, `reload_interval_s` and `state_file`.
-- **Audit.** `audit` has `file`, `log_content`, `cef_file` and `siem`.
+- **Audit.** `audit` has `file`, `log_content`, `cef_file` and `siem`. `{replica_id}` in `file` gives each replica its own chain.
+- **Shared state.** `shared_state` has `redis` (an `env:` or `file:` reference to a redis URL), `key_prefix`, `replica_id` and `lease_s`.
 
 The bundle is `manifest.yaml` plus files, with a detached signature over the manifest, which lists the SHA-256 of every file. The manifest keys are `revision` (monotonic; a rollback is refused), `created`, `expires`, `group_policies` (first match wins; no match is a 403) and `mcp_pins`. Each `group_policies` entry allows `group`, `tools`, `mode` (`enforce` or `monitor`), `models`, `output`, `input`, `mcp` and `dlp`. `mcp` is a list of upstream names the group may reach, not a map of tool lists. There is no per-group scanner or rate setting: limits are global, under `limits`.
 
@@ -152,25 +153,20 @@ The bundle is `manifest.yaml` plus files, with a detached signature over the man
 | `POST /v1/chat/completions` | main | `stream` true/false; errors use the OpenAI error JSON shape |
 | `GET /v1/models` | main | Only models the caller's group may use |
 | `POST`/`DELETE /mcp` | main | MCP streamable HTTP. Tools are namespaced `upstream__tool`; policy keys use the namespaced name. `GET /mcp` returns 405 (no server-initiated streams) |
-| `GET`/`POST /tokens`, `/tokens/...` | main | Access tokens for IDE clients, minted after SSO (phase 3) |
-| `GET /saml/login`, `POST /saml/acs` | main | SAML sign-in, when configured. Public entry points: the sign-in authenticates the user |
-| `/scim/v2/*` | main | SCIM provisioning, when configured. Authenticated by its own bearer secret |
 | `GET /healthz` | main + admin | Liveness, unauthenticated, no detail |
-| `GET /readyz` | admin | Policy loaded and unexpired, audit file writable. Upstreams are not probed |
+| `GET /readyz` | admin | Policy loaded and unexpired, audit file writable, replica lease held (with `shared_state`). Reports `replica_id`. Upstreams are not probed |
 | `GET /metrics` | admin | Prometheus text |
-| `GET /dashboard`, `GET /evidence/...` | admin | Read-only HTML status page and evidence pages |
-| `POST /sessions/revoke` | admin | Ends a user's sessions; needs `admin.revoke_token` |
 
 [docs/GATEWAY.md](../GATEWAY.md) is the reference for each route.
 
-CLI: `agentsec serve --config gateway.yaml [--check]`, `agentsec bundle sign|verify`, `agentsec probe-isolation`, `agentsec egress ...`, `agentsec dlp hash` and `agentsec token ...`. Signing keys should live in a KMS or HSM; today `--key` takes `env:NAME` or `file:/path` (a KMS or HSM reference is open question 4). Never a plaintext key file in the repo.
+CLI: `agentsec serve --config gateway.yaml [--check]`, `agentsec bundle sign|verify`, `agentsec probe-isolation`, `agentsec egress ...`, and `agentsec dlp hash`. Signing keys should live in a KMS or HSM; today `--key` takes `env:NAME` or `file:/path` (a KMS or HSM reference is open question 4). Never a plaintext key file in the repo.
 
 ## Identity and session state
 
-- **User key** = the `identity.oidc.user_claim` value (default `sub`) in `oidc` mode, or the `user_header` value in `trusted_header` mode. `iss` is not part of it. The first design used `iss` + `sub` because an email can be reassigned; docs/GATEWAY.md recommends `user_claim: email` when the company-account rules are used. It goes in every audit record as `actor`, along with `groups`, `policy_rev`, `request_id` and `mode`.
-- **Model path**: a per-user, in-memory limits record, plus a per-request `Session` for taint.
+- **User key** = the `user_claim` value (default `email`) in `proxy_jwt` mode, or the `user_header` value in `header` and `mtls` modes. `iss` is not part of it. It goes in every audit record as `actor`, along with `groups`, `policy_rev`, `request_id` and `mode`. The gateway keeps no user store and issues nothing: removing a user is done at the proxy or IdP.
+- **Model path**: per-user limits (in memory, or in Redis with `shared_state`), plus a per-request `Session` for taint.
 - **MCP path**: taint and listing state are kept per user, shared by all that user's sessions and upstreams, until the user has been idle for `limits.mcp_session_idle_s` (default 1 h). Per-session taint was the first design; it is per user because a client could open a new session to drop it. A session id works only for the user who opened it.
-- **Multiple replicas**: the state is in memory, so rate limits are per replica (N replicas allow N× the limit), and MCP taint is per user and per process, so a user (not a session) must be routed to one replica; otherwise a new session on another replica starts with no taint. Each replica writes its **own** audit chain file, because `AuditLogger` forbids several processes appending to one file. Each replica runs a single worker process. A shared store (Redis) for limits is phase 4. Until then, the documented deployment is one replica, or sticky routing by user with limits divided by N.
+- **Multiple replicas** (0.26.0): with `shared_state` (Redis), `requests_per_min`, `concurrent_requests` and `tokens_per_user_per_day` are counted across replicas; user names are hashed in the keys; a Redis outage fails closed with 503. Each replica writes its **own** audit chain file (`{replica_id}` in `audit.file`), because `AuditLogger` forbids several processes appending to one file, and claims its replica id with a Redis lease so two live replicas cannot share one. Each replica runs a single worker process. Still per process: MCP sessions, taint and listings (route a user's MCP client to one replica) and the cross-request risk window. Without `shared_state`, rate limits are per replica (N replicas allow N times the limit). The Helm chart (`deploy/helm/agentsec-gateway`) runs replicas as a StatefulSet, so each pod keeps its name, its replica id, its audit chain and its volume.
 
 ## Policy distribution
 
@@ -185,7 +181,9 @@ CLI: `agentsec serve --config gateway.yaml [--check]`, `agentsec bundle sign|ver
 | No valid bundle at startup | Refuse to start | Never run without policy |
 | New bundle invalid / bad signature / rollback | Keep last good; alert | Availability without trusting bad input |
 | Bundle past `expires` | 503 until a newer bundle loads. A `serve_last_good` option was considered and not built | Stale policy is a slow failure |
-| JWKS endpoint unreachable | Use cached keys until `jwks_cache_s`, then deny | Bounded degradation |
+| JWKS endpoint unreachable (`proxy_jwt`) | Use cached keys until `jwks_cache_s`, then deny | Bounded degradation |
+| Redis unreachable (`shared_state`) | 503 `shared_state_unavailable`; nothing forwarded | A limit that cannot be counted must not be skipped |
+| Replica id lease lost | `/readyz` 503 `replica_lease_lost` | Two chains must not share one file |
 | Unknown `kid` | One rate-limited refresh, then 401 | Stops key-confusion floods |
 | Primary audit sink write fails | 503, request not forwarded | An unaudited model call is a gap in evidence |
 | SIEM (secondary) down | Continue; logged; metric | Existing `TeeSink` semantics |
@@ -217,18 +215,18 @@ From PRODUCTION.md: about 1.3 ms to scan 10 KB, about 1 ms for `OutputGuard` on 
 5. **Fail closed on audit failure.** A central chokepoint that cannot record what it did is not providing the control it claims.
 6. **Loopback bind, separate admin listener, no remote admin API.** The smallest possible exposed surface.
 7. **Secrets only by reference** (`env:`, `file:`); literals are rejected at config load.
-8. **Trusted-header identity only with a peer allowlist.** Header trust is a network property, so it is configured as one.
+8. **Identity from the proxy, never from the gateway.** The gateway has no sign-in, tokens or user store. Header trust is a network property, so plain headers count only from a loopback peer (a sidecar) or an mTLS client; a proxy elsewhere signs a JWT instead.
 
 ## Phased rollout
 
 - **MVP (phase 1), the smallest useful slice**: non-streaming and `buffer`-mode streaming chat completions; one or more upstreams; trusted-header identity; one bundle-less policy set from a local file whose SHA-256 is recorded as `policy_rev`; tool-call stripping, request tool filtering, input screening and output guard; per-replica limits; audit to file and CEF; `/healthz`, `/readyz`; loopback bind and TLS; monitor mode. This already makes the gateway the only path to Ollama, with central audit.
-- **Phase 2**: OIDC JWT, per-group policy, signed bundles with hot reload, `/metrics`, `holdback` mode, `OpenAICompatTarget`.
-- **Phase 3**: the MCP gateway (streamable HTTP facade over `GuardedMCPClient`, namespacing, pins in bundles) and access tokens for IDE clients (0.7.0).
-- **Phase 4** (not built): a shared limit store for multi-replica, approval workflow, embeddings.
+- **Phase 2**: per-group policy, signed bundles with hot reload, `/metrics`, `holdback` mode, `OpenAICompatTarget`. (Its OIDC bearer-token identity was replaced in 0.26.0 by `proxy_jwt`, a proxy's signed assertion.)
+- **Phase 3**: the MCP gateway (streamable HTTP facade over `GuardedMCPClient`, namespacing, pins in bundles) (0.7.0). Its access tokens for IDE clients were **removed in 0.26.0**: IDE clients go through the identity proxy.
+- **Phase 4**: a shared limit store for multi-replica (0.26.0: Redis, replica leases, Helm chart). Not built: approval workflow, embeddings.
 
 ## Open questions
 
-1. **IDE client credentials.** Resolved: gateway-minted access tokens (stored hashed, short-lived, revocable, issued after SSO), see docs/GATEWAY.md. A local helper that refreshes OIDC tokens remains an option for clients that can run one.
+1. **IDE client credentials.** Gateway-minted access tokens (0.7.0) were removed in 0.26.0, so this is now the proxy's question: use a proxy that accepts the IDE's own credential (oauth2-proxy with a bearer token or JWT, say), or a local sidecar. See docs/GATEWAY.md.
 2. **Users in several groups.** First match wins is predictable. The intersection of policies is safer but harder to reason about. Which do security teams expect?
 3. **Approvals.** Deny is safe but blunt. Could MCP elicitation, or an out-of-band approval with a resumable call, work on the MCP path?
 4. **Signing key custody.** Should `bundle sign` call into a KMS or HSM, or use Sigstore/cosign offline, or something else? `--key` is `env:NAME` or `file:/path` today; this decides whether a KMS or HSM reference is added.
@@ -240,7 +238,7 @@ From PRODUCTION.md: about 1.3 ms to scan 10 KB, about 1 ms for `OutputGuard` on 
 
 - **Unit**: tool-call stripping and `finish_reason` fix-up; field allowlisting; `tool_choice` naming a filtered tool; config and bundle strictness (unknown keys, literals where references are required).
 - **Streaming property tests**: a secret, an exfil link and a markdown image, each split at **every byte offset** across chunks. `holdback` must redact all of them within the window and flag them after delivery beyond it, and `buffer` must never release them. Tool-call fragments are reordered and interleaved across indexes.
-- **Authentication**: `alg: none`; HS256 signed with the public key; wrong `iss`/`aud`; expired and not-yet-valid tokens; an unknown `kid` flood; a spoofed identity header from an untrusted peer; duplicate identity headers; header mode with JWT mode.
+- **Authentication**: `alg: none`; HS256 signed with the public key; wrong `iss`/`aud`; expired and not-yet-valid assertions; an unknown `kid` flood; identity headers from a non-loopback peer; duplicate identity headers; a proxy JWT with plain identity headers beside it; `mtls` with a wrong CA or CN.
 - **HTTP hardening**: CL+TE, duplicate `Content-Length`, oversized headers, slow body, and a model name that looks like a URL.
 - **Bundles**: bad signature, file hash mismatch, rollback, expiry, truncated archive, hot reload during in-flight requests (the audit must show the starting revision).
 - **Failure-mode table**: one test per row, injecting the fault (sink raising, JWKS 500, upstream timeout).

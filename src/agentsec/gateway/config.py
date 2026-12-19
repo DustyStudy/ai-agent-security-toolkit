@@ -607,7 +607,7 @@ def _single_policy(
             inp.get("spotlight_tool_results", False), bool, "spotlight_tool_results"
         ),
         "reject_assistant_prefill": _typed(
-            inp.get("reject_assistant_prefill", False), bool, "reject_assistant_prefill"
+            inp.get("reject_assistant_prefill", True), bool, "reject_assistant_prefill"
         ),
     }
     try:
@@ -803,7 +803,9 @@ def load_config(
 
     identity = _section(data, "identity")
     identity_mode = identity.get("mode", "header")
-    proxy_jwt, mtls_ca, mtls_cns = None, None, ()
+    proxy_jwt: ProxyJwtSettings | None = None
+    mtls_ca: str | None = None
+    mtls_cns: tuple[str, ...] = ()
     if identity_mode == "header":
         pass  # headers count only from a loopback peer (a sidecar proxy): checked per request
     elif identity_mode == "proxy_jwt":

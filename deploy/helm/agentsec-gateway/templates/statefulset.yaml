@@ -4,6 +4,10 @@
 {{- $admin := default dict .Values.config.admin }}
 {{- $listen := default dict .Values.config.listen }}
 {{- $port := default 8443 $listen.port }}
+{{- $mtls := eq ((default dict .Values.config.identity).mode | default "header") "mtls" }}
+{{- if and $mtls (not $admin.port) }}
+{{- fail "identity.mode mtls needs config.admin.port: the kubelet has no client certificate, so readiness is asked from the loopback admin listener" }}
+{{- end }}
 # A StatefulSet: each pod keeps its name (its replica id, so its audit chain) and its volume
 # across restarts.
 apiVersion: apps/v1
@@ -73,9 +77,14 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
-          # /healthz on the main listener needs no identity and no Host match.
           livenessProbe:
+            {{- if $mtls }}
+            # mtls: the kubelet has no client certificate, so the handshake would fail.
+            tcpSocket: {port: gateway}
+            {{- else }}
+            # /healthz on the main listener needs no identity and no Host match.
             httpGet: {path: /healthz, port: gateway, scheme: {{ .Values.probes.scheme }}}
+            {{- end }}
             periodSeconds: 10
             failureThreshold: 3
           readinessProbe:

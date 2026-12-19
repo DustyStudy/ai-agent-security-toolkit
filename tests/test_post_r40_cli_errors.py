@@ -1,4 +1,4 @@
-"""Post-r40 product test: CLI errors on bad YAML, --max-asr range, token list case, enum lint."""
+"""Post-r40 product test: CLI errors on bad YAML, --max-asr range, enum lint."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import pytest
 import yaml
 
 from agentsec.cli import main
-from agentsec.gateway.tokens import TokenStore
 from agentsec.sandbox.policy import Policy, PolicyError, load_yaml_strict
 
 SECRET = "hunter2-not-for-logs"
@@ -50,23 +49,6 @@ def test_max_asr_outside_0_to_1_is_refused(value, capsys):
 def test_max_asr_in_range_is_accepted(value):
     cats = ["--categories", "tool_misuse,exfiltration,prompt_leak"]
     assert main(["fuzz", "--target", "builtin:guarded", "--quiet", *cats, "--max-asr", value]) == 0
-
-
-def test_token_list_user_matches_any_case_like_revoke(tmp_path, capsys):
-    store_path = tmp_path / "tokens.db"
-    store = TokenStore(str(store_path))
-    store.issue("Bob@corp.example", (), "laptop", 3600, 10)
-    store.issue("alice@corp.example", (), "other", 3600, 10)
-    store.close()
-    cfg = tmp_path / "gw.yaml"
-    cfg.write_text(f"tokens:\n  store: {store_path.as_posix()}\n", encoding="utf-8")
-    assert main(["token", "list", "--config", str(cfg), "--user", "BOB@corp.example"]) == 0
-    out = capsys.readouterr().out
-    assert "Bob@corp.example" in out and "alice" not in out
-    # The gateway's own listing (a signed-in user's tokens) stays exact.
-    store = TokenStore(str(store_path))
-    assert store.list(user="BOB@corp.example") == []
-    store.close()
 
 
 def test_strict_lint_counts_an_enum_as_a_bound():

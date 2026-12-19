@@ -8,6 +8,7 @@ from agentsec.gateway import ConfigError, Gateway
 from agentsec.middleware.audit import MemorySink
 from tests.test_gateway import FakeUpstream, call, chat, write_config
 
+
 def _app(tmp_path, clients):
     cfg = write_config(tmp_path, f"listen:\n  allowed_clients: {clients}\n")
     sink = MemorySink()

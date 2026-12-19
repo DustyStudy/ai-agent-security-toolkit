@@ -1216,32 +1216,78 @@ def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None, list[str
         named = "llama" in _LOOSE.sub("", words[0]).lower()
         if named or _llama_signs(assigns, words[1:]):
             return words[1:], None, [words[0]]
-    if words and _program(words[0]) in ("docker", "podman") and "run" in words:
-        # The image is docker run's first positional word; the words after it are the
-        # container's command. A word after a --name docker may read as a value is also
-        # taken as the image when it is one.
-        run = words.index("run") + 1
-        parsed = _docker_parse(words[run:])
-        unread: list[str] = []
-        for k, (name, value, index) in enumerate(parsed):
-            if name:
-                continue
-            options = [(o, v) for o, v, _ in parsed[:k]]
-            if _LLAMA_IMAGE.fullmatch(value):
-                unread += [v for o, v in options if not o and _opaque(v)]
-                return words[run + index + 1 :], _published(options), list(dict.fromkeys(unread))
-            if _opaque(value):
-                unread.append(value)
-                continue  # $'-p' may be an option: the word after it may still be the image
-            option, given, _ = parsed[k - 1] if k else ("", "", 0)
-            if _opaque(given) and not option:
-                continue  # the value of $'-p' 8080:8080
-            if not option.startswith("--") or given or option in _DOCKER_SWITCHES:
-                break
-        # The image is not worked out (docker run -p 8080:8080 $IMG): fail closed if published.
-        options = _docker_options(words[run:])
-        if unread and _published(options):
-            return [], _published(options), unread
+    if words and _program(words[0]) in ("docker", "podman"):
+        for run in _docker_runs(words):
+            found = _docker_run_args(words, run)
+            if found is not None:
+                return found
+    return None
+
+
+# docker/podman global options (before the subcommand) that take the next word as a value,
+# and those that take none. Any other option may take one: both readings are tried.
+_DOCKER_GLOBAL_VALUED = frozenset(
+    "--config -c --context -H --host -l --log-level --tlscacert --tlscert --tlskey "
+    "--connection --url --identity --root --runroot --storage-driver --cgroup-manager".split()
+)
+_DOCKER_GLOBAL_SWITCHES = frozenset("-D --debug --tls --tlsverify -v --version -h --help".split())
+
+
+def _docker_runs(words: list[str]) -> list[int]:
+    """Where the words of ``docker [global options] run|create`` (or ``container run|create``)
+    start: global options and their values are skipped, so ``docker --config run run`` reads
+    the second ``run``. An unknown option may or may not take the next word: both are tried."""
+    starts: list[int] = []
+    todo, seen = [1], set()
+    while todo:
+        i = todo.pop()
+        if i >= len(words) or i in seen:
+            continue
+        seen.add(i)
+        word = words[i]
+        if word in ("run", "create"):  # docker create ... then docker start: the same container
+            starts.append(i + 1)
+        elif word == "container" and words[i + 1 : i + 2] in (["run"], ["create"]):
+            starts.append(i + 2)
+        elif not word.startswith("-"):
+            continue  # another subcommand (docker start, docker ps)
+        elif "=" in word or word in _DOCKER_GLOBAL_SWITCHES:
+            todo.append(i + 1)
+        elif word in _DOCKER_GLOBAL_VALUED:
+            todo.append(i + 2)
+        else:
+            todo += [i + 1, i + 2]
+    return sorted(starts)
+
+
+def _docker_run_args(
+    words: list[str], run: int
+) -> tuple[list[str], list[str] | None, list[str]] | None:
+    """_llama_args for the docker run words starting at ``run``."""
+    # The image is docker run's first positional word; the words after it are the
+    # container's command. A word after a --name docker may read as a value is also
+    # taken as the image when it is one.
+    parsed = _docker_parse(words[run:])
+    unread: list[str] = []
+    for k, (name, value, index) in enumerate(parsed):
+        if name:
+            continue
+        options = [(o, v) for o, v, _ in parsed[:k]]
+        if _LLAMA_IMAGE.fullmatch(value):
+            unread += [v for o, v in options if not o and _opaque(v)]
+            return words[run + index + 1 :], _published(options), list(dict.fromkeys(unread))
+        if _opaque(value):
+            unread.append(value)
+            continue  # $'-p' may be an option: the word after it may still be the image
+        option, given, _ = parsed[k - 1] if k else ("", "", 0)
+        if _opaque(given) and not option:
+            continue  # the value of $'-p' 8080:8080
+        if not option.startswith("--") or given or option in _DOCKER_SWITCHES:
+            break
+    # The image is not worked out (docker run -p 8080:8080 $IMG): fail closed if published.
+    options = _docker_options(words[run:])
+    if unread and _published(options):
+        return [], _published(options), unread
     return None
 
 

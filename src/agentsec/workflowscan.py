@@ -101,13 +101,72 @@ def _ungated_agent(job: Mapping[Any, Any], repo: Path | None = None) -> str | No
     Every match is checked: a gated step that only mentions an agent must not cover a later
     step that runs one.
     """
+    matrix = _matrix(job)
     for step in (job, *_steps(job)):
         if not _gated(job, step):
+            run = step.get("run")
+            if matrix and isinstance(run, str):  # run: ${{ matrix.tool }} -p "$BODY"
+                step = {
+                    **step,
+                    "run": _MATRIX_REF.sub(lambda m: matrix.get(m[1].casefold(), m[0]), run),
+                }
             found = _agent_in(step, repo, 0, frozenset(), [_ACTION_READS])
             if found is not None:
                 # First, so the shortened detail keeps it.
                 return f"{_UNCHECKED}: {found}" if found.endswith(_UNCHECKED) else found
+    if not _gated(job, {}):
+        for where, value in _containers(job):
+            if _AGENT.search(value):
+                return f"{where}: {value}"
     return None
+
+
+_MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", re.IGNORECASE)
+_MATRIX_VALUES = 200  # matrix values read for one job
+
+
+def _matrix(job: Mapping[Any, Any]) -> dict[str, str]:
+    """The job's matrix keys (case-folded, as GitHub reads contexts) and their string values
+    joined, from the lists and the ``include`` entries, for matching in ``run:``."""
+    strategy = job.get("strategy")
+    matrix = strategy.get("matrix") if isinstance(strategy, Mapping) else None
+    if not isinstance(matrix, Mapping):
+        return {}
+    include = matrix.get("include")
+    rows = (
+        [matrix, *(r for r in include if isinstance(r, Mapping))]
+        if isinstance(include, list)
+        else [matrix]
+    )
+    values: dict[str, list[str]] = {}
+    budget = _MATRIX_VALUES
+    for row in rows:
+        for key, given in row.items():
+            for value in given if isinstance(given, list) else [given]:
+                if isinstance(key, str) and isinstance(value, str) and budget > 0:
+                    budget -= 1
+                    values.setdefault(key.casefold(), []).append(value)
+    return {k: " ".join(v) for k, v in values.items()}
+
+
+def _containers(job: Mapping[Any, Any]) -> list[tuple[str, str]]:
+    """The job's ``container:`` and ``services:`` as (where, value): image, options,
+    entrypoint, command and env values, which run beside the steps with the same secrets."""
+    services = job.get("services")
+    specs = [("container", job.get("container"))]
+    if isinstance(services, Mapping):
+        specs += [(f"services.{show(str(n), 40)}", s) for n, s in services.items()]
+    found = []
+    for where, spec in specs:
+        if isinstance(spec, str):
+            spec = {"image": spec}
+        if not isinstance(spec, Mapping):
+            continue
+        env = spec.get("env")
+        values = [spec.get(k) for k in ("image", "options", "entrypoint", "command")]
+        values += list(env.values()) if isinstance(env, Mapping) else []
+        found += [(where, v) for v in values if isinstance(v, str)]
+    return found
 
 
 _ACTION_DEPTH = 3  # local actions calling local actions
@@ -162,8 +221,17 @@ def _local_action_agent(
     if depth >= _ACTION_DEPTH or budget[0] <= 0:
         return _UNCHECKED
     budget[0] -= 1
-    file = next((f for f in (folder / "action.yml", folder / "action.yaml") if f.exists()), None)
+    try:
+        # Exact names, as GitHub's Linux runner reads them, even on a case-insensitive disk.
+        names = set(os.listdir(folder))
+    except OSError:
+        return None  # not a folder: GitHub fails it
+    file = next((folder / n for n in ("action.yml", "action.yaml") if n in names), None)
     if file is None:
+        if "Dockerfile" in names:  # the runner builds a folder with only a Dockerfile
+            return _file_agent("Dockerfile", repo, rel)
+        if any(n.casefold() in ("action.yml", "action.yaml", "dockerfile") for n in names):
+            return _UNCHECKED  # a name GitHub may not read the way this disk does
         return None  # not an action (a reusable workflow, a typo): GitHub fails it
     text = _read_small(file)
     try:

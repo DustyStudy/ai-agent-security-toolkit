@@ -201,6 +201,7 @@ class Lease:
 
     def release(self) -> None:
         self._stop.set()
+        self._lost = True  # given up: requests still running must not write the chain any more
         try:
             if self._r.get(self._key) == self._nonce:
                 self._r.delete(self._key)

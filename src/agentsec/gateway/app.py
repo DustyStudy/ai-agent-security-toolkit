@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import http.client
 import ipaddress
+import itertools
 import json
 import logging
 import math
@@ -80,7 +81,7 @@ from agentsec.integrations.litellm_policy import (
     _Stop,
     audit_parts,
 )
-from agentsec.integrations.mcp import scan_tool_definitions
+from agentsec.integrations.mcp import _poison_signals, _strings, scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware import redact as redact_rules
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
@@ -135,6 +136,8 @@ MAX_STREAM_TOOL_CALLS = 64  # tool-call indexes accepted in one streamed answer
 # loopback peer without it (kubectl port-forward, another container) cannot name users.
 PROXY_SECRET_HEADER = "x-agentsec-proxy-secret"  # noqa: S105 - a header name
 MIN_HEADER_SECRET_CHARS = 32
+MIN_HEADER_SECRET_DISTINCT = 8  # openssl rand -hex 32 has 16 of 16 almost always, 12+ always
+MIN_HEADER_SECRET_BITS = 128
 _LOG = logging.getLogger("agentsec.gateway")
 # Decision metadata stays readable with log_content off; prompts and answers are still hashed.
 # These hold policy reasons, names and error kinds, never message text.
@@ -786,6 +789,9 @@ def _peer(scope: Scope) -> str | None:
     return str(client[0]) if client else None
 
 
+_TOOL_CHOICES = ("none", "auto", "required")
+
+
 def _content_part(part: Any) -> dict[str, Any]:
     """One message content part, rebuilt: text or an image. Nothing else is forwarded.
 
@@ -795,8 +801,15 @@ def _content_part(part: Any) -> dict[str, Any]:
     kind = part.get("type") if isinstance(part, dict) else None
     if kind == "text" and isinstance(part.get("text"), str):
         return {"type": "text", "text": part["text"]}
-    if kind == "image_url" and part.get("image_url") is not None:
-        return {"type": "image_url", "image_url": part["image_url"]}
+    ref = part.get("image_url") if kind == "image_url" else None
+    if isinstance(ref, dict):
+        # Rebuilt: other keys would reach the model unscanned.
+        out = {"url": ref.get("url")}
+        if ref.get("detail") in ("auto", "low", "high"):
+            out["detail"] = ref["detail"]
+        return {"type": "image_url", "image_url": out}
+    if ref is not None:
+        return {"type": "image_url", "image_url": ref}
     raise HttpError(400, "unsupported message content part", "bad_request")
 
 
@@ -861,15 +874,89 @@ def _tool_fields(tool: dict[str, Any]) -> dict[str, Any]:
     return {"type": "function", "function": out}
 
 
+def _tool_findings(tools: list[dict[str, Any]]) -> list[Any]:
+    """:func:`scan_tool_definitions` of each tool, with a check deadline checkpoint between."""
+    out = []
+    for t in tools:
+        checkpoint()
+        out += scan_tool_definitions([_scannable(t)])
+    return out
+
+
+# Characters read on each side of the join between two tools: far more than the gaps the
+# scanner reads an instruction through, and a fixed cost per join, whatever the tools hold.
+SPLIT_TOOL_REACH = 512
+
+
+def _values(value: Any) -> Iterator[str]:
+    """The strings in a nested value, mapping keys left out."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict | list):
+        for v in value.values() if isinstance(value, dict) else value:
+            yield from _values(v)
+
+
+def _split_tools(
+    scanner: InjectionScanner, tools: list[dict[str, Any]]
+) -> tuple[set[str], list[str]]:
+    """Names of the tools on each side of a join where an instruction split across two
+    adjacent definitions flags (a chat template renders the tools into one text the model
+    reads), and the signals: the injection scanner's (``_join_signals``) and the tool-poisoning
+    rules'. A signal either side has alone does not count. Removing a pair makes its neighbours
+    adjacent, so their join is read too, until no join flags.
+    shortcut: pairs only; a split over three tools with a long middle one is not read."""
+    # Each tool's strings in the order a template renders them, keys included (the scanner
+    # reads through a short gap such as "name send_email description"); an absent field adds
+    # no key, so it does not widen the gap between two tools.
+    parts = [
+        " ".join(_strings({k: v for k, v in _scannable(t).items() if v is not None})) for t in tools
+    ]
+    keys = [str(t["function"].get("name")) for t in tools]
+    # The poisoning rules read no gap: their view is the values alone, the name left out too.
+    prose = [" ".join(_values(dict(t["function"], name=None))) for t in tools]
+    seen: dict[tuple[int, int], list[str]] = {}  # each join read once: O(tools) reads in all
+
+    def join(i: int, j: int) -> list[str]:
+        if (i, j) not in seen:
+            a, b = parts[i][-SPLIT_TOOL_REACH:], parts[j][:SPLIT_TOOL_REACH]
+            found = _join_signals(scanner, [a, b], _live, budget=False)
+            a, b = prose[i][-SPLIT_TOOL_REACH:], prose[j][:SPLIT_TOOL_REACH]
+            poison = set(_poison_signals(f"{a} {b}"))
+            poison -= {*_poison_signals(a), *_poison_signals(b)}
+            seen[i, j] = sorted({*(found.signals if found else ()), *poison})
+        return seen[i, j]
+
+    names: set[str] = set()
+    signals: set[str] = set()
+    while True:
+        live = [i for i, k in enumerate(keys) if k not in names]
+        hits = [(i, j) for i, j in itertools.pairwise(live) if join(i, j)]
+        if not hits:
+            return names, sorted(signals)
+        for i, j in hits:
+            names |= {keys[i], keys[j]}
+            signals.update(seen[i, j])
+
+
 def header_secret(config: GatewayConfig) -> bytes | None:
     """``identity.header_secret``, read and checked: ConfigError if unreadable or too weak."""
     if config.header_secret_ref is None:
         return None
     secret = startup_secret(config.header_secret_ref, "identity.header_secret").strip()
-    if len(secret) < MIN_HEADER_SECRET_CHARS or not _KEY_CHARS.fullmatch(secret):
+    # Estimated as length x log2(distinct characters): "aaaa..." or "abab..." is long, not random.
+    distinct = len(set(secret))
+    bits = len(secret) * math.log2(distinct) if distinct > 1 else 0.0
+    if (
+        len(secret) < MIN_HEADER_SECRET_CHARS
+        or not _KEY_CHARS.fullmatch(secret)
+        or distinct < MIN_HEADER_SECRET_DISTINCT
+        or bits < MIN_HEADER_SECRET_BITS
+    ):
         raise ConfigError(
-            f"identity.header_secret must be at least {MIN_HEADER_SECRET_CHARS} "
-            "visible ASCII characters (openssl rand -hex 32)"
+            f"identity.header_secret must be at least {MIN_HEADER_SECRET_CHARS} random visible "
+            "ASCII characters; generate one with "
+            'python -c "import secrets;print(secrets.token_urlsafe(32))" (or openssl rand -hex 32)'
         )
     return secret.encode("ascii")
 
@@ -891,6 +978,24 @@ def check_startup(config: GatewayConfig) -> None:
         anchoring_from_env()
     except (ValueError, OSError, ImportError) as e:
         raise ConfigError(f"audit ({config.audit_file}): {e}") from None
+
+
+class _LeasedSink:
+    """The audit sink, closed while the replica id's lease may be lost: another replica may hold
+    the id by then and append to the same chain. A refused write is an OSError (fail closed)."""
+
+    def __init__(self, sink: AuditSink, lease: Any) -> None:
+        self._sink, self._lease = sink, lease
+
+    def write(self, record: dict[str, Any]) -> None:
+        if self._lease.lost:
+            raise OSError("replica lease lost: audit record not written")
+        self._sink.write(record)
+
+    def __getattr__(self, name: str) -> Any:  # chain_key, last_record, ...
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._sink, name)
 
 
 class Gateway:
@@ -960,6 +1065,8 @@ class Gateway:
                 sink = TeeSink(sink, *delivery)
         self.metrics = Metrics()
         self.metrics.delivery = delivery
+        if self._lease is not None:
+            sink = _LeasedSink(sink, self._lease)
         sink = CountingSink(sink, self.metrics)  # counts a record only once it was written
         # The chain head is read once here; bind() gives each request a logger on that chain.
         try:
@@ -1702,7 +1809,6 @@ class Gateway:
         )
         session = Session(id=request_id)  # taint is per request: the history is resent each turn
 
-        removed_tools = self._filter_tools(req, log, enforce, gp.policy)
         # Both screens share one deadline, as LiteLLM's check (same formula): a 200k argument
         # must not hold a worker thread and a core for minutes. A check stops at a checkpoint.
         checks = self._check_budget(len(body))
@@ -1710,6 +1816,8 @@ class Gateway:
         token = CANCEL.set(checks)
         stage = "input"
         try:
+            # Within the deadline: a request of many long tool definitions costs seconds to scan.
+            removed_tools = self._filter_tools(req, log, enforce, gp.policy)
             blocked, old = self._screen_messages(req, mw, session)
             if blocked:
                 log.log(
@@ -2097,6 +2205,20 @@ class Gateway:
         self, req: dict[str, Any], log: AuditLogger, enforce: bool, policy: Policy
     ) -> list[str]:
         """Offer the model only tools the policy allows and whose definitions scan clean."""
+        choice, parallel = req.get("tool_choice"), req.get("parallel_tool_calls")
+        # Forwarded as sent otherwise, and unscanned: a string here is free text to the upstream.
+        named = (
+            isinstance(choice, dict)
+            and choice.get("type") == "function"
+            and isinstance(choice.get("function"), dict)
+            and isinstance(choice["function"].get("name"), str)
+        )  # rebuilt as {type, function: {name}} below, in both modes
+        if not (choice is None or named or choice in _TOOL_CHOICES):
+            raise HttpError(
+                400, "tool_choice must be none, auto, required or a tool", "bad_request"
+            )
+        if not (parallel is None or isinstance(parallel, bool)):
+            raise HttpError(400, "parallel_tool_calls must be true or false", "bad_request")
         if not enforce:
             return self._monitor_tools(req, log, policy)
         tools = req.pop("tools", None)
@@ -2118,7 +2240,12 @@ class Gateway:
                 removed.append(str(name))
                 continue
             kept.append(_tool_fields(t))
-        flagged = {f.tool for f in scan_tool_definitions([_scannable(t) for t in kept])}
+        flagged = {f.tool for f in _tool_findings(kept)}
+        kept_clean = [t for t in kept if t["function"]["name"] not in flagged]
+        split, signals = _split_tools(self._scanner, kept_clean)
+        if split:
+            log.log("gateway_tool_definition_flagged", tools=sorted(split), signals=signals)
+            flagged |= split
         if flagged:
             log.log("gateway_tool_definition_flagged", tools=sorted(flagged))
             removed += sorted(flagged)
@@ -2168,7 +2295,8 @@ class Gateway:
             rule = rules.get(name) if isinstance(name, str) else None
             if rule is None or not rule.allow:
                 would.append(str(name))
-        would += [f.tool for f in scan_tool_definitions([_scannable(t) for t in named])]
+        would += [f.tool for f in _tool_findings(named)]
+        would += sorted(_split_tools(self._scanner, named)[0])
         if would:
             log.log("gateway_tools_removed", tools=sorted(set(would)), enforced=False)
         return []
@@ -2251,10 +2379,14 @@ class Gateway:
             for part in m["content"] if isinstance(m.get("content"), list) else []:
                 ref = part.get("image_url") if isinstance(part, dict) else None
                 url = ref.get("url") if isinstance(ref, dict) else ref
-                if ref is not None and not (isinstance(url, str) and url.startswith("data:")):
-                    # The model server would fetch it from its own network position (SSRF).
+                inline = isinstance(url, str) and url[:11].lower() == "data:image/"
+                if ref is not None and not inline:
+                    # The model server would fetch it from its own network position (SSRF), or
+                    # read data:text/... (or a PDF) as text no check here has read.
                     # shortcut: inline data: images only; add a host allowlist if remote ones are needed.
-                    reasons.append(f"{where}: remote image URL")
+                    data = isinstance(url, str) and url[:5].lower() == "data:"
+                    what = "inline data that is not an image" if data else "remote image URL"
+                    reasons.append(f"{where}: {what}")
                     new_hit[0] = new_hit[0] or new[i]
             for text in _field_strings(
                 {k: v for k, v in m.items() if k not in ("role", "content")}

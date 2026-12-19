@@ -190,6 +190,10 @@ def test_mtls_probes_need_no_client_certificate():
         "networkPolicy.egress.upstreams=[{}]",
         'networkPolicy.ingressFrom=[{"namespaceSelector":{}}]',
         "networkPolicy.egress.dns=[{}]",
+        # Selectors with no labels and no expressions select all, written out or not.
+        'networkPolicy.ingressFrom=[{"namespaceSelector":{"matchLabels":{}}}]',
+        'networkPolicy.egress.upstreams=[{"namespaceSelector":{"matchExpressions":[]},'
+        '"podSelector":{"matchLabels":{}}}]',
     ],
 )
 def test_a_peer_that_matches_everything_is_refused(peers):

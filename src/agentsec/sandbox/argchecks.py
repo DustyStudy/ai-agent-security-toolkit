@@ -39,6 +39,50 @@ from urllib.parse import unquote, urlsplit
 CHECKS = ("traversal", "sql", "shell", "ssrf")
 ACTIONS = ("off", "approve", "deny")
 
+# An argument a tool will fetch or connect to, by its name (snake, kebab or camel case).
+_TARGET_ARG = re.compile(
+    r"(?:^|[_\-.])(?:url|uri|urls|endpoint|host|hostname|base_?url|href|webhook)$", re.IGNORECASE
+)
+# A tool that fetches whatever it is given: every argument is a target.
+_FETCH_TOOL = re.compile(
+    r"(?:^|[_\-.])(?:fetch|http|https|request|requests|curl|wget|download|browse|browser|"
+    r"navigate|scrape|crawl|web)(?:$|[_\-.])",
+    re.IGNORECASE,
+)
+
+
+_SQL_TOOL = re.compile(
+    r"(?:^|[_\-.])(?:sql|query|db|database|sqlite|postgres|postgresql|mysql|bigquery|"
+    r"snowflake|duckdb)(?:$|[_\-.])",
+    re.IGNORECASE,
+)
+
+
+def is_native(tool: str, check: str) -> bool:
+    """Whether ``tool``'s job is the syntax ``check`` looks for (a shell, a SQL query)."""
+    from agentsec.sandbox.policy import _HOST_CONTROL
+
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", tool)
+    if check == "shell":
+        return bool(_HOST_CONTROL.search(name))
+    if check == "sql":
+        return bool(_SQL_TOOL.search(name))
+    return False
+
+
+def is_fetch_target(tool: str, arg: str, declared_type: str | None) -> bool:
+    """Whether ``tool``'s argument ``arg`` names something the tool fetches or connects to."""
+
+    def snake(name: str) -> str:
+        return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+
+    return (
+        declared_type == "url"
+        or bool(_TARGET_ARG.search(snake(arg)))
+        or bool(_FETCH_TOOL.search(snake(tool)))
+    )
+
+
 # A session stops recording past this many fingerprints and then treats every public sink
 # call as a hit (fail closed), so one huge tool result cannot grow memory without bound.
 MAX_FINGERPRINTS = 200_000

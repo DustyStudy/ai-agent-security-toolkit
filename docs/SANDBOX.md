@@ -263,11 +263,12 @@ A path argument without its own `roots` gets the folder rules. One with its own 
 
 ## Profiles
 
-`profile: strict | balanced | monitor` at the top of a tool policy (or `AGENTSEC_PROFILE`; default `balanced`) fills in every setting the policy leaves out. An explicit setting always wins, so `arg_checks: {}`, `max_total_calls: null` or `rate_limit: null` turn one off. `agentsec profile [name]` prints what a profile sets.
+`profile: strict | balanced | monitor` at the top of a tool policy (or `AGENTSEC_PROFILE`; default `balanced`) fills in every setting the policy leaves out. An explicit setting always wins (an explicit `arg_checks` also applies everywhere, unscoped, unless you set `arg_checks_targets_only` / `arg_checks_native_off` yourself), so `arg_checks: {}`, `max_total_calls: null` or `rate_limit: null` turn one off. `agentsec profile [name]` prints what a profile sets.
 
 | Setting | strict | balanced |
 |---|---|---|
 | `arg_checks` (traversal, ssrf, sql, shell) | all `deny` | all `approve` (ask a human) |
+| where they look | every string argument | `ssrf` only fetch targets (`type: url`, arguments named url/uri/endpoint/host/base_url/href/webhook, every argument of a fetch-like tool); `shell` not on shell or command tools, `sql` not on SQL or query tools |
 | `dataflow.dlp_results` | on | on |
 | `max_total_calls` per session | 200 | 1000 |
 | `rate_limit` per session | 30 calls / 60 s | 120 calls / 60 s |

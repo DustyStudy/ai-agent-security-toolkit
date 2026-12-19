@@ -194,6 +194,11 @@ class Policy:
     files: FilesPolicy = field(default_factory=FilesPolicy)
     # Content checks on every string argument: check name -> "off" | "approve" | "deny".
     arg_checks: dict[str, str] = field(default_factory=dict)
+    # Policy-wide checks applied only to fetch targets (see argchecks.is_fetch_target); a
+    # tool's own arg_checks entry for the check applies to all its arguments.
+    arg_checks_targets_only: list[str] = field(default_factory=list)
+    # Policy-wide checks skipped on tools whose job is that syntax (argchecks.is_native).
+    arg_checks_native_off: list[str] = field(default_factory=list)
     dataflow: DataflowPolicy = field(default_factory=DataflowPolicy)
     rate_limit: RateLimit | None = None
     flow: FlowPolicy = field(default_factory=FlowPolicy)
@@ -216,6 +221,7 @@ class Policy:
             {
                 "version", "tools", "taint", "max_total_calls", "files", "arg_checks",
                 "dataflow", "rate_limit", "profile", "flow",
+                "arg_checks_targets_only", "arg_checks_native_off",
             },
             "policy",
         )  # fmt: skip
@@ -228,6 +234,12 @@ class Policy:
             raise PolicyError(str(exc)) from exc
         # Settings the policy leaves out come from the profile; an explicit one always wins
         # (`arg_checks: {}` or `max_total_calls: null` turn them off).
+        for scope in ("arg_checks_targets_only", "arg_checks_native_off"):
+            if scope not in data:
+                # From the profile only with the profile's own checks: explicit arg_checks
+                # apply as written.
+                default = "arg_checks" not in data
+                data[scope] = profiles.value("tools." + scope, profile) if default else []
         for name in ("arg_checks", "max_total_calls", "rate_limit"):
             if name not in data:
                 data[name] = profiles.value("tools." + name, profile)
@@ -253,6 +265,12 @@ class Policy:
         if taint.action not in ("deny", "approve"):
             raise PolicyError("taint.action must be 'deny' or 'approve'")
         arg_checks = _build_arg_checks(data.get("arg_checks"), "arg_checks")
+        from agentsec.sandbox.argchecks import CHECKS
+
+        for scope in ("arg_checks_targets_only", "arg_checks_native_off"):
+            listed = data[scope]
+            if not (isinstance(listed, list) and all(c in CHECKS for c in listed)):
+                raise PolicyError(f"{scope} must be a list of {', '.join(CHECKS)}")
         dataflow = _build(DataflowPolicy, data.get("dataflow") or {}, "dataflow")
         if dataflow.action not in ("deny", "approve"):
             raise PolicyError("dataflow.action must be 'deny' or 'approve'")
@@ -276,6 +294,8 @@ class Policy:
             version=version,
             files=files,
             arg_checks=arg_checks,
+            arg_checks_targets_only=list(data["arg_checks_targets_only"]),
+            arg_checks_native_off=list(data["arg_checks_native_off"]),
             dataflow=dataflow,
             rate_limit=rate,
             flow=flow,

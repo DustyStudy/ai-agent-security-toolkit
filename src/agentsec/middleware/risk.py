@@ -144,6 +144,7 @@ class RiskWindow:
         action: str = "alert",
         max_actors: int = 10_000,
         clock: Callable[[], float] = time.monotonic,
+        key: Callable[[str], str] | None = None,
     ) -> None:
         if not 2 <= threshold <= MAX_THRESHOLD:
             raise ValueError(f"risk threshold must be from 2 to {MAX_THRESHOLD}")
@@ -155,6 +156,8 @@ class RiskWindow:
             raise ValueError("risk max_actors must be at least 1")
         self.threshold, self.window_s, self.action = threshold, window_s, action
         self._max_actors, self._clock = max_actors, clock
+        # Actor name -> the key it is counted under (the gateway: one person, any spelling).
+        self._key: Callable[[str], str] = key or (lambda a: a)
         # actor -> [deque of (time, request id), alerted in this run]
         self._actors: OrderedDict[str, list[Any]] = OrderedDict()
         # actor -> template -> [{group: last named}, alerted in this run]
@@ -172,6 +175,7 @@ class RiskWindow:
         them when they were answers. Past the bounds old history counts again (the safe way)."""
         out = []
         with self._lock:
+            actor = self._key(actor)
             known = self._known.pop(actor, None) or OrderedDict()
             self._known[actor] = known
             for m in messages:
@@ -219,7 +223,7 @@ class RiskWindow:
     def _count(self, log: AuditLogger, request: str) -> None:
         # The logger's own actor, not the record's: the record's is redacted, and two names
         # that redact alike must not share a count (or, with "block", a refusal).
-        actor = log.actor
+        actor = self._key(log.actor)
         with self._lock:
             now = self._clock()
             state = self._actors.pop(actor, None) or [deque(maxlen=self.threshold), False]
@@ -247,7 +251,7 @@ class RiskWindow:
         if self.action != "block":
             return False
         with self._lock:
-            state = self._actors.get(actor)
+            state = self._actors.get(self._key(actor))
             if state is None:
                 return False
             self._expire(state, self._clock())
@@ -273,7 +277,7 @@ class RiskWindow:
         found = composition_hits(texts)
         if not found:
             return
-        actor = log.actor
+        actor = self._key(log.actor)
         alerts: list[tuple[str, list[str]]] = []
         with self._lock:
             now = self._clock()
@@ -367,7 +371,14 @@ _NOT_ALNUM = re.compile(r"[^a-z0-9]+")
 
 _LEET_I = str.maketrans("0134578", "oieastb")
 _LEET_L = str.maketrans("0134578", "oleastb")
-_MIXED_WORD = re.compile(r"[a-z0-9]*(?:[a-z][a-z0-9]*[0-9]|[0-9][a-z0-9]*[a-z])[a-z0-9]*")
+# Whole words, tested in Python: a regex that requires a letter and a digit inside the word
+# backtracks cubically on a long run of letters.
+_ALNUM_WORD = re.compile(r"[a-z0-9]+")
+_DIGIT, _LETTER = re.compile(r"[0-9]"), re.compile(r"[a-z]")
+
+
+def _deleet(word: str, leet: dict[int, int]) -> str:
+    return word.translate(leet) if _DIGIT.search(word) and _LETTER.search(word) else word
 
 
 def composition_hits(texts: Iterable[str]) -> dict[str, set[str]]:
@@ -388,7 +399,7 @@ def composition_hits(texts: Iterable[str]) -> dict[str, set[str]]:
     for leet in (_LEET_I, _LEET_L):
         compacts.add(
             "|".join(
-                _NOT_ALNUM.sub("", _MIXED_WORD.sub(lambda m: m[0].translate(leet), p))  # noqa: B023
+                _NOT_ALNUM.sub("", _ALNUM_WORD.sub(lambda m: _deleet(m[0], leet), p))  # noqa: B023
                 for p in folded
             )
         )

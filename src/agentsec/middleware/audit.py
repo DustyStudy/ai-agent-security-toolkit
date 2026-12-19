@@ -174,19 +174,10 @@ class FileSink:
             if not lines:
                 return None
             record = _parse(lines[-1])
-            valid = (
-                isinstance(record, dict)
-                and type(record.get("seq")) is int
-                and isinstance(record.get("hash"), str)
-                and (
-                    # A keyed record needs the key, which the logger checks on resume.
-                    _keyed(record)
-                    or compute_hash({k: v for k, v in record.items() if k != "hash"})
-                    == record["hash"]
-                )
-                # Text-mode appends end lines in \r\n on Windows.
-                and lines[-1].removesuffix(b"\r") == _line(record).encode()
-            )
+            try:
+                valid = _resumable(record, lines[-1])
+            except (ValueError, RecursionError):  # Python 3.14 reads nesting it cannot re-encode
+                valid = False
             if valid and torn_at is not None:
                 # The record is whole and only its newline was lost (a crash between the two):
                 # finish the line, or the next append would glue onto it ("}{...").
@@ -245,6 +236,22 @@ class FileSink:
 
 
 _NOT_JSON = object()
+
+
+def _resumable(record: Any, last: bytes) -> bool:
+    """Whether ``record`` (the log's last line, parsed) is a whole record to chain onto."""
+    return (
+        isinstance(record, dict)
+        and type(record.get("seq")) is int
+        and isinstance(record.get("hash"), str)
+        and (
+            # A keyed record needs the key, which the logger checks on resume.
+            _keyed(record)
+            or compute_hash({k: v for k, v in record.items() if k != "hash"}) == record["hash"]
+        )
+        # Text-mode appends end lines in \r\n on Windows.
+        and last.removesuffix(b"\r") == _line(record).encode()
+    )
 
 
 def _line(record: dict[str, Any]) -> str:
@@ -1993,7 +2000,12 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
                     bad.append(f"line {lineno} is not valid JSON")
                     return
                 text = line[:-2] if line.endswith("\r\n") else line.removesuffix("\n")
-                if exact and text != _line(record):
+                try:
+                    canonical = _line(record) if exact else text
+                except (ValueError, RecursionError):  # Python 3.14 reads nesting it cannot write
+                    bad.append(f"line {lineno} is not valid JSON")
+                    return
+                if text != canonical:
                     bad.append(f"line {lineno} is not in the form the audit logger writes")
                     return
                 yield record

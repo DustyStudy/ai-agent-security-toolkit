@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import Any
 
 _MAX_DEPTH = 64
+# Values that can't hold a label. bool is an int.
+_PLAIN = (str, bytes, int, float, complex, type(None))
 
 
 @dataclass(frozen=True)
@@ -56,13 +58,21 @@ def sensitive(value: Any, source: str) -> Labeled:
 def label_of(value: Any) -> Label:
     """The join of every label inside ``value`` (Labeled values nested in dicts, lists and
     tuples). A plain value with no label inside is TRUSTED: label untrusted data where it
-    enters, as :class:`~agentsec.flow.plan.Executor` does for tool results."""
+    enters, as :class:`~agentsec.flow.plan.Executor` does for tool results. Any other kind
+    of object (a deque, a dataclass, a dict view) may hide a label, so it is labeled
+    UNREADABLE, as is a value nested too deep to walk."""
     out = TRUSTED
+    seen: set[int] = set()  # a shared sub-structure is walked once
     stack: list[tuple[Any, int]] = [(value, 0)]
     while stack:
         v, depth = stack.pop()
+        if isinstance(v, _PLAIN):
+            continue
         if depth > _MAX_DEPTH:
             return out | UNREADABLE
+        if id(v) in seen:
+            continue
+        seen.add(id(v))
         if isinstance(v, Labeled):
             out = out | v.label
             stack.append((v.value, depth + 1))
@@ -70,6 +80,8 @@ def label_of(value: Any) -> Label:
             stack.extend((x, depth + 1) for kv in v.items() for x in kv)
         elif isinstance(v, list | tuple | set | frozenset):
             stack.extend((x, depth + 1) for x in v)
+        else:
+            return out | UNREADABLE
     return out
 
 

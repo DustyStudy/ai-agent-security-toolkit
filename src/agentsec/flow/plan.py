@@ -4,6 +4,7 @@ reorder or retarget a step."""
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import threading
@@ -13,7 +14,9 @@ from types import MappingProxyType
 from typing import Any
 
 from agentsec.flow.check import FlowFinding, check_args
-from agentsec.flow.labels import TRUSTED, Label, Labeled, label_of, unwrap
+from agentsec.flow.labels import Label, Labeled, label_of, unwrap
+
+_MAX_DEPTH = 64
 
 UNTRUSTED_PLAN_INPUT = "flow.untrusted_plan_input"
 OFF_PLAN = "flow.off_plan"
@@ -45,7 +48,24 @@ class Step:
     args: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "args", MappingProxyType(dict(self.args)))
+        # Copied and frozen all the way down: the planner can't change a constant later.
+        object.__setattr__(self, "args", _freeze(dict(self.args), 0))
+
+
+def _freeze(v: Any, depth: int) -> Any:
+    # shortcut: a constant whose sub-lists are shared is copied once per path (exponential);
+    # constants come from the in-process planner, so upgrade only if a planner builds DAGs.
+    if depth > _MAX_DEPTH:
+        raise _bad("a constant is nested too deep")
+    if isinstance(v, Mapping):
+        return MappingProxyType({k: _freeze(x, depth + 1) for k, x in v.items()})
+    if isinstance(v, list | tuple):
+        return tuple(_freeze(x, depth + 1) for x in v)
+    if isinstance(v, set | frozenset):
+        if any(isinstance(x, Ref) for x in v):
+            raise _bad("a Ref inside a set")
+        return frozenset(v)
+    return copy.deepcopy(v)
 
 
 @dataclass(frozen=True)
@@ -63,18 +83,28 @@ class ToolSpec:
 class Plan:
     steps: tuple[Step, ...]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "steps", tuple(self.steps))
+
     @property
     def digest(self) -> str:
         """SHA-256 of the tools and pinned arguments, for the audit log."""
-        body = [
-            [s.id, s.tool, {k: _pinned(v) for k, v in sorted(s.args.items())}] for s in self.steps
-        ]
-        text = json.dumps(body, sort_keys=True, default=repr, ensure_ascii=False)
+        body = [[s.id, s.tool, _pinned(s.args)] for s in self.steps]
+        try:
+            text = json.dumps(body, sort_keys=True, default=repr, ensure_ascii=False)
+        except TypeError:  # keys of mixed types can't be sorted
+            text = repr(body)
         return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _pinned(v: Any) -> Any:
-    return {"$ref": [v.step, list(v.path)]} if isinstance(v, Ref) else v
+    if isinstance(v, Ref):
+        return {"$ref": [v.step, list(v.path)]}
+    if isinstance(v, Mapping):
+        return {k: _pinned(x) for k, x in v.items()}
+    if isinstance(v, tuple):
+        return [_pinned(x) for x in v]
+    return v
 
 
 def _bad(why: str) -> FlowViolation:
@@ -96,19 +126,25 @@ def validate(steps: Sequence[Step], tools: Collection[str]) -> Plan:
             for ref in _refs(v):
                 if ref.step not in seen:
                     raise _bad(f"step {s.id!r} argument {name!r} refers to {ref.step!r} first")
-            if label_of(v) != TRUSTED:
-                raise _bad(f"step {s.id!r} argument {name!r} is a labeled value, not a constant")
+            label = label_of(_pinned(v))  # a Ref is not a value yet
+            if label.untrusted or label.sensitive:
+                raise _bad(
+                    f"step {s.id!r} argument {name!r} is a labeled value (untrusted or "
+                    "sensitive) or an unreadable object, not a constant"
+                )
         seen.add(s.id)
     return Plan(tuple(steps))
 
 
-def _refs(v: Any) -> list[Ref]:
+def _refs(v: Any, depth: int = 0) -> list[Ref]:
+    if depth > _MAX_DEPTH:
+        raise _bad("a constant is nested too deep")
     if isinstance(v, Ref):
         return [v]
     if isinstance(v, Mapping):
-        return [r for x in v.values() for r in _refs(x)]
+        return [r for x in v.values() for r in _refs(x, depth + 1)]
     if isinstance(v, list | tuple):
-        return [r for x in v for r in _refs(x)]
+        return [r for x in v for r in _refs(x, depth + 1)]
     return []
 
 
@@ -174,7 +210,9 @@ class Executor:
             )
             for label in labels.values():
                 out = out | label
-            results[step.id] = Labeled(spec.fn(**unwrap(args)), out)
+            value = spec.fn(**unwrap(args))
+            out = out | label_of(value)  # a tool may return labeled values itself
+            results[step.id] = Labeled(unwrap(value), out)
         return results
 
 
@@ -245,8 +283,15 @@ class PlanState:
     def _match(
         self, tool: str, arguments: Mapping[str, Any]
     ) -> tuple[int | None, FlowFinding | None]:
+        if not isinstance(arguments, Mapping):
+            return None, FlowFinding(
+                str(tool), PLAN_ARG_CHANGED, "arguments must be an object", "send an object"
+            )
         left = [i for i in range(len(self.plan.steps)) if i not in self._done]
         candidates = left[:1] if self.ordered else left
+        # The step that pins the most arguments goes first, so a call that fits it doesn't
+        # use up a looser step that a later call needs.
+        candidates.sort(key=lambda i: -_pin_count(self.plan.steps[i]))
         changed: FlowFinding | None = None
         for i in candidates:
             step = self.plan.steps[i]
@@ -267,6 +312,10 @@ class PlanState:
             f"tool {tool!r} is not in the plan here (expected {expected})",
             "plan again from the user's request if the task needs this tool",
         )
+
+
+def _pin_count(step: Step) -> int:
+    return sum(not _refs(v) for v in step.args.values())
 
 
 def _pinned_mismatch(step: Step, arguments: Mapping[str, Any]) -> str | None:

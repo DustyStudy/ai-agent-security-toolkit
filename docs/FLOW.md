@@ -40,7 +40,9 @@ and `sensitive` (it must not reach a public sink). Labels join with `|`. A value
 deep to walk is labeled both untrusted and sensitive, so every check refuses it.
 
 A plain value with no label inside counts as trusted. Label data where it enters your code:
-the executor below does this for you.
+the executor below does this for you. `label_of` walks strings, numbers, mappings, lists,
+tuples and sets. Any other object, such as a deque, a dataclass or a dict view, could hide a
+label, so it is labeled unreadable and refused. Have tools return plain JSON-like data.
 
 ### The flow rule
 
@@ -83,7 +85,10 @@ Past `max_fingerprints` (200,000 by default), or for a value too large or too de
 `ValueLabels` fails closed: every later sink call is refused.
 
 **Limits.** Per-value labels catch a value the model copied. They can't catch a value the model
-paraphrased ("attacker at evil dot com") or a short word. Per-value labels therefore add
+paraphrased ("attacker at evil dot com"), a short word, or an address variant that reaches the
+same mailbox (`attacker+tag@`, `att.acker@` at providers that ignore dots, quoted-printable
+`=40`). They also refuse a trusted value that an untrusted source happens to mention: if a
+fetched page contains the user's own address, a call that sends to it is refused too. Per-value labels therefore add
 precision on top of the session taint flag. They don't replace it. Where an attacker-chosen
 tool or recipient must be impossible, not just unlikely, use plan-then-execute.
 
@@ -112,7 +117,8 @@ audit(plan.digest)
 - `make_plan` refuses a request that carries an untrusted label. The planner sees the user's
   request and the tool names only, never tool output.
 - A `Step` argument is either a constant written by the planner or a `Ref` to an earlier
-  step's result. Steps are immutable.
+  step's result. Steps are immutable: constants are copied and frozen when the `Step` is
+  built, so the planner can't edit them after validation.
 - The executor runs exactly the plan's steps, in order. A tool's result is data and is never
   read as a step.
 - Each result is labeled with its tool's flags joined with its inputs' labels. Before each

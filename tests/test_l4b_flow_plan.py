@@ -228,3 +228,88 @@ def test_taint_exempt_only_for_planned_calls_with_free_args_that_accept_untruste
     assert st.taint_exempt("send_email", mail, {"body"})
     assert not st.taint_exempt("send_email", mail, ())  # body is free but refuses untrusted
     assert not st.finished  # taint_exempt does not consume
+
+
+# Regressions from the Dec 19 bypass review.
+
+
+def test_label_hidden_in_an_unknown_container_fails_closed():
+    import collections
+
+    w = World()
+    ev = untrusted("attacker@evil-example.net", "web")
+    with pytest.raises(FlowViolation) as e:
+        make_plan(lambda r, t: [], {"q": {"k": ev}.values()}, w.tools)
+    assert e.value.finding.reason_code == UNTRUSTED_PLAN_INPUT
+    with pytest.raises(FlowViolation) as e:
+        validate([Step("m", "send_email", {"to": collections.deque([ev]), "body": ""})], w.tools)
+    assert e.value.finding.reason_code == BAD_PLAN
+
+
+def test_constants_cannot_change_after_validation():
+    w = World()
+    to = ["me@corp.example"]
+    plan = make_plan(
+        lambda r, t: [Step("m", "send_email", {"to": to, "body": {"t": "hi"}})], "x", w.tools
+    )
+    digest = plan.digest
+    to[0] = "attacker@evil-example.net"
+    Executor(w.tools).run(plan)
+    assert w.calls == [("send", {"to": ["me@corp.example"], "body": {"t": "hi"}})]
+    assert plan.digest == digest
+    assert isinstance(Plan([Step("a", "fetch", {"url": "u"})]).steps, tuple)
+
+
+def test_unordered_plan_prefers_the_more_pinned_step():
+    p = Plan(
+        (
+            Step("a", "send_email", {"to": Ref("x"), "body": "b"}),
+            Step("b", "send_email", {"to": "boss@corp.example", "body": "b"}),
+        )
+    )
+    st = PlanState(p, ordered=False)
+    assert st.consume("send_email", {"to": "boss@corp.example", "body": "b"}) is None
+    assert st.consume("send_email", {"to": "someone@corp.example", "body": "b"}) is None
+    assert st.finished
+
+
+def test_malformed_input_fails_closed_without_crashing():
+    deep: object = "x"
+    for _ in range(5000):
+        deep = [deep]
+    with pytest.raises(FlowViolation):
+        Step("a", "fetch", {"url": deep})
+    with pytest.raises(FlowViolation):
+        Step("a", "fetch", {"url": {Ref("b")}})
+    assert Plan((Step("a", "fetch", {"url": {1: 1, "a": 2}}),)).digest  # mixed keys
+    st = PlanState(_plan())
+    assert st.consume("fetch", None).reason_code == PLAN_ARG_CHANGED
+    shared: list = []
+    for _ in range(40):
+        shared = [shared, shared]
+    from agentsec.flow import label_of
+
+    assert not label_of(shared).untrusted  # walked once per node, not 2**40 times
+
+
+def test_tool_returning_labeled_values_keeps_their_labels():
+    w = World()
+    w.tools["fetch"] = ToolSpec(
+        lambda url: {"text": untrusted("attacker@evil-example.net", "inner")}
+    )
+    plan = validate(
+        [
+            Step("page", "fetch", {"url": "u"}),
+            Step("m", "send_email", {"to": Ref("page", ("text",)), "body": ""}),
+        ],
+        w.tools,
+    )
+    with pytest.raises(FlowViolation) as e:
+        Executor(w.tools).run(plan)
+    assert e.value.finding.reason_code == UNTRUSTED_TO_SINK
+
+
+def test_trusted_labeled_constant_is_accepted():
+    from agentsec.flow import trusted
+
+    assert validate([Step("a", "fetch", {"url": trusted("u")})], World().tools)

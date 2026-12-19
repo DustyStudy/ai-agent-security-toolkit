@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -186,12 +188,17 @@ def cmd_export(args: argparse.Namespace) -> int:
     """Print the log as OCSF JSON lines in the same pass that verifies it: a record is printed
     only once the verifier has accepted it (it asks for the next one, or finishes OK), so a
     file swapped between two reads cannot be exported as verified. On failure the records
-    before the bad one are out, and the exit code is 1."""
+    before the bad one are out, and the exit code is 1. With ``--checkpoint`` nothing is printed
+    until every anchor has matched: a rewritten log fails only at its first anchor, after the
+    records before it were read, so they are held in a spool file until then."""
     pending: list[Any] = []
+    spool = tempfile.SpooledTemporaryFile(max_size=8 << 20, mode="w+", encoding="utf-8")
+    out = spool if getattr(args, "checkpoint", None) else sys.stdout
 
     def emit() -> None:
         for rec in pending:
-            print(json.dumps(to_ocsf(rec), sort_keys=True, separators=(",", ":"), default=str))
+            line = json.dumps(to_ocsf(rec), sort_keys=True, separators=(",", ":"), default=str)
+            out.write(line + "\n")
         pending.clear()
 
     def gate(records: Any) -> Any:
@@ -200,13 +207,17 @@ def cmd_export(args: argparse.Namespace) -> int:
             pending.append(rec)
             yield rec
 
-    result, _ = _verify(args, gate)
-    if isinstance(result, int):
-        return result
-    if not result.ok:
-        _tampered(result)
-        return 1
-    emit()
+    with spool:
+        result, _ = _verify(args, gate)
+        if isinstance(result, int):
+            return result
+        if not result.ok:
+            _tampered(result)
+            return 1
+        emit()
+        if out is spool:
+            spool.seek(0)
+            shutil.copyfileobj(spool, sys.stdout)
     return 0
 
 

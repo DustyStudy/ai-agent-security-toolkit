@@ -147,7 +147,7 @@ def test_components_honour_the_audit_key_and_anchor_env(tmp_path, monkeypatch):
     # without a key: AGENTSEC_AUDIT_KEY and AGENTSEC_AUDIT_ANCHOR_* must still apply.
     from agentsec.middleware import audit
 
-    audit._env_chain_key.cache_clear()
+    audit._load_key.cache_clear()
     audit._ENV_ANCHORING.clear()
     monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "env:REV_C_KEY")
     monkeypatch.setenv("AGENTSEC_AUDIT_ANCHOR_DIR", str(tmp_path / "worm"))
@@ -165,8 +165,38 @@ def test_components_honour_the_audit_key_and_anchor_env(tmp_path, monkeypatch):
     # Opting out, and sinks with no file, stay unkeyed.
     assert "alg" not in AuditLogger(MemorySink()).log("x")
     assert "alg" not in AuditLogger(FileSink(tmp_path / "b.jsonl"), chain_key=None).log("x")
-    audit._env_chain_key.cache_clear()
+    audit._load_key.cache_clear()
     audit._ENV_ANCHORING.clear()
+
+
+def test_export_prints_nothing_before_every_anchor_matched(tmp_path, capsys):
+    p = tmp_path / "a.jsonl"
+    lg = AuditLogger(FileSink(p), chain_key=None)
+    for tool in ("rm_rf", "exfil", "ls"):
+        lg.log("tool_decision", tool=tool, verdict="allow")
+    cpf = tmp_path / "cp.json"
+    cpf.write_text(json.dumps(lg.checkpoint()), encoding="utf-8")
+    _rebuild_unkeyed(p)  # unkeyed: rebuildable, so only the anchor at seq 2 catches it
+    assert cli.main(["audit-export", str(p), "--checkpoint", str(cpf)]) == 1
+    assert capsys.readouterr().out == ""
+    lg2 = tmp_path / "b.jsonl"
+    AuditLogger(FileSink(lg2), chain_key=None).log("tool_decision", tool="x", verdict="allow")
+    cpf.write_text(json.dumps({"seq": 0, "hash": _rows(lg2)[0]["hash"]}), encoding="utf-8")
+    assert cli.main(["audit-export", str(lg2), "--checkpoint", str(cpf)]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 1
+
+
+def test_a_rotated_env_key_is_picked_up(tmp_path, monkeypatch):
+    from agentsec.middleware import audit
+    from agentsec.middleware.audit import key_id
+
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "env:REV_C_KEY")
+    a = AuditLogger(FileSink(tmp_path / "a.jsonl")).log("x")
+    other = bytes(range(1, 33))
+    monkeypatch.setenv("REV_C_KEY", other.hex())
+    b = AuditLogger(FileSink(tmp_path / "b.jsonl")).log("x")
+    assert (a["key_id"], b["key_id"]) == (key_id(KEY), key_id(other))
+    audit._load_key.cache_clear()
 
 
 def test_deeply_nested_line_is_reported_not_raised(tmp_path):

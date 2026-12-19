@@ -455,26 +455,44 @@ class _Unset:
     pass
 
 
-@functools.lru_cache(maxsize=8)
+def _version(spec: str) -> str:
+    """Changes when the key ``spec`` names changes: the env value's hash, the file's mtime."""
+    kind, _, ref = spec.partition(":")
+    if kind == "env":
+        return _sha256(os.environ.get(ref, ""))
+    try:
+        return str(os.stat(ref).st_mtime_ns) if ref else ""
+    except OSError:
+        return ""
+
+
 def _env_chain_key(spec: str) -> bytes | None:
-    """The chain key ``AGENTSEC_AUDIT_KEY`` names, loaded once (a ``kms:`` key is a KMS call)."""
+    """The chain key ``AGENTSEC_AUDIT_KEY`` names, loaded again only when it changes (a ``kms:``
+    key is a KMS call), so a rotated key is used by the next logger."""
+    return _load_key(spec, _version(spec)) if spec else None
+
+
+@functools.lru_cache(maxsize=8)
+def _load_key(spec: str, version: str) -> bytes | None:
     from agentsec.middleware.anchor import load_chain_key  # imports this module
 
-    return load_chain_key(spec) if spec else None
+    return load_chain_key(spec)
 
 
 # One Anchoring per audit file and configuration, so loggers made per request or per call on
 # one file share its cadence instead of each counting from zero and never anchoring.
 _ENV_ANCHORING: dict[tuple[str, tuple[tuple[str, str], ...]], Any] = {}
+_ENV_ANCHORING_LOCK = threading.Lock()  # not _HEADS_LOCK: building one can call S3 or disk
 
 
 def _env_anchoring(file_key: str) -> Any:
     from agentsec.middleware.anchor import anchoring_from_env  # imports this module
 
+    signing = os.environ.get("AGENTSEC_AUDIT_SIGNING_KEY", "")
     env = tuple(
         sorted((k, v) for k, v in os.environ.items() if k.startswith("AGENTSEC_AUDIT_ANCHOR_"))
-    ) + (("AGENTSEC_AUDIT_SIGNING_KEY", os.environ.get("AGENTSEC_AUDIT_SIGNING_KEY", "")),)
-    with _HEADS_LOCK:
+    ) + ((signing, _version("file:" + signing) if signing else ""),)  # a rotated key reloads
+    with _ENV_ANCHORING_LOCK:
         if (file_key, env) not in _ENV_ANCHORING:
             _ENV_ANCHORING[file_key, env] = anchoring_from_env()
         return _ENV_ANCHORING[file_key, env]

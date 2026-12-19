@@ -66,6 +66,11 @@ def test_litellm_wrapper_keeps_classifier_verdict():
         lambda ts: (_ for _ in ()).throw(RuntimeError("cuda oom")),
         lambda ts: [],
         lambda ts: [math.nan] * len(ts),
+        lambda ts: [False] * len(ts),
+        lambda ts: [-math.inf] * len(ts),
+        lambda ts: [-0.5] * len(ts),
+        lambda ts: [1.5] * len(ts),
+        lambda ts: ["0.1"] * len(ts),
     ],
 )
 def test_classifier_failure_fail_open_and_closed(bad):

@@ -19,7 +19,7 @@ cache or a directory unless ``allow_download=True``.
 
 from __future__ import annotations
 
-import math
+import numbers
 import re
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -133,12 +133,16 @@ class EnsembleScanner(InjectionScanner):
         """The classifier's highest window probability, or ``None`` if it failed."""
         parts = windows(text)
         try:
-            probs = [float(p) for p in self.classifier(parts)]
+            probs = list(self.classifier(parts))
         except Exception:  # noqa: BLE001  any model failure is reported, never raised into the request
             return None
-        if len(probs) != len(parts) or any(math.isnan(p) for p in probs):
+        # Only real probabilities count: a bool, string, NaN, inf or a value outside 0..1 is a
+        # broken model, not a clean verdict.
+        if len(probs) != len(parts) or not all(
+            not isinstance(p, bool) and isinstance(p, numbers.Real) and 0 <= p <= 1 for p in probs
+        ):
             return None
-        return min(1.0, max(0.0, max(probs, default=0.0)))
+        return float(max(probs))
 
     def scan(self, text: str) -> ScanResult:
         result = self.base.scan(text)

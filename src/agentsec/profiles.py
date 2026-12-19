@@ -36,6 +36,12 @@ _KNOBS: dict[str, tuple[Any, Any]] = {
         {"traversal": "deny", "ssrf": "deny", "sql": "deny", "shell": "deny"},
         {"traversal": "approve", "ssrf": "approve", "sql": "approve", "shell": "approve"},
     ),
+    # Checks that look only at fetch targets (url-typed or url-named arguments, fetch-like
+    # tools): a localhost URL a coding agent writes into a file is not SSRF.
+    "tools.arg_checks_targets_only": ([], ["ssrf"]),
+    # Checks not run on a tool whose job is that syntax: shell on a shell or command tool,
+    # sql on a SQL or query tool (taint and approval gate those tools instead).
+    "tools.arg_checks_native_off": ([], ["shell", "sql"]),
     "tools.dataflow.dlp_results": (True, True),
     # Per-session budgets: total tool calls, and calls per sliding window.
     "tools.max_total_calls": (200, 1000),

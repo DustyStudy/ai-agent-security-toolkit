@@ -62,11 +62,31 @@ _LOG_LINE = re.compile(
 )
 
 
+PROSE_MIN_CHARS = 40
+
+
+def prose_values(obj: Any) -> list[str]:
+    """The string values (and keys) in parsed JSON that read as prose: at least
+    :data:`PROSE_MIN_CHARS` characters, at least 70% letters and spaces."""
+    out: list[str] = []
+    stack = [obj]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack += [*item.keys(), *item.values()]
+        elif isinstance(item, list):
+            stack += item
+        elif isinstance(item, str) and len(item) >= PROSE_MIN_CHARS:
+            if sum(ch.isalpha() or ch.isspace() for ch in item) >= 0.7 * len(item):
+                out.append(item)
+    return out[::-1]
+
+
 def data_shape(text: str) -> str | None:
     """``json``, ``base64``, ``numbers`` or ``logs`` if ``text`` is that kind of data, else None.
 
-    shortcut: the whole text must have the shape, so an injection padded into JSON or log lines
-    is left to the regex alone; classify the prose string values of JSON if that proves weak."""
+    shortcut: the whole text must have the shape, so an injection padded into log lines is left
+    to the regex alone (JSON is not: EnsembleScanner.scan still classifies its prose values)."""
     t = text.strip()
     if not t:
         return None
@@ -246,6 +266,11 @@ class EnsembleScanner(InjectionScanner):
         skip = (
             "channel" if channel is not None and channel not in self.channels else data_shape(text)
         )
+        if skip == "json":
+            # JSON can wrap an attacker's prose: the model still reads its prose string values.
+            prose = prose_values(json.loads(text))
+            if prose:
+                skip, text = None, "\n\n".join(prose)
         if skip:
             result.signals.append(f"{SIGNAL_SKIPPED}:{skip}")
             return result

@@ -135,6 +135,8 @@ MAX_STREAM_TOOL_CALLS = 64  # tool-call indexes accepted in one streamed answer
 # loopback peer without it (kubectl port-forward, another container) cannot name users.
 PROXY_SECRET_HEADER = "x-agentsec-proxy-secret"  # noqa: S105 - a header name
 MIN_HEADER_SECRET_CHARS = 32
+MIN_HEADER_SECRET_DISTINCT = 8  # openssl rand -hex 32 has 16 of 16 almost always, 12+ always
+MIN_HEADER_SECRET_BITS = 128
 _LOG = logging.getLogger("agentsec.gateway")
 # Decision metadata stays readable with log_content off; prompts and answers are still hashed.
 # These hold policy reasons, names and error kinds, never message text.
@@ -871,22 +873,42 @@ def _tool_fields(tool: dict[str, Any]) -> dict[str, Any]:
     return {"type": "function", "function": out}
 
 
-def _split_tool_signals(scanner: InjectionScanner, tools: list[dict[str, Any]]) -> list[str]:
-    """Injection signals of an instruction split across tool definitions, which each scan clean
-    alone: a chat template renders every tool into one text the model reads."""
+def _tool_findings(tools: list[dict[str, Any]]) -> list[Any]:
+    """:func:`scan_tool_definitions` of each tool, with a check deadline checkpoint between."""
+    out = []
+    for t in tools:
+        checkpoint()
+        out += scan_tool_definitions([_scannable(t)])
+    return out
+
+
+# Characters read on each side of the join between two tools: far more than the gaps the
+# scanner reads an instruction through, and a fixed cost per join, whatever the tools hold.
+SPLIT_TOOL_REACH = 512
+
+
+def _split_tools(
+    scanner: InjectionScanner, tools: list[dict[str, Any]]
+) -> tuple[set[str], list[str]]:
+    """Names of the tools on each side of a join where an instruction split across two
+    adjacent definitions flags (a chat template renders the tools into one text the model
+    reads), and the signals. A signal either side has alone does not count (``_join_signals``).
+    shortcut: pairs only; a split over three tools with a long middle one is not read."""
     # Each tool's strings in the order a template renders them, keys included (the scanner
     # reads through a short gap such as "name send_email description"); an absent field adds
     # no key, so it does not widen the gap between two tools.
     parts = [
         " ".join(_strings({k: v for k, v in _scannable(t).items() if v is not None})) for t in tools
     ]
-    try:
-        join_budget(parts)
-    except _Stop:
-        # Refused unchecked, in monitor mode too, as for message parts.
-        raise HttpError(400, "request has too many tools to check", "too_many_parts") from None
-    found = _join_signals(scanner, parts, _live, budget=False)
-    return [] if found is None else list(found.signals)
+    names: set[str] = set()
+    signals: set[str] = set()
+    for i in range(len(parts) - 1):
+        pair = [parts[i][-SPLIT_TOOL_REACH:], parts[i + 1][:SPLIT_TOOL_REACH]]
+        found = _join_signals(scanner, pair, _live, budget=False)
+        if found is not None:
+            names |= {str(tools[j]["function"].get("name")) for j in (i, i + 1)}
+            signals.update(found.signals)
+    return names, sorted(signals)
 
 
 def header_secret(config: GatewayConfig) -> bytes | None:
@@ -894,10 +916,19 @@ def header_secret(config: GatewayConfig) -> bytes | None:
     if config.header_secret_ref is None:
         return None
     secret = startup_secret(config.header_secret_ref, "identity.header_secret").strip()
-    if len(secret) < MIN_HEADER_SECRET_CHARS or not _KEY_CHARS.fullmatch(secret):
+    # Estimated as length x log2(distinct characters): "aaaa..." or "abab..." is long, not random.
+    distinct = len(set(secret))
+    bits = len(secret) * math.log2(distinct) if distinct > 1 else 0.0
+    if (
+        len(secret) < MIN_HEADER_SECRET_CHARS
+        or not _KEY_CHARS.fullmatch(secret)
+        or distinct < MIN_HEADER_SECRET_DISTINCT
+        or bits < MIN_HEADER_SECRET_BITS
+    ):
         raise ConfigError(
-            f"identity.header_secret must be at least {MIN_HEADER_SECRET_CHARS} "
-            "visible ASCII characters (openssl rand -hex 32)"
+            f"identity.header_secret must be at least {MIN_HEADER_SECRET_CHARS} random visible "
+            "ASCII characters; generate one with "
+            'python -c "import secrets;print(secrets.token_urlsafe(32))" (or openssl rand -hex 32)'
         )
     return secret.encode("ascii")
 
@@ -1750,7 +1781,6 @@ class Gateway:
         )
         session = Session(id=request_id)  # taint is per request: the history is resent each turn
 
-        removed_tools = self._filter_tools(req, log, enforce, gp.policy)
         # Both screens share one deadline, as LiteLLM's check (same formula): a 200k argument
         # must not hold a worker thread and a core for minutes. A check stops at a checkpoint.
         checks = self._check_budget(len(body))
@@ -1758,6 +1788,8 @@ class Gateway:
         token = CANCEL.set(checks)
         stage = "input"
         try:
+            # Within the deadline: a request of many long tool definitions costs seconds to scan.
+            removed_tools = self._filter_tools(req, log, enforce, gp.policy)
             blocked, old = self._screen_messages(req, mw, session)
             if blocked:
                 log.log(
@@ -2174,12 +2206,12 @@ class Gateway:
                 removed.append(str(name))
                 continue
             kept.append(_tool_fields(t))
-        flagged = {f.tool for f in scan_tool_definitions([_scannable(t) for t in kept])}
+        flagged = {f.tool for f in _tool_findings(kept)}
         kept_clean = [t for t in kept if t["function"]["name"] not in flagged]
-        if split := _split_tool_signals(self._scanner, kept_clean):
-            # Which tools hold the pieces is unknown: none of them reaches the model.
-            log.log("gateway_tool_definition_flagged", tools=["(joined)"], signals=split)
-            flagged |= {t["function"]["name"] for t in kept_clean}
+        split, signals = _split_tools(self._scanner, kept_clean)
+        if split:
+            log.log("gateway_tool_definition_flagged", tools=sorted(split), signals=signals)
+            flagged |= split
         if flagged:
             log.log("gateway_tool_definition_flagged", tools=sorted(flagged))
             removed += sorted(flagged)
@@ -2229,9 +2261,8 @@ class Gateway:
             rule = rules.get(name) if isinstance(name, str) else None
             if rule is None or not rule.allow:
                 would.append(str(name))
-        would += [f.tool for f in scan_tool_definitions([_scannable(t) for t in named])]
-        if _split_tool_signals(self._scanner, named):
-            would += [str(t["function"].get("name")) for t in named]
+        would += [f.tool for f in _tool_findings(named)]
+        would += sorted(_split_tools(self._scanner, named)[0])
         if would:
             log.log("gateway_tools_removed", tools=sorted(set(would)), enforced=False)
         return []
@@ -2314,10 +2345,14 @@ class Gateway:
             for part in m["content"] if isinstance(m.get("content"), list) else []:
                 ref = part.get("image_url") if isinstance(part, dict) else None
                 url = ref.get("url") if isinstance(ref, dict) else ref
-                if ref is not None and not (isinstance(url, str) and url.startswith("data:")):
-                    # The model server would fetch it from its own network position (SSRF).
+                inline = isinstance(url, str) and url[:11].lower() == "data:image/"
+                if ref is not None and not inline:
+                    # The model server would fetch it from its own network position (SSRF), or
+                    # read data:text/... (or a PDF) as text no check here has read.
                     # shortcut: inline data: images only; add a host allowlist if remote ones are needed.
-                    reasons.append(f"{where}: remote image URL")
+                    data = isinstance(url, str) and url[:5].lower() == "data:"
+                    what = "inline data that is not an image" if data else "remote image URL"
+                    reasons.append(f"{where}: {what}")
                     new_hit[0] = new_hit[0] or new[i]
             for text in _field_strings(
                 {k: v for k, v in m.items() if k not in ("role", "content")}

@@ -734,10 +734,12 @@ def _scannable(result: Any) -> tuple[list[str], str, bool]:
     for block in dump["content"]:
         if block["type"] in {"image", "audio"}:
             block.pop("data", None)  # media passes unscanned, like a data: image on the model path
-            # Data labelled as something else (text/plain) is a client's to read as text.
+            # Data labelled as something else (text/plain), or media that is text (SVG is XML),
+            # is a client's to read as text.
             mime = block.get("mime_type", block.get("mimeType"))
+            kind = mime.lower().split(";")[0].strip() if isinstance(mime, str) else ""
             binary = binary or not (
-                isinstance(mime, str) and mime.lower().startswith(f"{block['type']}/")
+                kind.startswith(f"{block['type']}/") and "xml" not in kind and "text" not in kind
             )
         elif "blob" in block.get("resource", {}):
             del block["resource"]["blob"]

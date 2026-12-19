@@ -35,8 +35,8 @@ def check_tiers(tiers: tuple[float, float, float]) -> tuple[float, float, float]
 
 
 def action_for_risk(risk: float, tiers: tuple[float, float, float] = RISK_TIERS) -> Action:
-    """Map a 0..1 risk score to an action. A score that is not a number blocks."""
-    if isinstance(risk, bool) or not isinstance(risk, int | float) or math.isnan(risk):
+    """Map a 0..1 risk score to an action. A score that is not a number in 0..1 blocks."""
+    if isinstance(risk, bool) or not isinstance(risk, int | float) or not 0 <= risk <= 1:
         return Action.BLOCK
     allow, log, ask = tiers
     if risk < allow:

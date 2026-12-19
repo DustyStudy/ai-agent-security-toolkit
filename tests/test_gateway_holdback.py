@@ -802,3 +802,67 @@ def test_a_header_waiting_on_a_long_next_line_is_still_read():
     # A "|" header waits for its next line; one too long to carry holds the rest.
     text = f"user|{_COL}\n" + "y" * 9_000 + "\n" + f"admin|{_PW}\n\n" + "".join(words(200))
     assert _PW not in released_by(OutputGuard.default(), text, hold=256)
+
+
+_LONG = "".join(chr(65 + (i * 7) % 26) + str(i % 10) for i in range(350))  # 700 characters
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ALTER USER app IDENTIFIED BY '{}';",
+        "<" + _COL + ">{}</" + _COL + ">",
+        "<table><tr><td>" + _COL.title() + "</td><td>{}</td></tr></table>",
+        '{{"d": "{}", "e": "AQAB", "kty": "RSA"}}',  # "kty" last: far after the member
+        '{{\\"d\\": \\"{}\\", \\"e\\": \\"AQAB\\", \\"kty\\": \\"RSA\\"}}',  # escaped in a string
+        "{{d:\n  {}, e: AQAB, kty: RSA}}",  # the value on the next line
+        '{{"\\u0064": "{}", "e": "AQAB", "kty": "RSA"}}',  # a JSON escape the final check reads
+        "*" + "*d*" + "*: {}\ne: AQAB\nkty: RSA",  # Markdown the final check reads as rendered
+        "* d: {}\n* e: AQAB\n* kty: RSA",
+        "d<!-- -->: {}\ne: AQAB\nkty: RSA",
+    ],
+    ids=[
+        "sql",
+        "xml",
+        "html-row",
+        "jwk-kty-last",
+        "jwk-escaped",
+        "jwk-next-line",
+        "jwk-json-escape",
+        "jwk-bold",
+        "jwk-bullets",
+        "jwk-html-comment",
+    ],
+)
+def test_a_value_read_only_once_closed_is_never_released_early(value):
+    text = value.format(_LONG) + "\n\n" + "".join(words(200))
+    guard = OutputGuard.default()
+    assert guard.process(text).text != text  # the final check finds it
+    assert _LONG[:100] not in released_by(guard, text, hold=256)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        ("Your " + _COL + "'s strength matters. ") * 60,
+        '{"d": "2024-01-01", "id": 7} ' * 60,
+        ("<p>Reset your " + _COL + " from settings.</p> ") * 40,
+    ],
+    ids=["apostrophe", "short-json-member", "html-prose"],
+)
+def test_text_that_only_mentions_a_credential_still_streams(text):
+    assert len(released_by(OutputGuard.default(), text, hold=256)) > len(text) // 2
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["* kty: EC\n* x5c: {pad}\n* d: {v}", "*" + "*d*" + "*: {v}\nx5c: {pad}\nkty: EC"],
+    ids=["bullets", "bold"],
+)
+def test_a_short_jwk_member_read_only_as_rendered_is_held(layout):
+    value = _LONG[:43]  # an EC "d", well under the hold
+    pad = "MIIC" + "q" * 1000  # shares nothing with the value
+    text = layout.format(pad=pad, v=value) + "\n\n" + "".join(words(200))
+    guard = OutputGuard.default()
+    assert guard.process(text).text != text
+    assert value not in released_by(guard, text, hold=256)

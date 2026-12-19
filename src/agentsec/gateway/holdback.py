@@ -39,6 +39,7 @@ from agentsec.middleware.validators import (
     _skips,
     _string_levels,
     _unescape,
+    _variants,
     css_decoded,
 )
 
@@ -68,6 +69,40 @@ def _credential_header(line: str, nxt: str) -> bool:
     else:
         return False
     return any(_HEADER_LABEL.fullmatch(line, a, b) for a, b in _table_cells(line, kind))
+
+
+# Values a rule reads only once closed (or 4096 long), or near a marker that may come later:
+# a window ending inside one, or holding one, flags nothing yet, so the rest waits.
+_OPEN_VALUE = re.compile(
+    # SQL IDENTIFIED BY / PASSWORD / SET PASSWORD ... = 'x, the quote not yet closed.
+    r"(?i:identified[ \t]+(?:with[ \t]+\S{1,64}[ \t]+)?by[ \t]+(?:password[ \t]+)?"
+    r"|(?<![\w-])(?:create|alter)[ \t]+(?:user|role|login)[ \t][^;\n]{0,256}?"
+    r"(?<![\w-])password[ \t]+"
+    r"|(?<![\w-])set[ \t]+password[ \t]+for[ \t][^=;\n]{0,256}=[ \t]*"
+    r"(?:password[ \t]*\([ \t]*)?)"
+    r"(['\"])(?:(?!\1)[^\\\n]|\\.|\1\1)*+\Z"
+    # An element named for a credential, its closing tag not yet here (CDATA included).
+    r"|<([\w.:-]{0,64}?(?i:pass|pwd|secret|token|key|credential|auth)[\w.:-]{0,64})"
+    r"(?:[ \t][^<>\n]{0,256})?>(?:(?!</\2\s*>)[^<]|<(?!/\2\s*>))*+\Z"
+    # An HTML row whose label cell names a credential, the value cell still open.
+    r"|(?i:pass\w*|pwd|secret\w*|token|api[_ -]?key)\W{0,8}(?i:</t[dh]>\s*<td|</dt>\s*<dd)"
+    r"(?:\s[^<>]{0,256})?>(?:\s|<[^<>]{0,256}>)*+[^\s<]*+\Z"
+    # A JWK private member (d p q dp dq qi k): its "kty" may come after the window.
+    # (also escaped inside a JSON string: {\"d\": \"...\"}).
+    r"|(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
+    r"|(?m:^)[ \t]*+(?:[-*][ \t]++)?(?:d|p|q|dp|dq|qi|k)"
+    r"|[{,][ \t]*+(?:\r?\n[ \t]*+)?(?:d|p|q|dp|dq|qi|k))"
+    r"[ \t]*+(?:\r?\n[ \t]*+)?:[ \t]*+(?:\r?\n[ \t]*+)?(?:\\{0,7}[\"'])?[A-Za-z0-9_-]{16}"
+)
+
+
+def _open_value(window: str) -> bool:
+    # Also every reading the final check takes (JSON \u escapes, rendered Markdown and HTML),
+    # or a value it finds only there streams first.
+    readings = _readings(window)
+    if any(c in window[1:] for c in "\\*_`<&~["):  # [1:]: the window opens with "<\n"
+        readings += [fold(v) for v in _variants(window)]
+    return any(_OPEN_VALUE.search(reading) for reading in readings)
 
 
 def _readings(text: str) -> list[str]:
@@ -565,6 +600,7 @@ class Holdback:
             or checked.text != window
             or _CSS_FETCH.search(css_decoded(window))
             or _value_first(window)
+            or _open_value(window)
             or _ref_padding(window)
         ):
             self.buffering = True  # something to redact or block: the final check decides

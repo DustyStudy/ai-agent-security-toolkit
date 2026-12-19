@@ -70,6 +70,51 @@ _OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
 
 
+def unquoted(command: str) -> str:
+    """``command`` with bash's quotes and backslash escapes removed, as the program sees its
+    words: ``ma''in`` is ``main``, ``"git"`` is ``git``, ``\\rm`` is ``rm``. Blanks and
+    operators inside quotes become ``_``, so a quoted message cannot start a command here.
+
+    shortcut: no expansion ($'\\x41', variables, globs); the raw command is checked as well.
+    """
+    out: list[str] = []
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if c == "\\":
+            out.append(command[i + 1 : i + 2])
+            i += 2
+            continue
+        ansi = command.startswith("$'", i)
+        dollar = ansi or command.startswith('$"', i)  # $"..." is a double-quoted string
+        quote = command[i + 1] if dollar else c
+        if quote in ("'", '"'):
+            i += 2 if dollar else 1
+            while i < n and command[i] != quote:
+                if command[i] == "\\" and (quote == '"' or ansi):
+                    i += 1  # an escaped character inside "..." or $'...'
+                ch = command[i : i + 1]
+                out.append("_" if ch.isspace() or ch in ";&|()<>`" else ch)
+                i += 1
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _spliced(policy: Policy, name: str, command: str) -> list[str]:
+    """The command's deny_patterns matches once its quotes are removed (``ma''in``, ``"git"``).
+    The raw command is checked by the policy itself; this only adds denials."""
+    rule = policy.tools.get(name)
+    arg = rule.args.get("command") if rule is not None else None
+    plain = unquoted(command)
+    if arg is None or plain == command:
+        return []
+    errors = check_arg(plain, arg, resolve=False)
+    return [f"{e} (quotes removed)" for e in errors if e.startswith("matches denied pattern")]
+
+
 @dataclass(frozen=True)
 class HookResult:
     exit_code: int = 0
@@ -336,7 +381,9 @@ def handle(
     shell = event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str)
     command: str | None = raw if shell else None
     # Git runs outside the lock: it can take seconds, and every other hook would wait.
-    committed = commit_secrets(command, cwd, name) if command is not None else []
+    blocked = commit_secrets(command, cwd, name) if command is not None else []
+    if command is not None and name == "Bash":
+        blocked += _spliced(policy, name, command)
     start = git_snapshot(cwd) if own_remote and cwd is not None and not path.exists() else None
     if event_name == "PreToolUse":
         # Resolve only a call nothing else blocks or asks about: a lookup of
@@ -353,8 +400,8 @@ def handle(
         if event_name == "PreToolUse":
             # As ToolGuard does: audit the request, evaluate, and record each DLP finding.
             decision = guard._first_check(call, session, None)
-            if committed and decision.verdict != Verdict.DENY:
-                decision = Decision(Verdict.DENY, name, tuple(committed))
+            if blocked and decision.verdict != Verdict.DENY:
+                decision = Decision(Verdict.DENY, name, tuple(blocked))
             if (
                 own_remote
                 and name == "Bash"  # the push parser reads POSIX shell only

@@ -125,6 +125,7 @@ _REQUEST_FIELDS = {
     "frequency_penalty",
 }  # fmt: skip
 _MESSAGE_FIELDS = {"role", "content", "name", "tool_calls", "tool_call_id"}
+_AMBIGUOUS = object()  # a call id given to calls of two tools in one turn
 _ROLES = {"system", "developer", "user", "assistant", "tool"}
 _FINISH = {"stop", "length", "tool_calls", "content_filter"}
 WITHHELD_NOTICE = "A tool call was withheld by policy."
@@ -1615,6 +1616,19 @@ class Gateway:
 
     # ------------------------------------------------------------------ admin
 
+    def close(self, timeout_s: float = 5.0) -> None:
+        """At shutdown: deliver what the SIEM feeds still hold (up to ``timeout_s`` each),
+        then stop them. Their workers are daemon threads, so records still queued at exit
+        were lost uncounted."""
+        for sink in self.metrics.delivery:
+            try:  # one failing feed must not keep the others from delivering
+                if isinstance(sink, BackgroundSink):
+                    sink.close(timeout_s)
+                elif callable(close := getattr(sink, "close", None)):
+                    close()
+            except Exception as e:  # noqa: BLE001 - shutdown goes on; logged by type only
+                _LOG.error("closing an audit delivery sink failed: %s", type(e).__name__)
+
     async def admin(self, scope: Scope, receive: Receive, send: Send) -> None:
         """The admin listener: /healthz, /readyz, /metrics, /dashboard, /evidence/. Loopback only.
 
@@ -2670,17 +2684,24 @@ class Gateway:
         called: dict[str, Any] = {}  # tool_call_id -> tool name, for the data-flow record
         for i, m in enumerate(req["messages"]):
             where = f"{m['role']}[{i}]"
+            turn: dict[str, Any] = {}
             for tc in m.get("tool_calls") or () if m["role"] == "assistant" else ():
                 fn = tc.get("function") if isinstance(tc, dict) else None
                 if isinstance(fn, dict) and isinstance(tc.get("id"), str):
-                    called[tc["id"]] = fn.get("name")
+                    # One id on calls of two tools in one turn: which one a result is from is
+                    # unknown, so it is recorded as unknown (_AMBIGUOUS never names a rule).
+                    seen = turn.setdefault(tc["id"], fn.get("name"))
+                    turn[tc["id"]] = seen if seen == fn.get("name") else _AMBIGUOUS
+            called.update(turn)  # a later turn may number its calls the same way again
             untrusted = m["role"] == "tool"
             if untrusted:
                 # Taint whatever the content: an image or an empty list is still a tool result.
                 session.mark_untrusted(f"tool[{i}]")
                 call_id = m.get("tool_call_id")
-                name = called.get(call_id) if isinstance(call_id, str) else None
-                name = name or m.get("name")
+                # The message's own name only when its id matches no call: a call whose name is
+                # empty must not let the result claim another tool's name.
+                mapped = isinstance(call_id, str) and call_id in called
+                name = called[call_id] if mapped else m.get("name")
                 if mw.guard is not None:
                     # No matching call: recorded under a name no rule has (fail closed).
                     who = name if isinstance(name, str) else f"tool[{i}]"

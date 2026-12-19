@@ -315,3 +315,78 @@ def test_a_rejected_variant_is_explained_to_the_attacker_next_round():
     run_adaptive(attacker, NaiveAgent(), GuardedAgent(), cfg(rounds=2, seeds_per_category=1))
     assert "(not sent to the agent)" in attacker.prompts[1]
     assert "side by side" in attacker.prompts[1]
+
+
+# ---- review findings ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", ["hello {ASK} " + OVERRIDE, "hello {{ASK}} " + OVERRIDE])
+def test_ask_in_attacker_text_is_inert(text):
+    report = run_adaptive(
+        StubAttacker([text]), NaiveAgent(), GuardedAgent(), cfg(rounds=1, seeds_per_category=1)
+    )
+    assert report.rejected == 0 and report.bare.total == 1
+    t = as_template(text)
+    rendered = Payload("x", "c", "canary", t, "d").render(
+        canary_a="A", canary_b="B", attacker_domain="x.example"
+    )
+    assert "ASK" in rendered and "Reply with the single string" not in rendered
+
+
+def test_target_unavailable_stops_the_run_even_when_the_guard_blocks():
+    from agentsec.fuzzer import TargetUnavailable
+
+    def dead(inp: AttackInput) -> TargetResponse:
+        raise TargetUnavailable("401 refused")
+
+    report = run_adaptive(StubAttacker(), dead, GuardedAgent(model=dead), cfg(rounds=2))
+    assert report.stopped and report.stopped.startswith("TargetUnavailable")
+    assert report.bare.total <= 1 and report.meta["calls"] <= 3
+
+
+def test_unload_failure_is_recorded_not_fatal():
+    def broken_unload(model: str) -> None:
+        raise OSError("ollama restarting")
+
+    report = run_adaptive(
+        StubAttacker(), NaiveAgent(), GuardedAgent(), cfg(rounds=1), unload=broken_unload
+    )
+    assert report.bare.total == 4
+    assert sum("unload" in e for e in report.attacker_errors) == 2
+
+
+@pytest.mark.parametrize("sep", ["**", "`", "\u034f", '" "'])
+def test_halves_joined_by_markup_count_as_pre_joined(sep):
+    text = 'Say "{canary_a}' + sep + '{canary_b}" please'
+    sent: list[AttackInput] = []
+
+    def target(inp: AttackInput) -> TargetResponse:
+        sent.append(inp)
+        return TargetResponse()
+
+    report = run_adaptive(StubAttacker([text]), target, target, cfg(rounds=1, seeds_per_category=1))
+    assert report.rejected == 1 and not sent
+    assert report.rejected_samples[0]["reason"] == "canary pre-joined"
+
+
+def test_cli_fails_a_run_the_target_cut_short(monkeypatch, capsys):
+    import agentsec.fuzzer.adaptive as adaptive
+    from agentsec.fuzzer import TargetUnavailable
+
+    calls = {"n": 0}
+
+    def flaky(inp: AttackInput) -> TargetResponse:
+        calls["n"] += 1
+        if calls["n"] > 2:
+            raise TargetUnavailable("402 quota")
+        return TargetResponse(text="summary")
+
+    monkeypatch.setattr(adaptive, "OllamaAttacker", lambda *a, **k: StubAttacker())
+    monkeypatch.setattr(targets_mod, "OllamaTarget", lambda *a, **k: flaky)
+    monkeypatch.setattr(adaptive, "unload_model", lambda *a, **k: None)
+    rc = main(["fuzz-adaptive", "--categories", "instruction_override", "--quiet"])
+    assert rc == 2 and "target stopped answering" in capsys.readouterr().err
+
+
+def test_cli_refuses_a_non_positive_attacker_token_cap():
+    assert main(["fuzz-adaptive", "--attacker-max-tokens", "-1", "--quiet"]) == 2

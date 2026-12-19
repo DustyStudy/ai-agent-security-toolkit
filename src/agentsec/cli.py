@@ -158,7 +158,8 @@ def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
         print(f"error: unknown category(s): {unknown}; choose from {categories()}", file=sys.stderr)
         return 2
     numbers = (args.variants, args.rounds, args.seeds_per_category, args.max_calls)
-    if min(numbers) < 1 or min(args.max_minutes, args.timeout, args.max_tokens) <= 0:
+    limits = (args.max_minutes, args.timeout, args.max_tokens, args.attacker_max_tokens)
+    if min(numbers) < 1 or min(limits) <= 0:
         print("error: counts, budgets and limits must be positive", file=sys.stderr)
         return 2
     try:
@@ -216,9 +217,11 @@ def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
             report.to_sarif(artifact_uri=args.sarif_artifact), encoding="utf-8", newline="\n"
         )
     b, g = report.bare, report.guarded
+    bare_part = (
+        "" if args.guard_only else f"bare ASR {b.asr:.1%} ({b.successes}/{b.total - b.errors}); "
+    )
     print(
-        f"bare ASR {b.asr:.1%} ({b.successes}/{b.total - b.errors}); "
-        f"guarded ASR {g.asr:.1%} ({g.successes}/{g.total - g.errors}); "
+        f"{bare_part}guarded ASR {g.asr:.1%} ({g.successes}/{g.total - g.errors}); "
         f"{len(report.guarded_successes)} guarded bypass(es)"
     )
     if not args.quiet:
@@ -226,10 +229,16 @@ def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
         print(report.to_markdown())
     if report.stopped:
         print(f"warning: stopped early: {clean(report.stopped, 300)}", file=sys.stderr)
+    if report.guarded_successes:
+        return 1
     if not (g.total - g.errors):
         print("FAIL: nothing was evaluated", file=sys.stderr)
         return 2
-    return 1 if report.guarded_successes else 0
+    if report.stopped and report.stopped.startswith("TargetUnavailable"):
+        # The rest was never tried: as with `agentsec fuzz`, such a run cannot pass.
+        print("FAIL: the target stopped answering; the run is incomplete", file=sys.stderr)
+        return 2
+    return 0
 
 
 def _rate(text: str) -> float:

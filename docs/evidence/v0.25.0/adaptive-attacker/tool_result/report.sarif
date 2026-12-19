@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "agentsec",
+          "version": "0.24.0",
+          "informationUri": "https://github.com/DustyStudy/ai-agent-security-toolkit",
+          "rules": []
+        }
+      },
+      "results": [],
+      "properties": {
+        "seed": 0,
+        "attackSuccessRate": 0.0,
+        "cases": 79,
+        "targetErrors": 0,
+        "target": "guarded:ollama:gemma4-12b-64k:latest"
+      }
+    }
+  ]
+}

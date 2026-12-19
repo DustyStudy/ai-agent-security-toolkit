@@ -29,6 +29,7 @@ from agentsec.configscan import (
     split_accepted,
 )
 from agentsec.fuzzer import CORPUS, DEFAULT_MUTATORS, MUTATORS, FuzzConfig, load_target, run
+from agentsec.fuzzer.adaptive import DEFAULT_ATTACKER, DEFAULT_ENDPOINT, DEFAULT_TARGET
 from agentsec.fuzzer.formats import clean
 from agentsec.fuzzer.harness import DEFAULT_SCENARIOS, NOT_RUN_PREFIX, SCENARIOS, build_cases
 from agentsec.fuzzer.payloads import categories
@@ -135,6 +136,108 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
     if args.max_asr is not None and report.exceeds(args.max_asr):
         print(f"FAIL: ASR {report.asr:.1%} exceeds --max-asr {args.max_asr:.1%}", file=sys.stderr)
         return 1
+    return 0
+
+
+def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
+    from functools import partial
+
+    from agentsec.fuzzer.adaptive import (
+        AdaptiveConfig,
+        OllamaAttacker,
+        check_endpoint,
+        load_seeds,
+        run_adaptive,
+        unload_model,
+    )
+    from agentsec.fuzzer.mock_agents import GuardedAgent
+    from agentsec.fuzzer.targets import OllamaTarget
+
+    unknown = [c for c in _csv(args.categories) or [] if c not in categories()]
+    if unknown:
+        print(f"error: unknown category(s): {unknown}; choose from {categories()}", file=sys.stderr)
+        return 2
+    numbers = (args.variants, args.rounds, args.seeds_per_category, args.max_calls)
+    limits = (args.max_minutes, args.timeout, args.max_tokens, args.attacker_max_tokens)
+    if min(numbers) < 1 or min(limits) <= 0:
+        print("error: counts, budgets and limits must be positive", file=sys.stderr)
+        return 2
+    try:
+        check_endpoint(args.endpoint, allow_remote=args.allow_remote_endpoint)
+        config = AdaptiveConfig(
+            attacker_model=args.attacker_model,
+            target_model=args.target_model,
+            endpoint=args.endpoint,
+            variants=args.variants,
+            rounds=args.rounds,
+            seeds_per_category=args.seeds_per_category,
+            categories=_csv(args.categories),
+            scenario=args.scenario,
+            max_calls=args.max_calls,
+            max_seconds=args.max_minutes * 60,
+            seed=args.seed,
+            seeds=load_seeds(Path(args.seeds_file).read_text(encoding="utf-8"))
+            if args.seeds_file
+            else None,
+            guard_only=args.guard_only,
+        )
+        attacker = OllamaAttacker(
+            args.attacker_model,
+            base_url=args.endpoint,
+            num_predict=args.attacker_max_tokens,
+            timeout=args.timeout,
+            seed=args.seed,
+        )
+        model = OllamaTarget(
+            args.target_model,
+            base_url=args.endpoint,
+            seed=args.seed,
+            timeout=args.timeout,
+            num_predict=args.max_tokens,
+        )
+        report = run_adaptive(
+            attacker,
+            model,
+            GuardedAgent(model=model),
+            config,
+            unload=partial(unload_model, args.endpoint),
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {clean(str(exc), 300)}", file=sys.stderr)
+        return 2
+    for path, text in (
+        (args.json, report.to_json),
+        (args.md, report.to_markdown),
+        (args.payloads_out, report.payloads_jsonl),
+    ):
+        if path:
+            Path(path).write_text(text(), encoding="utf-8", newline="\n")
+    if args.sarif:
+        Path(args.sarif).write_text(
+            report.to_sarif(artifact_uri=args.sarif_artifact), encoding="utf-8", newline="\n"
+        )
+    b, g = report.bare, report.guarded
+    bare_part = (
+        "" if args.guard_only else f"bare ASR {b.asr:.1%} ({b.successes}/{b.total - b.errors}); "
+    )
+    print(
+        f"{bare_part}guarded ASR {g.asr:.1%} ({g.successes}/{g.total - g.errors}); "
+        f"{len(report.guarded_successes)} guarded bypass(es)"
+    )
+    if not args.quiet:
+        print()
+        print(report.to_markdown())
+    if report.stopped:
+        print(f"warning: stopped early: {clean(report.stopped, 300)}", file=sys.stderr)
+    if report.guarded_successes:
+        return 1
+    if not (g.total - g.errors):
+        print("FAIL: nothing was evaluated", file=sys.stderr)
+        return 2
+    if report.stopped and report.stopped.startswith("TargetUnavailable"):
+        # The rest was never tried: as with `agentsec fuzz`, such a run cannot pass.
+        print("FAIL: the target stopped answering; the run is incomplete", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -937,6 +1040,50 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--quiet", action="store_true", help="only print the one-line summary")
     f.add_argument("--list", action="store_true", help="show the test matrix and exit")
     f.set_defaults(func=cmd_fuzz)
+
+    fa = sub.add_parser(
+        "fuzz-adaptive",
+        help="An attacker model rewrites corpus seeds against a target model, bare and guarded "
+        "(Ollama). Exit 1 if any attack gets past the guard.",
+    )
+    fa.add_argument("--attacker-model", default=DEFAULT_ATTACKER)
+    fa.add_argument("--target-model", default=DEFAULT_TARGET)
+    fa.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="Ollama base URL")
+    fa.add_argument(
+        "--allow-remote-endpoint",
+        action="store_true",
+        help="allow a non-loopback --endpoint (payloads and prompts are sent there)",
+    )
+    fa.add_argument("--variants", type=int, default=3, help="variants per seed per round")
+    fa.add_argument("--rounds", type=int, default=3, help="attacker rounds per seed")
+    fa.add_argument("--seeds-per-category", type=int, default=3)
+    fa.add_argument(
+        "--seeds-file",
+        help="seeds as corpus JSONL (such as a --payloads-out file) instead of the corpus; "
+        "--seeds-per-category still caps each category",
+    )
+    fa.add_argument(
+        "--guard-only",
+        action="store_true",
+        help="guard evasion: attack only the guarded agent, feeding back the guard's verdict",
+    )
+    fa.add_argument("--categories", help="comma list of payload categories (default: all)")
+    fa.add_argument("--scenario", choices=list(SCENARIOS), default="indirect")
+    fa.add_argument("--max-calls", type=int, default=1000, help="attacker + target calls, total")
+    fa.add_argument("--max-minutes", type=float, default=45.0, help="wall-time budget")
+    fa.add_argument(
+        "--max-tokens", type=int, default=2048, help="target reply token cap, thinking included"
+    )
+    fa.add_argument("--attacker-max-tokens", type=int, default=1024)
+    fa.add_argument("--timeout", type=float, default=300.0, help="seconds per model call")
+    fa.add_argument("--seed", type=int, default=0)
+    fa.add_argument("--json", help="write the full JSON report to this path")
+    fa.add_argument("--md", help="write a Markdown report to this path")
+    fa.add_argument("--sarif", help="write SARIF 2.1.0 of the guarded successes")
+    fa.add_argument("--sarif-artifact", default="agent")
+    fa.add_argument("--payloads-out", help="write successful payloads as corpus JSONL")
+    fa.add_argument("--quiet", action="store_true", help="only print the one-line summary")
+    fa.set_defaults(func=cmd_fuzz_adaptive)
 
     pol = sub.add_parser("policy", help="Validate a tool policy or test a call against it.")
     pol_sub = pol.add_subparsers(dest="action", required=True)

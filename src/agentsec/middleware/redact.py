@@ -58,10 +58,28 @@ def _fold_char(ch: str) -> str:
     return folded if len(folded) <= MAX_FOLD_CHARS else ch
 
 
+# Letters drawn like ASCII ones (Cyrillic, Greek, Latin, Armenian, Cherokee, Lisu): a token with one swapped in (U+0410 for A
+# in AKIA) still reads, and is retyped, as the key. Only the secret scan reads them this way.
+_CONFUSABLE = dict(
+    zip(
+        "АВЕКМНОРСТХаеорсухЅѕІіЈјԚԛԜԝһԁҮкΑΒΕΖΗΙΚΜΝΟΡΤΥΧοινρκυɡԍɑαьτոᎪꓮӀӏıȷ",
+        "ABEKMHOPCTXaeopcyxSsIiJjQqWwhdYkABEZHIKMNOPTYXoivpkuggaabtnAAIlij",
+        strict=True,
+    )
+)
+
+
+def _scan_fold_char(ch: str) -> str:
+    # After NFKC, so a math or fullwidth form of a look-alike (U+1D6A8) maps too.
+    if unicodedata.category(ch) == "Mn":
+        return ""  # a combining mark on a letter (U+0300 after A) is drawn over it
+    return "".join(_CONFUSABLE.get(c, c) for c in _fold_char(ch))
+
+
 def fold(text: str) -> str:
     """``text`` as a reader sees it: invisible characters dropped, compatibility forms
     (fullwidth, circled, math alphanumerics) folded to their plain form."""
-    return text if text.isascii() else "".join(map(_fold_char, text))
+    return text if str.isascii(text) else "".join(map(_fold_char, text))
 
 
 def _strip_char(ch: str) -> str:
@@ -73,22 +91,33 @@ def _strip_char(ch: str) -> str:
 
 
 def _folded(
-    text: str, fold_char: Callable[[str], str] = _fold_char
+    text: str, fold_char: Callable[[str], str] = _fold_char, controls: bool = False
 ) -> tuple[str, list[int] | None]:
     """``fold(text)`` plus, for each folded character, the index it came from in ``text``.
 
     A zero-width space or a fullwidth letter inside a key ("AKIA\u200b...") hides it from every
     detector but not from the person or program that reads it, so detectors run on this.
+    ``controls``: also drop terminal escapes and control characters (NUL reads as a space);
+    off for callers that use a control character as a marker.
     """
-    if text.isascii():
+    # str.isascii: a str subclass may override isascii (in-process callers only).
+    if str.isascii(text) and (not controls or _CONTROL.search(text) is None):
         return text, None
     out: list[str] = []
     origin: list[int] = []
     cursor = 0
     # ASCII folds to itself: only the other characters go through fold_char, one at a time.
-    for m in _NON_ASCII.finditer(text):
+    # Terminal escapes and control characters print as nothing (grep --color, jq -C put SGR
+    # codes inside a key or token), so they are dropped too.
+    for m in (_FOLD_RUN if controls else _NON_ASCII).finditer(text):
         out.append(text[cursor : m.start()])
         origin.extend(range(cursor, m.start()))
+        if controls and m.lastgroup == "ctl":
+            if m.group() == "\x00":  # a field separator (find -print0, git -z), not a join
+                out.append(" ")
+                origin.append(m.start())
+            cursor = m.end()
+            continue
         for i in range(m.start(), m.end()):
             folded = fold_char(text[i])
             out.append(folded)
@@ -100,6 +129,20 @@ def _folded(
 
 
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+# ESC, NUL, DEL and the other C0/C1 controls but tab, line ends and the \x1c-\x1f separators
+# (regex \s, so rules already read them as blanks) and NEL.
+_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")
+_FOLD_RUN = re.compile(
+    r"(?P<ctl>\x1b\[[0-?]{0,64}[ -/]{0,8}[@-~]"  # CSI (SGR colours, erase in line)
+    r"|\x1b\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)"  # OSC (window title, hyperlink)
+    # 8-bit CSI with a parameter (a bare one before a letter is dropped alone below).
+    r"|\x9b[0-?]{1,64}[ -/]{0,8}[@-~]"
+    r"|\x1b[P_^X][^\x1b\x9c]{0,4096}(?:\x1b\\|\x9c)"  # DCS, APC, PM, SOS strings
+    r"|[\x90\x98\x9d\x9e\x9f][^\x1b\x9c\x07]{0,4096}(?:\x07|\x1b\\|\x9c)"  # their 8-bit forms
+    r"|\x1b[ -/]{0,4}[0-~]"  # other escape sequences (charset, keypad)
+    r"|[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f])"
+    r"|[^\x00-\x84\x86-\x9f]+"  # other non-ASCII (C1 controls are matched above)
+)
 _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
 
 
@@ -394,6 +437,15 @@ class _Rule:
     rest: re.Pattern[str] | Callable[[re.Match[str]], re.Pattern[str]] | None = None
 
 
+def _discord_id(match: re.Match[str]) -> bool:
+    """A Discord bot token's first part decodes to the bot's numeric user id."""
+    head = match.group(0).split(".", 1)[0]
+    try:
+        return base64.b64decode(head + "=" * (-len(head) % 4), altchars=b"-_").isdigit()
+    except ValueError:
+        return False
+
+
 def _b64_head(text: str) -> bytes:
     """The first bytes a (possibly line-wrapped) base64 run decodes to, leading blanks
     stripped (b"" if it does not decode). 512 bytes: a PEM header can run past 96."""
@@ -553,6 +605,10 @@ _CREDENTIAL_NAME = (
     + _NOT_PAGING
     + "token"
     r"|account[ \t_.-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
+    # Ocp-Apim-Subscription-Key, x-functions-key; X-Amz-/X-Goog-Signature and a query
+    # string's Signature= (CloudFront) sign a URL that works until it expires.
+    r"|ocp-apim-subscription-key|subscription[ \t-]key|x-functions-key"
+    r"|x-(?:amz|goog)-signature|(?<=[?&])signature(?![ \t]*=[ \t]*(?:\{|(?i:rsa|sha|hmac)))"
     # A PIN is 4-12 digits (pin = "GPIO17" names a pin); fetch's credentials: "include",
     # "same-origin" and "omit" are a request mode (the word alone: include.x is a value).
     r"|pin(?=" + _AUTH_SEP + r"\d{4,12}(?![\w.-]))"
@@ -717,7 +773,12 @@ _CLI_FLAG = (
     # sqlcmd, bcp: -P is the password.
     + r"|"
     + _EDGE_START
-    + r"(?:sqlcmd|bcp|osql|isql)\b[^\n]{0,200}?[\s\"']-P(?:[ \t]+|"
+    + r"(?:sqlcmd|bcp|osql|isql)\b[^\n;&|]{0,200}?[\s\"']-P(?:[ \t]+|"
+    + _ARGV_SEP
+    + r")"
+    + r"|"
+    + _EDGE_START
+    + r"ssh-keygen\b[^\n;&|]{0,200}?[\s\"']-[NP](?:[ \t]+|"
     + _ARGV_SEP
     + r")"
     + r"|"
@@ -1748,6 +1809,16 @@ _RULES: tuple[_Rule, ...] = (
         group=1,
         rest=re.compile(r"[^\s\"'&,;]*+"),
     ),
+    # ssh-keygen -p -P OLD -N NEW: the flag rule takes the first passphrase, this the last.
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(
+            _EDGE_START + r"ssh-keygen\b[^\n;&|]{0,200}[\s\"']-[NP][ \t]++[\"']?"
+            r"((?<=[\"'])[^\"'\n]{1,256}|(?<![\"'])[^\s\"';&|]{1,256})"
+        ),
+        group=1,
+    ),
     # The rules above read a short dash word (-abc, -sBN, -abcdef db) as the next flag. Outside
     # mysql-family clients (whose --password never takes a value after a blank) any one-dash
     # word of 2+ letters is the value: tool --password -sBN. A single letter (-v) stays a flag,
@@ -2381,6 +2452,32 @@ _RULES: tuple[_Rule, ...] = (
             r"|(?:api_org_|glsa_)" + _mixed("A-Za-z0-9_") + r"[A-Za-z0-9_]{30,}+"
             r"|glc_eyJ[A-Za-z0-9+/_=-]{20,}+"  # Grafana Cloud: base64 of a JSON object
             r"|NRAK-(?=[A-Z]{0,26}[0-9])[A-Z0-9]{27}"
+            # Groq, Docker Hub, xAI, Perplexity, Replicate, LangSmith, Pinecone, Tavily,
+            # Postman, Sentry, Notion, Neon, Netlify, Fly.io, PlanetScale, Alibaba key id.
+            r"|gsk_[A-Za-z0-9]{48,52}"
+            r"|dckr_pat_[A-Za-z0-9_-]{27,}+"
+            r"|xai-" + _mixed("A-Za-z0-9") + r"[A-Za-z0-9]{80}"
+            r"|pplx-[A-Za-z0-9]{48}"
+            r"|r8_" + _mixed("A-Za-z0-9") + r"[A-Za-z0-9]{37}"
+            r"|lsv2_(?:pt|sk)_[a-f0-9]{32}_[a-f0-9]{10}"
+            r"|pcsk_[A-Za-z0-9]{5,8}_[A-Za-z0-9]{50,}+"
+            r"|tvly-(?:dev-|prod-)?[A-Za-z0-9]{32}"
+            r"|PMAK-[a-f0-9]{24}-[a-f0-9]{34}"
+            r"|sntrys_[A-Za-z0-9+/=_]{100,}+"
+            r"|ntn_[0-9]{11}[A-Za-z0-9]{35}"
+            r"|napi_[a-z0-9]{64}"
+            r"|nfp_[A-Za-z0-9]{36}"
+            r"|fo1_[A-Za-z0-9_-]{43}"
+            r"|FlyV1[ \t]++fm[12][ar]?_[A-Za-z0-9+/=_,-]{20,}+"  # current Fly.io tokens
+            r"|pscale_(?:tkn|pw|oauth)_[A-Za-z0-9_.-]{43}"
+            r"|LTAI" + _mixed("A-Za-z0-9") + r"[A-Za-z0-9]{12,20}"
+            # Airtable, Terraform Cloud, Square, Mapbox secret, Cloudflare Origin CA.
+            r"|pat[A-Za-z0-9]{14}\.[a-f0-9]{64}"
+            r"|[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,}+"
+            r"|EAAA" + _mixed("A-Za-z0-9_-") + r"[A-Za-z0-9_-]{60}"
+            r"|sq0(?:atp|csp)-[A-Za-z0-9_-]{22,43}"
+            r"|sk\.eyJ[A-Za-z0-9_-]{20,}+\.[A-Za-z0-9_-]{22}"
+            r"|v1\.0-[a-f0-9]{24}-[a-f0-9]{146}"
             r"|(?i:SSWS)[ \t]++00[A-Za-z0-9_-]{38,}+)" + _EDGE_END
         ),
     ),
@@ -2436,6 +2533,44 @@ _RULES: tuple[_Rule, ...] = (
             + r"hooks\.slack(?:-gov)?\.com/((?:services|workflows|triggers)/[A-Za-z0-9/_-]+)"
         ),
         group=1,
+    ),
+    # Discord webhooks too: the id and token in the path are the credential.
+    _Rule(
+        "discord_webhook",
+        "secret",
+        re.compile(
+            r"discord(?:app)?\.com/api/(?:v[0-9]{1,2}/)?webhooks/([0-9]{5,20}/[A-Za-z0-9_-]{60,}+)"
+        ),
+        group=1,
+    ),
+    # Telegram bot token (id:AA...); "bot" glued before it in an API URL.
+    _Rule(
+        "telegram_bot_token",
+        "secret",
+        re.compile(
+            r"(?<![0-9])[0-9]{8,12}:AA"
+            + _mixed("A-Za-z0-9_-")
+            + r"[A-Za-z0-9_-]{32,33}(?![A-Za-z0-9_-])"
+        ),
+    ),
+    # Discord bot token: base64 user id (M, N or O), 6-char timestamp, HMAC.
+    _Rule(
+        "discord_bot_token",
+        "secret",
+        check=_discord_id,
+        pattern=re.compile(
+            r"(?<![A-Za-z0-9_.-])[MNO]"
+            + _mixed("A-Za-z0-9_-")
+            + r"[A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}(?![A-Za-z0-9_.-])"
+        ),
+    ),
+    # Entra ID (Azure AD) client secret: 3 characters, a digit, "Q~", then 31-34 more.
+    _Rule(
+        "azure_client_secret",
+        "secret",
+        re.compile(
+            r"(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.-]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])"
+        ),
     ),
     _Rule("anthropic_api_key", "secret", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}+")),
     _Rule("google_oauth_token", "secret", re.compile(r"ya29\.[A-Za-z0-9_-]{20,}+")),
@@ -2560,7 +2695,7 @@ _RULES: tuple[_Rule, ...] = (
         re.compile(
             r"(?i)"
             + _EDGE_START
-            + r"(?:ssn|social security(?: number| no\.?)?|tin)"
+            + r"(?:ssn|social[ _-]?security(?:[ _-]?(?:number|no\.?))?|tin)"
             + _EDGE_END
             + r"[^\d\n]{0,20}?"
             r"(?<!\d)((?!000|666|9\d\d)\d{3}(?!00)\d{2}(?!0000)\d{4})(?!\d)"
@@ -3109,7 +3244,7 @@ def find_sensitive(
     (or ``math.inf``) to scan all of it regardless of size.
     """
     prefix = text if len(text) <= max_scan_chars else text[:max_scan_chars]
-    scanned, origin = _folded(prefix)
+    scanned, origin = _folded(prefix, _scan_fold_char, controls=True)
     found: list[Finding] = []
     rules = (
         *(_RULES if builtin else ()),
@@ -3121,6 +3256,10 @@ def find_sensitive(
     passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
         (scanned, origin, None, rules)
     ]
+    if _CONTROL.search(prefix):
+        # Also as written: an escape sequence takes the character after it ("ESC SP A" ends in
+        # the A of AKIA...), which the stripped view then loses.
+        passes.append((*_folded(prefix), None, rules))
     if builtin and "%" in scanned:
         # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
         passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))
@@ -3130,7 +3269,7 @@ def find_sensitive(
         passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin, esc))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
-        stripped = _folded(prefix, _strip_char)
+        stripped = _folded(prefix, _strip_char, controls=True)
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
             passes.append((*stripped, None, _RAW_RULES))
     for scanned, origin, ends, rules in passes:

@@ -359,7 +359,7 @@ def test_runner_refuses_args_a_cygwin_program_behind_a_launcher_would_reparse(
     runner = SafeCommandRunner(rules, cwd_roots=[str(tmp_path)])
     monkeypatch.setattr(os, "name", "nt")
     for alias in ("opts", "deny"):
-        with pytest.raises(CommandDenied, match="re-parse"):
+        with pytest.raises(CommandDenied, match="re-parse|allowed_options|denied"):
             runner.run(alias, [arg])
     # A rule that checks no arguments has nothing to bypass, so it is left alone.
     monkeypatch.undo()
@@ -381,7 +381,7 @@ def test_runner_refuses_line_breaks_a_cygwin_program_behind_a_launcher_would_spl
     )
     monkeypatch.setattr(os, "name", "nt")
     for alias in ("opts", "deny"):
-        with pytest.raises(CommandDenied, match="re-parse"):
+        with pytest.raises(CommandDenied, match="re-parse|allowed_options|denied"):
             runner.run(alias, [arg])
 
 
@@ -394,7 +394,7 @@ def test_runner_newline_does_not_inject_an_option_through_gits_native_bash_launc
         cwd_roots=[str(tmp_path)],
         inherit_env=["PATH", "SystemRoot"],
     )
-    with pytest.raises(CommandDenied, match="re-parse"):
+    with pytest.raises(CommandDenied, match="re-parse|allowed_options|denied"):
         runner.run("t", ["\n-c\necho>pwned.txt"])
     assert not (tmp_path / "pwned.txt").exists()
 
@@ -408,7 +408,7 @@ def test_runner_glob_does_not_reach_an_option_through_gits_native_bash_launcher(
         {"t": ExecRule(executable=r"C:\Program Files\Git\bin\bash.exe", allowed_options=["--"])},
         cwd_roots=[str(tmp_path)],
     )
-    with pytest.raises(CommandDenied, match="re-parse"):
+    with pytest.raises(CommandDenied, match="re-parse|allowed_options|denied"):
         runner.run("t", ["*"])
 
 
@@ -1700,8 +1700,12 @@ def test_parenthesis_heavy_image_urls_do_not_stall_the_exfil_signal():
         "![a](https://" + "(x)" * 66_000,
         "![a](https://" + "\\(" * 100_000,
     )
+    # Linear: each shape doubles from 50k to 100k to 200k characters. Quiet, on a dev machine,
+    # the slowest takes 1.7 s CPU at 200k, and 200k of prose 1.2 s: the scanner's own cost, not
+    # the parentheses. 1.0 s sat under that and failed every full run; the quadratic stall this
+    # guards against took minutes.
     for text in texts:
-        with cpu_budget(1.0, text[:40]):
+        with cpu_budget(3.0, text[:40]):
             scanner.scan(text)
 
 

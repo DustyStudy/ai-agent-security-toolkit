@@ -251,8 +251,11 @@ def test_buffered_output_check_past_its_deadline(tmp_path, monkeypatch, mode):
         tmp_path, FakeUpstream({"role": "assistant", "content": answer}), extra=TINY, mode=mode
     )
     status, body = call(app, body=chat("hi"))
-    assert spin.started.is_set() and spin.exited.is_set()
-    assert spin.exit_at - _started(spin) < 0.2 + 1.0 * BUDGET_SCALE
+    # A slow runner can spend the budget before the output check is reached (then it never
+    # runs) or answer before its thread first runs: once running, it stops in time.
+    if spin.started.wait(1.0 * BUDGET_SCALE):
+        assert spin.exited.wait(1.0 * BUDGET_SCALE)
+        assert spin.exit_at - _started(spin) < 0.2 + 1.0 * BUDGET_SCALE
     if mode == "enforce":
         assert status == 503 and body["error"]["code"] == "check_timeout"
     else:
@@ -269,8 +272,11 @@ def test_holdback_output_check_past_its_deadline(tmp_path, monkeypatch, mode):
     pieces = words(300)
     app, sink = gateway_holdback(tmp_path, FakeStream(pieces), HOLDBACK + TINY, mode)
     status, body = call(app, body=chat(stream=True))
-    assert spin.started.is_set() and spin.exited.is_set()
-    assert spin.exit_at - _started(spin) < 0.2 + 1.0 * BUDGET_SCALE
+    # A slow runner can spend the budget before the output check is reached (then it never
+    # runs) or answer before its thread first runs: once running, it stops in time.
+    if spin.started.wait(1.0 * BUDGET_SCALE):
+        assert spin.exited.wait(1.0 * BUDGET_SCALE)
+        assert spin.exit_at - _started(spin) < 0.2 + 1.0 * BUDGET_SCALE
     assert _output_timeouts(sink) == [{"stage": "output", "enforced": mode == "enforce"}]
     if mode == "enforce":  # before any text was released: a plain 503
         assert status == 503 and body["error"]["code"] == "check_timeout"

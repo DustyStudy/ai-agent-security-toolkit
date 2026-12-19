@@ -278,7 +278,8 @@ def test_tags_documents_and_alias_bombs(tmp_path: Path) -> None:
     bomb = lol + "services:\n  q:\n    image: qdrant/qdrant\n    environment: [*l11]\n"
     (tmp_path / "docker-compose.yml").write_text(bomb, encoding="utf-8")
     found = {(f.item.partition("#")[0], f.kind) for f in scan_vector_dbs(tmp_path)}
-    assert found == {("compose.override.yaml", "vectordb"), ("docker-compose.yml", "vectordb")}
+    # Compose merges the override into the base file: one effective service.
+    assert found == {("docker-compose.yml+compose.override.yaml", "vectordb")}
 
 
 def test_cli_flag_is_opt_in_and_blocks(tmp_path: Path, capsys) -> None:

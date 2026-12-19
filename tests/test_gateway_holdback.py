@@ -8,9 +8,10 @@ import json
 import pytest
 
 from agentsec.gateway import ConfigError, Gateway, UpstreamError
-from agentsec.gateway.holdback import Holdback, unclosed
+from agentsec.gateway.holdback import Holdback, _value_first, unclosed
 from agentsec.middleware.audit import MemorySink
-from agentsec.middleware.redact import fold
+from agentsec.middleware.dlp import DEFAULT_DLP
+from agentsec.middleware.redact import find_sensitive, fold
 from agentsec.middleware.validators import ExfilLinkValidator, OutputGuard, ProtectedStringValidator
 from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
 from tests.timing import cpu_budget
@@ -691,3 +692,177 @@ def test_a_long_space_run_in_a_link_does_not_backtrack():
 @pytest.mark.parametrize("dest", ['( x "t" )', '(\n x\n "t"\n)', "(x)", "( )", "(\r\n<x y>\r\n)"])
 def test_links_with_whitespace_around_the_destination_still_close(dest):
     assert unclosed(f"![a]{dest} after", False) == len(f"![a]{dest} after")
+
+
+# A value-first name/value pair is redacted only once its name arrives, past the window.
+_PAD = "".join(f', "a{i}": "ordinary description text number {i}"' for i in range(8))
+_YPAD = "".join(f"  a{i}: ordinary description text number {i}\n" for i in range(8))
+_UPAD = "".join(f" a{i}=ordinary_description_text_number_{i}" for i in range(8))
+_APAD = "".join(f' a{i}="ordinary description text number {i}"' for i in range(8))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"value": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{\\"Parameter_Value\\": \\"PW\\"' + _PAD + ', \\"name\\": \\"DB_PASSWORD\\"}',
+        "- value: PW\n" + _YPAD + "  name: DB_PASSWORD\n",
+        "item { value = PW" + _UPAD + " name = DB_PASSWORD }",
+        "ParameterValue=PW," + _UPAD + ",ParameterKey=DB_PASSWORD",
+        # The key as the detectors read it: folded, or HTML-decoded.
+        '{"va\u200blue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"val\u00adue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"\uff56\uff41\uff4c\uff55\uff45": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{\uff02value\uff02\uff1a "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"value"\u200b: "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"&#118;alue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"&#x76;alue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"%76alue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        ('{"value": "PW"' + _PAD + ', "name": "DB_PASSWORD"}').replace('"', "&quot;"),
+        # An attribute a name can still follow inside its tag.
+        '<input value="PW"' + _APAD + ' name="db_password" id="q">',
+    ],
+)
+def test_a_value_first_secret_is_never_released_before_its_name(text):
+    secret = "Zq7v" + "R2pLm9" + "xKt4Wb"
+    text = "Here is the entry:\n" + text.replace("PW", secret) + "\nDone." + " more" * 100
+    found = find_sensitive(text, escapes=True)
+    assert any(secret in text[f.start : f.end] for f in found)  # redacted at the end
+    held = Holdback(OutputGuard.default(dlp=DEFAULT_DLP), 32)
+    out = "".join(held.feed(p) for p in chunks(text, 8))
+    assert secret not in out and held.buffering
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The value of x is 3, and its value matters. ",
+        '<input name="items" value="a"> <input value=\'b\' type="text" /> ',
+        "<property><value>3</value><name>x</name></property> ",
+    ],
+)
+def test_prose_about_a_value_still_streams(text):
+    text += "".join(words(200))
+    held = Holdback(OutputGuard.default(dlp=DEFAULT_DLP), 32)
+    out = "".join(held.feed(p) for p in chunks(text, 8))
+    assert not held.buffering and out.startswith(text[:20])
+
+
+def test_the_value_key_check_is_linear():
+    with cpu_budget(2.0):
+        for text, found in (
+            ("value" + " " * 200_000, False),
+            ("value\\" * 40_000, False),
+            ("-value" * 40_000, False),
+            ('<x value="a">' * 20_000, False),
+            ('&<x value="a" b="c">' * 10_000, False),
+            ('<x value="a" b="c"' * 10_000, True),
+            ('value="' + "a" * 200_000, True),
+            ("\uff56alue\u200b" * 30_000, False),
+        ):
+            assert _value_first(text) is found
+
+
+_PW = "Tr0ub4dor" + "-x9Lq"
+_COL = "pass" + "word"
+
+
+@pytest.mark.parametrize(
+    ("header", "row", "last"),
+    [
+        ([f"user,{_COL}"], "user{:03d}, ", f"admin,{_PW}"),
+        ([f"user\t{_COL}"], "user{:03d}\t ", f"admin\t{_PW}"),
+        ([f"| user | {_COL} |", "|---|---|"], "| user{:03d} |   |", f"| admin | {_PW} |"),
+        ([f"user,{_COL[:4]}\u200b{_COL[4:]}"], "user{:03d}, ", f"admin,{_PW}"),
+        (["user,\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44"], "user{:03d}, ", f"admin,{_PW}"),
+        (
+            [f"<table><tr><th>user</th><th>\n{_COL}\n</th></tr>"],
+            "<tr><td>user{:03d}</td><td></td></tr>",
+            f"<tr><td>admin</td><td>{_PW}</td></tr></table>",
+        ),
+    ],
+    ids=["csv", "tsv", "markdown", "zero-width", "fullwidth", "html"],
+)
+def test_a_credential_column_far_below_its_header_is_never_released(header, row, last):
+    # The header is far out of the window by the time the row arrives.
+    rows = [*header, *(row.format(i) for i in range(300)), last]
+    text = "\n".join(rows) + "\n\nDone.\n" + "Some trailing prose. " * 40
+    guard = OutputGuard.default()
+    assert guard.process(text).text != text  # the final check finds it
+    assert _PW not in released_by(guard, text, hold=256)
+
+
+def test_a_table_without_a_credential_column_still_streams():
+    text = "name,count\n" + "".join(f"item{i},{i}\n" for i in range(300))
+    text += "\n" + "".join(words(200))
+    assert len(released_by(OutputGuard.default(), text, hold=256)) > len(text) // 2
+
+
+def test_a_header_waiting_on_a_long_next_line_is_still_read():
+    # A "|" header waits for its next line; one too long to carry holds the rest.
+    text = f"user|{_COL}\n" + "y" * 9_000 + "\n" + f"admin|{_PW}\n\n" + "".join(words(200))
+    assert _PW not in released_by(OutputGuard.default(), text, hold=256)
+
+
+_LONG = "".join(chr(65 + (i * 7) % 26) + str(i % 10) for i in range(350))  # 700 characters
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ALTER USER app IDENTIFIED BY '{}';",
+        "<" + _COL + ">{}</" + _COL + ">",
+        "<table><tr><td>" + _COL.title() + "</td><td>{}</td></tr></table>",
+        '{{"d": "{}", "e": "AQAB", "kty": "RSA"}}',  # "kty" last: far after the member
+        '{{\\"d\\": \\"{}\\", \\"e\\": \\"AQAB\\", \\"kty\\": \\"RSA\\"}}',  # escaped in a string
+        "{{d:\n  {}, e: AQAB, kty: RSA}}",  # the value on the next line
+        '{{"\\u0064": "{}", "e": "AQAB", "kty": "RSA"}}',  # a JSON escape the final check reads
+        "*" + "*d*" + "*: {}\ne: AQAB\nkty: RSA",  # Markdown the final check reads as rendered
+        "* d: {}\n* e: AQAB\n* kty: RSA",
+        "d<!-- -->: {}\ne: AQAB\nkty: RSA",
+    ],
+    ids=[
+        "sql",
+        "xml",
+        "html-row",
+        "jwk-kty-last",
+        "jwk-escaped",
+        "jwk-next-line",
+        "jwk-json-escape",
+        "jwk-bold",
+        "jwk-bullets",
+        "jwk-html-comment",
+    ],
+)
+def test_a_value_read_only_once_closed_is_never_released_early(value):
+    text = value.format(_LONG) + "\n\n" + "".join(words(200))
+    guard = OutputGuard.default()
+    assert guard.process(text).text != text  # the final check finds it
+    assert _LONG[:100] not in released_by(guard, text, hold=256)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        ("Your " + _COL + "'s strength matters. ") * 60,
+        '{"d": "2024-01-01", "id": 7} ' * 60,
+        ("<p>Reset your " + _COL + " from settings.</p> ") * 40,
+    ],
+    ids=["apostrophe", "short-json-member", "html-prose"],
+)
+def test_text_that_only_mentions_a_credential_still_streams(text):
+    assert len(released_by(OutputGuard.default(), text, hold=256)) > len(text) // 2
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["* kty: EC\n* x5c: {pad}\n* d: {v}", "*" + "*d*" + "*: {v}\nx5c: {pad}\nkty: EC"],
+    ids=["bullets", "bold"],
+)
+def test_a_short_jwk_member_read_only_as_rendered_is_held(layout):
+    value = _LONG[:43]  # an EC "d", well under the hold
+    pad = "MIIC" + "q" * 1000  # shares nothing with the value
+    text = layout.format(pad=pad, v=value) + "\n\n" + "".join(words(200))
+    guard = OutputGuard.default()
+    assert guard.process(text).text != text
+    assert value not in released_by(guard, text, hold=256)

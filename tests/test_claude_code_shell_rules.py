@@ -350,6 +350,73 @@ def _no_dns(monkeypatch):
     monkeypatch.setattr(claude_code, "_default_resolver", fail)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git \\\npush --force origin main",
+        "git reset \\\n--hard HEAD~3",
+        "git \\\nclean -fdx",
+        "rm -rf \\\n~",
+        "rm \\\n-rf $HOME",
+        "gh auth \\\ntoken",
+        "git \\\ncredential fill",
+        "claude --dangerously-\\\r\nskip-permissions",
+        "echo \\\n$GITHUB_TOKEN",
+        "cp x \\\n.claude/settings.json",
+    ],
+)
+def test_hook_denies_across_a_line_continuation(tmp_path: Path, command: str) -> None:
+    """Bash deletes backslash-newline before it splits words, even inside a word."""
+    plain = command.replace("\\\r\n", "").replace("\\\n", "")
+    assert check_arg(plain, RULE), plain  # the rule denies the joined command
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "cont",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "tool_use_id": "toolu_1",
+    }
+    assert handle(event, _policy(workspace), tmp_path / "state").exit_code == BLOCK
+
+
+def test_powershell_backtick_continuation_is_joined(tmp_path: Path) -> None:
+    rule = {"type": "string", "deny_patterns": [r"git\s+push\s+--force"]}
+    policy = Policy.from_dict({"version": 1, "tools": {"PowerShell": {"args": {"command": rule}}}})
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "ps",
+        "tool_name": "PowerShell",
+        "tool_input": {"command": "git `\npush --force origin main"},
+        "tool_use_id": "toolu_1",
+    }
+    assert handle(event, policy, tmp_path / "state").exit_code == BLOCK
+
+
+@pytest.mark.parametrize(
+    "tool, command",
+    [
+        # bash: \\ is an escaped backslash, so the newline after it ends the command.
+        ("Bash", "echo a\\\\\ngit push --force origin main"),
+        # PowerShell: `` is an escaped backtick; a backslash-newline is no continuation.
+        ("PowerShell", "echo a``\ngit push --force origin main"),
+        ("PowerShell", "echo a\\\ngit push --force origin main"),
+    ],
+)
+def test_only_the_shells_own_continuation_is_joined(tmp_path: Path, tool: str, command: str):
+    rule = {"type": "string", "deny_patterns": [r"(?m)^git\s+push\s+--force"]}
+    policy = Policy.from_dict({"version": 1, "tools": {tool: {"args": {"command": rule}}}})
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "join",
+        "tool_name": tool,
+        "tool_input": {"command": command},
+        "tool_use_id": "toolu_1",
+    }
+    assert handle(event, policy, tmp_path / "state").exit_code == BLOCK
+
+
 def test_hook_denies_before_taint(tmp_path: Path) -> None:
     """A clean, untainted session: the rule blocks; the look-alike runs with no prompt."""
     workspace = tmp_path / "project"

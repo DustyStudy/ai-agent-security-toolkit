@@ -85,6 +85,8 @@ from agentsec.gateway.tokens import (
     TokenSettings,
     TokenStore,
     looks_like_token,
+    name_key,
+    owner_key,
 )
 from agentsec.integrations.litellm_policy import (
     _MAX_LISTED,
@@ -125,6 +127,7 @@ _REQUEST_FIELDS = {
     "frequency_penalty",
 }  # fmt: skip
 _MESSAGE_FIELDS = {"role", "content", "name", "tool_calls", "tool_call_id"}
+_AMBIGUOUS = object()  # a call id given to calls of two tools in one turn
 _ROLES = {"system", "developer", "user", "assistant", "tool"}
 _FINISH = {"stop", "length", "tool_calls", "content_filter"}
 WITHHELD_NOTICE = "A tool call was withheld by policy."
@@ -1099,7 +1102,7 @@ class Gateway:
             # Every identified route takes a slot: each writes an audit record, so each counts
             # against the user's limits. The slot covers the chat body read, so stalled uploads
             # count too.
-            with self._limiter.slot(user):
+            with self._limiter.slot(owner_key(user)):  # one person, every letter case
                 if path == "/v1/models" and method == "GET":
                     self._log_request(
                         "gateway_models_listed", user, groups, policies, gp, request_id
@@ -1234,7 +1237,7 @@ class Gateway:
                             body,
                             base,
                         )
-                        renamed = before.casefold() != name.casefold()
+                        renamed = name_key(before) != name_key(name)
                         if renamed:
                             # Renamed: the old sign-in name is no longer this person. Like a
                             # delete, only `token enable` lifts it: no SCIM write can.
@@ -1615,6 +1618,19 @@ class Gateway:
 
     # ------------------------------------------------------------------ admin
 
+    def close(self, timeout_s: float = 5.0) -> None:
+        """At shutdown: deliver what the SIEM feeds still hold (up to ``timeout_s`` each),
+        then stop them. Their workers are daemon threads, so records still queued at exit
+        were lost uncounted."""
+        for sink in self.metrics.delivery:
+            try:  # one failing feed must not keep the others from delivering
+                if isinstance(sink, BackgroundSink):
+                    sink.close(timeout_s)
+                elif callable(close := getattr(sink, "close", None)):
+                    close()
+            except Exception as e:  # noqa: BLE001 - shutdown goes on; logged by type only
+                _LOG.error("closing an audit delivery sink failed: %s", type(e).__name__)
+
     async def admin(self, scope: Scope, receive: Receive, send: Send) -> None:
         """The admin listener: /healthz, /readyz, /metrics, /dashboard, /evidence/. Loopback only.
 
@@ -1842,7 +1858,7 @@ class Gateway:
         revoked, disabled = 0, False
         if self._oidc is not None:
             # First: a JWT checked after the store's revocation would otherwise still pass.
-            self._oidc.revoked_before[user.casefold()] = time.time()
+            self._oidc.revoked_before[user] = time.time()  # keyed by name_key
         if self._tokens is not None:
             store = self._tokens
             # Any letter case of the name: SCIM userName is case-insensitive, and the IdP's
@@ -2190,7 +2206,7 @@ class Gateway:
             CANCEL.reset(token)
         if self._budget is not None:
             try:
-                self._budget.check(user)
+                self._budget.check(owner_key(user))
             except HttpError as e:
                 log.log("gateway_budget_exceeded", retry_after_s=e.retry_after)
                 e.audited = True
@@ -2217,12 +2233,12 @@ class Gateway:
             if self._budget is not None:
                 # The model may still be generating: charge the upper bound, or a user who keeps
                 # timing out keeps the model busy without ever reaching the budget.
-                self._budget.charge(user, req["max_tokens"])
+                self._budget.charge(owner_key(user), req["max_tokens"])
             raise HttpError(504, "upstream timeout", "upstream_timeout") from None
         if self._budget is not None:
             # Charged before the checks: a blocked answer still cost the tokens.
             usage = raw.get("usage") if isinstance(raw, dict) else None
-            self._budget.charge(user, _tokens_used(usage, req["max_tokens"]))
+            self._budget.charge(owner_key(user), _tokens_used(usage, req["max_tokens"]))
 
         result = self._check_response(raw, mw, session, enforce, log, gp)
         result.update(
@@ -2346,7 +2362,7 @@ class Gateway:
             upstream_events.close()  # client gone or upstream failed: stop the upstream too
             if self._budget is not None and started:
                 # A cut stream without a usage event is charged max_tokens: an upper bound.
-                self._budget.charge(user, _tokens_used(usage, max_tokens))
+                self._budget.charge(owner_key(user), _tokens_used(usage, max_tokens))
 
         raw = {
             "choices": [
@@ -2670,17 +2686,24 @@ class Gateway:
         called: dict[str, Any] = {}  # tool_call_id -> tool name, for the data-flow record
         for i, m in enumerate(req["messages"]):
             where = f"{m['role']}[{i}]"
+            turn: dict[str, Any] = {}
             for tc in m.get("tool_calls") or () if m["role"] == "assistant" else ():
                 fn = tc.get("function") if isinstance(tc, dict) else None
                 if isinstance(fn, dict) and isinstance(tc.get("id"), str):
-                    called[tc["id"]] = fn.get("name")
+                    # One id on calls of two tools in one turn: which one a result is from is
+                    # unknown, so it is recorded as unknown (_AMBIGUOUS never names a rule).
+                    seen = turn.setdefault(tc["id"], fn.get("name"))
+                    turn[tc["id"]] = seen if seen == fn.get("name") else _AMBIGUOUS
+            called.update(turn)  # a later turn may number its calls the same way again
             untrusted = m["role"] == "tool"
             if untrusted:
                 # Taint whatever the content: an image or an empty list is still a tool result.
                 session.mark_untrusted(f"tool[{i}]")
                 call_id = m.get("tool_call_id")
-                name = called.get(call_id) if isinstance(call_id, str) else None
-                name = name or m.get("name")
+                # The message's own name only when its id matches no call: a call whose name is
+                # empty must not let the result claim another tool's name.
+                mapped = isinstance(call_id, str) and call_id in called
+                name = called[call_id] if mapped else m.get("name")
                 if mw.guard is not None:
                     # No matching call: recorded under a name no rule has (fail closed).
                     who = name if isinstance(name, str) else f"tool[{i}]"

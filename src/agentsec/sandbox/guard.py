@@ -7,6 +7,7 @@ import copy
 import functools
 import hashlib
 import inspect
+import json
 import math
 import threading
 import time
@@ -64,6 +65,14 @@ _TAINT_PREFIX = "session has ingested untrusted content"
 _DATAFLOW_PREFIX = "arguments repeat sensitive data a tool returned"
 
 
+def _arguments_digest(arguments: Any) -> bytes | None:
+    try:
+        text = json.dumps(arguments, sort_keys=True, ensure_ascii=False, allow_nan=True)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+
+
 @dataclass
 class Session:
     """Per-conversation state: call counters and the untrusted-content taint flag.
@@ -88,6 +97,11 @@ class Session:
     dlp_sensitive: set[bytes] = field(default_factory=set, repr=False)
     sensitive_sources: list[str] = field(default_factory=list)
     sensitive_overflow: bool = False
+    # The last write-back answer: (call, recorded set sizes and argument digest, reason), for
+    # the commit re-check.
+    flow_memo: tuple[Any, tuple[int, int, bytes], str | None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def mark_untrusted(self, source: str) -> None:
         self.tainted = True
@@ -376,7 +390,9 @@ class ToolGuard:
             try:
                 if "ssrf" in active and (headers := argchecks.host_overrides(value)):
                     hit["ssrf"] = f"a {headers[0]!r} header override"
-                for text, is_key in argchecks.strings(value):
+                # An undeclared name (allow_extra_args) is the caller's text too: read it as a key.
+                scanned = value if declared is not None else {arg_name: value}
+                for text, is_key in argchecks.strings(scanned):
                     for check in active:
                         if check in hit:
                             continue
@@ -414,13 +430,32 @@ class ToolGuard:
             return f"{_DATAFLOW_PREFIX} ({sources}); too much was recorded to tell which"
         if not recorded:
             return None
+        # The commit re-check of the same call reuses this answer when nothing was recorded
+        # since (the sets only grow) and the arguments are unchanged (an approver or DNS await
+        # lies between the two), so a large call is not fingerprinted twice. Arguments that do
+        # not serialise to JSON are always checked again.
+        digest = _arguments_digest(call.arguments)
+        memo = session.flow_memo
+        state = (len(session.sensitive), len(session.dlp_sensitive), digest or b"")
+        if digest is not None and memo is not None and memo[0] is call and memo[1] == state:
+            return memo[2]
+        why = self._dataflow_hit(call, recorded, sources)
+        session.flow_memo = (call, state, why) if digest is not None else None
+        return why
+
+    @staticmethod
+    def _dataflow_hit(call: ToolCall, recorded: set[bytes], sources: str) -> str | None:
+        inner = argchecks.Inner(recorded)  # one budget for every argument of the call
         try:
             for arg_name, value in call.arguments.items():
-                if argchecks.value_fingerprints(value) & recorded:
+                if argchecks.value_fingerprints(value, inner) & recorded:
                     return f"{_DATAFLOW_PREFIX} ({sources}) in argument {arg_name!r}"
-            # A value split across arguments ("carlos@" in one, "corp.example" in the next).
-            if len(call.arguments) > 1 and argchecks.value_fingerprints(call.arguments) & recorded:
-                return f"{_DATAFLOW_PREFIX} ({sources}) across the arguments"
+            # The argument names (allow_extra_args lets the data be a name), and a value split
+            # across arguments or between a name and its value ("carlos@" in one,
+            # "corp.example" in the next, either order). The name is not echoed: it may be the
+            # data.
+            if argchecks.value_fingerprints(call.arguments, inner) & recorded:
+                return f"{_DATAFLOW_PREFIX} ({sources}) in the argument names or across them"
         except argchecks.Unreadable as exc:
             return f"{_DATAFLOW_PREFIX} ({sources})? the arguments are {exc}"
         return None
@@ -760,7 +795,11 @@ class ToolGuard:
             raise ToolDenied(decision)
         rule = self.policy.tools[call.name]
         call = self._pin_paths(call, rule, session)
-        result = fn(**call.arguments)
+        try:
+            result = fn(**call.arguments)
+        except Exception as exc:
+            self._record_failure(call.name, exc, session)
+            raise
         if inspect.isawaitable(result):
             # Calling an async tool from the sync path would hand the model a coroutine
             # object as if it were the tool's output, and the tool would never run.
@@ -791,16 +830,29 @@ class ToolGuard:
             raise ToolDenied(decision)
         rule = self.policy.tools[call.name]
         call = self._pin_paths(call, rule, session)
-        if _is_coroutine_callable(fn):
-            result = await fn(**call.arguments)
-        else:
-            result = await asyncio.to_thread(fn, **call.arguments)
-            if inspect.isawaitable(result):
-                result = await result
+        try:
+            if _is_coroutine_callable(fn):
+                result = await fn(**call.arguments)
+            else:
+                result = await asyncio.to_thread(fn, **call.arguments)
+                if inspect.isawaitable(result):
+                    result = await result
+        except Exception as exc:
+            await asyncio.to_thread(self._record_failure, call.name, exc, session)
+            raise
         await asyncio.to_thread(self.record_result, call.name, result, session)
         # Off the event loop: redacting a large result for the record takes seconds.
         await asyncio.to_thread(self._audit, "tool_result", session, tool=call.name, result=result)
         return result
+
+    def _record_failure(self, call_name: str, exc: Exception, session: Session) -> None:
+        # Callers (the adapters among them) hand exception text to the model, so it is a result
+        # of the tool too: a returns_sensitive tool must not launder its data through a raise.
+        try:
+            text: Any = f"{type(exc).__name__}: {exc}"
+        except Exception:  # noqa: BLE001 - unprintable: record the object, which fails closed
+            text = exc
+        self.record_result(call_name, text, session)
 
     def _pin_paths(self, call: ToolCall, rule: ToolRule, session: Session) -> ToolCall:
         """Hand the tool the symlink-free path the guard checked, re-checked just before the call.

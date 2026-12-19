@@ -18,8 +18,17 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
+from urllib.parse import unquote
 
-from agentsec.middleware.redact import _fold_char
+from agentsec.middleware.redact import (
+    _CSV_HEADER_CELL,
+    _DELIM_ROW,
+    _HEADER_LABEL,
+    _PSV_HEADER_CELL,
+    _fold_char,
+    _table_cells,
+    fold,
+)
 from agentsec.middleware.validators import (
     _TAG_NAME,
     _VOID_TAGS,
@@ -30,11 +39,118 @@ from agentsec.middleware.validators import (
     _skips,
     _string_levels,
     _unescape,
+    _variants,
     css_decoded,
 )
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
+
+
+def _credential_header(line: str, nxt: str) -> bool:
+    """Whether ``line`` heads a table with a credential column, read as redact's
+    _table_findings reads it (``nxt`` is the line after, for a Markdown delimiter row)."""
+    bare = line.rstrip("\r")
+    if "|" in line:
+        if not (
+            _DELIM_ROW.fullmatch(nxt.strip())
+            or all(_PSV_HEADER_CELL.fullmatch(c) for c in bare.strip(" \t|").split("|"))
+        ):
+            return False
+        kind = "md"
+    elif "\t" in line or "," in line or ";" in line:
+        sep = "\t" if "\t" in line else "," if "," in line else ";"
+        parts = bare.split(sep)
+        if parts[-1].strip() == "" and len(parts) > 1:
+            parts.pop()
+        if len(parts) < 2 or not all(_CSV_HEADER_CELL.fullmatch(c) for c in parts):
+            return False
+        kind = "tsv" if sep == "\t" else sep
+    else:
+        return False
+    return any(_HEADER_LABEL.fullmatch(line, a, b) for a, b in _table_cells(line, kind))
+
+
+# Values a rule reads only once closed (or 4096 long), or near a marker that may come later:
+# a window ending inside one, or holding one, flags nothing yet, so the rest waits.
+_OPEN_VALUE = re.compile(
+    # SQL IDENTIFIED BY / PASSWORD / SET PASSWORD ... = 'x, the quote not yet closed.
+    r"(?i:identified[ \t]+(?:with[ \t]+\S{1,64}[ \t]+)?by[ \t]+(?:password[ \t]+)?"
+    r"|(?<![\w-])(?:create|alter)[ \t]+(?:user|role|login)[ \t][^;\n]{0,256}?"
+    r"(?<![\w-])password[ \t]+"
+    r"|(?<![\w-])set[ \t]+password[ \t]+for[ \t][^=;\n]{0,256}=[ \t]*"
+    r"(?:password[ \t]*\([ \t]*)?)"
+    r"(['\"])(?:(?!\1)[^\\\n]|\\.|\1\1)*+\Z"
+    # An element named for a credential, its closing tag not yet here (CDATA included).
+    r"|<([\w.:-]{0,64}?(?i:pass|pwd|secret|token|key|credential|auth)[\w.:-]{0,64})"
+    r"(?:[ \t][^<>\n]{0,256})?>(?:(?!</\2\s*>)[^<]|<(?!/\2\s*>))*+\Z"
+    # An HTML row whose label cell names a credential, the value cell still open.
+    r"|(?i:pass\w*|pwd|secret\w*|token|api[_ -]?key)\W{0,8}(?i:</t[dh]>\s*<td|</dt>\s*<dd)"
+    r"(?:\s[^<>]{0,256})?>(?:\s|<[^<>]{0,256}>)*+[^\s<]*+\Z"
+    # A JWK private member (d p q dp dq qi k): its "kty" may come after the window.
+    # (also escaped inside a JSON string: {\"d\": \"...\"}).
+    r"|(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
+    r"|(?m:^)[ \t]*+(?:[-*][ \t]++)?(?:d|p|q|dp|dq|qi|k)"
+    r"|[{,][ \t]*+(?:\r?\n[ \t]*+)?(?:d|p|q|dp|dq|qi|k))"
+    r"[ \t]*+(?:\r?\n[ \t]*+)?:[ \t]*+(?:\r?\n[ \t]*+)?(?:\\{0,7}[\"'])?[A-Za-z0-9_-]{16}"
+)
+
+
+def _open_value(window: str) -> bool:
+    # Also every reading the final check takes (JSON \u escapes, rendered Markdown and HTML),
+    # or a value it finds only there streams first.
+    readings = _readings(window)
+    if any(c in window[1:] for c in "\\*_`<&~["):  # [1:]: the window opens with "<\n"
+        readings += [fold(v) for v in _variants(window)]
+    return any(_OPEN_VALUE.search(reading) for reading in readings)
+
+
+def _readings(text: str) -> list[str]:
+    """``text`` as the detectors read it: folded, HTML-decoded, percent-decoded, and with the
+    JSON string escapes of a table quoted inside a string read as line breaks and tabs."""
+    readings = [fold(text)]
+    if "&" in readings[0]:
+        readings.append(fold(_unescape(readings[0])))
+    if "%" in readings[0]:
+        readings.append(fold(unquote(readings[0])))
+    if "\\" in readings[0]:
+        escaped = readings[0].replace("\\r", "").replace("\\n", "\n")
+        readings.append(escaped.replace("\\t", "\t"))
+    return readings
+
+
+def _table_header(text: str) -> bool:
+    """Whether a complete line of ``text`` heads a table with a credential column."""
+    for reading in _readings(text):
+        lines = reading.split("\n")
+        if any(_credential_header(lines[i], lines[i + 1]) for i in range(len(lines) - 1)):
+            return True
+    return False
+
+
+def _loose_header(line: str) -> bool:
+    """Whether a line too long to read whole could head a table with a credential column: a
+    table separator and a credential name anywhere in it (fail closed)."""
+    return any(
+        any(c in r for c in "|,\t;") and _HEADER_LABEL.search(r) is not None
+        for r in _readings(line)
+    )
+
+
+_TH = re.compile(r"<th(?:\s[^<>]{0,256})?>", re.IGNORECASE)
+_TAGS = re.compile(r"<[^<>]{0,256}>")
+
+
+def _html_header(text: str) -> bool:
+    """Whether ``text`` has an HTML header cell naming a credential column, read loosely
+    (fail closed): up to 300 characters after the <th>, tags dropped."""
+    if not any(c in text for c in "<&%"):
+        return False
+    for reading in _readings(text):
+        for m in _TH.finditer(reading):
+            if _HEADER_LABEL.search(_TAGS.sub(" ", reading[m.end() : m.end() + 300])):
+                return True
+    return False
 
 
 def _one_space(run: re.Match[str]) -> str:
@@ -46,6 +162,37 @@ def _one_space(run: re.Match[str]) -> str:
 # So does any <style>: in <svg> or <math> its text is HTML-decoded, and "&#000...117;" (any
 # number of zeros) pads the opener itself ("url(") apart, past what one window can decode.
 _CSS_FETCH = re.compile(r"url\(|@import|image-set\(|<style", re.IGNORECASE)
+# A value-first name/value pair ("value": x, ..., "name": "DB_PASSWORD") is redacted only once
+# its name arrives, which can be far past the window: a value key sends the rest to the final check.
+_VALUE_KEY = re.compile(
+    r"(?<![\w-])(?:parameter[_-]?)?value(\\{0,7}[\"'])?[ \t]*([:=])", re.IGNORECASE
+)
+# A quoted value attribute whose tag closes after it (<input name="items[]" value="a">): the
+# unquoted-key rule's gap of fields cannot cross the ">", so no name can follow. Strings are
+# read as that rule reads them (a backslash escapes a quote).
+_SHUT_VALUE = re.compile(
+    r"""[ \t]*(?:"(?:[^"\\\n]|\\.)*+"|'(?:[^'\\\n]|\\.)*+')"""
+    r"""(?:\s++[\w-]++\s*+=\s*+(?:"[^"\n]*+"|'[^'\n]*+'))*+\s*+/?>"""
+)
+
+
+def _value_first(window: str) -> bool:
+    """Whether ``window`` has a value key that a value-first name/value rule could still pair
+    with a name past it. Read as the detectors read it: folded (a zero-width space or soft
+    hyphen inside, fullwidth letters, quotes or colon), and HTML-decoded ("&#118;alue")."""
+    readings = [fold(window)]
+    if "&" in readings[0]:
+        readings.append(fold(_unescape(readings[0])))
+    if "%" in readings[0]:  # the secret rules also read percent-decoded windows ("%76alue")
+        readings.append(fold(unquote(readings[0])))
+    for text in readings:
+        pos = 0
+        while m := _VALUE_KEY.search(text, pos):
+            shut = None if m[1] or m[2] != "=" else _SHUT_VALUE.match(text, m.end())
+            if shut is None:
+                return True
+            pos = shut.end()  # the value keys inside this tag close at the same ">": linear
+    return False
 
 
 def unclosed(text: str, fence_open: bool) -> int:
@@ -399,6 +546,7 @@ class Holdback:
         self._next = 0  # _count at which the next check runs
         self._overflow: list[str] = []  # once buffering: everything else, unjoined
         self._fence_open = False  # whether the released text ends inside a code fence
+        self._line = ""  # released text after the last line read for a table header
         self.buffering = False
 
     def feed(self, piece: str) -> str:
@@ -451,6 +599,8 @@ class Holdback:
             or checked.violations
             or checked.text != window
             or _CSS_FETCH.search(css_decoded(window))
+            or _value_first(window)
+            or _open_value(window)
             or _ref_padding(window)
         ):
             self.buffering = True  # something to redact or block: the final check decides
@@ -459,6 +609,21 @@ class Holdback:
         self._base += limit
         del self._seen[: bisect_left(self._seen, self._base)]
         self._sent.append(out)
+        # A credential column's header names the values in every row below it, however far:
+        # once one is released (the window soon drops it, and its spaces are collapsed), the
+        # rest of the answer waits for the final check. A "|" line is read with the next one
+        # (a Markdown delimiter row), so the last complete one waits a line. A line too long
+        # to carry is read with the line before it, then only its last 8192 characters are
+        # kept; one that could head a table (a separator and a credential name) holds the rest.
+        lines = (self._line + out).split("\n")
+        done = len(lines) - (2 if len(lines) > 1 and "|" in lines[-2] else 1)
+        self._line = "\n".join(lines[done:])
+        if _table_header("\n".join(lines[: done + 1])):
+            self.buffering = True
+        elif len(self._line) > 8192:
+            if _table_header(self._line) or _loose_header(self._line.rsplit("\n", 1)[-1]):
+                self.buffering = True
+            self._line = self._line[-8192:]
         # Invisible characters dropped and whitespace runs collapsed, then cut to start at the
         # 2 * hold-th character from the end that no reading drops: markup does not crowd the
         # context out, and the cut is never inside markup. Released text ends outside markup
@@ -477,6 +642,8 @@ class Holdback:
         if mask is None or len(tail) - cut > self._cap:
             self.buffering = True
         self._tail = tail[cut:]
+        if _html_header(self._tail):  # an HTML <th> row: the same, and its cells span lines
+            self.buffering = True
         self._fence_open ^= out.count(FENCE) % 2 == 1
         return out
 

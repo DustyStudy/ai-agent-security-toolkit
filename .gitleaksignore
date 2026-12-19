@@ -60,3 +60,12 @@ f53165f7b6be6fff8976fd493898e6d7adc42289:tests/test_redact_and_validators.py:gen
 # Synthetic AWS-shaped values in the hook-events tests (PR 292 commit ada7aae), split like the other fixtures and renamed in a later commit so the merged file does not match.
 ada7aae3f5141d7dc4aa465eeee1a8f57133e867:tests/test_claude_code_hook_events.py:generic-api-key:23
 ada7aae3f5141d7dc4aa465eeee1a8f57133e867:tests/test_claude_code_hook_events.py:generic-api-key:26
+# Fake Qdrant API key in the lane C vector-DB scan tests (PR 309), split in a later commit so the merged file does not match.
+a4aa77611074a9e61dc69f799b4ec924765ee3cd:tests/test_secfix_dec18_lane_c_vdb.py:generic-api-key:355
+77da59b13c4378971a9645049a5110e11a6cbfc0:tests/test_secfix_dec18_lane_c_vdb.py:generic-api-key:255
+f0e61242751cfc42debe8c491e7b6f67452988a5:tests/test_secfix_dec18_lane_c_vdb.py:generic-api-key:292
+2ebad47d20a852418d57cb4df2ed580bf863d98b:tests/test_secfix_dec18_lane_c_vdb.py:generic-api-key:236
+# Fake Stripe key in a write-back test (lane C pass 4), since split as "sk_live_" + "..." like the other fixtures.
+60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:stripe-access-token:58
+60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:generic-api-key:58
+60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:generic-api-key:69

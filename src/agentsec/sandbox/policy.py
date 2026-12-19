@@ -446,6 +446,12 @@ def _build_tool(name: str, raw: Any) -> ToolRule:
     rule: ToolRule = _build(ToolRule, {**raw, "args": {}}, f"tools.{name}")
     rule.arg_checks = checks
     for arg_name, arg_raw in args_raw.items():
+        if not isinstance(arg_name, str):
+            # YAML 1.1 reads on/off/yes/no as bools, null/~ as None and 1 as an int: such a rule
+            # never matches a (string) argument name, so allow_extra_args would let it run free.
+            raise PolicyError(
+                f"tools.{name}.args: argument names must be strings, got {arg_name!r}; quote it"
+            )
         arg: ArgRule = _build(ArgRule, arg_raw or {}, f"tools.{name}.args.{arg_name}")
         if arg.type not in ARG_TYPES:
             raise PolicyError(f"tools.{name}.args.{arg_name}: unknown type {arg.type!r}")

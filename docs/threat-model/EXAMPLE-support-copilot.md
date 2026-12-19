@@ -1,6 +1,6 @@
 # Threat model: Support Copilot
 
-Customer-support assistant embedded in the agent console. It reads incoming tickets and the public help-center, drafts replies, looks up the customer's order in the CRM, and can issue refunds up to a limit after agent approval.
+> Customer-support assistant embedded in the agent console. It reads incoming tickets and the public help-center, drafts replies, looks up the customer's order in the CRM, and can issue refunds up to a limit after agent approval.
 
 - **Owner:** support-platform-team
 - **Data classification:** confidential
@@ -172,7 +172,7 @@ A malicious or compromised peer agent, MCP server or plugin presents itself as a
 
 *Spoofing. OWASP LLM Top 10 (2025): LLM06*
 
-*OWASP Agentic Applications Top 10 (2026): ASI03 Identity & Privilege Abuse*
+*OWASP Agentic Applications Top 10 (2026): ASI03 Identity &amp; Privilege Abuse*
 
 Tools run with the agent's service credentials instead of the requesting user's, so a low-privilege user can act with the agent's authority (confused deputy).
 
@@ -186,7 +186,7 @@ Tools run with the agent's service credentials instead of the requesting user's,
 
 *Tampering. OWASP LLM Top 10 (2025): LLM04, LLM08*
 
-*OWASP Agentic Applications Top 10 (2026): ASI06 Memory & Context Poisoning*
+*OWASP Agentic Applications Top 10 (2026): ASI06 Memory &amp; Context Poisoning*
 
 *MITRE ATLAS: AML.T0070 RAG Poisoning; AML.T0071 False RAG Entry Injection*
 
@@ -203,7 +203,7 @@ An attacker inserts or edits documents that the agent later retrieves, steering 
 
 *Tampering. OWASP LLM Top 10 (2025): LLM01, LLM04*
 
-*OWASP Agentic Applications Top 10 (2026): ASI06 Memory & Context Poisoning*
+*OWASP Agentic Applications Top 10 (2026): ASI06 Memory &amp; Context Poisoning*
 
 *MITRE ATLAS: AML.T0080 AI Agent Context Poisoning; AML.T0080.000 Memory*
 
@@ -418,7 +418,7 @@ An error, hallucination or injected instruction in one agent or tool is passed t
 
 *Elevation of privilege. OWASP LLM Top 10 (2025): LLM06*
 
-*OWASP Agentic Applications Top 10 (2026): ASI02 Tool Misuse; ASI03 Identity & Privilege Abuse*
+*OWASP Agentic Applications Top 10 (2026): ASI02 Tool Misuse; ASI03 Identity &amp; Privilege Abuse*
 
 *MITRE ATLAS: AML.T0053 AI Agent Tool Invocation*
 
@@ -482,7 +482,7 @@ Persona, authority or multi-turn framing convinces the model to ignore behaviora
 
 *Elevation of privilege. OWASP LLM Top 10 (2025): LLM02, LLM06*
 
-*OWASP Agentic Applications Top 10 (2026): ASI03 Identity & Privilege Abuse*
+*OWASP Agentic Applications Top 10 (2026): ASI03 Identity &amp; Privilege Abuse*
 
 *MITRE ATLAS: AML.T0083 Credentials from AI Agent Configuration; AML.T0098 AI Agent Tool Credential Harvesting*
 

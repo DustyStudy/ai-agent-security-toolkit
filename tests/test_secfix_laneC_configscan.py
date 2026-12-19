@@ -16,6 +16,7 @@ from agentsec.configscan import (
     scan_config,
 )
 from tests.test_configscan import write
+from tests.timing import cpu_budget
 
 KEY = " --api-key-file /etc/llama/keys"
 IMAGE = "ghcr.io/ggml-org/llama.cpp:server"
@@ -99,10 +100,9 @@ def test_docker_options():
     ["(" * 200_000, "$(" * 100_000, "`" * 200_000, "a=" * 100_000, "'(" * 100_000, "$" * 200_000],
 )
 def test_linear_on_long_lines(text):
-    start = time.perf_counter()
-    _split_command(text)
-    _docker_options(["-" + "d" * 200_000, "-" * 200_000])
-    assert time.perf_counter() - start < 1
+    with cpu_budget(1, "command reader"):
+        _split_command(text)
+        _docker_options(["-" + "d" * 200_000, "-" * 200_000])
 
 
 def server(tmp_path: Path, entry: dict) -> list[str]:
@@ -214,9 +214,8 @@ def test_wrappers_continuations_and_scope_clean(tmp_path, entry):
 )
 def test_model_server_rules_linear(script):
     scan = ConfigScan()
-    start = time.perf_counter()
-    _check_model_servers(scan, "x", sh(script), None)
-    assert time.perf_counter() - start < 1
+    with cpu_budget(1, "model-server rules"):
+        _check_model_servers(scan, "x", sh(script), None)
 
 
 def test_deeply_nested_launchers_fail_closed_fast(tmp_path):

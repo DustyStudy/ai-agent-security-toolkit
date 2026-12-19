@@ -62,13 +62,22 @@ def live_secrets(text: str) -> list[tuple[str, int]]:
     Let through: AWS's documented sample keys and other ``EXAMPLE`` placeholders, git SHAs and
     SHA-256 digests (no rule matches a bare hex string), and an access key ID alone.
     """
+    return [(kind, first) for kind, first, _ in _live_spans(text)]
+
+
+def _live_spans(text: str) -> list[tuple[str, int, int]]:
+    """(kind, first line, last line) of each live credential in ``text``, 1-based."""
     found = find_sensitive(
         text,
         include_pii=False,
         max_scan_chars=len(text),
         skip=lambda f: f.kind in NOT_LIVE or "example" in text[f.start : f.end].lower(),
     )
-    return [(f.kind, text.count("\n", 0, f.start) + 1) for f in found if f.category == "secret"]
+    return [
+        (f.kind, text.count("\n", 0, f.start) + 1, text.count("\n", 0, f.end) + 1)
+        for f in found
+        if f.category == "secret"
+    ]
 
 
 def prompt_secrets(prompt: str) -> str | None:
@@ -88,8 +97,32 @@ def prompt_secrets(prompt: str) -> str | None:
 _OPERATOR = re.compile(r"^[;&|()<>`\n]+$")
 
 
-def _segments(command: str) -> list[list[str]]:
-    """The simple commands of a shell line, split at ; & | ( ) < > and newlines.
+# A line continuation, removed even inside a word: in bash a newline after an odd run of
+# backslashes (\\ is an escaped backslash; Git for Windows' bash joins \<CR><LF> too); in
+# PowerShell after an odd run of backticks (a backslash there is a plain character).
+_JOIN = {
+    "Bash": re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n"),
+    "PowerShell": re.compile(r"(?<!`)((?:``)*)`(?:\r\n?|\n)"),
+}
+
+
+def join_lines(command: str, tool: str) -> str:
+    """``command`` with ``tool``'s line continuations removed, as the shell reads it."""
+    pattern = _JOIN.get(tool)
+    return pattern.sub(r"\1", command) if pattern else command
+
+
+def _shell_text(command: str, tool: str) -> str:
+    """The command as the commit check reads it: continuations joined, CR and CRLF made
+    newlines (a lone CR ends a line in PowerShell), PowerShell's backtick escapes removed
+    (co`mmit is commit there)."""
+    text = join_lines(command, tool).replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("`", "") if tool == "PowerShell" else text
+
+
+def _segments(command: str) -> list[tuple[str, list[str]]]:
+    """The simple commands of a shell line, split at ; & | ( ) < > and newlines, each with
+    the operators before it.
 
     shortcut: no variables, aliases, ``bash -c`` or subshell bodies are followed; a command
     that hides git behind one of them is not seen (see docs/REFERENCE.md).
@@ -99,13 +132,15 @@ def _segments(command: str) -> list[list[str]]:
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
-    out: list[list[str]] = [[]]
+    out: list[tuple[str, list[str]]] = [("", [])]
     for word in lex:
-        if _OPERATOR.match(word):
-            out.append([])
+        if not _OPERATOR.match(word):
+            out[-1][1].append(word)
+        elif out[-1][1]:
+            out.append((word, []))
         else:
-            out[-1].append(word)
-    return [s for s in out if s]
+            out[-1] = (out[-1][0] + word, [])
+    return [s for s in out if s[1]]
 
 
 _GIT = re.compile(r"^(?:.*[\\/])?git(?:\.exe)?$", re.IGNORECASE)
@@ -115,31 +150,190 @@ _GLOBAL_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--conf
                   "--exec-path", "--super-prefix"}  # fmt: skip
 
 
+# Folder changes (bash, cmd and PowerShell names and aliases, any case), the words in front
+# that do not hide one, and the bash/PowerShell switches that leave the target alone.
+_CHDIR = {"cd", "pushd", "chdir", "set-location", "sl", "push-location"}
+_CHDIR_BACK = {"popd", "pop-location"}  # back to a folder the hook does not track
+_CHDIR_PREFIX = {"builtin", "command", "!", "{", "time"}
+_CHDIR_IF = {"if", "then", "elif", "else", "do", "while", "until"}  # runs only maybe
+_CHDIR_SWITCH = {"-p", "-l", "-e", "-@", "--", "-passthru"}
+# PowerShell common parameters that take the next word (Set-Location x -ErrorAction Stop).
+_CHDIR_VALUED = {"-erroraction", "-ea", "-warningaction", "-wa", "-informationaction",
+                 "-infa", "-errorvariable", "-ev", "-warningvariable", "-wv",
+                 "-informationvariable", "-iv", "-outvariable", "-ov", "-outbuffer", "-ob",
+                 "-pipelinevariable", "-pv", "-stackname"}  # fmt: skip
+# Runs its argument as code: a folder-change word in it is a folder change not followed.
+_EVAL = {"eval", "iex", "invoke-expression", "source", "."}
+# A redirection between a command's words (2>/dev/null, &>log, >&2): not a separator.
+_REDIRECT = re.compile(r"&?[<>]+&?")
+
+
+def _folder_change(words: list[str]) -> tuple[bool, bool, str | None]:
+    """(whether ``words`` changes folder, whether under a keyword, the one folder it goes
+    to or None if not known)."""
+    keyword = False
+    while words and words[0].lower() in _CHDIR_PREFIX | _CHDIR_IF:
+        keyword |= words[0].lower() in _CHDIR_IF
+        words = words[1:]
+    name = words[0].lower() if words else ""
+    if name in _CHDIR_BACK:
+        return True, keyword, None
+    if name in _EVAL and _CHDIR_WORD.search(" ".join(words[1:])):
+        return True, keyword, None
+    if name not in _CHDIR:
+        return False, keyword, None
+    targets, i = [], 1
+    while i < len(words):
+        word = words[i].lower()
+        if word in ("-path", "-literalpath"):
+            i += 1
+            targets.append(words[i] if i < len(words) else "")
+        elif word.startswith(("-path:", "-literalpath:")):
+            targets.append(words[i].partition(":")[2])
+        elif word.partition(":")[0] in _CHDIR_VALUED:
+            i += 0 if ":" in word else 1
+        elif word not in _CHDIR_SWITCH:
+            targets.append(words[i])
+        i += 1
+    if len(targets) == 2 and targets[0].lower() == "/d":
+        targets = targets[1:]  # cmd's cd /d dir
+    # No folder (home), ~, - (the last one), a variable, an option or several: not followed.
+    if len(targets) != 1 or not targets[0] or targets[0][0] in "~-" or "$" in targets[0]:
+        return True, keyword, None
+    return True, keyword, targets[0]
+
+
+# A folder-change word anywhere in the text (also in a comment, a here-doc, a function
+# body, a script block, a quoted eval), and the words after it up to an operator.
+_CHDIR_WORD = re.compile(
+    r"(?i)(?<![^\s;&|(){}'\"`])(?:(cd|chdir|pushd|set-location|sl|push-location)"
+    r"(?=[\s.\\/]|$)|(popd|pop-location)(?![\w-]))"
+)
+_CHDIR_ARG = re.compile(r"""([;&|(){}<>\n`])|"([^"\n]*)"|'([^'\n]*)'|([^\s;&|(){}<>`'"]+)""")
+MAX_FOLDERS = 8  # folders a commit check reads; a command that names more is denied
+_MAX_TARGETS = 64
+
+
+def _chdir_targets(text: str) -> tuple[set[str], int, bool]:
+    """(the literal folders named after any folder-change word in ``text``, ``~`` for
+    none; how many such words; whether one names a folder that cannot be known: ``-``, a
+    variable, a subexpression, ``popd``)."""
+    targets: set[str] = set()
+    count, unknown = 0, False
+    for m in _CHDIR_WORD.finditer(text):
+        count += 1
+        if m[2] or count > _MAX_TARGETS * 4:  # past that many: not read, so not followed
+            unknown = True
+            continue
+        found = 0
+        for i, arg in enumerate(_CHDIR_ARG.finditer(text, m.end())):
+            if arg[1] is not None or i == 16:  # bounded: the scan stays linear
+                unknown |= arg[1] in ("(", "`") and not found  # Set-Location (Join-Path ..)
+                break
+            word = next(g for g in arg.groups()[1:] if g is not None)
+            if word.lower().startswith(("-path:", "-literalpath:")):
+                word = word.partition(":")[2]
+            if word == "-" or word[:1] in ("$", "%"):
+                unknown = True
+            elif word and not word.startswith("-"):
+                targets.add(word)
+                found += 1
+        if not found:
+            targets.add("~")  # cd alone: home
+    return targets, count, unknown
+
+
+def _scan_folders(bases: list[str], targets: set[str], steps: int) -> list[str] | None:
+    """``bases`` and every existing folder reached from them by up to ``steps`` changes to
+    ``targets``; None past MAX_FOLDERS."""
+    if len(targets) > _MAX_TARGETS:
+        return None
+    found = {os.path.normcase(os.path.normpath(b)): os.path.normpath(b) for b in bases}
+    frontier = list(found.values())
+    for _ in range(steps):
+        new = []
+        for base in frontier:
+            for target in targets:
+                path = os.path.normpath(os.path.join(base, os.path.expanduser(target)))
+                key = os.path.normcase(path)
+                if key not in found and os.path.isdir(path):
+                    found[key] = path
+                    new.append(path)
+        if len(found) > MAX_FOLDERS:
+            return None
+        if not new:
+            break
+        frontier = new
+    return list(found.values())
+
+
+def _move(base: str | None, target: str) -> str | None:
+    if os.path.isabs(target):
+        return target
+    return None if base is None else os.path.join(base, target)
+
+
 def _git_calls(
     command: str, cwd: str
-) -> Iterator[tuple[bool, str, list[str], list[str], list[str]]]:
+) -> Iterator[tuple[bool, str | None, list[str], list[str], list[str]]]:
     """(after another command, cwd, env assignments, global options, git subcommand + args)
     of each git call.
 
-    A ``cd dir`` before it moves the cwd for the calls after it, and ``-C dir`` for its own.
-    Git counts wherever it is in a simple command, so a wrapper or keyword in front
+    A folder change (``cd dir``, ``pushd``, ``Set-Location``, ``sl``, ...) is followed when
+    it surely runs before the calls after it: first in the line or a subshell, after ``;``,
+    ``&`` or a newline; or after ``&&``, for the calls joined to it by ``&&`` only (in
+    ``x && cd dir && git commit`` the commit runs only if the cd did). It holds until the
+    ``( ... )`` or backtick subshell it is in closes. Any other folder change (after ``||``
+    or ``|``; before ``|`` or ``&``; under ``if``/``then``; one after ``&&`` once a ``;``,
+    ``||``, ``|``, ``&`` or newline follows it; or to a folder not known: ``cd`` alone,
+    ``~``, ``-``, ``$x``, ``popd``) makes the cwd None. ``-C dir`` moves the cwd for its own
+    call. Git counts wherever it is in a simple command, so a wrapper or keyword in front
     (``env``, ``sudo``, ``time``, ``if``, ``!``) does not hide it.
     """
-    for n, words in enumerate(_segments(command)):
+    stack: list[tuple[str | None, bool]] = []
+    here_: str | None = cwd
+    tick = chain = False  # chain: here_ holds only while the commands are joined by &&
+    segments = _segments(command)
+    for n, (ops, words) in enumerate(segments):
+        fresh, sep = n == 0, ""
+        for op in re.findall(r"&>|>&|&&|\|\||[^&|]|[&|]", ops):
+            if op == "(" or (op == "`" and not tick):
+                stack.append((here_, chain))
+                fresh, chain = True, False  # first in a subshell
+            elif op in ")`":
+                here_, chain = stack.pop() if stack else (here_, chain)
+            elif not _REDIRECT.fullmatch(op):  # a redirection joins nothing
+                sep = op
+                if chain and op != "&&":
+                    here_, chain = None, False
+            tick ^= op == "`"
+        fresh |= sep in (";", "\n", "&")
         env = []
         while words and _ASSIGN.match(words[0]):
             env.append(words.pop(0))
         if not words:
             continue
-        if words[0] in ("cd", "pushd") and len(words) == 2:
-            cwd = os.path.join(cwd, words[1])
+        j = n + 1
+        while j < len(segments) and _REDIRECT.fullmatch(segments[j][0]):
+            if words[-1:] and words[-1].isdigit():
+                words = words[:-1]  # the 2 of 2>/dev/null is a stream, not an argument
+            words = words + segments[j][1][1:]  # the first word is the redirect's file
+            j += 1
+        moves, keyword, target = _folder_change(words)
+        if moves:
+            after = re.sub(r"[()`]", "", segments[j][0]) if j < len(segments) else ""
+            piped = after[:1] in ("&", "|") and after[:2] not in ("&&", "||")  # runs apart
+            if keyword or piped or target is None or not (fresh or sep == "&&"):
+                here_, chain = None, False
+            else:
+                here_, chain = _move(here_, target), chain or not fresh
             continue
         at = next((i for i, w in enumerate(words) if _GIT.match(w)), None)
         if at is None:
             continue
         env += [w for w in words[:at] if _ASSIGN.match(w)]  # env A=b git, sudo A=b git
         words = words[at:]
-        here, options, i = cwd, [], 1
+        here, options, i = here_, [], 1
         while i < len(words) and words[i].startswith("-"):
             option, eq, value = words[i].partition("=")
             if words[i].startswith("-C") and len(words[i]) > 2:
@@ -148,7 +342,7 @@ def _git_calls(
                 i += 1
                 value = words[i] if i < len(words) else ""
             if option == "-C":
-                here = os.path.join(here, value)
+                here = _move(here, value)
             options.append(option)
             i += 1
         yield n > 0, here, env, options, words[i:]
@@ -181,20 +375,60 @@ def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,)) -> str:
         return out.read().decode("utf-8", "replace")
 
 
-def _added_by_file(diff: str) -> dict[str, list[str]]:
-    """The added lines of a unified diff, by the file they are added to."""
-    files: dict[str, list[str]] = {}
-    name, header = "", False
-    for line in diff.splitlines():
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
+
+
+def _added_by_file(diff: str) -> dict[str, dict[int, str]]:
+    """The added lines of a unified diff by their 1-based line number in the new file, by
+    the file they are added to."""
+    files: dict[str, dict[int, str]] = {}
+    name, header, number = "", False, 0
+    for line in diff.split("\n"):  # git counts lines at \n only
+        hunk = _HUNK.match(line)
         if line.startswith("diff --git "):
             header = True
         elif header and line.startswith("+++ "):
             name = line[4:].removeprefix("b/")
-        elif line.startswith("@@"):
-            header = False
+        elif hunk:
+            header, number = False, int(hunk[1])
         elif not header and line.startswith("+"):
-            files.setdefault(name, []).append(line[1:])
+            files.setdefault(name, {})[number] = line[1:]
+            number += 1
+        elif not header and line.startswith(" "):
+            number += 1
     return files
+
+
+# An added line that is bare base64, as in the body of a PEM key: alone it matches no rule.
+_BARE_BASE64 = re.compile(r"^[A-Za-z0-9+/=]{40,}\s*$")
+
+
+def _whole_file_hits(cwd: str, diff: str, staged: bool) -> dict[str, set[str]]:
+    """The kinds of live credential in the whole new content of each changed file that
+    touch an added line. A key whose body is replaced keeps its BEGIN and END lines, so the
+    added lines alone hold bare base64 that no rule matches. Read only for a file with a
+    bare base64 line added; from the index (``git show :path``) or, for ``staged=False``,
+    the worktree. Raises GitError past MAX_DIFF_BYTES in all."""
+    hits: dict[str, set[str]] = {}
+    total, top = 0, ""
+    for name, lines in _added_by_file(diff).items():
+        if not any(_BARE_BASE64.match(text) for text in lines.values()):
+            continue
+        if staged:
+            text = _git(cwd, "show", f":{name}")  # :path is read from the top of the repo
+        else:
+            top = top or _git(cwd, "rev-parse", "--show-toplevel").strip()
+            path = Path(top, name)
+            if not path.is_file() or path.is_symlink():
+                continue
+            text = path.read_bytes().decode("utf-8", "replace")
+        total += len(text)
+        if total > MAX_DIFF_BYTES:
+            raise GitError(f"changed files are over {MAX_DIFF_BYTES} bytes")
+        for kind, first, last in _live_spans(text):
+            if any(first <= n <= last for n in lines):
+                hits.setdefault(name, set()).add(kind)
+    return hits
 
 
 def _untracked(cwd: str) -> dict[str, list[str]]:
@@ -263,30 +497,89 @@ def _commit_args(args: list[str]) -> tuple[bool, list[str]]:
     return beyond, messages
 
 
-def commit_secrets(command: str, cwd: str | None) -> list[str]:
-    """Reasons to deny a Bash ``command`` whose ``git commit`` would record a live credential.
+_UNFOLLOWED = (
+    "git commit after a folder change the hook does not follow (in a condition, a pipe or "
+    "the background, or to ~, -, a variable or popd): not checked"
+)
 
-    Fails closed: a git error, an output over MAX_DIFF_BYTES or a git environment override
-    is itself a reason.
+
+def _check_folder(here: str, beyond: bool, after: bool, messages: list[str]) -> list[str]:
+    """Reasons a commit in ``here`` would record a live credential: the staged diff, the
+    tracked changes when ``beyond`` or ``after``, untracked files when ``after``, and the
+    -m ``messages``."""
+    try:
+        diffs = [_git(here, "diff", "--cached", *DIFF)]
+        if beyond or after:
+            diffs.append(_git(here, "diff", *DIFF))
+        hits: dict[str, set[str]] = {}
+        for staged, diff in zip((True, False), diffs, strict=False):
+            for name, found in _whole_file_hits(here, diff, staged).items():
+                hits.setdefault(name, set()).update(found)
+        # A command before the commit (git add f, echo > f) can stage what the index
+        # does not hold yet: read untracked files whole as well.
+        untracked = _untracked(here) if after else {}
+    except (GitError, OSError) as exc:
+        return [f"commit secret check failed ({exc})"]
+    added: dict[str, list[str]] = {}
+    for diff in diffs:
+        for name, numbered in _added_by_file(diff).items():
+            added.setdefault(name, []).extend(numbered.values())
+    added.update(untracked)
+    for i, message in enumerate(messages):
+        added[f"commit message -m #{i + 1}"] = [message]
+    for name in hits:
+        added.setdefault(name, [])
+    reasons = []
+    for name, lines in added.items():
+        kinds = sorted({kind for kind, _ in live_secrets("\n".join(lines))} | hits.get(name, set()))
+        if kinds:
+            reasons.append(f"git commit would record a credential in {name} ({', '.join(kinds)})")
+    return reasons
+
+
+def _toplevel(folder: str) -> str:
+    """The repository's top folder, or "" when ``folder`` is not in one."""
+    return _git(folder, "rev-parse", "--show-toplevel", ok=(0, 128)).strip()
+
+
+def commit_secrets(command: str, cwd: str | None, tool: str = "Bash") -> list[str]:
+    """Reasons to deny a ``tool`` (Bash or PowerShell) ``command`` whose ``git commit``
+    would record a live credential.
+
+    Over-scans, so a folder change the parser misreads cannot move the commit out of
+    sight: besides the folder the parser says each commit runs in, it reads the starting
+    cwd and every existing folder that a folder-change word anywhere in the text names (a
+    comment, a here-doc, a function body, a script block, after ``||``), up to
+    MAX_FOLDERS. Fails closed: a git error, an output over MAX_DIFF_BYTES, a git
+    environment override, a folder that cannot be known or too many folders is a reason.
     """
-    reasons: list[str] = []
-    if "commit" not in re.sub(r"[\\'\"$]", "", command):  # c\ommit, co''mmit, co$'mmit'
-        return reasons  # most commands: no parsing, no git
-    if _MOVES_GIT.search(command):
+    text = _shell_text(command, tool)
+    # c\ommit, co''mmit, co$'mmit', com\<newline>mit
+    if "commit" not in re.sub(r"[\\'\"$]", "", text):
+        return []  # most commands: no parsing, no git
+    if _MOVES_GIT.search(text):
         # Set anywhere in the line (export, $env:, a prefix): the check would read another
         # repository or index than the commit does.
         return ["git commit: a GIT_* repository or index override is not checked for secrets"]
     try:
-        calls = list(_git_calls(command, cwd or ""))
+        calls = list(_git_calls(text, cwd or ""))
     except ValueError:
         # Unbalanced quotes (a heredoc with an apostrophe): unreadable, so a commit in it
         # cannot be ruled out.
         return ["git commit: the command line could not be read to check it for secrets"]
-    for after, here, env, options, sub in calls:
-        if not sub or sub[0] != "commit":
-            continue
-        if cwd is None:
-            reasons.append("git commit: the hook input has no cwd to check it in")
+    commits = [c for c in calls if c[4][:1] == ["commit"]]
+    if not commits:
+        return []
+    if cwd is None:
+        return ["git commit: the hook input has no cwd to check it in"]
+    # The joined text and the raw one: a continuation the shell does not join cannot hide
+    # a folder change.
+    targets, steps, unknown = _chdir_targets(text + "\n" + command.replace("\r", "\n"))
+    reasons = [_UNFOLLOWED] if unknown else []
+    primary: list[tuple[str, bool, bool, list[str]]] = []
+    for after, here, env, options, sub in commits:
+        if here is None:
+            reasons.append(_UNFOLLOWED)
             continue
         # The check would read another repository or index than the commit does.
         moved = [a.split("=")[0] for a in env if a.startswith("GIT_")] + [
@@ -296,27 +589,30 @@ def commit_secrets(command: str, cwd: str | None) -> list[str]:
             reasons.append(f"git commit with {', '.join(moved)} is not checked for secrets")
             continue
         beyond, messages = _commit_args(sub[1:])
-        try:
-            diff = _git(here, "diff", "--cached", *DIFF)
-            if beyond or after:
-                diff += "\n" + _git(here, "diff", *DIFF)
-            # A command before the commit (git add f, echo > f) can stage what the index
-            # does not hold yet: read untracked files whole as well.
-            untracked = _untracked(here) if after else {}
-        except (GitError, OSError) as exc:
-            reasons.append(f"commit secret check failed ({exc})")
-            continue
-        added = _added_by_file(diff)
-        added.update(untracked)
-        for i, message in enumerate(messages):
-            added[f"commit message -m #{i + 1}"] = [message]
-        for name, lines in added.items():
-            kinds = sorted({kind for kind, _ in live_secrets("\n".join(lines))})
-            if kinds:
-                reasons.append(
-                    f"git commit would record a credential in {name} ({', '.join(kinds)})"
-                )
-    return reasons
+        primary.append((here, beyond, after, messages))
+    if reasons:
+        return list(dict.fromkeys(reasons))
+    folders = _scan_folders([cwd, *(p[0] for p in primary)], targets, steps)
+    if folders is None:
+        return [f"git commit: the command changes to more than {MAX_FOLDERS} folders: not checked"]
+    for here, beyond, after, messages in primary:
+        reasons += _check_folder(here, beyond, after, messages)
+    # The other folders: one not in a repository is skipped, as is a repository already read.
+    beyond, after = any(p[1] for p in primary), any(p[2] for p in primary)
+    near = {os.path.normcase(os.path.normpath(p[0])) for p in primary}
+    tops: set[str] | None = None
+    try:
+        for folder in folders:
+            if os.path.normcase(folder) in near or not (top := _toplevel(folder)):
+                continue
+            if tops is None:
+                tops = {_toplevel(p[0]) for p in primary}
+            if top not in tops:
+                tops.add(top)
+                reasons += _check_folder(folder, beyond, after, [])
+    except (GitError, OSError) as exc:
+        reasons.append(f"commit secret check failed ({exc})")
+    return list(dict.fromkeys(reasons))
 
 
 # ---------------------------------------------------------------- own-remote push

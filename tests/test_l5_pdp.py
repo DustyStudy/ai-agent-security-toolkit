@@ -533,6 +533,35 @@ def test_hook_remote_cli_fails_closed(monkeypatch, capsys, tmp_path):
     assert cli_l5.cmd_hook_remote(args) == 2  # nothing listening on port 9
 
 
+def test_hook_remote_without_a_home_blocks(monkeypatch, capsys):
+    # An import-time Path.home() made every agentsec command exit 1 with no home directory,
+    # and Claude Code does not block on exit 1.
+    import argparse
+    import importlib
+    import io
+
+    def no_home() -> Path:
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(Path, "home", staticmethod(no_home))
+    try:
+        mod = importlib.reload(cli_l5)
+        monkeypatch.setenv(mod.TOKEN_ENV, TOKEN)
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}")))
+        args = argparse.Namespace(
+            pdp_url="http://127.0.0.1:9",
+            token_file=None,
+            timeout=1,
+            block_approvals=False,
+            state_dir=None,
+        )
+        assert mod.cmd_hook_remote(args) == 2
+        assert "no home" in capsys.readouterr().err
+    finally:
+        monkeypatch.undo()
+        importlib.reload(cli_l5)
+
+
 def test_cli_register_and_keygen(tmp_path):
     import argparse
 

@@ -119,6 +119,29 @@ def test_dead_tokens_are_pruned_a_week_later(tmp_path):
     assert [t["id"] for t in listed] == [kept]
 
 
+def test_the_cap_counts_every_spelling_but_self_service_stays_exact(tmp_path):
+    # One person signing in under several spellings holds the cap once. Listing and revoking
+    # stay exact: an IdP may issue "Alice" and "alice" to two people, and one must not read
+    # or revoke the other's tokens (an admin's `token revoke --user` reaches every case).
+    app, _, _ = gateway(tmp_path)
+    spellings = [b"alice", b"Alice", b"ALICE"]
+    ids = [issue(app, headers=[(b"x-auth-request-user", s), USER[1]])[1]["id"] for s in spellings]
+    other = [(b"x-auth-request-user", b"aLiCe"), USER[1]]
+    assert issue(app, headers=other)[0] == 409  # max_per_user is 3, across spellings
+    status, listed = call(app, "/tokens", method="GET", headers=other)
+    assert status == 200 and listed["data"] == []
+    assert call(app, f"/tokens/{ids[1]}", method="DELETE", headers=other)[0] == 404
+    assert (
+        call(
+            app,
+            f"/tokens/{ids[1]}",
+            method="DELETE",
+            headers=[(b"x-auth-request-user", b"Alice"), USER[1]],
+        )[0]
+        == 200
+    )
+
+
 def test_a_user_cannot_revoke_someone_elses_token(tmp_path):
     app, _, _ = gateway(tmp_path)
     issued = issue(app)[1]

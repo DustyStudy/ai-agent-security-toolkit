@@ -32,6 +32,7 @@ from typing import Any
 from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
 from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
+from agentsec.gateway.tokens import name_key, owner_key
 from agentsec.integrations.litellm_policy import _cross_matches, _Stop
 from agentsec.integrations.mcp import MAX_RESULT_BLOCKS, GuardedMCPClient, ToolPins, _strings
 from agentsec.middleware.audit import AuditLogger
@@ -254,14 +255,16 @@ class McpGateway:
         self._clock = clock
         self._blocklist = blocklist  # the gateway's current feeds, read on every call
         self._hook_args = hook_args  # ToolGuard arguments for the external policy service
-        self._states: dict[str, _State] = {}
+        self._states: dict[str, _State] = {}  # by owner_key(user)
         self._first_seen: dict[str, ToolPins] = {}  # per upstream without reviewed pins
         # MCP session id -> (the user who opened it, last seen). Kept until the SDK would have
         # expired the session too, so an id never becomes usable by someone else while alive.
         self._owners: dict[str, tuple[str, float]] = {}
         self._inflight: dict[str, int] = {}  # session id -> requests being served
         self._ended: dict[str, float] = {}  # session id -> when an admin revoked it
-        self._opening: dict[str, int] = {}  # user -> requests that may open a session
+        # owner_key(user) -> requests that may open a session: one person signing in under
+        # several letter cases holds the per-user cap once, as the token cap counts.
+        self._opening: dict[str, int] = {}
         # The SDK opens a session only for these versions (or none); others are sessionless.
         self._handshake = frozenset(HANDSHAKE_PROTOCOL_VERSIONS)
         server = Server(
@@ -291,7 +294,7 @@ class McpGateway:
             return
         if session_id is not None:
             owner = self._owners.get(session_id)
-            if owner is not None and owner[0] != caller.user:
+            if owner is not None and owner_key(owner[0]) != owner_key(caller.user):
                 # Another user's session id: answer exactly as for an unknown one.
                 await _plain(send, 404, b"Session not found")
                 return
@@ -326,19 +329,20 @@ class McpGateway:
                 if opened is not None and session_id is None and 200 <= status < 300:
                     self._owners.setdefault(opened, (caller.user, self._clock()))
                     if opening:  # counted as owned from here on, not as opening
-                        _decrement(self._opening, caller.user)
+                        _decrement(self._opening, owner_key(caller.user))
                         opening = False
             await send(message)
 
         if session_id is not None:
             self._inflight[session_id] = self._inflight.get(session_id, 0) + 1
         if opening:
-            self._opening[caller.user] = self._opening.get(caller.user, 0) + 1
+            who = owner_key(caller.user)
+            self._opening[who] = self._opening.get(who, 0) + 1
         try:
             await self._manager.handle_request(scope, receive, recording_send)
         finally:
             if opening:
-                _decrement(self._opening, caller.user)
+                _decrement(self._opening, owner_key(caller.user))
             if session_id is not None:
                 _decrement(self._inflight, session_id)
                 if session_id in self._owners:
@@ -346,17 +350,20 @@ class McpGateway:
 
     def _open_sessions(self, user: str) -> int:
         """Sessions ``user`` holds or is opening. Revoked ones are left out: an admin ended them."""
+        who = owner_key(user)
         held = sum(
-            1 for sid, (o, _) in self._owners.items() if o == user and sid not in self._ended
+            1
+            for sid, (o, _) in self._owners.items()
+            if owner_key(o) == who and sid not in self._ended
         )
-        return held + self._opening.get(user, 0)
+        return held + self._opening.get(who, 0)
 
     def end_sessions(self, user: str) -> int:
         """Refuse every MCP session ``user`` holds from now on. Returns how many."""
         now = self._clock()
-        ended = [
-            sid for sid, (owner, _) in self._owners.items() if owner.casefold() == user.casefold()
-        ]
+        # Unicode caseless, as disables and revokes match: matching more only fails closed.
+        key = name_key(user)
+        ended = [sid for sid, (owner, _) in self._owners.items() if name_key(owner) == key]
         for sid in ended:
             self._ended[sid] = now
         return len(ended)
@@ -380,9 +387,18 @@ class McpGateway:
     def _sweep(self) -> None:
         now = self._clock()
         idle = self._config.mcp_session_idle_s
-        stale = [u for u, s in self._states.items() if now - s.last_used > idle]
-        # Over capacity, only untainted state goes: evicting a tainted user would reset
-        # their taint. Users are authenticated, so tainted state is bounded by the users.
+        # Only untainted state goes, idle or over capacity: evicting a tainted user would reset
+        # their taint (wait out the idle time, come back clean). An idle tainted user's
+        # upstream connections still close. Users are authenticated, so tainted state is
+        # bounded by the users.
+        for st in self._states.values():
+            if now - st.last_used > idle and st.session.tainted:
+                st.close()
+        stale = [
+            u
+            for u, st in self._states.items()
+            if now - st.last_used > idle and not st.session.tainted
+        ]
         clean = sorted(
             (u for u, st in self._states.items() if u not in stale and not st.session.tainted),
             key=lambda u: self._states[u].last_used,
@@ -408,7 +424,10 @@ class McpGateway:
         if not isinstance(caller, Caller):
             # Only the gateway's handle() reaches the manager, so this is a bug: fail closed.
             raise PermissionError("MCP request without a gateway identity")
-        state = self._states.get(caller.user)
+        # One person in every letter case: a new spelling must not start a clean state
+        # (shed taint), as the session cap and the token cap count them.
+        key = owner_key(caller.user)
+        state = self._states.get(key)
         if state is None:
             label = f"mcp:{caller.request_id}"
             state = _State(
@@ -417,7 +436,7 @@ class McpGateway:
                 audit=self._audit.bind(actor=caller.user, session_id=label),
                 last_used=self._clock(),
             )
-            self._states[caller.user] = state
+            self._states[key] = state
         state.last_used = self._clock()
         return caller, state, (caller.policies.revision, caller.gp.group)
 
@@ -675,7 +694,9 @@ class McpGateway:
             elif isinstance(block, t.EmbeddedResource) and isinstance(
                 block.resource, t.TextResourceContents
             ):
-                resource = block.resource.model_copy(update={"text": clean(block.resource.text)})
+                text = clean(block.resource.text)
+                text = spotlight(text, source="a tool result") if mark else text
+                resource = block.resource.model_copy(update={"text": text})
                 block = block.model_copy(update={"resource": resource})
             content.append(block)
         structured = result.structured_content

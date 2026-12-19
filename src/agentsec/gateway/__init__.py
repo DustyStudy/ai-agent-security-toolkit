@@ -107,32 +107,35 @@ def serve(config: GatewayConfig) -> None:
             raise SystemExit(
                 f"admin listener failed to start on {config.admin_host}:{config.admin_port}"
             )
-    uvicorn.run(
-        gateway,
-        host=config.host,
-        port=config.port,
-        ssl_certfile=config.tls_cert_file,
-        ssl_keyfile=config.tls_key_file,
-        # The trusted-header check reads the TCP peer. With proxy_headers on, uvicorn would
-        # replace it with a client-supplied X-Forwarded-For and defeat that check.
-        proxy_headers=False,
-        server_header=False,
-        # The strict pure-Python h11 parser (ambiguous framing is rejected), with a deadline
-        # for the request head.
-        http=header_timeout_protocol(config.header_timeout_s),
-        # The gateway serves no websockets. Left on, uvicorn hands an upgrade request to
-        # another protocol object, outside the head deadline and the rest of this setup.
-        ws="none",
-        lifespan="off",
-        workers=1,  # one audit chain per process; see docs/design/GATEWAY.md
-        # Unauthenticated connections are otherwise unbounded: above the cap uvicorn answers
-        # 503 before the gateway (and its per-user limits) ever sees the request.
-        limit_concurrency=config.max_connections,
-        # Without it a SIGTERM waits for every open stream, until the orchestrator kills us.
-        # uvicorn takes whole seconds.
-        timeout_graceful_shutdown=max(1, round(config.shutdown_timeout_s)),
-        log_level="info",
-    )
+    try:
+        uvicorn.run(
+            gateway,
+            host=config.host,
+            port=config.port,
+            ssl_certfile=config.tls_cert_file,
+            ssl_keyfile=config.tls_key_file,
+            # The trusted-header check reads the TCP peer. With proxy_headers on, uvicorn
+            # would replace it with a client-supplied X-Forwarded-For and defeat that check.
+            proxy_headers=False,
+            server_header=False,
+            # The strict pure-Python h11 parser (ambiguous framing is rejected), with a
+            # deadline for the request head.
+            http=header_timeout_protocol(config.header_timeout_s),
+            # The gateway serves no websockets. Left on, uvicorn hands an upgrade request to
+            # another protocol object, outside the head deadline and the rest of this setup.
+            ws="none",
+            lifespan="off",
+            workers=1,  # one audit chain per process; see docs/design/GATEWAY.md
+            # Unauthenticated connections are otherwise unbounded: above the cap uvicorn
+            # answers 503 before the gateway (and its per-user limits) ever sees the request.
+            limit_concurrency=config.max_connections,
+            # Without it a SIGTERM waits for every open stream, until the orchestrator kills
+            # us. uvicorn takes whole seconds.
+            timeout_graceful_shutdown=max(1, round(config.shutdown_timeout_s)),
+            log_level="info",
+        )
+    finally:
+        gateway.close(config.shutdown_timeout_s)  # queued SIEM records go out, or are counted
 
 
 __all__ = [

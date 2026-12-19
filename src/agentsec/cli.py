@@ -349,6 +349,10 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
     findings = blocking + pin_findings
+    if not scan.items and not blocking and (args.update_pins or Path(args.path).is_file()):
+        # A wrong path must not pass, and an empty pin file would pin nothing.
+        print(f"error: no agent configuration found in {show(str(args.path))}", file=sys.stderr)
+        return 2
 
     def rows(found: list[ConfigFinding]) -> list[dict[str, str]]:
         # An item id holds names from the scanned files, so it is redacted and escaped too.
@@ -448,7 +452,7 @@ def cmd_corpus(args: argparse.Namespace) -> int:
         if args.action == "verify":
             try:
                 manifest = load_manifest(args.manifest, key)
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:  # TypeError: a non-ASCII signature
                 print(f"FAIL {exc}", file=sys.stderr)
                 return 1
             count, findings = verify_corpus(args.paths, manifest)
@@ -807,21 +811,26 @@ def cmd_token(args: argparse.Namespace) -> int:
 
     # No issue command: a token is issued only after an SSO sign-in (POST /tokens). Revocations
     # are recorded in the store; the gateway's audit chain belongs to the gateway process.
+    # --user is stripped: a pasted " alice" must not revoke nothing.
     if args.action == "list":
-        for t in store.list(user=args.user, any_case=True):
+        for t in store.list(user=args.user and args.user.strip(), any_case=True):
             state = "revoked" if t.revoked else "live"
             print(f"{t.id}  {t.user:<24} {state:<7} expires {when(t.expires)}  "
                   f"last used {when(t.last_used)}  {t.name}")  # fmt: skip
         return 0
     if args.action == "enable":
         # Undoes only the block that offboarding recorded; revoked tokens stay revoked.
-        enabled = store.enable_user(args.user, any_case=True)
+        enabled = store.enable_user(args.user.strip(), any_case=True)
         print(f"{args.user}: {'enabled' if enabled else 'was not disabled'}")
         return 0 if enabled else 1
     if (args.id is None) == (args.user is None):
         print("token revoke takes --id ID or --user USER", file=sys.stderr)
         return 2
-    count = int(store.revoke(args.id)) if args.id else store.revoke_user(args.user, any_case=True)
+    count = (
+        int(store.revoke(args.id))
+        if args.id
+        else store.revoke_user(args.user.strip(), any_case=True)
+    )
     print(f"revoked {count} token(s)")
     return 0 if count else 1  # a mistyped id or user must not look like a revocation
 
@@ -1198,7 +1207,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--events",
         help='JSON file, or - for stdin: {"disabled_users": [], "removed_groups": []}; omit to only retry',
     )
-    to.add_argument("--deadline-s", type=float, help="override tokens.offboarding_deadline_s")
+    to.add_argument("--deadline-s", type=_seconds, help="override tokens.offboarding_deadline_s")
     to.add_argument("--metrics-file", help="write Prometheus textfile metrics here")
     to.set_defaults(func=cmd_token_offboard)
     return p

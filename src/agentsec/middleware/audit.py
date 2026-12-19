@@ -527,7 +527,12 @@ class AuditLogger:
 
     def _clean_field(self, key: str, value: Any) -> Any:
         try:
-            return self._clean_item(key, value, keep=key in self._keep_fields)
+            keep = key in self._keep_fields
+            if key == "reasons" and isinstance(value, list | tuple):
+                # Our own sentences, one per check: each is cleaned alone. Read as a (name,
+                # value) pair or an argv, "... (github_token)" erased the deny reason after it.
+                return [self._clean(v, keep) for v in value]
+            return self._clean_item(key, value, keep=keep)
         except RecursionError:  # nesting too deep to walk: never logged raw, never lost silently
             return "[REDACTED:too_deep]"
 
@@ -567,6 +572,8 @@ class AuditLogger:
 
     # -- internals ---------------------------------------------------------
     def _clean(self, value: Any, keep: bool = False) -> Any:
+        if isinstance(value, str) and type(value) is not str:
+            value = str.__str__(value)  # its own methods (len, lower, isascii) may lie
         value = _huge(value)
         if isinstance(value, str):
             return self._clean_str(value, keep)

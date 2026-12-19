@@ -24,9 +24,12 @@ an account or card number, a key) or a run of five words. Only fingerprints are 
 
 from __future__ import annotations
 
+import base64
+import binascii
 import dataclasses
 import hashlib
 import html
+import json
 import re
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping
@@ -50,8 +53,11 @@ class Unreadable(ValueError):
 _MAX_DEPTH = 64
 
 
-def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
+def strings(value: Any, depth: int = 0, shown: bool = True) -> Iterator[tuple[str, bool]]:
     """Every string in a JSON-like value (numbers as text), with whether it is a mapping key.
+    An object outside any other object is also read as ``str()``: adapters show the model
+    ``json.dumps(result, default=str)``, which may differ from its fields (a UUID's hex, an
+    IP address, a pydantic field excluded from ``model_dump()``).
     Raises :class:`Unreadable` past 64 levels of nesting."""
     if depth > _MAX_DEPTH:
         raise Unreadable("nested too deeply to check")
@@ -61,18 +67,38 @@ def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
         for k, v in value.items():
             if k is not None and not isinstance(k, bool):
                 yield str(k), True
-            yield from strings(v, depth + 1)
+            yield from strings(v, depth + 1, shown)
     elif isinstance(value, list | tuple | set | frozenset):
         for v in value:
-            yield from strings(v, depth + 1)
+            yield from strings(v, depth + 1, shown)
     elif value is None or isinstance(value, bool):
         return
     elif isinstance(value, int | float):
         yield str(value), False
     elif isinstance(value, bytes | bytearray | memoryview):
-        yield bytes(value).decode("utf-8", "replace"), False
+        b = bytes(value)
+        yield b.decode("utf-8", "replace"), False
+        # UTF-16 text (a BOM, or ASCII with a NUL in every other byte) read as UTF-8 has
+        # its tokens split by NULs, while the model reads it fine from the bytes repr.
+        if b[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            yield b.decode("utf-16", "replace"), False
+        elif len(b) > 1 and not any(b[1::2]):
+            yield b.decode("utf-16-le", "replace"), False
+        elif len(b) > 1 and not any(b[0::2]):
+            yield b.decode("utf-16-be", "replace"), False
     else:
-        yield from strings(_fields(value), depth + 1)
+        held = _fields(value)
+        if shown and not isinstance(held, str):
+            # Only the outermost object: str() of it already holds the reprs inside, so
+            # reading each nested object's str() again would cost depth times the text.
+            try:
+                text = str(value)
+            except Exception as exc:  # noqa: BLE001 - a hostile __str__ fails closed
+                raise Unreadable(f"unreadable {type(value).__name__}") from exc
+            if len(text) > MAX_RECORD_CHARS:
+                raise Unreadable("too large to check")
+            yield text, False
+        yield from strings(held, depth + 1, False)
 
 
 def _fields(value: Any) -> Any:
@@ -90,6 +116,9 @@ def _fields(value: Any) -> Any:
             return {f.name: getattr(value, f.name, None) for f in dataclasses.fields(value)}
         if isinstance(value, Mapping):
             return dict(value.items())
+        # Before the fields: a file object (StringIO, TextIOWrapper) has an empty __dict__.
+        if isinstance(value, Iterator):
+            raise Unreadable("a one-shot iterator cannot be checked")
         held: dict[str, Any] = {}
         for cls in type(value).__mro__:  # __slots__ of every class, also beside a __dict__
             slots = cls.__dict__.get("__slots__", ())
@@ -102,8 +131,6 @@ def _fields(value: Any) -> Any:
             held.update(vars(value))
         if held or hasattr(value, "__dict__"):
             return held
-        if isinstance(value, Iterator):
-            raise Unreadable("a one-shot iterator cannot be checked")
         if isinstance(value, Iterable):
             return list(value)
         return str(value)
@@ -113,18 +140,24 @@ def _fields(value: Any) -> Any:
         raise Unreadable(f"unreadable {type(value).__name__}") from exc
 
 
-_UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
-# Slash look-alikes that Windows best-fit code pages turn into "/" or "\\" ("WorstFit").
-_SLASHES = str.maketrans(dict.fromkeys("\\\u2215\u2216\u2044\u29f5\u29f8\u29f9\ufe68\uff3c", "/"))
+# \uXXXX, \xXX and IIS %uXXXX escapes.
+_UNICODE_ESCAPE = re.compile(r"(?:\\u|%[uU])([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+# Slash look-alikes that Windows best-fit code pages turn into "/" or "\\" ("WorstFit"); the
+# yen and won signs are the backslash of the Japanese and Korean code pages (cp932, cp949).
+_SLASHES = str.maketrans(
+    dict.fromkeys("\\\u2215\u2216\u2044\u29f5\u29f8\u29f9\ufe68\uff3c\u00a5\u20a9", "/")
+)
 _BASE = (
     lambda t: unicodedata.normalize("NFKC", t),
     html.unescape,
     lambda t: _UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)), t),
     unquote,
 )
+_IDNA_DOTS = str.maketrans(dict.fromkeys("\u3002\uff0e\uff61", "."))
 _URLISH = (
     lambda t: t.replace("+", " ") if "+" in t else t,  # form encoding
     lambda t: re.sub(r"[\t\r\n]", "", t),  # WHATWG URL parsers drop these
+    lambda t: t.translate(_IDNA_DOTS),  # IDNA reads these as label separators: 127\u30020...
 )
 _MAX_ROUNDS = 8
 
@@ -169,7 +202,12 @@ _SQL = re.compile(
     r"""|['"`]\s*+xor\s*+['"`]"""
     # Numeric context: 1 OR 2>1, 1 || 1=1, 1 OR 3-2=1, 1 AND (SELECT 1)=1
     r"|(?:\b(?:or|and|xor)\b|\|\||&&)\s*+\(*+\s*+\d+\s*+(?:[-+*/]\s*+\d+\s*+)?(?:=|<>|!=|<|>)\s*+\d"
-    r"|\b(?:or|and)\s*+\(\s*+select\b"
+    # A subquery after a boolean or a concatenation: AND (SELECT ...), '||(SELECT ...)||', '+(SELECT
+    r"|(?:\b(?:or|and|xor)\b|\|\||&&|'\s*+\+)\s*+\(\s*+select\b"
+    # A quote break, then a function call compared: x' AND substring(password,1,1)='a
+    # (also in brackets, with quoted arguments: x' AND (ascii(substring('a',1,1)))>64)
+    r"""|['"`]\s*+(?:or|and|xor|&&|\|\|)[\s(]*+(?:not\b[\s(]*+)?`?[\w.]+`?\s*+\([^;]{0,100}?\)"""
+    r"[\s)]*+(?:=|<>|!=|<|>|like\b|in\b|is\b|between\b|regexp\b|rlike\b)"
     # OR TRUE, OR NOT 0, 1 OR 1 IN (1), OR 0x1=0x1, ' OR 'a' BETWEEN/IN/REGEXP/RLIKE ...
     r"|(?:\bor\b|\|\|)\s*+(?:not\s++)?(?:true|false|not\s++0)\b"
     r"|\d\s*+(?:\band\b|&&)\s*+(?:not\s++)?(?:true|false)\b"
@@ -180,9 +218,17 @@ _SQL = re.compile(
     r"|'\s*+(?:or|and)\s++'[^']{0,64}'\s*+(?:not\s++)?"
     r"(?:between|in|regexp|rlike|like|sounds\s++like)\b"
     r"|\bunion\b[\s(]*+(?:all\b|distinct(?:row)?\b)?[\s(]*+select\b"
-    r"|;\s*+(?:drop\s++(?:table|database|index|view|user|schema)|delete\s++from|insert\s++into"
-    r"|update\s++\w+\s++set|alter\s++(?:table|user|database)|create\s++(?:table|user|database)"
-    r"|truncate\b|exec(?:ute)?\s|shutdown\b|grant\s|declare\s++@|select\s[^;]{0,200}?\bfrom\b)"
+    # A stacked statement: ";" then any SQL statement verb, in any form ("; select(1)",
+    # "; delete users"), unless an English pronoun or article follows ("; update me").
+    r"|;[\s(]*+(?:select|insert|update|delete|replace|merge|upsert|values|table|with|drop"
+    r"|create|alter|truncate|rename|comment|grant|revoke|deny|exec|execute|call|do|declare"
+    r"|set|reset|show|describe|explain|use|copy|load|load_extension|attach|detach|pragma"
+    r"|vacuum|analyze|reindex|cluster|lock|unlock|handler|flush|install|uninstall|prepare"
+    r"|deallocate|begin|commit|rollback|savepoint|kill|shutdown|backup|restore|bulk"
+    r"|dbcc|waitfor|checkpoint|listen|notify|discard|refresh|purge|optimize|repair|import"
+    r"|cache|change|xa|signal|resignal|raiserror|throw|openrowset|reconfigure|(?:sp|xp)_\w+)\b"
+    r"(?![ \t]++(?:me|you|us|them|him|her|it|the|a|an|my|your|our|their|this|that|these"
+    r"|those|by|up|out|in|to|for|of|and|or|please|later|here|there|now|again|soon)\b)"
     r"""|'\s*+(?:--|#|/\*)"""
     r"|'\s*+(?:group\s++by|order\s++by|having)\b|\bhaving\s++\d+\s*+=\s*+\d+"
     r"|\b(?:sleep|pg_sleep|benchmark|dbms_pipe\.receive_message|load_file|extractvalue"
@@ -215,6 +261,32 @@ _SHELL = re.compile(
     r"|" + _SEP + r"(?:\$[a-z_0-9{]|%\w+%|\(\s*+" + _CMDS + r"\b)",
     re.IGNORECASE,
 )
+# What a shell drops from a word: empty or unset expansions (c$@at, c${u:-}at, c$1at, c$''at)
+# and cmd.exe carets (who^ami).
+_SHELL_EMPTY = re.compile(r"""\$(?:\{[^{}\s]{0,64}\}|[0-9@*#?!$_-]|''|"")|\^""")
+# An assignment's quoted or escaped value (A='x y', A=a\ b) as one word.
+_SHELL_ASSIGN = re.compile(
+    r"""\b([a-z_]\w*=)(?:'[^'\n]{0,256}'|"[^"\n]{0,256}"|(?:\\.|[^\s;|&'"\\])++)""", re.I
+)
+# A command after a separator behind an assignment, a wrapper (doas -u x, time -f %e, chroot /),
+# a shell keyword or grouping ({, !, then, do) or cmd.exe call/start: a listed command among
+# the next seven words.
+_SHELL_WRAPPED = re.compile(
+    _SEP + r"(?:[a-z_]\w*=\S*+|command|builtin|time|nice|ionice|doas|sudo|stdbuf|nohup|env|exec"
+    r"|xargs|setsid|chroot|strace|ltrace|unbuffer|timeout|taskset|chrt|flock|caffeinate|call"
+    r"|start|then|else|elif|do|if|while|until|[{(!])[ \t]++(?:[^\s;|&]++[ \t]++){0,6}"
+    + _CMDS
+    + r"(?=$|[\s;|&<>`)])",
+    re.IGNORECASE,
+)
+
+
+def _shell_words(t: str) -> tuple[str, ...]:
+    """The text as written and as a shell reads its words: without quotes and backslashes
+    inside a word (c'a't, \\cat, "cat"), empty expansions and carets."""
+    bare = re.sub(r"['\"\\]", "", t)
+    norm = re.sub(r"['\"\\]", "", _SHELL_ASSIGN.sub(r"\1x", _SHELL_EMPTY.sub("", t)))
+    return tuple(dict.fromkeys((t, re.sub(r"['\"]", "", t), bare, norm)))
 
 
 def _strip_sql_comments(t: str) -> str:
@@ -249,9 +321,8 @@ def payload_hits(text: str, check: str) -> bool:
             return True
         if check == "sql" and (_SQL.search(t) or _SQL.search(_strip_sql_comments(t))):
             return True
-        # Quotes and backslashes inside a word do not stop a shell: c'a't, \cat, "cat".
         if check == "shell" and any(
-            _SHELL.search(v) for v in (t, re.sub(r"['\"]", "", t), re.sub(r"['\"\\]", "", t))
+            _SHELL.search(v) or _SHELL_WRAPPED.search(v) for v in _shell_words(t)
         ):
             return True
     return len(text) > _MAX_TEXT
@@ -295,9 +366,17 @@ _HOST_HEADERS = {
     "forwarded",
     "x-http-host-override",
     "x-forwarded-for-host",
+    ":authority",
 }
 _HOST_LINE = re.compile(
     r"^[ \t]*(?:" + "|".join(re.escape(h) for h in _HOST_HEADERS) + r")[ \t]*:", re.I | re.M
+)
+# A host header name as a key in JSON-like text: {'Host': ...}, ("X-Forwarded-Host", ...).
+_HOST_KEY = re.compile(
+    r"""[{,\[(]\s*+["'`]?("""
+    + "|".join(re.escape(h) for h in _HOST_HEADERS)
+    + r""")["'`]?\s*+[:=,]""",
+    re.I,
 )
 # Names that reach internal services without a DNS answer to check: cloud metadata, container
 # and cluster names, and private-use TLDs (RFC 6762 .local, ICANN .internal, .home.arpa).
@@ -312,7 +391,7 @@ def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> lis
     ``url`` argument whose own URL its rule already checked, so read only what is nested in it
     (an open redirect's target)."""
     from agentsec.sandbox.policy import ArgRule
-    from agentsec.sandbox.validators import check_url
+    from agentsec.sandbox.validators import check_url, shown_host
 
     if _depth > 8:
         return ["URLs nested too deeply to check"]
@@ -357,11 +436,12 @@ def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> lis
             )
             out += [e for e in check_url(full, rule, resolve=False) if "scheme" not in e]
             try:
-                host = (urlsplit(full).hostname or "").rstrip(".")
+                shown = shown_host(urlsplit(full).netloc).rstrip(".")  # as written: see shown_host
             except ValueError:
-                host = ""
+                shown = ""
+            host = shown.lower()
             if host in _INTERNAL_NAMES or host.endswith(_INTERNAL_SUFFIXES):
-                out.append(f"host {host!r} is an internal name")
+                out.append(f"host {shown!r} is an internal name")
     if len(text) > _MAX_TEXT:
         out.append("too long to check")
     return list(dict.fromkeys(out))
@@ -395,6 +475,20 @@ def host_overrides(value: Any, depth: int = 0) -> list[str]:
             out.append(value[0])
         for v in value:
             out += host_overrides(v, depth + 1)
+    elif isinstance(value, str) and len(value) <= _MAX_TEXT:
+        text = value.lstrip("\ufeff \t\r\n")
+        if text[:1] not in ("{", "[", '"'):
+            return out
+        # Headers passed as a JSON string, '{"Host": "admin.corp"}', read as the object (also
+        # JSON-encoded twice); a JSON-like string json.loads refuses ({'Host': 'x'}, a trailing
+        # comma) is a hit when a host header name stands in it as a key.
+        try:
+            parsed = json.loads(text)
+        except (ValueError, RecursionError):
+            if text[:1] != '"' and (m := _HOST_KEY.search(text)):
+                out.append(m.group(1))
+            return out
+        out += host_overrides(parsed, depth + 1)
     return out
 
 
@@ -410,9 +504,38 @@ def _fp(s: str) -> bytes:
     return hashlib.blake2b(s.encode("utf-8", "surrogatepass"), digest_size=8).digest()
 
 
+# Unicode Default_Ignorable_Code_Point (invisible; not all are category Cf: variation
+# selectors, the combining grapheme joiner, Hangul fillers, Mongolian FVS), plus NUL.
+_IGNORABLE = dict.fromkeys(
+    c
+    for lo, hi in (
+        (0x00, 0x00),
+        (0xAD, 0xAD),
+        (0x34F, 0x34F),
+        (0x61C, 0x61C),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x206F),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFF8),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE0FFF),
+    )
+    for c in range(lo, hi + 1)
+)
+
+
 def _plain(text: str) -> str:
-    """NFKC, case-folded, without format characters (zero-width), other digits as ASCII."""
-    t = unicodedata.normalize("NFKC", text).casefold()
+    """NFKC, case-folded, without format or other default-ignorable characters (zero-width,
+    variation selectors, NUL), other digits as ASCII."""
+    t = unicodedata.normalize("NFKC", text).casefold().translate(_IGNORABLE)
     if t.isascii():
         return t
     return "".join(
@@ -422,32 +545,137 @@ def _plain(text: str) -> str:
     )
 
 
-def fingerprints(text: str) -> set[bytes]:
-    """Fingerprints of the data-like tokens and five-word runs in ``text``."""
-    out: set[bytes] = set()
+def _either_way(s: str) -> str:
+    """One form for a string and its reverse, so text sent reversed has the same fingerprint."""
+    r = s[::-1]
+    return r if r < s else s
+
+
+_DATA_MARK = re.compile(r"[\d@]")
+_NOT_DIGIT = re.compile(r"\D")
+
+
+# A recorded data token of _INNER_MIN to _INNER_MAX characters is also found inside a longer
+# token ("__key__", "xKEY"). Recording adds markers: the offset of its first digit or "@", its
+# first _INNER_MIN characters with that offset, and its length, also read reversed. A check
+# takes each digit or "@" of a token as that first mark (only offsets reaching back no further
+# than the previous mark), so it hashes about one prefix per character; only a recorded prefix
+# tries the recorded lengths.
+_INNER_MIN = 10
+_INNER_MAX = 128
+_OFFSETS = {_fp(f"o:{o}"): o for o in range(_INNER_MAX)}
+_LENGTHS = {_fp(f"l:{n}"): n for n in range(_INNER_MIN, _INNER_MAX + 1)}
+_PROBES = 100_000  # hashes one call may spend on inner matching; past it, it fails closed
+
+
+class Inner:
+    """What one check looks for inside longer tokens, with a budget every argument of the
+    call shares. Built from what the session recorded."""
+
+    def __init__(self, recorded: set[bytes]) -> None:
+        self.recorded = recorded
+        self.offsets = sorted(o for f, o in _OFFSETS.items() if f in recorded)
+        self.lengths = sorted(n for f, n in _LENGTHS.items() if f in recorded)
+        self.left = _PROBES
+        self.seen: set[str] = set()  # tokens already searched: a repeat adds no new hit
+
+    def _spend(self) -> None:
+        self.left -= 1
+        if self.left < 0:
+            raise Unreadable("too many data tokens to check")
+
+    def windows(self, k: str, out: set[str]) -> None:
+        """Add the windows of ``k`` that may be a recorded token."""
+        if len(k) <= _INNER_MIN or not self.offsets or k in self.seen:
+            return
+        self.seen.add(k)
+        prev = -1
+        for m in _DATA_MARK.finditer(k):
+            p = m.start()
+            for o in self.offsets:
+                if o >= p - prev:
+                    break  # the window would hold an earlier mark, so p is not its first
+                s = p - o
+                if s + _INNER_MIN > len(k):
+                    continue
+                self._spend()
+                if _fp(f"g:{o}:{k[s : s + _INNER_MIN]}") not in self.recorded:
+                    continue
+                for n in self.lengths:
+                    if s + n > len(k):
+                        break
+                    self._spend()
+                    out.add("t:" + _either_way(k[s : s + n]))
+            prev = p
+
+
+def _keys(text: str, out: set[str], inner: Inner | None = None) -> None:
+    """Add to ``out`` what :func:`fingerprints` hashes (collected first, so a repeat across
+    readings or within the text is hashed once). Without ``inner`` it records (adds the
+    markers); with it, also the windows of longer tokens that may be a recorded token."""
     t = _plain(text)
-    for m in _DATA.finditer(t):
-        tok = m.group(0).strip(".-+")
-        if len(tok) >= 6 and any(c.isdigit() or c == "@" for c in tok):
-            out.add(_fp("t:" + tok))
-    for m in _DIGITS.finditer(t):
-        digits = re.sub(r"\D", "", m.group(0))
-        if len(digits) >= 6:
-            out.add(_fp("d:" + digits))
+    toks = {m.strip(".-+") for m in _DATA.findall(t)}
+    data = [k for k in toks if len(k) >= 6 and _DATA_MARK.search(k)]
+    out.update("t:" + _either_way(k) for k in data)
+    for k in data:
+        if inner is not None:
+            inner.windows(k, out)
+        elif _INNER_MIN <= len(k) <= _INNER_MAX:
+            out.add(f"l:{len(k)}")
+            for w in (k, k[::-1]):
+                o = _DATA_MARK.search(w).start()  # type: ignore[union-attr]
+                out.update((f"o:{o}", f"g:{o}:{w[:_INNER_MIN]}"))
+    runs = {_NOT_DIGIT.sub("", m) for m in _DIGITS.findall(t)}
+    out.update("d:" + _either_way(d) for d in runs if len(d) >= 6)
     words = _WORD.findall(t)
-    for i in range(len(words) - _SHINGLE + 1):
-        out.add(_fp("w:" + " ".join(words[i : i + _SHINGLE])))
-    return out
+    shingles = map(" ".join, zip(*(words[i:] for i in range(_SHINGLE)), strict=False))
+    out.update("w:" + _either_way(s) for s in set(shingles))
+
+
+def fingerprints(text: str) -> set[bytes]:
+    """Fingerprints of the data-like tokens and five-word runs in ``text`` (also reversed)."""
+    keys: set[str] = set()
+    _keys(text, keys)
+    return set(map(_fp, keys))
+
+
+# A base64 (standard or URL-safe, also wrapped across lines) or hex run long enough to hold a
+# value worth hiding, and hex written in groups ("6a 64 6f 65", "6a:64:6f:65").
+_ENCODED_RUN = re.compile(r"[A-Za-z0-9+/_\-]{16,}(?:=*+\r?\n[A-Za-z0-9+/_\-]++)*+")
+_SPLIT_HEX = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{2,}+(?:[ :\-][0-9a-fA-F]{2,}+){2,}+")
+_URLSAFE = str.maketrans("-_", "+/")
+
+
+def _decoded_runs(text: str) -> Iterator[str]:
+    """The base64 and hex runs in ``text``, decoded (never longer than ``text``)."""
+    for m in _SPLIT_HEX.finditer(text):
+        run = re.sub(r"[ :\-]", "", m.group(0))
+        if len(run) % 2 == 0 and len(run) >= 16:
+            yield bytes.fromhex(run).decode("utf-8", "replace")
+    for m in _ENCODED_RUN.finditer(text):
+        run = re.sub(r"[=\r\n]", "", m.group(0))
+        if len(run) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in run):
+            yield bytes.fromhex(run).decode("utf-8", "replace")
+        b64 = run.translate(_URLSAFE)
+        if len(b64) % 4 == 1:
+            b64 = b64[:-1]
+        try:
+            raw = base64.b64decode(b64 + "=" * (-len(b64) % 4), validate=True)
+        except (binascii.Error, ValueError):
+            continue
+        yield raw.decode("utf-8", "replace")
 
 
 # Characters of one value read for fingerprints; past it a recording fails closed (overflow).
 MAX_RECORD_CHARS = 4_000_000
 
 
-def value_fingerprints(value: Any) -> set[bytes]:
+def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
     """Fingerprints of every string in ``value``, each decoded as :func:`readings` does, and of
     all of them joined (a value split across list items or arguments). Raises
-    :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS."""
+    :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS.
+    To record, leave ``inner`` out; to check, pass an :class:`Inner` of what was recorded (one
+    per call, shared by its arguments), so a recorded token is also found in a longer one."""
     found = list(strings(value))
     parts = [s for s, _key in found]
     if sum(map(len, parts)) > MAX_RECORD_CHARS:
@@ -457,7 +685,47 @@ def value_fingerprints(value: Any) -> set[bytes]:
     values = [s for s, key in found if not key]
     if len(values) > 1:
         texts += ["".join(values), " ".join(values)]
+    if inner is not None:
+        # Checking: the pieces also in reverse order, and with the mapping keys (a name under
+        # allow_extra_args may hold a piece). shortcut: other orders of 3+ pieces are not tried
+        # (n! readings); upgrade if a sink takes many short free-form arguments.
+        if len(values) > 1:
+            texts += ["".join(values[::-1]), " ".join(values[::-1])]
+        if len(parts) > len(values) and len(parts) > 1:
+            texts += ["".join(parts), "".join(parts[::-1])]
+        texts = list(dict.fromkeys(texts))
     for s in texts:
-        for t in readings(s) if len(s) < 100_000 else [s]:
-            out |= fingerprints(t)
+        # Every length is decoded: padding past a cutoff must not hide "carlos%40corp".
+        for t in readings(s) if len(s) < _LONG else _long_readings(s):
+            keys: set[str] = set()  # hashed per text, so memory stays one text's worth
+            _keys(t, keys, inner)
+            for decoded in _decoded_runs(t):
+                _keys(decoded, keys, inner)
+            out.update(map(_fp, keys))
     return out
+
+
+_LONG = 100_000
+_CHUNK = 8192
+_OVERLAP = 512  # a token or five-word run shorter than this is whole in some chunk
+
+
+def _long_readings(s: str) -> Iterator[str]:
+    """A long value as written, then each chunk that decoding changes, fully decoded with and
+    without the URL decoders: at most three passes over the text, whatever it holds.
+    shortcut: an encoded token longer than _OVERLAP can be split; full readings() if it matters."""
+    yield s
+    i = 0
+    while i < len(s):
+        end = min(i + _CHUNK, len(s))
+        if end < len(s) and (cut := s.rfind(" ", i + _CHUNK // 2, end)) > 0:
+            end = cut  # chunks end at a space, so no half token is fingerprinted
+        chunk = s[i:end]
+        base = _chain(chunk, _BASE)[-1]
+        for t in dict.fromkeys((base, _chain(base, (*_BASE, *_URLISH))[-1])):
+            if t != chunk:
+                yield t
+        if end >= len(s):
+            return
+        start = s.find(" ", end - _OVERLAP, end)
+        i = start + 1 if start > i else end - _OVERLAP

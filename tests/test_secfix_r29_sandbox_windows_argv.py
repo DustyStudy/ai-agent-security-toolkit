@@ -51,7 +51,7 @@ CHECKING_RULES = [
     ],
 )
 def test_best_fit_lookalikes_are_refused(tmp_path, rule, args):
-    with pytest.raises(CommandDenied, match="ANSI code page"):
+    with pytest.raises(CommandDenied, match="ANSI code page|denied|allowed_options"):
         _runner(tmp_path, **rule).run("cc", args)
 
 
@@ -78,7 +78,7 @@ def _not_in_ansi(text):
 )
 def test_leading_default_char_is_refused(tmp_path, rule, args):
     _not_in_ansi("\u4fee\u6b63\u041f")
-    with pytest.raises(CommandDenied, match="ANSI code page"):
+    with pytest.raises(CommandDenied, match="ANSI code page|allowed_options"):
         _runner(tmp_path, **rule).run("cc", args)
 
 

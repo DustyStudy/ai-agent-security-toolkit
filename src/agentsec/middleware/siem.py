@@ -17,6 +17,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 import socket
 import ssl
 import threading
@@ -64,32 +65,50 @@ class RecordRejected(OSError):
 MAX_BODY_BYTES = 512 * 1024
 # Stub data keeps scalars that rank or explain the event, never caller text such as tool names.
 _STUB_TEXT_KEYS = frozenset({"verdict", "kind", "action", "code"})
+_STUB_BARE_KEYS = ("seq", "ts", "event", "prev_hash", "hash")
+_TRANSIENT = frozenset({408, 425, 429})
+_BARE = re.compile(r"[^A-Za-z0-9_.:+-]")
 
 
 def _seq(record: dict[str, Any]) -> str:
     return _token(record.get("seq"))
 
 
-def _stub(record: dict[str, Any], size: int) -> dict[str, Any]:
+def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, Any]:
     """``record`` without its content: its chain fields, event and the scalars that set its
-    severity, so a SIEM can find the whole record in the audit file by ``seq`` and ``hash``."""
+    severity, so a SIEM can find the whole record in the audit file by ``seq`` and ``hash``.
+    With ``text=False`` it holds no text a caller chose (for a collector that refused it)."""
     data = record.get("data")
     kept = {
-        k: v if not isinstance(v, str) else v[:64]
+        k: v if not isinstance(v, str) else v[:64] if text else _BARE.sub("", v)[:32]
         for k, v in (data.items() if isinstance(data, dict) else ())
         if isinstance(k, str)
         and len(k) <= 64
-        and (isinstance(v, bool | int | float) or (isinstance(v, str) and k in _STUB_TEXT_KEYS))
+        and (
+            isinstance(v, bool | float)
+            or (isinstance(v, int) and -(2**63) <= v < 2**63)  # a 4000-digit int filled UDP
+            or (isinstance(v, str) and k in _STUB_TEXT_KEYS)
+        )
+        and (text or (k.isascii() and k.isidentifier()))
     }
-    stub = {k: v[:256] if isinstance(v, str) else v for k, v in record.items() if k != "data"}
+    stub = {
+        k: (v[:256] if text else _BARE.sub("", v)[:128]) if isinstance(v, str) else v
+        for k, v in record.items()
+        if k != "data" and (text or k in _STUB_BARE_KEYS)
+    }
     stub["data"] = {**dict(list(kept.items())[:32]), "siem_stub": True, "record_bytes": size}
     return stub
 
 
 def _render(record: dict[str, Any], fmt: str) -> str:
-    if fmt == "cef":
-        return format_cef(record)
-    return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+    try:
+        if fmt == "cef":
+            return format_cef(record)
+        return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+    except (ValueError, TypeError, RecursionError) as e:
+        # Retrying cannot help (an int past the digit limit, reasons not a list): dropped and
+        # counted, so it does not hold up every record behind it.
+        raise RecordRejected(f"record cannot be rendered ({type(e).__name__})") from None
 
 
 def _token(value: Any, limit: int = 32) -> str:
@@ -172,8 +191,17 @@ class SyslogSink:
 
     def write(self, record: dict[str, Any]) -> None:
         msg = self.message(record)
+        if self.scheme == "udp" and len(msg) > MAX_UDP_BYTES:
+            # Cut, a big record lost its chain fields and verdict (JSON sorts "data" first):
+            # its stub of fixed shape goes instead, as over HTTP; the audit file has it whole.
+            size = len(msg)
+            msg = self.message(_stub(record, size))
+            if len(msg) > MAX_UDP_BYTES:
+                msg = self.message(_stub(record, size, text=False))
         with self._lock:
             try:
+                if self._sock is not None and self.scheme != "udp" and not _open(self._sock):
+                    self.close_locked()
                 if self._sock is None:
                     self._sock = self._connect()
                 if self.scheme == "udp":
@@ -198,6 +226,30 @@ class SyslogSink:
 
     def last_record(self) -> dict[str, Any] | None:
         return None
+
+
+def _open(sock: socket.socket) -> bool:
+    """False if the collector has closed this stream (an idle timeout, a restart).
+
+    A send into a socket the peer closed still succeeds once, so that record was lost unseen;
+    a collector sends nothing, so a readable socket with no data left is a closed one. A peer
+    that closes between this check and the send can still take one record (only an
+    acknowledging protocol such as RELP closes that).
+    """
+    # A non-blocking read, not select(): select refuses a descriptor past 1023 on Linux.
+    timeout = sock.gettimeout()
+    try:
+        sock.setblocking(False)
+        return sock.recv(4096) != b""  # TLS: a session ticket is read, not returned
+    except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.settimeout(timeout)
+        except OSError:
+            pass
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -254,6 +306,25 @@ class HttpSink:
                 _LOG.warning(
                     "SIEM endpoint refused record %s (%s); sending its stub", _seq(record), e
                 )
+            except urllib.error.HTTPError as e:
+                # A 403 can be a WAF in front of the collector answering the record's text:
+                # retried in order, one such record held up every record behind it. Its stub,
+                # with no text of the caller's, tells: taken, it was the content; refused, the
+                # endpoint. A 5xx, 408 or 429 is mostly an outage: the record is retried whole.
+                if e.code >= 500 or e.code in _TRANSIENT:
+                    raise
+                try:
+                    self._post(
+                        _render(_stub(record, len(body), text=False), self._format).encode(
+                            "utf-8", "backslashreplace"
+                        )
+                    )
+                except OSError:
+                    raise e from None
+                _LOG.warning(
+                    "SIEM endpoint answered %s to record %s but took its stub", e.code, _seq(record)
+                )
+                return
         else:
             _LOG.warning("SIEM record %s is %d bytes; sending its stub", _seq(record), len(body))
         # A record's size and content are the caller's to choose (a request's tool names, say),
@@ -311,6 +382,7 @@ class BackgroundSink:
         self._wait = sleep or self._stop.wait
         self._last_ok = clock()
         self._closed = False
+        self._inflight: dict[str, Any] | None = None
         self.dropped = 0
         self._rejected_in_a_row = 0
         self._thread = threading.Thread(target=self._run, name="agentsec-siem", daemon=True)
@@ -318,8 +390,13 @@ class BackgroundSink:
 
     def write(self, record: dict[str, Any]) -> None:
         with self._cond:
-            if len(self._pending) >= self._max:
-                self._pending.popleft()
+            if self._closed:
+                self.dropped += 1  # no worker left to send it
+                return
+            # The head being sent is the worker's: it is neither counted nor dropped here.
+            busy = bool(self._pending) and self._pending[0] is self._inflight
+            if len(self._pending) - busy >= self._max and len(self._pending) > busy:
+                del self._pending[1 if busy else 0]
                 self.dropped += 1
             self._pending.append(record)
             self._cond.notify()
@@ -336,7 +413,7 @@ class BackgroundSink:
                     self._cond.wait()
                 if not self._pending:
                     return
-                record = self._pending[0]
+                record = self._inflight = self._pending[0]
             try:
                 self._sink.write(record)
             except RecordRejected as e:
@@ -350,7 +427,7 @@ class BackgroundSink:
                         e,
                     )
                     if self._closed:
-                        return
+                        return self._count_unsent()
                     self._wait(backoff)
                     backoff = min(backoff * 2, self._max_backoff)
                     continue
@@ -367,7 +444,7 @@ class BackgroundSink:
             except Exception:  # noqa: BLE001 - keep the record, back off and retry
                 _LOG.exception("SIEM delivery via %s failed", type(self._sink).__name__)
                 if self._closed:
-                    return
+                    return self._count_unsent()
                 self._wait(backoff)  # new records do not cut the backoff short
                 backoff = min(backoff * 2, self._max_backoff)
                 continue
@@ -397,7 +474,23 @@ class BackgroundSink:
             self._cond.notify_all()
         self._stop.set()
         self._thread.join(timeout_s)
+        if self._thread.is_alive():
+            # Mid-send: the worker owns its record and counts what is left when it ends.
+            with self._cond:
+                keep = [r for r in self._pending if r is self._inflight]
+                self.dropped += len(self._pending) - len(keep)
+                self._pending.clear()
+                self._pending.extend(keep)
+            return
+        self._count_unsent()
         getattr(self._sink, "close", lambda: None)()
+
+    def _count_unsent(self) -> None:
+        with self._cond:
+            if self._pending:  # the collector was down: counted, not left queued unseen
+                _LOG.warning("SIEM delivery closed with %d records unsent", len(self._pending))
+                self.dropped += len(self._pending)
+                self._pending.clear()
 
     @property
     def backlog(self) -> int:

@@ -6,7 +6,7 @@ rewrite history, and anyone can cut off the tail. Anchoring closes both. Every `
 records or ``interval_s`` seconds the logger's chain head is signed with an Ed25519 key and
 written where the agent host cannot change it: an S3 bucket with Object Lock, a local WORM
 directory, or a Sigstore Rekor transparency log. ``agentsec audit verify --checkpoint`` with
-the latest anchored checkpoint then detects a rewritten or truncated log.
+the replica's anchor directory (every anchor is checked) then detects a rewritten or truncated log.
 
 Optional dependencies, imported only when used: ``cryptography`` (Ed25519) and ``boto3``
 (S3 and KMS).
@@ -190,8 +190,9 @@ class WormDirAnchor:
     """Writes each checkpoint once, read-only, under ``root/<replica>/<seq>.json``.
 
     Never overwrites. Point ``root`` at storage the agent's own account cannot modify: a
-    WORM/SnapLock mount, a directory owned by another user with the sticky bit, or one
-    synced off-host. Permissions on the agent's own disk alone stop accidents, not an attacker.
+    WORM/SnapLock mount, or a directory synced off-host as soon as a file appears. The files
+    are the agent account's own, so permissions (a read-only mode, another user's sticky
+    directory) stop accidents, not an attacker with that account.
     """
 
     def __init__(self, root: str | Path) -> None:

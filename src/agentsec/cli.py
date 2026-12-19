@@ -944,8 +944,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     av.add_argument(
         "--checkpoint",
-        help="JSON file from AuditLogger.checkpoint(), kept off the agent host; the log must "
-        "still hold that record unchanged (detects tail truncation and a rebuilt log)",
+        help="JSON file from AuditLogger.checkpoint(), kept off the agent host, or a directory "
+        "of them (one replica's anchors: every one is checked); the log must still hold each "
+        "anchored record unchanged (detects tail truncation and a rebuilt or replaced log)",
     )
     cli_l3.add_verify_args(av)
     asum = a_sub.add_parser(

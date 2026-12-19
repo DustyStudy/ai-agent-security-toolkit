@@ -60,12 +60,25 @@ def keys_from_args(args: argparse.Namespace) -> list[bytes]:
     return keys
 
 
-def _load_checkpoint(path: str) -> dict[str, Any] | None:
+def _load_checkpoint(path: str | Path) -> dict[str, Any] | None:
     try:
         cp = json.loads(Path(path).read_text(encoding="utf-8"))
     except ValueError:
         return None
     return cp if isinstance(cp, dict) else None
+
+
+def _load_checkpoints(path: str) -> list[dict[str, Any]] | None:
+    """One checkpoint file, or every ``*.json`` anchor in a directory (one replica's anchors,
+    e.g. a copy of ``<prefix>/<replica_id>/``). None if any of them is not a JSON object."""
+    files = sorted(Path(path).glob("*.json")) if Path(path).is_dir() else [Path(path)]
+    cps = []
+    for f in files:
+        cp = _load_checkpoint(f)
+        if cp is None:
+            return None
+        cps.append(cp)
+    return cps or None
 
 
 def _tampered(result: VerifyResult) -> None:
@@ -76,27 +89,51 @@ def _tampered(result: VerifyResult) -> None:
     )
 
 
-def run_verify(args: argparse.Namespace) -> int:
-    """``agentsec audit verify``: 0 intact, 1 tampered/truncated/policy fail, 2 usage error."""
-    checkpoint = None
+def _verify(
+    args: argparse.Namespace, records: Any = None
+) -> tuple[VerifyResult | int, list[dict[str, Any]]]:
+    """Verify ``args.file`` under ``--key``, ``--checkpoint``, ``--pubkey``, ``--require-keyed``:
+    the result, or an exit code (1 bad signature, 2 usage error), and the checkpoints."""
+    checkpoints: list[dict[str, Any]] = []
     try:
-        if args.checkpoint:
-            checkpoint = _load_checkpoint(args.checkpoint)
-            if checkpoint is None:
-                print("error: --checkpoint must be a JSON object file", file=sys.stderr)
-                return 2
+        if getattr(args, "checkpoint", None):
+            loaded = _load_checkpoints(args.checkpoint)
+            if loaded is None:
+                print(
+                    "error: --checkpoint must be a JSON object file or a directory of them",
+                    file=sys.stderr,
+                )
+                return 2, checkpoints
+            checkpoints = loaded
             if args.pubkey:
-                if not verify_checkpoint(checkpoint, Path(args.pubkey).read_bytes()):
+                public = Path(args.pubkey).read_bytes()
+                if not all(verify_checkpoint(cp, public) for cp in checkpoints):
                     print("FAIL: checkpoint signature is missing or invalid", file=sys.stderr)
-                    return 1
-        elif args.pubkey:
+                    return 1, checkpoints
+        elif getattr(args, "pubkey", None):
             print("error: --pubkey needs --checkpoint", file=sys.stderr)
-            return 2
+            return 2, checkpoints
         keys = keys_from_args(args)
-        result = verify_file(args.file, checkpoint=checkpoint, keys=keys)
+        # A keyed checkpoint over an unkeyed log: the chain was stripped and rebuilt.
+        keyed_cp = any("key_id" in cp for cp in checkpoints)
+        result = verify_file(
+            args.file,
+            records,
+            checkpoint=checkpoints,
+            keys=keys,
+            require_keyed=bool(getattr(args, "require_keyed", False) or keyed_cp or keys),
+        )
     except (OSError, ValueError) as exc:
         print(f"error: {clean(str(exc))}", file=sys.stderr)
-        return 2
+        return 2, checkpoints
+    return result, checkpoints
+
+
+def run_verify(args: argparse.Namespace) -> int:
+    """``agentsec audit verify``: 0 intact, 1 tampered/truncated/policy fail, 2 usage error."""
+    result, checkpoints = _verify(args)
+    if isinstance(result, int):
+        return result
     if result.status == "key_required":
         print(f"error: {clean(result.reason)}; pass --key", file=sys.stderr)
         return 2
@@ -106,20 +143,15 @@ def run_verify(args: argparse.Namespace) -> int:
     if not result.records_checked and not args.allow_empty:
         print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
         return 2
-    keyed_cp = checkpoint is not None and "key_id" in checkpoint
-    if result.status != "keyed" and (args.require_keyed or keyed_cp):
-        # A keyed checkpoint over an unkeyed log: the chain was stripped and rebuilt.
-        why = "the checkpoint is keyed" if keyed_cp else "--require-keyed"
-        print(f"FAIL: chain is unkeyed but {why}", file=sys.stderr)
-        return 1
     print(f"OK: {result.records_checked} record(s), chain intact ({result.status})")
-    if checkpoint is not None:
+    if checkpoints:
         # A signature proves who made a checkpoint, not that it is the newest: an older one
-        # replayed hides a cut tail. The operator compares this with the anchor store.
-        tail = result.records_checked - 1 - int(checkpoint["seq"])
+        # replayed hides a cut tail. Pass the whole anchor directory, so every anchor is checked.
+        newest = max(checkpoints, key=lambda cp: int(cp["seq"]))
+        tail = result.records_checked - 1 - int(newest["seq"])
         print(
-            f"anchored through seq {checkpoint['seq']} ({clean(str(checkpoint.get('ts', '?')))});"
-            f" {tail} record(s) after it are not anchored. Use the newest anchor."
+            f"anchored through seq {newest['seq']} ({clean(str(newest.get('ts', '?')))}); "
+            f"{tail} record(s) after it are not anchored ({len(checkpoints)} anchor(s) checked)."
         )
     return 0
 
@@ -168,11 +200,9 @@ def cmd_export(args: argparse.Namespace) -> int:
             pending.append(rec)
             yield rec
 
-    try:
-        result = verify_file(args.file, gate, keys=keys_from_args(args))
-    except (OSError, ValueError) as exc:
-        print(f"error: {clean(str(exc))}", file=sys.stderr)
-        return 2
+    result, _ = _verify(args, gate)
+    if isinstance(result, int):
+        return result
     if not result.ok:
         _tampered(result)
         return 1
@@ -193,5 +223,10 @@ def register(subparsers: Any) -> None:
     )
     ex.add_argument("file")
     ex.add_argument("--format", choices=["ocsf"], default="ocsf")
-    ex.add_argument("--key", action="append", default=[], metavar="SPEC")
+    ex.add_argument(
+        "--checkpoint",
+        help="anchor file or directory, as for `audit verify`; a log that does not hold every "
+        "anchored record exits 1",
+    )
+    add_verify_args(ex)
     ex.set_defaults(func=cmd_export)

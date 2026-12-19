@@ -1,0 +1,136 @@
+"""Dec 19 review, lane C: keyed-chain downgrade, explicit keys, every anchor checked."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from agentsec import cli
+from agentsec.middleware.anchor import Anchoring, WormDirAnchor, generate_signing_key
+from agentsec.middleware.audit import AuditLogger, FileSink, compute_hash, verify_file
+
+KEY = bytes(range(32))
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    monkeypatch.setenv("REV_C_KEY", KEY.hex())
+
+
+def _rows(path):
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+
+def _rebuild_unkeyed(path):
+    """What someone with write access but no key can do: strip, edit, rehash."""
+    prev, out = "0" * 64, []
+    for r in _rows(path):
+        r = {k: v for k, v in r.items() if k not in ("alg", "key_id", "hash")}
+        r["data"]["tool"] = r["data"]["tool"].replace("exfil", "read_docs")
+        r["prev_hash"] = prev
+        r["hash"] = prev = compute_hash(r)
+        out.append(r)
+    path.write_text(
+        "".join(json.dumps(r, sort_keys=True, separators=(",", ":")) + "\n" for r in out),
+        encoding="utf-8",
+    )
+
+
+def _keyed_log(path):
+    lg = AuditLogger(FileSink(path), chain_key=KEY)
+    lg.log("tool_decision", tool="rm_rf", verdict="deny")
+    lg.log("tool_decision", tool="exfil", verdict="allow")
+
+
+def test_rewritten_unkeyed_log_is_not_resumed_with_a_key(tmp_path, capsys):
+    p = tmp_path / "a.jsonl"
+    _keyed_log(p)
+    _rebuild_unkeyed(p)
+    with pytest.raises(ValueError, match="unkeyed"):
+        AuditLogger(FileSink(p), chain_key=KEY)
+    argv = ["audit", "verify", str(p), "--key", "env:REV_C_KEY", "--require-keyed"]
+    assert cli.main(argv) == 1
+    assert "TAMPERED (unkeyed)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("via_env", [False, True])
+def test_a_given_key_requires_a_keyed_log(tmp_path, capsys, monkeypatch, via_env):
+    p = tmp_path / "a.jsonl"
+    _keyed_log(p)
+    _rebuild_unkeyed(p)
+    key = [] if via_env else ["--key", "env:REV_C_KEY"]
+    if via_env:
+        monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "env:REV_C_KEY")
+    assert cli.main(["audit", "verify", str(p), *key]) == 1
+    capsys.readouterr()
+    assert cli.main(["audit-export", str(p), *key]) == 1
+    assert "read_docs" not in capsys.readouterr().out  # no forged record exported
+    assert cli.main(["audit", "summary", str(p), *key]) == 1
+
+
+def test_unkeyed_log_still_verifies_without_a_key(tmp_path):
+    p = tmp_path / "a.jsonl"
+    AuditLogger(FileSink(p)).log("tool_decision", tool="x", verdict="allow")
+    assert cli.main(["audit", "verify", str(p)]) == 0
+    assert cli.main(["audit-export", str(p)]) == 0
+
+
+def _anchored(log, worm, signing):
+    anc = Anchoring([WormDirAnchor(worm)], signing_key=signing, every=5, interval_s=1e9)
+    return AuditLogger(FileSink(log), chain_key=KEY, anchoring=anc, replica_id="r1")
+
+
+@pytest.mark.parametrize("cut", ["delete", "truncate"])
+def test_every_anchor_is_checked_after_a_cut_and_restart(tmp_path, cut):
+    priv, pub = generate_signing_key()
+    (tmp_path / "cp.pub").write_bytes(pub)
+    log, worm = tmp_path / "a.jsonl", tmp_path / "worm"
+    lg = _anchored(log, worm, priv)
+    for i in range(12):
+        lg.log("tool_decision", tool=f"old{i}", verdict="allow")
+    if cut == "delete":
+        log.unlink()
+    else:
+        lines = log.read_text(encoding="utf-8").splitlines(keepends=True)
+        log.write_text("".join(lines[:2]), encoding="utf-8")
+    lg = _anchored(log, worm, priv)
+    for i in range(16):
+        lg.log("tool_decision", tool=f"new{i}", verdict="allow")
+    anchors = worm / "r1"
+    newest = max(anchors.glob("*.json"))
+    base = ["audit", "verify", str(log), "--key", "env:REV_C_KEY", "--pubkey"]
+    # The newest anchor alone belongs to the new chain and passes; the directory does not.
+    assert cli.main([*base, str(tmp_path / "cp.pub"), "--checkpoint", str(newest)]) == 0
+    assert cli.main([*base, str(tmp_path / "cp.pub"), "--checkpoint", str(anchors)]) == 1
+    export = ["audit-export", str(log), "--key", "env:REV_C_KEY", "--checkpoint", str(anchors)]
+    assert cli.main(export) == 1
+
+
+def test_anchor_directory_passes_an_intact_log_and_checks_each_signature(tmp_path, capsys):
+    priv, pub = generate_signing_key()
+    (tmp_path / "cp.pub").write_bytes(pub)
+    log, worm = tmp_path / "a.jsonl", tmp_path / "worm"
+    lg = _anchored(log, worm, priv)
+    for i in range(12):
+        lg.log("tool_decision", tool=f"t{i}", verdict="allow")
+    anchors = worm / "r1"
+    argv = ["audit", "verify", str(log), "--key", "env:REV_C_KEY", "--checkpoint", str(anchors)]
+    assert cli.main([*argv, "--pubkey", str(tmp_path / "cp.pub")]) == 0
+    assert "2 anchor(s) checked" in capsys.readouterr().out
+    # One unsigned (or forged) anchor among valid ones fails the signature check.
+    first = min(anchors.glob("*.json"))
+    cp = json.loads(first.read_text(encoding="utf-8"))
+    first.chmod(0o644)
+    first.write_text(json.dumps({k: cp[k] for k in ("seq", "hash")}), encoding="utf-8")
+    assert cli.main([*argv, "--pubkey", str(tmp_path / "cp.pub")]) == 1
+
+
+def test_disagreeing_checkpoints_fail(tmp_path):
+    p = tmp_path / "a.jsonl"
+    _keyed_log(p)
+    rec = _rows(p)[1]
+    cps = [{"seq": 1, "hash": rec["hash"]}, {"seq": 1, "hash": "0" * 64}]
+    assert not verify_file(p, checkpoint=cps, keys=KEY).ok
+    assert verify_file(p, checkpoint=cps[:1], keys=KEY).ok

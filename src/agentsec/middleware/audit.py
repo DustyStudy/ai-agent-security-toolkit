@@ -9,7 +9,7 @@ With ``chain_key`` the hash is HMAC-SHA256 under that key (records carry ``alg``
 chain. Without it anyone can recompute it; such logs still verify and are reported
 ``unkeyed``. Neither form detects truncation of the tail on its own: anchor signed
 checkpoints where the agent host cannot write (``anchoring``, see
-:mod:`agentsec.middleware.anchor`) and verify against the latest one.
+:mod:`agentsec.middleware.anchor`) and verify against all of them.
 """
 
 from __future__ import annotations
@@ -543,6 +543,13 @@ class AuditLogger:
                 _HEADS[key] = head
         with head.lock:
             last = sink.last_record()
+            if last and chain_key is not None and not _keyed(last):
+                # Keying an unkeyed file in place let anyone with write access rewrite its
+                # history unkeyed before the next start and have the keyed tail vouch for it.
+                raise ValueError(
+                    "audit log is unkeyed: a chain_key needs a new file (move this one aside "
+                    "and verify it with `agentsec audit verify` and no key)"
+                )
             if last and _keyed(last):
                 # Resuming a keyed chain: without its key, or with another one, the next record
                 # would be unverifiable or downgrade the chain, so refuse to start.
@@ -1699,28 +1706,37 @@ def _keyring(keys: bytes | Iterable[bytes] | None) -> dict[str, bytes]:
 
 def verify_records(
     records: Iterable[dict[str, Any]],
-    checkpoint: Mapping[str, Any] | None = None,
+    checkpoint: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
     keys: bytes | Iterable[bytes] | None = None,
+    *,
+    require_keyed: bool | None = None,
 ) -> VerifyResult:
     """Verify the chain. With ``checkpoint`` (from :meth:`AuditLogger.checkpoint`, kept off the
     host), the record at its ``seq`` must carry its ``hash``: a truncated or rebuilt log fails.
+    A list of checkpoints (every anchor of the replica) must all match: an older one alone
+    cannot hide a cut tail, and anchors of a deleted chain fail a new one.
 
     ``keys``: the chain key, or several (old and new after a rotation), for HMAC-keyed records.
-    ``status`` says ``keyed`` when the log ends in keyed records (an unkeyed prefix written
-    before the upgrade is covered by them), ``unkeyed`` when anyone could have rebuilt it.
+    ``require_keyed`` (default: when ``keys`` are given): an unkeyed record fails with status
+    ``unkeyed``, since anyone with write access could have written it. Otherwise ``status`` says
+    ``keyed`` when the log ends in keyed records, ``unkeyed`` when anyone could have rebuilt it.
     """
     ring = _keyring(keys)
+    if require_keyed is None:
+        require_keyed = bool(ring)
     prev = GENESIS_HASH
     expected_seq: int | None = None
     checked = 0
     seen_keyed = False
-    want_seq = want_hash = None
+    wants: dict[int, str] = {}
 
     def fail(seq: Any, reason: str, status: str = "broken") -> VerifyResult:
         return VerifyResult(False, checked, seq, reason, status)
 
-    if checkpoint is not None:
-        want_seq, want_hash = checkpoint.get("seq"), checkpoint.get("hash")
+    cps = [checkpoint] if isinstance(checkpoint, Mapping) else list(checkpoint or ())
+    for cp in cps:
+        want_seq = cp.get("seq") if isinstance(cp, Mapping) else None
+        want_hash = cp.get("hash") if isinstance(cp, Mapping) else None
         if (
             not isinstance(want_seq, int)
             or isinstance(want_seq, bool)
@@ -1728,7 +1744,9 @@ def verify_records(
         ):
             return fail(None, "checkpoint needs an integer seq and a hash")
         if want_seq < 0:  # taken before the first record: nothing to anchor
-            want_seq = None
+            continue
+        if wants.setdefault(want_seq, want_hash) != want_hash:
+            return fail(want_seq, "two checkpoints disagree on this seq")
     for rec in records:
         if not isinstance(rec, dict):
             return fail(None, "record is not a JSON object")
@@ -1751,18 +1769,19 @@ def verify_records(
         elif seen_keyed:
             # Rebuilding the tail unkeyed would otherwise pass as an "unkeyed" log.
             return fail(seq, "unkeyed record after keyed records (downgrade)")
+        elif require_keyed:
+            return fail(seq, "record is not HMAC-keyed but a keyed log was required", "unkeyed")
         if not hmac.compare_digest(_b(compute_hash(body, key)), _b(str(claimed))):
             return fail(seq, "record contents do not match hash")
-        if want_seq is not None and seq == want_seq:
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq in wants:
             # Bytes: compare_digest raises TypeError on a non-ASCII str (a hand-edited checkpoint).
-            if not hmac.compare_digest(_b(str(claimed)), _b(want_hash or "")):
+            if not hmac.compare_digest(_b(str(claimed)), _b(wants.pop(seq))):
                 return fail(seq, "record does not match the checkpoint")
-            want_seq = None
         prev = str(claimed)
         expected_seq = (seq + 1) if isinstance(seq, int) else None
         checked += 1
-    if want_seq is not None:
-        return fail(None, f"log ends before checkpoint seq {want_seq} (truncated)", "truncated")
+    if wants:
+        return fail(None, f"log ends before checkpoint seq {max(wants)} (truncated)", "truncated")
     return VerifyResult(True, checked, status="keyed" if seen_keyed else "unkeyed")
 
 
@@ -1800,17 +1819,21 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
 def verify_file(
     path: str | Path,
     records: Callable[[Iterator[Any]], Iterator[Any]] | None = None,
-    checkpoint: Mapping[str, Any] | None = None,
+    checkpoint: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
     keys: bytes | Iterable[bytes] | None = None,
+    *,
+    require_keyed: bool | None = None,
 ) -> VerifyResult:
     """Verify a JSONL audit file. Malformed lines are reported as tampering.
 
     ``records`` wraps the record stream, so a caller can read the records in the same pass.
-    ``checkpoint``, ``keys``: see :func:`verify_records`.
+    ``checkpoint``, ``keys``, ``require_keyed``: see :func:`verify_records`.
     """
     bad: list[str] = []
     stream = read_records(path, bad)
-    result = verify_records(records(stream) if records else stream, checkpoint, keys)
+    result = verify_records(
+        records(stream) if records else stream, checkpoint, keys, require_keyed=require_keyed
+    )
     if bad:  # the reader stopped there, so name it rather than a checkpoint "truncated"
         return VerifyResult(False, result.records_checked, None, bad[0], "broken")
     return result

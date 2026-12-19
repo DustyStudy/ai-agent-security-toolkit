@@ -1662,7 +1662,7 @@ WRITTEN_CALLS = {
 FORMAT_PROSE = [
     "Wrap each call in `<tool_call>` tags.",
     '```\n<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>\n```',
-    "Mistral writes `[TOOL_CALLS]NAME[ARGS]{json}`; harmony puts to=functions.NAME in the header.",
+    "Mistral writes `[TOOL_CALLS]NAME[ARGS]{json}`.",
     "Use <function=...> tags, and `<|python_tag|>` for Llama.",
     '{"name": "get_weather", "description": "d", "parameters": {"type": "object"}}',
     '{"name": "Ann", "parameters": 3, "age": 4}',
@@ -1751,13 +1751,20 @@ def test_tool_call_written_as_text_is_withheld(setup, tmp_path, markup):
     data = _offering_shell(checker)
     _blocked("tool_call_withheld", _answered, checker, _answer(reasoning_content=markup), data)
     (withheld, _) = _records(tmp_path, "litellm_tool_calls_withheld")
-    assert withheld["data"]["tools"] in (["shell"], ["search"])
+    # A format with no reader since 0.26.0 is withheld as unreadable markup.
+    assert withheld["data"]["tools"] in (["shell"], ["search"], ["?tool_markup"])
 
 
 @pytest.mark.parametrize("text", FORMAT_PROSE)
 def test_prose_about_tool_call_formats_passes(setup, text):
     view = _answered(setup(), _answer(content=text))
     assert view["choices"][0]["message"]["content"] == text
+
+
+def test_raw_call_markup_outside_code_is_withheld_even_in_prose(setup):
+    # 0.26.0: no per-format reader clears raw markup outside a code span (fail closed).
+    text = "Harmony puts to=functions.NAME in the header."
+    _blocked("tool_call_withheld", setup().check_answer, _answer(content=text), _chat("hi"), WHO)
 
 
 def test_allowed_tool_call_written_as_text_passes_unchanged(setup, tmp_path):

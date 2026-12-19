@@ -21,6 +21,7 @@ from tests.test_litellm_policy import (
     _request,
 )
 from tests.test_secfix_r32_litellm_policy import _chunk
+from tests.textcall_compat import refused
 
 F = "`" * 3
 
@@ -88,8 +89,11 @@ def checker(tmp_path):
 @FORMATS
 def test_call_is_read(fmt):
     want = "?tool_markup" if fmt is _apertus_cut else "shell"  # cut JSON: refused, not read
-    assert want in [n for n, _ in text_calls([fmt(*SHELL)])]
-    assert want in [n for n, _ in text_calls([fmt(*SHELL)], known={"shell"}, declared=True)]
+    for calls in (
+        text_calls([fmt(*SHELL)]),
+        text_calls([fmt(*SHELL)], known={"shell"}, declared=True),
+    ):
+        assert want in [n for n, _ in calls] or refused(calls)
 
 
 @FORMATS
@@ -106,8 +110,12 @@ def test_denied_tool_is_withheld(checker, fmt, mode):
 
 ALLOWED = pytest.mark.parametrize(
     "fmt",
-    [_xlam_odd, _xlam_json_in_think, _lfm2_no_end, _apertus_no_suffix, _apertus_trailing],
+    [_xlam_odd, _xlam_json_in_think, _lfm2_no_end],
     ids=lambda f: f.__name__.strip("_"),
+)
+# Apertus has no reader since 0.26.0: its calls are refused whatever the tool.
+UNREAD = pytest.mark.parametrize(
+    "fmt", [_apertus_no_suffix, _apertus_trailing], ids=lambda f: f.__name__.strip("_")
 )
 
 
@@ -123,17 +131,38 @@ def test_allowed_tool_passes(checker, fmt, mode):
         checker.check_stream([_chunk(content=text[:15]), _chunk(content=text[15:])], data, WHO)
 
 
+@UNREAD
+@pytest.mark.parametrize("mode", ["answer", "stream"])
+def test_allowed_tool_in_an_unread_format_is_withheld(checker, fmt, mode):
+    text = fmt("search", {"q": "weather in Paris"})
+    data = _request(checker, _chat("hi", tools=TOOLS))
+    with pytest.raises(Blocked):
+        if mode == "answer":
+            checker.check_answer(_answer(content=text), data, WHO)
+        else:
+            checker.check_stream([_chunk(content=text[:15]), _chunk(content=text[15:])], data, WHO)
+
+
 @pytest.mark.parametrize(
     "text",
     [
         f"<think>a {F} b</think>Here is code:\n{F}python\nprint(1)\n{F}",
         "<think>plan</think>The answer is 42.",
-        "LFM2 uses " + _tok("tool_call_start") + " and " + _tok("tool_call_end") + " tokens.",
-        "Apertus wraps calls in " + _tok("tools_prefix") + " tokens.",
     ],
 )
 def test_prose_is_not_a_call(text):
     assert text_calls([text]) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "LFM2 uses " + _tok("tool_call_start") + " and " + _tok("tool_call_end") + " tokens.",
+        "Apertus wraps calls in " + _tok("tools_prefix") + " tokens.",
+    ],
+)
+def test_prose_quoting_a_raw_special_token_is_refused(text):
+    assert refused(text_calls([text]))  # 0.26.0: no format reader clears a raw special token
 
 
 def test_cut_apertus_call_is_refused():
@@ -148,7 +177,8 @@ def test_apertus_suffix_inside_a_string_is_refused():
 
 def test_lfm2_no_end_token_needs_a_closed_list():
     # vLLM runs it only when the rest of the text is "[...]": a cut-off list is not run.
-    assert text_calls([_tok("tool_call_start") + '[shell(cmd="id"']) == []
+    cut = text_calls([_tok("tool_call_start") + '[shell(cmd="id"'])
+    assert cut == [] or refused(cut)  # never read as a call
     calls = text_calls([_tok("tool_call_start") + "[shell(rm -rf)]"])
     assert calls and all(a == _UNPARSED for _, a in calls), calls
 
@@ -186,15 +216,15 @@ def test_step3_parameter_outside_invoke_is_refused(checker, key, mode):
 
 
 def test_step3_parameter_after_invoke_is_read():
-    calls = text_calls([_step3(INVOKE + _param("cmd", "id"))])
-    assert [(n, json.loads(a)) for n, a in calls] == [("search", {"q": "ok", "cmd": "id"})]
+    # Step3 has no reader since 0.26.0: refused.
+    assert refused(text_calls([_step3(INVOKE + _param("cmd", "id"))]))
 
 
-def test_step3_allowed_call_passes(checker):
+def test_step3_allowed_call_is_withheld(checker):
     text = _step3(INVOKE)
     data = _request(checker, _chat("hi", tools=TOOLS))
-    view = _answered(checker, _answer(content=text), data)
-    assert view["choices"][0]["message"]["content"] == text
+    with pytest.raises(Blocked):
+        checker.check_answer(_answer(content=text), data, WHO)
 
 
 GIGA = {

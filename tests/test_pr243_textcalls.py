@@ -94,12 +94,17 @@ def test_repeated_json_key_is_refused(setup, tmp_path, text):  # noqa: F811
     data = _request(checker, _chat("hi"))
     _blocked("tool_call_withheld", checker.check_answer, _answer(content=text), data, WHO)
     (malformed,) = [
-        r for r in _records(tmp_path, "litellm_tool_call_malformed") if r["data"]["tool"] == "shell"
+        r
+        for r in _records(tmp_path, "litellm_tool_call_malformed")
+        if r["data"]["tool"] in ("shell", "?tool_markup")
     ]
     # A list form's text is the whole list: refused as not an object before the key check.
+    # A format with no reader since 0.26.0 (Llama 3.1 <function=>{json}, Mistral [ARGS], DSML)
+    # is refused as unreadable.
     assert malformed["data"]["reason"] in (
         "Tool call refused: duplicate key in arguments",
         "Tool call refused: arguments must be a JSON object",
+        "Tool call refused: arguments were not valid JSON",
     )
 
 

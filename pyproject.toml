@@ -61,7 +61,7 @@ agentsec = "agentsec.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-agentsec = ["py.typed", "threatmodel/data/*.yaml"]
+agentsec = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

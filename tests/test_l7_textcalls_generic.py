@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from agentsec.integrations.litellm_textcalls import _UNPARSED, text_calls
+from tests.timing import cpu_budget
 
 CASES = Path(__file__).parent / "data" / "textcalls_v0250_calls.jsonl.gz"
 REFUSED = ("?tool_markup", _UNPARSED)
@@ -82,7 +83,7 @@ def test_parameter_tag_xml_is_read(text):
         # Formats nobody listed: a generic special token, a full-width one, other tags.
         "<|new_tool_invoke|>shell\n{}",
         "<\uff5cnew\u2581tool\u2581begin\uff5c>shell",
-        "[TOOL_CALL]shell",
+        '[TOOL_CALL]shell{"cmd": "id"}',
         "<tool_use>shell(cmd)</tool_use>",
     ],
 )
@@ -131,10 +132,30 @@ def test_code_examples_need_a_known_name_near_unreadable_markup():
     assert found("<function=lookup><parameter=q>shell</parameter>")  # a known name near it
     assert found("<function=lookup><parameter=q>sh\\u0065ll</parameter>")  # an escape may spell one
     assert found("<function=lookup><parameter=q>\u0455hell</parameter>")  # a look-alike
-    assert found("[TOOL_CALLS]lookup[ARGS]{}")  # refused markup counts in code too, as before
+    assert found("[TOOL_CALLS]lookup[ARGS]{}") == []  # an unknown name, as 0.25.0 read it
+    assert found("[TOOL_CALLS]shell[ARGS]{}")  # a known one is refused
 
 
 def test_bare_glm_name_counts_when_known_or_alone():
     assert text_calls(["<tool_call>shell</tool_call>"], known={"shell"}, declared=True)
     assert text_calls(["<tool_call>train</tool_call>"], known={"shell"}, declared=True) == []
     assert text_calls(["<tool_call>train</tool_call>"])  # no tools declared: a call
+
+
+def test_unclosed_function_tag_in_prose_is_not_a_call_but_wrapped_or_shaped_is_refused():
+    assert text_calls(["Write <function=NAME> then the arguments."]) == []
+    assert text_calls(["<tool_call>\n<function=wipe_db>\nnow"]) == [("wipe_db", _UNPARSED)]
+    assert text_calls(["<function=shell>\n<parameter=cmd>\nid"]) == [("shell", _UNPARSED)]
+
+
+def test_pythonic_head_search_is_bounded():
+    # The head used to be matched against the whole rest of the text for every opener.
+    with cpu_budget(2.0, "pythonic head"):
+        text_calls([("[TOOL_CALLS][" + "name " * 40_000 + "\\") * 70])
+
+
+@pytest.mark.parametrize("text", ["<function=run_shell>", "Ok <function=run_shell>  \n"])
+def test_unclosed_function_tag_at_the_end_is_refused(text):
+    # Codex review: 0.25.0 read a bare unclosed <function=NAME> as a call with {}.
+    calls = text_calls([text], known={"run_shell"}, declared=True)
+    assert calls == [("run_shell", _UNPARSED)]

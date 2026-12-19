@@ -227,7 +227,8 @@ def _calls(
             calls = [
                 c
                 for c in calls
-                if _listed(c[0], known)
+                if c[0] != _BROKEN[0]
+                and _listed(c[0], known)
                 or isinstance(c[1], _Dup)
                 or c[1] is _UNPARSED
                 and _known_near(text, m.start(), known)
@@ -322,8 +323,10 @@ def _at(
             )
             if not any(c.isalnum() for c in rest):
                 return []
-        body = (text[j:k] if k >= 0 else text[j:]).strip()
-        py = _pythonic(body, listed=True) if _PY_HEAD.match(body) else None
+        end = k if k >= 0 else len(text)
+        # Head first, in the window: a head past it means a body _pythonic refuses anyway.
+        head = _PY_HEAD.match(text, j, min(end, j + _WINDOW))
+        py = _pythonic(text[j:end].strip(), listed=True) if head else None
         if py and _BROKEN not in py:
             return py
         # JSON after a plain tag that names no call ("{...}", a template's placeholders) is
@@ -356,6 +359,11 @@ def _xml(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
         return [_BROKEN]  # a name no reading takes
     name = m.group(1)
     k = text.find(f"</{tag}>", m.end())
+    wrapped = text[max(0, i - len(opener) - 64) : i - len(opener)].rstrip().endswith(">")
+    # Nothing after the name (the end of a view) is a call, as 0.25.0 read it.
+    tail = _ws(text, m.end()) < len(text)
+    if k < 0 and tail and not wrapped and not _SHAPED.match(text, m.end()):
+        return []  # prose naming the format ("write <function=NAME> then the arguments")
     if text.startswith("{", m.end()):  # <function=NAME>{json}</function>
         args, end = _json(text, m.end())
         ok = isinstance(args, dict) and not isinstance(args, _Dup) and _ws(text, end) == k

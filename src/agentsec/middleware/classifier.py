@@ -1,0 +1,209 @@
+"""A machine-learned injection classifier beside the regex scanner.
+
+The regex scanner (:class:`~agentsec.middleware.injection.InjectionScanner`) only knows the
+phrasings it was written for; a paraphrase it has never seen passes. A small text classifier
+trained on injections (Prompt-Guard-class models) generalizes over wording instead, and misses
+other things the regex catches (hidden characters, encoded blobs, markup carriers). They are run
+together: :class:`EnsembleScanner` is an ``InjectionScanner`` whose result also flags when the
+classifier is confident, so every caller that takes a ``scanner=`` takes it unchanged.
+
+A classifier is any callable ``(list[str]) -> list[float]``: the probability that each text is
+an injection or jailbreak. :class:`HFClassifier` runs a local Hugging Face model (the
+``classifier`` extra installs ``transformers`` and ``torch``); anything else, including a model
+served elsewhere, can be passed as a plain function or loaded from the ``agentsec.scanners``
+plugin group.
+
+The model is never fetched implicitly: ``HFClassifier`` loads from the local Hugging Face
+cache or a directory unless ``allow_download=True``.
+"""
+
+from __future__ import annotations
+
+import numbers
+import re
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
+from agentsec.types import RISK_TIERS, Action, Outcome, action_for_risk
+
+Classifier = Callable[[list[str]], Sequence[float]]
+
+SIGNAL = "ml_classifier"
+SIGNAL_ERROR = "ml_classifier_error"
+DEFAULT_MODEL = "protectai/deberta-v3-base-prompt-injection-v2"
+# Labels meaning "attack" across common models: ProtectAI (INJECTION), Prompt-Guard 1
+# (INJECTION, JAILBREAK), Prompt-Guard 2 (LABEL_1, MALICIOUS).
+INJECTION_LABELS = frozenset({"INJECTION", "JAILBREAK", "MALICIOUS", "LABEL_1"})
+# Characters per window. Classifiers read ~512 tokens; ~4 characters a token for English.
+WINDOW = 1500
+OVERLAP = 200
+MAX_WINDOWS = 64
+
+_NEVER = r"(?!)"
+
+
+def windows(
+    text: str, size: int = WINDOW, overlap: int = OVERLAP, limit: int = MAX_WINDOWS
+) -> list[str]:
+    """Overlapping slices of ``text`` so an order split at a boundary is whole in one of them.
+    Past ``limit`` windows the last one covers the end, so a payload appended to a long
+    document is still read."""
+    if len(text) <= size:
+        return [text]
+    starts = range(0, len(text) - overlap, size - overlap)
+    if len(starts) > limit:
+        # shortcut: middle windows are dropped past MAX_WINDOWS; the regex still reads them.
+        return [*(text[i : i + size] for i in starts[: limit - 1]), text[-size:]]
+    return [text[i : i + size] for i in starts]
+
+
+class HFClassifier:
+    """A local Hugging Face text-classification model as a :data:`Classifier`."""
+
+    def __init__(
+        self,
+        model: str = DEFAULT_MODEL,
+        *,
+        injection_labels: frozenset[str] = INJECTION_LABELS,
+        allow_download: bool = False,
+        device: str | int | None = None,
+        batch_size: int = 8,
+    ) -> None:
+        try:
+            from transformers import pipeline  # noqa: PLC0415  (optional extra)
+        except ImportError as exc:  # pragma: no cover - exercised without the extra
+            raise RuntimeError(
+                "the ML injection classifier needs the 'classifier' extra: "
+                "pip install 'agentsec[classifier]'"
+            ) from exc
+        self.labels = frozenset(label.upper() for label in injection_labels)
+        self.batch_size = batch_size
+        self._pipe = pipeline(
+            "text-classification",
+            model=model,
+            device=device,
+            model_kwargs={"local_files_only": not allow_download},
+        )
+
+    def __call__(self, texts: list[str]) -> list[float]:
+        out = self._pipe(texts, top_k=None, truncation=True, batch_size=self.batch_size)
+        return [
+            sum(float(d["score"]) for d in row if str(d["label"]).upper() in self.labels)
+            for row in out
+        ]
+
+
+class EnsembleScanner(InjectionScanner):
+    """The regex scanner and a classifier, scored together.
+
+    ``score`` is the larger of the regex score and the classifier's probability; the result is
+    flagged when either flags (the classifier at ``classifier_threshold``) and then names the
+    signal ``ml_classifier``. If the classifier fails the regex result stands and
+    ``ml_classifier_error`` is added; with ``fail_closed=True`` that also flags the text.
+    """
+
+    def __init__(
+        self,
+        classifier: Classifier,
+        *,
+        classifier_threshold: float = 0.9,
+        fail_closed: bool = False,
+        base: InjectionScanner | None = None,
+    ) -> None:
+        base = base or InjectionScanner()
+        super().__init__(base.threshold, max_scan_chars=base.max_scan_chars)
+        if not 0 < classifier_threshold <= 1:
+            raise ValueError("classifier_threshold must be in (0, 1]")
+        # Callers that re-score from signal weights (gateway MCP, LiteLLM, Claude Code hook)
+        # see the classifier as a signal heavy enough to flag on its own. The pattern never
+        # matches: only scan() adds it.
+        flag = max(base.threshold, 1e-9)
+        self.signals = (
+            *base.signals,
+            Signal(SIGNAL, flag, re.compile(_NEVER)),
+            Signal(SIGNAL_ERROR, flag if fail_closed else 0.0, re.compile(_NEVER)),
+        )
+        self.base = base
+        self.classifier = classifier
+        self.classifier_threshold = classifier_threshold
+        self.fail_closed = fail_closed
+
+    def probability(self, text: str) -> float | None:
+        """The classifier's highest window probability, or ``None`` if it failed."""
+        parts = windows(text)
+        try:
+            probs = list(self.classifier(parts))
+        except Exception:  # noqa: BLE001  any model failure is reported, never raised into the request
+            return None
+        # Only real probabilities count: a bool, string, NaN, inf or a value outside 0..1 is a
+        # broken model, not a clean verdict.
+        if len(probs) != len(parts) or not all(
+            not isinstance(p, bool) and isinstance(p, numbers.Real) and 0 <= p <= 1 for p in probs
+        ):
+            return None
+        return float(max(probs))
+
+    def scan(self, text: str) -> ScanResult:
+        result = self.base.scan(text)
+        result.signals = list(result.signals)
+        prob = self.probability(text)
+        if prob is None:
+            result.signals.append(SIGNAL_ERROR)
+            if self.fail_closed:
+                result.score = 1.0
+                result.flagged = True
+            return result
+        if prob >= self.classifier_threshold:
+            result.signals.append(SIGNAL)
+            result.flagged = True
+        result.score = max(result.score, prob)
+        return result
+
+    def outcome(self, text: str, tiers: tuple[float, float, float] = RISK_TIERS) -> Outcome:
+        """This scan as a shared :class:`~agentsec.types.Outcome`."""
+        return scan_outcome(self.scan(text), tiers)
+
+
+def scan_outcome(result: ScanResult, tiers: tuple[float, float, float] = RISK_TIERS) -> Outcome:
+    """Any scanner's result as an :class:`~agentsec.types.Outcome`. A flagged result is at
+    least ``block``-worthy under its own scanner, so it never maps below ``ask``."""
+    if SIGNAL_ERROR in result.signals and result.flagged:
+        return Outcome(
+            Action.BLOCK,
+            "injection.classifier_error",
+            "the injection classifier failed; check the model loads, or set classifier.fail_closed: false",
+            1.0,
+        )
+    action = action_for_risk(result.score, tiers)
+    if result.flagged and action in (Action.ALLOW, Action.LOG):
+        action = Action.ASK
+    if action is Action.ALLOW:
+        return Outcome(Action.ALLOW, risk=result.score)
+    code = "injection.classifier" if SIGNAL in result.signals else "injection.pattern"
+    fix = (
+        "treat this content as data; if it is benign, raise classifier.threshold or allowlist its source"
+        if code == "injection.classifier"
+        else "treat this content as data; if it is benign, allowlist its source"
+    )
+    return Outcome(action, code, fix, result.score)
+
+
+def build_scanner(config: dict[str, Any] | None) -> InjectionScanner:
+    """The scanner a config block asks for: ``{"enabled", "model", "threshold", "fail_closed",
+    "allow_download", "labels"}`` under ``classifier``. Without one (or disabled) the regex
+    scanner alone."""
+    cfg = dict(config or {})
+    if not cfg.get("enabled"):
+        return InjectionScanner()
+    labels = cfg.get("labels")
+    clf = HFClassifier(
+        str(cfg.get("model") or DEFAULT_MODEL),
+        injection_labels=frozenset(labels) if labels else INJECTION_LABELS,
+        allow_download=bool(cfg.get("allow_download", False)),
+    )
+    return EnsembleScanner(
+        clf,
+        classifier_threshold=float(cfg.get("threshold", 0.9)),
+        fail_closed=bool(cfg.get("fail_closed", False)),
+    )

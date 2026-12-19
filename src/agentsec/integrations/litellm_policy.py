@@ -41,7 +41,7 @@ from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from agentsec import profiles
-from agentsec.integrations.litellm_textcalls import text_calls
+from agentsec.integrations.litellm_textcalls import _norm, text_calls
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
@@ -515,13 +515,11 @@ def _served_models(data: Mapping[str, Any]) -> list[Any]:
 
 
 def _system_words(data: Mapping[str, Any]) -> set[str]:
-    """The words (as tool names are written) of a request's system, developer and user text: a
-    prompted-tool client may list its tools in the user turn (Meta's Llama 3.1 JSON prompt)."""
+    """The words (as tool names are written) of a request's system and developer text. Not the
+    user's: every word a user writes would become a tool name and withhold ordinary answers."""
     items = [m for k in ("messages", "input") if isinstance(data.get(k), list) for m in data[k]]
     stack = [data.get("system"), data.get("instructions")]
-    stack += [data["input"]] if isinstance(data.get("input"), str) else []
-    roles = ("system", "developer", "user")
-    stack += [m for m in items if isinstance(m, dict) and m.get("role") in roles]
+    stack += [m for m in items if isinstance(m, dict) and m.get("role") in ("system", "developer")]
     words: set[str] = set()
     while stack:
         node = stack.pop()
@@ -532,6 +530,47 @@ def _system_words(data: Mapping[str, Any]) -> set[str]:
         elif isinstance(node, list):
             stack += node
     return words
+
+
+_USER_DEF_KEYS = frozenset({"parameters", "arguments", "description"})
+_DEF_STARTS = 256  # "{" positions decoded per request
+
+
+def _user_tool_defs(data: Mapping[str, Any]) -> set[str]:
+    """Tool names a user turn defines in JSON (Meta's Llama 3.1 prompt lists the functions
+    there): each object with a string ``name`` and a parameters, arguments or description key."""
+    items = [m for k in ("messages", "input") if isinstance(data.get(k), list) for m in data[k]]
+    stack: list[Any] = [m for m in items if isinstance(m, dict) and m.get("role") == "user"]
+    stack += [data["input"]] if isinstance(data.get("input"), str) else []
+    texts: list[str] = []
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            texts.append(node)
+        elif isinstance(node, dict):
+            stack += node.values()
+        elif isinstance(node, list):
+            stack += node
+    names: set[str] = set()
+    budget = _DEF_STARTS
+    for text in texts:
+        i = text.find("{")
+        while i >= 0 and budget > 0:
+            budget -= 1
+            try:
+                found = [json.JSONDecoder().raw_decode(text[i : i + 65536])[0]]
+            except (ValueError, RecursionError):
+                found = []
+            while found:  # every object in it (a list of definitions, OpenAI's nesting)
+                node = found.pop()
+                if isinstance(node, dict):
+                    if isinstance(node.get("name"), str) and _USER_DEF_KEYS & node.keys():
+                        names.add(node["name"])
+                    found += node.values()
+                elif isinstance(node, list):
+                    found += node
+            i = text.find("{", i + 1)
+    return names
 
 
 def check_runtime(version: str, environ: Mapping[str, str]) -> None:
@@ -3946,6 +3985,15 @@ class Checker:
         # and a client that declared one still runs a call to it (read from the mark).
         offered = _tool_names(data.get("tools")) | (mark.offered if mark is not None else set())
         named = {*c.guard.policy.tools, *_system_words(data), *offered}
+        # A name only a user turn defines counts in a whole-answer JSON call (the Llama 3.1
+        # prompt's reply), not in code: a user pasting a schema then asking for code calling it.
+        # Compared as text_calls compares names (_norm), minus every name known otherwise, and
+        # plain ASCII only (a look-alike counts anyway): so the filter below never drops a call
+        # that would count without the user's definitions.
+        user_defs = {
+            n for n in map(_norm, _user_tool_defs(data)) if re.fullmatch(r"[\w-]+", n, re.ASCII)
+        } - set(map(_norm, named))
+        named |= user_defs
         # With the mark, a call counts only under a name the request, policy or system text
         # knows (a JSON data answer is not a call). Without it the hook may have removed
         # denied tools: read calls as before.
@@ -3955,7 +4003,10 @@ class Checker:
         # split across two text blocks or output_text parts parses in neither alone.
         def tally(views: Sequence[str]) -> dict[str, list[tuple[str, Any]]]:
             out: dict[str, list[tuple[str, Any]]] = {}
+            whole = any(v.lstrip().startswith(("{", "[", "<|python_tag|>")) for v in views)
             for call in text_calls(views, _live, named, declared):
+                if not whole and _norm(call[0]) in user_defs:
+                    continue
                 out.setdefault(json.dumps(call, sort_keys=True, default=str), []).append(call)
             return out
 

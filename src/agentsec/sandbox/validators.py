@@ -455,6 +455,10 @@ def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
     return _parse_ipv4(host)
 
 
+_INTERNAL_NAMES = frozenset({"metadata", "instance-data"})  # GCP and AWS metadata short names
+_INTERNAL_SUFFIXES = (".internal", ".local", ".home.arpa")  # metadata.google.internal, mDNS
+
+
 def check_url(
     value: str,
     rule: ArgRule,
@@ -500,6 +504,10 @@ def check_url(
             # RFC 6761: resolvers send these to loopback without asking DNS, so they are
             # loopback even when resolve_dns is off.
             errors.append(f"host {host!r} is a loopback name")
+        elif ascii_host in _INTERNAL_NAMES or ascii_host.endswith(_INTERNAL_SUFFIXES):
+            # Cloud metadata and private-zone names: internal by definition, so refused without
+            # DNS too (resolve_dns: false would otherwise let them through).
+            errors.append(f"host {host!r} is an internal name")
         elif resolve and not errors and dns_check_enabled(rule):
             addrs = _resolve(ascii_host, host, resolver, errors)
             for addr in addrs or ():

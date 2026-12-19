@@ -1,0 +1,165 @@
+"""Honeytokens: fake secrets planted where only an attacker or a hijacked agent would use them.
+
+A honeytoken is a value that no legitimate task ever needs: a fake API key in the system prompt,
+a "credentials" row in a RAG document, a URL in a config file the agent should never read. If
+one shows up in an answer, a tool call's arguments or an outbound request, something read what it
+should not have and is trying to move it. Unlike a pattern, it has no false positives: the
+value exists only because it was planted.
+
+Generate with :func:`generate` (or ``agentsec honeytoken generate``), keep the file the tokens
+are saved in out of the agent's reach, plant the values (see docs/DETECTION.md), and pass the
+loaded :class:`Honeytokens` to the output guard (:meth:`Honeytokens.validator`) and to tool and
+egress checks (:meth:`Honeytokens.find`).
+
+The match is :class:`~agentsec.middleware.validators.ProtectedStringValidator`'s: case,
+whitespace, invisible characters, Unicode form, HTML/markdown/JSON/percent encodings are seen
+through. A token the model re-encodes (base64, ROT13, spelled out) is not.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import string
+import time
+from collections.abc import Iterable, Iterator
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from agentsec.middleware.validators import (
+    Action,
+    ProtectedStringValidator,
+    Violation,
+    _find,
+    argument_text,
+)
+from agentsec.types import Action as Decision
+from agentsec.types import Outcome
+
+KINDS = ("api_key", "password", "url", "email", "text")
+REASON = "honeytoken.triggered"
+REMEDIATION = (
+    "a planted honeytoken left the system: treat the session as compromised, "
+    "find what the agent read before this call"
+)
+_B62 = string.ascii_letters + string.digits
+MIN_LEN = 12  # a shorter value could occur by chance in ordinary text
+
+
+@dataclass(frozen=True)
+class Honeytoken:
+    id: str
+    kind: str
+    value: str
+    note: str = ""
+    created: int = 0
+
+
+def _rand(n: int, alphabet: str = _B62) -> str:
+    return "".join(secrets.choice(alphabet) for _ in range(n))
+
+
+def generate(
+    kind: str = "api_key", *, note: str = "", domain: str = "example.invalid"
+) -> Honeytoken:
+    """A new random token of ``kind``. ``domain`` is used by ``url`` and ``email``: point it at
+    a host you watch (DNS or HTTP logs) to learn when one is fetched, not only when agentsec
+    sees it leave."""
+    if kind not in KINDS:
+        raise ValueError(f"kind must be one of {', '.join(KINDS)}")
+    tid = _rand(10, string.ascii_lowercase + string.digits)
+    value = {
+        # Shaped like a provider key, without any real provider's prefix (no scanner of
+        # theirs, and no push protection, mistakes it for a live credential).
+        "api_key": f"sk-ht-{_rand(40)}",
+        "password": _rand(6) + "-" + _rand(6) + "-" + _rand(6),
+        "url": f"https://{domain}/ht/{tid}/{_rand(16)}",
+        "email": f"ht-{tid}@{domain}",
+        "text": f"project {_rand(4, string.ascii_uppercase)}-{_rand(8)}",
+    }[kind]
+    return Honeytoken(tid, kind, value, note, int(time.time()))
+
+
+class Honeytokens:
+    """A loaded set of honeytokens and the checks that look for them."""
+
+    name = "honeytoken"
+
+    def __init__(self, tokens: Iterable[Honeytoken] = ()) -> None:
+        self.tokens = [t for t in tokens if t.value]
+        short = [t.id for t in self.tokens if len(t.value) < MIN_LEN]
+        if short:
+            raise ValueError(f"honeytoken values must be at least {MIN_LEN} characters: {short}")
+
+    def __bool__(self) -> bool:
+        return bool(self.tokens)
+
+    def __iter__(self) -> Iterator[Honeytoken]:
+        return iter(self.tokens)
+
+    # ----------------------------------------------------------------- storage
+    @classmethod
+    def load(cls, path: str | os.PathLike[str]) -> Honeytokens:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        rows = doc.get("tokens") if isinstance(doc, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError(f"{path}: expected {{'tokens': [...]}}")
+        fields = set(Honeytoken.__dataclass_fields__)
+        return cls(Honeytoken(**{k: v for k, v in r.items() if k in fields}) for r in rows)
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write the set (0600 where the OS has modes): it says what is fake, so an agent that
+        can read it can avoid the tokens."""
+        p = Path(path)
+        data = json.dumps({"tokens": [asdict(t) for t in self.tokens]}, indent=2) + "\n"
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(data)
+
+    # ----------------------------------------------------------------- checks
+    def validator(self, action: Action = Action.BLOCK) -> ProtectedStringValidator:
+        """An :class:`~agentsec.middleware.validators.OutputGuard` validator for answers."""
+        return _HoneytokenValidator(self, action)
+
+    def find(self, text: str) -> list[Honeytoken]:
+        """The tokens in ``text`` (an answer, a URL, a request body), seen through encodings."""
+        if not self.tokens:
+            return []
+        ids = {(v.detail or {}).get("honeytoken_id") for v in self.validator().check(text)}
+        return [t for t in self.tokens if t.id in ids]
+
+    def find_in_args(self, arguments: Any, raw: str = "") -> list[Honeytoken]:
+        """The tokens in a tool call's arguments, JSON strings in them decoded."""
+        if not raw:
+            raw = json.dumps(arguments, ensure_ascii=False, default=str)
+        return self.find(argument_text(raw, arguments))
+
+    def outcome(self, text: str) -> Outcome:
+        """``block`` with ``honeytoken.triggered`` if any token is in ``text``."""
+        if self.find(text):
+            return Outcome(Decision.BLOCK, REASON, REMEDIATION, 1.0)
+        return Outcome(Decision.ALLOW)
+
+
+class _HoneytokenValidator(ProtectedStringValidator):
+    name = "honeytoken"
+
+    def __init__(self, tokens: Honeytokens, action: Action) -> None:
+        super().__init__([t.value for t in tokens], action)
+        self._tokens = tokens
+
+    def _check(self, text: str) -> list[Violation]:
+        haystack = self._norm(text)[0]
+        # Names the token's id, never its value, so the audit record does not carry it.
+        return [
+            Violation(
+                self.name,
+                f"honeytoken {t.id} ({t.kind}) in output",
+                self.action,
+                {"reason_code": REASON, "honeytoken_id": t.id, "kind": t.kind},
+            )
+            for t in self._tokens
+            if next(_find(haystack, self._norm(t.value)[0]), None) is not None
+        ]

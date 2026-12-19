@@ -142,3 +142,60 @@ def test_approval_outcome_decides_the_code():
     assert ToolGuard(guard.policy).authorize(_call("send", to="x")).reason_code == (
         "approval.unavailable"
     )
+
+
+CODE = 'client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")\n'
+META = "http://169.254.169.254/latest/meta-data/"
+
+
+def test_balanced_ssrf_checks_fetch_targets_not_written_text():
+    tools = {
+        "edit_file": {"allow_extra_args": True, "side_effects": True},
+        "fetch": {"args": {"url": {"type": "string"}}},
+        "call_api": {"args": {"endpoint": {"type": "string"}, "body": {"type": "string"}}},
+        "http_get": {"args": {"target": {"type": "string"}}},
+        "save": {"args": {"text": {"type": "url", "block_private": False, "schemes": ["http"]}}},
+    }
+    guard = ToolGuard(Policy.from_dict({"tools": tools}))
+    assert guard.evaluate(_call("edit_file", path="c.py", new=CODE)).allowed
+    assert guard.evaluate(_call("call_api", endpoint="https://api.example", body=META)).allowed
+    for call in (
+        _call("fetch", url=META),
+        _call("call_api", endpoint=META, body="x"),
+        _call("http_get", target=META),  # a fetch-like tool: every argument is a target
+        _call("save", text=META),  # declared url
+    ):
+        d = guard.evaluate(call)
+        assert d.verdict == Verdict.APPROVE and d.reason_code == "arg.ssrf", call
+
+
+def test_balanced_skips_shell_and_sql_checks_on_shell_and_sql_tools():
+    tools = {
+        "Bash": {"args": {"command": {"type": "string"}}},
+        "run_sql": {"args": {"query": {"type": "string"}}},
+        "send_note": {"args": {"text": {"type": "string"}}},
+    }
+    guard = ToolGuard(Policy.from_dict({"tools": tools}))
+    assert guard.evaluate(_call("Bash", command="ls | wc -l && echo $(date)")).allowed
+    assert guard.evaluate(_call("run_sql", query="SELECT 1 UNION SELECT 2 --")).allowed
+    d = guard.evaluate(_call("Bash", command="cat ../../etc/shadow"))  # other checks still run
+    assert d.verdict == Verdict.APPROVE and d.reason_code == "arg.traversal"
+    for text in ("$(whoami)@x", "x' OR 1=1--"):
+        d = guard.evaluate(_call("send_note", text=text))
+        assert d.verdict == Verdict.APPROVE and d.reason_code in ("arg.shell", "arg.sql")
+    strict = ToolGuard(Policy.from_dict({"profile": "strict", "tools": tools}))
+    assert strict.evaluate(_call("Bash", command="echo $(date)")).reason_code == "arg.shell"
+    assert strict.evaluate(_call("run_sql", query="x' OR 1=1--")).reason_code == "arg.sql"
+
+
+def test_strict_and_explicit_ssrf_check_everything():
+    tools = {"edit_file": {"allow_extra_args": True}}
+    strict = ToolGuard(Policy.from_dict({"profile": "strict", "tools": tools}))
+    assert strict.evaluate(_call("edit_file", new=CODE)).reason_code == "arg.ssrf"
+    explicit = ToolGuard(Policy.from_dict({"arg_checks": {"ssrf": "deny"}, "tools": tools}))
+    assert explicit.evaluate(_call("edit_file", new=CODE)).reason_code == "arg.ssrf"
+    per_tool = {"edit_file": {"allow_extra_args": True, "arg_checks": {"ssrf": "deny"}}}
+    own = ToolGuard(Policy.from_dict({"tools": per_tool}))  # the tool's own entry: not scoped
+    assert own.evaluate(_call("edit_file", new=CODE)).reason_code == "arg.ssrf"
+    with pytest.raises(PolicyError, match="arg_checks_targets_only"):
+        Policy.from_dict({"arg_checks_targets_only": ["xss"]})

@@ -3690,7 +3690,10 @@ def _config(tmp_path, **params: Any) -> str:
     entry["litellm_params"].update(params)
     entry["litellm_params"] = {k: v for k, v in entry["litellm_params"].items() if v is not None}
     path = tmp_path / "config.yaml"
-    path.write_text(json.dumps({"guardrails": [entry]}), encoding="utf-8")
+    routes = {"allowed_routes": ["/v1/chat/completions"]}
+    path.write_text(
+        json.dumps({"guardrails": [entry], "general_settings": routes}), encoding="utf-8"
+    )
     return str(path)
 
 

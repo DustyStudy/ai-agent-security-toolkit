@@ -73,6 +73,7 @@ def check_config(path: str) -> int:
     names = {e.get("guardrail_name") for e in ours}
     if names & set(_strings(config.get("policies"))):
         raise AgentsecConfigError("agentsec preflight: LiteLLM policies may not name agentsec")
+    _check_routes(config.get("general_settings"))
     for entry in ours:
         params = entry["litellm_params"]
         _litellm_accepts(entry)
@@ -86,6 +87,30 @@ def check_config(path: str) -> int:
             raise AgentsecConfigError("agentsec preflight: default_on must be true")
         check_params({k: v for k, v in params.items() if k.startswith("agentsec_")})
     return len(ours)
+
+
+# Routes whose requests never reach the guardrail (docs/LITELLM.md, "Routes").
+_UNGUARDED_ROUTES = (
+    "/v1/assistants", "/assistants", "/v1/threads", "/threads", "/v1/rag", "/rag",
+    "/queue/", "/v1/messages/count_tokens", "/v1/responses/input_tokens", "/utils/", "/mcp",
+)  # fmt: skip
+
+
+def _check_routes(settings: Any) -> None:
+    """Secure by default: ``general_settings.allowed_routes`` must be set (other routes get
+    403), and may not open a route the guardrail never sees."""
+    routes = settings.get("allowed_routes") if isinstance(settings, dict) else None
+    if not isinstance(routes, list) or not routes or not all(isinstance(r, str) for r in routes):
+        raise AgentsecConfigError(
+            "agentsec preflight: general_settings.allowed_routes is required: list the exact "
+            "routes clients use (docs/LITELLM.md, Routes); others then get 403"
+        )
+    opened = sorted(r for r in routes if r.lower().startswith(_UNGUARDED_ROUTES))
+    if opened:
+        raise AgentsecConfigError(
+            "agentsec preflight: allowed_routes opens routes the guardrail never sees: "
+            + ", ".join(opened)
+        )
 
 
 def _env_ref(value: Any) -> bool:

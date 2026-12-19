@@ -119,8 +119,13 @@ def _exact_float(literal: str) -> float:
 
     ``1.0000000000000001`` and ``9007199254740993.0`` read as the doubles 1 and 2**53: a
     credential for those would verify arguments a decimal or big-integer parser reads as
-    other numbers. ``5.0``, ``1E2`` and ``0.10`` are exact and pass.
+    other numbers. ``5.0``, ``1E2`` and ``0.10`` are exact and pass. Every SDK also refuses a
+    literal over 100 characters or with an exponent over 4 digits (exact decimal arithmetic on
+    a megabyte of digits takes Java's BigDecimal 40 seconds).
     """
+    exp = literal.lower().partition("e")[2].lstrip("+-")
+    if len(literal) > 100 or len(exp) > 4:
+        raise ValueError(f"number {literal[:40]} is too long to bind")
     value = float(literal)
     if not math.isfinite(value) or Decimal(literal) != Decimal(_es_number(value)):
         raise ValueError(f"number {literal[:40]} is not exactly a double and cannot be bound")

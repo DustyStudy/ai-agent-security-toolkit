@@ -161,6 +161,12 @@ public final class Json {
       if (i == d) throw err("bad exponent");
     }
     String lit = s.substring(start, i);
+    // Over 100 characters or a 5-digit exponent is refused in every SDK: BigDecimal takes 40 s
+    // on a megabyte of digits.
+    int e = Math.max(lit.indexOf('e'), lit.indexOf('E'));
+    if (exact && (lit.length() > 100 || (e >= 0 && lit.substring(e + 1).replaceFirst("^[+-]", "").length() > 4))) {
+      throw err("number is too long to bind");
+    }
     double v = Double.parseDouble(lit);
     if (Double.isInfinite(v)) throw err("number out of range");
     // 9007199254740993 and 1.0000000000000001 read as the doubles 2^53 and 1: a credential for

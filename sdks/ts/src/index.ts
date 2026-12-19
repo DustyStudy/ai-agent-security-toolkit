@@ -124,6 +124,11 @@ export function parseArgs(raw: Uint8Array): unknown {
     if (typeof v === "number") {
       // Node >= 21 passes the source text; without it no number can be checked, so none passes.
       const src = ctx?.source;
+      // Over 100 characters or a 5-digit exponent is refused in every SDK (Java's BigDecimal
+      // takes 40 s on a megabyte of digits).
+      if (typeof src === "string" && (src.length > 100 || src.toLowerCase().split("e")[1]?.replace(/^[+-]/, "").length! > 4)) {
+        throw new Error(`number ${src.slice(0, 40)} is too long to bind`);
+      }
       if (typeof src !== "string" || !Number.isFinite(v) || decimalValue(src) !== decimalValue(String(v))) {
         throw new Error(`number ${String(src).slice(0, 40)} is not exactly a double and cannot be bound`);
       }

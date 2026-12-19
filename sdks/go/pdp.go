@@ -220,6 +220,13 @@ func decimalValue(n string) string {
 	return sign + digits + "e" + exp.String()
 }
 
+// tooLong: every SDK refuses a number over 100 characters or with an exponent over 4 digits
+// (exact decimal arithmetic on a megabyte of digits takes Java's BigDecimal 40 seconds).
+func tooLong(n string) bool {
+	_, exp, _ := strings.Cut(strings.ToLower(n), "e")
+	return len(n) > 100 || len(strings.TrimLeft(exp, "+-")) > 4
+}
+
 func trunc(s string) string {
 	if len(s) > 40 {
 		return s[:40]
@@ -290,6 +297,9 @@ func canon(b *strings.Builder, v any, depth int) error {
 		}
 		// 9007199254740993 and 1.0000000000000001 read as the doubles 2^53 and 1: a credential
 		// for those would verify numbers a big-integer or decimal parser reads differently.
+		if tooLong(string(t)) {
+			return errors.New("number " + trunc(string(t)) + " is too long to bind")
+		}
 		if decimalValue(string(t)) != decimalValue(s) {
 			return errors.New("number " + trunc(string(t)) + " is not exactly a double and cannot be bound")
 		}

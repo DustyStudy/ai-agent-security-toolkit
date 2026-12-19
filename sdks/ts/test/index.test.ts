@@ -33,7 +33,7 @@ test("raw numbers must be exactly the double they read as", () => {
   }
   assert.equal(canonicalJson(Object.assign(Object.create(null), { a: 1 })), '{"a":1}');
   for (const raw of V.raw_rejects) {
-    assert.throws(() => canonicalJson(parseArgs(Buffer.from(raw))), /not exactly a double|2\*\*53/, raw);
+    assert.throws(() => canonicalJson(parseArgs(Buffer.from(raw))), /not exactly a double|too long|2\*\*53/, raw);
   }
 });
 

@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import http.client
 import ipaddress
+import itertools
 import json
 import logging
 import math
@@ -80,7 +81,7 @@ from agentsec.integrations.litellm_policy import (
     _Stop,
     audit_parts,
 )
-from agentsec.integrations.mcp import _strings, scan_tool_definitions
+from agentsec.integrations.mcp import _poison_signals, _strings, scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware import redact as redact_rules
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
@@ -887,12 +888,23 @@ def _tool_findings(tools: list[dict[str, Any]]) -> list[Any]:
 SPLIT_TOOL_REACH = 512
 
 
+def _values(value: Any) -> Iterator[str]:
+    """The strings in a nested value, mapping keys left out."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict | list):
+        for v in value.values() if isinstance(value, dict) else value:
+            yield from _values(v)
+
+
 def _split_tools(
     scanner: InjectionScanner, tools: list[dict[str, Any]]
 ) -> tuple[set[str], list[str]]:
     """Names of the tools on each side of a join where an instruction split across two
     adjacent definitions flags (a chat template renders the tools into one text the model
-    reads), and the signals. A signal either side has alone does not count (``_join_signals``).
+    reads), and the signals: the injection scanner's (``_join_signals``) and the tool-poisoning
+    rules'. A signal either side has alone does not count. Removing a pair makes its neighbours
+    adjacent, so their join is read too, until no join flags.
     shortcut: pairs only; a split over three tools with a long middle one is not read."""
     # Each tool's strings in the order a template renders them, keys included (the scanner
     # reads through a short gap such as "name send_email description"); an absent field adds
@@ -900,15 +912,31 @@ def _split_tools(
     parts = [
         " ".join(_strings({k: v for k, v in _scannable(t).items() if v is not None})) for t in tools
     ]
+    keys = [str(t["function"].get("name")) for t in tools]
+    # The poisoning rules read no gap: their view is the values alone, the name left out too.
+    prose = [" ".join(_values(dict(t["function"], name=None))) for t in tools]
+    seen: dict[tuple[int, int], list[str]] = {}  # each join read once: O(tools) reads in all
+
+    def join(i: int, j: int) -> list[str]:
+        if (i, j) not in seen:
+            a, b = parts[i][-SPLIT_TOOL_REACH:], parts[j][:SPLIT_TOOL_REACH]
+            found = _join_signals(scanner, [a, b], _live, budget=False)
+            a, b = prose[i][-SPLIT_TOOL_REACH:], prose[j][:SPLIT_TOOL_REACH]
+            poison = set(_poison_signals(f"{a} {b}"))
+            poison -= {*_poison_signals(a), *_poison_signals(b)}
+            seen[i, j] = sorted({*(found.signals if found else ()), *poison})
+        return seen[i, j]
+
     names: set[str] = set()
     signals: set[str] = set()
-    for i in range(len(parts) - 1):
-        pair = [parts[i][-SPLIT_TOOL_REACH:], parts[i + 1][:SPLIT_TOOL_REACH]]
-        found = _join_signals(scanner, pair, _live, budget=False)
-        if found is not None:
-            names |= {str(tools[j]["function"].get("name")) for j in (i, i + 1)}
-            signals.update(found.signals)
-    return names, sorted(signals)
+    while True:
+        live = [i for i, k in enumerate(keys) if k not in names]
+        hits = [(i, j) for i, j in itertools.pairwise(live) if join(i, j)]
+        if not hits:
+            return names, sorted(signals)
+        for i, j in hits:
+            names |= {keys[i], keys[j]}
+            signals.update(seen[i, j])
 
 
 def header_secret(config: GatewayConfig) -> bytes | None:
@@ -2179,7 +2207,13 @@ class Gateway:
         """Offer the model only tools the policy allows and whose definitions scan clean."""
         choice, parallel = req.get("tool_choice"), req.get("parallel_tool_calls")
         # Forwarded as sent otherwise, and unscanned: a string here is free text to the upstream.
-        if not (choice is None or isinstance(choice, dict) or choice in _TOOL_CHOICES):
+        named = (
+            isinstance(choice, dict)
+            and choice.get("type") == "function"
+            and isinstance(choice.get("function"), dict)
+            and isinstance(choice["function"].get("name"), str)
+        )  # rebuilt as {type, function: {name}} below, in both modes
+        if not (choice is None or named or choice in _TOOL_CHOICES):
             raise HttpError(
                 400, "tool_choice must be none, auto, required or a tool", "bad_request"
             )

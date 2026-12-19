@@ -20,6 +20,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from agentsec import profiles
+from agentsec.flow.check import FlowFinding, ValueLabels
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
 from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
@@ -27,6 +28,7 @@ from agentsec.sandbox.validators import Resolver, check_arg, check_path
 from agentsec.types import ToolCall
 
 if TYPE_CHECKING:
+    from agentsec.flow.plan import PlanState
     from agentsec.middleware.audit import AuditLogger
     from agentsec.sandbox.blocklist import Blocklist
 
@@ -91,7 +93,8 @@ _TAINT_PREFIX = "session has ingested untrusted content"
 _DATAFLOW_PREFIX = "arguments repeat sensitive data a tool returned"
 _RATE_PREFIX = "session rate limit of"
 _RATE_HISTORY_S = 3600.0
-FLOW_LABEL_PREFIX = "an argument carries untrusted data"
+# "information flow (flow.off_plan): ..." - agentsec.flow findings carry their own code.
+_FLOW_PREFIX = "information flow ("
 
 # (reason prefix or fragment, code), first match wins. Reasons are this module's own sentences.
 _CODES: tuple[tuple[str, str], ...] = (
@@ -107,7 +110,6 @@ _CODES: tuple[tuple[str, str], ...] = (
     (_RATE_PREFIX, "budget.rate_limited"),
     (_TAINT_PREFIX, "taint.side_effects"),
     (_DATAFLOW_PREFIX, "flow.sensitive_to_sink"),
-    (FLOW_LABEL_PREFIX, "flow.untrusted_to_sink"),
     ("policy requires human approval", "approval.required"),
     ("no approver configured", "approval.unavailable"),
     ("approval refused", "approval.refused"),
@@ -134,6 +136,8 @@ REMEDIATION: dict[str, str] = {
     "taint.side_effects": "set taint.action: approve to ask a human after untrusted input",
     "flow.sensitive_to_sink": "the call repeats sensitive tool output; approve it or drop the data",
     "flow.untrusted_to_sink": "an argument came from untrusted data; approve it or use plan mode",
+    "flow.off_plan": "the call is not the plan's next step",
+    "flow.plan_arg_changed": "the call changes a value the plan fixed",
     "approval.required": "configure an approver (Slack, Teams, a plugin) to answer",
     "approval.unavailable": "configure an approver; with none, calls that ask are refused",
     "approval.refused": "the approver said no",
@@ -156,6 +160,10 @@ _ARG_CODES = (
 
 def reason_code(reason: str) -> str:
     """The dotted code for one of the guard's reason sentences."""
+    if reason.startswith(_FLOW_PREFIX):
+        code = reason[len(_FLOW_PREFIX) :].split(")", 1)[0]
+        if code.startswith("flow.") and code.replace(".", "").replace("_", "").isalnum():
+            return code
     for fragment, code in _CODES:
         if reason.startswith(fragment):
             return code
@@ -204,6 +212,14 @@ class Session:
     flow_memo: tuple[Any, tuple[int, int, bytes], str | None] | None = field(
         default=None, repr=False, compare=False
     )
+    # Per-value labels (policy flow.value_labels; ToolGuard creates them) and a fixed plan
+    # the integrator sets (agentsec.flow.plan.PlanState): calls must follow it.
+    flow: ValueLabels | None = field(default=None, repr=False, compare=False)
+    plan: PlanState | None = field(default=None, repr=False, compare=False)
+    # The last value-label answer: (call, labels state, argument digest, finding), so the
+    # commit re-check of an unchanged call with nothing recorded since does not fingerprint
+    # it again.
+    label_memo: tuple[Any, Any, bytes, Any] | None = field(default=None, repr=False, compare=False)
 
     def mark_untrusted(self, source: str) -> None:
         self.tainted = True
@@ -335,6 +351,7 @@ class ToolGuard:
         )
         self._lock = _COMMIT_LOCK
         self.default_session = Session()
+        self._labels(self.default_session)
 
     @property
     def _blocking_eval(self) -> bool:
@@ -359,6 +376,7 @@ class ToolGuard:
         so a model-chosen host must not be resolved for a call taint, DLP, a limit, the policy
         hook or the approver is about to refuse.
         """
+        self._labels(session)
         if not isinstance(call.name, str):
             # An unhashable name (a JSON list) would raise in the lookup below.
             return Decision(Verdict.DENY, str(call.name), ("tool name must be a string",))
@@ -412,11 +430,17 @@ class ToolGuard:
             if self.policy.dataflow.action == "deny":
                 return decide(Verdict.DENY, (flow,))
             needs_approval.append(flow)
-        why = self._taint_reason(rule, session)
+        if session.plan is not None and (f := session.plan.check(call.name, args)) is not None:
+            return decide(Verdict.DENY, (_flow_reason(f),))
+        why = self._taint_reason(rule, session, call)
         if why is not None:
             if self.policy.taint.action == "deny":
                 return decide(Verdict.DENY, (why,))
             needs_approval.append(why)
+        if (f := self._label_finding(call, rule, session)) is not None:
+            if self.policy.flow.action == "deny":
+                return decide(Verdict.DENY, (_flow_reason(f),))
+            needs_approval.append(_flow_reason(f))
         if needs_approval:
             return decide(Verdict.APPROVE, tuple(needs_approval))
         return decide(Verdict.ALLOW)
@@ -575,6 +599,12 @@ class ToolGuard:
         tool's result (an SSN, a card number, a key; not emails or allowlisted values)."""
         session = session or self.default_session
         rule = self.policy.tools.get(call_name) if isinstance(call_name, str) else None
+        labels = self._labels(session)
+        if labels is not None:
+            if rule is None or rule.returns_untrusted:  # an unknown tool's result: fail closed
+                labels.record(str(call_name), result)
+            if rule is not None and rule.returns_sensitive:
+                labels.record(call_name, result, untrusted=False, sensitive=True)
         if rule is not None and rule.returns_sensitive:
             session.record_sensitive(call_name, result)
         elif rule is None and any(r.returns_sensitive for r in self.policy.tools.values()):
@@ -600,7 +630,55 @@ class ToolGuard:
         if values:
             session.record_sensitive(f"dlp:{call_name}", values, any_sink=True)
 
-    def _taint_reason(self, rule: ToolRule, session: Session) -> str | None:
+    def _labels(self, session: Session) -> ValueLabels | None:
+        """The session's value labels, created on first use when the policy turns them on."""
+        if session.flow is None and self.policy.flow.value_labels:
+            with _COMMIT_LOCK:
+                if session.flow is None:
+                    session.flow = ValueLabels()
+        return session.flow
+
+    def _label_finding(
+        self, call: ToolCall, rule: ToolRule, session: Session
+    ) -> FlowFinding | None:
+        labels = session.flow  # created in _evaluate; _commit holds the lock _labels takes
+        if labels is None or not (rule.side_effects or rule.public_sink):
+            return None
+        state = labels.state  # only grows: an unchanged state means nothing new was recorded
+        digest = _arguments_digest(call.arguments)
+        memo = session.label_memo
+        if (
+            digest is not None
+            and memo is not None
+            and memo[0] is call
+            and memo[1:3]
+            == (
+                state,
+                digest,
+            )
+        ):
+            return memo[3]
+        finding = labels.check_call(
+            call.name,
+            call.arguments,
+            side_effects=rule.side_effects,
+            public_sink=rule.public_sink,
+            accepts_untrusted=rule.accepts_untrusted,
+        )
+        session.label_memo = (call, state, digest, finding) if digest is not None else None
+        return finding
+
+    def _taint_reason(
+        self, rule: ToolRule, session: Session, call: ToolCall | None = None
+    ) -> str | None:
+        plan = session.plan
+        if (
+            call is not None
+            and plan is not None
+            and self.policy.flow.plan_waives_taint
+            and plan.taint_exempt(call.name, call.arguments, rule.accepts_untrusted)
+        ):
+            return None  # trusted input fixed the tool and every argument untrusted data can't fill
         if self.policy.taint.enabled and session.tainted and rule.side_effects:
             return (
                 f"{_TAINT_PREFIX} (" + ", ".join(session.taint_sources) + ") and this tool has "
@@ -862,7 +940,7 @@ class ToolGuard:
                 # only ever grows, so recheck it: deny, unless the approver was asked about it.
                 # Monitor mode commits calls the policy does not know: no rule, no flags.
                 rule = self._rule(call.name) or ToolRule(name=str(call.name))
-                why = self._taint_reason(rule, session)
+                why = self._taint_reason(rule, session, call)
                 approved_tainted = any(r.startswith(_TAINT_PREFIX) for r in decision.reasons)
                 if why is not None and (self.policy.taint.action == "deny" or not approved_tainted):
                     over = f"{why}; the session became tainted before the call was committed"
@@ -874,6 +952,16 @@ class ToolGuard:
                     and (self.policy.dataflow.action == "deny" or not approved_flow)
                 ):
                     over = f"{flow}; recorded before the call was committed"
+                finding = self._label_finding(call, rule, session) if over is None else None
+                approved_label = any(r.startswith(_FLOW_PREFIX) for r in decision.reasons)
+                if finding is not None and (
+                    self.policy.flow.action == "deny" or not approved_label
+                ):
+                    over = f"{_flow_reason(finding)}; recorded before the call was committed"
+                if over is None and session.plan is not None and decision.allowed:
+                    # Advance the plan atomically, last, so a refused call does not use a step.
+                    if (step := session.plan.consume(call.name, call.arguments)) is not None:
+                        over = _flow_reason(step)
                 if over is not None and not decision.allowed:
                     pass  # monitor: the reasons it would be blocked for are already there
                 elif over is not None:
@@ -1018,6 +1106,8 @@ class ToolGuard:
                     continue  # the tool gets the argument as the model wrote it
                 decision = Decision(Verdict.DENY, call.name, reasons)
                 self._audit_decision(call, session, decision)
+                if session.plan is not None:  # the tool never ran: give its plan step back
+                    session.plan.release(call.name, call.arguments)
                 raise ToolDenied(decision)
             args[name] = resolved
         return ToolCall(name=call.name, arguments=args, id=call.id)
@@ -1106,3 +1196,7 @@ def _is_coroutine_callable(fn: Callable[..., Any]) -> bool:
     return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
         getattr(fn, "__call__", None)  # noqa: B004 - deliberate: detect an async __call__
     )
+
+
+def _flow_reason(finding: FlowFinding) -> str:
+    return f"{_FLOW_PREFIX}{finding.reason_code}): {finding.reason}"

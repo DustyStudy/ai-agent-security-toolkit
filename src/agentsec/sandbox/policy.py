@@ -127,6 +127,9 @@ class ToolRule:
     public_sink: bool = False  # its arguments reach people outside (comment, form, issue)
     # Overrides of the policy's arg_checks for this tool, e.g. {"sql": "off"} for a SQL tool.
     arg_checks: dict[str, str] = field(default_factory=dict)
+    # Arguments of a side_effects tool that may carry untrusted data (an email body, not its
+    # recipient): value labels (flow.value_labels) do not refuse untrusted data in them.
+    accepts_untrusted: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -144,6 +147,19 @@ class DataflowPolicy:
     # call (a file write, a request, a message) that repeats it. Off: it stops an agent that
     # files PII into a CRM as its job.
     dlp_results: bool = False
+
+
+@dataclass
+class FlowPolicy:
+    """Per-value information flow (agentsec.flow) inside ToolGuard."""
+
+    # Label what returns_untrusted / returns_sensitive tools return, and refuse a side_effects
+    # call whose argument repeats untrusted data (outside accepts_untrusted).
+    value_labels: bool = False
+    action: str = "deny"  # "deny" | "approve"
+    # A call that fits the session's fixed plan (Session.plan), with untrusted data only in
+    # accepts_untrusted arguments, is not refused for session taint.
+    plan_waives_taint: bool = False
 
 
 @dataclass
@@ -180,6 +196,7 @@ class Policy:
     arg_checks: dict[str, str] = field(default_factory=dict)
     dataflow: DataflowPolicy = field(default_factory=DataflowPolicy)
     rate_limit: RateLimit | None = None
+    flow: FlowPolicy = field(default_factory=FlowPolicy)
     # The profile from_dict applied (agentsec.profiles); None for a Policy built in code.
     # "monitor": ToolGuard allows every call and records what it would have blocked.
     profile: str | None = None
@@ -198,7 +215,7 @@ class Policy:
             data,
             {
                 "version", "tools", "taint", "max_total_calls", "files", "arg_checks",
-                "dataflow", "rate_limit", "profile",
+                "dataflow", "rate_limit", "profile", "flow",
             },
             "policy",
         )  # fmt: skip
@@ -214,12 +231,16 @@ class Policy:
         for name in ("arg_checks", "max_total_calls", "rate_limit"):
             if name not in data:
                 data[name] = profiles.value("tools." + name, profile)
-        flow_raw = data.get("dataflow") or {}
-        if isinstance(flow_raw, dict) and "dlp_results" not in flow_raw:
-            data["dataflow"] = {
-                **flow_raw,
-                "dlp_results": profiles.value("tools.dataflow.dlp_results", profile),
-            }
+        for section, keys in (
+            ("dataflow", ("dlp_results",)),
+            ("flow", ("value_labels", "plan_waives_taint", "action")),
+        ):
+            raw = data.get(section) or {}
+            if isinstance(raw, dict):
+                data[section] = {
+                    **{k: profiles.value(f"tools.{section}.{k}", profile) for k in keys},
+                    **raw,
+                }  # fmt: skip
         tools_raw = data.get("tools") or {}
         if not isinstance(tools_raw, dict):
             raise PolicyError("'tools' must be a mapping of tool name -> rule")
@@ -239,6 +260,9 @@ class Policy:
         rate = None if rate_raw is None else _build(RateLimit, rate_raw, "rate_limit")
         if rate is not None and not (rate.max_calls >= 1 and rate.window_s > 0):
             raise PolicyError("rate_limit needs max_calls >= 1 and window_s > 0")
+        flow = _build(FlowPolicy, data.get("flow") or {}, "flow")
+        if flow.action not in ("deny", "approve"):
+            raise PolicyError("flow.action must be 'deny' or 'approve'")
         max_total = data.get("max_total_calls")
         if max_total is not None and not (_is_int(max_total) and max_total >= 0):
             raise PolicyError("max_total_calls must be a non-negative integer")
@@ -254,6 +278,7 @@ class Policy:
             arg_checks=arg_checks,
             dataflow=dataflow,
             rate_limit=rate,
+            flow=flow,
             profile=profile,
         )
 
@@ -388,6 +413,7 @@ _KINDS: dict[str, tuple[Callable[[Any], bool], str]] = {
 _FIELD_KINDS: dict[str, dict[str, str]] = {
     "TaintPolicy": {"enabled": "bool", "action": "str"},
     "RateLimit": {"max_calls": "int", "window_s": "pos"},
+    "FlowPolicy": {"value_labels": "bool", "action": "str", "plan_waives_taint": "bool"},
     "DataflowPolicy": {"action": "str", "dlp_results": "bool"},
     "FilesPolicy": {"read_roots": "strs", "write_roots": "strs", "deny_patterns": "strs"},
     "ToolRule": {
@@ -401,6 +427,7 @@ _FIELD_KINDS: dict[str, dict[str, str]] = {
         "allow_extra_args": "bool",
         "returns_sensitive": "bool",
         "public_sink": "bool",
+        "accepts_untrusted": "strs",
     },
     "ArgRule": {
         "type": "str",
@@ -517,4 +544,7 @@ def _build_tool(name: str, raw: Any) -> ToolRule:
                         f"tools.{name}.args.{arg_name}: bad regex {pat!r}: {exc}"
                     ) from exc
         rule.args[arg_name] = arg
+    for arg_name in rule.accepts_untrusted:
+        if arg_name not in rule.args and not rule.allow_extra_args:
+            raise PolicyError(f"tools.{name}.accepts_untrusted: {arg_name!r} is not in args")
     return rule

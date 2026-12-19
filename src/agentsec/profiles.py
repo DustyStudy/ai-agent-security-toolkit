@@ -37,6 +37,11 @@ _KNOBS: dict[str, tuple[Any, Any]] = {
         {"traversal": "approve", "ssrf": "approve", "sql": "approve", "shell": "approve"},
     ),
     "tools.dataflow.dlp_results": (True, True),
+    # Per-value taint labels (agentsec.flow) and whether a fixed plan waives session taint.
+    "tools.flow.value_labels": (True, True),
+    "tools.flow.plan_waives_taint": (False, True),
+    # A side effect that repeats untrusted data: read-then-write is normal for a coding agent.
+    "tools.flow.action": ("deny", "approve"),
     # Per-session budgets: total tool calls, and calls per sliding window.
     "tools.max_total_calls": (200, 1000),
     "tools.rate_limit": ({"max_calls": 30, "window_s": 60}, {"max_calls": 120, "window_s": 60}),

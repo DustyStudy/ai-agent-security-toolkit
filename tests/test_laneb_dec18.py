@@ -509,6 +509,42 @@ def test_corpus_allows_invisibles_ordinary_text_needs(text: str) -> None:
     assert not _hidden(text)
 
 
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "<bdo dir=rtl>{r}</bdo>",
+        "<BDO DIR='RTL'>{r}</BDO>",
+        '<span style="unicode-bidi:bidi-override;direction:rtl">{r}</span>',
+        "<style>p{{unicode-bidi:bidi-override;direction:rtl}}</style><p>{r}</p>",
+        '<svg><text direction="rtl" unicode-bidi="bidi-override">{r}</text></svg>',
+        '<p dir="rtl">{b}<bdi dir=rtl>\u05d0</bdi>{a}</p>',
+    ],
+)
+def test_direction_markup_is_removed(shape: str) -> None:
+    key = "gh" + "p_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z5A"  # split: not a real token
+    text = shape.format(r=key[::-1], a=key[:20], b=key[20:])
+    result = OutputGuard.default().process(text)
+    assert result.allowed and not BidiControlValidator().check(result.text)
+    assert "rtl" not in result.text.lower() and "bdo" not in result.text.lower()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<span style="unicode-b\\69 di:bidi-override">x</span>',
+        '<span style="direction&#58;rtl">x</span>',
+    ],
+)
+def test_escaped_direction_markup_is_withheld(text: str) -> None:
+    assert not OutputGuard.default().process(text).allowed
+
+
+def test_direction_in_code_and_longer_references_stay() -> None:
+    text = 'Set `<html dir="rtl">` for Arabic pages.\n\n&#x202ea; and &#82389 apples'
+    result = OutputGuard.default().process(text)
+    assert result.allowed and result.text == text
+
+
 @pytest.mark.parametrize("wrap", ["{}", "Here it is {} thanks", "`{}`", "key={}"])
 @pytest.mark.parametrize("keep", [False, True])
 def test_first_strong_isolate_takes_its_content_direction(wrap: str, keep: bool) -> None:

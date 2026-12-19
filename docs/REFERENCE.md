@@ -319,6 +319,8 @@ screen = mw.screen_input(ticket_text, source="ticket", untrusted=True, session=s
 result = mw.screen_output(model_text)      # redacts secrets/PII, strips external images, blocks XSS markup
 ```
 
+**Bidi controls.** `OutputGuard.default()` removes explicit bidi controls and directional marks from the output: U+202A–U+202E (embeddings, overrides, PDF), U+2066–U+2069 (isolates, PDI), U+200E, U+200F and U+061C (LRM, RLM, ALM), and their HTML character references (`&#x202e;`, `&rlm;`), and direction set in HTML a client renders: `<bdo>`/`<bdi>` tags, `dir=` (and SVG `direction=`/`unicode-bidi=`) attributes and the CSS `direction` and `unicode-bidi` properties, outside fenced code and code spans; written with escapes it cannot remove (`direction&#58;rtl`), the answer is withheld. With them, text can show on screen in an order other than the one it is stored and checked in (Trojan Source): a key split into pieces that a client shows joined, or a reversed one. Removing them is a `REDACT` by the `bidi_controls` validator (`BidiControlValidator`), so it shows in `result.violations` and the audit log. Arabic and Hebrew letters carry their own direction and still render right to left without them; only the placement of neutral characters next to mixed-direction text (punctuation, numbers) can change. `OutputGuard.default(keep_bidi_controls=True)` keeps them, and the guard then also reads the text as a bidi client would show it.
+
 ```bash
 agentsec audit verify audit.jsonl           # exit 1 if any record was edited or removed
 agentsec audit summary audit.jsonl          # who was allowed or denied what

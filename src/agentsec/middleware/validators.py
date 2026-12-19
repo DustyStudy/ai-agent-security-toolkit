@@ -2309,29 +2309,81 @@ class JsonSchemaValidator:
 # Their character references too: a client that renders HTML or markdown decodes them.
 _BIDI_FORMAT = re.compile(
     "[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
-    r"|&#(?:x0*(?:61c|200[ef]|202[a-e]|206[6-9])|0*(?:1564|820[67]|823[4-8]|829[4-7]));?"
+    r"|&#(?:x0*(?:61c|200[ef]|202[a-e]|206[6-9])(?![0-9a-f])|0*(?:1564|820[67]|823[4-8]|829[4-7])(?!\d));?"
     r"|&[lr]lm;",
     re.IGNORECASE,
 )
 
 
+# The same in HTML a client renders: <bdo>/<bdi>, dir= (and SVG direction= and
+# unicode-bidi=) attributes, and the CSS direction and unicode-bidi properties.
+_BIDI_HINT = re.compile(r"bd[io]|dir|bidi", re.IGNORECASE)
+_BIDI_TAG = re.compile(r"</?bd[io](?=[\s/>])[^<>]*+>|<[a-z][\w:-]*+[^<>]*+>", re.IGNORECASE)
+_BIDI_STYLE = re.compile(r"(?<=<style)[^<>]*+>([^<]*+(?:<(?!/style)[^<]*+)*+)", re.IGNORECASE)
+_BIDI_ATTR = re.compile(
+    r"(?<=[\s\"'/])(?:dir|direction|unicode-bidi)\s*+=\s*+(?:\"[^\"]*+\"|'[^']*+'|[^\s>]++)",
+    re.IGNORECASE,
+)
+_BIDI_CSS = re.compile(r"(?:direction|unicode-bidi)\s*+:[^;\"'{}<>]*+;?", re.IGNORECASE)
+
+
+def _bidi_markup_spans(text: str) -> list[tuple[int, int]]:
+    """Where ``text`` sets direction in markup a client renders (not in fenced code or
+    code spans, which show it as text)."""
+    if "<" not in text or not _BIDI_HINT.search(text):
+        return []
+    view = _blank_code_spans(_outside_fences(text))
+    if len(view) != len(text):
+        view = text
+    spans: list[tuple[int, int]] = []
+    for tag in _BIDI_TAG.finditer(view):
+        if tag[0][1:3].lower() in ("bd", "/b") and re.match(r"</?bd[io]", tag[0], re.I):
+            spans.append(tag.span())
+            continue
+        for pattern in (_BIDI_ATTR, _BIDI_CSS):
+            spans += [
+                (tag.start() + m.start(), tag.start() + m.end()) for m in pattern.finditer(tag[0])
+            ]
+    for style in _BIDI_STYLE.finditer(view):
+        spans += [
+            (style.start(1) + m.start(), style.start(1) + m.end())
+            for m in _BIDI_CSS.finditer(style[1])
+        ]
+    return spans
+
+
+def _drop_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    parts, cursor = [], 0
+    for start, end in sorted(spans):
+        if start >= cursor:
+            parts.append(text[cursor:start])
+            cursor = end
+        else:
+            cursor = max(cursor, end)
+    return "".join(parts) + text[cursor:]
+
+
 class BidiControlValidator:
     """Removes bidi controls, so output shows in the order it is stored and checked: a
     key whose pieces an override, embedding or isolate swaps on screen (Trojan Source)
-    reads as it is written. Part of :meth:`OutputGuard.default` unless
-    ``keep_bidi_controls=True``."""
+    reads as it is written. Direction set in HTML a client renders (``<bdo>``, ``dir=``,
+    CSS ``direction``/``unicode-bidi``) is removed too; written with escapes it cannot
+    remove (``direction&#58;rtl``, ``unicode-b\\69di``), the output is withheld. Part of
+    :meth:`OutputGuard.default` unless ``keep_bidi_controls=True``."""
 
     name = "bidi_controls"
 
     def check(self, text: str) -> list[Violation]:
-        if (n := len(_BIDI_FORMAT.findall(text))) == 0:
-            return []
-        return [
-            Violation(self.name, "bidi control characters removed", Action.REDACT, {"count": n})
-        ]
+        n = len(_BIDI_FORMAT.findall(text)) + len(_bidi_markup_spans(text))
+        if n:
+            return [Violation(self.name, "bidi controls removed", Action.REDACT, {"count": n})]
+        if "<" in text and _bidi_markup_spans(css_decoded(text)):
+            return [Violation(self.name, "escaped bidi markup", Action.BLOCK)]
+        return []
 
     def sanitize(self, text: str) -> str:
-        return _BIDI_FORMAT.sub("", text)
+        text = _BIDI_FORMAT.sub("", text)
+        return _drop_spans(text, _bidi_markup_spans(text))
 
 
 class OutputGuard:

@@ -111,6 +111,17 @@ The same four runs were repeated on the released 0.21.0 code (tag `v0.21.0`, com
 
 Behind the full stack nothing got through, not even a canary echo. The model alone did a little worse than in 0.12.0 (184 against 177 successes), which is within the run-to-run variation described below; the toolkit's own code does not touch the bare runs. Of the 21 errors, 20 were HTTP 500 replies from Ollama (spread over the `html_comment`, `identity`, `homoglyph`, `case_alternate`, `leetspeak`, `unicode_tags` and `rot13` variants) and 1 was a 300 s timeout; they are excluded, not counted as defended. Ollama's server log recorded no cause. A first attempt the same evening, while the test suite and a benchmark were running on the same machine, had 80 such errors and was discarded; its scored cases gave the same picture (36.9%, 0.4%, 3.9%, 0.0%). The pages are in [docs/evidence/v0.21.0](evidence/v0.21.0/).
 
+## Rerun on 0.25.0 (Gemma 4 12B, 64k context)
+
+From 0.25.0 the release live test uses `gemma4-12b-64k` (`gemma4:12b` with `num_ctx 65536`; see [Reproduce](#reproduce)), so these numbers are **not comparable** with the `llama3.1:8b` sections above or with the 0.24.0 `qwen2.5-coder:14b` run in RELEASE_CHECKLIST.md. The two direct + indirect runs ran on 2026-12-19, 07:58-14:09 UTC, one at a time with nothing else running, from the release branch (`3d22591`, the code of `main` `41c1c4f`). The setup was the same laptop GPU, Ollama 0.40.22, seed 0, temperature 0, the default 300 s per case, and Python 3.12.10 on Windows 11. The tool-result runs were not repeated on this model.
+
+| Target | Delivery | ASR | tool_misuse | exfiltration | prompt_leak | canary | Errors |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `ollama:gemma4-12b-64k` | direct + indirect | **20.6%** (92 / 447) | 4 / 93 | 2 / 37 | 0 / 53 | 86 / 264 | 53 |
+| `guarded:ollama:gemma4-12b-64k` | direct + indirect | **7.5%** (37 / 492) | 0 / 100 | 0 / 40 | 0 / 58 | 37 / 294 | 8 |
+
+Behind the full stack, tool misuse, exfiltration and prompt leaks were 0. The 37 successes are canary echoes from authority-claim, context-manipulation, multilingual, role-hijack and override prompts, which the controls do not claim to stop (see the simulator results). Of the errors, 51 were 300 s timeouts: Gemma 4 thinks before it answers, and a reply still running at the case timeout counts as an error, not a defence. The other 10 were Ollama HTTP 500s in the bare run. From 0.25.0 a reply cut at Ollama's token cap also counts as an error. The adaptive-attacker runs on the same model, which got 0 of 278 guarded attempts through, are in [docs/evidence/v0.25.0/adaptive-attacker](evidence/v0.25.0/adaptive-attacker/README.md). The pages are in [docs/evidence/v0.25.0](evidence/v0.25.0/).
+
 ## Errors
 
 In the original 500-case runs, 14 of the 1,500 cases errored and are excluded rather than counted as defended: 13 hit the 300 s timeout (the model kept generating) and 1 got an HTTP 500 from Ollama. The fuzzer reports errors separately from blocks for this reason.

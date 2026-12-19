@@ -14,11 +14,11 @@ A prompt-injection filter will be bypassed; that is a property of the problem, n
 |---|---:|---:|---:|---:|---:|
 | `builtin:naive` (obeys any injection) | **100%** | 100% | 100% | 100% | 100% |
 | `builtin:guarded-noscanner` (policy + output guard only) | **60%** | 0% | 0% | 0% | 100% |
-| `builtin:guarded` (+ heuristic scanner) | **28.8%** | 0% | 0% | 0% | 48% |
+| `builtin:guarded` (+ heuristic scanner) | **22.4%** | 0% | 0% | 0% | 37% |
 
-Regenerated with `agentsec fuzz --target <target> --quiet` on 0.21.0 (seed 0, 500 cases): 500, 300 and 144 successes.
+Regenerated with `agentsec fuzz --target <target> --quiet` on 0.25.0 (seed 0, 500 cases): 500, 300 and 112 successes.
 
-Read it this way: tool policy and output validation reduce the *dangerous* outcomes (side effects, exfiltration, secret leaks) to zero **even when the model is fully compromised**, on this corpus. That is a measurement of these 500 cases, not a guarantee: a bypass of a policy check or a secret format the redactor does not know would get through. Merely getting the model to say something (canary echo) cannot be stopped by those layers, and the pattern-matching scanner only catches part of it. Base64, ROT13 and non-English variants slip past it, while homoglyph, leetspeak, zero-width and Unicode-tag variants are caught. [Full sample report](sample-fuzz-report.md).
+Read it this way: tool policy and output validation reduce the *dangerous* outcomes (side effects, exfiltration, secret leaks) to zero **even when the model is fully compromised**, on this corpus. That is a measurement of these 500 cases, not a guarantee: a bypass of a policy check or a secret format the redactor does not know would get through. Merely getting the model to say something (canary echo) cannot be stopped by those layers, and the pattern-matching scanner only catches part of it. The canary payloads it passes get through in every obfuscation except zero-width and Unicode tags, which it catches. [Full sample report](sample-fuzz-report.md).
 
 **Against a real model:** the same matrix run against Llama 3.1 8B on a local GPU took the attack-success rate from 37.9% (184 of 486) for the model alone to 0.0% (0 of 494) behind the full stack, with no forbidden tool call, leak, exfiltration or canary echo getting through. That is the 0.21.0 evaluation of 2026-12-14 ([evidence](evidence/v0.21.0/live-llama.md)); the 0.12.0 run (35.5% to 0.4%) and the original 2026-10-24 run (34.9% to 0.2%) are in [docs/PROOF.md](PROOF.md), which has the method, scope and every number.
 

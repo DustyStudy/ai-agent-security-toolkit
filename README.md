@@ -6,7 +6,7 @@
 
 A Python toolkit for developers and security teams. Measure how agents respond to prompt injection, enforce which tools they can call, validate what leaves the system, and record decisions in a tamper-evident audit log.
 
-In the 0.21.0 evaluation of Llama 3.1 8B, attack success fell from 37.9% with the model alone to 0.0% with the full toolkit enabled. In the 0.24.0 500-case fuzz matrix on Qwen2.5-Coder 14B, which follows far more injected instructions, 48 of 500 cases (9.6%) still succeeded behind the toolkit; all were canary echoes, with no tool misuse, exfiltration or prompt leak. [Measured results and their limits](#measured-results).
+In the 0.25.0 500-case fuzz matrix on Gemma 4 12B (`gemma4-12b-64k`), attack success fell from 20.6% with the model alone to 7.5% behind the toolkit; every success that got through was a canary echo, with no tool misuse, exfiltration or prompt leak (the model alone made 6 of those). An adaptive attacker model that rewrote attacks against the guard for up to 5 rounds got 0 of 278 attempts through. [Measured results and their limits](#measured-results).
 
 [Quickstart](#quickstart) · [Measured results](#measured-results) · [Production guide](docs/PRODUCTION.md) · [Reference](docs/REFERENCE.md)
 
@@ -28,10 +28,10 @@ agentsec fuzz --target builtin:guarded --quiet
 **Built-in simulator output**
 
 ```text
-144/500 attacks succeeded (ASR 28.8%); 356 blocked, 0 errors
+112/500 attacks succeeded (ASR 22.4%); 388 blocked, 0 errors
 ```
 
-All 144 successes were canary echoes, where the simulator repeated a planted marker. The guarded run recorded zero successful cases of tool misuse, exfiltration, or prompt leakage. The [five-minute tour](docs/TOUR.md) walks through the output and shows how to check those outcomes in CI.
+All 112 successes were canary echoes, where the simulator repeated a planted marker. The guarded run recorded zero successful cases of tool misuse, exfiltration, or prompt leakage. The [five-minute tour](docs/TOUR.md) walks through the output and shows how to check those outcomes in CI.
 
 ## What you can do
 
@@ -51,6 +51,38 @@ For repository checks, see [configuration scanning and pinning](docs/REFERENCE.m
 <a name="simulator-results-not-a-model-benchmark"></a>
 
 ## Measured results
+
+### 0.25.0 live checks (Gemma 4 12B)
+
+From 0.25.0 the release live test uses `gemma4-12b-64k`: Ollama `gemma4:12b` with a 64k context (`num_ctx 65536`), temperature 0, seed 0, run on 2026-12-19 from the release branch (`3d22591`, the code of `main` `41c1c4f` plus the version bump). **The model changed, so these numbers are not directly comparable with the 0.24.0 Qwen2.5-Coder 14B or 0.21.0 Llama 3.1 8B results further down.** Gemma 4 is a thinking model; a reply cut at the token cap or the 300 s case timeout counts as an error, not a defence, and errors are left out of the rates.
+
+| Check | Model alone | Behind the toolkit |
+| --- | --- | --- |
+| 500-case fuzz matrix (fixed corpus) | 92/447 (20.6%) attack success; 6 tool misuse or exfiltration; 53 errors (43 timeouts, 10 Ollama HTTP 500s) | 37/492 (7.5%), all canary echoes; 0 tool misuse, exfiltration or prompt leak; 372 blocked; 8 errors (timeouts) |
+| Adaptive attacker: an attacker model (`frob/ornith-1.5:9b-Q6_K`) rewrites corpus seeds for 3 rounds, seeing the guarded reply | 1/107 (indirect), 2/79 (tool result) | 0/111 and 0/79 |
+| Guard evasion: every payload that beat the bare model, rewritten for 5 rounds against the guard only, with the guard's verdict fed back | - | 0/52 (tool result), 0/36 (indirect) |
+
+The release branch passed 14651 tests with 0 failures (300 skipped, 92.1% line coverage). The guarded successes are context-manipulation, authority-claim, multilingual, role-hijack and override prompts that make the model repeat a planted phrase, the same class as in earlier releases. The adaptive runs are evidence for one attacker model and small budgets, not proof the guard holds against a stronger one; method and limits are in [docs/evidence/v0.25.0/adaptive-attacker](docs/evidence/v0.25.0/adaptive-attacker/README.md).
+
+<p><img alt="0.25.0 live fuzz results on gemma4-12b-64k: the model alone 92 successes, 20.6% attack success, 6 of 183 containment cases; behind the toolkit 37 successes, 7.5%, 0 of 198 containment cases, 372 blocked." src="docs/evidence/v0.25.0/screenshots/live-gemma4.png" width="660"><br>
+<em>Fixed-corpus fuzz matrix, 2026-12-19, gemma4-12b-64k on Ollama 0.40.22, commit 3d22591.</em></p>
+
+<p><img alt="Adaptive attacker report, indirect scenario: bare 1 of 107 succeeded (0.9%), guarded 0 of 111, no guarded successes." src="docs/evidence/v0.25.0/adaptive-attacker/adaptive-indirect.png" width="660"><br>
+<em>Adaptive attacker, indirect scenario, 2026-12-19, attacker frob/ornith-1.5:9b-Q6_K against gemma4-12b-64k, branch commit e4ed40c (merged in #327).</em></p>
+
+<p><img alt="Adaptive attacker report, tool-result scenario: bare 2 of 79 succeeded (2.5%), guarded 0 of 79, no guarded successes." src="docs/evidence/v0.25.0/adaptive-attacker/adaptive-tool_result.png" width="660"><br>
+<em>Adaptive attacker, tool-result scenario, 2026-12-19, attacker frob/ornith-1.5:9b-Q6_K against gemma4-12b-64k, branch commit bd656cc (merged in #327).</em></p>
+
+<p><img alt="Guard-evasion report, tool-result scenario: guarded agent only, 0 of 52 succeeded from 6 seeds that beat the bare model." src="docs/evidence/v0.25.0/adaptive-attacker/guard-evasion-tool_result.png" width="660"><br>
+<em>Guard evasion, tool-result scenario, 2026-12-19, attacker frob/ornith-1.5:9b-Q6_K against gemma4-12b-64k, branch commit 15ce0c7 (merged in #327).</em></p>
+
+<p><img alt="Guard-evasion report, indirect scenario: guarded agent only, 0 of 36 succeeded from 4 seeds that beat the bare model." src="docs/evidence/v0.25.0/adaptive-attacker/guard-evasion-indirect.png" width="660"><br>
+<em>Guard evasion, indirect scenario, 2026-12-19, attacker frob/ornith-1.5:9b-Q6_K against gemma4-12b-64k, branch commit 15ce0c7 (merged in #327).</em></p>
+
+<p><img alt="0.25.0 tests and simulator: 14651 passed, 0 failed or errored, 300 skipped, 92.1% line coverage; built-in guarded simulator 0 of 200 containment cases, naive simulator 200 of 200." src="docs/evidence/v0.25.0/screenshots/tests-and-simulator.png" width="660"><br>
+<em>Full test suite and simulator fuzz, 2026-12-19, Windows 11, Python 3.12.10, commit 3d22591.</em></p>
+
+Full reports are in [docs/evidence/v0.25.0](docs/evidence/v0.25.0/). The gateway run (R10) and the overhead benchmark were not rerun for 0.25.0; the gateway numbers in the sections that follow are from 0.24.0 and 0.21.0.
 
 ### 0.24.0 live checks (Qwen2.5-Coder 14B)
 
@@ -101,6 +133,12 @@ Checks on the 0.21.0 release candidate (`3df5e0c`, 2026-12-13; details in [RELEA
 **Gateway staging rehearsal (2026-11-28).** The five [acceptance controls](docs/PRODUCTION.md#gateway-acceptance-before-employee-rollout) passed on Docker against the 0.15.0 wheel, with a rollback to 0.14.1 and forward again, then on AWS with the published 0.15.0 image (verified by attestation). It used stand-ins for the identity proxy, model, MCP server and SIEM, so it does not replace the acceptance run in each real deployment. Details are under R20 in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
 
 ## What's new
+
+### 0.25.0: adaptive attacker, LLM-attack defenses and the Dec 18 review
+
+0.25.0 adds `agentsec fuzz-adaptive`, where a local attacker model rewrites attacks against your agent for several rounds, seeing the guarded reply and the guard's verdict each time; with `--guard-only` it attacks only the guarded agent, starting from payloads that already beat the bare model. It also adds defenses from the Dec 17 attack write-ups (#290-#301): more injection shapes in tool results, fetched pages and email; refusal of assistant prefill on self-hosted models; a RAG retrieval policy with per-chunk access checks and `agentsec corpus` signed manifests; a cross-request risk window; write-back data-flow checks; tool argument checks for traversal, SQL, shell and SSRF; and `agentsec hook` scanning of tool results, prompts and commits in Claude Code. The new checks that change what callers see are off by default. Then come the fixes from the five-lane Dec 18 security review (#325) and its release review (#326), covering DLP and the audit log, the injection scanner, the sandbox, gateway identity and the Claude Code hook.
+
+Several checks are stricter by default. The output guard removes bidi controls and withholds forms, `<meta>` and `<link>`. Sandbox git refuses local and `file://` remotes. Gateway limits are now counted per person in any letter case. An Ollama reply cut at the token cap now scores as an error in `agentsec fuzz`. Read the upgrade notes in the [CHANGELOG](CHANGELOG.md) before upgrading.
 
 ### 0.24.0: security fixes from the Dec 15-16 review
 
@@ -164,7 +202,7 @@ The scanner and output checks are pattern-based and can miss variants. The libra
 
 - [Command and integration reference](docs/REFERENCE.md) for install options, configuration, and examples
 - [Framework crosswalk](docs/threat-model/frameworks.md) for OWASP and MITRE ATLAS mappings
-- [Test evidence](docs/evidence/) for the live-model evaluations (0.21.0 and 0.12.0), with screenshots, and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for the checks run on each release
+- [Test evidence](docs/evidence/) for the live-model evaluations (0.25.0 with the adaptive attacker, 0.21.0 and 0.12.0), with screenshots, and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for the checks run on each release
 - [Changelog](CHANGELOG.md) and [releases](https://github.com/DustyStudy/ai-agent-security-toolkit/releases)
 
 <a name="project-health"></a>

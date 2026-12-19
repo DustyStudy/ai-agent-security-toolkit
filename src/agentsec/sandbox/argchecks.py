@@ -65,7 +65,7 @@ _TARGET_ARG = re.compile(
 _FETCH_TOOL = re.compile(
     r"(?:^|[_\-.])(?:fetch|http|https|request|requests|curl|wget|download|browse|browser|"
     r"navigate|scrape|crawl|web|url|uri|visit|httpget|httppost|webfetch|urlfetch|fetchurl|"
-    r"geturl|openurl|webget|fetcher|downloader|scraper|crawler|browser)\d*(?:$|[_\-.])",
+    r"geturl|openurl|webget|fetcher|downloader|scraper|crawler|browser)(?:v?\d+)?(?:$|[_\-.])",
     re.IGNORECASE,
 )
 # An argument that is text the tool writes or sends, not a target, even when it holds a URL.

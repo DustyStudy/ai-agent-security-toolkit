@@ -82,6 +82,8 @@ def ran_calls(
     pending: dict[str, list[list[Any]]] = defaultdict(list)
     by_id: dict[tuple[str, str], ToolCall] = {}
     screens: dict[str, ToolGuard] = {}
+    ran: list[tuple[str, str | None, ToolCall]] = []
+    denied: set[tuple[str, str]] = set()
     for rec in records:
         data, sid = rec["data"], _session_of(rec)
         cid = data.get("call_id")
@@ -99,6 +101,8 @@ def ran_calls(
         if rec.get("event") != "tool_decision":
             continue
         if cid is not None:
+            if data.get("verdict") != "allow":
+                denied.add((sid, cid))  # a later re-check (a path's) undoes an earlier allow
             found = by_id.pop((sid, cid), None)
             if found is None or found.name != data.get("tool"):
                 continue  # a second decision of one call (a path re-check), or a forged id
@@ -134,7 +138,10 @@ def ran_calls(
         screen = screens.get(call.name) or screens.setdefault(call.name, _screen(call.name))
         if not screen.evaluate(call, Session()).allowed:
             continue  # its arguments look like an attack, whatever the old policy said
-        yield sid, call
+        ran.append((sid, cid, call))
+    for sid, cid, call in ran:
+        if cid is None or (sid, cid) not in denied:
+            yield sid, call
 
 
 def learn(records: Iterable[dict[str, Any]], *, profile: str = "balanced") -> dict[str, Any]:

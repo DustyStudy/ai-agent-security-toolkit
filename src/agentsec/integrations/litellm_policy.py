@@ -3718,11 +3718,9 @@ class Checker:
         split, signals = split_tools(
             self.scanner, [t for t in kept if _tool_def(t)[0] not in flagged]
         )
-        if split:
-            c.log.log("litellm_tool_definition_split", tools=sorted(split), signals=signals)
-            flagged |= split
+        flagged |= split
         if flagged:
-            c.log.log("litellm_tool_definition_flagged", tools=sorted(flagged))
+            c.log.log("litellm_tool_definition_flagged", tools=sorted(flagged), split=signals)
             removed += sorted(flagged)
             kept = [t for t in kept if _tool_def(t)[0] not in flagged]
         if removed:

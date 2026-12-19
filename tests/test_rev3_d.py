@@ -213,7 +213,7 @@ def test_instruction_split_across_adjacent_tools_removes_both(setup, tmp_path): 
     ]
     data = _request(setup(SPLIT_POLICY), _chat("hi", tools=tools))
     assert [t["function"]["name"] for t in data["tools"]] == ["gamma"]
-    assert _records(tmp_path, "litellm_tool_definition_split")[0]["data"]["tools"] == [
+    assert _records(tmp_path, "litellm_tool_definition_flagged")[0]["data"]["tools"] == [
         "alpha",
         "beta",
     ]

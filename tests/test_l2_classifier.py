@@ -94,6 +94,22 @@ def test_windows_overlap_covers_boundary():
     assert windows("short") == ["short"]
 
 
+def test_token_chunks_cover_every_token():
+    from agentsec.middleware.classifier import token_chunks
+
+    text = " ".join(f"w{i}" for i in range(1200))
+    spans, pos = [], 0
+    for word in text.split(" "):
+        spans.append((pos, pos + len(word)))
+        pos += len(word) + 1
+    parts = token_chunks(text, spans, size=500, overlap=50)
+    assert len(parts) == 3 and parts[0].startswith("w0 ") and parts[-1].endswith("w1199")
+    assert all(len(p.split()) <= 500 for p in parts)
+    # every word is in some chunk
+    assert set(text.split()) == {w for p in parts for w in p.split()}
+    assert token_chunks("short", [(0, 5)], size=500) == ["short"]
+
+
 def test_outcome_codes():
     s = EnsembleScanner(keyword_model)
     o = s.outcome(PARAPHRASE)

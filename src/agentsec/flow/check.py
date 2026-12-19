@@ -100,6 +100,13 @@ class ValueLabels:
                 old = self._fps.get(fp)
                 self._fps[fp] = label if old is None else old | label
 
+    @property
+    def state(self) -> tuple[int, Label]:
+        """Changes whenever a later :meth:`label` could answer differently (it only grows):
+        a memo key for re-checking the same call."""
+        with self._lock:
+            return len(self._fps), self._overflow
+
     def label(self, value: Any) -> Label:
         """What ``value`` carries: the labels of every recorded fingerprint found in it, the
         labels of any :class:`~agentsec.flow.labels.Labeled` inside it, and the overflow."""

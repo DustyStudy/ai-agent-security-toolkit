@@ -264,6 +264,20 @@ class PlanState:
                 self._done.add(index)
             return finding
 
+    def release(self, tool: str, arguments: Mapping[str, Any]) -> bool:
+        """Undo :meth:`consume` for a call refused after it (by a later check), so the step
+        can run again. Returns whether a consumed step matched."""
+        if not isinstance(arguments, Mapping):
+            return False
+        with self._lock:
+            done = sorted(self._done, key=lambda i: -_pin_count(self.plan.steps[i]))
+            for i in done:
+                step = self.plan.steps[i]
+                if step.tool == tool and _pinned_mismatch(step, arguments) is None:
+                    self._done.discard(i)
+                    return True
+            return False
+
     def taint_exempt(
         self, tool: str, arguments: Mapping[str, Any], accepts_untrusted: Collection[str]
     ) -> bool:

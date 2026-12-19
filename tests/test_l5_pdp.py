@@ -578,7 +578,10 @@ def test_stalled_connections_count_against_the_cap(engine):
         stalled.sendall(b"GET /healthz HTTP/1.1\r\n")  # headers never finished
         other = socket.create_connection(("127.0.0.1", srv.server_port), timeout=5)
         other.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
-        assert other.recv(100) == b""  # turned away: the one slot is held by the staller
+        try:  # turned away (the one slot is held by the staller): a close, or a reset on Windows
+            assert other.recv(100) == b""
+        except (ConnectionAbortedError, ConnectionResetError):
+            pass
         other.close()
         stalled.close()
     finally:

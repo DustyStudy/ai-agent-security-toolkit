@@ -1,0 +1,220 @@
+// agentsec PDP client and scoped-credential verifier for Node.js >= 22. No dependencies.
+// Every failure to get a clear answer from the PDP is a `block`: the client fails closed.
+import { createHash, createPublicKey, verify as edVerify, type KeyObject } from "node:crypto";
+
+export type Action = "allow" | "log" | "ask" | "block";
+export type Check = "input" | "tool-call" | "tool-result" | "output";
+
+export interface Decision {
+  action: Action;
+  reason_code: string | null;
+  remediation: string;
+  risk: number;
+  reasons: string[];
+  would_block?: boolean;
+  redacted?: string;
+  credential?: string;
+}
+
+const ACTIONS = new Set<string>(["allow", "log", "ask", "block"]);
+const CHECKS = new Set<string>(["input", "tool-call", "tool-result", "output"]);
+export const MAX_ANSWER_BYTES = 1 << 20;
+export const MAX_TTL_S = 300;
+
+export function unavailable(why: string): Decision {
+  return {
+    action: "block",
+    reason_code: "pdp.unavailable",
+    remediation: "Check that the PDP is running and reachable; calls are blocked until it is.",
+    risk: 1,
+    reasons: [why],
+  };
+}
+
+/** Whether to proceed with no approver: `ask` counts as `block`. */
+export function allowed(d: Decision): boolean {
+  return d.action === "allow" || d.action === "log";
+}
+
+function isLoopback(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h);
+}
+
+export class PdpClient {
+  private readonly base: string;
+  private readonly token: string;
+  private readonly timeoutMs: number;
+
+  constructor(url: string, token: string, timeoutMs = 5000) {
+    this.token = token;
+    this.timeoutMs = timeoutMs;
+    const u = new URL(url);
+    if (u.protocol !== "https:" && !(u.protocol === "http:" && isLoopback(u.hostname))) {
+      throw new Error("PDP URL must be https (http only to a loopback host)");
+    }
+    if (u.username || u.password || u.search || u.hash) throw new Error("PDP URL must be a plain base URL");
+    if (!token || /[\r\n]/.test(token)) throw new Error("PDP token is empty or has a line break");
+    this.base = url.replace(/\/+$/, "");
+  }
+
+  async check(kind: Check, body: Record<string, unknown>): Promise<Decision> {
+    if (!CHECKS.has(kind)) throw new Error(`unknown check ${kind}`);
+    try {
+      const res = await fetch(`${this.base}/v1/check/${kind}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+        redirect: "error", // a redirect would replay the token elsewhere
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      if (res.status !== 200) return unavailable(`HTTP ${res.status}`);
+      const raw = await readCapped(res);
+      if (raw === null) return unavailable("answer too large");
+      const answer = JSON.parse(raw) as Decision;
+      if (typeof answer !== "object" || answer === null || !ACTIONS.has(answer.action as string)) {
+        return unavailable("malformed answer");
+      }
+      return answer;
+    } catch (e) {
+      return unavailable(String(e));
+    }
+  }
+}
+
+async function readCapped(res: Response): Promise<string | null> {
+  if (!res.body) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+    size += chunk.length;
+    if (size > MAX_ANSWER_BYTES) return null;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+// ---------------------------------------------------------------- canonical JSON
+
+function str(s: string): string {
+  let out = '"';
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (ch === '"') out += '\\"';
+    else if (ch === "\\") out += "\\\\";
+    else if (c < 0x20) {
+      const named: Record<string, string> = { "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t" };
+      out += named[ch] ?? "\\u" + c.toString(16).padStart(4, "0");
+    } else out += ch;
+  }
+  return out + '"';
+}
+
+/** Canonical JSON (see docs/PDP.md): sorted keys (UTF-16), minimal escapes, ES numbers. */
+export function canonicalJson(v: unknown, depth = 0): string {
+  if (depth > 64) throw new Error("arguments nest too deeply");
+  if (v === null) return "null";
+  if (v === true) return "true";
+  if (v === false) return "false";
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) throw new Error("NaN and infinity are not JSON");
+    // Past 2**53 neighbouring integers share a double: such a number cannot be bound.
+    if (Math.abs(v) > 2 ** 53) throw new Error("numbers beyond 2**53 cannot be bound to a credential");
+    return String(v === 0 ? 0 : v);
+  }
+  if (typeof v === "string") return str(v);
+  if (Array.isArray(v)) return "[" + v.map((x) => canonicalJson(x, depth + 1)).join(",") + "]";
+  if (typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    const keys = Object.keys(o).sort(); // default sort is UTF-16 code-unit order
+    return "{" + keys.map((k) => str(k) + ":" + canonicalJson(o[k], depth + 1)).join(",") + "}";
+  }
+  throw new Error(`${typeof v} is not a JSON type`);
+}
+
+export function argsDigest(args: unknown): string {
+  return createHash("sha256").update(canonicalJson(args), "utf8").digest("hex");
+}
+
+// ---------------------------------------------------------------- credentials
+
+export class CredentialError extends Error {}
+
+/** Remembers credential ids until they expire, so each credential works once. */
+export class ReplayCache {
+  private readonly seen = new Map<string, number>();
+  private readonly maxEntries: number;
+  constructor(maxEntries = 100_000) {
+    this.maxEntries = maxEntries;
+  }
+  use(jti: string, exp: number, now: number): void {
+    if (this.seen.size >= this.maxEntries) for (const [j, e] of this.seen) if (e <= now) this.seen.delete(j);
+    if (this.seen.has(jti)) throw new CredentialError("credential already used");
+    if (this.seen.size >= this.maxEntries) throw new CredentialError("replay cache full");
+    this.seen.set(jti, exp);
+  }
+}
+
+export interface VerifyOptions {
+  audience?: string;
+  replay?: ReplayCache;
+  nowS?: number;
+  leewayS?: number;
+}
+
+const B64URL = /^[A-Za-z0-9_-]+$/;
+
+function unb64(s: string): Buffer {
+  if (!B64URL.test(s)) throw new CredentialError("credential is not base64url");
+  return Buffer.from(s, "base64url");
+}
+
+/** The claims if `token` allows `tool(args)` now; else throws CredentialError. */
+export function verifyCredential(
+  token: string,
+  publicKey: string | KeyObject,
+  tool: string,
+  args: unknown,
+  opts: VerifyOptions = {},
+): Record<string, unknown> {
+  const key = typeof publicKey === "string" ? createPublicKey(publicKey) : publicKey;
+  if (key.asymmetricKeyType !== "ed25519") throw new Error("verify key must be Ed25519");
+  const parts = typeof token === "string" ? token.split(".") : [];
+  if (parts.length !== 3 || token.length > 8192) throw new CredentialError("credential is not a JWT");
+  const [h, b, s] = parts as [string, string, string];
+  let header: Record<string, unknown>, claims: Record<string, unknown>;
+  try {
+    header = JSON.parse(unb64(h).toString("utf8"));
+    claims = JSON.parse(unb64(b).toString("utf8"));
+  } catch {
+    throw new CredentialError("credential is not a JWT");
+  }
+  if (header?.alg !== "EdDSA" || "crit" in header) throw new CredentialError("credential must be signed with EdDSA");
+  if (!edVerify(null, Buffer.from(`${h}.${b}`, "ascii"), key, unb64(s))) {
+    throw new CredentialError("credential signature is invalid");
+  }
+  if (typeof claims !== "object" || claims === null) throw new CredentialError("credential claims are not an object");
+  const now = opts.nowS ?? Date.now() / 1000;
+  const leeway = opts.leewayS ?? 5;
+  const { iat, exp } = claims;
+  if (!Number.isInteger(iat) || !Number.isInteger(exp)) throw new CredentialError("credential lacks iat/exp");
+  if ((exp as number) - (iat as number) > MAX_TTL_S || (exp as number) <= (iat as number)) {
+    throw new CredentialError("credential lifetime exceeds the maximum");
+  }
+  if (now >= (exp as number) + leeway) throw new CredentialError("credential expired");
+  if ((iat as number) > now + leeway) throw new CredentialError("credential issued in the future");
+  if (claims.iss !== "agentsec-pdp" || claims.aud !== (opts.audience ?? "agentsec-tools")) {
+    throw new CredentialError("credential is for another issuer or audience");
+  }
+  if (claims.tool !== tool) throw new CredentialError("credential is for another tool");
+  let digest: string;
+  try {
+    digest = argsDigest(args);
+  } catch (e) {
+    throw new CredentialError(`arguments cannot be canonicalised: ${e}`);
+  }
+  if (claims.args_sha256 !== digest) throw new CredentialError("credential is for other arguments");
+  if (typeof claims.jti !== "string" || !claims.jti) throw new CredentialError("credential lacks jti");
+  opts.replay?.use(claims.jti, exp as number, now);
+  return claims;
+}

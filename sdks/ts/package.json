@@ -1,0 +1,17 @@
+{
+  "name": "@agentsec/pdp",
+  "version": "0.26.0",
+  "description": "agentsec policy decision point client and scoped-credential verifier",
+  "license": "MIT",
+  "type": "module",
+  "main": "src/index.ts",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

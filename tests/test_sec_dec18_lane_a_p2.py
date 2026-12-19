@@ -62,8 +62,8 @@ def _hidden(text: str) -> bool:
 def test_control_characters_do_not_hide_a_secret(text: str, secret: str) -> None:
     assert not _hidden(text), repr(text)
     assert secret not in redact_text(text)[0]
-    action = DlpPolicy().scan_args("tool", {"x": text})
-    assert action is not None
+    action = DlpPolicy().scan_args({"x": text}, "tool")
+    assert action.blocked
 
 
 def test_coloured_secret_redacted_in_audit(tmp_path: Path) -> None:

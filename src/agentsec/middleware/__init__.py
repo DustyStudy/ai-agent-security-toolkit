@@ -17,6 +17,7 @@ from agentsec.middleware.pipeline import AgentMiddleware, InputScreen
 from agentsec.middleware.redact import Finding, find_sensitive, redact_text
 from agentsec.middleware.validators import (
     Action,
+    BidiControlValidator,
     BlockedPatternValidator,
     DangerousContentValidator,
     ExfilLinkValidator,
@@ -34,6 +35,7 @@ __all__ = [
     "Action",
     "AgentMiddleware",
     "AuditLogger",
+    "BidiControlValidator",
     "BlockedPatternValidator",
     "CallbackSink",
     "CefSink",

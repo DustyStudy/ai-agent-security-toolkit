@@ -443,3 +443,34 @@ def test_a_benign_value_is_blocked_only_under_a_credential_key(tmp_path, args):
         app, body={"model": "local", "messages": [*history, {"role": "user", "content": "b"}]}
     )
     assert status == (400 if "auth" in args else 200)
+
+
+def test_upstream_outbound_mode_never_loosens_a_stricter_group_mode():
+    from agentsec.gateway.outbound import upstream_policy
+    from agentsec.middleware.dlp import DlpPolicy
+
+    group = DlpPolicy.from_dict(
+        {
+            "categories": {
+                "credentials": {"upstream": "block"},
+                "nhi": {"upstream": "block"},
+                "pii": {"upstream": "block", "kinds": {"us_ssn": {"upstream": "block"}}},
+            }
+        }
+    )
+    policy = upstream_policy(group, "redact", "redact")
+    for kind in ("aws_access_key_id", "github_token", "us_ssn", "email"):
+        assert policy.mode(kind, "upstream") == "block", kind
+    # A weaker group mode is still raised by the upstream's setting.
+    assert upstream_policy(DlpPolicy(), "redact", "redact").mode("us_ssn", "upstream") == "redact"
+    # A weaker per-kind override rises to the upstream's mode, not to the stricter category's.
+    group = DlpPolicy.from_dict(
+        {
+            "categories": {
+                "pii": {"upstream": "block", "kinds": {"email": {"upstream": "monitor"}}},
+                "credentials": {"upstream": "block", "kinds": {"jwt": {"upstream": "monitor"}}},
+            }
+        }
+    )
+    policy = upstream_policy(group, "redact", "redact")
+    assert policy.mode("email", "upstream") == policy.mode("jwt", "upstream") == "redact"

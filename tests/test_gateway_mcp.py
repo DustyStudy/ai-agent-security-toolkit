@@ -832,6 +832,19 @@ def test_capacity_eviction_never_resets_taint(tmp_path, monkeypatch):
     assert gw._states["alice"].session.tainted
 
 
+def test_idling_never_resets_taint(tmp_path):
+    now = [0.0]
+    gw, cfg = direct(tmp_path, Upstreams())
+    gw._clock = lambda: now[0]
+    for user in ("alice", "bob"):
+        gw._caller(ctx(cfg, OPEN, user=user))
+    gw._states["alice"].session.mark_untrusted("mcp:docs__search")
+    now[0] = 10 * gw._config.mcp_session_idle_s
+    gw._sweep()
+    assert set(gw._states) == {"alice"}  # the idle clean one goes; the tainted one stays
+    assert gw._caller(ctx(cfg, OPEN, user="alice"))[1].session.tainted
+
+
 @pytest.mark.parametrize("installed", ["2.0.0", "2.2.9", "1.27.0"])
 def test_an_older_mcp_sdk_is_refused_with_a_clear_error(installed):
     with pytest.raises(RuntimeError, match="2.3 or newer"):

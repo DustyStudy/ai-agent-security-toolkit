@@ -136,13 +136,12 @@ def acl_denial(
     meta = metadata if isinstance(metadata, Mapping) else {}
     want = {"tenant": caller.get("team"), "users": caller.get("user"), "roles": caller.get("role")}
     for name in ACL_FIELDS:
-        raw = meta.get(policy.keys[name])
-        if raw is None:
+        if policy.keys[name] not in meta:
             if name in policy.require:
                 return f"missing_{name}"
             continue
-        values = _values(raw)
-        if not values:  # wrong type, or an empty list that names nobody
+        values = _values(meta[policy.keys[name]])
+        if not values:  # wrong type (an explicit null too), or an empty list that names nobody
             return f"bad_{name}"
         if name != "classification":
             if not isinstance(want[name], str) or want[name] not in values:
@@ -162,7 +161,8 @@ def acl_denial(
 
 
 def tokens(text: str) -> int:
-    return math.ceil(len(text) / CHARS_PER_TOKEN)
+    # UTF-8 bytes, not characters: a CJK character or an emoji is a token or more, not a quarter.
+    return math.ceil(len(text.encode("utf-8", "replace")) / CHARS_PER_TOKEN)
 
 
 def select(

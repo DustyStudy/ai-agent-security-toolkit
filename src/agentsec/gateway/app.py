@@ -911,7 +911,9 @@ class Gateway:
             if config.tokens_per_user_per_day is None
             else _TokenBudget(config.tokens_per_user_per_day, clock)
         )
-        self._risk = None if config.risk is None else RiskWindow(**config.risk, clock=clock, key=owner_key)
+        self._risk = (
+            None if config.risk is None else RiskWindow(**config.risk, clock=clock, key=owner_key)
+        )
         self._preauth_audit = _AuditBudget(PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_PER_MIN, clock)
         self._refused_audit = _AuditBudget(
             PREAUTH_AUDIT_BURST,

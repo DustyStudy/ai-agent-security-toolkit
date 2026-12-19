@@ -328,6 +328,10 @@ type ReplayCache struct {
 
 func NewReplayCache() *ReplayCache { return &ReplayCache{seen: map[string]int64{}, Max: 100_000} }
 
+// DefaultReplay is the cache VerifyCredential uses when VerifyOptions.Replay is nil.
+// Process-wide, so each credential works once in this process.
+var DefaultReplay = NewReplayCache()
+
 func (r *ReplayCache) use(jti string, exp int64, now float64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -365,13 +369,71 @@ func ParsePublicKey(pemBytes []byte) (ed25519.PublicKey, error) {
 	return pub, nil
 }
 
-// VerifyOptions: zero values mean audience "agentsec-tools", no replay cache, the current
-// time and 5 s leeway.
+// VerifyOptions: zero values mean audience "agentsec-tools", the process-wide DefaultReplay
+// cache (each credential works once), the current time and 5 s leeway. AllowReplay turns
+// replay protection off, for a verifier that checks the returned jti in a store of its own.
 type VerifyOptions struct {
-	Audience string
-	Replay   *ReplayCache
-	Now      float64 // Unix seconds
-	Leeway   float64
+	Audience    string
+	Replay      *ReplayCache
+	AllowReplay bool
+	Now         float64 // Unix seconds
+	Leeway      float64
+}
+
+// DecodeArgs decodes a tool call's arguments from the raw request bytes. It refuses invalid
+// UTF-8 and lone UTF-16 surrogate escapes, which encoding/json would turn into U+FFFD: a
+// credential for "\ufffd" would then verify bytes the tool reads differently. VerifyCredential
+// calls it when given []byte or json.RawMessage arguments.
+func DecodeArgs(raw []byte) (any, error) {
+	if !utf8.Valid(raw) {
+		return nil, errors.New("arguments are not valid UTF-8")
+	}
+	if err := loneSurrogate(raw); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("arguments hold more than one JSON value")
+	}
+	return v, nil
+}
+
+// loneSurrogate refuses a \uD800-\uDFFF escape that is not a high-low pair. Escapes occur
+// only inside JSON strings, and a backslash elsewhere fails decoding anyway.
+func loneSurrogate(raw []byte) error {
+	hex4 := func(i int) int {
+		if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+			return -1
+		}
+		n, err := strconv.ParseUint(string(raw[i+2:i+6]), 16, 16)
+		if err != nil {
+			return -1
+		}
+		return int(n)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		c := hex4(i)
+		switch {
+		case c >= 0xd800 && c <= 0xdbff:
+			if low := hex4(i + 6); low < 0xdc00 || low > 0xdfff {
+				return errors.New("strings with a lone UTF-16 surrogate cannot be bound")
+			}
+			i += 11
+		case c >= 0xdc00 && c <= 0xdfff:
+			return errors.New("strings with a lone UTF-16 surrogate cannot be bound")
+		default:
+			i++ // the escaped character, so "\\\\u..." is not read as an escape
+		}
+	}
+	return nil
 }
 
 func unb64(s string) ([]byte, error) {
@@ -382,7 +444,8 @@ func unb64(s string) ([]byte, error) {
 }
 
 // VerifyCredential returns the claims if token allows tool(args) now; args as decoded by
-// encoding/json into any.
+// encoding/json into any, or the raw request bytes ([]byte or json.RawMessage, decoded with
+// DecodeArgs).
 func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any, o VerifyOptions) (map[string]any, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || len(token) > 8192 {
@@ -441,6 +504,16 @@ func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any
 	if claims["tool"] != tool {
 		return nil, refuse("credential is for another tool")
 	}
+	var argErr error
+	switch raw := args.(type) {
+	case []byte:
+		args, argErr = DecodeArgs(raw)
+	case json.RawMessage:
+		args, argErr = DecodeArgs(raw)
+	}
+	if argErr != nil {
+		return nil, refuse("arguments cannot be canonicalised: " + argErr.Error())
+	}
 	digest, err := ArgsDigest(args)
 	if err != nil {
 		return nil, refuse("arguments cannot be canonicalised: " + err.Error())
@@ -452,9 +525,13 @@ func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any
 	if jti == "" {
 		return nil, refuse("credential lacks jti")
 	}
-	if o.Replay != nil {
+	if !o.AllowReplay {
+		cache := o.Replay
+		if cache == nil {
+			cache = DefaultReplay
+		}
 		// Kept for as long as the expiry check above accepts the credential.
-		if err := o.Replay.use(jti, exp+int64(math.Ceil(leeway)), now); err != nil {
+		if err := cache.use(jti, exp+int64(math.Ceil(leeway)), now); err != nil {
 			return nil, err
 		}
 	}

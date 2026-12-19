@@ -91,7 +91,24 @@ async function readCapped(res: Response): Promise<string | null> {
     if (size > MAX_ANSWER_BYTES) return null;
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return utf8(Buffer.concat(chunks));
+}
+
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Bytes as UTF-8; throws on invalid UTF-8 rather than writing U+FFFD, as Python and Java do. */
+function utf8(raw: Uint8Array): string {
+  return STRICT_UTF8.decode(raw);
+}
+
+/**
+ * A tool call's arguments from the raw request bytes. Use it, or pass the bytes straight to
+ * verifyCredential: `buf.toString()` turns invalid UTF-8 into U+FFFD, so a credential for
+ * "\ufffd" would verify bytes the tool reads differently. Lone surrogates (`"\ud800"`) are
+ * refused later, by canonicalJson.
+ */
+export function parseArgs(raw: Uint8Array): unknown {
+  return JSON.parse(utf8(raw));
 }
 
 // ---------------------------------------------------------------- canonical JSON
@@ -157,9 +174,13 @@ export class ReplayCache {
   }
 }
 
+/** The cache verifyCredential uses when given none. Process-wide. */
+export const DEFAULT_REPLAY = new ReplayCache();
+
 export interface VerifyOptions {
   audience?: string;
-  replay?: ReplayCache;
+  /** Default: DEFAULT_REPLAY, so each credential works once. `false` turns replay protection off. */
+  replay?: ReplayCache | false;
   nowS?: number;
   leewayS?: number;
 }
@@ -171,7 +192,10 @@ function unb64(s: string): Buffer {
   return Buffer.from(s, "base64url");
 }
 
-/** The claims if `token` allows `tool(args)` now; else throws CredentialError. */
+/**
+ * The claims if `token` allows `tool(args)` now; else throws CredentialError. `args`: the
+ * parsed arguments, or the raw request bytes (parsed with parseArgs).
+ */
 export function verifyCredential(
   token: string,
   publicKey: string | KeyObject,
@@ -215,12 +239,15 @@ export function verifyCredential(
   if (claims.tool !== tool) throw new CredentialError("credential is for another tool");
   let digest: string;
   try {
-    digest = argsDigest(args);
+    digest = argsDigest(args instanceof Uint8Array ? parseArgs(args) : args);
   } catch (e) {
     throw new CredentialError(`arguments cannot be canonicalised: ${e}`);
   }
   if (claims.args_sha256 !== digest) throw new CredentialError("credential is for other arguments");
   if (typeof claims.jti !== "string" || !claims.jti) throw new CredentialError("credential lacks jti");
-  opts.replay?.use(claims.jti, (exp as number) + leeway, now); // kept while the check above accepts it
+  if (opts.replay !== false) {
+    // Kept for as long as the expiry check above accepts the credential.
+    (opts.replay ?? DEFAULT_REPLAY).use(claims.jti, (exp as number) + leeway, now);
+  }
   return claims;
 }

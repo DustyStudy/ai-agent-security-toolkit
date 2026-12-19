@@ -37,9 +37,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 import threading
+import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -360,8 +362,86 @@ def _prompt(event: Mapping[str, Any]) -> HookResult:
     return HookResult(BLOCK, stdout=json.dumps(output), stderr=reason)
 
 
+def _taint_marker(state_dir: Path, session_id: str) -> Path:
+    return _state_file(state_dir, session_id).with_suffix(".taint")
+
+
+def mark_taint(state_dir: str | Path, session_id: str, source: str) -> None:
+    """Remember locally that ``session_id`` must be tainted at the PDP (``hook-remote``).
+
+    Written when the PDP could not be told, so a later call does not run untainted once the
+    PDP is back: :func:`handle_remote` replays it before the next tool call. Mode 0600,
+    written whole or not at all.
+    """
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = _taint_marker(state_dir, session_id)
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(source[:200])
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _tell_taint(client: Any, session_id: str, source: str) -> bool:
+    """Taint ``session_id`` at the PDP; whether the PDP answered (and so recorded it)."""
+    answer = client.check(
+        "input", {"text": source, "untrusted": True, "source": source, "session_id": session_id}
+    )
+    return answer.get("reason_code") != "pdp.unavailable"
+
+
+def taint_remote(client: Any, session_id: str, source: str, state_dir: str | Path | None) -> None:
+    """Taint ``session_id`` at the PDP, keeping a local marker until the PDP has it."""
+    marked = False
+    if state_dir is not None:
+        try:
+            mark_taint(state_dir, session_id, source)  # first: a crash after this keeps it
+            marked = True
+        except OSError:
+            pass  # an unwritable state dir must not stop the PDP being told
+    if _tell_taint(client, session_id, source) and marked:
+        _taint_marker(Path(state_dir or "."), session_id).unlink(missing_ok=True)
+
+
+def _replay_taint(client: Any, session_id: str, state_dir: str | Path) -> bool:
+    """Send a pending local taint marker to the PDP; False if one is still pending."""
+    path = _taint_marker(Path(state_dir), session_id)
+    if not os.path.lexists(path):
+        return True
+    source = "result not checked"
+    if path.is_file() and not path.is_symlink():
+        # Non-blocking and not through a link: a FIFO or link planted there must not stall the
+        # hook. Anything but a plain file still counts as a pending taint.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(path, flags)
+            with os.fdopen(fd, "rb") as fh:
+                source = fh.read(200).decode("utf-8", "replace") or source
+        except FileNotFoundError:
+            return True
+    if not _tell_taint(client, session_id, source):
+        return False
+    # Another hook may have marked the session since: unlinking its marker is harmless, as the
+    # PDP's taint of a session is never lifted. One that cannot be removed is replayed again.
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True
+
+
 def handle_remote(
-    event: Mapping[str, Any], client: Any, *, block_approvals: bool = False
+    event: Mapping[str, Any],
+    client: Any,
+    *,
+    block_approvals: bool = False,
+    state_dir: str | Path | None = None,
 ) -> HookResult:
     """Decide one hook event with a remote PDP (``agentsec hook-remote``).
 
@@ -370,6 +450,12 @@ def handle_remote(
     commit``) and the prompt secret check run here. ``client``: a
     :class:`agentsec.pdp.client.PdpClient`, which answers ``block`` whenever the PDP cannot be
     reached. Raises on malformed input; the caller must turn that into BLOCK.
+
+    ``state_dir``: where a session that must be tainted is remembered while the PDP cannot
+    be told (a result it could not check, with the PDP down for the follow-up taint too). The
+    next ``PreToolUse`` replays the taint before asking about the call, and blocks while the
+    PDP still cannot take it. Same limit as the local hook's state: keep it where the agent
+    cannot write.
     """
     event_name = event.get("hook_event_name")
     if event_name == "UserPromptSubmit" and "tool_name" not in event:
@@ -395,15 +481,7 @@ def handle_remote(
         if answer.get("reason_code") == "pdp.unavailable":
             # Not read (too large for the PDP, or no answer): taint the session as the local
             # hook does for a result it cannot read whole, so side effects ask from now on.
-            client.check(
-                "input",
-                {
-                    "text": f"{name} result not checked",
-                    "untrusted": True,
-                    "source": f"{name} result not checked",
-                    "session_id": session_id,
-                },
-            )
+            taint_remote(client, session_id, f"{name} result not checked", state_dir)
             # The tool has run; exit code 2 at least puts the failure in front of the model.
             return HookResult(BLOCK, stderr=f"agentsec PDP: result not checked ({why})")
         output = {"hookEventName": event_name, "additionalContext": why}
@@ -412,6 +490,12 @@ def handle_remote(
         # Fail closed as handle() does: a misspelt or missing event name is not waved through.
         return HookResult(
             BLOCK, stderr=f"agentsec PDP: hook event {event_name!r} is not PreToolUse"
+        )
+    if state_dir is not None and not _replay_taint(client, session_id, state_dir):
+        return HookResult(
+            BLOCK,
+            stderr="agentsec PDP: an earlier tool result was not checked and the PDP cannot "
+            "be told yet; blocked",
         )
     arguments = event.get("tool_input", {})
     raw = arguments.get("command") if isinstance(arguments, dict) else None

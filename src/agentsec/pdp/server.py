@@ -88,8 +88,9 @@ class PdpServer(ThreadingHTTPServer):
         envoy_identity_header: str | None = None,
     ) -> None:
         """``envoy_identity_header``: a header Envoy sets from the client's authenticated
-        identity (a jwt_authn claim, the mTLS SAN); Envoy sessions are then keyed by it as
-        well as by ``mcp-session-id``, so one client cannot reach another's session."""
+        identity (a jwt_authn claim, the mTLS SAN). An Envoy ``tools/call`` needs it: taint and
+        call limits are kept per identity, not per ``mcp-session-id``, which the client picks
+        and could change to start clean. Without it, every Envoy ``tools/call`` is 403."""
         if not tokens:
             raise ValueError("the PDP needs at least one caller token")
         if tls is None and not allow_plain_http and not _is_loopback(address[0]):
@@ -306,17 +307,15 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send(403, decision("block", "pdp.bad_request", ["body is not JSON"]))
             return
-        # No shared fallback session: it would let one client's taint or limits reach another.
-        # (initialize has no session id yet, so only a tools/call needs one.)
-        session = self._one("mcp-session-id") or ""
+        # The session is the identity Envoy authenticated, never the client's mcp-session-id:
+        # a client that picks a fresh session id would start with no taint and fresh limits.
+        # Every client behind one Envoy shares its token, so there is no other identity.
         header = self.server.envoy_identity_header
-        if header is not None:
-            identity = self._one(header)
-            if not identity:
-                why = f"no single {header} header"
-                self._send(403, decision("block", "pdp.no_identity", [why]))
-                return
-            session = f"{identity}\0{session}" if session else ""
+        session = self._one(header) if header is not None else None
+        if header is not None and not session:
+            why = f"no single {header} header"
+            self._send(403, decision("block", "pdp.no_identity", [why]))
+            return
         messages = message if isinstance(message, list) else [message]
         verdicts = []
         for m in messages:
@@ -333,7 +332,8 @@ class _Handler(BaseHTTPRequestHandler):
             if method != "tools/call":
                 continue
             if not session:
-                self._send(403, decision("block", "pdp.no_session", ["no mcp-session-id header"]))
+                why = "start the PDP with --envoy-identity-header to check Envoy tool calls"
+                self._send(403, decision("block", "pdp.no_identity", [why]))
                 return
             params = m.get("params")
             if not isinstance(params, dict) or not params.keys() <= _CALL_KEYS:

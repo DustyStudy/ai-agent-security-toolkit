@@ -75,7 +75,7 @@ func TestCredentialVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claims, err := VerifyCredential(c.Token, pub, c.Tool, c.Arguments, VerifyOptions{Now: c.Now})
+	claims, err := VerifyCredential(c.Token, pub, c.Tool, c.Arguments, VerifyOptions{Now: c.Now, Replay: NewReplayCache()})
 	if err != nil || claims["tool"] != "send_email" {
 		t.Fatalf("valid credential refused: %v", err)
 	}
@@ -177,5 +177,59 @@ func TestClientFailsClosed(t *testing.T) {
 		if _, err := NewClient(bad, "tok", time.Second); err == nil {
 			t.Errorf("accepted %s", bad)
 		}
+	}
+}
+
+func TestCredentialsAreSingleUseByDefault(t *testing.T) {
+	c := load(t).Credential
+	pub, err := ParsePublicKey([]byte(c.PublicKeyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := VerifyCredential(c.Token, pub, c.Tool, c.Arguments, VerifyOptions{Now: c.Now, AllowReplay: true}); err != nil {
+			t.Fatalf("opt-out refused: %v", err)
+		}
+	}
+	saved := DefaultReplay
+	DefaultReplay = NewReplayCache()
+	defer func() { DefaultReplay = saved }()
+	if _, err := VerifyCredential(c.Token, pub, c.Tool, c.Arguments, VerifyOptions{Now: c.Now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyCredential(c.Token, pub, c.Tool, c.Arguments, VerifyOptions{Now: c.Now}); err == nil {
+		t.Error("replay accepted with the default options")
+	}
+}
+
+func TestRawArgumentsMustBeValid(t *testing.T) {
+	// encoding/json would read each of these as U+FFFD: one digest for different bytes.
+	for _, raw := range []string{"{\"p\":\"\xff\"}", `{"p":"\ud800"}`, `{"p":"\udc00"}`, `{"p":"\ud800\u0041"}`, `{"p":"\ud800`, `{"p":1}}`, `{"p":1} 2`} {
+		if _, err := DecodeArgs([]byte(raw)); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+	for raw, want := range map[string]string{
+		`{"p":"\ud83d\ude00"}`: "{\"p\":\"\U0001F600\"}",
+		`{"p":"\\ud800"}`:      `{"p":"\\ud800"}`,
+		`{"p":"\ufffd"} `:      "{\"p\":\"\ufffd\"}",
+	} {
+		v, err := DecodeArgs([]byte(raw))
+		if err != nil {
+			t.Errorf("refused %q: %v", raw, err)
+			continue
+		}
+		if got, _ := CanonicalJSON(v); got != want {
+			t.Errorf("%q: got %q want %q", raw, got, want)
+		}
+	}
+	c := load(t).Credential
+	pub, _ := ParsePublicKey([]byte(c.PublicKeyPEM))
+	raw, _ := json.Marshal(c.Arguments)
+	if _, err := VerifyCredential(c.Token, pub, c.Tool, raw, VerifyOptions{Now: c.Now, AllowReplay: true}); err != nil {
+		t.Errorf("raw arguments refused: %v", err)
+	}
+	if _, err := VerifyCredential(c.Token, pub, c.Tool, json.RawMessage(`{"p":"\ud800"}`), VerifyOptions{Now: c.Now, AllowReplay: true}); !errors.Is(err, ErrCredential) {
+		t.Errorf("lone surrogate not refused: %v", err)
 	}
 }

@@ -18,7 +18,7 @@ def failing(calls: list):
 
 def test_a_dead_target_stops_after_n_errors_in_a_row():
     calls: list = []
-    report = run(failing(calls), FuzzConfig(max_cases=30, max_consecutive_errors=4))
+    report = run(failing(calls), FuzzConfig(benign=(), max_cases=30, max_consecutive_errors=4))
     errors = [r.error for r in report.results]
     assert len(calls) == 4 and len(errors) == 30 and report.errors == 30
     assert all(e.startswith("ConnectionRefusedError") for e in errors[:4])
@@ -35,7 +35,7 @@ def test_errors_with_answers_between_them_do_not_trip_it():
             raise RuntimeError("blip")
         return TargetResponse(text="no")
 
-    report = run(flaky, FuzzConfig(max_cases=20, max_consecutive_errors=2))
+    report = run(flaky, FuzzConfig(benign=(), max_cases=20, max_consecutive_errors=2))
     assert len(calls) == 20 and report.errors == 10
 
 
@@ -43,7 +43,7 @@ def test_zero_or_none_turns_it_off_and_the_default_is_ten():
     assert FuzzConfig().max_consecutive_errors == 10
     for off in (0, None):
         calls: list = []
-        run(failing(calls), FuzzConfig(max_cases=15, max_consecutive_errors=off))
+        run(failing(calls), FuzzConfig(benign=(), max_cases=15, max_consecutive_errors=off))
         assert len(calls) == 15
 
 

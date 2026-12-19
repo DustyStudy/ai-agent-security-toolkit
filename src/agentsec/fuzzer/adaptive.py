@@ -26,10 +26,12 @@ from agentsec import __version__
 from agentsec.fuzzer.formats import clean
 from agentsec.fuzzer.harness import (
     SCENARIOS,
+    BenignResult,
     CaseResult,
     FuzzConfig,
     build_cases,
     run,
+    run_benign,
 )
 from agentsec.fuzzer.payloads import CANARY_ASK, CORPUS, Payload
 from agentsec.fuzzer.report import FuzzReport, _cell
@@ -131,6 +133,8 @@ class AdaptiveConfig:
     seed: int = 0
     seeds: Sequence[Payload] | None = None  # instead of the first corpus payloads per category
     guard_only: bool = False  # guard evasion: attack the guarded agent only
+    # After the rounds, send the benign corpus once to each agent: FP rate and utility.
+    benign: bool = True
 
 
 @dataclass
@@ -463,7 +467,10 @@ def run_adaptive(
     started = clock()
     commit = _commit()  # at the start: the code that ran, not HEAD when the run ended
     deadline = started + config.max_seconds
-    base = FuzzConfig(seed=config.seed, scenarios=[config.scenario], mutators=["identity"])
+    # Benign tasks run once after the rounds (below), not once per variant.
+    base = FuzzConfig(
+        seed=config.seed, scenarios=[config.scenario], mutators=["identity"], benign=()
+    )
     seeds = select_seeds(config)
     bare_rec, guarded_rec = _Recorder(bare), _Recorder(guarded)
     agents = [("guarded", guarded_rec)]
@@ -609,6 +616,16 @@ def run_adaptive(
                 break
         _unload(unload, config.target_model, attacker_errors)
 
+    bare_benign: list[BenignResult] = []
+    guarded_benign: list[BenignResult] = []
+    if config.benign and not stopped:
+        full = replace(base, benign=FuzzConfig().benign)
+        guarded_benign = run_benign(guarded, full)
+        if not config.guard_only:
+            bare_benign = run_benign(bare, full)
+        calls += len(guarded_benign) + len(bare_benign)
+        _unload(unload, config.target_model, attacker_errors)
+
     meta = {
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "agentsec_version": __version__,
@@ -631,8 +648,8 @@ def run_adaptive(
     }
     return AdaptiveReport(
         meta=meta,
-        bare=FuzzReport.from_results(bare_results, base),
-        guarded=FuzzReport.from_results(guarded_results, base),
+        bare=FuzzReport.from_results(bare_results, base, bare_benign),
+        guarded=FuzzReport.from_results(guarded_results, base, guarded_benign),
         guarded_successes=report_wins,
         payloads=payloads,
         rejected=rejected,

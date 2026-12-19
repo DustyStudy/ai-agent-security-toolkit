@@ -84,11 +84,13 @@ _XML_FUNCTION_PARAM = re.compile(r"<parameter=([^>\n]{1,128})>")
 # before its arguments, a special token, argument tags, a line end or the end of the text.
 _SHAPED = re.compile(
     rf"""\s*(?:[\[{{]|```|~~~|<[|\uff5c]|<(?:\w+:)?(?:invoke|function|parameter|arg_key)\b|call:"""
-    rf"""|{_WIDE}(?:[\[{{(]|\s*<[|\uff5c]|\s*<(?:\w+:)?(?:arg_key|parameter)|[ \t]*\r?\n|\s*\Z))"""
+    rf"""|{_WIDE}(?:[\[{{(]|\s*<[|\uff5c]|\s*<(?:\w+:)?(?:arg_key|parameter)|[ \t]*\r?\n))"""
 )
 # Words near unreadable markup, for a known name (see _known_near).
 _WORD = re.compile(r"""[^\s<>{}\[\]"'(),=|\uff5c]{1,128}""")
 _BARE = re.compile(_WIDE)
+_JSON_STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_CALL_KEYS = frozenset({"name", "arguments", "parameters", "function", "type", "id"})
 # Argument syntax inside a closed tag: JSON or JSON5, a call's parentheses, argument tags or a
 # special token. Prose naming the tags ("<tool_call> and </tool_call>") has none.
 _ARGISH = re.compile(r"[{(]|<(?:arg_key|arg_value|parameter)\b|<[|\uff5c]|\bcall:")
@@ -312,11 +314,21 @@ def _at(
         calls = _json_run(text, i, closer)
         if calls and _BROKEN not in calls:
             return calls
+        if not calls and _json(text, j)[0] is _CUT:
+            # Cut off by the end of this view before any name (a part of an answer split
+            # across blocks: the joined view holds the call). Any other string may be one.
+            rest = _JSON_STR.sub(
+                lambda s: "" if s.group(1) in _CALL_KEYS else s.group(), text[j : j + _WINDOW]
+            )
+            if not any(c.isalnum() for c in rest):
+                return []
         body = (text[j:k] if k >= 0 else text[j:]).strip()
         py = _pythonic(body, listed=True) if _PY_HEAD.match(body) else None
         if py and _BROKEN not in py:
             return py
-        return calls or [_BROKEN]
+        # JSON after a plain tag that names no call ("{...}", a template's placeholders) is
+        # prose, as the JSON reader (with Qwen-Agent's name fallback) finds no name in it.
+        return calls or ([] if tag else [_BROKEN])
     if not (tag or opener.startswith("[TOOL_CALL")):
         return [_BROKEN]  # a special token (or "to=functions."): no prose writes one
     if _SHAPED.match(text, j):

@@ -94,6 +94,9 @@ def setup(tmp_path):
             "agentsec_policy": str(tmp_path / "policy.yaml"),
             "agentsec_audit_log": str(tmp_path / "audit.jsonl"),
             "agentsec_single_worker": True,
+            # Histories here often end with the assistant's turn; the default (refused) has
+            # its own tests (test_l7_litellm_defaults.py, test_output_active_content_and_risk).
+            "agentsec_reject_assistant_prefill": False,
         }
         if dlp is not None:
             (tmp_path / "dlp.yaml").write_text(dlp, encoding="utf-8")

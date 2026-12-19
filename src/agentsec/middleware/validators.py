@@ -1892,8 +1892,7 @@ class EgressAllowlistValidator(ExfilLinkValidator):
     name = "egress_allowlist"
 
     def __init__(self, allowed: Sequence[str], *, action: Action = Action.REDACT) -> None:
-        if action == Action.WARN:
-            raise ValueError("egress allowlist action must be redact or block")
+        # WARN reports every URL off the list and changes nothing: profile monitor.
         super().__init__(allowed, action=action, links_action=action)
 
     def _bad_hosts(self, url: str) -> list[str | None]:

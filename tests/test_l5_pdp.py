@@ -282,11 +282,13 @@ def test_server_rejects_bad_bodies(server):
     assert (
         req(server, "POST", "/v1/check/tool-call", {"tool": 5, "session_id": "s"}, AUTH)[0] == 400
     )
-    # No Content-Length: http.client sends chunked for an iterable body.
-    status, _, body = req(
-        server, "POST", "/v1/check/input", raw=iter([b'{"text":"x"}']), headers=AUTH
-    )
-    assert status == 411
+    # No Content-Length (chunked). One write: the server answers 411 and closes without
+    # reading the body, so a client still sending chunks would hit a broken pipe.
+    head = "".join(f"{k}: {v}\r\n" for k, v in AUTH.items())
+    msg = "POST /v1/check/input HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+    with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as s:
+        s.sendall((msg + head + "\r\nc\r\n" + '{"text":"x"}' + "\r\n0\r\n\r\n").encode())
+        assert s.makefile("rb").readline().split()[1] == b"411"
 
 
 def test_server_times_out_slow_clients(engine):

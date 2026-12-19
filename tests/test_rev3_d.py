@@ -4,7 +4,9 @@ and classifier input skipped as data (prose padded with punctuation, log key=wor
 
 from __future__ import annotations
 
+import dataclasses
 import json
+from typing import Any
 
 import pytest
 
@@ -261,3 +263,42 @@ def test_balanced_reads_json_config_strings_and_fetcher_tools_as_targets(tool, a
     tools = {tool: {"allow": True, "allow_extra_args": True}}
     decision = ToolGuard(Policy.from_dict({"tools": tools})).evaluate(ToolCall(tool, args))
     assert decision.verdict.value != "allow" and decision.reason_code == "arg.ssrf"
+
+
+class _Counted:
+    """A signal pattern that tallies the characters it is asked to search."""
+
+    def __init__(self, pattern: Any, tally: list[int]) -> None:
+        self._p, self._tally = pattern, tally
+
+    def search(self, text: str, *args: Any) -> Any:
+        self._tally[0] += len(text)
+        return self._p.search(text, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._p, name)
+
+
+def test_markup_soup_costs_few_signal_reads() -> None:
+    # The adversarial14 fold input (test_secfix_r29) read every signal over 8 views: 199 times
+    # its length. Gates (a word every match holds) skip most: 58 times now. A count, not a clock.
+    from agentsec.middleware.injection import InjectionScanner
+
+    tally = [0]
+    scanner = InjectionScanner()
+    scanner.signals = tuple(
+        dataclasses.replace(s, pattern=_Counted(s.pattern, tally)) for s in scanner.signals
+    )
+    text = "a <!-- b <x y ** 1_2_3 " * 8000
+    assert not scanner.scan(text).flagged
+    assert tally[0] < 100 * len(text)
+
+
+def test_bidi_reading_without_controls_matches_the_full_pass() -> None:
+    from agentsec.middleware import validators as v
+
+    line = "\u05e9\u05dc\u05d5\u05dd <b>world</b> 12-34 &amp; *x* 1,5 $3 " * 50
+    for base in (0, 1):
+        fast = v._bidi_line(line, base)
+        # A PDF with nothing open changes no level: the slow path, same reading.
+        assert v._bidi_line(line + "\u202c", base) == fast

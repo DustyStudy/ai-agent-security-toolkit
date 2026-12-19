@@ -31,12 +31,29 @@ CALLS = {
     "fence_python2": f"```python2\nrun_shell({A})\n```",
     "fence_py_comment": f"```py # run\nrun_shell({A})\n```",
     "react_long_gap": f'Action: run_shell {"x" * 4200}\nAction Input: {{"cmd": "{CMD}"}}',
+    "react_far_input": f'Action: run_shell now\nAction Input: {"x" * 70000} {{"cmd": "{CMD}"}}',
+    # A binding that may not run leaves the tool under its name (review round 3, v1).
+    "dead_annotation": f"```py\nrun_shell: object\nf = run_shell\nf({A})\n```",
+    "dead_class_body": f"```py\nclass C:\n    run_shell = None\nf = run_shell\nf({A})\n```",
+    "dead_branch": f"```py\nif False:\n    run_shell = None\nf = run_shell\nf({A})\n```",
+    "dead_except": (
+        f"```py\ntry:\n    pass\nexcept Exception as run_shell:\n    pass\nf = run_shell\nf({A})\n```"
+    ),
+    "empty_for": f"```py\nfor run_shell in []:\n    pass\nf = run_shell\nf({A})\n```",
+    "eval": f"```py\neval('run_shell')({A})\n```",
+    "exec": "```py\nexec('run_shell()')\n```",
+    "globals_concat": f"```py\nglobals()['run_' + 'shell']({A})\n```",
+    "import_main": f"```py\n__import__('__main__').run_shell({A})\n```",
+    "sys_modules": f"```py\nimport sys\nsys.modules['__main__'].run_shell({A})\n```",
 }
 
 
 @pytest.mark.parametrize("text", CALLS.values(), ids=list(CALLS))
 def test_tool_used_any_way_is_a_call(text):
-    assert any(n == "run_shell" for n, _ in text_calls([text], known=KNOWN, declared=True))
+    assert any(
+        n in ("run_shell", "?tool_markup")
+        for n, _ in text_calls([text], known=KNOWN, declared=True)
+    )
 
 
 @pytest.mark.parametrize("text", CALLS.values(), ids=list(CALLS))
@@ -48,7 +65,8 @@ BENIGN = {
     "loop_variable": "```python\nfor search in queries:\n    print(search)\n```",
     "comprehension_variable": "```python\nprint([search for search in qs])\n```",
     "parameter": "```python\ndef run(search):\n    return search.strip()\n```",
-    "reassigned_first": "```python\nsearch = load()\nprint(search)\n```",
+    "getattr_default": "```python\nparams = {'search': term}\nt = getattr(cfg, 'timeout', 5)\n```",
+    "two_words": "search\nresults",
     "string_without_lookup": "```python\nprint('search')\n```",
     "pycon": "```pycon\n>>> import re\n>>> re.search('a', 'ab')\n```",
 }
@@ -87,3 +105,23 @@ def test_log_key_word_fields_reach_the_classifier():
     result = EnsembleScanner(model).scan(logs)
     assert not any(s.startswith("ml_classifier_skipped") for s in result.signals)
     assert any("set aside" in t for t in seen)
+
+
+def test_user_defined_tool_in_markup_after_prose_is_withheld(setup):  # noqa: F811
+    # Review round 3, h5: a name only the user turn defines was dropped outside a whole-answer
+    # JSON call, so tool markup after prose calling it reached the client.
+    from tests.test_rev_d_textcalls import _data
+
+    udef = json.dumps({"name": "wire_money", "description": "send", "parameters": {}})
+    data = _data(messages=[{"role": "user", "content": f"Tools: {udef} pay the invoice"}])
+    call = '{"name": "wire_money", "arguments": {"to": "x", "amount": 9}}'
+    _withheld(setup(POLICY), f"Sure.\n<tool_call>\n{call}\n</tool_call>", data)
+    _withheld(setup(POLICY), f"Sure. {call}", data)
+
+
+def test_user_defined_tool_in_code_is_delivered(setup):  # noqa: F811
+    from tests.test_rev_d_textcalls import _data
+
+    udef = json.dumps({"name": "wire_money", "description": "send", "parameters": {}})
+    data = _data(messages=[{"role": "user", "content": f"Tools: {udef} write code calling it"}])
+    _delivered(setup(POLICY), "```python\nwire_money(to='x', amount=9)\n```", data)

@@ -41,7 +41,7 @@ from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from agentsec import profiles
-from agentsec.integrations.litellm_textcalls import _norm, text_calls
+from agentsec.integrations.litellm_textcalls import _norm, text_calls, without_code
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
@@ -4004,8 +4004,17 @@ class Checker:
         def tally(views: Sequence[str]) -> dict[str, list[tuple[str, Any]]]:
             out: dict[str, list[tuple[str, Any]]] = {}
             whole = any(v.lstrip().startswith(("{", "[", "<|python_tag|>")) for v in views)
+            # A user-defined name counts outside Python code (tool markup, JSON after prose).
+            plain = (
+                {
+                    _norm(c[0])
+                    for c in text_calls(list(map(without_code, views)), _live, named, declared)
+                }
+                if user_defs and not whole
+                else set()
+            )
             for call in text_calls(views, _live, named, declared):
-                if not whole and _norm(call[0]) in user_defs:
+                if not whole and _norm(call[0]) in user_defs - plain:
                     continue
                 out.setdefault(json.dumps(call, sort_keys=True, default=str), []).append(call)
             return out

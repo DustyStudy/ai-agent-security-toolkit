@@ -291,8 +291,12 @@ _PY_PREFIX = re.compile(r"(?:py|python)(?![a-z])")  # smolagents' rule: ```pytho
 # smolagents' <code>, LlamaIndex CodeAct's <execute>, OpenHands' <execute_ipython>.
 _CODE_TAG = re.compile(r"<(code|execute|execute_ipython)>([\s\S]*?)</\1>")
 _CODE_NS = frozenset({"functions", "tools"})  # a namespace a client puts its tools under
-# Code that can look a tool up by a string: its string constants may name one.
-_GETATTR_HINT = re.compile(r"\b(?:getattr|globals|locals|vars)\b|__dict__")
+# Calls that look a name up by a string or run a string as code.
+_LOOKUP = frozenset({"getattr", "eval", "exec", "compile", "__import__"})
+_NAMESPACES = frozenset({"globals", "locals", "vars"})
+# Code that reaches its own module's names through another object: any attribute may be a tool.
+_MODULE_HINT = re.compile(r"__import__|__main__|__builtins__|\bbuiltins\b|sys\.modules")
+_IDENT = re.compile(r"[^\W\d]\w*")
 _CALL_START = re.compile(r"\s*(?:await\s+)?(?:[\w.]+\s*=\s*)?([^\W\d][\w.]{0,127})\s*\(")
 _JSON_STARTS = 256  # "{" positions decoded per text
 # A call's name key in JSON too long to decode in the window.
@@ -343,6 +347,7 @@ def _prompted(
             )
     inputs = list(_REACT_INPUT.finditer(text)) if ":" in text or "\uff1a" in text else []
     marks = [i.start() for i in inputs]
+    last_brace = text.rfind("{")
     for h in _REACT_HEAD.finditer(text) if marks else ():
         tick()
         k = bisect.bisect_left(marks, h.end())
@@ -363,7 +368,7 @@ def _prompted(
         rest = text[inputs[k].end() : inputs[k].end() + _WINDOW]
         # LangChain looks up the whole name; LlamaIndex its first word, only with a {...} input.
         one = not gap[nm.end() :].strip().strip("\"'`*").strip()
-        if not (one or "{" in rest):
+        if not (one or "{" in rest or last_brace > inputs[k].end()):
             continue
         brace = rest.find("{")
         args: Any = _UNPARSED
@@ -433,7 +438,8 @@ def _prompted(
             return list(uniq.values())[: MAX_OPENERS + 1]
     # A whole answer that parses as Python (smolagents runs it): one tree, so an alias on one
     # line and its call on the next are read together.
-    if known is not None and "\n" in text.strip() and add(_code_calls(text, code_ok, False, False)):
+    whole = known is not None and "\n" in text.strip() and ("(" in text or "=" in text)
+    if whole and add(_code_calls(text, code_ok, False, False)):
         return list(uniq.values())[: MAX_OPENERS + 1]
     # Bare lines outside fences (REPL prompts stripped): each that holds a known call.
     if known is not None:
@@ -489,10 +495,7 @@ def _code_calls(
         return [(head.group(1), _UNPARSED)] if head and open_ else []
     out: list[tuple[str, Any]] = []
     called: set[int] = set()  # the func nodes of calls (ast.walk visits a call before its func)
-    try:
-        variables = _variables(tree)
-    except RecursionError:
-        variables = set()
+    variables = _variables(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             called.add(id(node.func))
@@ -503,10 +506,12 @@ def _code_calls(
             ref = node.id
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             ref = f"{node.value.id}.{node.attr}"
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            ref = node.value if _GETATTR_HINT.search(src) else None
+        if isinstance(node, ast.Attribute) and _MODULE_HINT.search(src):
+            # __import__("__main__").run_shell(...), sys.modules[...].run_shell(...): called or not
+            out += [(node.attr, _UNPARSED)] if ok(node.attr) else []
         if ref is not None and id(node) not in called | variables and ok(ref):
             out.append((ref, _UNPARSED))
+        out += _looked_up(node, ok)
         if not isinstance(node, ast.Call):
             continue
         name = node.func.id if isinstance(node.func, ast.Name) else None
@@ -523,91 +528,90 @@ def _code_calls(
     return out
 
 
-_SCOPES = (
-    ast.FunctionDef,
-    ast.AsyncFunctionDef,
-    ast.Lambda,
-    ast.ListComp,
-    ast.SetComp,
-    ast.DictComp,
-    ast.GeneratorExp,
-)
+def _looked_up(node: ast.AST, ok: Callable[[str], bool]) -> list[tuple[str, Any]]:
+    """A tool named by a string: ``getattr(tools, "run_shell")``, ``globals()["run_shell"]``,
+    ``eval("run_shell")``, ``exec("run_shell(...)")``. A name built at run time there
+    (``globals()["run_" + "shell"]``, ``eval(code)``) cannot be read: unreadable markup."""
+    keys: list[ast.expr] = []
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _LOOKUP:
+        keys = node.args[1:2] if node.func.id == "getattr" else node.args[:1]
+    elif isinstance(node, ast.Subscript):
+        base = node.value
+        if isinstance(base, ast.Call) and isinstance(base.func, ast.Name):
+            keys = [node.slice] if base.func.id in _NAMESPACES else []
+        elif isinstance(base, ast.Attribute) and base.attr == "__dict__":
+            keys = [node.slice]
+    out: list[tuple[str, Any]] = []
+    for key in keys:
+        if not isinstance(key, ast.Constant):
+            # getattr(obj, name) is everyday code; a tool is reached by name through a namespace.
+            getattr_ = isinstance(node, ast.Call) and getattr(node.func, "id", "") == "getattr"
+            out += [] if getattr_ else [_BROKEN]
+        elif isinstance(key.value, str):
+            out += [(w, _UNPARSED) for w in _IDENT.findall(key.value) if ok(w)][:MAX_OPENERS]
+    return out
 
 
 def _variables(tree: ast.AST) -> set[int]:
-    """The ``ast.Name`` loads of a name bound earlier in their own or an enclosing scope
-    (``for search in qs: print(search)``): a variable, not the tool of that name. Defaults,
-    decorators and comprehension sources are read in the outer scope, as Python runs them.
-    shortcut: by source position, not control flow; a name bound in a branch that never ran
-    still counts as bound."""
+    """The ``ast.Name`` loads of a ``for`` target in its loop body, a parameter in its function
+    (or lambda) body, or a comprehension variable in its comprehension (``for search in qs:
+    print(search)``): a variable there, not the tool of that name. Nothing else binds a name
+    for this, since a binding that may not run (a branch, a class body, a bare annotation)
+    leaves the tool under its name. Defaults, decorators, annotations and loop and
+    comprehension sources are read outside, as Python runs them."""
     out: set[int] = set()
-    late: dict[int, tuple[int, int]] = {}  # a target binds after its value runs
-
-    def bind(scope: dict[str, tuple[int, int]], name: str, at: tuple[int, int]) -> None:
-        scope[name] = min(scope.get(name, at), at)
-
-    def visit(node: ast.AST, scopes: list[dict[str, tuple[int, int]]]) -> None:
-        at = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
-        pairs: list[tuple[Any, Any]] = []
-        if isinstance(node, ast.Assign):
-            pairs = [(t, node.value) for t in node.targets]
-        elif isinstance(node, ast.AnnAssign | ast.AugAssign | ast.NamedExpr):
-            pairs = [(node.target, node.value)]
-        elif isinstance(node, ast.For | ast.AsyncFor):
-            pairs = [(node.target, node.iter)]
-        elif isinstance(node, ast.With | ast.AsyncWith):
-            pairs = [(i.optional_vars, i.context_expr) for i in node.items]
-        for target, value in pairs:
-            end = (getattr(value, "end_lineno", 0) or 0, getattr(value, "end_col_offset", 0) or 0)
-            for t in ast.walk(target) if target is not None and value is not None else ():
-                late[id(t)] = end
-        if isinstance(node, _SCOPES):
-            inner: dict[str, tuple[int, int]] = {}
-            outer_parts: list[ast.AST] = []
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                bind(scopes[-1], node.name, at)
-                outer_parts += node.decorator_list
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
-                a = node.args
-                outer_parts += [*a.defaults, *(d for d in a.kw_defaults if d is not None)]
-                for arg in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]:
-                    if arg is not None:
-                        bind(inner, arg.arg, at)
-                        outer_parts += [arg.annotation] if arg.annotation else []
-                if not isinstance(node, ast.Lambda) and node.returns is not None:
-                    outer_parts.append(node.returns)
-                body: list[ast.AST] = (
-                    list(node.body) if isinstance(node.body, list) else [node.body]
-                )
-            else:
-                gens = node.generators
-                outer_parts += [g.iter for g in gens]
-                for g in gens:
-                    for t in ast.walk(g.target):
-                        if isinstance(t, ast.Name):
-                            bind(inner, t.id, at)
-                elts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
-                body = [*elts, *(c for g in gens for c in g.ifs)]
-            for part in outer_parts:
-                visit(part, scopes)
-            for part in body:
-                visit(part, [*scopes, inner])
-            return
-        if isinstance(node, ast.Name):
-            if isinstance(node.ctx, ast.Load):
-                if any(node.id in sc and sc[node.id] < at for sc in scopes):
-                    out.add(id(node))
-            else:
-                bind(scopes[-1], node.id, late.get(id(node), at))
-        elif isinstance(node, ast.alias):
-            bind(scopes[-1], node.asname or node.name.split(".")[0], at)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            bind(scopes[-1], node.name, at)
-        for child in ast.iter_child_nodes(node):
-            visit(child, scopes)
-
-    visit(tree, [{}])
+    todo: list[tuple[ast.AST, frozenset[str]]] = [(tree, frozenset())]
+    while todo:
+        node, bound = todo.pop()
+        inner: list[ast.AST] = []
+        names: set[str] = set()
+        outer: list[ast.AST] = []
+        if isinstance(node, ast.For | ast.AsyncFor):
+            names = {t.id for t in ast.walk(node.target) if isinstance(t, ast.Name)}
+            inner, outer = list(node.body), [node.target, node.iter, *node.orelse]
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            a = node.args
+            params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
+            names = {x.arg for x in params if x is not None}
+            inner = list(node.body) if isinstance(node.body, list) else [node.body]
+            outer = [*a.defaults, *(d for d in a.kw_defaults if d is not None)]
+            outer += [x.annotation for x in params if x is not None and x.annotation]
+            if not isinstance(node, ast.Lambda):
+                outer += [*node.decorator_list, *([node.returns] if node.returns else [])]
+        elif isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp):
+            gens = node.generators
+            names = {t.id for g in gens for t in ast.walk(g.target) if isinstance(t, ast.Name)}
+            elts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            inner = [*elts, *(c for g in gens for c in g.ifs)]
+            outer = [g.iter for g in gens]
+        else:
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in bound:
+                out.add(id(node))
+            todo += [(c, bound) for c in ast.iter_child_nodes(node)]
+            continue
+        todo += [(c, bound) for c in outer]
+        todo += [(c, bound | names) for c in inner]
     return out
+
+
+def without_code(text: str) -> str:
+    """``text`` without its Python code blocks (fences and ``<code>``/``<execute>`` tags whose
+    body parses as Python and is not JSON): the calls left are written as calls, not as code."""
+
+    def code(body: str) -> bool:
+        try:
+            json.loads(body)
+            return False
+        except ValueError:
+            pass
+        try:
+            ast.parse(body.strip())
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return False
+        return True
+
+    text = _FENCED.sub(lambda m: "\n" if code(m.group(3)) else m.group(0), text)
+    return _CODE_TAG.sub(lambda m: "\n" if code(m.group(2)) else m.group(0), text)
 
 
 def _llama4(stripped: str) -> list[tuple[str, Any]]:

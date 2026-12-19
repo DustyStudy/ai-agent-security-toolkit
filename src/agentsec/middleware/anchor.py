@@ -495,9 +495,10 @@ class Anchoring:
         if due:
             self.anchor(logger)
 
-    def anchor(self, logger: Any) -> dict[str, Any] | None:
-        """Sign and anchor ``logger``'s chain head now (also call it at shutdown)."""
-        if not self._lock.acquire(blocking=False):
+    def anchor(self, logger: Any, *, wait: bool = False) -> dict[str, Any] | None:
+        """Sign and anchor ``logger``'s chain head now (also call it at shutdown). ``wait``: if
+        another thread is anchoring, wait for it and anchor the head after, instead of skipping."""
+        if not self._lock.acquire(blocking=wait):
             return None  # another thread is anchoring this head
         try:
             cp = logger.checkpoint()

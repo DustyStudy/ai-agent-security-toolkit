@@ -369,9 +369,9 @@ def test_rotation_refused_without_old_key(tmp_path, capsys):
         AuditLogger(MemorySink(), chain_key=KEY).rotate_key(NEW)
     k = tmp_path / "k.jsonl"
     _log(k)
-    # The wrong "old" key: the logger will not even open the log.
+    # The wrong "old" key: the log does not verify under it (unknown_key, exit 1).
     assert (
-        cli.main(["audit-rotate", str(k), "--key", "env:R2C_NEW", "--new-key", "env:R2C_NEW"]) == 2
+        cli.main(["audit-rotate", str(k), "--key", "env:R2C_NEW", "--new-key", "env:R2C_NEW"]) == 1
     )
     assert (
         cli.main(["audit-rotate", str(k), "--key", "env:R2C_KEY", "--new-key", "env:R2C_KEY"]) == 2
@@ -431,6 +431,47 @@ def test_rotation_is_anchored_at_once(tmp_path):
     lg.log("x")
     rec = lg.rotate_key(NEW)
     assert anch.last is not None and anch.last["seq"] == rec["seq"]
+
+
+def test_key_change_must_be_a_rotation_event(tmp_path):
+    from agentsec.middleware.audit import rotation_sig
+
+    sink = MemorySink()
+    AuditLogger(sink, chain_key=KEY).log("x")
+    recs = [dict(r) for r in sink.records]
+    prev = recs[0]["hash"]
+    r = {"seq": 1, "ts": "t", "session_id": "s", "actor": "a", "event": "tool_decision"}
+    r |= {"data": {}, "prev_hash": prev, "alg": "hmac-sha256", "key_id": key_id(NEW)}
+    r["rotation"] = {
+        "from": key_id(KEY),
+        "to": key_id(NEW),
+        "sig": rotation_sig(KEY, 1, prev, key_id(KEY), key_id(NEW)),
+    }
+    r["hash"] = compute_hash(r, NEW)
+    assert not verify_records([*recs, r], keys=[KEY, NEW]).ok
+    r["event"] = "audit_key_rotation"
+    r.pop("hash")
+    r["hash"] = compute_hash(r, NEW)
+    assert verify_records([*recs, r], keys=[KEY, NEW]).ok
+
+
+def test_cli_rotate_verifies_the_whole_log_first(tmp_path, monkeypatch):
+    p = tmp_path / "a.jsonl"
+    _log(p)
+    rows = _rows(p)
+    rows[0]["data"]["tool"] = "edited"  # a broken middle; the last record still verifies
+    _write(p, rows)
+    rot = ["audit-rotate", str(p), "--key", "env:R2C_KEY", "--new-key", "env:R2C_NEW"]
+    assert cli.main(rot) == 1
+    # A second rotation needs every earlier key to verify the log.
+    q = tmp_path / "b.jsonl"
+    _log(q).rotate_key(NEW)
+    monkeypatch.setenv("R2C_THIRD", bytes(range(200, 232)).hex())
+    base = ["audit-rotate", str(q), "--new-key", "env:R2C_THIRD"]
+    assert cli.main([*base, "--key", "env:R2C_NEW"]) == 1  # old records: unknown_key
+    assert cli.main([*base, "--key", "env:R2C_KEY", "--key", "env:R2C_NEW"]) == 0
+    third = bytes(range(200, 232))
+    assert verify_file(q, keys=[KEY, NEW, third]).ok
 
 
 def test_summary_empty_log_and_no_verify_options(tmp_path):

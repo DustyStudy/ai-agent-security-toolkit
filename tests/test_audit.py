@@ -270,7 +270,10 @@ def test_summary_bounds_the_verification_reason(tmp_path, capsys):
 def test_summary_of_empty_and_missing_logs(tmp_path, capsys):
     path = tmp_path / "audit.jsonl"
     path.write_text("")
-    assert _summary(capsys, str(path)) == (0, "OK: chain intact, 0 record(s), 0 matched\n", "")
+    # As `audit verify`: an emptied log is not "intact" unless empty is expected.
+    assert _summary(capsys, str(path))[0] == 2
+    expected = (0, "OK: chain intact, 0 record(s), 0 matched\n", "")
+    assert _summary(capsys, str(path), "--allow-empty") == expected
     code, _, err = _summary(capsys, str(tmp_path / "missing.jsonl"))
     assert code == 2 and err.startswith("error:")
 

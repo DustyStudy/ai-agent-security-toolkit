@@ -22,7 +22,7 @@ from agentsec.middleware.anchor import (
     load_chain_key,
     verify_checkpoint,
 )
-from agentsec.middleware.audit import AuditLogger, FileSink, VerifyResult, verify_file
+from agentsec.middleware.audit import AuditLogger, FileSink, VerifyResult, key_id, verify_file
 from agentsec.middleware.ocsf import to_ocsf
 
 
@@ -231,18 +231,35 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 
 def cmd_rotate(args: argparse.Namespace) -> int:
-    """Append a signed key rotation record to a stopped agent's keyed log (one writer per file)."""
+    """Append a signed key rotation record to a stopped agent's keyed log (one writer per file),
+    after the whole log verifies under the given keys. Anchored as the agent would anchor it
+    (``AGENTSEC_AUDIT_ANCHOR_*``); exit 1 if that anchor fails."""
     try:
-        old, new = load_chain_key(args.key), load_chain_key(args.new_key)
-        if old is None or new is None:
+        keys = keys_from_args(args)
+        new = load_chain_key(args.new_key)
+        if not keys or new is None:
             print("error: --key and --new-key are required", file=sys.stderr)
             return 2
+        result = verify_file(args.file, keys=keys, require_keyed=True)
+        if not result.ok:
+            print("error: not rotating a log that does not verify", file=sys.stderr)
+            return failed(result) or 1
         sink = FileSink(args.file)
-        rec = AuditLogger(sink, actor="agentsec-cli", chain_key=old, anchoring=None).rotate_key(new)
+        last = sink.last_record() or {}
+        current = next((k for k in keys if key_id(k) == last.get("key_id")), None)
+        if current is None:
+            print("error: no given key is the log's current key", file=sys.stderr)
+            return 2
+        logger = AuditLogger(sink, actor="agentsec-cli", chain_key=current)
+        rec = logger.rotate_key(new)
     except (OSError, ValueError) as exc:
         print(f"error: {clean(str(exc))}", file=sys.stderr)
         return 2
     print(f"rotated at seq {rec['seq']}: key_id {rec['rotation']['from']} -> {rec['key_id']}")
+    anchored = logger.anchoring.last if logger.anchoring is not None else None
+    if logger.anchoring is not None and (anchored is None or anchored["seq"] < rec["seq"]):
+        print("FAIL: the rotation is written but not anchored; anchor it", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -272,6 +289,12 @@ def register(subparsers: Any) -> None:
         help="Rotate a keyed audit log's chain key: the old key signs the new one (agent stopped).",
     )
     rot.add_argument("file")
-    rot.add_argument("--key", required=True, metavar="SPEC", help="current chain key")
+    rot.add_argument(
+        "--key",
+        action="append",
+        required=True,
+        metavar="SPEC",
+        help="current chain key (repeat with the keys from before earlier rotations)",
+    )
     rot.add_argument("--new-key", required=True, metavar="SPEC", help="new chain key")
     rot.set_defaults(func=cmd_rotate)

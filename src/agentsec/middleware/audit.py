@@ -724,7 +724,9 @@ class AuditLogger:
         if self.anchoring is not None:
             # Anchor the handover now: until a checkpoint past it exists, whoever holds the old
             # key can cut the log at the rotation and go on under the old key.
-            self.anchoring.anchor(self)
+            cp = self.anchoring.anchor(self, wait=True)
+            if cp is None or int(cp["seq"]) < record["seq"]:
+                _LOG.error("audit key rotation at seq %s is not anchored yet", record["seq"])
         return record
 
     def _after(self, record: dict[str, Any]) -> None:
@@ -832,10 +834,11 @@ class AuditLogger:
                 "hash": self._head.prev_hash,
                 "session_id": self._clean_key(self.session_id),
             }
+            kid = self._head.kid  # read with seq and hash: a rotation changes all three
         if self.replica_id is not None:
             cp["replica_id"] = self._clean_key(self.replica_id)
-        if self._head.kid is not None:
-            cp["key_id"] = self._head.kid
+        if kid is not None:
+            cp["key_id"] = kid
         return cp
 
     # -- internals ---------------------------------------------------------
@@ -1935,6 +1938,7 @@ def verify_records(
                 old = ring.get(str(cur_kid))
                 if (
                     not isinstance(rotated, dict)
+                    or rec.get("event") != KEY_ROTATION
                     or old is None
                     or set(rotated) != {"from", "to", "sig"}
                     or rotated["from"] != cur_kid

@@ -88,6 +88,7 @@ _EVENTS: dict[str, str] = {
     "mcp_tool_finding": "MCP tool definition finding",
     "mcp_tool_blocked": "MCP tool call blocked",
     "dlp_match": "Sensitive data detected",
+    "audit_key_rotation": "Audit chain key rotated",
 }
 
 
@@ -154,6 +155,7 @@ _SEVERITY: dict[str, int] = {
     "tokens_listed": 1,
     "mcp_request": 1,
     "mcp_list": 1,
+    "audit_key_rotation": 3,
 }
 
 

@@ -255,7 +255,7 @@ class McpGateway:
         self._clock = clock
         self._blocklist = blocklist  # the gateway's current feeds, read on every call
         self._hook_args = hook_args  # ToolGuard arguments for the external policy service
-        self._states: dict[str, _State] = {}
+        self._states: dict[str, _State] = {}  # by owner_key(user)
         self._first_seen: dict[str, ToolPins] = {}  # per upstream without reviewed pins
         # MCP session id -> (the user who opened it, last seen). Kept until the SDK would have
         # expired the session too, so an id never becomes usable by someone else while alive.
@@ -294,7 +294,7 @@ class McpGateway:
             return
         if session_id is not None:
             owner = self._owners.get(session_id)
-            if owner is not None and owner[0] != caller.user:
+            if owner is not None and owner_key(owner[0]) != owner_key(caller.user):
                 # Another user's session id: answer exactly as for an unknown one.
                 await _plain(send, 404, b"Session not found")
                 return
@@ -424,7 +424,10 @@ class McpGateway:
         if not isinstance(caller, Caller):
             # Only the gateway's handle() reaches the manager, so this is a bug: fail closed.
             raise PermissionError("MCP request without a gateway identity")
-        state = self._states.get(caller.user)
+        # One person in every letter case: a new spelling must not start a clean state
+        # (shed taint), as the session cap and the token cap count them.
+        key = owner_key(caller.user)
+        state = self._states.get(key)
         if state is None:
             label = f"mcp:{caller.request_id}"
             state = _State(
@@ -433,7 +436,7 @@ class McpGateway:
                 audit=self._audit.bind(actor=caller.user, session_id=label),
                 last_used=self._clock(),
             )
-            self._states[caller.user] = state
+            self._states[key] = state
         state.last_used = self._clock()
         return caller, state, (caller.policies.revision, caller.gp.group)
 

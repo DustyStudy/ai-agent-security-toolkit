@@ -83,7 +83,7 @@ where = ["src"]
 exclude = ["agentsec.fuzzer", "agentsec.fuzzer.*"]
 
 [tool.setuptools.package-data]
-agentsec = ["py.typed", "threatmodel/data/*.yaml", "pdp/openapi.yaml"]
+agentsec = ["py.typed", "pdp/openapi.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -644,7 +644,7 @@ class PluginConfig:
     timeout_s: float = 10.0
     max_stream_bytes: int = 8 * 1024 * 1024
     risk: RiskWindow | None = None  # flagged requests per actor (alert only)
-    reject_prefill: bool = False  # refuse a request whose last turn is the assistant's
+    reject_prefill: bool = True  # refuse a request whose last turn is the assistant's
     retrieval: RetrievalPolicy | None = None  # vector-store context: ACL, caps, fences
 
     @classmethod
@@ -696,7 +696,7 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
         ("agentsec_block_on_injection", True),
         ("agentsec_log_content", False),
         ("agentsec_single_worker", False),
-        ("agentsec_reject_assistant_prefill", False),
+        ("agentsec_reject_assistant_prefill", True),
     ):
         flags[key] = params.get(key, default)
         if not isinstance(flags[key], bool):

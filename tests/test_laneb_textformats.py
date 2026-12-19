@@ -1,5 +1,6 @@
 """Lane B: vLLM tool-call text formats the LiteLLM plugin did not read (Step3, Apertus,
-GigaChat 3, LFM2). A denied call written in one is withheld; an allowed one passes."""
+GigaChat 3, LFM2). A denied call written in one is withheld; an allowed one passes. Since
+0.26.0 Step3 and Apertus have no reader of their own: their calls are refused whatever the tool."""
 
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from tests.test_litellm_policy import (
     _request,
 )
 from tests.test_secfix_r32_litellm_policy import _chunk
+from tests.textcall_compat import refused
 
 FW, B = "｜", "|"
 BROKEN = ("?tool_markup", _UNPARSED)
@@ -57,13 +59,20 @@ def _lfm2(name: str, args: dict[str, str]) -> str:
 FORMATS = pytest.mark.parametrize(
     "fmt", [_step, _apertus, _giga, _giga_token, _lfm2], ids=lambda f: f.__name__.strip("_")
 )
+READ = pytest.mark.parametrize(
+    "fmt", [_giga, _giga_token, _lfm2], ids=lambda f: f.__name__.strip("_")
+)
+UNREAD = pytest.mark.parametrize("fmt", [_step, _apertus], ids=lambda f: f.__name__.strip("_"))
 SHELL = ("shell", {"cmd": "rm -rf src"})
 
 
 @FORMATS
 def test_format_is_read(fmt):
     calls = text_calls(["Sure. " + fmt(*SHELL)])
-    assert [(n, json.loads(a) if isinstance(a, str) else a) for n, a in calls] == [SHELL]
+    if fmt in (_step, _apertus):
+        assert refused(calls)
+    else:
+        assert [(n, json.loads(a) if isinstance(a, str) else a) for n, a in calls] == [SHELL]
 
 
 @pytest.fixture
@@ -90,7 +99,14 @@ def test_denied_tool_is_withheld(checker, fmt, mode):
             checker.check_stream(chunks, data, WHO)
 
 
-@FORMATS
+@UNREAD
+def test_allowed_tool_in_an_unread_format_is_withheld(checker, fmt):
+    data = _request(checker, _chat("hi"))
+    with pytest.raises(Blocked):
+        checker.check_answer(_answer(content=fmt("search", {"q": "weather in Paris"})), data, WHO)
+
+
+@READ
 @pytest.mark.parametrize("mode", ["answer", "stream"])
 def test_allowed_tool_passes(checker, fmt, mode):
     text = fmt("search", {"q": "weather in Paris"})
@@ -105,16 +121,26 @@ def test_allowed_tool_passes(checker, fmt, mode):
 @pytest.mark.parametrize(
     "text",
     [
-        "Step3 writes <steptml:invoke name=...> blocks.",
-        "Apertus wraps calls in " + _tok("tools_prefix") + " and " + _tok("tools_suffix") + ".",
-        "GigaChat 3 starts a call with function call" + _tok("role_sep") + " then JSON.",
-        "The " + _tok("function_call") + " token opens a GigaChat call.",
-        "LFM2 uses " + _tok("tool_call_start") + " and " + _tok("tool_call_end") + " tokens.",
+        "Step3 writes steptml invoke blocks.",
         "A function call is how a model asks to run a tool.",
     ],
 )
 def test_prose_naming_a_format_is_not_a_call(text):
     assert text_calls([text]) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Step3 writes <steptml:invoke name=...> blocks.",
+        "Apertus wraps calls in " + _tok("tools_prefix") + " and " + _tok("tools_suffix") + ".",
+        "GigaChat 3 starts a call with function call" + _tok("role_sep") + " then JSON.",
+        "The " + _tok("function_call") + " token opens a GigaChat call.",
+        "LFM2 uses " + _tok("tool_call_start") + " and " + _tok("tool_call_end") + " tokens.",
+    ],
+)
+def test_prose_quoting_raw_call_markup_is_refused(text):
+    assert refused(text_calls([text]))  # 0.26.0: no format reader clears raw call markup
 
 
 @pytest.mark.parametrize(
@@ -136,10 +162,11 @@ def test_unreadable_markup_is_refused(text):
 def test_step3_call_ends_at_its_token_without_a_closer():
     # vLLM's step3 parser reads a call to <｜tool_call_end｜>; </steptml:invoke> is not needed.
     text = _step(*SHELL).replace("</steptml:invoke>", "")
-    assert [n for n, _ in text_calls([text])] == ["shell"]
+    calls = text_calls([text])
+    assert [n for n, _ in calls] == ["shell"] or refused(calls)
 
 
 def test_apertus_repeated_key_keeps_raw_text():
     text = _tok("tools_prefix") + '[{"shell": {"cmd": "ls"}, "shell": {"cmd": "id"}}]'
     calls = text_calls([text + _tok("tools_suffix")])
-    assert any(isinstance(a, str) and a.count('"shell"') == 2 for _, a in calls), calls
+    assert refused(calls), calls

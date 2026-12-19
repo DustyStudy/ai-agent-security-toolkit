@@ -12,7 +12,7 @@ from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from agentsec import __version__
 from agentsec.configscan import (
@@ -38,18 +38,7 @@ from agentsec.middleware.audit import VerifyResult, read_records, verify_file
 from agentsec.middleware.dlp import DlpConfigError, allow_digest, resolve_key
 from agentsec.middleware.redact import find_sensitive, fold
 from agentsec.sandbox import Policy, PolicyError, ToolGuard
-from agentsec.threatmodel import (
-    SYSTEM_TEMPLATE,
-    SystemSpecError,
-    crosswalk_markdown,
-    load_catalog,
-    load_system,
-    render_markdown,
-)
 from agentsec.types import ToolCall
-
-if TYPE_CHECKING:
-    from agentsec.gateway.tokens import TokenSettings
 
 
 def _csv(value: str | None) -> list[str] | None:
@@ -500,71 +489,16 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_model(args: argparse.Namespace) -> int:
-    from agentsec.modelpin import load_model_pins, pin_models, save_model_pins, verify_models
-
-    pins_path = Path(args.pins)
-    try:
-        if args.action == "pin":
-            old = load_model_pins(pins_path) if pins_path.exists() else None
-            entries, findings = pin_models(args.paths, old, args.source)
-            count = len(entries)
-        else:
-            count, findings = verify_models(args.paths, load_model_pins(pins_path))
-    except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    rows = [{"item": show(f.item), "kind": f.kind, "detail": f.detail} for f in findings]
-    if args.json:
-        print(json.dumps({"files": count, "findings": rows}, indent=2))
-    else:
-        if args.action == "pin":
-            for item, entry in entries.items():
-                print(f"  {entry['sha256']}  {entry['size']:>14}  {show(item)}")
-        for row in rows:
-            print(f"{row['kind'].upper():<10} {row['item']}: {row['detail']}")
-        print(f"{count} model file(s), {len(findings)} finding(s)")
-    if findings:
-        if args.action == "pin":
-            print("pins not written: fix the findings above first", file=sys.stderr)
-        return 1
-    if not count:
-        # A wrong path must not pass, and an empty pin file would pin nothing.
-        print("error: no model files found", file=sys.stderr)
-        return 2
-    if args.action == "pin":
-        try:
-            save_model_pins(pins_path, entries)
-        except OSError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        print(f"pinned {count} model file(s) to {args.pins}", file=sys.stderr)
-    return 0
-
-
 def cmd_corpus(args: argparse.Namespace) -> int:
-    """Exit 0 clean, 1 findings (or a bad manifest signature), 2 usage or read errors."""
-    from agentsec.corpus import load_manifest, save_manifest, scan_corpus, verify_corpus
+    """Exit 0 clean, 1 findings, 2 usage or read errors."""
+    from agentsec.corpus import scan_corpus
 
     try:
-        key = resolve_key(args.key) if args.action != "scan" else b""
-    except (DlpConfigError, OSError) as exc:
-        print(f"error: --key: {exc}", file=sys.stderr)
-        return 2
-    try:
-        if args.action == "verify":
-            try:
-                manifest = load_manifest(args.manifest, key)
-            except (ValueError, TypeError) as exc:  # TypeError: a non-ASCII signature
-                print(f"FAIL {exc}", file=sys.stderr)
-                return 1
-            count, findings = verify_corpus(args.paths, manifest)
-        else:
-            entries, findings = scan_corpus(args.paths)
-            count = len(entries)
+        entries, findings = scan_corpus(args.paths)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    count = len(entries)
     rows = [{"item": show(f.item), "kind": f.kind, "detail": show(f.detail)} for f in findings]
     if args.json:
         print(json.dumps({"files": count, "findings": rows}, indent=2))
@@ -573,19 +507,10 @@ def cmd_corpus(args: argparse.Namespace) -> int:
             print(f"{row['kind'].upper():<10} {row['item']}: {row['detail']}")
         print(f"{count} file(s), {len(findings)} finding(s)")
     if findings:
-        if args.action == "pin":
-            print("manifest not written: fix the findings above first", file=sys.stderr)
         return 1
     if not count:
         print("error: no files found", file=sys.stderr)  # a wrong path must not pass
         return 2
-    if args.action == "pin":
-        try:
-            save_manifest(args.manifest, entries, key)
-        except OSError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        print(f"approved {count} file(s) into {args.manifest}", file=sys.stderr)
     return 0
 
 
@@ -638,35 +563,6 @@ def cmd_hook(args: argparse.Namespace) -> int:
         except OSError:
             pass  # stderr is gone; the exit code still blocks
         return 2
-
-
-def cmd_threatmodel(args: argparse.Namespace) -> int:
-    if args.action == "init":
-        out = Path(args.output) if args.output else None
-        if out:
-            out.write_text(SYSTEM_TEMPLATE, encoding="utf-8", newline="\n")
-            print(f"wrote {out}")
-        else:
-            print(SYSTEM_TEMPLATE, end="")
-        return 0
-    if args.action == "crosswalk":
-        print(crosswalk_markdown(), end="")
-        return 0
-    if args.action == "catalog":
-        for t in load_catalog():
-            print(f"{t.id}  {t.stride:<24} {t.title}")
-        return 0
-    try:
-        doc = render_markdown(load_system(args.system), load_catalog())
-    except (SystemSpecError, OSError, KeyError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    if args.output:
-        Path(args.output).write_text(doc, encoding="utf-8", newline="\n")
-        print(f"wrote {args.output}")
-    else:
-        print(doc)
-    return 0
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -833,26 +729,6 @@ def cmd_egress(args: argparse.Namespace) -> int:
     return 0
 
 
-def _token_settings(path: str) -> TokenSettings:
-    """Only the tokens section: a token command must not depend on the bundle or the policy."""
-    import yaml
-
-    from agentsec.gateway.config import ConfigError, _tokens
-    from agentsec.sandbox.policy import PolicyError, load_yaml_strict
-
-    try:
-        # Strict like the gateway's own load: a duplicate key must not pick another token DB.
-        data = load_yaml_strict(Path(path).read_text(encoding="utf-8"))
-    except (yaml.YAMLError, PolicyError) as e:
-        raise ConfigError(f"{path} is not valid YAML: {e}") from None
-    if not isinstance(data, dict):
-        raise ConfigError(f"{path}: config must be a mapping")
-    tokens = _tokens(data, Path(path).parent)
-    if tokens is None:
-        raise ConfigError(f"{path} has no tokens section")
-    return tokens
-
-
 def cmd_dlp_hash(args: argparse.Namespace) -> int:
     """HMAC-SHA256 of one value from stdin under the policy's ``fingerprint_key``, for a
     ``dlp.allow`` entry's ``match.hmac_sha256``. Keyed, because a plain hash of a password or
@@ -895,97 +771,6 @@ def cmd_dlp_hash(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     return 0
-
-
-def cmd_token(args: argparse.Namespace) -> int:
-    from datetime import UTC, datetime
-
-    from agentsec.gateway.config import ConfigError
-    from agentsec.gateway.tokens import TokenStore
-
-    try:
-        store = TokenStore(_token_settings(args.config).store)
-    except (ConfigError, OSError, ValueError) as e:
-        print(f"token {args.action} failed: {e}", file=sys.stderr)
-        return 1
-
-    def when(ts: float | None) -> str:
-        return "-" if ts is None else datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M")
-
-    # No issue command: a token is issued only after an SSO sign-in (POST /tokens). Revocations
-    # are recorded in the store; the gateway's audit chain belongs to the gateway process.
-    # --user is stripped: a pasted " alice" must not revoke nothing.
-    if args.action == "list":
-        for t in store.list(user=args.user and args.user.strip(), any_case=True):
-            state = "revoked" if t.revoked else "live"
-            print(f"{t.id}  {t.user:<24} {state:<7} expires {when(t.expires)}  "
-                  f"last used {when(t.last_used)}  {t.name}")  # fmt: skip
-        return 0
-    if args.action == "enable":
-        # Undoes only the block that offboarding recorded; revoked tokens stay revoked.
-        enabled = store.enable_user(args.user.strip(), any_case=True)
-        print(f"{args.user}: {'enabled' if enabled else 'was not disabled'}")
-        return 0 if enabled else 1
-    if (args.id is None) == (args.user is None):
-        print("token revoke takes --id ID or --user USER", file=sys.stderr)
-        return 2
-    count = (
-        int(store.revoke(args.id))
-        if args.id
-        else store.revoke_user(args.user.strip(), any_case=True)
-    )
-    print(f"revoked {count} token(s)")
-    return 0 if count else 1  # a mistyped id or user must not look like a revocation
-
-
-def cmd_token_offboard(args: argparse.Namespace) -> int:
-    """Exit 0: nothing overdue; 1: bad input, an unreadable config or a missing store;
-    3: a revocation is pending past its deadline."""
-    from agentsec.gateway import offboard
-    from agentsec.gateway.config import ConfigError
-
-    try:
-        text = (
-            sys.stdin.read()
-            if args.events == "-"
-            else (Path(args.events).read_text(encoding="utf-8") if args.events else "")
-        )
-        events = offboard.parse_events(text) if text.strip() else []
-        # Before any config is read: stdin cannot be replayed, a broken gateway config can.
-        offboard.record(args.ledger, events)
-        settings, unread = [], {}
-        for path in args.config:
-            try:
-                settings.append(_token_settings(path))
-            except (ConfigError, OSError, ValueError) as e:
-                unread[path] = f"{type(e).__name__}: {e}"[:200]
-                print(f"token offboard: config not read: {e}", file=sys.stderr)
-        deadline = args.deadline_s or min(
-            (t.offboarding_deadline_s for t in settings), default=offboard.DEFAULT_DEADLINE_S
-        )
-        out = offboard.run(
-            args.ledger, [t.store for t in settings], [], deadline_s=deadline, unread=unread
-        )
-        if args.metrics_file:
-            Path(args.metrics_file).write_text(offboard.metrics_text(out), encoding="utf-8")
-    except (ConfigError, offboard.OffboardError, OSError, ValueError) as e:
-        print(f"token offboard failed: {e}", file=sys.stderr)
-        return 1
-    print(f"revoked {out.revoked} token(s); {len(out.pending)} pending, {len(out.overdue)} overdue")
-    for (kind, user, group), count in out.counts.items():
-        what = f"user {user}" if kind == "user" else f"user {user}, group {group}"
-        print(f"  {what}: revoked {count} token(s)")
-    for kind, user, group in out.unmatched:
-        what = f"user {user}" if kind == "user" else f"user {user}, group {group}"
-        print(
-            f"warning: {what} matched no token in any store (names match in any letter case)",
-            file=sys.stderr,
-        )
-    for store in out.missing:
-        print(f"token offboard: token store {store} does not exist on this host", file=sys.stderr)
-    for ev in offboard.audit_events(out):
-        print(json.dumps(ev), file=sys.stderr)
-    return 3 if out.overdue else 1 if unread or out.missing else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1160,46 +945,13 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--json", action="store_true", help="Print findings as JSON.")
     sc.set_defaults(func=cmd_scan_config)
 
-    mo = sub.add_parser("model", help="Pin and verify local model files by SHA-256.")
-    mo_sub = mo.add_subparsers(dest="action", required=True)
-    for action, help_text in (
-        ("pin", "Hash model files and write them to --pins."),
-        ("verify", "Exit 1 if a model file was added, changed or removed since it was pinned."),
-    ):
-        mp = mo_sub.add_parser(action, help=help_text)
-        mp.add_argument(
-            "paths",
-            nargs="+",
-            metavar="PATH",
-            help="Model file or directory (.gguf, .safetensors, .bin, .pt, .pth, .onnx, and "
-            "Ollama blobs and manifests).",
-        )
-        mp.add_argument("--pins", required=True, help="Model pin file (JSON).")
-        mp.add_argument("--json", action="store_true", help="Print findings as JSON.")
-    mo_sub.choices["pin"].add_argument(
-        "--source", help="Where the files came from (e.g. hf.co/ORG/REPO), stored on each entry."
-    )
-    mo.set_defaults(func=cmd_model)
-
-    co = sub.add_parser(
-        "corpus", help="Scan RAG documents before ingestion; sign and verify their manifest."
-    )
+    co = sub.add_parser("corpus", help="Scan RAG documents before ingestion.")
     co_sub = co.add_subparsers(dest="action", required=True)
-    for action, help_text in (
-        ("scan", "Exit 1 if a document holds injection signals or hidden characters."),
-        ("pin", "Scan, then write a signed SHA-256 manifest of the approved documents."),
-        ("verify", "Exit 1 if a document was changed, added or removed since it was pinned."),
-    ):
-        cp = co_sub.add_parser(action, help=help_text)
-        cp.add_argument("paths", nargs="+", metavar="PATH", help="Document file or folder.")
-        cp.add_argument("--json", action="store_true", help="Print findings as JSON.")
-        if action != "scan":
-            cp.add_argument("--manifest", required=True, help="Corpus manifest (JSON).")
-            cp.add_argument(
-                "--key",
-                required=True,
-                help="HMAC key (32+ bytes) as env:NAME or file:/path; never stored",
-            )
+    cp = co_sub.add_parser(
+        "scan", help="Exit 1 if a document holds injection signals or hidden characters."
+    )
+    cp.add_argument("paths", nargs="+", metavar="PATH", help="Document file or folder.")
+    cp.add_argument("--json", action="store_true", help="Print findings as JSON.")
     co.set_defaults(func=cmd_corpus)
 
     sw = sub.add_parser(
@@ -1241,19 +993,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     hk.set_defaults(func=cmd_hook)
-
-    tm = sub.add_parser("threatmodel", help="STRIDE-for-agents threat modeling.")
-    tm_sub = tm.add_subparsers(dest="action", required=True)
-    ti = tm_sub.add_parser("init", help="Print or write a starter system description.")
-    ti.add_argument("-o", "--output")
-    tr = tm_sub.add_parser("render", help="Generate a threat model from a system description.")
-    tr.add_argument("system", help="system description YAML")
-    tr.add_argument("-o", "--output")
-    tm_sub.add_parser("catalog", help="List the threat catalog.")
-    tm_sub.add_parser(
-        "crosswalk", help="Map the catalog to OWASP Agentic Top 10 and MITRE ATLAS (Markdown)."
-    )
-    tm.set_defaults(func=cmd_threatmodel)
 
     sv = sub.add_parser("serve", help="Run the policy-enforcing gateway (the gateway extra).")
     sv.add_argument("--config", required=True, help="gateway YAML config")
@@ -1329,34 +1068,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dh.set_defaults(func=cmd_dlp_hash)
 
-    t = sub.add_parser("token", help="List or revoke gateway access tokens (admin).")
-    t_sub = t.add_subparsers(dest="action", required=True)
-    tl = t_sub.add_parser("list", help="List tokens (never the token values).")
-    tl.add_argument("--config", required=True, help="the gateway config with a tokens section")
-    tl.add_argument("--user", help="only this user's tokens")
-    tr = t_sub.add_parser("revoke", help="Revoke one token, or every token of a user.")
-    tr.add_argument("--config", required=True, help="the gateway config with a tokens section")
-    tr.add_argument("--id", help="the token id")
-    tr.add_argument("--user", help="revoke all of this user's tokens")
-    te = t_sub.add_parser("enable", help="Let a user that offboarding disabled mint tokens again.")
-    te.add_argument("--config", required=True, help="the gateway config with a tokens section")
-    te.add_argument("--user", required=True)
-    t.set_defaults(func=cmd_token)
-    to = t_sub.add_parser(
-        "offboard",
-        help="Revoke tokens of IdP-disabled users or removed groups on every gateway; retry; alert.",
-    )
-    to.add_argument(
-        "--config", action="append", required=True, help="a gateway config; repeat per gateway"
-    )
-    to.add_argument("--ledger", required=True, help="SQLite file of pending and done revocations")
-    to.add_argument(
-        "--events",
-        help='JSON file, or - for stdin: {"disabled_users": [], "removed_groups": []}; omit to only retry',
-    )
-    to.add_argument("--deadline-s", type=_seconds, help="override tokens.offboarding_deadline_s")
-    to.add_argument("--metrics-file", help="write Prometheus textfile metrics here")
-    to.set_defaults(func=cmd_token_offboard)
     return p
 
 

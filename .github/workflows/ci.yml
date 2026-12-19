@@ -150,7 +150,7 @@ jobs:
           python - <<'PY'
           import glob, zipfile
           names = zipfile.ZipFile(glob.glob("dist/ai_agent_security_toolkit-*.whl")[0]).namelist()
-          for needed in ("agentsec/py.typed", "agentsec/threatmodel/data/threats.yaml", "agentsec/pdp/openapi.yaml"):
+          for needed in ("agentsec/py.typed", "agentsec/pdp/openapi.yaml"):
               assert needed in names, f"missing from wheel: {needed}"
           leaked = [n for n in names if n.startswith("agentsec/fuzzer/")]
           assert not leaked, f"fuzzer in the main wheel: {leaked}"

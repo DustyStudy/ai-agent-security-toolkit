@@ -48,6 +48,7 @@ def make(tmp_path):
             "agentsec_policy": str(tmp_path / "policy.yaml"),
             "agentsec_audit_log": str(tmp_path / "audit.jsonl"),
             "agentsec_single_worker": True,
+            "agentsec_reject_assistant_prefill": False,  # histories end with the assistant
         }
         if dlp is not None:
             (tmp_path / "dlp.yaml").write_text(dlp, encoding="utf-8")

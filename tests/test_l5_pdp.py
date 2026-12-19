@@ -664,6 +664,14 @@ def test_envoy_chunked_body_on_get_is_still_a_body(server):
     body = json.dumps(rpc("rm_rf")).encode()
     status, _, _ = req(server, "GET", "/envoy/ext_authz/mcp", raw=iter([body]), headers=ENVOY)
     assert status == 411  # not "200, nothing to inspect"
+    s = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
+    s.sendall(
+        f"GET /envoy/ext_authz/mcp HTTP/1.1\r\nHost: x\r\n{ENVOY_TOKEN_HEADER}: {TOKEN}\r\n".encode()
+        + f"mcp-session-id: m1\r\nContent-Length: 0\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    )
+    assert s.recv(100).split(b" ")[1] != b"200"  # two lengths: not "no body"
+    s.close()
 
 
 def test_envoy_refuses_two_copies_of_identity_or_token(engine):

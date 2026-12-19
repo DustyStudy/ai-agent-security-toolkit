@@ -274,7 +274,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if (
             self.command in _BODYLESS
-            and self.headers.get("Content-Length", "0") == "0"
+            and self.headers.get_all("Content-Length") in (None, ["0"])  # one copy, or none
             and "Transfer-Encoding" not in self.headers  # a chunked body is still a body
         ):
             self._send(200, decision("allow", None, []))  # no message to inspect

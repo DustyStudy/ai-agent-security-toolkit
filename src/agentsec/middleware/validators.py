@@ -909,6 +909,23 @@ def _find(haystack: str, needle: str) -> Iterator[int]:
         at = haystack.find(needle, at + 1)
 
 
+_BARE_MIN = 12  # letters and digits a protected string needs to be matched stripped
+
+
+def _bare(norm: str, index: list[int]) -> tuple[str, list[int]]:
+    """``norm`` (from ``_norm``) with look-alike letters folded and all but letters, digits and
+    combining marks removed, and the ``index`` entry of each kept character (none if ``index``
+    is empty)."""
+    # Imported here: injection imports this module.
+    from agentsec.middleware.injection import _HOMOGLYPHS
+
+    folded = norm.translate(_HOMOGLYPHS)  # one character for one: index stays aligned
+    # Marks stay, so _find still rejects a match whose last letter they compose into another.
+    keep = [i for i, ch in enumerate(folded) if ch.isalnum() or unicodedata.combining(ch)]
+    text = "".join(folded[i].lower() if folded[i].isascii() else folded[i] for i in keep)
+    return text, [index[i] for i in keep] if index else []
+
+
 class ProtectedStringValidator:
     """Blocks output containing strings that must never leave the system.
 
@@ -959,27 +976,39 @@ class ProtectedStringValidator:
             run = j + 1
         return "".join(chars), index
 
-    def _spans(self, text: str) -> list[tuple[int, int]]:
+    def _found(self, text: str, protected: Iterable[str]) -> Iterator[tuple[str, int, int]]:
+        """Each match in ``text`` as (protected string, start, end). A string of 12 or more
+        letters and digits (a token, a key) is also looked for with every other character
+        removed and look-alike letters folded on both sides: "s.k-h.t", '"sk-h" + "t..."'
+        or a Cyrillic "а" for "a" hides it from a plain comparison but not from a reader.
+        Shorter strings (an operator's word or name) only plainly: stripped, they would match
+        across word breaks."""
         haystack, index = self._norm(text)
-        spans: list[tuple[int, int]] = []
-        for p in self._protected:
+        bare: tuple[str, list[int]] | None = None
+        for p in protected:
             needle = self._norm(p)[0]
             if not needle:
                 continue
-            spans += [
-                (index[at], index[at + len(needle) - 1] + 1) for at in _find(haystack, needle)
-            ]
-        return spans
+            for at in _find(haystack, needle):
+                yield p, index[at], index[at + len(needle) - 1] + 1
+            stripped = _bare(needle, [])[0]
+            if len(stripped) < _BARE_MIN:
+                continue
+            if bare is None:
+                bare = _bare(haystack, index)
+            for at in _find(bare[0], stripped):
+                yield p, bare[1][at], bare[1][at + len(stripped) - 1] + 1
+
+    def _spans(self, text: str) -> list[tuple[int, int]]:
+        return [(start, end) for _, start, end in self._found(text, self._protected)]
 
     def check(self, text: str) -> list[Violation]:
         return _also_decoded(text, self._check)
 
     def _check(self, text: str) -> list[Violation]:
-        haystack = self._norm(text)[0]
         return [
             Violation(self.name, "protected string present in output", self.action)
-            for p in self._protected
-            if (needle := self._norm(p)[0]) and next(_find(haystack, needle), None) is not None
+            for _ in dict.fromkeys(p for p, _, _ in self._found(text, self._protected))
         ]
 
     def sanitize(self, text: str) -> str:

@@ -542,11 +542,17 @@ class ToolGuard:
         for arg_name, value in call.arguments.items():
             declared = rule.args.get(arg_name)
             kind = declared.type if declared is not None else "any"
+            declared_type = declared.type if declared is not None else None
             active = everywhere
-            if scoped and not argchecks.is_fetch_target(
-                call.name, str(arg_name), declared.type if declared is not None else None
+            if scoped and not (
+                argchecks.is_fetch_target(call.name, str(arg_name), declared_type)
+                or argchecks.holds_target(str(arg_name), value)
             ):
-                active = {c: a for c, a in everywhere.items() if c not in scoped}
+                active = {c: a for c, a in active.items() if c not in scoped}
+            if not active:
+                continue
+            # The argument is a host by name: a value without a scheme is a host too.
+            bare = isinstance(value, str) and argchecks.is_host_arg(str(arg_name), declared_type)
             # A url rule that blocks private hosts has checked the argument's own URL.
             own_url_checked = kind == "url" and declared is not None and declared.block_private
             hit: dict[str, str] = {}
@@ -561,7 +567,9 @@ class ToolGuard:
                             continue
                         if check == "ssrf":
                             why = argchecks.ssrf_reasons(
-                                text, skip_start=own_url_checked and not is_key
+                                text,
+                                skip_start=own_url_checked and not is_key,
+                                bare_host=bare and not is_key,
                             )
                             if why:
                                 hit[check] = "; ".join(why[:3])
@@ -707,7 +715,14 @@ class ToolGuard:
             call is not None
             and plan is not None
             and self.policy.flow.plan_waives_taint
-            and plan.taint_exempt(call.name, call.arguments, rule.accepts_untrusted)
+            and plan.taint_exempt(
+                call.name,
+                call.arguments,
+                rule.accepts_untrusted,
+                public_sink=rule.public_sink,
+                tainted=session.tainted,
+                session=session.id,
+            )
         ):
             return None  # trusted input fixed the tool and every argument untrusted data can't fill
         if self.policy.taint.enabled and session.tainted and rule.side_effects:

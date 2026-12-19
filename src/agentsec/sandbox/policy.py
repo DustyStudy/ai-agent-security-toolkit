@@ -232,6 +232,9 @@ class Policy:
             profile = profiles.resolve(profile)
         except ValueError as exc:
             raise PolicyError(str(exc)) from exc
+        if "arg_checks" in data and data["arg_checks"] is None:
+            # A YAML key left with only comments under it: it would turn every check off.
+            raise PolicyError("arg_checks is empty (null); write arg_checks: {} to turn all off")
         # Settings the policy leaves out come from the profile; an explicit one always wins
         # (`arg_checks: {}` or `max_total_calls: null` turn them off).
         for scope in ("arg_checks_targets_only", "arg_checks_native_off"):
@@ -312,6 +315,14 @@ class Policy:
     def lint(self) -> list[str]:
         """Non-fatal advice about risky-looking rules."""
         notes: list[str] = []
+        from agentsec.sandbox.argchecks import CHECKS
+
+        missing = [c for c in CHECKS if c not in self.arg_checks]
+        if self.profile and self.arg_checks and missing:
+            notes.append(
+                f"arg_checks lists some checks: {', '.join(missing)} are off (an explicit "
+                "arg_checks replaces the profile's; list them to keep them)"
+            )
         sources = [n for n, r in self.tools.items() if r.allow and r.returns_sensitive]
         sinks = [n for n, r in self.tools.items() if r.allow and r.public_sink]
         if sources and not sinks:

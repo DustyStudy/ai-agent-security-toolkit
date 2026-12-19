@@ -24,7 +24,7 @@ import os
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,6 +36,9 @@ from agentsec.types import ToolCall
 _LEARNABLE = {"tool.undeclared", "tool.unexpected_arg", "tool.missing_arg", "arg.invalid",
               "budget.exceeded", "budget.rate_limited"}  # fmt: skip
 _HASHED = re.compile(r"sha256:[0-9a-f]{64}")
+_URLISH = re.compile(r"[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+# No whitespace, and a separator, a drive prefix (C:x) or a file extension.
+_RELPATH = re.compile(r"\A(?=\S+\Z)(?:.*[/\\]|[A-Za-z]:|.*\.[A-Za-z][A-Za-z0-9]{0,7}\Z)")
 
 
 def read_records(path: str | Path) -> Iterator[dict[str, Any]]:
@@ -65,20 +68,38 @@ def _screen(name: str) -> ToolGuard:
     )  # fmt: skip
 
 
-def ran_calls(records: Iterable[dict[str, Any]]) -> Iterator[tuple[str, ToolCall]]:
-    """``(session, call)`` for each request whose decision let it run (see module doc)."""
-    pending: dict[str, ToolCall] = {}
+def ran_calls(
+    records: Iterable[dict[str, Any]], *, skipped: Counter[str] | None = None
+) -> Iterator[tuple[str, ToolCall]]:
+    """``(session, call)`` for each request whose decision let it run (see module doc).
+
+    Records carry no call id, so concurrent calls of one tool in a session cannot be told
+    apart: those are not learned from (counted per tool in ``skipped``).
+    """
+    # Per session, the requests still waiting for a decision: [call, ambiguous].
+    pending: dict[str, list[list[Any]]] = defaultdict(list)
     screens: dict[str, ToolGuard] = {}
     for rec in records:
         data, sid = rec["data"], _session_of(rec)
         if rec.get("event") == "tool_request" and isinstance(data.get("tool"), str):
             args = data.get("arguments")
-            pending[sid] = ToolCall(
-                name=data["tool"], arguments=args if isinstance(args, dict) else {}
-            )
-        elif rec.get("event") == "tool_decision" and sid in pending:
-            call = pending.pop(sid)
-            if call.name != data.get("tool") or data.get("verdict") != "allow":
+            call = ToolCall(name=data["tool"], arguments=args if isinstance(args, dict) else {})
+            pending[sid].append([call, False])
+        elif rec.get("event") == "tool_decision" and pending.get(sid):
+            same = [e for e in pending[sid] if e[0].name == data.get("tool")]
+            if not same:
+                continue
+            if len(same) > 1:  # which request this decision answers is unknown
+                for e in same:
+                    e[1] = True
+            entry = same[-1]
+            pending[sid].remove(entry)
+            call, ambiguous = entry
+            if ambiguous:
+                if skipped is not None:
+                    skipped[call.name] += 1
+                continue
+            if data.get("verdict") != "allow":
                 continue
             if data.get("would_block"):
                 reasons = data.get("reasons")
@@ -101,47 +122,86 @@ def learn(records: Iterable[dict[str, Any]], *, profile: str = "balanced") -> di
     values: dict[str, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
     counts: dict[str, int] = Counter()
     per_session: Counter[tuple[str, str]] = Counter()
-    for sid, call in ran_calls(records):
+    skipped: Counter[str] = Counter()
+    for sid, call in ran_calls(records, skipped=skipped):
         counts[call.name] += 1
         per_session[(sid, call.name)] += 1
         for arg, value in call.arguments.items():
             values[call.name][arg].append(value)
     tools: dict[str, Any] = {}
     for name in sorted(counts):
-        args = {
-            arg: _arg_rule(seen, required=len(seen) == counts[name])
-            for arg, seen in sorted(values[name].items())
-        }
+        args: dict[str, Any] = {}
+        notes: list[str] = []
+        for arg, seen in sorted(values[name].items()):
+            rule, note = _arg_rule(seen, required=len(seen) == counts[name])
+            if rule is not None:
+                args[arg] = rule
+            if note:
+                notes.append(f"{arg}: {note}")
+        if skipped[name]:
+            notes.append(f"{skipped[name]} concurrent call(s) not learned from")
         busiest = max(n for (_, tool), n in per_session.items() if tool == name)
-        rule: dict[str, Any] = {"max_calls": max(5, busiest * 2), "args": args}
+        tool_rule: dict[str, Any] = {"max_calls": max(5, busiest * 2), "args": args}
         if looks_state_changing(name):
-            rule["side_effects"] = True
-        tools[name] = rule
+            tool_rule["side_effects"] = True
+        if notes:
+            tool_rule["description"] = "REVIEW (policy-learn): " + "; ".join(notes)
+        tools[name] = tool_rule
     return {"version": 1, "profile": profile, "tools": tools}
 
 
-def _arg_rule(seen: list[Any], *, required: bool) -> dict[str, Any]:
+def _arg_rule(seen: list[Any], *, required: bool) -> tuple[dict[str, Any] | None, str]:
+    """The rule for one argument and a review note. Never wider than what was seen: values
+    that do not fit the argument's kind are left out (noted), or the argument is not allowed
+    at all (``None``) rather than learned as ``any``."""
     out: dict[str, Any] = {"required": True} if required else {}
-    kinds = {_kind(v) for v in seen}
-    if len(kinds) != 1:
-        return {**out, "type": "any"}
-    kind = kinds.pop()
+    by_kind: dict[str, list[Any]] = defaultdict(list)
+    for v in seen:
+        by_kind[_kind(v)].append(v)
+    kinds = set(by_kind)
+    note = ""
+    if kinds == {"integer", "number"}:
+        return {**out, "type": "number"}, ""
+    if len(kinds) > 1:
+        strict = kinds & {"url", "path"}
+        if len(strict) != 1 or not kinds - strict <= {"string", "relpath"}:
+            return None, f"mixed kinds {sorted(kinds)}, not allowed"
+        kind = strict.pop()
+        note = f"{len(seen) - len(by_kind[kind])} value(s) that are not a {kind} left out"
+    else:
+        kind = kinds.pop()
+    seen = by_kind[kind]
     if kind == "url":
-        hosts = sorted({urlsplit(v).hostname or "" for v in seen if not _HASHED.fullmatch(v)})
+        plain = [v for v in seen if not _HASHED.fullmatch(v)]
+        hosts = sorted({(urlsplit(v).hostname or "").rstrip(".") for v in plain} - {""})
         rule = {**out, "type": "url"}
-        if hosts and "" not in hosts:
+        if hosts:
             rule["hosts"] = hosts
-        return rule
+        elif plain:
+            return None, "no URL with a host seen, not allowed"
+        schemes = sorted({urlsplit(v).scheme.lower() for v in plain})
+        if schemes and schemes != ["https"]:
+            rule["schemes"] = schemes
+        return rule, note
+    if kind == "relpath":
+        return None, "relative paths seen, not allowed: declare it a path with roots"
     if kind == "path":
-        return {**out, "type": "path", "roots": sorted({os.path.dirname(v) for v in seen})}
+        dirs = {os.path.dirname(v) for v in seen}
+        # A drive root or a folder right under it would allow most of the disk.
+        roots = sorted(d for d in dirs if len(PurePath(d).parts) >= 3)
+        if len(roots) < len(dirs):
+            note = "; ".join(filter(None, [note, "roots too near the drive root left out"]))
+        if not roots:
+            return None, note
+        return {**out, "type": "path", "roots": roots}, note
     if kind == "string":
         longest = max(len(v) for v in seen)
         return {
             **out,
             "type": "string",
             "max_length": max(64, 2 ** math.ceil(math.log2(longest * 2 or 1))),
-        }
-    return {**out, "type": kind}
+        }, note
+    return {**out, "type": kind}, note
 
 
 def _kind(value: Any) -> str:
@@ -152,10 +212,12 @@ def _kind(value: Any) -> str:
     if isinstance(value, float):
         return "number"
     if isinstance(value, str):
-        if _HASHED.fullmatch(value) or re.match(r"https?://", value):
+        if _HASHED.fullmatch(value) or _URLISH.match(value):
             return "url"  # ToolGuard logs URL arguments as their hash
         if os.path.isabs(value) and "\n" not in value and len(value) < 1024:
             return "path"
+        if len(value) < 1024 and _RELPATH.search(value):
+            return "relpath"  # learned as a free string it would allow any path
         return "string"
     return "any"
 

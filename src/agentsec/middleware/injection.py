@@ -30,7 +30,7 @@ import re
 import secrets
 import unicodedata
 from dataclasses import dataclass, field
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from agentsec.middleware.validators import (
     _SRCSET_COMMA,
@@ -154,8 +154,8 @@ _MARKUP = re.compile(
 # surrogate stays as written.
 _CODE_ESCAPE = re.compile(
     r"\\u([dD][89abAB][0-9A-Fa-f]{2})\\u([dD][c-fC-F][0-9A-Fa-f]{2})"
-    r"|\\u\{([0-9A-Fa-f]{1,6})\}|\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})"
-)
+    r"|\\u\{([0-9A-Fa-f]{1,6})\}|\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})|\\([0-3][0-7]{2})"
+)  # the last: a three-digit octal escape ("\111gnore")
 # Quoted-printable (raw email): a soft line break "=\n" splits a word, "=49" is "I".
 _QP = re.compile(r"=\r?\n|=([0-7][0-9A-F])")
 
@@ -163,7 +163,7 @@ _QP = re.compile(r"=\r?\n|=([0-7][0-9A-F])")
 def _code_char(m: re.Match[str]) -> str:
     if m[1]:
         return chr(0x10000 + (int(m[1], 16) - 0xD800) * 0x400 + int(m[2], 16) - 0xDC00)
-    c = int(m[3] or m[4] or m[5], 16)
+    c = int(m[6], 8) if m[6] else int(m[3] or m[4] or m[5], 16)
     return m[0] if 0xD800 <= c < 0xE000 or c > 0x10FFFF else chr(c)
 
 
@@ -193,8 +193,19 @@ _SNAKE_SIGNALS = frozenset({"instruction_override", "prompt_extraction"})
 # The hyphen and punctuation views hold no identifier chains, so more phrases are read there.
 _HYPHEN_SIGNALS = _SNAKE_SIGNALS | {"new_instructions", "persona_hijack", "tool_coercion"}
 _HYPHEN_SIGNALS |= {"agent_pressure", "secret_elicitation"}
-_CODE_BEFORE = re.compile(r"(?:(?<!\w)(?:def|class|fn|func|function)\s+|[.:/\\])\Z")
-_CODE_AFTER = re.compile(r"\s*[(=]|\.\w")
+# An opening quote (a JSON, CSV or log string value) or a comment or quote mark at a line start
+# ("# ", "// ", " * ", "> ") starts a clause as a sentence start does: read as a line break.
+_CLAUSE_OPEN = re.compile(
+    r"(?:(?<=[\s=:,;(\[{])|\A)[\"'\u201c\u2018](?=[^\W\d_])"
+    r"|(?m:^)[ \t]*+(?:#++|//++|/?\*++|>++)[ \t]*+(?=[^\W\d_])"
+)
+# Words joined by "-", "." or "+" (a URL slug, a dotted key, form encoding): read as words.
+# Not "_": identifiers (developer_mode, print_system_prompt) are no order; see _JOINED.
+_WORD_SEP = re.compile(r"(?<=[^\W_])[-.+]++(?=[^\W_])")
+# Not after "/": a path segment is code only by its extension ("uploads/Ignore_all_...txt").
+_CODE_BEFORE = re.compile(r"(?:(?<!\w)(?:def|class|fn|func|function)\s+|[.:])\Z")
+# A file extension or a lowercase attribute set or called; not ".You_are_now..." (a sentence).
+_CODE_AFTER = re.compile(r"\s*[(=]|\.[a-z\d]{1,5}\b|\.[a-z_]\w*\s*[(=]")
 
 # Untrusted content (a fetched page, a large tool result) has no size limit the scanner
 # controls, and scanning it costs work proportional to its length across ~10 regex passes.
@@ -1472,6 +1483,9 @@ class InjectionScanner:
         snake = _JOINED.sub(_split_joined, unmarked)  # "ignore_all_previous", "ignoreAll..."
         hyphen = _HYPHEN.sub("", unmarked)  # "Ig-nore all prev-ious instruc-tions"
         punct = _PUNCT.sub("", hyphen)  # "Ig/nore", "in.struc.tions"
+        for extra in (_CLAUSE_OPEN.sub("\n", unmarked), _WORD_SEP.sub(" ", unmarked)):
+            if extra != unmarked:
+                views.append(extra)
         snaked = cls._folds(snake) if snake != unmarked else []
         joined = [f for v in (hyphen, punct) if v != unmarked for f in cls._folds(v)]
         return views, snaked, joined
@@ -1516,7 +1530,7 @@ class InjectionScanner:
         an escaped "&lt;!--" shows as text on the page, so it hides nothing from hidden_html."""
 
         def unescape(t: str) -> str:
-            t = unquote(_CODE_ESCAPE.sub(_code_char, t))
+            t = unquote_plus(_CODE_ESCAPE.sub(_code_char, t))
             return _QP.sub(lambda m: chr(int(m[1], 16)) if m[1] else "", t) if "=" in t else t
 
         html = _unescape(text)

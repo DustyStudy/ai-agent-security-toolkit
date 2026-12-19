@@ -78,6 +78,7 @@ class ValueLabels:
         self._max = argchecks.MAX_FINGERPRINTS if max_fingerprints is None else max_fingerprints
         self._fps: dict[bytes, Label] = {}
         self._overflow = Label()
+        self._version = 0  # bumped when a fingerprint is added or relabeled
         self._lock = threading.Lock()
 
     def record(
@@ -98,14 +99,17 @@ class ValueLabels:
                 return
             for fp in found:
                 old = self._fps.get(fp)
-                self._fps[fp] = label if old is None else old | label
+                new = label if old is None else old | label
+                if new != old:
+                    self._fps[fp] = new
+                    self._version += 1
 
     @property
     def state(self) -> tuple[int, Label]:
         """Changes whenever a later :meth:`label` could answer differently (it only grows):
         a memo key for re-checking the same call."""
         with self._lock:
-            return len(self._fps), self._overflow
+            return self._version, self._overflow
 
     def label(self, value: Any) -> Label:
         """What ``value`` carries: the labels of every recorded fingerprint found in it, the

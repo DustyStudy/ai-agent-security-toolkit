@@ -247,6 +247,8 @@ class PlanState:
         self.plan = plan
         self.ordered = ordered
         self._done: set[int] = set()
+        # Per session: its taint at the first taint_exempt call for it.
+        self._tainted_first: dict[str | None, bool] = {}
         self._lock = threading.Lock()
 
     @property
@@ -279,14 +281,31 @@ class PlanState:
             return False
 
     def taint_exempt(
-        self, tool: str, arguments: Mapping[str, Any], accepts_untrusted: Collection[str]
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        accepts_untrusted: Collection[str],
+        *,
+        public_sink: bool = False,
+        tainted: bool = False,
+        session: str | None = None,
     ) -> bool:
         """Whether a session-wide taint may be waived for this call: it fits the plan, so
         trusted input chose the tool and its pinned arguments, and every argument the plan
         left free (a Ref) is one the tool accepts untrusted data in. A free argument outside
         ``accepts_untrusted`` keeps the taint rule: in a model-driven loop its label is known
-        only if every untrusted result was recorded in ValueLabels."""
+        only if every untrusted result was recorded in ValueLabels.
+
+        Never for a ``public_sink``: there the free argument could carry sensitive data that
+        only a copied-value fingerprint would catch. ``tainted`` is the session's taint now;
+        if it was already set at the first call, the plan was fixed after untrusted data was
+        read (and maybe from it), so it never waives in that ``session`` (an id; each session's
+        first call decides for it). Limit: a plan detached and re-attached to the same session
+        cannot see what happened in between, so attach a fresh PlanState instead."""
         with self._lock:
+            first = self._tainted_first.setdefault(session, tainted)
+            if public_sink or first:
+                return False
             index, finding = self._match(tool, arguments)
             if finding is not None or index is None:
                 return False

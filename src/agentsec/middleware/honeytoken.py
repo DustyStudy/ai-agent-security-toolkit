@@ -34,7 +34,6 @@ from agentsec.middleware.validators import (
     Action,
     ProtectedStringValidator,
     Violation,
-    _find,
     argument_text,
 )
 from agentsec.types import Action as Decision
@@ -151,7 +150,9 @@ class Honeytokens:
         """The tokens in a tool call's arguments, JSON strings in them decoded."""
         if not raw:
             raw = json.dumps(arguments, ensure_ascii=False, default=str)
-        return self.find(argument_text(raw, arguments))
+        # The string values joined in order too: a tool that concatenates fields ({"a": half,
+        # "b": the other half}) sends the whole token.
+        return self.find(argument_text(raw, arguments) + "\n" + "".join(_strings(arguments)))
 
     def outcome(self, text: str, *, profile: str | None = None) -> Outcome:
         """``block`` with ``honeytoken.triggered`` if any token is in ``text`` (``log`` if the
@@ -163,6 +164,19 @@ class Honeytokens:
         return out if profiles.enforcing(profile) else out.monitored()
 
 
+def _strings(node: Any) -> Iterator[str]:
+    """The string values in ``node`` (dicts and lists walked, no recursion), in order."""
+    stack = [node]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            yield node
+        elif isinstance(node, dict):
+            stack.extend(reversed(list(node.values())))
+        elif isinstance(node, list | tuple):
+            stack.extend(reversed(node))
+
+
 class _HoneytokenValidator(ProtectedStringValidator):
     name = "honeytoken"
 
@@ -171,7 +185,7 @@ class _HoneytokenValidator(ProtectedStringValidator):
         self._tokens = tokens
 
     def _check(self, text: str) -> list[Violation]:
-        haystack = self._norm(text)[0]
+        found = {p for p, _, _ in self._found(text, [t.value for t in self._tokens])}
         # Names the token's id, never its value, so the audit record does not carry it.
         return [
             Violation(
@@ -181,5 +195,5 @@ class _HoneytokenValidator(ProtectedStringValidator):
                 {"reason_code": REASON, "honeytoken_id": t.id, "kind": t.kind},
             )
             for t in self._tokens
-            if next(_find(haystack, self._norm(t.value)[0]), None) is not None
+            if t.value in found
         ]

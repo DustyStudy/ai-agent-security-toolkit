@@ -515,10 +515,13 @@ def _served_models(data: Mapping[str, Any]) -> list[Any]:
 
 
 def _system_words(data: Mapping[str, Any]) -> set[str]:
-    """The words (as tool names are written) of a request's system and developer text."""
+    """The words (as tool names are written) of a request's system, developer and user text: a
+    prompted-tool client may list its tools in the user turn (Meta's Llama 3.1 JSON prompt)."""
     items = [m for k in ("messages", "input") if isinstance(data.get(k), list) for m in data[k]]
     stack = [data.get("system"), data.get("instructions")]
-    stack += [m for m in items if isinstance(m, dict) and m.get("role") in ("system", "developer")]
+    stack += [data["input"]] if isinstance(data.get("input"), str) else []
+    roles = ("system", "developer", "user")
+    stack += [m for m in items if isinstance(m, dict) and m.get("role") in roles]
     words: set[str] = set()
     while stack:
         node = stack.pop()
@@ -783,8 +786,10 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
         )
 
     files: dict[str, str] = {}
-    policy = _policy(params["agentsec_policy"], "agentsec_policy", files)
-    team_policies = {t: _policy(p, f"agentsec_team_policies.{t}", files) for t, p in teams.items()}
+    policy = _policy(params["agentsec_policy"], "agentsec_policy", files, profile)
+    team_policies = {
+        t: _policy(p, f"agentsec_team_policies.{t}", files, profile) for t, p in teams.items()
+    }
     dlp = DEFAULT_DLP
     retrieval = None
     if params.get("agentsec_retrieval_policy") is not None:
@@ -863,8 +868,12 @@ def _load(path: str, key: str, files: dict[str, str], build: Callable[[Any], Any
     return value
 
 
-def _policy(path: str, key: str, files: dict[str, str]) -> Policy:
-    policy: Policy = _load(path, key, files, Policy.from_dict)
+def _policy(path: str, key: str, files: dict[str, str], profile: str) -> Policy:
+    """A tool policy with the plugin's profile filled in when the file names none, as the
+    gateway's ``tool_policy`` does, so its argument checks and budgets apply (the key wins)."""
+    policy: Policy = _load(
+        path, key, files, lambda doc: Policy.from_dict({"profile": profile, **doc})
+    )
     return policy
 
 

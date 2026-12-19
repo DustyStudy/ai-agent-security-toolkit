@@ -29,6 +29,7 @@ import binascii
 import dataclasses
 import hashlib
 import html
+import ipaddress
 import itertools
 import json
 import re
@@ -40,18 +41,55 @@ from urllib.parse import unquote, urlsplit
 CHECKS = ("traversal", "sql", "shell", "ssrf")
 ACTIONS = ("off", "approve", "deny")
 
-# An argument a tool will fetch or connect to, by its name (snake, kebab or camel case).
+
+def _snake(name: str) -> str:
+    """``name`` with its camel-case words split by ``_`` (``HTTPRequest`` -> ``HTTP_Request``)."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name)
+
+
+# An argument a tool will fetch or connect to, by its name (snake, kebab or camel case), also
+# read without a scheme ("10.0.0.5:8080/x"). The wider _TARGET_ARG names (src, dest, target...)
+# often hold a file path or a version: an argument so named counts only when its whole value is
+# a URL (holds_target), and a nested key so named makes the mapping a target.
+_HOST_ARG = re.compile(
+    r"(?:^|[_\-.])(?:url|uri|urls|uris|endpoint|host|hostname|base_?url|href|webhook|address"
+    r"|addr|server|ip|ip_?address|dsn|conn_?str|connection_?string)$",
+    re.IGNORECASE,
+)
 _TARGET_ARG = re.compile(
-    r"(?:^|[_\-.])(?:url|uri|urls|endpoint|host|hostname|base_?url|href|webhook)$", re.IGNORECASE
+    _HOST_ARG.pattern[:-2] + r"|link|links|target|location|src|site|dest|destination|proxy"
+    r"|callback|redirect|remote|origin|repo|repository)$",
+    re.IGNORECASE,
 )
 # A tool that fetches whatever it is given: every argument is a target.
 _FETCH_TOOL = re.compile(
     r"(?:^|[_\-.])(?:fetch|http|https|request|requests|curl|wget|download|browse|browser|"
-    r"navigate|scrape|crawl|web)(?:$|[_\-.])",
+    r"navigate|scrape|crawl|web|url|uri|visit|httpget|httppost|webfetch|urlfetch|fetchurl|"
+    r"geturl|openurl|webget)(?:$|[_\-.])",
     re.IGNORECASE,
 )
+# An argument that is text the tool writes or sends, not a target, even when it holds a URL.
+_CONTENT_ARG = re.compile(
+    r"(?:^|[_\-.])(?:body|content|contents|text|data|message|msg|payload|new|old|new_string"
+    r"|old_string|code|patch|diff|note|notes|comment|description|prompt|html|markdown)$",
+    re.IGNORECASE,
+)
+# A whole value that is a URL (a scheme, or "//host"), or an scp-style git remote
+# (git@host:org/repo), with nothing else around it.
+_URL_VALUE = re.compile(
+    # "//host" only with forward slashes: a bare "\\server\share" is a Windows file path.
+    r"[a-z][a-z0-9+.\-]*:[/\\]{2}\S+|//\S+|(?:https?|wss?|ftps?):\S+|[\w.\-]+@[\w.\-\[\]:]+:\S*",
+    re.I,
+)
 
-
+# Tools whose job is a shell command or a SQL query, by whole words of the name; exec,
+# execute and run only as the whole name or with what they run (execute_trade is not a shell).
+_SHELL_TOOL = re.compile(
+    r"(?:^|[_\-.])(?:shell|bash|sh|zsh|pwsh|powershell|cmd|command|commands|terminal|console"
+    r"|subprocess)(?:$|[_\-.])"
+    r"|^(?:exec|execute|run)(?:[_\-.](?:code|python|js|node|script|in[_\-.]terminal))?$",
+    re.IGNORECASE,
+)
 _SQL_TOOL = re.compile(
     r"(?:^|[_\-.])(?:sql|query|db|database|sqlite|postgres|postgresql|mysql|bigquery|"
     r"snowflake|duckdb)(?:$|[_\-.])",
@@ -61,27 +99,43 @@ _SQL_TOOL = re.compile(
 
 def is_native(tool: str, check: str) -> bool:
     """Whether ``tool``'s job is the syntax ``check`` looks for (a shell, a SQL query)."""
-    from agentsec.sandbox.policy import _HOST_CONTROL
-
-    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", tool)
+    name = _snake(tool)
     if check == "shell":
-        return bool(_HOST_CONTROL.search(name))
+        return bool(_SHELL_TOOL.search(name))
     if check == "sql":
         return bool(_SQL_TOOL.search(name))
     return False
 
 
+def is_host_arg(arg: str, declared_type: str | None) -> bool:
+    """Whether the argument's own name or declared type says it is a host or URL."""
+    return declared_type == "url" or bool(_HOST_ARG.search(_snake(arg)))
+
+
 def is_fetch_target(tool: str, arg: str, declared_type: str | None) -> bool:
     """Whether ``tool``'s argument ``arg`` names something the tool fetches or connects to."""
+    return is_host_arg(arg, declared_type) or bool(_FETCH_TOOL.search(_snake(tool)))
 
-    def snake(name: str) -> str:
-        return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
 
-    return (
-        declared_type == "url"
-        or bool(_TARGET_ARG.search(snake(arg)))
-        or bool(_FETCH_TOOL.search(snake(tool)))
-    )
+def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
+    """Whether an argument's value is a fetch target whatever the names say: a string that is
+    a whole URL (outside an argument named as content, such as ``body``), or a mapping with a
+    target-named key (``options={"url": ...}``). A URL inside longer text is not a target."""
+    if depth > _MAX_DEPTH:
+        return True  # strings() refuses it too
+    if isinstance(value, str):
+        # Quotes, brackets and invisible characters around it do not stop a client reading it.
+        bare = value.strip().strip("\"'`<>[](){}\u200b\u200c\u200d\u2060\ufeff").strip()
+        return not _CONTENT_ARG.search(_snake(arg)) and bool(_URL_VALUE.fullmatch(bare))
+    if isinstance(value, dict):
+        return any(
+            isinstance(k, str)
+            and (bool(_TARGET_ARG.search(_snake(k))) or holds_target(k, v, depth + 1))
+            for k, v in value.items()
+        )
+    if isinstance(value, list | tuple):
+        return any(holds_target(arg, v, depth + 1) for v in value)
+    return False
 
 
 # A session stops recording past this many fingerprints and then treats every public sink
@@ -429,17 +483,80 @@ _INTERNAL_NAMES = {"metadata", "instance-data", "metadata.google.internal", "kub
                    "kubernetes.default", "host.docker.internal", "gateway.docker.internal"}  # fmt: skip
 _INTERNAL_SUFFIXES = (".internal", ".local", ".localdomain", ".svc", ".cluster.local",
                       ".home.arpa", ".intranet", ".lan")  # fmt: skip
+# Public wildcard DNS: names that resolve to loopback, or to the IP written in the name.
+_LOOPBACK_DOMAINS = ("localtest.me", "lvh.me", "vcap.me")
+_IP_DOMAINS = ("nip.io", "sslip.io", "xip.io", "traefik.me")
+_EMBEDDED_IP = re.compile(r"(\d{1,3})[.\-](\d{1,3})[.\-](\d{1,3})[.\-](\d{1,3})$")
 
 
-def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> list[str]:
+def _internal_name(host: str) -> bool:
+    if host in _INTERNAL_NAMES or host.endswith(_INTERNAL_SUFFIXES):
+        return True
+    if any(host == d or host.endswith("." + d) for d in _LOOPBACK_DOMAINS):
+        return True
+    for d in _IP_DOMAINS:
+        if host == d or host.endswith("." + d):
+            m = _EMBEDDED_IP.search(host[: -len(d)].rstrip("."))
+            try:
+                return not m or not ipaddress.ip_address(".".join(m.groups())).is_global
+            except ValueError:
+                return True  # hex or another form we do not read: treat as internal
+    return False
+
+
+# A whole value that may be a host without a scheme (curl and browsers add "http://"): it has a
+# dot, port, path or bracket, or is a numeric IPv4 form or an internal single-label name.
+_BARE_HOST = re.compile(r"[\w.\-\[\]:%]+(?:[/?#\\]\S*)?")
+
+
+_CONN_HOST = re.compile(
+    r"(?:^|;)\s*(?:server|host|data\s+source|addr|address|network\s+address)\s*=\s*"
+    r"(?:tcp:)?([^;,\s]+)",
+    re.I,
+)
+
+
+def _bare_host(text: str) -> str | None:
+    """``http://`` + ``text`` when the whole of ``text`` reads as a scheme-less host, or the
+    host of a connection string (``Server=10.0.0.5;Database=x``)."""
+    v = text.strip()
+    if m := _CONN_HOST.search(v):
+        v = m.group(1)
+    try:
+        if ipaddress.ip_address(v).version == 6:
+            return f"http://[{v}]/"  # "::1", "fd00:ec2::254"
+    except ValueError:
+        pass
+    if "://" in v or not _BARE_HOST.fullmatch(v) or re.match(r"[a-z][\w+.\-]*:(?!\d)", v, re.I):
+        return None  # a scheme ("mailto:", "http:/x") is read as written
+    head = re.split(r"[/?#\\]", v, maxsplit=1)[0].lower()
+    if (
+        re.search(r"[.:\[]", head)
+        or head in _INTERNAL_NAMES
+        or head == "localhost"
+        or re.fullmatch(r"\d{8,10}|0\d{9,11}|0x[0-9a-f]+", head)
+        or head != v.lower()
+    ):
+        return "http://" + v
+    return None
+
+
+def ssrf_reasons(
+    text: str, *, skip_start: bool = False, bare_host: bool = False, _depth: int = 0
+) -> list[str]:
     """Why a string reaches a non-public address. ``skip_start``: the string is itself a
     ``url`` argument whose own URL its rule already checked, so read only what is nested in it
-    (an open redirect's target)."""
+    (an open redirect's target). ``bare_host``: the string is a whole fetch target, so a value
+    without a scheme (``metadata.google.internal/...``, ``2130706433``) is read as a URL too."""
     from agentsec.sandbox.policy import ArgRule
     from agentsec.sandbox.validators import check_url, shown_host
 
     if _depth > 8:
         return ["URLs nested too deeply to check"]
+    if bare_host and not skip_start and _depth == 0 and (url := _bare_host(text)):
+        # Read as a host only for an internal address: a path or version is not a bad hostname.
+        bare = [r for r in ssrf_reasons(url) if re.search(r"non-public|loopback|internal", r)]
+        return list(dict.fromkeys(ssrf_reasons(text) + bare))
     out: list[str] = []
     try:
         texts = readings(text[:_MAX_TEXT]) if _depth == 0 else [text]
@@ -485,7 +602,7 @@ def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> lis
             except ValueError:
                 shown = ""
             host = shown.lower()
-            if host in _INTERNAL_NAMES or host.endswith(_INTERNAL_SUFFIXES):
+            if _internal_name(host):
                 out.append(f"host {shown!r} is an internal name")
     if len(text) > _MAX_TEXT:
         out.append("too long to check")
@@ -654,14 +771,45 @@ class Inner:
             prev = p
 
 
+# Anything but a letter, digit or "@" (kept: an email's mark) separates pieces.
+_SEPARATORS = re.compile(r"(?:[^\w@]|_)+")
+_IN_TOKEN_SEPARATORS = re.compile(r"[._\-+]")
+_SHORT = 4  # pieces this long or shorter, four or more in a row, are read joined
+
+
+def _joined_runs(text: str) -> Iterator[str]:
+    """Runs of four or more short pieces between separators, joined: a value written with a
+    separator between every character or every few ("a c c t 9", "acc|t_9", "['a', 'c']").
+    shortcut: pieces of five or more, filler words between pieces, or a value split across
+    calls are not rejoined."""
+    run: list[str] = []
+    for piece in [*_SEPARATORS.split(text), "-" * (_SHORT + 1)]:
+        if not piece:
+            continue
+        if len(piece) <= _SHORT:
+            run.append(piece)
+            continue
+        if len(run) >= 4:
+            yield "".join(run)
+        run = []
+
+
 def _keys(text: str, out: set[str], inner: Inner | None = None) -> None:
     """Add to ``out`` what :func:`fingerprints` hashes (collected first, so a repeat across
     readings or within the text is hashed once). Without ``inner`` it records (adds the
     markers); with it, also the windows of longer tokens that may be a recorded token."""
     t = _plain(text)
     toks = {m.strip(".-+") for m in _DATA.findall(t)}
+    # Also without separators, on both sides (recording and checking both come here), so a
+    # value sent as "a-c-c-t-9", "acc.t_9.fqx" or "a c c t 9" keeps its fingerprint.
+    toks |= {_IN_TOKEN_SEPARATORS.sub("", k) for k in toks if _IN_TOKEN_SEPARATORS.search(k)}
     data = [k for k in toks if len(k) >= 6 and _DATA_MARK.search(k)]
     out.update("t:" + _either_way(k) for k in data)
+    # Joined runs match whole only: searching inside them (a long list of short numbers is one
+    # run) would spend the inner-match budget on ordinary text.
+    out.update(
+        "t:" + _either_way(r) for r in _joined_runs(t) if len(r) >= 6 and _DATA_MARK.search(r)
+    )
     for k in data:
         if inner is not None:
             inner.windows(k, out)

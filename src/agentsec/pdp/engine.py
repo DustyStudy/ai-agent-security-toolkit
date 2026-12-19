@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from agentsec import profiles
 from agentsec.integrations.claude_code import (
     BLOCK,
     _locked,
@@ -30,9 +31,9 @@ from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.validators import OutputGuard
 from agentsec.pdp.credentials import DEFAULT_AUDIENCE, DEFAULT_TTL_S, mint_credential
 from agentsec.sandbox import Policy
+from agentsec.types import Action, Outcome
 
 ACTIONS = ("allow", "log", "ask", "block")
-PROFILES = ("strict", "balanced", "monitor")
 RISK = {"allow": 0.0, "log": 0.45, "ask": 0.7, "block": 1.0}
 
 REMEDIATION = {
@@ -71,18 +72,30 @@ def _tool_reason_code(reasons: list[str]) -> str:
     return "tool.args_denied"
 
 
+def response(outcome: Outcome, reasons: list[str], **extra: Any) -> dict[str, Any]:
+    """The JSON answer: the shared :class:`~agentsec.types.Outcome` fields, plus ``reasons``
+    and any check-specific ones (``redacted``, ``credential``)."""
+    out = {"remediation": "", **outcome.to_dict(), "reasons": reasons}
+    out.update(extra)
+    return out
+
+
 def decision(
     action: str, reason_code: str | None, reasons: list[str], **extra: Any
 ) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "action": action,
-        "reason_code": reason_code,
-        "remediation": REMEDIATION.get(reason_code or "", ""),
-        "risk": RISK[action],
-        "reasons": reasons,
-    }
-    out.update(extra)
-    return out
+    code = reason_code or ""
+    outcome = Outcome(Action(action), code, REMEDIATION.get(code, ""), RISK[action])
+    return response(outcome, reasons, **extra)
+
+
+def outcome_of(out: dict[str, Any]) -> Outcome:
+    return Outcome(
+        Action(out["action"]),
+        out["reason_code"],
+        out.get("remediation", ""),
+        out["risk"],
+        out.get("would_block", False),
+    )
 
 
 class Engine:
@@ -94,7 +107,7 @@ class Engine:
         policy: Policy,
         state_dir: str | Path,
         *,
-        profile: str = "strict",
+        profile: str | None = None,
         audit: str | Path | None = None,
         signing_key: Any = None,
         credential_ttl_s: int = DEFAULT_TTL_S,
@@ -102,20 +115,21 @@ class Engine:
         output_guard: OutputGuard | None = None,
         block_approvals: bool | None = None,
     ) -> None:
-        if profile not in PROFILES:
-            raise ValueError(f"profile must be one of {', '.join(PROFILES)}")
         self.policy = policy
         self.state_dir = Path(state_dir)
-        self.profile = profile
+        self.profile = profiles.resolve(profile)  # None: $AGENTSEC_PROFILE, else balanced
         self.audit = audit
         self.signing_key = signing_key
         self.credential_ttl_s = credential_ttl_s
         self.audience = audience
         self.output_guard = output_guard or OutputGuard.default()
         self.scanner = InjectionScanner()
-        # None: the profile decides, as agentsec.profiles.value("pdp.block_approvals") does:
-        # strict (and monitor, which takes strict values) blocks, balanced asks.
-        self.block_approvals = profile != "balanced" if block_approvals is None else block_approvals
+        # None: the profile decides (strict and monitor block, balanced asks).
+        self.block_approvals = (
+            profiles.value("pdp.block_approvals", self.profile)
+            if block_approvals is None
+            else block_approvals
+        )
 
     @staticmethod
     def _session(caller: str, session_id: str) -> str:
@@ -123,8 +137,8 @@ class Engine:
         return hashlib.sha256(f"{caller}\0{session_id}".encode()).hexdigest()
 
     def _finish(self, caller: str, check: str, out: dict[str, Any]) -> dict[str, Any]:
-        if self.profile == "monitor" and out["action"] in ("ask", "block"):
-            out = {**out, "action": "log", "would_block": True}
+        if not profiles.enforcing(self.profile):
+            out = {**out, **outcome_of(out).monitored().to_dict()}
         if self.audit:
             with _locked(self.state_dir / ".lock"):
                 AuditLogger(FileSink(self.audit), actor=caller).log(

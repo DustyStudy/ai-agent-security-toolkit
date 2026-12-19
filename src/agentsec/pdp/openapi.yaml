@@ -120,8 +120,8 @@ components:
       properties:
         action: {type: string, enum: [allow, log, ask, block]}
         reason_code:
-          type: [string, "null"]
-          description: Dotted lowercase `<area>.<rule>`; null on allow.
+          type: string
+          description: Dotted lowercase `<area>.<rule>` (agentsec.types.Outcome); empty on allow.
           examples: [tool.undeclared, flow.untrusted_to_sink, injection.pattern, output.blocked, pdp.unavailable]
         remediation: {type: string}
         risk: {type: number, minimum: 0, maximum: 1}

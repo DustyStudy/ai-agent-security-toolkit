@@ -43,7 +43,9 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   stalls longer than `--io-timeout` (10 s) on one read is dropped, TLS handshake included; more
   than `--max-concurrent` (64) open connections, stalled ones included, and a new one is closed
   at once. One request per connection.
-* **Profiles**: `--profile strict|balanced|monitor`. `strict` answers `block` where approval
+* **Profiles**: `--profile strict|balanced|monitor`, default `$AGENTSEC_PROFILE`, else
+  `balanced` (`agentsec.profiles`). Answers are `agentsec.types.Outcome` fields (empty
+  `reason_code` on allow) plus `reasons`. `strict` answers `block` where approval
   is needed (no approver behind the PDP); `balanced` answers `ask`; `--block-approvals` forces
   `block`. `monitor` answers `log` with `would_block: true` where `strict` would `ask` or
   `block`.

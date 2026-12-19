@@ -8,26 +8,35 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
+from typing import Any
 
 TOKEN_ENV = "AGENTSEC_PDP_TOKEN"  # noqa: S105 - a variable name
 
 
 def cmd_pdp_serve(args: argparse.Namespace) -> int:
+    from agentsec import profiles
     from agentsec.pdp.credentials import load_private_key
     from agentsec.pdp.engine import Engine
     from agentsec.pdp.server import PdpServer, load_tokens, tls_context
-    from agentsec.sandbox import Policy
+    from agentsec.sandbox.policy import Policy, load_yaml_strict
 
     if bool(args.tls_cert) != bool(args.tls_key):
         print("agentsec pdp: --tls-cert and --tls-key go together", file=sys.stderr)
         return 2
     key = load_private_key(Path(args.signing_key).read_bytes()) if args.signing_key else None
+    profile = profiles.resolve(args.profile)
+    # The server's profile sets the tool checks too, unless the policy file names its own (as
+    # the gateway's policyset.tool_policy does; an empty file is an empty policy).
+    data = load_yaml_strict(Path(args.policy).read_bytes()) or {}
+    if isinstance(data, dict):
+        data.setdefault("profile", profile)
     engine = Engine(
-        Policy.from_yaml(args.policy),
+        Policy.from_dict(data),
         args.state_dir,
-        profile=args.profile,
+        profile=profile,
         audit=args.audit,
         signing_key=key,
         credential_ttl_s=args.credential_ttl,
@@ -74,6 +83,24 @@ def cmd_pdp_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _taint_unread(raw: bytes, client: Any) -> None:
+    """An event Python cannot parse (a tool result nested past its recursion limit) may be a
+    result the model has already seen: taint its session, as for any unread result."""
+    # Claude Code writes session_id first, but a string in the event could fake one: taint
+    # every candidate rather than trust the first (tainting a wrong session only adds asks).
+    head = raw[: 1 << 16].decode("utf-8", "replace")
+    for session in dict.fromkeys(re.findall(r'"session_id"\s*:\s*"([^"\\]+)"', head)[:4]):
+        client.check(
+            "input",
+            {
+                "text": "tool result not parsed",
+                "untrusted": True,
+                "source": "tool result not parsed",
+                "session_id": session,
+            },
+        )
+
+
 def cmd_hook_remote(args: argparse.Namespace) -> int:
     # Every failure must end in exit code 2: any other code lets the tool call through.
     try:
@@ -86,10 +113,15 @@ def cmd_hook_remote(args: argparse.Namespace) -> int:
             token = os.environ.get(TOKEN_ENV, "")
         if not token:
             raise ValueError(f"no PDP token: give --token-file or set {TOKEN_ENV}")
-        event = json.loads(sys.stdin.buffer.read())
+        client = PdpClient(args.pdp_url, token, timeout_s=args.timeout)
+        raw = sys.stdin.buffer.read()
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError):
+            _taint_unread(raw, client)
+            raise
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
-        client = PdpClient(args.pdp_url, token, timeout_s=args.timeout)
         result = handle_remote(event, client, block_approvals=args.block_approvals)
         if result.stdout:
             print(result.stdout, flush=True)

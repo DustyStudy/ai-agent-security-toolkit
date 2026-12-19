@@ -197,7 +197,7 @@ public final class Json {
     } else if (v instanceof Number) {
       b.append(esNumber(((Number) v).doubleValue()));
     } else if (v instanceof String) {
-      str(b, (String) v);
+      str(b, (String) v, canon);
     } else if (v instanceof List) {
       b.append('[');
       boolean first = true;
@@ -219,7 +219,7 @@ public final class Json {
       for (Map.Entry<String, Object> e : ordered.entrySet()) {
         if (!first) b.append(',');
         first = false;
-        str(b, e.getKey());
+        str(b, e.getKey(), canon);
         b.append(':');
         emit(b, e.getValue(), canon, depth + 1);
       }
@@ -229,10 +229,17 @@ public final class Json {
     }
   }
 
-  private static void str(StringBuilder b, String s) {
+  private static void str(StringBuilder b, String s, boolean canon) {
     b.append('"');
     for (int k = 0; k < s.length(); k++) {
       char c = s.charAt(k);
+      // getBytes(UTF_8) writes a lone surrogate as '?': two values, one digest.
+      if (canon && Character.isSurrogate(c)) {
+        boolean pair = Character.isHighSurrogate(c) && k + 1 < s.length() && Character.isLowSurrogate(s.charAt(k + 1));
+        if (!pair) throw new IllegalArgumentException("strings with a lone UTF-16 surrogate cannot be bound");
+        b.append(c).append(s.charAt(++k));
+        continue;
+      }
       switch (c) {
         case '"': b.append("\\\""); break;
         case '\\': b.append("\\\\"); break;

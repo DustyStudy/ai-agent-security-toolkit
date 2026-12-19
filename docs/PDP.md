@@ -40,7 +40,8 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
 * **Transport**: plain HTTP only on loopback; anything else needs `--tls-cert/--tls-key`
   (TLS 1.3) or an explicit `--allow-plain-http` behind a TLS-terminating proxy or mesh.
 * **Limits**: body over `--max-body` (1 MiB) → 413; no `Content-Length` → 411; a client that
-  stalls longer than `--io-timeout` (10 s) on one read is dropped, TLS handshake included; more
+  has not sent its whole request (TLS handshake, headers, body) within `--io-timeout` (10 s) is
+  dropped, however slowly it trickles; more
   than `--max-concurrent` (64) open connections, stalled ones included, and a new one is closed
   at once. One request per connection.
 * **Profiles**: `--profile strict|balanced|monitor`, default `$AGENTSEC_PROFILE`, else
@@ -124,7 +125,8 @@ http_filters:
 ```
 
 The Envoy route authenticates by `x-agentsec-pdp-token`, not `Authorization` (that header is the
-client's own). A body-less `GET`/`HEAD`/`DELETE`/`OPTIONS` is allowed (nothing to check); any
+client's own). A body-less `GET`/`HEAD`/`DELETE`/`OPTIONS` is allowed (nothing to check; a chunked body still
+counts as a body); two copies of the token, identity or `mcp-session-id` header are refused; any
 other request without a body, with a partial body or with a body that is not JSON-RPC is 403.
 Session taint follows `mcp-session-id`; a `tools/call` without one is 403. Every client behind
 one Envoy shares its token, so set `--envoy-identity-header` to a header Envoy sets from the

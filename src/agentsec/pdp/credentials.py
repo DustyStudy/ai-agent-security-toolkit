@@ -67,6 +67,9 @@ def _string(value: str) -> str:
             out.append('\\"')
         elif ch == "\\":
             out.append("\\\\")
+        elif 0xD800 <= ord(ch) <= 0xDFFF:
+            # Other SDKs encode a lone surrogate as U+FFFD or '?': one digest, two values.
+            raise ValueError("strings with a lone UTF-16 surrogate cannot be bound")
         elif ord(ch) < 0x20:
             out.append(
                 {"\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(
@@ -276,6 +279,9 @@ def verify_credential(
         raise CredentialError("credential lacks iat/exp")
     if exp - iat > MAX_TTL_S or exp <= iat:
         raise CredentialError("credential lifetime exceeds the maximum")
+    if not (math.isfinite(t) and 0 <= leeway_s <= MAX_TTL_S):
+        # NaN compares false to everything: the expiry checks below would pass.
+        raise CredentialError("verifier clock or leeway is not a usable number")
     if t >= exp + leeway_s:
         raise CredentialError("credential expired")
     if iat > t + leeway_s:
@@ -294,5 +300,5 @@ def verify_credential(
     if not isinstance(jti, str) or not jti:
         raise CredentialError("credential lacks jti")
     if replay is not None:
-        replay.use(jti, exp, t)
+        replay.use(jti, exp + leeway_s, t)  # kept for as long as the check above accepts it
     return claims

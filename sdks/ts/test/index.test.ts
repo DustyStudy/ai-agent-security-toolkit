@@ -38,6 +38,24 @@ test("credential vector verifies and its rejects fail", () => {
   const cache = new ReplayCache();
   verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: cache });
   assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: cache }), /already used/);
+  // A full cache must not forget a credential still inside the expiry leeway.
+  const one = new ReplayCache(1);
+  verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: one });
+  assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now + 112, replay: one }), /already used/);
+});
+
+test("verifier refuses an unusable clock or leeway", () => {
+  const c = V.credential;
+  for (const o of [{ nowS: NaN }, { nowS: c.now + 1e6, leewayS: NaN }, { nowS: c.now, leewayS: -1 }]) {
+    assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, o), /usable/);
+  }
+});
+
+test("lone surrogates cannot be bound", () => {
+  // Hashed as UTF-8 they would equal U+FFFD: a credential for "\ufffd" would verify "\ud800".
+  assert.throws(() => canonicalJson({ p: "\ud800" }), /surrogate/);
+  assert.throws(() => canonicalJson({ "\udc00": 1 }), /surrogate/);
+  assert.equal(canonicalJson({ p: "\ud83d\ude00" }), '{"p":"\ud83d\ude00"}');
 });
 
 function fake(handler: (body: string, auth: string | undefined) => [number, string]): Promise<[Server, string]> {

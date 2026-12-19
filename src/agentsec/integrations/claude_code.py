@@ -376,6 +376,17 @@ def handle_remote(
             return HookResult()
         why = "; ".join(answer.get("reasons") or [answer.get("reason_code") or "blocked"])
         if answer.get("reason_code") == "pdp.unavailable":
+            # Not read (too large for the PDP, or no answer): taint the session as the local
+            # hook does for a result it cannot read whole, so side effects ask from now on.
+            client.check(
+                "input",
+                {
+                    "text": f"{name} result not checked",
+                    "untrusted": True,
+                    "source": f"{name} result not checked",
+                    "session_id": session_id,
+                },
+            )
             # The tool has run; exit code 2 at least puts the failure in front of the model.
             return HookResult(BLOCK, stderr=f"agentsec PDP: result not checked ({why})")
         output = {"hookEventName": event_name, "additionalContext": why}

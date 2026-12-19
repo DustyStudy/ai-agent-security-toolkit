@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -102,6 +103,36 @@ func TestCredentialVector(t *testing.T) {
 	}
 	if _, err := VerifyCredential(c.Token, pub, c.Tool, c.Arguments, VerifyOptions{Now: c.Now, Replay: cache}); err == nil {
 		t.Error("replay accepted")
+	}
+	// A full cache must not forget a credential still inside the expiry leeway.
+	one := &ReplayCache{seen: map[string]int64{}, Max: 1}
+	if _, err := VerifyCredential(c.Token, pub, c.Tool, c.Arguments, VerifyOptions{Now: c.Now, Replay: one}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyCredential(c.Token, pub, c.Tool, c.Arguments, VerifyOptions{Now: c.Now + 112, Replay: one}); err == nil {
+		t.Error("replay in the leeway window accepted")
+	}
+}
+
+func TestVerifierRefusesUnusableClockOrLeeway(t *testing.T) {
+	c := load(t).Credential
+	pub, err := ParsePublicKey([]byte(c.PublicKeyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []VerifyOptions{{Now: math.NaN()}, {Now: c.Now + 1e6, Leeway: math.NaN()}, {Now: c.Now, Leeway: -1}} {
+		if _, err := VerifyCredential(c.Token, pub, c.Tool, c.Arguments, o); err == nil {
+			t.Errorf("accepted with %+v", o)
+		}
+	}
+}
+
+func TestInvalidUTF8CannotBeBound(t *testing.T) {
+	// It would be written as U+FFFD: a credential for "\ufffd" would verify "\xff".
+	for _, v := range []any{"\xff", map[string]any{"\xff": 1.0}} {
+		if _, err := CanonicalJSON(v); err == nil {
+			t.Errorf("accepted %q", v)
+		}
 	}
 }
 

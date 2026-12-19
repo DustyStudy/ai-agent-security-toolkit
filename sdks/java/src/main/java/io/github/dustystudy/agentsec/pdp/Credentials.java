@@ -119,7 +119,7 @@ public final class Credentials {
     }
     if (!digest.equals(claims.get("args_sha256"))) throw new CredentialException("credential is for other arguments");
     if (!(claims.get("jti") instanceof String jti) || jti.isEmpty()) throw new CredentialException("credential lacks jti");
-    if (replay != null) replay.use(jti, exp, nowS);
+    if (replay != null) replay.use(jti, exp + (long) leeway, nowS); // kept while the check above accepts it
     return claims;
   }
 

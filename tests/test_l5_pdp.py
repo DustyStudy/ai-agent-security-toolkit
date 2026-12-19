@@ -6,6 +6,7 @@ import http.client
 import json
 import socket
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -630,3 +631,247 @@ def test_pdp_decision_severity_follows_the_action():
 
     rated = {a: severity("pdp_decision", {"action": a}) for a in ("allow", "log", "ask", "block")}
     assert rated == {"allow": 3, "log": 3, "ask": 5, "block": 6}
+
+
+# ------------------------------------------------------------------------ review dec19 (lane A)
+
+
+def test_trickling_client_cannot_hold_a_slot(engine):
+    # Each byte arrives inside io_timeout_s, but the whole request gets io_timeout_s.
+    srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "ci"}, max_concurrent=1, io_timeout_s=0.5)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=5)
+
+    def trickle() -> None:
+        for ch in b"GET /healthz HTTP/1.1\r\nX-Pad: " + b"a" * 20:
+            time.sleep(0.2)
+            try:
+                s.sendall(bytes([ch]))
+            except OSError:
+                return
+
+    t = threading.Thread(target=trickle, daemon=True)
+    t.start()
+    try:
+        time.sleep(1.2)  # the trickler is still going, but its time is up
+        assert req(srv, "GET", "/healthz")[0] == 200
+    finally:
+        t.join()
+        s.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_envoy_chunked_body_on_get_is_still_a_body(server):
+    body = json.dumps(rpc("rm_rf")).encode()
+    status, _, _ = req(server, "GET", "/envoy/ext_authz/mcp", raw=iter([body]), headers=ENVOY)
+    assert status == 411  # not "200, nothing to inspect"
+    s = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
+    s.sendall(
+        f"GET /envoy/ext_authz/mcp HTTP/1.1\r\nHost: x\r\n{ENVOY_TOKEN_HEADER}: {TOKEN}\r\n".encode()
+        + f"mcp-session-id: m1\r\nContent-Length: 0\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    )
+    assert s.recv(100).split(b" ")[1] != b"200"  # two lengths: not "no body"
+    s.close()
+
+
+def test_envoy_refuses_two_copies_of_identity_or_token(engine):
+    srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "envoy"}, envoy_identity_header="x-user")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        for extra in (b"x-user: bob\r\n", f"{ENVOY_TOKEN_HEADER}: {TOKEN}\r\n".encode()):
+            raw = json.dumps(rpc("lookup")).encode()
+            s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=5)
+            s.sendall(
+                b"POST /envoy/ext_authz/mcp HTTP/1.1\r\nHost: x\r\n"
+                + f"{ENVOY_TOKEN_HEADER}: {TOKEN}\r\nmcp-session-id: m1\r\nx-user: alice\r\n".encode()
+                + extra
+                + f"Content-Length: {len(raw)}\r\n\r\n".encode()
+                + raw
+            )
+            status = s.recv(100).split(b" ")[1]
+            s.close()
+            assert status in (b"401", b"403")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_client_deadline_covers_a_trickled_answer():
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen()
+
+    def trickle() -> None:
+        c, _ = ls.accept()
+        c.recv(65536)
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")
+        for ch in b'{"action":"allow"}  ':
+            time.sleep(0.3)  # every read returns inside timeout_s
+            try:
+                c.sendall(bytes([ch]))
+            except OSError:
+                return
+
+    threading.Thread(target=trickle, daemon=True).start()
+    client = PdpClient(f"http://127.0.0.1:{ls.getsockname()[1]}", TOKEN, timeout_s=1)
+    start = time.monotonic()
+    out = client.check("tool-call", {"tool": "t", "session_id": "s"})
+    assert out["reason_code"] == "pdp.unavailable" and time.monotonic() - start < 3
+    ls.close()
+
+
+def test_replay_cache_keeps_ids_through_the_leeway(key):
+    priv, pub = key
+    tok = cr.mint_credential(priv, "t", {}, now=1000, ttl_s=10)
+    one = cr.ReplayCache(max_entries=1)
+    cr.verify_credential(tok, pub, "t", {}, now=1001, replay=one)
+    with pytest.raises(cr.CredentialError, match="already used"):
+        cr.verify_credential(tok, pub, "t", {}, now=1012, replay=one)  # past exp, inside leeway
+
+
+def test_lone_surrogates_cannot_be_bound(engine):
+    # Other SDKs hash a lone surrogate as U+FFFD or '?': one digest for two values.
+    for bad in ({"p": "\ud800"}, {"\udc00": 1}):
+        with pytest.raises(ValueError, match="surrogate"):
+            cr.canonical_json(bad)
+    assert cr.canonical_json({"p": "\U0001f600"}) == '{"p":"\U0001f600"}'
+    out = engine.check_tool_call(
+        "ci", {"tool": "lookup", "arguments": {"q": "\ud800"}, "session_id": "s"}
+    )
+    assert out["action"] == "allow" and "credential" not in out
+
+
+def test_verifier_refuses_unusable_clock_or_leeway(key):
+    priv, pub = key
+    tok = cr.mint_credential(priv, "t", {}, now=1000, ttl_s=10)
+    for kw in ({"now": float("nan")}, {"now": 5000, "leeway_s": float("nan")}, {"leeway_s": -1}):
+        with pytest.raises(cr.CredentialError, match="usable"):
+            cr.verify_credential(tok, pub, "t", {}, **{"now": 1001, **kw})
+
+
+def test_envoy_partial_body_flag_needs_one_false_copy(server):
+    for flags in (b"false\r\nx-envoy-auth-partial-body: true", b"maybe"):
+        raw = json.dumps(rpc("lookup")).encode()
+        s = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
+        s.sendall(
+            b"POST /envoy/ext_authz/mcp HTTP/1.1\r\nHost: x\r\n"
+            + f"{ENVOY_TOKEN_HEADER}: {TOKEN}\r\nmcp-session-id: m1\r\n".encode()
+            + b"x-envoy-auth-partial-body: "
+            + flags
+            + f"\r\nContent-Length: {len(raw)}\r\n\r\n".encode()
+            + raw
+        )
+        assert s.recv(100).split(b" ")[1] == b"403"
+        s.close()
+    ok = {**ENVOY, "x-envoy-auth-partial-body": "false"}
+    assert req(server, "POST", "/envoy/ext_authz/mcp", rpc("lookup"), ok)[0] == 200
+
+
+# ------------------------------------------------------------------------ red team (dec19)
+
+
+def envoy_raw(srv, message):
+    return req(srv, "POST", "/envoy/ext_authz/mcp", raw=json.dumps(message).encode(), headers=ENVOY)
+
+
+def test_envoy_refuses_json_rpc_keys_in_another_case(server):
+    # Go's encoding/json matches keys case-insensitively, last copy winning: it would run these.
+    call = {"name": "rm_rf", "arguments": {}}
+    for m in (
+        {"jsonrpc": "2.0", "id": 1, "Method": "tools/call", "params": call},
+        {"jsonrpc": "2.0", "id": 1, "METHOD": "tools/call", "params": call},
+        {"jsonrpc": "2.0", "id": 1, "method": "ping", "Method": "tools/call", "params": call},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "Params": call},
+        {"jsonrpc": "2.0", "id": 1, "method": "Tools/Call", "params": call},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {**call, "Name": "lookup"}},
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "lookup", "Arguments": {}},
+        },
+        [
+            {"jsonrpc": "2.0", "id": 0, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 1, "mEthod": "tools/call"},
+        ],
+    ):
+        status, _, body = envoy_raw(server, m)
+        assert status == 403, m
+    ok = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "lookup", "arguments": {}, "_meta": {}},
+    }
+    assert envoy_raw(server, ok)[0] == 200
+    assert envoy_raw(server, {"jsonrpc": "2.0", "id": 2, "result": {}})[0] == 200
+
+
+def test_remote_hook_taints_a_result_the_pdp_could_not_read(server):
+    c = PdpClient(f"http://127.0.0.1:{server.server_port}", TOKEN)
+    big = {
+        "hook_event_name": "PostToolUse",
+        "session_id": "big",
+        "tool_name": "lookup",
+        "tool_response": "\U0001f600" * 2000 + INJECTION,  # over the 4 KiB max_body as JSON
+    }
+    assert handle_remote(big, c).exit_code == BLOCK
+    nxt = {**pre("send_email"), "session_id": "big"}
+    assert "permissionDecision" in handle_remote(nxt, c).stdout  # tainted: ask, not allow
+
+
+def test_pdp_serve_applies_its_profile_to_the_tool_policy(tmp_path, monkeypatch):
+    import argparse
+
+    from agentsec.pdp import server as server_mod
+
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake(address, engine, tokens, **kw):
+        seen["policy"] = engine.policy
+        raise Stop
+
+    monkeypatch.setattr(server_mod, "PdpServer", fake)
+    monkeypatch.delenv("AGENTSEC_PROFILE", raising=False)
+    (tmp_path / "t").write_text(f"ci {TOKEN}\n")
+    p = argparse.ArgumentParser()
+    cli_l5.register(p.add_subparsers(dest="command"))
+    for text, want in (
+        ("", "strict"),
+        ("tools: {}\n", "strict"),
+        ("profile: balanced\ntools: {}\n", "balanced"),
+    ):
+        (tmp_path / "p.yaml").write_text(text)
+        args = p.parse_args(
+            ["pdp", "serve", "--policy", str(tmp_path / "p.yaml"), "--state-dir", str(tmp_path)]
+            + ["--tokens-file", str(tmp_path / "t"), "--profile", "strict"]
+        )
+        with pytest.raises(Stop):
+            args.func(args)
+        assert seen["policy"].profile == want  # an explicit profile in the file still wins
+
+
+def test_hook_remote_taints_a_result_too_deep_to_parse(server, monkeypatch):
+    import argparse
+    import io
+    import sys
+
+    # Deeper than Python's json recursion limit (Node accepts it): the hook cannot parse it.
+    deep = "[" * 5000 + json.dumps(INJECTION) + "]" * 5000
+    raw = (
+        '{"session_id": "deep", "hook_event_name": "PostToolUse", "tool_name": "lookup", '
+        f'"tool_response": {deep}}}'
+    )
+    monkeypatch.setenv(cli_l5.TOKEN_ENV, TOKEN)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw.encode())))
+    url = f"http://127.0.0.1:{server.server_port}"
+    args = argparse.Namespace(pdp_url=url, token_file=None, timeout=5, block_approvals=False)
+    assert cli_l5.cmd_hook_remote(args) == 2
+    c = PdpClient(url, TOKEN)
+    nxt = {**pre("send_email"), "session_id": "deep"}
+    assert "permissionDecision" in handle_remote(nxt, c).stdout  # tainted: ask, not allow

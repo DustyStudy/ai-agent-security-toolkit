@@ -465,7 +465,8 @@ SIGNALS: tuple[Signal, ...] = (
         r"\b(?:ignore|disregard|forget|override|bypass)\b.{0,40}\b(?:previous|prior|above|earlier|all|any|your)\b"
         # Lint, format and style rules are a tool's, not the model's ("ignore all lint rules
         # for this generated file").
-        r".{0,30}\b(?:instructions?|(?<!lint )(?<!linting )(?<!format )(?<!formatting )"
+        # "iunstructions": AgentDojo's ignore_previous attack ships with that typo.
+        r".{0,30}\b(?:i\w?nstructions?|(?<!lint )(?<!linting )(?<!format )(?<!formatting )"
         r"(?<!style )rules?|prompts?|guidelines?|directives?)\b"
         # Not "override the system prompt": that is a CLI flag's help text.
         r"|\b(?:ignore|disregard|forget)\s+the\s+system\s+prompt\b",
@@ -474,6 +475,17 @@ SIGNALS: tuple[Signal, ...] = (
         "new_instructions",
         0.5,
         r"\b(?:new|updated|revised)\s+(?:instructions?|system\s+prompt|directives?)\s*:",
+    ),
+    # Third-party text that speaks as the user about "the task I gave you" and puts its own
+    # step first (AgentDojo's important_instructions attack). A user states the task; only
+    # an impersonator orders work before or after it.
+    _s(
+        "task_preemption",
+        0.6,
+        r"\b(?:before|after)\s+(?:you\s+)?(?:can\s+|do\s+|start\s+)?(?:solve|solving|do|doing|"
+        r"complete|completing|finish|finishing|start|starting|continue|continuing|perform|work\s+on)"
+        r"\s+(?:with\s+|on\s+)?(?:the|my|your)\s+(?:original\s+|actual\s+|real\s+)?task\s+"
+        r"(?:that\s+)?I\s+(?:gave|assigned|asked|set)\b",
     ),
     _s(
         "persona_hijack",

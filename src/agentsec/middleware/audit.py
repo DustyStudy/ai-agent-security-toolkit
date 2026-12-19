@@ -610,10 +610,19 @@ class AuditLogger:
         key = getattr(sink, "chain_key", None) or f"sink-object:{id(sink)}"
         with _HEADS_LOCK:
             head = _HEADS.get(key)
+            shared = head is not None
             if head is None:
                 head = _ChainHead()
                 _HEADS[key] = head
         with head.lock:
+            new_kid = key_id(chain_key) if chain_key is not None else None
+            if shared and head.kid != new_kid:
+                # Another live logger writes this chain under another key (or none): taking
+                # the head would silently re-key or un-key what that logger writes.
+                raise ValueError(
+                    "another logger in this process writes this audit log under a different "
+                    "chain_key (or none); use the same key, or bind() that logger"
+                )
             last = sink.last_record()
             if last and chain_key is not None and not _keyed(last):
                 # Keying an unkeyed file in place let anyone with write access rewrite its
@@ -636,7 +645,7 @@ class AuditLogger:
             head.seq = int(last["seq"]) + 1 if last else 0
             head.prev_hash = str(last["hash"]) if last else GENESIS_HASH
             head.secret = chain_key
-            head.kid = key_id(chain_key) if chain_key is not None else None
+            head.kid = new_kid
         self._head = head
 
     # -- public API --------------------------------------------------------
@@ -712,6 +721,10 @@ class AuditLogger:
             head.prev_hash = record["hash"]
             head.secret, head.kid = new_key, new_kid
         self._after(record)
+        if self.anchoring is not None:
+            # Anchor the handover now: until a checkpoint past it exists, whoever holds the old
+            # key can cut the log at the rotation and go on under the old key.
+            self.anchoring.anchor(self)
         return record
 
     def _after(self, record: dict[str, Any]) -> None:
@@ -758,6 +771,11 @@ class AuditLogger:
     def _clean_top(self, value: Any) -> str:
         """A top-level text field, redacted as a data string is (custom detectors, emails, named
         values) and cut at TOP_FIELD_CHARS. Always a string: SIEM mappings read it as one."""
+        if self._redact and not isinstance(value, str):
+            try:  # structure first, as a data value: str() would drop a dict's or tuple's labels
+                value = json.dumps(self._clean_item("", value, keep=True), default=str)
+            except RecursionError:
+                return "[REDACTED:too_deep]"
         text = _key_text(value)
         if self._redact:
             try:

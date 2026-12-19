@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import re
+from typing import NamedTuple
 
 import pytest
 
@@ -319,7 +320,7 @@ def test_rotation_verifies_with_both_keys_and_resumes_under_new(tmp_path):
     assert lg.checkpoint()["key_id"] == key_id(NEW)
     assert verify_file(p, keys=[KEY, NEW]).status == "keyed"
     assert verify_file(p, keys=NEW).status == "unknown_key"  # old records need the old key
-    with pytest.raises(ValueError, match="does not verify"):
+    with pytest.raises(ValueError, match="does not verify|different"):
         AuditLogger(FileSink(p), chain_key=KEY)
     AuditLogger(FileSink(p), chain_key=NEW).log("resumed")
     assert verify_file(p, keys=[NEW, KEY]).records_checked == 6
@@ -393,3 +394,49 @@ def test_rotation_anchored_checkpoint_carries_new_key_id(tmp_path):
     lg.rotate_key(NEW)
     assert anch.last is not None and anch.last["key_id"] == key_id(NEW)
     assert verify_records(lg.sink.records, anch.last, keys=[KEY, NEW]).ok
+
+
+# -- follow-ups from the bypass review ----------------------------------------------------------
+def test_second_logger_cannot_rekey_a_live_chain(tmp_path):
+    p = tmp_path / "a.jsonl"
+    first = AuditLogger(FileSink(p), chain_key=KEY)
+    for other in (None, NEW):
+        with pytest.raises(ValueError, match="different"):
+            AuditLogger(FileSink(p), chain_key=other)
+    AuditLogger(FileSink(p), chain_key=KEY).log("same key is fine")
+    first.log("x")
+    assert verify_file(p, keys=KEY).status == "keyed"
+
+
+class _Cred(NamedTuple):
+    user: str
+    password: str
+
+
+def test_structured_top_field_values_keep_their_labels():
+    pw = "hunter" + "2pass"
+    sink = MemorySink()
+    lg = AuditLogger(sink)
+    for value in ({0: "mysql", 1: "--password", 2: pw}, _Cred("bob", pw), {"password": pw}):
+        lg.log("x", {"remediation": value})
+        assert pw not in sink.records[-1]["remediation"]
+
+
+def test_rotation_is_anchored_at_once(tmp_path):
+    priv, _ = generate_signing_key()
+    from agentsec.middleware.anchor import Anchoring
+
+    anch = Anchoring([WormDirAnchor(tmp_path / "a")], signing_key=priv, every=1000)
+    lg = AuditLogger(MemorySink(), chain_key=KEY, anchoring=anch)
+    lg.log("x")
+    rec = lg.rotate_key(NEW)
+    assert anch.last is not None and anch.last["seq"] == rec["seq"]
+
+
+def test_summary_empty_log_and_no_verify_options(tmp_path):
+    p = tmp_path / "a.jsonl"
+    p.write_text("", encoding="utf-8")
+    assert cli.main(["audit", "summary", str(p), "--key", "env:R2C_KEY"]) == 2
+    assert cli.main(["audit", "summary", str(p), "--allow-empty"]) == 0
+    argv = ["audit", "summary", str(p), "--no-verify", "--checkpoint", str(tmp_path)]
+    assert cli.main(argv) == 2

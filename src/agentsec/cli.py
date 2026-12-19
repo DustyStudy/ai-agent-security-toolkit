@@ -371,6 +371,9 @@ def _audit_summary(args: argparse.Namespace) -> int:
                 if isinstance(tool, str):  # an output validation names no tool
                     denied_tools[clean(tool)] += 1
 
+    if args.no_verify and (args.checkpoint or args.pubkey or args.require_keyed):
+        print("error: --no-verify cannot be combined with verify options", file=sys.stderr)
+        return 2
     if args.no_verify:
         bad: list[str] = []
         for _ in tally(read_records(args.file, bad, exact=False)):
@@ -388,6 +391,9 @@ def _audit_summary(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
             return code
+        if not total and not args.allow_empty:  # as `audit verify`: an emptied log has none
+            print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
+            return 2
 
     sections = {
         "events": dict(events.most_common()),
@@ -959,6 +965,11 @@ def build_parser() -> argparse.ArgumentParser:
         "anchored record is not summarised (exit 1)",
     )
     cli_l3.add_verify_args(asum)
+    asum.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="exit 0 for a log with zero records (default: exit 2, as for `audit verify`)",
+    )
     asum.add_argument(
         "--no-verify",
         action="store_true",

@@ -510,13 +510,29 @@ class ToolGuard:
     def _content_reasons(self, call: ToolCall, rule: ToolRule) -> list[tuple[str, str]]:
         """``(action, reason)`` for each ``arg_checks`` check a string in the arguments trips."""
         checks = {**self.policy.arg_checks, **rule.arg_checks}
-        active = {c: a for c, a in checks.items() if a != "off"}
-        if not active:
+        everywhere = {c: a for c, a in checks.items() if a != "off"}
+        if not everywhere:
             return []
+        # Policy-wide checks a tool's job makes meaningless; its own entry still applies.
+        native = {
+            c
+            for c in self.policy.arg_checks_native_off
+            if c not in rule.arg_checks and argchecks.is_native(str(call.name), c)
+        }
+        everywhere = {c: a for c, a in everywhere.items() if c not in native}
+        if not everywhere:
+            return []
+        # Policy-wide checks scoped to fetch targets; the tool's own entry is not scoped.
+        scoped = set(self.policy.arg_checks_targets_only) - set(rule.arg_checks)
         out: list[tuple[str, str]] = []
         for arg_name, value in call.arguments.items():
             declared = rule.args.get(arg_name)
             kind = declared.type if declared is not None else "any"
+            active = everywhere
+            if scoped and not argchecks.is_fetch_target(
+                call.name, str(arg_name), declared.type if declared is not None else None
+            ):
+                active = {c: a for c, a in everywhere.items() if c not in scoped}
             # A url rule that blocks private hosts has checked the argument's own URL.
             own_url_checked = kind == "url" and declared is not None and declared.block_private
             hit: dict[str, str] = {}

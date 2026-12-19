@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Any
 
 TOKEN_ENV = "AGENTSEC_PDP_TOKEN"  # noqa: S105 - a variable name
-HOOK_STATE_DIR = Path.home() / ".agentsec" / "hook-remote"
+
+
+def hook_state_dir() -> Path:
+    """The default ``hook-remote --state-dir``. Resolved when the hook runs, not at import:
+    with no home directory, an import-time error made every ``agentsec`` command exit 1,
+    which Claude Code does not treat as a block."""
+    return Path.home() / ".agentsec" / "hook-remote"
 
 
 def cmd_pdp_serve(args: argparse.Namespace) -> int:
@@ -110,6 +116,8 @@ def cmd_hook_remote(args: argparse.Namespace) -> int:
         if not token:
             raise ValueError(f"no PDP token: give --token-file or set {TOKEN_ENV}")
         client = PdpClient(args.pdp_url, token, timeout_s=args.timeout)
+        if args.state_dir is None:
+            args.state_dir = str(hook_state_dir())  # no home: raises, so exit 2
         raw = sys.stdin.buffer.read()
         try:
             event = json.loads(raw)
@@ -197,7 +205,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     hr.add_argument(
         "--state-dir",
-        default=str(HOOK_STATE_DIR),
+        default=None,
         help=(
             "Where a taint the PDP could not take is kept until it can (default "
             "~/.agentsec/hook-remote). Keep it where the agent cannot write."

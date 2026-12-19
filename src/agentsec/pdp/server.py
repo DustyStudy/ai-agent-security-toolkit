@@ -312,7 +312,9 @@ class _Handler(BaseHTTPRequestHandler):
         # Every client behind one Envoy shares its token, so there is no other identity.
         header = self.server.envoy_identity_header
         session = self._one(header) if header is not None else None
-        if header is not None and not session:
+        # Envoy joins a client's copy and the one it appends into one "a,b" value: whoever
+        # picks "a" would get a fresh identity, with no taint and fresh limits.
+        if header is not None and (not session or "," in session):
             why = f"no single {header} header"
             self._send(403, decision("block", "pdp.no_identity", [why]))
             return

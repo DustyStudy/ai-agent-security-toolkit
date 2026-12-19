@@ -123,6 +123,8 @@ public final class Credentials {
     if (iat == null || exp == null) throw new CredentialException("credential lacks iat/exp");
     if (exp - iat > MAX_TTL_S || exp <= iat) throw new CredentialException("credential lifetime exceeds the maximum");
     double leeway = 5;
+    // NaN compares false to everything: the expiry checks below would pass.
+    if (!Double.isFinite(nowS)) throw new CredentialException("verifier clock is not a usable number");
     if (nowS >= exp + leeway) throw new CredentialException("credential expired");
     if (iat > nowS + leeway) throw new CredentialException("credential issued in the future");
     String aud = audience == null ? "agentsec-tools" : audience;

@@ -533,6 +533,35 @@ def test_hook_remote_cli_fails_closed(monkeypatch, capsys, tmp_path):
     assert cli_l5.cmd_hook_remote(args) == 2  # nothing listening on port 9
 
 
+def test_hook_remote_without_a_home_blocks(monkeypatch, capsys):
+    # An import-time Path.home() made every agentsec command exit 1 with no home directory,
+    # and Claude Code does not block on exit 1.
+    import argparse
+    import importlib
+    import io
+
+    def no_home() -> Path:
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(Path, "home", staticmethod(no_home))
+    try:
+        mod = importlib.reload(cli_l5)
+        monkeypatch.setenv(mod.TOKEN_ENV, TOKEN)
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}")))
+        args = argparse.Namespace(
+            pdp_url="http://127.0.0.1:9",
+            token_file=None,
+            timeout=1,
+            block_approvals=False,
+            state_dir=None,
+        )
+        assert mod.cmd_hook_remote(args) == 2
+        assert "no home" in capsys.readouterr().err
+    finally:
+        monkeypatch.undo()
+        importlib.reload(cli_l5)
+
+
 def test_cli_register_and_keygen(tmp_path):
     import argparse
 
@@ -563,16 +592,33 @@ def test_pdp_serve_cli_validates_tls_pair(tmp_path):
 
 def test_numbers_past_2_53_cannot_be_bound(key):
     # 2**53 and 2**53 + 1 are one double: a credential for one must not verify the other.
-    for big in (2**53 + 1, -(2**53) - 1, 10**400, 1e21):
+    for big in (2**53, -(2**53), 2**53 + 1, -(2**53) - 1, 10**400, 1e21, float(2**53)):
         with pytest.raises(ValueError, match="2\\*\\*53"):
             cr.canonical_json({"amount": big})
-    assert cr.canonical_json(2**53) == "9007199254740992"
-    tok = cr.mint_credential(key[0], "pay", {"amount": 2**53}, now=1000)
+    assert cr.canonical_json(2**53 - 1) == "9007199254740991"
+    with pytest.raises(ValueError, match="2\\*\\*53"):
+        cr.mint_credential(key[0], "pay", {"amount": 2**53}, now=1000)
+    tok = cr.mint_credential(key[0], "pay", {"amount": 2**53 - 1}, now=1000)
     with pytest.raises(cr.CredentialError, match="canonicalised"):
         cr.verify_credential(tok, key[1], "pay", {"amount": 2**53 + 1}, now=1001)
     for n in json.loads(VECTORS.read_text(encoding="utf-8"))["canonical_rejects"]:
         with pytest.raises(ValueError):
             cr.canonical_json([n])
+
+
+def test_raw_numbers_must_be_exact_doubles(key):
+    # Read as a double, 9007199254740993.0 is 2**53 and 1.0000000000000001 is 1: a tool reading
+    # it as a decimal or big integer would run with a number the credential never named.
+    v = json.loads(VECTORS.read_text(encoding="utf-8"))
+    for case in v["raw"]:
+        assert cr.canonical_json(cr.parse_args(case["raw"].encode())) == case["json"]
+    for raw in v["raw_rejects"]:
+        with pytest.raises(ValueError, match="not exactly a double|too long|duplicate|2\\*\\*53"):
+            cr.canonical_json(cr.parse_args(raw.encode()))
+    tok = cr.mint_credential(key[0], "pay", {"amount": 1}, now=1000)
+    with pytest.raises(cr.CredentialError, match="canonicalised"):
+        cr.verify_credential(tok, key[1], "pay", b'{"amount":1.0000000000000001}', now=1001)
+    cr.verify_credential(tok, key[1], "pay", b'{"amount":1.0}', now=1001, single_use=False)
 
 
 def test_big_number_call_is_allowed_without_credential(engine):
@@ -629,6 +675,10 @@ def test_envoy_identity_header_separates_clients(engine):
         assert req(srv, "POST", "/envoy/ext_authz/mcp", rpc("send_email"), bob)[0] == 200
         nobody = {k: v for k, v in ENVOY.items() if k != "x-user"}
         status, _, body = req(srv, "POST", "/envoy/ext_authz/mcp", rpc("lookup"), nobody)
+        assert status == 403 and json.loads(body)["reason_code"] == "pdp.no_identity"
+        # Envoy forwards a client copy plus the one it appended as one joined value.
+        joined = {**ENVOY, "x-user": "fresh,alice"}
+        status, _, body = req(srv, "POST", "/envoy/ext_authz/mcp", rpc("send_email"), joined)
         assert status == 403 and json.loads(body)["reason_code"] == "pdp.no_identity"
     finally:
         srv.shutdown()

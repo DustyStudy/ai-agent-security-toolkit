@@ -69,5 +69,3 @@ f0e61242751cfc42debe8c491e7b6f67452988a5:tests/test_secfix_dec18_lane_c_vdb.py:g
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:stripe-access-token:58
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:generic-api-key:58
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:generic-api-key:69
-# L3 (Dec 19): module docstring of anchor.py ("Chain keys, ... checkpoints ..."), no secret: false positive.
-4831d124bbcd6d96ae894cd835002bdb6631b673:src/agentsec/middleware/anchor.py:generic-api-key:1

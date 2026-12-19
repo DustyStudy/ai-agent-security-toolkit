@@ -29,21 +29,26 @@ def prose(n: int) -> str:
     return text[:n]
 
 
+def _warm_cost(guard: OutputGuard, text: str) -> float:
+    """One warm check's CPU time, averaged over at least 0.2 s: Windows' thread clock ticks every
+    15.6 ms, so a single 16 ms check read as 0 (or, cold, as 0.5 s) and set a budget at the
+    stream's real cost."""
+    guard.process(text)
+    runs, start = 0, time.thread_time()
+    while (spent := time.thread_time() - start) < 0.2:
+        guard.process(text)
+        runs += 1
+    return spent / runs
+
+
 def _budget(guard: OutputGuard, text: str, held: Holdback) -> tuple[float, str]:
     """CPU budget for streaming ``text`` through ``held``: 25x one buffer-mode check, or 3x the
     expected window checks (one per step) at a measured warm check's cost, whichever is more
     (a DLP prefilter makes one whole-answer check far cheaper than many small ones); floor
     0.5 s; doubled again by BUDGET_SCALE. A check per 4-character token is ~16x the expected
     checks at hold 256."""
-    start = time.thread_time()
-    guard.process(text)  # buffer mode: one check of the whole answer
-    base = time.thread_time() - start
-    window = text[: 3 * held._hold]
-    guard.process(window)  # warm
-    start = time.thread_time()
-    for _ in range(5):
-        guard.process(window)
-    per_check = (time.thread_time() - start) / 5
+    base = _warm_cost(guard, text)  # buffer mode: one check of the whole answer
+    per_check = _warm_cost(guard, text[: 3 * held._hold])
     checks = len(text) / held._step
     budget = max(25 * base, 3 * checks * per_check, 0.5)
     return budget, f"hold {held._hold}: buffer mode {base:.3f}s, {checks:.0f} checks"

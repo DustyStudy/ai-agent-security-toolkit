@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from agentsec.configscan import ConfigFinding, _no_duplicates, _write_atomic
-from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.injection import InjectionScanner, _emoji_base, _script_or_emoji
 from agentsec.middleware.redact import fold
 
 MANIFEST_VERSION = 1
@@ -91,10 +91,25 @@ def _unseen(c: str) -> bool:
     )
 
 
+def _needed(prev: str, c: str, nxt: str) -> bool:
+    """An invisible that ordinary text needs, as the injection scanner excuses it: an emoji
+    style selector after a symbol ("\u26a0\ufe0f"), a joiner beside a script letter or
+    emoji (Persian ZWNJ, emoji families), a soft hyphen inside a word."""
+    if "\ufe00" <= c <= "\ufe0f":
+        return _emoji_base(prev)
+    if c in "\u200c\u200d":
+        return _script_or_emoji(prev) or _script_or_emoji(nxt)
+    return c == "\u00ad" and prev.isalpha() and nxt.isalpha()
+
+
 def scan_text(item: str, text: str, scanner: InjectionScanner) -> list[ConfigFinding]:
     findings = []
     body = text.removeprefix("\ufeff")  # a UTF-8 BOM marks the encoding, it hides nothing
-    unseen = [c for c in body if _unseen(c)]
+    unseen = [
+        c
+        for i, c in enumerate(body)
+        if _unseen(c) and not _needed(body[i - 1 : i], c, body[i + 1 : i + 2])
+    ]
     if unseen:
         hidden = sorted(set(unseen))
         shown = ", ".join(f"U+{ord(c):04X}" for c in hidden[:_HIDDEN_SHOWN])

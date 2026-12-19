@@ -80,7 +80,7 @@ from agentsec.integrations.litellm_policy import (
     _Stop,
     audit_parts,
 )
-from agentsec.integrations.mcp import scan_tool_definitions
+from agentsec.integrations.mcp import _strings, scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware import redact as redact_rules
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
@@ -786,6 +786,9 @@ def _peer(scope: Scope) -> str | None:
     return str(client[0]) if client else None
 
 
+_TOOL_CHOICES = ("none", "auto", "required")
+
+
 def _content_part(part: Any) -> dict[str, Any]:
     """One message content part, rebuilt: text or an image. Nothing else is forwarded.
 
@@ -795,8 +798,15 @@ def _content_part(part: Any) -> dict[str, Any]:
     kind = part.get("type") if isinstance(part, dict) else None
     if kind == "text" and isinstance(part.get("text"), str):
         return {"type": "text", "text": part["text"]}
-    if kind == "image_url" and part.get("image_url") is not None:
-        return {"type": "image_url", "image_url": part["image_url"]}
+    ref = part.get("image_url") if kind == "image_url" else None
+    if isinstance(ref, dict):
+        # Rebuilt: other keys would reach the model unscanned.
+        out = {"url": ref.get("url")}
+        if ref.get("detail") in ("auto", "low", "high"):
+            out["detail"] = ref["detail"]
+        return {"type": "image_url", "image_url": out}
+    if ref is not None:
+        return {"type": "image_url", "image_url": ref}
     raise HttpError(400, "unsupported message content part", "bad_request")
 
 
@@ -861,6 +871,24 @@ def _tool_fields(tool: dict[str, Any]) -> dict[str, Any]:
     return {"type": "function", "function": out}
 
 
+def _split_tool_signals(scanner: InjectionScanner, tools: list[dict[str, Any]]) -> list[str]:
+    """Injection signals of an instruction split across tool definitions, which each scan clean
+    alone: a chat template renders every tool into one text the model reads."""
+    # Each tool's strings in the order a template renders them, keys included (the scanner
+    # reads through a short gap such as "name send_email description"); an absent field adds
+    # no key, so it does not widen the gap between two tools.
+    parts = [
+        " ".join(_strings({k: v for k, v in _scannable(t).items() if v is not None})) for t in tools
+    ]
+    try:
+        join_budget(parts)
+    except _Stop:
+        # Refused unchecked, in monitor mode too, as for message parts.
+        raise HttpError(400, "request has too many tools to check", "too_many_parts") from None
+    found = _join_signals(scanner, parts, _live, budget=False)
+    return [] if found is None else list(found.signals)
+
+
 def header_secret(config: GatewayConfig) -> bytes | None:
     """``identity.header_secret``, read and checked: ConfigError if unreadable or too weak."""
     if config.header_secret_ref is None:
@@ -891,6 +919,24 @@ def check_startup(config: GatewayConfig) -> None:
         anchoring_from_env()
     except (ValueError, OSError, ImportError) as e:
         raise ConfigError(f"audit ({config.audit_file}): {e}") from None
+
+
+class _LeasedSink:
+    """The audit sink, closed while the replica id's lease may be lost: another replica may hold
+    the id by then and append to the same chain. A refused write is an OSError (fail closed)."""
+
+    def __init__(self, sink: AuditSink, lease: Any) -> None:
+        self._sink, self._lease = sink, lease
+
+    def write(self, record: dict[str, Any]) -> None:
+        if self._lease.lost:
+            raise OSError("replica lease lost: audit record not written")
+        self._sink.write(record)
+
+    def __getattr__(self, name: str) -> Any:  # chain_key, last_record, ...
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._sink, name)
 
 
 class Gateway:
@@ -960,6 +1006,8 @@ class Gateway:
                 sink = TeeSink(sink, *delivery)
         self.metrics = Metrics()
         self.metrics.delivery = delivery
+        if self._lease is not None:
+            sink = _LeasedSink(sink, self._lease)
         sink = CountingSink(sink, self.metrics)  # counts a record only once it was written
         # The chain head is read once here; bind() gives each request a logger on that chain.
         try:
@@ -2097,6 +2145,14 @@ class Gateway:
         self, req: dict[str, Any], log: AuditLogger, enforce: bool, policy: Policy
     ) -> list[str]:
         """Offer the model only tools the policy allows and whose definitions scan clean."""
+        choice, parallel = req.get("tool_choice"), req.get("parallel_tool_calls")
+        # Forwarded as sent otherwise, and unscanned: a string here is free text to the upstream.
+        if not (choice is None or isinstance(choice, dict) or choice in _TOOL_CHOICES):
+            raise HttpError(
+                400, "tool_choice must be none, auto, required or a tool", "bad_request"
+            )
+        if not (parallel is None or isinstance(parallel, bool)):
+            raise HttpError(400, "parallel_tool_calls must be true or false", "bad_request")
         if not enforce:
             return self._monitor_tools(req, log, policy)
         tools = req.pop("tools", None)
@@ -2119,6 +2175,11 @@ class Gateway:
                 continue
             kept.append(_tool_fields(t))
         flagged = {f.tool for f in scan_tool_definitions([_scannable(t) for t in kept])}
+        kept_clean = [t for t in kept if t["function"]["name"] not in flagged]
+        if split := _split_tool_signals(self._scanner, kept_clean):
+            # Which tools hold the pieces is unknown: none of them reaches the model.
+            log.log("gateway_tool_definition_flagged", tools=["(joined)"], signals=split)
+            flagged |= {t["function"]["name"] for t in kept_clean}
         if flagged:
             log.log("gateway_tool_definition_flagged", tools=sorted(flagged))
             removed += sorted(flagged)
@@ -2169,6 +2230,8 @@ class Gateway:
             if rule is None or not rule.allow:
                 would.append(str(name))
         would += [f.tool for f in scan_tool_definitions([_scannable(t) for t in named])]
+        if _split_tool_signals(self._scanner, named):
+            would += [str(t["function"].get("name")) for t in named]
         if would:
             log.log("gateway_tools_removed", tools=sorted(set(would)), enforced=False)
         return []

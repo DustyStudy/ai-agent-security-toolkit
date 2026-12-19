@@ -43,7 +43,10 @@ spec:
 {{- /* An empty peer ({}) or a bare namespaceSelector: {} matches everything: a typo, not a peer. */}}
 {{- range $name, $peers := dict "ingressFrom" $np.ingressFrom "egress.upstreams" $eg.upstreams "egress.redis" $eg.redis "egress.jwks" $eg.jwks "egress.dns" $eg.dns }}
 {{- range $peers }}
-{{- if or (not .) (and (hasKey . "namespaceSelector") (not .namespaceSelector) (not .podSelector)) }}
+{{- /* A selector with no matchLabels and no matchExpressions ({matchLabels: {}} too) selects all. */}}
+{{- $ns := and (kindIs "map" .) (hasKey . "namespaceSelector") (not (default dict .namespaceSelector).matchLabels) (not (default dict .namespaceSelector).matchExpressions) }}
+{{- $pod := or (not (kindIs "map" .)) (not .podSelector) (and (not .podSelector.matchLabels) (not .podSelector.matchExpressions)) }}
+{{- if or (not .) (and $ns $pod) }}
 {{- fail (printf "networkPolicy.%s has a peer that matches every pod or address (%s); name the peers" $name (toJson .)) }}
 {{- end }}
 {{- end }}

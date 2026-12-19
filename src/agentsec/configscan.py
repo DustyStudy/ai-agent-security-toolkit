@@ -225,9 +225,19 @@ _YAML_MERGE = "tag:yaml.org,2002:merge"
 _YAML12_NUMBER = re.compile(
     r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?|0o[0-7]+|0x[0-9a-fA-F]+"
 )
-# A Windows junction is treated as a symlink. Python 3.11 cannot tell, and walks it as a
-# directory: its files are still listed, under the junction's name.
-_isjunction = getattr(os.path, "isjunction", lambda _path: False)
+
+
+# A Windows junction is treated as a symlink; Python 3.11 has no os.path.isjunction.
+def _isjunction_311(path: os.PathLike[str] | str) -> bool:
+    """os.path.isjunction for Python 3.11, which lacks it: a Windows mount-point reparse tag."""
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except (OSError, ValueError):
+        return False
+    return bool(tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003))
+
+
+_isjunction = getattr(os.path, "isjunction", _isjunction_311)
 # Top-level keys whose members are listed one by one, so a diff names the server or hook event.
 _EXPANDED = {
     "mcpservers": "mcp_server",

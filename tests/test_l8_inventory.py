@@ -199,6 +199,17 @@ def test_junction_out_of_root_not_followed(tmp_path):
     assert not kinds(scan_inventory(root), "dependency")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="junctions are Windows only")
+def test_junction_not_followed_without_os_path_isjunction(tmp_path, monkeypatch):
+    # Python 3.11 has no os.path.isjunction; the fallback must still see the junction.
+    from agentsec import configscan
+
+    monkeypatch.setattr(configscan, "_isjunction", configscan._isjunction_311)
+    test_junction_out_of_root_not_followed(tmp_path)
+    assert not configscan._isjunction_311(tmp_path / "outside")
+    assert not configscan._isjunction_311(tmp_path / "missing")
+
+
 def test_skipped_dirs(tmp_path):
     put(tmp_path, "node_modules/x/package.json", json.dumps({"dependencies": {"openai": "1"}}))
     put(tmp_path, ".venv/requirements.txt", "openai\n")

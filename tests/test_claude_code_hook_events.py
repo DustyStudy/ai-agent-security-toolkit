@@ -484,6 +484,35 @@ def test_commit_hidden_by_order_or_wrapper_is_still_checked(repo, tmp_path, comm
     assert result.exit_code == BLOCK and "s.txt" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -C ../other git commit -m x",  # the wrapper changes folder, the hook did not follow
+        "env --chdir=../other git commit -m x",
+        "sudo -D ../other git commit -m x",
+        "git --attr-source HEAD commit -m x",  # HEAD is the option's value, not the subcommand
+        "/usr/lib/git-core/git-commit -m x",
+    ],
+)
+def test_commit_through_wrapper_folder_or_odd_form_is_checked(repo, tmp_path, command):
+    other = init_repo(tmp_path / "other")
+    stage(other, "s.txt", f"T = {GH_TOKEN}\n")
+    stage(repo, "s.txt", f"T = {GH_TOKEN}\n")
+    if "attr" not in command and "git-core" not in command:
+        git(repo, "reset", "-q", "s.txt")  # the secret is only where the wrapper goes
+    result = run(bash(command, repo), tmp_path / "state")
+    assert result.exit_code == BLOCK, command
+
+
+def test_secret_in_a_commit_trailer_is_caught(repo, tmp_path):
+    stage(repo, "ok.txt", "fine\n")
+    for flag in ("--trailer", "--trailer=", "--trai"):
+        sep = "" if flag.endswith("=") else " "
+        command = f'git commit -m x {flag}{sep}"Token: {GH_TOKEN}"'
+        result = run(bash(command, repo), tmp_path / "state")
+        assert result.exit_code == BLOCK, command
+
+
 def test_git_add_then_commit_with_placeholders_passes(repo, tmp_path):
     (repo / ".env.example").write_text("API_KEY=changeme\nOPENAI_API_KEY=sk-EXAMPLE\n")
     result = run(bash("git add .env.example && git commit -m x", repo), tmp_path / "state")

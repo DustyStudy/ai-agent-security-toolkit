@@ -24,8 +24,8 @@ import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
 from agentsec import profiles
+from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
 from agentsec.types import Action, Outcome, action_for_risk, check_tiers
 
 Classifier = Callable[[list[str]], Sequence[float]]

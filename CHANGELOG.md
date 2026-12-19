@@ -33,6 +33,7 @@ Fixes from the Dec 19 security review of this release (review lanes per area, pl
 
 - **Gateway: `identity.header_secret`.** In header mode, loopback peers must send it in `X-Agentsec-Proxy-Secret`, which closes identity spoofing through `kubectl port-forward` and other containers in the pod. Header mode without it logs a start-up warning.
 - **Gateway start-up errors.** Audit key, anchoring and unreadable secret-file errors at start-up are reported as "invalid gateway config" (exit 2) instead of a traceback, and `agentsec serve --check` now runs those checks too (the header secret, the Redis URL, the audit key and anchoring variables), so it no longer passes a config that `serve` refuses.
+- **Detection, second pass.** Encoded orders inside HTML comments, XML attributes and CDATA are caught; CamelCase document names are read as words; honeytokens split across arguments with padding are caught; a recorded secret split into pieces of 10 or more characters is caught. Policy learn pairs concurrent calls exactly by a new `call_id` field on guard audit records. Re-attaching a plan no longer restores its taint waiver. Known limits: file names starting with `test_` stay exempt, and secret pieces under 10 characters are not caught.
 
 ### Added
 - **Helm `extraVolumes`**: pod volumes for the sidecars, such as a ConfigMap with oauth2-proxy's alpha config.

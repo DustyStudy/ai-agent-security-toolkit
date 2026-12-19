@@ -79,7 +79,9 @@ runs:
         "$bin/python" -m pip install --quiet --require-hashes \
           -r "$ACTION_PATH/requirements/requirements-runtime.txt" \
           -r "$ACTION_PATH/requirements/requirements-build.txt"
-        "$bin/python" -m pip install --quiet --no-deps --no-build-isolation "$ACTION_PATH"
+        # Editable: the main wheel leaves out agentsec.fuzzer (shipped as agentsec-fuzz), and the
+        # action needs it; the source tree it runs from has it.
+        "$bin/python" -m pip install --quiet --no-deps --no-build-isolation -e "$ACTION_PATH"
         echo "AGENTSEC=$bin/agentsec" >> "$GITHUB_ENV"
         mkdir -p "$RUNNER_TEMP/agentsec-sarif"
 

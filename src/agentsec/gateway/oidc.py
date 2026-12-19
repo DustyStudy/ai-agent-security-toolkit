@@ -16,6 +16,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from agentsec.gateway.tokens import name_key, name_keys
+
 # Asymmetric only. HS* would let anyone holding the (public) JWKS mint tokens if a key were ever
 # loaded as an HMAC secret, and "none" is not a signature.
 SUPPORTED_ALGORITHMS = frozenset(
@@ -52,6 +54,8 @@ class OidcSettings:
     require_mfa: bool = False  # set: the sign-in must show MFA in `amr` or `acr`
     mfa_amr: tuple[str, ...] = ("mfa",)  # RFC 8176 values, any one is enough
     mfa_acr: tuple[str, ...] = ()  # acr values that mean MFA at your IdP
+    # set: an address as the user name needs email_verified true; off, a missing claim passes
+    require_email_verified: bool = False
 
 
 def fetch_jwks(url: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -108,9 +112,9 @@ class OidcVerifier:
         self._clock = clock
         self._lock = threading.Lock()
         self._keys: dict[str, tuple[Any, Any]] = {}  # kid -> (PyJWK, the JWK's own "alg")
-        # casefolded user -> time of a session revocation: tokens issued at or before it are
-        # refused, in any letter case of the name (as the disabled list and SCIM match it).
-        self.revoked_before: dict[str, float] = {}
+        # user -> time of a session revocation: tokens issued at or before it are refused, in
+        # any letter case or Unicode form of the name (as the disabled list and SCIM match it).
+        self.revoked_before = _ByName()
         self._fetched_at: float | None = None
         self._last_attempt = -math.inf
 
@@ -202,16 +206,17 @@ class OidcVerifier:
         ):
             raise TokenRejected(f"claim {s.user_claim!r} is missing or not a usable string")
         # An IdP that says the address is unverified (self-registration, social sign-up) lets
-        # anyone claim alice@corp: never take it as the identity. Absent: the IdP must verify.
+        # anyone claim alice@corp: never take it as the identity. Absent: refused only with
+        # require_email_verified (Entra ID access tokens never carry the claim).
         # Also an address in another claim (Keycloak's email-as-username, preferred_username).
-        verified = claims.get("email_verified", True)
+        verified = claims.get("email_verified", None if s.require_email_verified else True)
         as_email = s.user_claim.casefold() == "email" or "@" in user
         if as_email and verified is not True and verified != "true":
             raise TokenRejected("claim 'email' is not verified (email_verified)")
         iat = claims.get("iat")
         if not isinstance(iat, int | float) or not math.isfinite(iat):
             raise TokenRejected("claim 'iat' must be a number")  # PyJWT accepts "123" too
-        cutoff = self.revoked_before.get(user.casefold())
+        cutoff = self.revoked_before.get(user)
         # iat is the IdP's clock, cutoff the gateway's: allow the same skew, failing safe.
         if cutoff is not None and iat <= cutoff + s.leeway_s:
             raise TokenRejected("token issued before the user's sessions were revoked")
@@ -221,6 +226,25 @@ class OidcVerifier:
         if s.require_mfa and not _signed_in_with_mfa(claims, s):
             raise MfaRequired(user, "sign-in did not use multi-factor authentication")
         return user, tuple(g for g in raw_groups if g), float(iat)
+
+
+class _ByName:
+    """Keyed by ``name_key`` whatever form of the name a caller writes or reads with.
+
+    Not a dict: a dict method this class does not define (update, setdefault) would skip it.
+    """
+
+    def __init__(self) -> None:
+        self._by_key: dict[str, float] = {}
+
+    def __setitem__(self, user: str, when: float) -> None:
+        self._by_key[name_key(user)] = when
+
+    def get(self, user: str, default: Any = None) -> Any:
+        # Also the casefolded name's key: app.py writes user.casefold(), whose key differs
+        # for a few names (iota subscript). The latest matching cutoff holds.
+        found = [self._by_key[k] for k in set(name_keys(user)) if k in self._by_key]
+        return max(found) if found else default
 
 
 def _signed_in_with_mfa(claims: dict[str, Any], s: OidcSettings) -> bool:

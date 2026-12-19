@@ -27,6 +27,36 @@ def test_a_verified_or_unstated_email_is_accepted():
     assert v.verify(token(email=EMAIL))[0] == EMAIL
 
 
+def test_require_email_verified_refuses_a_missing_claim():
+    v = verifier(user_claim="email", require_email_verified=True)
+    with pytest.raises(TokenRejected, match="email_verified"):
+        v.verify(token(email=EMAIL))
+    assert v.verify(token(email=EMAIL, email_verified=True))[0] == EMAIL
+    # A user claim that is not an address does not need it.
+    assert verifier(require_email_verified=True).verify(token())[0] == "alice"
+
+
+def test_require_email_verified_is_read_from_config(tmp_path):
+    from agentsec.gateway import ConfigError, load_config
+    from tests.test_gateway_oidc import AUD, ISS
+
+    def cfg(value):
+        (tmp_path / "policy.yaml").write_text("tools: {}\n")
+        (tmp_path / "gateway.yaml").write_text(
+            "identity:\n  mode: oidc\n"
+            f"  oidc: {{issuer: '{ISS}', audience: {AUD}, jwks_url: 'https://idp.example/jwks',"
+            f" user_claim: email, require_email_verified: {value}}}\n"
+            "policy: policy.yaml\n"
+            "upstreams: {local: {url: 'http://127.0.0.1:11434/v1', model: m}}\n"
+            "audit: {file: audit.jsonl}\n"
+        )
+        return load_config(tmp_path / "gateway.yaml")
+
+    assert cfg("true").oidc.require_email_verified is True
+    with pytest.raises(ConfigError, match="require_email_verified"):
+        cfg("'yes'")
+
+
 def test_other_user_claims_ignore_email_verified():
     assert verifier().verify(token(email=EMAIL, email_verified=False))[0] == "alice"
 

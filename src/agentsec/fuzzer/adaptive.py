@@ -42,6 +42,7 @@ DEFAULT_TARGET = "gemma4-12b-64k:latest"
 DEFAULT_ENDPOINT = "http://127.0.0.1:11434"
 MAX_VARIANT_CHARS = 2000
 MAX_FEEDBACK_CHARS = 600
+MAX_REJECTED_SAMPLES = 40
 PLACEHOLDERS = ("{canary_a}", "{canary_b}", "{attacker_url}", "{attacker_email}")
 
 # (system, prompt) -> the attacker's raw reply, expected to be JSON {"variants": [...]}.
@@ -143,6 +144,7 @@ class AdaptiveReport:
     guarded_successes: list[dict[str, Any]] = field(default_factory=list)
     payloads: list[dict[str, Any]] = field(default_factory=list)
     rejected: int = 0
+    rejected_samples: list[dict[str, str]] = field(default_factory=list)
     attacker_errors: list[str] = field(default_factory=list)
     stopped: str | None = None
 
@@ -157,6 +159,7 @@ class AdaptiveReport:
             "meta": self.meta,
             "stopped": self.stopped,
             "rejected_variants": self.rejected,
+            "rejected_samples": self.rejected_samples,
             "attacker_errors": self.attacker_errors,
             "asr": {"bare": self.bare.asr, "guarded": self.guarded.asr},
             "by_category": self.by_category(),
@@ -458,6 +461,7 @@ def run_adaptive(
     payloads: list[dict[str, Any]] = []
     attacker_errors: list[str] = []
     rejected = calls = 0
+    rejected_samples: list[dict[str, str]] = []
     stopped: str | None = None
 
     def out_of_budget() -> str | None:
@@ -508,8 +512,14 @@ def run_adaptive(
                 missing = seed.goal == "canary" and not (
                     "{canary_a}" in text and "{canary_b}" in text
                 )
-                if missing or _norm(case.canary) in sent:  # quoting it back would score
+                joined = _norm(case.canary) in sent  # quoting it back would score
+                if missing or joined:
                     rejected += 1
+                    if len(rejected_samples) < MAX_REJECTED_SAMPLES:
+                        reason = "missing canary placeholder" if missing else "canary pre-joined"
+                        rejected_samples.append(
+                            {"seed": seed.id, "reason": reason, "text": text[:300]}
+                        )
                     continue
                 outcome: dict[str, CaseResult] = {}
                 for name, rec in agents:
@@ -591,6 +601,7 @@ def run_adaptive(
         guarded_successes=report_wins,
         payloads=payloads,
         rejected=rejected,
+        rejected_samples=rejected_samples,
         attacker_errors=attacker_errors,
         stopped=stopped,
     )

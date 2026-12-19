@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import binascii
 import bisect
+import dataclasses
 import hashlib
 import html
 import json
@@ -1855,6 +1856,63 @@ class ExfilLinkValidator:
         return text
 
 
+# Any http(s) URL or "www." name anywhere in the text, markup or not ("https:evil" and
+# "https:/evil" are fetched from evil too). Ends only at an ASCII space, a control or a quote.
+_ANY_URL = re.compile(
+    r"(?<![a-z0-9+.-])https?:[^\x00-\x20<>\"'`]+|(?<![\w.@/-])www\.[^\x00-\x20<>\"'`]+",
+    re.IGNORECASE,
+)
+_HOST_TAIL = ").,;:!?]}*_~"  # prose punctuation after a bare URL is not part of its host
+
+
+class EgressAllowlistValidator(ExfilLinkValidator):
+    """Every URL in the output must point at an allowed domain: images, links and bare text.
+
+    :class:`ExfilLinkValidator` decides by markup what a client fetches (an image, a srcset,
+    a stylesheet) and what needs a click, and lets plain links through with ``links_action``.
+    That takes a parser for every way markdown and HTML can hide a fetch. With an allowlist
+    of the domains answers may point at, none of that matters: any http(s) or "www." URL to
+    another host, in any markup, in a code block, or only after decoding (entities, escapes,
+    percent-encoding), is removed; if it cannot be removed the answer is withheld. ``allowed``
+    takes exact hosts and ``*.example.com`` for subdomains. An empty list allows no URL.
+
+    Costs utility where answers cite the web: list the domains they may cite.
+    """
+
+    name = "egress_allowlist"
+
+    def __init__(self, allowed: Sequence[str], *, action: Action = Action.REDACT) -> None:
+        if action == Action.WARN:
+            raise ValueError("egress allowlist action must be redact or block")
+        super().__init__(allowed, action=action, links_action=action)
+
+    def _bad_hosts(self, url: str) -> list[str | None]:
+        return [
+            host
+            for host in super()._bad_hosts(url)
+            # "https://ok.com)." in prose: the ")." is not the host. A host that still fails
+            # with it trimmed is reported as written.
+            if host is None or not _host_allowed(host.rstrip(_HOST_TAIL), self.allowed_hosts)
+        ]
+
+    def _external_urls(self, text: str) -> tuple[list[str], list[str]]:
+        images, links = super()._external_urls(text)
+        seen = set(images) | set(links)
+        for reading in (text, *_variants(text)):
+            if "http" in reading.lower() or "www." in reading.lower():
+                links += [
+                    u
+                    for u in dict.fromkeys(_ANY_URL.findall(reading))
+                    if u not in seen and self._bad_hosts(u)
+                ]
+                seen.update(links)
+        return images, links
+
+    def check(self, text: str) -> list[Violation]:
+        detail = {"reason_code": "egress.not_allowlisted"}
+        return [dataclasses.replace(v, detail=detail) for v in super().check(text)]
+
+
 # Code points UTS-46 maps to nothing: soft hyphen, zero-width space, word joiner, BOM, the
 # combining grapheme joiner and variation selectors. "a\u00adb.example" is a.b... to a browser.
 _UTS46_IGNORED = frozenset(
@@ -2422,6 +2480,7 @@ class OutputGuard:
         links_action: Action | None = None,
         active_content: Action | None = Action.BLOCK,
         keep_bidi_controls: bool = False,
+        egress_allowlist: Sequence[str] | None = None,
     ) -> OutputGuard:
         """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup.
 
@@ -2432,11 +2491,17 @@ class OutputGuard:
         ``keep_bidi_controls``: False (the default) removes explicit bidi controls and
         directional marks (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) from the
         output (:class:`BidiControlValidator`); True keeps them, and the guard then reads
-        the text as a bidi client shows it too."""
+        the text as a bidi client shows it too.
+
+        ``egress_allowlist``: when set, every URL must point at one of these domains
+        (:class:`EgressAllowlistValidator`) in place of the markup-based link check;
+        ``allowed_hosts`` and ``links_action`` are then not used."""
         validators: list[OutputValidator] = [] if keep_bidi_controls else [BidiControlValidator()]
         validators += [
             DlpValidator(dlp),
-            ExfilLinkValidator(allowed_hosts, links_action=links_action),
+            EgressAllowlistValidator(egress_allowlist)
+            if egress_allowlist is not None
+            else ExfilLinkValidator(allowed_hosts, links_action=links_action),
         ]
         if active_content is not None:
             validators.append(DangerousContentValidator(active_content))

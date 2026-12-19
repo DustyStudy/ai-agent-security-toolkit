@@ -75,5 +75,7 @@ a67fca13a7d06f27bff2bdd256d31ba5fbd010d0:sdks/testdata/vectors.json:jwt:83
 1422f19f9483080a156aebff5badc4be6ce7891b:sdks/testdata/vectors.json:jwt:88
 # Placeholder in the anchor.py module docstring (L3 audit anchoring). Not a secret.
 4831d124bbcd6d96ae894cd835002bdb6631b673:src/agentsec/middleware/anchor.py:generic-api-key:1
-# README prose in the 0.26.0 integration PR ("HMAC-keyed hash chain, Ed25519-signed"), reworded in the next commit. Not a secret.
+# README audit-log prose, reworded in the next commit. Not a secret.
 7b0be9280db9e1a022011b405ae0ba9b2ae0aa2e:README.md:generic-api-key:44
+# The previous comment quoted that prose and matched the same rule. Not a secret.
+222b9f6202d4a96d0f5b9ec4c30911dc7c33360e:.gitleaksignore:generic-api-key:78

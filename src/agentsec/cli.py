@@ -563,9 +563,14 @@ def cmd_scan_workflows(args: argparse.Namespace) -> int:
 def cmd_hook(args: argparse.Namespace) -> int:
     # Every failure must end in exit code 2: any other code lets the tool call through.
     try:
-        from agentsec.integrations.claude_code import handle
+        from agentsec.integrations.claude_code import handle, taint_unread
 
-        event = json.loads(sys.stdin.buffer.read())
+        raw = sys.stdin.buffer.read()
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError):
+            taint_unread(raw, args.state_dir)  # then blocks, below
+            raise
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
         policy = Policy.from_yaml(args.policy)

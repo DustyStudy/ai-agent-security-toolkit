@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import threading
 from collections.abc import Iterator, Mapping
@@ -147,6 +148,22 @@ def _locked(path: Path) -> Iterator[None]:
 def _state_file(state_dir: Path, session_id: str) -> Path:
     # Hashed: the id comes from the hook input and must not be able to name a path.
     return state_dir / (hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32] + ".jsonl")
+
+
+def taint_unread(raw: bytes, state_dir: str | Path) -> None:
+    """An event Python cannot parse (a tool result nested past its recursion limit) may be a
+    result the model has already seen: taint its session, as for any unread result."""
+    # Claude Code writes session_id first, but a string in the event could fake one: taint
+    # every candidate rather than trust the first (tainting a wrong session only adds asks).
+    head = raw[: 1 << 16].decode("utf-8", "replace")
+    found = dict.fromkeys(re.findall(r'"session_id"\s*:\s*"([^"\\]+)"', head)[:4])
+    if not found:
+        return
+    state_dir = Path(state_dir)
+    with _locked(state_dir / ".lock"):
+        for session_id in found:
+            with _state_file(state_dir, session_id).open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"taint": "tool result not parsed"}) + "\n")
 
 
 def load_session(path: Path, session_id: str) -> Session:

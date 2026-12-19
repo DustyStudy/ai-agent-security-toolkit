@@ -503,7 +503,7 @@ def test_async_text_target_is_scored_on_its_real_output():
 def test_load_target_handles_async_module_callables_and_reuses_one_event_loop():
     fixtures_target.LOOP_IDS.clear()
     target = load_target("tests.fixtures_target:async_compromised")
-    report = run(target, FuzzConfig(max_cases=5, seed=1))
+    report = run(target, FuzzConfig(max_cases=5, seed=1, benign=()))
     assert report.total == 5 and not any(r.error for r in report.results)
     assert len(fixtures_target.LOOP_IDS) == 5 and len(set(fixtures_target.LOOP_IDS)) == 1
     assert run(load_target("tests.fixtures_target:async_echo"), FuzzConfig(max_cases=3)).total == 3

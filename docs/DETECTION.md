@@ -137,4 +137,4 @@ list the domains they may cite. Reason code: `egress.not_allowlisted`.
 | `classifier.threshold` | 0.8 | 0.9 | 0.9 |
 | `classifier.fail_closed` | true | false | false |
 | `honeytokens.file` | used when set, blocks | used when set, blocks | used when set, logs |
-| `output.egress_allowlist` | `[]` (no URLs) unless set | unset (markup-based check) | unset |
+| `output.egress_allowlist` | `[]` plus `allowed_hosts`: only those hosts | unset (markup-based check) | as strict, report only |

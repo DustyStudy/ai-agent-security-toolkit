@@ -2729,6 +2729,66 @@ _EMAIL = _Rule(
 # _RULES for the unfolded text, with ASCII-only \b, \w and \d: a trailing superscript or
 # fullwidth digit is a word character to a Unicode \b, so it would hide the value's end there too.
 _SECRET_RULES = tuple(r for r in _RULES if r.category == "secret")
+# Vendor-prefixed tokens: next to no false positives, so these alone also run on the decoded
+# base64 and the despaced views below (a ghp_ token sent base64-encoded or as "g h p _ ...").
+_PREFIXED_KINDS = frozenset(
+    {
+        "aws_access_key_id",
+        "gateway_access_token",
+        "github_token",
+        "github_fine_grained_pat",
+        "gitlab_token",
+        "sendgrid_api_key",
+        "digitalocean_token",
+        "shopify_token",
+        "databricks_token",
+        "npm_token",
+        "huggingface_token",
+        "pypi_token",
+        "tailscale_key",
+        "slack_token",
+        "anthropic_api_key",
+        "google_oauth_token",
+        "openai_style_api_key",
+        "google_api_key",
+        "stripe_api_key",
+    }
+)
+_PREFIXED_RULES = tuple(
+    r for r in _RULES if r.kind in _PREFIXED_KINDS and r.group == 0 and r.check is None
+)
+# A run of single characters each followed by one space or tab: "g h p _ A b C ...".
+_SPACED_RUN = re.compile(r"\S(?:[ \t]\S){15,}+")
+# A base64 or base64url run long enough to hold a token (24 characters = 18 bytes).
+_B64_RUN = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}+=?=?")
+_MAX_DECODED_VIEWS = 256  # runs decoded per text: bounded work on a text of many short runs
+
+
+def _spaced_views(text: str) -> list[tuple[str, list[int], list[int]]]:
+    """``text``'s spaced-out runs with the spaces taken out, each character mapped back."""
+    out = []
+    for m in _SPACED_RUN.finditer(text):
+        starts = list(range(m.start(), m.end(), 2))
+        out.append(("".join(text[i] for i in starts), starts, [i + 1 for i in starts]))
+    return out
+
+
+def _b64_views(text: str) -> list[tuple[str, list[int], list[int]]]:
+    """``text``'s base64 runs decoded, every decoded character mapped to its whole run."""
+    out = []
+    for m in itertools.islice(_B64_RUN.finditer(text), _MAX_DECODED_VIEWS):
+        run = m[0].rstrip("=").replace("-", "+").replace("_", "/")
+        run = run[: len(run) - 1] if len(run) % 4 == 1 else run + "=" * (-len(run) % 4)
+        try:
+            decoded = base64.b64decode(run, validate=True).decode("latin-1")
+        except ValueError:
+            continue
+        if not decoded.isprintable():
+            decoded = "".join(c if c.isprintable() else " " for c in decoded)
+        out.append((decoded, [m.start()] * len(decoded), [m.end()] * len(decoded)))
+    return out
+
+
 _RAW_RULES = tuple(
     replace(r, pattern=re.compile(r.pattern.pattern, r.pattern.flags & ~re.UNICODE | re.ASCII))
     for r in _RULES
@@ -3269,6 +3329,12 @@ def find_sensitive(
         # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
         esc = _ESC if escapes else _HTML_REF
         passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin, esc))
+    if builtin:
+        # A vendor token base64-encoded, or spelled out with a space after every character.
+        # shortcut: one decoding round at the run's own alignment; hex, base32 and nested
+        # encodings are not read (docs/DETECTION.md).
+        passes.extend((*view, _PREFIXED_RULES) for view in _spaced_views(prefix))
+        passes.extend((*view, _PREFIXED_RULES) for view in _b64_views(prefix))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char, controls=True)

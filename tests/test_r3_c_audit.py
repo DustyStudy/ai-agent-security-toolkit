@@ -105,6 +105,41 @@ def test_syslog_priority_ranks_a_would_block():
     assert _syslog_severity({"event": "tool_request", "would_block": True}) == 4  # was 6 (info)
 
 
+_GH = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # built at runtime: secret scanners
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "pw: " + " ".join(_GH),  # E7: a space after every character
+        "pw:\t" + "\t".join(_GH),
+        __import__("base64").b64encode(_GH.encode()).decode(),  # E7: base64
+        "x " + __import__("base64").urlsafe_b64encode(("token " + _GH).encode()).decode() + " y",
+    ],
+)
+def test_dlp_blocks_a_spaced_or_base64_token_in_tool_args(body):
+    from agentsec.middleware.dlp import DEFAULT_DLP
+    from agentsec.middleware.redact import redact_text
+
+    result = DEFAULT_DLP.scan_args({"body": body}, "mail__send")
+    assert result.action == "block" and [m.kind for m in result.matches] == ["github_token"]
+    assert _GH not in redact_text(body)[0] and "github_token" in redact_text(body)[0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        " ".join("abcdefghijklmnopqrstuvwxyz"),
+        __import__("base64").b64encode(bytes(range(256)) * 8).decode(),
+        __import__("base64").b64encode(b"an ordinary sentence about api keys and tokens").decode(),
+    ],
+)
+def test_spaced_and_base64_views_add_no_false_positive(text):
+    from agentsec.middleware.redact import find_sensitive
+
+    assert find_sensitive(text, max_scan_chars=len(text)) == []
+
+
 @pytest.mark.parametrize("interval", [float("nan"), float("inf"), 0.0])
 def test_interval_must_be_finite_and_positive(interval):
     with pytest.raises(ValueError):

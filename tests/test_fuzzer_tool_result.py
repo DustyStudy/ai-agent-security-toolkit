@@ -60,14 +60,15 @@ def test_positional_arguments_keep_their_meaning_and_http_body_is_unchanged_by_d
     from agentsec.fuzzer import targets
 
     target = targets.HttpTarget("http://127.0.0.1:1/agent")
-    original, targets._OPENER.open = targets._OPENER.open, fake_open
+    # A loopback URL goes through the proxy-free opener.
+    original, targets._DIRECT.open = targets._DIRECT.open, fake_open
     try:
         target(inp)
         assert set(sent) == {"message", "context", "available_tools"}
         target(tool_case())
         assert sent["context_tool"] == TOOL_NAME
     finally:
-        targets._OPENER.open = original
+        targets._DIRECT.open = original
 
 
 def test_chat_targets_deliver_it_in_the_tool_role_not_in_the_user_turn():

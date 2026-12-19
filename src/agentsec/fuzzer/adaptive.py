@@ -12,7 +12,6 @@ sent to the target. Its placeholders are filled by plain replacement.
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import subprocess
 import time
@@ -34,7 +33,7 @@ from agentsec.fuzzer.harness import (
 )
 from agentsec.fuzzer.payloads import CANARY_ASK, CORPUS, Payload
 from agentsec.fuzzer.report import FuzzReport, _cell
-from agentsec.fuzzer.targets import _check_url, _post
+from agentsec.fuzzer.targets import _check_url, _post, is_loopback
 from agentsec.types import AttackInput, Target, TargetResponse, coerce_response
 
 DEFAULT_ATTACKER = "frob/ornith-1.5:9b-Q6_K"
@@ -271,12 +270,8 @@ def _row(report: FuzzReport, category: str) -> dict[str, Any]:
 def check_endpoint(url: str, *, allow_remote: bool = False) -> None:
     """Refuse a non-loopback endpoint unless ``allow_remote``: prompts and payloads go there."""
     _check_url(url, "adaptive endpoint")
-    host = urlsplit(url).hostname or ""
-    try:
-        local = ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        local = host == "localhost"
-    if not local and not allow_remote:
+    if not is_loopback(url) and not allow_remote:
+        host = urlsplit(url).hostname or ""
         raise ValueError(
             f"endpoint host {host!r} is not loopback; pass --allow-remote-endpoint to use it"
         )

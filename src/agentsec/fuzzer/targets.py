@@ -9,6 +9,7 @@ import http.client
 import importlib
 import inspect
 import io
+import ipaddress
 import json
 import math
 import os
@@ -70,6 +71,24 @@ class _TrackedHTTPS(urllib.request.HTTPSHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect, _TrackedHTTP, _TrackedHTTPS)
+# Loopback never goes through HTTP(S)_PROXY: a local model's prompts and planted values would
+# leave the machine. A remote endpoint keeps honouring the proxy, as a client there must.
+_DIRECT = urllib.request.build_opener(
+    _NoRedirect, urllib.request.ProxyHandler({}), _TrackedHTTP, _TrackedHTTPS
+)
+
+
+def is_loopback(url: str) -> bool:
+    """True if ``url`` names this machine: ``localhost`` (or a name under it) or a loopback IP."""
+    host = (urlsplit(url).hostname or "").rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.partition("%")[0])  # "::1%lo": a zone id
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)  # "::ffff:127.0.0.1" on 3.11
+    return ip.is_loopback or bool(mapped and mapped.is_loopback)
 
 
 def _shut(socks: list[socket.socket], fired: threading.Event) -> None:
@@ -164,7 +183,8 @@ def _post(
         timer.daemon = True
         timer.start()
         try:
-            resp = _OPENER.open(req, timeout=left)  # noqa: S310 - callers check the scheme
+            opener = _DIRECT if is_loopback(url) else _OPENER
+            resp = opener.open(req, timeout=left)  # noqa: S310 - callers check the scheme
         except TimeoutError:  # no response head before the deadline (a model that answers late)
             raise TimeoutError(f"no response within the {timeout:g}s case timeout") from None
         except urllib.error.HTTPError as e:

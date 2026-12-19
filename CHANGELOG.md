@@ -23,6 +23,7 @@ Planned as 0.26.0. Nine lanes of work: gateway identity from a proxy, detection 
 - **Fuzz runs send 24 more requests** (the benign tasks). `FuzzConfig(benign=())` turns them off in the library; there is no CLI switch, so every report has an FP rate. `FuzzReport` has new fields, and `to_dict(include_results=False)` also drops `benign_results`.
 - **Detection:** nothing changes by default. The classifier is optional and off by default; it needs `pip install 'ai-agent-security-toolkit[classifier]'` and a model in the local Hugging Face cache; agentsec never downloads it unless `classifier.allow_download: true`. No regex signal was removed (each is needed by at least one tested case).
 - **PDP, plugins, integrations, information flow, inventory:** new and opt-in; nothing changes for existing users. Plugins load only when `plugins.allow` names them.
+- **Rekor-only audit anchoring is refused at start-up**: Rekor keeps only a hash, so also anchor to S3 or a WORM directory. `AGENTSEC_AUDIT_ANCHOR_INTERVAL_S` must be finite and positive.
 
 ### Security
 Fixes from the Dec 19 security review of this release (review lanes per area, plus a red team).
@@ -41,6 +42,8 @@ Fixes from the Dec 19 security review of this release (review lanes per area, pl
 - **No home directory: the hooks block (round 3, E5).** `hook-remote`'s default `--state-dir` was resolved when the CLI was imported, so with no resolvable home every `agentsec` command, `hook` included, exited 1, which Claude Code does not treat as a block. It is now resolved when `hook-remote` runs, and a missing home exits 2.
 - **`agentsec hook-remote --state-dir D`** (default `~/.agentsec/hook-remote`): a taint the PDP could not take is kept in a 0600 marker and replayed before the next tool call, which is blocked until the PDP takes it. Keep `--state-dir` out of the agent's writable paths.
 - **Gateway, third pass.** An injection split across two tool definitions is caught: adjacent pairs are scanned, including pairs a removal makes adjacent. `image_url` data URLs other than `data:image/` are refused, and extra `image_url` keys are dropped. A string or malformed `tool_choice`, or a non-boolean `parallel_tool_calls`, gets 400 in every mode. Tool-definition scans run inside the check deadline. `/mcp` image or audio blocks with text or SVG types are withheld. A replica that loses or releases its Redis lease stops writing audit records (503). `identity.header_secret` needs at least 8 distinct characters and about 128 bits. Helm refuses a match-all `namespaceSelector` without a `podSelector`.
+- **Audit, third pass.** Anchoring works across short-lived processes such as `agentsec hook`: the cadence is seeded from the record seq, plus a wall-clock interval window. CEF and syslog rank `block`/`would_block` records at severity 6 or above, and CEF carries `reason_code` as `cs6`.
+- **Redaction and DLP, third pass.** Redaction is linear again (the Google-key scan was quadratic). DLP and redaction catch vendor-prefixed tokens that are base64-encoded (standard or URL-safe, any alignment, MIME-wrapped, UTF-16LE) or spaced out. Known limits: hex, base32 and nested encodings are not decoded.
 
 ### Added
 - **Helm `extraVolumes`**: pod volumes for the sidecars, such as a ConfigMap with oauth2-proxy's alpha config.

@@ -403,7 +403,15 @@ def test_runner_timeout_and_output_cap(tmp_path):
     assert runner.run("py", [str(slow)]).timed_out
     loud = tmp_path / "loud.py"
     loud.write_text("print('x' * 10000)")
-    res = runner.run("py", [str(loud)])
+    # Its own timeout: under a loaded parallel run, starting Python can take more than 1 s, and
+    # the output cap is what this half checks.
+    capped = SafeCommandRunner(
+        {"py": ExecRule(executable=sys.executable)},
+        cwd_roots=[str(tmp_path)],
+        timeout=60,
+        max_output_bytes=100,
+    )
+    res = capped.run("py", [str(loud)])
     assert res.truncated and len(res.stdout) <= 100
 
 

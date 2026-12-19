@@ -136,7 +136,7 @@ def test_a_lost_lease_makes_the_replica_unready(tmp_path):
     app = replica(tmp_path, redis, "r1", extra="admin:\n  port: 9100\n")
     redis.data[next(k for k in redis.data if k.endswith("replica:r1"))] = "someone-else"
     assert app._lease.renew_once() is False
-    app._lease.lost = True
+    app._lease._lost = True
     status, body = call(app.admin, path="/readyz", method="GET", headers=[(b"host", b"127.0.0.1")])
     assert status == 503 and body["status"] == "replica_lease_lost"
     app.close()
@@ -166,3 +166,54 @@ def test_shared_state_errors_are_typed_not_raw():
     redis.down = True
     with pytest.raises(SharedStateError, match="ConnectionError"):
         SharedState(redis).acquire("a", 1, 1)
+
+
+def test_a_lease_not_confirmed_for_its_ttl_is_lost_and_stops_requests(tmp_path, monkeypatch):
+    """Redis down longer than the lease: another replica could take the id, so stop serving."""
+    from agentsec.gateway import shared
+
+    now = [1000.0]
+    monkeypatch.setattr(shared.time, "monotonic", lambda: now[0])
+    redis = FakeRedis()
+    app = replica(tmp_path, redis, "r1")  # lease_s defaults to 30
+    redis.down = True
+    now[0] += 10
+    assert app._lease.renew_once() is True and not app._lease.lost  # a blip within the TTL
+    now[0] += 25
+    assert app._lease.renew_once() is False and app._lease.lost
+    redis.down = False
+    status, body = call(app, body=chat())
+    assert status == 503 and body["error"]["code"] == "replica_lease_lost"
+    app.close()
+
+
+def test_a_failed_expire_gives_the_concurrency_slot_back():
+    redis = FakeRedis()
+    state = SharedState(redis, clock=lambda: 0.0)
+    real = redis.expire
+
+    def broken(*_):
+        raise ConnectionError("blip")
+
+    redis.expire = broken
+    with pytest.raises(SharedStateError):
+        state.acquire("alice", per_min=100, concurrent=1)
+    redis.expire = real
+    state.acquire("alice", per_min=100, concurrent=1)  # the failed attempt holds no slot
+
+
+def test_a_charge_redis_missed_is_added_before_the_next_check():
+    from agentsec.gateway.app import HttpError, _SharedBudget
+
+    redis = FakeRedis()
+    budget = _SharedBudget(SharedState(redis, clock=lambda: 0.0), per_day=50)
+    redis.down = True
+    budget.charge("alice", 60)  # the answer went out while Redis was down
+    with pytest.raises(HttpError) as e:
+        budget.check("alice")
+    assert e.value.code == "shared_state_unavailable"  # still down: refused, debt kept
+    redis.down = False
+    budget.check("bob")  # other users are not charged
+    with pytest.raises(HttpError) as e:
+        budget.check("alice")
+    assert e.value.code == "budget_exceeded"

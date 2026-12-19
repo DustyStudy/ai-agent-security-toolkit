@@ -7,6 +7,7 @@ Redis cannot answer, the request gets a 503 rather than skipping a limit.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import math
@@ -84,10 +85,16 @@ class SharedState:
                 raise Limited("rate_limited")
             active = self._key("active", user)
             self._r.set(active, 0, ex=ACTIVE_TTL_S, nx=True)
-            if int(self._r.incr(active)) > concurrent:
-                self._r.decr(active)
-                raise Limited("rate_limited")
-            self._r.expire(active, ACTIVE_TTL_S)
+            n = int(self._r.incr(active))
+            try:
+                if n > concurrent:
+                    raise Limited("rate_limited")
+                self._r.expire(active, ACTIVE_TTL_S)
+            except BaseException:
+                # Not admitted, so give the slot back; a failed DECR leaves it to the TTL.
+                with contextlib.suppress(Exception):
+                    self._r.decr(active)
+                raise
 
         self._call(run)
 
@@ -141,7 +148,8 @@ class Lease:
         self._r, self._key, self.replica_id = state._r, key, replica_id
         self._ttl = max(1, math.ceil(lease_s))
         self._nonce = secrets.token_hex(16)
-        self.lost = False
+        self._lost = False
+        self._confirmed = time.monotonic()  # set before the claim, so never later than it
         if not state._call(lambda: self._r.set(key, self._nonce, ex=self._ttl, nx=True)):
             raise SharedStateError(
                 f"replica id {replica_id!r} is held by another live replica; give each its own"
@@ -150,23 +158,30 @@ class Lease:
         self._thread = threading.Thread(target=self._renew, name="agentsec-lease", daemon=True)
         self._thread.start()
 
+    @property
+    def lost(self) -> bool:
+        """True once the lease may have expired: taken by another, or not confirmed for a TTL."""
+        return self._lost or time.monotonic() - self._confirmed >= self._ttl
+
     def renew_once(self) -> bool:
-        """Extend the lease if it is still ours. False: lost (expired and taken, or deleted)."""
+        """Extend the lease if it is still ours. False: lost (taken, deleted, or unconfirmed)."""
+        started = time.monotonic()
         try:
             if self._r.get(self._key) != self._nonce:
                 return False
             # shortcut: GET then EXPIRE is not atomic; a lease taken in between is extended
             # once more. A Lua compare-and-expire closes it if that ever matters.
             self._r.expire(self._key, self._ttl)
+            self._confirmed = started
             return True
-        except Exception:  # noqa: BLE001 - a Redis blip: try again next round
+        except Exception:  # noqa: BLE001 - a Redis blip: retry, until the TTL may have run out
             _LOG.warning("shared state: replica lease renewal failed", exc_info=True)
-            return True
+            return not self.lost
 
     def _renew(self) -> None:
         while not self._stop.wait(self._ttl / 3):
             if not self.renew_once():
-                self.lost = True
+                self._lost = True
                 _LOG.error(
                     "replica id %s: lease lost; another replica may share its chain",
                     self.replica_id,

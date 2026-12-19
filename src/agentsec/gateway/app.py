@@ -631,9 +631,19 @@ class _SharedBudget:
 
     def __init__(self, shared: SharedState, per_day: int) -> None:
         self._shared, self._per_day = shared, per_day
+        self._pending: dict[str, int] = {}  # spend Redis did not take yet, by user
+        self._lock = threading.Lock()
 
     def check(self, user: str) -> None:
         try:
+            with self._lock:
+                owed = self._pending.pop(user, 0)
+            if owed:
+                try:
+                    self._shared.budget_charge(user, owed)
+                except SharedStateError:
+                    self._owe(user, owed)
+                    raise
             self._shared.budget_check(user, self._per_day)
         except Limited as e:
             raise HttpError(
@@ -645,8 +655,14 @@ class _SharedBudget:
     def charge(self, user: str, tokens: int) -> None:
         try:
             self._shared.budget_charge(user, tokens)
-        except SharedStateError:  # the answer is already out; the spend goes uncounted
-            _LOG.warning("shared state: could not charge %d tokens", tokens)
+        except SharedStateError:  # the answer is already out: charge it before this user's next
+            _LOG.warning("shared state: could not charge %d tokens; kept to retry", tokens)
+            self._owe(user, tokens)
+
+    def _owe(self, user: str, tokens: int) -> None:
+        # shortcut: kept in this process only, so a restart before Redis recovers forgets it.
+        with self._lock:
+            self._pending[user] = self._pending.get(user, 0) + tokens
 
 
 def _tokens_used(usage: Any, max_tokens: int) -> int:
@@ -1184,6 +1200,9 @@ class Gateway:
             with self._limiter.slot(key):
                 yield
             return
+        if self._lease is not None and self._lease.lost:
+            # Another replica may now hold this id and write the same audit chain.
+            raise HttpError(503, "unavailable", "replica_lease_lost")
         cfg = self.config
         try:
             await self._off_loop(

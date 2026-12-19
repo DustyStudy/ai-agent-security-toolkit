@@ -1,0 +1,144 @@
+"""Profiles (strict/balanced/monitor), per-session rate limits, reason codes."""
+
+from __future__ import annotations
+
+import pytest
+
+from agentsec import profiles
+from agentsec.middleware.audit import AuditLogger, MemorySink
+from agentsec.sandbox import Policy, PolicyError, Session, ToolDenied, ToolGuard, Verdict
+from agentsec.sandbox.guard import reason_code
+from agentsec.types import ToolCall
+
+TOOLS = {
+    "read": {"returns_untrusted": True, "args": {"q": {"type": "string", "max_length": 100}}},
+    "send": {"side_effects": True, "args": {"to": {"type": "string", "max_length": 100}}},
+}
+
+
+def _call(name: str, **args: object) -> ToolCall:
+    return ToolCall(name=name, arguments=args)
+
+
+def test_default_profile_is_balanced_and_turns_on_0_25_checks(monkeypatch):
+    monkeypatch.delenv(profiles.ENV, raising=False)
+    p = Policy.from_dict({"tools": TOOLS})
+    assert p.profile == "balanced"
+    assert set(p.arg_checks) == {"traversal", "ssrf", "sql", "shell"}
+    assert p.dataflow.dlp_results is True
+    assert p.rate_limit is not None and p.max_total_calls == 1000
+    d = ToolGuard(p).evaluate(_call("read", q="../../etc/passwd"))
+    assert d.verdict == Verdict.APPROVE and d.reason_code == "arg.traversal"
+
+
+def test_strict_denies_and_explicit_settings_win(monkeypatch):
+    monkeypatch.setenv(profiles.ENV, "strict")
+    p = Policy.from_dict({"tools": TOOLS})
+    assert p.profile == "strict"
+    d = ToolGuard(p).evaluate(_call("read", q="x' OR 1=1--"))
+    assert d.verdict == Verdict.DENY and d.reason_code == "arg.sql" and d.action == "block"
+    off = Policy.from_dict(
+        {"tools": TOOLS, "arg_checks": {}, "max_total_calls": None, "rate_limit": None}
+    )
+    assert off.arg_checks == {} and off.max_total_calls is None and off.rate_limit is None
+    assert ToolGuard(off).evaluate(_call("read", q="x' OR 1=1--")).allowed
+
+
+def test_unknown_profile_is_a_policy_error():
+    with pytest.raises(PolicyError, match="unknown profile"):
+        Policy.from_dict({"profile": "lenient"})
+    with pytest.raises(PolicyError):
+        Policy.from_dict({"profile": 1})
+    with pytest.raises(PolicyError, match="rate_limit"):
+        Policy.from_dict({"rate_limit": {"max_calls": 0, "window_s": 5}})
+
+
+def test_profile_value_is_a_copy():
+    profiles.value("tools.arg_checks", "strict")["sql"] = "off"
+    assert profiles.value("tools.arg_checks", "strict")["sql"] == "deny"
+    assert profiles.value("tools.arg_checks", "monitor") == profiles.value(
+        "tools.arg_checks", "strict"
+    )
+    assert not profiles.enforcing("monitor") and profiles.enforcing("balanced")
+
+
+def test_monitor_never_blocks_but_records_would_block():
+    sink = MemorySink()
+    guard = ToolGuard(
+        Policy.from_dict({"profile": "monitor", "tools": TOOLS}), audit=AuditLogger(sink)
+    )
+    s = Session()
+    asked = []
+    guard.approver = lambda call, d: asked.append(call) or False
+    # Undeclared tool, a strict-denied argument, and a tainted side effect all run.
+    assert guard.execute(_call("unknown", x=1), lambda x: "ran", s) == "ran"
+    d = guard.authorize(_call("read", q="$(whoami)"), s)
+    assert d.allowed and d.would_block and d.action == "log" and d.reason_code == "arg.shell"
+    d = guard.authorize(_call("send", to="bob"), s)  # session tainted by read
+    assert d.allowed and d.would_block and d.reason_code == "taint.side_effects"
+    assert not asked  # monitor never prompts a human
+    decisions = [r["data"] for r in sink.records if r["event"] == "tool_decision"]
+    assert decisions[0]["would_block"] is True and decisions[0]["reason_code"] == "tool.undeclared"
+    assert all(r["action"] == "log" for r in decisions)
+    assert s.total_calls == 3
+    assert "unknown" in s.taint_sources  # an unknown tool's output is untrusted
+
+
+def test_rate_limit_is_per_session_and_slides(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("agentsec.sandbox.guard.time.monotonic", lambda: now[0])
+    guard = ToolGuard(
+        Policy.from_dict({"tools": TOOLS, "rate_limit": {"max_calls": 2, "window_s": 10}})
+    )
+    a, b = Session(), Session()
+    assert guard.authorize(_call("read", q="x"), a).allowed
+    assert guard.authorize(_call("read", q="x"), a).allowed
+    d = guard.authorize(_call("read", q="x"), a)
+    assert not d.allowed and d.reason_code == "budget.rate_limited" and d.remediation
+    assert guard.authorize(_call("read", q="x"), b).allowed  # another session's budget
+    now[0] += 10.5
+    assert guard.authorize(_call("read", q="x"), a).allowed
+
+
+def test_total_budget_reason_code():
+    guard = ToolGuard(Policy.from_dict({"tools": TOOLS, "max_total_calls": 1}))
+    guard.authorize(_call("read", q="x"))
+    with pytest.raises(ToolDenied) as exc:
+        guard.execute(_call("read", q="x"), lambda q: q)
+    assert exc.value.decision.reason_code == "budget.exceeded"
+
+
+def test_profile_sets_an_approval_timeout_that_denies():
+    guard = ToolGuard(Policy.from_dict({"tools": TOOLS}))
+    assert guard.approval_timeout_s == 300
+    assert ToolGuard(Policy()).approval_timeout_s is None  # built in code: unchanged
+
+
+@pytest.mark.parametrize(
+    ("reason", "code"),
+    [
+        ("tool not in policy (default deny)", "tool.undeclared"),
+        ("argument 'q': path traversal pattern", "arg.traversal"),
+        ("argument 'p' changed after authorization: outside roots", "arg.changed"),
+        ("argument 'n': above maximum 5", "arg.invalid"),
+        ("session has ingested untrusted content (x) and this tool has side effects",
+         "taint.side_effects"),
+        ("approver failed (TimeoutError); refused", "approval.failed"),
+        ("denied by external policy", "policy.external_deny"),
+        ("something new", "tool.denied"),
+    ],
+)  # fmt: skip
+def test_reason_codes(reason, code):
+    assert reason_code(reason) == code
+
+
+def test_approval_outcome_decides_the_code():
+    guard = ToolGuard(
+        Policy.from_dict({"tools": {"send": {**TOOLS["send"], "require_approval": True}}}),
+        approver=lambda c, d: False,
+    )
+    d = guard.authorize(_call("send", to="x"))
+    assert d.reason_code == "approval.refused" and d.action == "block"
+    assert ToolGuard(guard.policy).authorize(_call("send", to="x")).reason_code == (
+        "approval.unavailable"
+    )

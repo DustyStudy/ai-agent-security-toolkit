@@ -1,0 +1,8 @@
+# Capability manifest: the support bot may use two of the tools examples/policy.yaml allows.
+# A manifest can only narrow the policy (no new tools, limits only go down).
+agent: support-bot
+tools:
+  search_docs: {}
+  send_email: {max_calls: 3, require_approval: true}
+max_total_calls: 20
+rate_limit: {max_calls: 10, window_s: 60}

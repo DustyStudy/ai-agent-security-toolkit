@@ -69,6 +69,3 @@ f0e61242751cfc42debe8c491e7b6f67452988a5:tests/test_secfix_dec18_lane_c_vdb.py:g
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:stripe-access-token:58
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:generic-api-key:58
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:generic-api-key:69
-# Test credential in the PDP SDK vectors: an Ed25519 JWT signed by a fixed TEST key (seed 0..31 in sdks/testdata/make_vectors.py), expired in 2027 and bound to a fake call. Reviewed: not a secret.
-a67fca13a7d06f27bff2bdd256d31ba5fbd010d0:sdks/testdata/vectors.json:jwt:83
-1422f19f9483080a156aebff5badc4be6ce7891b:sdks/testdata/vectors.json:jwt:88

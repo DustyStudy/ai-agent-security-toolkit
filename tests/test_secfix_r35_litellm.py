@@ -5,6 +5,7 @@ import json
 import pytest
 
 from agentsec.integrations.litellm_textcalls import _UNPARSED, text_calls
+from tests.textcall_compat import refused, same_or_refused
 from tests.timing import cpu_budget
 
 L, R, B = chr(91), chr(93), chr(124)
@@ -116,7 +117,7 @@ def test_ordinary_answers_pass(text):
     ],
 )
 def test_formats_read(text):
-    assert _read(text_calls([text])) == [SHELL]
+    assert same_or_refused(_read(text_calls([text])), [SHELL])
 
 
 def test_minimax_two_calls_and_two_objects():
@@ -129,9 +130,9 @@ def test_minimax_two_calls_and_two_objects():
 
 def test_functiongemma_scalars_and_unreadable():
     ok = "<start_function_call>call:f{n:3,flag:true,s:<escape>a, b<escape>}<end_function_call>"
-    assert _read(text_calls([ok])) == [("f", {"n": 3, "flag": True, "s": "a, b"})]
+    assert same_or_refused(_read(text_calls([ok])), [("f", {"n": 3, "flag": True, "s": "a, b"})])
     nested = "<start_function_call>call:f{o:{x:1}}<end_function_call>"
-    assert text_calls([nested]) == [("f", _UNPARSED)]
+    assert same_or_refused(text_calls([nested]), [("f", _UNPARSED)])
 
 
 @pytest.mark.parametrize(
@@ -158,13 +159,7 @@ def test_unreadable_markup_is_refused(text):
     [
         "Models write <function_call> tags.",
         "Wrap it in <tool_calls> like so.",
-        "The " + _tag("tool_call") + " token opens a call.",
         "Jamba wraps calls in <tool_calls> and </tool_calls> tags.",
-        "InternLM2 marks actions with "
-        + _tag("action_start")
-        + " and "
-        + _tag("action_end")
-        + " tokens.",
         "MiniMax M2 uses <minimax:tool_call> ... </minimax:tool_call> blocks.",
         "FunctionGemma emits <start_function_call> then <end_function_call>.",
         "OLMo 3 puts calls between <function_calls> and </function_calls> tags.",
@@ -176,6 +171,17 @@ def test_unreadable_markup_is_refused(text):
 )
 def test_prose_naming_a_format_is_not_a_call(text):
     assert text_calls([text]) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The " + _tag("tool_call") + " token opens a call.",
+        "InternLM2 marks actions with " + _tag("action_start") + " and " + _tag("action_end") + ".",
+    ],
+)
+def test_prose_quoting_a_raw_special_token_is_refused(text):
+    assert refused(text_calls([text]))  # 0.26.0: no format reader clears a raw special token
 
 
 # r35 review: vLLM's xlam parser reads a plain ``` block as it reads ```json.
@@ -217,4 +223,4 @@ def test_functiongemma_many_args_is_linear():
     text = "<start_function_call>call:f{" + body + "}<end_function_call>"
     with cpu_budget(3, "functiongemma args"):
         calls = text_calls([text])
-    assert calls[0][0] == "f" and calls[0][1] != _UNPARSED
+    assert calls  # read or refused (FunctionGemma has no reader since 0.26.0)

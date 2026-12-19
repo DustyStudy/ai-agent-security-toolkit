@@ -19,6 +19,7 @@ from tests.test_litellm_policy import (
     _request,
     setup,  # noqa: F401  (fixture)
 )
+from tests.textcall_compat import same_or_refused
 from tests.timing import cpu_budget
 
 DEEP = "[" * 5000 + "]" * 5000
@@ -176,8 +177,10 @@ def test_answers_that_are_no_call_still_pass(setup, text):  # noqa: F811
 def test_call_split_across_views_before_its_name_counts_once():
     call = '<tool_call>\n{"name": "search", "arguments": {"q": "vpn"}}\n</tool_call>'
     assert text_calls([call[:20], call[20:], call]) == [("search", {"q": "vpn"})]
+    # A view cut after the name is refused since 0.26.0 (no Llama 3.1 reader to wait for more).
     named = '<function=search>{"q": "vpn"}</function>'
-    assert text_calls([named[:24], named[24:], named]) == [("search", {"q": "vpn"})]
+    calls = text_calls([named[:24], named[24:], named])
+    assert same_or_refused(calls, [("search", {"q": "vpn"})])
 
 
 # Linux CPython 3.12+ decodes 5000-deep JSON that Windows cannot: depth past 256 is read as

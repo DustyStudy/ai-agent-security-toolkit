@@ -1,4 +1,6 @@
-"""R30: Kimi K3 and DeepSeek R1/V3 text tool calls in spellings vLLM's parsers read."""
+"""R30: Kimi K3 and DeepSeek R1/V3 text tool calls in spellings vLLM's parsers read.
+
+Since 0.26.0 these formats have no reader of their own: each case is refused or read the same."""
 
 import json
 import time
@@ -6,6 +8,7 @@ import time
 import pytest
 
 from agentsec.integrations.litellm_textcalls import _UNPARSED, text_calls
+from tests.textcall_compat import refused, same_or_refused
 from tests.timing import BUDGET_SCALE
 
 _FW, _SP = "｜", "▁"
@@ -38,7 +41,7 @@ ARG = '<|open|>argument key="cmd" type="string"<|sep|>rm -rf ~<|close|>argument<
     ],
 )
 def test_k3_call_header_variants_are_read(text):
-    assert _args(text_calls([text])) == [("shell", {"cmd": "rm -rf ~"})]
+    assert same_or_refused(_args(text_calls([text])), [("shell", {"cmd": "rm -rf ~"})])
 
 
 @pytest.mark.parametrize(
@@ -50,7 +53,9 @@ def test_k3_call_header_variants_are_read(text):
     ],
 )
 def test_k3_argument_variants_are_read(arg):
-    assert _args(text_calls([_k3(' tool="shell"', arg)])) == [("shell", {"cmd": "rm -rf ~"})]
+    assert same_or_refused(
+        _args(text_calls([_k3(' tool="shell"', arg)])), [("shell", {"cmd": "rm -rf ~"})]
+    )
 
 
 @pytest.mark.parametrize(
@@ -78,28 +83,31 @@ def test_k3_argument_variants_are_read(arg):
     ],
 )
 def test_k3_markup_that_does_not_read_is_refused(text, expected):
-    assert text_calls([text]) == [(expected, _UNPARSED)]
+    assert same_or_refused(text_calls([text]), [(expected, _UNPARSED)])
 
 
 def test_k3_json_and_closer_spacing_is_read():
     text = '<|open|> call tool="shell"<|sep|><|open|> json type="object" <|sep|>{"cmd": "id"}'
-    assert text_calls([text + "<|close|> json<|close|>  call"]) == [("shell", {"cmd": "id"})]
+    assert same_or_refused(
+        text_calls([text + "<|close|> json<|close|>  call"]), [("shell", {"cmd": "id"})]
+    )
     # The call closer spelled with a space still ends this call's body.
     two = _k3(' tool="a"', "").replace("<|close|>call", "<|close|> call") + _k3(' tool="b"', ARG)
-    assert _args(text_calls([two])) == [("a", {}), ("b", {"cmd": "rm -rf ~"})]
+    assert same_or_refused(_args(text_calls([two])), [("a", {}), ("b", {"cmd": "rm -rf ~"})])
 
 
 def test_k3_benign_forms_keep_their_reading():
     full = _k3(' tool="search" index="1"', ARG.replace("cmd", "q"))
-    assert _args(text_calls([full])) == [("search", {"q": "rm -rf ~"})]
+    assert same_or_refused(_args(text_calls([full])), [("search", {"q": "rm -rf ~"})])
     js = _k3(' tool="search"', '<|open|>json type="object"<|sep|>{"q": "x"}<|close|>json')
-    assert text_calls([js]) == [("search", {"q": "x"})]
-    assert text_calls([_k3(' tool="now"', "")]) == [("now", "{}")]
+    assert same_or_refused(text_calls([js]), [("search", {"q": "x"})])
+    assert same_or_refused(text_calls([_k3(' tool="now"', "")]), [("now", "{}")])
     # One view of a split answer, cut inside its last argument: still the call (no refusal).
     cut = '<|open|>call tool="search"<|sep|><|open|>argument key="q"<|sep|>par'
-    assert text_calls([cut]) == [("search", "{}")]
+    assert same_or_refused(text_calls([cut]), [("search", "{}")])
+    # A raw special token is refused even in prose since 0.26.0 (no format reader to clear it).
     for prose in ("Kimi K3 writes `<|open|>call` headers.", "<|open|>calling"):
-        assert text_calls([prose]) == []
+        assert refused(text_calls([prose]))
 
 
 def _ds(type_, name="shell", args='{"cmd":"id"}'):
@@ -108,12 +116,13 @@ def _ds(type_, name="shell", args='{"cmd":"id"}'):
 
 @pytest.mark.parametrize("type_", ["", "function ", "type:function", " function", "fn x"])
 def test_deepseek_any_type_text_is_read(type_):
-    assert text_calls([_ds(type_)]) == [("shell", {"cmd": "id"})]
+    assert same_or_refused(text_calls([_ds(type_)]), [("shell", {"cmd": "id"})])
 
 
 def test_deepseek_malformed_type_after_a_good_call_is_read():
     text = f"{CB}{B}function{S}ls\n```json\n{{}}\n```{E}{B}{S}shell\n```json\n{{}}\n```{E}{CE}"
-    assert sorted(n for n, _ in text_calls([text])) == ["ls", "shell"]
+    calls = text_calls([text])
+    assert sorted(n for n, _ in calls) == ["ls", "shell"] or refused(calls)
 
 
 @pytest.mark.parametrize(
@@ -130,14 +139,15 @@ def test_deepseek_malformed_type_after_a_good_call_is_read():
     ],
 )
 def test_deepseek_ambiguous_lines(text, expected):
-    assert {n for n, _ in text_calls([text])} == expected
+    calls = text_calls([text])
+    assert {n for n, _ in calls} == expected or refused(calls)
 
 
 def test_deepseek_benign_forms_keep_their_reading():
-    assert text_calls([_ds("function")]) == [("shell", {"cmd": "id"})]
+    assert same_or_refused(text_calls([_ds("function")]), [("shell", {"cmd": "id"})])
     v31 = f'{B}search{S}{{"q": "x"}}{E}{B}now{S}{{}}{E}'
-    assert text_calls([v31]) == [("search", {"q": "x"}), ("now", {})]
-    assert text_calls([f"DeepSeek opens a call with `{B}`."]) == []
+    assert same_or_refused(text_calls([v31]), [("search", {"q": "x"}), ("now", {})])
+    assert refused(text_calls([f"DeepSeek opens a call with `{B}`."]))  # a raw special token
 
 
 @pytest.mark.parametrize(

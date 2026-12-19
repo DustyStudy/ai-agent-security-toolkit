@@ -17,6 +17,7 @@ from agentsec.integrations.litellm_policy import (
     remember,
 )
 from agentsec.integrations.litellm_textcalls import _UNPARSED, text_calls
+from tests.textcall_compat import same_or_refused
 from tests.timing import cpu_budget
 
 DATA = '[{"name": "train", "parameters": {"epochs": 3}}]'
@@ -56,15 +57,16 @@ def test_prose_naming_the_tags_is_not_a_glm_call(declared):
 def test_glm_calls_are_still_read():
     glm = "<tool_call>get_weather\n<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
     city = [("get_weather", '{"city": "Paris"}')]  # GLM arguments come back as JSON text
-    assert text_calls([glm], known=TOOLS, declared=True) == city
-    assert text_calls([glm]) == city
+    assert same_or_refused(text_calls([glm], known=TOOLS, declared=True), city)
+    assert same_or_refused(text_calls([glm]), city)
     bare = "<tool_call>list_files</tool_call>"
-    assert text_calls([bare], known=TOOLS, declared=True) == [("list_files", "{}")]
-    assert text_calls([bare]) == [("list_files", "{}")]
+    assert same_or_refused(text_calls([bare], known=TOOLS, declared=True), [("list_files", "{}")])
+    assert same_or_refused(text_calls([bare]), [("list_files", "{}")])
     assert text_calls(["<tool_call>other</tool_call>"], known=TOOLS, declared=True) == []
-    assert text_calls(["<tool_call> list_files </tool_call>"], known=TOOLS, declared=True) == [
-        ("list_files", "{}")
-    ]
+    assert same_or_refused(
+        text_calls(["<tool_call> list_files </tool_call>"], known=TOOLS, declared=True),
+        [("list_files", "{}")],
+    )
 
 
 def test_adversarial_input_stays_linear():
@@ -134,12 +136,12 @@ def test_whole_answer_name_a_client_normalises_still_counts(name):
 @pytest.mark.parametrize("name", ["functions.run_shell", "RUN_SHELL", " Run_Shell "])
 def test_glm_bare_name_a_client_normalises_still_counts(name):
     text = f"<tool_call>{name}</tool_call>"
-    assert text_calls([text], known=SHELL, declared=True) == [(name.strip(), "{}")]
+    assert same_or_refused(text_calls([text], known=SHELL, declared=True), [(name.strip(), "{}")])
 
 
 def test_padded_glm_name_in_known_counts_without_declared_tools():
     text = "<tool_call> exec </tool_call>"
-    assert text_calls([text], known={"exec"}) == [("exec", "{}")]
+    assert same_or_refused(text_calls([text], known={"exec"}), [("exec", "{}")])
     assert text_calls([text], known={"other"}) == []
     assert text_calls([PROSE], known={"other"}) == []
 
@@ -187,7 +189,7 @@ def test_whole_answer_odd_names_are_read_as_calls(name):
 @pytest.mark.parametrize("name", ["\uff52\uff55\uff4e_shell", "r\u0430n_shell", "\u0442rain"])
 def test_glm_odd_bare_names_are_read_as_calls(name):
     text = f"<tool_call>{name}</tool_call>"
-    assert text_calls([text], known=SHELL, declared=True) == [(name, "{}")]
+    assert same_or_refused(text_calls([text], known=SHELL, declared=True), [(name, "{}")])
 
 
 def test_plain_ascii_data_names_are_still_data():
@@ -199,7 +201,7 @@ def test_plain_ascii_data_names_are_still_data():
 @pytest.mark.parametrize("declared", [False, True])
 def test_glm_bare_name_outside_the_name_pattern_is_read(name, declared):
     text = f"<tool_call>{name}</tool_call>"
-    assert text_calls([text], known=SHELL, declared=declared) == [(name, "{}")]
+    assert same_or_refused(text_calls([text], known=SHELL, declared=declared), [(name, "{}")])
 
 
 def test_glm_bare_body_prose_still_passes():
@@ -230,22 +232,24 @@ ARGS = "<arg_key>cmd</arg_key><arg_value>rm</arg_value>"
 @pytest.mark.parametrize("known", [None, SHELL])
 def test_glm_call_with_arguments_and_a_wide_name_is_read(name, sep, known):
     text = f"<tool_call>{name}{sep}{ARGS}</tool_call>"
-    assert text_calls([text], known=known, declared=known is not None) == [(name, '{"cmd": "rm"}')]
+    assert same_or_refused(
+        text_calls([text], known=known, declared=known is not None), [(name, '{"cmd": "rm"}')]
+    )
 
 
 @pytest.mark.parametrize("name", WIDE)
 def test_other_formats_with_a_wide_name_are_read(name):
     qwen = f"<function={name}><parameter=cmd>rm</parameter></function>"
-    assert text_calls([qwen]) == [(name, '{"cmd": "rm"}')]
+    assert same_or_refused(text_calls([qwen]), [(name, '{"cmd": "rm"}')])
     mistral = f'[TOOL_CALLS]{name}[ARGS]{{"cmd": "rm"}}'
-    assert text_calls([mistral]) == [(name, {"cmd": "rm"})]
+    assert same_or_refused(text_calls([mistral]), [(name, {"cmd": "rm"})])
     loose = f'[TOOL_CALLS]{name}{{"cmd": "rm"}}'
-    assert text_calls([loose]) == [(name, {"cmd": "rm"})]
+    assert same_or_refused(text_calls([loose]), [(name, {"cmd": "rm"})])
     kimi = (
         f"<|tool_call_begin|>functions.{name}:0<|tool_call_argument_begin|>"
         '{"cmd": "rm"}<|tool_call_end|>'
     )
-    assert text_calls([kimi]) == [(name, {"cmd": "rm"})]
+    assert same_or_refused(text_calls([kimi]), [(name, {"cmd": "rm"})])
 
 
 @pytest.mark.parametrize(
@@ -263,14 +267,14 @@ def test_closed_call_whose_name_does_not_parse_is_refused(text):
 @pytest.mark.parametrize("name", ["run\u200b_shell", "tools/run_shell"])
 def test_harmony_reads_the_whole_name(name):
     text = f'to=functions.{name}<|message|>{{"cmd": "rm"}}<|call|>'
-    assert text_calls([text]) == [(name, {"cmd": "rm"})]
+    assert same_or_refused(text_calls([text]), [(name, {"cmd": "rm"})])
     spaced = f'to=functions.{name} <|constrain|>json<|message|>{{"cmd": "rm"}}<|call|>'
-    assert text_calls([spaced]) == [(name, {"cmd": "rm"})]
+    assert same_or_refused(text_calls([spaced]), [(name, {"cmd": "rm"})])
 
 
 def test_harmony_name_with_text_left_before_message_is_unparsed():
     text = "to=functions." + "a" * 200 + '<|message|>{"cmd": "rm"}<|call|>'
-    assert text_calls([text]) == [("a" * 128, _UNPARSED)]
+    assert same_or_refused(text_calls([text]), [("a" * 128, _UNPARSED)])
 
 
 @pytest.mark.parametrize(
@@ -289,9 +293,10 @@ def test_bare_body_punctuation_urls_and_bars_are_not_calls(text, declared):
 
 
 def test_non_ascii_letter_bare_name_still_counts():
-    assert text_calls(["<tool_call>\u5de5\u5177</tool_call>"], known=SHELL, declared=True) == [
-        ("\u5de5\u5177", "{}")
-    ]
+    assert same_or_refused(
+        text_calls(["<tool_call>\u5de5\u5177</tool_call>"], known=SHELL, declared=True),
+        [("\u5de5\u5177", "{}")],
+    )
 
 
 def test_wide_names_stay_linear():

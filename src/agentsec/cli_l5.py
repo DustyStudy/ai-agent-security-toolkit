@@ -15,19 +15,22 @@ TOKEN_ENV = "AGENTSEC_PDP_TOKEN"  # noqa: S105 - a variable name
 
 
 def cmd_pdp_serve(args: argparse.Namespace) -> int:
+    from agentsec import profiles
+    from agentsec.gateway.policyset import tool_policy
     from agentsec.pdp.credentials import load_private_key
     from agentsec.pdp.engine import Engine
     from agentsec.pdp.server import PdpServer, load_tokens, tls_context
-    from agentsec.sandbox import Policy
 
     if bool(args.tls_cert) != bool(args.tls_key):
         print("agentsec pdp: --tls-cert and --tls-key go together", file=sys.stderr)
         return 2
     key = load_private_key(Path(args.signing_key).read_bytes()) if args.signing_key else None
+    profile = profiles.resolve(args.profile)
     engine = Engine(
-        Policy.from_yaml(args.policy),
+        # The server's profile sets the tool checks too, unless the policy file names its own.
+        tool_policy(Path(args.policy).read_bytes(), profile),
         args.state_dir,
-        profile=args.profile,
+        profile=profile,
         audit=args.audit,
         signing_key=key,
         credential_ttl_s=args.credential_ttl,

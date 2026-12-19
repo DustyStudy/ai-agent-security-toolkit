@@ -40,6 +40,13 @@ _CHECKS = {
     "/v1/check/output": "check_output",
 }
 _BODYLESS = frozenset({"GET", "HEAD", "DELETE", "OPTIONS"})
+_RPC_KEYS = frozenset({"jsonrpc", "id", "method", "params", "result", "error"})
+_CALL_KEYS = frozenset({"name", "arguments", "_meta", "task"})
+
+
+def _folds_to(method: str, target: str = "tools/call") -> bool:
+    # Unicode case folding, as Go's EqualFold also maps the Kelvin sign to "k".
+    return method.casefold() == target or method.lower() == target
 
 
 def load_tokens(path: str | Path) -> dict[str, str]:
@@ -313,17 +320,25 @@ class _Handler(BaseHTTPRequestHandler):
         messages = message if isinstance(message, list) else [message]
         verdicts = []
         for m in messages:
-            if not isinstance(m, dict):
+            # Exact key names only: Go's encoding/json (mcp-go and others) also matches "Method"
+            # or "METHOD", case-folded, last copy winning, so it would run a call read here as
+            # something else.
+            if not isinstance(m, dict) or not m.keys() <= _RPC_KEYS:
                 self._send(403, decision("block", "pdp.bad_request", ["not a JSON-RPC message"]))
                 return
-            if m.get("method") != "tools/call":
+            method = m.get("method")
+            if isinstance(method, str) and method != "tools/call" and _folds_to(method):
+                self._send(403, decision("block", "pdp.bad_request", ["method is not exact"]))
+                return
+            if method != "tools/call":
                 continue
             if not session:
                 self._send(403, decision("block", "pdp.no_session", ["no mcp-session-id header"]))
                 return
             params = m.get("params")
-            if not isinstance(params, dict):
-                self._send(403, decision("block", "pdp.bad_request", ["tools/call without params"]))
+            if not isinstance(params, dict) or not params.keys() <= _CALL_KEYS:
+                why = "tools/call params must be an object of name, arguments, _meta, task"
+                self._send(403, decision("block", "pdp.bad_request", [why]))
                 return
             try:
                 out = self.server.engine.check_tool_call(

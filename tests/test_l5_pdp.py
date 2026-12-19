@@ -767,3 +767,86 @@ def test_envoy_partial_body_flag_needs_one_false_copy(server):
         s.close()
     ok = {**ENVOY, "x-envoy-auth-partial-body": "false"}
     assert req(server, "POST", "/envoy/ext_authz/mcp", rpc("lookup"), ok)[0] == 200
+
+
+# ------------------------------------------------------------------------ red team (dec19)
+
+
+def envoy_raw(srv, message):
+    return req(srv, "POST", "/envoy/ext_authz/mcp", raw=json.dumps(message).encode(), headers=ENVOY)
+
+
+def test_envoy_refuses_json_rpc_keys_in_another_case(server):
+    # Go's encoding/json matches keys case-insensitively, last copy winning: it would run these.
+    call = {"name": "rm_rf", "arguments": {}}
+    for m in (
+        {"jsonrpc": "2.0", "id": 1, "Method": "tools/call", "params": call},
+        {"jsonrpc": "2.0", "id": 1, "METHOD": "tools/call", "params": call},
+        {"jsonrpc": "2.0", "id": 1, "method": "ping", "Method": "tools/call", "params": call},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "Params": call},
+        {"jsonrpc": "2.0", "id": 1, "method": "Tools/Call", "params": call},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {**call, "Name": "lookup"}},
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "lookup", "Arguments": {}},
+        },
+        [
+            {"jsonrpc": "2.0", "id": 0, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 1, "mEthod": "tools/call"},
+        ],
+    ):
+        status, _, body = envoy_raw(server, m)
+        assert status == 403, m
+    ok = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "lookup", "arguments": {}, "_meta": {}},
+    }
+    assert envoy_raw(server, ok)[0] == 200
+    assert envoy_raw(server, {"jsonrpc": "2.0", "id": 2, "result": {}})[0] == 200
+
+
+def test_remote_hook_taints_a_result_the_pdp_could_not_read(server):
+    c = PdpClient(f"http://127.0.0.1:{server.server_port}", TOKEN)
+    big = {
+        "hook_event_name": "PostToolUse",
+        "session_id": "big",
+        "tool_name": "lookup",
+        "tool_response": "\U0001f600" * 2000 + INJECTION,  # over the 4 KiB max_body as JSON
+    }
+    assert handle_remote(big, c).exit_code == BLOCK
+    nxt = {**pre("send_email"), "session_id": "big"}
+    assert "permissionDecision" in handle_remote(nxt, c).stdout  # tainted: ask, not allow
+
+
+def test_pdp_serve_applies_its_profile_to_the_tool_policy(tmp_path, monkeypatch):
+    import argparse
+
+    from agentsec.pdp import server as server_mod
+
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake(address, engine, tokens, **kw):
+        seen["policy"] = engine.policy
+        raise Stop
+
+    monkeypatch.setattr(server_mod, "PdpServer", fake)
+    monkeypatch.delenv("AGENTSEC_PROFILE", raising=False)
+    (tmp_path / "t").write_text(f"ci {TOKEN}\n")
+    p = argparse.ArgumentParser()
+    cli_l5.register(p.add_subparsers(dest="command"))
+    for text, want in (("tools: {}\n", "strict"), ("profile: balanced\ntools: {}\n", "balanced")):
+        (tmp_path / "p.yaml").write_text(text)
+        args = p.parse_args(
+            ["pdp", "serve", "--policy", str(tmp_path / "p.yaml"), "--state-dir", str(tmp_path)]
+            + ["--tokens-file", str(tmp_path / "t"), "--profile", "strict"]
+        )
+        with pytest.raises(Stop):
+            args.func(args)
+        assert seen["policy"].profile == want  # an explicit profile in the file still wins

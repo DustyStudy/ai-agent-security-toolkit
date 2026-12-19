@@ -40,7 +40,8 @@ langchain = ["langchain-core>=0.3"]
 langgraph = ["langgraph>=1.0"]
 # ML prompt-injection classifier (agentsec.middleware.classifier). Not hash-locked: torch wheels
 # are large and platform-specific; pin them in your own environment.
-classifier = ["transformers>=4.40", "torch>=2.2"]
+# torch<2.10: 2.10 removed torch.jit.script, which DeBERTa in transformers 4.x uses.
+classifier = ["transformers>=4.40,<5", "torch>=2.2,<2.10"]
 # Cedar policy backend (agentsec.sandbox CedarPolicyHook).
 cedar = ["cedarpy>=4.12"]
 # Ed25519 audit checkpoints, S3 Object Lock anchoring and KMS chain keys.

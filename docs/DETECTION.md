@@ -33,6 +33,9 @@ o.to_dict()       # audit / PDP fields
 text (invisible characters, look-alike letters, leetspeak, markup, base64/hex/ROT13 layers).
 It knows the phrasings it was written for; a paraphrase it has never seen passes.
 
+Measured numbers for the regex scanner and the ensemble with a real Hugging Face model
+(detection, benign false positives, latency) are in [DETECTION-EVAL.md](DETECTION-EVAL.md).
+
 `EnsembleScanner` adds a text classifier trained on injections. It is an `InjectionScanner`, so
 anything that takes `scanner=` takes it unchanged:
 

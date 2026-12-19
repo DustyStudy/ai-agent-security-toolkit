@@ -29,7 +29,7 @@ inputs:
       openai:<model>, azure-openai:<resource>#model=<deployment>, bedrock:<modelId>,
       guarded:<spec>, http(s)://..., package.module:callable). Empty skips the fuzz run.
       Hosted targets read their key from the job's env (OPENAI_API_KEY, AZURE_OPENAI_API_KEY,
-      AWS credentials); every case is a billed call.
+      AWS credentials); every case, and each of the 24 benign tasks, is a billed call.
     default: ""
   max-cases:
     description: Fuzz at most this many attack cases (a seeded sample). Empty runs all.

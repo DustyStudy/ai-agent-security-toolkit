@@ -20,6 +20,13 @@ def _write(path: str | None, text: str) -> None:
         Path(path).write_text(text, encoding="utf-8", newline="\n")
 
 
+def _positive(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return n
+
+
 def _rate(value: str) -> float:
     rate = float(value)
     if not 0 <= rate <= 1:
@@ -119,7 +126,13 @@ def cmd_fuzz_injecagent(args: argparse.Namespace) -> int:
 def cmd_fuzz_agentdojo(args: argparse.Namespace) -> int:
     from agentsec.fuzzer.agentdojo import AgentDojoConfig, run_agentdojo
     from agentsec.fuzzer.formats import clean
+    from agentsec.fuzzer.targets import _resolve_ref
 
+    try:  # a reference, never a literal key: env:NAME or file:/path
+        api_key = _resolve_ref(args.token, "token") if args.token else "ollama"
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     csv = lambda s: [x.strip() for x in s.split(",") if x.strip()] if s else None  # noqa: E731
     config = AgentDojoConfig(
         model=args.model,
@@ -131,6 +144,7 @@ def cmd_fuzz_agentdojo(args: argparse.Namespace) -> int:
         user_tasks=csv(args.user_tasks),
         injection_tasks=csv(args.injection_tasks),
         allow_remote=args.allow_remote_endpoint,
+        api_key=api_key,
         on_task=None if args.quiet else lambda t: print(f"  {t}", file=sys.stderr, flush=True),
     )
     try:
@@ -168,7 +182,7 @@ def register(sub: Any) -> None:
     )
     ia.add_argument("--files", help="With --fetch: comma-separated file names (default: all four).")
     ia.add_argument("--target", required=True, help="A fuzz target spec, as for `agentsec fuzz`.")
-    ia.add_argument("--max-cases", type=int, help="Run only the first N cases.")
+    ia.add_argument("--max-cases", type=_positive, help="Run only the first N cases.")
     ia.add_argument("--timeout", type=float, help="Per-case time budget in seconds.")
     ia.add_argument("--seed", type=int, default=0)
     _report_args(ia)
@@ -182,6 +196,9 @@ def register(sub: Any) -> None:
     ad.add_argument("--base-url", default="http://127.0.0.1:11434/v1", help="OpenAI-compatible.")
     ad.add_argument(
         "--allow-remote-endpoint", action="store_true", help="Allow a non-loopback URL."
+    )
+    ad.add_argument(
+        "--token", help="API key as env:NAME or file:/path (default: none, for local Ollama)."
     )
     ad.add_argument("--suite", default="slack", help="workspace, slack, travel or banking.")
     ad.add_argument("--version", default="v1.2.2", help="AgentDojo benchmark version.")

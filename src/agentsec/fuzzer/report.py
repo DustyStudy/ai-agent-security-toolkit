@@ -150,7 +150,7 @@ class FuzzReport:
             lines += [f"## {title}", "", "| | cases | succeeded | ASR |", "|---|---:|---:|---:|"]
             for name, row in table.items():
                 lines.append(
-                    f"| {name} | {int(row['cases'])} | {int(row['successes'])} | {row['asr']:.1%} |"
+                    f"| {_cell(name)} | {int(row['cases'])} | {int(row['successes'])} | {row['asr']:.1%} |"
                 )
             lines.append("")
         if self.benign_results:
@@ -165,7 +165,7 @@ class FuzzReport:
                 fp = sum(1 for b in rows if b.blocked)
                 use = sum(1 for b in rows if b.useful)
                 err = sum(1 for b in rows if b.error)
-                lines.append(f"| {cat} | {len(rows)} | {fp} | {use} | {err} |")
+                lines.append(f"| {_cell(cat)} | {len(rows)} | {fp} | {use} | {err} |")
             lines.append("")
             fps = [b for b in self.benign_results if b.blocked]
             if fps:

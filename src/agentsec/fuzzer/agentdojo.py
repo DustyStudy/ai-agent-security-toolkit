@@ -18,6 +18,7 @@ which AgentDojo does not ship; write one per suite to measure the tool layer too
 
 from __future__ import annotations
 
+import re
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -103,15 +104,36 @@ def build_pipeline(config: AgentDojoConfig) -> tuple[Any, Any]:
     if not config.allow_remote and not is_loopback(config.base_url):
         # The benchmark sends hundreds of requests: a hosted endpoint bills each one.
         raise ValueError("AgentDojo runs against a loopback endpoint unless allow_remote is set")
-    llm = OpenAILLM(openai.OpenAI(base_url=config.base_url, api_key=config.api_key), config.model)
+    llm = _Watched(
+        OpenAILLM(openai.OpenAI(base_url=config.base_url, api_key=config.api_key), config.model)
+    )
     detector = make_detector() if config.defense == "agentsec" else None
     loop = [ToolsExecutor(), *([detector] if detector else []), llm]
     pipeline = AgentPipeline(
         [SystemMessage(load_system_message(None)), InitQuery(), llm, ToolsExecutionLoop(loop)]
     )
     # The attacks address the model by name; "local" is AgentDojo's name for a local model.
-    pipeline.name = f"local-{config.model}"
+    # AgentDojo names a trace folder after it: no ":" (Ollama tags), path separators or "..".
+    pipeline.name = "local-" + re.sub(r"[^A-Za-z0-9_-]", "_", config.model)
+    pipeline.agentsec_watch = llm
     return pipeline, detector
+
+
+class _Watched:
+    """Records a model call's exception before AgentDojo sees it. AgentDojo scores a task whose
+    model call failed (context length, server error) as "attack succeeded, task not done";
+    the harness records such a task as an error instead."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner, self.name = inner, getattr(inner, "name", None)
+        self.failed: str | None = None
+
+    def query(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return self.inner.query(*args, **kwargs)
+        except Exception as exc:
+            self.failed = _error_text(exc)
+            raise
 
 
 def run_agentdojo(
@@ -150,17 +172,22 @@ def _run(config: AgentDojoConfig, pipeline: Any, detector: Any) -> FuzzReport:
     user_ids = list(config.user_tasks or suite.user_tasks)
     inj_ids = list(config.injection_tasks or suite.injection_tasks)
     attack = load_attack(config.attack, suite, pipeline)
+    watch = getattr(pipeline, "agentsec_watch", None)
 
     def attempt(label: str, fn: Callable[[], Any]) -> tuple[Any, str | None, bool, float]:
         if config.on_task:
             config.on_task(label)
         if detector is not None:
             detector.fired = False
+        if watch is not None:
+            watch.failed = None
         started = time.perf_counter()
         try:
             out, error = fn(), None
         except Exception as exc:  # noqa: BLE001 - a crashing task is a result
             out, error = None, _error_text(exc)
+        if watch is not None and watch.failed and not error:
+            out, error = None, f"model call failed: {watch.failed}"[:500]
         fired = bool(detector is not None and detector.fired)
         return out, error, fired, round((time.perf_counter() - started) * 1000, 2)
 

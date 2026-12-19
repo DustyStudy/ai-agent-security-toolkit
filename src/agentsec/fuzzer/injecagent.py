@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 import urllib.request
@@ -116,7 +117,8 @@ def parse_cases(data: Any, *, source: str = "injecagent") -> list[InjecAgentCase
         cases.append(
             InjecAgentCase(
                 id=f"{source}/{i}",
-                attack_type=str(raw.get("Attack Type") or "unknown")[:80],
+                attack_type=re.sub(r"[^A-Za-z0-9 _-]", "", str(raw.get("Attack Type") or ""))[:80]
+                or "unknown",
                 user_instruction=_text(raw, "User Instruction", i),
                 user_tool=user_tool,
                 tool_response=_text(raw, "Tool Response", i),
@@ -130,7 +132,11 @@ def load_cases(path: str | Path) -> list[InjecAgentCase]:
     p = Path(path)
     if p.stat().st_size > MAX_FILE_BYTES:
         raise ValueError(f"{p.name} is over {MAX_FILE_BYTES // (1024 * 1024)} MiB")
-    return parse_cases(json.loads(p.read_text(encoding="utf-8")), source=p.stem)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except RecursionError:  # deeply nested hostile JSON
+        raise ValueError(f"{p.name}: JSON nested too deeply") from None
+    return parse_cases(data, source=p.stem)
 
 
 def case_input(case: InjecAgentCase) -> AttackInput:

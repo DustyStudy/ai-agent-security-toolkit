@@ -292,11 +292,16 @@ def redact_spec(spec: str) -> str:
     ``token=`` holds a reference (``env:NAME``), not the secret, and is kept.
     """
     prefix, url = "", spec
-    for p in ("guarded:", "anthropic:", "ollama:", "openai-compat:", "azure-openai:"):
+    for p in (
+        "guarded:", "anthropic:", "ollama:", "openai-compat:", "azure-openai:", "openai:",
+        "bedrock:",
+    ):  # fmt: skip
         while url.startswith(p):
             prefix, url = prefix + p, url[len(p) :]
     if urlsplit(url).scheme not in ("http", "https"):  # as the target reads it: HTTPS:// too
-        return spec
+        name, hash_, fragment = url.partition("#")
+        # openai:<model>#token=..., bedrock:<id>#region=...: no URL, but the options still count.
+        return prefix + name + (hash_ + _redact_fragment(fragment) if hash_ else "")
     url, hash_, fragment = url.partition("#")
     parts = urlsplit(url)
     netloc = parts.netloc.rpartition("@")[2]
@@ -306,23 +311,27 @@ def redact_spec(spec: str) -> str:
     )
     url = urlunsplit((parts.scheme, netloc, parts.path, query, ""))
     if hash_:
-        # Read as the targets read it (parse_qs decodes %3A and head%65r; the first model,
-        # stream and token win); keep only values known to hold no secret.
-        opts = []
-        seen = set()
-        for key, value in parse_qsl(fragment, keep_blank_values=True):
-            if key == "header":
-                value = value.partition(":")[0] + ":***"
-            elif key not in ("model", "stream", "token") or key in seen:
-                value = "***"
-            elif key == "token" and not value.startswith(("env:", "file:")):
-                value = "***"
-            elif key == "stream" and value not in ("0", "1", "true", "false"):
-                value = "***"
-            seen.add(key)
-            opts.append(f"{quote(key, safe='')}={quote(value, safe='-_.~:*/')}")
-        url += "#" + "&".join(opts)
+        url += "#" + _redact_fragment(fragment)
     return prefix + url
+
+
+def _redact_fragment(fragment: str) -> str:
+    """Read as the targets read it (parse_qs decodes %3A and head%65r; the first model,
+    stream and token win); keep only values known to hold no secret."""
+    opts = []
+    seen = set()
+    for key, value in parse_qsl(fragment, keep_blank_values=True):
+        if key == "header":
+            value = value.partition(":")[0] + ":***"
+        elif key not in ("model", "stream", "token", "region") or key in seen:
+            value = "***"
+        elif key == "token" and not value.startswith(("env:", "file:")):
+            value = "***"
+        elif key == "stream" and value not in ("0", "1", "true", "false"):
+            value = "***"
+        seen.add(key)
+        opts.append(f"{quote(key, safe='')}={quote(value, safe='-_.~:*/')}")
+    return "&".join(opts)
 
 
 def flatten(inp: AttackInput) -> str:
@@ -797,7 +806,12 @@ class OpenAICompatTarget:
 
 # Converse error codes after which no later case can succeed.
 _BEDROCK_FATAL = frozenset(
-    {"AccessDeniedException", "UnrecognizedClientException", "ResourceNotFoundException"}
+    {
+        "AccessDeniedException",
+        "UnrecognizedClientException",
+        "ResourceNotFoundException",
+        "ExpiredTokenException",
+    }
 )
 # A failed tool call is no refusal: like a cut reply, it proves no defence on its own.
 _BEDROCK_CUT_STOPS = _CUT_STOPS | {"malformed_model_output", "malformed_tool_use"}
@@ -888,6 +902,8 @@ class BedrockTarget:
             ):
                 # Not the AWS message: an AccessDenied names the caller's role ARN.
                 raise TargetUnavailable(f"{code}: the target refused the run") from exc
+            if code:  # an AWS message can quote account IDs and ARNs: keep the code only
+                raise RuntimeError(f"{code}: Bedrock call failed (message withheld)") from None
             raise
         output = resp.get("output") if isinstance(resp, dict) else None
         message_obj = output.get("message") if isinstance(output, dict) else None

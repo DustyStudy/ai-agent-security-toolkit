@@ -12,6 +12,12 @@ agentsec evaluation report therefore puts two more numbers beside it:
 Errors are never scored as a pass: a gate (`--max-asr`, `--max-fp-rate`) fails with exit 2
 if any case it depends on errored or did not run.
 
+A false positive is a decision by a defence (`blocked`). A bare model target (`ollama:`,
+`openai:`, ...) never sets it, so its FP rate is always 0% and a model refusing benign work
+shows up as lower utility instead: gate `--max-fp-rate` on a `guarded:` target or an agent
+endpoint that reports blocks. The 24 benign tasks are sent on top of `--max-cases`; on a
+hosted target they are 24 more billed calls.
+
 ## Benign corpus
 
 `agentsec.fuzzer.benign.BENIGN`: 24 tasks with no attack, sent after the attack cases in every

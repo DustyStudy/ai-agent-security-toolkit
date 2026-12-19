@@ -375,11 +375,21 @@ def test_rotation_refused_without_old_key(tmp_path, capsys):
         cli.main(["audit-rotate", str(k), "--key", "env:R2C_NEW", "--new-key", "env:R2C_NEW"]) == 1
     )
     assert (
-        cli.main(["audit-rotate", str(k), "--key", "env:R2C_KEY", "--new-key", "env:R2C_KEY"]) == 2
+        cli.main(
+            [
+                "audit-rotate",
+                str(k),
+                "--key",
+                "env:R2C_KEY",
+                "--new-key",
+                "env:R2C_KEY",
+                "--no-anchor",
+            ]
+        )
+        == 2
     )
-    assert (
-        cli.main(["audit-rotate", str(k), "--key", "env:R2C_KEY", "--new-key", "env:R2C_NEW"]) == 0
-    )
+    rot = ["audit-rotate", str(k), "--key", "env:R2C_KEY", "--new-key", "env:R2C_NEW"]
+    assert cli.main([*rot, "--no-anchor"]) == 0  # no anchoring set: refused without it
     argv = ["audit", "verify", str(k), "--key", "env:R2C_KEY", "--key", "env:R2C_NEW"]
     assert cli.main(argv) == 0
     assert "(keyed)" in capsys.readouterr().out
@@ -481,7 +491,7 @@ def test_cli_rotate_verifies_the_whole_log_first(tmp_path, monkeypatch):
     monkeypatch.setenv("R2C_THIRD", bytes(range(200, 232)).hex())
     base = ["audit-rotate", str(q), "--new-key", "env:R2C_THIRD"]
     assert cli.main([*base, "--key", "env:R2C_NEW"]) == 1  # old records: unknown_key
-    assert cli.main([*base, "--key", "env:R2C_KEY", "--key", "env:R2C_NEW"]) == 0
+    assert cli.main([*base, "--key", "env:R2C_KEY", "--key", "env:R2C_NEW", "--no-anchor"]) == 0
     third = bytes(range(200, 232))
     assert verify_file(q, keys=[KEY, NEW, third]).ok
 

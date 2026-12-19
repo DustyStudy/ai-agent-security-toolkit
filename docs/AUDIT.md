@@ -53,7 +53,8 @@ agentsec audit-rotate audit.jsonl --key file:/etc/agentsec/chain.key --new-key f
 or `logger.rotate_key(new_key)` in a running process (every logger on that file follows).
 `audit-rotate` first verifies the whole log (repeat `--key` with the keys from earlier rotations),
 anchors the rotation as the agent would (`AGENTSEC_AUDIT_ANCHOR_*`), and exits 1 if the log does not
-verify or the anchor fails. The
+verify or the anchor fails. With no anchoring variables set it refuses (exit 1) and writes nothing,
+unless you pass `--no-anchor`. The
 `audit_key_rotation` record is written under the new key and carries `rotation: {from, to, sig}`,
 where `sig` is the old key's HMAC over the new `key_id`, the record's `seq` and its `prev_hash`.
 Rotation needs the old key: the logger holds only a key that verified the log's last record. Verify

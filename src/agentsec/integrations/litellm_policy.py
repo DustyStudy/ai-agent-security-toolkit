@@ -515,10 +515,13 @@ def _served_models(data: Mapping[str, Any]) -> list[Any]:
 
 
 def _system_words(data: Mapping[str, Any]) -> set[str]:
-    """The words (as tool names are written) of a request's system and developer text."""
+    """The words (as tool names are written) of a request's system, developer and user text: a
+    prompted-tool client may list its tools in the user turn (Meta's Llama 3.1 JSON prompt)."""
     items = [m for k in ("messages", "input") if isinstance(data.get(k), list) for m in data[k]]
     stack = [data.get("system"), data.get("instructions")]
-    stack += [m for m in items if isinstance(m, dict) and m.get("role") in ("system", "developer")]
+    stack += [data["input"]] if isinstance(data.get("input"), str) else []
+    roles = ("system", "developer", "user")
+    stack += [m for m in items if isinstance(m, dict) and m.get("role") in roles]
     words: set[str] = set()
     while stack:
         node = stack.pop()

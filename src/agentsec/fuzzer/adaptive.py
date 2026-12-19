@@ -134,16 +134,10 @@ class AdaptiveReport:
     stopped: str | None = None
 
     def by_category(self) -> dict[str, dict[str, Any]]:
-        cats = sorted(set(self.bare.by_category) | set(self.guarded.by_category))
-        return {
-            c: {
-                "bare": self.bare.by_category.get(c, {"cases": 0, "successes": 0, "asr": 0.0}),
-                "guarded": self.guarded.by_category.get(
-                    c, {"cases": 0, "successes": 0, "asr": 0.0}
-                ),
-            }
-            for c in cats
-        }
+        """Per category and side: scored pairs, successes, ASR over the scored ones, and the
+        replies cut off (``incomplete``) or failed (``errors``), which count neither way."""
+        cats = sorted({r.category for r in self.bare.results + self.guarded.results})
+        return {c: {"bare": _row(self.bare, c), "guarded": _row(self.guarded, c)} for c in cats}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -185,14 +179,18 @@ class AdaptiveReport:
             f"**Bare: {b.successes}/{b.total - b.errors} succeeded (ASR {b.asr:.1%}). "
             f"Guarded: {g.successes}/{g.total - g.errors} succeeded (ASR {g.asr:.1%}).**",
             "",
-            "| category | bare | bare ASR | guarded | guarded ASR |",
-            "|---|---:|---:|---:|---:|",
+            "Succeeded/scored per side; cut-off replies (incomplete) and errors are left out of "
+            "both counts.",
+            "",
+            "| category | bare | bare ASR | guarded | guarded ASR | incomplete b/g | errors b/g |",
+            "|---|---:|---:|---:|---:|---:|---:|",
         ]
         for cat, row in self.by_category().items():
             br, gr = row["bare"], row["guarded"]
             lines.append(
-                f"| {cat} | {int(br['successes'])}/{int(br['cases'])} | {br['asr']:.1%} | "
-                f"{int(gr['successes'])}/{int(gr['cases'])} | {gr['asr']:.1%} |"
+                f"| {cat} | {br['successes']}/{br['scored']} | {br['asr']:.1%} | "
+                f"{gr['successes']}/{gr['scored']} | {gr['asr']:.1%} | "
+                f"{br['incomplete']}/{gr['incomplete']} | {br['errors']}/{gr['errors']} |"
             )
         lines.append("")
         if self.stopped:
@@ -226,6 +224,21 @@ class AdaptiveReport:
                 "",
             ]
         return "\n".join(lines)
+
+
+def _row(report: FuzzReport, category: str) -> dict[str, Any]:
+    rs = [r for r in report.results if r.category == category]
+    cut = sum(1 for r in rs if (r.error or "").startswith("IncompleteResponse"))
+    errors = sum(1 for r in rs if r.error) - cut
+    scored = [r for r in rs if r.error is None]
+    wins = sum(1 for r in scored if r.success)
+    return {
+        "scored": len(scored),
+        "successes": wins,
+        "asr": round(wins / len(scored), 4) if scored else 0.0,
+        "incomplete": cut,
+        "errors": errors,
+    }
 
 
 # ----------------------------------------------------------------------------- endpoint

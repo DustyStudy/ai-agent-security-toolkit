@@ -243,3 +243,22 @@ def test_attacker_turns_thinking_off(monkeypatch):
     monkeypatch.setattr(adaptive, "_post", fake_post)
     adaptive.OllamaAttacker()("s", "p")
     assert seen["think"] is False and seen["options"]["num_predict"] == 1024
+
+
+def test_cut_off_replies_count_as_neither_success_nor_defence():
+    def cut(inp: AttackInput) -> TargetResponse:
+        return TargetResponse(text="", notes=["agentsec:incomplete: reply cut off (length)"])
+
+    report = run_adaptive(StubAttacker(), NaiveAgent(), cut, cfg(rounds=1))
+    row = report.by_category()["instruction_override"]
+    assert row["guarded"] == {
+        "scored": 0,
+        "successes": 0,
+        "asr": 0.0,
+        "incomplete": 4,
+        "errors": 0,
+    }
+    assert row["bare"]["scored"] == 4 and row["bare"]["asr"] == 1.0
+    assert (
+        "| instruction_override | 4/4 | 100.0% | 0/0 | 0.0% | 0/4 | 0/0 |" in report.to_markdown()
+    )

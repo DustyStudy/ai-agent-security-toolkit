@@ -1,0 +1,161 @@
+"""CLI for the policy decision point: ``agentsec pdp serve|keygen`` and ``agentsec hook-remote``.
+
+Registered from :mod:`agentsec.cli` with ``cli_l5.register(sub)``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+TOKEN_ENV = "AGENTSEC_PDP_TOKEN"  # noqa: S105 - a variable name
+
+
+def cmd_pdp_serve(args: argparse.Namespace) -> int:
+    from agentsec.pdp.credentials import load_private_key
+    from agentsec.pdp.engine import Engine
+    from agentsec.pdp.server import PdpServer, load_tokens, tls_context
+    from agentsec.sandbox import Policy
+
+    if bool(args.tls_cert) != bool(args.tls_key):
+        print("agentsec pdp: --tls-cert and --tls-key go together", file=sys.stderr)
+        return 2
+    key = load_private_key(Path(args.signing_key).read_bytes()) if args.signing_key else None
+    engine = Engine(
+        Policy.from_yaml(args.policy),
+        args.state_dir,
+        profile=args.profile,
+        audit=args.audit,
+        signing_key=key,
+        credential_ttl_s=args.credential_ttl,
+        audience=args.audience,
+        block_approvals=True if args.block_approvals else None,
+    )
+    tls = tls_context(args.tls_cert, args.tls_key, args.client_ca) if args.tls_cert else None
+    server = PdpServer(
+        (args.host, args.port),
+        engine,
+        load_tokens(args.tokens_file),
+        max_body=args.max_body,
+        io_timeout_s=args.io_timeout,
+        max_concurrent=args.max_concurrent,
+        tls=tls,
+        allow_plain_http=args.allow_plain_http,
+        envoy_identity_header=args.envoy_identity_header,
+    )
+    scheme = "https" if tls else "http"
+    print(
+        f"agentsec pdp: listening on {scheme}://{args.host}:{server.server_port}", file=sys.stderr
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def cmd_pdp_keygen(args: argparse.Namespace) -> int:
+    from agentsec.pdp.credentials import generate_keypair
+
+    private, public = generate_keypair()
+    out = Path(args.out)
+    # Created 0600 and never overwritten: a key in place may be in use.
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(private)
+    pub = out.with_name(out.name + ".pub")
+    pub.write_bytes(public)
+    print(f"wrote {out} (private, give to the PDP) and {pub} (public, give to tool servers)")
+    return 0
+
+
+def cmd_hook_remote(args: argparse.Namespace) -> int:
+    # Every failure must end in exit code 2: any other code lets the tool call through.
+    try:
+        from agentsec.integrations.claude_code import handle_remote
+        from agentsec.pdp.client import PdpClient
+
+        if args.token_file:
+            token = Path(args.token_file).read_text(encoding="utf-8").strip()
+        else:
+            token = os.environ.get(TOKEN_ENV, "")
+        if not token:
+            raise ValueError(f"no PDP token: give --token-file or set {TOKEN_ENV}")
+        event = json.loads(sys.stdin.buffer.read())
+        if not isinstance(event, dict):
+            raise ValueError("hook input must be a JSON object")
+        client = PdpClient(args.pdp_url, token, timeout_s=args.timeout)
+        result = handle_remote(event, client, block_approvals=args.block_approvals)
+        if result.stdout:
+            print(result.stdout, flush=True)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr, flush=True)
+        return result.exit_code
+    except Exception as exc:  # noqa: BLE001 - every failure blocks
+        try:
+            print(f"agentsec hook-remote: blocked, {type(exc).__name__}: {exc}", file=sys.stderr)
+        except OSError:
+            pass
+        return 2
+
+
+def register(sub: argparse._SubParsersAction) -> None:
+    pdp = sub.add_parser("pdp", help="Out-of-process policy decision point (see docs/PDP.md).")
+    pdp_sub = pdp.add_subparsers(dest="action", required=True)
+
+    s = pdp_sub.add_parser("serve", help="Serve the PDP HTTP API.")
+    s.add_argument("--policy", required=True, help="Tool policy (YAML).")
+    s.add_argument("--state-dir", required=True, help="Directory for per-session state.")
+    s.add_argument(
+        "--tokens-file", required=True, help="Caller tokens: one '<caller> <token>' per line."
+    )
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8787)
+    s.add_argument("--profile", choices=["strict", "balanced", "monitor"], default="strict")
+    s.add_argument("--audit", help="Append decisions to this hash-chained audit log.")
+    s.add_argument("--signing-key", help="Ed25519 private key (PEM): sign scoped credentials.")
+    s.add_argument("--credential-ttl", type=int, default=120, help="Seconds, at most 300.")
+    s.add_argument("--audience", default="agentsec-tools", help="Credential 'aud' claim.")
+    s.add_argument("--tls-cert", help="Server certificate (PEM).")
+    s.add_argument("--tls-key", help="Server private key (PEM).")
+    s.add_argument("--client-ca", help="Require client certificates signed by this CA (mTLS).")
+    s.add_argument(
+        "--allow-plain-http",
+        action="store_true",
+        help="Serve plain HTTP on a non-loopback address (only behind TLS termination).",
+    )
+    s.add_argument("--max-body", type=int, default=1 << 20, help="Largest request body, bytes.")
+    s.add_argument("--io-timeout", type=float, default=10.0, help="Socket timeout, seconds.")
+    s.add_argument("--max-concurrent", type=int, default=64, help="Requests in flight.")
+    s.add_argument(
+        "--block-approvals",
+        action="store_true",
+        help="Answer 'block' instead of 'ask' (the default in strict and monitor).",
+    )
+    s.add_argument(
+        "--envoy-identity-header",
+        help="Header Envoy sets from the authenticated client; keys Envoy sessions by it.",
+    )
+    s.set_defaults(func=cmd_pdp_serve)
+
+    k = pdp_sub.add_parser("keygen", help="Make an Ed25519 key pair for scoped credentials.")
+    k.add_argument("--out", required=True, help="Private key path; the public key gets '.pub'.")
+    k.set_defaults(func=cmd_pdp_keygen)
+
+    hr = sub.add_parser(
+        "hook-remote",
+        help="Claude Code hook that asks a remote PDP, so local users cannot edit the policy.",
+        add_help=False,  # as for 'hook': --help must not exit 0 and let a tool call through
+    )
+    hr.add_argument("--pdp-url", required=True, help="PDP base URL (https, or http to loopback).")
+    hr.add_argument("--token-file", help=f"File holding the caller token (else ${TOKEN_ENV}).")
+    hr.add_argument("--timeout", type=float, default=5.0, help="Seconds; a timeout blocks.")
+    hr.add_argument(
+        "--block-approvals", action="store_true", help="Block a call that needs approval."
+    )
+    hr.set_defaults(func=cmd_hook_remote)

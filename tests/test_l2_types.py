@@ -26,6 +26,9 @@ def test_nan_and_non_number_block():
     assert action_for_risk(math.nan) == Action.BLOCK
     assert action_for_risk("0.1") == Action.BLOCK  # type: ignore[arg-type]
     assert action_for_risk(False) == Action.BLOCK
+    for bad in (-1, -math.inf, math.inf, 1.5):
+        assert action_for_risk(bad) == Action.BLOCK
+    assert Outcome.from_risk(-1, "injection.pattern").action is Action.BLOCK
 
 
 def test_custom_tiers_validated():

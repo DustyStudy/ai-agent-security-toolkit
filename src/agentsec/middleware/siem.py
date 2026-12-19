@@ -3,8 +3,8 @@
 Nothing here is SIEM-specific: syslog is RFC 5424 (octet-counted framing on TCP and TLS, RFC
 6587/5425) and HTTP is one ``POST`` per record, so any collector that takes syslog or an HTTP
 event endpoint works (Splunk, Sentinel, QRadar, Elastic, Graylog, a Vector or Fluent Bit relay).
-Each record goes as a CEF line (:func:`~agentsec.middleware.cef.format_cef`) or as the JSON
-record itself.
+Each record goes as a CEF line (:func:`~agentsec.middleware.cef.format_cef`), as the JSON
+record itself, or as an OCSF event (:func:`~agentsec.middleware.ocsf.to_ocsf`).
 
 Wrap a network sink in :class:`BackgroundSink` and put that behind the hash-chained file with
 :class:`~agentsec.middleware.audit.TeeSink`: the file stays the record, delivery happens off the
@@ -31,6 +31,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agentsec.middleware.cef import format_cef, severity
+from agentsec.middleware.ocsf import to_ocsf
 from agentsec.sandbox.policy_hook import _check_headers, _opener
 
 _LOG = logging.getLogger("agentsec.audit")
@@ -45,7 +46,7 @@ def _is_loopback_ip(host: str) -> bool:
         return False
 
 
-FORMATS = ("cef", "json")
+FORMATS = ("cef", "json", "ocsf")
 MAX_UDP_BYTES = 8192  # larger datagrams are cut; use TCP or TLS for big records
 _FACILITY = 13 * 8  # "log audit"
 # Answers about this record, not the endpoint: retrying cannot help, and retrying in order
@@ -104,6 +105,8 @@ def _render(record: dict[str, Any], fmt: str) -> str:
     try:
         if fmt == "cef":
             return format_cef(record)
+        if fmt == "ocsf":
+            record = to_ocsf(record)
         return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
     except (ValueError, TypeError, RecursionError) as e:
         # Retrying cannot help (an int past the digit limit, reasons not a list): dropped and
@@ -289,7 +292,7 @@ class HttpSink:
         _check_headers(headers or {}, "SIEM")
         self.url = url
         self._format = format
-        kind = "application/json" if format == "json" else "text/plain; charset=utf-8"
+        kind = "application/json" if format != "cef" else "text/plain; charset=utf-8"
         self._headers = {"Content-Type": kind, **(headers or {})}
         self._timeout = timeout_s
         handlers: list[Any] = [_NoRedirect]

@@ -4,11 +4,12 @@ Each record carries ``prev_hash`` and ``hash`` (SHA-256 over the canonical JSON
 of the record plus the previous hash), forming a chain. Editing or deleting a
 record in the middle of the log breaks verification from that point onward.
 
-What this does *not* give you: protection against truncation of the log tail or
-wholesale replacement of the file by someone with write access. For that, ship
-records to an append-only / WORM store (for example S3 Object Lock or CloudWatch
-Logs with a restricted resource policy) and periodically anchor
-:meth:`AuditLogger.checkpoint` somewhere the agent host cannot write.
+With ``chain_key`` the hash is HMAC-SHA256 under that key (records carry ``alg`` and
+``key_id``), so someone with write access to the file but not the key cannot rebuild the
+chain. Without it anyone can recompute it; such logs still verify and are reported
+``unkeyed``. Neither form detects truncation of the tail on its own: anchor signed
+checkpoints where the agent host cannot write (``anchoring``, see
+:mod:`agentsec.middleware.anchor`) and verify against the latest one.
 """
 
 from __future__ import annotations
@@ -58,6 +59,22 @@ _LOG = logging.getLogger("agentsec.audit")
 _T = TypeVar("_T")
 
 GENESIS_HASH = "0" * 64
+HMAC_ALG = "hmac-sha256"
+MIN_CHAIN_KEY_BYTES = 32
+# Optional top-level record fields (shared interface 5). Callers pass them to log() as
+# ``fields=``; they are covered by the hash like everything else.
+# ``remediation`` too, so ``Outcome.to_dict()`` (agentsec.types) can be passed as is.
+RECORD_FIELDS = (
+    "reason_code",
+    "action",
+    "risk",
+    "would_block",
+    "remediation",
+    "agent_id",
+    "replica_id",
+)
+_ACTIONS = frozenset({"allow", "log", "ask", "block"})
+_REPLICA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # agreed with the gateway (L1)
 
 # Event type names. Free-form strings are allowed; these are the ones the
 # built-in middleware emits.
@@ -155,7 +172,12 @@ class FileSink:
                 isinstance(record, dict)
                 and type(record.get("seq")) is int
                 and isinstance(record.get("hash"), str)
-                and compute_hash({k: v for k, v in record.items() if k != "hash"}) == record["hash"]
+                and (
+                    # A keyed record needs the key, which the logger checks on resume.
+                    _keyed(record)
+                    or compute_hash({k: v for k, v in record.items() if k != "hash"})
+                    == record["hash"]
+                )
                 # Text-mode appends end lines in \r\n on Windows.
                 and lines[-1].removesuffix(b"\r") == _line(record).encode()
             )
@@ -325,8 +347,20 @@ def _canonical(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
-def compute_hash(record_without_hash: dict[str, Any]) -> str:
-    return hashlib.sha256(_canonical(record_without_hash)).hexdigest()
+def compute_hash(record_without_hash: dict[str, Any], key: bytes | None = None) -> str:
+    """SHA-256 of the canonical record, or HMAC-SHA256 under ``key`` for a keyed chain."""
+    if key is None:
+        return hashlib.sha256(_canonical(record_without_hash)).hexdigest()
+    return hmac.new(key, _canonical(record_without_hash), hashlib.sha256).hexdigest()
+
+
+def key_id(key: bytes) -> str:
+    """Names a chain key without revealing it, so a verifier can pick the key after rotation."""
+    return hmac.new(key, b"agentsec-audit-key-id", hashlib.sha256).hexdigest()[:16]
+
+
+def _keyed(record: Mapping[str, Any]) -> bool:
+    return "alg" in record or "key_id" in record
 
 
 def _sha256(text: str) -> str:
@@ -466,7 +500,21 @@ class AuditLogger:
         clock: Callable[[], datetime] | None = None,
         email_key: bytes | None = None,
         detectors: tuple[_Rule, ...] = (),
+        chain_key: bytes | None = None,
+        agent_id: str | None = None,
+        replica_id: str | None = None,
+        anchoring: Any = None,
     ) -> None:
+        if chain_key is not None and len(chain_key) < MIN_CHAIN_KEY_BYTES:
+            raise ValueError(f"chain_key must be at least {MIN_CHAIN_KEY_BYTES} bytes")
+        self._chain_key = chain_key
+        self._key_id = key_id(chain_key) if chain_key is not None else None
+        self.agent_id = agent_id
+        # One chain per replica (each writes its own file); the env var is set per pod.
+        self.replica_id = replica_id or os.environ.get("AGENTSEC_REPLICA_ID") or None
+        if self.replica_id is not None and not _REPLICA_ID.fullmatch(self.replica_id):
+            raise ValueError("replica_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+        self.anchoring = anchoring
         self.email_key = email_key
         self.detectors = detectors
         self.sink = sink
@@ -495,12 +543,29 @@ class AuditLogger:
                 _HEADS[key] = head
         with head.lock:
             last = sink.last_record()
+            if last and _keyed(last):
+                # Resuming a keyed chain: without its key, or with another one, the next record
+                # would be unverifiable or downgrade the chain, so refuse to start.
+                if chain_key is None:
+                    raise ValueError("audit log is HMAC-keyed: pass its chain_key to append")
+                body = {k: v for k, v in last.items() if k != "hash"}
+                if not hmac.compare_digest(compute_hash(body, chain_key), str(last["hash"])):
+                    raise ValueError(
+                        "last audit record does not verify under this chain_key (wrong key "
+                        "or tampered log). Run `agentsec audit verify` on it."
+                    )
             head.seq = int(last["seq"]) + 1 if last else 0
             head.prev_hash = str(last["hash"]) if last else GENESIS_HASH
         self._head = head
 
     # -- public API --------------------------------------------------------
-    def log(self, event: str, **data: Any) -> dict[str, Any]:
+    def log(
+        self, event: str, fields: Mapping[str, Any] | None = None, /, **data: Any
+    ) -> dict[str, Any]:
+        """Append one record. ``fields`` (positional, so a ``data`` key can never set it): the
+        optional top-level fields in ``RECORD_FIELDS`` (``reason_code``, ``action``, ``risk``,
+        ``would_block``; ``agent_id`` and ``replica_id`` default to this logger's)."""
+        top = self._top_fields(fields or {})
         head = self._head
         with head.lock:
             record: dict[str, Any] = {
@@ -512,18 +577,52 @@ class AuditLogger:
                 "data": _unique_keys(
                     (self._clean_data_key(k), self._clean_field(k, v)) for k, v in data.items()
                 ),
+                **top,
                 "prev_hash": head.prev_hash,
             }
-            record["hash"] = compute_hash(record)
+            if self._chain_key is not None:
+                record["alg"] = HMAC_ALG
+                record["key_id"] = self._key_id
+            record["hash"] = compute_hash(record, self._chain_key)
             self.sink.write(record)
             head.seq += 1
             head.prev_hash = record["hash"]
+        if self.anchoring is not None:
+            self.anchoring.observe(self, record)
         if self.observer is not None:
             try:
                 self.observer(self, record)
             except Exception:  # noqa: BLE001 - the record is written; the caller goes on
                 _LOG.warning("audit observer failed", exc_info=True)
         return record
+
+    def _top_fields(self, given: Mapping[str, Any]) -> dict[str, Any]:
+        unknown = set(given) - set(RECORD_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown record field(s): {sorted(map(str, unknown))}")
+        merged = {"agent_id": self.agent_id, "replica_id": self.replica_id, **given}
+        out: dict[str, Any] = {}
+        for name in RECORD_FIELDS:
+            value = merged.get(name)
+            if value is None:
+                continue
+            if name == "risk":
+                if isinstance(value, bool) or not isinstance(value, int | float):
+                    raise ValueError("risk must be a number between 0 and 1")
+                if not 0.0 <= float(value) <= 1.0:  # also rejects NaN
+                    raise ValueError("risk must be a number between 0 and 1")
+                out[name] = round(float(value), 4)
+            elif name == "would_block":
+                if not isinstance(value, bool):
+                    raise ValueError("would_block must be a bool")
+                out[name] = value
+            elif name == "action":
+                if value not in _ACTIONS:
+                    raise ValueError(f"action must be one of {sorted(_ACTIONS)}")
+                out[name] = str(value)  # an Action StrEnum is written as its plain value
+            else:  # identifiers and dotted reason codes: cleaned like the actor
+                out[name] = self._clean_key(str(value))
+        return out
 
     def _clean_field(self, key: str, value: Any) -> Any:
         try:
@@ -562,13 +661,19 @@ class AuditLogger:
         return bound
 
     def checkpoint(self) -> dict[str, Any]:
-        """Latest chain head. Anchor this outside the agent host's write reach."""
+        """Latest chain head. Anchor this outside the agent host's write reach
+        (:mod:`agentsec.middleware.anchor` signs and anchors it automatically)."""
         with self._head.lock:
-            return {
+            cp: dict[str, Any] = {
                 "seq": self._head.seq - 1,
                 "hash": self._head.prev_hash,
                 "session_id": self._clean_key(self.session_id),
             }
+        if self.replica_id is not None:
+            cp["replica_id"] = self._clean_key(self.replica_id)
+        if self._key_id is not None:
+            cp["key_id"] = self._key_id
+        return cp
 
     # -- internals ---------------------------------------------------------
     def _clean(self, value: Any, keep: bool = False) -> Any:
@@ -1576,21 +1681,44 @@ class VerifyResult:
     records_checked: int
     first_bad_seq: int | None = None
     reason: str = ""
+    # keyed | unkeyed (intact) ; broken | truncated | key_required (failed)
+    status: str = ""
 
 
 def _b(text: str) -> bytes:
     return text.encode("utf-8", "backslashreplace")
 
 
+def _keyring(keys: bytes | Iterable[bytes] | None) -> dict[str, bytes]:
+    if keys is None:
+        return {}
+    if isinstance(keys, bytes | bytearray):
+        keys = [bytes(keys)]
+    return {key_id(k): k for k in keys}
+
+
 def verify_records(
-    records: Iterable[dict[str, Any]], checkpoint: Mapping[str, Any] | None = None
+    records: Iterable[dict[str, Any]],
+    checkpoint: Mapping[str, Any] | None = None,
+    keys: bytes | Iterable[bytes] | None = None,
 ) -> VerifyResult:
     """Verify the chain. With ``checkpoint`` (from :meth:`AuditLogger.checkpoint`, kept off the
-    host), the record at its ``seq`` must carry its ``hash``: a truncated or rebuilt log fails."""
+    host), the record at its ``seq`` must carry its ``hash``: a truncated or rebuilt log fails.
+
+    ``keys``: the chain key, or several (old and new after a rotation), for HMAC-keyed records.
+    ``status`` says ``keyed`` when the log ends in keyed records (an unkeyed prefix written
+    before the upgrade is covered by them), ``unkeyed`` when anyone could have rebuilt it.
+    """
+    ring = _keyring(keys)
     prev = GENESIS_HASH
     expected_seq: int | None = None
     checked = 0
+    seen_keyed = False
     want_seq = want_hash = None
+
+    def fail(seq: Any, reason: str, status: str = "broken") -> VerifyResult:
+        return VerifyResult(False, checked, seq, reason, status)
+
     if checkpoint is not None:
         want_seq, want_hash = checkpoint.get("seq"), checkpoint.get("hash")
         if (
@@ -1598,34 +1726,44 @@ def verify_records(
             or isinstance(want_seq, bool)
             or not isinstance(want_hash, str)
         ):
-            return VerifyResult(False, 0, None, "checkpoint needs an integer seq and a hash")
+            return fail(None, "checkpoint needs an integer seq and a hash")
         if want_seq < 0:  # taken before the first record: nothing to anchor
             want_seq = None
     for rec in records:
         if not isinstance(rec, dict):
-            return VerifyResult(False, checked, None, "record is not a JSON object")
+            return fail(None, "record is not a JSON object")
         seq = rec.get("seq")
         if expected_seq is not None and seq != expected_seq:
-            return VerifyResult(False, checked, seq, f"sequence gap: expected {expected_seq}")
+            return fail(seq, f"sequence gap: expected {expected_seq}")
         if rec.get("prev_hash") != prev:
-            return VerifyResult(False, checked, seq, "prev_hash does not match previous record")
+            return fail(seq, "prev_hash does not match previous record")
         claimed = rec.get("hash")
         body = {k: v for k, v in rec.items() if k != "hash"}
-        if compute_hash(body) != claimed:
-            return VerifyResult(False, checked, seq, "record contents do not match hash")
+        key = None
+        if _keyed(rec):
+            if rec.get("alg") != HMAC_ALG:
+                return fail(seq, f"unsupported alg {str(rec.get('alg'))[:32]!r}")
+            key = ring.get(str(rec.get("key_id")))
+            if key is None:
+                why = "no chain key given" if not ring else "no chain key with this key_id"
+                return fail(seq, f"record is HMAC-keyed: {why}", "key_required")
+            seen_keyed = True
+        elif seen_keyed:
+            # Rebuilding the tail unkeyed would otherwise pass as an "unkeyed" log.
+            return fail(seq, "unkeyed record after keyed records (downgrade)")
+        if not hmac.compare_digest(_b(compute_hash(body, key)), _b(str(claimed))):
+            return fail(seq, "record contents do not match hash")
         if want_seq is not None and seq == want_seq:
             # Bytes: compare_digest raises TypeError on a non-ASCII str (a hand-edited checkpoint).
             if not hmac.compare_digest(_b(str(claimed)), _b(want_hash or "")):
-                return VerifyResult(False, checked, seq, "record does not match the checkpoint")
+                return fail(seq, "record does not match the checkpoint")
             want_seq = None
         prev = str(claimed)
         expected_seq = (seq + 1) if isinstance(seq, int) else None
         checked += 1
     if want_seq is not None:
-        return VerifyResult(
-            False, checked, None, f"log ends before checkpoint seq {want_seq} (truncated)"
-        )
-    return VerifyResult(True, checked)
+        return fail(None, f"log ends before checkpoint seq {want_seq} (truncated)", "truncated")
+    return VerifyResult(True, checked, status="keyed" if seen_keyed else "unkeyed")
 
 
 def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Iterator[Any]:
@@ -1663,17 +1801,18 @@ def verify_file(
     path: str | Path,
     records: Callable[[Iterator[Any]], Iterator[Any]] | None = None,
     checkpoint: Mapping[str, Any] | None = None,
+    keys: bytes | Iterable[bytes] | None = None,
 ) -> VerifyResult:
     """Verify a JSONL audit file. Malformed lines are reported as tampering.
 
     ``records`` wraps the record stream, so a caller can read the records in the same pass.
-    ``checkpoint``: see :func:`verify_records`.
+    ``checkpoint``, ``keys``: see :func:`verify_records`.
     """
     bad: list[str] = []
     stream = read_records(path, bad)
-    result = verify_records(records(stream) if records else stream, checkpoint)
+    result = verify_records(records(stream) if records else stream, checkpoint, keys)
     if bad:  # the reader stopped there, so name it rather than a checkpoint "truncated"
-        return VerifyResult(False, result.records_checked, None, bad[0])
+        return VerifyResult(False, result.records_checked, None, bad[0], "broken")
     return result
 
 

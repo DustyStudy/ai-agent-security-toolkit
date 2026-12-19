@@ -29,6 +29,7 @@ import binascii
 import dataclasses
 import hashlib
 import html
+import itertools
 import json
 import re
 import unicodedata
@@ -712,6 +713,19 @@ def _decoded_runs(text: str) -> Iterator[str]:
 
 # Characters of one value read for fingerprints; past it a recording fails closed (overflow).
 MAX_RECORD_CHARS = 4_000_000
+# Strings of one value read for fingerprints or DLP: each costs a fixed scan (about 60 us), so
+# a hostile result of a million tiny distinct strings would cost a minute of CPU. Past it a
+# recording fails closed (overflow), like MAX_RECORD_CHARS.
+MAX_RECORD_STRINGS = 100_000
+
+
+def record_strings(value: Any) -> list[tuple[str, bool]]:
+    """:func:`strings` of ``value`` for recording. Raises :class:`Unreadable` past
+    MAX_RECORD_STRINGS strings, reading no further."""
+    found = list(itertools.islice(strings(value), MAX_RECORD_STRINGS + 1))
+    if len(found) > MAX_RECORD_STRINGS:
+        raise Unreadable("too many strings to check")
+    return found
 
 
 def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
@@ -720,7 +734,7 @@ def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
     :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS.
     To record, leave ``inner`` out; to check, pass an :class:`Inner` of what was recorded (one
     per call, shared by its arguments), so a recorded token is also found in a longer one."""
-    found = list(strings(value))
+    found = record_strings(value)
     parts = [s for s, _key in found]
     if sum(map(len, parts)) > MAX_RECORD_CHARS:
         raise Unreadable("too large to check")

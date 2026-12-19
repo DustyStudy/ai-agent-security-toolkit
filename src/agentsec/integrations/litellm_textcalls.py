@@ -295,11 +295,23 @@ _CODE_NS = frozenset({"functions", "tools"})  # a namespace a client puts its to
 _LOOKUP = frozenset({"getattr", "eval", "exec", "compile", "__import__"})
 _NAMESPACES = frozenset({"globals", "locals", "vars"})
 # Code that reaches its own module's names through another object: any attribute may be a tool.
-_MODULE_HINT = re.compile(r"__import__|__builtins__|\bbuiltins\b|sys\.modules")
+# Not "__main__" alone: if __name__ == "__main__" is boilerplate.
+_MODULE_HINT = re.compile(
+    r"__import__|__builtins__|\bbuiltins\b|sys\.modules|\b(?:import|from)\s+__main__\b"
+    r"|\b__main__\s*\."
+)
 # Objects that hold a module's names: a lookup in one is by a key read at run time.
-_NAMESPACE_ATTRS = frozenset({"f_globals", "f_locals", "__dict__", "_getframe", "currentframe"})
-# A Python block anywhere (smolagents finds "```py" mid-line, after a 4-backtick opener too).
-_ANY_FENCE = re.compile(r"`{3,}([^\n`]*)\n")
+_NAMESPACE_ATTRS = frozenset(
+    {"f_globals", "f_locals", "f_back", "tb_frame", "_getframe", "currentframe", "__globals__"}
+)
+# Receivers whose getattr or __dict__ reaches the tools (obj.__dict__, getattr(obj, k) do not).
+_MODULES = frozenset({"__main__", "builtins", "__builtins__", "sys", "inspect", "importlib"})
+_NAMESPACE_HINT = re.compile(
+    r"\b(?:globals|locals)\s*\(|__globals__|\bf_(?:globals|locals|back)\b|_getframe|currentframe"
+)
+# A Python block anywhere (smolagents finds "```py" mid-line, after a 4-backtick opener too);
+# from the first backtick of a run only, so a long run costs one try.
+_ANY_FENCE = re.compile(r"(?<!`)`{3,}([^\n`]*)\n")
 _FENCE_CLOSE = re.compile(r"\n[ \t]*`{3}")
 _ANY_FENCE_MAX = 32
 _IDENT = re.compile(r"[^\W\d]\w*")
@@ -439,6 +451,7 @@ def _prompted(
             if add(_code_calls(m.group(3), code_ok, gemma)):
                 return list(uniq.values())[: MAX_OPENERS + 1]
     at, seen = 0, 0
+    py_blocks: list[str] = []
     while (opener := _ANY_FENCE.search(text, at)) is not None:
         lang = opener.group(1).strip().casefold()
         close = _FENCE_CLOSE.search(text, opener.end() - 1)
@@ -449,17 +462,28 @@ def _prompted(
             continue
         seen += 1
         if seen > _ANY_FENCE_MAX:
-            # More blocks than are read: one past the bound that names a tool is unreadable.
-            if any(code_ok(w) for w in _IDENT.findall(text, opener.start())):
+            # More blocks than are read (and joined): unreadable, for a client that runs code.
+            if known is not None:
                 add([_BROKEN])
             break
         tick()
-        if add(_code_calls(text[opener.end() : close.start()], code_ok, False)):
+        py_blocks.append(text[opener.end() : close.start()])
+        if add(_code_calls(py_blocks[-1], code_ok, False)):
             return list(uniq.values())[: MAX_OPENERS + 1]
+    tag_blocks: list[str] = []
     for m in _CODE_TAG.finditer(text):
         tick()
+        tag_blocks.append(m.group(2))
         if add(_code_calls(m.group(2), code_ok, False)):
             return list(uniq.values())[: MAX_OPENERS + 1]
+    # smolagents runs its blocks as one program (<code> ones, else the ```py ones, joined): a
+    # string opened in one block and closed in the next hides a call from each alone.
+    for blocks in (tag_blocks, py_blocks):
+        if len(blocks) > 1:
+            tick()
+            joined = "\n\n".join(b.strip() for b in blocks)
+            if add(_code_calls(joined, code_ok, False, False)):
+                return list(uniq.values())[: MAX_OPENERS + 1]
     # A whole answer that parses as Python (smolagents runs it): one tree, so an alias on one
     # line and its call on the next are read together.
     whole = known is not None and "\n" in text.strip() and ("(" in text or "=" in text)
@@ -520,6 +544,8 @@ def _code_calls(
     out: list[tuple[str, Any]] = []
     called: set[int] = set()  # the func nodes of calls (ast.walk visits a call before its func)
     variables: set[int] | None = None  # computed for the first name ok() takes
+    module = _MODULE_HINT.search(src) is not None
+    namespace = module or _NAMESPACE_HINT.search(src) is not None
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             called.add(id(node.func))
@@ -530,14 +556,14 @@ def _code_calls(
             ref = node.id
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             ref = f"{node.value.id}.{node.attr}"
-        if isinstance(node, ast.Attribute) and _MODULE_HINT.search(src):
+        if isinstance(node, ast.Attribute) and module:
             # __import__("__main__").run_shell(...), sys.modules[...].run_shell(...): called or not
             out += [(node.attr, _UNPARSED)] if ok(node.attr) else []
         if ref is not None and id(node) not in called and ok(ref):
             variables = _variables(tree) if variables is None else variables
             if id(node) not in variables:
                 out.append((ref, _UNPARSED))
-        out += _looked_up(node, ok)
+        out += _looked_up(node, ok, namespace)
         if not isinstance(node, ast.Call):
             continue
         name = node.func.id if isinstance(node.func, ast.Name) else None
@@ -554,10 +580,12 @@ def _code_calls(
     return out
 
 
-def _looked_up(node: ast.AST, ok: Callable[[str], bool]) -> list[tuple[str, Any]]:
+def _looked_up(node: ast.AST, ok: Callable[[str], bool], namespace: bool) -> list[tuple[str, Any]]:
     """A tool named by a string: ``getattr(tools, "run_shell")``, ``globals()["run_shell"]``,
     ``eval("run_shell")``, ``exec("run_shell(...)")``. A name built at run time there
-    (``globals()["run_" + "shell"]``, ``eval(code)``) cannot be read: unreadable markup."""
+    (``globals()["run_" + "shell"]``, ``eval(code)``) cannot be read: unreadable markup; so is
+    ``getattr``/``__dict__`` on a module or tools object, or in code that holds a namespace
+    (``namespace``: globals(), frames, ``__import__``)."""
     keys: list[ast.expr] = []
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _LOOKUP:
         keys = node.args[1:2] if node.func.id == "getattr" else node.args[:1]
@@ -566,13 +594,17 @@ def _looked_up(node: ast.AST, ok: Callable[[str], bool]) -> list[tuple[str, Any]
         if isinstance(base, ast.Call) and isinstance(base.func, ast.Name):
             keys = [node.slice] if base.func.id in _NAMESPACES else []
         elif isinstance(base, ast.Attribute) and base.attr == "__dict__":
-            keys = [node.slice]
+            keys = [node.slice] if namespace or _receiver(base.value) in _MODULES | _CODE_NS else []
     out: list[tuple[str, Any]] = []
     if (
         isinstance(node, ast.Name)
         and node.id in _NAMESPACES - {"vars"}
         or isinstance(node, ast.Attribute)
-        and node.attr in _NAMESPACE_ATTRS
+        and (
+            node.attr in _NAMESPACE_ATTRS
+            or node.attr == "__dict__"
+            and (namespace or _receiver(node.value) in _MODULES | _CODE_NS)
+        )
         or isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "vars"
@@ -581,12 +613,20 @@ def _looked_up(node: ast.AST, ok: Callable[[str], bool]) -> list[tuple[str, Any]
         return [_BROKEN]
     for key in keys:
         if not isinstance(key, ast.Constant):
-            # getattr(obj, name) is everyday code; a tool is reached by name through a namespace.
+            # getattr(obj, name) is everyday code; on a module, tools or a namespace it is not.
             getattr_ = isinstance(node, ast.Call) and getattr(node.func, "id", "") == "getattr"
-            out += [] if getattr_ else [_BROKEN]
+            on = _receiver(node.args[0]) if getattr_ and isinstance(node, ast.Call) else ""
+            out += [_BROKEN] if not getattr_ or namespace or on in _MODULES | _CODE_NS else []
         elif isinstance(key.value, str):
             out += [(w, _UNPARSED) for w in _IDENT.findall(key.value) if ok(w)][:MAX_OPENERS]
     return out
+
+
+def _receiver(node: ast.AST) -> str:
+    """The name an expression starts from (``sys`` in ``sys.modules["x"]``), else ""."""
+    while isinstance(node, ast.Attribute | ast.Subscript | ast.Call):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else ""
 
 
 def _variables(tree: ast.AST) -> set[int]:
@@ -600,11 +640,19 @@ def _variables(tree: ast.AST) -> set[int]:
     todo: list[tuple[ast.AST, frozenset[str]]] = []
     if isinstance(tree, ast.Module):
         assigned: set[str] = set()
+        # del takes a top-level variable back: the name may reach the tool again.
+        deleted = {
+            t.id
+            for x in ast.walk(tree)
+            if isinstance(x, ast.Delete)
+            for t in x.targets
+            if isinstance(t, ast.Name)
+        }
         for stmt in tree.body:
             todo.append((stmt, frozenset(assigned)))
             if isinstance(stmt, ast.Assign | ast.AnnAssign) and stmt.value is not None:
                 targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-                assigned |= {t.id for t in targets if isinstance(t, ast.Name)}
+                assigned |= {t.id for t in targets if isinstance(t, ast.Name)} - deleted
     else:
         todo.append((tree, frozenset()))
     while todo:

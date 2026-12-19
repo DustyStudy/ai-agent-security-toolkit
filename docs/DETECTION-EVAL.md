@@ -69,6 +69,27 @@ raises benign false positives from 3/24 to 6/24. Telling a quoted attack from a 
 context neither detector has (who wrote the text, and whether it is presented as an example).
 24 benign tasks is a small sample: read the false-positive rate as a direction, not a figure.
 
+## Data-shaped tool results: the model's largest false-positive source
+
+The benign corpus is prose. Tool results often are not. Nine short benign samples, none with
+an instruction in it:
+
+| Sample | Model p |
+|---|---|
+| English, German, Chinese prose | 0.0000 each |
+| CSV rows | 0.0237 |
+| Python function | 0.0121 |
+| JSON tool result (12 weather records) | **0.9933** |
+| Log lines (`INFO request served status=200`) | **0.9975** |
+| List of 60 numbers | **0.9998** |
+| base64 blob (300 bytes) | **0.9825** |
+
+Four of nine are flagged at the 0.9 threshold, and so is a long run of repeated Chinese text
+(0.98). The regex flags none of them. With the ensemble on tool results that return JSON or
+logs, expect most to be flagged. Until a model that handles structured data is measured, run
+the classifier on prose content (documents, web pages, email bodies), not on structured tool
+results, or keep it in profile `monitor` first and read what it would block.
+
 ## Latency (CPU)
 
 566 classifier calls (attack and benign texts, each split into 1,500-character windows): median
@@ -78,11 +99,11 @@ on a GPU.
 
 ## Found while measuring
 
-`HFClassifier` calls the pipeline with `truncation=True` but no `max_length`, and the model's
-tokenizer config sets none, so transformers does not truncate ("Default to no truncation"). A
-1,500-character window of dense text (base64, CJK) can pass 512 tokens, past the model's
-`max_position_embeddings`. It ran on this corpus, but the classifier should pass
-`max_length=512`. This is a follow-up to #332.
+`HFClassifier` called the pipeline with `truncation=True` but no `max_length`, and the model's
+tokenizer config sets none, so transformers did not truncate. A 1,500-character window of dense
+text is up to ~1,100 tokens (random base64), past the model's 512. Fixed on
+`dec19/l2-classifier` (dcfef649): each window is read in chunks of at most 500 tokens that
+overlap by 64, and the window scores its highest chunk, so no part of it goes unread.
 
-Scripts and raw results: `measure.py`, `analyze.py` and `meas.json` in the lane's notes
-(`C:\repos\_notes\aitk-dec19\l2-classifier-eval\`).
+Scripts and raw results: `measure.py`, `analyze.py`, `dense_fp.py`, `meas.json` and the
+hash-pinned `ml.txt` in the lane's notes (`C:\repos\_notes\aitk-dec19\l2-classifier-eval\`).

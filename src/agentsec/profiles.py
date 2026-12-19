@@ -44,6 +44,15 @@ _KNOBS: dict[str, tuple[Any, Any]] = {
     "risk.action": ("block", "alert"),
     "litellm.retrieval_policy": (True, True),
     "scan_config.vector_db": (True, True),
+    # Detection (L2): risk tiers (agentsec.types.check_tiers), the ML classifier, egress.
+    "risk.tiers": ([0.2, 0.5, 0.75], [0.3, 0.6, 0.85]),
+    "classifier.enabled": (False, False),  # needs the classifier extra and a local model
+    "classifier.threshold": (0.8, 0.9),
+    "classifier.fail_closed": (True, False),
+    "output.egress_allowlist": ([], None),  # None: the markup-based link validator
+    "honeytokens.action": ("block", "block"),
+    # Policy decision point (L5): refuse calls that would ask, instead of asking.
+    "pdp.block_approvals": (True, False),
 }
 
 

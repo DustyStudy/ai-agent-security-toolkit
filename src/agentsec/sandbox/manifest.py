@@ -108,13 +108,15 @@ class CapabilityManifest:
         out.max_total_calls = _lower(out.max_total_calls, self.max_total_calls)
         if self.rate_limit is not None:
             mine, theirs = self.rate_limit, out.rate_limit
-            # shortcut: compares average rates only; a slower rate over a longer window
-            # allows a bigger burst. Upgrade to two windows if that matters.
-            if (
-                theirs is None
-                or mine.max_calls / mine.window_s < theirs.max_calls / theirs.window_s
+            if theirs is not None and (
+                mine.max_calls > theirs.max_calls or mine.window_s < theirs.window_s
             ):
-                out.rate_limit = copy.copy(mine)
+                # 3 per 120 s has a lower average than 2 per 60 s but a bigger burst.
+                raise PolicyError(
+                    f"manifest {self.agent!r}: rate_limit must not raise max_calls or shorten "
+                    "window_s of the policy's rate_limit"
+                )
+            out.rate_limit = copy.copy(mine)
         return out
 
 

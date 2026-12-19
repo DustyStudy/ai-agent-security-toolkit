@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from agentsec.sandbox.guard import Decision, Session, ToolGuard, Verdict
+from agentsec.sandbox.guard import Decision, Session, ToolGuard, Verdict, reason_code
 from agentsec.sandbox.policy import Policy, looks_state_changing
 from agentsec.types import ToolCall
 
@@ -54,9 +54,21 @@ def _session_of(rec: dict[str, Any]) -> str:
     return str(rec["data"].get("tool_session") or rec.get("session_id") or "")
 
 
+def _screen(name: str) -> ToolGuard:
+    """A strict guard that declares ``name`` with any arguments: it checks only content
+    (traversal, SQL, shell, SSRF, secrets), for calls the logged policy never looked into."""
+    return ToolGuard(
+        Policy.from_dict(
+            {"profile": "strict", "max_total_calls": None, "rate_limit": None,
+             "tools": {name: {"allow_extra_args": True}}}
+        )
+    )  # fmt: skip
+
+
 def ran_calls(records: Iterable[dict[str, Any]]) -> Iterator[tuple[str, ToolCall]]:
     """``(session, call)`` for each request whose decision let it run (see module doc)."""
     pending: dict[str, ToolCall] = {}
+    screens: dict[str, ToolGuard] = {}
     for rec in records:
         data, sid = rec["data"], _session_of(rec)
         if rec.get("event") == "tool_request" and isinstance(data.get("tool"), str):
@@ -68,8 +80,19 @@ def ran_calls(records: Iterable[dict[str, Any]]) -> Iterator[tuple[str, ToolCall
             call = pending.pop(sid)
             if call.name != data.get("tool") or data.get("verdict") != "allow":
                 continue
-            if data.get("would_block") and data.get("reason_code") not in _LEARNABLE:
-                continue
+            if data.get("would_block"):
+                reasons = data.get("reasons")
+                codes = (
+                    {reason_code(r) for r in reasons if isinstance(r, str)}
+                    if isinstance(reasons, list)
+                    else set()
+                )
+                # Every reason must be "the policy did not know this", not only the first.
+                if not codes or not codes <= _LEARNABLE:
+                    continue
+            screen = screens.get(call.name) or screens.setdefault(call.name, _screen(call.name))
+            if not screen.evaluate(call, Session()).allowed:
+                continue  # its arguments look like an attack, whatever the old policy said
             yield sid, call
 
 

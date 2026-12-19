@@ -295,7 +295,7 @@ approver = WebhookApprover(
 guard = ToolGuard(policy, approver=approver)
 ```
 
-A call that needs approval posts the tool name and reasons to the channel with a one-time link. The link opens a page, served by the approver, with the arguments and Approve / Deny buttons. The arguments never go into the chat message, and only the button (a POST) answers, so a link preview cannot approve. No answer within `timeout_s`, or a failed post, refuses the call. Anyone with the link can answer: put `public_url` behind your SSO proxy if the channel is wide. Other approvers come from `agentsec.approvers` entry points named in `plugins.allow`: `load_approver({"plugin": "pagerduty", ...}, allow=[...])`.
+A call that needs approval posts the tool name and reasons to the channel with a one-time link. The link opens a page, served by the approver, with one button that shows the arguments and Approve / Deny buttons. The arguments never go into the chat message, and both showing them and answering are POSTs, so a chat client's link preview (a GET) neither reads them nor answers. No answer within `timeout_s`, or a failed post, refuses the call. Anyone with the link can answer: put `public_url` behind your SSO proxy if the channel is wide. Other approvers come from `agentsec.approvers` entry points named in `plugins.allow`: `load_approver({"plugin": "pagerduty", ...}, allow=["agentsec.approvers:pagerduty"])`.
 
 ## External policy: OPA and Cedar
 

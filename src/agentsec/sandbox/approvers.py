@@ -2,15 +2,16 @@
 
 ``WebhookApprover`` posts "tool X wants to run: approve?" with a one-time link to a channel,
 and waits. The link opens a page served by the approver itself (``listen``, reached at
-``public_url``) that shows the call's arguments and two buttons; the answer is a POST, so a chat
-client's link preview (a GET) never approves anything. No answer within ``timeout_s`` is a
+``public_url``). A GET shows nothing but a "Show the request" button; the arguments and the
+Approve/Deny buttons come only after a POST, so a chat client's link preview (a GET) neither
+reads the arguments nor answers. No answer within ``timeout_s`` is a
 refusal, as is any error posting the message (the guard fails closed).
 
 The arguments are shown only on that page, never in the chat message: they may hold data the
 channel should not keep. Put ``public_url`` behind your SSO proxy if the channel is wide.
 
 Other approvers come from ``agentsec.approvers`` entry points, loaded only when named in
-``plugins.allow`` (see :func:`load_approver`).
+``plugins.allow`` as ``agentsec.approvers:<name>`` (see :func:`load_approver`).
 """
 
 from __future__ import annotations
@@ -86,8 +87,8 @@ class WebhookApprover:
             self._pending[token] = entry
         try:
             self._post(call, entry["reasons"], f"{self._public}/approval/{token}")
-            entry["event"].wait(self.timeout_s)
-            return entry["answer"] is True
+            # An answer that lands after the timeout (before the token is dropped) is ignored.
+            return entry["event"].wait(self.timeout_s) and entry["answer"] is True
         finally:
             with self._lock:
                 self._pending.pop(token, None)
@@ -115,6 +116,18 @@ class WebhookApprover:
         entry["answer"] = answer == "approve"
         entry["event"].set()
         return True
+
+    def _landing(self, token: str) -> str | None:
+        """What a GET sees (and a chat link preview): no arguments, no answer."""
+        with self._lock:
+            known = token in self._pending
+        if not known:
+            return None
+        return (
+            "<!doctype html><meta charset=utf-8><title>agentsec approval</title>"
+            "<h1>A tool call is waiting for approval</h1><form method=post>"
+            "<button name=answer value=view>Show the request</button></form>"
+        )
 
     def _page(self, token: str) -> str | None:
         with self._lock:
@@ -155,7 +168,7 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802 - http.server API
             token = self._token()
-            page = approver._page(token) if token else None
+            page = approver._landing(token) if token else None
             self._send(200, page) if page else self._send(404, "unknown or answered request")
 
         def do_POST(self) -> None:  # noqa: N802 - http.server API
@@ -169,6 +182,11 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
                 return
             form = parse_qs(self.rfile.read(length).decode("latin-1"))
             answer = (form.get("answer") or [""])[0]
+            if answer == "view":
+                # Arguments only on a POST: link-preview fetchers only GET.
+                page = approver._page(token)
+                self._send(200, page) if page else self._send(404, "unknown or answered request")
+                return
             if answer not in ("approve", "deny") or not approver._answer(token, answer):
                 self._send(404, "unknown or answered request")
                 return

@@ -90,6 +90,7 @@ class ToolDenied(PermissionError):
 _TAINT_PREFIX = "session has ingested untrusted content"
 _DATAFLOW_PREFIX = "arguments repeat sensitive data a tool returned"
 _RATE_PREFIX = "session rate limit of"
+_RATE_HISTORY_S = 3600.0
 FLOW_LABEL_PREFIX = "an argument carries untrusted data"
 
 # (reason prefix or fragment, code), first match wins. Reasons are this module's own sentences.
@@ -394,7 +395,9 @@ class ToolGuard:
         cap = self.policy.max_total_calls
         if cap is not None and session.total_calls >= cap:
             reasons.append(f"session total limit of {cap} tool calls reached")
-        if (rate := self._rate_reason(session)) is not None:
+        with self._lock:
+            rate = self._rate_reason(session)
+        if rate is not None:
             reasons.append(rate)
         if reasons:
             return Decision(
@@ -1064,14 +1067,18 @@ class ToolGuard:
         return self._rate_reason(session)
 
     def _rate_reason(self, session: Session) -> str | None:
+        """Call with ``_COMMIT_LOCK`` held: it prunes ``session.call_times``."""
         rate = self.policy.rate_limit
         if rate is None:
             return None
         times = session.call_times
-        horizon = time.monotonic() - rate.window_s
-        while times and times[0] <= horizon:
+        now = time.monotonic()
+        # Guards sharing a session may have longer windows: keep an hour (or this window).
+        keep = now - max(rate.window_s, _RATE_HISTORY_S)
+        while times and times[0] <= keep:
             times.popleft()
-        if len(times) >= rate.max_calls:
+        horizon = now - rate.window_s
+        if sum(1 for t in times if t > horizon) >= rate.max_calls:
             return f"{_RATE_PREFIX} {rate.max_calls} calls per {rate.window_s:g}s reached"
         return None
 

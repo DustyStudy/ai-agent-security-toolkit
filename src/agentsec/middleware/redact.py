@@ -79,7 +79,7 @@ def _scan_fold_char(ch: str) -> str:
 def fold(text: str) -> str:
     """``text`` as a reader sees it: invisible characters dropped, compatibility forms
     (fullwidth, circled, math alphanumerics) folded to their plain form."""
-    return text if str.isascii(text) else "".join(map(_fold_char, text))
+    return text if str.isascii(text) else str.translate(text, _fold_table(_fold_char))
 
 
 def _strip_char(ch: str) -> str:
@@ -118,14 +118,51 @@ def _folded(
                 origin.append(m.start())
             cursor = m.end()
             continue
-        for i in range(m.start(), m.end()):
-            folded = fold_char(text[i])
-            out.append(folded)
-            origin += [i] * len(folded)
+        table = _fold_table(fold_char)
+        run = text[m.start() : m.end()]
+        folded_run = run.translate(table)  # each character's fold, computed once per process
+        if table.one.issuperset(run):  # the common case: one character for one
+            out.append(folded_run)
+            origin.extend(range(m.start(), m.end()))
+        else:
+            for i in range(m.start(), m.end()):
+                folded = table[ord(text[i])]
+                out.append(folded)
+                origin += [i] * len(folded)
         cursor = m.end()
     out.append(text[cursor:])
     origin.extend(range(cursor, len(text)))
     return "".join(out), origin
+
+
+class _FoldTable(dict[int, str]):
+    """A str.translate table that computes a character's fold on first use and keeps it (up to
+    _FOLD_CACHE_MAX characters, so text of every code point cannot grow it without bound).
+    ``one``: the characters seen that fold to exactly one character."""
+
+    def __init__(self, fold_char: Callable[[str], str]) -> None:
+        super().__init__()
+        self.fold_char = fold_char
+        self.one: set[str] = set()
+
+    def __missing__(self, code: int) -> str:
+        folded = self.fold_char(chr(code))
+        if len(self) < _FOLD_CACHE_MAX:
+            self[code] = folded
+            if len(folded) == 1:
+                self.one.add(chr(code))
+        return folded
+
+
+_FOLD_CACHE_MAX = 1 << 16
+_FOLD_TABLES: dict[Callable[[str], str], _FoldTable] = {}
+
+
+def _fold_table(fold_char: Callable[[str], str]) -> _FoldTable:
+    table = _FOLD_TABLES.get(fold_char)
+    if table is None:
+        table = _FOLD_TABLES.setdefault(fold_char, _FoldTable(fold_char))
+    return table
 
 
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
@@ -3056,7 +3093,7 @@ try:  # private modules: a Python without them scans unfiltered
     _REPEATS = (_c.MAX_REPEAT, _c.MIN_REPEAT, _c.POSSESSIVE_REPEAT)
 except Exception:  # pragma: no cover
     _PREFILTER_ON = False
-_PREFILTER_MIN = 96  # below ~90 chars its ~0.6 ms setup costs more than it saves
+_PREFILTER_MIN = 24  # below this its setup (finding ~290 literals) costs more than it saves
 _MAX_SET = 64
 _Lits = frozenset[str] | None
 
@@ -3230,6 +3267,17 @@ def _builtin_analysis() -> dict[re.Pattern[str], tuple[_Lits, _Lits]]:
     return out
 
 
+@functools.cache
+def _analysis_by_id() -> tuple[dict[int, tuple[_Lits, _Lits]], frozenset[str]]:
+    """_builtin_analysis keyed by the pattern's id (hashing a compiled pattern hashes its whole
+    program: that lookup, once per rule per pass, cost more than the scan of a short text), and
+    every literal any rule needs. The built-in patterns live as long as the module, so no other
+    pattern can have one of their ids."""
+    analysis = _builtin_analysis()
+    need = frozenset().union(*(n for n, _ in analysis.values() if n is not None))
+    return {id(p): v for p, v in analysis.items()}, need
+
+
 def _analyze(source: str, flags: int) -> tuple[_Lits, _Lits]:
     """(one of these is in every match, every match starts with one of these); None: unknown.
     Any failure (a parser that changed shape, a deep pattern) gives unknown: the rule runs."""
@@ -3247,14 +3295,13 @@ def _gate(
     need: _Lits,
     heads: _Lits,
     low: str,
-    seen: dict[str, bool],
+    present: frozenset[str],
     at: dict[str, list[int] | None],
 ) -> Callable[[str, int], re.Match[str] | None] | None:
     """The search to run for a rule on a text lowered to low: None when no match can be there
-    (none of need in low), a search of only the start positions when they are rare."""
-    if need is not None and not any(
-        seen[s] if s in seen else seen.setdefault(s, s in low) for s in need
-    ):
+    (none of need in low, as ``present`` says), a search of only the start positions when they
+    are rare."""
+    if need is not None and need.isdisjoint(present):
         return None
     if heads is not None:
         # Every match starts at one of these: try only there (match at a start is what search
@@ -3383,19 +3430,24 @@ def find_sensitive(
         # A short text costs the rules little: there the prefilter's own work would dominate.
         filtered = _PREFILTER_ON and len(scanned) >= _PREFILTER_MIN
         low = scanned.translate(_LOWER).lower() if filtered else ""
-        seen: dict[str, bool] = {}
+        present: frozenset[str] = frozenset()  # the needed literals in low, found once
+        if filtered:
+            analysis, needed = _analysis_by_id()
+            present = frozenset(x for x in needed if x in low)
         at: dict[str, list[int] | None] = {}
         for rule in rules:
-            checkpoint()  # an abandoned check stops here instead of scanning to the end
             if rule.category == "pii" and not include_pii:
                 continue
             search: Callable[[str, int], re.Match[str] | None] = rule.pattern.search
-            known = _builtin_analysis().get(rule.pattern) if filtered else None
-            if known is not None:
-                gated = _gate(rule.pattern, *known, low, seen, at)
+            if filtered and (known := analysis.get(id(rule.pattern))) is not None:
+                # Most rules stop here on most texts: the per-rule cost is this check.
+                if known[0] is not None and known[0].isdisjoint(present):
+                    continue
+                gated = _gate(rule.pattern, *known, low, present, at)
                 if gated is None:
                     continue
                 search = gated
+            checkpoint()  # an abandoned check stops here instead of scanning to the end
             pos = 0
             while (m := search(scanned, pos)) is not None:
                 if rule.check and not rule.check(m):

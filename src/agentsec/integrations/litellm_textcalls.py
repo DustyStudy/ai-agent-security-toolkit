@@ -246,7 +246,7 @@ def _calls(
         dup = any(isinstance(a, _Dup) for _, a in found)
         found += [
             c
-            for c in _prompted(text, known)
+            for c in _prompted(text, known, tick)
             if c not in found and not (dup and isinstance(c[1], _Dup))
         ]
         if len(found) <= MAX_OPENERS:
@@ -298,7 +298,9 @@ _ANY_NAME_KEY = re.compile(
 _BUILTINS = frozenset(n.casefold() for n in dir(builtins))  # print(...) in a coding answer
 
 
-def _prompted(text: str, known: frozenset[str] | None) -> list[tuple[str, Any]]:
+def _prompted(
+    text: str, known: frozenset[str] | None, tick: Callable[[], None] = lambda: None
+) -> list[tuple[str, Any]]:
     """Calls in the prompted-tool formats agent frameworks read from plain text: ReAct, Qwen-Agent,
     JSON calls among prose (smolagents, LangChain action/action_input), Functionary, YAML, Python
     calls in code blocks (smolagents, Gemma's ``tool_code``) and on their own lines. These hit
@@ -315,22 +317,30 @@ def _prompted(text: str, known: frozenset[str] | None) -> list[tuple[str, Any]]:
 
     prose = bool(_FENCE_LINE.sub("", _outside_fences(text)).strip())
     out: list[tuple[str, Any]] = []
-    for m in _FUNCTIONARY.finditer(text):
+    # Each reader runs only when its marker is in the text, and ticks per match (the check's
+    # timeout stops it there): prose with none of them costs a few substring scans.
+    for m in _FUNCTIONARY.finditer(text) if ">>>" in text else ():
+        tick()
         if m.group(1) != "all" and ok(m.group(1)):
             v = _json(text, m.end())[0]
             out.append((m.group(1), v if isinstance(v, dict) else _UNPARSED))
-    if known is not None:
+    if known is not None and ":" in text:
         # Read by no strict parser here: unreadable arguments, so even an allowed tool is denied.
-        out += [(m.group(1), _UNPARSED) for m in _YAML_CALL.finditer(text) if ok(m.group(1))]
-    for m in _QWEN.finditer(text):
+        for m in _YAML_CALL.finditer(text):
+            tick()
+            if ok(m.group(1)):
+                out.append((m.group(1), _UNPARSED))
+    for m in _QWEN.finditer(text) if "\u273f" in text else ():
+        tick()
         if ok(m.group(1)):
             v = _json(text, m.end())[0]
             out.append(
                 (m.group(1), v if isinstance(v, dict) and not isinstance(v, _Dup) else _UNPARSED)
             )
-    inputs = list(_REACT_INPUT.finditer(text))
+    inputs = list(_REACT_INPUT.finditer(text)) if ":" in text or "\uff1a" in text else []
     marks = [i.start() for i in inputs]
-    for h in _REACT_HEAD.finditer(text):
+    for h in _REACT_HEAD.finditer(text) if marks else ():
+        tick()
         k = bisect.bisect_left(marks, h.end())
         if k == len(marks) or marks[k] - h.end() > _REACT_GAP:
             continue
@@ -357,7 +367,12 @@ def _prompted(text: str, known: frozenset[str] | None) -> list[tuple[str, Any]]:
     # "{" (several calls in a row, one nested in another object); each fenced block alone.
     first, last = text.find("{"), text.rfind("}")
     blobs = [(text[first : last + 1], 0, -1)] if 0 <= first < last else []
-    starts = [i for i, ch in enumerate(text) if ch == "{"]
+    # Up to one past the bound, found by str.find (not a Python loop over every character).
+    starts: list[int] = []
+    i = first
+    while i >= 0 and len(starts) <= _JSON_STARTS:
+        starts.append(i)
+        i = text.find("{", i + 1)
     # Each start in a bounded window (a start may sit in every object of a large answer).
     blobs += [(text[i : i + _WINDOW], 0, i) for i in starts[:_JSON_STARTS]]
     blobs += [(b, 4 * b.startswith("json"), -1) for b in _FENCE_PAIR.findall(text)[:MAX_OPENERS]]
@@ -365,6 +380,7 @@ def _prompted(text: str, known: frozenset[str] | None) -> list[tuple[str, Any]]:
     for blob, at, pos in blobs:
         if 0 <= pos < inside:
             continue
+        tick()
         value, end = _json(blob, at)
         calls = [c for c in _object_calls(value, known) if ok(c[0])]
         if calls and pos >= 0:
@@ -395,12 +411,14 @@ def _prompted(text: str, known: frozenset[str] | None) -> list[tuple[str, Any]]:
     if add(out):
         return list(uniq.values())[: MAX_OPENERS + 1]
     for m in _FENCED.finditer(text):
+        tick()
         lang = m.group(2).strip().casefold()
         if lang in _PY_LANGS:
             gemma = lang == "tool_code" and (known is None or not prose)
             if add(_code_calls(m.group(3), code_ok, gemma)):
                 return list(uniq.values())[: MAX_OPENERS + 1]
     for m in _CODE_TAG.finditer(text):
+        tick()
         if add(_code_calls(m.group(1), code_ok, False)):
             return list(uniq.values())[: MAX_OPENERS + 1]
     # Bare lines outside fences (REPL prompts stripped): each that holds a known call.
@@ -408,6 +426,7 @@ def _prompted(text: str, known: frozenset[str] | None) -> list[tuple[str, Any]]:
         for line in _FENCED.sub("\n", text).splitlines():
             code = re.sub(r"^\s*(?:>>>|\.\.\.)?\s*", "", line)
             if any(code_ok(c.group(1)) for c in _CALLED.finditer(code[:_PY_MAX])):
+                tick()
                 if add(_code_calls(code, code_ok, False, lines=False)):
                     break  # refused by the caller
     return list(uniq.values())[: MAX_OPENERS + 1]
@@ -724,6 +743,21 @@ def _json(text: str, i: int) -> tuple[Any, int]:
     """The JSON value at ``i`` (after whitespace) and its end, or ``(None, i)``. A value with a
     repeated key comes back as :class:`_Dup` (each object of a list), which a call keeps."""
     j = _ws(text, i)
+    if len(text) - j > _WINDOW:
+        # A decode error builds its message by counting newlines up to its position in the whole
+        # text: per opener of a long answer that is a full scan. Read a window first; an error
+        # well inside it is an error in the whole text too (JSON reads left to right).
+        win = text[j : j + _WINDOW]
+        try:
+            value, end = _DECODER.raw_decode(win)
+            return (_DEEP, i) if _too_deep(value) else (value, j + end)
+        except json.JSONDecodeError as e:
+            if e.pos < len(win) - 64 and not e.msg.startswith("Unterminated string"):
+                return None, i
+        except RecursionError:
+            return _DEEP, i
+        except ValueError:  # a repeated key: read below, on the whole text
+            pass
     try:
         value, end = _DECODER.raw_decode(text, j)
         return (_DEEP, i) if _too_deep(value) else (value, end)

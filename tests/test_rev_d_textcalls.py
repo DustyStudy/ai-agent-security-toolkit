@@ -417,3 +417,19 @@ def test_many_distinct_fences_stay_linear_and_keep_a_later_call():
     with cpu_budget(4.0):
         calls = text_calls([repeats], known={"search", "run_shell"}, declared=True)
     assert ("run_shell", {"cmd": CMD}) in calls
+
+
+@pytest.mark.parametrize("pad", [65_500, 65_536 - 40, 70_000])
+def test_json_longer_than_the_read_window_is_read_whole(pad):
+    # The decoder reads a 64 KiB window first; a value running past it is read on the whole text.
+    args = '{"x": "' + "a" * pad + '", "y": true}'
+    calls = text_calls([f'<tool_call>{{"name": "shell", "arguments": {args}}}</tool_call>'])
+    assert calls == [("shell", {"x": "a" * pad, "y": True})]
+
+
+def test_name_search_cost_stays_below_its_old_level():
+    from tests.timing import cpu_budget
+
+    filler = "name " * 40_000 + "\\"
+    with cpu_budget(1.5):  # 0.98 s here (integration's reader took 1.48 s)
+        text_calls([("[TOOL_CALLS][" + filler) * 70])

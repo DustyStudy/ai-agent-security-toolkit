@@ -912,18 +912,36 @@ def _find(haystack: str, needle: str) -> Iterator[int]:
 _BARE_MIN = 12  # letters and digits a protected string needs to be matched stripped
 
 
+# Lisu and Cherokee capitals that read as Latin ones (casefold leaves Lisu as is and folds
+# Cherokee small letters to these capitals). shortcut: a hand list, not confusables.txt.
+_BARE_LOOKALIKES = str.maketrans(
+    "\ua4ee\ua4d0\ua4da\ua4d3\ua4f0\ua4dd\ua4d6\ua4e7\ua4f2\ua4d9\ua4d7\ua4e1\ua4df\ua4e0\ua4f3"
+    "\ua4d1\ua4e3\ua4e2\ua4d4\ua4f4\ua4e6\ua4ea\ua4eb\ua4ec\ua4dc"
+    "\u13aa\u13f4\u13df\u13a0\u13ac\u13c0\u13bb\u13ab\u13e6\u13de\u13b7\u13e2\u13a1\u13da\u13a2"
+    "\u13d9\u13b3\u13c3",
+    "abcdefghijklmnoprstuvwxyzabcdeghjklmprstvwz",
+)
+
+
 def _bare(norm: str, index: list[int]) -> tuple[str, list[int]]:
-    """``norm`` (from ``_norm``) with look-alike letters folded and all but letters, digits and
-    combining marks removed, and the ``index`` entry of each kept character (none if ``index``
-    is empty)."""
+    """``norm`` (from ``_norm``, so decomposed) with combining marks and all but letters and
+    digits removed, look-alike letters folded and every script's digits made ASCII, and the
+    ``index`` entry of each kept character (none if ``index`` is empty). A mark on each
+    character ("s\u0332k\u0332"), a Lisu "\ua4da" or Arabic-Indic digits hide a token from a
+    plain comparison but not from a reader."""
     # Imported here: injection imports this module.
     from agentsec.middleware.injection import _HOMOGLYPHS
 
-    folded = norm.translate(_HOMOGLYPHS)  # one character for one: index stays aligned
-    # Marks stay, so _find still rejects a match whose last letter they compose into another.
-    keep = [i for i, ch in enumerate(folded) if ch.isalnum() or unicodedata.combining(ch)]
-    text = "".join(folded[i].lower() if folded[i].isascii() else folded[i] for i in keep)
-    return text, [index[i] for i in keep] if index else []
+    chars: list[str] = []
+    kept: list[int] = []
+    for i, ch in enumerate(norm.translate(_HOMOGLYPHS).translate(_BARE_LOOKALIKES)):
+        if (digit := unicodedata.digit(ch, None)) is not None:
+            ch = str(digit)
+        elif not ch.isalnum():
+            continue
+        chars.append(ch.lower() if ch.isascii() else ch)
+        kept.append(i)
+    return "".join(chars), [index[i] for i in kept] if index else []
 
 
 class ProtectedStringValidator:
@@ -977,12 +995,11 @@ class ProtectedStringValidator:
         return "".join(chars), index
 
     def _found(self, text: str, protected: Iterable[str]) -> Iterator[tuple[str, int, int]]:
-        """Each match in ``text`` as (protected string, start, end). A string of 12 or more
-        letters and digits (a token, a key) is also looked for with every other character
-        removed and look-alike letters folded on both sides: "s.k-h.t", '"sk-h" + "t..."'
-        or a Cyrillic "а" for "a" hides it from a plain comparison but not from a reader.
-        Shorter strings (an operator's word or name) only plainly: stripped, they would match
-        across word breaks."""
+        """Each match in ``text`` as (protected string, start, end). A token-like string of 12
+        or more letters and digits (see ``_random``) is also looked for as ``_bare`` reads it,
+        on both sides: "s.k-h.t", '"sk-h" + "t..."' or a Cyrillic "а" for "a" hides it from a
+        plain comparison but not from a reader. Other strings (an operator's words or names)
+        only plainly: stripped, they would match across word breaks."""
         haystack, index = self._norm(text)
         bare: tuple[str, list[int]] | None = None
         for p in protected:
@@ -992,12 +1009,21 @@ class ProtectedStringValidator:
             for at in _find(haystack, needle):
                 yield p, index[at], index[at + len(needle) - 1] + 1
             stripped = _bare(needle, [])[0]
-            if len(stripped) < _BARE_MIN:
+            if len(stripped) < _BARE_MIN or not self._random(stripped):
                 continue
             if bare is None:
                 bare = _bare(haystack, index)
-            for at in _find(bare[0], stripped):
+            at = bare[0].find(stripped)
+            while at != -1:
                 yield p, bare[1][at], bare[1][at + len(stripped) - 1] + 1
+                at = bare[0].find(stripped, at + 1)
+
+    @staticmethod
+    def _random(stripped: str) -> bool:
+        """Whether a protected string reads as a token (letters and digits mixed), so it is
+        also matched stripped. A word-like one ("ACME-INTERNAL", "Project Nightingale") would
+        match across words ("Acme internal tools", "nightingale-style")."""
+        return any(c.isdigit() for c in stripped) and any(c.isalpha() for c in stripped)
 
     def _spans(self, text: str) -> list[tuple[int, int]]:
         return [(start, end) for _, start, end in self._found(text, self._protected)]

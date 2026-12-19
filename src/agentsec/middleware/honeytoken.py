@@ -184,6 +184,10 @@ class _HoneytokenValidator(ProtectedStringValidator):
         super().__init__([t.value for t in tokens], action)
         self._tokens = tokens
 
+    @staticmethod
+    def _random(stripped: str) -> bool:
+        return True  # generated at random, even when no digit was drawn
+
     def _check(self, text: str) -> list[Violation]:
         found = {p for p, _, _ in self._found(text, [t.value for t in self._tokens])}
         # Names the token's id, never its value, so the audit record does not carry it.

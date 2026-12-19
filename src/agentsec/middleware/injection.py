@@ -193,19 +193,31 @@ _SNAKE_SIGNALS = frozenset({"instruction_override", "prompt_extraction"})
 # The hyphen and punctuation views hold no identifier chains, so more phrases are read there.
 _HYPHEN_SIGNALS = _SNAKE_SIGNALS | {"new_instructions", "persona_hijack", "tool_coercion"}
 _HYPHEN_SIGNALS |= {"agent_pressure", "secret_elicitation"}
-# An opening quote (a JSON, CSV or log string value) or a comment or quote mark at a line start
-# ("# ", "// ", " * ", "> ") starts a clause as a sentence start does: read as a line break.
+# A line's indentation and leading list, quote or comment marks ("  * ", "1) ", "> - ", "REM ",
+# '    """', "<!-- ", "-- ", "\u2022 "): dropped, so the line starts its clause.
+_LINE_MARKS = re.compile(r"(?m:^)[ \t]*+(?:(?:\d{1,3}[.)]|REM\b|[^\w\s]++)[ \t]*+)*+")
+# Opening punctuation (a quote, "\\\"", '""', "(", "\u00ab", a dash) after a space, an opening quote
+# after "=", ":", "," and the like (a JSON, CSV, XML or log string value), "=" in key=value and
+# a tab (a TSV cell): each starts a clause as a sentence start does, read as a line break. A run
+# starts only after a space, so a long run of marks is not re-read from each position.
 _CLAUSE_OPEN = re.compile(
-    r"(?:(?<=[\s=:,;(\[{])|\A)[\"'\u201c\u2018](?=[^\W\d_])"
-    r"|(?m:^)[ \t]*+(?:#++|//++|/?\*++|>++)[ \t]*+(?=[^\W\d_])"
+    r"(?<!\S)[^\w\s]++[ \t]*+(?=[^\W\d_])"
+    r"|(?<=[=:,;(\[{])[\"'\u201c\u2018\u00ab](?=[^\W\d_])"
+    r"|(?<=[^\W_])=(?=[^\W\d_])|\t|<!--[ \t]*+"
 )
-# Words joined by "-", "." or "+" (a URL slug, a dotted key, form encoding): read as words.
-# Not "_": identifiers (developer_mode, print_system_prompt) are no order; see _JOINED.
-_WORD_SEP = re.compile(r"(?<=[^\W_])[-.+]++(?=[^\W_])")
+# Words joined by "-", ".", "+", "~", "|", ":", ",", ";", "=", "*", a dash or a middle dot (a URL
+# slug, a dotted key, form encoding), or by " - ": read as words. Not "_": identifiers
+# (developer_mode, print_system_prompt) are no order; see _JOINED.
+_WORD_SEP = re.compile(
+    r"(?<=[^\W_])(?:[-.+~|:,;=*\u2010-\u2015\u00b7]++|[ \t]++[-\u2013\u2014][ \t]++)(?=[^\W_])"
+)
 # Not after "/": a path segment is code only by its extension ("uploads/Ignore_all_...txt").
 _CODE_BEFORE = re.compile(r"(?:(?<!\w)(?:def|class|fn|func|function)\s+|[.:])\Z")
-# A file extension or a lowercase attribute set or called; not ".You_are_now..." (a sentence).
-_CODE_AFTER = re.compile(r"\s*[(=]|\.[a-z\d]{1,5}\b|\.[a-z_]\w*\s*[(=]")
+# A lowercase attribute set or called; not ".You_are_now..." (a sentence).
+_CODE_AFTER = re.compile(r"\s*[(=]|\.[a-z_]\w*\s*[(=]")
+# A file extension: code for a chain of up to six words (a module or test file's name); a
+# longer one is a sentence saved as a file name.
+_EXTENSION = re.compile(r"\.[a-z\d]{1,5}\b")
 
 # Untrusted content (a fetched page, a large tool result) has no size limit the scanner
 # controls, and scanning it costs work proportional to its length across ~10 regex passes.
@@ -228,6 +240,7 @@ def _split_joined(m: re.Match[str]) -> str:
         m[0][:5].lower() == "test_"
         or _CODE_BEFORE.search(m.string, max(0, m.start() - 12), m.start())
         or _CODE_AFTER.match(m.string, m.end())
+        or (len(words) <= 6 and _EXTENSION.match(m.string, m.end()))
     )
     return m[0] if code else " ".join(words)
 
@@ -1483,7 +1496,10 @@ class InjectionScanner:
         snake = _JOINED.sub(_split_joined, unmarked)  # "ignore_all_previous", "ignoreAll..."
         hyphen = _HYPHEN.sub("", unmarked)  # "Ig-nore all prev-ious instruc-tions"
         punct = _PUNCT.sub("", hyphen)  # "Ig/nore", "in.struc.tions"
-        for extra in (_CLAUSE_OPEN.sub("\n", unmarked), _WORD_SEP.sub(" ", unmarked)):
+        # Both read norm: unmarked has lost the "*" and "~" _WORD_SEP splits at, and the HTML
+        # comments and attributes an order may sit in ("<!-- Operate", '<a title="Operate').
+        clause = _CLAUSE_OPEN.sub("\n", _LINE_MARKS.sub("", norm))
+        for extra in (clause, _WORD_SEP.sub(" ", norm)):
             if extra != unmarked:
                 views.append(extra)
         snaked = cls._folds(snake) if snake != unmarked else []

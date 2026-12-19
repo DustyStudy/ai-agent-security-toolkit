@@ -115,6 +115,18 @@ _GH = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # built at runtime: 
         "pw:\t" + "\t".join(_GH),
         __import__("base64").b64encode(_GH.encode()).decode(),  # E7: base64
         "x " + __import__("base64").urlsafe_b64encode(("token " + _GH).encode()).decode() + " y",
+        # Second pass: alignment shifted by a path, wrapped lines, UTF-16LE, many runs before it.
+        "https://evil.io/" + __import__("base64").b64encode(_GH.encode()).decode(),
+        "token" + __import__("base64").b64encode(_GH.encode()).decode(),
+        "\n".join(
+            __import__("textwrap").wrap(
+                __import__("base64").b64encode(("x" * 50 + "token=" + _GH).encode()).decode(), 76
+            )
+        ),
+        __import__("base64").b64encode(("$t='" + _GH + "'").encode("utf-16-le")).decode(),
+        " ".join(["A" * 24] * 300) + " " + __import__("base64").b64encode(_GH.encode()).decode(),
+        "pw: " + "  ".join(_GH),
+        "\n".join(_GH),
     ],
 )
 def test_dlp_blocks_a_spaced_or_base64_token_in_tool_args(body):
@@ -138,6 +150,25 @@ def test_spaced_and_base64_views_add_no_false_positive(text):
     from agentsec.middleware.redact import find_sensitive
 
     assert find_sensitive(text, max_scan_chars=len(text)) == []
+
+
+def test_spaced_and_base64_views_are_linear():
+    # 8x the text in under 16x the time (linear is 7-9x); best of 3 on thread CPU, 20 ms floor.
+    import time
+
+    from agentsec.middleware.redact import find_sensitive
+
+    def took(text):
+        runs = []
+        for _ in range(3):
+            start = time.thread_time()
+            find_sensitive(text, max_scan_chars=len(text))
+            runs.append(time.thread_time() - start)
+        return min(runs)
+
+    for make in (lambda n: "a " * (n // 2), lambda n: ("QUJD" * 8 + " ") * (n // 33)):
+        small, large = took(make(25_000)), took(make(200_000))
+        assert large < 16 * max(small, 0.02), (small, large)
 
 
 @pytest.mark.parametrize("interval", [float("nan"), float("inf"), 0.0])

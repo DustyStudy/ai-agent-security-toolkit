@@ -2757,36 +2757,75 @@ _PREFIXED_KINDS = frozenset(
 _PREFIXED_RULES = tuple(
     r for r in _RULES if r.kind in _PREFIXED_KINDS and r.group == 0 and r.check is None
 )
-# A run of single characters each followed by one space or tab: "g h p _ A b C ...".
-_SPACED_RUN = re.compile(r"\S(?:[ \t]\S){15,}+")
-# A base64 or base64url run long enough to hold a token (24 characters = 18 bytes).
-_B64_RUN = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}+=?=?")
-_MAX_DECODED_VIEWS = 256  # runs decoded per text: bounded work on a text of many short runs
+# A run of single characters each followed by one or two spaces or tabs, or a line break:
+# "g h p _ A b C ...".
+_SPACED_RUN = re.compile(r"\S(?:(?:[ \t]{1,2}|\r?\n)\S){15,}+")
+_NON_SPACE = re.compile(r"\S")
+# A base64 or base64url run long enough to hold a token (24 characters = 18 bytes), also
+# wrapped in lines of 16 or more characters (MIME, PEM).
+_B64_CHARS = "[A-Za-z0-9+/_-]"
+_B64_RUN = re.compile(
+    rf"(?<!{_B64_CHARS})(?:{_B64_CHARS}{{16,}}+\r?\n(?={_B64_CHARS}{{16}}))*+{_B64_CHARS}{{16,}}+=?=?"
+)
+_B64_LINE_BREAKS = re.compile(r"[\r\n=]")
+
+
+def _joined_view(
+    parts: Iterable[tuple[str, int, int]],
+) -> list[tuple[str, list[int], list[int]]]:
+    """One view of ``parts`` (text, start, end in the caller's text: every character of the
+    text maps to that span), joined by newlines, so the rules run once however many parts."""
+    text: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    for part, a, b in parts:
+        text.append(part + "\n")
+        starts += [a] * (len(part) + 1)
+        ends += [b] * (len(part) + 1)
+    return [("".join(text), starts, ends)] if text else []
 
 
 def _spaced_views(text: str) -> list[tuple[str, list[int], list[int]]]:
-    """``text``'s spaced-out runs with the spaces taken out, each character mapped back."""
-    out = []
+    """``text``'s spaced-out runs with the spacing taken out, each character mapped back."""
+    out: list[str] = []
+    starts: list[int] = []
     for m in _SPACED_RUN.finditer(text):
-        starts = list(range(m.start(), m.end(), 2))
-        out.append(("".join(text[i] for i in starts), starts, [i + 1 for i in starts]))
-    return out
+        for c in _NON_SPACE.finditer(text, m.start(), m.end()):
+            out.append(c[0])
+            starts.append(c.start())
+        out.append("\n")
+        starts.append(m.end() - 1)
+    return [("".join(out), starts, [i + 1 for i in starts])] if out else []
+
+
+def _b64_decoded(run: str) -> str | None:
+    run = run.replace("-", "+").replace("_", "/")
+    run = run[: len(run) - 1] if len(run) % 4 == 1 else run + "=" * (-len(run) % 4)
+    try:
+        raw = base64.b64decode(run, validate=True)
+    except ValueError:
+        return None
+    if len(raw) > 3 and raw[1::2].count(0) * 2 >= len(raw) // 2:  # UTF-16LE (-EncodedCommand)
+        raw = raw.replace(b"\x00", b"")
+    decoded = raw.decode("latin-1")
+    if not decoded.isprintable():
+        decoded = "".join(c if c.isprintable() else " " for c in decoded)
+    return decoded
 
 
 def _b64_views(text: str) -> list[tuple[str, list[int], list[int]]]:
-    """``text``'s base64 runs decoded, every decoded character mapped to its whole run."""
-    out = []
-    for m in itertools.islice(_B64_RUN.finditer(text), _MAX_DECODED_VIEWS):
-        run = m[0].rstrip("=").replace("-", "+").replace("_", "/")
-        run = run[: len(run) - 1] if len(run) % 4 == 1 else run + "=" * (-len(run) % 4)
-        try:
-            decoded = base64.b64decode(run, validate=True).decode("latin-1")
-        except ValueError:
+    """``text``'s base64 runs decoded at each of the four alignments (a path or a word before
+    the encoded text shifts it), every decoded character mapped to its whole run. Linear: the
+    decoded text is shorter than the run, four times over."""
+    parts = []
+    for m in _B64_RUN.finditer(text):
+        run = _B64_LINE_BREAKS.sub("", m[0])
+        if len(run) < 24:
             continue
-        if not decoded.isprintable():
-            decoded = "".join(c if c.isprintable() else " " for c in decoded)
-        out.append((decoded, [m.start()] * len(decoded), [m.end()] * len(decoded)))
-    return out
+        for shift in range(4):
+            if (decoded := _b64_decoded(run[shift:])) is not None:
+                parts.append((decoded, m.start(), m.end()))
+    return _joined_view(parts)
 
 
 _RAW_RULES = tuple(

@@ -51,6 +51,21 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
   - Dotted credential key names in Java `.properties`, Spring and Hadoop files (`jwt.secret.key=`, `fs.s3a.secret.key`, `aws.secret.access.key`, `fs.azure.account.key.<account>.blob.core.windows.net`) and Hadoop XML with `<value>` before `<name>` are redacted.
   - CEF puts the record hash and previous hash right after the sequence number, ahead of the actor, tool and reasons, so a syslog UDP datagram cut at 8,192 bytes keeps them; the cut no longer splits a UTF-8 character.
   - `verify_records` with a checkpoint whose hash holds non-ASCII text reports a mismatch instead of raising `TypeError`.
+- Lane A pass 2 (Dec 18, DLP + audit):
+  - Terminal escape sequences (colours, OSC titles and links, DCS/APC strings) and control characters inside a key or token no longer hide it from redaction, DLP and the audit log: `grep --color` output of an AWS key, `jq -C` and `rg --color` output of a `password` field were missed. The text is also still scanned as written, and a NUL reads as a separator, so `-print0` and `-z` fields are not joined to a token.
+  - The audit log keeps every entry of a `reasons` list: a reason ending in a credential word ("sensitive data in arguments (github_token)") made the next reason (an SSRF, limit or taint refusal) read as its value and be erased. Each reason is still redacted on its own.
+  - A `str` subclass in audit data is read as plain text, so overridden methods cannot hide a secret from the audit log.
+- Lane A pass 3 (Dec 18, DLP + audit):
+  - Redaction and DLP read Cyrillic and Greek letters drawn like ASCII ones (U+0410 for `A`, U+0440 for `p`) as those letters, so a key with some swapped in is still found (reported by Lane D). So are Latin, Armenian, Cherokee and Lisu look-alikes, math and fullwidth forms of them, and a combining mark drawn over a letter.
+  - SIEM over HTTP: a record the endpoint refuses with a 4xx such as 403 (a WAF that dislikes its text) goes as a stub holding no caller text (chain fields, event and numbers only), so one record a client wrote can no longer hold up every record behind it. A 5xx, 408 or 429 is still retried whole, and so is a record whose stub is refused too.
+  - SIEM over syslog TCP or TLS: a connection the collector closed (an idle timeout) is noticed before the next record is written, so that record is sent on a new connection instead of being lost.
+- Lane A pass 4 (Dec 18, DLP + audit):
+  - SIEM over UDP: a JSON record past the datagram limit goes as its stub instead of being cut, so the SIEM still gets its `seq`, `hash`, `prev_hash` and verdict (JSON puts `data` first, so the cut removed them).
+  - SIEM background delivery counts the records still queued at `close()` (the collector was down) and any written after it in `dropped`, and logs them, instead of keeping them unseen.
+  - SIEM background delivery drops and counts a record that cannot be rendered (an int past Python's digit limit) instead of retrying it forever ahead of every later record; a full backlog no longer evicts, and counts as dropped, the record being sent; a stub sent after a content refusal keeps its verdict, action, kind and code, cut to plain characters.
+- Lane A pass 5 (Dec 18, DLP + audit):
+  - Redaction, DLP and the audit log find these bare, in a log line, an error message, a call argument or a URL: Groq `gsk_`, Docker Hub `dckr_pat_`, xAI `xai-`, Perplexity `pplx-`, Replicate `r8_`, LangSmith `lsv2_`, Pinecone `pcsk_`, Tavily `tvly-`, Postman `PMAK-`, Sentry `sntrys_`, Notion `ntn_`, Neon `napi_`, Netlify `nfp_`, Fly.io `fo1_`, PlanetScale `pscale_`, Airtable, Terraform Cloud `atlasv1`, Square, Mapbox `sk.eyJ` and Cloudflare Origin CA keys, Alibaba `LTAI` key ids, Fly.io `FlyV1` tokens, Telegram and Discord bot tokens (a Discord token only when its first part decodes to a numeric id), Discord webhook URLs and Entra ID client secrets (`Q~`).
+  - Header and query names `Ocp-Apim-Subscription-Key`, `x-functions-key`, `X-Amz-Signature`, `X-Goog-Signature` and a query `Signature=` (CloudFront signed URLs) are credential names; `ssh-keygen -N`/`-P` passphrases are redacted; an SSN behind `social_security_number` or `socialSecurityNumber` is found.
 
 ## [0.24.0] - 2026-12-16
 

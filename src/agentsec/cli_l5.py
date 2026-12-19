@@ -33,10 +33,11 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     data = load_yaml_strict(Path(args.policy).read_bytes()) or {}
     if isinstance(data, dict):
         data.setdefault("profile", profile)
+    policy = Policy.from_dict(data)
     engine = Engine(
-        Policy.from_dict(data),
+        policy,
         args.state_dir,
-        profile=profile,
+        profile=policy.profile,  # the file's own profile wins for the answers too
         audit=args.audit,
         signing_key=key,
         credential_ttl_s=args.credential_ttl,

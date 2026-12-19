@@ -117,7 +117,9 @@ class Engine:
     ) -> None:
         self.policy = policy
         self.state_dir = Path(state_dir)
-        self.profile = profiles.resolve(profile)  # None: $AGENTSEC_PROFILE, else balanced
+        # None: the policy's profile (its file's own, else $AGENTSEC_PROFILE, else balanced), so
+        # an explicit profile in the policy file wins over the environment.
+        self.profile = profiles.resolve(profile if profile is not None else policy.profile)
         self.audit = audit
         self.signing_key = signing_key
         self.credential_ttl_s = credential_ttl_s

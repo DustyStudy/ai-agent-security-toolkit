@@ -875,3 +875,34 @@ def test_hook_remote_taints_a_result_too_deep_to_parse(server, monkeypatch):
     c = PdpClient(url, TOKEN)
     nxt = {**pre("send_email"), "session_id": "deep"}
     assert "permissionDecision" in handle_remote(nxt, c).stdout  # tainted: ask, not allow
+
+
+def test_policy_file_profile_wins_over_env(tmp_path, monkeypatch):
+    import argparse
+
+    from agentsec import profiles
+    from agentsec.pdp import server as server_mod
+
+    monkeypatch.setenv(profiles.ENV, "monitor")
+    eng = Engine(Policy.from_dict({**POLICY, "profile": "balanced"}), tmp_path / "a")
+    assert eng.profile == "balanced"
+    assert eng.check_tool_call("ci", {"tool": "rm_rf", "session_id": "s"})["action"] == "block"
+
+    seen = {}
+
+    def fake(address, engine, tokens, **kw):
+        seen["engine"] = engine
+        raise KeyboardInterrupt  # stop before serving
+
+    monkeypatch.setattr(server_mod, "PdpServer", fake)
+    (tmp_path / "t").write_text(f"ci {TOKEN}\n")
+    (tmp_path / "p.yaml").write_text("profile: balanced\ntools: {}\n")
+    p = argparse.ArgumentParser()
+    cli_l5.register(p.add_subparsers(dest="command"))
+    args = p.parse_args(
+        ["pdp", "serve", "--policy", str(tmp_path / "p.yaml"), "--state-dir", str(tmp_path)]
+        + ["--tokens-file", str(tmp_path / "t")]
+    )
+    with pytest.raises(KeyboardInterrupt):
+        args.func(args)
+    assert seen["engine"].profile == "balanced"  # env monitor does not turn enforcement off

@@ -89,7 +89,12 @@ and the agent is not interrupted. Call `logger.anchoring.anchor(logger)` at shut
 another user's sticky directory, an off-host sync). File permissions on the agent's own disk only
 stop accidents.
 
-To check a log, fetch the newest anchor for that replica and pass it with `--checkpoint` and `--pubkey`.
+To check a log, fetch the **newest** anchor for that replica and pass it with `--checkpoint` and
+`--pubkey`. A signature proves who made a checkpoint, not that it is the latest: an older checkpoint
+replayed would hide a cut tail. So take it straight from the anchor store (highest `seq` under
+`<replica_id>/`), and compare the printed `anchored through seq N (ts)` line with what the store holds.
+S3 anchors are written with `If-None-Match: *`, so a key is never replaced by a newer version.
+Enforce that with a bucket policy that denies `s3:PutObject` unless `s3:if-none-match` is `*`.
 
 ## 4. Multiple replicas
 

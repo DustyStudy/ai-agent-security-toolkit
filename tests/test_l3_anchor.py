@@ -225,3 +225,34 @@ def test_anchoring_from_env(tmp_path):
     assert a is not None and a.every == 5 and a.signing_key == priv
     with pytest.raises(ValueError, match="SIGNING_KEY"):
         anchoring_from_env({"AGENTSEC_AUDIT_ANCHOR_REKOR": "https://rekor.example"})
+
+
+def test_s3_put_is_write_once():
+    calls = []
+
+    class FakeS3:
+        def put_object(self, **kw):
+            calls.append(kw)
+
+    S3ObjectLockAnchor("b", client=FakeS3()).put({"seq": 1, "hash": "h"})
+    assert calls[0]["IfNoneMatch"] == "*"
+
+
+def test_total_anchor_failure_is_not_recorded_as_done():
+    state = {"down": True}
+    got = []
+
+    class Flaky:
+        def put(self, cp):
+            if state["down"]:
+                raise OSError("down")
+            got.append(cp["seq"])
+
+    anch = Anchoring([Flaky()], every=2, interval_s=1e9)
+    lg = AuditLogger(MemorySink(), anchoring=anch)
+    lg.log("a")
+    lg.log("b")  # due: fails
+    assert anch.last is None and anch.failures == 1
+    state["down"] = False
+    assert anch.anchor(lg)["seq"] == 1  # the shutdown retry anchors the same head
+    assert got == [1]

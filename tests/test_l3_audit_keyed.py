@@ -246,3 +246,32 @@ def test_outcome_to_dict_shape_is_accepted():
     rec = AuditLogger(MemorySink()).log("validation", outcome)
     assert rec["action"] == "block" and type(rec["action"]) is str
     assert rec["remediation"] == "Remove the key from the reply."
+
+
+def test_export_prints_only_verified_records(tmp_path, capsys, monkeypatch):
+    from agentsec.cli_l3 import cmd_export
+
+    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    p = tmp_path / "a.jsonl"
+    _log(p, None, n=3)
+    ns = argparse.Namespace(file=str(p), key=[])
+    assert cmd_export(ns) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 3
+    rows = _rows(p)
+    rows[2]["data"]["tool"] = "evil"
+    _write(p, rows)
+    assert cmd_export(ns) == 1
+    out = capsys.readouterr().out
+    assert len(out.splitlines()) == 2 and "evil" not in out
+
+
+def test_verify_reports_anchor_position(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    p = tmp_path / "a.jsonl"
+    lg = _log(p, None, n=2)
+    cpf = tmp_path / "cp.json"
+    cpf.write_text(json.dumps({**lg.checkpoint(), "ts": "T"}), encoding="utf-8")
+    del lg
+    _log(p, None, n=3)
+    assert _verify_cli([str(p), "--checkpoint", str(cpf)]) == 0
+    assert "anchored through seq 1 (T); 3 record(s) after it" in capsys.readouterr().out

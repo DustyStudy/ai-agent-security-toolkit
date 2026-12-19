@@ -20,7 +20,7 @@ from agentsec.middleware.anchor import (
     load_chain_key,
     verify_checkpoint,
 )
-from agentsec.middleware.audit import VerifyResult, read_records, verify_file
+from agentsec.middleware.audit import VerifyResult, verify_file
 from agentsec.middleware.ocsf import to_ocsf
 
 
@@ -113,6 +113,14 @@ def run_verify(args: argparse.Namespace) -> int:
         print(f"FAIL: chain is unkeyed but {why}", file=sys.stderr)
         return 1
     print(f"OK: {result.records_checked} record(s), chain intact ({result.status})")
+    if checkpoint is not None:
+        # A signature proves who made a checkpoint, not that it is the newest: an older one
+        # replayed hides a cut tail. The operator compares this with the anchor store.
+        tail = result.records_checked - 1 - int(checkpoint["seq"])
+        print(
+            f"anchored through seq {checkpoint['seq']} ({clean(str(checkpoint.get('ts', '?')))});"
+            f" {tail} record(s) after it are not anchored. Use the newest anchor."
+        )
     return 0
 
 
@@ -143,20 +151,32 @@ def cmd_keygen(args: argparse.Namespace) -> int:
 
 
 def cmd_export(args: argparse.Namespace) -> int:
-    """Verify the log, then print it as OCSF JSON lines (nothing printed if it fails)."""
+    """Print the log as OCSF JSON lines in the same pass that verifies it: a record is printed
+    only once the verifier has accepted it (it asks for the next one, or finishes OK), so a
+    file swapped between two reads cannot be exported as verified. On failure the records
+    before the bad one are out, and the exit code is 1."""
+    pending: list[Any] = []
+
+    def emit() -> None:
+        for rec in pending:
+            print(json.dumps(to_ocsf(rec), sort_keys=True, separators=(",", ":"), default=str))
+        pending.clear()
+
+    def gate(records: Any) -> Any:
+        for rec in records:
+            emit()  # the verifier asked for another record: the previous one passed
+            pending.append(rec)
+            yield rec
+
     try:
-        result = verify_file(args.file, keys=keys_from_args(args))
+        result = verify_file(args.file, gate, keys=keys_from_args(args))
     except (OSError, ValueError) as exc:
         print(f"error: {clean(str(exc))}", file=sys.stderr)
         return 2
     if not result.ok:
         _tampered(result)
         return 1
-    bad: list[str] = []
-    # Only the records just verified: anything appended since is not exported unchecked.
-    verified = zip(range(result.records_checked), read_records(args.file, bad), strict=False)
-    for _, rec in verified:
-        print(json.dumps(to_ocsf(rec), sort_keys=True, separators=(",", ":"), default=str))
+    emit()
     return 0
 
 

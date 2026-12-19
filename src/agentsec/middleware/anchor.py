@@ -243,6 +243,9 @@ class S3ObjectLockAnchor:
             Key=self.prefix + _name(checkpoint),
             Body=_blob(checkpoint),
             ContentType="application/json",
+            # Write-once per key: Object Lock keeps old versions, but a newer version under
+            # the same key would be what a verifier fetches. S3 refuses this put if the key exists.
+            IfNoneMatch="*",
             ObjectLockMode=self.mode,
             ObjectLockRetainUntilDate=self._clock() + timedelta(days=self.retain_days),
             ChecksumAlgorithm="SHA256",  # Object Lock puts must carry an integrity checksum
@@ -356,15 +359,22 @@ class Anchoring:
             cp["ts"] = self._clock().isoformat()
             if self.signing_key is not None:
                 cp = sign_checkpoint(cp, self.signing_key)
+            stored = 0
             for a in self.anchors:
                 try:
                     a.put(cp)
+                    stored += 1
                 except Exception:  # noqa: BLE001 - one anchor down must not stop the others
                     self.failures += 1
                     _LOG.error("audit anchor %s failed", type(a).__name__, exc_info=True)
-            self.last = cp
+            # Wait a full cadence before trying again either way (no retry storm on the
+            # request path), but only an anchored checkpoint counts as done: after a total
+            # failure the same head is anchored again, by the next cadence or at shutdown.
             self._since = 0
             self._last_at = self._monotonic()
+            if not stored:
+                return None
+            self.last = cp
             return cp
         finally:
             self._lock.release()

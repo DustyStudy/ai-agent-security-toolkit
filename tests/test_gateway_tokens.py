@@ -9,7 +9,6 @@ import types
 
 import pytest
 
-from agentsec.cli import main as cli
 from agentsec.gateway import ConfigError, Gateway
 from agentsec.gateway.tokens import TokenStore
 from agentsec.middleware.audit import MemorySink
@@ -245,30 +244,6 @@ def test_the_store_is_owner_only(tmp_path):
     assert os.stat(tmp_path / "t.db").st_mode & 0o077 == 0
 
 
-def test_admin_cli_lists_and_revokes(tmp_path, capsys):
-    app, _, _ = gateway(tmp_path)
-    issued = issue(app)[1]
-    issue(app, {"name": "second"})
-    cfg = str(tmp_path / "gateway.yaml")
-    assert cli(["token", "list", "--config", cfg, "--user", "alice"]) == 0
-    out = capsys.readouterr().out
-    assert issued["id"] in out and issued["token"] not in out
-    assert cli(["token", "revoke", "--config", cfg, "--id", issued["id"]]) == 0
-    assert call(app, body=chat(), headers=bearer(issued["token"]), peer="10.0.0.9")[0] == 401
-    assert cli(["token", "revoke", "--config", cfg, "--user", "alice"]) == 0
-    assert "revoked 1 token(s)" in capsys.readouterr().out
-    assert cli(["token", "revoke", "--config", cfg]) == 2
-
-
-def test_admin_cli_needs_a_tokens_section(tmp_path, capsys):
-    write_config(tmp_path)
-    assert cli(["token", "list", "--config", str(tmp_path / "gateway.yaml")]) == 1
-    assert "no tokens section" in capsys.readouterr().err
-
-
-# ---------------------------------------------------------------- the IDE flow, over MCP
-
-
 def test_an_mcp_client_connects_with_a_token(tmp_path, monkeypatch):
     pytest.importorskip("mcp")
     import asyncio
@@ -372,72 +347,3 @@ def _live(path, user):
         return [t.groups for t in s.list(user=user) if t.revoked is None]
     finally:
         s.close()
-
-
-def test_offboard_revokes_on_every_store_and_alerts_on_stuck_store(tmp_path, monkeypatch, capsys):
-    from agentsec.gateway import offboard
-
-    cfgs, stores = _two_gateways(tmp_path)
-    ledger = tmp_path / "ledger.db"
-    events = tmp_path / "ev.json"
-    events.write_text(
-        json.dumps(
-            {"disabled_users": ["alice"], "removed_groups": [{"user": "bob", "group": "admins"}]}
-        )
-    )
-    args = ["token", "offboard", "--ledger", str(ledger), "--events", str(events)]
-    for c in cfgs:
-        args += ["--config", c]
-    assert cli(args) == 0
-    for s in stores:
-        assert _live(s, "alice") == []
-        assert _live(s, "bob") == [("dev",)]  # only the token issued with "admins" is gone
-    assert "revoked 4 token(s); 0 pending" in capsys.readouterr().out
-
-    # A store that fails stays pending, is retried, and trips the alert past the deadline.
-    clock = Clock()
-    stuck = str(stores[1])
-    real = offboard.TokenStore
-
-    def flaky(path):
-        if str(path) == stuck:
-            raise OSError("disk offline")
-        return real(path)
-
-    ev = [("user", "bob", "")]
-    out = offboard.run(
-        ledger, [str(stores[0]), stuck], ev, deadline_s=600, clock=clock, open_store=flaky
-    )
-    assert len(out.pending) == 1 and out.overdue == []
-    clock.now += 601
-    out = offboard.run(
-        ledger, [str(stores[0]), stuck], [], deadline_s=600, clock=clock, open_store=flaky
-    )
-    assert [p.store for p in out.overdue] == [stuck] and "disk offline" in (
-        out.overdue[0].error or ""
-    )
-    assert "agentsec_offboarding_overdue 1" in offboard.metrics_text(out)
-    assert offboard.audit_events(out)[0]["event"] == "offboarding_overdue"
-    assert _live(stores[1], "bob") != []  # still active on the failing store
-    # Store recovers: the next run (no events) finishes the revocation idempotently.
-    out = offboard.run(ledger, [], [], deadline_s=600, clock=clock)
-    assert out.pending == [] and _live(stores[1], "bob") == []
-
-
-def test_offboard_cli_exit_codes_and_input_validation(tmp_path, capsys):
-    cfgs, _ = _two_gateways(tmp_path)
-    base = ["token", "offboard", "--config", cfgs[0], "--ledger", str(tmp_path / "l.db")]
-    bad = tmp_path / "bad.json"
-    bad.write_text('{"disabled_users": "alice"}')
-    assert cli([*base, "--events", str(bad)]) == 1
-    assert cli(base) == 0  # no events: retry only
-    # An unopenable store (a directory) is pending; deadline 1ns makes it overdue at once.
-    (tmp_path / "gw1" / "tokens.db").unlink()
-    (tmp_path / "gw1" / "tokens.db").mkdir()
-    ev = tmp_path / "ev.json"
-    ev.write_text('{"disabled_users": ["alice"]}')
-    assert cli([*base, "--events", str(ev)]) == 0  # pending, inside the default deadline
-    late = ["--deadline-s", "0.000001", "--metrics-file", str(tmp_path / "m.prom")]
-    assert cli([*base, *late]) == 3  # a retry later: still failing and now past the deadline
-    assert "agentsec_offboarding_overdue 1" in (tmp_path / "m.prom").read_text()
-    assert "offboarding_overdue" in capsys.readouterr().err

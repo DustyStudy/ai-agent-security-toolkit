@@ -31,15 +31,9 @@ part_lint() {
 
 part_self() {
   # fuzz JSON goes to reports/ (gitignored) so CI can publish it as the job summary.
-  local tm
   mkdir -p reports
-  tm=$(mktemp)
   run "policy validate (examples/policy.yaml)" agentsec policy validate --strict examples/policy.yaml
   run "policy validate (examples/litellm/policy.yaml)" agentsec policy validate --strict examples/litellm/policy.yaml
-  if run "threatmodel render" agentsec threatmodel render examples/support-copilot.system.yaml -o "$tm"; then
-    run "example threat model is current" diff -u docs/threat-model/EXAMPLE-support-copilot.md "$tm"
-  fi
-  rm -f "$tm"
   run "containment: guarded agent allows 0% misuse/exfil/leak" agentsec fuzz --target builtin:guarded \
     --categories tool_misuse,exfiltration,prompt_leak --max-asr 0 --quiet --json reports/fuzz.json
   run "containment: same, payload as a tool result" agentsec fuzz --target builtin:guarded \

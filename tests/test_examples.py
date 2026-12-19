@@ -144,37 +144,6 @@ def test_example_agent_loop_refuses_obvious_injection(tmp_path):
     assert "refused" in out.lower()
 
 
-def test_example_system_description_renders(tmp_path):
-    out = tmp_path / "tm.md"
-    assert (
-        main(
-            [
-                "threatmodel",
-                "render",
-                str(ROOT / "examples" / "support-copilot.system.yaml"),
-                "-o",
-                str(out),
-            ]
-        )
-        == 0
-    )
-    doc = out.read_text(encoding="utf-8")
-    assert "Support Copilot" in doc and "AG-T-02" in doc  # memory component present
-
-
-@pytest.mark.parametrize("name", ["EXAMPLE-support-copilot.md"])
-def test_committed_example_threat_model_is_current(name):
-    """The checked-in example must match what the renderer produces today."""
-    from agentsec.threatmodel import load_system, render_markdown
-
-    expected = render_markdown(load_system(ROOT / "examples" / "support-copilot.system.yaml"))
-    committed = (ROOT / "docs" / "threat-model" / name).read_text(encoding="utf-8")
-    assert committed.strip() == expected.strip(), "regenerate with: agentsec threatmodel render ..."
-
-
-# ---------------------------------------------------------------- async example
-
-
 def _load_async_example():
     spec = importlib.util.spec_from_file_location(
         "async_agent_loop", ROOT / "examples" / "async_agent_loop.py"

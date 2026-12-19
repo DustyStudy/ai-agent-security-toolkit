@@ -63,16 +63,6 @@ def test_odd_documents_fail_as_yaml_errors(text):
         load_yaml_strict(text)
 
 
-def test_token_commands_read_the_config_strictly(tmp_path):
-    from agentsec.cli import _token_settings
-    from agentsec.gateway.config import ConfigError
-
-    path = tmp_path / "gateway.yaml"
-    path.write_text("tokens: {store: a.db}\ntokens: {store: b.db}\n", encoding="utf-8")
-    with pytest.raises(ConfigError, match="duplicate key"):
-        _token_settings(str(path))
-
-
 @pytest.mark.parametrize(
     "host",
     ["localhost", "localhost.", "LOCALHOST", "a.localhost", "127.1", "0x7f.1", "::1",

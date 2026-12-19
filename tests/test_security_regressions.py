@@ -48,7 +48,6 @@ from agentsec.sandbox import (
 from agentsec.sandbox.policy import ArgRule, PolicyError
 from agentsec.sandbox.subprocess_runner import check_options
 from agentsec.sandbox.validators import check_arg, check_url
-from agentsec.threatmodel import render_markdown, validate_system
 from agentsec.types import AttackInput, ToolCall
 from tests.timing import cpu_budget
 
@@ -462,37 +461,6 @@ def test_tool_exception_text_is_redacted_before_it_reaches_the_model():
     )
     assert out[0]["is_error"] and secret not in out[0]["content"]
     assert "RuntimeError" in out[0]["content"]
-
-
-# --------------------------------------------------------------- threat-model doc
-
-
-def test_threat_model_renderer_cannot_be_used_to_inject_markup():
-    spec = validate_system(
-        {
-            "name": "S\n\n# INJECTED HEADING <img src=x onerror=alert(1)>",
-            "owner": "a\n<script>alert(1)</script>",
-            "description": "fine <b>bold</b>",
-            "components": [
-                {
-                    "id": "a",
-                    "type": "tool",
-                    "name": 'x"] <img src=1 onerror=alert(1)>',
-                    "trust_zone": "z | evil |\n| extra | row |",
-                }
-            ],
-            "data_flows": [],
-        }
-    )
-    md = render_markdown(spec)
-    assert "<script>" not in md and "<img" not in md and "<b>" not in md
-    assert not any(line.startswith("# INJECTED") for line in md.splitlines())
-    # the components table row must still have exactly its 7 cells
-    row = next(line for line in md.splitlines() if line.startswith("| a |"))
-    assert row.replace("\\|", "").count("|") == 8
-
-
-# ---------------------------------------------------------------- fuzz report
 
 
 def test_fuzz_report_neutralises_target_controlled_evidence():

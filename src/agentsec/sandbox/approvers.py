@@ -113,7 +113,8 @@ class WebhookApprover:
             entry = self._pending.pop(token, None)  # single use
         if entry is None:
             return False
-        entry["answer"] = answer == "approve"
+        # The page offers no Approve for arguments too large to show; a hand-made POST gets none.
+        entry["answer"] = answer == "approve" and _shown_args(entry["call"]) is not None
         entry["event"].set()
         return True
 
@@ -135,17 +136,28 @@ class WebhookApprover:
         if entry is None:
             return None
         call: ToolCall = entry["call"]
-        args = json.dumps(call.arguments, indent=2, default=str, ensure_ascii=False)
-        if len(args) > _PAGE_ARGS_CHARS:
-            args = args[:_PAGE_ARGS_CHARS] + "\n... (truncated)"
+        args = _shown_args(call)
+        if args is None:
+            names = html.escape(json.dumps([str(k) for k in call.arguments]))
+            body = f"<p>Arguments {names} are too large to review here: deny only.</p>"
+            approve = ""
+        else:
+            body = f"<pre>{html.escape(args)}</pre>"
+            approve = "<button name=answer value=approve>Approve</button> "
         reasons = "".join(f"<li>{html.escape(r)}</li>" for r in entry["reasons"])
         return (
             "<!doctype html><meta charset=utf-8><title>agentsec approval</title>"
             f"<h1>Run tool {html.escape(str(call.name))}?</h1><ul>{reasons}</ul>"
-            f"<pre>{html.escape(args)}</pre><form method=post>"
-            "<button name=answer value=approve>Approve</button> "
+            f"{body}<form method=post>{approve}"
             "<button name=answer value=deny>Deny</button></form>"
         )
+
+
+def _shown_args(call: ToolCall) -> str | None:
+    """The arguments as the page shows them, or None when too long to show whole. ASCII
+    only, so bidi and zero-width characters show as escapes, not as hidden reordering."""
+    args = json.dumps(call.arguments, indent=2, default=str, ensure_ascii=True)
+    return args if len(args) <= _PAGE_ARGS_CHARS else None
 
 
 def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:

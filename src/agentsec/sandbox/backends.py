@@ -15,8 +15,9 @@ Cedar (``pip install cedarpy``)::
     ToolGuard(policy, policy_hook=CedarPolicyHook(policies_text, agent="support-bot"))
 
 asks for principal ``Agent::"<agent>"``, action ``Action::"call"``, resource
-``Tool::"<tool>"``, with context ``{"verdict", "reason_codes", "arguments"}``. Only top-level
-string, integer and boolean arguments are passed (Cedar has no floats or nulls).
+``Tool::"<tool>"``, with context ``{"verdict", "reason_codes", "arguments"}``. Arguments
+must be top-level strings, 64-bit integers or booleans: a call with any other argument is
+refused, and so is a request on which a policy errors (use ``has`` for optional arguments).
 """
 
 from __future__ import annotations
@@ -110,13 +111,16 @@ class CedarPolicyHook:
 
     def __call__(self, call: ToolCall, decision: Any) -> bool:
         args = call.arguments if isinstance(call.arguments, dict) else {}
-        # Cedar longs are 64-bit; a bigger int would fail the whole request.
+        # Cedar longs are 64-bit, and it has no floats or nulls: a value it cannot hold would be
+        # missing from context, so a forbid rule on it would be skipped. Refuse instead.
         scalars = {
             k: v
             for k, v in args.items()
             if isinstance(k, str)
             and (isinstance(v, str | bool) or (isinstance(v, int) and abs(v) < 2**63))
         }
+        if len(scalars) != len(args):
+            return False
         request = {
             "principal": {"type": "Agent", "id": self.agent},
             "action": {"type": "Action", "id": "call"},
@@ -128,4 +132,7 @@ class CedarPolicyHook:
             },
         }
         result = self._cedar.is_authorized(request, self._policies, self._entities, self._schema)
+        # A policy that errored on this request was skipped; it may have been a forbid.
+        if result.diagnostics.errors:
+            return False
         return result.decision == self._cedar.Decision.Allow

@@ -3,9 +3,119 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
+import math
+import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
+
+
+class Action(StrEnum):
+    """What a check asks the caller to do, mildest first."""
+
+    ALLOW = "allow"
+    LOG = "log"
+    ASK = "ask"  # route to an approver; with none configured, the caller blocks (fail closed)
+    BLOCK = "block"
+
+
+# Upper bounds (exclusive) for allow, log and ask; anything at or above the last blocks.
+RISK_TIERS: tuple[float, float, float] = (0.3, 0.6, 0.85)
+
+REASON_CODE = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+\Z")
+
+
+def check_tiers(tiers: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Validate configured risk tiers: three increasing values in (0, 1]."""
+    t = tuple(float(x) for x in tiers)
+    if len(t) != 3 or not all(a < b for a, b in zip((0.0, *t), t, strict=False)) or t[2] > 1:
+        raise ValueError(f"risk tiers must be three increasing values in (0, 1], got {tiers!r}")
+    return t
+
+
+def action_for_risk(risk: float, tiers: tuple[float, float, float] = RISK_TIERS) -> Action:
+    """Map a 0..1 risk score to an action. A score that is not a number in 0..1 blocks."""
+    if isinstance(risk, bool) or not isinstance(risk, int | float) or not 0 <= risk <= 1:
+        return Action.BLOCK
+    allow, log, ask = tiers
+    if risk < allow:
+        return Action.ALLOW
+    if risk < log:
+        return Action.LOG
+    if risk < ask:
+        return Action.ASK
+    return Action.BLOCK
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """One check's result in the shared shape every lane, the audit log and the PDP use.
+
+    ``reason_code`` is dotted lowercase ``<area>.<rule>`` (``injection.pattern``,
+    ``output.secret``); ``remediation`` is one line telling the operator what to change.
+    ``would_block`` marks a result that blocks or asks under an enforcing profile but was only
+    recorded (profile ``monitor``).
+    """
+
+    action: Action
+    reason_code: str = ""
+    remediation: str = ""
+    risk: float = 0.0
+    would_block: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "action", Action(self.action))
+        if (self.reason_code or self.action != Action.ALLOW) and not REASON_CODE.match(
+            self.reason_code
+        ):
+            raise ValueError(
+                f"{self.action} needs a dotted lowercase reason_code, got {self.reason_code!r}"
+            )
+        r = float(self.risk)
+        object.__setattr__(self, "risk", 1.0 if math.isnan(r) else min(1.0, max(0.0, r)))
+
+    @classmethod
+    def from_risk(
+        cls,
+        risk: float,
+        reason_code: str,
+        remediation: str = "",
+        tiers: tuple[float, float, float] = RISK_TIERS,
+    ) -> Outcome:
+        return cls(action_for_risk(risk, tiers), reason_code, remediation, risk)
+
+    @property
+    def blocks(self) -> bool:
+        """Whether the caller must stop (``ask`` counts until an approver says yes)."""
+        return self.action in (Action.ASK, Action.BLOCK)
+
+    def monitored(self) -> Outcome:
+        """This result under profile ``monitor``: never blocks, records ``would_block``."""
+        if not self.blocks:
+            return self
+        return Outcome(Action.LOG, self.reason_code, self.remediation, self.risk, would_block=True)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Audit-record / PDP-response fields."""
+        d: dict[str, Any] = {
+            "action": self.action.value,
+            "reason_code": self.reason_code,
+            "risk": self.risk,
+        }
+        if self.remediation:
+            d["remediation"] = self.remediation
+        if self.would_block:
+            d["would_block"] = True
+        return d
+
+
+def strictest(outcomes: Iterable[Outcome]) -> Outcome:
+    """The outcome to act on when several checks ran: highest action, then highest risk."""
+    order = list(Action)
+    return max(
+        outcomes, key=lambda o: (order.index(o.action), o.risk), default=Outcome(Action.ALLOW)
+    )
 
 
 @dataclass(frozen=True)

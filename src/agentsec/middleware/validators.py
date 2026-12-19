@@ -24,6 +24,7 @@ from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 import jsonschema
 
+from agentsec import profiles
 from agentsec.middleware.audit import _REPR_ESCAPE
 from agentsec.middleware.audit import _unescape as _repr_unescape
 from agentsec.middleware.cancel import checkpoint
@@ -1875,6 +1876,13 @@ def _has_path(url: str) -> bool:
     return any(c in rest for c in "/\\?#")
 
 
+class _FromProfile:
+    """Default marker: take the setting from the profile."""
+
+
+FROM_PROFILE = _FromProfile()
+
+
 class EgressAllowlistValidator(ExfilLinkValidator):
     """Every URL in the output must point at an allowed domain: images, links and bare text.
 
@@ -2497,8 +2505,9 @@ class OutputGuard:
         links_action: Action | None = None,
         active_content: Action | None = Action.BLOCK,
         keep_bidi_controls: bool = False,
-        egress_allowlist: Sequence[str] | None = None,
-        report_only: bool = False,
+        egress_allowlist: Sequence[str] | None | _FromProfile = FROM_PROFILE,
+        report_only: bool | None = None,
+        profile: str | None = None,
     ) -> OutputGuard:
         """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup.
 
@@ -2515,7 +2524,16 @@ class OutputGuard:
         (:class:`EgressAllowlistValidator`) in place of the markup-based link check;
         ``allowed_hosts`` and ``links_action`` are then not used.
 
-        ``report_only``: see the class; for profile ``monitor``."""
+        ``report_only``: see the class; for profile ``monitor``.
+
+        ``profile`` (else ``$AGENTSEC_PROFILE``, else ``balanced``) supplies what is not passed:
+        ``egress_allowlist`` from ``output.egress_allowlist`` (``[]`` under ``strict``: only
+        ``allowed_hosts``; unset under ``balanced``), and ``report_only`` under ``monitor``."""
+        if isinstance(egress_allowlist, _FromProfile):
+            base: list[str] | None = profiles.value("output.egress_allowlist", profile)
+            egress_allowlist = None if base is None else [*base, *allowed_hosts]
+        if report_only is None:
+            report_only = not profiles.enforcing(profile)
         validators: list[OutputValidator] = [] if keep_bidi_controls else [BidiControlValidator()]
         validators += [
             DlpValidator(dlp),

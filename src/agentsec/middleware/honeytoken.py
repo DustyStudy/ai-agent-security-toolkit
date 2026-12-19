@@ -29,6 +29,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from agentsec import profiles
 from agentsec.middleware.validators import (
     Action,
     ProtectedStringValidator,
@@ -126,8 +127,17 @@ class Honeytokens:
             raise
 
     # ----------------------------------------------------------------- checks
-    def validator(self, action: Action = Action.BLOCK) -> ProtectedStringValidator:
-        """An :class:`~agentsec.middleware.validators.OutputGuard` validator for answers."""
+    def validator(
+        self, action: Action | None = None, *, profile: str | None = None
+    ) -> ProtectedStringValidator:
+        """An :class:`~agentsec.middleware.validators.OutputGuard` validator for answers.
+        ``action`` defaults to the profile's ``honeytokens.action``; ``warn`` under
+        ``monitor``."""
+        if action is None:
+            enforce = profiles.enforcing(profile)
+            action = (
+                Action(profiles.value("honeytokens.action", profile)) if enforce else Action.WARN
+            )
         return _HoneytokenValidator(self, action)
 
     def find(self, text: str) -> list[Honeytoken]:
@@ -143,11 +153,14 @@ class Honeytokens:
             raw = json.dumps(arguments, ensure_ascii=False, default=str)
         return self.find(argument_text(raw, arguments))
 
-    def outcome(self, text: str) -> Outcome:
-        """``block`` with ``honeytoken.triggered`` if any token is in ``text``."""
-        if self.find(text):
-            return Outcome(Decision.BLOCK, REASON, REMEDIATION, 1.0)
-        return Outcome(Decision.ALLOW)
+    def outcome(self, text: str, *, profile: str | None = None) -> Outcome:
+        """``block`` with ``honeytoken.triggered`` if any token is in ``text`` (``log`` if the
+        profile's ``honeytokens.action`` is ``warn``; recorded only under ``monitor``)."""
+        if not self.find(text):
+            return Outcome(Decision.ALLOW)
+        warn = profiles.value("honeytokens.action", profile) == Action.WARN
+        out = Outcome(Decision.LOG if warn else Decision.BLOCK, REASON, REMEDIATION, 1.0)
+        return out if profiles.enforcing(profile) else out.monitored()
 
 
 class _HoneytokenValidator(ProtectedStringValidator):

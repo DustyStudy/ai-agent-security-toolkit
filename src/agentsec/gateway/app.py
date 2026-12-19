@@ -125,6 +125,7 @@ _REQUEST_FIELDS = {
     "frequency_penalty",
 }  # fmt: skip
 _MESSAGE_FIELDS = {"role", "content", "name", "tool_calls", "tool_call_id"}
+_AMBIGUOUS = object()  # a call id given to calls of two tools in one turn
 _ROLES = {"system", "developer", "user", "assistant", "tool"}
 _FINISH = {"stop", "length", "tool_calls", "content_filter"}
 WITHHELD_NOTICE = "A tool call was withheld by policy."
@@ -2680,10 +2681,15 @@ class Gateway:
         called: dict[str, Any] = {}  # tool_call_id -> tool name, for the data-flow record
         for i, m in enumerate(req["messages"]):
             where = f"{m['role']}[{i}]"
+            turn: dict[str, Any] = {}
             for tc in m.get("tool_calls") or () if m["role"] == "assistant" else ():
                 fn = tc.get("function") if isinstance(tc, dict) else None
                 if isinstance(fn, dict) and isinstance(tc.get("id"), str):
-                    called[tc["id"]] = fn.get("name")
+                    # One id on calls of two tools in one turn: which one a result is from is
+                    # unknown, so it is recorded as unknown (_AMBIGUOUS never names a rule).
+                    seen = turn.setdefault(tc["id"], fn.get("name"))
+                    turn[tc["id"]] = seen if seen == fn.get("name") else _AMBIGUOUS
+            called.update(turn)  # a later turn may number its calls the same way again
             untrusted = m["role"] == "tool"
             if untrusted:
                 # Taint whatever the content: an image or an empty list is still a tool result.

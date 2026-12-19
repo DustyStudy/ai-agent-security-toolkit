@@ -48,11 +48,12 @@ from typing import Any
 from agentsec.integrations.claude_code_git import (
     commit_secrets,
     git_snapshot,
+    join_lines,
     own_remote_push,
     prompt_secrets,
 )
 from agentsec.middleware.audit import INJECTION_SIGNAL, AuditLogger, FileSink
-from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.injection import InjectionScanner, ScanResult
 from agentsec.sandbox import Policy, Session, ToolGuard
 from agentsec.sandbox.guard import _TAINT_PREFIX, Decision, Verdict
 from agentsec.sandbox.policy import dns_check_enabled
@@ -67,6 +68,51 @@ DNS_TIMEOUT = 5.0  # seconds per host
 _MAX_PIECES = 4  # more pieces of a long tool result scanned after the first (see _scan_result)
 _OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across a cut is read
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
+
+
+def unquoted(command: str) -> str:
+    """``command`` with bash's quotes and backslash escapes removed, as the program sees its
+    words: ``ma''in`` is ``main``, ``"git"`` is ``git``, ``\\rm`` is ``rm``. Blanks and
+    operators inside quotes become ``_``, so a quoted message cannot start a command here.
+
+    shortcut: no expansion ($'\\x41', variables, globs); the raw command is checked as well.
+    """
+    out: list[str] = []
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if c == "\\":
+            out.append(command[i + 1 : i + 2])
+            i += 2
+            continue
+        ansi = command.startswith("$'", i)
+        dollar = ansi or command.startswith('$"', i)  # $"..." is a double-quoted string
+        quote = command[i + 1] if dollar else c
+        if quote in ("'", '"'):
+            i += 2 if dollar else 1
+            while i < n and command[i] != quote:
+                if command[i] == "\\" and (quote == '"' or ansi):
+                    i += 1  # an escaped character inside "..." or $'...'
+                ch = command[i : i + 1]
+                out.append("_" if ch.isspace() or ch in ";&|()<>`" else ch)
+                i += 1
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _spliced(policy: Policy, name: str, command: str) -> list[str]:
+    """The command's deny_patterns matches once its quotes are removed (``ma''in``, ``"git"``).
+    The raw command is checked by the policy itself; this only adds denials."""
+    rule = policy.tools.get(name)
+    arg = rule.args.get("command") if rule is not None else None
+    plain = unquoted(command)
+    if arg is None or plain == command:
+        return []
+    errors = check_arg(plain, arg, resolve=False)
+    return [f"{e} (quotes removed)" for e in errors if e.startswith("matches denied pattern")]
 
 
 @dataclass(frozen=True)
@@ -210,23 +256,47 @@ def _scan_result(
     scanner = InjectionScanner()
     # A failed call's error text ("error") can carry an order as well (an MCP error body).
     text = "\n".join(_strings([event.get("tool_response"), event.get("error")]))
-    result = scanner.scan(text)
     limit = scanner.max_scan_chars
-    # The scan reads a prefix only: the rest is read in overlapping pieces, up to _MAX_PIECES
+    weight = {s.name: s.weight for s in scanner.signals}
+
+    def scan(span: str) -> tuple[ScanResult, bool]:
+        """(result, whether part of ``span`` went unread). NFKC can expand a character up to
+        18-fold ("ﷺ"), so a span within the raw limit can still be cut after normalising
+        (padding of "㎯" pushing an order past it): such a span is read again in pieces short
+        enough that normalising cannot cut them. The pieces' signals are scored together, as
+        the whole span would have been, so splitting cannot drop a combined hit."""
+        result = scanner.scan(span)
+        if result.flagged or not result.truncated:
+            return result, False
+        step = limit // 18
+        seen: dict[str, None] = {}
+        for start in range(0, len(span), step - _OVERLAP):
+            result = scanner.scan(span[start : start + step])
+            if result.flagged or result.truncated:
+                return result, result.truncated
+            seen.update(dict.fromkeys(result.signals))
+        score = sum(weight.get(n, 0.0) for n in seen)
+        return ScanResult(
+            score=score, signals=list(seen), flagged=score >= scanner.threshold
+        ), False
+
+    result, cut = scan(text[:limit])  # every span within the raw limit, so a cut is NFKC's
+    # The first scan reads a prefix only: the rest is read in overlapping pieces, up to _MAX_PIECES
     # more, and always the end, where an order appended after padding sits.
     # shortcut: past _MAX_PIECES pieces the middle of a result is not read (a hook has a time
     # limit); raise it if tool results that large are common.
     starts = list(range(limit - _OVERLAP, len(text) - limit, limit - _OVERLAP))[:_MAX_PIECES]
     for start in [*starts, max(0, len(text) - limit)] if len(text) > limit else []:
-        if result.flagged:
+        if result.flagged or cut:
             break
-        result = scanner.scan(text[start : start + limit])
-    if not result.flagged:
+        result, cut = scan(text[start : start + limit])
+    # A span still cut after that (it cannot be, at 18-fold) counts as a hit.
+    if not result.flagged and not cut:
         return HookResult()
     name, session_id = event.get("tool_name"), event.get("session_id")
     if not (isinstance(name, str) and isinstance(session_id, str) and session_id):
         raise ValueError("hook input lacks tool_name or session_id")
-    signals = ", ".join(result.signals)
+    signals = ", ".join(result.signals) if result.flagged else "scan_truncated"
     state_dir = Path(state_dir)
     with _locked(state_dir / ".lock"):
         source = f"{name} result read as prompt injection ({signals})"
@@ -298,13 +368,22 @@ def handle(
     state_dir = Path(state_dir)
     path = _state_file(state_dir, session_id)
     call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
+    raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
+    if event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str):
+        # The shell deletes a line continuation before it reads words, even inside a word
+        # (git \<newline>push), so the policy's patterns see the command without them. Each
+        # shell's own only: in bash \\<newline> is an escaped backslash and a newline, and
+        # PowerShell joins only after a backtick; a newline wrongly removed hides a command.
+        call = ToolCall(name, {**call.arguments, "command": join_lines(raw, name)}, id=call.id)
     resolver = _resolve_urls(policy, name, None)  # replays no answers: any lookup fails
     cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
     raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
     shell = event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str)
     command: str | None = raw if shell else None
     # Git runs outside the lock: it can take seconds, and every other hook would wait.
-    committed = commit_secrets(command, cwd) if command is not None else []
+    blocked = commit_secrets(command, cwd, name) if command is not None else []
+    if command is not None and name == "Bash":
+        blocked += _spliced(policy, name, command)
     start = git_snapshot(cwd) if own_remote and cwd is not None and not path.exists() else None
     if event_name == "PreToolUse":
         # Resolve only a call nothing else blocks or asks about: a lookup of
@@ -321,8 +400,8 @@ def handle(
         if event_name == "PreToolUse":
             # As ToolGuard does: audit the request, evaluate, and record each DLP finding.
             decision = guard._first_check(call, session, None)
-            if committed and decision.verdict != Verdict.DENY:
-                decision = Decision(Verdict.DENY, name, tuple(committed))
+            if blocked and decision.verdict != Verdict.DENY:
+                decision = Decision(Verdict.DENY, name, tuple(blocked))
             if (
                 own_remote
                 and name == "Bash"  # the push parser reads POSIX shell only

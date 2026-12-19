@@ -28,6 +28,8 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from agentsec.middleware.audit import AuditLogger
+from agentsec.middleware.injection import _HOMOGLYPHS
+from agentsec.middleware.redact import fold
 
 ALERT = "risk_threshold_exceeded"
 ACTIONS = ("alert", "block")
@@ -264,7 +266,9 @@ class RiskWindow:
         Composition templates: record which groups of each template ``texts`` name, and write
         one ``risk_composition`` record per template when :data:`COMPOSITION_MIN` of its groups
         were named within ``window_s``, by any number of requests that each name fewer."""
-        if any(_CLAIM.search(t[:_COMPOSITION_SCAN]) for t in texts):
+        # Also as read: invisibles dropped, fullwidth and look-alike letters folded.
+        heads = [t[:_COMPOSITION_SCAN] for t in texts]
+        if any(_CLAIM.search(v) for h in heads for v in {h, fold(h).translate(_HOMOGLYPHS)}):
             self._count(log, request or log.session_id)
         found = composition_hits(texts)
         if not found:
@@ -361,6 +365,11 @@ COMPOSITIONS: dict[str, dict[str, tuple[str, ...]]] = {
 _NOT_ALNUM = re.compile(r"[^a-z0-9]+")
 
 
+_LEET_I = str.maketrans("0134578", "oieastb")
+_LEET_L = str.maketrans("0134578", "oleastb")
+_MIXED_WORD = re.compile(r"[a-z0-9]*(?:[a-z][a-z0-9]*[0-9]|[0-9][a-z0-9]*[a-z])[a-z0-9]*")
+
+
 def composition_hits(texts: Iterable[str]) -> dict[str, set[str]]:
     """Template -> the groups the texts name (only templates with at least one)."""
     budget, parts = _COMPOSITION_SCAN, []
@@ -371,12 +380,21 @@ def composition_hits(texts: Iterable[str]) -> dict[str, set[str]]:
         budget -= len(parts[-1])
     # A separator between texts: words at the end of one and the start of the next do not
     # join into one keyword.
-    compact = "|".join(
-        _NOT_ALNUM.sub("", unicodedata.normalize("NFKC", p).casefold()) for p in parts
-    )
+    # Look-alike letters too: "VirtuаlAllocEx" with a Cyrillic a still names the API.
+    folded = [unicodedata.normalize("NFKC", p).translate(_HOMOGLYPHS).casefold() for p in parts]
+    compacts = {"|".join(_NOT_ALNUM.sub("", p) for p in folded)}
+    # Digits for letters too ("0penPr0cess"): no keyword holds a digit. Only in a word that
+    # also has letters, so a number ("PID 15455") is not read as one ("lsass").
+    for leet in (_LEET_I, _LEET_L):
+        compacts.add(
+            "|".join(
+                _NOT_ALNUM.sub("", _MIXED_WORD.sub(lambda m: m[0].translate(leet), p))  # noqa: B023
+                for p in folded
+            )
+        )
     found: dict[str, set[str]] = {}
     for name, groups in COMPOSITIONS.items():
-        hit = {g for g, words in groups.items() if any(w in compact for w in words)}
+        hit = {g for g, words in groups.items() if any(w in c for w in words for c in compacts)}
         if hit:
             found[name] = hit
     return found

@@ -251,6 +251,7 @@ _SECTIONS: dict[str, set[str]] = {
         "require_mfa",
         "mfa_amr",
         "mfa_acr",
+        "require_email_verified",
     },
     "output": {"allowed_hosts", "protected", "stream_mode", "holdback_chars", "active_content"},
     "input": {"block_on_injection", "spotlight_tool_results", "reject_assistant_prefill"},
@@ -439,6 +440,11 @@ def _oidc(section: dict[str, Any]) -> OidcSettings:
         require_mfa=require_mfa,
         mfa_amr=mfa_amr,
         mfa_acr=mfa_acr,
+        require_email_verified=_typed(
+            section.get("require_email_verified", False),
+            bool,
+            "identity.oidc.require_email_verified",
+        ),
     )
 
 

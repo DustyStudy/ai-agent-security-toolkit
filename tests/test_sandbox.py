@@ -403,7 +403,15 @@ def test_runner_timeout_and_output_cap(tmp_path):
     assert runner.run("py", [str(slow)]).timed_out
     loud = tmp_path / "loud.py"
     loud.write_text("print('x' * 10000)")
-    res = runner.run("py", [str(loud)])
+    # Its own timeout: under a loaded parallel run, starting Python can take more than 1 s, and
+    # the output cap is what this half checks.
+    capped = SafeCommandRunner(
+        {"py": ExecRule(executable=sys.executable)},
+        cwd_roots=[str(tmp_path)],
+        timeout=60,
+        max_output_bytes=100,
+    )
+    res = capped.run("py", [str(loud)])
     assert res.truncated and len(res.stdout) <= 100
 
 
@@ -484,9 +492,13 @@ def test_runner_requires_resolvable_executable(tmp_path):
         SafeCommandRunner({}, cwd_roots=[])
 
 
-def test_runner_option_check_known_limitation_windows_style_flags(tmp_path):
-    # Known limitation: only POSIX "-" options are recognised. A Windows program that takes
-    # "/flag" options needs arg_pattern or deny_args to constrain them.
+def test_runner_option_check_windows_style_flags(tmp_path):
+    # On Windows "/flag" is an option (pwsh "/c", findstr, robocopy); elsewhere it is a path.
     script = _argv_echo(tmp_path)
-    out = _py_runner(tmp_path, allowed_options=[]).run("py", [script, "/output:x"])
-    assert json.loads(out.stdout) == ["/output:x"]
+    runner = _py_runner(tmp_path, allowed_options=[])
+    if sys.platform == "win32":
+        with pytest.raises(CommandDenied, match="allowed_options"):
+            runner.run("py", [script, "/output:x"])
+    else:
+        out = runner.run("py", [script, "/output:x"])
+        assert json.loads(out.stdout) == ["/output:x"]

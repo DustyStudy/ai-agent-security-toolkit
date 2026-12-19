@@ -5,6 +5,12 @@
 # More than one replica needs shared state (Redis): the chart refuses to render otherwise,
 # since each replica would enforce only its own share of every user's limits.
 replicaCount: 1
+# MCP taint (config.mcp_upstreams) and the risk window (config.risk) are kept per pod, not in
+# Redis: a user whose requests reach two pods sheds them. With more than one replica the chart
+# refuses either until you route each user to one pod at the proxy or ingress (consistent hash
+# on the identity header; the Service's ClientIP affinity sees the proxy, not the user) and set
+# this to true.
+userAffinity: false
 
 image:
   repository: ghcr.io/dustystudy/ai-agent-security-toolkit
@@ -30,6 +36,8 @@ config:
     allowed_hosts: [gateway.example.internal]
   identity:
     mode: header  # honoured from loopback only: the sidecar below
+    # Loopback includes `kubectl port-forward`, which connects inside the pod: anyone allowed
+    # pods/portforward here can name any user. Restrict that RBAC, or use proxy_jwt or mtls.
   policy: /etc/agentsec/policy/policy.yaml
   upstreams:
     local:

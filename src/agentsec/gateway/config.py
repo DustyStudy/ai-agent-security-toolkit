@@ -24,7 +24,7 @@ from agentsec.gateway.policyset import (
     stream_settings,
     tool_policy,
 )
-from agentsec.gateway.proxy_jwt import SUPPORTED_ALGORITHMS, ProxyJwtSettings
+from agentsec.gateway.proxy_jwt import REFRESH_COOLDOWN_S, SUPPORTED_ALGORITHMS, ProxyJwtSettings
 from agentsec.middleware.dlp import DlpConfigError, DlpPolicy
 from agentsec.middleware.risk import RiskWindow
 from agentsec.sandbox.policy import load_yaml_strict
@@ -410,6 +410,13 @@ def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
             f"{where}.algorithms must be asymmetric algorithms from "
             f"{sorted(SUPPORTED_ALGORITHMS)}; refused: {sorted(bad)}"
         )
+    cache = _positive(section, "jwks_cache_s", 600.0, float)
+    if cache < 3 * REFRESH_COOLDOWN_S:
+        # Refreshed at half its life: under two cooldowns, valid tokens are refused part of each
+        # minute; three leave room to retry one failed fetch (under 30 s late) before expiry.
+        # shortcut: refreshes ride on requests, so a fetch failing in a quiet spell can still
+        # leave a gap; a background refresh closes it if that matters.
+        raise ConfigError(f"{where}.jwks_cache_s must be at least {3 * REFRESH_COOLDOWN_S:.0f}")
     leeway = _typed(section.get("leeway_s", 60.0), float, f"{where}.leeway_s")
     if not 0 <= leeway <= 300:
         raise ConfigError(f"{where}.leeway_s must be between 0 and 300 seconds")
@@ -421,7 +428,7 @@ def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
         algorithms=algorithms,
         user_claim=_typed(section.get("user_claim", "email"), str, f"{where}.user_claim"),
         groups_claim=_typed(section.get("groups_claim", "groups"), str, f"{where}.groups_claim"),
-        jwks_cache_s=_positive(section, "jwks_cache_s", 600.0, float),
+        jwks_cache_s=cache,
         leeway_s=float(leeway),
     )
 

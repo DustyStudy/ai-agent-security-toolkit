@@ -71,6 +71,34 @@ def test_more_than_one_replica_needs_redis():
     assert "redis.existingSecret" in e.value.stderr
 
 
+@pytest.mark.parametrize(
+    "state", ["config.mcp_upstreams.docs.url=https://d/mcp", "config.risk.threshold=5"]
+)
+def test_per_replica_state_needs_user_affinity(state):
+    # MCP taint and the risk window live in one pod: a user spread across pods sheds them.
+    shape = ("replicaCount=2", "redis.existingSecret=r", state)
+    with pytest.raises(subprocess.CalledProcessError) as e:
+        render(*shape)
+    assert "userAffinity" in e.value.stderr
+    assert kind(render(*shape, "userAffinity=true"), "StatefulSet")["spec"]["replicas"] == 2
+    assert kind(render(state), "StatefulSet")["spec"]["replicas"] == 1  # one pod: nothing split
+
+
+def test_a_replica_count_that_is_not_a_whole_number_is_refused():
+    # " 2" reads as 0 to the guards (int) but as 2 to Kubernetes: no guard may be skipped.
+    args = [HELM, "template", "t", str(CHART), "--set-string", "replicaCount= 2"]
+    out = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    assert out.returncode != 0 and "whole number" in out.stderr
+    with pytest.raises(subprocess.CalledProcessError) as e:
+        render(
+            "replicaCount=2",
+            "redis.existingSecret=r",
+            "config.risk.threshold=5",
+            "userAffinity=yes",
+        )  # a string is not the flag
+    assert "userAffinity" in e.value.stderr
+
+
 def test_a_network_policy_must_name_its_peers():
     with pytest.raises(subprocess.CalledProcessError) as e:
         render("networkPolicy.enabled=true")

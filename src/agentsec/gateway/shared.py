@@ -51,9 +51,15 @@ class SharedState:
     """Limits and leases over a Redis client (``redis.Redis`` or a test double)."""
 
     def __init__(
-        self, client: Any, prefix: str = "agentsec:", clock: Callable[[], float] = time.time
+        self,
+        client: Any,
+        prefix: str = "agentsec:",
+        clock: Callable[[], float] = time.time,
+        active_ttl_s: float = ACTIVE_TTL_S,
     ) -> None:
         self._r, self._prefix, self._clock = client, prefix, clock
+        # Longer than any request may run: a count expiring under a live request undercounts.
+        self._active_ttl = max(ACTIVE_TTL_S, math.ceil(active_ttl_s))
 
     def _key(self, kind: str, user: str, *rest: object) -> str:
         # Hashed: names stay out of Redis, and no character in one can reach another key.
@@ -84,12 +90,12 @@ class SharedState:
             if self._counter(self._key("rate", user, minute), 120) > per_min:
                 raise Limited("rate_limited")
             active = self._key("active", user)
-            self._r.set(active, 0, ex=ACTIVE_TTL_S, nx=True)
+            self._r.set(active, 0, ex=self._active_ttl, nx=True)
             n = int(self._r.incr(active))
             try:
                 if n > concurrent:
                     raise Limited("rate_limited")
-                self._r.expire(active, ACTIVE_TTL_S)
+                self._r.expire(active, self._active_ttl)
             except BaseException:
                 # Not admitted, so give the slot back; a failed DECR leaves it to the TTL.
                 with contextlib.suppress(Exception):
@@ -99,8 +105,13 @@ class SharedState:
         self._call(run)
 
     def release(self, user: str) -> None:
+        key = self._key("active", user)
         try:
-            self._r.decr(self._key("active", user))
+            if int(self._r.decr(key)) < 0:
+                # The count expired under a long request, so this one was not in it: undo only
+                # this DECR (each release its own, so concurrent ones add up) and keep a TTL.
+                self._r.incr(key)
+                self._r.expire(key, self._active_ttl)
         except Exception:  # noqa: BLE001 - the key expires; the next acquire still counts
             _LOG.warning("shared state: could not release a request slot", exc_info=True)
 

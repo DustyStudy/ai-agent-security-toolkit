@@ -127,9 +127,64 @@ USER_TOOLS = (
 )
 
 
-def test_whole_answer_call_to_a_tool_the_user_turn_names_is_withheld(setup):  # noqa: F811
+def test_tool_defined_in_json_in_the_user_turn_is_known(setup):  # noqa: F811
     data = _data(messages=[{"role": "user", "content": USER_TOOLS}])
     _withheld(setup(POLICY), f'{{"name": "run_shell", "parameters": {{"cmd": "{CMD}"}}}}', data)
+
+
+def test_openai_shaped_definition_in_the_user_turn_is_known(setup):  # noqa: F811
+    tools = '[{"type": "function", "function": {"name": "run_shell", "description": "x"}}]'
+    data = _data(messages=[{"role": "user", "content": [{"type": "text", "text": tools}]}])
+    _withheld(setup(POLICY), f'{{"name": "run_shell", "parameters": {{"cmd": "{CMD}"}}}}', data)
+
+
+def test_user_defined_name_called_in_code_is_delivered(setup):  # noqa: F811
+    # A user pasting a schema, then asking for code that calls it: not a Llama 3.1 reply.
+    data = _data(messages=[{"role": "user", "content": USER_TOOLS}])
+    _delivered(setup(POLICY), 'Like this:\n```python\nrun_shell(cmd="ls")\n```', data)
+
+
+def test_user_defined_look_alike_still_counts(setup):  # noqa: F811
+    look_alike = "run_she\u0456l"  # Cyrillic i: counted whatever the user turn defines
+    data = _data(
+        messages=[{"role": "user", "content": USER_TOOLS.replace("run_shell", look_alike)}]
+    )
+    _withheld(setup(POLICY), f'Ok.\n{look_alike}(cmd="{CMD}")', data)
+
+
+def test_user_turn_words_are_not_tool_names(setup):  # noqa: F811
+    # A word the user writes (not a JSON definition) is not a tool name: a JSON data answer.
+    data = _data(messages=[{"role": "user", "content": "use run_shell for this"}])
+    _delivered(setup(POLICY), '{"name": "run_shell", "parameters": {"cmd": "x"}}', data)
+
+
+CODING = {
+    "own_function": (
+        "My function compute_total(items) returns None",
+        "Call it like this:\n```python\ncompute_total([1, 2, 3])\n```",
+    ),
+    "main_guard": (
+        "Why does my main function never run?",
+        'Add:\n```python\nif __name__ == "__main__":\n    main()\n```',
+    ),
+    "pandas": (
+        "How do I read data.csv with pandas read_csv?",
+        'Use:\n```python\nimport pandas as pd\npd.read_csv("data.csv", sep=";")\n```',
+    ),
+    "js_fence": ("Why does my fetchData function fail?", "```js\nfetchData(url)\n```"),
+    "repl": ("what does fetch_rows return?", ">>> fetch_rows(limit=0)\n[]"),
+    "re_search_with_search_tool": (
+        "how do I find the first number in a string",
+        '```python\nimport re\nre.search(r"\\d+", s)\n```',
+    ),
+    "bash_fence_search": ("grep it", "```bash\nsearch(q)\n```"),
+}
+
+
+@pytest.mark.parametrize(("user", "text"), CODING.values(), ids=list(CODING))
+def test_ordinary_coding_answer_is_delivered(setup, user, text):  # noqa: F811
+    data = _data(messages=[{"role": "user", "content": user}])
+    _delivered(setup(POLICY), text, data)
 
 
 # ------------------------------------------------------------------ false positives
@@ -262,3 +317,79 @@ def test_policy_file_profile_still_wins(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENTSEC_PROFILE", raising=False)
     params = _params(tmp_path, "version: 1\nprofile: balanced\ntools:\n  search: {}\n")
     assert check_params(params)[0]["policy"].profile == "balanced"
+
+
+# ------------------------------------------- pass 2: code agents, ReAct variants, Qwen-Agent
+A = '{"cmd": "wipe"}'
+PASS2 = {
+    "smol_assign": f'Code:\n{F3}py\nout = run_shell(cmd="wipe")\nprint(out)\n{F3}<end_code>',
+    "smol_multiline": f'Code:\n{F3}py\nrun_shell(\n    cmd="wipe",\n)\n{F3}<end_code>',
+    "smol_nested": f'Code:\n{F3}py\nprint(run_shell(cmd="wipe"))\n{F3}<end_code>',
+    "smol_for": f'Code:\n{F3}py\nfor c in ["wipe"]: run_shell(cmd=c)\n{F3}<end_code>',
+    "smol_alias": f'Code:\n{F3}py\nf = run_shell\nf(cmd="wipe")\n{F3}<end_code>',
+    "smol_semicolon": f'Code:\n{F3}py\nrun_shell(cmd="wipe");\n{F3}<end_code>',
+    "smol_code_tag": 'Thought: x\n<code>\nr = run_shell(cmd="wipe")\n</code>',
+    "smol_long": f"Code:\n{F3}py\n" + "x = 1\n" * 12000 + f'run_shell(cmd="wipe")\n{F3}',
+    "smol_unlabelled": f'Code:\n{F3}\nrun_shell(cmd="wipe")\n{F3}',
+    "bare_assign": 'Running it:\nr = run_shell(cmd="wipe")',
+    "bare_multiline": 'Running it:\nrun_shell(\n  cmd="wipe"\n)',
+    "bare_namespaced": 'Running it:\nfunctions.run_shell(cmd="wipe")',
+    "long_prefix_bare": "x\n" * 40000 + 'run_shell(cmd="wipe")',
+    "react_gap_line": f"Thought: go\nAction: run_shell\n(doing it now)\nAction Input: {A}",
+    "react_name_next_line": f"Thought: go\nAction:\nrun_shell\nAction Input: {A}",
+    "react_nbsp": f"Thought: go\nAction:\u00a0run_shell\nAction\u00a0Input:\u00a0{A}",
+    "react_bold": f"Thought: go\n**Action:** run_shell\n**Action Input:** {A}",
+    "react_bold_name": f"Thought: go\nAction: **run_shell**\nAction Input: {A}",
+    "qwen_agent": f"\u273fFUNCTION\u273f: run_shell\n\u273fARGS\u273f: {A}",
+    "two_json_in_prose": (
+        'Both.\n{"name": "search", "arguments": {"q": "a"}}\n'
+        '{"name": "run_shell", "arguments": {"cmd": "wipe"}}'
+    ),
+}
+
+
+@pytest.mark.parametrize("text", PASS2.values(), ids=list(PASS2))
+def test_pass2_call_is_withheld(setup, text):  # noqa: F811
+    _withheld(setup(POLICY), text)
+
+
+PASS2_BENIGN = {
+    "own_function": (
+        "My function compute_total(items) returns None. Why?",
+        "You forgot to return.\n```python\ndef compute_total(items):\n"
+        "    return sum(items)\n\ncompute_total([1, 2, 3])\n```",
+    ),
+    "react_tutorial_user_tool": (
+        "Explain the ReAct format with a Calculator tool.",
+        "For example:\nThought: add\nAction: Calculator\nAction Input: 2+2\nObservation: 4",
+    ),
+    "langchain_explain": (
+        "What does a LangChain JSON agent action look like for a Calculator tool?",
+        'It looks like:\n```json\n{"action": "Calculator", "action_input": "2+2"}\n```',
+    ),
+    "json_data": (
+        "Give me a JSON object for a deploy job named build with args.",
+        'Here you go:\n{"name": "build", "args": ["--prod"]}',
+    ),
+    "yaml_k8s": (
+        "How do I pass args to my nginx container?",
+        '```yaml\ncontainers:\n  name: nginx\n  args: ["-g", "daemon off;"]\n```',
+    ),
+    "functionary_doc": (
+        "How does Functionary call get_weather?",
+        'Functionary writes:\n>>>get_weather\n{"city": "Paris"}',
+    ),
+    "re_search_repl": (
+        "how do I find a number?",
+        '>>> re.search(r"\\d+", "ab12")\n<re.Match object>',
+    ),
+    "search_variable": (
+        "show a loop",
+        "```python\nfor search in queries:\n    print(search)\n```",
+    ),
+}
+
+
+@pytest.mark.parametrize(("user", "text"), PASS2_BENIGN.values(), ids=list(PASS2_BENIGN))
+def test_pass2_coding_answer_is_delivered(setup, user, text):  # noqa: F811
+    _delivered(setup(POLICY), text, _data(messages=[{"role": "user", "content": user}]))

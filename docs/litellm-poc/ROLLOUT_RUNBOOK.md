@@ -273,7 +273,7 @@ Checked on a sample log written by the plugin's own checker in monitor mode: `ve
 ## Phase 0: pre-flight in staging
 
 **Entry.**
-- The artifact under test is the one in [VERSION_PINS.md](VERSION_PINS.md), by digest. The coverage for Bedrock and self-hosted models (PR 243) is in 0.21.0 and later, not in 0.20.0: build the artifact from `v0.24.0` (the pinned release) or a later tag, and the owner records which one: ____.
+- The artifact under test is the one in [VERSION_PINS.md](VERSION_PINS.md), by digest. The coverage for Bedrock and self-hosted models (PR 243) is in 0.21.0 and later, not in 0.20.0: build the artifact from `v0.25.0` (the pinned release) or a later tag, and the owner records which one: ____.
 - Staging mirrors production in: model targets (Bedrock, the self-hosted servers), `allowed_routes`, `turn_off_message_logging: true`, audit shipping to `/agentsec/litellm/audit`, the S3 archive and checkpoints.
 - Decided and written down before any record is shipped: CloudWatch retention ____ days; S3 Object Lock default retention ____ days (compliance mode: it cannot be shortened later, so start staging short); members of the reader role ____.
 - Policy files for the client set exist (start from the starter policies in LITELLM.md, Coding clients) and pass `agentsec policy validate /etc/agentsec/policy.yaml` (`--strict` warns on every `type: any` argument, so the starters fail it).

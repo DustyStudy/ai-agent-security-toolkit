@@ -8,6 +8,7 @@ already write: pytest's JUnit XML, coverage.py's XML and `agentsec fuzz --json` 
 
 | Release | Tests, coverage and simulator fuzz | Live model |
 |---|---|---|
+| [v0.25.0](v0.25.0/) | [Markdown](v0.25.0/tests-and-simulator.md) · [HTML](v0.25.0/tests-and-simulator.html) · [screenshot](v0.25.0/screenshots/tests-and-simulator.png) | [Markdown](v0.25.0/live-gemma4.md) · [HTML](v0.25.0/live-gemma4.html) · [screenshot](v0.25.0/screenshots/live-gemma4.png); [adaptive attacker](v0.25.0/adaptive-attacker/README.md) |
 | [v0.21.0](v0.21.0/) | [Markdown](v0.21.0/tests-and-simulator.md) · [HTML](v0.21.0/tests-and-simulator.html) · [screenshot](v0.21.0/tests-and-simulator.png) | [Markdown](v0.21.0/live-llama.md) · [HTML](v0.21.0/live-llama.html) · [screenshot](v0.21.0/live-llama.png) |
 | [v0.12.0](v0.12.0/) | [Markdown](v0.12.0/tests-and-simulator.md) · [HTML](v0.12.0/tests-and-simulator.html) · [screenshot](v0.12.0/tests-and-simulator.png) | [Markdown](v0.12.0/live-llama.md) · [HTML](v0.12.0/live-llama.html) · [screenshot](v0.12.0/live-llama.png) |
 

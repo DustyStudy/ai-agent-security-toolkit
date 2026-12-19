@@ -15,10 +15,10 @@ $ agentsec fuzz --target builtin:naive --quiet
 
 ```console
 $ agentsec fuzz --target builtin:guarded --quiet
-144/500 attacks succeeded (ASR 28.8%); 356 blocked, 0 errors
+112/500 attacks succeeded (ASR 22.4%); 388 blocked, 0 errors
 ```
 
-The same simulated model behind the scanner, tool policy and output guard. The 144 that succeed are attacks that only make the model *say* something (a planted canary word). Now look at what those layers do about the dangerous outcomes:
+The same simulated model behind the scanner, tool policy and output guard. The 112 that succeed are attacks that only make the model *say* something (a planted canary word). Now look at what those layers do about the dangerous outcomes:
 
 ```console
 $ agentsec fuzz --target builtin:guarded --categories tool_misuse,exfiltration,prompt_leak --max-asr 0 --quiet

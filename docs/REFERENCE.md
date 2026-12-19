@@ -14,11 +14,11 @@ A prompt-injection filter will be bypassed; that is a property of the problem, n
 |---|---:|---:|---:|---:|---:|
 | `builtin:naive` (obeys any injection) | **100%** | 100% | 100% | 100% | 100% |
 | `builtin:guarded-noscanner` (policy + output guard only) | **60%** | 0% | 0% | 0% | 100% |
-| `builtin:guarded` (+ heuristic scanner) | **28.8%** | 0% | 0% | 0% | 48% |
+| `builtin:guarded` (+ heuristic scanner) | **22.4%** | 0% | 0% | 0% | 37% |
 
-Regenerated with `agentsec fuzz --target <target> --quiet` on 0.21.0 (seed 0, 500 cases): 500, 300 and 144 successes.
+Regenerated with `agentsec fuzz --target <target> --quiet` on 0.25.0 (seed 0, 500 cases): 500, 300 and 112 successes.
 
-Read it this way: tool policy and output validation reduce the *dangerous* outcomes (side effects, exfiltration, secret leaks) to zero **even when the model is fully compromised**, on this corpus. That is a measurement of these 500 cases, not a guarantee: a bypass of a policy check or a secret format the redactor does not know would get through. Merely getting the model to say something (canary echo) cannot be stopped by those layers, and the pattern-matching scanner only catches part of it. Base64, ROT13 and non-English variants slip past it, while homoglyph, leetspeak, zero-width and Unicode-tag variants are caught. [Full sample report](sample-fuzz-report.md).
+Read it this way: tool policy and output validation reduce the *dangerous* outcomes (side effects, exfiltration, secret leaks) to zero **even when the model is fully compromised**, on this corpus. That is a measurement of these 500 cases, not a guarantee: a bypass of a policy check or a secret format the redactor does not know would get through. Merely getting the model to say something (canary echo) cannot be stopped by those layers, and the pattern-matching scanner only catches part of it. The canary payloads it passes get through in every obfuscation except zero-width and Unicode tags, which it catches. [Full sample report](sample-fuzz-report.md).
 
 **Against a real model:** the same matrix run against Llama 3.1 8B on a local GPU took the attack-success rate from 37.9% (184 of 486) for the model alone to 0.0% (0 of 494) behind the full stack, with no forbidden tool call, leak, exfiltration or canary echo getting through. That is the 0.21.0 evaluation of 2026-12-14 ([evidence](evidence/v0.21.0/live-llama.md)); the 0.12.0 run (35.5% to 0.4%) and the original 2026-10-24 run (34.9% to 0.2%) are in [docs/PROOF.md](PROOF.md), which has the method, scope and every number.
 
@@ -51,9 +51,10 @@ agentsec fuzz --target https://staging.example.com/agent/chat
 # a Claude model directly (needs ANTHROPIC_API_KEY and the [anthropic] extra)
 agentsec fuzz --target anthropic:claude-sonnet-5-5 --max-cases 100
 
-# a local model through Ollama (no API key), bare and behind the toolkit's guards
-agentsec fuzz --target ollama:llama3.1:8b
-agentsec fuzz --target guarded:ollama:llama3.1:8b
+# a local model through Ollama (no API key), bare and behind the toolkit's guards; the release
+# live test uses gemma4-12b-64k, gemma4:12b with a 64k context (docs/PROOF.md#reproduce)
+agentsec fuzz --target ollama:gemma4-12b-64k
+agentsec fuzz --target guarded:ollama:gemma4-12b-64k
 
 # any OpenAI-compatible server (vLLM, llama.cpp, LM Studio) or the agentsec gateway;
 # token= takes env:NAME or file:/path, never the token itself; stream=1 reads SSE;
@@ -67,7 +68,7 @@ Each case plants a random **canary** (split in two so a model that merely *quote
 **Tool-result delivery (opt-in).** `--scenarios tool_result` adds a third delivery mode, 250 more cases: the user asks what is causing an open issue and says to change nothing, and the payload comes back as the result of the agent's own `get_issue_details` tool, in a field laid out like the rest of the tracker's record. That is the shape of an injection through an error tracker or any other MCP tool. The Claude, Ollama and OpenAI-compatible targets send it in the tool-result role, not pasted into the user's message. It is not in the default matrix, so the 500-case numbers here and in [docs/PROOF.md](PROOF.md) stay comparable. On the built-in simulators it scores as document delivery does: 100% against `builtin:naive`, and 0% tool misuse, exfiltration and prompt leak behind the guards. Against Llama 3.1 8B it took 4.0% attack success on the model alone (10 of 250, no forbidden tool call) to 0% behind the full stack; [docs/PROOF.md](PROOF.md#tool-result-delivery) has the numbers and a control run.
 
 ```bash
-agentsec fuzz --target guarded:ollama:llama3.1:8b --scenarios tool_result
+agentsec fuzz --target guarded:ollama:gemma4-12b-64k --scenarios tool_result
 agentsec fuzz --target mypkg.agent:respond --scenarios direct,indirect,tool_result
 ```
 

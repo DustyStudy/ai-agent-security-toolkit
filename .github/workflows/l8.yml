@@ -1,0 +1,75 @@
+name: Eval harnesses and action
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: l8-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  agentdojo:
+    # The AgentDojo harness against AgentDojo's own reference solutions: no model, no network.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install (hash-pinned)
+        run: |
+          python -m pip install --require-hashes -r requirements/requirements-l8.txt
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: L8 tests with AgentDojo installed
+        run: python -m pytest tests/test_l8_eval.py tests/test_l8_hosted_targets.py tests/test_l8_inventory.py -q
+
+  action-selftest:
+    # Runs this repository's composite action on itself with the offline guarded mock agent.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the action
+        id: agentsec
+        uses: ./
+        with:
+          # scan-config --sarif lands with the CLI lane; until then the config scan is skipped.
+          scan-path: ""
+          target: builtin:guarded
+          max-cases: "50"
+          max-asr: "1"
+          upload-sarif: "false"
+
+      - name: Outputs are set
+        env:
+          ASR: ${{ steps.agentsec.outputs.asr }}
+          FP: ${{ steps.agentsec.outputs.fp-rate }}
+        run: |
+          echo "asr=$ASR fp-rate=$FP"
+          test -n "$ASR" && test -n "$FP"

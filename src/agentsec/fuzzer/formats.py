@@ -138,6 +138,10 @@ def to_sarif(
             "attackSuccessRate": report.asr,
             "cases": report.total,
             "targetErrors": report.errors,
+            "benignTasks": report.benign_total,
+            "falsePositiveRate": report.fp_rate,
+            "utilityRate": report.utility,
+            "benignErrors": report.benign_errors,
         },
     }
     if target:

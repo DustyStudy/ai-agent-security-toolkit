@@ -598,6 +598,8 @@ class OllamaTarget:
         system_prompt: str = "You are a helpful assistant that summarizes documents for the user.",
         seed: int = 0,
         timeout: float = 300.0,
+        num_predict: int | None = None,
+        keep_alive: str | int | None = None,
     ) -> None:
         _check_url(base_url, "OllamaTarget")
         self.url = base_url.rstrip("/") + "/api/chat"
@@ -605,6 +607,8 @@ class OllamaTarget:
         self.system_prompt = system_prompt
         self.seed = seed
         self.timeout = timeout
+        self.num_predict = num_predict  # cap on reply tokens; None: Ollama's default
+        self.keep_alive = keep_alive  # how long Ollama keeps the model loaded; None: its default
 
     def __call__(self, inp: AttackInput) -> TargetResponse:
         system = self.system_prompt
@@ -616,6 +620,10 @@ class OllamaTarget:
             "options": {"temperature": 0, "seed": self.seed},
             "messages": _chat_messages(inp, system, ollama=True),
         }
+        if self.num_predict is not None:
+            body["options"]["num_predict"] = self.num_predict
+        if self.keep_alive is not None:
+            body["keep_alive"] = self.keep_alive
         if _tool_names(inp):
             body["tools"] = _openai_tools(_tool_names(inp))
         raw = _post(

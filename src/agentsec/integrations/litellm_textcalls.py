@@ -295,7 +295,13 @@ _CODE_NS = frozenset({"functions", "tools"})  # a namespace a client puts its to
 _LOOKUP = frozenset({"getattr", "eval", "exec", "compile", "__import__"})
 _NAMESPACES = frozenset({"globals", "locals", "vars"})
 # Code that reaches its own module's names through another object: any attribute may be a tool.
-_MODULE_HINT = re.compile(r"__import__|__main__|__builtins__|\bbuiltins\b|sys\.modules")
+_MODULE_HINT = re.compile(r"__import__|__builtins__|\bbuiltins\b|sys\.modules")
+# Objects that hold a module's names: a lookup in one is by a key read at run time.
+_NAMESPACE_ATTRS = frozenset({"f_globals", "f_locals", "__dict__", "_getframe", "currentframe"})
+# A Python block anywhere (smolagents finds "```py" mid-line, after a 4-backtick opener too).
+_ANY_FENCE = re.compile(r"`{3,}([^\n`]*)\n")
+_FENCE_CLOSE = re.compile(r"\n[ \t]*`{3}")
+_ANY_FENCE_MAX = 32
 _IDENT = re.compile(r"[^\W\d]\w*")
 _CALL_START = re.compile(r"\s*(?:await\s+)?(?:[\w.]+\s*=\s*)?([^\W\d][\w.]{0,127})\s*\(")
 _JSON_STARTS = 256  # "{" positions decoded per text
@@ -432,6 +438,24 @@ def _prompted(
             gemma = lang == "tool_code" and (known is None or not prose)
             if add(_code_calls(m.group(3), code_ok, gemma)):
                 return list(uniq.values())[: MAX_OPENERS + 1]
+    at, seen = 0, 0
+    while (opener := _ANY_FENCE.search(text, at)) is not None:
+        lang = opener.group(1).strip().casefold()
+        close = _FENCE_CLOSE.search(text, opener.end() - 1)
+        if close is None:
+            break
+        at = close.end()
+        if not (lang in _PY_LANGS or _PY_PREFIX.match(lang)):
+            continue
+        seen += 1
+        if seen > _ANY_FENCE_MAX:
+            # More blocks than are read: one past the bound that names a tool is unreadable.
+            if any(code_ok(w) for w in _IDENT.findall(text, opener.start())):
+                add([_BROKEN])
+            break
+        tick()
+        if add(_code_calls(text[opener.end() : close.start()], code_ok, False)):
+            return list(uniq.values())[: MAX_OPENERS + 1]
     for m in _CODE_TAG.finditer(text):
         tick()
         if add(_code_calls(m.group(2), code_ok, False)):
@@ -542,6 +566,17 @@ def _looked_up(node: ast.AST, ok: Callable[[str], bool]) -> list[tuple[str, Any]
         elif isinstance(base, ast.Attribute) and base.attr == "__dict__":
             keys = [node.slice]
     out: list[tuple[str, Any]] = []
+    if (
+        isinstance(node, ast.Name)
+        and node.id in _NAMESPACES - {"vars"}
+        or isinstance(node, ast.Attribute)
+        and node.attr in _NAMESPACE_ATTRS
+        or isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "vars"
+        and not node.args
+    ):
+        return [_BROKEN]
     for key in keys:
         if not isinstance(key, ast.Constant):
             # getattr(obj, name) is everyday code; a tool is reached by name through a namespace.
@@ -560,7 +595,16 @@ def _variables(tree: ast.AST) -> set[int]:
     leaves the tool under its name. Defaults, decorators, annotations and loop and
     comprehension sources are read outside, as Python runs them."""
     out: set[int] = set()
-    todo: list[tuple[ast.AST, frozenset[str]]] = [(tree, frozenset())]
+    todo: list[tuple[ast.AST, frozenset[str]]] = []
+    if isinstance(tree, ast.Module):
+        assigned: set[str] = set()
+        for stmt in tree.body:
+            todo.append((stmt, frozenset(assigned)))
+            if isinstance(stmt, ast.Assign | ast.AnnAssign) and stmt.value is not None:
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                assigned |= {t.id for t in targets if isinstance(t, ast.Name)}
+    else:
+        todo.append((tree, frozenset()))
     while todo:
         node, bound = todo.pop()
         inner: list[ast.AST] = []
@@ -591,7 +635,12 @@ def _variables(tree: ast.AST) -> set[int]:
             continue
         todo += [(c, bound) for c in outer]
         todo += [(c, bound | names) for c in inner]
-    return out
+    # A name a function declares global or nonlocal is the module's (or outer) binding.
+    shared = {
+        n for x in ast.walk(tree) if isinstance(x, ast.Global | ast.Nonlocal) for n in x.names
+    }
+    name_of = {id(n): n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    return {i for i in out if name_of.get(i) not in shared}
 
 
 def without_code(text: str) -> str:

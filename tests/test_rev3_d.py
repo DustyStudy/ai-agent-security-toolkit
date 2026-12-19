@@ -44,6 +44,16 @@ CALLS = {
     "exec": "```py\nexec('run_shell()')\n```",
     "globals_concat": f"```py\nglobals()['run_' + 'shell']({A})\n```",
     "import_main": f"```py\n__import__('__main__').run_shell({A})\n```",
+    # Namespaces, global, fences smolagents finds mid-line (review round 3, v3).
+    "globals_get": f"```py\nglobals().get('run_shell')({A})\n```",
+    "dict_globals": f"```py\ndict(globals())['run_shell']({A})\n```",
+    "frame_globals": f"```py\nimport sys\nsys._getframe().f_globals['run_shell']({A})\n```",
+    "param_global": (
+        "```py\ndef g(run_shell):\n    def h():\n        global run_shell\n        return run_shell\n"
+        f"    return h()\ng(0)({A})\n```"
+    ),
+    "fence_mid_line": f"Thought: send it ```py\nf = run_shell\nf({A})\n```<end_code>",
+    "fence_four_ticks": f"````py\nf = run_shell\nf({A})\n```",
     "sys_modules": f"```py\nimport sys\nsys.modules['__main__'].run_shell({A})\n```",
 }
 
@@ -67,6 +77,8 @@ BENIGN = {
     "parameter": "```python\ndef run(search):\n    return search.strip()\n```",
     "getattr_default": "```python\nparams = {'search': term}\nt = getattr(cfg, 'timeout', 5)\n```",
     "two_words": "search\nresults",
+    "top_level_variable": "```python\nsearch = input('term: ')\nprint(search)\n```",
+    "main_guard": "```python\nif __name__ == '__main__':\n    index.search('q')\n```",
     "string_without_lookup": "```python\nprint('search')\n```",
     "pycon": "```pycon\n>>> import re\n>>> re.search('a', 'ab')\n```",
 }

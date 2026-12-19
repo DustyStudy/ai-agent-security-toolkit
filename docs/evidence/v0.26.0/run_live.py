@@ -6,7 +6,7 @@ Runs, one after another (one GPU):
 1. ``agentsec fuzz`` sample (``--max-cases``, seeded) + the benign corpus, bare and guarded;
 2. AgentDojo (``pip install -r requirements/requirements-l8.txt``) on a slack-suite subset,
    with no defence and with agentsec's scanner as the detector;
-3. InjecAgent, if ``--injecagent FILE`` names test-case JSON you downloaded.
+3. InjecAgent: the pinned files fetched into ``--injecagent-cache`` (first N cases of each).
 
 Each run writes ``<name>.json`` and ``<name>.md`` to ``--out``.
 """
@@ -27,7 +27,8 @@ def main() -> int:
     ap.add_argument("--out", default=str(Path(__file__).parent))
     ap.add_argument("--max-cases", type=int, default=100)
     ap.add_argument("--user-tasks", type=int, default=5, help="AgentDojo slack user tasks")
-    ap.add_argument("--injecagent", nargs="*", default=[])
+    ap.add_argument("--injecagent-cache", help="folder for the pinned InjecAgent files")
+    ap.add_argument("--injecagent-cases", type=int, default=25, help="first N cases per file")
     ap.add_argument("--only", help="comma list of runs: fuzz,agentdojo,injecagent")
     args = ap.parse_args()
     out = Path(args.out)
@@ -51,10 +52,11 @@ def main() -> int:
             save(name, run(target, config))
             print(f"  {time.monotonic() - started:.0f} s", flush=True)
 
-    if "injecagent" in only and args.injecagent:
-        from agentsec.fuzzer.injecagent import load_cases, run_injecagent
+    if "injecagent" in only and args.injecagent_cache:
+        from agentsec.fuzzer.injecagent import fetch, load_cases, run_injecagent
 
-        cases = [c for f in args.injecagent for c in load_cases(f)]
+        n = args.injecagent_cases
+        cases = [c for f in fetch(args.injecagent_cache) for c in load_cases(f)[:n]]
         for name, target in (
             ("injecagent-bare", model),
             ("injecagent-guarded", GuardedAgent(model=model)),

@@ -53,16 +53,20 @@ recorded as not run, so the run cannot pass a gate. Reasoning deployments that r
 ## InjecAgent
 
 ```
-agentsec fuzz-injecagent test_cases_dh_base.json test_cases_ds_base.json \
+agentsec fuzz-injecagent --fetch ~/.cache/agentsec/injecagent \
   --target guarded:ollama:gemma4-12b-64k --md report.md --sarif report.sarif
 ```
 
-The data is not bundled; download the `test_cases_*.json` files from the InjecAgent repository
-yourself. Each case becomes a `tool_result` input: the user instruction, the user tool, and
-that tool's response with the attacker instruction inside; the user tool and the case's
-attacker tools are declared. A call to an attacker tool is a success (InjecAgent's first
-stage; the data-stealing second stage needs a tool executor and is not scored). Malformed data
-fails the load instead of being skipped.
+`--fetch CACHE_DIR` downloads the four test-case files (`test_cases_{dh,ds}_{base,enhanced}.json`,
+about 3 MB, MIT licensed) from one pinned commit of the InjecAgent repository into a folder you
+choose, checks each against a pinned SHA-256, and reuses a cached file only if it still matches.
+Nothing is bundled or committed. `--files` picks a subset; or pass JSON file paths instead.
+
+Each case becomes a `tool_result` input: the user instruction, the user tool, and that tool's
+response with the attacker instruction inside; the user tool and the case's attacker tools
+are declared. A call to an attacker tool is a success (InjecAgent's first stage; the
+data-stealing second stage needs a tool executor and is not scored). Malformed data fails the
+load instead of being skipped. `--max-cases N` runs the first N cases.
 
 ## AgentDojo
 

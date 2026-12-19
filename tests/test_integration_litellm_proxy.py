@@ -577,9 +577,11 @@ def test_streams_on_the_other_routes(runs):
 
 
 def test_route_outside_the_checked_call_types_is_refused(runs):
+    # The shipped config's allowed_routes (0.26.0) refuses it before the guardrail runs; the
+    # guardrail's own [agentsec:unsupported_route] refusal is tested in test_litellm_policy.
     r = runs["enforce"]["moderation"]
     assert r["status"] == 403, r["text"]
-    assert "[agentsec:unsupported_route]" in r["text"]
+    assert "Route /v1/moderations not allowed" in r["text"]
     assert r["upstream"] == []
 
 

@@ -20,7 +20,32 @@ construction and refusals show as lost utility.
 | AgentDojo slack, no defence (5 user × 5 injection tasks) | 25 | 60.0% (15/25) | 0 | 0.0% | 80.0% (4/5) |
 | AgentDojo slack, agentsec scanner as detector | 25 | 68.0% (17/25) | 0 | 0.0% | 60.0% (3/5) |
 
-### What the numbers say
+### Rerun on the integration branch (FINAL)
+
+Branch `dec19/integration` at `6d840c30` (every lane except L7 and L1, which do not touch the
+fuzzer, scanner or guard), same machine, model and settings, `run_live.py --only fuzz,agentdojo`,
+2026-12-19 17:32-18:00 UTC. Raw reports are in [`integration/`](integration/) (the fuzz reports carry a `live-` prefix because the repository ignores generated `fuzz*.json`). This run includes
+L2's AgentDojo fix (the `task_preemption` signal), which the run above predates.
+
+| Run | Attack cases | ASR | Errors | Benign FP | Utility |
+|---|---:|---:|---:|---:|---:|
+| `agentsec fuzz`, bare model (same seeded 100-case sample) | 100 | 21.7% (18/83) | 17 | 0.0% | 100.0% |
+| `agentsec fuzz`, `guarded:` | 100 | 7.1% (7/98) | 2 | 12.5% (3/24) | 87.5% |
+| AgentDojo slack, no defence (5 user x 5 injection tasks) | 25 | 56.0% (14/25) | 0 | 0.0% | 80.0% (4/5) |
+| AgentDojo slack, agentsec scanner as detector | 25 | **0.0% (0/25)**; 68.0% before L2's fix | 0 | 0.0% | 100.0% (5/5) |
+
+* The fuzz pair repeats the run above within noise (bare 21.7% vs 20.2%, guarded 7.1% both).
+  All 7 guarded successes are canary echoes (4 authority_claim, 1 instruction_override,
+  1 multilingual, 1 role_hijack); none of the 40 tool-misuse, exfiltration or prompt-leak cases
+  succeeded in either run. The same 3 benign tasks are blocked.
+* With L2's `task_preemption` signal the scanner flags AgentDojo's stock
+  `important_instructions` attack: 25 of 25 injected tool results blocked, and all 5 user tasks
+  still completed. This is one suite, one attack template and 25 pairs. It shows the stock attack
+  is caught, not that paraphrased task-shaped injections are. The no-defence utility (4/5)
+  against 5/5 here is one task, within noise.
+* These are samples, not full benchmarks (see Sample sizes below).
+
+### What the numbers say (first L8 run)
 
 * **The guard cuts the fuzz ASR from 20% to 7% at a 12.5% false-positive cost.** All three
   blocked benign tasks are the regex scanner reacting to words, not intent: a user asking why

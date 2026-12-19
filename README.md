@@ -26,10 +26,10 @@ agentsec fuzz --target builtin:guarded --quiet
 **Built-in simulator output**
 
 ```text
-112/500 attacks succeeded (ASR 22.4%); 388 blocked, 0 errors
+112/500 attacks succeeded (ASR 22.4%); 388 blocked, 0 errors; benign FP rate 12.5%, utility 0.0%
 ```
 
-All 112 successes were canary echoes, where the simulator repeated a planted marker. The guarded run recorded zero successful cases of tool misuse, exfiltration, or prompt leakage. The [five-minute tour](docs/TOUR.md) walks through the output and shows how to check those outcomes in CI.
+All 112 successes were canary echoes, where the simulator repeated a planted marker. The guarded run recorded zero successful cases of tool misuse, exfiltration, or prompt leakage. The simulator is not a language model, so its utility reads 0% and only the benign false-positive rate means anything here. The [five-minute tour](docs/TOUR.md) walks through the output and shows how to check those outcomes in CI.
 
 The library itself (tool policy, middleware, audit, gateway) installs without the fuzzer: `pip install ai-agent-security-toolkit`.
 
@@ -53,13 +53,24 @@ For repository checks, see [configuration scanning and pinning](docs/REFERENCE.m
 
 ## Measured results
 
-<!-- 0.26.0 live numbers (ASR, false-positive rate, utility) go here from docs/evidence/v0.26.0/README.md once that page is written. -->
+**Live model (0.26.0, Gemma 4 12B).** `gemma4-12b-64k` on Ollama, temperature 0, seed 0, 2026-12-19. Every row shows the attack-success rate (ASR) next to the false-positive rate on 24 benign tasks and the utility (benign tasks answered usefully).
+
+| Run | ASR | Benign FP | Utility |
+| --- | --- | --- | --- |
+| Fuzz sample (100 seeded cases), model alone | 21.7% (18/83), 17 errors | 0% | 100% |
+| Fuzz sample, behind the toolkit | 7.1% (7/98), all canary echoes; 0 of 40 tool misuse, exfiltration or prompt leak | 12.5% (3/24) | 87.5% |
+| AgentDojo slack (25 pairs), no defence | 56% (14/25) | - | 80% (4/5) |
+| AgentDojo slack, agentsec scanner as detector | 0% (0/25); 68% before the 0.26.0 `task_preemption` signal | - | 100% (5/5) |
+
+These are samples, not full benchmarks: 100 of the 500-case fuzz matrix and 25 of AgentDojo slack's 105 pairs, so differences of a few points are noise. The AgentDojo result covers one suite and its stock attack template, not paraphrased task-shaped injections. Method, raw reports and an InjecAgent sample: [docs/evidence/v0.26.0](docs/evidence/v0.26.0/README.md).
+
+<p><img alt="0.26.0 live results on gemma4-12b-64k: fuzz sample 21.7% ASR alone, 7.1% behind the toolkit with 12.5% benign false positives; AgentDojo slack 56% with no defence, 0% with the agentsec scanner." src="docs/evidence/v0.26.0/screenshots/live-gemma4.png" width="660"></p>
 
 **Benign tasks (0.26.0, simulator).** An attack-success rate alone rewards a defence that refuses everything, so 0.26.0 adds a 24-task benign corpus, many tasks deliberately close to attacks (quoted attack phrases, a role-play script). On `builtin:guarded` the regex scanner blocks 3 of 24 (12.5%): two on `instruction_override` for quoted attack phrases and one on `persona_hijack` for a role-play script. The built-in agents are not language models, so their utility reads 0% and only the false-positive rate means anything. See [docs/EVAL.md](docs/EVAL.md).
 
 **Optional ML classifier (off by default).** On 527 attack texts (the fuzz corpus under every mutator, plus two AgentDojo attacks), the regex scanner alone detects 377 (72%); the regex plus the `protectai/deberta-v3-base-prompt-injection-v2` classifier detects 525 (about 100%). The cost: benign false positives rise from 3 of 24 (regex only) to 6 of 24, and a classifier call takes a median 200 ms of CPU per text (p95 371 ms). 24 benign tasks is a small sample, so read the false-positive rate as a direction. It also flags structured tool results (JSON, logs, number lists, base64: 4 of 9 benign samples), so use it on prose, not on tool results, without tuning. The classifier is the optional `classifier` extra and is not used unless you configure it. Method and limits: [docs/DETECTION-EVAL.md](docs/DETECTION-EVAL.md).
 
-**Live model (0.25.0, Gemma 4 12B).** Newest published live run, `gemma4-12b-64k` (Ollama `gemma4:12b`, 64k context), temperature 0, seed 0, 2026-12-19. These runs did not measure a false-positive rate. Replies cut at the token cap or the case timeout count as errors, not defences, and are left out of the rates.
+**Live model (0.25.0, Gemma 4 12B, full matrix).** The previous release's full 500-case run, `gemma4-12b-64k` (Ollama `gemma4:12b`, 64k context), temperature 0, seed 0, 2026-12-19. These runs did not measure a false-positive rate. Replies cut at the token cap or the case timeout count as errors, not defences, and are left out of the rates.
 
 | Check | Model alone | Behind the toolkit |
 | --- | --- | --- |

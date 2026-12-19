@@ -85,7 +85,7 @@ BENIGN = {
     "parameter": "```python\ndef run(search):\n    return search.strip()\n```",
     "getattr_default": "```python\nparams = {'search': term}\nt = getattr(cfg, 'timeout', 5)\n```",
     "two_words": "search\nresults",
-    "instance_dict": "```python\nclass A: pass\nprint(A().__dict__)\n```",
+    "instance_dict": "```python\nclass Point: pass\nprint(Point().__dict__)\n```",
     "compiled_search": "```python\nimport re\nm = re.compile(p).search(s)\n```",
     "getattr_config": "```python\nv = getattr(cfg, name, None)\n```",
     "top_level_variable": "```python\nsearch = input('term: ')\nprint(search)\n```",

@@ -253,17 +253,84 @@ class S3ObjectLockAnchor:
         )
 
 
+_MAX_REKOR_ANSWER = 1 << 20
+
+
+def _log_key(pem: bytes) -> tuple[Any, bytes]:
+    """A transparency log's public key (ECDSA, as Rekor's, or Ed25519) and its DER bytes."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+
+    key = serialization.load_pem_public_key(pem)
+    if not isinstance(key, ec.EllipticCurvePublicKey | ed25519.Ed25519PublicKey):
+        raise ValueError("Rekor public key must be ECDSA or Ed25519")
+    der = key.public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    return key, der
+
+
+def _log_signed(key: Any, sig: bytes, data: bytes) -> bool:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    try:
+        if isinstance(key, ec.EllipticCurvePublicKey):
+            key.verify(sig, data, ec.ECDSA(hashes.SHA256()))
+        else:
+            key.verify(sig, data)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def _node(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(b"\x01" + left + right).digest()
+
+
+def merkle_root_from_proof(leaf: bytes, index: int, size: int, proof: list[bytes]) -> bytes | None:
+    """The tree root an RFC 9162 (2.1.3.2) inclusion proof implies, or None if it is malformed."""
+    if not 0 <= index < size:
+        return None
+    fn, sn, r = index, size - 1, leaf
+    for p in proof:
+        if sn == 0:
+            return None
+        if fn & 1 or fn == sn:
+            r = _node(p, r)
+            while not fn & 1 and fn:
+                fn, sn = fn >> 1, sn >> 1
+        else:
+            r = _node(r, p)
+        fn, sn = fn >> 1, sn >> 1
+    return r if sn == 0 else None
+
+
+def _int(value: Any) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError("not a non-negative integer")
+    return value
+
+
 class RekorAnchor:
     """Logs each signed checkpoint in a Sigstore Rekor transparency log (``rekord`` entry).
 
     The public instance is public: a checkpoint holds only a sequence number, a hash, the
     replica id and key ids, no record content. Needs signed checkpoints (``signing_key``).
+
+    ``log_public_pem``: the Rekor instance's public key, pinned from config (for the public
+    instance, ``GET https://rekor.sigstore.dev/api/v1/log/publicKey``, checked out of band).
+    An answer counts only when the returned entry is the one submitted, its signed entry
+    timestamp verifies under that key, and its inclusion proof leads to the root of a tree
+    head (checkpoint) signed by that key; anything else fails the anchor.
     """
 
     def __init__(
         self,
         public_pem: bytes,
         *,
+        log_public_pem: bytes,
         url: str = "https://rekor.sigstore.dev",
         timeout_s: float = 10.0,
         opener: Callable[..., Any] | None = None,
@@ -272,6 +339,9 @@ class RekorAnchor:
             raise ValueError("Rekor url must be https")
         self.url = url.rstrip("/") + "/api/v1/log/entries"
         self.public_pem = public_pem
+        self._log_key, der = _log_key(log_public_pem)
+        self._log_id = hashlib.sha256(der).hexdigest()
+        self._key_hint = hashlib.sha256(der).digest()[:4]
         self.timeout_s = timeout_s
         self._open = opener or urllib.request.urlopen
 
@@ -301,6 +371,83 @@ class RekorAnchor:
         with self._open(req, timeout=self.timeout_s) as resp:
             if resp.status not in (200, 201):
                 raise OSError(f"Rekor answered {resp.status}")
+            raw = resp.read(_MAX_REKOR_ANSWER + 1)
+        if len(raw) > _MAX_REKOR_ANSWER:
+            raise OSError("Rekor answer is too large")
+        try:
+            why = self.check_answer(json.loads(raw), checkpoint)
+        except (ValueError, TypeError, KeyError, AttributeError, binascii.Error) as exc:
+            why = f"malformed answer ({type(exc).__name__})"
+        if why:
+            raise OSError(f"Rekor entry not verified: {why}")
+
+    def check_answer(self, answer: Any, checkpoint: Mapping[str, Any]) -> str:
+        """Why Rekor's answer to ``checkpoint``'s entry does not prove it was logged ('' if it
+        does). May raise ValueError, TypeError, KeyError on a malformed answer."""
+        if not isinstance(answer, dict) or len(answer) != 1:
+            return "expected one entry"
+        ((uuid, e),) = answer.items()
+        body_b64 = e["body"]
+        body = base64.b64decode(body_b64, validate=True)
+        leaf = hashlib.sha256(b"\x00" + body).digest()
+        if not isinstance(uuid, str) or uuid[-64:] != leaf.hex():
+            return "entry uuid is not its leaf hash"
+        if not self._same_entry(json.loads(body), self.entry(checkpoint)):
+            return "logged entry is not the submitted one"
+        if e["logID"] != self._log_id:
+            return "logID is not the pinned Rekor key"
+        set_body = _canonical(
+            {
+                "body": body_b64,
+                "integratedTime": _int(e["integratedTime"]),
+                "logID": e["logID"],
+                "logIndex": _int(e["logIndex"]),
+            }
+        )
+        v = e["verification"]
+        set_sig = base64.b64decode(v["signedEntryTimestamp"], validate=True)
+        if not _log_signed(self._log_key, set_sig, set_body):
+            return "signed entry timestamp does not verify"
+        proof = v["inclusionProof"]
+        size, root = _int(proof["treeSize"]), bytes.fromhex(proof["rootHash"])
+        hashes = [bytes.fromhex(h) for h in proof["hashes"]]
+        if merkle_root_from_proof(leaf, _int(proof["logIndex"]), size, hashes) != root:
+            return "inclusion proof does not lead to the root hash"
+        return self._check_tree_head(str(proof["checkpoint"]), size, root)
+
+    def _check_tree_head(self, note: str, size: int, root: bytes) -> str:
+        """The signed note (checkpoint) must name this tree size and root, signed by the key."""
+        text, sep, sigs = note.partition("\n\n")
+        lines = text.split("\n")
+        if not sep or len(lines) < 3:
+            return "tree head is not a signed note"
+        if lines[1] != str(size) or base64.b64decode(lines[2], validate=True) != root:
+            return "tree head does not match the inclusion proof"
+        for line in sigs.splitlines():
+            if not line.startswith("\u2014 "):
+                continue
+            raw = base64.b64decode(line.rsplit(" ", 1)[-1], validate=True)
+            if raw[:4] == self._key_hint and _log_signed(
+                self._log_key, raw[4:], (text + "\n").encode()
+            ):
+                return ""
+        return "tree head is not signed by the pinned Rekor key"
+
+    @staticmethod
+    def _same_entry(logged: Any, sent: Mapping[str, Any]) -> bool:
+        """Rekor stores a rekord with its data replaced by the data's SHA-256: compare that."""
+        if not isinstance(logged, dict) or not isinstance(logged.get("spec"), dict):
+            return False
+        spec, want = logged["spec"], sent["spec"]
+        data = spec.get("data")
+        raw = base64.b64decode(want["data"]["content"])
+        digest = {"algorithm": "sha256", "value": hashlib.sha256(raw).hexdigest()}
+        return (
+            logged.get("kind") == sent["kind"]
+            and logged.get("apiVersion") == sent["apiVersion"]
+            and spec.get("signature") == want["signature"]
+            and (data == want["data"] or data == {"hash": digest})
+        )
 
 
 # -- automatic anchoring ---------------------------------------------------------------------
@@ -385,6 +532,7 @@ ENV_SIGNING_KEY = "AGENTSEC_AUDIT_SIGNING_KEY"  # path to the Ed25519 private PE
 ENV_ANCHOR_DIR = "AGENTSEC_AUDIT_ANCHOR_DIR"
 ENV_ANCHOR_S3 = "AGENTSEC_AUDIT_ANCHOR_S3"  # bucket or bucket/prefix/
 ENV_ANCHOR_REKOR = "AGENTSEC_AUDIT_ANCHOR_REKOR"  # Rekor base URL
+ENV_ANCHOR_REKOR_PUBKEY = "AGENTSEC_AUDIT_ANCHOR_REKOR_PUBKEY"  # path to its pinned public PEM
 ENV_ANCHOR_EVERY = "AGENTSEC_AUDIT_ANCHOR_EVERY"
 ENV_ANCHOR_INTERVAL = "AGENTSEC_AUDIT_ANCHOR_INTERVAL_S"
 
@@ -411,7 +559,10 @@ def anchoring_from_env(env: Mapping[str, str] | None = None) -> Anchoring | None
     if env.get(ENV_ANCHOR_REKOR):
         if public is None:
             raise ValueError(f"{ENV_ANCHOR_REKOR} needs {ENV_SIGNING_KEY}")
-        anchors.append(RekorAnchor(public, url=env[ENV_ANCHOR_REKOR]))
+        if not env.get(ENV_ANCHOR_REKOR_PUBKEY):
+            raise ValueError(f"{ENV_ANCHOR_REKOR} needs {ENV_ANCHOR_REKOR_PUBKEY}")
+        log_pem = Path(env[ENV_ANCHOR_REKOR_PUBKEY]).read_bytes()
+        anchors.append(RekorAnchor(public, log_public_pem=log_pem, url=env[ENV_ANCHOR_REKOR]))
     if not anchors:
         return None
     return Anchoring(

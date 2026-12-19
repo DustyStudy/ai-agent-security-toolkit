@@ -66,9 +66,10 @@ def test_keyed_log_verifies_only_with_its_key(tmp_path):
     assert rec["alg"] == "hmac-sha256" and rec["key_id"] == key_id(KEY)
     assert verify_file(p, keys=KEY).status == "keyed"
     assert verify_file(p, keys=[OTHER, KEY]).ok  # keyring after a rotation
-    for keys in (None, OTHER):
-        r = verify_file(p, keys=keys)
-        assert (r.ok, r.status) == (False, "key_required")
+    r = verify_file(p)
+    assert (r.ok, r.status) == (False, "key_required")
+    r = verify_file(p, keys=OTHER)  # keys given, none matches: tampered, not a usage error
+    assert (r.ok, r.status) == (False, "unknown_key")
 
 
 def test_rebuild_without_key_is_detected(tmp_path):

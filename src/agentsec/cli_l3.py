@@ -1,6 +1,6 @@
 """Audit CLI pieces: keyed/signed verification, key generation and OCSF export.
 
-``register(subparsers)`` adds ``audit-keygen`` and ``audit-export``. ``add_verify_args`` and
+``register(subparsers)`` adds ``audit-keygen``, ``audit-export`` and ``audit-rotate``. ``add_verify_args`` and
 ``run_verify`` back ``agentsec audit verify``; ``keys_from_args`` lets ``audit summary``
 read a keyed log.
 """
@@ -22,7 +22,7 @@ from agentsec.middleware.anchor import (
     load_chain_key,
     verify_checkpoint,
 )
-from agentsec.middleware.audit import VerifyResult, verify_file
+from agentsec.middleware.audit import AuditLogger, FileSink, VerifyResult, verify_file
 from agentsec.middleware.ocsf import to_ocsf
 
 
@@ -131,17 +131,26 @@ def _verify(
     return result, checkpoints
 
 
-def run_verify(args: argparse.Namespace) -> int:
-    """``agentsec audit verify``: 0 intact, 1 tampered/truncated/policy fail, 2 usage error."""
-    result, checkpoints = _verify(args)
-    if isinstance(result, int):
-        return result
+def failed(result: VerifyResult) -> int | None:
+    """The exit code for a failed verification (2: keyed log and no key given; 1: tampered),
+    after printing why; None when it passed. Shared by verify, summary and export."""
     if result.status == "key_required":
         print(f"error: {clean(result.reason)}; pass --key", file=sys.stderr)
         return 2
     if not result.ok:
         _tampered(result)
         return 1
+    return None
+
+
+def run_verify(args: argparse.Namespace) -> int:
+    """``agentsec audit verify``: 0 intact, 1 tampered/truncated/policy fail, 2 usage error."""
+    result, checkpoints = _verify(args)
+    if isinstance(result, int):
+        return result
+    code = failed(result)
+    if code is not None:
+        return code
     if not result.records_checked and not args.allow_empty:
         print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
         return 2
@@ -211,13 +220,29 @@ def cmd_export(args: argparse.Namespace) -> int:
         result, _ = _verify(args, gate)
         if isinstance(result, int):
             return result
-        if not result.ok:
-            _tampered(result)
-            return 1
+        code = failed(result)
+        if code is not None:
+            return code
         emit()
         if out is spool:
             spool.seek(0)
             shutil.copyfileobj(spool, sys.stdout)
+    return 0
+
+
+def cmd_rotate(args: argparse.Namespace) -> int:
+    """Append a signed key rotation record to a stopped agent's keyed log (one writer per file)."""
+    try:
+        old, new = load_chain_key(args.key), load_chain_key(args.new_key)
+        if old is None or new is None:
+            print("error: --key and --new-key are required", file=sys.stderr)
+            return 2
+        sink = FileSink(args.file)
+        rec = AuditLogger(sink, actor="agentsec-cli", chain_key=old, anchoring=None).rotate_key(new)
+    except (OSError, ValueError) as exc:
+        print(f"error: {clean(str(exc))}", file=sys.stderr)
+        return 2
+    print(f"rotated at seq {rec['seq']}: key_id {rec['rotation']['from']} -> {rec['key_id']}")
     return 0
 
 
@@ -241,3 +266,12 @@ def register(subparsers: Any) -> None:
     )
     add_verify_args(ex)
     ex.set_defaults(func=cmd_export)
+
+    rot = subparsers.add_parser(
+        "audit-rotate",
+        help="Rotate a keyed audit log's chain key: the old key signs the new one (agent stopped).",
+    )
+    rot.add_argument("file")
+    rot.add_argument("--key", required=True, metavar="SPEC", help="current chain key")
+    rot.add_argument("--new-key", required=True, metavar="SPEC", help="new chain key")
+    rot.set_defaults(func=cmd_rotate)

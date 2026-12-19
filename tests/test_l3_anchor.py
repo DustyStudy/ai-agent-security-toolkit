@@ -19,6 +19,7 @@ from agentsec.middleware.anchor import (
     load_chain_key,
 )
 from agentsec.middleware.audit import AuditLogger, MemorySink, verify_records
+from tests.test_r2_c_audit import FakeRekor
 
 KEY = bytes(range(32))
 
@@ -142,21 +143,14 @@ def test_rekor_entry_signature_covers_data():
     priv, pub = generate_signing_key()
     cp = sign_checkpoint({"seq": 2, "hash": "h"}, priv)
     sent = []
-
-    class Resp:
-        status = 201
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
+    fake = FakeRekor()
+    log_pub = fake.pub_pem
 
     def opener(req, timeout):
         sent.append(json.loads(req.data))
-        return Resp()
+        return fake.opener(req, timeout)
 
-    RekorAnchor(pub, opener=opener).put(cp)
+    RekorAnchor(pub, log_public_pem=log_pub, opener=opener).put(cp)
     spec = sent[0]["spec"]
     assert sent[0]["kind"] == "rekord"
     data = base64.b64decode(spec["data"]["content"])
@@ -166,9 +160,9 @@ def test_rekor_entry_signature_covers_data():
     )
     key.verify(base64.b64decode(spec["signature"]["content"]), data)  # raises if wrong
     with pytest.raises(ValueError, match="https"):
-        RekorAnchor(pub, url="http://rekor.example")
+        RekorAnchor(pub, log_public_pem=log_pub, url="http://rekor.example")
     with pytest.raises(ValueError, match="signed"):
-        RekorAnchor(pub, opener=opener).put({"seq": 1, "hash": "h"})
+        RekorAnchor(pub, log_public_pem=log_pub, opener=opener).put({"seq": 1, "hash": "h"})
 
 
 def test_anchoring_every_n_signed_and_failure_isolated(tmp_path, caplog):

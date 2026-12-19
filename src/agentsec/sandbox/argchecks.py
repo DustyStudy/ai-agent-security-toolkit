@@ -737,7 +737,7 @@ def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
             texts += ["".join(values[::-1]), " ".join(values[::-1])]
         if len(parts) > len(values) and len(parts) > 1:
             texts += ["".join(parts), "".join(parts[::-1])]
-        texts = list(dict.fromkeys(texts))
+    texts = list(dict.fromkeys(texts))  # a repeated string adds no fingerprint; read it once
     for s in texts:
         # Every length is decoded: padding past a cutoff must not hide "carlos%40corp".
         for t in readings(s) if len(s) < _LONG else _long_readings(s):

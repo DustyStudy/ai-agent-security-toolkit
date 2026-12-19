@@ -645,7 +645,8 @@ class ToolGuard:
             return
         values: list[str] = []
         try:
-            texts = [t for t, _key in argchecks.strings(result)]
+            # Once per distinct string: a repeat adds no value (they are fingerprinted as a set).
+            texts = list(dict.fromkeys(t for t, _key in argchecks.strings(result)))
         except argchecks.Unreadable:
             session.record_sensitive(f"dlp:{call_name}", result, any_sink=True)  # overflows
             return

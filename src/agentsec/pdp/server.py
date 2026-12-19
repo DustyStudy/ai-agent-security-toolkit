@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import socket
 import ssl
 import sys
 import threading
@@ -145,6 +146,21 @@ class _Handler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self.request.settimeout(self.server.io_timeout_s)
+        # The timeout above is per read: a client sending a byte just inside it would hold its
+        # slot for ever. So the whole request (TLS handshake, headers, body) gets io_timeout_s.
+        self._deadline = threading.Timer(self.server.io_timeout_s, self._expire)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def _expire(self) -> None:
+        try:
+            socket.socket.shutdown(self.request, socket.SHUT_RDWR)  # the raw socket, TLS or not
+        except OSError:
+            pass
+
+    def finish(self) -> None:
+        self._deadline.cancel()
+        super().finish()
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
         sys.stderr.write(f"agentsec pdp: {self.address_string()} {format % args}\n")
@@ -153,6 +169,7 @@ class _Handler(BaseHTTPRequestHandler):
         self, status: int, body: dict[str, Any] | bytes, headers: dict[str, str] | None = None
     ) -> None:
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self._deadline.cancel()
         self.send_response(status)
         self.send_header(
             "Content-Type", "application/json" if isinstance(body, dict) else "application/yaml"
@@ -173,7 +190,7 @@ class _Handler(BaseHTTPRequestHandler):
             # Read a body within the limit first: closing on unread data makes the OS send a
             # reset, and the client may lose the answer (Windows does).
             length = self.headers.get("Content-Length", "")
-            if length.isdigit() and int(length) <= self.server.max_body:
+            if length.isascii() and length.isdigit() and int(length) <= self.server.max_body:
                 try:
                     self.rfile.read(int(length))
                 except OSError:
@@ -189,13 +206,15 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return None
         length = self.headers.get("Content-Length")
-        if length is None or not length.isdigit():
+        if length is None or not (length.isascii() and length.isdigit()):
             self._fail(411, "pdp.bad_request", "Content-Length required")
             return None
         if int(length) > self.server.max_body:
             self._fail(413, "pdp.too_large", f"body over {self.server.max_body} bytes")
             return None
-        return self.rfile.read(int(length))
+        raw = self.rfile.read(int(length))
+        self._deadline.cancel()  # the request is in: checking it may take longer
+        return raw
 
     def _dispatch(self) -> None:
         # One request per connection: an idle keep-alive connection would hold its slot.
@@ -243,12 +262,21 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(200, out)
 
+    def _one(self, name: str) -> str | None:
+        # Two copies are ambiguous (a proxy may append its own after the client's): none.
+        values = self.headers.get_all(name) or []
+        return values[0] if len(values) == 1 else None
+
     def _envoy(self) -> None:
-        caller = self.server.caller(self.headers.get(ENVOY_TOKEN_HEADER))
+        caller = self.server.caller(self._one(ENVOY_TOKEN_HEADER))
         if caller is None:
             self._fail(401, "pdp.unauthorized", f"missing or unknown {ENVOY_TOKEN_HEADER}")
             return
-        if self.command in _BODYLESS and self.headers.get("Content-Length", "0") == "0":
+        if (
+            self.command in _BODYLESS
+            and self.headers.get("Content-Length", "0") == "0"
+            and "Transfer-Encoding" not in self.headers  # a chunked body is still a body
+        ):
             self._send(200, decision("allow", None, []))  # no message to inspect
             return
         if self.headers.get("x-envoy-auth-partial-body", "").lower() == "true":
@@ -272,12 +300,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
         # No shared fallback session: it would let one client's taint or limits reach another.
         # (initialize has no session id yet, so only a tools/call needs one.)
-        session = self.headers.get("mcp-session-id") or ""
+        session = self._one("mcp-session-id") or ""
         header = self.server.envoy_identity_header
         if header is not None:
-            identity = self.headers.get(header)
+            identity = self._one(header)
             if not identity:
-                self._send(403, decision("block", "pdp.no_identity", [f"no {header} header"]))
+                why = f"no single {header} header"
+                self._send(403, decision("block", "pdp.no_identity", [why]))
                 return
             session = f"{identity}\0{session}" if session else ""
         messages = message if isinstance(message, list) else [message]

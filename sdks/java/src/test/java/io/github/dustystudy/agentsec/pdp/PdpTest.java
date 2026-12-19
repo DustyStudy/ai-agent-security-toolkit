@@ -75,6 +75,22 @@ public final class PdpTest {
     Credentials.ReplayCache cache = new Credentials.ReplayCache();
     check(!refused(cache, token, key, tool, args, null, now), "first use");
     check(refused(cache, token, key, tool, args, null, now), "replay");
+    // A full cache must not forget a credential still inside the expiry leeway.
+    Credentials.ReplayCache one = new Credentials.ReplayCache(1);
+    check(!refused(one, token, key, tool, args, null, now), "first use, small cache");
+    check(refused(one, token, key, tool, args, null, now + 112), "replay in the leeway window");
+
+    // getBytes(UTF_8) writes a lone surrogate as '?': a credential for "?" would verify it.
+    for (String lone : new String[] {"\ud800", "a\udc00", "\ud800x"}) {
+      boolean threw = false;
+      try {
+        Json.canonical(Map.of("p", lone));
+      } catch (IllegalArgumentException e) {
+        threw = true;
+      }
+      check(threw, "canonical accepted a lone surrogate");
+    }
+    check(Json.canonical(List.of("\ud83d\ude00")).equals("[\"\ud83d\ude00\"]"), "surrogate pair");
 
     for (String bad : new String[] {"{\"a\":1,\"a\":2}", "[1,]", "01", "\"\u0001\"", "nul", "{} x"}) {
       boolean threw = false;

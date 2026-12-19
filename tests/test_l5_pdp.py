@@ -6,6 +6,7 @@ import http.client
 import json
 import socket
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -628,3 +629,105 @@ def test_pdp_decision_severity_follows_the_action():
 
     rated = {a: severity("pdp_decision", {"action": a}) for a in ("allow", "log", "ask", "block")}
     assert rated == {"allow": 3, "log": 3, "ask": 5, "block": 6}
+
+
+# ------------------------------------------------------------------------ review dec19 (lane A)
+
+
+def test_trickling_client_cannot_hold_a_slot(engine):
+    # Each byte arrives inside io_timeout_s, but the whole request gets io_timeout_s.
+    srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "ci"}, max_concurrent=1, io_timeout_s=0.5)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=5)
+
+    def trickle() -> None:
+        for ch in b"GET /healthz HTTP/1.1\r\nX-Pad: " + b"a" * 20:
+            time.sleep(0.2)
+            try:
+                s.sendall(bytes([ch]))
+            except OSError:
+                return
+
+    t = threading.Thread(target=trickle, daemon=True)
+    t.start()
+    try:
+        time.sleep(1.2)  # the trickler is still going, but its time is up
+        assert req(srv, "GET", "/healthz")[0] == 200
+    finally:
+        t.join()
+        s.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_envoy_chunked_body_on_get_is_still_a_body(server):
+    body = json.dumps(rpc("rm_rf")).encode()
+    status, _, _ = req(server, "GET", "/envoy/ext_authz/mcp", raw=iter([body]), headers=ENVOY)
+    assert status == 411  # not "200, nothing to inspect"
+
+
+def test_envoy_refuses_two_copies_of_identity_or_token(engine):
+    srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "envoy"}, envoy_identity_header="x-user")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        for extra in (b"x-user: bob\r\n", f"{ENVOY_TOKEN_HEADER}: {TOKEN}\r\n".encode()):
+            raw = json.dumps(rpc("lookup")).encode()
+            s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=5)
+            s.sendall(
+                b"POST /envoy/ext_authz/mcp HTTP/1.1\r\nHost: x\r\n"
+                + f"{ENVOY_TOKEN_HEADER}: {TOKEN}\r\nmcp-session-id: m1\r\nx-user: alice\r\n".encode()
+                + extra
+                + f"Content-Length: {len(raw)}\r\n\r\n".encode()
+                + raw
+            )
+            status = s.recv(100).split(b" ")[1]
+            s.close()
+            assert status in (b"401", b"403")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_client_deadline_covers_a_trickled_answer():
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen()
+
+    def trickle() -> None:
+        c, _ = ls.accept()
+        c.recv(65536)
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")
+        for ch in b'{"action":"allow"}  ':
+            time.sleep(0.3)  # every read returns inside timeout_s
+            try:
+                c.sendall(bytes([ch]))
+            except OSError:
+                return
+
+    threading.Thread(target=trickle, daemon=True).start()
+    client = PdpClient(f"http://127.0.0.1:{ls.getsockname()[1]}", TOKEN, timeout_s=1)
+    start = time.monotonic()
+    out = client.check("tool-call", {"tool": "t", "session_id": "s"})
+    assert out["reason_code"] == "pdp.unavailable" and time.monotonic() - start < 3
+    ls.close()
+
+
+def test_replay_cache_keeps_ids_through_the_leeway(key):
+    priv, pub = key
+    tok = cr.mint_credential(priv, "t", {}, now=1000, ttl_s=10)
+    one = cr.ReplayCache(max_entries=1)
+    cr.verify_credential(tok, pub, "t", {}, now=1001, replay=one)
+    with pytest.raises(cr.CredentialError, match="already used"):
+        cr.verify_credential(tok, pub, "t", {}, now=1012, replay=one)  # past exp, inside leeway
+
+
+def test_lone_surrogates_cannot_be_bound(engine):
+    # Other SDKs hash a lone surrogate as U+FFFD or '?': one digest for two values.
+    for bad in ({"p": "\ud800"}, {"\udc00": 1}):
+        with pytest.raises(ValueError, match="surrogate"):
+            cr.canonical_json(bad)
+    assert cr.canonical_json({"p": "\U0001f600"}) == '{"p":"\U0001f600"}'
+    out = engine.check_tool_call(
+        "ci", {"tool": "lookup", "arguments": {"q": "\ud800"}, "session_id": "s"}
+    )
+    assert out["action"] == "allow" and "credential" not in out

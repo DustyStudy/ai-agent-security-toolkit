@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /** A fail-closed client for the agentsec PDP. Every failure is a {@code block} decision. */
 public final class PdpClient {
@@ -90,6 +92,22 @@ public final class PdpClient {
   /** Asks the PDP; never throws for a PDP failure, returns block instead. */
   public Decision check(String kind, Map<String, Object> body) {
     if (!CHECKS.contains(kind)) return unavailable("unknown check " + kind);
+    // HttpRequest.timeout ends at the response headers: a body trickled byte by byte would
+    // hold the caller for ever. So the whole exchange gets the timeout, then is abandoned.
+    CompletableFuture<Decision> answer =
+        CompletableFuture.supplyAsync(() -> ask(kind, body), r -> Thread.ofVirtual().start(r));
+    try {
+      return answer.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return unavailable("interrupted");
+    } catch (Exception e) {
+      answer.cancel(true);
+      return unavailable("no answer within " + timeout);
+    }
+  }
+
+  private Decision ask(String kind, Map<String, Object> body) {
     try {
       HttpRequest req =
           HttpRequest.newBuilder(URI.create(base + "/v1/check/" + kind))

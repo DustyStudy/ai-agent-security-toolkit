@@ -100,6 +100,8 @@ function str(s: string): string {
   let out = '"';
   for (const ch of s) {
     const c = ch.codePointAt(0)!;
+    // Hashed as UTF-8, a lone surrogate would become U+FFFD: two values, one digest.
+    if (c >= 0xd800 && c <= 0xdfff) throw new Error("strings with a lone UTF-16 surrogate cannot be bound");
     if (ch === '"') out += '\\"';
     else if (ch === "\\") out += "\\\\";
     else if (c < 0x20) {
@@ -215,6 +217,6 @@ export function verifyCredential(
   }
   if (claims.args_sha256 !== digest) throw new CredentialError("credential is for other arguments");
   if (typeof claims.jti !== "string" || !claims.jti) throw new CredentialError("credential lacks jti");
-  opts.replay?.use(claims.jti, exp as number, now);
+  opts.replay?.use(claims.jti, (exp as number) + leeway, now); // kept while the check above accepts it
   return claims;
 }

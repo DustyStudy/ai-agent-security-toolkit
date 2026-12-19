@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -252,6 +253,9 @@ func canon(b *strings.Builder, v any, depth int) error {
 	case int:
 		return canon(b, float64(t), depth)
 	case string:
+		if !utf8.ValidString(t) {
+			return errors.New("strings that are not valid UTF-8 cannot be bound")
+		}
 		writeString(b, t)
 	case []any:
 		b.WriteByte('[')
@@ -267,6 +271,9 @@ func canon(b *strings.Builder, v any, depth int) error {
 	case map[string]any:
 		keys := make([]string, 0, len(t))
 		for k := range t {
+			if !utf8.ValidString(k) {
+				return errors.New("strings that are not valid UTF-8 cannot be bound")
+			}
 			keys = append(keys, k)
 		}
 		sort.Slice(keys, func(i, j int) bool { return utf16Less(keys[i], keys[j]) })
@@ -442,7 +449,8 @@ func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any
 		return nil, refuse("credential lacks jti")
 	}
 	if o.Replay != nil {
-		if err := o.Replay.use(jti, exp, now); err != nil {
+		// Kept for as long as the expiry check above accepts the credential.
+		if err := o.Replay.use(jti, exp+int64(math.Ceil(leeway)), now); err != nil {
 			return nil, err
 		}
 	}

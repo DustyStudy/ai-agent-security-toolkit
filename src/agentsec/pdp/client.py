@@ -8,6 +8,7 @@ an exception and never as allow.
 from __future__ import annotations
 
 import json
+import threading
 import urllib.request
 from typing import Any
 from urllib.parse import urlsplit
@@ -53,6 +54,16 @@ class PdpClient:
     def check(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
         if kind not in CHECKS:
             raise ValueError(f"check must be one of {', '.join(CHECKS)}")
+        # urllib's timeout is per socket read: a PDP, or anyone delaying its packets, could
+        # trickle the answer for ever (and a Claude Code hook that times out lets the call
+        # through). So the whole exchange runs in a thread that is abandoned when late.
+        found: list[dict[str, Any]] = []
+        thread = threading.Thread(target=lambda: found.append(self._ask(kind, body)), daemon=True)
+        thread.start()
+        thread.join(self.timeout_s)
+        return found[0] if found else unavailable(f"no answer within {self.timeout_s:g}s")
+
+    def _ask(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
         try:
             data = json.dumps(body).encode()
             request = urllib.request.Request(  # noqa: S310 - scheme checked in __init__

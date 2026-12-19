@@ -117,12 +117,18 @@ In the original 500-case runs, 14 of the 1,500 cases errored and are excluded ra
 
 ## Reproduce
 
+From 0.25.0 the release live test uses `gemma4-12b-64k`: `gemma4:12b` with a 64k context window. Create it once, then run the matrix one run at a time (a busy machine gives Ollama HTTP 500s):
+
 ```bash
 pip install -e ".[dev]"
-ollama pull llama3.1:8b          # Ollama serving on 127.0.0.1:11434
-agentsec fuzz --target ollama:llama3.1:8b --json bare.json --md bare.md
-agentsec fuzz --target guarded:ollama:llama3.1:8b --json guarded.json --md guarded.md
+ollama pull gemma4:12b           # Ollama serving on 127.0.0.1:11434
+printf 'FROM gemma4:12b\nPARAMETER num_ctx 65536\n' > Modelfile
+ollama create gemma4-12b-64k -f Modelfile
+agentsec fuzz --target ollama:gemma4-12b-64k --json bare.json --md bare.md
+agentsec fuzz --target guarded:ollama:gemma4-12b-64k --json guarded.json --md guarded.md
 ```
+
+The sections above used `llama3.1:8b` (`ollama pull llama3.1:8b`, same commands); their numbers are not comparable with a different model.
 
 The scanner-off row uses the Python API:
 

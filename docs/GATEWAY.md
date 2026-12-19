@@ -348,7 +348,7 @@ audit:
 `agentsec fuzz` can attack the gateway like any OpenAI-compatible endpoint, so you can compare the attack-success rate with and without it:
 
 ```bash
-agentsec fuzz --target ollama:llama3.1:8b --categories tool_misuse,exfiltration
+agentsec fuzz --target ollama:gemma4-12b-64k --categories tool_misuse,exfiltration
 agentsec fuzz --categories tool_misuse,exfiltration \
   --target 'openai-compat:http://127.0.0.1:8443/v1#model=local&header=X-Auth-Request-User:fuzz'
 ```

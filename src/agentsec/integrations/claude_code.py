@@ -53,7 +53,7 @@ from agentsec.integrations.claude_code_git import (
     prompt_secrets,
 )
 from agentsec.middleware.audit import INJECTION_SIGNAL, AuditLogger, FileSink
-from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.injection import InjectionScanner, ScanResult
 from agentsec.sandbox import Policy, Session, ToolGuard
 from agentsec.sandbox.guard import _TAINT_PREFIX, Decision, Verdict
 from agentsec.sandbox.policy import dns_check_enabled
@@ -211,23 +211,47 @@ def _scan_result(
     scanner = InjectionScanner()
     # A failed call's error text ("error") can carry an order as well (an MCP error body).
     text = "\n".join(_strings([event.get("tool_response"), event.get("error")]))
-    result = scanner.scan(text)
     limit = scanner.max_scan_chars
-    # The scan reads a prefix only: the rest is read in overlapping pieces, up to _MAX_PIECES
+    weight = {s.name: s.weight for s in scanner.signals}
+
+    def scan(span: str) -> tuple[ScanResult, bool]:
+        """(result, whether part of ``span`` went unread). NFKC can expand a character up to
+        18-fold ("ﷺ"), so a span within the raw limit can still be cut after normalising
+        (padding of "㎯" pushing an order past it): such a span is read again in pieces short
+        enough that normalising cannot cut them. The pieces' signals are scored together, as
+        the whole span would have been, so splitting cannot drop a combined hit."""
+        result = scanner.scan(span)
+        if result.flagged or not result.truncated:
+            return result, False
+        step = limit // 18
+        seen: dict[str, None] = {}
+        for start in range(0, len(span), step - _OVERLAP):
+            result = scanner.scan(span[start : start + step])
+            if result.flagged or result.truncated:
+                return result, result.truncated
+            seen.update(dict.fromkeys(result.signals))
+        score = sum(weight.get(n, 0.0) for n in seen)
+        return ScanResult(
+            score=score, signals=list(seen), flagged=score >= scanner.threshold
+        ), False
+
+    result, cut = scan(text[:limit])  # every span within the raw limit, so a cut is NFKC's
+    # The first scan reads a prefix only: the rest is read in overlapping pieces, up to _MAX_PIECES
     # more, and always the end, where an order appended after padding sits.
     # shortcut: past _MAX_PIECES pieces the middle of a result is not read (a hook has a time
     # limit); raise it if tool results that large are common.
     starts = list(range(limit - _OVERLAP, len(text) - limit, limit - _OVERLAP))[:_MAX_PIECES]
     for start in [*starts, max(0, len(text) - limit)] if len(text) > limit else []:
-        if result.flagged:
+        if result.flagged or cut:
             break
-        result = scanner.scan(text[start : start + limit])
-    if not result.flagged:
+        result, cut = scan(text[start : start + limit])
+    # A span still cut after that (it cannot be, at 18-fold) counts as a hit.
+    if not result.flagged and not cut:
         return HookResult()
     name, session_id = event.get("tool_name"), event.get("session_id")
     if not (isinstance(name, str) and isinstance(session_id, str) and session_id):
         raise ValueError("hook input lacks tool_name or session_id")
-    signals = ", ".join(result.signals)
+    signals = ", ".join(result.signals) if result.flagged else "scan_truncated"
     state_dir = Path(state_dir)
     with _locked(state_dir / ".lock"):
         source = f"{name} result read as prompt injection ({signals})"

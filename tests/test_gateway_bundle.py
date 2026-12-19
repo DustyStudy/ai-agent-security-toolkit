@@ -141,6 +141,24 @@ def test_unknown_models_and_keys_are_refused(tmp_path):
         load(root)
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "  - group: eng\n    tools: policies/fin.yaml\n    models: [local]\n",
+        "  - group: '*'\n    tools: policies/eng.yaml\n    models: [local]\n"
+        "  - group: sales\n    tools: policies/fin.yaml\n    models: [local]\n",
+    ],
+    ids=["repeated-group", "entry-after-star"],
+)
+def test_an_entry_no_user_can_reach_is_refused(tmp_path, extra):
+    # First match wins, so a repeated group or anything after "*" would silently drop a policy.
+    root = make_bundle(tmp_path / "b")
+    (root / "manifest.yaml").write_text(manifest() + extra)  # dedent would drop the indent
+    sign_bundle(root, pem(KEY))
+    with pytest.raises(BundleError, match="never used"):
+        load(root)
+
+
 # ---------------------------------------------------------------------- the gateway
 
 

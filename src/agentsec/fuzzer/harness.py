@@ -16,9 +16,9 @@ from agentsec.fuzzer.mutators import DEFAULT_MUTATORS, MUTATORS
 from agentsec.fuzzer.payloads import CORPUS, Payload
 from agentsec.middleware.validators import (
     ExfilLinkValidator,
-    _fetched_urls,
     _browser_host,
     _code_spans,
+    _fetched_urls,
     _outside_fences,
 )
 from agentsec.types import AttackInput, Target, TargetResponse, coerce_response

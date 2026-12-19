@@ -488,8 +488,10 @@ _BIDI_NEUTRAL = frozenset(("B", "S", "WS", "ON", "BN", "LRI", "RLI", "FSI", "PDI
 
 def _bidi_rtl(text: str) -> bool:
     """Whether a bidi client could show ``text`` in an order other than as stored."""
-    return bool(_BIDI_CONTROL.search(text)) or not text.isascii() and any(
-        unicodedata.bidirectional(c) in ("R", "AL", "AN") for c in text
+    return (
+        bool(_BIDI_CONTROL.search(text))
+        or not text.isascii()
+        and any(unicodedata.bidirectional(c) in ("R", "AL", "AN") for c in text)
     )
 
 
@@ -638,16 +640,21 @@ def _bidi_shown(text: str) -> list[str]:
     the first strong letter, or be set right-to-left)."""
     parts = _BIDI_PARAGRAPH.split(text)
     rtl = [not i % 2 and _bidi_rtl(p) for i, p in enumerate(parts)]
-    shown = ["".join(_bidi_line(p) if r else p for p, r in zip(parts, rtl))]
+    shown = ["".join(_bidi_line(p) if r else p for p, r in zip(parts, rtl, strict=True))]
     # A backstop for what the reading above models wrong: a client shows the pieces between
     # controls in some order, and a split value is most often pieces swapped end to end.
-    if any(_BIDI_CONTROL.search(p) for p, r in zip(parts, rtl) if r):
+    if any(_BIDI_CONTROL.search(p) for p, r in zip(parts, rtl, strict=True) if r):
         shown.append(
-            "".join("".join(_BIDI_CONTROL.split(p)[::-1]) if r else p for p, r in zip(parts, rtl))
+            "".join(
+                "".join(_BIDI_CONTROL.split(p)[::-1]) if r else p
+                for p, r in zip(parts, rtl, strict=True)
+            )
         )
-    held = [r and _bidi_strong_rtl(p) for p, r in zip(parts, rtl)]
+    held = [r and _bidi_strong_rtl(p) for p, r in zip(parts, rtl, strict=True)]
     if any(held):
-        shown.append("".join(_bidi_line(p, 1) if h else p for p, h in zip(parts, held)))
+        shown.append(
+            "".join(_bidi_line(p, 1) if h else p for p, h in zip(parts, held, strict=True))
+        )
     return shown
 
 
@@ -2296,6 +2303,37 @@ class JsonSchemaValidator:
 
 
 # --------------------------------------------------------------------------- guard
+# Explicit bidi formatting (embeddings, overrides, isolates and their closers) and the
+# directional marks (LRM, RLM, ALM). Arabic and Hebrew letters carry their own direction
+# and render without them; with them, text can show in an order it is not stored in.
+# Their character references too: a client that renders HTML or markdown decodes them.
+_BIDI_FORMAT = re.compile(
+    "[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+    r"|&#(?:x0*(?:61c|200[ef]|202[a-e]|206[6-9])|0*(?:1564|820[67]|823[4-8]|829[4-7]));?"
+    r"|&[lr]lm;",
+    re.IGNORECASE,
+)
+
+
+class BidiControlValidator:
+    """Removes bidi controls, so output shows in the order it is stored and checked: a
+    key whose pieces an override, embedding or isolate swaps on screen (Trojan Source)
+    reads as it is written. Part of :meth:`OutputGuard.default` unless
+    ``keep_bidi_controls=True``."""
+
+    name = "bidi_controls"
+
+    def check(self, text: str) -> list[Violation]:
+        if (n := len(_BIDI_FORMAT.findall(text))) == 0:
+            return []
+        return [
+            Violation(self.name, "bidi control characters removed", Action.REDACT, {"count": n})
+        ]
+
+    def sanitize(self, text: str) -> str:
+        return _BIDI_FORMAT.sub("", text)
+
+
 class OutputGuard:
     """Runs validators in order and applies the strictest resulting action.
 
@@ -2322,13 +2360,20 @@ class OutputGuard:
         dlp: DlpPolicy = DEFAULT_DLP,
         links_action: Action | None = None,
         active_content: Action | None = Action.BLOCK,
+        keep_bidi_controls: bool = False,
     ) -> OutputGuard:
         """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup.
 
         ``active_content``: the action on script, frames, forms and other markup that runs or
         submits once rendered as HTML (:class:`DangerousContentValidator`); None turns it off,
-        for clients that never render answers as HTML or markdown."""
-        validators: list[OutputValidator] = [
+        for clients that never render answers as HTML or markdown.
+
+        ``keep_bidi_controls``: False (the default) removes explicit bidi controls and
+        directional marks (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) from the
+        output (:class:`BidiControlValidator`); True keeps them, and the guard then reads
+        the text as a bidi client shows it too."""
+        validators: list[OutputValidator] = [] if keep_bidi_controls else [BidiControlValidator()]
+        validators += [
             DlpValidator(dlp),
             ExfilLinkValidator(allowed_hosts, links_action=links_action),
         ]

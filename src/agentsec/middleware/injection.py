@@ -1502,6 +1502,7 @@ class InjectionScanner:
         "Ignore\\u0020all"), and the same of the HTML-decoded text ("&#105;gnore"), or None if
         it holds no character reference. One linear pass of each. The HTML one is kept apart:
         an escaped "&lt;!--" shows as text on the page, so it hides nothing from hidden_html."""
+
         def unescape(t: str) -> str:
             t = unquote(_CODE_ESCAPE.sub(_code_char, t))
             return _QP.sub(lambda m: chr(int(m[1], 16)) if m[1] else "", t) if "=" in t else t

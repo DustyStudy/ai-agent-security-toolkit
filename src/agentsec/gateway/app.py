@@ -880,7 +880,12 @@ class Gateway:
 
             state = config.shared_state
             client = shared_client or connect(resolve_secret(state.redis_ref))
-            self._shared = SharedState(client, state.key_prefix, clock=wall_clock)
+            # The longest a request holds its slot: the body, checks, and the upstream call
+            # (holdback sends and MCP get twice upstream_timeout_s), plus a minute.
+            longest = config.body_timeout_s + 2 * config.upstream_timeout_s + 2 * MAX_CHECK_S
+            self._shared = SharedState(
+                client, state.key_prefix, clock=wall_clock, active_ttl_s=longest + 60
+            )
             try:
                 # Before the audit file is opened: two replicas must never append to one chain.
                 self._lease = self._shared.claim(config.replica_id, state.lease_s)

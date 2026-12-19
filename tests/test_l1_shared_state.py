@@ -254,3 +254,15 @@ def test_concurrent_late_releases_neither_free_nor_lock_slots():
     s.release("mallory")  # and a third, ordinary late release, on its own
     assert int(r.get(key)) == 0
     s.acquire("mallory", 1000, 1)  # an idle user is never locked out
+
+
+def test_a_request_cannot_outlive_its_count(tmp_path):
+    # With slow upstreams a request may run past 15 minutes: the in-flight count must outlast
+    # it, or a new request reuses the expired count and the old one's release frees its slot.
+    from agentsec.gateway.app import MAX_CHECK_S
+    from agentsec.gateway.shared import ACTIVE_TTL_S
+
+    assert replica(tmp_path, FakeRedis())._shared._active_ttl == ACTIVE_TTL_S  # defaults
+    (tmp_path / "s").mkdir()
+    slow = replica(tmp_path / "s", FakeRedis(), extra="limits: {upstream_timeout_s: 600}\n")
+    assert slow._shared._active_ttl >= 30 + 2 * 600 + 2 * MAX_CHECK_S

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import binascii
 import bisect
+import dataclasses
 import hashlib
 import html
 import json
@@ -1855,6 +1856,74 @@ class ExfilLinkValidator:
         return text
 
 
+# Any http(s) URL or "www." name anywhere in the text, markup or not ("https:evil" and
+# "https:/evil" are fetched from evil too). Ends only at an ASCII space, a control or a quote.
+_ANY_URL = re.compile(
+    r"(?<![a-z0-9+.-])https?:[^\x00-\x20<>\"'`]+|(?<![\w.@/-])www\.[^\x00-\x20<>\"'`]+",
+    re.IGNORECASE,
+)
+# What GFM drops from the end of an autolink: never part of the URL a click follows.
+_PROSE_TAIL = ".,;:!?)"
+_EMPHASIS_TAIL = "*_~"
+# A URL whose authority ends before its end ("https://h/", "www.h?x"): trimming its tail
+# cannot touch the host.
+_SCHEME_SLASHES = re.compile(r"(?:https?:)?[/\\]*", re.IGNORECASE)
+
+
+def _has_path(url: str) -> bool:
+    rest = url[_SCHEME_SLASHES.match(url).end() :]  # type: ignore[union-attr]  # always matches
+    return any(c in rest for c in "/\\?#")
+
+
+class EgressAllowlistValidator(ExfilLinkValidator):
+    """Every URL in the output must point at an allowed domain: images, links and bare text.
+
+    :class:`ExfilLinkValidator` decides by markup what a client fetches (an image, a srcset,
+    a stylesheet) and what needs a click, and lets plain links through with ``links_action``.
+    That takes a parser for every way markdown and HTML can hide a fetch. With an allowlist
+    of the domains answers may point at, none of that matters: any http(s) or "www." URL to
+    another host, in any markup, in a code block, or only after decoding (entities, escapes,
+    percent-encoding), is removed; if it cannot be removed the answer is withheld. ``allowed``
+    takes exact hosts and ``*.example.com`` for subdomains. An empty list allows no URL.
+
+    Costs utility where answers cite the web: list the domains they may cite.
+    """
+
+    name = "egress_allowlist"
+
+    def __init__(self, allowed: Sequence[str], *, action: Action = Action.REDACT) -> None:
+        # WARN reports every URL off the list and changes nothing: profile monitor.
+        super().__init__(allowed, action=action, links_action=action)
+
+    def _bad_hosts(self, url: str) -> list[str | None]:
+        bad = super()._bad_hosts(url)
+        # "(see https://ok.com/docs)." in prose: the ")." is not part of the link. Trimmed
+        # only after a path, where it cannot reach the host: "https://ok.com)" in an href goes
+        # to the host "ok.com)", so a host-final tail is never trimmed (fails closed: a bare
+        # "(https://ok.com)" in prose is removed too).
+        trimmed = url.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL)
+        if bad and trimmed != url and _has_path(trimmed) and not super()._bad_hosts(trimmed):
+            return []
+        return bad
+
+    def _external_urls(self, text: str) -> tuple[list[str], list[str]]:
+        images, links = super()._external_urls(text)
+        seen = set(images) | set(links)
+        for reading in (text, *_variants(text)):
+            if "http" in reading.lower() or "www." in reading.lower():
+                links += [
+                    u
+                    for u in dict.fromkeys(_ANY_URL.findall(reading))
+                    if u not in seen and self._bad_hosts(u)
+                ]
+                seen.update(links)
+        return images, links
+
+    def check(self, text: str) -> list[Violation]:
+        detail = {"reason_code": "egress.not_allowlisted"}
+        return [dataclasses.replace(v, detail=detail) for v in super().check(text)]
+
+
 # Code points UTS-46 maps to nothing: soft hyphen, zero-width space, word joiner, BOM, the
 # combining grapheme joiner and variation selectors. "a\u00adb.example" is a.b... to a browser.
 _UTS46_IGNORED = frozenset(
@@ -2401,6 +2470,10 @@ class OutputGuard:
     ``BLOCK`` withholds the output and returns ``blocked_message``. ``REDACT``
     lets each validator rewrite the text; the rewritten text is then rechecked by every
     validator and withheld if any still objects. ``WARN`` only reports.
+
+    ``report_only`` (profile ``monitor``): every validator runs on the text as given, every
+    finding is reported as ``WARN`` with ``would_block`` in its detail when it would have
+    blocked or redacted, and the text is never changed.
     """
 
     def __init__(
@@ -2408,9 +2481,11 @@ class OutputGuard:
         validators: Sequence[OutputValidator],
         *,
         blocked_message: str = "[response withheld by output policy]",
+        report_only: bool = False,
     ) -> None:
         self.validators = list(validators)
         self.blocked_message = blocked_message
+        self.report_only = report_only
 
     @classmethod
     def default(
@@ -2422,6 +2497,8 @@ class OutputGuard:
         links_action: Action | None = None,
         active_content: Action | None = Action.BLOCK,
         keep_bidi_controls: bool = False,
+        egress_allowlist: Sequence[str] | None = None,
+        report_only: bool = False,
     ) -> OutputGuard:
         """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup.
 
@@ -2432,17 +2509,25 @@ class OutputGuard:
         ``keep_bidi_controls``: False (the default) removes explicit bidi controls and
         directional marks (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) from the
         output (:class:`BidiControlValidator`); True keeps them, and the guard then reads
-        the text as a bidi client shows it too."""
+        the text as a bidi client shows it too.
+
+        ``egress_allowlist``: when set, every URL must point at one of these domains
+        (:class:`EgressAllowlistValidator`) in place of the markup-based link check;
+        ``allowed_hosts`` and ``links_action`` are then not used.
+
+        ``report_only``: see the class; for profile ``monitor``."""
         validators: list[OutputValidator] = [] if keep_bidi_controls else [BidiControlValidator()]
         validators += [
             DlpValidator(dlp),
-            ExfilLinkValidator(allowed_hosts, links_action=links_action),
+            EgressAllowlistValidator(egress_allowlist)
+            if egress_allowlist is not None
+            else ExfilLinkValidator(allowed_hosts, links_action=links_action),
         ]
         if active_content is not None:
             validators.append(DangerousContentValidator(active_content))
         if protected:
             validators.append(ProtectedStringValidator(protected))
-        return cls(validators)
+        return cls(validators, report_only=report_only)
 
     def process(self, text: str) -> GuardResult:
         if getattr(_VARIANT_MEMO, "memo", None) is not None:  # a guard inside a guard's call
@@ -2454,6 +2539,20 @@ class OutputGuard:
             _VARIANT_MEMO.memo = None
 
     def _process(self, text: str) -> GuardResult:
+        if self.report_only:
+            found = [x for v in self.validators for x in v.check(text)]
+            return GuardResult(
+                text,
+                True,
+                [
+                    x
+                    if x.action == Action.WARN
+                    else dataclasses.replace(
+                        x, action=Action.WARN, detail={**(x.detail or {}), "would_block": True}
+                    )
+                    for x in found
+                ],
+            )
         violations: list[Violation] = []
         current = text
         blocked = False

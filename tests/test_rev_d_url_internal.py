@@ -36,4 +36,7 @@ def test_internal_hosts_refused_without_dns(host: str) -> None:
 
 @pytest.mark.parametrize("host", ["example.com", "internal.example.com", "localhost.example.com"])
 def test_public_names_pass_without_dns(host: str) -> None:
-    assert check_url(f"https://{host}/", ArgRule(type="url", resolve_dns=False), resolver=_no_dns) == []
+    assert (
+        check_url(f"https://{host}/", ArgRule(type="url", resolve_dns=False), resolver=_no_dns)
+        == []
+    )

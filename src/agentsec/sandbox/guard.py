@@ -886,8 +886,10 @@ class ToolGuard:
                     # Taint at commit, not after the tool returns, so authorize()-only callers
                     # taint exactly like execute(). It also covers a tool that raises or is
                     # cancelled: it may already have fetched attacker-controlled content.
-                    if rule.returns_untrusted:
-                        session.mark_untrusted(call.name)
+                    # A tool the policy does not know (it runs only under monitor) may
+                    # return anything: treat its output as untrusted.
+                    if rule.returns_untrusted or self._rule(call.name) is None:
+                        session.mark_untrusted(str(call.name))
         if monitor and not decision.allowed:
             decision = Decision(
                 Verdict.ALLOW,

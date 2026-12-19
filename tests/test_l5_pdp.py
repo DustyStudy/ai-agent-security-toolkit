@@ -1067,3 +1067,22 @@ def test_taint_marker_is_cleared_once_the_pdp_takes_it(tmp_path):
     assert seen.calls[0][0] == "input" and seen.calls[0][1]["untrusted"] is True
     assert seen.calls[1][0] == "tool-call"
     assert list(tmp_path.glob("*.taint")) == []
+
+
+def test_unwritable_state_dir_still_tells_the_pdp(tmp_path):
+    from agentsec.integrations.claude_code import taint_remote
+
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")  # mkdir under a file fails
+    ok = FakeClient({"action": "allow", "reason_code": ""})
+    taint_remote(ok, "s", "x result not checked", blocker / "state")
+    assert [k for k, _ in ok.calls] == ["input"]
+
+
+def test_a_non_file_marker_still_counts_and_does_not_hang(tmp_path):
+    from agentsec.integrations.claude_code import _taint_marker
+
+    (_taint_marker(tmp_path, "s")).mkdir()  # not a regular file: still a pending taint
+    seen = FakeClient({"action": "allow", "reason_code": ""})
+    assert handle_remote(pre("Read"), seen, state_dir=tmp_path).exit_code == 0
+    assert [k for k, _ in seen.calls] == ["input", "tool-call"]

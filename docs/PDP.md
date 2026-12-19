@@ -82,10 +82,18 @@ server with the call; the tool server checks it with the PDP's **public** key (`
 `keygen`), so it cannot mint credentials itself:
 
 ```python
-from agentsec.pdp import ReplayCache, verify_credential
-replay = ReplayCache()          # one per process: each credential works once
-claims = verify_credential(token, public_pem, "send_email", arguments, replay=replay)
+from agentsec.pdp import verify_credential
+claims = verify_credential(token, public_pem, "send_email", raw_request_arguments)
 ```
+
+Each credential works once: every verifier keeps the ids it has accepted in a process-wide
+replay cache by default (Python `single_use=False`, TypeScript `replay: false`, Go
+`AllowReplay: true`, Java `ReplayCache.DISABLED` turn that off, for a fleet that checks the
+returned `jti` in a store of its own; several processes or hosts behind one `--audience` need
+that, or a credential can be spent once per process). Pass the arguments as the raw request
+bytes where you have them (Python `bytes`, TypeScript `Uint8Array`, Go `[]byte` or
+`json.RawMessage`, Java `byte[]`): every SDK then refuses invalid UTF-8, which a loose decoder
+would read as U+FFFD, so one credential cannot verify two different byte strings.
 
 A call the PDP did not allow, with any argument changed, for another tool, expired, or replayed
 is refused. `args_sha256` is the SHA-256 of the arguments in canonical JSON: keys in UTF-16
@@ -160,6 +168,10 @@ Put this in Claude Code's **managed settings** (deployed by your MDM, with
 only by a group the user is not root over. The PDP runs taint, limits, DLP, DNS and the injection
 scan; the hook still runs locally the checks that need the checkout (live credentials in a
 `git commit`, in a prompt). Any failure, PDP unreachable included, exits 2 and blocks the call.
+If the PDP misses a tool result and then the call that would taint the session, the hook keeps
+a marker (mode 0600) under `--state-dir` (default `~/.agentsec/hook-remote`) and replays the
+taint before the next tool call, which is blocked until the PDP takes it. Keep that directory
+out of the agent's writable paths, as for the local hook's state.
 `--allow-own-remote-push` is local-only and not available remotely. Serve this PDP with
 `--profile balanced` if Claude Code should show its permission prompt for calls that need
 approval; `strict` blocks them.

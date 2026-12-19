@@ -381,25 +381,41 @@ def _tell_taint(client: Any, session_id: str, source: str) -> bool:
 
 def taint_remote(client: Any, session_id: str, source: str, state_dir: str | Path | None) -> None:
     """Taint ``session_id`` at the PDP, keeping a local marker until the PDP has it."""
+    marked = False
     if state_dir is not None:
-        mark_taint(state_dir, session_id, source)  # first: a crash after this keeps it
-    if _tell_taint(client, session_id, source) and state_dir is not None:
-        _taint_marker(Path(state_dir), session_id).unlink(missing_ok=True)
+        try:
+            mark_taint(state_dir, session_id, source)  # first: a crash after this keeps it
+            marked = True
+        except OSError:
+            pass  # an unwritable state dir must not stop the PDP being told
+    if _tell_taint(client, session_id, source) and marked:
+        _taint_marker(Path(state_dir or "."), session_id).unlink(missing_ok=True)
 
 
 def _replay_taint(client: Any, session_id: str, state_dir: str | Path) -> bool:
     """Send a pending local taint marker to the PDP; False if one is still pending."""
     path = _taint_marker(Path(state_dir), session_id)
-    try:
-        with path.open(encoding="utf-8", errors="replace") as fh:
-            source = fh.read(200) or "result not checked"
-    except FileNotFoundError:
+    if not os.path.lexists(path):
         return True
+    source = "result not checked"
+    if path.is_file() and not path.is_symlink():
+        # Non-blocking and not through a link: a FIFO or link planted there must not stall the
+        # hook. Anything but a plain file still counts as a pending taint.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(path, flags)
+            with os.fdopen(fd, "rb") as fh:
+                source = fh.read(200).decode("utf-8", "replace") or source
+        except FileNotFoundError:
+            return True
     if not _tell_taint(client, session_id, source):
         return False
     # Another hook may have marked the session since: unlinking its marker is harmless, as the
-    # PDP's taint of a session is never lifted.
-    path.unlink(missing_ok=True)
+    # PDP's taint of a session is never lifted. One that cannot be removed is replayed again.
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
     return True
 
 

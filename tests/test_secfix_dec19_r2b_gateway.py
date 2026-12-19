@@ -175,3 +175,28 @@ def test_header_mode_without_a_secret_warns_at_start_up(tmp_path, monkeypatch, c
     with caplog.at_level(logging.WARNING, "agentsec.gateway"):
         Gateway(write_config(tmp_path, HEADER_SECRET), transport=FakeUpstream(), sink=MemorySink())
     assert not any("port-forward" in r.getMessage() for r in caplog.records)
+
+
+# -- round-2 bypass review follow-ups ----------------------------------------------------------
+@pytest.mark.parametrize(
+    "url",
+    [
+        "rediss://cache:6380?ssl_cert_reqs=none",
+        "rediss://cache:6380/0?SSL_CHECK_HOSTNAME=false",
+        "REDISS://cache:6380",  # urlsplit lowercases; redis-py does not: refuse, not crash
+        "Redis://127.0.0.1",
+    ],
+)
+def test_tls_weakening_and_odd_case_redis_urls_are_refused(url):
+    with pytest.raises(ConfigError, match="shared_state.redis"):
+        redis_url(url, allow_plaintext=False)
+
+
+def test_an_unreadable_secret_file_is_a_config_error_not_a_traceback(tmp_path):
+    missing = tmp_path / "nope"
+    cfg = write_config(tmp_path, f"identity:\n  mode: header\n  header_secret: file:{missing}\n")
+    with pytest.raises(ConfigError, match="identity.header_secret: secret file cannot be read"):
+        Gateway(cfg, transport=FakeUpstream(), sink=MemorySink())
+    cfg = write_config(tmp_path, f"shared_state:\n  redis: file:{missing}\n")
+    with pytest.raises(ConfigError, match="shared_state.redis: secret file cannot be read"):
+        Gateway(cfg, transport=FakeUpstream(), sink=MemorySink())

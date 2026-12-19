@@ -52,6 +52,7 @@ from agentsec.gateway.config import (
     resolve_secret,
     siem_headers,
     siem_sink,
+    startup_secret,
     unpinned,
 )
 from agentsec.gateway.feeds import FeedSet
@@ -945,7 +946,7 @@ class Gateway:
         # header mode: the shared secret a sidecar proves itself with; read once, here.
         self._header_secret: bytes | None = None
         if config.header_secret_ref is not None:
-            secret = resolve_secret(config.header_secret_ref).strip()
+            secret = startup_secret(config.header_secret_ref, "identity.header_secret").strip()
             if len(secret) < MIN_HEADER_SECRET_CHARS or not _KEY_CHARS.fullmatch(secret):
                 raise ConfigError(
                     f"identity.header_secret must be at least {MIN_HEADER_SECRET_CHARS} "

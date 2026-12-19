@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from agentsec import plugins, profiles
 from agentsec.gateway.feeds import EgressSettings, FeedConfig
@@ -144,7 +144,9 @@ class SharedStateSettings:
 
     def url(self) -> str:
         """The Redis URL; ConfigError for plain redis:// off the host unless allowed."""
-        return redis_url(resolve_secret(self.redis_ref), self.allow_plaintext_redis)
+        return redis_url(
+            startup_secret(self.redis_ref, "shared_state.redis"), self.allow_plaintext_redis
+        )
 
 
 @dataclass(frozen=True)
@@ -184,6 +186,15 @@ def resolve_secret(ref: str) -> str:
             raise ConfigError(f"secret file {value!r} is over {MAX_SECRET_FILE_BYTES} bytes")
         return data.decode("utf-8").strip()
     raise ConfigError("secrets must be references: 'env:NAME' or 'file:/path'")
+
+
+def startup_secret(ref: str, where: str) -> str:
+    """``resolve_secret`` for start-up: an unreadable file is a ConfigError, not a traceback
+    (``resolve_secret`` keeps OSError: placeholder_key_resolver relies on it)."""
+    try:
+        return resolve_secret(ref)
+    except (OSError, UnicodeDecodeError) as e:
+        raise ConfigError(f"{where}: secret file cannot be read ({type(e).__name__})") from None
 
 
 def placeholder_key_resolver(unavailable: list[str]) -> Callable[[str], str]:
@@ -480,6 +491,15 @@ def redis_url(url: str, allow_plaintext: bool) -> str:
         host = parts.hostname or ""
     except ValueError:
         raise ConfigError("shared_state.redis must be a redis:// or rediss:// URL") from None
+    if not url.strip().startswith(f"{parts.scheme}:"):
+        raise ConfigError("shared_state.redis: write the URL scheme in lower case (rediss://)")
+    query = {k.lower() for k in parse_qs(parts.query, keep_blank_values=True)}
+    if query & {"ssl_cert_reqs", "ssl_check_hostname"} and not allow_plaintext:
+        # rediss://...?ssl_cert_reqs=none is TLS anyone on the path can read.
+        raise ConfigError(
+            "shared_state.redis: ssl_cert_reqs and ssl_check_hostname in the URL can turn off "
+            "certificate checks; remove them, or set shared_state.allow_plaintext_redis: true"
+        )
     if parts.scheme in ("rediss", "unix"):
         return url
     if parts.scheme != "redis":

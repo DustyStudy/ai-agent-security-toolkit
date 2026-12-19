@@ -18,19 +18,23 @@ TOKEN_ENV = "AGENTSEC_PDP_TOKEN"  # noqa: S105 - a variable name
 
 def cmd_pdp_serve(args: argparse.Namespace) -> int:
     from agentsec import profiles
-    from agentsec.gateway.policyset import tool_policy
     from agentsec.pdp.credentials import load_private_key
     from agentsec.pdp.engine import Engine
     from agentsec.pdp.server import PdpServer, load_tokens, tls_context
+    from agentsec.sandbox.policy import Policy, load_yaml_strict
 
     if bool(args.tls_cert) != bool(args.tls_key):
         print("agentsec pdp: --tls-cert and --tls-key go together", file=sys.stderr)
         return 2
     key = load_private_key(Path(args.signing_key).read_bytes()) if args.signing_key else None
     profile = profiles.resolve(args.profile)
+    # The server's profile sets the tool checks too, unless the policy file names its own (as
+    # the gateway's policyset.tool_policy does; an empty file is an empty policy).
+    data = load_yaml_strict(Path(args.policy).read_bytes()) or {}
+    if isinstance(data, dict):
+        data.setdefault("profile", profile)
     engine = Engine(
-        # The server's profile sets the tool checks too, unless the policy file names its own.
-        tool_policy(Path(args.policy).read_bytes(), profile),
+        Policy.from_dict(data),
         args.state_dir,
         profile=profile,
         audit=args.audit,
@@ -80,19 +84,19 @@ def cmd_pdp_keygen(args: argparse.Namespace) -> int:
 
 
 def _taint_unread(raw: bytes, client: Any) -> None:
-    """A PostToolUse event Python cannot parse (a tool result nested past its recursion
-    limit) was still shown to the model: taint its session, as for any unread result."""
-    head = raw[:8192].decode("utf-8", "replace")  # Claude Code writes these keys first
-    event = re.search(r'"hook_event_name"\s*:\s*"(\w+)"', head)
-    session = re.search(r'"session_id"\s*:\s*"([^"\\]+)"', head)
-    if event and session and event.group(1) != "PreToolUse":  # a PreToolUse is blocked anyway
+    """An event Python cannot parse (a tool result nested past its recursion limit) may be a
+    result the model has already seen: taint its session, as for any unread result."""
+    # Claude Code writes session_id first, but a string in the event could fake one: taint
+    # every candidate rather than trust the first (tainting a wrong session only adds asks).
+    head = raw[: 1 << 16].decode("utf-8", "replace")
+    for session in dict.fromkeys(re.findall(r'"session_id"\s*:\s*"([^"\\]+)"', head)[:4]):
         client.check(
             "input",
             {
                 "text": "tool result not parsed",
                 "untrusted": True,
                 "source": "tool result not parsed",
-                "session_id": session.group(1),
+                "session_id": session,
             },
         )
 

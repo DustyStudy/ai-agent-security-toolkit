@@ -841,7 +841,11 @@ def test_pdp_serve_applies_its_profile_to_the_tool_policy(tmp_path, monkeypatch)
     (tmp_path / "t").write_text(f"ci {TOKEN}\n")
     p = argparse.ArgumentParser()
     cli_l5.register(p.add_subparsers(dest="command"))
-    for text, want in (("tools: {}\n", "strict"), ("profile: balanced\ntools: {}\n", "balanced")):
+    for text, want in (
+        ("", "strict"),
+        ("tools: {}\n", "strict"),
+        ("profile: balanced\ntools: {}\n", "balanced"),
+    ):
         (tmp_path / "p.yaml").write_text(text)
         args = p.parse_args(
             ["pdp", "serve", "--policy", str(tmp_path / "p.yaml"), "--state-dir", str(tmp_path)]

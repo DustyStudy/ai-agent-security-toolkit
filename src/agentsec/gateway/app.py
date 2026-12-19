@@ -1349,7 +1349,7 @@ class Gateway:
         then stop them, and give up the replica id. Their workers are daemon threads, so
         records still queued at exit were lost uncounted. First, anchor the chain head (up to
         ANCHOR_AT_EXIT_S): records since the last anchor would otherwise stay unanchored."""
-        anchoring = getattr(self._audit, "anchoring", None)
+        anchoring = self._audit.anchoring
         if anchoring is not None:
             # A thread, so a stalled anchor (S3, Rekor) cannot hang the shutdown.
             done = threading.Thread(

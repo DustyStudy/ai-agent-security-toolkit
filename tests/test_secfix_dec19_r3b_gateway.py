@@ -324,7 +324,7 @@ def test_the_mcp_gateway_reads_joins_across_upstreams(tmp_path):
     listing, called = run(main())
     assert listing.tools == []  # each upstream alone is clean; joined they are not
     assert called.is_error
-    withheld = [r["data"] for r in sink.records if r["event"] == "gateway_mcp_tools_withheld"]
+    withheld = [r["data"] for r in sink.records if r["event"] == "gateway_tool_definition_flagged"]
     assert withheld and withheld[0]["tools"] == ["docs__search", "mail__send"]
 
 

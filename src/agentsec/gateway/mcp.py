@@ -518,7 +518,7 @@ class McpGateway:
         split, signals = await asyncio.to_thread(split_tool_names, tools, self._scanner)
         state.split = split
         if split:
-            state.audit.log("gateway_mcp_tools_withheld", tools=sorted(split), signals=signals)
+            state.audit.log("gateway_tool_definition_flagged", tools=sorted(split), signals=signals)
             tools = [t for t in tools if t.name not in split]
         state.audit.log("gateway_mcp_list", upstreams=self._reachable(caller), tools=len(tools))
         return self._types.ListToolsResult(tools=tools)

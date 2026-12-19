@@ -228,7 +228,7 @@ def _secret(n=40):
                    for _ in range(n // 2))  # fmt: skip
 
 
-@pytest.mark.parametrize("size", [9, 10, 13])
+@pytest.mark.parametrize("size", [10, 11, 13])
 def test_sensitive_value_in_chunks_with_filler_is_found(size):
     v = _secret()
     labels = ValueLabels()
@@ -252,11 +252,11 @@ def test_one_shared_window_or_a_shared_prefix_is_no_hit():
     assert not labels.label({"text": "inv2026x1zz9 and inv2026x1yy8qq7"}).sensitive
 
 
-def test_chunks_of_eight_or_fewer_are_a_documented_limit():
+def test_chunks_of_nine_or_fewer_are_a_documented_limit():
     v = _secret()
     labels = ValueLabels()
     labels.record("db", v, untrusted=False, sensitive=True)
-    assert not labels.label({"text": " so ".join(v[i : i + 8] for i in range(0, 40, 8))}).sensitive
+    assert not labels.label({"text": " so ".join(v[i : i + 9] for i in range(0, 40, 9))}).sensitive
 
 
 # ------------------------------------------------------------------ bypass round on the fixes
@@ -322,3 +322,11 @@ def test_dotted_pieces_of_a_sensitive_value_are_found():
     labels = ValueLabels()
     labels.record("db", v, untrusted=False, sensitive=True)
     assert labels.label({"host": ".".join(v[i : i + 10] for i in range(0, 40, 10))}).sensitive
+
+
+def test_pieces_of_two_different_recorded_values_are_no_hit():
+    labels = ValueLabels()
+    labels.record("db", {"v": "AB12CD34EF56GH78IJ90"}, untrusted=False, sensitive=True)
+    labels.record("db", {"v": "KL12MN34OP56QR78ST90"}, untrusted=False, sensitive=True)
+    assert not labels.label({"text": "AB12CD34EF then QR78ST90x"}).sensitive
+    assert labels.label({"text": "AB12CD34EF then 56GH78IJ90"}).sensitive

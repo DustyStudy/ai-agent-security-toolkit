@@ -158,8 +158,8 @@ class Honeytokens:
         found = self.find(argument_text(raw, arguments) + "\n" + "".join(values))
         if len(found) < len(self.tokens):
             # Pieces with padding between them: names too, each field bared once.
-            fields = [f for f in map(_bare_of, _strings(arguments, keys=True)) if f]
-            fields = fields[:_MAX_FIELDS]
+            strings = itertools.islice(_strings(arguments, keys=True), _MAX_FIELDS)
+            fields = [f for f in map(_bare_of, strings) if f]
             for t in self.tokens:
                 if t not in found and _pieced(_bare_of(t.value), fields):
                     found.append(t)

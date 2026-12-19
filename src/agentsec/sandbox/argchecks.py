@@ -776,50 +776,73 @@ class Inner:
         """Add the recorded windows in ``data``'s pieces, if two pieces hold different ones."""
         if not self.chunked:
             return
-        hits: dict[str, set[str]] = {}
+        # Per piece, its recorded windows as "c:<window>#<tag>" (the tag names the token).
+        hits: dict[str, frozenset[str]] = {}
         for k in data:
             for piece in _IN_TOKEN_SEPARATORS.split(k):
-                if not _WINDOW < len(piece) <= _CHUNK_PIECE_MAX or piece in hits:
+                if not _WINDOW + _STRIDE - 1 <= len(piece) <= _CHUNK_PIECE_MAX or piece in hits:
                     continue
-                found = set()
+                found: set[str] = set()
                 for w in _windows(piece):
                     self.chunk_left -= 1
                     if self.chunk_left < 0:
                         # shortcut: past this budget pieces are not read (not a hit: the cap
                         # would deny every large public post); raise it if chunked leaks matter.
-                        return self._add_disjoint(hits, out)
+                        return _add_disjoint(hits, out)
                     if _fp(w) in self.recorded:
-                        found.add(w)
+                        self.chunk_left -= _TAGS
+                        found.update(t for t in _tagged(w) if _fp(t) in self.recorded)
                 if found:
-                    hits[piece] = found
-        self._add_disjoint(hits, out)
+                    hits[piece] = frozenset(found)
+        _add_disjoint(hits, out)
 
-    @staticmethod
-    def _add_disjoint(hits: dict[str, set[str]], out: set[str]) -> None:
-        # Two pieces sharing a window are two copies of one spot of a token (two ids with a
-        # common prefix, two timestamps of one minute), not two parts of it.
-        found = list(dict.fromkeys(map(frozenset, hits.values())))[:256]  # bounds the pairs
-        for i, a in enumerate(found):
-            for b in found[i + 1 :]:
-                if a.isdisjoint(b):
-                    out.update(a | b)
+
+def _add_disjoint(hits: dict[str, frozenset[str]], out: set[str]) -> None:
+    """Add the windows of two pieces that hold different windows of one token. Two pieces
+    sharing a window are two copies of one spot (two ids with a common prefix), and windows of
+    two different tokens are two values, not two parts of one."""
+    found = list(dict.fromkeys(hits.values()))[:256]  # bounds the pairs
+    for i, a in enumerate(found):
+        for b in found[i + 1 :]:
+            for tag in {t.rsplit("#", 1)[1] for t in a} & {t.rsplit("#", 1)[1] for t in b}:
+                wa = {t for t in a if t.endswith("#" + tag)}
+                wb = {t for t in b if t.endswith("#" + tag)}
+                if wa.isdisjoint(wb):
+                    out.update(wa | wb)
                     return
 
 
-# A sensitive token split into pieces with anything between them ("acct9fqx1 then 2ab34cdz",
-# one piece per argument): a recorded token of _CHUNK_TOKEN_MIN to _CHUNK_TOKEN_MAX letters and
-# digits (both, no "@") also records its windows of _WINDOW characters at every second offset
-# that hold a letter and a digit and occur in no other token of the value (a shared prefix such
-# as "inv2026" is no secret). Any piece of _WINDOW + 1 characters holds one of them. A check
-# reads each data token's parts (split at ".", "-", "_", "+") of _WINDOW + 1 to
-# _CHUNK_PIECE_MAX characters as windows, and counts a hit only when two pieces hold different
-# recorded windows: one coincidental window, or two copies of one spot, is no hit.
-# shortcut: pieces of _WINDOW characters or fewer, pieces sent reversed, and tokens longer
-# than _CHUNK_TOKEN_MAX (still found whole or inside a longer token) are not read: shorter
-# windows would match ordinary identifiers, and each kept window costs a fingerprint toward
-# MAX_FINGERPRINTS. A window two separately recorded values share still counts, and a value
-# holding more than _CHUNK_TOKENS such tokens records none of their windows.
+_TAGS = 32  # a window is also recorded with one of these tags, from its token
+
+
+def _tag(token: str) -> int:
+    return (
+        hashlib.blake2b(token.encode("utf-8", "surrogatepass"), digest_size=1).digest()[0] % _TAGS
+    )
+
+
+def _tagged(window: str) -> Iterator[str]:
+    return (f"{window}#{t}" for t in range(_TAGS))
+
+
+# A sensitive token split into pieces with anything between them ("acct9fqx12 then
+# 2ab34cdzq7", one piece per argument): a recorded token of _CHUNK_TOKEN_MIN to
+# _CHUNK_TOKEN_MAX letters and digits (both, no "@") also records its windows of _WINDOW
+# characters at every _STRIDE-th offset that hold a letter and a digit and occur in no other
+# token of the value (a shared prefix such as "inv2026" is no secret), each also tagged with
+# one of _TAGS values its token hashes to. Any piece of _WINDOW + _STRIDE - 1 characters holds
+# one. A check reads each data token's parts (split at ".", "-", "_", "+") of that length up
+# to _CHUNK_PIECE_MAX as windows, and counts a hit only when two pieces hold different windows
+# of one token: one coincidental window, two copies of one spot or windows of two different
+# values are no hit.
+# shortcut: pieces of fewer than _WINDOW + _STRIDE - 1 characters, pieces sent reversed, and
+# tokens longer than _CHUNK_TOKEN_MAX (still found whole or inside a longer token) are not
+# read: shorter windows would match ordinary identifiers, and each kept window costs two
+# fingerprints toward MAX_FINGERPRINTS. Tokens whose tags collide count as one, a window two
+# separately recorded values share still counts, and a value holding more than _CHUNK_TOKENS
+# such tokens records none of their windows.
 _WINDOW = 8
+_STRIDE = 3  # recorded windows start every third character: a piece needs 10 to hold one
 _CHUNK_TOKEN_MIN = 16
 _CHUNK_TOKEN_MAX = 64
 _CHUNK_PIECE_MAX = 64
@@ -854,8 +877,9 @@ def _chunk_keys(tokens: set[str]) -> set[str]:
     for k in tokens:
         for w in set(_windows(k)):
             seen[w] = seen.get(w, 0) + 1
-    unique = {w for k in tokens for w in _windows(k, 2) if seen[w] == 1}
-    return unique | {"c:on"} if unique else unique
+    unique = {(w, _tag(k)) for k in tokens for w in _windows(k, _STRIDE) if seen[w] == 1}
+    keys = {w for w, _ in unique} | {f"{w}#{t}" for w, t in unique}
+    return keys | {"c:on"} if keys else keys
 
 
 # Anything but a letter, digit or "@" (kept: an email's mark) separates pieces.

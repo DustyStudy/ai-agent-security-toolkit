@@ -287,8 +287,12 @@ _YAML_CALL = re.compile(
 _FENCED = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^\n`]*)\n([\s\S]*?)^[ \t]*\1", re.M)
 # Code a Python-calling agent runs: smolagents' ```py and <code> blocks, Gemma's ```tool_code.
 _PY_LANGS = frozenset({"", "py", "python", "python3", "py3", "pycon", "tool_code"})
-_CODE_TAG = re.compile(r"<code>([\s\S]*?)</code>")
+_PY_PREFIX = re.compile(r"(?:py|python)(?![a-z])")  # smolagents' rule: ```python2, ```py # x
+# smolagents' <code>, LlamaIndex CodeAct's <execute>, OpenHands' <execute_ipython>.
+_CODE_TAG = re.compile(r"<(code|execute|execute_ipython)>([\s\S]*?)</\1>")
 _CODE_NS = frozenset({"functions", "tools"})  # a namespace a client puts its tools under
+# Code that can look a tool up by a string: its string constants may name one.
+_GETATTR_HINT = re.compile(r"\b(?:getattr|globals|locals|vars)\b|__dict__")
 _CALL_START = re.compile(r"\s*(?:await\s+)?(?:[\w.]+\s*=\s*)?([^\W\d][\w.]{0,127})\s*\(")
 _JSON_STARTS = 256  # "{" positions decoded per text
 # A call's name key in JSON too long to decode in the window.
@@ -342,7 +346,13 @@ def _prompted(
     for h in _REACT_HEAD.finditer(text) if marks else ():
         tick()
         k = bisect.bisect_left(marks, h.end())
-        if k == len(marks) or marks[k] - h.end() > _REACT_GAP:
+        if k == len(marks):
+            continue
+        if marks[k] - h.end() > _REACT_GAP:
+            # LlamaIndex reads any gap: past the bound, a call by the head's name, unreadable.
+            far = _REACT_NAME.match(text, h.end())
+            if far is not None and ok(far.group(1)):
+                out.append((far.group(1), _UNPARSED))
             continue
         gap = text[h.end() : marks[k]]
         nm = _REACT_NAME.match(gap)
@@ -413,14 +423,18 @@ def _prompted(
     for m in _FENCED.finditer(text):
         tick()
         lang = m.group(2).strip().casefold()
-        if lang in _PY_LANGS:
+        if lang in _PY_LANGS or _PY_PREFIX.match(lang):
             gemma = lang == "tool_code" and (known is None or not prose)
             if add(_code_calls(m.group(3), code_ok, gemma)):
                 return list(uniq.values())[: MAX_OPENERS + 1]
     for m in _CODE_TAG.finditer(text):
         tick()
-        if add(_code_calls(m.group(1), code_ok, False)):
+        if add(_code_calls(m.group(2), code_ok, False)):
             return list(uniq.values())[: MAX_OPENERS + 1]
+    # A whole answer that parses as Python (smolagents runs it): one tree, so an alias on one
+    # line and its call on the next are read together.
+    if known is not None and "\n" in text.strip() and add(_code_calls(text, code_ok, False, False)):
+        return list(uniq.values())[: MAX_OPENERS + 1]
     # Bare lines outside fences (REPL prompts stripped): each that holds a known call.
     if known is not None:
         for line in _FENCED.sub("\n", text).splitlines():
@@ -474,10 +488,25 @@ def _code_calls(
         open_ = head is not None and src.count("(") > src.count(")") and ok(head.group(1))
         return [(head.group(1), _UNPARSED)] if head and open_ else []
     out: list[tuple[str, Any]] = []
+    called: set[int] = set()  # the func nodes of calls (ast.walk visits a call before its func)
+    try:
+        variables = _variables(tree)
+    except RecursionError:
+        variables = set()
     for node in ast.walk(tree):
-        bound = node.value if isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr) else None
-        if isinstance(bound, ast.Name) and ok(bound.id):
-            out.append((bound.id, _UNPARSED))  # f = run_shell; f(...): a call by another name
+        if isinstance(node, ast.Call):
+            called.add(id(node.func))
+        # A tool taken as a value (f = run_shell, [run_shell][0], lambda: run_shell,
+        # getattr(tools, "run_shell")) can be called under another name: unreadable.
+        ref = None
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            ref = node.id
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            ref = f"{node.value.id}.{node.attr}"
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            ref = node.value if _GETATTR_HINT.search(src) else None
+        if ref is not None and id(node) not in called | variables and ok(ref):
+            out.append((ref, _UNPARSED))
         if not isinstance(node, ast.Call):
             continue
         name = node.func.id if isinstance(node.func, ast.Name) else None
@@ -491,6 +520,93 @@ def _code_calls(
             out += read or [(name, _UNPARSED)]
         if len(out) > MAX_OPENERS:
             break
+    return out
+
+
+_SCOPES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
+
+def _variables(tree: ast.AST) -> set[int]:
+    """The ``ast.Name`` loads of a name bound earlier in their own or an enclosing scope
+    (``for search in qs: print(search)``): a variable, not the tool of that name. Defaults,
+    decorators and comprehension sources are read in the outer scope, as Python runs them.
+    shortcut: by source position, not control flow; a name bound in a branch that never ran
+    still counts as bound."""
+    out: set[int] = set()
+    late: dict[int, tuple[int, int]] = {}  # a target binds after its value runs
+
+    def bind(scope: dict[str, tuple[int, int]], name: str, at: tuple[int, int]) -> None:
+        scope[name] = min(scope.get(name, at), at)
+
+    def visit(node: ast.AST, scopes: list[dict[str, tuple[int, int]]]) -> None:
+        at = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
+        pairs: list[tuple[Any, Any]] = []
+        if isinstance(node, ast.Assign):
+            pairs = [(t, node.value) for t in node.targets]
+        elif isinstance(node, ast.AnnAssign | ast.AugAssign | ast.NamedExpr):
+            pairs = [(node.target, node.value)]
+        elif isinstance(node, ast.For | ast.AsyncFor):
+            pairs = [(node.target, node.iter)]
+        elif isinstance(node, ast.With | ast.AsyncWith):
+            pairs = [(i.optional_vars, i.context_expr) for i in node.items]
+        for target, value in pairs:
+            end = (getattr(value, "end_lineno", 0) or 0, getattr(value, "end_col_offset", 0) or 0)
+            for t in ast.walk(target) if target is not None and value is not None else ():
+                late[id(t)] = end
+        if isinstance(node, _SCOPES):
+            inner: dict[str, tuple[int, int]] = {}
+            outer_parts: list[ast.AST] = []
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                bind(scopes[-1], node.name, at)
+                outer_parts += node.decorator_list
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+                a = node.args
+                outer_parts += [*a.defaults, *(d for d in a.kw_defaults if d is not None)]
+                for arg in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]:
+                    if arg is not None:
+                        bind(inner, arg.arg, at)
+                        outer_parts += [arg.annotation] if arg.annotation else []
+                if not isinstance(node, ast.Lambda) and node.returns is not None:
+                    outer_parts.append(node.returns)
+                body: list[ast.AST] = (
+                    list(node.body) if isinstance(node.body, list) else [node.body]
+                )
+            else:
+                gens = node.generators
+                outer_parts += [g.iter for g in gens]
+                for g in gens:
+                    for t in ast.walk(g.target):
+                        if isinstance(t, ast.Name):
+                            bind(inner, t.id, at)
+                elts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+                body = [*elts, *(c for g in gens for c in g.ifs)]
+            for part in outer_parts:
+                visit(part, scopes)
+            for part in body:
+                visit(part, [*scopes, inner])
+            return
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                if any(node.id in sc and sc[node.id] < at for sc in scopes):
+                    out.add(id(node))
+            else:
+                bind(scopes[-1], node.id, late.get(id(node), at))
+        elif isinstance(node, ast.alias):
+            bind(scopes[-1], node.asname or node.name.split(".")[0], at)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bind(scopes[-1], node.name, at)
+        for child in ast.iter_child_nodes(node):
+            visit(child, scopes)
+
+    visit(tree, [{}])
     return out
 
 

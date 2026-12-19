@@ -84,3 +84,16 @@ def test_save_load_roundtrip_private(tmp_path, ht):
     p.write_text('{"nope": 1}')
     with pytest.raises(ValueError):
         Honeytokens.load(p)
+
+
+def test_profile_action_and_monitor(ht):
+    from agentsec.middleware.validators import Action as VAction
+
+    key = next(iter(ht)).value
+    assert ht.validator(profile="strict").action == VAction.BLOCK
+    assert ht.validator(profile="balanced").action == VAction.BLOCK
+    assert ht.validator(profile="monitor").action == VAction.WARN
+    assert ht.validator(VAction.REDACT, profile="monitor").action == VAction.REDACT  # explicit wins
+    m = ht.outcome(key, profile="monitor")
+    assert m.action is Action.LOG and m.would_block and m.reason_code == REASON
+    assert ht.outcome(key, profile="balanced").action is Action.BLOCK

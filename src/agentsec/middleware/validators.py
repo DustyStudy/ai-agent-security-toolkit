@@ -2470,6 +2470,10 @@ class OutputGuard:
     ``BLOCK`` withholds the output and returns ``blocked_message``. ``REDACT``
     lets each validator rewrite the text; the rewritten text is then rechecked by every
     validator and withheld if any still objects. ``WARN`` only reports.
+
+    ``report_only`` (profile ``monitor``): every validator runs on the text as given, every
+    finding is reported as ``WARN`` with ``would_block`` in its detail when it would have
+    blocked or redacted, and the text is never changed.
     """
 
     def __init__(
@@ -2477,9 +2481,11 @@ class OutputGuard:
         validators: Sequence[OutputValidator],
         *,
         blocked_message: str = "[response withheld by output policy]",
+        report_only: bool = False,
     ) -> None:
         self.validators = list(validators)
         self.blocked_message = blocked_message
+        self.report_only = report_only
 
     @classmethod
     def default(
@@ -2492,6 +2498,7 @@ class OutputGuard:
         active_content: Action | None = Action.BLOCK,
         keep_bidi_controls: bool = False,
         egress_allowlist: Sequence[str] | None = None,
+        report_only: bool = False,
     ) -> OutputGuard:
         """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup.
 
@@ -2506,7 +2513,9 @@ class OutputGuard:
 
         ``egress_allowlist``: when set, every URL must point at one of these domains
         (:class:`EgressAllowlistValidator`) in place of the markup-based link check;
-        ``allowed_hosts`` and ``links_action`` are then not used."""
+        ``allowed_hosts`` and ``links_action`` are then not used.
+
+        ``report_only``: see the class; for profile ``monitor``."""
         validators: list[OutputValidator] = [] if keep_bidi_controls else [BidiControlValidator()]
         validators += [
             DlpValidator(dlp),
@@ -2518,7 +2527,7 @@ class OutputGuard:
             validators.append(DangerousContentValidator(active_content))
         if protected:
             validators.append(ProtectedStringValidator(protected))
-        return cls(validators)
+        return cls(validators, report_only=report_only)
 
     def process(self, text: str) -> GuardResult:
         if getattr(_VARIANT_MEMO, "memo", None) is not None:  # a guard inside a guard's call
@@ -2530,6 +2539,20 @@ class OutputGuard:
             _VARIANT_MEMO.memo = None
 
     def _process(self, text: str) -> GuardResult:
+        if self.report_only:
+            found = [x for v in self.validators for x in v.check(text)]
+            return GuardResult(
+                text,
+                True,
+                [
+                    x
+                    if x.action == Action.WARN
+                    else dataclasses.replace(
+                        x, action=Action.WARN, detail={**(x.detail or {}), "would_block": True}
+                    )
+                    for x in found
+                ],
+            )
         violations: list[Violation] = []
         current = text
         blocked = False

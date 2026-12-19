@@ -116,7 +116,11 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8787)
-    s.add_argument("--profile", choices=["strict", "balanced", "monitor"], default="strict")
+    s.add_argument(
+        "--profile",
+        choices=["strict", "balanced", "monitor"],
+        help="Default: $AGENTSEC_PROFILE, else balanced (agentsec.profiles).",
+    )
     s.add_argument("--audit", help="Append decisions to this hash-chained audit log.")
     s.add_argument("--signing-key", help="Ed25519 private key (PEM): sign scoped credentials.")
     s.add_argument("--credential-ttl", type=int, default=120, help="Seconds, at most 300.")

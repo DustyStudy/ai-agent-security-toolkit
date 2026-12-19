@@ -140,6 +140,7 @@ class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "agentsec-pdp"
     sys_version = ""
+    _consumed = False  # whether the request body has been read
 
     def setup(self) -> None:
         super().setup()
@@ -167,10 +168,21 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def _fail(self, status: int, code: str, why: str) -> None:
-        self.close_connection = True  # the body may be unread
+        self.close_connection = True
+        if not self._consumed:
+            # Read a body within the limit first: closing on unread data makes the OS send a
+            # reset, and the client may lose the answer (Windows does).
+            length = self.headers.get("Content-Length", "")
+            if length.isdigit() and int(length) <= self.server.max_body:
+                try:
+                    self.rfile.read(int(length))
+                except OSError:
+                    pass
+            self._consumed = True
         self._send(status, decision("block", code, [why]))
 
     def _body(self) -> bytes | None:
+        self._consumed = True
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
             self._fail(
                 411, "pdp.bad_request", "chunked bodies are not accepted; send Content-Length"
@@ -188,6 +200,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _dispatch(self) -> None:
         # One request per connection: an idle keep-alive connection would hold its slot.
         self.close_connection = True
+        self._consumed = False
         try:
             path = self.path.split("?", 1)[0]
             if path == "/healthz" and self.command in ("GET", "HEAD"):

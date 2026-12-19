@@ -144,7 +144,7 @@ def test_tool_call_allow_carries_bound_credential(engine, key):
     out = engine.check_tool_call(
         "ci", {"tool": "lookup", "arguments": {"q": "x"}, "session_id": "s"}
     )
-    assert out["action"] == "allow" and out["reason_code"] is None
+    assert out["action"] == "allow" and out["reason_code"] == ""
     claims = cr.verify_credential(out["credential"], key[1], "lookup", {"q": "x"})
     assert claims["sub"] == "ci" and claims["exp"] - claims["iat"] <= cr.MAX_TTL_S
 
@@ -539,7 +539,7 @@ def test_strict_profile_blocks_approvals_balanced_asks(tmp_path):
         return engine.check_tool_call("ci", {"tool": "deploy", "session_id": "s"})["action"]
 
     policy = Policy.from_dict(POLICY)
-    assert deploy(Engine(policy, tmp_path / "a")) == "block"
+    assert deploy(Engine(policy, tmp_path / "a", profile="strict")) == "block"
     assert deploy(Engine(policy, tmp_path / "b", profile="balanced")) == "ask"
     forced = Engine(policy, tmp_path / "c", profile="balanced", block_approvals=True)
     assert deploy(forced) == "block"
@@ -584,3 +584,37 @@ def test_stalled_connections_count_against_the_cap(engine):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ------------------------------------------------------------------------ shared types (L2, L4a)
+
+
+def test_answers_are_shared_outcomes(engine):
+    from agentsec.pdp.engine import outcome_of
+    from agentsec.types import Action
+
+    for out in (
+        engine.check_tool_call("ci", {"tool": "rm_rf", "session_id": "s"}),
+        engine.check_tool_call("ci", {"tool": "deploy", "session_id": "s"}),
+        engine.check_input("ci", {"text": "hello"}),
+        engine.check_output("ci", {"text": "<script>alert(1)</script>"}),
+    ):
+        o = outcome_of(out)  # raises if a field breaks the shared contract
+        assert out["action"] == o.action.value and out["risk"] == o.risk
+        assert o.action == Action.ALLOW or o.reason_code
+        assert isinstance(out["remediation"], str) and isinstance(out["reasons"], list)
+
+
+def test_profile_comes_from_profiles_module(tmp_path, monkeypatch):
+    from agentsec import profiles
+
+    monkeypatch.delenv(profiles.ENV, raising=False)
+    assert Engine(Policy.from_dict(POLICY), tmp_path / "a").profile == "balanced"
+    monkeypatch.setenv(profiles.ENV, "monitor")
+    eng = Engine(Policy.from_dict(POLICY), tmp_path / "b")
+    out = eng.check_tool_call("ci", {"tool": "deploy", "session_id": "s"})
+    # monitor takes strict's pdp.block_approvals (block), then records instead of blocking.
+    assert out["action"] == "log" and out["would_block"] is True
+    assert out["reason_code"] == "tool.approval_required"
+    with pytest.raises(ValueError):
+        Engine(Policy.from_dict(POLICY), tmp_path / "c", profile="lax")

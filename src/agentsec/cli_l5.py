@@ -8,8 +8,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
+from typing import Any
 
 TOKEN_ENV = "AGENTSEC_PDP_TOKEN"  # noqa: S105 - a variable name
 
@@ -77,6 +79,24 @@ def cmd_pdp_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _taint_unread(raw: bytes, client: Any) -> None:
+    """A PostToolUse event Python cannot parse (a tool result nested past its recursion
+    limit) was still shown to the model: taint its session, as for any unread result."""
+    head = raw[:8192].decode("utf-8", "replace")  # Claude Code writes these keys first
+    event = re.search(r'"hook_event_name"\s*:\s*"(\w+)"', head)
+    session = re.search(r'"session_id"\s*:\s*"([^"\\]+)"', head)
+    if event and session and event.group(1) != "PreToolUse":  # a PreToolUse is blocked anyway
+        client.check(
+            "input",
+            {
+                "text": "tool result not parsed",
+                "untrusted": True,
+                "source": "tool result not parsed",
+                "session_id": session.group(1),
+            },
+        )
+
+
 def cmd_hook_remote(args: argparse.Namespace) -> int:
     # Every failure must end in exit code 2: any other code lets the tool call through.
     try:
@@ -89,10 +109,15 @@ def cmd_hook_remote(args: argparse.Namespace) -> int:
             token = os.environ.get(TOKEN_ENV, "")
         if not token:
             raise ValueError(f"no PDP token: give --token-file or set {TOKEN_ENV}")
-        event = json.loads(sys.stdin.buffer.read())
+        client = PdpClient(args.pdp_url, token, timeout_s=args.timeout)
+        raw = sys.stdin.buffer.read()
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError):
+            _taint_unread(raw, client)
+            raise
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
-        client = PdpClient(args.pdp_url, token, timeout_s=args.timeout)
         result = handle_remote(event, client, block_approvals=args.block_approvals)
         if result.stdout:
             print(result.stdout, flush=True)

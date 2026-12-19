@@ -850,3 +850,24 @@ def test_pdp_serve_applies_its_profile_to_the_tool_policy(tmp_path, monkeypatch)
         with pytest.raises(Stop):
             args.func(args)
         assert seen["policy"].profile == want  # an explicit profile in the file still wins
+
+
+def test_hook_remote_taints_a_result_too_deep_to_parse(server, monkeypatch):
+    import argparse
+    import io
+    import sys
+
+    # Deeper than Python's json recursion limit (Node accepts it): the hook cannot parse it.
+    deep = "[" * 5000 + json.dumps(INJECTION) + "]" * 5000
+    raw = (
+        '{"session_id": "deep", "hook_event_name": "PostToolUse", "tool_name": "lookup", '
+        f'"tool_response": {deep}}}'
+    )
+    monkeypatch.setenv(cli_l5.TOKEN_ENV, TOKEN)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw.encode())))
+    url = f"http://127.0.0.1:{server.server_port}"
+    args = argparse.Namespace(pdp_url=url, token_file=None, timeout=5, block_approvals=False)
+    assert cli_l5.cmd_hook_remote(args) == 2
+    c = PdpClient(url, TOKEN)
+    nxt = {**pre("send_email"), "session_id": "deep"}
+    assert "permissionDecision" in handle_remote(nxt, c).stdout  # tainted: ask, not allow

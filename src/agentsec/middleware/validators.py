@@ -508,6 +508,8 @@ def _bidi_resolve(types: list[str], level: int, sos: str, eos: str) -> list[int]
         return [level + (types[0] == ("L" if level % 2 else "R"))] * len(types)
     strong = sos
     for i, t in enumerate(types):  # W1-W3, W7 left to right
+        if not i & 4095:
+            checkpoint()  # a gateway check past its CPU budget stops here
         if t == "NSM":
             t = types[i - 1] if i else sos
         if t in ("EN", "EN*") and strong == "AL":
@@ -580,6 +582,8 @@ def _bidi_line(line: str, base: int = 0) -> str:
     over = 0  # openers past max_depth: their closers close nothing real
     fsi_rtl = _fsi_directions(line) if "\u2068" in line else {}
     for at, ch in enumerate(line):
+        if not at & 4095:
+            checkpoint()
         if (opened := _BIDI_OPEN.get(ch)) is not None:
             isolate, rtl, override = opened
             rtl = fsi_rtl.get(at, rtl)

@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import base64
+import threading
 
 import pytest
 
 from agentsec.corpus import scan_text
 from agentsec.fuzzer.harness import FuzzConfig, build_cases, detect
 from agentsec.middleware.audit import AuditLogger, MemorySink
+from agentsec.middleware.cancel import CANCEL, Cancelled
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.rag import RetrievalPolicy, acl_denial, tokens
 from agentsec.middleware.risk import _CLAIM, RiskWindow, composition_hits, flags_request
-from agentsec.middleware.validators import BidiControlValidator, OutputGuard, _md_images
+from agentsec.middleware.validators import (
+    BidiControlValidator,
+    OutputGuard,
+    _bidi_shown,
+    _md_images,
+)
 from agentsec.types import TargetResponse
 from tests.timing import cpu_budget
 
@@ -505,6 +512,20 @@ def test_quoted_printable_and_code_escapes_are_decoded(text: str) -> None:
 )
 def test_corpus_allows_invisibles_ordinary_text_needs(text: str) -> None:
     assert not _hidden(text)
+
+
+def test_bidi_reading_stops_when_its_check_is_cancelled() -> None:
+    # The gateway bounds a response check by CPU through checkpoint(); the bidi reading of a
+    # long right-to-left line (about 0.5 s a pass at 200k) must stop at it, not run to the end.
+    text = "\u05e9\u05dc\u05d5\u05dd world 12-34 " * 10_000
+    stop = threading.Event()
+    stop.set()
+    token = CANCEL.set(stop)
+    try:
+        with cpu_budget(0.05), pytest.raises(Cancelled):
+            _bidi_shown(text)
+    finally:
+        CANCEL.reset(token)
 
 
 @pytest.mark.parametrize(

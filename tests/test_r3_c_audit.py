@@ -72,3 +72,26 @@ def test_rekor_alone_is_refused():
     with pytest.raises(ValueError, match="only a hash"):
         Anchoring([rekor])
     assert Anchoring([Rec(), rekor]).anchors[1] is rekor
+
+
+def test_cef_ranks_and_names_a_monitor_mode_would_block():
+    from agentsec.middleware.audit import MemorySink
+    from agentsec.middleware.cef import format_cef
+    from tests.cef_reference import parse_cef
+
+    lg = AuditLogger(MemorySink(), chain_key=None, anchoring=None)
+    rec = lg.log("tool_request", {"action": "log", "would_block": True, "reason_code": "arg.ssrf"})
+    header, ext = parse_cef(format_cef(rec))
+    assert int(header[6]) >= 6  # was 1: a would-block ranked as routine activity
+    assert ext["cs6"] == "arg.ssrf" and ext["cs6Label"] == "reasonCode"
+
+
+def test_siem_bare_stub_keeps_the_decision():
+    from agentsec.middleware.ocsf import to_ocsf
+    from agentsec.middleware.siem import _stub
+
+    rec = {"seq": 1, "ts": "t", "event": "x", "action": "block", "would_block": False,
+           "reason_code": "tool.undeclared", "data": {"tool": "y" * 99}}  # fmt: skip
+    stub = _stub(rec, 10, text=False)
+    assert stub["action"] == "block" and stub["reason_code"] == "tool.undeclared"
+    assert to_ocsf(stub)["action"] == "Denied"

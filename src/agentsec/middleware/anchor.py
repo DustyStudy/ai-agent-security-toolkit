@@ -517,8 +517,9 @@ class Anchoring:
                 seq = record.get("seq")
                 if type(seq) is int and seq >= 0:
                     self._since = seq % self.every
-                now, before = _window(record.get("ts"), self.interval_s), _window(
-                    prev_ts, self.interval_s
+                now, before = (
+                    _window(record.get("ts"), self.interval_s),
+                    _window(prev_ts, self.interval_s),
                 )
                 crossed = None not in (now, before) and now != before
             self._since += 1

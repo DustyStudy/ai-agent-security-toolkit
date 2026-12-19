@@ -66,7 +66,17 @@ class RecordRejected(OSError):
 MAX_BODY_BYTES = 512 * 1024
 # Stub data keeps scalars that rank or explain the event, never caller text such as tool names.
 _STUB_TEXT_KEYS = frozenset({"verdict", "kind", "action", "code"})
-_STUB_BARE_KEYS = ("seq", "ts", "event", "prev_hash", "hash")
+# action and would_block rank the event (OCSF, CEF); reason_code is cut to [A-Za-z0-9_.:+-].
+_STUB_BARE_KEYS = (
+    "seq",
+    "ts",
+    "event",
+    "prev_hash",
+    "hash",
+    "action",
+    "would_block",
+    "reason_code",
+)
 _TRANSIENT = frozenset({408, 425, 429})
 _BARE = re.compile(r"[^A-Za-z0-9_.:+-]")
 

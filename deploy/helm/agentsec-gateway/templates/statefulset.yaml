@@ -48,6 +48,9 @@ spec:
         fsGroup: 10001
         seccompProfile: {type: RuntimeDefault}
       containers:
+        # The project's own image on ghcr.io, which trivy's default trusted list omits; pin
+        # image.digest, or mirror it into your registry and set image.repository.
+        # trivy:ignore:KSV-0125
         - name: gateway
           image: {{ include "agentsec.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}

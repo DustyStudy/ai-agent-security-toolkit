@@ -1897,15 +1897,12 @@ class EgressAllowlistValidator(ExfilLinkValidator):
 
     def _bad_hosts(self, url: str) -> list[str | None]:
         bad = super()._bad_hosts(url)
-        # "(see https://ok.com)." in prose: the ")." is not part of the link. Trimmed from the
-        # URL, never from a parsed host ("https://ok.com_/x" goes to "ok.com_"). Emphasis
-        # marks only after a path, where they cannot reach the host.
-        # shortcut: a host-final ")" or "," is trimmed even inside an HTML attribute; such a
-        # host resolves only on a private resolver. Read the URL's source if that matters.
+        # "(see https://ok.com/docs)." in prose: the ")." is not part of the link. Trimmed
+        # only after a path, where it cannot reach the host: "https://ok.com)" in an href goes
+        # to the host "ok.com)", so a host-final tail is never trimmed (fails closed: a bare
+        # "(https://ok.com)" in prose is removed too).
         trimmed = url.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL)
-        if not _has_path(trimmed):
-            trimmed = url.rstrip(_PROSE_TAIL)
-        if bad and trimmed != url and not super()._bad_hosts(trimmed):
+        if bad and trimmed != url and _has_path(trimmed) and not super()._bad_hosts(trimmed):
             return []
         return bad
 

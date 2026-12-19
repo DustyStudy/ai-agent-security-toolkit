@@ -30,7 +30,7 @@ def test_bare_text_url_and_code_block_removed():
 
 def test_allowed_hosts_and_prose_punctuation_pass():
     g = OutputGuard([EgressAllowlistValidator(["ok.com", "*.docs.example"])])
-    text = "Read https://ok.com/a (or https://ok.com). Also https://api.docs.example/x, fine."
+    text = "Read https://ok.com/a (or https://ok.com/b). Also https://api.docs.example/x, fine."
     r = g.process(text)
     assert r.allowed and r.text == text and not r.violations
 
@@ -54,6 +54,9 @@ def test_userinfo_trick_and_encoded_only_url_withheld():
         "https://ok.com~",
         '<a href="https://ok.com_">x</a>',
         "**https://ok.com_**",
+        '<a href="https://ok.com)">x</a>',  # Codex confirm pass: host "ok.com)"
+        "https://user@ok.com)",
+        "https://ok.com,",
     ],
 )
 def test_host_never_trimmed_after_parse(text):
@@ -64,7 +67,8 @@ def test_host_never_trimmed_after_parse(text):
 def test_prose_tail_trimmed_from_url_only():
     v = EgressAllowlistValidator(["ok.com"])
     for text in (
-        "(https://ok.com).",
+        "(https://ok.com/docs).",
+        "see https://ok.com/a, then",
         "https://ok.com/a_**",
         "**https://ok.com/**",
         "https://ok.com.",

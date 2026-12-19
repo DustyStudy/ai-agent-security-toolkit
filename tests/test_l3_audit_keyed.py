@@ -217,3 +217,32 @@ def test_data_key_named_fields_cannot_set_record_fields():
     payload = {"fields": {"action": "allow"}, "event": "x"}
     rec = AuditLogger(MemorySink()).log("tool_request", **payload)
     assert "action" not in rec and rec["data"]["fields"] == {"action": "allow"}
+
+
+@pytest.mark.parametrize("rid", ["../x", "-a", "a" * 64, "a b"])
+def test_replica_id_format_enforced(rid):
+    with pytest.raises(ValueError, match="replica_id"):
+        AuditLogger(MemorySink(), replica_id=rid)
+
+
+def test_bind_keeps_replica_id():
+    lg = AuditLogger(MemorySink(), replica_id="pod-1").bind(actor="bob")
+    assert lg.log("x")["replica_id"] == "pod-1"
+
+
+def test_outcome_to_dict_shape_is_accepted():
+    from enum import StrEnum
+
+    class Action(StrEnum):  # stand-in for agentsec.types.Action (L2)
+        BLOCK = "block"
+
+    outcome = {
+        "action": Action.BLOCK,
+        "reason_code": "output.secret",
+        "risk": 0.97,
+        "remediation": "Remove the key from the reply.",
+        "would_block": False,
+    }
+    rec = AuditLogger(MemorySink()).log("validation", outcome)
+    assert rec["action"] == "block" and type(rec["action"]) is str
+    assert rec["remediation"] == "Remove the key from the reply."

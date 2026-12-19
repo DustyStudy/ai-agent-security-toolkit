@@ -100,7 +100,8 @@ replica's latest anchor. Never point two processes at one file: the chain forks.
 ## 5. Record fields (0.26)
 
 Optional top-level fields, covered by the hash: `reason_code`, `action` (`allow|log|ask|block`), `risk`
-(0..1), `would_block` (monitor mode), `agent_id`, `replica_id`. Pass them as the second positional
+(0..1), `would_block` (monitor mode), `remediation`, `agent_id`, `replica_id` (must match
+`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`). `Outcome.to_dict()` from `agentsec.types` can be passed as is. Pass them as the second positional
 argument so no `data` key can set them: `logger.log("tool_decision", {"action": "block",
 "reason_code": "tool.undeclared", "risk": 0.92}, tool=name)`. `agent_id`/`replica_id` default to the
 logger's. Older records without them still verify.

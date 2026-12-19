@@ -63,8 +63,18 @@ HMAC_ALG = "hmac-sha256"
 MIN_CHAIN_KEY_BYTES = 32
 # Optional top-level record fields (shared interface 5). Callers pass them to log() as
 # ``fields=``; they are covered by the hash like everything else.
-RECORD_FIELDS = ("reason_code", "action", "risk", "would_block", "agent_id", "replica_id")
+# ``remediation`` too, so ``Outcome.to_dict()`` (agentsec.types) can be passed as is.
+RECORD_FIELDS = (
+    "reason_code",
+    "action",
+    "risk",
+    "would_block",
+    "remediation",
+    "agent_id",
+    "replica_id",
+)
 _ACTIONS = frozenset({"allow", "log", "ask", "block"})
+_REPLICA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # agreed with the gateway (L1)
 
 # Event type names. Free-form strings are allowed; these are the ones the
 # built-in middleware emits.
@@ -502,6 +512,8 @@ class AuditLogger:
         self.agent_id = agent_id
         # One chain per replica (each writes its own file); the env var is set per pod.
         self.replica_id = replica_id or os.environ.get("AGENTSEC_REPLICA_ID") or None
+        if self.replica_id is not None and not _REPLICA_ID.fullmatch(self.replica_id):
+            raise ValueError("replica_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
         self.anchoring = anchoring
         self.email_key = email_key
         self.detectors = detectors
@@ -607,7 +619,7 @@ class AuditLogger:
             elif name == "action":
                 if value not in _ACTIONS:
                     raise ValueError(f"action must be one of {sorted(_ACTIONS)}")
-                out[name] = value
+                out[name] = str(value)  # an Action StrEnum is written as its plain value
             else:  # identifiers and dotted reason codes: cleaned like the actor
                 out[name] = self._clean_key(str(value))
         return out

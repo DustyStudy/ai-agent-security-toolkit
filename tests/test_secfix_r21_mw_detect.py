@@ -35,8 +35,10 @@ def _assert_hidden(text: str, *secrets: str) -> None:
         assert s not in result.text, result.text
     sink = MemorySink()
     AuditLogger(sink).log("tool_result", result=text)
+    # Only the logged data: session_id and hashes are random hex and can contain a short secret.
+    logged = str([r["data"] for r in sink.records])
     for s in secrets:
-        assert s not in str(sink.records), sink.records
+        assert s not in logged, sink.records
 
 
 @pytest.mark.parametrize(

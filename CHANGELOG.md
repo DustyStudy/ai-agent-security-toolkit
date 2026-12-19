@@ -24,6 +24,7 @@ Planned as 0.26.0. Nine lanes of work: gateway identity from a proxy, detection 
 - **Detection:** nothing changes by default. The classifier is optional and off by default; it needs `pip install 'ai-agent-security-toolkit[classifier]'` and a model in the local Hugging Face cache; agentsec never downloads it unless `classifier.allow_download: true`. No regex signal was removed (each is needed by at least one tested case).
 - **PDP, plugins, integrations, information flow, inventory:** new and opt-in; nothing changes for existing users. Plugins load only when `plugins.allow` names them.
 - **Rekor-only audit anchoring is refused at start-up**: Rekor keeps only a hash, so also anchor to S3 or a WORM directory. `AGENTSEC_AUDIT_ANCHOR_INTERVAL_S` must be finite and positive.
+- **`agentsec audit-rotate` refuses to rotate without anchoring** (exit 1, log unchanged) unless `AGENTSEC_AUDIT_ANCHOR_*` is set or `--no-anchor` is given. Scripts that rotated without anchoring need `--no-anchor`.
 
 ### Security
 Fixes from the Dec 19 security review of this release (review lanes per area, plus a red team).

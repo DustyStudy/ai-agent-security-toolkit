@@ -19,6 +19,8 @@ from typing import IO, Any
 
 import yaml
 
+from agentsec import profiles
+
 ARG_TYPES = {"string", "integer", "number", "boolean", "path", "url", "any"}
 
 
@@ -145,6 +147,14 @@ class DataflowPolicy:
 
 
 @dataclass
+class RateLimit:
+    """At most ``max_calls`` tool calls per session in any ``window_s`` seconds."""
+
+    max_calls: int = 60
+    window_s: float = 60.0
+
+
+@dataclass
 class FilesPolicy:
     """Folders the agent may touch, for every ``type: path`` argument of every tool.
 
@@ -169,6 +179,14 @@ class Policy:
     # Content checks on every string argument: check name -> "off" | "approve" | "deny".
     arg_checks: dict[str, str] = field(default_factory=dict)
     dataflow: DataflowPolicy = field(default_factory=DataflowPolicy)
+    rate_limit: RateLimit | None = None
+    # The profile from_dict applied (agentsec.profiles); None for a Policy built in code.
+    # "monitor": ToolGuard allows every call and records what it would have blocked.
+    profile: str | None = None
+
+    @property
+    def monitor(self) -> bool:
+        return self.profile == "monitor"
 
     # ------------------------------------------------------------------ loading
     @classmethod
@@ -178,9 +196,30 @@ class Policy:
         data = dict(data)
         _reject_unknown(
             data,
-            {"version", "tools", "taint", "max_total_calls", "files", "arg_checks", "dataflow"},
+            {
+                "version", "tools", "taint", "max_total_calls", "files", "arg_checks",
+                "dataflow", "rate_limit", "profile",
+            },
             "policy",
-        )
+        )  # fmt: skip
+        profile = data.get("profile")
+        if profile is not None and not isinstance(profile, str):
+            raise PolicyError("profile must be a string")
+        try:
+            profile = profiles.resolve(profile)
+        except ValueError as exc:
+            raise PolicyError(str(exc)) from exc
+        # Settings the policy leaves out come from the profile; an explicit one always wins
+        # (`arg_checks: {}` or `max_total_calls: null` turn them off).
+        for name in ("arg_checks", "max_total_calls", "rate_limit"):
+            if name not in data:
+                data[name] = profiles.value("tools." + name, profile)
+        flow_raw = data.get("dataflow") or {}
+        if isinstance(flow_raw, dict) and "dlp_results" not in flow_raw:
+            data["dataflow"] = {
+                **flow_raw,
+                "dlp_results": profiles.value("tools.dataflow.dlp_results", profile),
+            }
         tools_raw = data.get("tools") or {}
         if not isinstance(tools_raw, dict):
             raise PolicyError("'tools' must be a mapping of tool name -> rule")
@@ -196,6 +235,10 @@ class Policy:
         dataflow = _build(DataflowPolicy, data.get("dataflow") or {}, "dataflow")
         if dataflow.action not in ("deny", "approve"):
             raise PolicyError("dataflow.action must be 'deny' or 'approve'")
+        rate_raw = data.get("rate_limit")
+        rate = None if rate_raw is None else _build(RateLimit, rate_raw, "rate_limit")
+        if rate is not None and not (rate.max_calls >= 1 and rate.window_s > 0):
+            raise PolicyError("rate_limit needs max_calls >= 1 and window_s > 0")
         max_total = data.get("max_total_calls")
         if max_total is not None and not (_is_int(max_total) and max_total >= 0):
             raise PolicyError("max_total_calls must be a non-negative integer")
@@ -210,6 +253,8 @@ class Policy:
             files=files,
             arg_checks=arg_checks,
             dataflow=dataflow,
+            rate_limit=rate,
+            profile=profile,
         )
 
     @classmethod
@@ -319,6 +364,13 @@ _KINDS: dict[str, tuple[Callable[[Any], bool], str]] = {
     "bool?": (lambda v: v is None or isinstance(v, bool), "true or false"),
     "str": (lambda v: isinstance(v, str), "a string"),
     "str?": (lambda v: v is None or isinstance(v, str), "a string"),
+    "int": (lambda v: _is_int(v) and v >= 0, "a non-negative integer"),
+    "pos": (
+        lambda v: (
+            isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+        ),
+        "a positive number",
+    ),
     "int?": (lambda v: v is None or (_is_int(v) and v >= 0), "a non-negative integer"),
     "num?": (
         lambda v: (
@@ -335,6 +387,7 @@ _KINDS: dict[str, tuple[Callable[[Any], bool], str]] = {
 }
 _FIELD_KINDS: dict[str, dict[str, str]] = {
     "TaintPolicy": {"enabled": "bool", "action": "str"},
+    "RateLimit": {"max_calls": "int", "window_s": "pos"},
     "DataflowPolicy": {"action": "str", "dlp_results": "bool"},
     "FilesPolicy": {"read_roots": "strs", "write_roots": "strs", "deny_patterns": "strs"},
     "ToolRule": {

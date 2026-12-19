@@ -219,7 +219,10 @@ def test_approve_routes_to_the_approver():
 def test_tool_override_turns_a_check_on_for_one_tool():
     guard = ToolGuard(
         Policy.from_dict(
-            {"tools": {**TOOLS, "lookup": {**TOOLS["lookup"], "arg_checks": {"sql": "deny"}}}}
+            {
+                "arg_checks": {},  # no policy-wide checks (the profile would add them)
+                "tools": {**TOOLS, "lookup": {**TOOLS["lookup"], "arg_checks": {"sql": "deny"}}},
+            }
         )
     )
     assert _verdict(guard, "lookup", product="x' OR 1=1--").verdict == Verdict.DENY

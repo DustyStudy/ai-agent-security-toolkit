@@ -79,3 +79,7 @@ a67fca13a7d06f27bff2bdd256d31ba5fbd010d0:sdks/testdata/vectors.json:jwt:83
 7b0be9280db9e1a022011b405ae0ba9b2ae0aa2e:README.md:generic-api-key:44
 # The previous comment quoted that prose and matched the same rule. Not a secret.
 222b9f6202d4a96d0f5b9ec4c30911dc7c33360e:.gitleaksignore:generic-api-key:78
+# The same anchor.py docstring placeholder, in the squash merge of #344. Not a secret.
+feae52678ba513facc56fd8a4eb1bb04ef93a0e8:src/agentsec/middleware/anchor.py:generic-api-key:1
+# Synthetic token in the review lane D flow test (split across arguments). Not a secret.
+62dccb03b5e946c2b30f19fbd77309f7ce55b735:tests/test_rev_d_flow.py:generic-api-key:12

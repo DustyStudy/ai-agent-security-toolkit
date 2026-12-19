@@ -176,7 +176,10 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     s.add_argument(
         "--envoy-identity-header",
-        help="Header Envoy sets from the authenticated client; keys Envoy sessions by it.",
+        help=(
+            "Header Envoy sets from the authenticated client; Envoy session state is kept per "
+            "value. Needed for Envoy tool calls."
+        ),
     )
     s.set_defaults(func=cmd_pdp_serve)
 

@@ -254,7 +254,8 @@ def verify_credential(
 ) -> dict[str, Any]:
     """The credential's claims if it allows ``tool(arguments)`` now; else CredentialError.
 
-    ``public_key``: an Ed25519 public key or its PEM bytes. Each credential works once:
+    ``public_key``: an Ed25519 public key or its PEM bytes. ``arguments``: the parsed
+    arguments, or the raw request bytes (strict UTF-8). Each credential works once:
     ``replay`` is the cache of used ids (default: the process-wide :data:`DEFAULT_REPLAY`).
     Several processes or hosts behind one audience need a shared store of their own; check it
     with ``single_use=False`` and the returned ``jti``. ``single_use=False`` turns replay
@@ -302,6 +303,9 @@ def verify_credential(
     if claims.get("tool") != tool:
         raise CredentialError("credential is for another tool")
     try:
+        if isinstance(arguments, bytes | bytearray):
+            # Raw request bytes: strict UTF-8, as every SDK reads them (no U+FFFD stand-ins).
+            arguments = json.loads(bytes(arguments).decode("utf-8"))
         digest = args_digest(arguments)
     except ValueError as exc:
         raise CredentialError(f"arguments cannot be canonicalised: {exc}") from exc

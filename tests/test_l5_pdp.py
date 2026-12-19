@@ -157,6 +157,16 @@ def test_credentials_are_single_use_by_default(key):
         cr.verify_credential(other, pub, "t", {}, now=1001, single_use=False)
 
 
+def test_raw_argument_bytes_must_be_strict_utf8(key):
+    priv, pub = key
+    tok = cr.mint_credential(priv, "t", {"p": "\ufffd"}, now=1000)
+    for raw in (b'{"p":"\xff"}', b'{"p":"\xed\xa0\x80"}', b'{"p":"\\ud800"}'):
+        with pytest.raises(cr.CredentialError, match="canonicalised"):
+            cr.verify_credential(tok, pub, "t", raw, now=1001, single_use=False)
+    raw = '{"p":"\ufffd"}'.encode()
+    assert cr.verify_credential(tok, pub, "t", raw, now=1001)["tool"] == "t"
+
+
 # ------------------------------------------------------------------------ engine
 
 
@@ -258,7 +268,13 @@ def test_audit_records_decisions(tmp_path):
 
 @pytest.fixture
 def server(engine):
-    srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "ci", OTHER: "other"}, max_body=4096)
+    srv = PdpServer(
+        ("127.0.0.1", 0),
+        engine,
+        {TOKEN: "ci", OTHER: "other"},
+        max_body=4096,
+        envoy_identity_header="x-user",
+    )
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     yield srv
@@ -342,7 +358,12 @@ def test_load_tokens(tmp_path):
             load_tokens(f)
 
 
-ENVOY = {ENVOY_TOKEN_HEADER: TOKEN, "mcp-session-id": "m1", "Content-Type": "application/json"}
+ENVOY = {
+    ENVOY_TOKEN_HEADER: TOKEN,
+    "x-user": "alice",
+    "mcp-session-id": "m1",
+    "Content-Type": "application/json",
+}
 
 
 def rpc(name, arguments=None, id_=1):
@@ -567,12 +588,27 @@ def test_strict_profile_blocks_approvals_balanced_asks(tmp_path):
     assert deploy(forced) == "block"
 
 
-def test_envoy_tool_call_needs_a_session(server):
-    no_session = {ENVOY_TOKEN_HEADER: TOKEN}
-    status, _, body = req(server, "POST", "/envoy/ext_authz/mcp", rpc("lookup"), no_session)
-    assert status == 403 and json.loads(body)["reason_code"] == "pdp.no_session"
-    init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}
-    assert req(server, "POST", "/envoy/ext_authz/mcp", init, no_session)[0] == 200
+def test_envoy_tool_call_needs_the_identity_header(engine):
+    # Without one, sessions could only follow the client's own mcp-session-id.
+    srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "envoy"})
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        status, _, body = req(srv, "POST", "/envoy/ext_authz/mcp", rpc("lookup"), ENVOY)
+        assert status == 403 and json.loads(body)["reason_code"] == "pdp.no_identity"
+        init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}
+        assert req(srv, "POST", "/envoy/ext_authz/mcp", init, ENVOY)[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_envoy_fresh_session_id_does_not_reset_taint(server):
+    assert req(server, "POST", "/envoy/ext_authz/mcp", rpc("read_web"), ENVOY)[0] == 200
+    for sid in ("m1", "m2", None):
+        headers = {k: v for k, v in ENVOY.items() if k != "mcp-session-id"}
+        if sid:
+            headers["mcp-session-id"] = sid
+        assert req(server, "POST", "/envoy/ext_authz/mcp", rpc("send_email"), headers)[0] == 403
 
 
 def test_envoy_identity_header_separates_clients(engine):
@@ -583,9 +619,11 @@ def test_envoy_identity_header_separates_clients(engine):
         bob = {**ENVOY, "x-user": "bob"}
         assert req(srv, "POST", "/envoy/ext_authz/mcp", rpc("read_web"), alice)[0] == 200
         # alice is tainted; bob, with the same mcp-session-id, is not.
+        bob["mcp-session-id"] = "m1"
         assert req(srv, "POST", "/envoy/ext_authz/mcp", rpc("send_email"), alice)[0] == 403
         assert req(srv, "POST", "/envoy/ext_authz/mcp", rpc("send_email"), bob)[0] == 200
-        status, _, body = req(srv, "POST", "/envoy/ext_authz/mcp", rpc("lookup"), ENVOY)
+        nobody = {k: v for k, v in ENVOY.items() if k != "x-user"}
+        status, _, body = req(srv, "POST", "/envoy/ext_authz/mcp", rpc("lookup"), nobody)
         assert status == 403 and json.loads(body)["reason_code"] == "pdp.no_identity"
     finally:
         srv.shutdown()
@@ -738,6 +776,44 @@ def test_client_deadline_covers_a_trickled_answer():
     start = time.monotonic()
     out = client.check("tool-call", {"tool": "t", "session_id": "s"})
     assert out["reason_code"] == "pdp.unavailable" and time.monotonic() - start < 3
+    ls.close()
+
+
+@pytest.mark.parametrize(
+    "head", [b"HTTP/1.1 200 OK\r\nX-Pad: ", b"HTTP/1.1 200 OK\r\nContent-Length: 400\r\n\r\n"]
+)
+def test_client_timeout_ends_the_worker(head):
+    # A late answer must not keep a thread reading it: the client cuts the connection, in the
+    # headers or the body.
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen()
+    stopped = threading.Event()
+
+    def trickle() -> None:
+        c, _ = ls.accept()
+        c.recv(65536)
+        try:
+            c.sendall(head)
+            for _ in range(100):  # 20 s, far past the client's 1 s
+                time.sleep(0.2)
+                c.sendall(b"a")
+        except OSError:
+            stopped.set()  # the client cut the connection
+        finally:
+            c.close()
+
+    threading.Thread(target=trickle, daemon=True).start()
+    client = PdpClient(f"http://127.0.0.1:{ls.getsockname()[1]}", TOKEN, timeout_s=1)
+    out = client.check("tool-call", {"tool": "t", "session_id": "s"})
+    assert out["reason_code"] == "pdp.unavailable"
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and any(
+        t.name == "agentsec-pdp-check" for t in threading.enumerate()
+    ):
+        time.sleep(0.05)
+    assert not any(t.name == "agentsec-pdp-check" for t in threading.enumerate())
+    assert stopped.wait(3)
     ls.close()
 
 

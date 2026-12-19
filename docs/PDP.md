@@ -112,7 +112,7 @@ http_filters:
       max_request_bytes: 1048576
       allow_partial_message: false       # the PDP also refuses x-envoy-auth-partial-body: true
     allowed_headers:
-      patterns: [{exact: mcp-session-id}]
+      patterns: [{exact: x-agentsec-identity}]   # set from the client's JWT claim or mTLS SAN
     http_service:
       server_uri: {uri: "https://pdp.internal:8787", cluster: agentsec_pdp, timeout: 5s}
       path_prefix: /envoy/ext_authz
@@ -126,13 +126,19 @@ http_filters:
 
 The Envoy route authenticates by `x-agentsec-pdp-token`, not `Authorization` (that header is the
 client's own). A body-less `GET`/`HEAD`/`DELETE`/`OPTIONS` is allowed (nothing to check; a chunked body still
-counts as a body); two copies of the token, identity or `mcp-session-id` header are refused; any
+counts as a body); two copies of the token or identity header are refused; any
 other request without a body, with a partial body or with a body that is not JSON-RPC is 403.
-Session taint follows `mcp-session-id`; a `tools/call` without one is 403. Every client behind
-one Envoy shares its token, so set `--envoy-identity-header` to a header Envoy sets from the
-authenticated client (a `jwt_authn` claim via `claim_to_headers`, or the mTLS SAN): sessions are
-then keyed by that identity too, one client cannot reach another's session, and a request
-without the header is 403.
+Every client behind one Envoy shares its token, so `--envoy-identity-header` names a header
+Envoy sets from the authenticated client (a `jwt_authn` claim via `claim_to_headers`, or the
+mTLS SAN), and a `tools/call` is 403 without it (`pdp.no_identity`, also when the PDP was
+started without the flag). Taint and call limits are kept per identity, not per
+`mcp-session-id`: the client picks that id, and a fresh one would start clean. So pick the
+claim for how long state should last: a per-run claim (a session or run id your identity
+provider issues) gives each agent run its own state; a per-user claim keeps a user tainted
+until the PDP's state directory is cleared. The header is only as good as Envoy's handling of it: require the
+JWT (or client certificate) on the route, so no request reaches `ext_authz` without one, and
+remove any copy the client sent (`request_headers_to_remove` on the route, or a header-mutation
+filter before `jwt_authn`).
 With a signing key, an allowed request holding one `tools/call` gets `x-agentsec-credential`,
 which Envoy passes upstream so the tool server can verify it.
 

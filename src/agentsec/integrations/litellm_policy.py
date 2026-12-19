@@ -41,7 +41,7 @@ from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from agentsec import profiles
-from agentsec.integrations.litellm_textcalls import text_calls
+from agentsec.integrations.litellm_textcalls import _norm, text_calls
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
@@ -3987,10 +3987,12 @@ class Checker:
         named = {*c.guard.policy.tools, *_system_words(data), *offered}
         # A name only a user turn defines counts in a whole-answer JSON call (the Llama 3.1
         # prompt's reply), not in code: a user pasting a schema then asking for code calling it.
-        # Plain ASCII names only: a look-alike counts anyway (fail closed), so it is never dropped.
+        # Compared as text_calls compares names (_norm), minus every name known otherwise, and
+        # plain ASCII only (a look-alike counts anyway): so the filter below never drops a call
+        # that would count without the user's definitions.
         user_defs = {
-            n.casefold() for n in _user_tool_defs(data) if re.fullmatch(r"[\w-]+", n, re.ASCII)
-        } - {n.casefold() for n in named}
+            n for n in map(_norm, _user_tool_defs(data)) if re.fullmatch(r"[\w-]+", n, re.ASCII)
+        } - set(map(_norm, named))
         named |= user_defs
         # With the mark, a call counts only under a name the request, policy or system text
         # knows (a JSON data answer is not a call). Without it the hook may have removed
@@ -4003,7 +4005,7 @@ class Checker:
             out: dict[str, list[tuple[str, Any]]] = {}
             whole = any(v.lstrip().startswith(("{", "[", "<|python_tag|>")) for v in views)
             for call in text_calls(views, _live, named, declared):
-                if not whole and call[0].casefold() in user_defs:
+                if not whole and _norm(call[0]) in user_defs:
                     continue
                 out.setdefault(json.dumps(call, sort_keys=True, default=str), []).append(call)
             return out

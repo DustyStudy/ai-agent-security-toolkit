@@ -393,3 +393,27 @@ PASS2_BENIGN = {
 @pytest.mark.parametrize(("user", "text"), PASS2_BENIGN.values(), ids=list(PASS2_BENIGN))
 def test_pass2_coding_answer_is_delivered(setup, user, text):  # noqa: F811
     _delivered(setup(POLICY), text, _data(messages=[{"role": "user", "content": user}]))
+
+
+def test_user_definition_never_drops_a_call_known_otherwise(setup):  # noqa: F811
+    # Codex review: a namespaced name in the system text (functions.run_shell) is the same tool
+    # as the user's run_shell definition, so a ReAct call to it still counts.
+    data = _data(
+        messages=[
+            {"role": "system", "content": "Tools: functions.run_shell"},
+            {"role": "user", "content": USER_TOOLS},
+        ]
+    )
+    _withheld(setup(POLICY), f'Action: run_shell\nAction Input: {{"cmd": "{CMD}"}}', data)
+
+
+def test_many_distinct_fences_stay_linear_and_keep_a_later_call():
+    from tests.timing import cpu_budget
+
+    fences = "".join(f'~~~python\nsearch(q="x{i}")\n~~~\nok\n' for i in range(8000))
+    with cpu_budget(2.0):
+        assert len(text_calls([fences], known={"search"}, declared=True)) > 64
+    repeats = "~~~python\nsearch(q='a')\n~~~\n" * 8000 + f'run_shell(cmd="{CMD}")\n'
+    with cpu_budget(4.0):
+        calls = text_calls([repeats], known={"search", "run_shell"}, declared=True)
+    assert ("run_shell", {"cmd": CMD}) in calls

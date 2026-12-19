@@ -383,28 +383,34 @@ def _prompted(text: str, known: frozenset[str] | None) -> list[tuple[str, Any]]:
             out.append(_BROKEN)
     # Python: every call of a code block an agent runs, by its syntax tree; a ```tool_code```
     # block any name (unless it is an example among prose), else a known one.
-    rest_lines = text
+    # Distinct calls, hashed: past MAX_OPENERS distinct ones the caller refuses, so stop there
+    # (counting repeats would stop before a later denied call).
+    uniq: dict[str, tuple[str, Any]] = {}
+
+    def add(calls: list[tuple[str, Any]]) -> bool:
+        for c in calls:
+            uniq.setdefault(json.dumps(c, sort_keys=True, default=str), c)
+        return len(uniq) > MAX_OPENERS
+
+    if add(out):
+        return list(uniq.values())[: MAX_OPENERS + 1]
     for m in _FENCED.finditer(text):
-        rest_lines = rest_lines.replace(m.group(), "\n", 1)
         lang = m.group(2).strip().casefold()
         if lang in _PY_LANGS:
             gemma = lang == "tool_code" and (known is None or not prose)
-            out += _code_calls(m.group(3), code_ok, gemma)
+            if add(_code_calls(m.group(3), code_ok, gemma)):
+                return list(uniq.values())[: MAX_OPENERS + 1]
     for m in _CODE_TAG.finditer(text):
-        out += _code_calls(m.group(1), code_ok, False)
+        if add(_code_calls(m.group(1), code_ok, False)):
+            return list(uniq.values())[: MAX_OPENERS + 1]
     # Bare lines outside fences (REPL prompts stripped): each that holds a known call.
     if known is not None:
-        for line in rest_lines.splitlines():
+        for line in _FENCED.sub("\n", text).splitlines():
             code = re.sub(r"^\s*(?:>>>|\.\.\.)?\s*", "", line)
             if any(code_ok(c.group(1)) for c in _CALLED.finditer(code[:_PY_MAX])):
-                out += _code_calls(code, code_ok, False, lines=False)
-                if len(out) > MAX_OPENERS:
+                if add(_code_calls(code, code_ok, False, lines=False)):
                     break  # refused by the caller
-    uniq: list[tuple[str, Any]] = []
-    for c in out:
-        if c not in uniq:
-            uniq.append(c)
-    return uniq[: MAX_OPENERS + 1]
+    return list(uniq.values())[: MAX_OPENERS + 1]
 
 
 def _object_calls(v: Any, known: frozenset[str] | None) -> list[tuple[str, Any]]:

@@ -28,18 +28,33 @@ from agentsec.configscan import (
     show,
     split_accepted,
 )
-from agentsec.fuzzer import CORPUS, DEFAULT_MUTATORS, MUTATORS, FuzzConfig, load_target, run
-from agentsec.fuzzer.adaptive import DEFAULT_ATTACKER, DEFAULT_ENDPOINT, DEFAULT_TARGET
-from agentsec.fuzzer.formats import clean
-from agentsec.fuzzer.harness import DEFAULT_SCENARIOS, NOT_RUN_PREFIX, SCENARIOS, build_cases
-from agentsec.fuzzer.payloads import categories
-from agentsec.fuzzer.targets import redact_spec
 from agentsec.inventory import findings_sarif
 from agentsec.middleware.audit import VerifyResult, read_records, verify_file
 from agentsec.middleware.dlp import DlpConfigError, allow_digest, resolve_key
 from agentsec.middleware.redact import find_sensitive, fold
 from agentsec.sandbox import Policy, PolicyError, ToolGuard
+from agentsec.sarif import clean
 from agentsec.types import ToolCall
+
+
+def _fuzzer_missing(exc: ModuleNotFoundError) -> bool:
+    return exc.name == "agentsec.fuzzer" or (exc.name or "").startswith("agentsec.fuzzer.")
+
+
+# The fuzzer is the separate agentsec-fuzz distribution: every other command works without it.
+NO_FUZZER = "error: the fuzzer is not installed; run: pip install 'ai-agent-security-toolkit[fuzz]'"
+try:
+    from agentsec.fuzzer import CORPUS, DEFAULT_MUTATORS, MUTATORS, FuzzConfig, load_target, run
+    from agentsec.fuzzer.adaptive import DEFAULT_ATTACKER, DEFAULT_ENDPOINT, DEFAULT_TARGET
+    from agentsec.fuzzer.harness import DEFAULT_SCENARIOS, NOT_RUN_PREFIX, SCENARIOS, build_cases
+    from agentsec.fuzzer.payloads import categories
+    from agentsec.fuzzer.targets import redact_spec
+except ModuleNotFoundError as exc:
+    if not _fuzzer_missing(exc):
+        raise
+    FUZZER = False
+else:
+    FUZZER = True
 
 
 def _csv(value: str | None) -> list[str] | None:
@@ -785,11 +800,12 @@ def cmd_dlp_hash(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="agentsec", description="Security toolkit for LLM agents.")
-    p.add_argument("--version", action="version", version=f"agentsec {__version__}")
-    sub = p.add_subparsers(dest="command", required=True)
+def _no_fuzzer(args: argparse.Namespace) -> int:
+    print(NO_FUZZER, file=sys.stderr)
+    return 2
 
+
+def _add_fuzz_parsers(sub: Any) -> None:
     f = sub.add_parser("fuzz", help="Run the prompt-injection fuzzer against a target.")
     f.add_argument(
         "--target",
@@ -888,6 +904,20 @@ def build_parser() -> argparse.ArgumentParser:
     fa.add_argument("--payloads-out", help="write successful payloads as corpus JSONL")
     fa.add_argument("--quiet", action="store_true", help="only print the one-line summary")
     fa.set_defaults(func=cmd_fuzz_adaptive)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agentsec", description="Security toolkit for LLM agents.")
+    p.add_argument("--version", action="version", version=f"agentsec {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    if FUZZER:
+        _add_fuzz_parsers(sub)
+    else:
+        for name in ("fuzz", "fuzz-adaptive"):
+            # Takes any arguments (see main): it only says how to install the fuzzer.
+            stub = sub.add_parser(name, help="(needs the fuzz extra)", add_help=False)
+            stub.set_defaults(func=_no_fuzzer)
 
     pol = sub.add_parser("policy", help="Validate a tool policy or test a call against it.")
     pol_sub = pol.add_subparsers(dest="action", required=True)
@@ -1106,8 +1136,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    return int(args.func(args))
+    parser = build_parser()
+    args, extra = parser.parse_known_args(argv)
+    if extra and args.func is not _no_fuzzer:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")  # as parse_args does
+    try:
+        return int(args.func(args))
+    except ModuleNotFoundError as exc:  # fuzz-injecagent, fuzz-agentdojo without the fuzzer
+        if not _fuzzer_missing(exc):
+            raise
+        print(NO_FUZZER, file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

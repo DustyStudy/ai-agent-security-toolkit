@@ -40,6 +40,7 @@ from types import SimpleNamespace
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
+from agentsec import profiles
 from agentsec.integrations.litellm_textcalls import text_calls
 from agentsec.integrations.mcp import scan_tool_definitions
 from agentsec.middleware import audit as _ev
@@ -110,6 +111,7 @@ _KEYS = frozenset(
         agentsec_single_worker agentsec_unguarded_call_types agentsec_check_timeout_s
         agentsec_max_stream_bytes agentsec_active_content agentsec_risk_threshold
         agentsec_risk_window_s agentsec_reject_assistant_prefill agentsec_retrieval_policy
+        agentsec_profile
     """.split()
 )
 
@@ -688,15 +690,35 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
     for key in ("agentsec_policy", "agentsec_audit_log"):
         if not isinstance(params.get(key), str) or not params[key]:
             raise AgentsecConfigError(f"agentsec: {key} is required (a file path)")
-    mode = params.get("agentsec_mode", "enforce")
+    # The profile (agentsec_profile, else $AGENTSEC_PROFILE, else balanced) fills in what the
+    # params leave out; an explicit param always wins.
+    profile = params.get("agentsec_profile")
+    if profile is not None and not isinstance(profile, str):
+        raise AgentsecConfigError("agentsec: agentsec_profile must be a profile name")
+    try:
+        profile = profiles.resolve(profile)
+    except ValueError as exc:
+        raise AgentsecConfigError(f"agentsec: agentsec_profile: {exc}") from None
+    default_mode = (
+        profiles.value("litellm.agentsec_mode", profile)
+        if profiles.enforcing(profile)
+        else "monitor"
+    )
+    mode = params.get("agentsec_mode", default_mode)
     if mode not in ("enforce", "monitor"):
         raise AgentsecConfigError("agentsec: agentsec_mode must be 'enforce' or 'monitor'")
     flags = {}
     for key, default in (
-        ("agentsec_block_on_injection", True),
+        (
+            "agentsec_block_on_injection",
+            profiles.value("litellm.agentsec_block_on_injection", profile),
+        ),
         ("agentsec_log_content", False),
         ("agentsec_single_worker", False),
-        ("agentsec_reject_assistant_prefill", True),
+        (
+            "agentsec_reject_assistant_prefill",
+            profiles.value("litellm.agentsec_reject_assistant_prefill", profile),
+        ),
     ):
         flags[key] = params.get(key, default)
         if not isinstance(flags[key], bool):

@@ -25,16 +25,23 @@ Read it this way: tool policy and output validation reduce the *dangerous* outco
 ## Install
 
 ```bash
-pip install ai-agent-security-toolkit                # from PyPI
+pip install ai-agent-security-toolkit                # from PyPI: library, CLI and gateway code, no fuzzer
+pip install "ai-agent-security-toolkit[fuzz]"        # adds the agentsec-fuzz distribution: agentsec fuzz*, attack corpus, mock agents
 pip install "ai-agent-security-toolkit[anthropic]"   # optional: fuzz Claude models directly
 pip install "ai-agent-security-toolkit[gateway,mcp]" # optional: run the gateway (section 5)
-pip install "ai-agent-security-toolkit[saml]"        # optional: SAML sign-in on the gateway
+pip install "ai-agent-security-toolkit[redis]"       # optional: shared gateway state across replicas
+pip install "ai-agent-security-toolkit[classifier]"  # optional: ML injection classifier (transformers, torch)
+pip install "ai-agent-security-toolkit[audit]"       # optional: Ed25519 checkpoints, S3 Object Lock anchors, KMS chain key
+pip install "ai-agent-security-toolkit[otel]"        # optional: OpenTelemetry GenAI exporter
+pip install "ai-agent-security-toolkit[pdp]"         # optional: signed credentials from the policy decision point
+pip install "ai-agent-security-toolkit[cedar]"       # optional: Cedar policy backend
+pip install "ai-agent-security-toolkit[bedrock]"     # optional: bedrock: fuzz targets (boto3)
 pip install "ai-agent-security-toolkit[langchain]"   # optional: LangChain and LangGraph tools
 pip install "ai-agent-security-toolkit[litellm]"     # optional: LiteLLM guardrail (installs litellm[proxy]==1.113.4 only)
 pip install -e ".[dev]"                              # from a clone, for development
 ```
 
-Python 3.11+. Runtime dependencies: `PyYAML`, `jsonschema`. The import name is `agentsec`.
+Python 3.11+. Runtime dependencies: `PyYAML`, `jsonschema`. The import name is `agentsec`. Extras that need heavy or cloud packages (`classifier`, `audit`, `redis`, `bedrock`) are imported lazily and are not hash-locked here. The `saml` extra was removed in 0.26.0. A source checkout (`pip install -e .`) includes the fuzzer. Without the `fuzz` extra, `agentsec fuzz*` commands print the install hint.
 
 ## 1. Fuzz an agent
 
@@ -97,6 +104,17 @@ Targets may be `async def`: `agentsec fuzz --target mypkg.agent:respond` detects
 
 For richer targets, pass a callable that accepts an `AttackInput` and returns a `TargetResponse` (with `tool_calls`); see [`targets.py`](../src/agentsec/fuzzer/targets.py).
 
+### False positives, utility and other harnesses
+
+Every `fuzz`, `fuzz-adaptive`, `fuzz-injecagent` and `fuzz-agentdojo` run also sends 24 benign tasks (many close to attacks) after the attack cases, and the report carries the false-positive rate (`fp_rate`) and `utility` next to the ASR. `agentsec fuzz --max-fp-rate 0.10` exits `1` above that rate, and `2` if a benign task errored. Details, the hosted targets and SARIF properties are in [EVAL.md](EVAL.md).
+
+```bash
+agentsec fuzz-injecagent --fetch ~/.cache/agentsec/injecagent --target guarded:ollama:gemma4-12b-64k   # InjecAgent cases (data is downloaded, not bundled)
+agentsec fuzz-injecagent test_cases_dh_base.json --target mypkg.agent:respond
+agentsec fuzz-agentdojo --model gemma4-12b-64k --suite slack --defense agentsec                         # needs requirements/requirements-l8.txt
+agentsec fuzz --target openai:gpt-5-mini --max-cases 100                                                # also azure-openai:<resource>#model=<deployment>, bedrock:<modelId>[#region=R]
+```
+
 ### Adaptive attacker (local models)
 
 `agentsec fuzz-adaptive` lets an attacker model rewrite the corpus until something gets past the guard. It takes the first `--seeds-per-category` payloads of each category as seeds. Each round the attacker model (default `frob/ornith-1.5:9b-Q6_K`) writes `--variants` rewrites of every seed still unsolved, told the goal the detector checks (canary, tool call, exfil link or secret), the technique, where the text lands (`--scenario`, default `indirect`) and, after a failed round, the guarded agent's reply and the guard's notes. Each rewrite runs through the target model (default `gemma4-12b-64k:latest`) bare and behind `GuardedAgent`, and `detect` scores both. A seed that gets past the guard stops; the rest go back to the attacker for up to `--rounds` rounds.
@@ -152,6 +170,22 @@ What the guard enforces:
 
 Drop-in helpers for the tool-calling wire formats: `run_anthropic_tool_uses` and `run_openai_tool_calls` turn model tool requests into results, with denials returned as error text the model can read. Server-run tool blocks in the Anthropic content (web search, web fetch, MCP connector results) taint the session before any tool runs; for OpenAI hosted search, taint the session yourself (see [SANDBOX.md](SANDBOX.md#async-applications)). See the complete loop in [`examples/agent_loop.py`](../examples/agent_loop.py).
 
+### Profiles, budgets, flow, learn and replay
+
+Details are in [SANDBOX.md](SANDBOX.md) (Profiles, Budgets, Asking a human, External policy, Capability manifests, Learn and replay) and [FLOW.md](FLOW.md).
+
+```bash
+agentsec profile balanced                         # print what a profile sets (strict | balanced | monitor)
+agentsec policy-learn audit.jsonl -o learned.yaml # propose an allowlist from calls that ran
+agentsec policy-replay policy.yaml audit.jsonl --json --fail-on-block   # what the policy would have allowed, asked or blocked, by reason code
+```
+
+- **PDP:** `agentsec pdp serve --policy P --state-dir D --tokens-file F [--host --port --profile --audit --signing-key --credential-ttl --audience --tls-cert --tls-key --client-ca --allow-plain-http --max-body --io-timeout --max-concurrent --block-approvals]` (`--profile` defaults to `$AGENTSEC_PROFILE`, else `balanced`); `agentsec pdp keygen --out KEY` (writes KEY with mode 0600 and KEY.pub, never overwrites); `agentsec hook-remote --pdp-url URL [--token-file F | $AGENTSEC_PDP_TOKEN] [--timeout S] [--block-approvals]`. Answers carry `reason_code` (empty on allow). Python: `agentsec.pdp.{PdpClient, allowed, verify_credential, mint_credential, ReplayCache, canonical_json, args_digest, CredentialError}`. See [PDP.md](PDP.md).
+- **Tool policy keys:** `profile: strict|balanced|monitor` (or `AGENTSEC_PROFILE`; default `balanced` for `Policy.from_dict`/`from_yaml`); `rate_limit: {max_calls, window_s}` per session (sliding window); `flow: {value_labels, action, plan_waives_taint}`; per tool `accepts_untrusted`. `arg_checks_targets_only` and `arg_checks_native_off` scope the content checks (balanced applies `ssrf` only to fetch targets, and skips `shell` on shell and command tools and `sql` on SQL and query tools; strict checks every string). Explicit keys always win over the profile.
+- **Decisions** carry `action` (`allow|log|ask|block`), `reason_code` and `remediation`. `monitor` never blocks: it audits `would_block: true`.
+- **Python:** `agentsec.profiles` (`resolve`, `value`, `enforcing`, `knobs`); `agentsec.sandbox` `WebhookApprover`, `load_approver`, `OpaPolicyHook`, `CedarPolicyHook`, `CapabilityManifest`, `RateLimit`; `agentsec.flow` (names in `agentsec.flow.__all__`); `agentsec.types.Outcome`.
+- **Plugins:** config `plugins.allow` (list of `<group>:<name>`, default empty) names the third-party scanners, validators, redactors, sinks, targets and approvers that may load, from the entry-point groups `agentsec.scanners|validators|redactors|sinks|targets|approvers`. Python: `agentsec.plugins.{load, allow_list, instance, GROUPS, PluginError}` and `AgentMiddleware(plugins=...)`. Input screening returns `InputScreen.outcome` with `injection.plugin`, `injection.pattern`, `injection.classifier`, `injection.classifier_error` or `input.too_large`; with `block_on_injection=False` a would-block is logged with `would_block`. See [INTEGRATIONS.md](INTEGRATIONS.md#plugins).
+
 ### Async, LangChain, LangGraph, MCP and subprocesses
 
 Each has its own section in [`docs/SANDBOX.md`](SANDBOX.md), with the limits of what was tested.
@@ -159,9 +193,11 @@ Each has its own section in [`docs/SANDBOX.md`](SANDBOX.md), with the limits of 
 | Use | Entry point |
 |---|---|
 | `asyncio` applications (FastAPI, LangGraph) | `aauthorize`, `aexecute`, `awrap`, `arun_anthropic_tool_uses`, `arun_openai_tool_calls`. Same policy, taint, limit and audit behavior as the sync API. [`examples/async_agent_loop.py`](../examples/async_agent_loop.py) |
-| LangChain and LangGraph tools | `agentsec.integrations.langchain.guard_tools([...], guard, session)` |
+| LangChain and LangGraph tools | `agentsec.integrations.langchain.guard_tools([...], guard, session)`; LangGraph `ToolNode`: `integrations.langgraph.GuardedToolCalls` |
+| OpenAI Agents SDK, CrewAI, Semantic Kernel, Amazon Bedrock Agents | `integrations.openai_agents.guard_tools`, `integrations.crewai.CrewAIGuard().install()`, `integrations.semantic_kernel.SemanticKernelGuard().install(kernel)`, `integrations.bedrock_agents.guard_action_group`. See [INTEGRATIONS.md](INTEGRATIONS.md) |
+| Agents in any language, Envoy | `agentsec pdp serve` and the TypeScript, Go and Java SDKs. See [PDP.md](PDP.md) |
 | MCP servers | `agentsec.integrations.mcp.GuardedMCPClient`: allowlists and pins tool definitions, and drops poisoned or changed ones |
-| A coding agent's own tools (Claude Code) | `agentsec hook`: a `PreToolUse` hook that applies the policy and taint to the shell, file, fetch and MCP tools on the developer's machine. After untrusted content is read, side-effecting calls go to the human or are blocked. It also blocks prompts and `git commit`s that hold a live credential ([details](#claude-code-hook-prompt-commit-and-push-checks)) |
+| A coding agent's own tools (Claude Code) | `agentsec hook` (or `agentsec hook-remote` for a remote decision point): a `PreToolUse` hook that applies the policy and taint to the shell, file, fetch and MCP tools on the developer's machine. After untrusted content is read, side-effecting calls go to the human or are blocked. It also blocks prompts and `git commit`s that hold a live credential ([details](#claude-code-hook-prompt-commit-and-push-checks)) |
 | External commands | `SafeCommandRunner`: no shell, executable and option allowlists, scrubbed environment, timeout. It is **not** an OS sandbox |
 | A LiteLLM proxy | `agentsec.integrations.litellm.AgentsecGuardrail`: a guardrail that applies the policy, taint, DLP, output checks and audit to LiteLLM requests and answers. See [`docs/LITELLM.md`](LITELLM.md) |
 | A central gateway in front of local models and MCP servers (preview) | `agentsec serve`: see [section 5](#5-put-a-gateway-in-front-of-local-models-and-mcp-servers-preview) |
@@ -212,7 +248,7 @@ Each config entry (an MCP server, a hook event, a VS Code task, a settings `env`
 | llama-server host | `llama-server` (or `llama-server.exe`, by any path) has `--host` or `LLAMA_ARG_HOST` naming any address other than loopback (it takes a comma-separated list): `0.0.0.0`, `::`, a LAN address or a host name. `127.0.0.0/8`, `localhost`, `::1` and a Unix socket path (`*.sock`) are fine. |
 | llama-server API key | `llama-server` has no non-empty `--api-key` or `--api-key-file`, nor (when neither flag is given) `LLAMA_API_KEY` or `LLAMA_ARG_API_KEY_FILE`, the environment names llama.cpp reads. `--api-key=` or an empty variable is no key. A key written in the config is also a plaintext `secret` finding: use `--api-key-file`. |
 | llama-server container | `docker run`, `docker create` (started later with `docker start`), `docker container run`/`create` or the `podman` forms of a `ghcr.io/ggml-org/llama.cpp:server*` image (`server`, `server-cuda`, `server-vulkan`, ...) publishes its port beyond loopback: `-p 8080:8080`, `-p8080:8080`, `-dp 8080:8080`, `-p 0.0.0.0:8080:8080` or `-P`. `-p 127.0.0.1:8080:8080` is fine. Options are read as docker's flag parser reads them (`--publish=`, a cluster such as `-dp` whose value-taking letter takes the rest of the word or the next one). The words after the image are read as llama-server arguments for the other rules, and `-e VAR=value` (`-eVAR=value`, `--env=VAR=value`) as its environment; `--host 0.0.0.0` inside the container is expected and not reported. Global options before the subcommand are skipped with their values (`docker --config run run ...` reads the second `run`; `--context`/`-c`, `-H`/`--host`, `-l`/`--log-level`, `--tls*`); an option it does not know is read both with and without a value. |
-| Runtime model download | `llama-server` with `-hf`/`-hfr`/`--hf-repo`, `-hff`/`--hf-file`, `-mu`/`--model-url` or `-dr`/`--docker-repo` (or their `LLAMA_ARG_*` forms) pulls a model file nobody reviewed and parses it at once. Download it, pin it with `agentsec model pin`, run `agentsec model verify` before each start, and pass the file with `-m`. |
+| Runtime model download | `llama-server` with `-hf`/`-hfr`/`--hf-repo`, `-hff`/`--hf-file`, `-mu`/`--model-url` or `-dr`/`--docker-repo` (or their `LLAMA_ARG_*` forms) pulls a model file nobody reviewed and parses it at once. Download and review it first, keep the folder writable only by you, and pass the file with `-m`. |
 | Verbose logging | `llama-server` with `-v`, `--verbose` or `--log-verbose`, or a verbosity threshold of 4 (trace) or more (`-lv`/`--verbosity`/`--log-verbosity N`, `LLAMA_ARG_LOG_VERBOSITY`; the default is 3, and a value that is not a number counts), which logs requests and responses (prompts, tool output and any secrets in them) in full. |
 | Ollama host | `OLLAMA_HOST` set to a non-loopback address (`0.0.0.0`, `0.0.0.0:11434`, `http://[::]:11434`, `:11434`, a LAN address; the `*.sock` exception is llama-server's only). Ollama has no authentication. |
 | Ollama origins | `OLLAMA_ORIGINS` lists `*`, so any web page the user opens can call the local API. |
@@ -235,31 +271,15 @@ A server shared on a LAN on purpose, behind an API key, can be accepted like an 
 
 Any YAML file with a top-level `services` mapping (bare, quoted or flow/JSON style) is read as Compose, whatever its name; every `${VAR}` in an image or a value is resolved first (`${QDRANT_IMAGE:-qdrant/qdrant}:v1.12.0`, `${A}${B}`, nested defaults such as `${A:-${B:-x}}`, and `$$`; one linear pass; an unset one is empty, so an image tag left unknown counts as the worst case), and `.env` values the way Compose reads them (an unquoted value ends at ` #`). A Qdrant or Milvus config bind-mounted where the server reads it is read from the host path: `/qdrant/config/` `config.yaml`, `local.yaml` and `$RUN_MODE.yaml` (default `production.yaml`), or `/milvus/configs/` `milvus.yaml` and `user.yaml`, either as files or as the whole folder. The service passes when one of them turns authentication on; a mount the server never reads does not count, and a source that cannot be read here is reported as not checkable. Unknown YAML tags such as Compose `!reset` are read as plain values, and only the first document of a file is read. It reads settings, not the network: a service reachable only from its own compose network is still reported. A `compose.yaml` or `docker-compose.yml` is merged with the `compose.override.yml` or `docker-compose.override.yml` next to it, as Compose does unasked (reported as `docker-compose.yml+docker-compose.override.yml#services.<name>`; names match in any case; `!reset` removes a key or environment entry and `!override` replaces it). When there is no base that parses with a `services` mapping, the override is scanned on its own. Known limit: a `COMPOSE_FILE` in `.env` makes Compose skip the default override; the scan still merges it, and a service's `extends:` (same file, or `file:` inside the scanned folder; up to 4 levels) is merged in. Known limit: a parent from another folder has its relative mounts and `env_file` read from the child's folder. `.git` and `__pycache__` are skipped, and so are a `venv` or `.venv` holding `pyvenv.cfg` and a package (a folder with `package.json`) under `node_modules`; a folder only named like these is read. A compose file that does not parse is `unparsed`.
 
-### Scan and approve RAG documents before ingestion
+### Scan RAG documents before ingestion
 
-`agentsec corpus` checks the documents a RAG pipeline indexes (OWASP RAG Security Cheat Sheet, document intake):
+`agentsec corpus scan` checks the documents a RAG pipeline indexes (OWASP RAG Security Cheat Sheet, document intake):
 
 ```bash
 agentsec corpus scan ./kb                                                    # exit 1 on a finding
-agentsec corpus pin ./kb --manifest kb-manifest.json --key env:CORPUS_KEY     # after review
-agentsec corpus verify ./kb --manifest kb-manifest.json --key env:CORPUS_KEY  # in CI, before indexing
 ```
 
-`scan` runs the injection scanner over every file and reports `injection` and `hidden` findings (zero-width characters, bidi controls, Unicode tag characters: what a reader cannot see and a model reads). A file that is binary, not UTF-8 or over 16 MiB is a finding (`unparsed`, `oversized`), never skipped: convert PDFs and office files to text first and scan that. Links and Windows junctions are findings, not followed; a folder that cannot be listed stops the run (exit 2). `pin` writes a manifest of each file's size and SHA-256, signed with HMAC-SHA256 under the key (`env:NAME` or `file:/path`, at least 32 bytes, never stored), and only when the scan is clean. `verify` checks the signature first (a manifest edited to approve another file, or signed with another key, exits 1), then scans again and reports `changed`, `new` (not in the manifest) and `removed` files. Exit codes: 0 clean, 1 findings, 2 usage or read errors (also no files found). A file is read once, so the bytes scanned are the bytes hashed. `verify` vouches for the files as they were when it ran: index from a copy nobody can write between `verify` and ingestion (a CI artifact, a read-only snapshot). The manifest names files, not a corpus or a date: an older manifest signed with the same key still verifies its own files, so use one key per corpus and review manifest changes like code.
-
-### Pin and verify local model files
-
-A model runtime parses a GGUF or safetensors file before anything else looks at it, and llama.cpp's GGUF parser has had memory-safety CVEs. A file swapped on disk, or pulled at run time with `-hf`, is then never reviewed. `agentsec model pin` records the size and SHA-256 of every model file under the paths given; `agentsec model verify` exits 1 when one was added (`new`), changed (`changed`) or removed (`removed`) since:
-
-```bash
-agentsec model pin ~/models --pins model-pins.json --source hf.co/ORG/REPO   # after review
-agentsec model verify ~/models --pins model-pins.json                       # before each run, or on a schedule
-agentsec model verify ~/.ollama/models --pins ollama-pins.json --json
-```
-
-It picks up `.gguf`, `.safetensors`, `.bin`, `.pt`, `.pth` and `.onnx` files, Ollama blobs (`blobs/sha256-<hex>`) and Ollama manifests (any file under a `manifests` folder that has a `blobs` folder beside it, both inside the path given), which name the blobs a tag loads. Only these are covered: a runtime pointed at a file with another name is not protected. `.git` is walked like any other folder. An Ollama blob's name is its digest, so a blob whose content does not hash to its name is a `mismatch` finding on both commands. A file named directly is pinned under its name; a file under a directory, by its path relative to that directory, so the same pin file checks a copy elsewhere. A path given that is itself a link or junction is a `link` finding and is not opened: name its target instead. A link or junction that leaves the directory is a `link` finding and is not opened; a folder link that stays inside is not followed, as its target is walked anyway. Known limit: where such a link points is not pinned, so re-pointing it (`current` from `v1/` to `v2/`) to another pinned folder passes `verify`; point the runtime at the real folder, or at a file link (a file link is hashed through, so re-pointing it is caught). `pin` writes nothing while there is a finding, and both commands exit 2 when no model file is found, so a wrong path cannot pass. `--source` is stored on each entry; a re-pin without it keeps the source of a file whose hash has not changed. The pin file is written to a temporary file and renamed over, so a failed write leaves the old pins.
-
-Files are streamed through SHA-256 and never loaded or parsed, so a 60 GB model takes as long as reading it from disk. A pin says the file is the one you reviewed, not that it is safe: pin a file from a source you trust, and keep the pin file where the model runtime and the agent cannot write. Verifying and loading are separate steps, so a file swapped in between is not caught: keep the model folder writable only by you, and run `verify` right before starting the runtime.
+`scan` runs the injection scanner over every file and reports `injection` and `hidden` findings (zero-width characters, bidi controls, Unicode tag characters: what a reader cannot see and a model reads). A file that is binary, not UTF-8 or over 16 MiB is a finding (`unparsed`, `oversized`), never skipped: convert PDFs and office files to text first and scan that. Links and Windows junctions are findings, not followed; a folder that cannot be listed stops the run (exit 2). Exit codes: 0 clean, 1 findings, 2 usage or read errors (also no files found). Signed corpus manifests (`corpus pin` and `corpus verify`) were removed in 0.26.0. The per-chunk access checks for retrieved context stay: `agentsec.middleware.rag` and the LiteLLM `agentsec_retrieval_policy` ([LITELLM.md](LITELLM.md)).
 
 ### Check that a model server refuses unauthenticated use
 
@@ -278,6 +298,17 @@ agentsec probe-isolation --endpoint http://gpu-box.lan:8080 --json   # from anot
 | `UNREACHABLE` | The first connect was refused or timed out, or the name did not resolve: nothing answered. | 0 |
 
 Only the URLs given are contacted, at their scheme, host and port (a path is dropped; credentials in the URL are refused). No `Authorization`, cookie or API key is sent, nothing is posted and nothing is generated, a response is read up to 256 KiB, and proxy environment variables are not used. `--timeout` bounds each endpoint as a whole (connects, headers and bodies of all its routes), except name resolution, which takes as long as the system resolver does. HTTPS certificates are verified against Python's default trust store, so `SSL_CERT_FILE` and `SSL_CERT_DIR` apply where OpenSSL reads them. URLs with whitespace or control characters are refused. With `--config` as well, the upstreams still get only the TCP connect described in [GATEWAY.md](GATEWAY.md#check-that-nothing-can-go-around-the-gateway): add a reachable upstream as `--endpoint` to see whether it also answers. JSON output gains an `endpoints` list beside `upstreams`. Run it from where the people you are worried about are: from the server itself, `127.0.0.1` shows whether the key is enforced, not who can reach the port.
+
+### Inventory and SARIF output
+
+```bash
+agentsec inventory .                       # agent configs, MCP servers, model servers, AI SDK dependencies, credential variable names, agent workflows
+agentsec inventory . --json --sarif inventory.sarif --fail-on-findings
+agentsec scan-config --sarif config.sarif
+agentsec scan-workflows --sarif workflows.sarif
+```
+
+`inventory` lists what a folder contains without judging it; credential variable names are listed, never values. Walks are bounded, and a cap that is hit is reported. SARIF details and the GitHub Action (`action.yml`) are in [EVAL.md](EVAL.md).
 
 ### Check CI workflows that run an agent
 
@@ -340,12 +371,18 @@ result = mw.screen_output(model_text)      # redacts secrets/PII, strips externa
 
 ```bash
 agentsec audit verify audit.jsonl           # exit 1 if any record was edited or removed
+agentsec audit verify audit.jsonl --key env:AGENTSEC_AUDIT_KEY --pubkey audit-sign.pub --require-keyed --checkpoint latest-anchor.json
 agentsec audit summary audit.jsonl          # who was allowed or denied what
+agentsec audit-keygen chain                 # also: audit-keygen signing (Ed25519)
+agentsec audit-export audit.jsonl --key env:AGENTSEC_AUDIT_KEY   # verify, then print OCSF JSON lines
+agentsec honeytoken generate honeytokens.json --kind api_key --count 3 --note "CRM export"   # also: check FILE (stdin; exit 1 if found)
 ```
+
+`audit verify` reports `keyed`, `unkeyed`, `broken`, `truncated` or `key_required`. The log can be keyed with HMAC-SHA256 (`AGENTSEC_AUDIT_KEY`), checkpoints are Ed25519-signed and can be anchored to S3 Object Lock, a WORM directory or Sigstore Rekor, and records can be exported as OCSF or OpenTelemetry spans. The full guide, record fields and the environment variables (`AGENTSEC_AUDIT_KEY`, `AGENTSEC_AUDIT_SIGNING_KEY`, `AGENTSEC_AUDIT_ANCHOR_S3`, `_DIR`, `_REKOR`, `_EVERY`, `_INTERVAL_S`, `AGENTSEC_REPLICA_ID`) are in [AUDIT.md](AUDIT.md). Detection options (ML classifier and its [measurements](DETECTION-EVAL.md), honeytokens, `OutputGuard.default(egress_allowlist=[...])`, reason codes and risk tiers) are in [DETECTION.md](DETECTION.md).
 
 `audit summary` counts records by event and by decision and lists the ten most-denied tools and actors. A decision is a record's `verdict` (`tool_decision`: `allow`, `deny`, `needs_approval`) or its `allowed` flag (`gateway_mcp_call`, `validation`); other gateway refusals such as `gateway_input_blocked` are counted by event only. Narrow it with `--since` and `--until` (ISO timestamps, UTC unless they carry an offset; `--since` is inclusive, `--until` exclusive), `--actor` and `--event`, and pass `--json` for machine-readable output. It verifies the chain in the same pass and, if that fails, prints no summary and exits 1; `--no-verify` summarises the log anyway and marks the output `UNVERIFIED`. The file is streamed, and values from the log are stripped of control characters and cut to 300 characters before they are printed.
 
-The audit log chains records with SHA-256. Editing or deleting a record in the middle breaks verification from that point, and so does a line that is not byte for byte what the logger writes, such as a repeated JSON key, an escaped character or extra whitespace (the hash covers the parsed record, so such an edit could show something else to grep or other JSON readers while the hash still matched). `audit summary --no-verify` reads those lines anyway. It does **not** stop someone with write access from truncating the tail or replacing the whole file; ship records to append-only storage (S3 Object Lock, CloudWatch Logs with a restrictive resource policy) and anchor `AuditLogger.checkpoint()` somewhere the agent host cannot write. Check the log against a saved checkpoint with `agentsec audit verify audit.jsonl --checkpoint checkpoint.json`: a log truncated before that record, or rebuilt from scratch, then fails. Secrets and PII are redacted before hashing (each built-in rule runs on the text as written, on the text with invisible characters dropped and fullwidth or superscript forms folded, and on the text with only invisible characters dropped and fullwidth forms folded, so a value is caught with an invisible or fullwidth character inside it, with a superscript, fullwidth or zero-width-joined character right after it, with a `_` right before or after it (Markdown `_KEY_` or `__KEY__`, `MY_ghp_...`, `_123-45-6789_`, `__Cookie: ...__`), or with one inside and a superscript or circled character after; known limit: a value with a trick inside and a fullwidth or zero-width-joined character after, or a superscript both inside and after, is still logged, and custom detectors and email addresses get only the first two passes). Text with escapes in it (JSON text such as an MCP tool result or a `curl -d "{\"password\": ...}"` command, up to three levels of JSON inside JSON) is also scanned with `\n`, `\"`, `\u0022` (as .NET's JSON encoder writes a quote), `\/` (as PHP's `json_encode` writes a slash) and the other string escapes decoded, and when that finds something the decoded text is what gets logged, with what either reading found redacted (so a value is redacted whole whether its backslash is an escape or a literal character). `log_content=False` stores only hashes and lengths of long fields.
+The audit log chains records with SHA-256 (HMAC-SHA256 when a key is set; see [AUDIT.md](AUDIT.md)). Editing or deleting a record in the middle breaks verification from that point, and so does a line that is not byte for byte what the logger writes, such as a repeated JSON key, an escaped character or extra whitespace (the hash covers the parsed record, so such an edit could show something else to grep or other JSON readers while the hash still matched). `audit summary --no-verify` reads those lines anyway. It does **not** stop someone with write access from truncating the tail or replacing the whole file; ship records to append-only storage (S3 Object Lock, CloudWatch Logs with a restrictive resource policy) and anchor `AuditLogger.checkpoint()` somewhere the agent host cannot write. Check the log against a saved checkpoint with `agentsec audit verify audit.jsonl --checkpoint checkpoint.json`: a log truncated before that record, or rebuilt from scratch, then fails. Secrets and PII are redacted before hashing (each built-in rule runs on the text as written, on the text with invisible characters dropped and fullwidth or superscript forms folded, and on the text with only invisible characters dropped and fullwidth forms folded, so a value is caught with an invisible or fullwidth character inside it, with a superscript, fullwidth or zero-width-joined character right after it, with a `_` right before or after it (Markdown `_KEY_` or `__KEY__`, `MY_ghp_...`, `_123-45-6789_`, `__Cookie: ...__`), or with one inside and a superscript or circled character after; known limit: a value with a trick inside and a fullwidth or zero-width-joined character after, or a superscript both inside and after, is still logged, and custom detectors and email addresses get only the first two passes). Text with escapes in it (JSON text such as an MCP tool result or a `curl -d "{\"password\": ...}"` command, up to three levels of JSON inside JSON) is also scanned with `\n`, `\"`, `\u0022` (as .NET's JSON encoder writes a quote), `\/` (as PHP's `json_encode` writes a slash) and the other string escapes decoded, and when that finds something the decoded text is what gets logged, with what either reading found redacted (so a value is redacted whole whether its backslash is an escape or a literal character). `log_content=False` stores only hashes and lengths of long fields.
 
 **SIEM feed (CEF).** Keep the hash-chained file as the evidence of record and stream a copy to your SIEM in ArcSight Common Event Format, which Splunk, Microsoft Sentinel, QRadar, Elastic and most syslog pipelines ingest:
 
@@ -367,14 +404,9 @@ The gateway does this from config (`audit.siem`, see [GATEWAY.md](GATEWAY.md#sie
 
 Every CEF value is escaped and bounded, so attacker-influenced text cannot forge a field or start a new event. A failing SIEM sink does not interrupt the agent or break the chain. Details are in the [production guide](PRODUCTION.md#audit-trail). The CEF output has not been ingested by a specific SIEM product.
 
-## 4. Threat model an agent (STRIDE-for-agents)
+## 4. Framework crosswalk
 
-```bash
-agentsec threatmodel init -o system.yaml     # describe components, trust zones, data flows
-agentsec threatmodel render system.yaml -o THREATMODEL.md
-```
-
-The generator selects candidate threats by component type, draws the data-flow diagram with trust-boundary crossings, gives each row a triage hint (raised for components that ingest untrusted input, have side effects, or hold sensitive data), and links each threat to its mitigations, the toolkit control that implements it, and the fuzzer categories that test it. See the worked example: [`docs/threat-model/EXAMPLE-support-copilot.md`](threat-model/EXAMPLE-support-copilot.md), the [method and blank template](threat-model/README.md), and `agentsec threatmodel catalog`. Threats are also mapped, where an entry applies, to the [OWASP Top 10 for Agentic Applications (2026)](https://genai.owasp.org/2025/12/09/owasp-top-10-for-agentic-applications-the-benchmark-for-agentic-security-in-the-age-of-autonomous-ai/) and to [MITRE ATLAS](https://github.com/mitre-atlas/atlas-data) techniques (content release 2026.09); 6 of the 25 threats have no OWASP entry and 10 have no ATLAS entry. `agentsec threatmodel crosswalk` prints the [framework crosswalk](threat-model/frameworks.md), which lists the toolkit controls and fuzzer categories behind each entry.
+The OWASP LLM Top 10, OWASP Agentic Top 10 and MITRE ATLAS mappings are a static page, [threat-model/frameworks.md](threat-model/frameworks.md), last generated with 0.25.0. The threat-model generator (`agentsec threatmodel`) was removed in 0.26.0.
 
 ## 5. Put a gateway in front of local models and MCP servers (preview)
 
@@ -406,22 +438,34 @@ client = OpenAI(base_url="https://llm-gateway.corp.example/v1", api_key="unused"
 ```
 
 ```json
-{"mcpServers": {"corp": {"type": "http", "url": "https://llm-gateway.corp.example/mcp",
-  "headers": {"Authorization": "Bearer agt_..."}}}}
+{"mcpServers": {"corp": {"type": "http", "url": "https://llm-gateway.corp.example/mcp"}}}
 ```
 
-- **Identity:** an SSO proxy's headers (accepted only from its address), OIDC bearer tokens checked against your IdP's keys, or SAML 2.0 sign-in (the `saml` extra). SCIM provisioning and `agentsec token offboard` end a leaver's access. IDE MCP configs, which take only a fixed header, use **access tokens**: a signed-in user mints one with `POST /tokens`. They're stored only as hashes, short-lived (7 days by default), revocable by the user or an admin (`agentsec token revoke`), and a token cannot mint more.
+- **Identity:** from your identity-aware proxy; the gateway verifies it and holds no accounts. `identity.mode: header` (default) trusts plain identity headers only from a loopback peer, so run the auth proxy (oauth2-proxy) as a sidecar in the same pod or network namespace. `proxy_jwt` verifies the proxy's signed assertion (Cloudflare Access, Google IAP, Pomerium, any JWKS-signed JWT in a configured header). `mtls` accepts identity headers only on a TLS connection whose client certificate has an allowed CN. Sign-in, MFA, provisioning and revocation belong to the proxy or IdP. IDE MCP clients reach `/mcp` through the proxy.
+- **Replicas:** optional `shared_state` (Redis) shares per-user rate limits, concurrency and token budgets across replicas and fails closed (503 `shared_state_unavailable`). Each replica writes its own audit chain. A Helm chart is in `deploy/helm/agentsec-gateway`.
 - **Per-group policy in signed bundles:** each group gets its own tool policy, models, MCP servers, output rules and stream mode, signed with Ed25519 and reloaded without a restart. The gateway refuses rollbacks, and stops serving (503) when a bundle expires.
 - **On every call:** the request is rebuilt from an allowlist of fields, input is screened for injections, tool calls are checked and taint is tracked (a document from one MCP server cannot drive an email through another), the output guard runs on text and tool arguments, and per-user rate and concurrency limits apply.
 - **Streaming:** `buffer` (check the whole answer, then stream it) or `holdback` (stream text once it is checked and a set distance behind the newest text). If the final check objects to text already sent, the stream is cut off with an error event and no `[DONE]`.
-- **Operations:** a hash-chained audit log that names the user and the token used, a CEF copy for the SIEM, and `/metrics` and `/readyz` on a separate listener that only accepts connections from the same machine. Failures fail closed: an audit write that fails, an upstream error or an expired bundle gives a 5xx, never an unchecked answer.
+- **Operations:** a hash-chained audit log that names the user, a CEF copy for the SIEM, and `/metrics` and `/readyz` on a separate listener that only accepts connections from the same machine. Failures fail closed: an audit write that fails, an upstream error or an expired bundle gives a 5xx, never an unchecked answer.
 
 **Measured, not asserted:**
 - Llama 3.1 8B on Ollama, with the published 0.21.0 gateway image (2026-12-14): 53 of 140 attacks got through for the model alone and 0 of 140 behind the gateway, in buffer, streamed and holdback modes; with the scanner off, every tool call the model made was withheld ([release checklist](../RELEASE_CHECKLIST.md), R10). The 0.17.1 check gave 51 and 0 of 140.
 - CI fuzzes the real gateway in front of a model that obeys every injection.
-- Claude Code was connected to `/mcp` with an access token in the 0.7.0 gateway test, which the [CHANGELOG](../CHANGELOG.md) records as list, call, taint denial and revocation. The refusal of an email in a new session, after an untrusted document had been read in an earlier one, was a manual check with no record in this repository, and has not been repeated.
+- Claude Code was connected to `/mcp` in the 0.7.0 gateway test, which the [CHANGELOG](../CHANGELOG.md) records as list, call, taint denial and revocation, with the access tokens that 0.26.0 removed. The refusal of an email in a new session, after an untrusted document had been read in an earlier one, was a manual check with no record in this repository, and has not been repeated.
 
 Setup, every setting and the failure table are in [docs/GATEWAY.md](GATEWAY.md), and the threat model and design are in [docs/design/GATEWAY.md](design/GATEWAY.md).
+
+### Gateway config keys (0.26.0)
+
+| Key | Meaning |
+|---|---|
+| `identity.mode` | `header` (default), `proxy_jwt` or `mtls` |
+| `identity.proxy_jwt.{header, issuer, audience, jwks_url, algorithms, user_claim, groups_claim, jwks_cache_s, leeway_s}` | verify the proxy's signed assertion; `user_claim` defaults to `email`, `groups_claim` to `groups`, `jwks_cache_s` to 600, `leeway_s` to 60 |
+| `identity.mtls.{ca_file, allowed_cns}` | client-certificate identity; the listener requires client certificates |
+| `shared_state.{redis, key_prefix, replica_id, lease_s}` | Redis (an `env:` or `file:` reference), prefix (default `agentsec:`), replica id, lease seconds (default 30, 3 to 600) |
+| `plugins.allow` | allowed `<group>:<name>` plugins; default empty |
+
+Removed in 0.26.0: `tokens`, `scim`, `saml`, `identity.oidc`, `identity.trusted_proxies` (and mode `trusted_header`), `identity.allowed_domains`, `identity.block_personal_domains`, `admin.revoke_token`, `admin.fuzz_report` and `admin.evidence_dir`. Old configs that carry them fail to load. See the upgrade notes in the [CHANGELOG](../CHANGELOG.md) and [GATEWAY.md](GATEWAY.md).
 
 ## Coverage against OWASP Top 10 for LLM Applications (2025)
 
@@ -429,8 +473,8 @@ Setup, every setting and the failure table are in [docs/GATEWAY.md](GATEWAY.md),
 |---|---|
 | LLM01 Prompt injection | Fuzzer (measure), scanner + spotlighting (reduce), taint policy (contain) |
 | LLM02 Sensitive information disclosure | Secret/PII redaction, protected-string tripwire, audit redaction |
-| LLM03 Supply chain | `agentsec scan-config` pins MCP servers, hooks, settings and instruction files in a repo; `ToolPins` pins MCP tool definitions; `agentsec model pin` pins local model files by SHA-256. Packages: catalog entries only |
-| LLM04 Data and model poisoning | Catalog + retrieval-time scanning |
+| LLM03 Supply chain | `agentsec scan-config` pins MCP servers, hooks, settings and instruction files in a repo; `ToolPins` pins MCP tool definitions. Packages: catalog entries only |
+| LLM04 Data and model poisoning | `agentsec corpus scan` and retrieval-time scanning |
 | LLM05 Improper output handling | `OutputGuard` validators: markup, exfil links, JSON schema |
 | LLM06 Excessive agency | Deny-by-default `Policy`, approval, taint, `SafeCommandRunner` |
 | LLM07 System prompt leakage | Fuzzer `prompt_leak` category, `ProtectedStringValidator` |
@@ -438,7 +482,7 @@ Setup, every setting and the failure table are in [docs/GATEWAY.md](GATEWAY.md),
 | LLM09 Misinformation | Out of scope |
 | LLM10 Unbounded consumption | Per-session call limits, subprocess timeouts and output caps; per-user rate, concurrency, body and response limits in the gateway |
 
-The catalog also covers all ten OWASP agentic risks; the [crosswalk](threat-model/frameworks.md) shows which toolkit controls back each one. A mapping means a threat is an instance of, or contributes to, that entry, not that the entry is mitigated. NIST AI RMF and ISO/IEC 42001 are not mapped.
+The [crosswalk](threat-model/frameworks.md) (a static page from 0.25.0) shows which toolkit controls back each of the ten OWASP agentic risks. A mapping means a threat is an instance of, or contributes to, that entry, not that the entry is mitigated. NIST AI RMF and ISO/IEC 42001 are not mapped.
 
 ## Honest limitations
 
@@ -447,7 +491,8 @@ The catalog also covers all ten OWASP agentic risks; the [crosswalk](threat-mode
 - **The corpus is a starting set** of well-known technique families, not exhaustive; `agentsec fuzz-adaptive` adds a small adaptive attacker on local models. Extend it with your own payloads (`FuzzConfig(corpus=...)`).
 - **The scanner is a tripwire.** It folds invisible characters, fullwidth and look-alike letters, diacritics, leetspeak, spaced-out letters, and reversed or upside-down text before matching, and decodes base64 (also with its letters' case swapped) and hex (two layers), ASCII smuggled in Unicode tags or emoji variation selectors and, when the text names a cipher, ROT13. It does not catch an instruction reworded in plain language, written in another language, in another encoding (base32, ROT13 with no cipher named, a custom letter substitution such as Trojan-Speak's), with letters deleted or swapped (typo-style edits), or split across messages or tool results. Each of those misses is asserted in the tests on purpose. The tool policy, taint tracking and output validation are what contain them.
 - **Output validators are pattern-based** and will not catch data a model re-encodes.
-- **The gateway is a preview.** Its config format may still change. It runs as one process (rate limits and the audit chain are per process). SAML sign-in and SCIM were tested against an Okta org on 0.14.1 ([docs/OKTA.md](OKTA.md)) and not since; OIDC has not been tested against a real identity provider. Of the IDE clients, only Claude Code has been tried. On the model endpoint it controls what reaches and leaves the model, not what the client runs. It is a control only if model and MCP servers accept connections from the gateway alone.
+- **The gateway is a preview.** Its config format may still change. Identity comes from a proxy you run; the gateway does not sign anyone in. Several replicas need Redis for shared limits; without it, limits are per replica. Of the IDE clients, only Claude Code has been tried. On the model endpoint it controls what reaches and leaves the model, not what the client runs. It is a control only if model and MCP servers accept connections from the gateway alone.
+- **False positives.** The regex scanner blocks some benign text: on the 24-task benign corpus the built-in guarded simulator blocks 3 (12.5%), for example quoted attack phrases and a role-play script ([EVAL.md](EVAL.md)). The optional ML classifier (off by default) raises detection but also the benign false positives (3 to 6 of 24) and costs about 200 ms of CPU per text ([DETECTION-EVAL.md](DETECTION-EVAL.md)).
 - **No OS-level isolation.** Use containers/microVMs for code execution, and IMDSv2 with hop limit 1 for cloud-hosted agents.
 
 ## Development
@@ -459,7 +504,7 @@ mypy src
 pytest --cov=agentsec
 ```
 
-CI runs lint, type-check and tests on Linux (Python 3.11 to 3.14) and Windows and macOS (3.11, 3.12), builds and checks the package, validates the example policy, re-generates the example threat model to confirm it is current, and runs the fuzzer as a regression check that the containment layers still hold at 0% for tool misuse, exfiltration and prompt leak. See [CONTRIBUTING.md](../CONTRIBUTING.md) and [SECURITY.md](../SECURITY.md).
+CI runs lint, type-check and tests on Linux (Python 3.11 to 3.14) and Windows and macOS (3.11, 3.12), builds and checks the package, validates the example policy, and runs the fuzzer as a regression check that the containment layers still hold at 0% for tool misuse, exfiltration and prompt leak. See [CONTRIBUTING.md](../CONTRIBUTING.md) and [SECURITY.md](../SECURITY.md).
 
 ## Project health
 

@@ -4,7 +4,7 @@
 
 Please [report a vulnerability privately](https://github.com/DustyStudy/ai-agent-security-toolkit/security/advisories/new) (GitHub: **Security -> Report a vulnerability**) rather than opening a public issue. This is a solo-maintained project with no SLA, so reports are handled as time allows. If that is unavailable, open an issue with minimal detail asking for a private channel.
 
-Things worth reporting: a way to bypass `ToolGuard` (path, URL/SSRF, argument validation, taint or approval logic), a way to make `AuditLogger` verify a modified log, a redaction miss for a documented secret format, or an injection into the threat-model renderer.
+Things worth reporting: a way to bypass `ToolGuard` (path, URL/SSRF, argument validation, taint or approval logic), a way to make `AuditLogger` verify a modified log, a redaction miss for a documented secret format.
 
 ## What this toolkit is and is not
 

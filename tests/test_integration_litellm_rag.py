@@ -22,6 +22,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth  # noqa: E
 
 from agentsec.integrations.litellm import AgentsecGuardrail  # noqa: E402
 from agentsec.integrations.litellm_gate import CHECKED, PASSED  # noqa: E402
+from tests.conftest import fake_aws_key  # noqa: E402
 
 POLICY = str(Path(__file__).resolve().parents[1] / "examples" / "litellm" / "policy.yaml")
 KEY = UserAPIKeyAuth(user_id="alice", team_id="team-a", api_key="ab" * 32)
@@ -246,3 +247,61 @@ def test_bad_policy_file_refuses_start(setup) -> None:
 
     with pytest.raises(AgentsecConfigError, match="agentsec_retrieval_policy"):
         setup("max_chunks: 0\n")
+
+
+DLP = str(Path(POLICY).with_name("dlp.yaml"))  # credentials upstream: redact
+
+
+def _split_secret() -> tuple[str, str, str]:
+    value = "Zq8" + "Lw3Nx7Pk2Rv5Tm9Hc4"  # built at run time: no secret-shaped literal
+    return "Deploy notes. DB_PASS" + "WORD =", f"{value} (rotate monthly).", value
+
+
+def test_secret_split_across_chunks_is_not_sent(setup, tmp_path) -> None:
+    # Each half passes alone and the per-message check sees the fences between them: only the
+    # joined text shows the secret, and its redaction cannot be mapped back to the chunks.
+    head, tail, value = _split_secret()
+    stores = [_store(_result(head, "s1"), _result(tail, "s2"))]
+    with pytest.raises(HTTPException) as exc:
+        _run(setup(OPEN, agentsec_dlp=DLP), stores)
+    assert exc.value.status_code == 400 and "retrieved_split_finding" in str(exc.value.detail)
+    lines = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    (rec,) = [r for r in map(json.loads, lines) if r["event"] == "litellm_input_blocked"]
+    assert rec["data"] == {"code": "retrieved_split_finding", "enforced": True}
+    assert value not in "\n".join(lines)
+
+
+def test_secret_split_across_chunks_monitor_mode_records_it(setup, tmp_path) -> None:
+    # Monitor mode: the joined check records its finding and nothing is changed or refused.
+    head, tail, value = _split_secret()
+    stores = [_store(_result(head, "s1"), _result(tail, "s2"))]
+    out, _ = _run(setup(OPEN, agentsec_dlp=DLP, agentsec_mode="monitor"), stores)
+    assert value in out[0]["content"]
+    lines = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    records = [r for r in map(json.loads, lines) if r["event"] == "litellm_outbound_redacted"]
+    assert records and all(r["data"]["enforced"] is False for r in records)
+    assert value not in "\n".join(lines)
+
+
+@pytest.mark.parametrize("pii", [False, True])
+def test_value_inside_one_chunk_is_redacted_not_refused(setup, tmp_path, pii: bool) -> None:
+    # The joined check finds it too, but the chunk's own redaction covers it.
+    if pii:
+        (tmp_path / "dlp.yaml").write_text(
+            "categories:\n  pii: {upstream: redact, kinds: {email: {upstream: redact}}}\n",
+            encoding="utf-8",
+        )
+        dlp, value = str(tmp_path / "dlp.yaml"), "jane.roe" + "@northwind-traders.com"
+    else:
+        dlp, value = DLP, fake_aws_key()
+    stores = [_store(_result(f"Contact: {value} today.", "v1"), _result("Ships in 2 days.", "a2"))]
+    out, _ = _run(setup(OPEN, agentsec_dlp=dlp), stores)
+    assert value not in out[0]["content"] and "[REDACTED:" in out[0]["content"]
+    assert "Ships in 2 days." in out[0]["content"]
+
+
+def test_clean_chunks_with_dlp_are_unchanged(setup) -> None:
+    stores = [_store(_result("Refunds within 30 days.", "a1"), _result("Ships in 2 days.", "a2"))]
+    out, _ = _run(setup(OPEN, agentsec_dlp=DLP), stores)
+    assert "Refunds within 30 days." in out[0]["content"]
+    assert "Ships in 2 days." in out[0]["content"] and "[REDACTED:" not in out[0]["content"]

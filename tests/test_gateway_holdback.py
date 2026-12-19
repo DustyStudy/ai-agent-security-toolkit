@@ -8,9 +8,10 @@ import json
 import pytest
 
 from agentsec.gateway import ConfigError, Gateway, UpstreamError
-from agentsec.gateway.holdback import Holdback, unclosed
+from agentsec.gateway.holdback import Holdback, _value_first, unclosed
 from agentsec.middleware.audit import MemorySink
-from agentsec.middleware.redact import fold
+from agentsec.middleware.dlp import DEFAULT_DLP
+from agentsec.middleware.redact import find_sensitive, fold
 from agentsec.middleware.validators import ExfilLinkValidator, OutputGuard, ProtectedStringValidator
 from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
 from tests.timing import cpu_budget
@@ -691,3 +692,72 @@ def test_a_long_space_run_in_a_link_does_not_backtrack():
 @pytest.mark.parametrize("dest", ['( x "t" )', '(\n x\n "t"\n)', "(x)", "( )", "(\r\n<x y>\r\n)"])
 def test_links_with_whitespace_around_the_destination_still_close(dest):
     assert unclosed(f"![a]{dest} after", False) == len(f"![a]{dest} after")
+
+
+# A value-first name/value pair is redacted only once its name arrives, past the window.
+_PAD = "".join(f', "a{i}": "ordinary description text number {i}"' for i in range(8))
+_YPAD = "".join(f"  a{i}: ordinary description text number {i}\n" for i in range(8))
+_UPAD = "".join(f" a{i}=ordinary_description_text_number_{i}" for i in range(8))
+_APAD = "".join(f' a{i}="ordinary description text number {i}"' for i in range(8))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"value": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{\\"Parameter_Value\\": \\"PW\\"' + _PAD + ', \\"name\\": \\"DB_PASSWORD\\"}',
+        "- value: PW\n" + _YPAD + "  name: DB_PASSWORD\n",
+        "item { value = PW" + _UPAD + " name = DB_PASSWORD }",
+        "ParameterValue=PW," + _UPAD + ",ParameterKey=DB_PASSWORD",
+        # The key as the detectors read it: folded, or HTML-decoded.
+        '{"va\u200blue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"val\u00adue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"\uff56\uff41\uff4c\uff55\uff45": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{\uff02value\uff02\uff1a "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"value"\u200b: "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"&#118;alue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"&#x76;alue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        '{"%76alue": "PW"' + _PAD + ', "name": "DB_PASSWORD"}',
+        ('{"value": "PW"' + _PAD + ', "name": "DB_PASSWORD"}').replace('"', "&quot;"),
+        # An attribute a name can still follow inside its tag.
+        '<input value="PW"' + _APAD + ' name="db_password" id="q">',
+    ],
+)
+def test_a_value_first_secret_is_never_released_before_its_name(text):
+    secret = "Zq7v" + "R2pLm9" + "xKt4Wb"
+    text = "Here is the entry:\n" + text.replace("PW", secret) + "\nDone." + " more" * 100
+    found = find_sensitive(text, escapes=True)
+    assert any(secret in text[f.start : f.end] for f in found)  # redacted at the end
+    held = Holdback(OutputGuard.default(dlp=DEFAULT_DLP), 32)
+    out = "".join(held.feed(p) for p in chunks(text, 8))
+    assert secret not in out and held.buffering
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The value of x is 3, and its value matters. ",
+        '<input name="items" value="a"> <input value=\'b\' type="text" /> ',
+        "<property><value>3</value><name>x</name></property> ",
+    ],
+)
+def test_prose_about_a_value_still_streams(text):
+    text += "".join(words(200))
+    held = Holdback(OutputGuard.default(dlp=DEFAULT_DLP), 32)
+    out = "".join(held.feed(p) for p in chunks(text, 8))
+    assert not held.buffering and out.startswith(text[:20])
+
+
+def test_the_value_key_check_is_linear():
+    with cpu_budget(2.0):
+        for text, found in (
+            ("value" + " " * 200_000, False),
+            ("value\\" * 40_000, False),
+            ("-value" * 40_000, False),
+            ('<x value="a">' * 20_000, False),
+            ('&<x value="a" b="c">' * 10_000, False),
+            ('<x value="a" b="c"' * 10_000, True),
+            ('value="' + "a" * 200_000, True),
+            ("\uff56alue\u200b" * 30_000, False),
+        ):
+            assert _value_first(text) is found

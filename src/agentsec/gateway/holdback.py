@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
+from urllib.parse import unquote
 
-from agentsec.middleware.redact import _fold_char
+from agentsec.middleware.redact import _fold_char, fold
 from agentsec.middleware.validators import (
     _TAG_NAME,
     _VOID_TAGS,
@@ -46,6 +47,37 @@ def _one_space(run: re.Match[str]) -> str:
 # So does any <style>: in <svg> or <math> its text is HTML-decoded, and "&#000...117;" (any
 # number of zeros) pads the opener itself ("url(") apart, past what one window can decode.
 _CSS_FETCH = re.compile(r"url\(|@import|image-set\(|<style", re.IGNORECASE)
+# A value-first name/value pair ("value": x, ..., "name": "DB_PASSWORD") is redacted only once
+# its name arrives, which can be far past the window: a value key sends the rest to the final check.
+_VALUE_KEY = re.compile(
+    r"(?<![\w-])(?:parameter[_-]?)?value(\\{0,7}[\"'])?[ \t]*([:=])", re.IGNORECASE
+)
+# A quoted value attribute whose tag closes after it (<input name="items[]" value="a">): the
+# unquoted-key rule's gap of fields cannot cross the ">", so no name can follow. Strings are
+# read as that rule reads them (a backslash escapes a quote).
+_SHUT_VALUE = re.compile(
+    r"""[ \t]*(?:"(?:[^"\\\n]|\\.)*+"|'(?:[^'\\\n]|\\.)*+')"""
+    r"""(?:\s++[\w-]++\s*+=\s*+(?:"[^"\n]*+"|'[^'\n]*+'))*+\s*+/?>"""
+)
+
+
+def _value_first(window: str) -> bool:
+    """Whether ``window`` has a value key that a value-first name/value rule could still pair
+    with a name past it. Read as the detectors read it: folded (a zero-width space or soft
+    hyphen inside, fullwidth letters, quotes or colon), and HTML-decoded ("&#118;alue")."""
+    readings = [fold(window)]
+    if "&" in readings[0]:
+        readings.append(fold(_unescape(readings[0])))
+    if "%" in readings[0]:  # the secret rules also read percent-decoded windows ("%76alue")
+        readings.append(fold(unquote(readings[0])))
+    for text in readings:
+        pos = 0
+        while m := _VALUE_KEY.search(text, pos):
+            shut = None if m[1] or m[2] != "=" else _SHUT_VALUE.match(text, m.end())
+            if shut is None:
+                return True
+            pos = shut.end()  # the value keys inside this tag close at the same ">": linear
+    return False
 
 
 def unclosed(text: str, fence_open: bool) -> int:
@@ -451,6 +483,7 @@ class Holdback:
             or checked.violations
             or checked.text != window
             or _CSS_FETCH.search(css_decoded(window))
+            or _value_first(window)
             or _ref_padding(window)
         ):
             self.buffering = True  # something to redact or block: the final check decides

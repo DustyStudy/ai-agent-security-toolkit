@@ -48,6 +48,7 @@ from typing import Any
 from agentsec.integrations.claude_code_git import (
     commit_secrets,
     git_snapshot,
+    join_lines,
     own_remote_push,
     prompt_secrets,
 )
@@ -298,13 +299,20 @@ def handle(
     state_dir = Path(state_dir)
     path = _state_file(state_dir, session_id)
     call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
+    raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
+    if event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str):
+        # The shell deletes a line continuation before it reads words, even inside a word
+        # (git \<newline>push), so the policy's patterns see the command without them. Each
+        # shell's own only: in bash \\<newline> is an escaped backslash and a newline, and
+        # PowerShell joins only after a backtick; a newline wrongly removed hides a command.
+        call = ToolCall(name, {**call.arguments, "command": join_lines(raw, name)}, id=call.id)
     resolver = _resolve_urls(policy, name, None)  # replays no answers: any lookup fails
     cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
     raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
     shell = event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str)
     command: str | None = raw if shell else None
     # Git runs outside the lock: it can take seconds, and every other hook would wait.
-    committed = commit_secrets(command, cwd) if command is not None else []
+    committed = commit_secrets(command, cwd, name) if command is not None else []
     start = git_snapshot(cwd) if own_remote and cwd is not None and not path.exists() else None
     if event_name == "PreToolUse":
         # Resolve only a call nothing else blocks or asks about: a lookup of

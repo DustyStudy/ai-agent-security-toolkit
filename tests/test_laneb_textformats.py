@@ -122,6 +122,7 @@ def test_allowed_tool_passes(checker, fmt, mode):
     "text",
     [
         "Step3 writes steptml invoke blocks.",
+        "Step3 writes <steptml:invoke name=...> blocks.",  # unclosed, nothing after the name
         "A function call is how a model asks to run a tool.",
     ],
 )
@@ -132,7 +133,6 @@ def test_prose_naming_a_format_is_not_a_call(text):
 @pytest.mark.parametrize(
     "text",
     [
-        "Step3 writes <steptml:invoke name=...> blocks.",
         "Apertus wraps calls in " + _tok("tools_prefix") + " and " + _tok("tools_suffix") + ".",
         "GigaChat 3 starts a call with function call" + _tok("role_sep") + " then JSON.",
         "The " + _tok("function_call") + " token opens a GigaChat call.",

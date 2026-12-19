@@ -519,7 +519,7 @@ def _code_calls(
         return [(head.group(1), _UNPARSED)] if head and open_ else []
     out: list[tuple[str, Any]] = []
     called: set[int] = set()  # the func nodes of calls (ast.walk visits a call before its func)
-    variables = _variables(tree)
+    variables: set[int] | None = None  # computed for the first name ok() takes
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             called.add(id(node.func))
@@ -533,8 +533,10 @@ def _code_calls(
         if isinstance(node, ast.Attribute) and _MODULE_HINT.search(src):
             # __import__("__main__").run_shell(...), sys.modules[...].run_shell(...): called or not
             out += [(node.attr, _UNPARSED)] if ok(node.attr) else []
-        if ref is not None and id(node) not in called | variables and ok(ref):
-            out.append((ref, _UNPARSED))
+        if ref is not None and id(node) not in called and ok(ref):
+            variables = _variables(tree) if variables is None else variables
+            if id(node) not in variables:
+                out.append((ref, _UNPARSED))
         out += _looked_up(node, ok)
         if not isinstance(node, ast.Call):
             continue
@@ -636,9 +638,13 @@ def _variables(tree: ast.AST) -> set[int]:
         todo += [(c, bound) for c in outer]
         todo += [(c, bound | names) for c in inner]
     # A name a function declares global or nonlocal is the module's (or outer) binding.
+    if not out:
+        return out
     shared = {
         n for x in ast.walk(tree) if isinstance(x, ast.Global | ast.Nonlocal) for n in x.names
     }
+    if not shared:
+        return out
     name_of = {id(n): n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     return {i for i in out if name_of.get(i) not in shared}
 

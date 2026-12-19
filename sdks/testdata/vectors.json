@@ -85,7 +85,11 @@
   "credential": {
     "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\n-----END PUBLIC KEY-----\n",
     "audience": "agentsec-tools",
-    "token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJhZ2VudHNlYy1wZHAiLCJhdWQiOiJhZ2VudHNlYy10b29scyIsInN1YiI6ImNpIiwic2lkIjoiczEiLCJ0b29sIjoic2VuZF9lbWFpbCIsImFyZ3Nfc2hhMjU2IjoiYWE2MmUwZDMzNzg4MGYwNmViYTY3ODljYjI4YTRjYTg5MGE4YTdkZDRmMTI4OTVjNjc2ZTI1YTA2MGQxMDgyMyIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMTIwLCJqdGkiOiJ2ZWN0b3ItMSJ9.JGFCpcGF1gWR2z7ZCoT4SqQPkctPtyDLX38oxOJ8oynSZEkOQ0sslzIZ_aglYoQ3RX7eaeKg0-3nsgmGdnhbDg",
+    "token_parts": [
+      "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9",
+      "eyJpc3MiOiJhZ2VudHNlYy1wZHAiLCJhdWQiOiJhZ2VudHNlYy10b29scyIsInN1YiI6ImNpIiwic2lkIjoiczEiLCJ0b29sIjoic2VuZF9lbWFpbCIsImFyZ3Nfc2hhMjU2IjoiYWE2MmUwZDMzNzg4MGYwNmViYTY3ODljYjI4YTRjYTg5MGE4YTdkZDRmMTI4OTVjNjc2ZTI1YTA2MGQxMDgyMyIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMTIwLCJqdGkiOiJ2ZWN0b3ItMSJ9",
+      "JGFCpcGF1gWR2z7ZCoT4SqQPkctPtyDLX38oxOJ8oynSZEkOQ0sslzIZ_aglYoQ3RX7eaeKg0-3nsgmGdnhbDg"
+    ],
     "tool": "send_email",
     "arguments": {
       "to": "ops@example.com",

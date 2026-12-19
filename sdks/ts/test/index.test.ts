@@ -8,6 +8,7 @@ import {
 } from "../src/index.ts";
 
 const V = JSON.parse(readFileSync(new URL("../../testdata/vectors.json", import.meta.url), "utf8"));
+V.credential.token = V.credential.token_parts.join(".");
 
 test("canonical JSON matches the shared vectors", () => {
   for (const c of V.canonical) {

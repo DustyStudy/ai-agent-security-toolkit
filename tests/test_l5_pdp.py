@@ -84,13 +84,17 @@ def test_canonical_rejects_non_json():
 def test_credential_vector_verifies_and_rejects():
     v = json.loads(VECTORS.read_text(encoding="utf-8"))["credential"]
     claims = cr.verify_credential(
-        v["token"], v["public_key_pem"], v["tool"], v["arguments"], now=v["now"]
+        ".".join(v["token_parts"]), v["public_key_pem"], v["tool"], v["arguments"], now=v["now"]
     )
     assert claims["tool"] == "send_email" and claims["exp"] - claims["iat"] == 120
     for r in v["rejects"]:
         with pytest.raises(cr.CredentialError):
             cr.verify_credential(
-                v["token"], v["public_key_pem"], r["tool"], r["arguments"], now=r["now"]
+                ".".join(v["token_parts"]),
+                v["public_key_pem"],
+                r["tool"],
+                r["arguments"],
+                now=r["now"],
             )
 
 

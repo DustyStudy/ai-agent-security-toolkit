@@ -54,7 +54,7 @@ public final class PdpTest {
 
     Map<String, Object> cr = (Map<String, Object>) v.get("credential");
     PublicKey key = Credentials.publicKey((String) cr.get("public_key_pem"));
-    String token = (String) cr.get("token");
+    String token = String.join(".", (List<String>) cr.get("token_parts"));
     String tool = (String) cr.get("tool");
     Object args = cr.get("arguments");
     double now = (Double) cr.get("now");

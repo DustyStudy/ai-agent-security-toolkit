@@ -22,7 +22,8 @@ type vectors struct {
 	CanonicalRejects []float64 `json:"canonical_rejects"`
 	Credential       struct {
 		PublicKeyPEM string         `json:"public_key_pem"`
-		Token        string         `json:"token"`
+		TokenParts   []string       `json:"token_parts"`
+		Token        string         `json:"-"`
 		Tool         string         `json:"tool"`
 		Arguments    map[string]any `json:"arguments"`
 		Now          float64        `json:"now"`
@@ -43,6 +44,7 @@ func load(t *testing.T) vectors {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatal(err)
 	}
+	v.Credential.Token = strings.Join(v.Credential.TokenParts, ".")
 	return v
 }
 

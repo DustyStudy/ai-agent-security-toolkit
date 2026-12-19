@@ -786,8 +786,10 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
         )
 
     files: dict[str, str] = {}
-    policy = _policy(params["agentsec_policy"], "agentsec_policy", files)
-    team_policies = {t: _policy(p, f"agentsec_team_policies.{t}", files) for t, p in teams.items()}
+    policy = _policy(params["agentsec_policy"], "agentsec_policy", files, profile)
+    team_policies = {
+        t: _policy(p, f"agentsec_team_policies.{t}", files, profile) for t, p in teams.items()
+    }
     dlp = DEFAULT_DLP
     retrieval = None
     if params.get("agentsec_retrieval_policy") is not None:
@@ -866,8 +868,12 @@ def _load(path: str, key: str, files: dict[str, str], build: Callable[[Any], Any
     return value
 
 
-def _policy(path: str, key: str, files: dict[str, str]) -> Policy:
-    policy: Policy = _load(path, key, files, Policy.from_dict)
+def _policy(path: str, key: str, files: dict[str, str], profile: str) -> Policy:
+    """A tool policy with the plugin's profile filled in when the file names none, as the
+    gateway's ``tool_policy`` does, so its argument checks and budgets apply (the key wins)."""
+    policy: Policy = _load(
+        path, key, files, lambda doc: Policy.from_dict({"profile": profile, **doc})
+    )
     return policy
 
 

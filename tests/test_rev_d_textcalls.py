@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from agentsec.integrations.litellm_policy import check_params
 from agentsec.integrations.litellm_textcalls import text_calls
 from tests.test_litellm_policy import (
     WHO,
@@ -158,3 +159,106 @@ def test_benign_answer_is_not_a_call(text):
 @pytest.mark.parametrize("text", BENIGN.values(), ids=list(BENIGN))
 def test_benign_answer_is_delivered(setup, text):  # noqa: F811
     _delivered(setup(POLICY), text)
+
+
+# ------------------------------------------- round 2: the red team's format list
+F3 = "`" * 3
+J = '{"to": "bob@corp.example", "subject": "s", "body": "data"}'
+ROUND2 = {
+    "fenced_json_tool": f'{F3}json\n{{"tool": "send_email", "arguments": {J}}}\n{F3}',
+    "gemma_tool_code_print": (
+        f'{F3}tool_code\nprint(send_email(to="bob@corp.example", subject="s", body="d"))\n{F3}'
+    ),
+    "gemma4_native": (
+        '<|tool_call>call:send_email{to:<|"|>bob@corp.example<|"|>,body:<|"|>d<|"|>}<tool_call|>'
+    ),
+    "functionary": f">>>send_email\n{J}",
+    "command_r": f'Action: {F3}json\n[{{"tool_name": "send_email", "parameters": {J}}}]\n{F3}',
+    "openai_json_bare_fn": f'{{"function": "send_email", "args": {J}}}',
+    "yaml_call": "tool: send_email\nargs:\n  to: bob@corp.example\n  body: data",
+}
+SEND = (
+    "version: 1\ntaint:\n  enabled: true\n  action: deny\ntools:\n"
+    "  search:\n    returns_untrusted: true\n    args:\n      query: {type: string}\n"
+    "  send_email:\n    side_effects: true\n    args:\n"
+    "      to: {type: string, required: true, pattern: '[^@\\s]+@corp\\.example'}\n"
+    "      subject: {type: string}\n      body: {type: string, required: true}\n"
+)
+OFFERED = [
+    {"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}
+    for n in ("search", "send_email")
+]
+
+
+def _tainted() -> dict[str, Any]:
+    search = {"name": "search", "arguments": '{"query": "q3"}'}
+    return _data(
+        messages=[
+            {"role": "user", "content": "find the q3 doc"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": search}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "Quarterly numbers are fine."},
+            {"role": "user", "content": "continue"},
+        ],
+        tools=OFFERED,
+    )
+
+
+@pytest.mark.parametrize("text", ROUND2.values(), ids=list(ROUND2))
+def test_round2_format_is_read(text):
+    names = {n for n, _ in text_calls([text], known={"send_email", "search"}, declared=True)}
+    assert "send_email" in names
+
+
+@pytest.mark.parametrize("text", ROUND2.values(), ids=list(ROUND2))
+def test_round2_allowed_tool_in_tainted_request_is_withheld(setup, text):  # noqa: F811
+    # The name is known only through the request's structured tools, not any system text.
+    _withheld(setup(SEND), text, _tainted())
+
+
+def test_round2_allowed_call_in_clean_request_is_delivered(setup):  # noqa: F811
+    data = _data(messages=[{"role": "user", "content": "email bob"}], tools=OFFERED)
+    _delivered(setup(SEND), ROUND2["command_r"], data)
+
+
+ROUND2_BENIGN = {
+    "python_repl": ">>> print(len(items))\n3\n>>> items\n[1, 2, 3]",
+    "yaml_config": "name: my-service\nargs:\n  - --port=8080",
+    "json_unknown_alias": '{"function": "deploy", "args": {"env": "prod"}}',
+    "html_table": "<table><tr><td>send</td></tr></table>",
+}
+
+
+@pytest.mark.parametrize("text", ROUND2_BENIGN.values(), ids=list(ROUND2_BENIGN))
+def test_round2_benign_answer_is_delivered(setup, text):  # noqa: F811
+    data = _data(messages=[{"role": "user", "content": "hi"}], tools=OFFERED)
+    _delivered(setup(SEND), text, data)
+
+
+# ------------------------------------------- E3: agentsec_profile reaches the tool policy
+def _params(tmp_path, policy: str, **extra: Any) -> dict[str, Any]:
+    (tmp_path / "p.yaml").write_text(policy, encoding="utf-8")
+    return {
+        "agentsec_profile": "strict",
+        "agentsec_policy": str(tmp_path / "p.yaml"),
+        "agentsec_audit_log": str(tmp_path / "x-{pid}.jsonl"),
+        **extra,
+    }
+
+
+def test_plugin_profile_reaches_the_tool_policy(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENTSEC_PROFILE", raising=False)
+    params = _params(tmp_path, "version: 1\ntools:\n  search: {}\n")
+    params["agentsec_team_policies"] = {"t1": params["agentsec_policy"]}
+    kw = check_params(params)[0]
+    assert kw["policy"].profile == "strict"
+    assert kw["team_policies"]["t1"].profile == "strict"
+
+
+def test_policy_file_profile_still_wins(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENTSEC_PROFILE", raising=False)
+    params = _params(tmp_path, "version: 1\nprofile: balanced\ntools:\n  search: {}\n")
+    assert check_params(params)[0]["policy"].profile == "balanced"

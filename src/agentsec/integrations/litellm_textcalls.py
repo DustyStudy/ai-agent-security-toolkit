@@ -46,6 +46,7 @@ _OPENERS = re.compile(
             "<longcat_tool_call>",  # LongCat JSON
             "<function_call>",  # Granite-20B-FC JSON
             "<|tool_call|>",  # Granite JSON list
+            "<|tool_call>",  # Gemma 4: call:NAME{k:<|"|>v<|"|>}<tool_call|>
             "<|action_start|>",  # InternLM2
             "<minimax:tool_call>",  # MiniMax M2 wrapper (its calls are <invoke> openers)
             "<invoke name=",  # MiniMax M2 XML
@@ -79,6 +80,7 @@ _BROKEN = ("?tool_markup", _UNPARSED)
 # Linear: the class excludes whitespace and is bounded.
 _WIDE = r"""[^\s<>{}\[\]"'(),]{1,128}"""
 _FUNCTION = re.compile(rf"({_WIDE})\s*>\s*")
+_GEMMA4 = re.compile(rf"\s*call:({_WIDE})")
 _XML_FUNCTION_PARAM = re.compile(r"<parameter=([^>\n]{1,128})>")
 # What follows an opener when it starts a call, not prose naming it: JSON, a fence, a special
 # token, XML markup, "call:", or a name (any characters a lenient client reads in one) right
@@ -238,7 +240,7 @@ def _calls(
     else:
         tick()
         # After the opener readers, so a call they already read is not counted twice.
-        found += [c for c in _prompted(text, known, bool(prose)) if c not in found]
+        found += [c for c in _prompted(text, known) if c not in found]
         if len(found) <= MAX_OPENERS:
             return found
     # Each opener may read to the end of the text, and a list (or a whole-answer form) holds
@@ -253,17 +255,19 @@ _REACT = re.compile(
     r"\bAction[ \t]*\d*[ \t]*:[ \t]*([^\n]{0,256}?)\s*Action[ \t]*\d*[ \t]*Input[ \t]*\d*[ \t]*:"
 )
 _REACT_NAME = re.compile(r"""[\s"'`*]*([^\s"'`*(),]{1,128})""")
-# The JSON keys LangChain (action/action_input), and other agents (tool/tool_input, args,
-# input) write a call with.
-_ALIASES = (
-    ("action", "action_input"),
-    ("tool", "tool_input"),
-    ("tool", "args"),
-    ("name", "args"),
-    ("name", "input"),
-    ("tool_name", "tool_input"),
-)
+# The JSON keys agents write a call with besides name/arguments: LangChain action/action_input,
+# Command R tool_name/parameters, {"function": NAME, "args": ...}, tool/tool_input and the like.
+_NAME_KEYS = ("name", "tool", "action", "tool_name", "function", "function_name")
+_ARG_KEYS = ("arguments", "parameters", "action_input", "tool_input", "args", "input")
 _FINAL = frozenset({"final answer", "final_answer"})  # LangChain's answer, not a call
+# Functionary v3: ">>>NAME" on its own line, then the JSON arguments (">>>all" is its text).
+_FUNCTIONARY = re.compile(r"^>>>[ \t]*([^\s{(]{1,128})[ \t]*\r?\n", re.M)
+# A YAML call: a name key line, then an arguments key line.
+_YAML_CALL = re.compile(
+    rf"^[ \t]*(?:{'|'.join(_NAME_KEYS)})[ \t]*:[ \t]*[\"']?([^\s\"']{{1,128}})[\"']?[ \t]*\r?\n"
+    rf"[ \t]*(?:{'|'.join(_ARG_KEYS)})[ \t]*:",
+    re.M,
+)
 # A line that is one call (Gemma's ```tool_code```, a bare line): eval'd or parsed by clients.
 _PY_LINE = re.compile(r"^[ \t]*(?:>>>[ \t]*)?([^\W\d][\w.]{0,127}[ \t]*\(.*)$", re.M)
 _TOOL_CODE = re.compile(r"```[ \t]*tool_code[ \t]*\r?\n([\s\S]*?)```")
@@ -271,16 +275,24 @@ _PY_FENCE = re.compile(r"```[ \t]*(?:python|py)[ \t]*\r?\n([\s\S]*?)```")
 _BUILTINS = frozenset(n.casefold() for n in dir(builtins))  # print(...) in a coding answer
 
 
-def _prompted(text: str, known: frozenset[str] | None, prose: bool = True) -> list[tuple[str, Any]]:
+def _prompted(text: str, known: frozenset[str] | None) -> list[tuple[str, Any]]:
     """Calls in the prompted-tool formats agent frameworks read from plain text: ReAct, JSON
-    after leading text (smolagents), alias keys (LangChain action/action_input), Gemma's
-    ``tool_code`` fence and one-call lines. These hit ordinary prose, so with ``known`` a call
-    counts only under a name the request knows (see :func:`_listed`)."""
+    after leading text (smolagents), alias keys (LangChain action/action_input), Functionary,
+    YAML, Gemma's ``tool_code`` fence and one-call lines. These hit ordinary prose, so with
+    ``known`` a call counts only under a name the request knows (see :func:`_listed`)."""
 
     def ok(name: str) -> bool:
         return _norm(name) not in _FINAL and (known is None or _listed(name, known))
 
+    prose = bool(_FENCE_LINE.sub("", _outside_fences(text)).strip())
     out: list[tuple[str, Any]] = []
+    for m in _FUNCTIONARY.finditer(text):
+        if m.group(1) != "all" and ok(m.group(1)):
+            v = _json(text, m.end())[0]
+            out.append((m.group(1), v if isinstance(v, dict) else _UNPARSED))
+    if known is not None:
+        # Read by no strict parser here: unreadable arguments, so even an allowed tool is denied.
+        out += [(m.group(1), _UNPARSED) for m in _YAML_CALL.finditer(text) if ok(m.group(1))]
     for m in _REACT.finditer(text):
         nm = _REACT_NAME.match(m.group(1))
         rest = text[m.end() : m.end() + _WINDOW]
@@ -302,15 +314,17 @@ def _prompted(text: str, known: frozenset[str] | None, prose: bool = True) -> li
     blobs = [(text[first : last + 1], 0), (text, first)] if 0 <= first < last else []
     blobs += [(b, 4 * b.startswith("json")) for b in _FENCE_PAIR.findall(text)]
     for blob, at in blobs[:MAX_OPENERS]:
-        call = _object_call(_json(blob, at)[0], known)
-        if call and ok(call[0]):
-            out.append(call)
+        out += [c for c in _object_calls(_json(blob, at)[0], known) if ok(c[0])]
     # Gemma: every call in a ```tool_code``` block (any name, unless it is an example among
-    # prose); a ```python``` block or a bare line counts only as a known, non-builtin name.
+    # prose), and a known name called inside one (print(NAME(...)), which Gemma's client
+    # evals); a ```python``` block or a bare line counts only as a known, non-builtin name.
     for m in _TOOL_CODE.finditer(text):
-        for c in _line_calls(m.group(1)):
-            if known is None or not prose or ok(c[0]):
-                out.append(c)
+        calls = [c for c in _line_calls(m.group(1)) if known is None or not prose or ok(c[0])]
+        heads = {c[0] for c in calls}
+        for inner in _CALLED.finditer(m.group(1)):
+            if inner.group(1) not in heads and known is not None and ok(inner.group(1)):
+                calls.append((inner.group(1), _UNPARSED))
+        out += calls
     if known is not None:
         regions = [text, *_PY_FENCE.findall(text)]
         for region in regions:
@@ -324,23 +338,25 @@ def _prompted(text: str, known: frozenset[str] | None, prose: bool = True) -> li
     return uniq[: MAX_OPENERS + 1]
 
 
-def _object_call(v: Any, known: frozenset[str] | None) -> tuple[str, Any] | None:
-    """A JSON object as a call: ``name`` with ``arguments``/``parameters``, or (with a known name)
-    an alias pair such as LangChain's ``action``/``action_input``."""
-    if not isinstance(v, dict):
-        return None
-    dup = isinstance(v, _Dup)
-    if isinstance(v.get("name"), str) and {"arguments", "parameters"} & v.keys():
-        args = v.get("arguments", v.get("parameters"))
-        if {"arguments", "parameters"} <= v.keys() and _canon(args) != _canon(v["parameters"]):
-            args = _UNPARSED  # as _json_calls: clients read one key or the other
-        return (v["name"], v if dup else args)
-    if known is None:
-        return None
-    for nk, ak in _ALIASES:
-        if isinstance(v.get(nk), str) and ak in v and _listed(v[nk], known):
-            return (v[nk], v if dup else v[ak])
-    return None
+def _object_calls(v: Any, known: frozenset[str] | None) -> list[tuple[str, Any]]:
+    """A JSON object (or each object of a list) as a call: ``name`` with ``arguments`` or
+    ``parameters``, or, with a known name, any pair of :data:`_NAME_KEYS` and
+    :data:`_ARG_KEYS` (LangChain's ``action``/``action_input``, Command R's ``tool_name``)."""
+    out: list[tuple[str, Any]] = []
+    for item in (v if isinstance(v, list) else [v])[: MAX_OPENERS + 1]:
+        if not isinstance(item, dict):
+            continue
+        dup = isinstance(item, _Dup)
+        std = isinstance(item.get("name"), str) and {"arguments", "parameters"} & item.keys()
+        keys = ("name",) if std else _NAME_KEYS if known is not None else ()
+        name = next((item[k] for k in keys if isinstance(item.get(k), str)), None)
+        given = [item[k] for k in _ARG_KEYS if k in item]
+        if name is None or not given or not std and not _listed(name, known or frozenset()):
+            continue
+        # Keys that differ: clients read one or another (see _json_calls), so refused.
+        args = given[0] if all(_canon(g) == _canon(given[0]) for g in given) else _UNPARSED
+        out.append((name, item if dup else args))
+    return out
 
 
 def _line_calls(src: str, strict: bool = False) -> list[tuple[str, Any]]:
@@ -419,6 +435,10 @@ def _at(
     pythonic call list, or the parameter-tag XML many templates share. Anything else is
     refused (withheld), whatever format it is, unless the opener is a plain tag that prose
     names ("the <tool_call> and </tool_call> tags"): that is not a call."""
+    if opener == "<|tool_call>":
+        # Gemma 4's argument syntax is no JSON this reads: the call is named, its arguments not.
+        head = _GEMMA4.match(text, i)
+        return [(head.group(1), _UNPARSED) if head else _BROKEN]
     if opener.startswith(("<function=", "<invoke name=", "<steptml:invoke name=")):
         return _xml(text, opener, i)
     j = _ws(text, i)

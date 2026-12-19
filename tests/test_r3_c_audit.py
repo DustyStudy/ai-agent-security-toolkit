@@ -171,6 +171,32 @@ def test_spaced_and_base64_views_are_linear():
         assert large < 16 * max(small, 0.02), (small, large)
 
 
+def test_cli_rotate_refuses_an_unanchored_rotation(tmp_path, monkeypatch, capsys):
+    from agentsec import cli
+
+    for name in (
+        "AGENTSEC_AUDIT_ANCHOR_DIR",
+        "AGENTSEC_AUDIT_ANCHOR_S3",
+        "AGENTSEC_AUDIT_SIGNING_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    old, new = bytes(range(32)), bytes(range(100, 132))
+    monkeypatch.setenv("R3C_OLD", old.hex())
+    monkeypatch.setenv("R3C_NEW", new.hex())
+    p = tmp_path / "a.jsonl"
+    lg = AuditLogger(FileSink(p), chain_key=old, anchoring=None)
+    for _ in range(3):
+        lg.log("prompt")
+    del lg
+    before = p.read_bytes()
+    rot = ["audit-rotate", str(p), "--key", "env:R3C_OLD", "--new-key", "env:R3C_NEW"]
+    assert cli.main(rot) == 1  # was 0, with the rotation written and not anchored
+    assert "--no-anchor" in capsys.readouterr().err and p.read_bytes() == before
+    monkeypatch.setenv("AGENTSEC_AUDIT_ANCHOR_DIR", str(tmp_path / "anchors"))
+    assert cli.main(rot) == 0
+    assert (tmp_path / "anchors" / "default" / "000000000003.json").exists()  # the rotation
+
+
 @pytest.mark.parametrize("interval", [float("nan"), float("inf"), 0.0])
 def test_interval_must_be_finite_and_positive(interval):
     with pytest.raises(ValueError):

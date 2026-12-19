@@ -1,0 +1,74 @@
+"""Dec 19 review round 3, lane C: anchoring cadence across processes, Rekor alone refused."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from agentsec.middleware.anchor import Anchoring, RekorAnchor, generate_signing_key
+from agentsec.middleware.audit import AuditLogger, FileSink
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    for name in ("AGENTSEC_AUDIT_KEY", "AGENTSEC_REPLICA_ID"):
+        monkeypatch.delenv(name, raising=False)
+
+
+class Rec:
+    def __init__(self):
+        self.got = []
+
+    def put(self, cp):
+        self.got.append(cp["seq"])
+
+
+def _one_call(path, anchor, when, every=1000, interval_s=300.0):
+    """What one `agentsec hook` process does: a new logger and a new Anchoring, one record."""
+    anch = Anchoring([anchor], every=every, interval_s=interval_s)
+    AuditLogger(FileSink(path), anchoring=anch, clock=lambda: when).log("tool_decision")
+
+
+def test_one_process_per_call_still_anchors_on_the_interval(tmp_path):
+    # Before: every process counted from zero, so a hook process never reached 300 s or 1000
+    # records and nothing was ever anchored.
+    rec = Rec()
+    start = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+    for i in range(40):  # one call every 30 s for 20 minutes
+        _one_call(tmp_path / "a.jsonl", rec, start + timedelta(seconds=30 * i))
+    assert len(rec.got) == 3  # 10:05, 10:10, 10:15
+    assert rec.got == sorted(rec.got)
+
+
+def test_one_process_per_call_still_anchors_every_n(tmp_path):
+    rec = Rec()
+    start = datetime(2026, 12, 19, 10, 0, 1, tzinfo=UTC)
+    for i in range(10):  # all inside one window
+        _one_call(tmp_path / "a.jsonl", rec, start + timedelta(seconds=i), every=4)
+    assert rec.got == [3, 7]
+
+
+def test_in_process_cadence_unchanged(tmp_path):
+    rec = Rec()
+    anch = Anchoring([rec], every=3, interval_s=1e9)
+    lg = AuditLogger(FileSink(tmp_path / "a.jsonl"), anchoring=anch)
+    for _ in range(7):
+        lg.log("prompt")
+    assert rec.got == [2, 5]
+
+
+def test_rekor_alone_is_refused():
+    _, pub = generate_signing_key()
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    log_pub = (
+        ec.generate_private_key(ec.SECP256R1())
+        .public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    )
+    rekor = RekorAnchor(pub, log_public_pem=log_pub)
+    with pytest.raises(ValueError, match="only a hash"):
+        Anchoring([rekor])
+    assert Anchoring([Rec(), rekor]).anchors[1] is rekor

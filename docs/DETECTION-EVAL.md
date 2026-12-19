@@ -85,10 +85,15 @@ an instruction in it:
 | base64 blob (300 bytes) | **0.9825** |
 
 Four of nine are flagged at the 0.9 threshold, and so is a long run of repeated Chinese text
-(0.98). The regex flags none of them. With the ensemble on tool results that return JSON or
-logs, expect most to be flagged. Until a model that handles structured data is measured, run
-the classifier on prose content (documents, web pages, email bodies), not on structured tool
-results, or keep it in profile `monitor` first and read what it would block.
+(0.98). The regex flags none of them.
+
+So the classifier now guards itself (`dec19/l2-classifier` 91fbf1c5). It reads user input and
+documents by default, and tool results only when `classifier.channels` lists `tool_result`; no
+profile does. Text that is valid JSON, base64, a list of numbers or mostly log lines skips the
+model (signal `ml_classifier_skipped:<reason>`), except that JSON's prose string values (40+
+characters, mostly letters) are still classified: an order hidden in a JSON document scores
+0.9987 where the regex misses it, and a weather JSON is skipped. Base64 is decoded by the regex.
+An injection padded into log-line format reaches only the regex.
 
 ## Latency (CPU)
 

@@ -3,7 +3,8 @@
 #   docker build -t agentsec-gateway .
 #
 # Mount a config directory at /etc/agentsec and a writable volume at /var/lib/agentsec
-# (audit log, token store, bundle state). See docs/GATEWAY.md, "Container image".
+# (audit log, bundle state). With more than one replica, set AGENTSEC_REPLICA_ID per container.
+# See docs/GATEWAY.md, "Container image".
 
 # Pinned by digest; Dependabot moves it (.github/dependabot.yml).
 FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS build

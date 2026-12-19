@@ -30,9 +30,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
+from agentsec.gateway.names import name_key, owner_key
 from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
-from agentsec.gateway.tokens import name_key, owner_key
 from agentsec.integrations.litellm_policy import _cross_matches, _Stop
 from agentsec.integrations.mcp import MAX_RESULT_BLOCKS, GuardedMCPClient, ToolPins, _strings
 from agentsec.middleware.audit import AuditLogger
@@ -68,7 +68,6 @@ class Caller:
     policies: PolicySet
     gp: GroupPolicy
     request_id: str
-    token_id: str | None = None  # the access token used, if any (recorded on audit records)
 
 
 @contextlib.asynccontextmanager
@@ -547,14 +546,13 @@ class McpGateway:
                 tool=name,
                 allowed=False,
                 reason=str(e),
-                token_id=caller.token_id,
             )
             return self._error(f"denied by policy: {e}")
         except Exception as e:  # noqa: BLE001 - an MCP error result, never a crash or a leak
             state.drop((rev, upstream))  # reconnect, and list again, before the next call
             state.audit.log("gateway_mcp_upstream_error", upstream=upstream, error=_reason(e))
             return self._error("upstream error")
-        state.audit.log("gateway_mcp_call", tool=name, allowed=True, token_id=caller.token_id)
+        state.audit.log("gateway_mcp_call", tool=name, allowed=True)
         log = state.audit.bind(
             email_key=caller.gp.dlp.fingerprint_key, detectors=caller.gp.dlp.detectors
         )

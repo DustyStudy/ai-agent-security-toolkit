@@ -10,10 +10,11 @@ listen:
   allowed_hosts: [gateway.corp.example]
 
 identity:
-  mode: trusted_header
-  # The auth proxy's own address on the container network, as a /32: give the proxy a fixed
-  # address. A wider network lets any other container on it name a user in a header.
-  trusted_proxies: [172.28.0.10/32]
+  # The auth proxy runs as a sidecar in this container's network namespace (docker run
+  # --network container:<gateway>, or the same Kubernetes pod): its headers come from
+  # loopback, and any other peer naming a user in a header gets 401. A proxy elsewhere:
+  # mode proxy_jwt or mtls (see gateway.yaml).
+  mode: header
 
 policy: policy.yaml
 

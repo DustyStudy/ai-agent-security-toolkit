@@ -1,5 +1,8 @@
-"""OIDC bearer-token identity for the gateway: verify a JWT against the IdP's JWKS.
+"""Identity from an identity-aware proxy: verify the JWT it signs for each request.
 
+Cloudflare Access (``Cf-Access-Jwt-Assertion``), Google IAP (``X-Goog-IAP-JWT-Assertion``),
+Pomerium (``X-Pomerium-Jwt-Assertion``) and the like sign an assertion of who the user is; the
+gateway checks it against the proxy's JWKS, so a request that skipped the proxy has no identity.
 Verification is PyJWT's (``pyjwt[crypto]``, in the ``gateway`` extra); this module only decides
 which key and which rules apply. Fail closed: any doubt is a 401.
 """
@@ -16,8 +19,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from agentsec.gateway.tokens import name_key, name_keys
-
 # Asymmetric only. HS* would let anyone holding the (public) JWKS mint tokens if a key were ever
 # loaded as an HMAC secret, and "none" is not a signature.
 SUPPORTED_ALGORITHMS = frozenset(
@@ -33,16 +34,9 @@ class TokenRejected(Exception):
     """The reason is for the audit log only; the client always gets a plain 401."""
 
 
-class MfaRequired(TokenRejected):
-    """A valid token whose sign-in did not use multi-factor authentication (a 403, not 401)."""
-
-    def __init__(self, user: str, reason: str) -> None:
-        super().__init__(reason)
-        self.user = user
-
-
 @dataclass(frozen=True)
-class OidcSettings:
+class ProxyJwtSettings:
+    header: str  # lower case; "authorization" takes a "Bearer " value
     issuer: str
     audience: str
     jwks_url: str
@@ -51,11 +45,6 @@ class OidcSettings:
     groups_claim: str = "groups"
     jwks_cache_s: float = 600.0
     leeway_s: float = 60.0
-    require_mfa: bool = False  # set: the sign-in must show MFA in `amr` or `acr`
-    mfa_amr: tuple[str, ...] = ("mfa",)  # RFC 8176 values, any one is enough
-    mfa_acr: tuple[str, ...] = ()  # acr values that mean MFA at your IdP
-    # set: an address as the user name needs email_verified true; off, a missing claim passes
-    require_email_verified: bool = False
 
 
 def fetch_jwks(url: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -88,7 +77,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class OidcVerifier:
+class ProxyJwtVerifier:
     """Verifies tokens and caches the IdP's signing keys.
 
     Keys are refreshed after half of ``jwks_cache_s``, or when a token names an unknown ``kid``.
@@ -99,7 +88,7 @@ class OidcVerifier:
 
     def __init__(
         self,
-        settings: OidcSettings,
+        settings: ProxyJwtSettings,
         *,
         fetch: Callable[[str], dict[str, Any]] = fetch_jwks,
         clock: Callable[[], float] = time.monotonic,
@@ -112,9 +101,6 @@ class OidcVerifier:
         self._clock = clock
         self._lock = threading.Lock()
         self._keys: dict[str, tuple[Any, Any]] = {}  # kid -> (PyJWK, the JWK's own "alg")
-        # user -> time of a session revocation: tokens issued at or before it are refused, in
-        # any letter case or Unicode form of the name (as the disabled list and SCIM match it).
-        self.revoked_before = _ByName()
         self._fetched_at: float | None = None
         self._last_attempt = -math.inf
 
@@ -160,12 +146,7 @@ class OidcVerifier:
 
     # ---------------------------------------------------------------- tokens
     def verify(self, token: str) -> tuple[str, tuple[str, ...]]:
-        """Return ``(user, groups)`` for a valid token, or raise :class:`TokenRejected`."""
-        user, groups, _iat = self.verify_claims(token)
-        return user, groups
-
-    def verify_claims(self, token: str) -> tuple[str, tuple[str, ...], float]:
-        """``verify`` plus the token's ``iat``: when the IdP vouched for those groups."""
+        """Return ``(user, groups)`` for a valid assertion, or raise :class:`TokenRejected`."""
         jwt, s = self._jwt, self.settings
         if len(token) > MAX_TOKEN_CHARS:
             raise TokenRejected("token too long")
@@ -192,7 +173,7 @@ class OidcVerifier:
                 audience=s.audience,
                 issuer=s.issuer,
                 leeway=s.leeway_s,
-                options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+                options={"require": ["exp", "iat", "iss", "aud"]},
             )
         except Exception as e:  # noqa: BLE001 - PyJWTError, and TypeError for a key/alg mismatch
             raise TokenRejected(f"invalid token: {type(e).__name__}") from None
@@ -205,51 +186,11 @@ class OidcVerifier:
             or len(user) > 256
         ):
             raise TokenRejected(f"claim {s.user_claim!r} is missing or not a usable string")
-        # An IdP that says the address is unverified (self-registration, social sign-up) lets
-        # anyone claim alice@corp: never take it as the identity. Absent: refused only with
-        # require_email_verified (Entra ID access tokens never carry the claim).
-        # Also an address in another claim (Keycloak's email-as-username, preferred_username).
-        verified = claims.get("email_verified", None if s.require_email_verified else True)
+        # A proxy passing on an IdP's "unverified address" lets anyone claim alice@corp.
         as_email = s.user_claim.casefold() == "email" or "@" in user
-        if as_email and verified is not True and verified != "true":
+        if as_email and claims.get("email_verified", True) not in (True, "true"):
             raise TokenRejected("claim 'email' is not verified (email_verified)")
-        iat = claims.get("iat")
-        if not isinstance(iat, int | float) or not math.isfinite(iat):
-            raise TokenRejected("claim 'iat' must be a number")  # PyJWT accepts "123" too
-        cutoff = self.revoked_before.get(user)
-        # iat is the IdP's clock, cutoff the gateway's: allow the same skew, failing safe.
-        if cutoff is not None and iat <= cutoff + s.leeway_s:
-            raise TokenRejected("token issued before the user's sessions were revoked")
         raw_groups = claims.get(s.groups_claim, [])
         if not isinstance(raw_groups, list) or not all(isinstance(g, str) for g in raw_groups):
             raise TokenRejected(f"claim {s.groups_claim!r} must be a list of strings")
-        if s.require_mfa and not _signed_in_with_mfa(claims, s):
-            raise MfaRequired(user, "sign-in did not use multi-factor authentication")
-        return user, tuple(g for g in raw_groups if g), float(iat)
-
-
-class _ByName:
-    """Keyed by ``name_key`` whatever form of the name a caller writes or reads with.
-
-    Not a dict: a dict method this class does not define (update, setdefault) would skip it.
-    """
-
-    def __init__(self) -> None:
-        self._by_key: dict[str, float] = {}
-
-    def __setitem__(self, user: str, when: float) -> None:
-        self._by_key[name_key(user)] = when
-
-    def get(self, user: str, default: Any = None) -> Any:
-        # Also the casefolded name's key: app.py writes user.casefold(), whose key differs
-        # for a few names (iota subscript). The latest matching cutoff holds.
-        found = [self._by_key[k] for k in set(name_keys(user)) if k in self._by_key]
-        return max(found) if found else default
-
-
-def _signed_in_with_mfa(claims: dict[str, Any], s: OidcSettings) -> bool:
-    amr, acr = claims.get("amr"), claims.get("acr")
-    # A malformed claim counts as no MFA: fail closed.
-    if isinstance(amr, list) and any(isinstance(m, str) and m in s.mfa_amr for m in amr):
-        return True
-    return isinstance(acr, str) and acr in s.mfa_acr
+        return user, tuple(g for g in raw_groups if g)

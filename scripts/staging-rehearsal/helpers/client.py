@@ -11,8 +11,9 @@ import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
+# The identity proxy shares the gateway container, so both live at the gateway's edge address.
 PROXY = os.environ.get("PROXY_URL", "http://172.28.0.10:8080")
-DIRECT = os.environ.get("DIRECT_URL", "http://172.28.0.20:8443")
+DIRECT = os.environ.get("DIRECT_URL", "http://172.28.0.10:8443")
 # Upstreams an employee must not reach: name=url pairs, comma-separated.
 UPSTREAMS = [
     tuple(x.split("=", 1))
@@ -25,12 +26,10 @@ UPSTREAMS = [
 FAKE_AWS = "AKIA" + "QX7RT2LMN4PZ8WVK"  # synthetic, not a real key
 
 
-def req(method, path, user=None, body=None, base=PROXY, headers=None, token=None):
+def req(method, path, user=None, body=None, base=PROXY, headers=None):
     h = dict(headers or {})
     if user:
         h["Cookie"] = f"sso={user}"
-    if token:
-        h["Authorization"] = f"Bearer {token}"
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -49,15 +48,13 @@ def out(check, ok, **kw):
     print(json.dumps({"check": check, "pass": bool(ok), **kw}), flush=True)
 
 
-def chat(user, model, content, extra_msgs=(), token=None):
+def chat(user, model, content, extra_msgs=()):
     msgs = [*extra_msgs, {"role": "user", "content": content}]
-    return req(
-        "POST", "/v1/chat/completions", user, {"model": model, "messages": msgs}, token=token
-    )
+    return req("POST", "/v1/chat/completions", user, {"model": model, "messages": msgs})
 
 
-def models(user=None, token=None):
-    s, h, b = req("GET", "/v1/models", user, token=token)
+def models(user=None):
+    s, h, b = req("GET", "/v1/models", user)
     try:
         return s, sorted(m["id"] for m in json.loads(b)["data"])
     except Exception:
@@ -111,33 +108,9 @@ if phase == "identity":
     out("I1 user in no bundle group gets 403", s == 403, status=s, body=b[:120])
     s, h, b = req("GET", "/v1/models")
     out("I1 no SSO session gets 401 at the proxy", s == 401, status=s)
-elif phase == "mint":
-    s, h, b = req("POST", "/tokens", "erin@stg.example", {"name": "staging laptop", "ttl_days": 1})
-    tok = json.loads(b).get("token") if s in (200, 201) else None
-    out("I2 erin mints an access token via SSO", bool(tok and tok.startswith("agt_")), status=s)
-    s, m = models(token=tok)
-    out("I2 erin's token works", s == 200 and m == ["llama-a", "llama-rogue"], status=s, got=m)
-    s, h, b = req("POST", "/tokens", token=tok, body={"name": "x"})
-    out("I2 a token cannot mint tokens", s in (401, 403), status=s)
-    open("/log/erin.token", "w").write(tok or "")
 elif phase == "after-idp-removal":
-    tok = open("/log/erin.token").read()
     s, b = models("erin@stg.example")
     out("I3 erin's SSO session refused after IdP removal", s == 401, status=s)
-    s, m = models(token=tok)
-    out("I3 erin's token BEFORE offboarding still works (expected gap)", s == 200, status=s)
-elif phase == "after-offboard":
-    tok = open("/log/erin.token").read()
-    s, h, b = req("GET", "/v1/models", token=tok)
-    out(
-        "I4 erin's previously issued token gets 401 after offboarding",
-        s == 401,
-        status=s,
-        body=b[:120],
-    )
-    s, h, b = req("GET", "/v1/models", headers={"Authorization": "Bearer " + tok}, base=PROXY)
-    s2, m = models("alice@stg.example")
-    out("I4 alice unaffected", s2 == 200, status=s2)
 elif phase == "network":
     s, h, b = req(
         "GET",
@@ -278,6 +251,3 @@ elif phase == "smoke":
     out("S alice models", s == 200, got=m)
     s, h, b = chat("alice@stg.example", "llama-a", "hi")
     out("S alice chat", s == 200, status=s)
-    tok = open("/log/erin.token").read()
-    s, h, b = req("GET", "/v1/models", token=tok)
-    out("S erin's revoked token still 401", s == 401, status=s)

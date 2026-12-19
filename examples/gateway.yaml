@@ -16,24 +16,27 @@ listen:
 #   host: 127.0.0.1
 #   port: 9090
 
+# Identity comes only from an identity-aware proxy in front (docs/GATEWAY.md, "Identity").
 identity:
-  mode: trusted_header     # put an SSO proxy (such as oauth2-proxy) in front for this mode
+  mode: header             # an auth proxy (such as oauth2-proxy) on this host or in this pod
   user_header: X-Auth-Request-User
-  groups_header: X-Auth-Request-Groups
-  trusted_proxies: [127.0.0.1/32]   # the header is ignored from any other peer and the request refused
+  groups_header: X-Auth-Request-Groups   # headers count from a loopback peer only; others get 401
   allowed_groups: []                # empty: any user the proxy authenticated
-  # Or verify the IdP's tokens directly (Authorization: Bearer <JWT>). Remove trusted_proxies
-  # and the header settings above; the two modes cannot be combined.
-  # mode: oidc
-  # oidc:
-  #   issuer: https://idp.corp.example/realms/main
-  #   audience: agentsec-gateway
-  #   jwks_url: https://idp.corp.example/realms/main/protocol/openid-connect/certs
+  # A proxy elsewhere signs who the user is (Cloudflare Access, Google IAP, Pomerium...):
+  # mode: proxy_jwt
+  # proxy_jwt:
+  #   header: cf-access-jwt-assertion   # or x-goog-iap-jwt-assertion, x-pomerium-jwt-assertion
+  #   issuer: https://corp.cloudflareaccess.com
+  #   audience: <the application's AUD tag>
+  #   jwks_url: https://corp.cloudflareaccess.com/cdn-cgi/access/certs
   #   algorithms: [RS256, ES256]    # asymmetric only
-  #   user_claim: sub
-  #   groups_claim: groups          # must be a list of strings in the token
-  #   jwks_cache_s: 600
-  #   leeway_s: 60
+  #   user_claim: email
+  #   groups_claim: groups          # a list of strings in the assertion, if the proxy sends one
+  # Or the proxy proves itself with a client certificate (needs listen.tls):
+  # mode: mtls
+  # mtls:
+  #   ca_file: proxy-ca.pem         # a CA that signs only the proxy's certificate
+  #   allowed_cns: [oauth2-proxy]   # the proxy's certificate CN; then its headers count
 
 policy: policy.yaml        # the existing ToolGuard policy format; its sha256 is logged as policy_rev
 mode: enforce              # monitor: log every decision, change nothing (try a policy before enforcing)
@@ -98,12 +101,12 @@ upstreams:                 # "model" in a request selects one of these by name; 
 #   docs: {url: https://mcp-docs.internal/mcp, pins: pins/docs.json}
 # mcp: {require_pins: true}   # refuse to start while an mcp_upstream has no pins (jira, above)
 
-# tokens:                  # access tokens for IDE MCP configs (POST /tokens after SSO)
-#   store: tokens.db
-#   default_ttl_days: 7
-#   max_ttl_days: 30
+# shared_state:            # more than one replica: limits shared through Redis (redis extra)
+#   redis: env:AGENTSEC_REDIS_URL   # redis:// or rediss:// URL, from the environment or a file
+#   replica_id: gw-1               # default: $AGENTSEC_REPLICA_ID, else the host name
 
 audit:
   file: audit.jsonl        # hash-chained; verify with `agentsec audit verify audit.jsonl`
+  # file: audit-{replica_id}.jsonl   # with replicas: one chain (one file) per replica
   log_content: false       # strings over 64 characters are stored as sha256 + length
   # cef_file: audit.cef    # a CEF copy for a SIEM forwarder to tail

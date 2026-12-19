@@ -12,10 +12,7 @@ import asyncio
 import contextlib
 import contextvars
 import dataclasses
-import functools
 import hashlib
-import hmac
-import html
 import http.client
 import ipaddress
 import json
@@ -35,10 +32,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NoReturn, TypeVar
-from urllib.parse import parse_qs, urlsplit
+from typing import Any, TypeVar
 
-from agentsec.gateway.accounts import account_refusal
+from agentsec import plugins
 from agentsec.gateway.bundle import (
     MANIFEST,
     MAX_FILE_BYTES,
@@ -57,17 +53,10 @@ from agentsec.gateway.config import (
     siem_sink,
     unpinned,
 )
-from agentsec.gateway.dashboard import (
-    DASHBOARD_HEADERS,
-    list_evidence,
-    load_fuzz_summary,
-    read_evidence,
-    render_dashboard,
-)
 from agentsec.gateway.feeds import FeedSet
 from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.metrics import CountingSink, Metrics
-from agentsec.gateway.oidc import MfaRequired, OidcVerifier, TokenRejected, fetch_jwks
+from agentsec.gateway.names import owner_key
 from agentsec.gateway.outbound import (
     _turn,
     attachments,
@@ -79,15 +68,8 @@ from agentsec.gateway.outbound import (
     upstream_policy,
 )
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
-from agentsec.gateway.tokens import (
-    SessionRevoked,
-    TokenError,
-    TokenSettings,
-    TokenStore,
-    looks_like_token,
-    name_key,
-    owner_key,
-)
+from agentsec.gateway.proxy_jwt import ProxyJwtVerifier, TokenRejected, fetch_jwks
+from agentsec.gateway.shared import Limited, SharedState, SharedStateError
 from agentsec.integrations.litellm_policy import (
     _MAX_LISTED,
     MAX_CHECK_S,
@@ -131,7 +113,7 @@ _AMBIGUOUS = object()  # a call id given to calls of two tools in one turn
 _ROLES = {"system", "developer", "user", "assistant", "tool"}
 _FINISH = {"stop", "length", "tool_calls", "content_filter"}
 WITHHELD_NOTICE = "A tool call was withheld by policy."
-MAX_CONCURRENT_AUTH = 8  # token verifications in flight, across all clients
+MAX_CONCURRENT_AUTH = 8  # proxy assertion checks in flight, across all clients
 # Each extra content part in a message (or message after one of the same role) costs
 # ~2,000-char boundary scans (audit, outbound, injection join) however short it is; this many
 # keeps that under a full-size body's own scan cost.
@@ -146,9 +128,6 @@ PREAUTH_AUDIT_PER_MIN = 6
 PREAUTH_AUDIT_TOTAL_BURST = 100
 PREAUTH_AUDIT_TOTAL_PER_MIN = 60
 PREAUTH_AUDIT_MAX_PEERS = 10_000  # peers tracked; past this, new peers share one bucket
-_TOKEN_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "agentsec_token_id", default=None
-)
 MAX_STREAM_TOOL_CALLS = 64  # tool-call indexes accepted in one streamed answer
 _LOG = logging.getLogger("agentsec.gateway")
 # Decision metadata stays readable with log_content off; prompts and answers are still hashed.
@@ -163,7 +142,7 @@ AUDIT_KEEP_FIELDS = frozenset(
         "signals",
         "policy_rev",
         "groups",
-        "token_id",
+        "replica_id",
     }  # fmt: skip
 )
 
@@ -648,6 +627,45 @@ class _TokenBudget:
             self._totals[user] = self._totals.get(user, 0) + tokens
 
 
+class _SharedBudget:
+    """``_TokenBudget``'s interface over Redis, so the budget holds across replicas."""
+
+    def __init__(self, shared: SharedState, per_day: int) -> None:
+        self._shared, self._per_day = shared, per_day
+        self._pending: dict[str, int] = {}  # spend Redis did not take yet, by user
+        self._lock = threading.Lock()
+
+    def check(self, user: str) -> None:
+        try:
+            with self._lock:
+                owed = self._pending.pop(user, 0)
+            if owed:
+                try:
+                    self._shared.budget_charge(user, owed)
+                except SharedStateError:
+                    self._owe(user, owed)
+                    raise
+            self._shared.budget_check(user, self._per_day)
+        except Limited as e:
+            raise HttpError(
+                429, "token budget exceeded", "budget_exceeded", retry_after=e.retry_after
+            ) from None
+        except SharedStateError:
+            raise HttpError(503, "unavailable", "shared_state_unavailable") from None
+
+    def charge(self, user: str, tokens: int) -> None:
+        try:
+            self._shared.budget_charge(user, tokens)
+        except SharedStateError:  # the answer is already out: charge it before this user's next
+            _LOG.warning("shared state: could not charge %d tokens; kept to retry", tokens)
+            self._owe(user, tokens)
+
+    def _owe(self, user: str, tokens: int) -> None:
+        # shortcut: kept in this process only, so a restart before Redis recovers forgets it.
+        with self._lock:
+            self._pending[user] = self._pending.get(user, 0) + tokens
+
+
 def _tokens_used(usage: Any, max_tokens: int) -> int:
     """The upstream's reported total, or max_tokens when it reported none (an upper bound on the
     completion; the prompt then goes uncounted)."""
@@ -851,17 +869,30 @@ class Gateway:
         jwks_fetch: Callable[[str], dict[str, Any]] = fetch_jwks,
         mcp_connector: Any = None,
         wall_clock: Callable[[], float] = time.time,
+        shared_client: Any = None,
     ) -> None:
         redact_rules.warm()  # once, before any request's check deadline starts
         self.config = config
-        self._wall_clock = wall_clock
+        self._shared: SharedState | None = None
+        self._lease = None
+        if config.shared_state is not None:
+            from agentsec.gateway.shared import connect
+
+            state = config.shared_state
+            client = shared_client or connect(resolve_secret(state.redis_ref))
+            self._shared = SharedState(client, state.key_prefix, clock=wall_clock)
+            try:
+                # Before the audit file is opened: two replicas must never append to one chain.
+                self._lease = self._shared.claim(config.replica_id, state.lease_s)
+            except SharedStateError as e:
+                raise ConfigError(f"shared_state: {e}") from None
         self._transport = transport
         self._stream_transport = stream_transport
         delivery: list[Any] = []
         self._audit_probe: Callable[[], None] | None = None
         if sink is None:
             sink = FileSink(config.audit_file)
-            # Created owner-only, like the token store (POSIX; Windows uses the folder's ACL).
+            # Created owner-only (POSIX; Windows uses the folder's ACL).
             os.close(os.open(sink.path, os.O_CREAT | os.O_WRONLY, 0o600))
             self._audit_probe = sink.check_writable
             if config.cef_file:
@@ -876,6 +907,12 @@ class Gateway:
             except ValueError as e:  # a secret that is not a header value; never named
                 raise ConfigError(f"audit.siem: {e}") from None
             delivery += [BackgroundSink(f) for f in feeds]
+            # Plugin sinks are copies, like the SIEM feeds: the chained file stays the record.
+            try:
+                found = plugins.load("agentsec.sinks", config.sink_plugins)
+            except plugins.PluginError as e:
+                raise ConfigError(f"plugins: {e}") from None
+            delivery += [BackgroundSink(plugins.instance(obj)) for obj in found.values()]
             if delivery:
                 sink = TeeSink(sink, *delivery)
         self.metrics = Metrics()
@@ -887,6 +924,7 @@ class Gateway:
             actor="gateway",
             log_content=config.log_content,
             keep_fields=AUDIT_KEEP_FIELDS,
+            replica_id=config.replica_id,
         )
         self._policies = config.policies
         self._reload_lock = threading.Lock()
@@ -897,20 +935,20 @@ class Gateway:
         self._bundle_seen: str | None = None
         self._last_reject: str | None = None
         self._scanner = InjectionScanner()
-        self._oidc = None if config.oidc is None else OidcVerifier(config.oidc, fetch=jwks_fetch)
-        # Issue time: an OIDC sign-in that reached POST /tokens has passed the MFA check.
-        self._require_mfa = config.oidc is not None and config.oidc.require_mfa
-        # Use time: either rule refuses access tokens minted without an MFA sign-in.
-        self._token_needs_mfa = self._require_mfa or (
-            config.saml is not None and config.saml.require_mfa
+        self._proxy_jwt = (
+            None
+            if config.proxy_jwt is None
+            else ProxyJwtVerifier(config.proxy_jwt, fetch=jwks_fetch)
         )
         self._auth_slots = asyncio.Semaphore(MAX_CONCURRENT_AUTH)
         self._limiter = _Limiter(config.requests_per_min, config.concurrent_requests, clock)
-        self._budget = (
-            None
-            if config.tokens_per_user_per_day is None
-            else _TokenBudget(config.tokens_per_user_per_day, clock)
-        )
+        self._budget: _TokenBudget | _SharedBudget | None = None
+        if config.tokens_per_user_per_day is not None:
+            self._budget = (
+                _TokenBudget(config.tokens_per_user_per_day, clock)
+                if self._shared is None
+                else _SharedBudget(self._shared, config.tokens_per_user_per_day)
+            )
         self._risk = (
             None if config.risk is None else RiskWindow(**config.risk, clock=clock, key=owner_key)
         )
@@ -938,36 +976,10 @@ class Gateway:
             MAX_CONCURRENT_UPSTREAM, thread_name_prefix="agentsec-upstream"
         )
         self._upstream_active = 0
-        # Auth holds at most MAX_CONCURRENT_AUTH of these; the rest serve policy and token work.
+        # Auth holds at most MAX_CONCURRENT_AUTH of these; the rest serve policy and limits.
         self._control_pool = ThreadPoolExecutor(
             2 * MAX_CONCURRENT_AUTH, thread_name_prefix="agentsec-control"
         )
-        self._tokens = (
-            None if config.tokens is None else TokenStore(config.tokens.store, clock=wall_clock)
-        )
-        self._scim = None
-        self._scim_secret: bytes | None = None
-        if config.scim_token_ref is not None and config.tokens is not None:
-            from agentsec.gateway.scim import ScimDirectory
-
-            self._scim_secret = resolve_secret(config.scim_token_ref).encode()
-            if len(self._scim_secret) < 32:
-                raise ConfigError("scim.token must be at least 32 characters")
-            self._scim = ScimDirectory(config.scim_store, clock=wall_clock)
-        # One SCIM write at a time, so a directory change and its token-store effect are not
-        # interleaved with another write (a rename's disable undone by a racing reactivation).
-        # Per process only. Across processes: a reactivation lifts only a deactivation's
-        # disable, and _scim_effect re-reads the directory after the enable. The directory's
-        # read-modify-write is one SQLite write transaction.
-        # shortcut: a deactivation racing a later reactivation in another process can leave an
-        # active user disabled (fails closed); `token enable` or a later SCIM deactivate and
-        # reactivate fixes it.
-        self._scim_write = asyncio.Lock()
-        self._revoke_secret = None
-        if config.admin_revoke_token_ref is not None:
-            self._revoke_secret = resolve_secret(config.admin_revoke_token_ref).encode()
-            if len(self._revoke_secret) < 32:
-                raise ConfigError("admin.revoke_token must be at least 32 characters")
         hook = config.policy_hook
         # Read once at start, like upstream keys: a missing secret refuses startup.
         self._hook_headers = (
@@ -981,15 +993,6 @@ class Gateway:
             except ValueError as e:
                 raise ConfigError(f"policy_hook: {e}") from None
         self._origins = frozenset(config.allowed_origins)
-        self._saml = None
-        self._saml_origins: frozenset[str] = frozenset()
-        if config.saml is not None:
-            from agentsec.gateway.saml import SamlServiceProvider
-
-            self._saml = SamlServiceProvider(config.saml, clock=wall_clock)
-            sso = urlsplit(config.saml.idp_sso_url)
-            # "null": browsers send it after a cross-site redirect chain; the answer is signed.
-            self._saml_origins = frozenset({f"{sso.scheme}://{sso.netloc}".lower(), "null"})
         # None: a non-loopback bind with no listen.allowed_hosts; the Host header is not checked.
         self._hosts = frozenset(config.allowed_hosts) or loopback_hosts(config.host)
         # The admin listener is for scrapers and probes on this host: no Origin is ever allowed.
@@ -1021,6 +1024,9 @@ class Gateway:
             )
         self._audit.log(
             "gateway_start",
+            replica_id=config.replica_id,
+            identity_mode=config.identity_mode,
+            shared_state=self._shared is not None,
             policy_rev=config.policies.revision,
             groups=[g.group for g in config.policies.groups],
             # Holdback can deliver text the final check later objects to: say who opted in.
@@ -1069,34 +1075,18 @@ class Gateway:
             if path == "/healthz" and method == "GET":
                 await self._json(send, 200, {"status": "ok"}, request_id)
                 return  # exempt: a container probe sends the pod address as Host
-            # The IdP's page posts the sign-in answer here: its origin may, for this path only.
-            acs = self._saml is not None and path == "/saml/acs"
-            _check_origin_host(
-                scope, self._origins | self._saml_origins if acs else self._origins, self._hosts
-            )
+            _check_origin_host(scope, self._origins, self._hosts)
             if self.config.allowed_clients and not _client_allowed(
                 scope, self.config.allowed_clients
             ):
                 raise HttpError(403, "client address not allowed", "client_not_allowed")
-            if self._scim is not None and (path == "/scim/v2" or path.startswith("/scim/v2/")):
-                await self._serve_scim(scope, receive, send, request_id)
-                return
-            if self._saml is not None and path in ("/saml/login", "/saml/acs"):
-                await self._serve_saml(scope, receive, send, request_id, peer)
-                return
-            identified_at = self._wall_clock()  # before the check: a revoke during it counts
-            user, groups, token_id, issued_at = await self._identify(scope, request_id)
-            if issued_at is not None:
-                # A JWT the IdP issued before a revoke or group removal is refused a token,
-                # like a SAML assertion: its groups may be ones the user no longer has.
-                identified_at = min(identified_at, issued_at)
-            _TOKEN_ID.set(token_id)  # recorded on this request's audit records
+            user, groups = await self._identify(scope, request_id)
             # A reload reads and verifies files: off the event loop.
             try:
                 policies, gp = await self._off_loop(self._control_pool, self._group_policy, groups)
             except HttpError as e:
                 # A user no entry covers, or an expired bundle, is refused before the limiter:
-                # budgeted per user, like _admit's refusals.
+                # budgeted per user, like the allowed_groups refusal.
                 if self._refused_audit.allow(user):
                     self._log_rejection(e, request_id, user, peer)
                 e.audited = True
@@ -1104,7 +1094,7 @@ class Gateway:
             # Every identified route takes a slot: each writes an audit record, so each counts
             # against the user's limits. The slot covers the chat body read, so stalled uploads
             # count too.
-            with self._limiter.slot(owner_key(user)):  # one person, every letter case
+            async with self._slot(owner_key(user)):  # one person, every letter case
                 if path == "/v1/models" and method == "GET":
                     self._log_request(
                         "gateway_models_listed", user, groups, policies, gp, request_id
@@ -1115,12 +1105,6 @@ class Gateway:
                         if gp.models is None or n in gp.models
                     ]
                     await self._json(send, 200, {"object": "list", "data": data}, request_id)
-                    return
-                if self._tokens is not None and (path == "/tokens" or path.startswith("/tokens/")):
-                    await self._serve_tokens(
-                        scope, receive, send, user, groups, token_id, request_id, policies, gp,
-                        identified_at,
-                    )  # fmt: skip
                     return
                 if path == "/mcp" and self._mcp is not None:
                     if method not in {"POST", "GET", "DELETE"}:
@@ -1172,407 +1156,6 @@ class Gateway:
         else:
             await self._json(send, status, payload, request_id)
 
-    # ------------------------------------------------------------------ SCIM
-    async def _serve_scim(
-        self, scope: Scope, receive: Receive, send: Send, request_id: str
-    ) -> None:
-        """/scim/v2/Users and /scim/v2/ServiceProviderConfig for the IdP's provisioning."""
-        from agentsec.gateway.scim import SERVICE_PROVIDER_CONFIG, ScimError
-
-        scim = self._scim
-        assert scim is not None  # noqa: S101 - the route checks it
-        if not self._scim_authorized(scope):
-            self._log_auth_failed(request_id, "scim: bad bearer token", _peer(scope))
-            await self._scim_json(send, 401, ScimError(401, "unauthenticated").body(), request_id)
-            return
-        path, method = scope["path"].rstrip("/"), scope["method"]
-        base = "/scim/v2"
-        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
-        log = self._audit.bind(actor="scim", session_id=request_id)
-        try:
-            if path == f"{base}/ServiceProviderConfig" and method == "GET":
-                status, payload = 200, SERVICE_PROVIDER_CONFIG
-            elif path == f"{base}/Users" and method == "GET":
-                status, payload = 200, await self._off_loop(
-                    self._control_pool, scim.search, (query.get("filter") or [None])[0],
-                    _int(query, "startIndex", 1), _int(query, "count", 100), base,
-                )  # fmt: skip
-            elif path == f"{base}/Users" and method == "POST":
-                body = await self._scim_body(receive)
-
-                async def create() -> Any:
-                    doc, name, active = await self._off_loop(
-                        self._control_pool, scim.create, body, base
-                    )
-                    # A create is not a reactivation: it must not lift a disable from
-                    # /sessions/revoke, offboarding or an earlier SCIM delete (`token enable` does).
-                    await self._scim_effect(log, "created", name, active, enable=False)
-                    return doc
-
-                status, payload = 201, await self._scim_locked(create)
-            elif path.startswith(f"{base}/Users/") and path.count("/") == 4:
-                rid = path.rsplit("/", 1)[1]
-                if method == "GET":
-                    status, payload = (
-                        200,
-                        await self._off_loop(self._control_pool, scim.get, rid, base),
-                    )
-                elif method in ("PUT", "PATCH"):
-                    change = scim.replace if method == "PUT" else scim.patch
-                    body = await self._scim_body(receive)
-
-                    tokens = self._tokens
-
-                    # Inside the directory's write, before it commits: an admin disable of the
-                    # old name follows the person to the new one, and the old name is disabled,
-                    # in one token-store transaction. If that fails the rename is not stored,
-                    # so the IdP's retry is still a rename.
-                    def on_rename(old: str, new: str) -> None:
-                        if tokens is not None:
-                            tokens.carry_disable(old, new, disable_old=True)
-
-                    async def update() -> Any:
-                        doc, name, active, before, was_active = await self._off_loop(
-                            self._control_pool,
-                            functools.partial(change, on_rename=on_rename),
-                            rid,
-                            body,
-                            base,
-                        )
-                        renamed = name_key(before) != name_key(name)
-                        if renamed:
-                            # Renamed: the old sign-in name is no longer this person. Like a
-                            # delete, only `token enable` lifts it: no SCIM write can.
-                            await self._scim_effect(log, "renamed", before, False, source="admin")
-                        # Only a reactivation of the same name re-enables: a profile push or a
-                        # rename onto a disabled name must not lift a disable from
-                        # /sessions/revoke or offboarding.
-                        await self._scim_effect(
-                            log, "updated", name, active, enable=not was_active and not renamed
-                        )
-                        return doc
-
-                    status, payload = 200, await self._scim_locked(update)
-                elif method == "DELETE":
-
-                    async def delete() -> None:
-                        name = await self._off_loop(self._control_pool, scim.delete, rid)
-                        await self._scim_effect(log, "deleted", name, False, source="admin")
-
-                    await self._scim_locked(delete)
-                    await self._scim_json(send, 204, None, request_id)
-                    return
-                else:
-                    raise ScimError(405, "method not allowed")
-            else:
-                raise ScimError(404, "not found (only Users are provisioned)")
-        except ScimError as e:
-            await self._scim_json(send, e.status, e.body(), request_id)
-            return
-        await self._scim_json(send, status, payload, request_id)
-
-    def _scim_authorized(self, scope: Scope) -> bool:
-        assert self._scim_secret is not None  # noqa: S101 - set with the directory
-        auth = [v for k, v in scope.get("headers", []) if k.lower() == b"authorization"]
-        given = auth[0][7:] if len(auth) == 1 and auth[0][:7].lower() == b"bearer " else b""
-        return hmac.compare_digest(given, self._scim_secret)
-
-    async def _scim_body(self, receive: Receive) -> Any:
-        from agentsec.gateway.scim import ScimError
-
-        try:
-            raw = await asyncio.wait_for(self._read_body(receive), self.config.body_timeout_s)
-        except TimeoutError:
-            raise ScimError(408, "request body timed out") from None
-        except HttpError as e:
-            raise ScimError(e.status, e.message) from None
-        try:
-            return json.loads(raw)
-        except ValueError:
-            raise ScimError(400, "body is not valid JSON", "invalidSyntax") from None
-
-    async def _scim_locked(self, work: Callable[[], Awaitable[Any]]) -> Any:
-        """Run a SCIM write and its token-store effects under the write lock, to the end.
-
-        Shielded: a cancelled request (client gone) must not release the lock while a pool
-        thread can still finish its change, or a later write could land before it.
-        """
-
-        async def locked() -> Any:
-            async with self._scim_write:
-                return await work()
-
-        return await asyncio.shield(locked())
-
-    async def _scim_effect(
-        self,
-        log: Any,
-        change: str,
-        user: str,
-        active: bool,
-        *,
-        enable: bool = True,
-        source: str = "scim",
-    ) -> None:
-        """Apply a provisioning change: deactivation ends sessions now, activation re-enables.
-
-        Only a deactivation's disable has source "scim", the one a reactivation lifts. A
-        delete, a rename's old name, ``/sessions/revoke`` and offboarding stay until
-        ``agentsec token enable``.
-        """
-        if active:
-            if enable and self._tokens is not None:
-                enable_scim = functools.partial(
-                    self._tokens.enable_user, any_case=True, source="scim"
-                )
-                await self._off_loop(self._control_pool, enable_scim, user)
-                # Checked again after the enable: a deactivation of this name by another
-                # gateway process that landed in between is not undone. If the check fails,
-                # the name is disabled again (fail closed) before the error is raised.
-                assert self._scim is not None  # noqa: S101 - SCIM effects need the directory
-                try:
-                    now = await self._off_loop(self._control_pool, self._scim.status, user)
-                except BaseException:
-                    # A deactivation's disable again, so the IdP can recover with a deactivate
-                    # and reactivate; audited before the error goes to the client.
-                    ended = await self._end_user(user, disable=True, source="scim")
-                    log.log("gateway_user_deprovisioned", change="recheck_failed", **ended)
-                    raise
-                if now is not True:
-                    gone = "scim" if now is False else "admin"
-                    ended = await self._end_user(user, disable=True, source=gone)
-                    log.log("gateway_user_deprovisioned", change="changed_meanwhile", **ended)
-                    return
-            log.log("gateway_user_provisioned", user=user, change=change)
-        else:
-            ended = await self._end_user(user, disable=True, source=source)
-            log.log("gateway_user_deprovisioned", change=change, **ended)
-
-    @staticmethod
-    async def _scim_json(send: Send, status: int, payload: Any, request_id: str) -> None:
-        body = b"" if payload is None else json.dumps(payload).encode()
-        headers = [(b"x-request-id", request_id.encode()), (b"cache-control", b"no-store")]
-        if payload is not None:
-            headers.append((b"content-type", b"application/scim+json"))
-        await send({"type": "http.response.start", "status": status, "headers": headers})
-        await send({"type": "http.response.body", "body": body})
-
-    # ------------------------------------------------------------------ SAML
-    async def _serve_saml(
-        self, scope: Scope, receive: Receive, send: Send, request_id: str, peer: str | None
-    ) -> None:
-        """GET /saml/login starts a sign-in; POST /saml/acs ends it with a new access token."""
-        from agentsec.gateway.saml import SamlMfaRequired, SamlRejected
-
-        saml, tokens, settings = self._saml, self._tokens, self.config.tokens
-        assert saml is not None and tokens is not None and settings is not None  # noqa: S101
-        path, method = scope["path"], scope["method"]
-        if path == "/saml/login":
-            if method != "GET":
-                raise HttpError(405, "method not allowed", "method_not_allowed")
-            # A cross-site page could start sign-ins on its own (re-navigating a popup) and,
-            # with a live IdP session, mint unseen tokens up to max_per_user: the user clicks
-            # through once per sign-in. Framing is blocked, but a lured click (a placed popup,
-            # double-clickjacking) still gets through: max_authn_age_s is the full fix.
-            site = [v for k, v in scope.get("headers", []) if k.lower() == b"sec-fetch-site"]
-            if site and site != [b"none"] and site != [b"same-origin"]:
-                await send({"type": "http.response.start", "status": 200, "headers": [
-                    (b"content-type", b"text/html; charset=utf-8"),
-                    (b"x-request-id", request_id.encode()), *DASHBOARD_HEADERS,
-                ]})  # fmt: skip
-                await send({"type": "http.response.body", "body": _SAML_CONFIRM_PAGE})
-                return
-            try:
-                url, rid = saml.login_redirect()
-            except SamlRejected:
-                raise HttpError(503, "busy", "busy") from None
-            cookie = (
-                f"{_SAML_COOKIE}={rid}; Path=/saml; Max-Age=300; Secure; HttpOnly; SameSite=None"
-            )
-            await send({"type": "http.response.start", "status": 302, "headers": [
-                (b"location", url.encode()), (b"set-cookie", cookie.encode()),
-                (b"x-request-id", request_id.encode()), *DASHBOARD_HEADERS,
-            ]})  # fmt: skip
-            await send({"type": "http.response.body", "body": b""})
-            return
-        if method != "POST":
-            raise HttpError(405, "method not allowed", "method_not_allowed")
-        try:
-            body = await asyncio.wait_for(self._read_body(receive), self.config.body_timeout_s)
-        except TimeoutError:
-            raise HttpError(408, "request body timed out", "body_timeout") from None
-        try:
-            form = parse_qs(body.decode("ascii"), strict_parsing=True, max_num_fields=4)
-        except (UnicodeDecodeError, ValueError):
-            raise HttpError(400, "expected a form post", "bad_request") from None
-        answer = form.get("SAMLResponse", [])
-        if len(answer) != 1:
-            raise HttpError(400, "expected one SAMLResponse", "bad_request")
-        # Anyone may post here and each answer costs a parse and a signature check: bounded
-        # like OIDC verification, so a flood gets 503s instead of queueing on the control pool.
-        if self._auth_slots.locked():
-            raise HttpError(503, "busy", "busy")
-        identified_at = self._wall_clock()
-        try:
-            async with self._auth_slots:
-                who = await self._off_loop(
-                    self._control_pool, saml.consume, answer[0], _cookie(scope, _SAML_COOKIE)
-                )
-        except SamlMfaRequired as e:
-            self._mfa_refused(e.user, request_id, str(e))
-        except SamlRejected as e:
-            self._log_auth_failed(request_id, f"saml: {e}", peer)
-            raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
-        user, groups = who["user"], who["groups"]
-        # An assertion the IdP issued before a revoke is refused, like an OIDC token's iat.
-        identified_at = min(identified_at, who["issued_at"])
-        await self._admit(user, groups, None, request_id, peer)
-        ttl_s = self.config.saml.token_ttl_s if self.config.saml else None
-        try:
-            info, token = await self._off_loop(
-                self._control_pool,
-                functools.partial(tokens.issue, mfa=who["mfa"], identified_at=identified_at),
-                user, groups, "saml sign-in", ttl_s or settings.default_ttl_s, settings.max_per_user,
-            )  # fmt: skip
-        except SessionRevoked:
-            raise HttpError(401, "sessions revoked; sign in again", "unauthenticated") from None
-        except TokenError as e:
-            raise HttpError(409, str(e), "too_many_tokens") from None
-        self._audit.bind(actor=user, session_id=request_id).log(
-            "gateway_token_issued", token_id=info.id, name=info.name, expires=info.expires,
-            via="saml", mfa=who["mfa"],
-        )  # fmt: skip
-        page = _SAML_PAGE.format(token=html.escape(token), expires=html.escape(
-            datetime.fromtimestamp(info.expires, UTC).strftime("%Y-%m-%d %H:%M UTC")
-        ))  # fmt: skip
-        clear = f"{_SAML_COOKIE}=; Path=/saml; Max-Age=0; Secure; HttpOnly; SameSite=None"
-        await send({"type": "http.response.start", "status": 200, "headers": [
-            (b"content-type", b"text/html; charset=utf-8"), (b"set-cookie", clear.encode()),
-            (b"referrer-policy", b"no-referrer"), (b"x-request-id", request_id.encode()),
-            *DASHBOARD_HEADERS,
-        ]})  # fmt: skip
-        await send({"type": "http.response.body", "body": page.encode()})
-
-    # ------------------------------------------------------------------ tokens
-
-    async def _serve_tokens(
-        self, scope: Scope, receive: Receive, send: Send, user: str, groups: tuple[str, ...],
-        token_id: str | None, request_id: str, policies: PolicySet, gp: GroupPolicy,
-        identified_at: float,
-    ) -> None:  # fmt: skip
-        """POST /tokens, GET /tokens, DELETE /tokens/<id>: a user's own access tokens."""
-        tokens = self._tokens
-        assert tokens is not None  # noqa: S101 - the route checks it
-        settings = self.config.tokens
-        assert settings is not None  # noqa: S101 - set together with the store
-        if token_id is not None:
-            # Only an SSO sign-in manages tokens: a leaked token must not mint or keep others.
-            raise HttpError(403, "tokens cannot be managed with a token", "forbidden")
-        path, method = scope["path"], scope["method"]
-        log = self._audit.bind(actor=user, session_id=request_id)
-        if path == "/tokens" and method == "GET":
-            listed = await self._off_loop(self._control_pool, lambda: tokens.list(user=user))
-            self._log_request("gateway_tokens_listed", user, groups, policies, gp, request_id)
-            await self._json(send, 200, {"data": [t.public() for t in listed]}, request_id)
-            return
-        if path == "/tokens" and method == "POST":
-            ctype = dict(scope.get("headers", [])).get(b"content-type", b"")
-            if ctype.split(b";")[0].strip().lower() != b"application/json":
-                # A cross-site form post cannot send this type without a CORS preflight.
-                raise HttpError(415, "content-type must be application/json", "bad_request")
-            try:
-                body = await asyncio.wait_for(self._read_body(receive), self.config.body_timeout_s)
-            except TimeoutError:
-                raise HttpError(408, "request body timed out", "body_timeout") from None
-            name, ttl_s = self._token_request(body, settings)
-            if self._token_needs_mfa and not self._require_mfa:
-                # saml.require_mfa only: this sign-in was not checked for MFA, so its token
-                # would be refused on use. Mint one through /saml/login instead.
-                self._mfa_refused(user, request_id, "sign in with /saml/login to mint a token")
-            try:
-                info, token = await self._off_loop(
-                    self._control_pool,
-                    # With require_mfa on, this SSO sign-in has passed the MFA check.
-                    functools.partial(
-                        tokens.issue, mfa=self._require_mfa, identified_at=identified_at
-                    ),
-                    user, groups, name, ttl_s, settings.max_per_user,
-                )  # fmt: skip
-            except SessionRevoked:
-                # Sessions revoked while this request's body was on its way.
-                raise HttpError(401, "sessions revoked; sign in again", "unauthenticated") from None
-            except TokenError as e:
-                # Disabled after this request was identified: not the per-user limit.
-                if await self._off_loop(self._control_pool, tokens.is_user_disabled, user):
-                    raise HttpError(403, "user disabled", "user_disabled") from None
-                raise HttpError(409, str(e), "too_many_tokens") from None
-            log.log("gateway_token_issued", token_id=info.id, name=name, expires=info.expires)
-            await self._json(
-                send, 201, {**info.public(), "token": token}, request_id
-            )  # shown once: only its hash is kept
-            return
-        if path.startswith("/tokens/") and method == "DELETE":
-            target = path[len("/tokens/") :]
-            done = await self._off_loop(
-                self._control_pool, lambda: tokens.revoke(target, user=user)
-            )
-            if not done:
-                raise HttpError(404, "no such token", "not_found")  # also someone else's
-            log.log("gateway_token_revoked", token_id=target, by="owner")
-            await self._json(send, 200, {"id": target, "revoked": True}, request_id)
-            return
-        raise HttpError(405 if path == "/tokens" else 404, "not found", "not_found")
-
-    @staticmethod
-    def _token_request(body: bytes, settings: TokenSettings) -> tuple[str, float]:
-        try:
-            data = json.loads(body or b"{}")
-        except ValueError:
-            raise HttpError(400, "body is not valid JSON", "bad_request") from None
-        if not isinstance(data, dict) or set(data) - {"name", "ttl_days"}:
-            raise HttpError(400, "body takes name and ttl_days", "bad_request")
-        name = data.get("name", "")
-        if not isinstance(name, str) or len(name) > 64 or not name.isprintable():
-            raise HttpError(
-                400, "name must be printable text of at most 64 characters", "bad_request"
-            )
-        ttl = data.get("ttl_days")
-        if ttl is None:
-            return name, settings.default_ttl_s
-        if not isinstance(ttl, int | float) or isinstance(ttl, bool):
-            raise HttpError(400, "ttl_days must be a number", "bad_request")
-        try:
-            ttl_s = float(ttl) * 86400  # a huge JSON integer overflows a float
-        except OverflowError:
-            ttl_s = math.inf
-        if not math.isfinite(ttl_s):
-            raise HttpError(400, "ttl_days is above the allowed maximum", "bad_request")
-        if not 0 < ttl_s <= settings.max_ttl_s:
-            raise HttpError(400, "ttl_days is above the allowed maximum", "bad_request")
-        return name, ttl_s
-
-    def _from_access_token(
-        self, token: str, request_id: str, peer: str | None
-    ) -> tuple[str, tuple[str, ...], str]:
-        assert self._tokens is not None  # noqa: S101 - callers check it
-        try:
-            info = self._tokens.verify(token)
-        except TokenError as e:
-            # The store's reasons are a fixed set; the only variable part is its own token id.
-            self._log_auth_failed(request_id, str(e), peer)
-            raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
-        if self._token_needs_mfa and not info.mfa:
-            # Minted before require_mfa was on, or from a sign-in that was not checked for it.
-            self._mfa_refused(info.user, request_id, f"token {info.id} was issued without MFA")
-        return info.user, info.groups, info.id
-
-    def _mfa_refused(self, user: str, request_id: str, reason: str) -> NoReturn:
-        if self._refused_audit.allow(user):
-            self._audit.bind(actor=user).log(
-                "gateway_mfa_required", request_id=request_id, reason=reason
-            )
-        raise HttpError(403, "multi-factor sign-in required", "mfa_required", audited=True)
-
     async def _serve_mcp(
         self,
         scope: Scope,
@@ -1594,7 +1177,7 @@ class Gateway:
             started = started or message["type"] == "http.response.start"
             await send(message)
 
-        caller = Caller(user, groups, policies, gp, request_id, _TOKEN_ID.get())
+        caller = Caller(user, groups, policies, gp, request_id)
         # Initialize, session delete and the like leave no record of their own in McpGateway.
         self._log_request(
             "gateway_mcp_request", user, groups, policies, gp, request_id,
@@ -1618,12 +1201,40 @@ class Gateway:
 
         return counted
 
+    @contextlib.asynccontextmanager
+    async def _slot(self, key: str) -> Any:
+        """A request's place in the per-user limits: this process's, or every replica's."""
+        if self._shared is None:
+            with self._limiter.slot(key):
+                yield
+            return
+        if self._lease is not None and self._lease.lost:
+            # Another replica may now hold this id and write the same audit chain.
+            raise HttpError(503, "unavailable", "replica_lease_lost")
+        cfg = self.config
+        try:
+            await self._off_loop(
+                self._control_pool,
+                self._shared.acquire, key, cfg.requests_per_min, cfg.concurrent_requests,
+            )  # fmt: skip
+        except Limited:
+            raise HttpError(429, "rate limit exceeded", "rate_limited") from None
+        except SharedStateError:
+            # Fail closed: an unreachable Redis must not lift every replica's limits.
+            raise HttpError(503, "unavailable", "shared_state_unavailable") from None
+        try:
+            yield
+        finally:
+            self._control_pool.submit(self._shared.release, key)  # not awaited: cancel-safe
+
     # ------------------------------------------------------------------ admin
 
     def close(self, timeout_s: float = 5.0) -> None:
         """At shutdown: deliver what the SIEM feeds still hold (up to ``timeout_s`` each),
-        then stop them. Their workers are daemon threads, so records still queued at exit
-        were lost uncounted."""
+        then stop them, and give up the replica id. Their workers are daemon threads, so
+        records still queued at exit were lost uncounted."""
+        if self._lease is not None:
+            self._lease.release()
         for sink in self.metrics.delivery:
             try:  # one failing feed must not keep the others from delivering
                 if isinstance(sink, BackgroundSink):
@@ -1634,11 +1245,7 @@ class Gateway:
                 _LOG.error("closing an audit delivery sink failed: %s", type(e).__name__)
 
     async def admin(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """The admin listener: /healthz, /readyz, /metrics, /dashboard, /evidence/. Loopback only.
-
-        Every route is a GET that changes nothing, except POST /sessions/revoke, which exists
-        only when ``admin.revoke_token`` is set and needs that secret as a bearer token.
-        """
+        """The admin listener: /healthz, /readyz and /metrics. Loopback only; GETs only."""
         if scope["type"] != "http":
             return
         request_id = uuid.uuid4().hex
@@ -1649,32 +1256,8 @@ class Gateway:
             await self._error(send, e, request_id)
             return
         path, method = scope["path"], scope["method"]
-        if path == "/sessions/revoke" and method == "POST" and self._revoke_secret is not None:
-            try:
-                answer = await self._revoke_sessions(scope, receive, request_id)
-            except HttpError as e:
-                self._log_rejection(e, request_id, None, _peer(scope))
-                await self._error(send, e, request_id)
-                return
-            await self._json(send, 200, answer, request_id)
-            return
-        evidence = path.startswith("/evidence/")
-        if method != "GET" or not (
-            evidence or path in {"/healthz", "/readyz", "/metrics", "/dashboard"}
-        ):
+        if method != "GET" or path not in {"/healthz", "/readyz", "/metrics"}:
             await self._error(send, HttpError(404, "not found", "not_found"), request_id)
-            return
-        if evidence:
-            found = await self._off_loop(
-                self._control_pool, read_evidence, self.config.admin_evidence_dir, path
-            )
-            if found is None:
-                await self._error(send, HttpError(404, "not found", "not_found"), request_id)
-                return
-            ctype, data = found
-            headers = [(b"content-type", ctype), *DASHBOARD_HEADERS]
-            await send({"type": "http.response.start", "status": 200, "headers": headers})
-            await send({"type": "http.response.body", "body": data})
             return
         if path == "/healthz":
             await self._json(send, 200, {"status": "ok"}, request_id)
@@ -1709,12 +1292,16 @@ class Gateway:
                 await self._off_loop(self._control_pool, self._audit_probe)
             except OSError:
                 audit_ok = False
+        lease_lost = self._lease is not None and self._lease.lost
         payload = {
             "status": "policy_expired"
             if expired
             else "audit_unwritable"
             if not audit_ok
+            else "replica_lease_lost"
+            if lease_lost
             else "ready",
+            "replica_id": self.config.replica_id,
             "policy_rev": policies.revision,
             # Shown so a group left in monitor mode is not forgotten.
             "monitor_groups": [g.group for g in policies.groups if g.mode == "monitor"],
@@ -1722,26 +1309,8 @@ class Gateway:
         if self._feeds is not None:
             # Still ready: a stale deny list keeps blocking what it listed (on_stale decides).
             payload["blocklist_stale"] = self._feeds.stale()
-        if path == "/dashboard":
-            report = await self._off_loop(
-                self._control_pool, load_fuzz_summary, self.config.admin_fuzz_report
-            )
-            listing = await self._off_loop(
-                self._control_pool, list_evidence, self.config.admin_evidence_dir
-            )
-            snap = self.metrics.snapshot()
-            feeds = None if self._feeds is None else self._feeds.status()
-            body = render_dashboard(payload, policies, snap, report, listing, feeds).encode()
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 200,
-                    "headers": [(b"content-type", b"text/html; charset=utf-8"), *DASHBOARD_HEADERS],
-                }
-            )
-            await send({"type": "http.response.body", "body": body})
-            return
-        await self._json(send, 503 if expired or not audit_ok else 200, payload, request_id)
+        bad = expired or not audit_ok or lease_lost
+        await self._json(send, 503 if bad else 200, payload, request_id)
 
     # ------------------------------------------------------------ policy
 
@@ -1792,6 +1361,7 @@ class Gateway:
                     bundle.public_key,
                     upstreams=set(self.config.upstreams),
                     mcp_upstreams=set(self.config.mcp_upstreams),
+                    profile=self.config.profile,
                 )
                 if new.revision == current.revision:
                     self._bundle_seen = seen  # the bundle already in force
@@ -1827,63 +1397,6 @@ class Gateway:
         finally:
             self._reload_lock.release()
 
-    async def _revoke_sessions(
-        self, scope: Scope, receive: Receive, request_id: str
-    ) -> dict[str, Any]:
-        """POST /sessions/revoke {"user": ..., "disable": false}: end a user's sessions now.
-
-        Revokes their access tokens, refuses OIDC tokens issued until now, and ends their MCP
-        sessions. ``disable`` also refuses new tokens and the SSO identity until re-enabled.
-        """
-        assert self._revoke_secret is not None  # noqa: S101 - checked by the caller
-        auth = [v for k, v in scope.get("headers", []) if k.lower() == b"authorization"]
-        given = auth[0][7:] if len(auth) == 1 and auth[0][:7].lower() == b"bearer " else b""
-        if not hmac.compare_digest(given, self._revoke_secret):
-            raise HttpError(401, "unauthenticated", "unauthenticated")
-        try:
-            body = json.loads(await self._read_body(receive))
-        except ValueError:
-            raise HttpError(400, "body must be JSON", "bad_request") from None
-        user = body.get("user") if isinstance(body, dict) else None
-        disable = body.get("disable", False) if isinstance(body, dict) else None
-        if not isinstance(user, str) or not user or len(user) > 256 or not user.isprintable():
-            raise HttpError(400, "user must be a non-empty string", "bad_request")
-        if not isinstance(disable, bool) or set(body) - {"user", "disable"}:
-            raise HttpError(400, "only user and disable (a boolean) are accepted", "bad_request")
-        answer = await self._end_user(user, disable)
-        self._audit.log("gateway_sessions_revoked", request_id=request_id, **answer)
-        return answer
-
-    async def _end_user(self, user: str, disable: bool, source: str = "admin") -> dict[str, Any]:
-        """Revoke a user's access tokens, refuse their OIDC tokens issued until now and end
-        their MCP sessions; ``disable`` also refuses them until re-enabled."""
-        revoked, disabled = 0, False
-        if self._oidc is not None:
-            # First: a JWT checked after the store's revocation would otherwise still pass.
-            self._oidc.revoked_before[user] = time.time()  # keyed by name_key
-        if self._tokens is not None:
-            store = self._tokens
-            # Any letter case of the name: SCIM userName is case-insensitive, and the IdP's
-            # directory and its sign-in can spell the same person differently.
-            end = (
-                functools.partial(store.disable_user, any_case=True, source=source)
-                if disable
-                else functools.partial(store.revoke_user, any_case=True)
-            )
-            revoked = await self._off_loop(self._control_pool, end, user)
-            disabled = disable
-        mcp = self._mcp.end_sessions(user) if self._mcp is not None else 0
-        answer = {
-            "user": user,
-            "tokens_revoked": revoked,
-            "oidc_tokens_refused_until_now": self._oidc is not None,
-            "mcp_sessions_ended": mcp,
-            "disabled": disabled,
-        }
-        if disable and self._tokens is None:
-            answer["note"] = "disable needs a tokens section (the disabled list lives there)"
-        return answer
-
     def policy_hook_args(self, user: str) -> dict[str, Any]:
         """``ToolGuard`` keyword arguments for the configured external policy service, if any."""
         hook = self.config.policy_hook
@@ -1917,7 +1430,6 @@ class Gateway:
             policy_group=gp.group,
             policy_rev=policies.revision,
             mode=gp.mode,
-            token_id=_TOKEN_ID.get(),
             **data,
         )
 
@@ -1959,113 +1471,76 @@ class Gateway:
         except Exception:  # noqa: BLE001 - best effort; the audit file may be what failed
             _LOG.warning("could not audit a failed request", exc_info=True)
 
-    async def _identify(
-        self, scope: Scope, request_id: str
-    ) -> tuple[str, tuple[str, ...], str | None, float | None]:
-        """``(user, groups, access token id, when the IdP issued the identity if known)``."""
-        token_id = issued_at = None
-        bearer, peer = _bearer(scope), _peer(scope)
-        if self._tokens is not None and bearer is not None and looks_like_token(bearer):
-            # An access token stands in for the SSO sign-in it was issued after, from any peer.
-            if self._auth_slots.locked():
-                raise HttpError(503, "busy", "busy")
-            async with self._auth_slots:
-                user, groups, token_id = await self._off_loop(
-                    self._control_pool, self._from_access_token, bearer, request_id, peer
-                )
-        elif self._oidc is None:
-            user, groups = self._from_trusted_header(scope)
-        else:
+    async def _identify(self, scope: Scope, request_id: str) -> tuple[str, tuple[str, ...]]:
+        """``(user, groups)`` as the identity-aware proxy asserted them. Raises HttpError."""
+        if self._proxy_jwt is not None:
             # Unauthenticated work is bounded before any per-user limiter can apply: a flood of
-            # bad tokens gets 503s instead of queueing up the worker threads.
+            # bad assertions gets 503s instead of queueing up the worker threads.
             if self._auth_slots.locked():
                 raise HttpError(503, "busy", "busy")
             async with self._auth_slots:
                 # A JWKS refresh is blocking network I/O: keep it off the event loop.
-                user, groups, issued_at = await self._off_loop(
-                    self._control_pool, self._from_token, self._oidc, scope, request_id
+                user, groups = await self._off_loop(
+                    self._control_pool, self._from_proxy_jwt, self._proxy_jwt, scope, request_id
                 )
-        await self._admit(user, groups, token_id, request_id, peer)
-        return user, groups, token_id, issued_at
-
-    async def _admit(
-        self,
-        user: str,
-        groups: tuple[str, ...],
-        token_id: str | None,
-        request_id: str,
-        peer: str | None,
-    ) -> None:
-        """The rules every sign-in passes, whatever proved the identity. Raises HttpError."""
-        e = None
-        if self._scim is not None:
-            # Any case of the name: SCIM user names are case-insensitive. Access tokens too.
-            state = await self._off_loop(self._control_pool, self._scim.status, user)
-            if state is False:
-                e = HttpError(403, "user deprovisioned", "user_deprovisioned", audited=True)
-            elif state is None and self.config.scim_require_provisioned:
-                e = HttpError(403, "user not provisioned", "user_not_provisioned", audited=True)
-        # The disabled list lives in the token store: without a `tokens` section there is none,
-        # and a disabled user's SSO identity is accepted. An access token was checked by verify().
-        if (
-            e is None
-            and self._tokens is not None
-            and token_id is None
-            and await self._off_loop(self._control_pool, self._tokens.is_user_disabled, user)
-        ):
-            e = HttpError(403, "user disabled", "user_disabled", audited=True)
+        else:
+            user, groups = self._from_trusted_header(scope, request_id)
         allowed = self.config.allowed_groups
-        if e is None and allowed and not set(groups) & set(allowed):
+        if allowed and not set(groups) & set(allowed):
             e = HttpError(403, "forbidden", "forbidden", audited=True)
-        refusal = account_refusal(
-            user, self.config.allowed_domains, self.config.block_personal_domains
-        )
-        if e is None and refusal is not None:
-            # Also refuses an access token minted before the rule was turned on.
-            e = HttpError(403, "account not allowed", "account_not_allowed", audited=True)
-        if e is not None:
-            # Audited here, where the user is known: the caller only sees the error. Budgeted per
-            # user, since these run before the per-user limiter and the user may be an outsider.
+            # Audited here, where the user is known; budgeted per user, since this runs before
+            # the per-user limiter.
             if self._refused_audit.allow(user):
-                if e.code == "account_not_allowed":
-                    self._audit.bind(actor=user).log(
-                        "gateway_account_refused", request_id=request_id, reason=refusal
-                    )
-                self._log_rejection(e, request_id, user, peer)
+                self._log_rejection(e, request_id, user, _peer(scope))
             raise e
+        return user, groups
 
-    def _from_token(
-        self, verifier: OidcVerifier, scope: Scope, request_id: str
-    ) -> tuple[str, tuple[str, ...], float]:
-        auth = [v for k, v in scope.get("headers", []) if k.lower() == b"authorization"]
-        scheme, _, token = (auth[0].decode("latin-1") if len(auth) == 1 else "").partition(" ")
+    def _from_proxy_jwt(
+        self, verifier: ProxyJwtVerifier, scope: Scope, request_id: str
+    ) -> tuple[str, tuple[str, ...]]:
+        name = verifier.settings.header.encode()
+        values = [v for k, v in scope.get("headers", []) if k.lower() == name]
         try:
-            if scheme.lower() != "bearer" or not token.strip():
-                raise TokenRejected("no single bearer token")
-            return verifier.verify_claims(token.strip())
-        except MfaRequired as e:
-            self._mfa_refused(e.user, request_id, str(e))
+            # One assertion only: proxies and apps disagree on which of two wins.
+            token = values[0].decode("latin-1").strip() if len(values) == 1 else ""
+            if name == b"authorization":
+                scheme, _, token = token.partition(" ")
+                token = token.strip() if scheme.lower() == "bearer" else ""
+            if not token:
+                raise TokenRejected("no single proxy assertion")
+            return verifier.verify(token)
         except TokenRejected:
             # A fixed reason: the verifier's message can quote the token's own header (alg).
-            reason = "bearer token rejected" if auth else "no bearer token"
+            reason = "proxy assertion rejected" if values else "no proxy assertion"
             self._log_auth_failed(request_id, reason, _peer(scope))
             raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
 
-    def _from_trusted_header(self, scope: Scope) -> tuple[str, tuple[str, ...]]:
-        """Trusted-header identity: the header counts only from a configured auth proxy."""
+    def _header_source_ok(self, scope: Scope) -> bool:
+        """Whether this connection may state identity in plain headers."""
+        if self.config.identity_mode == "mtls":
+            # Set by the TLS listener (gateway.tls_extension_protocol) after the CA check.
+            tls = (scope.get("extensions") or {}).get("tls") or {}
+            return tls.get("client_cert_cn") in self.config.mtls_allowed_cns
         client = scope.get("client")
         try:
             peer = ipaddress.ip_address(client[0]) if client else None
         except ValueError:
-            peer = None
+            return False
         if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
             peer = peer.ipv4_mapped
-        if peer is None or not any(peer in net for net in self.config.trusted_proxies):
-            raise HttpError(401, "unauthenticated", "unauthenticated")
+        # Loopback only: a sidecar proxy in the same pod or host. Anyone else could name any user.
+        return peer is not None and peer.is_loopback
+
+    def _from_trusted_header(self, scope: Scope, request_id: str) -> tuple[str, tuple[str, ...]]:
+        """Plain identity headers, from a loopback proxy or one that proved itself by mTLS."""
+        if not self._header_source_ok(scope):
+            self._log_auth_failed(
+                request_id, "identity headers from an untrusted peer", _peer(scope)
+            )
+            raise HttpError(401, "unauthenticated", "unauthenticated", audited=True)
         users, groups_raw = [], []
         try:
-            # UTF-8, as proxies forward an IdP name: Latin-1 would store a mojibake name that
-            # SCIM, /sessions/revoke and offboarding (all Unicode) never match.
+            # UTF-8, as proxies forward an IdP name: Latin-1 would store a mojibake name.
             for name, value in scope.get("headers", []):
                 key = name.decode("latin-1").lower()
                 if key == self.config.user_header:
@@ -2138,7 +1613,6 @@ class Gateway:
             model=req["model"],
             stream=stream,
             stream_mode=gp.stream_mode if stream else None,
-            token_id=_TOKEN_ID.get(),
         )
         upstream = cfg.upstreams[req["model"]]
         blocklist = self._blocklist()  # one read: this request keeps the list it started with
@@ -3046,55 +2520,3 @@ def _check_origin_host(scope: Scope, origins: frozenset[str], hosts: frozenset[s
     name = _HOST.fullmatch(host[0].decode("latin-1").lower())
     if len(host) > 1 or name is None or name.group(1) not in hosts:
         raise HttpError(403, "host not allowed", "host_not_allowed")
-
-
-def _int(query: dict[str, list[str]], key: str, default: int) -> int:
-    from agentsec.gateway.scim import ScimError
-
-    values = query.get(key)
-    if not values:
-        return default
-    if len(values) != 1 or not (values[0].isascii() and values[0].isdigit()) or len(values[0]) > 9:
-        raise ScimError(400, f"{key} must be a non-negative integer", "invalidValue")
-    return int(values[0])
-
-
-_SAML_COOKIE = "agentsec_saml"
-_SAML_CONFIRM_PAGE = b"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Gateway sign-in</title>
-<style>body{font:16px system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}</style>
-</head><body><h1>Sign in to the gateway</h1>
-<p>Another site sent you here. Continue only if you meant to get a new access token.</p>
-<p><a href="/saml/login">Continue to sign in</a></p></body></html>
-"""
-_SAML_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Gateway access token</title>
-<style>body{{font:16px system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}}
-code{{display:block;padding:1rem;background:#eee;color:#000;word-break:break-all}}</style></head>
-<body><h1>Your gateway access token</h1>
-<p>Copy it into your IDE or script now. It is shown only once and expires {expires}.</p>
-<code>{token}</code>
-<p>Use it as <code>Authorization: Bearer &lt;token&gt;</code>. Revoke it with
-<code>DELETE /tokens/&lt;id&gt;</code> or ask an administrator.</p></body></html>
-"""
-
-
-def _cookie(scope: Scope, name: str) -> str | None:
-    """The value of one cookie, or None when it is absent or sent more than once."""
-    values = []
-    for key, raw in scope.get("headers", []):
-        if key.lower() == b"cookie":
-            for part in raw.decode("latin-1").split(";"):
-                k, _, v = part.strip().partition("=")
-                if k == name:
-                    values.append(v)
-    return values[0] if len(values) == 1 else None
-
-
-def _bearer(scope: Scope) -> str | None:
-    """The token of a single ``Authorization: Bearer`` header, or None."""
-    auth = [v for k, v in scope.get("headers", []) if k.lower() == b"authorization"]
-    if len(auth) != 1:
-        return None
-    scheme, _, token = auth[0].decode("latin-1").partition(" ")
-    return token.strip() if scheme.lower() == "bearer" and token.strip() else None

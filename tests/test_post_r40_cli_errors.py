@@ -1,4 +1,4 @@
-"""Post-r40 product test: CLI errors on bad YAML, --max-asr range, token list case, enum lint."""
+"""Post-r40 product test: CLI errors on bad YAML, --max-asr range, enum lint."""
 
 from __future__ import annotations
 

@@ -1,8 +1,10 @@
-"""OIDC bearer-token identity: the token attacks the verifier must refuse, and key caching."""
+"""Identity from a proxy's signed JWT: attacks the verifier must refuse, key caching, the
+gateway path."""
 
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import time
 
@@ -12,11 +14,12 @@ jwt = pytest.importorskip("jwt")
 from cryptography.hazmat.primitives.asymmetric import ec, rsa  # noqa: E402
 
 from agentsec.gateway import ConfigError, Gateway, load_config  # noqa: E402
-from agentsec.gateway.oidc import OidcSettings, OidcVerifier, TokenRejected  # noqa: E402
+from agentsec.gateway.proxy_jwt import ProxyJwtSettings, ProxyJwtVerifier, TokenRejected  # noqa: E402
 from agentsec.middleware.audit import MemorySink  # noqa: E402
 from tests.test_gateway import POLICY, FakeUpstream, call, chat  # noqa: E402
 
 ISS, AUD = "https://idp.corp.example/realms/main", "agentsec-gateway"
+HEADER = "cf-access-jwt-assertion"
 RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 EC_KEY = ec.generate_private_key(ec.SECP256R1())
 OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -54,8 +57,14 @@ def token(key=RSA_KEY, alg="RS256", kid="rsa1", **claims):
 
 
 def verifier(fetch=None, clock=time.monotonic, **kw):
-    settings = OidcSettings(issuer=ISS, audience=AUD, jwks_url="https://idp/jwks", **kw)
-    return OidcVerifier(settings, fetch=fetch or Fetcher(), clock=clock)
+    settings = ProxyJwtSettings(
+        header="cf-access-jwt-assertion",
+        issuer=ISS,
+        audience=AUD,
+        jwks_url="https://idp/jwks",
+        **kw,
+    )
+    return ProxyJwtVerifier(settings, fetch=fetch or Fetcher(), clock=clock)
 
 
 def b64(obj):
@@ -80,7 +89,9 @@ def test_valid_rsa_and_ec_tokens_identify_the_user():
         pytest.param(lambda: token(exp=int(time.time()) - 3600), id="expired"),
         pytest.param(lambda: token(nbf=int(time.time()) + 3600), id="not-yet-valid"),
         pytest.param(lambda: token(sub=" alice"), id="ambiguous-user"),
-        pytest.param(lambda: token(sub=None), id="no-sub"),
+        pytest.param(lambda: token(sub=None), id="no-user-claim"),
+        pytest.param(lambda: token(iat=None), id="no-iat"),
+        pytest.param(lambda: token(sub="a@corp.example", email_verified=False), id="unverified"),
         pytest.param(lambda: token(exp=None), id="no-exp"),
         pytest.param(lambda: token(OTHER_KEY), id="signed-by-another-key"),
         pytest.param(lambda: token(kid=None), id="no-kid"),
@@ -160,8 +171,9 @@ def oidc_gateway(tmp_path, extra=""):
     (tmp_path / "policy.yaml").write_text(POLICY)
     (tmp_path / "gateway.yaml").write_text(
         "identity:\n"
-        "  mode: oidc\n"
-        f"  oidc: {{issuer: '{ISS}', audience: {AUD}, jwks_url: 'https://idp.corp.example/jwks'}}\n"
+        "  mode: proxy_jwt\n"
+        f"  proxy_jwt: {{header: {HEADER}, issuer: '{ISS}', audience: {AUD}, user_claim: sub,\n"
+        "    jwks_url: 'https://idp.corp.example/jwks'}\n"
         f"{extra}"
         "policy: policy.yaml\n"
         "upstreams: {local: {url: 'http://127.0.0.1:11434/v1', model: m}}\n"
@@ -178,7 +190,8 @@ def oidc_gateway(tmp_path, extra=""):
 
 
 def bearer(tok):
-    return [(b"authorization", f"Bearer {tok}".encode())]
+    """The proxy's assertion header (named so the ported tests read as before)."""
+    return [(HEADER.encode(), tok.encode())]
 
 
 def test_gateway_accepts_a_valid_token_and_records_the_user(tmp_path):
@@ -192,9 +205,9 @@ def test_gateway_accepts_a_valid_token_and_records_the_user(tmp_path):
     "headers",
     [
         [],
-        [(b"x-auth-request-user", b"alice")],  # the header path is off in oidc mode
-        [(b"authorization", b"Basic YWxpY2U6eA==")],
-        bearer(token()) + bearer(token()),  # two Authorization headers
+        [(b"x-auth-request-user", b"alice")],  # plain headers count for nothing here
+        [(b"authorization", f"Bearer {token()}".encode())],  # not the proxy's header
+        bearer(token()) + bearer(token()),  # two assertions
         bearer(token(aud="other")),
     ],
 )
@@ -212,41 +225,67 @@ def test_token_groups_drive_allowed_groups(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("oidc", "match"),
+    ("jwt", "match"),
     [
-        (f"{{issuer: '{ISS}', audience: a, jwks_url: 'http://idp.corp.example/jwks'}}", "https"),
         (
-            f"{{issuer: '{ISS}', audience: a, jwks_url: 'https://i/j', algorithms: [HS256]}}",
+            f"{{header: h, issuer: '{ISS}', audience: a, jwks_url: 'http://idp.corp.example/jwks'}}",
+            "https",
+        ),
+        (
+            f"{{header: h, issuer: '{ISS}', audience: a, jwks_url: 'https://i/j', algorithms: [HS256]}}",
             "asymmetric",
         ),
         (
-            f"{{issuer: '{ISS}', audience: a, jwks_url: 'https://i/j', algorithms: [none]}}",
+            f"{{header: h, issuer: '{ISS}', audience: a, jwks_url: 'https://i/j', algorithms: [none]}}",
             "asymmetric",
         ),
-        (f"{{issuer: '{ISS}', audience: a, jwks_url: 'https://i/j', leeway_s: 3600}}", "leeway"),
-        (f"{{issuer: '{ISS}', jwks_url: 'https://i/j'}}", "audience"),
+        (
+            f"{{header: h, issuer: '{ISS}', audience: a, jwks_url: 'https://i/j', leeway_s: 3600}}",
+            "leeway",
+        ),
+        (f"{{header: h, issuer: '{ISS}', jwks_url: 'https://i/j'}}", "audience"),
+        (f"{{issuer: '{ISS}', audience: a, jwks_url: 'https://i/j'}}", "header"),
+        (f"{{header: 'a b', issuer: '{ISS}', audience: a, jwks_url: 'https://i/j'}}", "header"),
     ],
 )
-def test_unsafe_oidc_config_is_refused(tmp_path, oidc, match):
+def test_unsafe_proxy_jwt_config_is_refused(tmp_path, jwt, match):
     (tmp_path / "policy.yaml").write_text(POLICY)
     (tmp_path / "g.yaml").write_text(
-        f"identity: {{mode: oidc, oidc: {oidc}}}\npolicy: policy.yaml\n"
+        f"identity: {{mode: proxy_jwt, proxy_jwt: {jwt}}}\npolicy: policy.yaml\n"
         "upstreams: {local: {url: 'http://127.0.0.1:1/v1'}}\naudit: {file: a.jsonl}\n"
     )
     with pytest.raises(ConfigError, match=match):
         load_config(tmp_path / "g.yaml")
 
 
-def test_oidc_mode_refuses_header_identity_settings(tmp_path):
+def test_proxy_jwt_mode_refuses_header_identity_settings(tmp_path):
     (tmp_path / "policy.yaml").write_text(POLICY)
     (tmp_path / "g.yaml").write_text(
-        "identity: {mode: oidc, trusted_proxies: [127.0.0.1/32], "
-        f"oidc: {{issuer: '{ISS}', audience: a, jwks_url: 'https://i/j'}}}}\n"
+        "identity: {mode: proxy_jwt, user_header: x-user, "
+        f"proxy_jwt: {{header: h, issuer: '{ISS}', audience: a, jwks_url: 'https://i/j'}}}}\n"
         "policy: policy.yaml\nupstreams: {local: {url: 'http://127.0.0.1:1/v1'}}\n"
         "audit: {file: a.jsonl}\n"
     )
-    with pytest.raises(ConfigError, match="no trusted_proxies"):
+    with pytest.raises(ConfigError, match="no user_header"):
         load_config(tmp_path / "g.yaml")
+
+
+def test_an_assertion_from_any_peer_counts_but_plain_headers_never_do(tmp_path):
+    """The assertion is signed, so the peer address does not matter; a header naming a user
+    beside it does not change who the user is."""
+    app, sink = oidc_gateway(tmp_path)
+    headers = bearer(token()) + [(b"x-auth-request-user", b"mallory")]
+    assert call(app, body=chat(), headers=headers, peer="203.0.113.9")[0] == 200
+    req = next(r for r in sink.records if r["event"] == "gateway_request")
+    assert req["actor"] == "alice"
+
+
+def test_authorization_header_takes_a_bearer_assertion(tmp_path):
+    app, _ = oidc_gateway(tmp_path)
+    app._proxy_jwt.settings = dataclasses.replace(app._proxy_jwt.settings, header="authorization")
+    ok = [(b"authorization", f"Bearer {token()}".encode())]
+    assert call(app, body=chat(), headers=ok)[0] == 200
+    assert call(app, body=chat(), headers=[(b"authorization", token().encode())])[0] == 401
 
 
 # ------------------------------------------------------------ review findings
@@ -294,7 +333,8 @@ def test_a_key_type_mismatch_is_a_rejection_not_a_crash():
 def test_non_finite_numbers_are_refused_in_config(tmp_path, value):
     (tmp_path / "policy.yaml").write_text(POLICY)
     (tmp_path / "g.yaml").write_text(
-        f"identity: {{mode: oidc, oidc: {{issuer: '{ISS}', audience: a, jwks_url: 'https://i/j', "
+        f"identity: {{mode: proxy_jwt, proxy_jwt: {{header: h, issuer: '{ISS}', audience: a, "
+        "jwks_url: 'https://i/j', "
         f"jwks_cache_s: {value}}}}}\npolicy: policy.yaml\n"
         "upstreams: {local: {url: 'http://127.0.0.1:1/v1'}}\naudit: {file: a.jsonl}\n"
     )
@@ -318,14 +358,14 @@ def test_token_verification_is_bounded_across_clients(tmp_path, monkeypatch):
     monkeypatch.setattr(app_mod, "MAX_CONCURRENT_AUTH", 1)
     app, _ = oidc_gateway(tmp_path)
     started, release = threading.Event(), threading.Event()
-    real = app._oidc.verify_claims
+    real = app._proxy_jwt.verify
 
     def slow_verify(tok):
         started.set()
         release.wait(5)
         return real(tok)
 
-    app._oidc.verify_claims = slow_verify
+    app._proxy_jwt.verify = slow_verify
     scope = {
         "type": "http",
         "method": "POST",
@@ -361,7 +401,7 @@ def test_jwks_fetch_has_a_total_deadline():
     import http.server
     import threading
 
-    from agentsec.gateway.oidc import fetch_jwks
+    from agentsec.gateway.proxy_jwt import fetch_jwks
 
     class Drip(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 - http.server API

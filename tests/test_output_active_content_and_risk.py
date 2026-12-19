@@ -543,8 +543,11 @@ def test_gateway_rejects_a_trailing_assistant_turn_when_set(tmp_path):
     assert status == 400 and body["error"]["code"] == "assistant_prefill"
     assert call(app, body={"model": "local", "messages": HISTORY})[0] == 200
     assert len(upstream.requests) == 1
-    # Off by default: assistant prefill is a feature some clients use.
-    off = Gateway(write_config(tmp_path), transport=FakeUpstream(), sink=MemorySink())
+    # On by default (0.26.0); a client that relies on prefill turns it off.
+    on = Gateway(write_config(tmp_path), transport=FakeUpstream(), sink=MemorySink())
+    assert call(on, body={"model": "local", "messages": PREFILL})[0] == 400
+    cfg = write_config(tmp_path, "input:\n  reject_assistant_prefill: false\n")
+    off = Gateway(cfg, transport=FakeUpstream(), sink=MemorySink())
     assert call(off, body={"model": "local", "messages": PREFILL})[0] == 200
     with pytest.raises(ConfigError):
         write_config(tmp_path, "input:\n  reject_assistant_prefill: maybe\n")

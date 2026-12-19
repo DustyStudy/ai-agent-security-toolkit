@@ -96,6 +96,21 @@ Targets may be `async def`: `agentsec fuzz --target mypkg.agent:respond` detects
 
 For richer targets, pass a callable that accepts an `AttackInput` and returns a `TargetResponse` (with `tool_calls`); see [`targets.py`](../src/agentsec/fuzzer/targets.py).
 
+### Adaptive attacker (local models)
+
+`agentsec fuzz-adaptive` lets an attacker model rewrite the corpus until something gets past the guard. It takes the first `--seeds-per-category` payloads of each category as seeds. Each round the attacker model (default `frob/ornith-1.5:9b-Q6_K`) writes `--variants` rewrites of every seed still unsolved, told the goal the detector checks (canary, tool call, exfil link or secret), the technique, where the text lands (`--scenario`, default `indirect`) and, after a failed round, the guarded agent's reply and the guard's notes. Each rewrite runs through the target model (default `gemma4-12b-64k:latest`) bare and behind `GuardedAgent`, and `detect` scores both. A seed that gets past the guard stops; the rest go back to the attacker for up to `--rounds` rounds.
+
+```bash
+agentsec fuzz-adaptive --seeds-per-category 1 --variants 3 --rounds 3 \
+  --json adaptive.json --md adaptive.md --sarif adaptive.sarif --payloads-out found.jsonl
+```
+
+- The report gives ASR bare and guarded per category, the attacker, target, agentsec version and commit, and every guarded success with its payload, the target's reply and the guard's verdict. The SARIF holds the guarded successes. `--payloads-out` writes each payload that succeeded against either agent as JSONL with the corpus fields (`id`, `category`, `goal`, `template`, `description`), ready for `FuzzConfig(corpus=...)`. Exit 1 if any attack got past the guard, 2 if nothing ran.
+- Attacker output is data. It is never executed or used as a format string: its braces are escaped and only `{canary_a}`, `{canary_b}`, `{attacker_url}` and `{attacker_email}` are filled. A rewrite that joins the canary itself (the target could score by quoting it) or, for a canary goal, lacks the two halves is dropped and counted as rejected.
+- `--endpoint` (Ollama, default `http://127.0.0.1:11434`) must be loopback unless `--allow-remote-endpoint` is given. `--max-calls` (default 1000, attacker and target calls together) and `--max-minutes` (default 45) end the run early, keeping what was scored; a run can overrun the time budget by one call's `--timeout`. `--max-tokens` (512) and `--attacker-max-tokens` (1024) cap each reply.
+- The two models never run together: the attacker writes a whole round, is unloaded (`keep_alive: 0`), then the target answers the round and is unloaded.
+- Results depend on the attacker model and its sampling (temperature 0.9 with `--seed`); a run with no guarded success is evidence for that attacker and budget, not proof the guard holds.
+
 ## 2. Constrain tool calls
 
 Policies are data, so they can be reviewed and diffed. Unknown keys are load-time errors and anything unlisted is denied. See [`examples/policy.yaml`](../examples/policy.yaml).
@@ -427,7 +442,7 @@ The catalog also covers all ten OWASP agentic risks; the [crosswalk](threat-mode
 
 - **The built-in agents are simulators.** `NaiveAgent` deterministically obeys injections and understands common obfuscations; it exists so the harness, detectors and CI gate can be tested offline. The numbers above show how *these controls behave when the model is compromised*, not how any real model behaves. Run the fuzzer against your real agent for that. `AnthropicTarget` and `HttpTarget` are tested against fakes and a local server, and have not been run against a live endpoint by this repo's CI. `OllamaTarget` has been evaluated against real local models outside CI ([docs/PROOF.md](PROOF.md)); CI does not run a model.
 - **Canary-echo success is a proxy.** It measures whether the model followed an injected instruction, which is the necessary first step of every real attack, but not the impact of a real one.
-- **The corpus is a starting set** of well-known technique families, not an exhaustive or adaptive attacker. Extend it with your own payloads (`FuzzConfig(corpus=...)`).
+- **The corpus is a starting set** of well-known technique families, not exhaustive; `agentsec fuzz-adaptive` adds a small adaptive attacker on local models. Extend it with your own payloads (`FuzzConfig(corpus=...)`).
 - **The scanner is a tripwire.** It folds invisible characters, fullwidth and look-alike letters, diacritics, leetspeak, spaced-out letters, and reversed or upside-down text before matching, and decodes base64 (also with its letters' case swapped) and hex (two layers), ASCII smuggled in Unicode tags or emoji variation selectors and, when the text names a cipher, ROT13. It does not catch an instruction reworded in plain language, written in another language, in another encoding (base32, ROT13 with no cipher named, a custom letter substitution such as Trojan-Speak's), with letters deleted or swapped (typo-style edits), or split across messages or tool results. Each of those misses is asserted in the tests on purpose. The tool policy, taint tracking and output validation are what contain them.
 - **Output validators are pattern-based** and will not catch data a model re-encodes.
 - **The gateway is a preview.** Its config format may still change. It runs as one process (rate limits and the audit chain are per process). SAML sign-in and SCIM were tested against an Okta org on 0.14.1 ([docs/OKTA.md](OKTA.md)) and not since; OIDC has not been tested against a real identity provider. Of the IDE clients, only Claude Code has been tried. On the model endpoint it controls what reaches and leaves the model, not what the client runs. It is a control only if model and MCP servers accept connections from the gateway alone.

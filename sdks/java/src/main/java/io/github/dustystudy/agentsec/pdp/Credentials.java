@@ -27,11 +27,26 @@ public final class Credentials {
 
   /** Remembers credential ids until they expire, so each credential works once. */
   public static final class ReplayCache {
+    /** The cache {@code verify} uses when given null. Process-wide. */
+    public static final ReplayCache DEFAULT = new ReplayCache();
+
+    /**
+     * Turns replay protection off, for a verifier that checks the returned {@code jti} in a
+     * store of its own (several processes or hosts behind one audience).
+     */
+    public static final ReplayCache DISABLED = new ReplayCache(0, true);
+
     private final Map<String, Long> seen = new ConcurrentHashMap<>();
     private final int max;
+    private final boolean disabled;
+
+    private ReplayCache(int max, boolean disabled) {
+      this.max = max;
+      this.disabled = disabled;
+    }
 
     public ReplayCache(int max) {
-      this.max = max;
+      this(max, false);
     }
 
     public ReplayCache() {
@@ -39,6 +54,7 @@ public final class Credentials {
     }
 
     synchronized void use(String jti, long exp, double now) throws CredentialException {
+      if (disabled) return;
       if (seen.size() >= max) seen.values().removeIf(e -> e <= now);
       if (seen.containsKey(jti)) throw new CredentialException("credential already used");
       if (seen.size() >= max) throw new CredentialException("replay cache full");
@@ -68,7 +84,10 @@ public final class Credentials {
 
   /**
    * The claims if {@code token} allows {@code tool(args)} at {@code nowS} (Unix seconds); args as
-   * {@link Json#parse} returns them. {@code audience} null means "agentsec-tools"; {@code replay} may be null.
+   * {@link Json#parse} returns them, or the raw request bytes ({@code byte[]}, parsed with
+   * {@link Json#parse(byte[])}, which refuses invalid UTF-8). {@code audience} null means
+   * "agentsec-tools". {@code replay} null means {@link ReplayCache#DEFAULT}, so each credential
+   * works once; {@link ReplayCache#DISABLED} turns replay protection off.
    */
   public static Map<String, Object> verify(
       String token, PublicKey key, String tool, Object args, String audience, ReplayCache replay, double nowS)
@@ -113,17 +132,18 @@ public final class Credentials {
     if (!tool.equals(claims.get("tool"))) throw new CredentialException("credential is for another tool");
     String digest;
     try {
-      digest = argsDigest(args);
+      digest = argsDigest(args instanceof byte[] bytes ? Json.parse(bytes) : args);
     } catch (Exception e) {
       throw new CredentialException("arguments cannot be canonicalised: " + e.getMessage());
     }
     if (!digest.equals(claims.get("args_sha256"))) throw new CredentialException("credential is for other arguments");
     if (!(claims.get("jti") instanceof String jti) || jti.isEmpty()) throw new CredentialException("credential lacks jti");
-    if (replay != null) replay.use(jti, exp + (long) leeway, nowS); // kept while the check above accepts it
+    // Kept for as long as the expiry check above accepts the credential.
+    (replay == null ? ReplayCache.DEFAULT : replay).use(jti, exp + (long) leeway, nowS);
     return claims;
   }
 
-  /** As above, now, default audience, no replay cache. */
+  /** As above, now, default audience, the default replay cache. */
   public static Map<String, Object> verify(String token, PublicKey key, String tool, Object args)
       throws CredentialException {
     return verify(token, key, tool, args, null, null, System.currentTimeMillis() / 1000.0);

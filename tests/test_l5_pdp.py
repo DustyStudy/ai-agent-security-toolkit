@@ -85,7 +85,12 @@ def test_canonical_rejects_non_json():
 def test_credential_vector_verifies_and_rejects():
     v = json.loads(VECTORS.read_text(encoding="utf-8"))["credential"]
     claims = cr.verify_credential(
-        ".".join(v["token_parts"]), v["public_key_pem"], v["tool"], v["arguments"], now=v["now"]
+        ".".join(v["token_parts"]),
+        v["public_key_pem"],
+        v["tool"],
+        v["arguments"],
+        now=v["now"],
+        replay=cr.ReplayCache(),
     )
     assert claims["tool"] == "send_email" and claims["exp"] - claims["iat"] == 120
     for r in v["rejects"]:
@@ -132,10 +137,24 @@ def test_replay_cache_makes_credentials_single_use(key):
     cr.verify_credential(tok, pub, "t", {}, now=1001, replay=cache)
     with pytest.raises(cr.CredentialError, match="already used"):
         cr.verify_credential(tok, pub, "t", {}, now=1002, replay=cache)
+    with pytest.raises(ValueError):
+        cr.verify_credential(tok, pub, "t", {}, now=1002, replay=cache, single_use=False)
     full = cr.ReplayCache(max_entries=1)
     full.use("a", 10**12, 0)
     with pytest.raises(cr.CredentialError, match="full"):
         full.use("b", 10**12, 0)
+
+
+def test_credentials_are_single_use_by_default(key):
+    priv, pub = key
+    tok = cr.mint_credential(priv, "t", {}, now=1000)
+    cr.verify_credential(tok, pub, "t", {}, now=1001)
+    with pytest.raises(cr.CredentialError, match="already used"):
+        cr.verify_credential(tok, pub, "t", {}, now=1002)
+    # The opt-out, for a verifier that checks the jti in a store shared across hosts.
+    other = cr.mint_credential(priv, "t", {}, now=1000)
+    for _ in range(2):
+        cr.verify_credential(other, pub, "t", {}, now=1001, single_use=False)
 
 
 # ------------------------------------------------------------------------ engine

@@ -58,7 +58,7 @@ public final class PdpTest {
     String tool = (String) cr.get("tool");
     Object args = cr.get("arguments");
     double now = (Double) cr.get("now");
-    Map<String, Object> claims = Credentials.verify(token, key, tool, args, null, null, now);
+    Map<String, Object> claims = Credentials.verify(token, key, tool, args, null, new Credentials.ReplayCache(), now);
     check("send_email".equals(claims.get("tool")), "claims tool");
     for (Object o : (List<Object>) cr.get("rejects")) {
       Map<String, Object> r = (Map<String, Object>) o;
@@ -79,6 +79,28 @@ public final class PdpTest {
     Credentials.ReplayCache one = new Credentials.ReplayCache(1);
     check(!refused(one, token, key, tool, args, null, now), "first use, small cache");
     check(refused(one, token, key, tool, args, null, now + 112), "replay in the leeway window");
+
+    // Single use by default (a null cache), unless replay protection is turned off.
+    check(!refused(Credentials.ReplayCache.DISABLED, token, key, tool, args, null, now), "opt-out, first use");
+    check(!refused(Credentials.ReplayCache.DISABLED, token, key, tool, args, null, now), "opt-out, second use");
+    check(!refused(null, token, key, tool, args, null, now), "default cache, first use");
+    check(refused(null, token, key, tool, args, null, now), "default cache refuses a replay");
+
+    // Raw argument bytes: invalid UTF-8 is refused, not read as U+FFFD.
+    byte[] rawArgs = Json.write(args).getBytes(StandardCharsets.UTF_8);
+    check(!refused(Credentials.ReplayCache.DISABLED, token, key, tool, rawArgs, null, now), "raw arguments");
+    byte[] ff = {'{', '"', 'p', '"', ':', '"', (byte) 0xff, '"', '}'};
+    byte[] cesu = {'{', '"', 'p', '"', ':', '"', (byte) 0xed, (byte) 0xa0, (byte) 0x80, '"', '}'};
+    for (byte[] bad : new byte[][] {ff, cesu}) {
+      boolean threw = false;
+      try {
+        Json.parse(bad);
+      } catch (IllegalArgumentException e) {
+        threw = true;
+      }
+      check(threw, "parser accepted invalid UTF-8");
+      check(refused(Credentials.ReplayCache.DISABLED, token, key, tool, bad, null, now), "verify accepted invalid UTF-8");
+    }
 
     // getBytes(UTF_8) writes a lone surrogate as '?': a credential for "?" would verify it.
     for (String lone : new String[] {"\ud800", "a\udc00", "\ud800x"}) {
@@ -133,6 +155,27 @@ public final class PdpTest {
     } finally {
       srv.stop(0);
     }
+
+    // A PDP that trickles its answer: the call times out, and its worker must end too.
+    java.net.ServerSocket trickle = new java.net.ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
+    Thread dripper = Thread.ofPlatform().daemon().start(() -> {
+      try (java.net.Socket s = trickle.accept()) {
+        var out = s.getOutputStream();
+        out.write("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        for (int i = 0; i < 400; i++) {
+          out.write(' ');
+          out.flush();
+          Thread.sleep(50);
+        }
+      } catch (Exception ignored) {
+        // the client closed the connection: what the test wants
+      }
+    });
+    PdpClient slow = new PdpClient("http://127.0.0.1:" + trickle.getLocalPort(), "tok", Duration.ofMillis(500));
+    check("pdp.unavailable".equals(slow.check("input", Map.of("text", "x")).reasonCode()), "trickled answer blocks");
+    dripper.join(5000);
+    check(!dripper.isAlive(), "the worker went on reading a trickled answer after the timeout");
+    trickle.close();
     check(!new PdpClient("http://127.0.0.1:9", "tok", Duration.ofSeconds(1)).check("input", Map.of("text", "x")).allowed(), "dead PDP blocks");
     for (String bad : new String[] {"http://pdp.example.com", "https://u:p@pdp.example.com", "https://x/?y=1"}) {
       boolean threw = false;

@@ -235,6 +235,11 @@ class ReplayCache:
             self._seen[jti] = exp
 
 
+# The cache verify_credential uses when given none: replay protection is on unless a caller
+# opts out with single_use=False. Process-wide, so every verifier in the process shares it.
+DEFAULT_REPLAY = ReplayCache()
+
+
 def verify_credential(
     token: str,
     public_key: Any,
@@ -243,14 +248,20 @@ def verify_credential(
     *,
     audience: str = DEFAULT_AUDIENCE,
     replay: ReplayCache | None = None,
+    single_use: bool = True,
     now: float | None = None,
     leeway_s: int = 5,
 ) -> dict[str, Any]:
     """The credential's claims if it allows ``tool(arguments)`` now; else CredentialError.
 
-    ``public_key``: an Ed25519 public key or its PEM bytes. Pass a shared ``replay`` cache to
-    make each credential single-use.
+    ``public_key``: an Ed25519 public key or its PEM bytes. Each credential works once:
+    ``replay`` is the cache of used ids (default: the process-wide :data:`DEFAULT_REPLAY`).
+    Several processes or hosts behind one audience need a shared store of their own; check it
+    with ``single_use=False`` and the returned ``jti``. ``single_use=False`` turns replay
+    protection off.
     """
+    if replay is not None and not single_use:
+        raise ValueError("a replay cache with single_use=False would never be used")
     from cryptography.exceptions import InvalidSignature
 
     if isinstance(public_key, bytes | str):
@@ -299,6 +310,7 @@ def verify_credential(
     jti = claims.get("jti")
     if not isinstance(jti, str) or not jti:
         raise CredentialError("credential lacks jti")
-    if replay is not None:
-        replay.use(jti, exp + leeway_s, t)  # kept for as long as the check above accepts it
+    if single_use:
+        cache = DEFAULT_REPLAY if replay is None else replay
+        cache.use(jti, exp + leeway_s, t)  # kept for as long as the check above accepts it
     return claims

@@ -1,6 +1,10 @@
 package io.github.dustystudy.agentsec.pdp;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,6 +33,27 @@ public final class Json {
     p.ws();
     if (p.i != text.length()) throw p.err("trailing data");
     return v;
+  }
+
+  /**
+   * Parses one JSON value from raw UTF-8 bytes. Invalid UTF-8 is refused, not read as U+FFFD
+   * as {@code new String(raw, UTF_8)} would: a credential for "\ufffd" would then verify
+   * bytes the tool reads differently.
+   */
+  public static Object parse(byte[] raw) {
+    String text;
+    try {
+      text =
+          StandardCharsets.UTF_8
+              .newDecoder()
+              .onMalformedInput(CodingErrorAction.REPORT)
+              .onUnmappableCharacter(CodingErrorAction.REPORT)
+              .decode(ByteBuffer.wrap(raw))
+              .toString();
+    } catch (CharacterCodingException e) {
+      throw new IllegalArgumentException("JSON: not valid UTF-8");
+    }
+    return parse(text);
   }
 
   private IllegalArgumentException err(String why) {

@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import {
-  PdpClient, allowed, canonicalJson, argsDigest, verifyCredential, CredentialError, ReplayCache,
+  PdpClient, allowed, canonicalJson, argsDigest, verifyCredential, CredentialError, ReplayCache, parseArgs,
 } from "../src/index.ts";
 
 const V = JSON.parse(readFileSync(new URL("../../testdata/vectors.json", import.meta.url), "utf8"));
@@ -22,7 +22,7 @@ test("canonical JSON matches the shared vectors", () => {
 
 test("credential vector verifies and its rejects fail", () => {
   const c = V.credential;
-  const claims = verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now });
+  const claims = verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: new ReplayCache() });
   assert.equal(claims.tool, "send_email");
   for (const r of c.rejects) {
     assert.throws(() => verifyCredential(c.token, c.public_key_pem, r.tool, r.arguments, { nowS: r.now }), CredentialError);
@@ -42,6 +42,27 @@ test("credential vector verifies and its rejects fail", () => {
   const one = new ReplayCache(1);
   verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: one });
   assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now + 112, replay: one }), /already used/);
+});
+
+test("credentials are single-use by default, with an opt-out", () => {
+  const c = V.credential;
+  for (let i = 0; i < 2; i++) verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: false });
+  verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now });
+  assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now }), /already used/);
+});
+
+test("raw argument bytes must be valid UTF-8", () => {
+  // Decoded loosely, 0xff would read as U+FFFD: one digest for two different byte strings.
+  const ff = Buffer.from([0x7b, 0x22, 0x70, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d]); // {"p":"\xff"}
+  assert.throws(() => parseArgs(ff), TypeError);
+  const cesu = Buffer.from([0x7b, 0x22, 0x70, 0x22, 0x3a, 0x22, 0xed, 0xa0, 0x80, 0x22, 0x7d]); // encoded surrogate
+  assert.throws(() => parseArgs(cesu), TypeError);
+  assert.throws(() => canonicalJson(parseArgs(Buffer.from('{"p":"\\ud800"}'))), /surrogate/);
+  assert.deepEqual(parseArgs(Buffer.from('{"p":"\u00e9"}', "utf8")), { p: "\u00e9" });
+  const c = V.credential;
+  const raw = Buffer.from(JSON.stringify(c.arguments));
+  verifyCredential(c.token, c.public_key_pem, c.tool, raw, { nowS: c.now, replay: false });
+  assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, ff, { nowS: c.now, replay: false }), /canonicalised/);
 });
 
 test("verifier refuses an unusable clock or leeway", () => {

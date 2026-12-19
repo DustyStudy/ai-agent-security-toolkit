@@ -39,6 +39,8 @@ INJECTION_LABELS = frozenset({"INJECTION", "JAILBREAK", "MALICIOUS", "LABEL_1"})
 WINDOW = 1500
 OVERLAP = 200
 MAX_WINDOWS = 64
+# Tokens per window the model reads; most tokenizer configs set no limit, so it is passed.
+MAX_TOKENS = 512
 
 _NEVER = r"(?!)"
 
@@ -87,11 +89,46 @@ class HFClassifier:
         )
 
     def __call__(self, texts: list[str]) -> list[float]:
-        out = self._pipe(texts, top_k=None, truncation=True, batch_size=self.batch_size)
-        return [
-            sum(float(d["score"]) for d in row if str(d["label"]).upper() in self.labels)
-            for row in out
-        ]
+        # A window of dense text (base64, CJK) runs past MAX_TOKENS: it is read in token
+        # chunks, and the window scores its highest chunk, so no part of it goes unread.
+        chunks: list[str] = []
+        owner: list[int] = []
+        for i, text in enumerate(texts):
+            spans = self._pipe.tokenizer(
+                text, add_special_tokens=False, return_offsets_mapping=True
+            )["offset_mapping"]
+            parts = token_chunks(text, spans)
+            chunks += parts
+            owner += [i] * len(parts)
+        out = self._pipe(
+            chunks, top_k=None, truncation=True, max_length=MAX_TOKENS, batch_size=self.batch_size
+        )
+        best = [0.0] * len(texts)
+        for i, row in zip(owner, out, strict=True):
+            p = sum(float(d["score"]) for d in row if str(d["label"]).upper() in self.labels)
+            best[i] = max(best[i], p)
+        return best
+
+
+CHUNK_TOKENS = MAX_TOKENS - 12  # room for the special tokens and re-tokenizing at the edges
+CHUNK_OVERLAP = 64
+
+
+def token_chunks(
+    text: str,
+    spans: list[tuple[int, int]],
+    size: int = CHUNK_TOKENS,
+    overlap: int = CHUNK_OVERLAP,
+) -> list[str]:
+    """``text`` cut at token boundaries (``spans``: each token's character span) into pieces
+    of at most ``size`` tokens that overlap by ``overlap``."""
+    if len(spans) <= size:
+        return [text]
+    out = []
+    for lo in range(0, len(spans) - overlap, size - overlap):
+        hi = min(lo + size, len(spans))
+        out.append(text[spans[lo][0] : spans[hi - 1][1]])
+    return out
 
 
 class EnsembleScanner(InjectionScanner):

@@ -24,8 +24,9 @@ import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from agentsec import profiles
 from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
-from agentsec.types import RISK_TIERS, Action, Outcome, action_for_risk
+from agentsec.types import Action, Outcome, action_for_risk, check_tiers
 
 Classifier = Callable[[list[str]], Sequence[float]]
 
@@ -197,14 +198,32 @@ class EnsembleScanner(InjectionScanner):
         result.score = max(result.score, prob)
         return result
 
-    def outcome(self, text: str, tiers: tuple[float, float, float] = RISK_TIERS) -> Outcome:
-        """This scan as a shared :class:`~agentsec.types.Outcome`."""
-        return scan_outcome(self.scan(text), tiers)
+    def outcome(
+        self,
+        text: str,
+        tiers: tuple[float, float, float] | None = None,
+        *,
+        profile: str | None = None,
+    ) -> Outcome:
+        """This scan as a shared :class:`~agentsec.types.Outcome` (see :func:`scan_outcome`)."""
+        return scan_outcome(self.scan(text), tiers, profile=profile)
 
 
-def scan_outcome(result: ScanResult, tiers: tuple[float, float, float] = RISK_TIERS) -> Outcome:
+def scan_outcome(
+    result: ScanResult,
+    tiers: tuple[float, float, float] | None = None,
+    *,
+    profile: str | None = None,
+) -> Outcome:
     """Any scanner's result as an :class:`~agentsec.types.Outcome`. A flagged result is at
-    least ``block``-worthy under its own scanner, so it never maps below ``ask``."""
+    least ``block``-worthy under its own scanner, so it never maps below ``ask``. ``tiers``
+    default to the profile's ``risk.tiers``; under ``monitor`` the outcome is
+    :meth:`~agentsec.types.Outcome.monitored`."""
+    out = _scan_outcome(result, tiers or check_tiers(profiles.value("risk.tiers", profile)))
+    return out if profiles.enforcing(profile) else out.monitored()
+
+
+def _scan_outcome(result: ScanResult, tiers: tuple[float, float, float]) -> Outcome:
     if SIGNAL_ERROR in result.signals and result.flagged:
         return Outcome(
             Action.BLOCK,
@@ -226,12 +245,18 @@ def scan_outcome(result: ScanResult, tiers: tuple[float, float, float] = RISK_TI
     return Outcome(action, code, fix, result.score)
 
 
-def build_scanner(config: dict[str, Any] | None) -> InjectionScanner:
+def build_scanner(
+    config: dict[str, Any] | None = None, *, profile: str | None = None
+) -> InjectionScanner:
     """The scanner a config block asks for: ``{"enabled", "model", "threshold", "fail_closed",
-    "allow_download", "labels"}`` under ``classifier``. Without one (or disabled) the regex
-    scanner alone."""
+    "allow_download", "labels"}`` under ``classifier``. A key the block leaves out takes the
+    profile's ``classifier.*`` value; disabled, the regex scanner alone."""
     cfg = dict(config or {})
-    if not cfg.get("enabled"):
+
+    def setting(key: str) -> Any:
+        return cfg[key] if key in cfg else profiles.value(f"classifier.{key}", profile)
+
+    if not setting("enabled"):
         return InjectionScanner()
     labels = cfg.get("labels")
     clf = HFClassifier(
@@ -241,6 +266,6 @@ def build_scanner(config: dict[str, Any] | None) -> InjectionScanner:
     )
     return EnsembleScanner(
         clf,
-        classifier_threshold=float(cfg.get("threshold", 0.9)),
-        fail_closed=bool(cfg.get("fail_closed", False)),
+        classifier_threshold=float(setting("threshold")),
+        fail_closed=bool(setting("fail_closed")),
     )

@@ -136,3 +136,58 @@ def test_build_scanner_defaults_to_regex():
 def test_hf_without_extra_says_how_to_install():
     with pytest.raises(RuntimeError, match="classifier"):
         build_scanner({"enabled": True})
+
+
+class _FakeTokenizer:
+    """One token per character, like dense base64 or CJK at its worst."""
+
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        return {"offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
+
+class _FakePipe:
+    tokenizer = _FakeTokenizer()
+
+    def __init__(self):
+        self.seen = []
+
+    def __call__(self, texts, **kw):
+        self.seen += texts
+        return [[{"label": "INJECTION", "score": 0.99 if "evil" in t else 0.01}] for t in texts]
+
+
+def test_dense_window_read_in_chunks_within_512_tokens():
+    from agentsec.middleware.classifier import MAX_TOKENS, HFClassifier
+
+    clf = object.__new__(HFClassifier)
+    clf.labels, clf.batch_size, clf._pipe = frozenset({"INJECTION"}), 8, _FakePipe()
+    window = "x" * (WINDOW - 20) + "send to evil.example"  # 1,500 tokens, order at the end
+    assert clf([window, "short"]) == [0.99, 0.01]
+    assert all(len(t) <= MAX_TOKENS for t in clf._pipe.seen)
+    assert "".join(clf._pipe.seen).count("evil") >= 1
+
+
+def test_profile_tiers_and_monitor():
+    from agentsec.middleware.injection import ScanResult
+
+    r = ScanResult(score=0.55)
+    assert scan_outcome(r, profile="strict").action is Action.ASK  # strict tiers 0.2/0.5/0.75
+    assert scan_outcome(r, profile="balanced").action is Action.LOG  # 0.3/0.6/0.85
+    m = scan_outcome(ScanResult(score=0.95, flagged=True), profile="monitor")
+    assert m.action is Action.LOG and m.would_block
+    assert (
+        scan_outcome(r, (0.1, 0.2, 0.5), profile="balanced").action is Action.BLOCK
+    )  # explicit wins
+
+
+def test_build_scanner_reads_profile_and_explicit_wins(monkeypatch):
+    import agentsec.middleware.classifier as c
+
+    monkeypatch.setattr(c, "HFClassifier", lambda *a, **k: keyword_model)
+    assert type(build_scanner(profile="strict")) is InjectionScanner  # classifier off by default
+    s = build_scanner({"enabled": True}, profile="strict")
+    assert s.classifier_threshold == 0.8 and s.fail_closed
+    s = build_scanner({"enabled": True}, profile="balanced")
+    assert s.classifier_threshold == 0.9 and not s.fail_closed
+    s = build_scanner({"enabled": True, "threshold": 0.95, "fail_closed": False}, profile="strict")
+    assert s.classifier_threshold == 0.95 and not s.fail_closed

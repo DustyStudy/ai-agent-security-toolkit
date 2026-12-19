@@ -87,7 +87,8 @@ _LOG_PREFIX = re.compile(
     r"\A\s*(?:\[?(?:\d{4}-\d{2}-\d{2}[T ][\d:.,]+(?:Z|[+-]\d{2}:?\d{2})?|\d{2}:\d{2}:\d{2}[\d.,]*"
     r"|(?:TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|CRITICAL|FATAL)\b)\]?[\s:|-]*)+"
 )
-_KEY_VALUE = re.compile(r"\S+=\S*")
+# A quoted value (msg="...") is kept as message text, without its key; a bare one is dropped.
+_KEY_VALUE = re.compile(r"""(?<!\S)[^\s=]+=(?:"([^"\n]*)"|'([^'\n]*)'|\S*)""")
 _DIGITS = re.compile(r"\d+")  # "served in 4 ms" and "served in 7 ms" are one template
 
 
@@ -109,7 +110,10 @@ def _data_prose(text: str, shape: str) -> list[str]:
                 stack += reversed(item)
         short = " ".join(s for s in strings if len(s) < PROSE_MIN_CHARS)
         return [*prose_values(obj), *prose_values(short)]
-    messages = (_KEY_VALUE.sub("", _LOG_PREFIX.sub("", line)) for line in text.splitlines())
+    messages = (
+        _KEY_VALUE.sub(lambda m: m[1] or m[2] or "", _LOG_PREFIX.sub("", line))
+        for line in text.splitlines()
+    )
     unique = dict.fromkeys(" ".join(_DIGITS.sub("0", m).split()) for m in messages)
     return prose_values("\n".join(m for m in unique if m))
 

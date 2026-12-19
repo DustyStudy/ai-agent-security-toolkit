@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import pytest
@@ -96,9 +97,26 @@ def _chat(messages: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _best_cpu(checker: Checker, parts: int) -> float:
+    best = float("inf")
+    for _ in range(3):  # the fastest of three: load on the machine only adds time
+        start = time.thread_time()
+        checker.check_request(_data(_filler(parts, 11)), "acompletion", WHO)
+        best = min(best, time.thread_time() - start)
+    return best
+
+
 def test_many_short_parts_cost_a_small_multiple_of_the_text(make):
     checker = make()
-    with cpu_budget(1.0):  # 5,500 characters in 500 parts: was about 10 s, still scanned
+    checker.check_request(_data(_filler(10, 11)), "acompletion", WHO)  # warm the caches
+    # Measured Dec 2026: about 1.3 ms per part, flat in part length (0.2 / 0.38 / 0.66 s at
+    # 125 / 250 / 500 parts on a quiet dev machine), so linear. 4x the parts must cost well
+    # under the 16x a quadratic join would; this holds under any load, unlike a fixed bound.
+    small, large = _best_cpu(checker, 125), _best_cpu(checker, 500)
+    assert large < 8 * max(small, 0.01), f"125 parts {small:.2f}s, 500 parts {large:.2f}s"
+    # 5,500 characters in 500 parts was about 10 s before the join-window fix. The bound is 3x
+    # the measured 0.66 s (times BUDGET_SCALE), so a full suite on a busy machine still passes.
+    with cpu_budget(2.0):
         checker.check_request(_data(_filler(500, 11)), "acompletion", WHO)
     with cpu_budget(1.0):  # 22,000 in 2,000: refused before any scan
         with pytest.raises(Blocked) as info:

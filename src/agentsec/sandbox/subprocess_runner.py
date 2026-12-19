@@ -880,6 +880,8 @@ def _start_in_job(proc: subprocess.Popen[bytes]) -> int | None:
     grandchildren whose parent already exited, which taskkill /T cannot find. Returns the job
     handle, or None (the process still runs, killed by taskkill only) if the system refused.
     """
+    if sys.platform != "win32":  # Windows only; this also keeps mypy on Linux off ctypes.WinDLL
+        raise OSError("Windows only")
     import ctypes
     from ctypes import wintypes
 
@@ -919,7 +921,7 @@ def _start_in_job(proc: subprocess.Popen[bytes]) -> int | None:
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     resume = ctypes.WinDLL("ntdll").NtResumeProcess
     resume.argtypes = [wintypes.HANDLE]
-    handle = int(proc._handle)  # type: ignore[attr-defined]
+    handle = int(proc._handle)  # type: ignore[attr-defined,unused-ignore]
     job = None
     try:
         job = k32.CreateJobObjectW(None, None)
@@ -938,7 +940,7 @@ def _start_in_job(proc: subprocess.Popen[bytes]) -> int | None:
 
 
 def _close_handle(handle: int | None) -> None:
-    if handle:
+    if handle and sys.platform == "win32":
         import ctypes
 
         # For the job this also kills what is left in it (KILL_ON_JOB_CLOSE).
@@ -952,6 +954,8 @@ def _hold_dir(path: str) -> int:
     be swapped for a junction between the roots check and CreateProcess. ``path`` must be
     resolved; the handle's final path is compared, not a second lookup of the string.
     """
+    if sys.platform != "win32":  # Windows only; this also keeps mypy on Linux off ctypes.WinDLL
+        raise OSError("Windows only")
     import ctypes
     from ctypes import wintypes
 

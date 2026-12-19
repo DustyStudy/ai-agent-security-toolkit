@@ -981,9 +981,8 @@ class Gateway:
             _LOG.warning(
                 "identity mode header without identity.header_secret: every loopback peer can "
                 "name any user, including `kubectl port-forward` to this pod and any other "
-                "container in it. Set identity.header_secret (the sidecar sends it in %s), "
-                "or use proxy_jwt or mtls",
-                PROXY_SECRET_HEADER,
+                "container in it. Set identity.header_secret (the sidecar sends it in "
+                "X-Agentsec-Proxy-Secret), or use proxy_jwt or mtls"
             )
         self._policies = config.policies
         self._reload_lock = threading.Lock()

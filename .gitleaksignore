@@ -68,3 +68,4 @@ f0e61242751cfc42debe8c491e7b6f67452988a5:tests/test_secfix_dec18_lane_c_vdb.py:g
 # Fake Stripe key in a write-back test (lane C pass 4), since split as "sk_live_" + "..." like the other fixtures.
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:stripe-access-token:58
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:generic-api-key:58
+60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:generic-api-key:69

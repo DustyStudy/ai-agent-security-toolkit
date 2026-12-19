@@ -83,14 +83,14 @@ def _tracked(base: type[http.client.HTTPConnection]) -> Any:
     class Connection(base):  # type: ignore[valid-type,misc]
         def __init__(self, *args: Any, exchange: _Exchange, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
-            make = self._create_connection
+            make = getattr(self, "_create_connection")  # noqa: B009 - private in typeshed
 
-            def create(*a: Any, **k: Any) -> socket.socket:
-                sock = make(*a, **k)
+            def create(*args: Any, **kwargs: Any) -> socket.socket:
+                sock = make(*args, **kwargs)
                 exchange.add(sock)
                 return sock
 
-            self._create_connection = create
+            setattr(self, "_create_connection", create)  # noqa: B010
 
     return Connection
 
@@ -114,7 +114,8 @@ class _HttpsHandler(urllib.request.HTTPSHandler):
         self.exchange = exchange
 
     def https_open(self, req: urllib.request.Request) -> Any:
-        return self.do_open(_HTTPS, req, context=self._context, exchange=self.exchange)
+        context = getattr(self, "_context")  # noqa: B009 - private in typeshed
+        return self.do_open(_HTTPS, req, context=context, exchange=self.exchange)
 
 
 class PdpClient:
@@ -154,9 +155,7 @@ class PdpClient:
         return unavailable(f"no answer within {self.timeout_s:g}s")
 
     def _ask(self, kind: str, body: dict[str, Any], exchange: _Exchange) -> dict[str, Any]:
-        opener = _opener(
-            self._host, _NoRedirect, _HttpHandler(exchange), _HttpsHandler(exchange)
-        )
+        opener = _opener(self._host, _NoRedirect, _HttpHandler(exchange), _HttpsHandler(exchange))
         try:
             data = json.dumps(body).encode()
             request = urllib.request.Request(  # noqa: S310 - scheme checked in __init__

@@ -137,8 +137,8 @@ claim for how long state should last: a per-run claim (a session or run id your 
 provider issues) gives each agent run its own state; a per-user claim keeps a user tainted
 until the PDP's state directory is cleared. The header is only as good as Envoy's handling of it: require the
 JWT (or client certificate) on the route, so no request reaches `ext_authz` without one, and
-remove any copy the client sent (`request_headers_to_remove` on the route, or a header-mutation
-filter before `jwt_authn`).
+remove any copy the client sent with a header-mutation filter placed before `jwt_authn` and
+`ext_authz` (a route's `request_headers_to_remove` runs too late).
 With a signing key, an allowed request holding one `tools/call` gets `x-agentsec-credential`,
 which Envoy passes upstream so the tool server can verify it.
 

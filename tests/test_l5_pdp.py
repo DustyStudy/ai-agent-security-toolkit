@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -508,7 +509,7 @@ def test_remote_hook_runs_local_commit_check(monkeypatch):
     assert out.exit_code == BLOCK and c.calls == []
 
 
-def test_hook_remote_cli_fails_closed(monkeypatch, capsys):
+def test_hook_remote_cli_fails_closed(monkeypatch, capsys, tmp_path):
     import argparse
     import io
     import sys
@@ -518,7 +519,11 @@ def test_hook_remote_cli_fails_closed(monkeypatch, capsys):
         sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(pre("Read")).encode()))
     )
     args = argparse.Namespace(
-        pdp_url="http://127.0.0.1:9", token_file=None, timeout=1, block_approvals=False
+        pdp_url="http://127.0.0.1:9",
+        token_file=None,
+        timeout=1,
+        block_approvals=False,
+        state_dir=str(tmp_path),
     )
     assert cli_l5.cmd_hook_remote(args) == 2
     monkeypatch.setenv(cli_l5.TOKEN_ENV, TOKEN)
@@ -951,7 +956,7 @@ def test_pdp_serve_applies_its_profile_to_the_tool_policy(tmp_path, monkeypatch)
         assert seen["policy"].profile == want  # an explicit profile in the file still wins
 
 
-def test_hook_remote_taints_a_result_too_deep_to_parse(server, monkeypatch):
+def test_hook_remote_taints_a_result_too_deep_to_parse(server, monkeypatch, tmp_path):
     import argparse
     import io
     import sys
@@ -965,7 +970,9 @@ def test_hook_remote_taints_a_result_too_deep_to_parse(server, monkeypatch):
     monkeypatch.setenv(cli_l5.TOKEN_ENV, TOKEN)
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw.encode())))
     url = f"http://127.0.0.1:{server.server_port}"
-    args = argparse.Namespace(pdp_url=url, token_file=None, timeout=5, block_approvals=False)
+    args = argparse.Namespace(
+        pdp_url=url, token_file=None, timeout=5, block_approvals=False, state_dir=str(tmp_path)
+    )
     assert cli_l5.cmd_hook_remote(args) == 2
     c = PdpClient(url, TOKEN)
     nxt = {**pre("send_email"), "session_id": "deep"}
@@ -1001,3 +1008,62 @@ def test_policy_file_profile_wins_over_env(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         args.func(args)
     assert seen["engine"].profile == "balanced"  # env monitor does not turn enforcement off
+
+
+# ------------------------------------------------------------------------ review round 2 (R1)
+
+
+class DownClient:
+    """A PDP that is unreachable for every call."""
+
+    def __init__(self):
+        self.calls = []
+
+    def check(self, kind, body):
+        self.calls.append((kind, body))
+        return {"action": "block", "reason_code": "pdp.unavailable", "reasons": ["down"]}
+
+
+def test_taint_survives_a_pdp_outage_across_both_calls(server, tmp_path):
+    # The PDP misses the tool result and the follow-up taint; it is back for the next call.
+    post = {
+        "hook_event_name": "PostToolUse",
+        "session_id": "outage",
+        "tool_name": "lookup",
+        "tool_response": "anything",
+    }
+    down = DownClient()
+    assert handle_remote(post, down, state_dir=tmp_path).exit_code == BLOCK
+    assert [k for k, _ in down.calls] == ["tool-result", "input"]
+    markers = list(tmp_path.glob("*.taint"))
+    assert len(markers) == 1
+    if sys.platform != "win32":
+        assert markers[0].stat().st_mode & 0o777 == 0o600
+    # Still down at the next call: blocked, and the marker is kept.
+    assert (
+        handle_remote({**pre("lookup"), "session_id": "outage"}, down, state_dir=tmp_path).exit_code
+        == BLOCK
+    )
+    assert markers[0].exists()
+    c = PdpClient(f"http://127.0.0.1:{server.server_port}", TOKEN)
+    nxt = {**pre("send_email"), "session_id": "outage"}
+    assert "permissionDecision" in handle_remote(nxt, c, state_dir=tmp_path).stdout  # tainted
+    assert not markers[0].exists()
+    # Without the marker (the old behaviour) the session would have run untainted.
+    fresh = {**pre("send_email"), "session_id": "no-outage"}
+    assert handle_remote(fresh, c, state_dir=tmp_path).exit_code == 0
+
+
+def test_taint_marker_is_cleared_once_the_pdp_takes_it(tmp_path):
+    from agentsec.integrations.claude_code import taint_remote
+
+    ok = FakeClient({"action": "allow", "reason_code": ""})
+    taint_remote(ok, "s", "x result not checked", tmp_path)
+    assert list(tmp_path.glob("*.taint")) == [] and list(tmp_path.glob("*.tmp")) == []
+    taint_remote(DownClient(), "s", "x result not checked", tmp_path)
+    assert len(list(tmp_path.glob("*.taint"))) == 1 and list(tmp_path.glob("*.tmp")) == []
+    seen = FakeClient({"action": "allow", "reason_code": ""})
+    assert handle_remote(pre("Read"), seen, state_dir=tmp_path).exit_code == 0
+    assert seen.calls[0][0] == "input" and seen.calls[0][1]["untrusted"] is True
+    assert seen.calls[1][0] == "tool-call"
+    assert list(tmp_path.glob("*.taint")) == []

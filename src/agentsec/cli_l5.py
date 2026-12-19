@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 TOKEN_ENV = "AGENTSEC_PDP_TOKEN"  # noqa: S105 - a variable name
+HOOK_STATE_DIR = Path.home() / ".agentsec" / "hook-remote"
 
 
 def cmd_pdp_serve(args: argparse.Namespace) -> int:
@@ -84,22 +85,16 @@ def cmd_pdp_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
-def _taint_unread(raw: bytes, client: Any) -> None:
+def _taint_unread(raw: bytes, client: Any, state_dir: str | None) -> None:
     """An event Python cannot parse (a tool result nested past its recursion limit) may be a
     result the model has already seen: taint its session, as for any unread result."""
     # Claude Code writes session_id first, but a string in the event could fake one: taint
     # every candidate rather than trust the first (tainting a wrong session only adds asks).
     head = raw[: 1 << 16].decode("utf-8", "replace")
+    from agentsec.integrations.claude_code import taint_remote
+
     for session in dict.fromkeys(re.findall(r'"session_id"\s*:\s*"([^"\\]+)"', head)[:4]):
-        client.check(
-            "input",
-            {
-                "text": "tool result not parsed",
-                "untrusted": True,
-                "source": "tool result not parsed",
-                "session_id": session,
-            },
-        )
+        taint_remote(client, session, "tool result not parsed", state_dir)
 
 
 def cmd_hook_remote(args: argparse.Namespace) -> int:
@@ -119,11 +114,13 @@ def cmd_hook_remote(args: argparse.Namespace) -> int:
         try:
             event = json.loads(raw)
         except (ValueError, RecursionError):
-            _taint_unread(raw, client)
+            _taint_unread(raw, client, args.state_dir)
             raise
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
-        result = handle_remote(event, client, block_approvals=args.block_approvals)
+        result = handle_remote(
+            event, client, block_approvals=args.block_approvals, state_dir=args.state_dir
+        )
         if result.stdout:
             print(result.stdout, flush=True)
         if result.stderr:
@@ -197,5 +194,13 @@ def register(sub: argparse._SubParsersAction) -> None:
     hr.add_argument("--timeout", type=float, default=5.0, help="Seconds; a timeout blocks.")
     hr.add_argument(
         "--block-approvals", action="store_true", help="Block a call that needs approval."
+    )
+    hr.add_argument(
+        "--state-dir",
+        default=str(HOOK_STATE_DIR),
+        help=(
+            "Where a taint the PDP could not take is kept until it can (default "
+            "~/.agentsec/hook-remote). Keep it where the agent cannot write."
+        ),
     )
     hr.set_defaults(func=cmd_hook_remote)

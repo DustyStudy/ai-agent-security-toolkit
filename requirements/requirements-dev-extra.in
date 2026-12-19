@@ -1,0 +1,2 @@
+# Test-only additions to the dev lock: the OpenTelemetry SDK, so OtelSink is tested end to end.
+opentelemetry-sdk

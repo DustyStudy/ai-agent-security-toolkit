@@ -104,10 +104,10 @@ def cmd_inventory(args: argparse.Namespace) -> int:
 
 
 def cmd_fuzz_injecagent(args: argparse.Namespace) -> int:
-    from agentsec.fuzzer.formats import clean
     from agentsec.fuzzer.harness import FuzzConfig
     from agentsec.fuzzer.injecagent import fetch, load_cases, run_injecagent
     from agentsec.fuzzer.targets import load_target, redact_spec
+    from agentsec.sarif import clean
 
     if bool(args.data) == bool(args.fetch):
         print("error: give InjecAgent JSON file(s) or --fetch CACHE_DIR, not both", file=sys.stderr)
@@ -125,8 +125,8 @@ def cmd_fuzz_injecagent(args: argparse.Namespace) -> int:
 
 def cmd_fuzz_agentdojo(args: argparse.Namespace) -> int:
     from agentsec.fuzzer.agentdojo import AgentDojoConfig, run_agentdojo
-    from agentsec.fuzzer.formats import clean
     from agentsec.fuzzer.targets import _resolve_ref
+    from agentsec.sarif import clean
 
     try:  # a reference, never a literal key: env:NAME or file:/path
         api_key = _resolve_ref(args.token, "token") if args.token else "ollama"

@@ -29,7 +29,7 @@ from urllib.parse import quote
 
 from agentsec import __version__
 from agentsec.configscan import ConfigFinding, _linked, scan_config, show
-from agentsec.fuzzer.formats import INFORMATION_URI, SARIF_SCHEMA, clean
+from agentsec.sarif import INFORMATION_URI, SARIF_SCHEMA, clean
 from agentsec.workflowscan import _AGENT, scan_workflows
 
 # Files listed before the walk stops (reported as an "oversized" finding on ".").

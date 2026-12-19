@@ -1,3 +1,3 @@
 """ai-agent-security-toolkit: fuzz, contain, validate and audit LLM agents."""
 
-__version__ = "0.25.0"
+__version__ = "0.26.0"

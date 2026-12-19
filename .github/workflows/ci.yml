@@ -142,16 +142,30 @@ jobs:
         run: |
           python -m pip install --require-hashes -r requirements/requirements-release-tools.txt
           python -m build --no-isolation  # same as release: backend from the hashed lock
+          python scripts/build_fuzz_dist.py
           python -m twine check --strict dist/*
 
-      - name: Wheel contains the bundled threat catalog and py.typed
+      - name: Main wheel has its data files and no fuzzer; agentsec-fuzz has only the fuzzer
         run: |
           python - <<'PY'
           import glob, zipfile
-          names = zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist()
-          for needed in ("agentsec/py.typed", "agentsec/threatmodel/data/threats.yaml"):
+          names = zipfile.ZipFile(glob.glob("dist/ai_agent_security_toolkit-*.whl")[0]).namelist()
+          for needed in ("agentsec/py.typed", "agentsec/threatmodel/data/threats.yaml", "agentsec/pdp/openapi.yaml"):
               assert needed in names, f"missing from wheel: {needed}"
+          leaked = [n for n in names if n.startswith("agentsec/fuzzer/")]
+          assert not leaked, f"fuzzer in the main wheel: {leaked}"
+          fuzz = zipfile.ZipFile(glob.glob("dist/agentsec_fuzz-*.whl")[0]).namelist()
+          assert "agentsec/fuzzer/__init__.py" in fuzz
+          other = [n for n in fuzz if n.startswith("agentsec/") and not n.startswith("agentsec/fuzzer/")]
+          assert not other, f"agentsec-fuzz ships more than the fuzzer: {other}"
           PY
+
+      - name: Production install (main wheel only) works without the fuzzer
+        run: |
+          python -m venv prod-env
+          prod-env/bin/python -m pip install --require-hashes -r requirements/requirements-runtime.txt
+          prod-env/bin/python -m pip install --no-deps dist/ai_agent_security_toolkit-*.whl
+          prod-env/bin/python -c "import importlib.util as u, agentsec.sandbox, agentsec.middleware, agentsec.inventory; assert u.find_spec('agentsec.fuzzer') is None"
 
   fuzz:
     # Coverage-guided fuzzing (Atheris/libFuzzer) of the security-critical parsers and

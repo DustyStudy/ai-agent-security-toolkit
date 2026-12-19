@@ -38,10 +38,29 @@ LOCKS: dict[str, list[str]] = {
         "mcp",
         "--extra",
         "saml",
+        "--extra",
+        "audit",
+        "--extra",
+        "otel",
+        "--extra",
+        "pdp",
+        "--extra",
+        "redis",
+        f"{REQ}dev-extra.in",
         f"{REQ}build.in",
     ],
     # What the container image installs: the gateway and its MCP endpoint, no dev tools.
-    "gateway": ["pyproject.toml", "--extra", "gateway", "--extra", "mcp", "--extra", "saml"],
+    "gateway": [
+        "pyproject.toml",
+        "--extra",
+        "gateway",
+        "--extra",
+        "mcp",
+        "--extra",
+        "saml",
+        "--extra",
+        "redis",
+    ],
     "integrations": [
         "pyproject.toml",
         "--extra",
@@ -67,6 +86,9 @@ LOCKS: dict[str, list[str]] = {
         f"{REQ}litellm.in",
         f"{REQ}build.in",
     ],  # fmt: skip
+    # Optional backends with their own CI workflows: Cedar (policy-backends.yml), AgentDojo (l8.yml).
+    "l4a": [f"{REQ}l4a.in"],  # installed on top of the dev lock
+    "l8": ["pyproject.toml", "--extra", "dev", f"{REQ}l8.in", f"{REQ}build.in"],
     "fuzz": ["pyproject.toml", f"{REQ}fuzz.in", f"{REQ}build.in"],
     "build": [f"{REQ}build.in"],
     "release-tools": [f"{REQ}release-tools.in"],

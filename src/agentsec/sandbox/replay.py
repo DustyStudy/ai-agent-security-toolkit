@@ -36,6 +36,9 @@ from agentsec.types import ToolCall
 _LEARNABLE = {"tool.undeclared", "tool.unexpected_arg", "tool.missing_arg", "arg.invalid",
               "budget.exceeded", "budget.rate_limited"}  # fmt: skip
 _HASHED = re.compile(r"sha256:[0-9a-f]{64}")
+_URLISH = re.compile(r"[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+# No whitespace, and a separator, a drive prefix (C:x) or a file extension.
+_RELPATH = re.compile(r"\A(?=\S+\Z)(?:.*[/\\]|[A-Za-z]:|.*\.[A-Za-z][A-Za-z0-9]{0,7}\Z)")
 
 
 def read_records(path: str | Path) -> Iterator[dict[str, Any]]:
@@ -161,7 +164,7 @@ def _arg_rule(seen: list[Any], *, required: bool) -> tuple[dict[str, Any] | None
         return {**out, "type": "number"}, ""
     if len(kinds) > 1:
         strict = kinds & {"url", "path"}
-        if len(strict) != 1 or not kinds - strict <= {"string"}:
+        if len(strict) != 1 or not kinds - strict <= {"string", "relpath"}:
             return None, f"mixed kinds {sorted(kinds)}, not allowed"
         kind = strict.pop()
         note = f"{len(seen) - len(by_kind[kind])} value(s) that are not a {kind} left out"
@@ -170,13 +173,18 @@ def _arg_rule(seen: list[Any], *, required: bool) -> tuple[dict[str, Any] | None
     seen = by_kind[kind]
     if kind == "url":
         plain = [v for v in seen if not _HASHED.fullmatch(v)]
-        hosts = sorted({urlsplit(v).hostname or "" for v in plain} - {""})
+        hosts = sorted({(urlsplit(v).hostname or "").rstrip(".") for v in plain} - {""})
         rule = {**out, "type": "url"}
         if hosts:
             rule["hosts"] = hosts
         elif plain:
             return None, "no URL with a host seen, not allowed"
+        schemes = sorted({urlsplit(v).scheme.lower() for v in plain})
+        if schemes and schemes != ["https"]:
+            rule["schemes"] = schemes
         return rule, note
+    if kind == "relpath":
+        return None, "relative paths seen, not allowed: declare it a path with roots"
     if kind == "path":
         dirs = {os.path.dirname(v) for v in seen}
         # A drive root or a folder right under it would allow most of the disk.
@@ -204,10 +212,12 @@ def _kind(value: Any) -> str:
     if isinstance(value, float):
         return "number"
     if isinstance(value, str):
-        if _HASHED.fullmatch(value) or re.match(r"https?://", value, re.IGNORECASE):
+        if _HASHED.fullmatch(value) or _URLISH.match(value):
             return "url"  # ToolGuard logs URL arguments as their hash
         if os.path.isabs(value) and "\n" not in value and len(value) < 1024:
             return "path"
+        if len(value) < 1024 and _RELPATH.search(value):
+            return "relpath"  # learned as a free string it would allow any path
         return "string"
     return "any"
 

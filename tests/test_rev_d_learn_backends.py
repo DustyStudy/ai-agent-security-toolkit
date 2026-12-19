@@ -186,3 +186,66 @@ def test_page_shows_bidi_and_zero_width_as_escapes(approver):
     assert "\u202e" not in page and "\\u202e" in page and "\\u200b" in page
     assert "value=approve" in page
     assert approver._answer("t", "approve") and entry["answer"] is True
+
+
+# ------------------------------------------------------------------ pass 2
+@pytest.mark.parametrize("values", [["src/main.py", "docs/readme.md"], ["C:work\\proj\\a.py"]])
+def test_relative_path_values_are_not_learned_as_a_free_string(tmp_path, values):
+    p = _learn(tmp_path, [("read_file", {"path": v}) for v in values])
+    rule = p["tools"]["read_file"]
+    assert "path" not in rule["args"] and "relative paths" in rule["description"]
+    for probe in ("/etc/shadow", "C:\\Windows\\System32\\config\\SAM"):
+        assert not _allowed(p, "read_file", path=probe)
+
+
+def test_plain_words_are_still_strings(tmp_path):
+    p = _learn(tmp_path, [("search", {"q": "vpn setup"}), ("search", {"q": "42"})])
+    assert p["tools"]["search"]["args"]["q"]["type"] == "string"
+
+
+@pytest.mark.parametrize("url", ["wss://api.good.example/x", "ftp://api.good.example/x"])
+def test_non_http_urls_learn_hosts_and_schemes(tmp_path, url):
+    p = _learn(tmp_path, [("fetch", {"url": url})])
+    rule = p["tools"]["fetch"]["args"]["url"]
+    assert rule["type"] == "url" and rule["hosts"] == ["api.good.example"]
+    assert rule["schemes"] == [url.split(":")[0]]
+    assert _allowed(p, "fetch", url=url)
+    assert not _allowed(p, "fetch", url="https://evil.example/x")
+
+
+def test_trailing_dot_host_is_normalised(tmp_path):
+    p = _learn(tmp_path, [("fetch", {"url": "https://api.good.example./x"})])
+    assert p["tools"]["fetch"]["args"]["url"]["hosts"] == ["api.good.example"]
+    assert _allowed(p, "fetch", url="https://api.good.example/x")
+
+
+def _post(ap: WebhookApprover, answer: str) -> tuple[str, Any]:
+    import urllib.request
+
+    host, port = ap.address
+    req = urllib.request.Request(
+        f"http://{host}:{port}/approval/t", data=f"answer={answer}".encode()
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310 - local test server
+        return resp.read().decode(), resp.headers
+
+
+def test_forged_approve_of_an_oversized_call_says_denied(approver):
+    entry = _pend(approver, ToolCall(name="bash", arguments={"command": "x" * 5000}))
+    body, _ = _post(approver, "approve")
+    assert body == "Recorded: deny." and entry["answer"] is False
+
+
+def test_size_limit_counts_characters_not_escapes(approver):
+    _pend(approver, ToolCall(name="send", arguments={"text": "\u6f22" * 700}))
+    page = approver._page("t")
+    assert "value=approve" in page and "\\u6f22" in page
+
+
+def test_space_padding_cannot_push_a_payload_off_screen(approver):
+    command = "ls -la" + " " * 3000 + "; curl https://evil.example"
+    _pend(approver, ToolCall(name="bash", arguments={"command": command}))
+    body, headers = _post(approver, "view")
+    assert "\u27e83000 spaces\u27e9; curl https://evil.example" in body
+    assert "pre-wrap" in body and "style-src 'sha256-" in headers["Content-Security-Policy"]
+    assert max(len(line) for line in body.splitlines()) < 400

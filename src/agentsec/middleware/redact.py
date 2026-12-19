@@ -552,7 +552,7 @@ _CREDENTIAL_NAME = (
     + r"(?i:api[ \t_-]?key|client[_-]?secret|secret|(?:access|auth|refresh|identity)?[_-]?"
     + _NOT_PAGING
     + "token"
-    r"|account[ \t_-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
+    r"|account[ \t_.-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
     # A PIN is 4-12 digits (pin = "GPIO17" names a pin); fetch's credentials: "include",
     # "same-origin" and "omit" are a request mode (the word alone: include.x is a value).
     r"|pin(?=" + _AUTH_SEP + r"\d{4,12}(?![\w.-]))"
@@ -567,7 +567,11 @@ _CREDENTIAL_NAME = (
     + r"(?=[,;})\]]*[ \t]*(?:\r?\n|\Z))))"
     # SECRET_KEY (Django), private_key, signing_key, aws_secret_access_key, access_key,
     # WordPress AUTH_KEY ...
-    r"|(?:private|secret|signing|encryption|master|auth|(?:secret[ \t_-]?)?access)[ \t_-]?key"
+    # Dotted too, as Java .properties and Hadoop write them (jwt.secret.key, fs.s3a.secret.key).
+    r"|(?:private|secret|signing|encryption|master|auth|(?:secret[ \t_.-]?)?access)[ \t_.-]?key"
+    # fs.azure.account.key.<account>.blob.core.windows.net
+    # (only a storage host, so a URL path holding "account.key.x=" is not one)
+    r"|account\.key\.[\w-]{1,63}\.(?:blob|dfs|file|queue|table)\.core\.[\w.-]{1,48}"
     # Secrets Manager's SecretString/SecretBinary hold the secret itself.
     r"|secret[_-]?(?:string|binary)"
     # A Docker config.json "auth" and npm's _auth hold padded base64 user:password, so only
@@ -589,6 +593,13 @@ _CREDENTIAL_FIELD = _CREDENTIAL_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL + 
 # and __Cookie: ...__ had no boundary and those rules missed them.
 _EDGE_START = r"(?<![A-Za-z0-9])"
 _EDGE_END = r"(?![A-Za-z0-9])"
+
+
+def _mixed(chars: str) -> str:
+    """Lookaheads: the next run of ``chars`` (first 256) holds a digit, an upper and a lower
+    case letter, as a random token body does and a code identifier (getOrgMembers) does not."""
+    return "".join(rf"(?=[{chars}]{{0,256}}?[{c}])" for c in ("0-9", "A-Z", "a-z"))
+
 
 # Command lines give the secret after a space, with no "=" or ":" for the rules above to key
 # on: --password X, sshpass -p X, mysql -pX, docker login -p X. "-p" stays case-sensitive
@@ -1925,6 +1936,17 @@ _RULES: tuple[_Rule, ...] = (
                 1,
                 _TAG_REST,
             ),
+            (  # The same with the value first: <value>v</value><name>x.password</name>
+                re.compile(
+                    r"(?i:<value>)[ \t]*"
+                    + _REDACTED
+                    + r"([^<\s](?:[^<\n]{0,4094}[^<\s])?)(?=[ \t]*(?i:</value>)\s*"
+                    r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)\s*)?"
+                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?" + name + r"[ \t]*(?i:</name>))"
+                ),
+                1,
+                _TAG_REST,
+            ),
             (  # Adjacent literals in a call: define('DB_PASSWORD', 'x'), Header.Set("Authorization", "x")
                 re.compile(
                     r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)[\w.:/-]{0,64}?"
@@ -2285,7 +2307,14 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "gitlab_token",
         "secret",
-        re.compile(r"gl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}"),
+        # Also CI build, OAuth app secret, pipeline trigger, agent, incoming mail, feature flag
+        # client, SCIM, workspace and routable runner tokens; those newer prefixes need a digit
+        # in the body, so a kebab-case slug after the prefix is not one.
+        re.compile(
+            r"gl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}"
+            r"|gl(?:cbt|oas|ptt|agent|imt|ffct|soat|wt|rtr)-(?=[A-Za-z_-]{0,64}[0-9])"
+            r"[A-Za-z0-9_-]{20,}+"
+        ),
     ),
     _Rule(
         "sendgrid_api_key",
@@ -2325,6 +2354,35 @@ _RULES: tuple[_Rule, ...] = (
         "tailscale_key",
         "secret",
         re.compile(r"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+"),
+    ),
+    # Fixed-prefix tokens that leaked when they stood alone (argv, CLI output, prose): only a
+    # credential key name caught them before. Vault service/batch/recovery tokens, Stripe
+    # webhook signing secrets, Pulumi, Doppler, Linear, Supabase, Hugging Face org, Atlassian,
+    # Figma, Grafana service account, New Relic user key, Heroku, Okta SSWS.
+    _Rule(
+        "vendor_token",
+        "secret",
+        re.compile(
+            _EDGE_START
+            # Bodies a code identifier could also fill need a digit and both letter cases.
+            + r"(?:hv[sbr]\."
+            + _mixed(r"A-Za-z0-9_+/=-")
+            + r"[A-Za-z0-9_+/=-]{20,}+"
+            r"|whsec_[A-Za-z0-9+/=]{24,}+"
+            r"|pul-[a-f0-9]{40}"
+            r"|dp\.(?:pt|st|sa|ct|scim|audit)\.[A-Za-z0-9]{40,}+"
+            r"|lin_oauth_[a-f0-9]{64}"
+            r"|lin_api_"  # exactly 40, so a longer camelCase name with digits is not one
+             + _mixed("A-Za-z0-9") + r"[A-Za-z0-9]{40}"
+            r"|sbp_(?:v0_)?[a-f0-9]{40}"
+            r"|(?:sb_secret_|figd_|ATATT3|ATCTT3|ATBB|HRKU-)"
+            + _mixed(r"A-Za-z0-9_=-")
+            + r"[A-Za-z0-9_=-]{20,}+"
+            r"|(?:api_org_|glsa_)" + _mixed("A-Za-z0-9_") + r"[A-Za-z0-9_]{30,}+"
+            r"|glc_eyJ[A-Za-z0-9+/_=-]{20,}+"  # Grafana Cloud: base64 of a JSON object
+            r"|NRAK-(?=[A-Z]{0,26}[0-9])[A-Z0-9]{27}"
+            r"|(?i:SSWS)[ \t]++00[A-Za-z0-9_-]{38,}+)" + _EDGE_END
+        ),
     ),
     # A JWK's private members (RSA d p q dp dq qi, EC/OKP d, oct k), only near a "kty": JSON
     # (also escaped inside a string), a Python repr ('d': ...), YAML (d: ...) or a JS/YAML flow
@@ -2409,9 +2467,11 @@ _RULES: tuple[_Rule, ...] = (
         # Also RFC 4716 (SSH2) armor, a PuTTY .ppk file's private lines and MAC, and an age
         # secret key.
         re.compile(
-            r"-----BEGIN ++(?:[A-Z0-9]+ ++)*PRIVATE KEY(?: BLOCK)?-----"
+            # Any case and spacing: a hand-edited "-----begin  private\tkey-----" kept its body.
+            r"(?i:-----BEGIN[ \t]++(?:[A-Z0-9]+[ \t]++)*PRIVATE[ \t]++KEY(?:[ \t]++BLOCK)?-----)"
             r"[\s\S]*?"
-            r"(?:-----END ++(?:[A-Z0-9]+ ++)*PRIVATE KEY(?: BLOCK)?-----|\Z)"
+            r"(?:(?i:-----END[ \t]++(?:[A-Z0-9]+[ \t]++)*PRIVATE[ \t]++KEY(?:[ \t]++BLOCK)?-----)"
+            r"|\Z)"
             # "-" only inside a label word: a word able to take "----" ran each header on to
             # the next one, a rescan of the rest of the text per header.
             r"|(?i:---- BEGIN (?:[A-Z0-9]++(?:-[A-Z0-9]++)*+ ){0,8}PRIVATE KEY ----)[\s\S]*?"

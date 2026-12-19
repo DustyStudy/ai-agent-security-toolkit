@@ -1,0 +1,134 @@
+{
+  "canonical": [
+    {
+      "value": {
+        "b": 1,
+        "a": [
+          true,
+          false,
+          null
+        ],
+        "c": {
+          "z": "",
+          "y": -0.0
+        }
+      },
+      "json": "{\"a\":[true,false,null],\"b\":1,\"c\":{\"y\":0,\"z\":\"\"}}",
+      "sha256": "32df2f7cac0cac925af2b46ba899a90e49a0f1b79ccda19d8f7fb52ab507ce86"
+    },
+    {
+      "value": {
+        "": 1,
+        "😀": 2,
+        "a": 3,
+        "A": 4,
+        "é": 5
+      },
+      "json": "{\"A\":4,\"a\":3,\"é\":5,\"😀\":2,\"\":1}",
+      "sha256": "78c6c5a271aa7f084c1d4ba983d9c073b6c4cfc0140b8d60a583d66013ca5549"
+    },
+    {
+      "value": {
+        "s": "q\"b\\s/\b\f\n\r\t\u0000\u001f<script>é😀"
+      },
+      "json": "{\"s\":\"q\\\"b\\\\s/\\b\\f\\n\\r\\t\\u0000\\u001f<script>é😀\"}",
+      "sha256": "2bb3443caf11ec1ae70f12b5e73c6c669f3a7ebdd284d75fce116f8da553ff76"
+    },
+    {
+      "value": [
+        0,
+        1,
+        -1,
+        5.0,
+        0.1,
+        123.456,
+        1e+21,
+        1e+20,
+        1e-07,
+        1e-06,
+        1.234e-06,
+        5e-324
+      ],
+      "json": "[0,1,-1,5,0.1,123.456,1e+21,100000000000000000000,1e-7,0.000001,0.000001234,5e-324]",
+      "sha256": "2270fd41a99101686c6762fe716e9fa64c380b27ff2ac83a443c38c3f3c5d211"
+    },
+    {
+      "value": [
+        1.7976931348623157e+308,
+        -2.5,
+        9007199254740993,
+        1.5e+300,
+        0.5,
+        9007199254740992,
+        1e+16,
+        1.23e-18
+      ],
+      "json": "[1.7976931348623157e+308,-2.5,9007199254740992,1.5e+300,0.5,9007199254740992,10000000000000000,1.23e-18]",
+      "sha256": "793c0c21f28ff99f564cb155ac0de47df2df6b74ae614a90d3c934121944ce1f"
+    },
+    {
+      "value": {
+        "to": "ops@example.com",
+        "subject": "Report",
+        "attachments": [],
+        "priority": 2
+      },
+      "json": "{\"attachments\":[],\"priority\":2,\"subject\":\"Report\",\"to\":\"ops@example.com\"}",
+      "sha256": "3570b0f0e849debfd716bdacec3d54f37ee9fc968a138ff4c356e09ec994a194"
+    }
+  ],
+  "credential": {
+    "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\n-----END PUBLIC KEY-----\n",
+    "audience": "agentsec-tools",
+    "token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJhZ2VudHNlYy1wZHAiLCJhdWQiOiJhZ2VudHNlYy10b29scyIsInN1YiI6ImNpIiwic2lkIjoiczEiLCJ0b29sIjoic2VuZF9lbWFpbCIsImFyZ3Nfc2hhMjU2IjoiYWE2MmUwZDMzNzg4MGYwNmViYTY3ODljYjI4YTRjYTg5MGE4YTdkZDRmMTI4OTVjNjc2ZTI1YTA2MGQxMDgyMyIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMTIwLCJqdGkiOiJ2ZWN0b3ItMSJ9.JGFCpcGF1gWR2z7ZCoT4SqQPkctPtyDLX38oxOJ8oynSZEkOQ0sslzIZ_aglYoQ3RX7eaeKg0-3nsgmGdnhbDg",
+    "tool": "send_email",
+    "arguments": {
+      "to": "ops@example.com",
+      "subject": "Report",
+      "n": 2
+    },
+    "now": 1800000010,
+    "rejects": [
+      {
+        "why": "other tool",
+        "tool": "delete_file",
+        "arguments": {
+          "to": "ops@example.com",
+          "subject": "Report",
+          "n": 2
+        },
+        "now": 1800000010
+      },
+      {
+        "why": "other arguments",
+        "tool": "send_email",
+        "arguments": {
+          "to": "ops@example.com",
+          "subject": "Report",
+          "n": 3
+        },
+        "now": 1800000010
+      },
+      {
+        "why": "expired",
+        "tool": "send_email",
+        "arguments": {
+          "to": "ops@example.com",
+          "subject": "Report",
+          "n": 2
+        },
+        "now": 1800000200
+      },
+      {
+        "why": "issued in the future",
+        "tool": "send_email",
+        "arguments": {
+          "to": "ops@example.com",
+          "subject": "Report",
+          "n": 2
+        },
+        "now": 1799999900
+      }
+    ]
+  }
+}

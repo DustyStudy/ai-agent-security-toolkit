@@ -1,0 +1,127 @@
+package io.github.dustystudy.agentsec.pdp;
+
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.PublicKey;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+
+/** Dependency-free tests: run with {@code java ... PdpTest <path to sdks/testdata/vectors.json>}. */
+public final class PdpTest {
+  private static int failures = 0;
+
+  private static void check(boolean ok, String what) {
+    if (!ok) {
+      failures++;
+      System.err.println("FAIL: " + what);
+    }
+  }
+
+  private static boolean refused(Credentials.ReplayCache cache, String token, PublicKey key, String tool, Object args, String aud, double now) {
+    try {
+      Credentials.verify(token, key, tool, args, aud, cache, now);
+      return false;
+    } catch (Credentials.CredentialException e) {
+      return true;
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  public static void main(String[] argv) throws Exception {
+    Map<String, Object> v = (Map<String, Object>) Json.parse(Files.readString(Path.of(argv[0]), StandardCharsets.UTF_8));
+
+    for (Object o : (List<Object>) v.get("canonical")) {
+      Map<String, Object> c = (Map<String, Object>) o;
+      String got = Json.canonical(c.get("value"));
+      check(got.equals(c.get("json")), "canonical " + got + " != " + c.get("json"));
+      check(Credentials.argsDigest(c.get("value")).equals(c.get("sha256")), "digest of " + c.get("json"));
+    }
+
+    Map<String, Object> cr = (Map<String, Object>) v.get("credential");
+    PublicKey key = Credentials.publicKey((String) cr.get("public_key_pem"));
+    String token = (String) cr.get("token");
+    String tool = (String) cr.get("tool");
+    Object args = cr.get("arguments");
+    double now = (Double) cr.get("now");
+    Map<String, Object> claims = Credentials.verify(token, key, tool, args, null, null, now);
+    check("send_email".equals(claims.get("tool")), "claims tool");
+    for (Object o : (List<Object>) cr.get("rejects")) {
+      Map<String, Object> r = (Map<String, Object>) o;
+      check(refused(null, token, key, (String) r.get("tool"), r.get("arguments"), null, (Double) r.get("now")), "reject " + r.get("why"));
+    }
+    check(refused(null, token, key, tool, args, "other", now), "wrong audience");
+    String[] p = token.split("\\.");
+    String none = Base64.getUrlEncoder().withoutPadding().encodeToString("{\"alg\":\"none\"}".getBytes(StandardCharsets.UTF_8));
+    check(refused(null, none + "." + p[1] + "." + p[2], key, tool, args, null, now), "alg none");
+    String body = new String(Base64.getUrlDecoder().decode(p[1]), StandardCharsets.UTF_8).replace("send_email", "delete_all");
+    String forged = Base64.getUrlEncoder().withoutPadding().encodeToString(body.getBytes(StandardCharsets.UTF_8));
+    check(refused(null, p[0] + "." + forged + "." + p[2], key, "delete_all", args, null, now), "forged claims");
+    check(refused(null, "a.b", key, tool, args, null, now), "not a JWT");
+    Credentials.ReplayCache cache = new Credentials.ReplayCache();
+    check(!refused(cache, token, key, tool, args, null, now), "first use");
+    check(refused(cache, token, key, tool, args, null, now), "replay");
+
+    for (String bad : new String[] {"{\"a\":1,\"a\":2}", "[1,]", "01", "\"\u0001\"", "nul", "{} x"}) {
+      boolean threw = false;
+      try {
+        Json.parse(bad);
+      } catch (IllegalArgumentException e) {
+        threw = true;
+      }
+      check(threw, "parser accepted " + bad);
+    }
+
+    String[] answer = {"200", "{\"action\":\"allow\",\"reason_code\":null,\"remediation\":\"\",\"risk\":0,\"reasons\":[]}"};
+    HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    srv.createContext("/", ex -> {
+      boolean auth = "Bearer tok".equals(ex.getRequestHeaders().getFirst("Authorization"));
+      byte[] out = answer[1].getBytes(StandardCharsets.UTF_8);
+      ex.sendResponseHeaders(auth ? Integer.parseInt(answer[0]) : 401, out.length == 0 ? -1 : out.length);
+      if (out.length > 0) ex.getResponseBody().write(out);
+      ex.close();
+    });
+    srv.start();
+    try {
+      String url = "http://127.0.0.1:" + srv.getAddress().getPort();
+      PdpClient c = new PdpClient(url, "tok", Duration.ofSeconds(2));
+      Map<String, Object> req = Map.of("tool", "t", "session_id", "s");
+      check(c.check("tool-call", req).allowed(), "allow");
+      answer[1] = "{\"action\":\"ask\"}";
+      check(!c.check("tool-call", req).allowed(), "ask is not allowed");
+      String[][] bad = {{"500", "{}"}, {"200", "nope"}, {"200", "{\"action\":\"ALLOW\"}"}, {"200", "x".repeat((1 << 20) + 1)}, {"302", ""}};
+      for (String[] b : bad) {
+        answer[0] = b[0];
+        answer[1] = b[1];
+        PdpClient.Decision d = c.check("tool-call", req);
+        check("block".equals(d.action()) && "pdp.unavailable".equals(d.reasonCode()), "fail closed on " + b[0]);
+      }
+      PdpClient wrong = new PdpClient(url, "nope", Duration.ofSeconds(2));
+      answer[0] = "200";
+      answer[1] = "{\"action\":\"allow\"}";
+      check(!wrong.check("input", Map.of("text", "x")).allowed(), "401 blocks");
+    } finally {
+      srv.stop(0);
+    }
+    check(!new PdpClient("http://127.0.0.1:9", "tok", Duration.ofSeconds(1)).check("input", Map.of("text", "x")).allowed(), "dead PDP blocks");
+    for (String bad : new String[] {"http://pdp.example.com", "https://u:p@pdp.example.com", "https://x/?y=1"}) {
+      boolean threw = false;
+      try {
+        new PdpClient(bad, "tok", Duration.ofSeconds(1));
+      } catch (IllegalArgumentException e) {
+        threw = true;
+      }
+      check(threw, "accepted URL " + bad);
+    }
+
+    if (failures > 0) {
+      System.err.println(failures + " failure(s)");
+      System.exit(1);
+    }
+    System.out.println("PdpTest: all checks passed");
+  }
+}

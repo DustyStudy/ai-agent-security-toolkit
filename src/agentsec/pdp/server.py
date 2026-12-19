@@ -1,0 +1,283 @@
+"""The PDP over HTTP: ``agentsec pdp serve``.
+
+* ``POST /v1/check/{input,tool-call,tool-result,output}`` with ``Authorization: Bearer <token>``
+  (spec: ``openapi.yaml`` beside this file, also served at ``GET /v1/openapi.yaml``).
+* ``/envoy/ext_authz/...``: Envoy's HTTP ``ext_authz`` filter (see docs/PDP.md). Envoy sends
+  the client's method, path and (with ``with_request_body``) body; an MCP ``tools/call`` in
+  the body is checked as a tool call. 200 allows, 403 denies. Authenticated by the
+  ``x-agentsec-pdp-token`` header, which Envoy's ``headers_to_add`` sets (and so overrides any
+  client copy).
+* ``GET /healthz``: no auth, no detail.
+
+Limits: a body over ``max_body`` bytes is 413, a request without Content-Length is 411, a
+slow client times out after ``io_timeout_s``, more than ``max_concurrent`` requests in flight
+are 503. Every failure is a non-200 answer, which every agentsec client reads as ``block``.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import ssl
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from agentsec.pdp.engine import BadRequest, Engine, decision
+from agentsec.sandbox.policy_hook import _is_loopback, _unique_keys
+
+MIN_TOKEN_CHARS = 32
+SPEC = Path(__file__).with_name("openapi.yaml")
+ENVOY_PREFIX = "/envoy/ext_authz"
+ENVOY_TOKEN_HEADER = "x-agentsec-pdp-token"  # noqa: S105 - a header name
+_CHECKS = {
+    "/v1/check/input": "check_input",
+    "/v1/check/tool-call": "check_tool_call",
+    "/v1/check/tool-result": "check_tool_result",
+    "/v1/check/output": "check_output",
+}
+_BODYLESS = frozenset({"GET", "HEAD", "DELETE", "OPTIONS"})
+
+
+def load_tokens(path: str | Path) -> dict[str, str]:
+    """``{token: caller}`` from a file of ``<caller> <token>`` lines (``#`` comments)."""
+    tokens: dict[str, str] = {}
+    for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise ValueError(f"token file line {n}: expected '<caller> <token>'")
+        caller, token = parts
+        if len(token) < MIN_TOKEN_CHARS:
+            raise ValueError(f"token file line {n}: token shorter than {MIN_TOKEN_CHARS} chars")
+        if token in tokens:
+            raise ValueError(f"token file line {n}: token reused")
+        tokens[token] = caller
+    if not tokens:
+        raise ValueError("token file holds no tokens")
+    return tokens
+
+
+class PdpServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        engine: Engine,
+        tokens: dict[str, str],
+        *,
+        max_body: int = 1 << 20,
+        io_timeout_s: float = 10.0,
+        max_concurrent: int = 64,
+        tls: ssl.SSLContext | None = None,
+        allow_plain_http: bool = False,
+    ) -> None:
+        if not tokens:
+            raise ValueError("the PDP needs at least one caller token")
+        if tls is None and not allow_plain_http and not _is_loopback(address[0]):
+            raise ValueError(
+                "plain HTTP only on a loopback address: give a TLS certificate and key, or "
+                "--allow-plain-http behind a TLS-terminating proxy or mesh"
+            )
+        self.engine = engine
+        self.tokens = tokens
+        self.max_body = max_body
+        self.io_timeout_s = io_timeout_s
+        self.slots = threading.BoundedSemaphore(max_concurrent)
+        self.tls = tls
+        super().__init__(address, _Handler)
+
+    def get_request(self) -> tuple[Any, Any]:
+        sock, addr = self.socket.accept()
+        if self.tls is not None:
+            # Handshake later, in the request's own thread and under its timeout: done here it
+            # would let one silent client stall every accept.
+            sock = self.tls.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
+
+    def caller(self, presented: str | None) -> str | None:
+        if not presented:
+            return None
+        found = None
+        for token, caller in self.tokens.items():
+            # Every token compared, in constant time each: no early exit to time.
+            if hmac.compare_digest(token.encode(), presented.encode()):
+                found = caller
+        return found
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server: PdpServer
+    protocol_version = "HTTP/1.1"
+    server_version = "agentsec-pdp"
+    sys_version = ""
+
+    def setup(self) -> None:
+        super().setup()
+        self.request.settimeout(self.server.io_timeout_s)
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
+        sys.stderr.write(f"agentsec pdp: {self.address_string()} {format % args}\n")
+
+    def _send(
+        self, status: int, body: dict[str, Any] | bytes, headers: dict[str, str] | None = None
+    ) -> None:
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header(
+            "Content-Type", "application/json" if isinstance(body, dict) else "application/yaml"
+        )
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _fail(self, status: int, code: str, why: str) -> None:
+        self.close_connection = True  # the body may be unread
+        self._send(status, decision("block", code, [why]))
+
+    def _body(self) -> bytes | None:
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            self._fail(
+                411, "pdp.bad_request", "chunked bodies are not accepted; send Content-Length"
+            )
+            return None
+        length = self.headers.get("Content-Length")
+        if length is None or not length.isdigit():
+            self._fail(411, "pdp.bad_request", "Content-Length required")
+            return None
+        if int(length) > self.server.max_body:
+            self._fail(413, "pdp.too_large", f"body over {self.server.max_body} bytes")
+            return None
+        return self.rfile.read(int(length))
+
+    def _dispatch(self) -> None:
+        if not self.server.slots.acquire(blocking=False):
+            self._fail(503, "pdp.busy", "too many requests in flight")
+            return
+        try:
+            path = self.path.split("?", 1)[0]
+            if path == "/healthz" and self.command in ("GET", "HEAD"):
+                self._send(200, {"status": "ok"})
+            elif path == "/v1/openapi.yaml" and self.command in ("GET", "HEAD"):
+                self._send(200, SPEC.read_bytes())
+            elif path == ENVOY_PREFIX or path.startswith(ENVOY_PREFIX + "/"):
+                self._envoy()
+            elif path in _CHECKS and self.command == "POST":
+                self._check(_CHECKS[path])
+            elif path in _CHECKS:
+                self._fail(405, "pdp.bad_request", "use POST")
+            else:
+                self._fail(404, "pdp.bad_request", "no such endpoint")
+        except Exception as exc:  # noqa: BLE001 - any failure must answer, and deny
+            self.log_message("error %s: %s", type(exc).__name__, exc)
+            try:
+                self._fail(500, "pdp.error", "internal error")
+            except OSError:
+                pass
+        finally:
+            self.server.slots.release()
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _dispatch
+
+    def _check(self, method: str) -> None:
+        auth = self.headers.get("Authorization", "")
+        caller = self.server.caller(auth[7:] if auth[:7].lower() == "bearer " else None)
+        if caller is None:
+            self._fail(401, "pdp.unauthorized", "missing or unknown bearer token")
+            return
+        raw = self._body()
+        if raw is None:
+            return
+        try:
+            body = json.loads(raw, object_pairs_hook=_unique_keys)
+            if not isinstance(body, dict):
+                raise BadRequest("body must be a JSON object")
+            out = getattr(self.server.engine, method)(caller, body)
+        except (BadRequest, ValueError) as exc:
+            self._send(400, decision("block", "pdp.bad_request", [str(exc)]))
+            return
+        self._send(200, out)
+
+    def _envoy(self) -> None:
+        caller = self.server.caller(self.headers.get(ENVOY_TOKEN_HEADER))
+        if caller is None:
+            self._fail(401, "pdp.unauthorized", f"missing or unknown {ENVOY_TOKEN_HEADER}")
+            return
+        if self.command in _BODYLESS and self.headers.get("Content-Length", "0") == "0":
+            self._send(200, decision("allow", None, []))  # no message to inspect
+            return
+        if self.headers.get("x-envoy-auth-partial-body", "").lower() == "true":
+            self._fail(
+                403, "pdp.partial_body", "Envoy sent part of the body; raise max_request_bytes"
+            )
+            return
+        raw = self._body()
+        if raw is None:
+            return
+        if not raw:
+            self._send(
+                403,
+                decision("block", "pdp.no_body", ["no body: set with_request_body in ext_authz"]),
+            )
+            return
+        try:
+            message = json.loads(raw, object_pairs_hook=_unique_keys)
+        except ValueError:
+            self._send(403, decision("block", "pdp.bad_request", ["body is not JSON"]))
+            return
+        session = self.headers.get("mcp-session-id") or "envoy"
+        messages = message if isinstance(message, list) else [message]
+        verdicts = []
+        for m in messages:
+            if not isinstance(m, dict):
+                self._send(403, decision("block", "pdp.bad_request", ["not a JSON-RPC message"]))
+                return
+            if m.get("method") != "tools/call":
+                continue
+            params = m.get("params")
+            if not isinstance(params, dict):
+                self._send(403, decision("block", "pdp.bad_request", ["tools/call without params"]))
+                return
+            try:
+                out = self.server.engine.check_tool_call(
+                    caller,
+                    {
+                        "tool": params.get("name"),
+                        "arguments": params.get("arguments", {}),
+                        "session_id": session,
+                        "call_id": str(m.get("id", "")),
+                    },
+                )
+            except (BadRequest, ValueError) as exc:
+                self._send(403, decision("block", "pdp.bad_request", [str(exc)]))
+                return
+            if out["action"] not in ("allow", "log"):
+                self._send(403, out)  # ask: Envoy has no one to ask
+                return
+            verdicts.append(out)
+        headers = {"x-agentsec-decision": verdicts[0]["action"] if verdicts else "allow"}
+        if len(verdicts) == 1 and verdicts[0].get("credential"):
+            headers["x-agentsec-credential"] = verdicts[0]["credential"]
+        self._send(200, decision("allow", None, []), headers)
+
+
+def tls_context(cert: str, key: str, client_ca: str | None = None) -> ssl.SSLContext:
+    """Server TLS; with ``client_ca``, callers must also present a certificate it signed."""
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(cert, key)
+    if client_ca:
+        ctx.load_verify_locations(client_ca)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx

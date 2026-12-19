@@ -1,0 +1,81 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
+import { readFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import {
+  PdpClient, allowed, canonicalJson, argsDigest, verifyCredential, CredentialError, ReplayCache,
+} from "../src/index.ts";
+
+const V = JSON.parse(readFileSync(new URL("../../testdata/vectors.json", import.meta.url), "utf8"));
+
+test("canonical JSON matches the shared vectors", () => {
+  for (const c of V.canonical) {
+    assert.equal(canonicalJson(c.value), c.json);
+    assert.equal(argsDigest(c.value), c.sha256);
+  }
+  assert.throws(() => canonicalJson(NaN));
+  assert.throws(() => canonicalJson(undefined));
+});
+
+test("credential vector verifies and its rejects fail", () => {
+  const c = V.credential;
+  const claims = verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now });
+  assert.equal(claims.tool, "send_email");
+  for (const r of c.rejects) {
+    assert.throws(() => verifyCredential(c.token, c.public_key_pem, r.tool, r.arguments, { nowS: r.now }), CredentialError);
+  }
+  assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, audience: "x" }), CredentialError);
+  const [h, b, s] = c.token.split(".");
+  const none = Buffer.from('{"alg":"none"}').toString("base64url");
+  assert.throws(() => verifyCredential(`${none}.${b}.${s}`, c.public_key_pem, c.tool, c.arguments, { nowS: c.now }), CredentialError);
+  const claimsObj = JSON.parse(Buffer.from(b, "base64url").toString());
+  const forged = Buffer.from(JSON.stringify({ ...claimsObj, tool: "x" })).toString("base64url");
+  assert.throws(() => verifyCredential(`${h}.${forged}.${s}`, c.public_key_pem, "x", c.arguments, { nowS: c.now }), /signature/);
+  assert.throws(() => verifyCredential("a.b", c.public_key_pem, c.tool, c.arguments), CredentialError);
+  const cache = new ReplayCache();
+  verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: cache });
+  assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: cache }), /already used/);
+});
+
+function fake(handler: (body: string, auth: string | undefined) => [number, string]): Promise<[Server, string]> {
+  return new Promise((resolve) => {
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => (body += d));
+      req.on("end", () => {
+        const [status, out] = handler(body, req.headers.authorization);
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(out);
+      });
+    });
+    srv.listen(0, "127.0.0.1", () => resolve([srv, `http://127.0.0.1:${(srv.address() as AddressInfo).port}`]));
+  });
+}
+
+test("client returns decisions and fails closed", async () => {
+  let answer: [number, string] = [200, JSON.stringify({ action: "allow", reason_code: null, remediation: "", risk: 0, reasons: [] })];
+  const [srv, url] = await fake((body, auth) => {
+    assert.equal(auth, "Bearer tok");
+    assert.equal(JSON.parse(body).tool, "t");
+    return answer;
+  });
+  try {
+    const c = new PdpClient(url, "tok", 2000);
+    assert.ok(allowed(await c.check("tool-call", { tool: "t", session_id: "s" })));
+    answer = [200, JSON.stringify({ action: "ask" })];
+    assert.ok(!allowed(await c.check("tool-call", { tool: "t", session_id: "s" })));
+    for (const a of [[500, "{}"], [200, "not json"], [200, '{"action":"ALLOW"}'], [200, "[]"], [200, "x".repeat(2 << 20)]] as [number, string][]) {
+      answer = a;
+      const d = await c.check("tool-call", { tool: "t", session_id: "s" });
+      assert.equal(d.action, "block");
+      assert.equal(d.reason_code, "pdp.unavailable");
+    }
+  } finally {
+    srv.close();
+  }
+  const dead = new PdpClient("http://127.0.0.1:9", "tok", 1000);
+  assert.equal((await dead.check("input", { text: "x" })).reason_code, "pdp.unavailable");
+  assert.throws(() => new PdpClient("http://pdp.example.com", "tok"));
+  assert.throws(() => new PdpClient("https://u:p@pdp.example.com", "tok"));
+});

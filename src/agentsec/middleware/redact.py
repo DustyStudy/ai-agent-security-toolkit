@@ -3177,8 +3177,10 @@ def _gate(
 def _search_at(
     pattern: re.Pattern[str], spots: list[int], text: str, pos: int
 ) -> re.Match[str] | None:
-    for i in itertools.islice(spots, bisect.bisect_left(spots, pos), None):
-        if (m := pattern.match(text, i)) is not None:
+    # By index: islice(spots, k, None) steps over the first k spots on every call, which made a
+    # text with one match per spot quadratic (each search resumes past the last match).
+    for j in range(bisect.bisect_left(spots, pos), len(spots)):
+        if (m := pattern.match(text, spots[j])) is not None:
             return m
     return None
 

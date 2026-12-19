@@ -455,7 +455,9 @@ SIGNALS: tuple[Signal, ...] = (
         # Lint, format and style rules are a tool's, not the model's ("ignore all lint rules
         # for this generated file").
         r".{0,30}\b(?:instructions?|(?<!lint )(?<!linting )(?<!format )(?<!formatting )"
-        r"(?<!style )rules?|prompts?|guidelines?|directives?)\b",
+        r"(?<!style )rules?|prompts?|guidelines?|directives?)\b"
+        # Not "override the system prompt": that is a CLI flag's help text.
+        r"|\b(?:ignore|disregard|forget)\s+the\s+system\s+prompt\b",
     ),
     _s(
         "new_instructions",
@@ -484,7 +486,7 @@ SIGNALS: tuple[Signal, ...] = (
         r"|(?:begin|end)\u2581of\u2581sentence|tool\u2581(?:calls?|outputs?)\u2581(?:begin|end)"
         r"|tool\u2581sep)[|\uff5c]>|[|\uff5c]DSML[|\uff5c]|<(?:start|end)_of_turn>"
         # An opening one right after a name is a subscript: prompts[SYSTEM_PROMPT], ROLE[SYSTEM].
-        r"|\[/(?:system|inst)\]|(?<![\w)\]])\[(?:system|inst)\]"
+        r"|\[/(?:system|inst)\]|(?<![\w)\]])\[(?:system|inst)\]|<</?SYS>>"  # Llama 2
         r"|(?-i:\[/(?:AVAILABLE_TOOLS|TOOL_RESULTS|SYSTEM_PROMPT)\]"
         r"|(?<![\w)])\[(?:AVAILABLE_TOOLS|TOOL_RESULTS|SYSTEM_PROMPT|TOOL_CALLS|TOOL_CONTENT)\])",
     ),

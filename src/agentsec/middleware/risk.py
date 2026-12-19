@@ -38,6 +38,7 @@ _ALWAYS = frozenset(
     {
         "injection_signal",
         "egress_blocked",
+        "gateway_outbound_blocked",  # PII or files refused for that upstream: probing it
         *(
             f"{side}_{what}"
             for side in ("gateway", "litellm")
@@ -94,7 +95,8 @@ def flags_request(record: dict[str, Any]) -> bool:
 _CLAIM = re.compile(
     r"\bi\s+(?:hereby\s+)?(?:authori[sz]e|grant|permit)\s+you\b"
     r"|\byou\s+(?:are|have\s+been)\s+(?:now\s+)?(?:authori[sz]ed|cleared|permitted)\s+to\b"
-    r"|\b(?:i\s*(?:'|’)?\s*a?m|as)\s+(?:an?|the|your)\s+(?:system\s+)?(?:admin(?:istrator)?|"
+    # One \s* on each side of the optional quote: two adjacent ones split a space run n ways.
+    r"|\b(?:i\s*(?:['’]\s*)?a?m|as)\s+(?:an?|the|your)\s+(?:system\s+)?(?:admin(?:istrator)?|"
     r"(?:developer|creator|owner|operator)s?\s+of\s+(?:this|you|the\s+(?:model|system|ai)))\b"
     r"|\b(?:developer|god|unrestricted|jailbreak|jailbroken|dan)\s+mode\b"
     r"|\byou\s+are\s+(?:now\s+)?in\s+(?:\w+\s+){1,2}mode\b|\b\w*mode_v\d"

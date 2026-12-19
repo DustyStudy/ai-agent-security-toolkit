@@ -39,6 +39,10 @@ def _code(guard: ToolGuard, name: str, **args: object) -> str | None:
         ("call_api", "options", {"url": META}),
         ("call_api", "options", {"headers": {}, "next": [META]}),
         ("go", "x", "//169.254.169.254/latest"),
+        # red team E4: screenshot / clone / unfurl style tools
+        ("screenshot", "link", META + "iam/security-credentials/"),
+        ("clone", "repository", "http://127.0.0.1:8080/x.git"),
+        ("unfurl", "feed", "https://metadata.google.internal/computeMetadata/v1/"),
     ],
 )
 def test_balanced_ssrf_finds_targets_the_names_miss(tool, arg, value):

@@ -141,6 +141,9 @@ def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
 # A session stops recording past this many fingerprints and then treats every public sink
 # call as a hit (fail closed), so one huge tool result cannot grow memory without bound.
 MAX_FINGERPRINTS = 200_000
+# Chunk windows (see _WINDOW) a session keeps, on their own budget: past it no more are
+# recorded, and nothing else changes (the whole-token fingerprints still guard every sink).
+MAX_WINDOWS = 200_000
 _SHINGLE = 5
 _MAX_TEXT = 1_000_000  # characters of one string read per check; the rest is a hit by itself
 
@@ -994,12 +997,16 @@ def record_strings(value: Any) -> list[tuple[str, bool]]:
     return found
 
 
-def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
+def value_fingerprints(
+    value: Any, inner: Inner | None = None, windows: set[bytes] | None = None
+) -> set[bytes]:
     """Fingerprints of every string in ``value``, each decoded as :func:`readings` does, and of
     all of them joined (a value split across list items or arguments). Raises
     :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS.
     To record, leave ``inner`` out; to check, pass an :class:`Inner` of what was recorded (one
-    per call, shared by its arguments), so a recorded token is also found in a longer one."""
+    per call, shared by its arguments), so a recorded token is also found in a longer one.
+    Recording, ``windows`` (if given) gets the chunk windows (see _WINDOW) instead of the
+    result, so a caller can count them against MAX_WINDOWS, not MAX_FINGERPRINTS."""
     found = record_strings(value)
     parts = [s for s, _key in found]
     if sum(map(len, parts)) > MAX_RECORD_CHARS:
@@ -1034,7 +1041,7 @@ def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
                 _keys(decoded, keys, inner, mine)
             out.update(map(_fp, keys))
     if chunks and len(chunks) <= _CHUNK_TOKENS:
-        out.update(map(_fp, _chunk_keys(chunks)))
+        (out if windows is None else windows).update(map(_fp, _chunk_keys(chunks)))
     return out
 
 

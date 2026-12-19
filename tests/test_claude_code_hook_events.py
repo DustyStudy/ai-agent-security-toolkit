@@ -490,6 +490,11 @@ def test_commit_hidden_by_order_or_wrapper_is_still_checked(repo, tmp_path, comm
         "env -C ../other git commit -m x",  # the wrapper changes folder, the hook did not follow
         "env --chdir=../other git commit -m x",
         "sudo -D ../other git commit -m x",
+        "env -iC ../other git commit -m x",  # bundled short options
+        "env --ch=../other git commit -m x",  # a unique prefix of --chdir
+        "sudo -i git commit -m x",  # the target user's home
+        "sudo --login git commit -m x",
+        "find ../other -maxdepth 0 -execdir git commit -m x ;",
         "git --attr-source HEAD commit -m x",  # HEAD is the option's value, not the subcommand
         "/usr/lib/git-core/git-commit -m x",
     ],
@@ -502,6 +507,12 @@ def test_commit_through_wrapper_folder_or_odd_form_is_checked(repo, tmp_path, co
         git(repo, "reset", "-q", "s.txt")  # the secret is only where the wrapper goes
     result = run(bash(command, repo), tmp_path / "state")
     assert result.exit_code == BLOCK, command
+
+
+def test_wrapper_without_a_folder_change_keeps_the_check(repo, tmp_path):
+    stage(repo, "ok.txt", "fine\n")
+    for command in ("env -i git commit -m x", "sudo -u me git commit -m x", "env A=1 git commit"):
+        assert run(bash(command, repo), tmp_path / "state").exit_code == 0, command
 
 
 def test_secret_in_a_commit_trailer_is_caught(repo, tmp_path):

@@ -22,6 +22,7 @@ import json
 import os
 import secrets
 import string
+import tempfile
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
@@ -111,12 +112,18 @@ class Honeytokens:
 
     def save(self, path: str | os.PathLike[str]) -> None:
         """Write the set (0600 where the OS has modes): it says what is fake, so an agent that
-        can read it can avoid the tokens."""
+        can read it can avoid the tokens. A new private file replaces the old one, so an
+        existing file's wider mode (or a symlink in its place) is not kept."""
         p = Path(path)
         data = json.dumps({"tokens": [asdict(t) for t in self.tokens]}, indent=2) + "\n"
-        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(data)
+        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")  # 0600
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(data)
+            os.replace(tmp, p)
+        except BaseException:
+            os.unlink(tmp)
+            raise
 
     # ----------------------------------------------------------------- checks
     def validator(self, action: Action = Action.BLOCK) -> ProtectedStringValidator:

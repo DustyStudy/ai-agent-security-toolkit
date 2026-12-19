@@ -77,6 +77,10 @@ def test_save_load_roundtrip_private(tmp_path, ht):
     assert [t.value for t in back] == [t.value for t in ht]
     if sys.platform != "win32":
         assert os.stat(p).st_mode & 0o077 == 0
+        os.chmod(p, 0o644)  # an existing world-readable file is replaced, not reused
+        ht.save(p)
+        assert os.stat(p).st_mode & 0o077 == 0
+    assert [f.name for f in tmp_path.iterdir()] == ["ht.json"]  # no temp file left
     p.write_text('{"nope": 1}')
     with pytest.raises(ValueError):
         Honeytokens.load(p)

@@ -225,9 +225,19 @@ _YAML_MERGE = "tag:yaml.org,2002:merge"
 _YAML12_NUMBER = re.compile(
     r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?|0o[0-7]+|0x[0-9a-fA-F]+"
 )
-# A Windows junction is treated as a symlink. Python 3.11 cannot tell, and walks it as a
-# directory: its files are still listed, under the junction's name.
-_isjunction = getattr(os.path, "isjunction", lambda _path: False)
+
+
+# A Windows junction is treated as a symlink; Python 3.11 has no os.path.isjunction.
+def _isjunction_311(path: os.PathLike[str] | str) -> bool:
+    """os.path.isjunction for Python 3.11, which lacks it: a Windows mount-point reparse tag."""
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except (OSError, ValueError):
+        return False
+    return bool(tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003))
+
+
+_isjunction = getattr(os.path, "isjunction", _isjunction_311)
 # Top-level keys whose members are listed one by one, so a diff names the server or hook event.
 _EXPANDED = {
     "mcpservers": "mcp_server",
@@ -1420,8 +1430,8 @@ def _llama_rules(opts: _Env, published: list[str] | None) -> Iterator[str]:
     for flag in (f for f in _LLAMA_DOWNLOAD if f in opts):
         yield (
             f"llama-server {flag} downloads a model at start: an unreviewed file it parses "
-            "before anything checks it. Download it once, pin it with agentsec model pin, run "
-            "agentsec model verify before each start and pass the file with -m"
+            "before anything checks it. Download it once, record its SHA-256, check the hash "
+            "before each start and pass the file with -m"
         )
     for flag in _LLAMA_TOOLS:
         values = opts.get(flag, [])

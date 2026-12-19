@@ -1,12 +1,12 @@
 """Identity proxy stand-in (oauth2-proxy role). SSO session = cookie sso=<user>; the user must exist
 in /idp/users.json (the IdP directory, re-read per request). Client-sent X-Auth-Request-* headers are
-dropped; Authorization passes through so gateway access tokens work."""
+dropped. Runs as a sidecar in the gateway's network namespace, so the gateway sees a loopback peer."""
 
 import http.client
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-UP = ("172.28.0.20", 8443)
+UP = ("127.0.0.1", 8443)
 HOP = {
     "connection",
     "keep-alive",
@@ -50,7 +50,7 @@ class H(BaseHTTPRequestHandler):
                 return
             hdrs["X-Auth-Request-User"] = user
             hdrs["X-Auth-Request-Groups"] = ",".join(users[user])
-        elif not (self.headers.get("Authorization") or "").startswith("Bearer agt_"):
+        else:
             b = b'{"error":"login_required"}'
             self.send_response(401)
             self.send_header("Content-Length", str(len(b)))

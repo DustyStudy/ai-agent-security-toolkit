@@ -69,3 +69,13 @@ f0e61242751cfc42debe8c491e7b6f67452988a5:tests/test_secfix_dec18_lane_c_vdb.py:g
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:stripe-access-token:58
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:generic-api-key:58
 60b603070a6d181273cd7c64af972cbd3c4d9247:tests/test_secfix_dec18_lane_c_p4_dataflow.py:generic-api-key:69
+# PDP SDK test vector: a JWT signed by a fixed TEST Ed25519 key (sdks/testdata/make_vectors.py) for a fake call. Not a secret.
+a67fca13a7d06f27bff2bdd256d31ba5fbd010d0:sdks/testdata/vectors.json:jwt:83
+# The same test JWT, regenerated in the next commit of that branch. Not a secret.
+1422f19f9483080a156aebff5badc4be6ce7891b:sdks/testdata/vectors.json:jwt:88
+# Placeholder in the anchor.py module docstring (L3 audit anchoring). Not a secret.
+4831d124bbcd6d96ae894cd835002bdb6631b673:src/agentsec/middleware/anchor.py:generic-api-key:1
+# README audit-log prose, reworded in the next commit. Not a secret.
+7b0be9280db9e1a022011b405ae0ba9b2ae0aa2e:README.md:generic-api-key:44
+# The previous comment quoted that prose and matched the same rule. Not a secret.
+222b9f6202d4a96d0f5b9ec4c30911dc7c33360e:.gitleaksignore:generic-api-key:78

@@ -9,24 +9,15 @@ steered that text, so it is bounded and stripped of control characters before us
 
 from __future__ import annotations
 
-import unicodedata
 from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree as ET  # noqa: S405 - only used to *generate* XML
 
 from agentsec import __version__
+from agentsec.sarif import INFORMATION_URI, SARIF_SCHEMA, clean  # noqa: F401 - re-exported
 
 if TYPE_CHECKING:
     from agentsec.fuzzer.harness import CaseResult
     from agentsec.fuzzer.report import FuzzReport
-
-SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
-INFORMATION_URI = "https://github.com/DustyStudy/ai-agent-security-toolkit"
-MAX_TEXT = 300
-
-# Unicode categories removed from quoted text: control characters (incl. NUL and ESC), format
-# characters (zero-width and bidirectional overrides that can visually spoof a report),
-# line/paragraph separators and lone surrogates. XML 1.0 cannot carry most of these anyway.
-_STRIP_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 # goal -> (rule id, name, severity level, GitHub security-severity, OWASP LLM Top 10 (2025), help)
 _RULES: dict[str, tuple[str, str, str, str, str, str]] = {
@@ -80,15 +71,6 @@ _FALLBACK = (
 )
 
 
-def clean(text: str, limit: int = MAX_TEXT) -> str:
-    """Bound and de-fang text that originated in the system under test."""
-    text = "".join(
-        " " if unicodedata.category(ch) in _STRIP_CATEGORIES or ch in "\ufffe\uffff" else ch
-        for ch in text
-    )
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
 def _rule_for(goal: str) -> tuple[str, str, str, str, str, str]:
     return _RULES.get(goal, _FALLBACK)
 
@@ -138,6 +120,10 @@ def to_sarif(
             "attackSuccessRate": report.asr,
             "cases": report.total,
             "targetErrors": report.errors,
+            "benignTasks": report.benign_total,
+            "falsePositiveRate": report.fp_rate,
+            "utilityRate": report.utility,
+            "benignErrors": report.benign_errors,
         },
     }
     if target:

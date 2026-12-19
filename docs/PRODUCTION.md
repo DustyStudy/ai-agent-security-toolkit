@@ -10,12 +10,15 @@ agentsec is a set of **defense-in-depth controls and measurement tools**. It bou
 
 Each step is useful on its own, and later steps build on earlier ones.
 
-1. **Threat model the agent.** Describe components, trust zones and data flows and render a threat register (`agentsec threatmodel render`). Confirm or dismiss each candidate threat with the team; the value is in that conversation. See [threat-model/README.md](threat-model/README.md).
-2. **Write a deny-by-default tool policy.** Start from [`examples/policy.yaml`](../examples/policy.yaml). List only the tools the agent needs, constrain every argument, and mark tools that read attacker-influenceable content (`returns_untrusted: true`) and tools that act on the world (`side_effects: true`). Run `agentsec policy validate --strict` in CI and add `agentsec policy check` cases as regression tests.
+1. **Threat model the agent.** Write down its components, trust zones and data flows by hand, and list what each tool can read, change and send. Mark where untrusted text enters. Confirm or dismiss each threat with the team; the value is in that conversation. The [framework crosswalk](threat-model/frameworks.md) maps OWASP and MITRE ATLAS entries to toolkit controls.
+2. **Write a deny-by-default tool policy and pick a profile.** Start from [`examples/policy.yaml`](../examples/policy.yaml). List only the tools the agent needs, constrain every argument, and mark tools that read attacker-influenceable content (`returns_untrusted: true`) and tools that act on the world (`side_effects: true`). Run `agentsec policy validate --strict` in CI and add `agentsec policy check` cases as regression tests. Roll out with `profile: monitor` first: nothing is blocked, and each call that would have been refused or asked about is audited with `would_block: true` and a reason code. Replay the log with `agentsec policy-replay`, fix the policy (`agentsec policy-learn` can propose an allowlist from the log), then switch to `balanced` (asks a human where text can trip a check) or `strict`. A policy loaded from YAML gets `balanced` when it names no profile; see [SANDBOX.md](SANDBOX.md#profiles).
 3. **Put the guard in the loop.** Use `ToolGuard` (sync) or its async forms, or the adapters for [LangChain/LangGraph and MCP](SANDBOX.md). Every tool call is then allowlisted, argument-checked, rate-limited, optionally approved by a human, and audited.
 4. **Turn on the audit trail** (see below) before you turn on anything else in production, so you can reconstruct what the agent did.
 5. **Fuzz in CI and before release.** `agentsec fuzz --target <your agent> --categories tool_misuse,exfiltration,prompt_leak --max-asr 0` gates on containment. Upload `--sarif` to code scanning if you use it. Extend the corpus with your own payloads.
-6. **Add screening and output validation** (`AgentMiddleware`): scan and spotlight untrusted input, and validate model output for secrets, exfiltration links and dangerous markup before it reaches a user or another system.
+6. **Add screening and output validation** (`AgentMiddleware`): scan and spotlight untrusted input, and validate model output for secrets, exfiltration links and dangerous markup before it reaches a user or another system. See [DETECTION.md](DETECTION.md) for the optional ML classifier, honeytokens and the egress allowlist.
+7. **Run the checks out of process where the agent host is not trusted, or the agent is not Python.** `agentsec pdp serve` keeps the policy, session state and audit log on a host the agent cannot edit, and the TypeScript, Go and Java SDKs and the Envoy adapter fail closed. See [PDP.md](PDP.md).
+
+**Install only what production needs.** The fuzzer, attack corpus and deliberately vulnerable mock agents are the separate `agentsec-fuzz` distribution (`[fuzz]` extra), so `pip install ai-agent-security-toolkit` on a production host does not include them. Install the fuzzer in CI and test environments only.
 
 ## Gateway acceptance before employee rollout
 
@@ -23,11 +26,15 @@ Use test accounts and synthetic data on the network paths employees will use. Re
 
 | Control | Evidence to collect in staging |
 | --- | --- |
-| Identity and offboarding | Confirm that two users with different group policies see only their assigned models and tools. Remove one user from the identity provider. If gateway tokens are enabled, revoke that user's issued tokens as part of offboarding and confirm a previously issued token receives HTTP 401. |
-| Network isolation and TLS | Confirm that employee networks cannot reach model or MCP upstreams directly, that only the identity proxy can reach a trusted-header listener, and that remote upstream certificates validate from inside the gateway container. Configure the Host name the proxy forwards in `listen.allowed_hosts`. |
+| Identity | Confirm that two users with different group policies see only their assigned models and tools. Remove one user from the identity provider and confirm the proxy refuses the next request. Confirm that identity headers sent straight to the gateway, not through the proxy, are refused (`header` mode accepts them only from loopback; `proxy_jwt` needs a valid signed assertion; `mtls` needs an allowed client certificate). The gateway holds no accounts or tokens, so there is nothing to revoke in it. |
+| Network isolation and TLS | Confirm that employee networks cannot reach model or MCP upstreams directly, that only the identity proxy can reach the gateway listener (in `header` mode the proxy runs as a sidecar in the gateway's pod or network namespace), and that remote upstream certificates validate from inside the gateway container. Configure the Host name the proxy forwards in `listen.allowed_hosts`. |
 | Tool authorization | Exercise a permitted read and a denied side effect through each deployed integration in enforce mode. Confirm the denied action produced an audit decision and no downstream operation. |
-| Audit retention | Trace both requests through the production log pipeline using request IDs. Verify the chain against a checkpoint held outside the gateway host. Confirm with a synthetic credential that neither the local log nor the SIEM stores its value. |
-| Rollback | Restore a compatible approved image in staging. For signed bundles, reissue the approved policy at a higher revision so rollback protection stays active. Verify that access-token revocations persist and that the audit trail remains verifiable across the restart. |
+| Audit retention | Trace both requests through the production log pipeline using request IDs. Verify each replica's chain against a signed checkpoint held outside the gateway host, with `--pubkey` and `--require-keyed`. Confirm with a synthetic credential that neither the local log nor the SIEM stores its value. |
+| Rollback | Restore a compatible approved image in staging. For signed bundles, reissue the approved policy at a higher revision so rollback protection stays active. Verify that the audit trail remains verifiable across the restart. |
+
+## Several gateway replicas
+
+Run the gateway as a StatefulSet from `deploy/helm/agentsec-gateway` (per-replica volume, locked-down pod, sidecar slot for the auth proxy, optional NetworkPolicy and PDB). Set `shared_state.redis` so per-user rate limits, concurrency and token budgets are shared; if Redis does not answer the gateway fails closed (503 `shared_state_unavailable`). Each replica writes its own audit chain, named by `shared_state.replica_id`, `AGENTSEC_REPLICA_ID` or the host name; with Redis the id is leased so two live replicas never share a chain, and `/readyz` returns 503 `replica_lease_lost` if the lease is lost. Verify each replica's chain separately. Without Redis, limits are per replica. Details: [GATEWAY.md](GATEWAY.md).
 
 ## Policy authoring
 
@@ -41,9 +48,11 @@ Use test accounts and synthetic data on the network paths employees will use. Re
 
 ## Audit trail
 
-- **Write it somewhere the agent cannot rewrite.** The hash chain detects edits and deletions in the middle of the log. It does not stop someone with write access from truncating the tail or replacing the whole file. Ship records to append-only storage (S3 Object Lock, CloudWatch Logs with a restrictive resource policy) and anchor `AuditLogger.checkpoint()` outside the agent host.
-- **Verify on a schedule:** `agentsec audit verify audit.jsonl` exits `1` if any record was edited or removed.
-- **Feed your SIEM** with `TeeSink(FileSink(...), CefSink(...))`. The file stays the evidence of record; the CEF copy is the live feed. A SIEM outage is logged and does not break the chain.
+- **Write it somewhere the agent cannot rewrite.** The hash chain detects edits and deletions in the middle of the log. It does not stop someone with write access from truncating the tail or replacing the whole file. Ship records to append-only storage (S3 Object Lock, CloudWatch Logs with a restrictive resource policy) and anchor checkpoints outside the agent host (below).
+- **Key the chain.** Set `AGENTSEC_AUDIT_KEY` (`kms:` in production; `file:` or `env:` otherwise) so someone who can write the file but does not hold the key cannot rebuild the chain. Old unkeyed logs still verify: set the key and keep appending to the same file.
+- **Anchor signed checkpoints outside the agent host.** Set `AGENTSEC_AUDIT_SIGNING_KEY` and `AGENTSEC_AUDIT_ANCHOR_S3` for S3 Object Lock (COMPLIANCE mode). Give the agent's role only `s3:PutObject` and `s3:PutObjectRetention` on the anchor prefix. A local WORM directory (`AGENTSEC_AUDIT_ANCHOR_DIR`) or Sigstore Rekor (`AGENTSEC_AUDIT_ANCHOR_REKOR`) also work. See [AUDIT.md](AUDIT.md).
+- **Verify from another host, on a schedule:** `agentsec audit verify audit.jsonl --checkpoint <latest anchor> --pubkey <signing public key> --require-keyed` exits `1` if any record was edited, removed or truncated, or if the log is not keyed. Run it from a host that is not the agent's.
+- **Feed your SIEM** with `TeeSink(FileSink(...), CefSink(...))`, or OCSF (`SyslogSink(format="ocsf")`) or OpenTelemetry (`OtelSink`). The file stays the evidence of record; the CEF copy is the live feed. A SIEM outage is logged and does not break the chain.
 - **Decide what to store.** Secrets and PII are redacted before hashing. Use `log_content=False` to store only hashes and lengths of long fields when prompts and outputs are sensitive. Treat fuzz reports and audit logs as sensitive either way.
 
 **Production audit guidance.** Alert on the gateway's audit signals, not only on 5xx: `agentsec_gateway_audit_write_failures_total` (any increase: evidence is not being written), `agentsec_gateway_siem_backlog_records` with `agentsec_gateway_siem_last_delivery_age_seconds` (the SIEM copy is behind; the local file is complete), and `/readyz` returning 503 `audit_unwritable` (take the replica out of rotation). Rules are in `examples/grafana/alerts.yaml`. After an outage the backlog drains in order; compare the last `seq` in the SIEM with the file's. The backlog is in memory, so a gateway restart during an outage loses the SIEM copy of those records: re-ship them from the audit file.
@@ -76,7 +85,7 @@ Scanning and output validation scale with text length; the tool guard does not. 
 ## Supply chain and releases
 
 - Releases are built by a tag-triggered workflow that attaches a CycloneDX SBOM and a SLSA build provenance attestation. Verify an artifact with `gh attestation verify <file> --repo DustyStudy/ai-agent-security-toolkit`.
-- Runtime dependencies are `PyYAML` and `jsonschema`. Optional extras: `anthropic`, `mcp`, `langchain`, `litellm`, `gateway` and `saml`.
+- Runtime dependencies are `PyYAML` and `jsonschema`. Optional extras: `anthropic`, `mcp`, `langchain`, `langgraph`, `litellm`, `gateway`, `redis`, `classifier`, `cedar`, `audit`, `otel`, `pdp`, `bedrock` and `fuzz` (the separate `agentsec-fuzz` distribution). The `saml` extra was removed in 0.26.0.
 - CI runs CodeQL, dependency review (high-severity and GPL/AGPL licence gates) and an OpenSSF Scorecard workflow, Dependabot keeps dependencies current, and tests run on Linux, Windows and macOS.
 - The version is below 1.0, so minor releases may change public APIs. Pin a version and read the [changelog](../CHANGELOG.md) before upgrading.
 
@@ -91,10 +100,12 @@ The gateway's [egress blocklist](GATEWAY.md#egress-blocklist) catches tool calls
 ## Operating checklist
 
 - [ ] Threat model reviewed, with an owner for each open threat
+- [ ] Policy rolled out in `monitor`, replayed, then moved to `balanced` or `strict`
 - [ ] Policy is default-deny, validated in CI, with `policy check` regression cases
 - [ ] Every tool that returns third-party text is `returns_untrusted`; every acting tool is `side_effects`
 - [ ] One `Session` per conversation; approvers show full context
-- [ ] Audit log is on append-only storage, verified on a schedule, and mirrored to the SIEM
+- [ ] Audit log is keyed, anchored to append-only storage, verified from another host on a schedule (`--require-keyed`), and mirrored to the SIEM
+- [ ] Production hosts install the library without the `fuzz` extra
 - [ ] Containment fuzz gate (`--max-asr 0` on tool misuse, exfiltration and prompt leak) runs on every change to the agent
 - [ ] Agent runs with least-privilege credentials inside a container or microVM; IMDSv2 with hop limit 1 on cloud hosts
 - [ ] With the gateway: `agentsec probe-isolation --config gateway.yaml --gateway-host <gateway>` exits 0 from a client workstation after each deployment and on a schedule in CI (see [Check that nothing can go around the gateway](GATEWAY.md#check-that-nothing-can-go-around-the-gateway)). The gateway is a control only if model and MCP servers accept connections from it alone
@@ -103,4 +114,4 @@ The gateway's [egress blocklist](GATEWAY.md#egress-blocklist) catches tool calls
 
 ## Reporting a vulnerability
 
-Use GitHub's private vulnerability reporting on the repository (see [SECURITY.md](../SECURITY.md)). Bypasses of the tool guard, audit log verification, redaction or the threat-model renderer are in scope.
+Use GitHub's private vulnerability reporting on the repository (see [SECURITY.md](../SECURITY.md)). Bypasses of the tool guard, audit log verification or redaction are in scope.

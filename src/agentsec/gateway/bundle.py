@@ -25,15 +25,18 @@ from typing import Any
 
 import yaml
 
+from agentsec import profiles
 from agentsec.gateway.policyset import (
     ANY_GROUP,
     GroupPolicy,
     PolicySet,
+    default_mode,
     group_policy,
     stream_settings,
+    tool_policy,
 )
 from agentsec.middleware.dlp import DlpPolicy
-from agentsec.sandbox.policy import Policy, PolicyError, load_yaml_strict
+from agentsec.sandbox.policy import PolicyError, load_yaml_strict
 
 MANIFEST = "manifest.yaml"
 SIGNATURE = "manifest.sig"
@@ -259,12 +262,19 @@ def load_bundle(
     mcp_upstreams: set[str] | None = None,
     now: datetime | None = None,
     resolve_secret: Callable[[str], str] | None = None,
+    profile: str | None = None,
 ) -> PolicySet:
     """Verify and parse a bundle. ``upstreams`` checks each group's ``models`` against config.
 
     ``resolve_secret`` resolves each group's ``dlp.fingerprint_key`` reference (default:
-    environment variable or file contents).
+    environment variable or file contents). ``profile`` (agentsec.profiles; None: the
+    environment's, else balanced) fills each group's ``mode`` and each tool policy's
+    ``profile`` where the bundle leaves them out.
     """
+    try:
+        profile = profiles.resolve(profile)
+    except ValueError as err:
+        raise BundleError(str(err)) from None
     manifest_bytes, contents = verify_bundle(root, public_key)
     manifest = _parse_manifest(manifest_bytes)
     unknown = set(manifest) - _MANIFEST_KEYS
@@ -297,10 +307,10 @@ def load_bundle(
             raise BundleError(f"{where}.tools must name a signed policy file")
         if tools not in parsed:
             try:
-                parsed[tools] = Policy.from_dict(load_yaml_strict(contents[tools]))
+                parsed[tools] = tool_policy(contents[tools], profile)
             except (PolicyError, yaml.YAMLError) as err:
                 raise BundleError(f"{tools}: {err}") from None
-        mode = e.get("mode", "enforce")
+        mode = e.get("mode", default_mode(profile))
         if not isinstance(mode, str) or mode not in {"enforce", "monitor"}:
             raise BundleError(f"{where}.mode must be 'enforce' or 'monitor'")
         models = None if e.get("models") is None else _strs(e["models"], f"{where}.models")
@@ -327,7 +337,7 @@ def load_bundle(
             for k, d in (
                 ("block_on_injection", True),
                 ("spotlight_tool_results", False),
-                ("reject_assistant_prefill", False),
+                ("reject_assistant_prefill", True),
             )
         }
         if not all(isinstance(v, bool) for v in flags.values()):

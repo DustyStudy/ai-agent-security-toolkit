@@ -1,0 +1,95 @@
+"""Export audit records as OpenTelemetry spans that follow the GenAI semantic conventions.
+
+Put :class:`OtelSink` behind the hash-chained file with
+:class:`~agentsec.middleware.audit.TeeSink`; each record becomes one span. Tool events
+(``tool_request``, ``tool_decision``, ``tool_result``, MCP calls) are ``execute_tool
+{gen_ai.tool.name}`` spans; the rest are ``agentsec {event}``. Decision fields go in
+``agentsec.*`` attributes, and a blocked record sets the span status to ERROR. Only names,
+ids and decision scalars are exported: prompt, output and argument content never leave the
+audit file this way.
+
+Needs ``opentelemetry-api`` (and an SDK with an exporter configured by the application);
+nothing is imported until the sink is created.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from agentsec.middleware.ocsf import decision
+
+_TOOL_EVENTS = frozenset(
+    {"tool_request", "tool_decision", "tool_result", "mcp_call", "mcp_result", "policy_hook"}
+)
+
+
+def _ns(ts: Any) -> int | None:
+    try:
+        return int(datetime.fromisoformat(str(ts)).timestamp() * 1_000_000_000)
+    except ValueError:
+        return None
+
+
+def span_name_and_attributes(record: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """The span name and attributes for one audit record (no OpenTelemetry import)."""
+    event = str(record.get("event", "unknown"))
+    data = record.get("data")
+    data = data if isinstance(data, dict) else {}
+    attrs: dict[str, Any] = {
+        "agentsec.event": event,
+        "agentsec.audit.seq": record.get("seq"),
+        "agentsec.audit.hash": record.get("hash"),
+        "gen_ai.conversation.id": record.get("session_id"),
+        "enduser.id": record.get("actor"),
+    }
+    name = f"agentsec {event}"
+    tool = data.get("tool")
+    if event.removeprefix("gateway_") in _TOOL_EVENTS or event.endswith("_tool_call"):
+        attrs["gen_ai.operation.name"] = "execute_tool"
+        if isinstance(tool, str):
+            attrs["gen_ai.tool.name"] = tool
+            name = f"execute_tool {tool}"
+        else:
+            name = "execute_tool"
+        call_id = data.get("tool_call_id") or data.get("call_id")
+        if isinstance(call_id, str):
+            attrs["gen_ai.tool.call.id"] = call_id
+    if record.get("agent_id") is not None:
+        attrs["gen_ai.agent.id"] = record["agent_id"]
+    verdict = decision(record)
+    if verdict is not None:
+        attrs["agentsec.action"] = verdict
+    for field in ("reason_code", "risk", "would_block", "replica_id"):
+        if record.get(field) is not None:
+            attrs[f"agentsec.{field}"] = record[field]
+    # OpenTelemetry attributes take only str, bool, int, float.
+    clean = {k: v for k, v in attrs.items() if isinstance(v, str | bool | int | float) and v != ""}
+    return name, clean
+
+
+class OtelSink:
+    """An audit sink that emits each record as an OpenTelemetry span.
+
+    Args:
+        tracer: An OpenTelemetry tracer; default ``trace.get_tracer("agentsec")``.
+    """
+
+    def __init__(self, tracer: Any = None) -> None:
+        from opentelemetry import trace  # optional: pip install opentelemetry-api
+
+        self._trace = trace
+        self._tracer = tracer or trace.get_tracer("agentsec")
+
+    def write(self, record: dict[str, Any]) -> None:
+        name, attrs = span_name_and_attributes(record)
+        when = _ns(record.get("ts"))
+        span = self._tracer.start_span(
+            name, kind=self._trace.SpanKind.INTERNAL, attributes=attrs, start_time=when
+        )
+        if attrs.get("agentsec.action") == "block":
+            span.set_status(self._trace.Status(self._trace.StatusCode.ERROR, "blocked"))
+        span.end(end_time=when)
+
+    def last_record(self) -> dict[str, Any] | None:
+        return None

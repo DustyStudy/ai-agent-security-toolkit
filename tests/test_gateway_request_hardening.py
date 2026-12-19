@@ -17,19 +17,13 @@ import pytest
 from agentsec.gateway import Gateway, load_config
 from agentsec.gateway import app as gw
 from agentsec.middleware.audit import MemorySink
-from tests.test_gateway import USER, FakeUpstream, call, chat, gateway, write_config
-from tests.test_gateway_tokens import JSON, TOKENS
-from tests.test_gateway_tokens import gateway as token_gateway
+from tests.test_gateway import FakeUpstream, call, chat, gateway, write_config
 
 INLINE_IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
 
 
 def records(sink, event):
     return [r for r in sink.records if r["event"] == event]
-
-
-def bearer(token):
-    return [(b"authorization", f"Bearer {token}".encode())]
 
 
 # ------------------------------------------------------------------ G1: content parts
@@ -158,13 +152,6 @@ def test_a_full_upstream_pool_answers_busy_and_does_not_starve_other_work(tmp_pa
     assert call(app, body=chat())[0] == 200  # the slots were given back
 
 
-def test_contextvars_reach_the_worker_thread(tmp_path):
-    app, sink, _ = token_gateway(tmp_path)
-    token = call(app, "/tokens", body={"name": "x"}, headers=[*USER, *JSON])[1]
-    assert call(app, body=chat(), headers=bearer(token["token"]), peer="10.1.1.1")[0] == 200
-    assert records(sink, "gateway_request")[-1]["data"]["token_id"] == token["id"]
-
-
 # ------------------------------------------------------------- G3: internal failures
 
 
@@ -226,8 +213,9 @@ def test_a_user_outside_the_allowed_groups_is_named_once(tmp_path):
 def test_an_unidentified_peer_is_recorded_with_its_address(tmp_path):
     app, sink = gateway(tmp_path)
     assert call(app, body=chat(), peer="10.9.9.9")[0] == 401
-    (record,) = records(sink, "gateway_rejected")
+    (record,) = records(sink, "gateway_auth_failed")
     assert record["actor"] == "gateway" and record["data"]["peer"] == "10.9.9.9"
+    assert record["data"]["reason"] == "identity headers from an untrusted peer"
 
 
 # ------------------------------------------------------------- G5: pre-auth audit budget
@@ -243,16 +231,16 @@ class Clock:
 
 def test_pre_auth_records_are_budgeted_per_peer_and_summarized(tmp_path, caplog):
     clock, sink = Clock(), MemorySink()
-    cfg = write_config(tmp_path, TOKENS + "limits:\n  requests_per_min: 1000\n")
+    cfg = write_config(tmp_path, "limits:\n  requests_per_min: 1000\n")
     app = Gateway(cfg, transport=FakeUpstream(), sink=sink, clock=clock)
-    bad = bearer("agt_" + "a" * 48)
+    # Identity headers from a peer that is not the loopback proxy: refused before any user.
     for _ in range(gw.PREAUTH_AUDIT_BURST + 5):
-        assert call(app, body=chat(), headers=bad, peer="10.6.6.6")[0] == 401
+        assert call(app, body=chat(), peer="10.6.6.6")[0] == 401
     assert len(records(sink, "gateway_auth_failed")) == gw.PREAUTH_AUDIT_BURST
     assert records(sink, "gateway_auth_failed")[0]["data"]["peer"] == "10.6.6.6"
 
     # Another peer has its own budget.
-    assert call(app, body=chat(), headers=bad, peer="10.7.7.7")[0] == 401
+    assert call(app, body=chat(), peer="10.7.7.7")[0] == 401
     assert len(records(sink, "gateway_auth_failed")) == gw.PREAUTH_AUDIT_BURST + 1
 
     # A refused, authenticated user is never dropped.
@@ -262,42 +250,42 @@ def test_pre_auth_records_are_budgeted_per_peer_and_summarized(tmp_path, caplog)
 
     clock.now += 60 / gw.PREAUTH_AUDIT_PER_MIN  # one token back
     with caplog.at_level(logging.WARNING, logger="agentsec.gateway"):
-        call(app, body=chat(), headers=bad, peer="10.6.6.6")
-        call(app, body=chat(), headers=bad, peer="10.6.6.6")
+        call(app, body=chat(), peer="10.6.6.6")
+        call(app, body=chat(), peer="10.6.6.6")
     assert len(records(sink, "gateway_auth_failed")) == gw.PREAUTH_AUDIT_BURST + 2
     assert "suppressed 5 pre-auth audit records" in caplog.text
 
 
 def test_refused_identities_are_budgeted_per_user(tmp_path, caplog):
-    # An identity the IdP signs but the gateway refuses (here a personal mailbox) is an
-    # outsider: its refusals must not write audit records at line rate.
+    # A user the proxy names but allowed_groups refuses is an outsider: its refusals must not
+    # write audit records at line rate.
     clock, sink = Clock(), MemorySink()
-    extra = "identity:\n  trusted_proxies: [127.0.0.1/32]\n  block_personal_domains: true\n"
+    extra = "identity:\n  mode: header\n  allowed_groups: [ops]\n"
     app = Gateway(write_config(tmp_path, extra), transport=FakeUpstream(), sink=sink, clock=clock)
 
     def as_(user):
         return [(b"x-auth-request-user", user.encode()), (b"x-auth-request-groups", b"eng")]
 
     for _ in range(gw.PREAUTH_AUDIT_BURST + 5):
-        assert call(app, body=chat(), headers=as_("eve@gmail.com"))[0] == 403
-    refused = records(sink, "gateway_account_refused")
-    assert len(refused) == gw.PREAUTH_AUDIT_BURST == len(records(sink, "gateway_rejected"))
-    assert refused[0]["actor"] == "eve@gmail.com"
+        assert call(app, body=chat(), headers=as_("eve"))[0] == 403
+    refused = records(sink, "gateway_rejected")
+    assert len(refused) == gw.PREAUTH_AUDIT_BURST
+    assert refused[0]["actor"] == "eve" and refused[0]["data"]["code"] == "forbidden"
     # Another user has its own budget.
-    assert call(app, body=chat(), headers=as_("mallory@gmail.com"))[0] == 403
-    assert len(records(sink, "gateway_account_refused")) == gw.PREAUTH_AUDIT_BURST + 1
+    assert call(app, body=chat(), headers=as_("mallory"))[0] == 403
+    assert len(records(sink, "gateway_rejected")) == gw.PREAUTH_AUDIT_BURST + 1
     clock.now += 60 / gw.PREAUTH_AUDIT_PER_MIN
     with caplog.at_level(logging.WARNING, logger="agentsec.gateway"):
-        assert call(app, body=chat(), headers=as_("eve@gmail.com"))[0] == 403
-    assert len(records(sink, "gateway_account_refused")) == gw.PREAUTH_AUDIT_BURST + 2
-    assert "suppressed 5 refused-identity audit records from 'eve@gmail.com'" in caplog.text
+        assert call(app, body=chat(), headers=as_("eve"))[0] == 403
+    assert len(records(sink, "gateway_rejected")) == gw.PREAUTH_AUDIT_BURST + 2
+    assert "suppressed 5 refused-identity audit records from 'eve'" in caplog.text
 
 
 def test_a_refusal_flood_cannot_hide_another_users_first_refusal(tmp_path):
     # Enough outsider identities to spend the gateway-wide total must not suppress a different
-    # user's first refusal: that record may be an insider's (disabled, MFA) evidence.
+    # user's first refusal: that record may be an insider's evidence.
     clock, sink = Clock(), MemorySink()
-    extra = "identity:\n  trusted_proxies: [127.0.0.1/32]\n  block_personal_domains: true\n"
+    extra = "identity:\n  mode: header\n  allowed_groups: [ops]\n"
     app = Gateway(write_config(tmp_path, extra), transport=FakeUpstream(), sink=sink, clock=clock)
 
     def as_(user):
@@ -306,14 +294,14 @@ def test_a_refusal_flood_cannot_hide_another_users_first_refusal(tmp_path):
     flooders = gw.PREAUTH_AUDIT_TOTAL_BURST // gw.PREAUTH_AUDIT_BURST + 2
     for i in range(flooders):
         for _ in range(gw.PREAUTH_AUDIT_BURST):
-            assert call(app, body=chat(), headers=as_(f"eve{i}@gmail.com"))[0] == 403
-    spent = len(records(sink, "gateway_account_refused"))
+            assert call(app, body=chat(), headers=as_(f"eve{i}"))[0] == 403
+    spent = len(records(sink, "gateway_rejected"))
     # Past the total, each flooder still gets its first record and nothing more.
     assert spent == gw.PREAUTH_AUDIT_TOTAL_BURST + 2
     for _ in range(3):
-        assert call(app, body=chat(), headers=as_("bob@gmail.com"))[0] == 403
-    refused = records(sink, "gateway_account_refused")
-    assert len(refused) == spent + 1 and refused[-1]["actor"] == "bob@gmail.com"
+        assert call(app, body=chat(), headers=as_("bob"))[0] == 403
+    refused = records(sink, "gateway_rejected")
+    assert len(refused) == spent + 1 and refused[-1]["actor"] == "bob"
 
 
 def test_every_identified_route_is_rate_limited_and_429_records_are_budgeted(tmp_path, caplog):
@@ -380,9 +368,9 @@ def test_the_audit_budget_caps_all_peers_together(caplog):
     assert "suppressed 2 pre-auth audit records from '(other peers)'" in caplog.text
 
 
-def test_an_oidc_failure_reason_does_not_echo_the_token(tmp_path):
+def test_a_proxy_jwt_failure_reason_does_not_echo_the_token(tmp_path):
     jwt = pytest.importorskip("jwt")
-    from tests.test_gateway_oidc import oidc_gateway
+    from tests.test_l1_proxy_jwt import bearer, oidc_gateway
 
     app, sink = oidc_gateway(tmp_path)
     forged = jwt.encode({"sub": "x"}, "k" * 32, algorithm="HS256", headers={"kid": "EVIL-KID"})
@@ -392,19 +380,19 @@ def test_an_oidc_failure_reason_does_not_echo_the_token(tmp_path):
     (record,) = records(sink, "gateway_auth_failed")
     assert record["data"] == {
         "request_id": record["data"]["request_id"],
-        "reason": "bearer token rejected",
+        "reason": "proxy assertion rejected",
         "peer": "10.5.5.5",
     }
 
 
-def test_a_missing_token_is_audited_as_missing(tmp_path):
+def test_a_missing_assertion_is_audited_as_missing(tmp_path):
     pytest.importorskip("jwt")
-    from tests.test_gateway_oidc import oidc_gateway
+    from tests.test_l1_proxy_jwt import oidc_gateway
 
     app, sink = oidc_gateway(tmp_path)
     assert call(app, body=chat(), peer="10.5.5.5")[0] == 401
     (record,) = records(sink, "gateway_auth_failed")
-    assert record["data"]["reason"] == "no bearer token"
+    assert record["data"]["reason"] == "no proxy assertion"
 
 
 # ------------------------------------------------------------------- G6: no proxies
@@ -447,16 +435,13 @@ def test_an_existing_audit_file_is_kept(tmp_path):
 # ------------------------------------------------------- G8: every request is audited
 
 
-def test_listing_models_and_tokens_is_audited(tmp_path):
-    app, sink, _ = token_gateway(tmp_path)
+def test_listing_models_is_audited(tmp_path):
+    app, sink = gateway(tmp_path)
     assert call(app, "/v1/models", method="GET")[0] == 200
-    assert call(app, "/tokens", method="GET")[0] == 200
-    request_shape = {"groups", "policy_group", "policy_rev", "mode", "token_id"}
-    for event in ("gateway_models_listed", "gateway_tokens_listed"):
-        (record,) = records(sink, event)
-        assert record["actor"] == "alice" and record["session_id"]
-        assert set(record["data"]) == request_shape
-        assert record["data"]["groups"] == ["eng", "ml"]
+    (record,) = records(sink, "gateway_models_listed")
+    assert record["actor"] == "alice" and record["session_id"]
+    assert set(record["data"]) == {"groups", "policy_group", "policy_rev", "mode"}
+    assert record["data"]["groups"] == ["eng", "ml"]
 
 
 def test_mcp_initialize_and_session_delete_are_audited(tmp_path):

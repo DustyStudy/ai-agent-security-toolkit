@@ -13,19 +13,22 @@ import threading
 import time
 import uuid
 import warnings
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from agentsec import profiles
+from agentsec.flow.check import FlowFinding, ValueLabels
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
 from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg, check_path
-from agentsec.types import ToolCall
+from agentsec.types import Action, Outcome, ToolCall
 
 if TYPE_CHECKING:
+    from agentsec.flow.plan import PlanState
     from agentsec.middleware.audit import AuditLogger
     from agentsec.sandbox.blocklist import Blocklist
 
@@ -46,13 +49,52 @@ class Decision:
     # Sensitive data found in the arguments, described without its value. Audited once, when
     # the call is evaluated, so later decisions (approval, limits) do not carry it.
     dlp_matches: tuple[DlpMatch, ...] = field(default=(), compare=False, hash=False, repr=False)
+    # Monitor profile: allowed, but ``reasons`` would have blocked it (or asked a human).
+    would_block: bool = False
 
     @property
     def allowed(self) -> bool:
         return self.verdict == Verdict.ALLOW
 
+    @property
+    def action(self) -> str:
+        """``allow | log | ask | block`` (``log``: allowed, but would have been blocked)."""
+        if self.would_block:
+            return "log"
+        return {Verdict.ALLOW: "allow", Verdict.APPROVE: "ask"}.get(self.verdict, "block")
+
+    @property
+    def reason_code(self) -> str | None:
+        """Dotted code of the reason that decided, e.g. ``tool.undeclared``; None when allowed."""
+        if self.verdict == Verdict.ALLOW and not self.would_block:
+            return None
+        codes = [reason_code(r) for r in self.reasons]
+        # An approver's or external policy's answer is appended last and is what decided.
+        if codes and codes[-1].split(".")[0] in ("approval", "policy"):
+            return codes[-1]
+        return codes[0] if codes else "tool.denied"
+
+    @property
+    def remediation(self) -> str | None:
+        code = self.reason_code
+        return None if code is None else REMEDIATION.get(code, REMEDIATION["tool.denied"])
+
+    @property
+    def outcome(self) -> Outcome:
+        """This decision in the shared :class:`agentsec.types.Outcome` shape (audit, PDP)."""
+        if self.verdict == Verdict.ALLOW and not self.would_block:
+            return Outcome(Action.ALLOW)
+        enforced = Action.ASK if self.verdict == Verdict.APPROVE else Action.BLOCK
+        code = self.reason_code or "tool.denied"
+        out = Outcome(enforced, code, self.remediation or "", _OUTCOME_RISK[enforced])
+        return out.monitored() if self.would_block else out
+
     def message(self) -> str:
         return "; ".join(self.reasons) or self.verdict.value
+
+
+# Guard verdicts are rules, not scores: a fixed risk inside each action's default tier.
+_OUTCOME_RISK = {Action.ASK: 0.75, Action.BLOCK: 1.0}
 
 
 class ToolDenied(PermissionError):
@@ -63,6 +105,86 @@ class ToolDenied(PermissionError):
 
 _TAINT_PREFIX = "session has ingested untrusted content"
 _DATAFLOW_PREFIX = "arguments repeat sensitive data a tool returned"
+_RATE_PREFIX = "session rate limit of"
+_RATE_HISTORY_S = 3600.0
+# "information flow (flow.off_plan): ..." - agentsec.flow findings carry their own code.
+_FLOW_PREFIX = "information flow ("
+
+# (reason prefix or fragment, code), first match wins. Reasons are this module's own sentences.
+_CODES: tuple[tuple[str, str], ...] = (
+    ("tool not in policy", "tool.undeclared"),
+    ("tool explicitly disabled", "tool.disabled"),
+    ("tool name must be", "tool.malformed"),
+    ("arguments must be", "tool.malformed"),
+    ("sensitive data in arguments", "dlp.secret"),
+    ("unexpected argument", "tool.unexpected_arg"),
+    ("missing required argument", "tool.missing_arg"),
+    ("per-session limit", "budget.exceeded"),
+    ("session total limit", "budget.exceeded"),
+    (_RATE_PREFIX, "budget.rate_limited"),
+    (_TAINT_PREFIX, "taint.side_effects"),
+    (_DATAFLOW_PREFIX, "flow.sensitive_to_sink"),
+    ("policy requires human approval", "approval.required"),
+    ("no approver configured", "approval.unavailable"),
+    ("approval refused", "approval.refused"),
+    ("approver", "approval.failed"),
+    ("denied by external policy", "policy.external_deny"),
+    ("external policy unavailable", "policy.external_error"),
+)
+
+REMEDIATION: dict[str, str] = {
+    "tool.undeclared": "add the tool to the policy (or the agent's manifest) if it should run",
+    "tool.disabled": "the policy sets allow: false for this tool",
+    "tool.malformed": "the model sent a malformed tool call; nothing to change in the policy",
+    "dlp.secret": "keep credentials out of tool arguments; pass them to the tool out of band",
+    "tool.unexpected_arg": "declare the argument under the tool's args, or drop it",
+    "tool.missing_arg": "the call left out a required argument",
+    "arg.traversal": "use a plain file name inside the tool's roots",
+    "arg.sql": "review the call; set arg_checks.sql per tool for a SQL tool",
+    "arg.shell": "review the call; shell metacharacters in an argument",
+    "arg.ssrf": "the argument names an internal or metadata address",
+    "arg.changed": "a path changed between the check and the call; retry",
+    "arg.invalid": "the argument breaks its rule in the policy (type, pattern, roots, hosts)",
+    "budget.exceeded": "raise max_calls / max_total_calls, or start a new session",
+    "budget.rate_limited": "wait for the rate_limit window, or raise rate_limit.max_calls",
+    "taint.side_effects": "set taint.action: approve to ask a human after untrusted input",
+    "flow.sensitive_to_sink": "the call repeats sensitive tool output; approve it or drop the data",
+    "flow.untrusted_to_sink": "an argument came from untrusted data; approve it or use plan mode",
+    "flow.off_plan": "the call is not the plan's next step",
+    "flow.plan_arg_changed": "the call changes a value the plan fixed",
+    "approval.required": "configure an approver (Slack, Teams, a plugin) to answer",
+    "approval.unavailable": "configure an approver; with none, calls that ask are refused",
+    "approval.refused": "the approver said no",
+    "approval.failed": "the approver failed or timed out; check it and retry",
+    "policy.external_deny": "the external policy (hook, OPA, Cedar) refused the call",
+    "policy.external_error": "the external policy did not answer; check the service",
+    "tool.denied": "see the reasons",
+}
+
+
+# Reasons about one argument: "argument 'x': ..." or "argument 'x' changed after ...".
+_ARG_CODES = (
+    ("changed after authorization", "arg.changed"),
+    ("path traversal pattern", "arg.traversal"),
+    ("SQL injection pattern", "arg.sql"),
+    ("shell command injection pattern", "arg.shell"),
+    ("internal address (SSRF) pattern", "arg.ssrf"),
+)
+
+
+def reason_code(reason: str) -> str:
+    """The dotted code for one of the guard's reason sentences."""
+    if reason.startswith(_FLOW_PREFIX):
+        code = reason[len(_FLOW_PREFIX) :].split(")", 1)[0]
+        if code.startswith("flow.") and code.replace(".", "").replace("_", "").isalnum():
+            return code
+    for fragment, code in _CODES:
+        if reason.startswith(fragment):
+            return code
+    if reason.startswith("argument "):
+        # A label only, never a verdict: an argument name could hold one of these fragments.
+        return next((code for fragment, code in _ARG_CODES if fragment in reason), "arg.invalid")
+    return "tool.denied"
 
 
 def _arguments_digest(arguments: Any) -> bytes | None:
@@ -87,6 +209,8 @@ class Session:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     calls: Counter[str] = field(default_factory=Counter)
     total_calls: int = 0
+    # Commit times (monotonic) inside the policy's rate_limit window.
+    call_times: deque[float] = field(default_factory=deque, repr=False)
     tainted: bool = False
     taint_sources: list[str] = field(default_factory=list)
     # Write-back data flow: fingerprints of what returns_sensitive tools returned (never the
@@ -102,6 +226,14 @@ class Session:
     flow_memo: tuple[Any, tuple[int, int, bytes], str | None] | None = field(
         default=None, repr=False, compare=False
     )
+    # Per-value labels (policy flow.value_labels; ToolGuard creates them) and a fixed plan
+    # the integrator sets (agentsec.flow.plan.PlanState): calls must follow it.
+    flow: ValueLabels | None = field(default=None, repr=False, compare=False)
+    plan: PlanState | None = field(default=None, repr=False, compare=False)
+    # The last value-label answer: (call, labels state, argument digest, finding), so the
+    # commit re-check of an unchanged call with nothing recorded since does not fingerprint
+    # it again.
+    label_memo: tuple[Any, Any, bytes, Any] | None = field(default=None, repr=False, compare=False)
 
     def mark_untrusted(self, source: str) -> None:
         self.tainted = True
@@ -208,6 +340,9 @@ class ToolGuard:
                 and value > 0
             ):
                 raise ValueError(f"{name} must be a positive finite number of seconds")
+        if approval_timeout_s is None and policy.profile is not None:
+            # A profile policy never waits forever on an approver: no answer is a refusal.
+            approval_timeout_s = profiles.value("tools.approval_timeout_s", policy.profile)
         self.approval_timeout_s = approval_timeout_s
         self.policy_hook = policy_hook
         self.policy_hook_timeout_s = policy_hook_timeout_s
@@ -230,6 +365,7 @@ class ToolGuard:
         )
         self._lock = _COMMIT_LOCK
         self.default_session = Session()
+        self._labels(self.default_session)
 
     @property
     def _blocking_eval(self) -> bool:
@@ -254,6 +390,7 @@ class ToolGuard:
         so a model-chosen host must not be resolved for a call taint, DLP, a limit, the policy
         hook or the approver is about to refuse.
         """
+        self._labels(session)
         if not isinstance(call.name, str):
             # An unhashable name (a JSON list) would raise in the lookup below.
             return Decision(Verdict.DENY, str(call.name), ("tool name must be a string",))
@@ -290,6 +427,10 @@ class ToolGuard:
         cap = self.policy.max_total_calls
         if cap is not None and session.total_calls >= cap:
             reasons.append(f"session total limit of {cap} tool calls reached")
+        with self._lock:
+            rate = self._rate_reason(session)
+        if rate is not None:
+            reasons.append(rate)
         if reasons:
             return Decision(
                 Verdict.DENY, call.name, tuple(reasons), egress=tuple(egress), dlp_matches=dlp
@@ -303,11 +444,17 @@ class ToolGuard:
             if self.policy.dataflow.action == "deny":
                 return decide(Verdict.DENY, (flow,))
             needs_approval.append(flow)
-        why = self._taint_reason(rule, session)
+        if session.plan is not None and (f := session.plan.check(call.name, args)) is not None:
+            return decide(Verdict.DENY, (_flow_reason(f),))
+        why = self._taint_reason(rule, session, call)
         if why is not None:
             if self.policy.taint.action == "deny":
                 return decide(Verdict.DENY, (why,))
             needs_approval.append(why)
+        if (f := self._label_finding(call, rule, session)) is not None:
+            if self.policy.flow.action == "deny":
+                return decide(Verdict.DENY, (_flow_reason(f),))
+            needs_approval.append(_flow_reason(f))
         if needs_approval:
             return decide(Verdict.APPROVE, tuple(needs_approval))
         return decide(Verdict.ALLOW)
@@ -377,13 +524,29 @@ class ToolGuard:
     def _content_reasons(self, call: ToolCall, rule: ToolRule) -> list[tuple[str, str]]:
         """``(action, reason)`` for each ``arg_checks`` check a string in the arguments trips."""
         checks = {**self.policy.arg_checks, **rule.arg_checks}
-        active = {c: a for c, a in checks.items() if a != "off"}
-        if not active:
+        everywhere = {c: a for c, a in checks.items() if a != "off"}
+        if not everywhere:
             return []
+        # Policy-wide checks a tool's job makes meaningless; its own entry still applies.
+        native = {
+            c
+            for c in self.policy.arg_checks_native_off
+            if c not in rule.arg_checks and argchecks.is_native(str(call.name), c)
+        }
+        everywhere = {c: a for c, a in everywhere.items() if c not in native}
+        if not everywhere:
+            return []
+        # Policy-wide checks scoped to fetch targets; the tool's own entry is not scoped.
+        scoped = set(self.policy.arg_checks_targets_only) - set(rule.arg_checks)
         out: list[tuple[str, str]] = []
         for arg_name, value in call.arguments.items():
             declared = rule.args.get(arg_name)
             kind = declared.type if declared is not None else "any"
+            active = everywhere
+            if scoped and not argchecks.is_fetch_target(
+                call.name, str(arg_name), declared.type if declared is not None else None
+            ):
+                active = {c: a for c, a in everywhere.items() if c not in scoped}
             # A url rule that blocks private hosts has checked the argument's own URL.
             own_url_checked = kind == "url" and declared is not None and declared.block_private
             hit: dict[str, str] = {}
@@ -466,6 +629,12 @@ class ToolGuard:
         tool's result (an SSN, a card number, a key; not emails or allowlisted values)."""
         session = session or self.default_session
         rule = self.policy.tools.get(call_name) if isinstance(call_name, str) else None
+        labels = self._labels(session)
+        if labels is not None:
+            if rule is None or rule.returns_untrusted:  # an unknown tool's result: fail closed
+                labels.record(str(call_name), result)
+            if rule is not None and rule.returns_sensitive:
+                labels.record(call_name, result, untrusted=False, sensitive=True)
         if rule is not None and rule.returns_sensitive:
             session.record_sensitive(call_name, result)
         elif rule is None and any(r.returns_sensitive for r in self.policy.tools.values()):
@@ -476,7 +645,8 @@ class ToolGuard:
             return
         values: list[str] = []
         try:
-            texts = [t for t, _key in argchecks.strings(result)]
+            # Once per distinct string: a repeat adds no value (they are fingerprinted as a set).
+            texts = list(dict.fromkeys(t for t, _key in argchecks.record_strings(result)))
         except argchecks.Unreadable:
             session.record_sensitive(f"dlp:{call_name}", result, any_sink=True)  # overflows
             return
@@ -491,7 +661,55 @@ class ToolGuard:
         if values:
             session.record_sensitive(f"dlp:{call_name}", values, any_sink=True)
 
-    def _taint_reason(self, rule: ToolRule, session: Session) -> str | None:
+    def _labels(self, session: Session) -> ValueLabels | None:
+        """The session's value labels, created on first use when the policy turns them on."""
+        if session.flow is None and self.policy.flow.value_labels:
+            with _COMMIT_LOCK:
+                if session.flow is None:
+                    session.flow = ValueLabels()
+        return session.flow
+
+    def _label_finding(
+        self, call: ToolCall, rule: ToolRule, session: Session
+    ) -> FlowFinding | None:
+        labels = session.flow  # created in _evaluate; _commit holds the lock _labels takes
+        if labels is None or not (rule.side_effects or rule.public_sink):
+            return None
+        state = labels.state  # only grows: an unchanged state means nothing new was recorded
+        digest = _arguments_digest(call.arguments)
+        memo = session.label_memo
+        if (
+            digest is not None
+            and memo is not None
+            and memo[0] is call
+            and memo[1:3]
+            == (
+                state,
+                digest,
+            )
+        ):
+            return memo[3]
+        finding = labels.check_call(
+            call.name,
+            call.arguments,
+            side_effects=rule.side_effects,
+            public_sink=rule.public_sink,
+            accepts_untrusted=rule.accepts_untrusted,
+        )
+        session.label_memo = (call, state, digest, finding) if digest is not None else None
+        return finding
+
+    def _taint_reason(
+        self, rule: ToolRule, session: Session, call: ToolCall | None = None
+    ) -> str | None:
+        plan = session.plan
+        if (
+            call is not None
+            and plan is not None
+            and self.policy.flow.plan_waives_taint
+            and plan.taint_exempt(call.name, call.arguments, rule.accepts_untrusted)
+        ):
+            return None  # trusted input fixed the tool and every argument untrusted data can't fill
         if self.policy.taint.enabled and session.tainted and rule.side_effects:
             return (
                 f"{_TAINT_PREFIX} (" + ", ".join(session.taint_sources) + ") and this tool has "
@@ -510,7 +728,7 @@ class ToolGuard:
         """
         session = session or self.default_session
         decision = self._begin(call, session, refuse)
-        if decision.verdict == Verdict.APPROVE:
+        if decision.verdict == Verdict.APPROVE and not self.policy.monitor:
             if self.approver is None:
                 decision = self._resolve_approval(call, session, decision, None)
             else:
@@ -539,7 +757,7 @@ class ToolGuard:
         """Async :meth:`authorize`. The approver may be a plain function or a coroutine function."""
         session = session or self.default_session
         decision = await self._abegin(call, session, refuse)
-        if decision.verdict == Verdict.APPROVE:
+        if decision.verdict == Verdict.APPROVE and not self.policy.monitor:
             if self.approver is None:
                 decision = self._resolve_approval(call, session, decision, None)
             else:
@@ -740,18 +958,20 @@ class ToolGuard:
         return Decision(Verdict.DENY, call.name, (*decision.reasons, "approval refused"))
 
     def _commit(self, call: ToolCall, session: Session, decision: Decision) -> Decision:
-        if decision.allowed:
+        monitor = self.policy.monitor
+        if decision.allowed or monitor:
             with self._lock:
                 # evaluate() ran without the lock (and an approver may have blocked for a
                 # long time), so concurrent calls could all have passed the limit check.
                 # Re-check and count atomically so a limit really is a limit. This section
                 # never awaits, so it is equally atomic for asyncio tasks.
-                over = self._over_limit(call.name, session)
+                over = self._over_limit(str(call.name), session)
                 # The session may have been tainted after evaluate() (by a call that finished
                 # while the approver waited, or while DNS was resolved off the loop). Taint
                 # only ever grows, so recheck it: deny, unless the approver was asked about it.
-                rule = self.policy.tools[call.name]
-                why = self._taint_reason(rule, session)
+                # Monitor mode commits calls the policy does not know: no rule, no flags.
+                rule = self._rule(call.name) or ToolRule(name=str(call.name))
+                why = self._taint_reason(rule, session, call)
                 approved_tainted = any(r.startswith(_TAINT_PREFIX) for r in decision.reasons)
                 if why is not None and (self.policy.taint.action == "deny" or not approved_tainted):
                     over = f"{why}; the session became tainted before the call was committed"
@@ -763,26 +983,60 @@ class ToolGuard:
                     and (self.policy.dataflow.action == "deny" or not approved_flow)
                 ):
                     over = f"{flow}; recorded before the call was committed"
-                if over is not None:
+                finding = self._label_finding(call, rule, session) if over is None else None
+                approved_label = any(r.startswith(_FLOW_PREFIX) for r in decision.reasons)
+                if finding is not None and (
+                    self.policy.flow.action == "deny" or not approved_label
+                ):
+                    over = f"{_flow_reason(finding)}; recorded before the call was committed"
+                if over is None and session.plan is not None and decision.allowed:
+                    # Advance the plan atomically, last, so a refused call does not use a step.
+                    if (step := session.plan.consume(call.name, call.arguments)) is not None:
+                        over = _flow_reason(step)
+                if over is not None and not decision.allowed:
+                    pass  # monitor: the reasons it would be blocked for are already there
+                elif over is not None:
                     decision = Decision(Verdict.DENY, call.name, (over,))
-                else:
-                    session.calls[call.name] += 1
+                if decision.allowed or monitor:
+                    session.calls[str(call.name)] += 1
                     session.total_calls += 1
+                    if self.policy.rate_limit is not None:
+                        session.call_times.append(time.monotonic())
                     # Taint at commit, not after the tool returns, so authorize()-only callers
                     # taint exactly like execute(). It also covers a tool that raises or is
                     # cancelled: it may already have fetched attacker-controlled content.
-                    if rule.returns_untrusted:
-                        session.mark_untrusted(call.name)
+                    # A tool the policy does not know (it runs only under monitor) may
+                    # return anything: treat its output as untrusted.
+                    if rule.returns_untrusted or self._rule(call.name) is None:
+                        session.mark_untrusted(str(call.name))
+        if monitor and not decision.allowed:
+            decision = Decision(
+                Verdict.ALLOW,
+                call.name,
+                decision.reasons,
+                egress=decision.egress,
+                dlp_matches=decision.dlp_matches,
+                would_block=True,
+            )
         for record in decision.egress:
             self._audit("egress_blocked", session, **record)
+        self._audit_decision(call, session, decision)
+        return decision
+
+    def _audit_decision(self, call: ToolCall, session: Session, decision: Decision) -> None:
+        extra: dict[str, Any] = {"action": decision.action}
+        if decision.reason_code is not None:
+            extra["reason_code"] = decision.reason_code
+        if decision.would_block:
+            extra["would_block"] = True
         self._audit(
             "tool_decision",
             session,
             tool=call.name,
             verdict=decision.verdict.value,
             reasons=list(decision.reasons),
+            **extra,
         )
-        return decision
 
     def execute(
         self, call: ToolCall, fn: Callable[..., Any], session: Session | None = None
@@ -793,8 +1047,9 @@ class ToolGuard:
         decision = self.authorize(call, session)
         if not decision.allowed:
             raise ToolDenied(decision)
-        rule = self.policy.tools[call.name]
-        call = self._pin_paths(call, rule, session)
+        rule = self._rule(call.name)
+        if rule is not None:
+            call = self._pin_paths(call, rule, session)
         try:
             result = fn(**call.arguments)
         except Exception as exc:
@@ -828,8 +1083,9 @@ class ToolGuard:
         decision = await self.aauthorize(call, session, refuse)
         if not decision.allowed:
             raise ToolDenied(decision)
-        rule = self.policy.tools[call.name]
-        call = self._pin_paths(call, rule, session)
+        rule = self._rule(call.name)
+        if rule is not None:
+            call = self._pin_paths(call, rule, session)
         try:
             if _is_coroutine_callable(fn):
                 result = await fn(**call.arguments)
@@ -875,14 +1131,14 @@ class ToolGuard:
                 reasons = tuple(
                     f"argument {name!r} changed after authorization: {e}" for e in errors
                 )
+                if self.policy.monitor:
+                    monitored = Decision(Verdict.ALLOW, call.name, reasons, would_block=True)
+                    self._audit_decision(call, session, monitored)
+                    continue  # the tool gets the argument as the model wrote it
                 decision = Decision(Verdict.DENY, call.name, reasons)
-                self._audit(
-                    "tool_decision",
-                    session,
-                    tool=call.name,
-                    verdict=decision.verdict.value,
-                    reasons=list(reasons),
-                )
+                self._audit_decision(call, session, decision)
+                if session.plan is not None:  # the tool never ran: give its plan step back
+                    session.plan.release(call.name, call.arguments)
                 raise ToolDenied(decision)
             args[name] = resolved
         return ToolCall(name=call.name, arguments=args, id=call.id)
@@ -917,13 +1173,36 @@ class ToolGuard:
 
         return guarded
 
+    def _rule(self, name: Any) -> ToolRule | None:
+        return self.policy.tools.get(name) if isinstance(name, str) else None
+
     def _over_limit(self, name: str, session: Session) -> str | None:
-        rule = self.policy.tools[name]
-        if rule.max_calls is not None and session.calls[name] >= rule.max_calls:
+        rule = self._rule(name)
+        if (
+            rule is not None
+            and rule.max_calls is not None
+            and session.calls[name] >= rule.max_calls
+        ):
             return f"per-session limit of {rule.max_calls} calls reached"
         cap = self.policy.max_total_calls
         if cap is not None and session.total_calls >= cap:
             return f"session total limit of {cap} tool calls reached"
+        return self._rate_reason(session)
+
+    def _rate_reason(self, session: Session) -> str | None:
+        """Call with ``_COMMIT_LOCK`` held: it prunes ``session.call_times``."""
+        rate = self.policy.rate_limit
+        if rate is None:
+            return None
+        times = session.call_times
+        now = time.monotonic()
+        # Guards sharing a session may have longer windows: keep an hour (or this window).
+        keep = now - max(rate.window_s, _RATE_HISTORY_S)
+        while times and times[0] <= keep:
+            times.popleft()
+        horizon = now - rate.window_s
+        if sum(1 for t in times if t > horizon) >= rate.max_calls:
+            return f"{_RATE_PREFIX} {rate.max_calls} calls per {rate.window_s:g}s reached"
         return None
 
     def _audit(self, event: str, session: Session, **data: Any) -> None:
@@ -948,3 +1227,7 @@ def _is_coroutine_callable(fn: Callable[..., Any]) -> bool:
     return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
         getattr(fn, "__call__", None)  # noqa: B004 - deliberate: detect an async __call__
     )
+
+
+def _flow_reason(finding: FlowFinding) -> str:
+    return f"{_FLOW_PREFIX}{finding.reason_code}): {finding.reason}"

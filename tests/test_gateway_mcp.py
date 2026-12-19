@@ -93,7 +93,7 @@ def write_config(tmp_path, extra=""):
     (tmp_path / "gateway.yaml").write_text(
         textwrap.dedent(
             """
-            identity: {trusted_proxies: [127.0.0.1/32]}
+            identity: {mode: header}
             policy: policy.yaml
             upstreams: {local: {url: "http://127.0.0.1:1/v1", model: m}}
             mcp_upstreams:
@@ -500,7 +500,7 @@ def test_pins_drop_a_tool_whose_definition_changed(tmp_path):
 def test_mcp_config_is_validated(tmp_path, extra, error):
     (tmp_path / "policy.yaml").write_text(POLICY)
     (tmp_path / "gateway.yaml").write_text(
-        "identity: {trusted_proxies: [127.0.0.1/32]}\npolicy: policy.yaml\n"
+        "identity: {mode: header}\npolicy: policy.yaml\n"
         "upstreams: {local: {url: 'http://127.0.0.1:1/v1', model: m}}\n"
         "audit: {file: audit.jsonl}\n" + extra
     )

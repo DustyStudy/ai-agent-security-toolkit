@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-agent-security-toolkit"
-version = "0.25.0"
-description = "Security toolkit for LLM agents: prompt-injection fuzzer, tool-call allowlist/sandbox, output validation + tamper-evident audit logging, and a STRIDE-for-agents threat-modeling template."
+version = "0.26.0"
+description = "Security toolkit for LLM agents: tool-call policy and sandbox, prompt-injection and output checks, information-flow control, a policy decision point, and tamper-evident audit logging. The prompt-injection fuzzer is the separate agentsec-fuzz distribution."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -35,8 +35,27 @@ dependencies = [
 anthropic = ["anthropic>=2.0"]
 mcp = ["mcp>=2"]
 gateway = ["uvicorn>=0.30", "pyjwt[crypto]>=2.8"]
-saml = ["signxml>=4.0"]
 langchain = ["langchain-core>=0.3"]
+langgraph = ["langgraph>=1.0"]
+# ML prompt-injection classifier (agentsec.middleware.classifier). Not hash-locked: torch wheels
+# are large and platform-specific; pin them in your own environment.
+# torch<2.10: 2.10 removed torch.jit.script, which DeBERTa in transformers 4.x uses.
+classifier = ["transformers>=4.40,<5", "torch>=2.2,<2.10"]
+# Cedar policy backend (agentsec.sandbox CedarPolicyHook).
+cedar = ["cedarpy>=4.12"]
+# Ed25519 audit checkpoints, S3 Object Lock anchoring and KMS chain keys.
+audit = ["cryptography>=42", "boto3>=1.36"]
+# OpenTelemetry GenAI exporter (agentsec.middleware.otel).
+otel = ["opentelemetry-api>=1.30"]
+# Scoped credentials for the policy decision point (the server itself is stdlib only).
+pdp = ["cryptography>=42"]
+# Shared gateway state (rate limits, budgets, replica leases) across replicas.
+redis = ["redis>=5"]
+# bedrock:<modelId> fuzz targets.
+bedrock = ["boto3>=1.36"]
+# The prompt-injection fuzzer, attack corpus and mock agents ship separately so production
+# installs do not carry them. A source checkout (pip install -e .) has them already.
+fuzz = ["agentsec-fuzz==0.26.0"]
 # The guardrail runs inside the LiteLLM proxy, which needs the [proxy] extra. Tested with 1.113.4.
 litellm = ["litellm[proxy]==1.113.4"]
 dev = [
@@ -59,9 +78,11 @@ agentsec = "agentsec.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+# Built as the agentsec-fuzz distribution by scripts/build_fuzz_dist.py.
+exclude = ["agentsec.fuzzer", "agentsec.fuzzer.*"]
 
 [tool.setuptools.package-data]
-agentsec = ["py.typed", "threatmodel/data/*.yaml"]
+agentsec = ["py.typed", "pdp/openapi.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

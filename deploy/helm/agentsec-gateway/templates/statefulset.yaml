@@ -1,0 +1,153 @@
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.redis.existingSecret) }}
+{{- fail "replicaCount > 1 needs redis.existingSecret: without shared state each replica enforces only its own share of every user's limits" }}
+{{- end }}
+{{- $admin := default dict .Values.config.admin }}
+{{- $listen := default dict .Values.config.listen }}
+{{- $port := default 8443 $listen.port }}
+{{- $mtls := eq ((default dict .Values.config.identity).mode | default "header") "mtls" }}
+{{- if and $mtls (not $admin.port) }}
+{{- fail "identity.mode mtls needs config.admin.port: the kubelet has no client certificate, so readiness is asked from the loopback admin listener" }}
+{{- end }}
+# A StatefulSet: each pod keeps its name (its replica id, so its audit chain) and its volume
+# across restarts.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "agentsec.fullname" . }}
+  labels:
+    {{- include "agentsec.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "agentsec.fullname" . }}
+  replicas: {{ .Values.replicaCount }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "agentsec.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agentsec.selector" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "agentsec.config" . | sha256sum }}
+        checksum/policy: {{ toYaml .Values.policy | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "agentsec.serviceAccount" . }}
+      automountServiceAccountToken: false  # the gateway never calls the Kubernetes API
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        # The project's own image on ghcr.io, which trivy's default trusted list omits; pin
+        # image.digest, or mirror it into your registry and set image.repository.
+        # trivy:ignore:KSV-0125
+        - name: gateway
+          image: {{ include "agentsec.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve", "--config", "/etc/agentsec/gateway.yaml"]
+          ports:
+            - name: gateway
+              containerPort: {{ $port }}
+          env:
+            - name: AGENTSEC_REPLICA_ID  # the pod name: this replica's audit chain id
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+            {{- if .Values.redis.existingSecret }}
+            - name: AGENTSEC_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.redis.existingSecret }}
+                  key: {{ .Values.redis.secretKey }}
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          livenessProbe:
+            {{- if $mtls }}
+            # mtls: the kubelet has no client certificate, so the handshake would fail.
+            tcpSocket: {port: gateway}
+            {{- else }}
+            # /healthz on the main listener needs no identity and no Host match.
+            httpGet: {path: /healthz, port: gateway, scheme: {{ .Values.probes.scheme }}}
+            {{- end }}
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            {{- if $admin.port }}
+            # /readyz (policy expiry, audit writable, replica lease) is on the loopback-only
+            # admin listener, which the kubelet cannot reach: ask it from inside the pod.
+            exec:
+              command:
+                - python
+                - -c
+                - "import sys, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + sys.argv[1] + '/readyz', timeout=3)"
+                - {{ $admin.port | quote }}
+            {{- else }}
+            httpGet: {path: /healthz, port: gateway, scheme: {{ .Values.probes.scheme }}}
+            {{- end }}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/agentsec/gateway.yaml, subPath: gateway.yaml, readOnly: true}
+            - {name: policy, mountPath: /etc/agentsec/policy, readOnly: true}
+            - {name: data, mountPath: /var/lib/agentsec}
+            - {name: tmp, mountPath: /tmp}
+        {{- with .Values.sidecars }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: config
+          configMap: {name: {{ include "agentsec.fullname" . }}}
+        - name: policy
+          configMap: {name: {{ default (printf "%s-policy" (include "agentsec.fullname" .)) .Values.existingPolicyConfigMap }}}
+        - name: tmp
+          emptyDir: {}
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

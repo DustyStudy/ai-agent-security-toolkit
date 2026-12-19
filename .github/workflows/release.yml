@@ -68,6 +68,7 @@ jobs:
         run: |
           python -m pip install --require-hashes -r requirements/requirements-release-tools.txt
           python -m build --no-isolation  # backend comes from the hashed lock above
+          python scripts/build_fuzz_dist.py  # agentsec-fuzz: the fuzzer, kept out of the main wheel
           python -m twine check --strict dist/*
 
       - name: Generate CycloneDX SBOM of the installed wheel
@@ -76,7 +77,7 @@ jobs:
         run: |
           python -m venv sbom-env
           sbom-env/bin/python -m pip install --require-hashes -r requirements/requirements-runtime.txt
-          sbom-env/bin/python -m pip install --no-deps dist/*.whl
+          sbom-env/bin/python -m pip install --no-deps dist/ai_agent_security_toolkit-*.whl
           cyclonedx-py environment --of JSON -o dist/sbom.cdx.json sbom-env/bin/python
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

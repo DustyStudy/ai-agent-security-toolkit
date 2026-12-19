@@ -2,31 +2,23 @@
 
 - ``scan``: every file under the folders given, for injection signals and hidden characters
   (zero-width, bidi controls, Unicode tags, terminal escapes: what a reader cannot see but a model reads).
-- ``pin``: the scan, then a SHA-256 manifest of the approved files, signed with HMAC-SHA256
-  under a key from ``env:NAME`` or ``file:/path`` (never written to the manifest). Not written
-  while the scan has findings.
-- ``verify``: the manifest's signature, then every file against it: changed, unknown (not in
-  the manifest) and missing files are findings.
 
-A file is read once: the bytes scanned are the bytes hashed. A file that cannot be scanned as
-text (binary, not UTF-8, too large) is a finding, never skipped: convert it to text first.
+A file that cannot be scanned as text (binary, not UTF-8, too large) is a finding, never
+skipped: convert it to text first.
 """
 
 from __future__ import annotations
 
 import hashlib
-import hmac
-import json
 import os
 import unicodedata
 from pathlib import Path
 from typing import Any
 
-from agentsec.configscan import ConfigFinding, _no_duplicates, _write_atomic
+from agentsec.configscan import ConfigFinding
 from agentsec.middleware.injection import InjectionScanner, _emoji_base, _script_or_emoji
 from agentsec.middleware.redact import fold
 
-MANIFEST_VERSION = 1
 MAX_FILE_BYTES = 16 * 1024 * 1024
 _HIDDEN_SHOWN = 5
 
@@ -141,7 +133,7 @@ def _entry(
 
 
 def scan_corpus(paths: list[str | Path]) -> tuple[dict[str, dict[str, Any]], list[ConfigFinding]]:
-    """Manifest entries for every file found, and every finding."""
+    """Size and SHA-256 of every file found, and every finding."""
     found, findings = _files(paths)
     scanner = InjectionScanner()
     entries: dict[str, dict[str, Any]] = {}
@@ -151,53 +143,3 @@ def scan_corpus(paths: list[str | Path]) -> tuple[dict[str, dict[str, Any]], lis
         if entry is not None:
             entries[item] = entry
     return entries, findings
-
-
-def _mac(key: bytes, files: dict[str, dict[str, Any]]) -> str:
-    body = json.dumps({"version": MANIFEST_VERSION, "files": files}, sort_keys=True)
-    return hmac.new(key, body.encode(), hashlib.sha256).hexdigest()
-
-
-def save_manifest(path: str | Path, files: dict[str, dict[str, Any]], key: bytes) -> None:
-    payload = {"version": MANIFEST_VERSION, "files": files, "hmac_sha256": _mac(key, files)}
-    _write_atomic(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
-
-
-def load_manifest(path: str | Path, key: bytes) -> dict[str, dict[str, Any]]:
-    """The manifest's entries, once its signature checks out under ``key``."""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates)
-    if not isinstance(raw, dict) or raw.get("version") != MANIFEST_VERSION:
-        raise ValueError(f"unsupported corpus manifest (expected version {MANIFEST_VERSION})")
-    files, mac = raw.get("files"), raw.get("hmac_sha256")
-    if (
-        not isinstance(files, dict)
-        or not isinstance(mac, str)
-        or set(raw)
-        != {
-            "version",
-            "files",
-            "hmac_sha256",
-        }
-    ):
-        raise ValueError("corpus manifest: expected version, files and hmac_sha256 only")
-    if not hmac.compare_digest(mac, _mac(key, files)):
-        raise ValueError("corpus manifest signature does not match: edited, or another key")
-    return files
-
-
-def verify_corpus(
-    paths: list[str | Path], manifest: dict[str, dict[str, Any]]
-) -> tuple[int, list[ConfigFinding]]:
-    """Every file against the signed manifest, scanned again: changed, unknown and missing
-    files, and anything the scan finds (the scanner may have learned new signals)."""
-    entries, findings = scan_corpus(paths)
-    for item, entry in entries.items():
-        pinned = manifest.get(item)
-        if pinned is None:
-            findings.append(ConfigFinding(item, "new", "not in the manifest"))
-        elif pinned != entry:
-            findings.append(ConfigFinding(item, "changed", "sha256 or size differs"))
-    for item in manifest:
-        if item not in entries and not any(f.item == item for f in findings):
-            findings.append(ConfigFinding(item, "removed", "in the manifest, file is gone"))
-    return len(entries), findings

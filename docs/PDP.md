@@ -1,0 +1,167 @@
+# Policy decision point (PDP)
+
+`agentsec pdp serve` runs agentsec's checks as a separate service. Agents, gateways, Envoy and the
+Claude Code hook ask it over HTTP; the policy, the per-session state (taint, call counts) and the
+audit log stay on the PDP host, out of reach of the agent and of the developer's machine.
+
+| Endpoint | Checks | Same as in-process |
+|---|---|---|
+| `POST /v1/check/input` | live credentials, prompt injection; `untrusted: true` taints the session | `AgentMiddleware.screen_input` |
+| `POST /v1/check/tool-call` | the tool policy: allowlist, arguments, DLP, limits, taint, data flow, DNS | `ToolGuard` / `agentsec hook` |
+| `POST /v1/check/tool-result` | injection in a tool result; a hit taints the session and withholds the result | the hook's `PostToolUse` scan |
+| `POST /v1/check/output` | `OutputGuard.default()`: secrets, PII, exfil links, active markup | `AgentMiddleware.screen_output` |
+| `/envoy/ext_authz/...` | MCP `tools/call` in a request Envoy forwards | — |
+
+Spec: [`src/agentsec/pdp/openapi.yaml`](../src/agentsec/pdp/openapi.yaml), also served at
+`GET /v1/openapi.yaml`. Every answer is
+
+```json
+{"action": "allow|log|ask|block", "reason_code": "tool.undeclared", "remediation": "...",
+ "risk": 1.0, "reasons": ["tool not in policy (default deny)"]}
+```
+
+plus `credential` (allowed tool call, signing key set), `redacted` (output) and `would_block`
+(monitor profile). A client with no approver treats `ask` as `block`.
+
+## Run it
+
+```bash
+# One '<caller> <token>' line per caller; tokens at least 32 characters.
+python -c "import secrets; print('ci-agent', secrets.token_urlsafe(32))" > pdp.tokens
+agentsec pdp keygen --out pdp-signing.pem          # optional: scoped credentials
+agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
+  --tokens-file pdp.tokens --signing-key pdp-signing.pem \
+  --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem [--client-ca ca.pem]
+```
+
+* **Auth**: `Authorization: Bearer <token>`; the caller name from the tokens file namespaces
+  sessions (caller A cannot taint or reset caller B's session) and is the audit actor. Add
+  `--client-ca` for mTLS on top.
+* **Transport**: plain HTTP only on loopback; anything else needs `--tls-cert/--tls-key`
+  (TLS 1.3) or an explicit `--allow-plain-http` behind a TLS-terminating proxy or mesh.
+* **Limits**: body over `--max-body` (1 MiB) → 413; no `Content-Length` → 411; a client that
+  stalls longer than `--io-timeout` (10 s) on one read is dropped, TLS handshake included; more
+  than `--max-concurrent` (64) open connections, stalled ones included, and a new one is closed
+  at once. One request per connection.
+* **Profiles**: `--profile strict|balanced|monitor`, default `$AGENTSEC_PROFILE`, else
+  `balanced` (`agentsec.profiles`). Answers are `agentsec.types.Outcome` fields (empty
+  `reason_code` on allow) plus `reasons`. `strict` answers `block` where approval
+  is needed (no approver behind the PDP); `balanced` answers `ask`; `--block-approvals` forces
+  `block`. `monitor` answers `log` with `would_block: true` where `strict` would `ask` or
+  `block`.
+* **Audit**: `--audit audit.jsonl` appends each decision (`pdp_decision`, plus the tool guard's
+  own records) to a hash-chained log.
+
+### Fail closed
+
+Every client in this repo answers `block` (`reason_code: pdp.unavailable`) when the PDP cannot be
+reached, times out, redirects, answers non-200, oversized, malformed, or with an unknown action:
+
+| Language | Client | Credential verifier |
+|---|---|---|
+| Python | `agentsec.pdp.PdpClient` | `agentsec.pdp.verify_credential` |
+| TypeScript (Node ≥ 22.18) | [`sdks/ts`](../sdks/ts) `PdpClient` | `verifyCredential` |
+| Go | [`sdks/go`](../sdks/go) `pdp.NewClient` | `pdp.VerifyCredential` |
+| Java 21 | [`sdks/java`](../sdks/java) `PdpClient` | `Credentials.verify` |
+
+The SDKs have no runtime dependencies. `https` is required except to a loopback host; loopback
+requests never go through a proxy.
+
+## Scoped credentials for tool servers
+
+With `--signing-key`, an allowed tool call's answer carries `credential`: an EdDSA (Ed25519) JWT
+
+```json
+{"iss": "agentsec-pdp", "aud": "agentsec-tools", "sub": "<caller>", "sid": "<session>",
+ "tool": "send_email", "args_sha256": "<hex>", "iat": 1800000000, "exp": 1800000120, "jti": "..."}
+```
+
+valid for `--credential-ttl` seconds (default 120, at most 300). The agent passes it to the tool
+server with the call; the tool server checks it with the PDP's **public** key (`.pub` from
+`keygen`), so it cannot mint credentials itself:
+
+```python
+from agentsec.pdp import ReplayCache, verify_credential
+replay = ReplayCache()          # one per process: each credential works once
+claims = verify_credential(token, public_pem, "send_email", arguments, replay=replay)
+```
+
+A call the PDP did not allow, with any argument changed, for another tool, expired, or replayed
+is refused. `args_sha256` is the SHA-256 of the arguments in canonical JSON: keys in UTF-16
+code-unit order (RFC 8785), no whitespace, only the escapes JSON requires, every number as a
+double written the way ECMAScript writes it. A number beyond ±2^53 cannot be bound (a double
+cannot tell 2^53 from 2^53 + 1, so a credential for one would verify the other): the call is
+still decided, but carries no credential, and every verifier refuses such arguments. The four
+implementations are tested against the same vectors,
+[`sdks/testdata/vectors.json`](../sdks/testdata/vectors.json).
+
+## Envoy `ext_authz`
+
+Put the PDP in front of an MCP server (or any JSON-RPC tool endpoint) with Envoy's HTTP
+`ext_authz` filter. Envoy forwards the client's method, path and body; the PDP checks every
+`tools/call` in it (batches too) and answers 200 or 403. `ask` is 403: Envoy has nobody to ask.
+
+```yaml
+http_filters:
+- name: envoy.filters.http.ext_authz
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+    failure_mode_allow: false            # PDP down = denied
+    with_request_body:
+      max_request_bytes: 1048576
+      allow_partial_message: false       # the PDP also refuses x-envoy-auth-partial-body: true
+    allowed_headers:
+      patterns: [{exact: mcp-session-id}]
+    http_service:
+      server_uri: {uri: "https://pdp.internal:8787", cluster: agentsec_pdp, timeout: 5s}
+      path_prefix: /envoy/ext_authz
+      authorization_request:
+        headers_to_add:                  # overrides any client copy of the header
+        - {key: x-agentsec-pdp-token, value: "%ENVIRONMENT(AGENTSEC_PDP_TOKEN)%"}
+      authorization_response:
+        allowed_upstream_headers:
+          patterns: [{exact: x-agentsec-credential}, {exact: x-agentsec-decision}]
+```
+
+The Envoy route authenticates by `x-agentsec-pdp-token`, not `Authorization` (that header is the
+client's own). A body-less `GET`/`HEAD`/`DELETE`/`OPTIONS` is allowed (nothing to check); any
+other request without a body, with a partial body or with a body that is not JSON-RPC is 403.
+Session taint follows `mcp-session-id`; a `tools/call` without one is 403. Every client behind
+one Envoy shares its token, so set `--envoy-identity-header` to a header Envoy sets from the
+authenticated client (a `jwt_authn` claim via `claim_to_headers`, or the mTLS SAN): sessions are
+then keyed by that identity too, one client cannot reach another's session, and a request
+without the header is 403.
+With a signing key, an allowed request holding one `tools/call` gets `x-agentsec-credential`,
+which Envoy passes upstream so the tool server can verify it.
+
+## Claude Code: policy the developer cannot edit
+
+`agentsec hook` reads the policy from the developer's disk, so the developer (or an agent with
+shell access) can change it. `agentsec hook-remote` asks a PDP instead:
+
+```json
+{"hooks": {
+  "PreToolUse":  [{"hooks": [{"type": "command", "command": "agentsec hook-remote --pdp-url https://pdp.internal:8787 --token-file /etc/agentsec/pdp.token", "onFailure": "block"}]}],
+  "PostToolUse": [{"hooks": [{"type": "command", "command": "agentsec hook-remote --pdp-url https://pdp.internal:8787 --token-file /etc/agentsec/pdp.token"}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "agentsec hook-remote --pdp-url https://pdp.internal:8787 --token-file /etc/agentsec/pdp.token"}]}]
+}}
+```
+
+Put this in Claude Code's **managed settings** (deployed by your MDM, with
+`allowManagedHooksOnly`) so the user cannot remove the hook, and make the token file readable
+only by a group the user is not root over. The PDP runs taint, limits, DLP, DNS and the injection
+scan; the hook still runs locally the checks that need the checkout (live credentials in a
+`git commit`, in a prompt). Any failure, PDP unreachable included, exits 2 and blocks the call.
+`--allow-own-remote-push` is local-only and not available remotely. Serve this PDP with
+`--profile balanced` if Claude Code should show its permission prompt for calls that need
+approval; `strict` blocks them.
+
+## Limits
+
+* State is files under `--state-dir` with a file lock, as for the hook: one PDP process per state
+  directory. Several replicas need sticky routing by caller, or a shared-state backend (planned
+  with the gateway's Redis backend).
+* Credentials bind the tool and its arguments, not the tool server's own identity beyond
+  `aud`; give each tool server its own `--audience` PDP (or deployment) if they must not accept
+  each other's credentials. A call allowed after a human `ask` gets no credential.
+* Ed25519 is not post-quantum. It is what every SDK's standard library verifies today.

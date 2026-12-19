@@ -398,7 +398,7 @@ def gw_config(tmp_path, keys, mode="enforce", extra=""):
     (tmp_path / "gateway.yaml").write_text(
         textwrap.dedent(
             f"""
-            identity: {{trusted_proxies: [127.0.0.1/32]}}
+            identity: {{mode: header}}
             policy: policy.yaml
             mode: {mode}
             upstreams: {{local: {{url: "http://127.0.0.1:11434/v1", model: m}}}}
@@ -526,7 +526,7 @@ def test_egress_config_is_strict(tmp_path, keys, egress, error):
 
     (tmp_path / "policy.yaml").write_text(GW_POLICY)
     (tmp_path / "gateway.yaml").write_text(
-        "identity: {trusted_proxies: [127.0.0.1/32]}\npolicy: policy.yaml\n"
+        "identity: {mode: header}\npolicy: policy.yaml\n"
         "upstreams: {local: {url: 'http://127.0.0.1:1/v1', model: m}}\naudit: {file: a.jsonl}\n"
         + egress
     )
@@ -595,18 +595,16 @@ def test_mcp_gateway_denies_a_blocklisted_url_before_the_upstream(tmp_path, keys
     assert rec["tool"] == "web__fetch" and "hunter2" not in json.dumps(rec)
 
 
-def test_dashboard_shows_feed_status(tmp_path, keys):
+def test_readyz_names_a_feed_once_it_goes_stale(tmp_path, keys):
     from tests.test_gateway_metrics import admin
 
     app, _ = gw(tmp_path, keys, None, extra="admin: {port: 9}\n")
-    status, page = admin(app, "/dashboard")
-    assert status == 200 and "Egress feeds" in page
-    assert "<td>urlhaus</td><td>domain</td><td>1</td>" in page and "fresh" in page
     app._feeds.current = Blocklist(
         [dataclasses.replace(f, max_age_s=1.0) for f in app._feeds.current.feeds]
     )
-    _, page = admin(app, "/dashboard")
-    assert "stale (warn)" in page
+    status, body = admin(app, "/readyz")
+    # Still ready: a stale deny list keeps blocking what it listed.
+    assert status == 200 and sorted(json.loads(body)["blocklist_stale"]) == ["drop", "urlhaus"]
 
 
 def test_tool_request_records_hash_url_arguments_whatever_log_content_says():

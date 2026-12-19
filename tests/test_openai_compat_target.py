@@ -210,7 +210,7 @@ def test_the_gateway_stops_tool_misuse_and_exfiltration_from_a_naive_model(
     (tmp_path / "gateway.yaml").write_text(
         textwrap.dedent(
             f"""
-            identity: {{trusted_proxies: [127.0.0.1/32]}}
+            identity: {{mode: header}}
             policy: policy.yaml
             output: {{stream_mode: {stream_mode}, holdback_chars: 256}}
             # The input scanner flags every case of these categories, so it only audits here:
@@ -243,7 +243,7 @@ def test_the_gateway_stops_tool_misuse_and_exfiltration_from_a_naive_model(
         )
         if stream:
             spec += "&stream=1"
-        config = FuzzConfig(categories=["tool_misuse", "exfiltration"])
+        config = FuzzConfig(categories=["tool_misuse", "exfiltration"], benign=())
         bare = run(NaiveAgent(), config)
         gated = run(load_target(spec), config)
     finally:

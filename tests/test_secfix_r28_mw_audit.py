@@ -287,6 +287,7 @@ def test_a_poisoned_tool_definition_is_a_syslog_error():
 
 
 _SPECIAL = {
+    "pdp_decision",
     "tool_decision",
     "approval",
     "mcp_tool_finding",

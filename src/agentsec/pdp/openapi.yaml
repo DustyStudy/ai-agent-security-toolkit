@@ -1,0 +1,146 @@
+openapi: 3.1.0
+info:
+  title: agentsec policy decision point
+  version: 1.0.0
+  description: |
+    Out-of-process policy decisions for agents. Every non-200 answer, and any answer a client
+    cannot read, means `block`: clients fail closed. A client with no approver treats `ask` as
+    `block`. See docs/PDP.md.
+servers:
+  - url: https://pdp.example.internal
+security:
+  - bearer: []
+paths:
+  /v1/check/input:
+    post:
+      summary: Screen text before it reaches the model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              additionalProperties: true
+              properties:
+                text: {type: string, minLength: 1}
+                session_id: {type: string}
+                source: {type: string, description: Where the text came from (audit only).}
+                untrusted:
+                  type: boolean
+                  default: false
+                  description: Attacker-influenceable content; taints the session.
+      responses:
+        "200": {$ref: "#/components/responses/Decision"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/check/tool-call:
+    post:
+      summary: Decide a tool call before it runs.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tool, session_id]
+              properties:
+                tool: {type: string, minLength: 1}
+                arguments: {type: object, default: {}}
+                session_id: {type: string, minLength: 1}
+                call_id: {type: string}
+      responses:
+        "200": {$ref: "#/components/responses/Decision"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/check/tool-result:
+    post:
+      summary: Scan a tool's result before the model reads it; a hit taints the session.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tool, session_id, result]
+              properties:
+                tool: {type: string, minLength: 1}
+                session_id: {type: string, minLength: 1}
+                result: {description: Any JSON value.}
+      responses:
+        "200": {$ref: "#/components/responses/Decision"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/check/output:
+    post:
+      summary: Validate model output before it reaches a user or downstream system.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: {type: string, minLength: 1}
+      responses:
+        "200": {$ref: "#/components/responses/Decision"}
+        default: {$ref: "#/components/responses/Error"}
+  /healthz:
+    get:
+      security: []
+      responses:
+        "200": {description: Serving.}
+  /v1/openapi.yaml:
+    get:
+      security: []
+      responses:
+        "200": {description: This document.}
+  /envoy/ext_authz/{path}:
+    post:
+      summary: Envoy HTTP ext_authz check of an MCP request (any method; GET/HEAD/DELETE/OPTIONS without a body are allowed).
+      security:
+        - envoy: []
+      parameters:
+        - {name: path, in: path, required: true, schema: {type: string}}
+        - {name: mcp-session-id, in: header, schema: {type: string}}
+        - {name: x-envoy-auth-partial-body, in: header, schema: {type: string}}
+      responses:
+        "200":
+          description: Allowed. With one tools/call and a signing key, x-agentsec-credential carries a scoped credential.
+          headers:
+            x-agentsec-decision: {schema: {type: string, enum: [allow, log]}}
+            x-agentsec-credential: {schema: {type: string}}
+        "403": {$ref: "#/components/responses/Error"}
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer}
+    envoy: {type: apiKey, in: header, name: x-agentsec-pdp-token}
+  schemas:
+    Decision:
+      type: object
+      required: [action, reason_code, remediation, risk, reasons]
+      properties:
+        action: {type: string, enum: [allow, log, ask, block]}
+        reason_code:
+          type: string
+          description: Dotted lowercase `<area>.<rule>` (agentsec.types.Outcome); empty on allow.
+          examples: [tool.undeclared, flow.untrusted_to_sink, injection.pattern, output.blocked, pdp.unavailable]
+        remediation: {type: string}
+        risk: {type: number, minimum: 0, maximum: 1}
+        reasons: {type: array, items: {type: string}}
+        would_block: {type: boolean, description: Monitor profile only; true when strict would block or ask.}
+        redacted: {type: string, description: Output check only; the text with sensitive parts redacted.}
+        credential:
+          type: string
+          description: |
+            Tool-call check only, when the PDP has a signing key: an EdDSA JWT bound to the tool and
+            the SHA-256 of the arguments' canonical JSON, valid for at most 300 seconds.
+  responses:
+    Decision:
+      description: The decision.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Decision"}
+    Error:
+      description: Bad request (400), unauthorized (401), too large (413), Content-Length missing (411), busy (503) or error (500). Always action block.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Decision"}

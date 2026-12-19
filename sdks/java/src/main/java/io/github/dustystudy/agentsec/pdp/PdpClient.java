@@ -1,0 +1,132 @@
+package io.github.dustystudy.agentsec.pdp;
+
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/** A fail-closed client for the agentsec PDP. Every failure is a {@code block} decision. */
+public final class PdpClient {
+  public static final int MAX_ANSWER_BYTES = 1 << 20;
+  private static final Set<String> CHECKS = Set.of("input", "tool-call", "tool-result", "output");
+  private static final Set<String> ACTIONS = Set.of("allow", "log", "ask", "block");
+
+  /** The PDP's answer. {@code reasonCode} is null on allow. */
+  public record Decision(
+      String action,
+      String reasonCode,
+      String remediation,
+      double risk,
+      List<String> reasons,
+      boolean wouldBlock,
+      String redacted,
+      String credential) {
+    /** Whether to proceed with no approver: {@code ask} counts as {@code block}. */
+    public boolean allowed() {
+      return "allow".equals(action) || "log".equals(action);
+    }
+  }
+
+  public static Decision unavailable(String why) {
+    return new Decision(
+        "block",
+        "pdp.unavailable",
+        "Check that the PDP is running and reachable; calls are blocked until it is.",
+        1.0,
+        List.of(why),
+        false,
+        null,
+        null);
+  }
+
+  private final String base;
+  private final String token;
+  private final Duration timeout;
+  private final HttpClient http;
+
+  static boolean isLoopback(String host) {
+    if (host == null) return false;
+    String h = host.replaceAll("^\\[|\\]$", "");
+    if (h.equals("localhost")) return true;
+    if (!h.matches("[0-9.]+|[0-9a-fA-F:]+")) return false; // literal addresses only: no DNS
+    try {
+      return InetAddress.getByName(h).isLoopbackAddress();
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  /** {@code url}: https, or http to a loopback host only. */
+  public PdpClient(String url, String token, Duration timeout) {
+    URI u = URI.create(url);
+    String scheme = u.getScheme();
+    if (!"https".equals(scheme) && !("http".equals(scheme) && isLoopback(u.getHost()))) {
+      throw new IllegalArgumentException("PDP URL must be https (http only to a loopback host)");
+    }
+    if (u.getUserInfo() != null || u.getQuery() != null || u.getFragment() != null) {
+      throw new IllegalArgumentException("PDP URL must be a plain base URL");
+    }
+    if (token == null || token.isEmpty() || token.contains("\r") || token.contains("\n")) {
+      throw new IllegalArgumentException("PDP token is empty or has a line break");
+    }
+    this.base = url.replaceAll("/+$", "");
+    this.token = token;
+    this.timeout = timeout;
+    HttpClient.Builder b =
+        HttpClient.newBuilder().connectTimeout(timeout).followRedirects(HttpClient.Redirect.NEVER);
+    // Never send a loopback request, and its token, through a proxy.
+    if (isLoopback(u.getHost())) b.proxy(HttpClient.Builder.NO_PROXY);
+    this.http = b.build();
+  }
+
+  /** Asks the PDP; never throws for a PDP failure, returns block instead. */
+  public Decision check(String kind, Map<String, Object> body) {
+    if (!CHECKS.contains(kind)) return unavailable("unknown check " + kind);
+    try {
+      HttpRequest req =
+          HttpRequest.newBuilder(URI.create(base + "/v1/check/" + kind))
+              .timeout(timeout)
+              .header("Authorization", "Bearer " + token)
+              .header("Content-Type", "application/json")
+              .POST(HttpRequest.BodyPublishers.ofString(Json.write(body)))
+              .build();
+      HttpResponse<InputStream> res = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+      try (InputStream in = res.body()) {
+        if (res.statusCode() != 200) return unavailable("HTTP " + res.statusCode());
+        byte[] raw = in.readNBytes(MAX_ANSWER_BYTES + 1);
+        if (raw.length > MAX_ANSWER_BYTES) return unavailable("answer too large");
+        return decode(Json.parse(new String(raw, StandardCharsets.UTF_8)));
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return unavailable("interrupted");
+    } catch (Exception e) {
+      return unavailable(e.getClass().getSimpleName() + ": " + e.getMessage());
+    }
+  }
+
+  private static Decision decode(Object parsed) {
+    if (!(parsed instanceof Map<?, ?> m) || !(m.get("action") instanceof String action) || !ACTIONS.contains(action)) {
+      return unavailable("malformed answer");
+    }
+    List<String> reasons = new ArrayList<>();
+    if (m.get("reasons") instanceof List<?> l) for (Object r : l) reasons.add(String.valueOf(r));
+    return new Decision(
+        action,
+        m.get("reason_code") instanceof String s ? s : null,
+        m.get("remediation") instanceof String s ? s : "",
+        m.get("risk") instanceof Double d ? d : 0.0,
+        reasons,
+        Boolean.TRUE.equals(m.get("would_block")),
+        m.get("redacted") instanceof String s ? s : null,
+        m.get("credential") instanceof String s ? s : null);
+  }
+}

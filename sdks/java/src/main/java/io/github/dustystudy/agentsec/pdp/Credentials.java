@@ -1,0 +1,136 @@
+package io.github.dustystudy.agentsec.pdp;
+
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/** Verifies the PDP's scoped credentials: EdDSA JWTs bound to one tool and its arguments. */
+public final class Credentials {
+  public static final int MAX_TTL_S = 300;
+
+  private Credentials() {}
+
+  public static final class CredentialException extends Exception {
+    private static final long serialVersionUID = 1L;
+
+    public CredentialException(String why) {
+      super(why);
+    }
+  }
+
+  /** Remembers credential ids until they expire, so each credential works once. */
+  public static final class ReplayCache {
+    private final Map<String, Long> seen = new ConcurrentHashMap<>();
+    private final int max;
+
+    public ReplayCache(int max) {
+      this.max = max;
+    }
+
+    public ReplayCache() {
+      this(100_000);
+    }
+
+    synchronized void use(String jti, long exp, double now) throws CredentialException {
+      if (seen.size() >= max) seen.values().removeIf(e -> e <= now);
+      if (seen.containsKey(jti)) throw new CredentialException("credential already used");
+      if (seen.size() >= max) throw new CredentialException("replay cache full");
+      seen.put(jti, exp);
+    }
+  }
+
+  /** An Ed25519 public key from PEM (SubjectPublicKeyInfo). */
+  public static PublicKey publicKey(String pem) throws Exception {
+    String b64 = pem.replaceAll("-----(BEGIN|END) PUBLIC KEY-----", "").replaceAll("\\s", "");
+    PublicKey key = KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(b64)));
+    if (!"EdDSA".equals(key.getAlgorithm()) && !"Ed25519".equals(key.getAlgorithm())) {
+      throw new IllegalArgumentException("verify key must be Ed25519");
+    }
+    return key;
+  }
+
+  public static String argsDigest(Object args) throws Exception {
+    byte[] data = Json.canonical(args).getBytes(StandardCharsets.UTF_8);
+    return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+  }
+
+  private static byte[] unb64(String s) throws CredentialException {
+    if (s.isEmpty() || !s.matches("[A-Za-z0-9_-]+")) throw new CredentialException("credential is not base64url");
+    return Base64.getUrlDecoder().decode(s);
+  }
+
+  /**
+   * The claims if {@code token} allows {@code tool(args)} at {@code nowS} (Unix seconds); args as
+   * {@link Json#parse} returns them. {@code audience} null means "agentsec-tools"; {@code replay} may be null.
+   */
+  public static Map<String, Object> verify(
+      String token, PublicKey key, String tool, Object args, String audience, ReplayCache replay, double nowS)
+      throws CredentialException {
+    String[] p = token == null ? new String[0] : token.split("\\.", -1);
+    if (p.length != 3 || token.length() > 8192) throw new CredentialException("credential is not a JWT");
+    Object header, body;
+    try {
+      header = Json.parse(new String(unb64(p[0]), StandardCharsets.UTF_8));
+      body = Json.parse(new String(unb64(p[1]), StandardCharsets.UTF_8));
+    } catch (IllegalArgumentException e) {
+      throw new CredentialException("credential is not a JWT");
+    }
+    if (!(header instanceof Map<?, ?> h) || !"EdDSA".equals(h.get("alg")) || h.containsKey("crit")) {
+      throw new CredentialException("credential must be signed with EdDSA");
+    }
+    boolean ok;
+    try {
+      Signature sig = Signature.getInstance("Ed25519");
+      sig.initVerify(key);
+      sig.update((p[0] + "." + p[1]).getBytes(StandardCharsets.US_ASCII));
+      ok = sig.verify(unb64(p[2]));
+    } catch (CredentialException e) {
+      throw e;
+    } catch (Exception e) {
+      ok = false;
+    }
+    if (!ok) throw new CredentialException("credential signature is invalid");
+    if (!(body instanceof Map<?, ?> raw)) throw new CredentialException("credential claims are not an object");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> claims = (Map<String, Object>) raw;
+    Long iat = integer(claims.get("iat")), exp = integer(claims.get("exp"));
+    if (iat == null || exp == null) throw new CredentialException("credential lacks iat/exp");
+    if (exp - iat > MAX_TTL_S || exp <= iat) throw new CredentialException("credential lifetime exceeds the maximum");
+    double leeway = 5;
+    if (nowS >= exp + leeway) throw new CredentialException("credential expired");
+    if (iat > nowS + leeway) throw new CredentialException("credential issued in the future");
+    String aud = audience == null ? "agentsec-tools" : audience;
+    if (!"agentsec-pdp".equals(claims.get("iss")) || !aud.equals(claims.get("aud"))) {
+      throw new CredentialException("credential is for another issuer or audience");
+    }
+    if (!tool.equals(claims.get("tool"))) throw new CredentialException("credential is for another tool");
+    String digest;
+    try {
+      digest = argsDigest(args);
+    } catch (Exception e) {
+      throw new CredentialException("arguments cannot be canonicalised: " + e.getMessage());
+    }
+    if (!digest.equals(claims.get("args_sha256"))) throw new CredentialException("credential is for other arguments");
+    if (!(claims.get("jti") instanceof String jti) || jti.isEmpty()) throw new CredentialException("credential lacks jti");
+    if (replay != null) replay.use(jti, exp, nowS);
+    return claims;
+  }
+
+  /** As above, now, default audience, no replay cache. */
+  public static Map<String, Object> verify(String token, PublicKey key, String tool, Object args)
+      throws CredentialException {
+    return verify(token, key, tool, args, null, null, System.currentTimeMillis() / 1000.0);
+  }
+
+  private static Long integer(Object v) {
+    if (v instanceof Double d && d == Math.rint(d) && Math.abs(d) < 9.007199254740992E15) return d.longValue();
+    return null;
+  }
+}

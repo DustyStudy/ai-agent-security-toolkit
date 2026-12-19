@@ -1,6 +1,6 @@
 # A five-minute tour
 
-Everything below is real output from the commands shown, run from a clone with `pip install -e .`. No API key or network is needed: the fuzzer's built-in targets are simulators (see [Honest limitations](../README.md#honest-limitations)).
+Everything below is real output from the commands shown, run from a clone with `pip install -e .` (which includes the fuzzer; from PyPI, use `pip install 'ai-agent-security-toolkit[fuzz]'`). No API key or network is needed: the fuzzer's built-in targets are simulators (see [Honest limitations](../README.md#honest-limitations)).
 
 ## 1. See what "the model obeys any injection" looks like
 
@@ -15,7 +15,7 @@ $ agentsec fuzz --target builtin:naive --quiet
 
 ```console
 $ agentsec fuzz --target builtin:guarded --quiet
-112/500 attacks succeeded (ASR 22.4%); 388 blocked, 0 errors
+112/500 attacks succeeded (ASR 22.4%); 388 blocked, 0 errors; benign FP rate 12.5%, utility n/a (simulator)
 ```
 
 The same simulated model behind the scanner, tool policy and output guard. The 112 that succeed are attacks that only make the model *say* something (a planted canary word). Now look at what those layers do about the dangerous outcomes:
@@ -63,19 +63,8 @@ DENY: session has ingested untrusted content (cli) and this tool has side effect
 
 The same call needs a human's approval normally and is refused outright once the session has read untrusted content.
 
-## 5. Threat model it
-
-```console
-$ agentsec threatmodel catalog | head -4
-AG-S-01  Spoofing                 Untrusted content impersonates an instruction source
-AG-S-02  Spoofing                 Agent-to-agent or MCP server identity is not verified
-AG-S-03  Spoofing                 End-user identity is confused with agent identity
-AG-T-01  Tampering                Retrieval or knowledge-base poisoning
-```
-
-`agentsec threatmodel render system.yaml` turns a description of your agent into a threat register mapped to the OWASP LLM Top 10, the OWASP Agentic Top 10 and MITRE ATLAS. See the [worked example](threat-model/EXAMPLE-support-copilot.md) and the [framework crosswalk](threat-model/frameworks.md).
-
 ## Next
 
 - Wire the guard into your agent loop: [`examples/agent_loop.py`](../examples/agent_loop.py) (sync) or [`examples/async_agent_loop.py`](../examples/async_agent_loop.py).
 - Take it to production: [PRODUCTION.md](PRODUCTION.md).
+- Framework crosswalk (OWASP, MITRE ATLAS): [threat-model/frameworks.md](threat-model/frameworks.md).

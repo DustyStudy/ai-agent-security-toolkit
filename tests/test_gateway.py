@@ -36,7 +36,7 @@ def write_config(tmp_path, extra: str = "", mode: str = "enforce"):
     base = textwrap.dedent(
         f"""
             identity:
-              trusted_proxies: [127.0.0.1/32]
+              mode: header
             policy: policy.yaml
             mode: {mode}
             upstreams:
@@ -138,7 +138,7 @@ def test_healthz_needs_no_identity(tmp_path):
     ("headers", "peer"),
     [
         ([], "127.0.0.1"),  # no identity header
-        (USER, "10.0.0.5"),  # header from a peer that is not the auth proxy
+        (USER, "10.0.0.5"),  # header from a peer that is not the loopback auth proxy
         ([(b"x-auth-request-user", b"alice"), (b"x-auth-request-user", b"admin")], "127.0.0.1"),
         ([(b"x-auth-request-user", b"  ")], "127.0.0.1"),
         ([(b"x-auth-request-user", b"al\x07ice")], "127.0.0.1"),
@@ -158,15 +158,15 @@ def test_ipv4_mapped_peer_counts_as_its_ipv4_address(tmp_path):
 
 
 def test_allowed_groups_gate_access(tmp_path):
-    app, _ = gateway(tmp_path, extra="identity:\n  trusted_proxies: [127.0.0.1/32]\n")
+    app, _ = gateway(tmp_path, extra="identity:\n  mode: header\n")
     assert call(app, body=chat())[0] == 200
     (tmp_path / "policy.yaml").write_text(POLICY)
     cfg_text = (
         (tmp_path / "gateway.yaml")
         .read_text()
         .replace(
-            "trusted_proxies: [127.0.0.1/32]",
-            "trusted_proxies: [127.0.0.1/32]\n  allowed_groups: [finance]",
+            "mode: header",
+            "mode: header\n  allowed_groups: [finance]",
         )
     )
     (tmp_path / "gateway.yaml").write_text(cfg_text)
@@ -440,8 +440,7 @@ def test_audit_log_on_disk_verifies(tmp_path):
         ("listen:\n  host: 0.0.0.0\n", "needs listen.tls"),
         ("surprise: 1\n", "unknown top-level"),
         ("limits:\n  max_body_bytes: 0\n", "positive"),
-        ("identity:\n  trusted_proxies: [0.0.0.0/0]\n", "every address"),
-        ("identity:\n  trusted_proxies: ['::/0']\n", "every address"),
+        ("identity:\n  trusted_proxies: [127.0.0.1/32]\n", "unknown"),  # removed in 0.26.0
     ],
 )
 def test_unsafe_or_unknown_config_is_refused(tmp_path, extra, match):
@@ -458,7 +457,7 @@ def test_remote_cleartext_upstream_is_refused(tmp_path, section):
 def test_upstream_api_key_must_be_a_reference(tmp_path):
     (tmp_path / "policy.yaml").write_text(POLICY)
     (tmp_path / "g.yaml").write_text(
-        "identity: {trusted_proxies: [127.0.0.1/32]}\npolicy: policy.yaml\n"
+        "identity: {mode: header}\npolicy: policy.yaml\n"
         "upstreams: {local: {url: 'http://127.0.0.1:1/v1', api_key: sk-literal}}\n"
         "audit: {file: a.jsonl}\n"
     )

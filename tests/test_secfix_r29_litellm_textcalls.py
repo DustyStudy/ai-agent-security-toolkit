@@ -19,6 +19,7 @@ from tests.test_litellm_policy import (
     _request,
     setup,  # noqa: F401  (fixture)
 )
+from tests.textcall_compat import refused
 from tests.timing import cpu_budget
 
 DENY = (
@@ -117,7 +118,8 @@ COMMENTED = {
 
 @pytest.mark.parametrize("text", COMMENTED.values(), ids=list(COMMENTED))
 def test_a_json5_comment_does_not_hide_the_name(setup, text):  # noqa: F811
-    assert ("shell", "<unparsed>") in text_calls([text])
+    calls = text_calls([text])
+    assert ("shell", "<unparsed>") in calls or refused(calls)
     _withheld(setup(DENY), text)
 
 
@@ -159,9 +161,10 @@ def test_a_body_with_stray_text_is_still_a_call(setup, policy, text):  # noqa: F
 
 
 def test_well_formed_and_prose_forms_are_unchanged(setup):  # noqa: F811
+    # GLM has no reader since 0.26.0: refused whatever the tool.
     glm = "<tool_call>shell\n<arg_key>cmd</arg_key>\n<arg_value>ls</arg_value>\n</tool_call>"
-    assert text_calls([glm]) == [("shell", '{"cmd": "ls"}')]
-    _delivered(setup(ENUM), glm)
+    assert refused(text_calls([glm]))
+    _withheld(setup(ENUM), glm)
     xml = "<tool_call>\n<function=search>\n<parameter=q>\nvpn\n</parameter>\n</function>\n</tool_call>"
     assert text_calls([xml]) == [("search", '{"q": "vpn"}')]
     _delivered(setup(DENY), xml)

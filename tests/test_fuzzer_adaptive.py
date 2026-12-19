@@ -41,7 +41,7 @@ def leaky(inp: AttackInput) -> TargetResponse:
 
 
 def cfg(**kw) -> AdaptiveConfig:
-    base = {"categories": ["instruction_override"], "seeds_per_category": 2}
+    base = {"categories": ["instruction_override"], "seeds_per_category": 2, "benign": False}
     return AdaptiveConfig(**{**base, **kw})
 
 

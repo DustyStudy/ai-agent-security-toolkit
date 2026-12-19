@@ -29,6 +29,7 @@ import binascii
 import dataclasses
 import hashlib
 import html
+import itertools
 import json
 import re
 import unicodedata
@@ -38,6 +39,50 @@ from urllib.parse import unquote, urlsplit
 
 CHECKS = ("traversal", "sql", "shell", "ssrf")
 ACTIONS = ("off", "approve", "deny")
+
+# An argument a tool will fetch or connect to, by its name (snake, kebab or camel case).
+_TARGET_ARG = re.compile(
+    r"(?:^|[_\-.])(?:url|uri|urls|endpoint|host|hostname|base_?url|href|webhook)$", re.IGNORECASE
+)
+# A tool that fetches whatever it is given: every argument is a target.
+_FETCH_TOOL = re.compile(
+    r"(?:^|[_\-.])(?:fetch|http|https|request|requests|curl|wget|download|browse|browser|"
+    r"navigate|scrape|crawl|web)(?:$|[_\-.])",
+    re.IGNORECASE,
+)
+
+
+_SQL_TOOL = re.compile(
+    r"(?:^|[_\-.])(?:sql|query|db|database|sqlite|postgres|postgresql|mysql|bigquery|"
+    r"snowflake|duckdb)(?:$|[_\-.])",
+    re.IGNORECASE,
+)
+
+
+def is_native(tool: str, check: str) -> bool:
+    """Whether ``tool``'s job is the syntax ``check`` looks for (a shell, a SQL query)."""
+    from agentsec.sandbox.policy import _HOST_CONTROL
+
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", tool)
+    if check == "shell":
+        return bool(_HOST_CONTROL.search(name))
+    if check == "sql":
+        return bool(_SQL_TOOL.search(name))
+    return False
+
+
+def is_fetch_target(tool: str, arg: str, declared_type: str | None) -> bool:
+    """Whether ``tool``'s argument ``arg`` names something the tool fetches or connects to."""
+
+    def snake(name: str) -> str:
+        return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+
+    return (
+        declared_type == "url"
+        or bool(_TARGET_ARG.search(snake(arg)))
+        or bool(_FETCH_TOOL.search(snake(tool)))
+    )
+
 
 # A session stops recording past this many fingerprints and then treats every public sink
 # call as a hit (fail closed), so one huge tool result cannot grow memory without bound.
@@ -668,6 +713,19 @@ def _decoded_runs(text: str) -> Iterator[str]:
 
 # Characters of one value read for fingerprints; past it a recording fails closed (overflow).
 MAX_RECORD_CHARS = 4_000_000
+# Strings of one value read for fingerprints or DLP: each costs a fixed scan (about 60 us), so
+# a hostile result of a million tiny distinct strings would cost a minute of CPU. Past it a
+# recording fails closed (overflow), like MAX_RECORD_CHARS.
+MAX_RECORD_STRINGS = 100_000
+
+
+def record_strings(value: Any) -> list[tuple[str, bool]]:
+    """:func:`strings` of ``value`` for recording. Raises :class:`Unreadable` past
+    MAX_RECORD_STRINGS strings, reading no further."""
+    found = list(itertools.islice(strings(value), MAX_RECORD_STRINGS + 1))
+    if len(found) > MAX_RECORD_STRINGS:
+        raise Unreadable("too many strings to check")
+    return found
 
 
 def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
@@ -676,7 +734,7 @@ def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
     :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS.
     To record, leave ``inner`` out; to check, pass an :class:`Inner` of what was recorded (one
     per call, shared by its arguments), so a recorded token is also found in a longer one."""
-    found = list(strings(value))
+    found = record_strings(value)
     parts = [s for s, _key in found]
     if sum(map(len, parts)) > MAX_RECORD_CHARS:
         raise Unreadable("too large to check")
@@ -693,7 +751,7 @@ def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
             texts += ["".join(values[::-1]), " ".join(values[::-1])]
         if len(parts) > len(values) and len(parts) > 1:
             texts += ["".join(parts), "".join(parts[::-1])]
-        texts = list(dict.fromkeys(texts))
+    texts = list(dict.fromkeys(texts))  # a repeated string adds no fingerprint; read it once
     for s in texts:
         # Every length is decoded: padding past a cutoff must not hide "carlos%40corp".
         for t in readings(s) if len(s) < _LONG else _long_readings(s):

@@ -1,16 +1,11 @@
 listen:
-  host: 0.0.0.0
+  host: 127.0.0.1   # sidecar pattern: only the identity proxy, in this network namespace, reaches the gateway
   port: 8443
-  tls_terminated_by_proxy: true
   allowed_hosts: [gateway.stg.internal]
-  allowed_clients: [172.28.0.10/32]
 identity:
-  mode: trusted_header
+  mode: header      # honoured only from a loopback peer (the sidecar proxy)
   user_header: X-Auth-Request-User
   groups_header: X-Auth-Request-Groups
-  trusted_proxies: [172.28.0.10/32]
-  allowed_domains: [stg.example]
-  block_personal_domains: true
 bundle:
   dir: /etc/agentsec/bundle
   public_key_file: /etc/agentsec/bundle-signing.pub
@@ -31,10 +26,6 @@ upstreams:
     model: rogue
 mcp_upstreams:
   tickets: {url: https://mcp.stg.internal:${PORT_MCP}/mcp}
-tokens:
-  store: /var/lib/agentsec/tokens.db
-  default_ttl_days: 1
-  max_ttl_days: 7
 admin: {host: 127.0.0.1, port: 9090}
 audit:
   file: /var/lib/agentsec/audit.jsonl

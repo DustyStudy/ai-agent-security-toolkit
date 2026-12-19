@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
+from agentsec import plugins as _plugins
 from agentsec.middleware import audit as ev
 from agentsec.middleware.audit import AuditLogger
+from agentsec.middleware.classifier import scan_outcome
 from agentsec.middleware.injection import InjectionScanner, ScanResult, spotlight
 from agentsec.middleware.risk import refused
-from agentsec.middleware.validators import GuardResult, OutputGuard
+from agentsec.middleware.validators import Action, GuardResult, OutputGuard, Violation
 from agentsec.sandbox.guard import Decision, Session, ToolGuard
-from agentsec.types import ToolCall
+from agentsec.types import Action as OutcomeAction
+from agentsec.types import Outcome, ToolCall
 
 
 @dataclass
@@ -19,6 +24,28 @@ class InputScreen:
     scan: ScanResult
     blocked: bool = False
     reasons: list[str] = field(default_factory=list)
+    # reason_code / remediation / risk in the shared shape; with block_on_injection off, a
+    # result that would have blocked is recorded as log + would_block.
+    outcome: Outcome = field(default_factory=lambda: Outcome(OutcomeAction.ALLOW))
+
+
+class _PluginRedactor:
+    """A redactor plugin as an output validator: what it changes counts as a REDACT."""
+
+    def __init__(self, name: str, redactor: object) -> None:
+        self.name = f"plugin:{name}"
+        fn = getattr(redactor, "redact", redactor)
+        if not callable(fn):
+            raise _plugins.PluginError(f"redactor plugin {name!r} has no redact(text)")
+        self._fn: Callable[[str], str] = fn
+
+    def check(self, text: str) -> list[Violation]:
+        if self._fn(text) == text:
+            return []
+        return [Violation(self.name, "redacted by plugin", Action.REDACT)]
+
+    def sanitize(self, text: str) -> str:
+        return self._fn(text)
 
 
 class AgentMiddleware:
@@ -30,6 +57,10 @@ class AgentMiddleware:
     * :meth:`screen_output` - before model text reaches a user or downstream system.
 
     Every hook writes to the audit log when one is configured.
+
+    ``plugins``: the config's ``plugins.allow`` list (``<group>:<name>`` entries, see
+    :mod:`agentsec.plugins`). Allowed scanners run on input beside ``scanner``; allowed
+    validators and redactors run on output after ``output_guard``'s own validators.
     """
 
     def __init__(
@@ -41,8 +72,29 @@ class AgentMiddleware:
         audit: AuditLogger | None = None,
         block_on_injection: bool = True,
         spotlight_untrusted: bool = True,
+        plugins: Sequence[str] = (),
     ) -> None:
         self.guard = guard
+        self.plugin_scanners = [
+            (name, _plugins.instance(obj))
+            for name, obj in _plugins.load("agentsec.scanners", plugins).items()
+        ]
+        for name, obj in self.plugin_scanners:
+            if not callable(getattr(obj, "scan", None)):
+                raise _plugins.PluginError(f"scanner plugin {name!r} has no scan(text)")
+        extra: list[Any] = [
+            _plugins.instance(obj) for obj in _plugins.load("agentsec.validators", plugins).values()
+        ]
+        extra += [
+            _PluginRedactor(name, _plugins.instance(obj))
+            for name, obj in _plugins.load("agentsec.redactors", plugins).items()
+        ]
+        if extra:
+            # A new guard: the caller's may be shared with code that did not allow these plugins.
+            base = output_guard or OutputGuard([])
+            output_guard = OutputGuard(
+                [*base.validators, *extra], blocked_message=base.blocked_message
+            )
         self.output_guard = output_guard
         self.scanner = scanner
         self.audit = audit
@@ -62,7 +114,8 @@ class AgentMiddleware:
     ) -> InputScreen:
         """``audit_text``: what the audit record holds instead of ``text`` (one part of a
         message, with what the joined parts show cut out)."""
-        scan = self.scanner.scan(text) if self.scanner else ScanResult(score=0.0)
+        base = self.scanner.scan(text) if self.scanner else ScanResult(score=0.0)
+        scan, plugin_flags = self._plugin_scan(text, base) if self.plugin_scanners else (base, [])
         if untrusted:
             # ToolGuard falls back to its default session when none is passed, so taint must
             # land there too. Skipping it silently would leave side-effecting tools available
@@ -79,6 +132,9 @@ class AgentMiddleware:
         )
         # Truncated fails closed: only a prefix was screened, so padding would hide a payload.
         blocked = bool((scan.flagged or scan.truncated) and self.block_on_injection)
+        outcome = self._outcome(base, scan, plugin_flags)
+        if outcome.blocks and not blocked:
+            outcome = outcome.monitored()
         if scan.signals or scan.truncated:
             # Logged even with no signals when truncated: an oversized input is worth seeing
             # in the audit trail on its own, since only a prefix of it was ever screened.
@@ -89,6 +145,7 @@ class AgentMiddleware:
                 signals=scan.signals,
                 blocked=blocked,
                 truncated=scan.truncated,
+                **outcome.to_dict(),
             )
         out = spotlight(text, source=source) if untrusted and self.spotlight_untrusted else text
         reasons = []
@@ -96,7 +153,27 @@ class AgentMiddleware:
             reasons.append(f"injection signals: {', '.join(scan.signals)}")
         if blocked and scan.truncated:
             reasons.append("too large to scan")
-        return InputScreen(text=out, scan=scan, blocked=blocked, reasons=reasons)
+        return InputScreen(text=out, scan=scan, blocked=blocked, reasons=reasons, outcome=outcome)
+
+    @staticmethod
+    def _outcome(base: ScanResult, scan: ScanResult, plugin_flags: list[str]) -> Outcome:
+        """The input check's result: the built-in scanner's own verdict first, then a plugin's
+        flag, then an input too large to screen."""
+        if base.flagged or not (plugin_flags or scan.truncated):
+            return scan_outcome(base)
+        if plugin_flags:
+            return Outcome(
+                OutcomeAction.BLOCK,
+                "injection.plugin",
+                f"{', '.join(plugin_flags)} flagged this input; remove it from plugins.allow if it is wrong",
+                scan.score,
+            )
+        return Outcome(
+            OutcomeAction.BLOCK,
+            "input.too_large",
+            "only a prefix was screened; split the input or raise max_scan_chars",
+            1.0,
+        )
 
     def authorize_tool(
         self, call: ToolCall, session: Session | None = None, refuse: str | None = None
@@ -130,6 +207,30 @@ class AgentMiddleware:
                 allowed=result.allowed,
             )
         return result
+
+    def _plugin_scan(self, text: str, scan: ScanResult) -> tuple[ScanResult, list[str]]:
+        """``scan`` with every plugin scanner's findings added (a plugin that flags, flags), and
+        the names of the plugins that flagged.
+
+        A plugin that raises is not caught: the input was not screened, so it must not pass.
+        """
+        score, signals, flagged = scan.score, list(scan.signals), scan.flagged
+        names: list[str] = []
+        for name, plugin in self.plugin_scanners:
+            r = plugin.scan(text)  # type: ignore[attr-defined]
+            # A result the pipeline cannot read is an error, never a clean pass.
+            r_flagged, r_score = getattr(r, "flagged", None), getattr(r, "score", None)
+            if not isinstance(r_flagged, bool) or not isinstance(r_score, int | float):
+                raise _plugins.PluginError(
+                    f"scanner plugin {name!r} returned {type(r).__name__}, not a ScanResult"
+                )
+            score = max(score, float(r_score))
+            signals += [f"{name}:{s}" for s in getattr(r, "signals", ())]
+            flagged = flagged or r_flagged
+            if r_flagged:
+                names.append(name)
+        merged = ScanResult(score=score, signals=signals, flagged=flagged, truncated=scan.truncated)
+        return merged, names
 
     def _log(self, event: str, **data: object) -> None:
         if self.audit is not None:

@@ -322,6 +322,100 @@ def _scan_result(
     return HookResult(stdout=json.dumps({"hookSpecificOutput": output}))
 
 
+def _prompt(event: Mapping[str, Any]) -> HookResult:
+    """A UserPromptSubmit event: block a prompt that holds a live credential."""
+    prompt = event.get("prompt")
+    if not isinstance(prompt, str):
+        raise ValueError("UserPromptSubmit input lacks prompt")
+    reason = prompt_secrets(prompt)
+    if reason is None:
+        return HookResult()
+    # Exit code 2 blocks on every version; the JSON keeps the prompt out of the message
+    # Claude Code shows. Neither keeps it out of the transcript file.
+    output = {
+        "decision": "block",
+        "reason": reason,
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "suppressOriginalPrompt": True,
+        },
+    }
+    return HookResult(BLOCK, stdout=json.dumps(output), stderr=reason)
+
+
+def handle_remote(
+    event: Mapping[str, Any], client: Any, *, block_approvals: bool = False
+) -> HookResult:
+    """Decide one hook event with a remote PDP (``agentsec hook-remote``).
+
+    The policy, session state and audit log live on the PDP host, so the local user or agent
+    cannot edit them; only the checks that need the local git checkout (secrets in a ``git
+    commit``) and the prompt secret check run here. ``client``: a
+    :class:`agentsec.pdp.client.PdpClient`, which answers ``block`` whenever the PDP cannot be
+    reached. Raises on malformed input; the caller must turn that into BLOCK.
+    """
+    event_name = event.get("hook_event_name")
+    if event_name == "UserPromptSubmit" and "tool_name" not in event:
+        return _prompt(event)
+    scan = event_name in NOT_GATED and "tool_name" in event
+    if (
+        not scan
+        and event_name != "PreToolUse"
+        and (event_name in NOT_GATED or "tool_name" not in event)
+    ):
+        return HookResult()  # registered on another event by mistake: nothing to decide
+    name, session_id = event.get("tool_name"), event.get("session_id")
+    if not (isinstance(name, str) and isinstance(session_id, str) and session_id):
+        raise ValueError("hook input lacks tool_name or session_id")
+    if scan:
+        result = [event.get("tool_response"), event.get("error")]
+        answer = client.check(
+            "tool-result", {"tool": name, "session_id": session_id, "result": result}
+        )
+        if answer["action"] in ("allow", "log"):
+            return HookResult()
+        why = "; ".join(answer.get("reasons") or [answer.get("reason_code") or "blocked"])
+        if answer.get("reason_code") == "pdp.unavailable":
+            # The tool has run; exit code 2 at least puts the failure in front of the model.
+            return HookResult(BLOCK, stderr=f"agentsec PDP: result not checked ({why})")
+        output = {"hookEventName": event_name, "additionalContext": why}
+        return HookResult(stdout=json.dumps({"hookSpecificOutput": output}))
+    if event_name != "PreToolUse":
+        # Fail closed as handle() does: a misspelt or missing event name is not waved through.
+        return HookResult(
+            BLOCK, stderr=f"agentsec PDP: hook event {event_name!r} is not PreToolUse"
+        )
+    arguments = event.get("tool_input", {})
+    raw = arguments.get("command") if isinstance(arguments, dict) else None
+    if name in SHELL_TOOLS and isinstance(raw, str):
+        cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
+        blocked = commit_secrets(join_lines(raw, name), cwd, name)
+        if blocked:
+            return HookResult(BLOCK, stderr=f"agentsec policy: {'; '.join(blocked)}")
+    answer = client.check(
+        "tool-call",
+        {
+            "tool": name,
+            "arguments": arguments,
+            "session_id": session_id,
+            "call_id": str(event.get("tool_use_id", "")),
+        },
+    )
+    action = answer["action"]
+    why = "; ".join(answer.get("reasons") or []) or str(answer.get("reason_code") or action)
+    if action in ("allow", "log"):
+        return HookResult()
+    if action == "ask" and not block_approvals:
+        output = {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "ask",
+            "permissionDecisionReason": f"agentsec policy: {why}",
+        }
+        return HookResult(stdout=json.dumps({"hookSpecificOutput": output}))
+    suffix = " (approval is blocked)" if action == "ask" else ""
+    return HookResult(BLOCK, stderr=f"agentsec policy: {why}{suffix}")
+
+
 def handle(
     event: Mapping[str, Any],
     policy: Policy,
@@ -330,8 +424,13 @@ def handle(
     audit: str | Path | None = None,
     block_approvals: bool = False,
     own_remote: bool = False,
+    local_checks: bool = True,
 ) -> HookResult:
     """Decide one hook event. Raises on malformed input; the caller must turn that into BLOCK.
+
+    ``local_checks=False``: skip the checks that read the developer's git checkout (secrets in
+    a ``git commit``, the session's own remote). A remote PDP sets it: the checkout is not on
+    its machine, so the hook client runs those checks itself (see :func:`handle_remote`).
 
     ``audit`` is a path, not a logger: the logger reads the chain's last record when it is
     made, so it has to be made inside the lock or two parallel hooks would chain off the same
@@ -339,23 +438,7 @@ def handle(
     """
     event_name = event.get("hook_event_name")
     if event_name == "UserPromptSubmit" and "tool_name" not in event:
-        prompt = event.get("prompt")
-        if not isinstance(prompt, str):
-            raise ValueError("UserPromptSubmit input lacks prompt")
-        reason = prompt_secrets(prompt)
-        if reason is None:
-            return HookResult()
-        # Exit code 2 blocks on every version; the JSON keeps the prompt out of the message
-        # Claude Code shows. Neither keeps it out of the transcript file.
-        output = {
-            "decision": "block",
-            "reason": reason,
-            "hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
-                "suppressOriginalPrompt": True,
-            },
-        }
-        return HookResult(BLOCK, stdout=json.dumps(output), stderr=reason)
+        return _prompt(event)
     if event_name in NOT_GATED and "tool_name" in event:
         return _scan_result(event, state_dir, audit)
     # Fail closed: an input that names a tool is a call to gate unless its event is known not
@@ -381,7 +464,8 @@ def handle(
     shell = event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str)
     command: str | None = raw if shell else None
     # Git runs outside the lock: it can take seconds, and every other hook would wait.
-    blocked = commit_secrets(command, cwd, name) if command is not None else []
+    blocked = commit_secrets(command, cwd, name) if command is not None and local_checks else []
+    own_remote = own_remote and local_checks
     if command is not None and name == "Bash":
         blocked += _spliced(policy, name, command)
     start = git_snapshot(cwd) if own_remote and cwd is not None and not path.exists() else None

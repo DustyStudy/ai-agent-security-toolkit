@@ -191,7 +191,7 @@ def test_deeply_nested_field_does_not_crash(tmp_path):
 
 def test_many_short_messages_write_one_prompt_record(tmp_path):
     msgs = []
-    for i in range(3000):
+    for i in range(3001):  # ends on a user turn: a trailing assistant one is a prefill (400)
         msgs.append({"role": "user" if i % 2 == 0 else "assistant", "content": "a"})
     body = _msgs(*msgs)
     raw = json.dumps(body)

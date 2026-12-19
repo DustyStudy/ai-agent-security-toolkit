@@ -1,4 +1,4 @@
-"""Regressions for the Dec 10 security review: gateway group (SCIM, holdback, outbound DLP)."""
+"""Regressions for the Dec 10 security review: gateway group (holdback, outbound DLP)."""
 
 from __future__ import annotations
 
@@ -10,82 +10,14 @@ from agentsec.gateway.holdback import Holdback, unclosed
 from agentsec.gateway.outbound import screen, upstream_policy
 from agentsec.middleware.dlp import DlpPolicy
 from agentsec.middleware.validators import OutputGuard
-from tests.test_gateway import chat
+from tests.test_gateway import call, chat
 from tests.test_gateway_outbound import SECRET, app_for
-from tests.test_gateway_scim import (  # noqa: F401 - _secret is an autouse fixture
-    PATCH,
-    USER_SCHEMA,
-    _secret,
-    as_user,
-    call,
-    create,
-    scim,
-    scim_gateway,
-)
 from tests.timing import cpu_budget
 
 EMAIL = "jane.doe@corp-example.com"
 
 
-# 1. A SCIM create or rename must not lift a disable from /sessions/revoke or offboarding.
-
-
-def test_scim_create_does_not_lift_an_admin_disable(tmp_path):
-    app, _ = scim_gateway(tmp_path)
-    app._tokens.disable_user("alice", any_case=True)  # /sessions/revoke {"disable": true}
-    assert create(app, "alice")[0] == 201
-    status, body = call(app, body=chat(), headers=as_user("alice"))
-    assert status == 403 and body["error"]["code"] == "user_disabled"
-    assert app._tokens.enable_user("alice", any_case=True)  # `agentsec token enable` still works
-    assert call(app, body=chat(), headers=as_user("alice"))[0] == 200
-
-
-def test_scim_deactivate_delete_recreate_stays_disabled_until_enabled(tmp_path):
-    # Replaces the old contract: re-provisioning after a SCIM deactivate no longer re-enables.
-    app, _ = scim_gateway(tmp_path)
-    rid = create(app, "alice")[1]["id"]
-    off = {"schemas": [PATCH], "Operations": [{"op": "replace", "value": {"active": "False"}}]}
-    assert scim(app, "PATCH", f"/Users/{rid}", off)[1]["active"] is False
-    assert scim(app, "DELETE", f"/Users/{rid}")[0] == 204
-    assert create(app, "alice")[0] == 201
-    status, body = call(app, body=chat(), headers=as_user("alice"))
-    assert status == 403 and body["error"]["code"] == "user_disabled"
-    assert app._tokens.enable_user("alice", any_case=True)
-    assert call(app, body=chat(), headers=as_user("alice"))[0] == 200
-
-
-def test_scim_rename_onto_a_disabled_name_does_not_lift_it(tmp_path):
-    app, _ = scim_gateway(tmp_path)
-    bob = create(app, "bob")[1]
-    app._tokens.disable_user("alice", any_case=True)
-    put = {"schemas": [USER_SCHEMA], "userName": "Alice", "active": True}
-    assert scim(app, "PUT", f"/Users/{bob['id']}", put)[0] == 200
-    status, body = call(app, body=chat(), headers=as_user("alice"))
-    assert status == 403 and body["error"]["code"] == "user_disabled"
-
-
-def test_scim_reactivate_and_rename_onto_a_disabled_name_does_not_lift_it(tmp_path):
-    app, _ = scim_gateway(tmp_path)
-    bob = create(app, "bob")[1]
-    off = {"schemas": [USER_SCHEMA], "userName": "bob", "active": False}
-    assert scim(app, "PUT", f"/Users/{bob['id']}", off)[0] == 200
-    app._tokens.disable_user("alice", any_case=True)
-    put = {"schemas": [USER_SCHEMA], "userName": "alice", "active": True}
-    assert scim(app, "PUT", f"/Users/{bob['id']}", put)[0] == 200
-    status, body = call(app, body=chat(), headers=as_user("alice"))
-    assert status == 403 and body["error"]["code"] == "user_disabled"
-
-
-def test_scim_rename_to_a_clean_name_still_signs_in(tmp_path):
-    app, _ = scim_gateway(tmp_path)
-    bob = create(app, "bob")[1]
-    put = {"schemas": [USER_SCHEMA], "userName": "robert", "active": True}
-    assert scim(app, "PUT", f"/Users/{bob['id']}", put)[0] == 200
-    assert call(app, body=chat(), headers=as_user("robert"))[0] == 200
-    assert call(app, body=chat(), headers=as_user("bob"))[0] == 403
-
-
-# 2. Holdback: unclosed() must stay linear on a run of "<" (and of "[") per streamed chunk.
+# 1. Holdback: unclosed() must stay linear on a run of "<" (and of "[") per streamed chunk.
 
 POC = "[" + "<" * 1024 + ">" + "x" * 1022
 
@@ -129,7 +61,7 @@ def test_unclosed_long_runs_are_linear():
         assert unclosed("[]x" * 20_000, False) == 60_000
 
 
-# 3. Outbound DLP scans dict keys (response_format, tool parameter schemas).
+# 2. Outbound DLP scans dict keys (response_format, tool parameter schemas).
 
 
 def _policy(mode):

@@ -19,6 +19,8 @@ from typing import IO, Any
 
 import yaml
 
+from agentsec import profiles
+
 ARG_TYPES = {"string", "integer", "number", "boolean", "path", "url", "any"}
 
 
@@ -125,6 +127,9 @@ class ToolRule:
     public_sink: bool = False  # its arguments reach people outside (comment, form, issue)
     # Overrides of the policy's arg_checks for this tool, e.g. {"sql": "off"} for a SQL tool.
     arg_checks: dict[str, str] = field(default_factory=dict)
+    # Arguments of a side_effects tool that may carry untrusted data (an email body, not its
+    # recipient): value labels (flow.value_labels) do not refuse untrusted data in them.
+    accepts_untrusted: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -142,6 +147,27 @@ class DataflowPolicy:
     # call (a file write, a request, a message) that repeats it. Off: it stops an agent that
     # files PII into a CRM as its job.
     dlp_results: bool = False
+
+
+@dataclass
+class FlowPolicy:
+    """Per-value information flow (agentsec.flow) inside ToolGuard."""
+
+    # Label what returns_untrusted / returns_sensitive tools return, and refuse a side_effects
+    # call whose argument repeats untrusted data (outside accepts_untrusted).
+    value_labels: bool = False
+    action: str = "deny"  # "deny" | "approve"
+    # A call that fits the session's fixed plan (Session.plan), with untrusted data only in
+    # accepts_untrusted arguments, is not refused for session taint.
+    plan_waives_taint: bool = False
+
+
+@dataclass
+class RateLimit:
+    """At most ``max_calls`` tool calls per session in any ``window_s`` seconds."""
+
+    max_calls: int = 60
+    window_s: float = 60.0
 
 
 @dataclass
@@ -168,7 +194,21 @@ class Policy:
     files: FilesPolicy = field(default_factory=FilesPolicy)
     # Content checks on every string argument: check name -> "off" | "approve" | "deny".
     arg_checks: dict[str, str] = field(default_factory=dict)
+    # Policy-wide checks applied only to fetch targets (see argchecks.is_fetch_target); a
+    # tool's own arg_checks entry for the check applies to all its arguments.
+    arg_checks_targets_only: list[str] = field(default_factory=list)
+    # Policy-wide checks skipped on tools whose job is that syntax (argchecks.is_native).
+    arg_checks_native_off: list[str] = field(default_factory=list)
     dataflow: DataflowPolicy = field(default_factory=DataflowPolicy)
+    rate_limit: RateLimit | None = None
+    flow: FlowPolicy = field(default_factory=FlowPolicy)
+    # The profile from_dict applied (agentsec.profiles); None for a Policy built in code.
+    # "monitor": ToolGuard allows every call and records what it would have blocked.
+    profile: str | None = None
+
+    @property
+    def monitor(self) -> bool:
+        return self.profile == "monitor"
 
     # ------------------------------------------------------------------ loading
     @classmethod
@@ -178,9 +218,41 @@ class Policy:
         data = dict(data)
         _reject_unknown(
             data,
-            {"version", "tools", "taint", "max_total_calls", "files", "arg_checks", "dataflow"},
+            {
+                "version", "tools", "taint", "max_total_calls", "files", "arg_checks",
+                "dataflow", "rate_limit", "profile", "flow",
+                "arg_checks_targets_only", "arg_checks_native_off",
+            },
             "policy",
-        )
+        )  # fmt: skip
+        profile = data.get("profile")
+        if profile is not None and not isinstance(profile, str):
+            raise PolicyError("profile must be a string")
+        try:
+            profile = profiles.resolve(profile)
+        except ValueError as exc:
+            raise PolicyError(str(exc)) from exc
+        # Settings the policy leaves out come from the profile; an explicit one always wins
+        # (`arg_checks: {}` or `max_total_calls: null` turn them off).
+        for scope in ("arg_checks_targets_only", "arg_checks_native_off"):
+            if scope not in data:
+                # From the profile only with the profile's own checks: explicit arg_checks
+                # apply as written.
+                default = "arg_checks" not in data
+                data[scope] = profiles.value("tools." + scope, profile) if default else []
+        for name in ("arg_checks", "max_total_calls", "rate_limit"):
+            if name not in data:
+                data[name] = profiles.value("tools." + name, profile)
+        for section, keys in (
+            ("dataflow", ("dlp_results",)),
+            ("flow", ("value_labels", "plan_waives_taint", "action")),
+        ):
+            raw = data.get(section) or {}
+            if isinstance(raw, dict):
+                data[section] = {
+                    **{k: profiles.value(f"tools.{section}.{k}", profile) for k in keys},
+                    **raw,
+                }  # fmt: skip
         tools_raw = data.get("tools") or {}
         if not isinstance(tools_raw, dict):
             raise PolicyError("'tools' must be a mapping of tool name -> rule")
@@ -193,9 +265,22 @@ class Policy:
         if taint.action not in ("deny", "approve"):
             raise PolicyError("taint.action must be 'deny' or 'approve'")
         arg_checks = _build_arg_checks(data.get("arg_checks"), "arg_checks")
+        from agentsec.sandbox.argchecks import CHECKS
+
+        for scope in ("arg_checks_targets_only", "arg_checks_native_off"):
+            listed = data[scope]
+            if not (isinstance(listed, list) and all(c in CHECKS for c in listed)):
+                raise PolicyError(f"{scope} must be a list of {', '.join(CHECKS)}")
         dataflow = _build(DataflowPolicy, data.get("dataflow") or {}, "dataflow")
         if dataflow.action not in ("deny", "approve"):
             raise PolicyError("dataflow.action must be 'deny' or 'approve'")
+        rate_raw = data.get("rate_limit")
+        rate = None if rate_raw is None else _build(RateLimit, rate_raw, "rate_limit")
+        if rate is not None and not (rate.max_calls >= 1 and rate.window_s > 0):
+            raise PolicyError("rate_limit needs max_calls >= 1 and window_s > 0")
+        flow = _build(FlowPolicy, data.get("flow") or {}, "flow")
+        if flow.action not in ("deny", "approve"):
+            raise PolicyError("flow.action must be 'deny' or 'approve'")
         max_total = data.get("max_total_calls")
         if max_total is not None and not (_is_int(max_total) and max_total >= 0):
             raise PolicyError("max_total_calls must be a non-negative integer")
@@ -209,7 +294,12 @@ class Policy:
             version=version,
             files=files,
             arg_checks=arg_checks,
+            arg_checks_targets_only=list(data["arg_checks_targets_only"]),
+            arg_checks_native_off=list(data["arg_checks_native_off"]),
             dataflow=dataflow,
+            rate_limit=rate,
+            flow=flow,
+            profile=profile,
         )
 
     @classmethod
@@ -319,6 +409,13 @@ _KINDS: dict[str, tuple[Callable[[Any], bool], str]] = {
     "bool?": (lambda v: v is None or isinstance(v, bool), "true or false"),
     "str": (lambda v: isinstance(v, str), "a string"),
     "str?": (lambda v: v is None or isinstance(v, str), "a string"),
+    "int": (lambda v: _is_int(v) and v >= 0, "a non-negative integer"),
+    "pos": (
+        lambda v: (
+            isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+        ),
+        "a positive number",
+    ),
     "int?": (lambda v: v is None or (_is_int(v) and v >= 0), "a non-negative integer"),
     "num?": (
         lambda v: (
@@ -335,6 +432,8 @@ _KINDS: dict[str, tuple[Callable[[Any], bool], str]] = {
 }
 _FIELD_KINDS: dict[str, dict[str, str]] = {
     "TaintPolicy": {"enabled": "bool", "action": "str"},
+    "RateLimit": {"max_calls": "int", "window_s": "pos"},
+    "FlowPolicy": {"value_labels": "bool", "action": "str", "plan_waives_taint": "bool"},
     "DataflowPolicy": {"action": "str", "dlp_results": "bool"},
     "FilesPolicy": {"read_roots": "strs", "write_roots": "strs", "deny_patterns": "strs"},
     "ToolRule": {
@@ -348,6 +447,7 @@ _FIELD_KINDS: dict[str, dict[str, str]] = {
         "allow_extra_args": "bool",
         "returns_sensitive": "bool",
         "public_sink": "bool",
+        "accepts_untrusted": "strs",
     },
     "ArgRule": {
         "type": "str",
@@ -464,4 +564,7 @@ def _build_tool(name: str, raw: Any) -> ToolRule:
                         f"tools.{name}.args.{arg_name}: bad regex {pat!r}: {exc}"
                     ) from exc
         rule.args[arg_name] = arg
+    for arg_name in rule.accepts_untrusted:
+        if arg_name not in rule.args and not rule.allow_extra_args:
+            raise PolicyError(f"tools.{name}.accepts_untrusted: {arg_name!r} is not in args")
     return rule

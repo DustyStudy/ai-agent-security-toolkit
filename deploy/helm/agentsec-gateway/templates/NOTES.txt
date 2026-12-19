@@ -1,0 +1,6 @@
+agentsec gateway {{ .Chart.AppVersion }}: {{ .Values.replicaCount }} replica(s), identity mode {{ default "header" (default dict .Values.config.identity).mode }}.
+
+Each pod's name is its replica id: its audit chain is /var/lib/agentsec/audit-<pod>.jsonl
+(verify one chain per file). {{ if .Values.redis.existingSecret }}Limits are shared through Redis.{{ else }}Limits are per pod (no Redis configured).{{ end }}
+
+Check a replica:  kubectl exec {{ include "agentsec.fullname" . }}-0 -c gateway -- python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9090/readyz').read())"

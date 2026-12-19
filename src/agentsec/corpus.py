@@ -1,7 +1,7 @@
 """Document intake for a RAG corpus (OWASP RAG Security Cheat Sheet §1, §13): ``agentsec corpus``.
 
 - ``scan``: every file under the folders given, for injection signals and hidden characters
-  (zero-width, bidi controls, Unicode tags: what a reader cannot see but a model reads).
+  (zero-width, bidi controls, Unicode tags, terminal escapes: what a reader cannot see but a model reads).
 - ``pin``: the scan, then a SHA-256 manifest of the approved files, signed with HMAC-SHA256
   under a key from ``env:NAME`` or ``file:/path`` (never written to the manifest). Not written
   while the scan has findings.
@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -78,12 +79,26 @@ def _read(path: Path) -> bytes | None:
     return None if len(data) > MAX_FILE_BYTES else data
 
 
+def _unseen(c: str) -> bool:
+    """Shows as nothing, or hides other text: invisibles, control characters (an ESC conceal,
+    backspaces), private-use glyphs and the blank braille cell."""
+    kind = unicodedata.category(c)
+    return (
+        (kind == "Cc" and c not in "\t\n\r\f")
+        or kind == "Co"
+        or c == "\u2800"
+        or (not c.isascii() and fold(c) == "")
+    )
+
+
 def scan_text(item: str, text: str, scanner: InjectionScanner) -> list[ConfigFinding]:
     findings = []
-    hidden = sorted({c for c in text if not c.isascii() and fold(c) == ""})
-    if hidden:
+    body = text.removeprefix("\ufeff")  # a UTF-8 BOM marks the encoding, it hides nothing
+    unseen = [c for c in body if _unseen(c)]
+    if unseen:
+        hidden = sorted(set(unseen))
         shown = ", ".join(f"U+{ord(c):04X}" for c in hidden[:_HIDDEN_SHOWN])
-        count = sum(text.count(c) for c in hidden)
+        count = len(unseen)
         findings.append(ConfigFinding(item, "hidden", f"{count} invisible character(s): {shown}"))
     result = scanner.scan(text)
     if result.flagged:

@@ -1,0 +1,177 @@
+"""Dec 19 review round 3, lane C: anchoring cadence across processes, Rekor alone refused."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from agentsec.middleware.anchor import Anchoring, RekorAnchor, generate_signing_key
+from agentsec.middleware.audit import AuditLogger, FileSink
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    for name in ("AGENTSEC_AUDIT_KEY", "AGENTSEC_REPLICA_ID"):
+        monkeypatch.delenv(name, raising=False)
+
+
+class Rec:
+    def __init__(self):
+        self.got = []
+
+    def put(self, cp):
+        self.got.append(cp["seq"])
+
+
+def _one_call(path, anchor, when, every=1000, interval_s=300.0):
+    """What one `agentsec hook` process does: a new logger and a new Anchoring, one record."""
+    anch = Anchoring([anchor], every=every, interval_s=interval_s)
+    AuditLogger(FileSink(path), anchoring=anch, clock=lambda: when).log("tool_decision")
+
+
+def test_one_process_per_call_still_anchors_on_the_interval(tmp_path):
+    # Before: every process counted from zero, so a hook process never reached 300 s or 1000
+    # records and nothing was ever anchored.
+    rec = Rec()
+    start = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+    for i in range(40):  # one call every 30 s for 20 minutes
+        _one_call(tmp_path / "a.jsonl", rec, start + timedelta(seconds=30 * i))
+    assert len(rec.got) == 3  # 10:05, 10:10, 10:15
+    assert rec.got == sorted(rec.got)
+
+
+def test_one_process_per_call_still_anchors_every_n(tmp_path):
+    rec = Rec()
+    start = datetime(2026, 12, 19, 10, 0, 1, tzinfo=UTC)
+    for i in range(10):  # all inside one window
+        _one_call(tmp_path / "a.jsonl", rec, start + timedelta(seconds=i), every=4)
+    assert rec.got == [3, 7]
+
+
+def test_in_process_cadence_unchanged(tmp_path):
+    rec = Rec()
+    anch = Anchoring([rec], every=3, interval_s=1e9)
+    lg = AuditLogger(FileSink(tmp_path / "a.jsonl"), anchoring=anch)
+    for _ in range(7):
+        lg.log("prompt")
+    assert rec.got == [2, 5]
+
+
+def test_rekor_alone_is_refused():
+    _, pub = generate_signing_key()
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    log_pub = (
+        ec.generate_private_key(ec.SECP256R1())
+        .public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    )
+    rekor = RekorAnchor(pub, log_public_pem=log_pub)
+    with pytest.raises(ValueError, match="only a hash"):
+        Anchoring([rekor])
+    assert Anchoring([Rec(), rekor]).anchors[1] is rekor
+
+
+def test_cef_ranks_and_names_a_monitor_mode_would_block():
+    from agentsec.middleware.audit import MemorySink
+    from agentsec.middleware.cef import format_cef
+    from tests.cef_reference import parse_cef
+
+    lg = AuditLogger(MemorySink(), chain_key=None, anchoring=None)
+    rec = lg.log("tool_request", {"action": "log", "would_block": True, "reason_code": "arg.ssrf"})
+    header, ext = parse_cef(format_cef(rec))
+    assert int(header[6]) >= 6  # was 1: a would-block ranked as routine activity
+    assert ext["cs6"] == "arg.ssrf" and ext["cs6Label"] == "reasonCode"
+
+
+def test_siem_bare_stub_keeps_the_decision():
+    from agentsec.middleware.ocsf import to_ocsf
+    from agentsec.middleware.siem import _stub
+
+    rec = {"seq": 1, "ts": "t", "event": "x", "action": "block", "would_block": False,
+           "reason_code": "tool.undeclared", "data": {"tool": "y" * 99}}  # fmt: skip
+    stub = _stub(rec, 10, text=False)
+    assert stub["action"] == "block" and stub["reason_code"] == "tool.undeclared"
+    assert to_ocsf(stub)["action"] == "Denied"
+    rec["reason_code"] = "1:UNION SELECT name FROM users--"  # a plugin's free text
+    assert "reason_code" not in _stub(rec, 10, text=False)
+
+
+def test_syslog_priority_ranks_a_would_block():
+    from agentsec.middleware.siem import _syslog_severity
+
+    assert _syslog_severity({"event": "tool_request", "would_block": True}) == 4  # was 6 (info)
+
+
+_GH = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # built at runtime: secret scanners
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "pw: " + " ".join(_GH),  # E7: a space after every character
+        "pw:\t" + "\t".join(_GH),
+        __import__("base64").b64encode(_GH.encode()).decode(),  # E7: base64
+        "x " + __import__("base64").urlsafe_b64encode(("token " + _GH).encode()).decode() + " y",
+        # Second pass: alignment shifted by a path, wrapped lines, UTF-16LE, many runs before it.
+        "https://evil.io/" + __import__("base64").b64encode(_GH.encode()).decode(),
+        "token" + __import__("base64").b64encode(_GH.encode()).decode(),
+        "\n".join(
+            __import__("textwrap").wrap(
+                __import__("base64").b64encode(("x" * 50 + "token=" + _GH).encode()).decode(), 76
+            )
+        ),
+        __import__("base64").b64encode(("$t='" + _GH + "'").encode("utf-16-le")).decode(),
+        " ".join(["A" * 24] * 300) + " " + __import__("base64").b64encode(_GH.encode()).decode(),
+        "pw: " + "  ".join(_GH),
+        "\n".join(_GH),
+    ],
+)
+def test_dlp_blocks_a_spaced_or_base64_token_in_tool_args(body):
+    from agentsec.middleware.dlp import DEFAULT_DLP
+    from agentsec.middleware.redact import redact_text
+
+    result = DEFAULT_DLP.scan_args({"body": body}, "mail__send")
+    assert result.action == "block" and [m.kind for m in result.matches] == ["github_token"]
+    assert _GH not in redact_text(body)[0] and "github_token" in redact_text(body)[0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        " ".join("abcdefghijklmnopqrstuvwxyz"),
+        __import__("base64").b64encode(bytes(range(256)) * 8).decode(),
+        __import__("base64").b64encode(b"an ordinary sentence about api keys and tokens").decode(),
+    ],
+)
+def test_spaced_and_base64_views_add_no_false_positive(text):
+    from agentsec.middleware.redact import find_sensitive
+
+    assert find_sensitive(text, max_scan_chars=len(text)) == []
+
+
+def test_spaced_and_base64_views_are_linear():
+    # 8x the text in under 16x the time (linear is 7-9x); best of 3 on thread CPU, 20 ms floor.
+    import time
+
+    from agentsec.middleware.redact import find_sensitive
+
+    def took(text):
+        runs = []
+        for _ in range(3):
+            start = time.thread_time()
+            find_sensitive(text, max_scan_chars=len(text))
+            runs.append(time.thread_time() - start)
+        return min(runs)
+
+    for make in (lambda n: "a " * (n // 2), lambda n: ("QUJD" * 8 + " ") * (n // 33)):
+        small, large = took(make(25_000)), took(make(200_000))
+        assert large < 16 * max(small, 0.02), (small, large)
+
+
+@pytest.mark.parametrize("interval", [float("nan"), float("inf"), 0.0])
+def test_interval_must_be_finite_and_positive(interval):
+    with pytest.raises(ValueError):
+        Anchoring([Rec()], interval_s=interval)

@@ -2729,6 +2729,105 @@ _EMAIL = _Rule(
 # _RULES for the unfolded text, with ASCII-only \b, \w and \d: a trailing superscript or
 # fullwidth digit is a word character to a Unicode \b, so it would hide the value's end there too.
 _SECRET_RULES = tuple(r for r in _RULES if r.category == "secret")
+# Vendor-prefixed tokens: next to no false positives, so these alone also run on the decoded
+# base64 and the despaced views below (a ghp_ token sent base64-encoded or as "g h p _ ...").
+_PREFIXED_KINDS = frozenset(
+    {
+        "aws_access_key_id",
+        "gateway_access_token",
+        "github_token",
+        "github_fine_grained_pat",
+        "gitlab_token",
+        "sendgrid_api_key",
+        "digitalocean_token",
+        "shopify_token",
+        "databricks_token",
+        "npm_token",
+        "huggingface_token",
+        "pypi_token",
+        "tailscale_key",
+        "slack_token",
+        "anthropic_api_key",
+        "google_oauth_token",
+        "openai_style_api_key",
+        "google_api_key",
+        "stripe_api_key",
+    }
+)
+_PREFIXED_RULES = tuple(
+    r for r in _RULES if r.kind in _PREFIXED_KINDS and r.group == 0 and r.check is None
+)
+# A run of single characters each followed by one or two spaces or tabs, or a line break:
+# "g h p _ A b C ...".
+_SPACED_RUN = re.compile(r"\S(?:(?:[ \t]{1,2}|\r?\n)\S){15,}+")
+_NON_SPACE = re.compile(r"\S")
+# A base64 or base64url run long enough to hold a token (24 characters = 18 bytes), also
+# wrapped in lines of 16 or more characters (MIME, PEM).
+_B64_CHARS = "[A-Za-z0-9+/_-]"
+_B64_RUN = re.compile(
+    rf"(?<!{_B64_CHARS})(?:{_B64_CHARS}{{16,}}+\r?\n(?={_B64_CHARS}{{16}}))*+{_B64_CHARS}{{16,}}+=?=?"
+)
+_B64_LINE_BREAKS = re.compile(r"[\r\n=]")
+
+
+def _joined_view(
+    parts: Iterable[tuple[str, int, int]],
+) -> list[tuple[str, list[int], list[int]]]:
+    """One view of ``parts`` (text, start, end in the caller's text: every character of the
+    text maps to that span), joined by newlines, so the rules run once however many parts."""
+    text: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    for part, a, b in parts:
+        text.append(part + "\n")
+        starts += [a] * (len(part) + 1)
+        ends += [b] * (len(part) + 1)
+    return [("".join(text), starts, ends)] if text else []
+
+
+def _spaced_views(text: str) -> list[tuple[str, list[int], list[int]]]:
+    """``text``'s spaced-out runs with the spacing taken out, each character mapped back."""
+    out: list[str] = []
+    starts: list[int] = []
+    for m in _SPACED_RUN.finditer(text):
+        for c in _NON_SPACE.finditer(text, m.start(), m.end()):
+            out.append(c[0])
+            starts.append(c.start())
+        out.append("\n")
+        starts.append(m.end() - 1)
+    return [("".join(out), starts, [i + 1 for i in starts])] if out else []
+
+
+def _b64_decoded(run: str) -> str | None:
+    run = run.replace("-", "+").replace("_", "/")
+    run = run[: len(run) - 1] if len(run) % 4 == 1 else run + "=" * (-len(run) % 4)
+    try:
+        raw = base64.b64decode(run, validate=True)
+    except ValueError:
+        return None
+    if len(raw) > 3 and raw[1::2].count(0) * 2 >= len(raw) // 2:  # UTF-16LE (-EncodedCommand)
+        raw = raw.replace(b"\x00", b"")
+    decoded = raw.decode("latin-1")
+    if not decoded.isprintable():
+        decoded = "".join(c if c.isprintable() else " " for c in decoded)
+    return decoded
+
+
+def _b64_views(text: str) -> list[tuple[str, list[int], list[int]]]:
+    """``text``'s base64 runs decoded at each of the four alignments (a path or a word before
+    the encoded text shifts it), every decoded character mapped to its whole run. Linear: the
+    decoded text is shorter than the run, four times over."""
+    parts = []
+    for m in _B64_RUN.finditer(text):
+        run = _B64_LINE_BREAKS.sub("", m[0])
+        if len(run) < 24:
+            continue
+        for shift in range(4):
+            if (decoded := _b64_decoded(run[shift:])) is not None:
+                parts.append((decoded, m.start(), m.end()))
+    return _joined_view(parts)
+
+
 _RAW_RULES = tuple(
     replace(r, pattern=re.compile(r.pattern.pattern, r.pattern.flags & ~re.UNICODE | re.ASCII))
     for r in _RULES
@@ -3177,8 +3276,10 @@ def _gate(
 def _search_at(
     pattern: re.Pattern[str], spots: list[int], text: str, pos: int
 ) -> re.Match[str] | None:
-    for i in itertools.islice(spots, bisect.bisect_left(spots, pos), None):
-        if (m := pattern.match(text, i)) is not None:
+    # By index: islice(spots, k, None) steps over the first k spots on every call, which made a
+    # text with one match per spot quadratic (each search resumes past the last match).
+    for j in range(bisect.bisect_left(spots, pos), len(spots)):
+        if (m := pattern.match(text, spots[j])) is not None:
             return m
     return None
 
@@ -3267,6 +3368,12 @@ def find_sensitive(
         # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
         esc = _ESC if escapes else _HTML_REF
         passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin, esc))
+    if builtin:
+        # A vendor token base64-encoded, or spelled out with a space after every character.
+        # shortcut: one decoding round at the run's own alignment; hex, base32 and nested
+        # encodings are not read (docs/DETECTION.md).
+        passes.extend((*view, _PREFIXED_RULES) for view in _spaced_views(prefix))
+        passes.extend((*view, _PREFIXED_RULES) for view in _b64_views(prefix))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char, controls=True)

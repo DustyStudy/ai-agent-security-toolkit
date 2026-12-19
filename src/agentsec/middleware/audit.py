@@ -470,6 +470,7 @@ class _ChainHead:
     # The chain key every logger on this head writes with: rotate_key() changes it for all.
     secret: bytes | None = None
     kid: str | None = None
+    ts: Any = None  # the last record's ts: a new process's anchoring cadence starts from it
 
 
 # Chain heads shared by every logger on one file in this process; an entry goes away with
@@ -651,6 +652,7 @@ class AuditLogger:
                     )
             head.seq = int(last["seq"]) + 1 if last else 0
             head.prev_hash = str(last["hash"]) if last else GENESIS_HASH
+            head.ts = last.get("ts") if last else None
             head.secret = chain_key
             head.kid = new_kid
         self._head = head
@@ -684,7 +686,8 @@ class AuditLogger:
             self.sink.write(record)
             head.seq += 1
             head.prev_hash = record["hash"]
-        self._after(record)
+            prev_ts, head.ts = head.ts, record["ts"]
+        self._after(record, prev_ts)
         return record
 
     def rotate_key(self, new_key: bytes) -> dict[str, Any]:
@@ -727,7 +730,8 @@ class AuditLogger:
             head.seq += 1
             head.prev_hash = record["hash"]
             head.secret, head.kid = new_key, new_kid
-        self._after(record)
+            prev_ts, head.ts = head.ts, record["ts"]
+        self._after(record, prev_ts)
         if self.anchoring is not None:
             # Anchor the handover now: until a checkpoint past it exists, whoever holds the old
             # key can cut the log at the rotation and go on under the old key.
@@ -736,9 +740,9 @@ class AuditLogger:
                 _LOG.error("audit key rotation at seq %s is not anchored yet", record["seq"])
         return record
 
-    def _after(self, record: dict[str, Any]) -> None:
+    def _after(self, record: dict[str, Any], prev_ts: Any = None) -> None:
         if self.anchoring is not None:
-            self.anchoring.observe(self, record)
+            self.anchoring.observe(self, record, prev_ts=prev_ts)
         if self.observer is not None:
             try:
                 self.observer(self, record)

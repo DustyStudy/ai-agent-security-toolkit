@@ -51,11 +51,37 @@ def test_google_key_is_bounded_by_its_length() -> None:
     assert [f.kind for f in find_sensitive(f"k {word_end} k")] == ["google_api_key"]
 
 
+class _CountedSpots(list[int]):
+    """Counts the spots a search touches, by iteration or by index."""
+
+    touched = 0
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        for x in super().__iter__():
+            self.touched += 1
+            yield x
+
+    def __getitem__(self, i):  # type: ignore[no-untyped-def]
+        self.touched += 1
+        return super().__getitem__(i)
+
+
+def test_search_at_resumes_without_stepping_over_earlier_spots() -> None:
+    # The cause of the round-3 flake: islice(spots, k, None) walked the first k spots on every
+    # resumed search, so a text with a match at each spot was quadratic. Counted, not timed.
+    import re
+
+    from agentsec.middleware.redact import _search_at
+
+    spots = _CountedSpots(range(0, 100_000, 10))
+    assert _search_at(re.compile("x"), spots, "a" * 100_000 + "x", 99_990) is None
+    assert spots.touched <= 40, spots.touched  # the bisect (~14) and the last spot, not 10,000
+
+
 def test_google_key_rule_is_linear() -> None:
-    # Scaling, not a wall-clock bound (a slow runner took over 2s for the large size): 4x the
-    # text in under 8x the time.
-    # Best of 3 on thread CPU: the prefilter made the small case a few ms, where one load spike
-    # on a parallel run broke the ratio. The 20 ms floor is above Windows' ~16 ms clock tick.
+    # Scaling, not a wall-clock bound: 8x the text in under 16x the time. The quadratic resume
+    # (see above) took 25-30x on the second input; linear is 7-8x. Best of 3 on thread CPU, with
+    # a 20 ms floor above Windows' ~16 ms clock tick.
     def took(text: str) -> float:
         runs = []
         for _ in range(3):
@@ -65,8 +91,8 @@ def test_google_key_rule_is_linear() -> None:
         return min(runs)
 
     for make in (lambda n: "AIza" + "-" * n, lambda n: ("AIza" + "a" * 34 + "-") * (n // 39)):
-        small, large = took(make(50_000)), took(make(200_000))
-        assert large < 8 * max(small, 0.02), (small, large)
+        small, large = took(make(50_000)), took(make(400_000))
+        assert large < 16 * max(small, 0.02), (small, large)
 
 
 @pytest.mark.parametrize(

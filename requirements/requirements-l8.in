@@ -1,0 +1,2 @@
+# Lane L8 evaluation harnesses: AgentDojo benchmark (optional; tests skip without it).
+agentdojo==0.1.35

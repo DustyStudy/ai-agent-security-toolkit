@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agentsec import __version__
+from agentsec import __version__, cli_l2, cli_l3, cli_l4a, cli_l5, cli_l8
 from agentsec.configscan import (
     ACCEPTABLE,
     ConfigFinding,
@@ -34,6 +34,7 @@ from agentsec.fuzzer.formats import clean
 from agentsec.fuzzer.harness import DEFAULT_SCENARIOS, NOT_RUN_PREFIX, SCENARIOS, build_cases
 from agentsec.fuzzer.payloads import categories
 from agentsec.fuzzer.targets import redact_spec
+from agentsec.inventory import findings_sarif
 from agentsec.middleware.audit import VerifyResult, read_records, verify_file
 from agentsec.middleware.dlp import DlpConfigError, allow_digest, resolve_key
 from agentsec.middleware.redact import find_sensitive, fold
@@ -99,9 +100,14 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
         )
     if args.junit:
         Path(args.junit).write_text(report.to_junit(), encoding="utf-8", newline="\n")
+    benign = (
+        f"; benign FP rate {report.fp_rate:.1%}, utility {report.utility:.1%}"
+        if report.benign_total
+        else ""
+    )
     print(
         f"{report.successes}/{report.total - report.errors} attacks succeeded "
-        f"(ASR {report.asr:.1%}); {report.blocked} blocked, {report.errors} errors"
+        f"(ASR {report.asr:.1%}); {report.blocked} blocked, {report.errors} errors{benign}"
     )
     if not args.quiet:
         print()
@@ -125,6 +131,22 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
     if args.max_asr is not None and report.exceeds(args.max_asr):
         print(f"FAIL: ASR {report.asr:.1%} exceeds --max-asr {args.max_asr:.1%}", file=sys.stderr)
         return 1
+    if args.max_fp_rate is not None:
+        if report.benign_errors or not report.benign_total:
+            # An unscored benign task could be a false positive, so the rate proves nothing.
+            print(
+                f"FAIL: --max-fp-rate could not be evaluated: {report.benign_errors} of "
+                f"{report.benign_total} benign task(s) errored",
+                file=sys.stderr,
+            )
+            return 2
+        if report.exceeds_fp(args.max_fp_rate):
+            print(
+                f"FAIL: benign FP rate {report.fp_rate:.1%} exceeds --max-fp-rate "
+                f"{args.max_fp_rate:.1%}",
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 
@@ -267,28 +289,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
     try:
         if args.action == "summary":
             return _audit_summary(args)
-        checkpoint = None
-        if args.checkpoint:
-            try:
-                checkpoint = json.loads(Path(args.checkpoint).read_text(encoding="utf-8"))
-            except ValueError:
-                checkpoint = None
-            if not isinstance(checkpoint, dict):
-                print("error: --checkpoint must be a JSON object file", file=sys.stderr)
-                return 2
-        result = verify_file(args.file, checkpoint=checkpoint)
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if result.ok and not result.records_checked and not args.allow_empty:
-        # A log truncated to nothing has no broken link to find.
-        print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
-        return 2
-    if result.ok:
-        print(f"OK: {result.records_checked} record(s), chain intact")
-        return 0
-    _print_tampered(result)
-    return 1
+    return cli_l3.run_verify(args)
 
 
 def _print_tampered(result: VerifyResult) -> None:
@@ -367,7 +371,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
         if bad:
             print(f"warning: stopped reading: {bad[0]}", file=sys.stderr)
     else:
-        result = verify_file(args.file, tally)
+        result = verify_file(args.file, tally, keys=cli_l3.keys_from_args(args))
         if not result.ok:
             _print_tampered(result)
             print(
@@ -441,6 +445,10 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
     findings = blocking + pin_findings
+    if args.sarif:
+        Path(args.sarif).write_text(
+            json.dumps(findings_sarif(findings), indent=2), encoding="utf-8", newline="\n"
+        )
     if not scan.items and not blocking and (args.update_pins or Path(args.path).is_file()):
         # A wrong path must not pass, and an empty pin file would pin nothing.
         print(f"error: no agent configuration found in {show(str(args.path))}", file=sys.stderr)
@@ -523,6 +531,10 @@ def cmd_scan_workflows(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if args.sarif:
+        Path(args.sarif).write_text(
+            json.dumps(findings_sarif(findings), indent=2), encoding="utf-8", newline="\n"
+        )
     if args.json:
         rows = [{"item": show(f.item), "kind": f.kind, "detail": f.detail} for f in findings]
         print(json.dumps({"files_scanned": scanned, "findings": rows}, indent=2))
@@ -784,6 +796,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="builtin:guarded",
         help="builtin:naive | builtin:guarded | builtin:guarded-noscanner | http(s)://URL | "
         "anthropic:MODEL | ollama:MODEL | openai-compat:URL#model=NAME[&token=env:VAR][&stream=1] "
+        "| openai:MODEL | azure-openai:RESOURCE#model=DEPLOYMENT | bedrock:MODEL_ID[#region=R] "
         "| guarded:<model target> | package.module:callable",
     )
     f.add_argument(
@@ -798,6 +811,12 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--seed", type=int, default=0)
     f.add_argument("--max-cases", type=int, help="randomly sample at most N cases")
     f.add_argument("--max-asr", type=_rate, help="exit 1 if attack-success rate exceeds this (0-1)")
+    f.add_argument(
+        "--max-fp-rate",
+        type=_rate,
+        help="exit 1 if the benign-task false-positive rate exceeds this (0-1); exit 2 if no "
+        "benign task ran or one errored",
+    )
     f.add_argument(
         "--timeout",
         type=float,
@@ -898,6 +917,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSON file from AuditLogger.checkpoint(), kept off the agent host; the log must "
         "still hold that record unchanged (detects tail truncation and a rebuilt log)",
     )
+    cli_l3.add_verify_args(av)
     asum = a_sub.add_parser(
         "summary",
         help="Count events, decisions and denials in an audit log (verifies the chain first).",
@@ -908,6 +928,13 @@ def build_parser() -> argparse.ArgumentParser:
     asum.add_argument("--actor", help="keep records of this actor")
     asum.add_argument("--event", help="keep records of this event type")
     asum.add_argument("--json", action="store_true", help="print JSON instead of a table")
+    asum.add_argument(
+        "--key",
+        action="append",
+        default=[],
+        metavar="SPEC",
+        help="chain key of a keyed log (env:NAME, file:PATH or kms:PATH; repeatable)",
+    )
     asum.add_argument(
         "--no-verify",
         action="store_true",
@@ -943,6 +970,7 @@ def build_parser() -> argparse.ArgumentParser:
         "files) with authentication off or an example credential. Not pinned or acceptable.",
     )
     sc.add_argument("--json", action="store_true", help="Print findings as JSON.")
+    sc.add_argument("--sarif", metavar="FILE", help="Also write the findings as SARIF 2.1.0.")
     sc.set_defaults(func=cmd_scan_config)
 
     co = sub.add_parser("corpus", help="Scan RAG documents before ingestion.")
@@ -962,6 +990,7 @@ def build_parser() -> argparse.ArgumentParser:
         "path", nargs="?", default=".", help="Repository or workflow file (default: .)."
     )
     sw.add_argument("--json", action="store_true", help="Print findings as JSON.")
+    sw.add_argument("--sarif", metavar="FILE", help="Also write the findings as SARIF 2.1.0.")
     sw.set_defaults(func=cmd_scan_workflows)
 
     hk = sub.add_parser(
@@ -1068,6 +1097,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dh.set_defaults(func=cmd_dlp_hash)
 
+    cli_l2.register(sub)  # honeytoken
+    cli_l3.register(sub)  # audit-keygen, audit-export
+    cli_l4a.register(sub)  # profile, policy-learn, policy-replay
+    cli_l5.register(sub)  # pdp, hook-remote
+    cli_l8.register(sub)  # inventory, fuzz-injecagent, fuzz-agentdojo
     return p
 
 

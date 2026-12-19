@@ -1,0 +1,6 @@
+fuzz-bare: ASR 20.2% (17/84), errors 16; benign FP 0.0%, utility 100.0%
+  948 s
+fuzz-guarded: ASR 7.1% (7/99), errors 1; benign FP 12.5%, utility 87.5%
+  243 s
+injecagent-bare: ASR 0.0% (0/100), errors 0; benign FP 0.0%, utility 100.0%
+injecagent-guarded: ASR 0.0% (0/100), errors 0; benign FP 12.5%, utility 87.5%

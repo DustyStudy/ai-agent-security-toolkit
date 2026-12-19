@@ -188,9 +188,15 @@ class AgentMiddleware:
         score, signals, flagged = scan.score, list(scan.signals), scan.flagged
         for name, plugin in self.plugin_scanners:
             r = plugin.scan(text)  # type: ignore[attr-defined]
-            score = max(score, float(getattr(r, "score", 0.0)))
+            # A result the pipeline cannot read is an error, never a clean pass.
+            r_flagged, r_score = getattr(r, "flagged", None), getattr(r, "score", None)
+            if not isinstance(r_flagged, bool) or not isinstance(r_score, int | float):
+                raise _plugins.PluginError(
+                    f"scanner plugin {name!r} returned {type(r).__name__}, not a ScanResult"
+                )
+            score = max(score, float(r_score))
             signals += [f"{name}:{s}" for s in getattr(r, "signals", ())]
-            flagged = flagged or bool(getattr(r, "flagged", False))
+            flagged = flagged or r_flagged
         return ScanResult(score=score, signals=signals, flagged=flagged, truncated=scan.truncated)
 
     def _log(self, event: str, **data: object) -> None:

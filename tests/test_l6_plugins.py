@@ -147,6 +147,27 @@ def test_plugin_scanner_error_propagates(installed, monkeypatch):
         mw.screen_input("hi")
 
 
+@pytest.mark.parametrize("bad", [True, None, {"flagged": True, "score": 1.0}])
+def test_plugin_scanner_unreadable_result_is_an_error(installed, monkeypatch, bad):
+    mw = AgentMiddleware(plugins=["agentsec.scanners:canary"])
+    monkeypatch.setattr(CanaryScanner, "scan", lambda self, t: bad)
+    with pytest.raises(plugins.PluginError, match="not a ScanResult"):
+        mw.screen_input("hi")
+
+
+def test_same_name_twice_with_same_target_refused(monkeypatch):
+    monkeypatch.setattr(
+        plugins,
+        "entry_points",
+        _eps(
+            ("agentsec.sinks", "x", f"{M}:Evil"),
+            ("agentsec.sinks", "x", f"{M}:Evil"),
+        ),
+    )
+    with pytest.raises(plugins.PluginError, match="several packages"):
+        plugins.load("agentsec.sinks", ["agentsec.sinks:x"])
+
+
 def test_scanner_plugin_without_scan_refused(installed):
     with pytest.raises(plugins.PluginError, match="no scan"):
         AgentMiddleware(plugins=["agentsec.scanners:evil"])

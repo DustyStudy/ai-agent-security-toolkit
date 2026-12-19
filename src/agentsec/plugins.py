@@ -89,7 +89,7 @@ def load(group: str, allow: Iterable[str]) -> dict[str, object]:
         eps = found.get(name, [])
         if not eps:
             raise PluginError(f"plugin {group}:{name} is allowed but not installed")
-        if len({ep.value for ep in eps}) > 1:
+        if len(eps) > 1:
             dists = sorted({_dist(ep) for ep in eps})
             raise PluginError(f"plugin {group}:{name} is claimed by several packages: {dists}")
         try:

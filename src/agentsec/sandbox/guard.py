@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import copy
 import functools
 import hashlib
@@ -14,7 +16,7 @@ import time
 import uuid
 import warnings
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -229,11 +231,21 @@ class Session:
     # Per-value labels (policy flow.value_labels; ToolGuard creates them) and a fixed plan
     # the integrator sets (agentsec.flow.plan.PlanState): calls must follow it.
     flow: ValueLabels | None = field(default=None, repr=False, compare=False)
+    # Names the current attachment of ``plan`` (set whenever ``plan`` is): the key the plan's
+    # taint waiver is decided under.
+    plan_attachment: str = field(default="", init=False, repr=False, compare=False)
     plan: PlanState | None = field(default=None, repr=False, compare=False)
     # The last value-label answer: (call, labels state, argument digest, finding), so the
     # commit re-check of an unchanged call with nothing recorded since does not fingerprint
     # it again.
     label_memo: tuple[Any, Any, bytes, Any] | None = field(default=None, repr=False, compare=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "plan":
+            # Each attachment of a plan is new: a plan detached while the session was tainted
+            # and attached again must not get back the taint waiver its first call decided.
+            object.__setattr__(self, "plan_attachment", f"{self.id}:{uuid.uuid4().hex}")
+        object.__setattr__(self, name, value)
 
     def mark_untrusted(self, source: str) -> None:
         self.tainted = True
@@ -271,6 +283,26 @@ _NON_BOOL_APPROVER_REASON = "approver returned a non-boolean answer"
 # One lock for every guard: a Session shared by several guards (one per MCP server, say) must
 # still count and taint atomically, and the critical section is a few dictionary operations.
 _COMMIT_LOCK = threading.Lock()
+
+# The audit id of the call being decided, on its tool_request, tool_decision, approval,
+# policy_hook and tool_result records: a log reader (policy-learn) pairs concurrent calls of
+# one tool exactly. The model's own call id may be missing or repeated, so the guard makes one.
+_CALL_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "agentsec_call_id", default=None
+)
+# execute() hands its id to the authorize() it calls, which takes it once.
+_HANDOFF: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "agentsec_call_handoff", default=None
+)
+
+
+@contextlib.contextmanager
+def _scope(var: contextvars.ContextVar[str | None], value: str | None) -> Iterator[None]:
+    token = var.set(value)
+    try:
+        yield
+    finally:
+        var.reset(token)
 
 
 def _retrieve(task: asyncio.Future[Any]) -> None:
@@ -721,7 +753,7 @@ class ToolGuard:
                 rule.accepts_untrusted,
                 public_sink=rule.public_sink,
                 tainted=session.tainted,
-                session=session.id,
+                session=session.plan_attachment,
             )
         ):
             return None  # trusted input fixed the tool and every argument untrusted data can't fill
@@ -741,6 +773,11 @@ class ToolGuard:
         ``refuse``: a reason from the caller's own check to deny the call. It is still
         evaluated and audited, but neither the hook, the approver nor DNS is asked.
         """
+        cid = _HANDOFF.get() or uuid.uuid4().hex
+        with _scope(_HANDOFF, None), _scope(_CALL_ID, cid):
+            return self._authorize(call, session, refuse)
+
+    def _authorize(self, call: ToolCall, session: Session | None, refuse: str | None) -> Decision:
         session = session or self.default_session
         decision = self._begin(call, session, refuse)
         if decision.verdict == Verdict.APPROVE and not self.policy.monitor:
@@ -770,6 +807,13 @@ class ToolGuard:
         self, call: ToolCall, session: Session | None = None, refuse: str | None = None
     ) -> Decision:
         """Async :meth:`authorize`. The approver may be a plain function or a coroutine function."""
+        cid = _HANDOFF.get() or uuid.uuid4().hex
+        with _scope(_HANDOFF, None), _scope(_CALL_ID, cid):
+            return await self._aauthorize(call, session, refuse)
+
+    async def _aauthorize(
+        self, call: ToolCall, session: Session | None, refuse: str | None
+    ) -> Decision:
         session = session or self.default_session
         decision = await self._abegin(call, session, refuse)
         if decision.verdict == Verdict.APPROVE and not self.policy.monitor:
@@ -1059,12 +1103,15 @@ class ToolGuard:
         """Authorize then run ``fn(**call.arguments)``. Raises :class:`ToolDenied`."""
         session = session or self.default_session
         call = self._snapshot(call)
-        decision = self.authorize(call, session)
+        cid = uuid.uuid4().hex
+        with _scope(_HANDOFF, cid):
+            decision = self.authorize(call, session)
         if not decision.allowed:
             raise ToolDenied(decision)
         rule = self._rule(call.name)
         if rule is not None:
-            call = self._pin_paths(call, rule, session)
+            with _scope(_CALL_ID, cid):
+                call = self._pin_paths(call, rule, session)
         try:
             result = fn(**call.arguments)
         except Exception as exc:
@@ -1077,7 +1124,8 @@ class ToolGuard:
                 result.close()
             raise TypeError(f"tool {call.name!r} is async; use aexecute()/awrap()")
         self.record_result(call.name, result, session)
-        self._audit("tool_result", session, tool=call.name, result=result)
+        with _scope(_CALL_ID, cid):
+            self._audit("tool_result", session, tool=call.name, result=result)
         return result
 
     async def aexecute(
@@ -1095,12 +1143,15 @@ class ToolGuard:
         """
         session = session or self.default_session
         call = self._snapshot(call)
-        decision = await self.aauthorize(call, session, refuse)
+        cid = uuid.uuid4().hex
+        with _scope(_HANDOFF, cid):
+            decision = await self.aauthorize(call, session, refuse)
         if not decision.allowed:
             raise ToolDenied(decision)
         rule = self._rule(call.name)
         if rule is not None:
-            call = self._pin_paths(call, rule, session)
+            with _scope(_CALL_ID, cid):
+                call = self._pin_paths(call, rule, session)
         try:
             if _is_coroutine_callable(fn):
                 result = await fn(**call.arguments)
@@ -1113,7 +1164,10 @@ class ToolGuard:
             raise
         await asyncio.to_thread(self.record_result, call.name, result, session)
         # Off the event loop: redacting a large result for the record takes seconds.
-        await asyncio.to_thread(self._audit, "tool_result", session, tool=call.name, result=result)
+        with _scope(_CALL_ID, cid):  # to_thread copies the context, so the record gets the id
+            await asyncio.to_thread(
+                self._audit, "tool_result", session, tool=call.name, result=result
+            )
         return result
 
     def _record_failure(self, call_name: str, exc: Exception, session: Session) -> None:
@@ -1222,6 +1276,8 @@ class ToolGuard:
 
     def _audit(self, event: str, session: Session, **data: Any) -> None:
         if self.audit is not None:
+            if (cid := _CALL_ID.get()) is not None:
+                data["call_id"] = cid
             self.audit.log(event, tool_session=session.id, **data)
 
 

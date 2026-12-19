@@ -740,6 +740,7 @@ class Inner:
         self.lengths = sorted(n for f, n in _LENGTHS.items() if f in recorded)
         self.left = _PROBES
         self.seen: set[str] = set()  # tokens already searched: a repeat adds no new hit
+        self.chunked = _CHUNKED in recorded
 
     def _spend(self) -> None:
         self.left -= 1
@@ -770,6 +771,68 @@ class Inner:
                     out.add("t:" + _either_way(k[s : s + n]))
             prev = p
 
+    def chunks(self, data: Iterable[str], out: set[str]) -> None:
+        """Add the recorded windows in ``data``'s pieces, if two or more pieces hold one."""
+        if not self.chunked:
+            return
+        hits: dict[str, list[str]] = {}
+        for k in data:
+            if _WINDOW <= len(k) <= _CHUNK_PIECE_MAX and not _IN_TOKEN_SEPARATORS.search(k):
+                for w in _windows(k):
+                    self._spend()
+                    if _fp(w) in self.recorded:
+                        hits.setdefault(k, []).append(w)
+        if len(hits) >= 2:
+            out.update(w for ws in hits.values() for w in ws)
+
+
+# A sensitive token split into pieces with anything between them ("acct9fqx then 12ab34cd",
+# one piece per argument): a recorded token of _CHUNK_TOKEN_MIN to _CHUNK_TOKEN_MAX letters and
+# digits (both, no "@") also records each window of _WINDOW characters that holds a letter and
+# a digit and occurs in no other token of the value (a shared prefix such as "inv2026" is no
+# secret). A check reads each data token of _WINDOW to _CHUNK_PIECE_MAX characters as windows,
+# and counts them only when two or more different pieces hold one, so one coincidental window
+# is no hit. shortcut: pieces shorter than _WINDOW, and tokens longer than _CHUNK_TOKEN_MAX
+# (still found whole or inside a longer token), are not; shorter windows would match ordinary
+# identifiers. A window shared by two separately recorded values (two results) still counts,
+# and a value holding more than _CHUNK_TOKENS such tokens records none of their windows.
+_WINDOW = 8
+_CHUNK_TOKEN_MIN = 16
+_CHUNK_TOKEN_MAX = 64
+_CHUNK_PIECE_MAX = 40
+_CHUNK_TOKENS = MAX_FINGERPRINTS // 64  # tokens of one value whose windows are recorded
+_CHUNKED = _fp("c:on")
+_LETTER = re.compile(r"[^\W\d_]")
+
+
+def _windows(k: str) -> Iterator[str]:
+    for i in range(len(k) - _WINDOW + 1):
+        w = k[i : i + _WINDOW]
+        if _LETTER.search(w) and any(c.isdigit() for c in w):
+            yield "c:" + _either_way(w)
+
+
+def _chunk_tokens(data: Iterable[str], tokens: set[str]) -> None:
+    """Add ``data``'s chunkable tokens (see _WINDOW) to ``tokens``."""
+    tokens.update(
+        k
+        for k in data
+        if _CHUNK_TOKEN_MIN <= len(k) <= _CHUNK_TOKEN_MAX
+        and "@" not in k
+        and not _IN_TOKEN_SEPARATORS.search(k)
+        and _LETTER.search(k)
+    )
+
+
+def _chunk_keys(tokens: set[str]) -> set[str]:
+    """The windows of ``tokens`` that occur in only one of them, and the marker."""
+    seen: dict[str, int] = {}
+    for k in tokens:
+        for w in set(_windows(k)):
+            seen[w] = seen.get(w, 0) + 1
+    unique = {w for w, n in seen.items() if n == 1}
+    return unique | {"c:on"} if unique else unique
+
 
 # Anything but a letter, digit or "@" (kept: an email's mark) separates pieces.
 _SEPARATORS = re.compile(r"(?:[^\w@]|_)+")
@@ -794,10 +857,13 @@ def _joined_runs(text: str) -> Iterator[str]:
         run = []
 
 
-def _keys(text: str, out: set[str], inner: Inner | None = None) -> None:
+def _keys(
+    text: str, out: set[str], inner: Inner | None = None, chunks: set[str] | None = None
+) -> None:
     """Add to ``out`` what :func:`fingerprints` hashes (collected first, so a repeat across
     readings or within the text is hashed once). Without ``inner`` it records (adds the
-    markers); with it, also the windows of longer tokens that may be a recorded token."""
+    markers; ``chunks`` collects the tokens to record windows of); with it, also the windows
+    of longer tokens that may be a recorded token, and of pieces of one."""
     t = _plain(text)
     toks = {m.strip(".-+") for m in _DATA.findall(t)}
     # Also without separators, on both sides (recording and checking both come here), so a
@@ -810,6 +876,10 @@ def _keys(text: str, out: set[str], inner: Inner | None = None) -> None:
     out.update(
         "t:" + _either_way(r) for r in _joined_runs(t) if len(r) >= 6 and _DATA_MARK.search(r)
     )
+    if inner is not None:
+        inner.chunks(data, out)
+    elif chunks is not None:
+        _chunk_tokens(data, chunks)
     for k in data:
         if inner is not None:
             inner.windows(k, out)
@@ -900,14 +970,23 @@ def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
         if len(parts) > len(values) and len(parts) > 1:
             texts += ["".join(parts), "".join(parts[::-1])]
     texts = list(dict.fromkeys(texts))  # a repeated string adds no fingerprint; read it once
+    # Recording: the tokens of each string (not of the joined readings, whose tokens run into
+    # the next string's) whose windows are recorded, if no other token has them.
+    chunks: set[str] | None = set() if inner is None else None
+    single = set(parts)
     for s in texts:
+        if chunks is not None and len(chunks) > _CHUNK_TOKENS:
+            chunks = None  # shortcut: a value this full of tokens records no windows (memory)
+        mine = chunks if s in single else None
         # Every length is decoded: padding past a cutoff must not hide "carlos%40corp".
         for t in readings(s) if len(s) < _LONG else _long_readings(s):
             keys: set[str] = set()  # hashed per text, so memory stays one text's worth
-            _keys(t, keys, inner)
+            _keys(t, keys, inner, mine)
             for decoded in _decoded_runs(t):
-                _keys(decoded, keys, inner)
+                _keys(decoded, keys, inner, mine)
             out.update(map(_fp, keys))
+    if chunks and len(chunks) <= _CHUNK_TOKENS:
+        out.update(map(_fp, _chunk_keys(chunks)))
     return out
 
 

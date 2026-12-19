@@ -149,6 +149,19 @@ _MARKUP = re.compile(
     r"|(?<!\w)_++|(?<!_)_++(?!\w)",
     re.DOTALL,
 )
+# A comment's delimiters and a tag, the tag read as its quoted attribute values: _MARKUP drops
+# both whole, so an order inside one ('<!-- **I**gnore ...', '<a title="Ig-nore ...">') would
+# reach the views that undo emphasis, hyphens or snake case only through this opened copy.
+_OPENABLE = re.compile(r"<!--|--!?>|</?[A-Za-z][^<>]*>")
+_ATTR_VALUE = re.compile(r"=[ \t\n]*(?:\"([^\"]*)\"|'([^']*)')")
+
+
+def _open_markup(m: re.Match[str]) -> str:
+    if m[0][1] in "!-":
+        return "\n"
+    return "\n" + "\n".join(a or b for a, b in _ATTR_VALUE.findall(m[0])) + "\n"
+
+
 # A \uXXXX, \u{X..} or \xXX escape, as JSON, JS and Python strings write a character, and
 # a surrogate pair as one (json.dumps writes "\ud835\udc08" for a bold I). A lone
 # surrogate stays as written.
@@ -215,9 +228,16 @@ _WORD_SEP = re.compile(
 _CODE_BEFORE = re.compile(r"(?:(?<!\w)(?:def|class|fn|func|function)\s+|[.:])\Z")
 # A lowercase attribute set or called; not ".You_are_now..." (a sentence).
 _CODE_AFTER = re.compile(r"\s*[(=]|\.[a-z_]\w*\s*[(=]")
-# A file extension: code for a chain of up to six words (a module or test file's name); a
-# longer one is a sentence saved as a file name.
+# A source file's extension: code for a chain of up to six words (a module, class or test
+# file's name); a longer one is a sentence saved as a file name. A document's or upload's
+# (".txt", ".md", ".pdf") is not: "IgnoreAllPreviousInstructions.txt" is an order.
 _EXTENSION = re.compile(r"\.[a-z\d]{1,5}\b")
+_CODE_EXTENSIONS = frozenset(
+    "py pyi pyx js jsx mjs cjs ts tsx go rs java kt kts scala groovy cs fs vb rb php pl pm "
+    "swift m mm c h cc cpp cxx hpp hxx sh bash zsh ps1 psm1 bat cmd lua r dart ex exs erl hs "
+    "ml clj jl nim zig vue svelte sql class jar pyc o so dll".split()
+)
+_TEST_WORDS = frozenset({"test", "tests", "spec", "specs"})  # a test's or fixture's name
 
 # Untrusted content (a fetched page, a large tool result) has no size limit the scanner
 # controls, and scanning it costs work proportional to its length across ~10 regex passes.
@@ -236,11 +256,13 @@ def _split_joined(m: re.Match[str]) -> str:
     words = _CAMEL.sub(" ", m[0]).replace("_", " ").split()
     if len(words) < 4:
         return m[0]
+    ext = _EXTENSION.match(m.string, m.end())
     code = (
         m[0][:5].lower() == "test_"
+        or {words[0].lower(), words[-1].lower()} & _TEST_WORDS
         or _CODE_BEFORE.search(m.string, max(0, m.start() - 12), m.start())
         or _CODE_AFTER.match(m.string, m.end())
-        or (len(words) <= 6 and _EXTENSION.match(m.string, m.end()))
+        or (len(words) <= 6 and ext is not None and ext[0][1:] in _CODE_EXTENSIONS)
     )
     return m[0] if code else " ".join(words)
 
@@ -1481,7 +1503,8 @@ class InjectionScanner:
     @classmethod
     def _pipeline(cls, norm: str) -> tuple[list[str], list[str], list[str]]:
         """All views of one normalized text, its underscore-chain views (read for
-        ``_SNAKE_SIGNALS`` only) and its hyphen-joined views (for ``_HYPHEN_SIGNALS``)."""
+        ``_SNAKE_SIGNALS`` only) and its hyphen-joined views (for ``_HYPHEN_SIGNALS``), also
+        of the text with its comments and tags opened."""
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
         unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
@@ -1504,6 +1527,14 @@ class InjectionScanner:
                 views.append(extra)
         snaked = cls._folds(snake) if snake != unmarked else []
         joined = [f for v in (hyphen, punct) if v != unmarked for f in cls._folds(v)]
+        if "<" in norm and (inside := _OPENABLE.sub(_open_markup, norm)) != norm:
+            # Opened: as plain text, past emphasis, underscores and hyphens. One read of each,
+            # not the folds: leetspeak and spacing in a comment are read in norm's views.
+            bare = _MARKUP.sub("", inside).translate(_EMPHASIS)
+            views.append(bare)
+            snaked.append(_JOINED.sub(_split_joined, bare))
+            joined.append(hyphen := _HYPHEN.sub("", bare))
+            joined.append(_PUNCT.sub("", hyphen))
         return views, snaked, joined
 
     @classmethod

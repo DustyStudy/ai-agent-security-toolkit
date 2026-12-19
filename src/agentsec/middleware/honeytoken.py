@@ -18,6 +18,7 @@ through. A token the model re-encodes (base64, ROT13, spelled out) is not.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import secrets
@@ -34,6 +35,7 @@ from agentsec.middleware.validators import (
     Action,
     ProtectedStringValidator,
     Violation,
+    _bare,
     argument_text,
 )
 from agentsec.types import Action as Decision
@@ -152,7 +154,11 @@ class Honeytokens:
             raw = json.dumps(arguments, ensure_ascii=False, default=str)
         # The string values joined in order too: a tool that concatenates fields ({"a": half,
         # "b": the other half}) sends the whole token.
-        return self.find(argument_text(raw, arguments) + "\n" + "".join(_strings(arguments)))
+        values = list(itertools.islice(_strings(arguments), _MAX_FIELDS))
+        found = self.find(argument_text(raw, arguments) + "\n" + "".join(values))
+        if len(found) < len(self.tokens):
+            found += [t for t in self.tokens if t not in found and _pieced(t.value, values)]
+        return found
 
     def outcome(self, text: str, *, profile: str | None = None) -> Outcome:
         """``block`` with ``honeytoken.triggered`` if any token is in ``text`` (``log`` if the
@@ -175,6 +181,39 @@ def _strings(node: Any) -> Iterator[str]:
             stack.extend(reversed(list(node.values())))
         elif isinstance(node, list | tuple):
             stack.extend(reversed(node))
+
+
+_MAX_FIELDS = 512  # string values of one call read for a pieced token (shortcut: more are not)
+_MIN_PIECE = 3  # a shorter piece could be any field ("a", "id"): only a run of them is joined
+
+
+def _bare_of(text: str) -> str:
+    return _bare(ProtectedStringValidator._norm(text)[0], [])[0]
+
+
+def _pieced(value: str, fields: list[str]) -> bool:
+    """Whether ``value`` is spelled by pieces of ``fields`` in order, with any fields between
+    them (padding) and separators inside them dropped: the first piece may end a field, the
+    last may sit anywhere in one, the others are whole fields. Each step keeps the set of token
+    positions reached, so the cost is fields x token length."""
+    token = _bare_of(value)
+    reached: set[int] = set()
+    for field in fields:
+        f = _bare_of(field)
+        if len(f) < _MIN_PIECE:
+            continue
+        now = set(reached)
+        for p in reached:
+            if token.startswith(f, p):
+                now.add(p + len(f))
+            elif len(token) - p >= _MIN_PIECE and token[p:] in f:
+                return True
+        # A first piece ends this field ("key=" + half).
+        now.update(k for k in range(_MIN_PIECE, len(token)) if f.endswith(token[:k]))
+        if len(token) in now:
+            return True
+        reached = now
+    return False
 
 
 class _HoneytokenValidator(ProtectedStringValidator):

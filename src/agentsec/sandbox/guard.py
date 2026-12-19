@@ -644,8 +644,7 @@ class ToolGuard:
         labels = session.flow  # created in _evaluate; _commit holds the lock _labels takes
         if labels is None or not (rule.side_effects or rule.public_sink):
             return None
-        # Recorded fingerprints only grow, so their count plus the overflow label name the state.
-        state = (len(labels._fps), labels._overflow)
+        state = labels.state  # only grows: an unchanged state means nothing new was recorded
         digest = _arguments_digest(call.arguments)
         memo = session.label_memo
         if (
@@ -1107,6 +1106,8 @@ class ToolGuard:
                     continue  # the tool gets the argument as the model wrote it
                 decision = Decision(Verdict.DENY, call.name, reasons)
                 self._audit_decision(call, session, decision)
+                if session.plan is not None:  # the tool never ran: give its plan step back
+                    session.plan.release(call.name, call.arguments)
                 raise ToolDenied(decision)
             args[name] = resolved
         return ToolCall(name=call.name, arguments=args, id=call.id)

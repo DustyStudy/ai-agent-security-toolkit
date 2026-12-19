@@ -40,6 +40,25 @@ unkeyed file: when you set the key, move the old file aside (verify it without `
 new one. Keying a file in place would let anyone with write access rewrite its unkeyed history before
 the next start and have the keyed records vouch for it.
 
+### 1a. Rotating the chain key
+
+A keyed log changes key only through a signed rotation record:
+
+```bash
+# agent stopped (one writer per file)
+agentsec audit-rotate audit.jsonl --key file:/etc/agentsec/chain.key --new-key file:/etc/agentsec/chain2.key
+# then point AGENTSEC_AUDIT_KEY at the new key and start the agent
+```
+
+or `logger.rotate_key(new_key)` in a running process (every logger on that file follows). The
+`audit_key_rotation` record is written under the new key and carries `rotation: {from, to, sig}`,
+where `sig` is the old key's HMAC over the new `key_id`, the record's `seq` and its `prev_hash`.
+Rotation needs the old key: the logger holds only a key that verified the log's last record. Verify
+across it with both keys (`--key old --key new`); with the new key alone the old records fail as
+`unknown_key`. A `key_id` change anywhere else fails as `broken`. With anchoring on, the rotation is
+anchored at once: until a checkpoint past it exists, whoever holds the old key (the usual reason to
+rotate) can cut the log at the rotation and go on under the old key, which only an anchor reveals.
+
 ## 2. Verify
 
 ```bash
@@ -55,11 +74,14 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key \
 | `TAMPERED (truncated)` | 1 | the log ends before the checkpoint's `seq` |
 | `FAIL: checkpoint signature ...` | 1 | `--pubkey` given and the checkpoint is unsigned or forged |
 | `TAMPERED (unkeyed)` | 1 | an unkeyed record where a keyed log is required: `--key` given (or `AGENTSEC_AUDIT_KEY` set), `--require-keyed`, or a keyed checkpoint; someone without the key stripped and rebuilt the chain |
-| `error: ... HMAC-keyed ...; pass --key` | 2 | keyed log, no matching key given |
+| `TAMPERED (unknown_key)` | 1 | a key was given, but a record's `key_id` matches none of them: a forged or foreign record (or you left out a key from before a rotation) |
+| `error: ... HMAC-keyed ...; pass --key` | 2 | keyed log and no key given at all |
 
-Repeat `--key` to verify across a key rotation. A chain key, given or from `AGENTSEC_AUDIT_KEY`,
+`agentsec audit summary` and `agentsec audit-export` take the same `--key`, `--checkpoint`,
+`--pubkey` and `--require-keyed` and exit with the same codes; summary prints nothing for a log that
+fails them. Repeat `--key` to verify across a key rotation (section 1a). A chain key, given or from `AGENTSEC_AUDIT_KEY`,
 means the log must be keyed: to verify an old unkeyed log, run with `AGENTSEC_AUDIT_KEY=` and no `--key`. Library: `verify_file(path, checkpoint=, keys=)`
-returns `VerifyResult.status` in `keyed | unkeyed | broken | truncated | key_required`
+returns `VerifyResult.status` in `keyed | unkeyed | broken | truncated | unknown_key | key_required`
 (`require_keyed=` defaults to true when `keys` are given; `checkpoint=` takes one checkpoint or a list,
 all of which must match).
 
@@ -79,7 +101,8 @@ logger = AuditLogger(sink, chain_key=load_chain_key(), anchoring=anchoring_from_
 | `AGENTSEC_AUDIT_SIGNING_KEY` | Ed25519 private key PEM; checkpoints are signed (`sig_alg`, `pub_id`, `sig`) |
 | `AGENTSEC_AUDIT_ANCHOR_S3` | `bucket` or `bucket/prefix/`: S3 Object Lock, `COMPLIANCE` mode, 400 days |
 | `AGENTSEC_AUDIT_ANCHOR_DIR` | local WORM directory: each checkpoint written once (`O_EXCL`), read-only |
-| `AGENTSEC_AUDIT_ANCHOR_REKOR` | Sigstore Rekor URL (e.g. `https://rekor.sigstore.dev`); needs the signing key |
+| `AGENTSEC_AUDIT_ANCHOR_REKOR` | Sigstore Rekor URL (e.g. `https://rekor.sigstore.dev`); needs the signing key and `AGENTSEC_AUDIT_ANCHOR_REKOR_PUBKEY` |
+| `AGENTSEC_AUDIT_ANCHOR_REKOR_PUBKEY` | path to the Rekor instance's public key PEM, pinned (public instance: `GET /api/v1/log/publicKey`, checked out of band) |
 | `AGENTSEC_AUDIT_ANCHOR_EVERY` | anchor every N records (default 1000) |
 | `AGENTSEC_AUDIT_ANCHOR_INTERVAL_S` | or every N seconds (default 300), whichever comes first |
 
@@ -108,6 +131,10 @@ accepted. One replica's anchors belong to one log file: when you start a new fil
 `AGENTSEC_REPLICA_ID` or anchor prefix.
 S3 anchors are written with `If-None-Match: *`, so a key is never replaced by a newer version.
 Enforce that with a bucket policy that denies `s3:PutObject` unless `s3:if-none-match` is `*`.
+A Rekor answer counts only when it proves the entry was logged: the returned body is the submitted
+`rekord` (with its data as a SHA-256), the signed entry timestamp verifies under the pinned key, the
+inclusion proof leads to the root of a tree head signed by that key, and the tree size and root agree.
+Anything else (including a bare 2xx) fails the anchor, which is logged and counted like any failure.
 
 ## 4. Multiple replicas
 
@@ -122,7 +149,10 @@ Optional top-level fields, covered by the hash: `reason_code`, `action` (`allow|
 `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`). `Outcome.to_dict()` from `agentsec.types` can be passed as is. Pass them as the second positional
 argument so no `data` key can set them: `logger.log("tool_decision", {"action": "block",
 "reason_code": "tool.undeclared", "risk": 0.92}, tool=name)`. `agent_id`/`replica_id` default to the
-logger's. Older records without them still verify.
+logger's. Older records without them still verify. `reason_code`, `remediation` and `agent_id` are
+redacted like `data` values (built-in rules, custom detectors, emails, named values such as
+`--password x`; a non-string value is cleaned as a structure first) and cut at 512 characters with the
+full text's SHA-256 appended. `replica_id` passed per record must match the same pattern.
 
 ## 6. Export: OCSF and OpenTelemetry
 

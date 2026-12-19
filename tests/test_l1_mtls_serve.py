@@ -137,6 +137,7 @@ def server(pki, plain_ssl):
 
 def _get(port, pki, client=None):
     ctx = ssl.create_default_context(cafile=str(pki / "ca.pem"))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     if client:
         ctx.load_cert_chain(str(pki / f"{client}.pem"), str(pki / f"{client}.key"))
     with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:

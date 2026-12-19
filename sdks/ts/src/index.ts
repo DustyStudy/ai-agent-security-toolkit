@@ -164,12 +164,14 @@ export function canonicalJson(v: unknown, depth = 0): string {
   }
   if (typeof v === "string") return str(v);
   if (Array.isArray(v)) return "[" + v.map((x) => canonicalJson(x, depth + 1)).join(",") + "]";
-  if (typeof v === "object") {
+  const proto = typeof v === "object" ? Object.getPrototypeOf(v) : undefined;
+  // Only plain objects: an ArrayBuffer, Map or Date has no own keys and would hash as "{}".
+  if (proto === Object.prototype || proto === null) {
     const o = v as Record<string, unknown>;
     const keys = Object.keys(o).sort(); // default sort is UTF-16 code-unit order
     return "{" + keys.map((k) => str(k) + ":" + canonicalJson(o[k], depth + 1)).join(",") + "}";
   }
-  throw new Error(`${typeof v} is not a JSON type`);
+  throw new Error(`${proto?.constructor?.name ?? typeof v} is not a JSON type`);
 }
 
 export function argsDigest(args: unknown): string {

@@ -96,6 +96,7 @@ public final class PdpTest {
     String forged = Base64.getUrlEncoder().withoutPadding().encodeToString(body.getBytes(StandardCharsets.UTF_8));
     check(refused(null, p[0] + "." + forged + "." + p[2], key, "delete_all", args, null, now), "forged claims");
     check(refused(null, "a.b", key, tool, args, null, now), "not a JWT");
+    check(refused(Credentials.ReplayCache.DISABLED, token, key, tool, args, null, Double.NaN), "NaN clock");
     Credentials.ReplayCache cache = new Credentials.ReplayCache();
     check(!refused(cache, token, key, tool, args, null, now), "first use");
     check(refused(cache, token, key, tool, args, null, now), "replay");

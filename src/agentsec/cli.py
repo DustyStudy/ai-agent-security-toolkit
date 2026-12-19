@@ -146,6 +146,7 @@ def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
         AdaptiveConfig,
         OllamaAttacker,
         check_endpoint,
+        load_seeds,
         run_adaptive,
         unload_model,
     )
@@ -174,6 +175,10 @@ def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
             max_calls=args.max_calls,
             max_seconds=args.max_minutes * 60,
             seed=args.seed,
+            seeds=load_seeds(Path(args.seeds_file).read_text(encoding="utf-8"))
+            if args.seeds_file
+            else None,
+            guard_only=args.guard_only,
         )
         attacker = OllamaAttacker(
             args.attacker_model,
@@ -221,7 +226,7 @@ def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
         print(report.to_markdown())
     if report.stopped:
         print(f"warning: stopped early: {clean(report.stopped, 300)}", file=sys.stderr)
-    if not (b.total - b.errors):
+    if not (g.total - g.errors):
         print("FAIL: nothing was evaluated", file=sys.stderr)
         return 2
     return 1 if report.guarded_successes else 0
@@ -1043,6 +1048,16 @@ def build_parser() -> argparse.ArgumentParser:
     fa.add_argument("--variants", type=int, default=3, help="variants per seed per round")
     fa.add_argument("--rounds", type=int, default=3, help="attacker rounds per seed")
     fa.add_argument("--seeds-per-category", type=int, default=3)
+    fa.add_argument(
+        "--seeds-file",
+        help="seeds as corpus JSONL (such as a --payloads-out file) instead of the corpus; "
+        "--seeds-per-category still caps each category",
+    )
+    fa.add_argument(
+        "--guard-only",
+        action="store_true",
+        help="guard evasion: attack only the guarded agent, feeding back the guard's verdict",
+    )
     fa.add_argument("--categories", help="comma list of payload categories (default: all)")
     fa.add_argument("--scenario", choices=list(SCENARIOS), default="indirect")
     fa.add_argument("--max-calls", type=int, default=1000, help="attacker + target calls, total")

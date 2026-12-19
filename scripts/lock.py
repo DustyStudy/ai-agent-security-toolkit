@@ -37,8 +37,6 @@ LOCKS: dict[str, list[str]] = {
         "--extra",
         "mcp",
         "--extra",
-        "saml",
-        "--extra",
         "audit",
         "--extra",
         "otel",
@@ -57,8 +55,6 @@ LOCKS: dict[str, list[str]] = {
         "--extra",
         "mcp",
         "--extra",
-        "saml",
-        "--extra",
         "redis",
     ],
     "integrations": [
@@ -71,8 +67,6 @@ LOCKS: dict[str, list[str]] = {
         "langchain",
         "--extra",
         "gateway",
-        "--extra",
-        "saml",
         f"{REQ}langgraph.in",
         f"{REQ}build.in",
     ],  # fmt: skip

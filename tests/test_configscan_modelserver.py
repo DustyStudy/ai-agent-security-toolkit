@@ -70,7 +70,7 @@ def test_no_api_key(tmp_path):
 def test_runtime_download(tmp_path, flag):
     (detail,) = mcp(tmp_path, [flag, "ggml-org/gemma-3-1b-it-GGUF", *KEY])
     assert detail.startswith(f"llama-server {flag} downloads a model at start")
-    assert "agentsec model verify" in detail
+    assert "check the hash before each start" in detail
 
 
 @pytest.mark.parametrize("flag", ["-v", "--verbose", "--log-verbose"])

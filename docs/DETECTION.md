@@ -35,6 +35,9 @@ It knows the phrasings it was written for; a paraphrase it has never seen passes
 
 Measured numbers for the regex scanner and the ensemble with a real Hugging Face model
 (detection, benign false positives, latency) are in [DETECTION-EVAL.md](DETECTION-EVAL.md).
+The classifier runs on user input and documents by default; tool results only when
+`classifier.channels` lists `tool_result`. Data-shaped content (numbers, base64, logs, JSON) is
+always left to the regex, but JSON's prose string values are still classified.
 
 `EnsembleScanner` adds a text classifier trained on injections. It is an `InjectionScanner`, so
 anything that takes `scanner=` takes it unchanged:

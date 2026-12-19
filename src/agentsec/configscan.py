@@ -1420,8 +1420,8 @@ def _llama_rules(opts: _Env, published: list[str] | None) -> Iterator[str]:
     for flag in (f for f in _LLAMA_DOWNLOAD if f in opts):
         yield (
             f"llama-server {flag} downloads a model at start: an unreviewed file it parses "
-            "before anything checks it. Download it once, pin it with agentsec model pin, run "
-            "agentsec model verify before each start and pass the file with -m"
+            "before anything checks it. Download it once, record its SHA-256, check the hash "
+            "before each start and pass the file with -m"
         )
     for flag in _LLAMA_TOOLS:
         values = opts.get(flag, [])

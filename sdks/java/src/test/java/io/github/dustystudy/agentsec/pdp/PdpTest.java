@@ -52,6 +52,30 @@ public final class PdpTest {
       check(threw, "canonical accepted " + n);
     }
 
+    // 9007199254740993 reads as 2^53 and 1.0000000000000001 as 1: a tool reading it as a big
+    // integer or decimal would run with a number the credential never named.
+    for (Object o : (List<Object>) v.get("raw")) {
+      Map<String, Object> c = (Map<String, Object>) o;
+      String got = Json.canonical(Json.parse(((String) c.get("raw")).getBytes(StandardCharsets.UTF_8)));
+      check(got.equals(c.get("json")), "raw canonical " + got + " != " + c.get("json"));
+    }
+    for (Object o : (List<Object>) v.get("raw_rejects")) {
+      boolean threw = false;
+      try {
+        Json.canonical(Json.parse(((String) o).getBytes(StandardCharsets.UTF_8)));
+      } catch (IllegalArgumentException e) {
+        threw = true;
+      }
+      check(threw, "raw accepted " + o);
+    }
+    boolean bigThrew = false;
+    try {
+      Json.canonical(List.of(9007199254740993L));
+    } catch (IllegalArgumentException e) {
+      bigThrew = true;
+    }
+    check(bigThrew, "long 2^53+1 accepted");
+
     Map<String, Object> cr = (Map<String, Object>) v.get("credential");
     PublicKey key = Credentials.publicKey((String) cr.get("public_key_pem"));
     String token = String.join(".", (List<String>) cr.get("token_parts"));

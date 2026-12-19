@@ -99,9 +99,12 @@ would read as U+FFFD, so one credential cannot verify two different byte strings
 A call the PDP did not allow, with any argument changed, for another tool, expired, or replayed
 is refused. `args_sha256` is the SHA-256 of the arguments in canonical JSON: keys in UTF-16
 code-unit order (RFC 8785), no whitespace, only the escapes JSON requires, every number as a
-double written the way ECMAScript writes it. A number beyond ±2^53 cannot be bound (a double
-cannot tell 2^53 from 2^53 + 1, so a credential for one would verify the other): the call is
-still decided, but carries no credential, and every verifier refuses such arguments. The four
+double written the way ECMAScript writes it. A number of ±2^53 or more cannot be bound (2^53 + 1
+reads as the double 2^53, so a credential for one would verify the other): the call is
+still decided, but carries no credential, and every verifier refuses such arguments. Given raw
+bytes, every verifier also refuses a number that is not exactly the double it reads as
+(`9007199254740993.0`, `1.0000000000000001`), which a big-integer or decimal parser in the tool
+would read as another number; `5.0`, `1E2` and `0.10` are fine. The four
 implementations are tested against the same vectors,
 [`sdks/testdata/vectors.json`](../sdks/testdata/vectors.json).
 
@@ -135,7 +138,8 @@ http_filters:
 
 The Envoy route authenticates by `x-agentsec-pdp-token`, not `Authorization` (that header is the
 client's own). A body-less `GET`/`HEAD`/`DELETE`/`OPTIONS` is allowed (nothing to check; a chunked body still
-counts as a body); two copies of the token or identity header are refused; any
+counts as a body); two copies of the token or identity header are refused, and so is an
+identity value with a comma (Envoy joins a client's copy and its own into `a,b`); any
 other request without a body, with a partial body or with a body that is not JSON-RPC is 403.
 Every client behind one Envoy shares its token, so `--envoy-identity-header` names a header
 Envoy sets from the authenticated client (a `jwt_authn` claim via `claim_to_headers`, or the

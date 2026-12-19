@@ -101,14 +101,35 @@ function utf8(raw: Uint8Array): string {
   return STRICT_UTF8.decode(raw);
 }
 
+/** A JSON number's exact decimal value as "<digits>e<exponent>", digits without padding zeros. */
+function decimalValue(n: string): string {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(n);
+  if (!m) throw new Error(`bad number ${n.slice(0, 40)}`);
+  const all = (m[2]! + (m[3] ?? "")).replace(/^0+/, "");
+  const digits = all.replace(/0+$/, "");
+  const exp = BigInt(m[4] ?? 0) - BigInt((m[3] ?? "").length) + BigInt(all.length - digits.length);
+  return digits ? `${m[1]}${digits}e${exp}` : "0";
+}
+
 /**
  * A tool call's arguments from the raw request bytes. Use it, or pass the bytes straight to
  * verifyCredential: `buf.toString()` turns invalid UTF-8 into U+FFFD, so a credential for
- * "\ufffd" would verify bytes the tool reads differently. Lone surrogates (`"\ud800"`) are
- * refused later, by canonicalJson.
+ * "\ufffd" would verify bytes the tool reads differently. A number must be exactly the double
+ * it reads as: `9007199254740993` and `1.0000000000000001` read as 2**53 and 1, so a credential
+ * for those would verify numbers a big-integer or decimal parser reads differently. Lone
+ * surrogates (`"\ud800"`) are refused later, by canonicalJson.
  */
 export function parseArgs(raw: Uint8Array): unknown {
-  return JSON.parse(utf8(raw));
+  return JSON.parse(utf8(raw), (_k: string, v: unknown, ctx?: { source?: string }) => {
+    if (typeof v === "number") {
+      // Node >= 21 passes the source text; without it no number can be checked, so none passes.
+      const src = ctx?.source;
+      if (typeof src !== "string" || !Number.isFinite(v) || decimalValue(src) !== decimalValue(String(v))) {
+        throw new Error(`number ${String(src).slice(0, 40)} is not exactly a double and cannot be bound`);
+      }
+    }
+    return v;
+  });
 }
 
 // ---------------------------------------------------------------- canonical JSON
@@ -137,8 +158,8 @@ export function canonicalJson(v: unknown, depth = 0): string {
   if (v === false) return "false";
   if (typeof v === "number") {
     if (!Number.isFinite(v)) throw new Error("NaN and infinity are not JSON");
-    // Past 2**53 neighbouring integers share a double: such a number cannot be bound.
-    if (Math.abs(v) > 2 ** 53) throw new Error("numbers beyond 2**53 cannot be bound to a credential");
+    // 2**53 + 1 reads as the double 2**53: a credential for 2**53 would verify it. So 2**53 is refused too.
+    if (Math.abs(v) >= 2 ** 53) throw new Error("numbers of 2**53 or more cannot be bound to a credential");
     return String(v === 0 ? 0 : v);
   }
   if (typeof v === "string") return str(v);

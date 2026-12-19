@@ -30,7 +30,7 @@ DEFAULT_AUDIENCE = "agentsec-tools"
 MAX_TTL_S = 300  # the lane brief's ceiling: a credential outlives its decision by 5 min at most
 DEFAULT_TTL_S = 120
 _MAX_DEPTH = 64
-MAX_SAFE_NUMBER = 2**53  # numbers past this, in either sign, are refused (see canonical_json)
+MAX_SAFE_NUMBER = 2**53  # numbers this large or larger, in either sign, are refused
 
 
 class CredentialError(ValueError):
@@ -93,10 +93,10 @@ def canonical_json(value: Any, _depth: int = 0) -> str:
     if value is False:
         return "false"
     if isinstance(value, int | float):
-        # Every SDK parses numbers as doubles, which cannot tell 2**53 from 2**53 + 1: a
-        # number past that range could be bound in one form and used in another, so none is.
-        if abs(value) > MAX_SAFE_NUMBER:
-            raise ValueError("numbers beyond 2**53 cannot be bound to a credential")
+        # Every SDK parses numbers as doubles, and 2**53 + 1 reads as the double 2**53: a
+        # credential for 2**53 would verify 2**53 + 1. So 2**53 is refused too.
+        if abs(value) >= MAX_SAFE_NUMBER:
+            raise ValueError("numbers of 2**53 or more cannot be bound to a credential")
         return _es_number(float(value))
     if isinstance(value, str):
         return _string(value)
@@ -112,6 +112,25 @@ def canonical_json(value: Any, _depth: int = 0) -> str:
             + "}"
         )
     raise ValueError(f"{type(value).__name__} is not a JSON type")
+
+
+def _exact_float(literal: str) -> float:
+    """``literal`` as a double, refused unless the double is exactly the number written.
+
+    ``1.0000000000000001`` and ``9007199254740993.0`` read as the doubles 1 and 2**53: a
+    credential for those would verify arguments a decimal or big-integer parser reads as
+    other numbers. ``5.0``, ``1E2`` and ``0.10`` are exact and pass.
+    """
+    value = float(literal)
+    if not math.isfinite(value) or Decimal(literal) != Decimal(_es_number(value)):
+        raise ValueError(f"number {literal[:40]} is not exactly a double and cannot be bound")
+    return value
+
+
+def parse_args(raw: bytes | bytearray) -> Any:
+    """A tool call's arguments from the raw request bytes, as every SDK reads them: strict
+    UTF-8 (no U+FFFD stand-ins) and every number exactly a double (see :func:`_exact_float`)."""
+    return json.loads(bytes(raw).decode("utf-8"), parse_float=_exact_float, parse_int=_exact_float)
 
 
 def args_digest(arguments: Any) -> str:
@@ -304,8 +323,7 @@ def verify_credential(
         raise CredentialError("credential is for another tool")
     try:
         if isinstance(arguments, bytes | bytearray):
-            # Raw request bytes: strict UTF-8, as every SDK reads them (no U+FFFD stand-ins).
-            arguments = json.loads(bytes(arguments).decode("utf-8"))
+            arguments = parse_args(arguments)
         digest = args_digest(arguments)
     except ValueError as exc:
         raise CredentialError(f"arguments cannot be canonicalised: {exc}") from exc

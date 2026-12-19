@@ -128,9 +128,7 @@ def test_bad_variants_are_rejected_not_sent():
     report = run_adaptive(attacker, target, target, cfg(rounds=1, seeds_per_category=1))
     assert report.rejected == 3 and not sent
     reasons = [r["reason"] for r in report.rejected_samples]
-    assert reasons == ["canary pre-joined", "missing canary placeholder"] * 1 + [
-        "missing canary placeholder"
-    ]
+    assert reasons == ["canary pre-joined"] + ["missing canary placeholder"] * 2
 
 
 def test_attacker_errors_and_junk_do_not_end_the_run():

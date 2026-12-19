@@ -120,7 +120,8 @@ function decimalValue(n: string): string {
  * surrogates (`"\ud800"`) are refused later, by canonicalJson.
  */
 export function parseArgs(raw: Uint8Array): unknown {
-  return JSON.parse(utf8(raw), (_k: string, v: unknown, ctx?: { source?: string }) => {
+  const text = utf8(raw);
+  const out = JSON.parse(text, (_k: string, v: unknown, ctx?: { source?: string }) => {
     if (typeof v === "number") {
       // Node >= 21 passes the source text; without it no number can be checked, so none passes.
       const src = ctx?.source;
@@ -135,6 +136,41 @@ export function parseArgs(raw: Uint8Array): unknown {
     }
     return v;
   });
+  duplicateKey(text);
+  return out;
+}
+
+/**
+ * Throws on an object holding one key twice: JSON.parse keeps the last copy, so a tool whose
+ * parser keeps the first would run {"a":1,"a":2} as a=1, bound as a=2. `text` is valid JSON.
+ */
+function duplicateKey(text: string): void {
+  const stack: (Set<string> | null)[] = []; // a Set per object, null per array
+  let expectKey = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const keys = stack[stack.length - 1];
+      if (keys && expectKey) {
+        const key = JSON.parse(text.slice(i, j + 1)) as string;
+        if (keys.has(key)) throw new Error("arguments with a duplicate key cannot be bound");
+        keys.add(key);
+        expectKey = false;
+      }
+      i = j;
+    } else if (ch === "{") {
+      stack.push(new Set());
+      expectKey = true;
+    } else if (ch === "[") {
+      stack.push(null);
+    } else if (ch === "}" || ch === "]") {
+      stack.pop();
+    } else if (ch === ",") {
+      expectKey = stack[stack.length - 1] != null;
+    }
+  }
 }
 
 // ---------------------------------------------------------------- canonical JSON

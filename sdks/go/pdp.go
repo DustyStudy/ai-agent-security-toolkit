@@ -454,7 +454,59 @@ func DecodeArgs(raw []byte) (any, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("arguments hold more than one JSON value")
 	}
+	if err := duplicateKey(raw); err != nil {
+		return nil, err
+	}
 	return v, nil
+}
+
+// duplicateKey refuses an object holding one key twice: encoding/json keeps the last copy,
+// so a tool whose parser keeps the first would run {"a":1,"a":2} as a=1, bound as a=2.
+// raw has already decoded as one valid JSON value.
+func duplicateKey(raw []byte) error {
+	type frame struct {
+		keys      map[string]bool
+		expectKey bool
+	}
+	var stack []*frame
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var top *frame
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		if top != nil && top.keys != nil && top.expectKey {
+			if d, ok := tok.(json.Delim); ok && d == '}' {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			k, _ := tok.(string)
+			if top.keys[k] {
+				return errors.New("arguments with a duplicate key cannot be bound")
+			}
+			top.keys[k], top.expectKey = true, false
+			continue
+		}
+		if top != nil && top.keys != nil {
+			top.expectKey = true // this token starts the value; the next one is a key
+		}
+		switch tok {
+		case json.Delim('{'):
+			stack = append(stack, &frame{keys: map[string]bool{}, expectKey: true})
+		case json.Delim('['):
+			stack = append(stack, &frame{})
+		case json.Delim('}'), json.Delim(']'):
+			stack = stack[:len(stack)-1]
+		}
+	}
 }
 
 // loneSurrogate refuses a \uD800-\uDFFF escape that is not a high-low pair. Escapes occur

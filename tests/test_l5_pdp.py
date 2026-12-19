@@ -584,7 +584,7 @@ def test_raw_numbers_must_be_exact_doubles(key):
     for case in v["raw"]:
         assert cr.canonical_json(cr.parse_args(case["raw"].encode())) == case["json"]
     for raw in v["raw_rejects"]:
-        with pytest.raises(ValueError, match="not exactly a double|too long|2\\*\\*53"):
+        with pytest.raises(ValueError, match="not exactly a double|too long|duplicate|2\\*\\*53"):
             cr.canonical_json(cr.parse_args(raw.encode()))
     tok = cr.mint_credential(key[0], "pay", {"amount": 1}, now=1000)
     with pytest.raises(cr.CredentialError, match="canonicalised"):

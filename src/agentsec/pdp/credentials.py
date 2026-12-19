@@ -132,10 +132,23 @@ def _exact_float(literal: str) -> float:
     return value
 
 
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # A tool whose parser keeps the first copy would run {"a":1,"a":2} as a=1, bound as a=2.
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise ValueError("arguments with a duplicate key cannot be bound")
+    return dict(pairs)
+
+
 def parse_args(raw: bytes | bytearray) -> Any:
     """A tool call's arguments from the raw request bytes, as every SDK reads them: strict
-    UTF-8 (no U+FFFD stand-ins) and every number exactly a double (see :func:`_exact_float`)."""
-    return json.loads(bytes(raw).decode("utf-8"), parse_float=_exact_float, parse_int=_exact_float)
+    UTF-8 (no U+FFFD stand-ins), no duplicate keys, and every number exactly a double (see
+    :func:`_exact_float`)."""
+    return json.loads(
+        bytes(raw).decode("utf-8"),
+        object_pairs_hook=_unique,
+        parse_float=_exact_float,
+        parse_int=_exact_float,
+    )
 
 
 def args_digest(arguments: Any) -> str:

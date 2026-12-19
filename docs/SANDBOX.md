@@ -260,3 +260,68 @@ files:
 A path argument without its own `roots` gets the folder rules. One with its own `roots` must sit inside them, or the policy does not load. Every call is also checked against the folder rules themselves, so retargeting a symlinked tool root after the policy loads does not move its paths outside them. Symlinks are resolved before the check, as above. Rules apply to arguments declared `type: path` only, so declare every path a tool takes (Claude Code's `Read`, `Grep` and `Glob` in [the example](../examples/claude-code.policy.yaml)) and avoid `allow_extra_args` on such tools. A path that names a folder is checked as a folder: a tool that searches it reads files no rule looked at, so make the path required and constrain the tool's other arguments, as the [Claude Code hook](#claude-code-hook) limits describe.
 
 `deny_patterns` on a path match case-insensitively, because Windows and macOS file systems ignore case.
+
+## Profiles
+
+`profile: strict | balanced | monitor` at the top of a tool policy (or `AGENTSEC_PROFILE`; default `balanced`) fills in every setting the policy leaves out. An explicit setting always wins, so `arg_checks: {}`, `max_total_calls: null` or `rate_limit: null` turn one off. `agentsec profile [name]` prints what a profile sets.
+
+| Setting | strict | balanced |
+|---|---|---|
+| `arg_checks` (traversal, ssrf, sql, shell) | all `deny` | all `approve` (ask a human) |
+| `dataflow.dlp_results` | on | on |
+| `max_total_calls` per session | 200 | 1000 |
+| `rate_limit` per session | 30 calls / 60 s | 120 calls / 60 s |
+| approver timeout (no answer = deny) | 120 s | 300 s |
+
+`monitor` uses the strict settings but never blocks: every call runs, the approver is never asked, and a call that would have been refused or asked about is audited with `action: log`, `would_block: true` and its `reason_code`. Roll out with `monitor`, check the log with `agentsec policy-replay`, then switch to `balanced`. A `Policy` built in Python code (not `from_dict`/`from_yaml`) gets no profile.
+
+Every decision has `action` (`allow | log | ask | block`), `reason_code` (`tool.undeclared`, `arg.ssrf`, `taint.side_effects`, `budget.rate_limited`, `approval.refused`, ...) and a one-line `remediation`; the `tool_decision` audit record carries the first two.
+
+## Budgets
+
+`max_calls` per tool and `max_total_calls` per session count calls; `rate_limit: {max_calls: 30, window_s: 60}` caps calls per session in any sliding window (`budget.rate_limited`). All are per `Session`, so one conversation cannot spend another's budget.
+
+## Asking a human: Slack and Teams
+
+```python
+from agentsec.sandbox import ToolGuard, WebhookApprover
+
+approver = WebhookApprover(
+    "https://hooks.slack.com/services/...",          # or a Teams incoming webhook, kind="teams"
+    public_url="https://approvals.corp.example",      # where approvers' browsers reach `listen`
+    listen=("127.0.0.1", 8787),
+    timeout_s=300,
+)
+guard = ToolGuard(policy, approver=approver)
+```
+
+A call that needs approval posts the tool name and reasons to the channel with a one-time link. The link opens a page, served by the approver, with the arguments and Approve / Deny buttons. The arguments never go into the chat message, and only the button (a POST) answers, so a link preview cannot approve. No answer within `timeout_s`, or a failed post, refuses the call. Anyone with the link can answer: put `public_url` behind your SSO proxy if the channel is wide. Other approvers come from `agentsec.approvers` entry points named in `plugins.allow`: `load_approver({"plugin": "pagerduty", ...}, allow=[...])`.
+
+## External policy: OPA and Cedar
+
+Both are `policy_hook`s, asked only about calls the local policy does not deny, and both fail closed.
+
+```python
+from agentsec.sandbox import CedarPolicyHook, OpaPolicyHook, ToolGuard
+
+ToolGuard(policy, policy_hook=OpaPolicyHook("http://127.0.0.1:8181/v1/data/agentsec/allow"))
+ToolGuard(policy, policy_hook=CedarPolicyHook(open("tools.cedar").read(), agent="support-bot"))
+```
+
+OPA gets `{"input": {"tool", "arguments", "verdict", "reason_codes", "agent"}}` and allows only on `{"result": true}`. Cedar (`pip install cedarpy`) is asked for principal `Agent::"<agent>"`, action `Action::"call"`, resource `Tool::"<tool>"`, with `context.arguments` holding the top-level string, integer and boolean arguments.
+
+## Capability manifests
+
+A manifest narrows one shared policy to what one agent may do. It can only narrow it: a tool the policy does not allow cannot be granted, and limits only go down. See [the example](../examples/policy-manifest.support-bot.yaml).
+
+```python
+from agentsec.sandbox import CapabilityManifest, Policy, ToolGuard
+
+policy = CapabilityManifest.from_yaml("support-bot.yaml").apply(Policy.from_yaml("policy.yaml"))
+```
+
+## Learn and replay
+
+`agentsec policy-learn audit.jsonl -o proposed.yaml` proposes an allowlist from the calls in an audit log that ran: each tool, each argument's type, a length bound, URL hosts and path roots it saw. It learns only from allowed calls, and from `monitor` calls flagged only because the policy did not know them yet (an undeclared tool or argument, a limit), never from calls flagged as attacks. Review it before use.
+
+`agentsec policy-replay policy.yaml audit.jsonl [--json report.json] [--fail-on-block]` runs a policy over past requests and counts what it would allow, ask about or block, by reason code. URL arguments are logged as hashes and secrets redacted, so URL rules are skipped and DLP sees the redaction; rate limits are not replayed.

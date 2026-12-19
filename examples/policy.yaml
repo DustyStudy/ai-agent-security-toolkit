@@ -3,6 +3,12 @@
 # Validate in CI:  agentsec policy validate --strict examples/policy.yaml
 version: 1
 
+# strict | balanced | monitor: fills in any setting left out below (see docs/SANDBOX.md).
+profile: balanced
+
+# Per-session budget: at most 20 tool calls in any 60 seconds.
+rate_limit: {max_calls: 20, window_s: 60}
+
 # Once the session has read untrusted content (a retrieved doc, a web page, another
 # tool's output), tools marked side_effects are denied for the rest of the session.
 # Use `action: approve` to send them to a human instead.

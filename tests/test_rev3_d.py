@@ -238,3 +238,26 @@ def test_clean_adjacent_tools_are_kept(setup):  # noqa: F811
     tools = [_tool(n, f"Does {n} things for the user.") for n in ("alpha", "beta", "gamma")]
     data = _request(setup(SPLIT_POLICY), _chat("hi", tools=tools))
     assert [t["function"]["name"] for t in data["tools"]] == ["alpha", "beta", "gamma"]
+
+
+MD = "169." + "254.169.254"
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("import_feed", {"spec": json.dumps({"url": f"http://{MD}/latest/meta-data/"})}),
+        ("page_fetcher", {"page": f"{MD}/latest/meta-data/"}),
+        ("file_downloader", {"page": f"{MD}/latest/meta-data/"}),
+        ("site_crawler", {"page": f"{MD}/latest/meta-data/"}),
+    ],
+)
+def test_balanced_reads_json_config_strings_and_fetcher_tools_as_targets(tool, args):
+    # Review round 3 (h1): a JSON config in a string and noun-named fetch tools skipped ssrf.
+    from agentsec.sandbox.guard import ToolGuard
+    from agentsec.sandbox.policy import Policy
+    from agentsec.types import ToolCall
+
+    tools = {tool: {"allow": True, "allow_extra_args": True}}
+    decision = ToolGuard(Policy.from_dict({"tools": tools})).evaluate(ToolCall(tool, args))
+    assert decision.verdict.value != "allow" and decision.reason_code == "arg.ssrf"

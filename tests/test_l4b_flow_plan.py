@@ -215,3 +215,16 @@ def test_plan_state_unordered():
     assert st.consume("send_email", good) is None
     assert st.consume("send_email", good).reason_code == OFF_PLAN  # each step runs once
     assert st.consume("fetch", {"url": "https://notes.example/1"}) is None
+
+
+def test_taint_exempt_only_for_planned_calls_with_free_args_that_accept_untrusted():
+    st = PlanState(_plan())
+    fetch = {"url": "https://notes.example/1"}
+    assert st.taint_exempt("fetch", fetch, ())  # nothing free
+    assert not st.taint_exempt("fetch", {"url": "https://evil.example"}, ())
+    assert not st.taint_exempt("delete_all_files", {}, ())
+    st.consume("fetch", fetch)
+    mail = {"to": "me@corp.example", "body": "x", "opts": {"cc": [], "html": False}}
+    assert st.taint_exempt("send_email", mail, {"body"})
+    assert not st.taint_exempt("send_email", mail, ())  # body is free but refuses untrusted
+    assert not st.finished  # taint_exempt does not consume

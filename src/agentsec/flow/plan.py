@@ -226,6 +226,22 @@ class PlanState:
                 self._done.add(index)
             return finding
 
+    def taint_exempt(
+        self, tool: str, arguments: Mapping[str, Any], accepts_untrusted: Collection[str]
+    ) -> bool:
+        """Whether a session-wide taint may be waived for this call: it fits the plan, so
+        trusted input chose the tool and its pinned arguments, and every argument the plan
+        left free (a Ref) is one the tool accepts untrusted data in. A free argument outside
+        ``accepts_untrusted`` keeps the taint rule: in a model-driven loop its label is known
+        only if every untrusted result was recorded in ValueLabels."""
+        with self._lock:
+            index, finding = self._match(tool, arguments)
+            if finding is not None or index is None:
+                return False
+            step = self.plan.steps[index]
+            free = {name for name, v in step.args.items() if _refs(v)}
+            return free <= set(accepts_untrusted)
+
     def _match(
         self, tool: str, arguments: Mapping[str, Any]
     ) -> tuple[int | None, FlowFinding | None]:

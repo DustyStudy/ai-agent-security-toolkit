@@ -39,6 +39,7 @@ from agentsec.middleware.validators import (
     _skips,
     _string_levels,
     _unescape,
+    _variants,
     css_decoded,
 )
 
@@ -89,14 +90,19 @@ _OPEN_VALUE = re.compile(
     # A JWK private member (d p q dp dq qi k): its "kty" may come after the window.
     # (also escaped inside a JSON string: {\"d\": \"...\"}).
     r"|(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
-    r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k)"
+    r"|(?m:^)[ \t]*+(?:[-*][ \t]++)?(?:d|p|q|dp|dq|qi|k)"
     r"|[{,][ \t]*+(?:\r?\n[ \t]*+)?(?:d|p|q|dp|dq|qi|k))"
-    r"[ \t]*:[ \t]*+(?:\r?\n[ \t]*+)?(?:\\{0,7}[\"'])?[A-Za-z0-9_-]{16}"
+    r"[ \t]*+(?:\r?\n[ \t]*+)?:[ \t]*+(?:\r?\n[ \t]*+)?(?:\\{0,7}[\"'])?[A-Za-z0-9_-]{16}"
 )
 
 
 def _open_value(window: str) -> bool:
-    return any(_OPEN_VALUE.search(reading) for reading in _readings(window))
+    # Also every reading the final check takes (JSON \u escapes, rendered Markdown and HTML),
+    # or a value it finds only there streams first.
+    readings = _readings(window)
+    if any(c in window[1:] for c in "\\*_`<&~["):  # [1:]: the window opens with "<\n"
+        readings += [fold(v) for v in _variants(window)]
+    return any(_OPEN_VALUE.search(reading) for reading in readings)
 
 
 def _readings(text: str) -> list[str]:

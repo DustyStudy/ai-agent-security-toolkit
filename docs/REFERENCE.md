@@ -460,7 +460,7 @@ Setup, every setting and the failure table are in [docs/GATEWAY.md](GATEWAY.md),
 | Key | Meaning |
 |---|---|
 | `identity.mode` | `header` (default), `proxy_jwt` or `mtls` |
-| `identity.proxy_jwt.{header, issuer, audience, jwks_url, algorithms, user_claim, groups_claim, jwks_cache_s, leeway_s}` | verify the proxy's signed assertion; `user_claim` defaults to `email`, `groups_claim` to `groups`, `jwks_cache_s` to 600, `leeway_s` to 60 |
+| `identity.proxy_jwt.{header, issuer, audience, jwks_url, algorithms, user_claim, groups_claim, jwks_cache_s, leeway_s}` | verify the proxy's signed assertion; `user_claim` defaults to `email`, `groups_claim` to `groups`, `jwks_cache_s` to 600 (at least 180), `leeway_s` to 60 |
 | `identity.mtls.{ca_file, allowed_cns}` | client-certificate identity; the listener requires client certificates |
 | `shared_state.{redis, key_prefix, replica_id, lease_s}` | Redis (an `env:` or `file:` reference), prefix (default `agentsec:`), replica id, lease seconds (default 30, 3 to 600) |
 | `plugins.allow` | allowed `<group>:<name>` plugins; default empty |

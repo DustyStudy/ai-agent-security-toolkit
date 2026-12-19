@@ -194,14 +194,14 @@ identity:
     algorithms: [RS256, ES256]          # default; asymmetric only
     user_claim: email                   # default
     groups_claim: groups                # default; a list of strings
-    jwks_cache_s: 600                   # default
+    jwks_cache_s: 600                   # default; at least 180
     leeway_s: 60                        # default; at most 300
 ```
 
 - The assertion is one JWT in `header`. With `authorization` it is `Authorization: Bearer <jwt>`. Exactly one such header must be present. The plain identity headers are ignored, and `user_header` and `groups_header` in this mode are a config error.
 - It works from any peer: the signature, not the network, says who the proxy is. `exp`, `iat`, `iss` and `aud` are required and checked, with `leeway_s` for clock skew. Only asymmetric algorithms are accepted.
 - A user claim that is an address, with `email_verified` false, is refused.
-- The JWKS must be https (http only for a loopback address). It is fetched without `HTTP_PROXY` or `HTTPS_PROXY`, with no redirects, a total deadline and a 256 KB cap, and at most once a minute. If the JWKS endpoint is down, cached keys keep working until `jwks_cache_s` has passed.
+- The JWKS must be https (http only for a loopback address). It is fetched without `HTTP_PROXY` or `HTTPS_PROXY`, with no redirects, a total deadline and a 256 KB cap, and at most once a minute. If the JWKS endpoint is down, cached keys keep working until `jwks_cache_s` has passed. `jwks_cache_s` must be at least 180, three times the one-fetch-a-minute limit, so the cached keys outlast a few refused or failed refreshes.
 - At most 8 verifications run at once; past that the gateway answers 503 `busy`.
 
 ### `mtls`: a proxy with a client certificate
@@ -253,6 +253,7 @@ Without `shared_state`, limits are per process as before, and the supported depl
 
 - A **StatefulSet**, so each pod keeps its name, which is its replica id and so its audit chain, and its own PersistentVolumeClaim for `/var/lib/agentsec`. `AGENTSEC_REPLICA_ID` is set from the pod name.
 - A **ConfigMap** with `gateway.yaml` rendered from `values.config`, and one with your policy files. With `redis.existingSecret` set, the chart adds `shared_state.redis: env:AGENTSEC_REDIS_URL`, read from that Secret (key `url` by default). `replicaCount` above 1 refuses to render without it.
+- **Each user on one pod.** MCP taint and the risk window are kept per replica, so a user whose requests spread across pods would shed them. With `replicaCount` above 1 and `config.mcp_upstreams` or `config.risk` set, the chart refuses to render unless `userAffinity: true`. Set it only after the proxy or ingress routes each user to one pod (a consistent hash on the identity header); the chart cannot check that routing. `replicaCount` must be a whole number.
 - A pod that runs as uid 10001 with a read-only root filesystem, all capabilities dropped, seccomp `RuntimeDefault` and no service account token.
 - **Probes.** Liveness is `GET /healthz` on the main listener. When `config.admin.port` is set, readiness runs `/readyz` on the loopback admin listener through an exec probe inside the pod (the kubelet cannot reach a loopback listener), so a lost replica lease takes the pod out of service.
 - `sidecars`: the identity proxy, as a container in the pod, so it reaches the gateway on `127.0.0.1`. An optional `networkPolicy` and `podDisruptionBudget` are in `values.yaml`.

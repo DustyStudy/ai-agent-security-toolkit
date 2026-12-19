@@ -34,7 +34,7 @@ dependencies = [
 [project.optional-dependencies]
 anthropic = ["anthropic>=2.0"]
 mcp = ["mcp>=2"]
-gateway = ["uvicorn>=0.30", "pyjwt[crypto]>=2.8"]
+gateway = ["uvicorn>=0.30", "pyjwt[crypto]>=2.10.1"]
 langchain = ["langchain-core>=0.3"]
 langgraph = ["langgraph>=1.0"]
 # ML prompt-injection classifier (agentsec.middleware.classifier). Not hash-locked: torch wheels

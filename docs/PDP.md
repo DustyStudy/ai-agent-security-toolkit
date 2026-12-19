@@ -44,8 +44,9 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   dropped, however slowly it trickles; more
   than `--max-concurrent` (64) open connections, stalled ones included, and a new one is closed
   at once. One request per connection.
-* **Profiles**: `--profile strict|balanced|monitor`, default `$AGENTSEC_PROFILE`, else
-  `balanced` (`agentsec.profiles`). Answers are `agentsec.types.Outcome` fields (empty
+* **Profiles**: a `profile:` in the policy file wins, then `--profile strict|balanced|monitor`,
+  then `$AGENTSEC_PROFILE`, else `balanced` (`agentsec.profiles`); the answers and the tool
+  checks use the same one. Answers are `agentsec.types.Outcome` fields (empty
   `reason_code` on allow) plus `reasons`. `strict` answers `block` where approval
   is needed (no approver behind the PDP); `balanced` answers `ask`; `--block-approvals` forces
   `block`. `monitor` answers `log` with `would_block: true` where `strict` would `ask` or

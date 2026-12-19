@@ -118,6 +118,8 @@ export function canonicalJson(v: unknown, depth = 0): string {
   if (v === false) return "false";
   if (typeof v === "number") {
     if (!Number.isFinite(v)) throw new Error("NaN and infinity are not JSON");
+    // Past 2**53 neighbouring integers share a double: such a number cannot be bound.
+    if (Math.abs(v) > 2 ** 53) throw new Error("numbers beyond 2**53 cannot be bound to a credential");
     return String(v === 0 ? 0 : v);
   }
   if (typeof v === "string") return str(v);

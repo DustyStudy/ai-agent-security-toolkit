@@ -25,8 +25,8 @@ VALUES = [
     {"b": 1, "a": [True, False, None], "c": {"z": "", "y": -0.0}},
     {"\ue000": 1, "\U0001f600": 2, "a": 3, "A": 4, "é": 5},
     {"s": 'q"b\\s/\b\f\n\r\t\x00\x1f\x7f<script>é😀'},
-    [0, 1, -1, 5.0, 0.1, 123.456, 1e21, 1e20, 1e-7, 1e-6, 0.000001234, 5e-324],
-    [1.7976931348623157e308, -2.5, 9007199254740993, 1.5e300, 0.5, 2**53, 1e16, 123e-20],
+    [0, 1, -1, 5.0, 0.1, 123.456, 1e15, 1e-7, 1e-6, 0.000001234, 5e-324, 1.5e-300],
+    [-2.5, 0.5, 2**53, -(2**53), 1e16 / 2, 123e-20, 4503599627370495.5],
     {"to": "ops@example.com", "subject": "Report", "attachments": [], "priority": 2},
 ]
 
@@ -44,6 +44,8 @@ def build() -> dict:
         "canonical": [
             {"value": v, "json": canonical_json(v), "sha256": args_digest(v)} for v in VALUES
         ],
+        # Past 2**53 a double cannot tell neighbouring integers apart: every SDK refuses these.
+        "canonical_rejects": [9007199254740994, -9007199254740994, 1e21, 1.7976931348623157e308],
         "credential": {
             "public_key_pem": public.decode(),
             "audience": "agentsec-tools",

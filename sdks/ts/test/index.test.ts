@@ -14,6 +14,7 @@ test("canonical JSON matches the shared vectors", () => {
     assert.equal(canonicalJson(c.value), c.json);
     assert.equal(argsDigest(c.value), c.sha256);
   }
+  for (const n of V.canonical_rejects) assert.throws(() => canonicalJson([n]), /2\*\*53/);
   assert.throws(() => canonicalJson(NaN));
   assert.throws(() => canonicalJson(undefined));
 });

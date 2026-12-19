@@ -100,7 +100,7 @@ class Engine:
         credential_ttl_s: int = DEFAULT_TTL_S,
         audience: str = DEFAULT_AUDIENCE,
         output_guard: OutputGuard | None = None,
-        block_approvals: bool = False,
+        block_approvals: bool | None = None,
     ) -> None:
         if profile not in PROFILES:
             raise ValueError(f"profile must be one of {', '.join(PROFILES)}")
@@ -113,7 +113,9 @@ class Engine:
         self.audience = audience
         self.output_guard = output_guard or OutputGuard.default()
         self.scanner = InjectionScanner()
-        self.block_approvals = block_approvals
+        # None: the profile decides, as agentsec.profiles.value("pdp.block_approvals") does:
+        # strict (and monitor, which takes strict values) blocks, balanced asks.
+        self.block_approvals = profile != "balanced" if block_approvals is None else block_approvals
 
     @staticmethod
     def _session(caller: str, session_id: str) -> str:
@@ -203,15 +205,19 @@ class Engine:
             )
         out = decision("allow", None, [])
         if self.signing_key is not None:
-            out["credential"] = mint_credential(
-                self.signing_key,
-                tool,
-                arguments,
-                ttl_s=self.credential_ttl_s,
-                audience=self.audience,
-                subject=caller,
-                session=session_id,
-            )
+            try:
+                out["credential"] = mint_credential(
+                    self.signing_key,
+                    tool,
+                    arguments,
+                    ttl_s=self.credential_ttl_s,
+                    audience=self.audience,
+                    subject=caller,
+                    session=session_id,
+                )
+            except ValueError as exc:
+                # Allowed, but nothing to bind: a tool server that requires credentials refuses.
+                out["reasons"] = [f"no credential: {exc}"]
         return self._finish(caller, "tool-call", out)
 
     def check_tool_result(self, caller: str, body: dict[str, Any]) -> dict[str, Any]:

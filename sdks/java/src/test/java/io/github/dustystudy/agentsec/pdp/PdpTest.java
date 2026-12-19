@@ -42,6 +42,16 @@ public final class PdpTest {
       check(Credentials.argsDigest(c.get("value")).equals(c.get("sha256")), "digest of " + c.get("json"));
     }
 
+    for (Object n : (List<Object>) v.get("canonical_rejects")) {
+      boolean threw = false;
+      try {
+        Json.canonical(List.of(n));
+      } catch (IllegalArgumentException e) {
+        threw = true;
+      }
+      check(threw, "canonical accepted " + n);
+    }
+
     Map<String, Object> cr = (Map<String, Object>) v.get("credential");
     PublicKey key = Credentials.publicKey((String) cr.get("public_key_pem"));
     String token = (String) cr.get("token");

@@ -77,7 +77,11 @@ class PdpServer(ThreadingHTTPServer):
         max_concurrent: int = 64,
         tls: ssl.SSLContext | None = None,
         allow_plain_http: bool = False,
+        envoy_identity_header: str | None = None,
     ) -> None:
+        """``envoy_identity_header``: a header Envoy sets from the client's authenticated
+        identity (a jwt_authn claim, the mTLS SAN); Envoy sessions are then keyed by it as
+        well as by ``mcp-session-id``, so one client cannot reach another's session."""
         if not tokens:
             raise ValueError("the PDP needs at least one caller token")
         if tls is None and not allow_plain_http and not _is_loopback(address[0]):
@@ -91,6 +95,7 @@ class PdpServer(ThreadingHTTPServer):
         self.io_timeout_s = io_timeout_s
         self.slots = threading.BoundedSemaphore(max_concurrent)
         self.tls = tls
+        self.envoy_identity_header = envoy_identity_header
         super().__init__(address, _Handler)
 
     def get_request(self) -> tuple[Any, Any]:
@@ -100,6 +105,24 @@ class PdpServer(ThreadingHTTPServer):
             # would let one silent client stall every accept.
             sock = self.tls.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
         return sock, addr
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        # The slot is taken here, before a thread starts, so a client stalling in the TLS
+        # handshake or the headers holds a slot too: never more than max_concurrent threads.
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
     def caller(self, presented: str | None) -> str | None:
         if not presented:
@@ -135,6 +158,7 @@ class _Handler(BaseHTTPRequestHandler):
         )
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
@@ -162,9 +186,8 @@ class _Handler(BaseHTTPRequestHandler):
         return self.rfile.read(int(length))
 
     def _dispatch(self) -> None:
-        if not self.server.slots.acquire(blocking=False):
-            self._fail(503, "pdp.busy", "too many requests in flight")
-            return
+        # One request per connection: an idle keep-alive connection would hold its slot.
+        self.close_connection = True
         try:
             path = self.path.split("?", 1)[0]
             if path == "/healthz" and self.command in ("GET", "HEAD"):
@@ -185,8 +208,6 @@ class _Handler(BaseHTTPRequestHandler):
                 self._fail(500, "pdp.error", "internal error")
             except OSError:
                 pass
-        finally:
-            self.server.slots.release()
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _dispatch
 
@@ -236,7 +257,16 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send(403, decision("block", "pdp.bad_request", ["body is not JSON"]))
             return
-        session = self.headers.get("mcp-session-id") or "envoy"
+        # No shared fallback session: it would let one client's taint or limits reach another.
+        # (initialize has no session id yet, so only a tools/call needs one.)
+        session = self.headers.get("mcp-session-id") or ""
+        header = self.server.envoy_identity_header
+        if header is not None:
+            identity = self.headers.get(header)
+            if not identity:
+                self._send(403, decision("block", "pdp.no_identity", [f"no {header} header"]))
+                return
+            session = f"{identity}\0{session}" if session else ""
         messages = message if isinstance(message, list) else [message]
         verdicts = []
         for m in messages:
@@ -245,6 +275,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if m.get("method") != "tools/call":
                 continue
+            if not session:
+                self._send(403, decision("block", "pdp.no_session", ["no mcp-session-id header"]))
+                return
             params = m.get("params")
             if not isinstance(params, dict):
                 self._send(403, decision("block", "pdp.bad_request", ["tools/call without params"]))

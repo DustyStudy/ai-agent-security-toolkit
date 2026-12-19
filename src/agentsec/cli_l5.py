@@ -32,7 +32,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
         signing_key=key,
         credential_ttl_s=args.credential_ttl,
         audience=args.audience,
-        block_approvals=args.block_approvals,
+        block_approvals=True if args.block_approvals else None,
     )
     tls = tls_context(args.tls_cert, args.tls_key, args.client_ca) if args.tls_cert else None
     server = PdpServer(
@@ -44,6 +44,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
         max_concurrent=args.max_concurrent,
         tls=tls,
         allow_plain_http=args.allow_plain_http,
+        envoy_identity_header=args.envoy_identity_header,
     )
     scheme = "https" if tls else "http"
     print(
@@ -132,7 +133,13 @@ def register(sub: argparse._SubParsersAction) -> None:
     s.add_argument("--io-timeout", type=float, default=10.0, help="Socket timeout, seconds.")
     s.add_argument("--max-concurrent", type=int, default=64, help="Requests in flight.")
     s.add_argument(
-        "--block-approvals", action="store_true", help="Answer 'block' instead of 'ask'."
+        "--block-approvals",
+        action="store_true",
+        help="Answer 'block' instead of 'ask' (the default in strict and monitor).",
+    )
+    s.add_argument(
+        "--envoy-identity-header",
+        help="Header Envoy sets from the authenticated client; keys Envoy sessions by it.",
     )
     s.set_defaults(func=cmd_pdp_serve)
 

@@ -150,6 +150,10 @@ func esNumber(f float64) (string, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return "", errors.New("NaN and infinity are not JSON")
 	}
+	// Past 2^53 neighbouring integers share a double: such a number cannot be bound.
+	if math.Abs(f) > 1<<53 {
+		return "", errors.New("numbers beyond 2**53 cannot be bound to a credential")
+	}
 	if f == 0 {
 		return "0", nil
 	}

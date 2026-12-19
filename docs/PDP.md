@@ -40,10 +40,13 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
 * **Transport**: plain HTTP only on loopback; anything else needs `--tls-cert/--tls-key`
   (TLS 1.3) or an explicit `--allow-plain-http` behind a TLS-terminating proxy or mesh.
 * **Limits**: body over `--max-body` (1 MiB) → 413; no `Content-Length` → 411; a client that
-  stalls longer than `--io-timeout` (10 s) is dropped, TLS handshake included; more than
-  `--max-concurrent` (64) requests in flight → 503.
-* **Profiles**: `--profile strict|balanced|monitor`. `monitor` answers `log` with
-  `would_block: true` where the others would `ask` or `block`.
+  stalls longer than `--io-timeout` (10 s) on one read is dropped, TLS handshake included; more
+  than `--max-concurrent` (64) open connections, stalled ones included, and a new one is closed
+  at once. One request per connection.
+* **Profiles**: `--profile strict|balanced|monitor`. `strict` answers `block` where approval
+  is needed (no approver behind the PDP); `balanced` answers `ask`; `--block-approvals` forces
+  `block`. `monitor` answers `log` with `would_block: true` where `strict` would `ask` or
+  `block`.
 * **Audit**: `--audit audit.jsonl` appends each decision (`pdp_decision`, plus the tool guard's
   own records) to a hash-chained log.
 
@@ -84,8 +87,11 @@ claims = verify_credential(token, public_pem, "send_email", arguments, replay=re
 A call the PDP did not allow, with any argument changed, for another tool, expired, or replayed
 is refused. `args_sha256` is the SHA-256 of the arguments in canonical JSON: keys in UTF-16
 code-unit order (RFC 8785), no whitespace, only the escapes JSON requires, every number as a
-double written the way ECMAScript writes it. The four implementations are tested against the
-same vectors, [`sdks/testdata/vectors.json`](../sdks/testdata/vectors.json).
+double written the way ECMAScript writes it. A number beyond ±2^53 cannot be bound (a double
+cannot tell 2^53 from 2^53 + 1, so a credential for one would verify the other): the call is
+still decided, but carries no credential, and every verifier refuses such arguments. The four
+implementations are tested against the same vectors,
+[`sdks/testdata/vectors.json`](../sdks/testdata/vectors.json).
 
 ## Envoy `ext_authz`
 
@@ -118,7 +124,11 @@ http_filters:
 The Envoy route authenticates by `x-agentsec-pdp-token`, not `Authorization` (that header is the
 client's own). A body-less `GET`/`HEAD`/`DELETE`/`OPTIONS` is allowed (nothing to check); any
 other request without a body, with a partial body or with a body that is not JSON-RPC is 403.
-Session taint follows `mcp-session-id`; without it, all of a caller's traffic shares one session.
+Session taint follows `mcp-session-id`; a `tools/call` without one is 403. Every client behind
+one Envoy shares its token, so set `--envoy-identity-header` to a header Envoy sets from the
+authenticated client (a `jwt_authn` claim via `claim_to_headers`, or the mTLS SAN): sessions are
+then keyed by that identity too, one client cannot reach another's session, and a request
+without the header is 403.
 With a signing key, an allowed request holding one `tools/call` gets `x-agentsec-credential`,
 which Envoy passes upstream so the tool server can verify it.
 
@@ -140,7 +150,9 @@ Put this in Claude Code's **managed settings** (deployed by your MDM, with
 only by a group the user is not root over. The PDP runs taint, limits, DLP, DNS and the injection
 scan; the hook still runs locally the checks that need the checkout (live credentials in a
 `git commit`, in a prompt). Any failure, PDP unreachable included, exits 2 and blocks the call.
-`--allow-own-remote-push` is local-only and not available remotely.
+`--allow-own-remote-push` is local-only and not available remotely. Serve this PDP with
+`--profile balanced` if Claude Code should show its permission prompt for calls that need
+approval; `strict` blocks them.
 
 ## Limits
 

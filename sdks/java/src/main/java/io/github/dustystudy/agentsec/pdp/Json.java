@@ -252,6 +252,8 @@ public final class Json {
   /** {@code d} as ECMAScript's Number::toString writes it (needs JDK 19+ shortest Double.toString). */
   static String esNumber(double d) {
     if (Double.isNaN(d) || Double.isInfinite(d)) throw new IllegalArgumentException("NaN and infinity are not JSON");
+    // Past 2^53 neighbouring integers share a double: such a number cannot be bound.
+    if (Math.abs(d) > 9007199254740992.0) throw new IllegalArgumentException("numbers beyond 2**53 cannot be bound to a credential");
     if (d == 0) return "0";
     String sign = d < 0 ? "-" : "";
     BigDecimal bd = new BigDecimal(Double.toString(Math.abs(d))).stripTrailingZeros();

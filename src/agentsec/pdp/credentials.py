@@ -30,6 +30,7 @@ DEFAULT_AUDIENCE = "agentsec-tools"
 MAX_TTL_S = 300  # the lane brief's ceiling: a credential outlives its decision by 5 min at most
 DEFAULT_TTL_S = 120
 _MAX_DEPTH = 64
+MAX_SAFE_NUMBER = 2**53  # numbers past this, in either sign, are refused (see canonical_json)
 
 
 class CredentialError(ValueError):
@@ -89,7 +90,11 @@ def canonical_json(value: Any, _depth: int = 0) -> str:
     if value is False:
         return "false"
     if isinstance(value, int | float):
-        return _es_number(float(value))  # every SDK parses numbers as doubles
+        # Every SDK parses numbers as doubles, which cannot tell 2**53 from 2**53 + 1: a
+        # number past that range could be bound in one form and used in another, so none is.
+        if abs(value) > MAX_SAFE_NUMBER:
+            raise ValueError("numbers beyond 2**53 cannot be bound to a credential")
+        return _es_number(float(value))
     if isinstance(value, str):
         return _string(value)
     if isinstance(value, list | tuple):

@@ -47,7 +47,9 @@ def key():
 
 @pytest.fixture
 def engine(tmp_path, key):
-    return Engine(Policy.from_dict(POLICY), tmp_path / "state", signing_key=key[0])
+    return Engine(
+        Policy.from_dict(POLICY), tmp_path / "state", profile="balanced", signing_key=key[0]
+    )
 
 
 # ------------------------------------------------------------------------ credentials
@@ -502,3 +504,79 @@ def test_pdp_serve_cli_validates_tls_pair(tmp_path):
         + ["--tls-cert", "c.pem"]
     )
     assert args.func(args) == 2
+
+
+# ------------------------------------------------------------------------ Codex review fixes
+
+
+def test_numbers_past_2_53_cannot_be_bound(key):
+    # 2**53 and 2**53 + 1 are one double: a credential for one must not verify the other.
+    for big in (2**53 + 1, -(2**53) - 1, 10**400, 1e21):
+        with pytest.raises(ValueError, match="2\\*\\*53"):
+            cr.canonical_json({"amount": big})
+    assert cr.canonical_json(2**53) == "9007199254740992"
+    tok = cr.mint_credential(key[0], "pay", {"amount": 2**53}, now=1000)
+    with pytest.raises(cr.CredentialError, match="canonicalised"):
+        cr.verify_credential(tok, key[1], "pay", {"amount": 2**53 + 1}, now=1001)
+    for n in json.loads(VECTORS.read_text(encoding="utf-8"))["canonical_rejects"]:
+        with pytest.raises(ValueError):
+            cr.canonical_json([n])
+
+
+def test_big_number_call_is_allowed_without_credential(engine):
+    body = {"tool": "lookup", "arguments": {"id": 2**60}, "session_id": "s"}
+    out = engine.check_tool_call("ci", body)
+    assert out["action"] == "allow" and "credential" not in out
+    assert "no credential" in out["reasons"][0]
+
+
+def test_strict_profile_blocks_approvals_balanced_asks(tmp_path):
+    def deploy(engine):
+        return engine.check_tool_call("ci", {"tool": "deploy", "session_id": "s"})["action"]
+
+    policy = Policy.from_dict(POLICY)
+    assert deploy(Engine(policy, tmp_path / "a")) == "block"
+    assert deploy(Engine(policy, tmp_path / "b", profile="balanced")) == "ask"
+    forced = Engine(policy, tmp_path / "c", profile="balanced", block_approvals=True)
+    assert deploy(forced) == "block"
+
+
+def test_envoy_tool_call_needs_a_session(server):
+    no_session = {ENVOY_TOKEN_HEADER: TOKEN}
+    status, _, body = req(server, "POST", "/envoy/ext_authz/mcp", rpc("lookup"), no_session)
+    assert status == 403 and json.loads(body)["reason_code"] == "pdp.no_session"
+    init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}
+    assert req(server, "POST", "/envoy/ext_authz/mcp", init, no_session)[0] == 200
+
+
+def test_envoy_identity_header_separates_clients(engine):
+    srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "envoy"}, envoy_identity_header="x-user")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        alice = {**ENVOY, "x-user": "alice"}
+        bob = {**ENVOY, "x-user": "bob"}
+        assert req(srv, "POST", "/envoy/ext_authz/mcp", rpc("read_web"), alice)[0] == 200
+        # alice is tainted; bob, with the same mcp-session-id, is not.
+        assert req(srv, "POST", "/envoy/ext_authz/mcp", rpc("send_email"), alice)[0] == 403
+        assert req(srv, "POST", "/envoy/ext_authz/mcp", rpc("send_email"), bob)[0] == 200
+        status, _, body = req(srv, "POST", "/envoy/ext_authz/mcp", rpc("lookup"), ENVOY)
+        assert status == 403 and json.loads(body)["reason_code"] == "pdp.no_identity"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_stalled_connections_count_against_the_cap(engine):
+    srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "ci"}, max_concurrent=1, io_timeout_s=3)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        stalled = socket.create_connection(("127.0.0.1", srv.server_port), timeout=5)
+        stalled.sendall(b"GET /healthz HTTP/1.1\r\n")  # headers never finished
+        other = socket.create_connection(("127.0.0.1", srv.server_port), timeout=5)
+        other.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert other.recv(100) == b""  # turned away: the one slot is held by the staller
+        other.close()
+        stalled.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

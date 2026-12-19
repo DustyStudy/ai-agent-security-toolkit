@@ -19,7 +19,8 @@ type vectors struct {
 		JSON   string `json:"json"`
 		SHA256 string `json:"sha256"`
 	} `json:"canonical"`
-	Credential struct {
+	CanonicalRejects []float64 `json:"canonical_rejects"`
+	Credential       struct {
 		PublicKeyPEM string         `json:"public_key_pem"`
 		Token        string         `json:"token"`
 		Tool         string         `json:"tool"`
@@ -53,6 +54,11 @@ func TestCanonicalVectors(t *testing.T) {
 		}
 		if d, _ := ArgsDigest(c.Value); d != c.SHA256 {
 			t.Errorf("case %d: digest %s", i, d)
+		}
+	}
+	for _, n := range load(t).CanonicalRejects {
+		if _, err := CanonicalJSON([]any{n}); err == nil {
+			t.Errorf("accepted %v", n)
 		}
 	}
 	if _, err := CanonicalJSON(struct{}{}); err == nil {

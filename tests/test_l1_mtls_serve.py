@@ -34,6 +34,19 @@ def _cert(cn, key, issuer=None, issuer_key=None, ca=False, san=None):
         .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
     )
     b = b.add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
+    # RFC 5280 key usage: OpenSSL's strict verification (Python 3.13+ defaults) needs it on a CA.
+    sign = dict.fromkeys(
+        ("content_commitment", "key_encipherment", "data_encipherment", "key_agreement"), False
+    )
+    usage_ext = x509.KeyUsage(
+        digital_signature=not ca,
+        key_cert_sign=ca,
+        crl_sign=ca,
+        encipher_only=False,
+        decipher_only=False,
+        **sign,
+    )
+    b = b.add_extension(usage_ext, critical=True)
     if issuer_key is not None:
         aki = x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key())
         b = b.add_extension(aki, critical=False)

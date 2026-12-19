@@ -433,11 +433,21 @@ def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
     )
 
 
+def _host_replica_id(host: str) -> str:
+    """A host name as a replica id: as is when it fits, else cleaned and cut, with a hash of the
+    whole name so two long names that share a prefix stay apart (a macOS host name can run
+    past 63 characters)."""
+    if REPLICA_ID.fullmatch(host):
+        return host
+    head = re.sub(r"[^A-Za-z0-9._-]", "-", host).lstrip("._-")[:54] or "host"
+    return f"{head}-{hashlib.sha256(host.encode()).hexdigest()[:8]}"
+
+
 def _replica_id(data: dict[str, Any]) -> str:
     """Config, else AGENTSEC_REPLICA_ID, else the host name (a pod's name in Kubernetes)."""
     raw = _section(data, "shared_state").get("replica_id")
     if raw is None:
-        raw = os.environ.get("AGENTSEC_REPLICA_ID") or socket.gethostname()
+        raw = os.environ.get("AGENTSEC_REPLICA_ID") or _host_replica_id(socket.gethostname())
     rid = _typed(raw, str, "shared_state.replica_id")
     if not REPLICA_ID.fullmatch(rid):
         raise ConfigError(

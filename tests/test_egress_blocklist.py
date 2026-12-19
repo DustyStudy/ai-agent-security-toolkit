@@ -398,7 +398,7 @@ def gw_config(tmp_path, keys, mode="enforce", extra=""):
     (tmp_path / "gateway.yaml").write_text(
         textwrap.dedent(
             f"""
-            identity: {{trusted_proxies: [127.0.0.1/32]}}
+            identity: {{mode: header}}
             policy: policy.yaml
             mode: {mode}
             upstreams: {{local: {{url: "http://127.0.0.1:11434/v1", model: m}}}}
@@ -526,7 +526,7 @@ def test_egress_config_is_strict(tmp_path, keys, egress, error):
 
     (tmp_path / "policy.yaml").write_text(GW_POLICY)
     (tmp_path / "gateway.yaml").write_text(
-        "identity: {trusted_proxies: [127.0.0.1/32]}\npolicy: policy.yaml\n"
+        "identity: {mode: header}\npolicy: policy.yaml\n"
         "upstreams: {local: {url: 'http://127.0.0.1:1/v1', model: m}}\naudit: {file: a.jsonl}\n"
         + egress
     )

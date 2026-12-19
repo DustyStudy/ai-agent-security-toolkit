@@ -7,6 +7,7 @@ Design and limits: docs/design/GATEWAY.md.
 from __future__ import annotations
 
 import asyncio
+import ssl
 import threading
 import time
 from typing import Any
@@ -49,6 +50,18 @@ def header_timeout_protocol(timeout_s: float) -> type[asyncio.Protocol]:
         def connection_made(self, transport: Any) -> None:
             super().connection_made(transport)
             self._arm()
+            tls = transport.get_extra_info("ssl_object")
+            if tls is not None:
+                # uvicorn passes no TLS details to the app: hand it the verified client
+                # certificate's CN (ASGI's "tls" extension), for identity mode mtls.
+                cn = client_cert_cn(tls.getpeercert())
+                inner = self.app
+
+                async def app(scope: Any, receive: Any, send: Any) -> None:
+                    scope.setdefault("extensions", {})["tls"] = {"client_cert_cn": cn}
+                    await inner(scope, receive, send)
+
+                self.app = app
 
         def data_received(self, data: bytes) -> None:
             super().data_received(data)
@@ -69,6 +82,18 @@ def header_timeout_protocol(timeout_s: float) -> type[asyncio.Protocol]:
             super().connection_lost(exc)
 
     return HeaderTimeoutProtocol
+
+
+def client_cert_cn(cert: dict[str, Any] | None) -> str | None:
+    """The subject CN of a certificate ``SSLObject.getpeercert()`` verified, or None.
+
+    None when there is no certificate (it was not asked for) or the subject has no CN or
+    more than one: an ambiguous subject never matches identity.mtls.allowed_cns.
+    """
+    if not cert:
+        return None
+    cns = [v for rdn in cert.get("subject", ()) for k, v in rdn if k == "commonName"]
+    return cns[0] if len(cns) == 1 else None
 
 
 def serve(config: GatewayConfig) -> None:
@@ -114,6 +139,9 @@ def serve(config: GatewayConfig) -> None:
             port=config.port,
             ssl_certfile=config.tls_cert_file,
             ssl_keyfile=config.tls_key_file,
+            # mtls: a client without a certificate from this CA never completes the handshake.
+            ssl_ca_certs=config.mtls_ca_file,
+            ssl_cert_reqs=ssl.CERT_REQUIRED if config.mtls_ca_file else ssl.CERT_NONE,
             # The trusted-header check reads the TCP peer. With proxy_headers on, uvicorn
             # would replace it with a client-supplied X-Forwarded-For and defeat that check.
             proxy_headers=False,
@@ -125,7 +153,7 @@ def serve(config: GatewayConfig) -> None:
             # another protocol object, outside the head deadline and the rest of this setup.
             ws="none",
             lifespan="off",
-            workers=1,  # one audit chain per process; see docs/design/GATEWAY.md
+            workers=1,  # one audit chain per process: scale out with replicas, not workers
             # Unauthenticated connections are otherwise unbounded: above the cap uvicorn
             # answers 503 before the gateway (and its per-user limits) ever sees the request.
             limit_concurrency=config.max_connections,
@@ -145,6 +173,7 @@ __all__ = [
     "HttpError",
     "Upstream",
     "UpstreamError",
+    "client_cert_cn",
     "header_timeout_protocol",
     "http_transport",
     "load_config",

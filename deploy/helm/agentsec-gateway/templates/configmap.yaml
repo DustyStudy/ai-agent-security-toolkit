@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agentsec.fullname" . }}
+  labels:
+    {{- include "agentsec.labels" . | nindent 4 }}
+data:
+  gateway.yaml: |
+    {{- include "agentsec.config" . | nindent 4 }}
+{{- if not .Values.existingPolicyConfigMap }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agentsec.fullname" . }}-policy
+  labels:
+    {{- include "agentsec.labels" . | nindent 4 }}
+data:
+  {{- toYaml .Values.policy | nindent 2 }}
+{{- end }}

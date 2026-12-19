@@ -1,0 +1,99 @@
+# agentsec gateway. Identity comes only from an identity-aware proxy (docs/GATEWAY.md,
+# "Identity"): a sidecar on loopback (identity.mode: header, the default here), a proxy's
+# signed JWT (proxy_jwt) or a proxy client certificate (mtls).
+
+# More than one replica needs shared state (Redis): the chart refuses to render otherwise,
+# since each replica would enforce only its own share of every user's limits.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/dustystudy/agentsec-gateway
+  tag: ""  # default: the chart's appVersion
+  digest: ""  # set (sha256:...) to pin; wins over tag
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Redis for rate limits, token budgets and replica id leases. The URL may hold a password, so
+# it is read from a Secret you create (key `url`, a redis:// or rediss:// URL).
+redis:
+  existingSecret: ""
+  secretKey: url
+
+# gateway.yaml. Secrets are never written here: reference them as env:NAME and supply the
+# variables through `env` / `envFrom` from your own Secrets. The chart adds shared_state when
+# redis.existingSecret is set, and names each replica's audit file after its pod.
+config:
+  listen:
+    host: 0.0.0.0
+    port: 8443
+    tls_terminated_by_proxy: true  # the sidecar or ingress terminates TLS
+    allowed_hosts: [gateway.example.internal]
+  identity:
+    mode: header  # honoured from loopback only: the sidecar below
+  policy: /etc/agentsec/policy/policy.yaml
+  upstreams:
+    local:
+      url: https://models.example.internal/v1  # a non-loopback upstream must use https
+      model: llama3.1:8b
+  audit:
+    file: /var/lib/agentsec/audit-{replica_id}.jsonl
+  admin:
+    host: 127.0.0.1
+    port: 9090
+
+# The policy file(s), mounted at /etc/agentsec/policy. Ignored when existingPolicyConfigMap is set.
+policy:
+  policy.yaml: |
+    version: 1
+    taint: {enabled: true, action: deny}
+    tools: {}  # no tool is allowed until you list it
+existingPolicyConfigMap: ""
+
+env: []
+envFrom: []
+
+# The identity-aware proxy as a sidecar (same pod, so it reaches the gateway on 127.0.0.1).
+# Example: oauth2-proxy with --upstream=http://127.0.0.1:8443 and --set-xauthrequest.
+# Leave empty with identity.mode proxy_jwt or mtls, where the proxy runs elsewhere.
+sidecars: []
+# Port the Service sends traffic to: the sidecar's, or the gateway's own (8443) without one.
+targetPort: 8443
+
+service:
+  type: ClusterIP
+  port: 443
+
+# The audit chain is evidence: one volume per replica that outlives the pod (and ship it with
+# audit.siem). Disabled, the chain lives in an emptyDir and is lost with the pod.
+persistence:
+  enabled: true
+  size: 5Gi
+  storageClass: ""
+
+probes:
+  scheme: HTTP  # HTTPS when listen.tls is set in config
+
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {memory: 1Gi}
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Ingress to the pod only from these peers (namespaces/pods of your ingress or proxy).
+# Empty: no NetworkPolicy is created.
+networkPolicy:
+  enabled: false
+  ingressFrom: []
+  egress: []  # empty with enabled: all egress allowed
+
+serviceAccount:
+  create: true
+  name: ""
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+terminationGracePeriodSeconds: 45  # above listen shutdown_timeout_s (30)

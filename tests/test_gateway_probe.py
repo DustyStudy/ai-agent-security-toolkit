@@ -110,7 +110,7 @@ def test_an_invalid_config_exits_2(tmp_path, capsys):
 def _dlp_config(tmp_path, ref, model_port):
     (tmp_path / "policy.yaml").write_text("version: 1\ntools: {}\n")
     (tmp_path / "gateway.yaml").write_text(
-        "identity: {trusted_proxies: [127.0.0.1/32]}\n"
+        "identity: {mode: header}\n"
         "policy: policy.yaml\n"
         f"dlp: {{fingerprint_key: '{ref}'}}\n"
         f"upstreams: {{local: {{url: 'http://127.0.0.1:{model_port}/v1', model: m}}}}\n"
@@ -157,7 +157,7 @@ def test_probe_runs_without_a_bundle_groups_dlp_key(tmp_path, capsys, monkeypatc
     )
     pub(tmp_path)
     (tmp_path / "gateway.yaml").write_text(
-        "identity: {trusted_proxies: [127.0.0.1/32]}\n"
+        "identity: {mode: header}\n"
         f"bundle: {{dir: '{root.as_posix()}', public_key_file: bundle.pub}}\n"
         f"upstreams:\n  local: {{url: 'http://127.0.0.1:{closed_port()}/v1', model: m}}\n"
         f"  big: {{url: 'http://127.0.0.1:{closed_port()}/v1', model: m2}}\n"

@@ -56,7 +56,7 @@ def test_require_pins_must_be_a_boolean_in_a_known_section(tmp_path):
 
 def bundle_config(tmp_path, root, mcp_upstreams, extra=""):
     (tmp_path / "gateway.yaml").write_text(
-        "identity: {trusted_proxies: [127.0.0.1/32]}\n"
+        "identity: {mode: header}\n"
         f"bundle: {{dir: '{root.as_posix()}', public_key_file: bundle.pub}}\n"
         "upstreams:\n"
         "  local: {url: 'http://127.0.0.1:11434/v1', model: m}\n"

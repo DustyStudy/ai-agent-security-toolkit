@@ -1,4 +1,4 @@
-"""Round 29 fixes on the gateway: escape levels, tool fields, join costs, tokens, CEF file mode,
+"""Round 29 fixes on the gateway: escape levels, tool fields, join costs, CEF file mode,
 /mcp session owners, and the /mcp tool_result audit record."""
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import pytest
 
 from agentsec.gateway import Gateway
 from agentsec.gateway.outbound import escaped, join_budget, upstream_policy
-from agentsec.gateway.tokens import TokenStore
 from agentsec.integrations.litellm_policy import _Stop
 from agentsec.middleware.audit import MemorySink
 from agentsec.middleware.dlp import DlpPolicy
@@ -150,43 +149,6 @@ def test_join_budget_is_arithmetic_only():
     join_budget(["a" * 5000] * 200)  # long parts: their joins cost about their size
     with pytest.raises(_Stop):
         join_budget(["ab"] * 1024)
-
-
-# ------------------------------------------------------------------- [8] token rows
-def test_tiny_ttl_tokens_do_not_grow_a_users_rows(tmp_path):
-    now = [1_800_000_000.0]
-    store = TokenStore(tmp_path / "t.db", clock=lambda: now[0])
-    for _ in range(200):
-        now[0] += 1
-        store.issue("alice", (), "x", 1e-4, 3)
-    assert len(store.list(user="alice")) <= 4
-    # issue-and-revoke is bounded the same way
-    for _ in range(50):
-        now[0] += 1
-        info, _ = store.issue("alice", (), "x", 3600, 3)
-        store.revoke(info.id)
-    assert len(store.list(user="alice")) <= 4
-    # live tokens are never pruned, and the cap on them still holds
-    live = [store.issue("bob", (), "x", 3600, 3)[0].id for _ in range(3)]
-    assert {t.id for t in store.list(user="bob")} == set(live)
-
-
-def test_tiny_ttl_over_http_keeps_listing_bounded(tmp_path):
-    from .test_gateway import USER
-
-    clock = [1_800_000_000.0]
-    cfg = write_config(tmp_path, "tokens:\n  store: tokens.db\n  max_per_user: 3\n")
-    app = Gateway(
-        cfg, transport=FakeUpstream(), sink=MemorySink(), wall_clock=lambda: clock[0],
-        clock=lambda: clock[0],
-    )  # fmt: skip
-    json_h = [(b"content-type", b"application/json")]
-    for _ in range(30):
-        clock[0] += 1.1
-        body = {"name": "x", "ttl_days": 1e-9}
-        assert call(app, "/tokens", body=body, headers=[*USER, *json_h])[0] == 201
-    status, listed = call(app, "/tokens", method="GET", headers=USER)
-    assert status == 200 and len(listed["data"]) <= 4
 
 
 # ------------------------------------------------------------------- [9] CEF file mode

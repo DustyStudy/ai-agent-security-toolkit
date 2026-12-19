@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start the stand-ins, the identity proxy and the gateway. Usage: up.sh [bundle-v1|bundle-v2] [gw-only]
+# Start the stand-ins, the gateway and the identity proxy (a sidecar in the gateway's network namespace). Usage: up.sh [bundle-v1|bundle-v2] [gw-only]
 # GW_IMAGE picks the gateway image (for rollback, run again with the older image and the same volume).
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
@@ -26,14 +26,12 @@ if [ "$ONLY" != gw-only ]; then
   helper stg-rogue 172.29.0.33 rogue.stg.internal $PORT_ROGUE /helpers/model_stub.py /pki/rogue-models.chain.crt /pki/rogue-models.key
   helper stg-mcp 172.29.0.31 mcp.stg.internal $PORT_MCP /helpers/mcp_stub.py /pki/mcp.chain.crt /pki/mcp.key
   helper stg-siem 172.29.0.40 siem.stg.internal $PORT_SIEM /helpers/siem_stub.py /pki/siem.chain.crt /pki/siem.key
-  docker rm -f stg-proxy >/dev/null 2>&1 || true
-  pub=""; [ "$MODE" = aws ] && pub="-p $BIND_ADDR:$PROXY_PORT:8080"
-  docker run -d --name stg-proxy --network stg-edge --ip 172.28.0.10 $pub --read-only --cap-drop ALL --label agentsec-staging=1 \
-    -v "$KIT/helpers:/helpers:ro" -v "$WORK/idp:/idp:ro" --entrypoint python "$HELPER_IMAGE" /helpers/proxy.py >/dev/null
 fi
-docker rm -f stg-gateway >/dev/null 2>&1 || true
+# The proxy shares the gateway's network namespace, so it must be recreated whenever the gateway is.
+docker rm -f stg-proxy stg-gateway >/dev/null 2>&1 || true
+pub=""; [ "$MODE" = aws ] && pub="-p $BIND_ADDR:$PROXY_PORT:8080"  # the proxy's port is published on the gateway container
 docker volume inspect stg-data >/dev/null 2>&1 || docker volume create --label agentsec-staging=1 stg-data >/dev/null
-docker create --name stg-gateway --network stg-edge --ip 172.28.0.20 $ADD_HOSTS --label agentsec-staging=1 \
+docker create --name stg-gateway --network stg-edge --ip 172.28.0.10 $pub $ADD_HOSTS --label agentsec-staging=1 \
   --read-only --cap-drop ALL --security-opt no-new-privileges --stop-timeout 35 \
   -v "$WORK/conf/gateway.yaml:/etc/agentsec/gateway.yaml:ro" -v "$WORK/conf/bundle-signing.pub:/etc/agentsec/bundle-signing.pub:ro" \
   -v "$WORK/conf/pki:/etc/agentsec/pki:ro" -v "$WORK/conf/$BUNDLE:/etc/agentsec/bundle:ro" -v stg-data:/var/lib/agentsec \
@@ -42,4 +40,6 @@ docker create --name stg-gateway --network stg-edge --ip 172.28.0.20 $ADD_HOSTS 
   "$GW_IMAGE" serve --config /etc/agentsec/gateway.yaml >/dev/null
 [ "$MODE" = local ] && docker network connect --ip 172.29.0.20 stg-backend stg-gateway
 docker start stg-gateway >/dev/null
+docker run -d --name stg-proxy --network container:stg-gateway --read-only --cap-drop ALL --label agentsec-staging=1 \
+  -v "$KIT/helpers:/helpers:ro" -v "$WORK/idp:/idp:ro" --entrypoint python "$HELPER_IMAGE" /helpers/proxy.py >/dev/null
 sleep 4; docker ps --filter label=agentsec-staging=1 --format '{{.Names}} {{.Status}}'

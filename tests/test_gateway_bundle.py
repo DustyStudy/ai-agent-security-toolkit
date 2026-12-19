@@ -164,7 +164,7 @@ def test_an_entry_no_user_can_reach_is_refused(tmp_path, extra):
 
 def write_config(tmp_path, root, extra=""):
     (tmp_path / "gateway.yaml").write_text(
-        "identity: {trusted_proxies: [127.0.0.1/32]}\n"
+        "identity: {mode: header}\n"
         f"bundle: {{dir: '{root.as_posix()}', public_key_file: bundle.pub{extra}}}\n"
         "upstreams:\n"
         "  local: {url: 'http://127.0.0.1:11434/v1', model: m}\n"
@@ -298,7 +298,7 @@ def test_policy_refusals_before_the_limiter_are_budgeted_per_user(tmp_path, expi
 def test_unsafe_bundle_config_is_refused(tmp_path, extra, top, match):
     root = make_bundle(tmp_path / "b")
     (tmp_path / "gateway.yaml").write_text(
-        "identity: {trusted_proxies: [127.0.0.1/32]}\n"
+        "identity: {mode: header}\n"
         + top
         + f"bundle: {{dir: '{root.as_posix()}', public_key_file: bundle.pub{extra}}}\n"
         "upstreams: {local: {url: 'http://127.0.0.1:1/v1'}, big: {url: 'http://127.0.0.1:2/v1'}}\n"

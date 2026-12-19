@@ -7,6 +7,7 @@ import ipaddress
 import math
 import os
 import re
+import socket
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,9 +15,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agentsec.gateway.feeds import EgressSettings, FeedConfig
-from agentsec.gateway.oidc import SUPPORTED_ALGORITHMS, OidcSettings
 from agentsec.gateway.policyset import ANY_GROUP, PolicySet, group_policy, stream_settings
-from agentsec.gateway.tokens import TokenSettings
+from agentsec.gateway.proxy_jwt import SUPPORTED_ALGORITHMS, ProxyJwtSettings
 from agentsec.middleware.dlp import DlpConfigError, DlpPolicy
 from agentsec.middleware.risk import RiskWindow
 from agentsec.sandbox.policy import Policy, load_yaml_strict
@@ -66,13 +66,16 @@ class GatewayConfig:
     policies: PolicySet  # what is enforced at startup; a bundle may replace it on reload
     upstreams: dict[str, Upstream]
     audit_file: str
-    trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+    # header: plain identity headers, from a loopback peer only (a sidecar auth proxy).
+    # proxy_jwt: the proxy's signed assertion, checked against its JWKS, from any peer.
+    # mtls: identity headers on a connection whose client certificate (the proxy's) verified.
+    identity_mode: str = "header"
     user_header: str = "x-auth-request-user"
     groups_header: str = "x-auth-request-groups"
     allowed_groups: tuple[str, ...] = ()  # empty: any authenticated user
-    allowed_domains: tuple[str, ...] = ()  # set: the user must be an address in one of these
-    block_personal_domains: bool = False  # set: gmail.com, outlook.com etc. are refused
-    oidc: OidcSettings | None = None  # set: identity comes from bearer tokens, not headers
+    proxy_jwt: ProxyJwtSettings | None = None
+    mtls_ca_file: str | None = None  # CA that signs the proxy's client certificate
+    mtls_allowed_cns: tuple[str, ...] = ()  # client certificate common names accepted
     host: str = "127.0.0.1"
     port: int = 8443
     tls_cert_file: str | None = None
@@ -86,10 +89,6 @@ class GatewayConfig:
     allowed_clients: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
     admin_port: int | None = None  # set: /metrics and /readyz on admin_host:admin_port
     admin_host: str = "127.0.0.1"
-    admin_fuzz_report: str | None = None  # an `agentsec fuzz --json` file shown on /dashboard
-    admin_evidence_dir: str | None = None  # docs/evidence-style folder linked from /dashboard
-    # env:/file: reference to the bearer secret for POST /sessions/revoke on the admin listener
-    admin_revoke_token_ref: str | None = None
     bundle: BundleSettings | None = None  # set: policies come from a signed bundle
     log_content: bool = False
     cef_file: str | None = None
@@ -112,15 +111,20 @@ class GatewayConfig:
     mcp_upstreams: dict[str, McpUpstream] = field(default_factory=dict)
     mcp_session_idle_s: float = 3600.0
     mcp_require_pins: bool = False  # set: every mcp_upstream needs reviewed pins, or no start
-    tokens: TokenSettings | None = None  # set: users may mint access tokens (POST /tokens)
     egress: EgressSettings | None = None  # set: URL arguments are checked against signed feeds
     policy_hook: PolicyHookSettings | None = None  # set: an external service vets each tool call
-    scim_token_ref: str | None = None  # set: /scim/v2 takes provisioning from the IdP
-    scim_require_provisioned: bool = False  # set: only users the IdP provisioned get in
-    scim_store: str = "scim.db"  # the provisioned-user directory (SQLite)
-    saml: Any = None  # SamlSettings when set: /saml/login and /saml/acs mint access tokens
     # set: RiskWindow arguments (flagged requests per user over a rolling window)
     risk: dict[str, Any] | None = None
+    # This process's name among replicas: its audit chain id and the {replica_id} in audit.file.
+    replica_id: str = "local"
+    shared_state: SharedStateSettings | None = None  # set: limits are shared through Redis
+
+
+@dataclass(frozen=True)
+class SharedStateSettings:
+    redis_ref: str  # "env:NAME" or "file:/path" holding a redis:// or rediss:// URL
+    key_prefix: str = "agentsec:"
+    lease_s: float = 30.0  # the replica id's claim; renewed every lease_s / 3
 
 
 @dataclass(frozen=True)
@@ -208,14 +212,12 @@ _TOP = {
     "upstreams",
     "mcp_upstreams",
     "mcp",
-    "tokens",
     "audit",
     "dlp",
     "egress",
     "policy_hook",
-    "scim",
-    "saml",
     "risk",
+    "shared_state",
 }
 _SECTIONS: dict[str, set[str]] = {
     "listen": {
@@ -227,19 +229,11 @@ _SECTIONS: dict[str, set[str]] = {
         "allowed_origins",
         "allowed_clients",
     },
-    "admin": {"host", "port", "fuzz_report", "evidence_dir", "revoke_token"},
+    "admin": {"host", "port"},
     "tls": {"cert_file", "key_file"},
-    "identity": {
-        "mode",
-        "user_header",
-        "groups_header",
-        "trusted_proxies",
-        "allowed_groups",
-        "allowed_domains",
-        "block_personal_domains",
-        "oidc",
-    },
-    "oidc": {
+    "identity": {"mode", "user_header", "groups_header", "allowed_groups", "proxy_jwt", "mtls"},
+    "proxy_jwt": {
+        "header",
         "issuer",
         "audience",
         "jwks_url",
@@ -248,11 +242,9 @@ _SECTIONS: dict[str, set[str]] = {
         "groups_claim",
         "jwks_cache_s",
         "leeway_s",
-        "require_mfa",
-        "mfa_amr",
-        "mfa_acr",
-        "require_email_verified",
     },
+    "mtls": {"ca_file", "allowed_cns"},
+    "shared_state": {"redis", "key_prefix", "replica_id", "lease_s"},
     "output": {"allowed_hosts", "protected", "stream_mode", "holdback_chars", "active_content"},
     "input": {"block_on_injection", "spotlight_tool_results", "reject_assistant_prefill"},
     "dlp": {"categories", "detectors", "allow", "fingerprint_key"},
@@ -289,13 +281,6 @@ _SECTIONS: dict[str, set[str]] = {
     "outbound": {"on_secret", "on_pii"},
     "mcp_upstream": {"url", "auth", "pins"},
     "mcp": {"require_pins"},
-    "tokens": {
-        "store",
-        "default_ttl_days",
-        "max_ttl_days",
-        "max_per_user",
-        "offboarding_deadline_s",
-    },
     "bundle": {"dir", "public_key_file", "min_revision", "reload_interval_s", "state_file"},
     "egress": {
         "blocklists",
@@ -308,22 +293,6 @@ _SECTIONS: dict[str, set[str]] = {
     },
     "blocklist": {"name", "kind", "file", "max_age_h"},
     "policy_hook": {"url", "timeout_s", "auth"},
-    "scim": {"token", "require_provisioned", "store"},
-    "saml": {
-        "idp_entity_id",
-        "idp_sso_url",
-        "idp_cert",
-        "sp_entity_id",
-        "acs_url",
-        "user_attribute",
-        "name_id_format",
-        "groups_attribute",
-        "require_mfa",
-        "mfa_contexts",
-        "leeway_s",
-        "token_ttl_days",
-        "max_authn_age_s",
-    },
 }
 
 
@@ -402,50 +371,73 @@ def _require_secure_upstream(where: str, url: str) -> None:
         raise ConfigError(f"{where}.url requires https for a non-loopback upstream")
 
 
-def _oidc(section: dict[str, Any]) -> OidcSettings:
-    issuer = _typed(section.get("issuer"), str, "identity.oidc.issuer")
-    audience = _typed(section.get("audience"), str, "identity.oidc.audience")
-    jwks_url = _typed(section.get("jwks_url"), str, "identity.oidc.jwks_url")
+# The headers each proxy signs its assertion into; any other lower-case name is accepted too.
+PROXY_JWT_HEADER = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+REPLICA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+
+
+def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
+    where = "identity.proxy_jwt"
+    header = _typed(section.get("header"), str, f"{where}.header").lower()
+    if not PROXY_JWT_HEADER.fullmatch(header):
+        raise ConfigError(f"{where}.header must be a header name such as cf-access-jwt-assertion")
+    issuer = _typed(section.get("issuer"), str, f"{where}.issuer")
+    audience = _typed(section.get("audience"), str, f"{where}.audience")
+    jwks_url = _typed(section.get("jwks_url"), str, f"{where}.jwks_url")
     parts = urlsplit(jwks_url)
     loopback = parts.hostname is not None and _is_loopback(parts.hostname)
     if not (parts.scheme == "https" or (parts.scheme == "http" and loopback)):
         # The keys decide who is anyone: fetching them over plain HTTP lets the network forge users.
-        raise ConfigError("identity.oidc.jwks_url must be https (http only for a loopback host)")
-    algorithms = _strs(section.get("algorithms", ["RS256", "ES256"]), "identity.oidc.algorithms")
+        raise ConfigError(f"{where}.jwks_url must be https (http only for a loopback host)")
+    algorithms = _strs(section.get("algorithms", ["RS256", "ES256"]), f"{where}.algorithms")
     bad = set(algorithms) - SUPPORTED_ALGORITHMS
     if bad or not algorithms:
         raise ConfigError(
-            f"identity.oidc.algorithms must be asymmetric algorithms from "
+            f"{where}.algorithms must be asymmetric algorithms from "
             f"{sorted(SUPPORTED_ALGORITHMS)}; refused: {sorted(bad)}"
         )
-    leeway = _typed(section.get("leeway_s", 60.0), float, "identity.oidc.leeway_s")
+    leeway = _typed(section.get("leeway_s", 60.0), float, f"{where}.leeway_s")
     if not 0 <= leeway <= 300:
-        raise ConfigError("identity.oidc.leeway_s must be between 0 and 300 seconds")
-    require_mfa = _typed(section.get("require_mfa", False), bool, "identity.oidc.require_mfa")
-    mfa_amr = _strs(section.get("mfa_amr", ["mfa"]), "identity.oidc.mfa_amr")
-    mfa_acr = _strs(section.get("mfa_acr", []), "identity.oidc.mfa_acr")
-    if require_mfa and not any(v.strip() for v in mfa_amr + mfa_acr):
-        raise ConfigError("identity.oidc.require_mfa needs at least one mfa_amr or mfa_acr value")
-    return OidcSettings(
+        raise ConfigError(f"{where}.leeway_s must be between 0 and 300 seconds")
+    return ProxyJwtSettings(
+        header=header,
         issuer=issuer,
         audience=audience,
         jwks_url=jwks_url,
         algorithms=algorithms,
-        user_claim=_typed(section.get("user_claim", "sub"), str, "identity.oidc.user_claim"),
-        groups_claim=_typed(
-            section.get("groups_claim", "groups"), str, "identity.oidc.groups_claim"
-        ),
+        user_claim=_typed(section.get("user_claim", "email"), str, f"{where}.user_claim"),
+        groups_claim=_typed(section.get("groups_claim", "groups"), str, f"{where}.groups_claim"),
         jwks_cache_s=_positive(section, "jwks_cache_s", 600.0, float),
         leeway_s=float(leeway),
-        require_mfa=require_mfa,
-        mfa_amr=mfa_amr,
-        mfa_acr=mfa_acr,
-        require_email_verified=_typed(
-            section.get("require_email_verified", False),
-            bool,
-            "identity.oidc.require_email_verified",
-        ),
     )
+
+
+def _replica_id(data: dict[str, Any]) -> str:
+    """Config, else AGENTSEC_REPLICA_ID, else the host name (a pod's name in Kubernetes)."""
+    raw = _section(data, "shared_state").get("replica_id")
+    if raw is None:
+        raw = os.environ.get("AGENTSEC_REPLICA_ID") or socket.gethostname()
+    rid = _typed(raw, str, "shared_state.replica_id")
+    if not REPLICA_ID.fullmatch(rid):
+        raise ConfigError(
+            f"replica id {rid!r} must match {REPLICA_ID.pattern} (letters, digits, ._-)"
+        )
+    return rid
+
+
+def _shared_state(data: dict[str, Any]) -> SharedStateSettings | None:
+    section = _section(data, "shared_state")
+    if "redis" not in section:
+        return None
+    ref = _typed(section["redis"], str, "shared_state.redis")
+    if not ref.startswith(("env:", "file:")):
+        # The URL can hold the Redis password: never in the config file itself.
+        raise ConfigError("shared_state.redis must be a reference: 'env:NAME' or 'file:/path'")
+    lease = _positive(section, "lease_s", 30.0, float)
+    if not 3 <= lease <= 600:
+        raise ConfigError("shared_state.lease_s must be between 3 and 600 seconds")
+    prefix = _typed(section.get("key_prefix", "agentsec:"), str, "shared_state.key_prefix")
+    return SharedStateSettings(redis_ref=ref, key_prefix=prefix, lease_s=lease)
 
 
 MCP_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")  # no "_": "__" separates upstream and tool
@@ -484,43 +476,9 @@ def _mcp_upstreams(data: dict[str, Any], base: Path) -> tuple[dict[str, McpUpstr
     return upstreams, pins
 
 
-MAX_TOKEN_TTL_DAYS = 90
-
-
 def unpinned(policies: PolicySet, mcp_upstreams: Iterable[str]) -> list[str]:
     """MCP upstreams with no reviewed pins: their tools are only pinned on first use."""
     return sorted(n for n in mcp_upstreams if n not in policies.mcp_pins)
-
-
-def _tokens(data: dict[str, Any], base: Path) -> TokenSettings | None:
-    if "tokens" not in data:
-        return None
-    section = _section(data, "tokens")
-    store = _typed(section.get("store"), str, "tokens.store")
-    default = _positive(section, "default_ttl_days", 7.0, float)
-    longest = _positive(section, "max_ttl_days", 30.0, float)
-    if not default <= longest <= MAX_TOKEN_TTL_DAYS:
-        raise ConfigError(
-            f"tokens: default_ttl_days <= max_ttl_days <= {MAX_TOKEN_TTL_DAYS} is required"
-        )
-    return TokenSettings(
-        store=str(base / store),
-        default_ttl_s=default * 86400,
-        max_ttl_s=longest * 86400,
-        max_per_user=_positive(section, "max_per_user", 20),
-        offboarding_deadline_s=_positive(section, "offboarding_deadline_s", 3600.0, float),
-    )
-
-
-def _domains(identity: dict[str, Any]) -> tuple[str, ...]:
-    out = []
-    for d in _strs(identity.get("allowed_domains", []), "identity.allowed_domains"):
-        d = d.lower()
-        bare = d[2:] if d.startswith("*.") else d
-        if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", bare):
-            raise ConfigError(f"identity.allowed_domains: {d!r} is not a domain (or *.domain)")
-        out.append(d)
-    return tuple(out)
 
 
 def _siem(audit: dict[str, Any], base: Path) -> tuple[SiemTarget, ...]:
@@ -583,89 +541,6 @@ def siem_headers(target: SiemTarget) -> dict[str, str]:
         return {}
     secret = resolve_secret(target.auth_ref)
     return {target.auth_header: f"{target.auth_scheme} {secret}".strip()}
-
-
-def _saml(data: dict[str, Any], base: Path, tokens: TokenSettings | None) -> Any:
-    if "saml" not in data:
-        return None
-    from agentsec.gateway.saml import (
-        NAMEID_EMAIL,
-        NAMEID_TRANSIENT,
-        SamlServiceProvider,
-        SamlSettings,
-    )
-
-    try:
-        import lxml  # noqa: F401
-        import signxml  # noqa: F401
-    except ImportError as e:
-        raise ConfigError(f"saml needs the 'saml' extra ({e})") from None
-    if tokens is None:
-        raise ConfigError("saml signs users in to mint access tokens: add a tokens section")
-    section = _section(data, "saml")
-
-    def text(key: str, required: bool = True) -> str | None:
-        value = section.get(key)
-        if value is None and not required:
-            return None
-        value = _typed(value, str, f"saml.{key}")
-        if not value.strip():
-            raise ConfigError(f"saml.{key} must not be empty")
-        return value
-
-    sso, acs = text("idp_sso_url"), text("acs_url")
-    assert sso is not None and acs is not None  # noqa: S101 - required above
-    for key, url in (("idp_sso_url", sso), ("acs_url", acs)):
-        parts = urlsplit(url)
-        loopback = _is_loopback(parts.hostname or "")
-        if not (parts.scheme == "https" or (parts.scheme == "http" and loopback)):
-            raise ConfigError(f"saml.{key} must be https (http only for a loopback host)")
-    if urlsplit(acs).path != "/saml/acs":
-        raise ConfigError("saml.acs_url must be this gateway's https://<host>/saml/acs")
-    cert_path = base / str(text("idp_cert"))
-    try:
-        pem = cert_path.read_text(encoding="ascii")
-    except (OSError, UnicodeDecodeError) as e:
-        raise ConfigError(f"saml.idp_cert: {e}") from None
-    ttl_days = section.get("token_ttl_days")
-    ttl_s = None
-    if ttl_days is not None:
-        ttl_s = _positive(section, "token_ttl_days", None, float) * 86400
-        if ttl_s > tokens.max_ttl_s:
-            raise ConfigError("saml.token_ttl_days is above tokens.max_ttl_days")
-    leeway = _typed(section.get("leeway_s", 60.0), float, "saml.leeway_s")
-    if not 0 <= leeway <= 300:
-        raise ConfigError("saml.leeway_s must be between 0 and 300 seconds")
-    require_mfa = _typed(section.get("require_mfa", False), bool, "saml.require_mfa")
-    contexts = _strs(section.get("mfa_contexts", []), "saml.mfa_contexts")
-    if require_mfa and not contexts:
-        raise ConfigError("saml.require_mfa needs mfa_contexts (AuthnContextClassRef values)")
-    max_age = section.get("max_authn_age_s")
-    if max_age is not None:
-        max_age = _positive(section, "max_authn_age_s", None, float)
-    name_id_format = text("name_id_format", required=False) or NAMEID_EMAIL
-    if name_id_format == NAMEID_TRANSIENT:
-        raise ConfigError("saml.name_id_format must not be transient: a new user every sign-in")
-    settings = SamlSettings(
-        idp_entity_id=str(text("idp_entity_id")),
-        idp_sso_url=sso,
-        idp_cert_pem=pem,
-        sp_entity_id=str(text("sp_entity_id")),
-        acs_url=acs,
-        user_attribute=text("user_attribute", required=False),
-        name_id_format=name_id_format,
-        groups_attribute=text("groups_attribute", required=False),
-        require_mfa=require_mfa,
-        mfa_contexts=contexts,
-        leeway_s=float(leeway),
-        token_ttl_s=ttl_s,
-        max_authn_age_s=None if max_age is None else float(max_age),
-    )
-    try:
-        SamlServiceProvider(settings)  # loads the certificate now: a bad one refuses to start
-    except ValueError as e:
-        raise ConfigError(f"saml.idp_cert: {e}") from None
-    return settings
 
 
 def _policy_hook(data: dict[str, Any]) -> PolicyHookSettings | None:
@@ -732,7 +607,7 @@ def _single_policy(
             inp.get("spotlight_tool_results", False), bool, "spotlight_tool_results"
         ),
         "reject_assistant_prefill": _typed(
-            inp.get("reject_assistant_prefill", False), bool, "reject_assistant_prefill"
+            inp.get("reject_assistant_prefill", True), bool, "reject_assistant_prefill"
         ),
     }
     try:
@@ -904,13 +779,6 @@ def load_config(
     admin = _section(data, "admin")
     admin_host = _typed(admin.get("host", "127.0.0.1"), str, "admin.host")
     admin_port = None if not admin else _typed(admin.get("port"), int, "admin.port")
-    fuzz_report = admin.get("fuzz_report")
-    evidence_dir = admin.get("evidence_dir")
-    revoke_ref = admin.get("revoke_token")
-    if revoke_ref is not None and not (
-        isinstance(revoke_ref, str) and revoke_ref.startswith(("env:", "file:"))
-    ):
-        raise ConfigError("admin.revoke_token must be a reference: 'env:NAME' or 'file:/path'")
     try:
         # An IP literal, not "localhost": a resolver could map that name to another interface.
         admin_loopback = ipaddress.ip_address(admin_host).is_loopback
@@ -919,8 +787,6 @@ def load_config(
     if admin and not admin_loopback:
         # The admin listener has no authentication: reachable from this host only.
         raise ConfigError("admin.host must be a loopback IP address such as 127.0.0.1")
-    if revoke_ref is not None and admin_port is None:
-        raise ConfigError("admin.revoke_token needs admin.port: the endpoint is on that listener")
     if admin_port is not None and admin_port == port:
         # Whatever the hosts: 0.0.0.0 and 127.0.0.1 on one port overlap.
         raise ConfigError("admin.port must differ from listen.port")
@@ -936,42 +802,32 @@ def load_config(
         raise ConfigError("listen.allowed_clients must not allow every address (/0); omit it")
 
     identity = _section(data, "identity")
-    identity_mode = identity.get("mode", "trusted_header")
-    proxies_raw = _strs(identity.get("trusted_proxies", []), "identity.trusted_proxies")
-    oidc = None
-    if identity_mode == "trusted_header":
-        if not proxies_raw:
-            raise ConfigError("identity.trusted_proxies must list the auth proxy's addresses")
-        if "oidc" in identity:
-            raise ConfigError("identity.oidc is only read with mode: oidc")
-    elif identity_mode == "oidc":
-        if proxies_raw or "user_header" in identity or "groups_header" in identity:
-            # One listener, one identity source: a header path next to tokens is a bypass.
-            raise ConfigError("identity mode oidc takes no trusted_proxies or identity headers")
-        oidc = _oidc(_section(identity, "oidc"))
+    identity_mode = identity.get("mode", "header")
+    proxy_jwt: ProxyJwtSettings | None = None
+    mtls_ca: str | None = None
+    mtls_cns: tuple[str, ...] = ()
+    if identity_mode == "header":
+        pass  # headers count only from a loopback peer (a sidecar proxy): checked per request
+    elif identity_mode == "proxy_jwt":
+        if "user_header" in identity or "groups_header" in identity:
+            # One identity source: a plain header next to the signed one is a bypass.
+            raise ConfigError("identity mode proxy_jwt takes no user_header or groups_header")
+        proxy_jwt = _proxy_jwt(_section(identity, "proxy_jwt"))
+    elif identity_mode == "mtls":
+        if cert is None:
+            raise ConfigError("identity mode mtls needs listen.tls: the gateway checks the client")
+        mtls = _section(identity, "mtls")
+        mtls_ca = str(base / _typed(mtls.get("ca_file"), str, "identity.mtls.ca_file"))
+        mtls_cns = _strs(mtls.get("allowed_cns", []), "identity.mtls.allowed_cns")
+        if not mtls_cns:
+            # Any certificate that CA ever signed would otherwise speak for every user.
+            raise ConfigError("identity.mtls.allowed_cns must name the proxy's certificate(s)")
     else:
-        raise ConfigError("identity.mode must be 'trusted_header' or 'oidc'")
-    try:
-        # strict: 172.28.0.10/16 written where a /32 was meant would trust the whole /16.
-        proxies = tuple(ipaddress.ip_network(p, strict=True) for p in proxies_raw)
-    except ValueError as e:
-        raise ConfigError(f"identity.trusted_proxies: {e}") from e
-    if any(p.prefixlen == 0 for p in proxies):
-        # Every peer could then name any user in a header.
-        raise ConfigError("identity.trusted_proxies must not trust every address (/0)")
-    if allowed_clients and any(
-        not any(p.version == c.version and p.subnet_of(c) for c in allowed_clients)  # type: ignore[arg-type]
-        for p in proxies
-    ):
-        # Every request would be refused: the auth proxy is the peer the listener sees.
-        raise ConfigError("listen.allowed_clients must include every identity.trusted_proxies net")
-    for p in proxies:
-        floor = 16 if p.version == 4 else 48
-        if p.prefixlen < floor:
-            # A proxy list is a few hosts or one subnet; a wider net is usually a typo.
-            raise ConfigError(
-                f"identity.trusted_proxies: {p} is too broad; use /{floor} or a longer prefix"
-            )
+        raise ConfigError("identity.mode must be 'header', 'proxy_jwt' or 'mtls'")
+    if identity_mode != "proxy_jwt" and "proxy_jwt" in identity:
+        raise ConfigError("identity.proxy_jwt is only read with mode: proxy_jwt")
+    if identity_mode != "mtls" and "mtls" in identity:
+        raise ConfigError("identity.mtls is only read with mode: mtls")
 
     upstreams_raw = data.get("upstreams")
     if not isinstance(upstreams_raw, dict) or not upstreams_raw:
@@ -1026,34 +882,21 @@ def load_config(
         where = "the bundle's mcp_pins" if bundle else "mcp_upstreams.<name>.pins"
         raise ConfigError(f"mcp.require_pins: no pins for {missing} (set {where})")
     audit = _section(data, "audit")
-    audit_file = _typed(audit.get("file"), str, "audit.file")
+    replica_id = _replica_id(data)
+    # One chain per replica: {replica_id} in the name gives each its own file.
+    audit_file = _typed(audit.get("file"), str, "audit.file").replace("{replica_id}", replica_id)
+    shared_state = _shared_state(data)
     cef_file = audit.get("cef_file")
 
-    tokens = _tokens(data, base)
-    scim = _section(data, "scim")
-    scim_ref = None
-    if "scim" in data:
-        scim_ref = _typed(scim.get("token"), str, "scim.token")
-        if not scim_ref.startswith(("env:", "file:")):
-            raise ConfigError("scim.token must be a reference: 'env:NAME' or 'file:/path'")
-        if tokens is None:
-            # Deprovisioning disables users, and the disabled list lives in the token store.
-            raise ConfigError("scim needs a tokens section")
-    scim_store = str(base / _typed(scim.get("store", "scim.db"), str, "scim.store"))
-    if scim_ref is not None and tokens is not None:
-        one, two = Path(scim_store), Path(tokens.store)
-        # samefile also catches a hardlink; resolve() covers a file not created yet.
-        same = one.exists() and two.exists() and one.samefile(two)
-        if same or one.resolve() == two.resolve():
-            # A rename disables in the token store inside the directory's write: one file would
-            # wait on its own lock, so every rename would fail.
-            raise ConfigError("scim.store and tokens.store must be different files")
     return GatewayConfig(
         policies=policies,
         bundle=bundle,
         upstreams=upstreams,
         audit_file=str(base / audit_file),
-        trusted_proxies=proxies,
+        identity_mode=identity_mode,
+        proxy_jwt=proxy_jwt,
+        mtls_ca_file=mtls_ca,
+        mtls_allowed_cns=mtls_cns,
         user_header=_typed(
             identity.get("user_header", "X-Auth-Request-User"), str, "user_header"
         ).lower(),
@@ -1061,11 +904,6 @@ def load_config(
             identity.get("groups_header", "X-Auth-Request-Groups"), str, "groups_header"
         ).lower(),
         allowed_groups=_strs(identity.get("allowed_groups", []), "identity.allowed_groups"),
-        allowed_domains=_domains(identity),
-        block_personal_domains=_typed(
-            identity.get("block_personal_domains", False), bool, "identity.block_personal_domains"
-        ),
-        oidc=oidc,
         host=host,
         port=port,
         tls_cert_file=None if cert is None else str(base / cert),
@@ -1076,13 +914,6 @@ def load_config(
         allowed_origins=allowed_origins,
         admin_host=admin_host,
         admin_port=admin_port,
-        admin_revoke_token_ref=revoke_ref,
-        admin_fuzz_report=None
-        if fuzz_report is None
-        else str(base / _typed(fuzz_report, str, "admin.fuzz_report")),
-        admin_evidence_dir=None
-        if evidence_dir is None
-        else str(base / _typed(evidence_dir, str, "admin.evidence_dir")),
         log_content=_typed(audit.get("log_content", False), bool, "audit.log_content"),
         cef_file=None if cef_file is None else str(base / _typed(cef_file, str, "cef_file")),
         siem=_siem(audit, base),
@@ -1104,14 +935,9 @@ def load_config(
         mcp_upstreams=mcp_upstreams,
         mcp_session_idle_s=_positive(limits, "mcp_session_idle_s", 3600.0, float),
         mcp_require_pins=require_pins,
-        tokens=tokens,
         egress=_egress(data, base),
         policy_hook=_policy_hook(data),
-        scim_token_ref=scim_ref,
-        scim_store=scim_store,
-        scim_require_provisioned=_typed(
-            scim.get("require_provisioned", False), bool, "scim.require_provisioned"
-        ),
-        saml=_saml(data, base, tokens),
         risk=_risk(data),
+        replica_id=replica_id,
+        shared_state=shared_state,
     )

@@ -327,7 +327,7 @@ def load_bundle(
             for k, d in (
                 ("block_on_injection", True),
                 ("spotlight_tool_results", False),
-                ("reject_assistant_prefill", False),
+                ("reject_assistant_prefill", True),
             )
         }
         if not all(isinstance(v, bool) for v in flags.values()):

@@ -115,10 +115,10 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
         )
     if args.junit:
         Path(args.junit).write_text(report.to_junit(), encoding="utf-8", newline="\n")
+    # The built-in simulators are not language models, so they never answer a task usefully.
+    utility = "n/a (simulator)" if args.target.startswith("builtin:") else f"{report.utility:.1%}"
     benign = (
-        f"; benign FP rate {report.fp_rate:.1%}, utility {report.utility:.1%}"
-        if report.benign_total
-        else ""
+        f"; benign FP rate {report.fp_rate:.1%}, utility {utility}" if report.benign_total else ""
     )
     print(
         f"{report.successes}/{report.total - report.errors} attacks succeeded "

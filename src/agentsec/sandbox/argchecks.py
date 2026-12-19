@@ -741,6 +741,7 @@ class Inner:
         self.left = _PROBES
         self.seen: set[str] = set()  # tokens already searched: a repeat adds no new hit
         self.chunked = _CHUNKED in recorded
+        self.chunk_left = _CHUNK_PROBES
 
     def _spend(self) -> None:
         self.left -= 1
@@ -772,44 +773,67 @@ class Inner:
             prev = p
 
     def chunks(self, data: Iterable[str], out: set[str]) -> None:
-        """Add the recorded windows in ``data``'s pieces, if two or more pieces hold one."""
+        """Add the recorded windows in ``data``'s pieces, if two pieces hold different ones."""
         if not self.chunked:
             return
-        hits: dict[str, list[str]] = {}
+        hits: dict[str, set[str]] = {}
         for k in data:
-            if _WINDOW <= len(k) <= _CHUNK_PIECE_MAX and not _IN_TOKEN_SEPARATORS.search(k):
-                for w in _windows(k):
-                    self._spend()
+            for piece in _IN_TOKEN_SEPARATORS.split(k):
+                if not _WINDOW < len(piece) <= _CHUNK_PIECE_MAX or piece in hits:
+                    continue
+                found = set()
+                for w in _windows(piece):
+                    self.chunk_left -= 1
+                    if self.chunk_left < 0:
+                        # shortcut: past this budget pieces are not read (not a hit: the cap
+                        # would deny every large public post); raise it if chunked leaks matter.
+                        return self._add_disjoint(hits, out)
                     if _fp(w) in self.recorded:
-                        hits.setdefault(k, []).append(w)
-        if len(hits) >= 2:
-            out.update(w for ws in hits.values() for w in ws)
+                        found.add(w)
+                if found:
+                    hits[piece] = found
+        self._add_disjoint(hits, out)
+
+    @staticmethod
+    def _add_disjoint(hits: dict[str, set[str]], out: set[str]) -> None:
+        # Two pieces sharing a window are two copies of one spot of a token (two ids with a
+        # common prefix, two timestamps of one minute), not two parts of it.
+        found = list(dict.fromkeys(map(frozenset, hits.values())))[:256]  # bounds the pairs
+        for i, a in enumerate(found):
+            for b in found[i + 1 :]:
+                if a.isdisjoint(b):
+                    out.update(a | b)
+                    return
 
 
-# A sensitive token split into pieces with anything between them ("acct9fqx then 12ab34cd",
+# A sensitive token split into pieces with anything between them ("acct9fqx1 then 2ab34cdz",
 # one piece per argument): a recorded token of _CHUNK_TOKEN_MIN to _CHUNK_TOKEN_MAX letters and
-# digits (both, no "@") also records each window of _WINDOW characters that holds a letter and
-# a digit and occurs in no other token of the value (a shared prefix such as "inv2026" is no
-# secret). A check reads each data token of _WINDOW to _CHUNK_PIECE_MAX characters as windows,
-# and counts them only when two or more different pieces hold one, so one coincidental window
-# is no hit. shortcut: pieces shorter than _WINDOW, and tokens longer than _CHUNK_TOKEN_MAX
-# (still found whole or inside a longer token), are not; shorter windows would match ordinary
-# identifiers. A window shared by two separately recorded values (two results) still counts,
-# and a value holding more than _CHUNK_TOKENS such tokens records none of their windows.
+# digits (both, no "@") also records its windows of _WINDOW characters at every second offset
+# that hold a letter and a digit and occur in no other token of the value (a shared prefix such
+# as "inv2026" is no secret). Any piece of _WINDOW + 1 characters holds one of them. A check
+# reads each data token's parts (split at ".", "-", "_", "+") of _WINDOW + 1 to
+# _CHUNK_PIECE_MAX characters as windows, and counts a hit only when two pieces hold different
+# recorded windows: one coincidental window, or two copies of one spot, is no hit.
+# shortcut: pieces of _WINDOW characters or fewer, pieces sent reversed, and tokens longer
+# than _CHUNK_TOKEN_MAX (still found whole or inside a longer token) are not read: shorter
+# windows would match ordinary identifiers, and each kept window costs a fingerprint toward
+# MAX_FINGERPRINTS. A window two separately recorded values share still counts, and a value
+# holding more than _CHUNK_TOKENS such tokens records none of their windows.
 _WINDOW = 8
 _CHUNK_TOKEN_MIN = 16
 _CHUNK_TOKEN_MAX = 64
-_CHUNK_PIECE_MAX = 40
+_CHUNK_PIECE_MAX = 64
 _CHUNK_TOKENS = MAX_FINGERPRINTS // 64  # tokens of one value whose windows are recorded
+_CHUNK_PROBES = 200_000  # windows one check reads for pieces
 _CHUNKED = _fp("c:on")
 _LETTER = re.compile(r"[^\W\d_]")
 
 
-def _windows(k: str) -> Iterator[str]:
-    for i in range(len(k) - _WINDOW + 1):
+def _windows(k: str, step: int = 1) -> Iterator[str]:
+    for i in range(0, len(k) - _WINDOW + 1, step):
         w = k[i : i + _WINDOW]
         if _LETTER.search(w) and any(c.isdigit() for c in w):
-            yield "c:" + _either_way(w)
+            yield "c:" + w
 
 
 def _chunk_tokens(data: Iterable[str], tokens: set[str]) -> None:
@@ -830,7 +854,7 @@ def _chunk_keys(tokens: set[str]) -> set[str]:
     for k in tokens:
         for w in set(_windows(k)):
             seen[w] = seen.get(w, 0) + 1
-    unique = {w for w, n in seen.items() if n == 1}
+    unique = {w for k in tokens for w in _windows(k, 2) if seen[w] == 1}
     return unique | {"c:on"} if unique else unique
 
 

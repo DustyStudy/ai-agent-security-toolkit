@@ -157,7 +157,12 @@ class Honeytokens:
         values = list(itertools.islice(_strings(arguments), _MAX_FIELDS))
         found = self.find(argument_text(raw, arguments) + "\n" + "".join(values))
         if len(found) < len(self.tokens):
-            found += [t for t in self.tokens if t not in found and _pieced(t.value, values)]
+            # Pieces with padding between them: names too, each field bared once.
+            fields = [f for f in map(_bare_of, _strings(arguments, keys=True)) if f]
+            fields = fields[:_MAX_FIELDS]
+            for t in self.tokens:
+                if t not in found and _pieced(_bare_of(t.value), fields):
+                    found.append(t)
         return found
 
     def outcome(self, text: str, *, profile: str | None = None) -> Outcome:
@@ -170,46 +175,63 @@ class Honeytokens:
         return out if profiles.enforcing(profile) else out.monitored()
 
 
-def _strings(node: Any) -> Iterator[str]:
-    """The string values in ``node`` (dicts and lists walked, no recursion), in order."""
+def _strings(node: Any, *, keys: bool = False) -> Iterator[str]:
+    """The string values in ``node`` (dicts and lists walked, no recursion), in order; with
+    ``keys``, each mapping key before its value."""
     stack = [node]
     while stack:
         node = stack.pop()
         if isinstance(node, str):
             yield node
         elif isinstance(node, dict):
-            stack.extend(reversed(list(node.values())))
+            for k, v in reversed(list(node.items())):
+                stack.append(v)
+                if keys and isinstance(k, str):
+                    stack.append(k)
         elif isinstance(node, list | tuple):
             stack.extend(reversed(node))
 
 
-_MAX_FIELDS = 512  # string values of one call read for a pieced token (shortcut: more are not)
-_MIN_PIECE = 3  # a shorter piece could be any field ("a", "id"): only a run of them is joined
+_MAX_FIELDS = 512  # strings of one call read for a pieced token (shortcut: more are not)
+_MIN_PIECE = 3  # a whole field this short or shorter could be anything ("a", "id")
+_MIN_INSIDE = 6  # a piece with other text around it in its field
 
 
 def _bare_of(text: str) -> str:
     return _bare(ProtectedStringValidator._norm(text)[0], [])[0]
 
 
-def _pieced(value: str, fields: list[str]) -> bool:
-    """Whether ``value`` is spelled by pieces of ``fields`` in order, with any fields between
-    them (padding) and separators inside them dropped: the first piece may end a field, the
-    last may sit anywhere in one, the others are whole fields. Each step keeps the set of token
-    positions reached, so the cost is fields x token length."""
-    token = _bare_of(value)
-    reached: set[int] = set()
-    for field in fields:
-        f = _bare_of(field)
+def _pieced(token: str, fields: list[str]) -> bool:
+    """Whether the bared ``token`` is spelled by pieces of the bared ``fields`` in order (or in
+    reverse order), with any fields between them (padding). A piece is a whole field of
+    _MIN_PIECE or more, or _MIN_INSIDE or more letters and digits anywhere in a field (or the
+    token's last _MIN_PIECE or more). Each step keeps the set of token positions reached, and
+    a field is searched once per position: fields x positions x field length."""
+    return _pieced_in_order(token, fields) or _pieced_in_order(token, fields[::-1])
+
+
+def _pieced_in_order(token: str, fields: list[str]) -> bool:
+    reached = {0}
+    for f in fields:
         if len(f) < _MIN_PIECE:
             continue
         now = set(reached)
         for p in reached:
-            if token.startswith(f, p):
+            rest = token[p:]
+            if rest.startswith(f):
                 now.add(p + len(f))
-            elif len(token) - p >= _MIN_PIECE and token[p:] in f:
-                return True
-        # A first piece ends this field ("key=" + half).
-        now.update(k for k in range(_MIN_PIECE, len(token)) if f.endswith(token[:k]))
+            if len(rest) >= _MIN_PIECE and rest in f:
+                if p or len(rest) >= _MIN_INSIDE:
+                    return True
+            if len(rest) <= _MIN_INSIDE:
+                continue
+            at = f.find(rest[:_MIN_INSIDE])
+            while at != -1:  # the longest run of the token from p at this spot of f
+                n = _MIN_INSIDE
+                while n < len(rest) and at + n < len(f) and f[at + n] == rest[n]:
+                    n += 1
+                now.add(p + n)
+                at = f.find(rest[:_MIN_INSIDE], at + 1)
         if len(token) in now:
             return True
         reached = now

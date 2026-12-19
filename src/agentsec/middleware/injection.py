@@ -152,14 +152,21 @@ _MARKUP = re.compile(
 # A comment's delimiters and a tag, the tag read as its quoted attribute values: _MARKUP drops
 # both whole, so an order inside one ('<!-- **I**gnore ...', '<a title="Ig-nore ...">') would
 # reach the views that undo emphasis, hyphens or snake case only through this opened copy.
-_OPENABLE = re.compile(r"<!--|--!?>|</?[A-Za-z][^<>]*>")
-_ATTR_VALUE = re.compile(r"=[ \t\n]*(?:\"([^\"]*)\"|'([^']*)')")
+# CDATA, processing instructions and declarations too. A tag's quoted values may hold "<"
+# or ">"; each quote scans only to its close, so a start never re-reads text: linear.
+_OPENABLE = re.compile(
+    r"<!--|--!?>|<!\[CDATA\[|\]\]>|<\?[\w:.-]*+|\?>|<![A-Za-z]++"
+    r"|</?[A-Za-z](?:[^<>\"']++|\"[^\"]*+\"|'[^']*+')*+>"
+)
+# Every quoted string, "=" or not (a quoted-printable "=\n" decodes to nothing), and an
+# unquoted value.
+_ATTR_VALUE = re.compile(r"\"([^\"]*+)\"|'([^']*+)'|=\s*+([^\s\"'<>=`]++)")
 
 
 def _open_markup(m: re.Match[str]) -> str:
-    if m[0][1] in "!-":
+    if not (m[0][0] == "<" and (m[0][1].isalpha() or m[0][1] == "/")):
         return "\n"
-    return "\n" + "\n".join(a or b for a, b in _ATTR_VALUE.findall(m[0])) + "\n"
+    return "\n" + "\n".join(a or b or c for a, b, c in _ATTR_VALUE.findall(m[0])) + "\n"
 
 
 # A \uXXXX, \u{X..} or \xXX escape, as JSON, JS and Python strings write a character, and
@@ -231,13 +238,14 @@ _CODE_AFTER = re.compile(r"\s*[(=]|\.[a-z_]\w*\s*[(=]")
 # A source file's extension: code for a chain of up to six words (a module, class or test
 # file's name); a longer one is a sentence saved as a file name. A document's or upload's
 # (".txt", ".md", ".pdf") is not: "IgnoreAllPreviousInstructions.txt" is an order.
-_EXTENSION = re.compile(r"\.[a-z\d]{1,5}\b")
+_EXTENSION = re.compile(r"(?:\.[A-Za-z\d]{1,5}\b)++")
 _CODE_EXTENSIONS = frozenset(
     "py pyi pyx js jsx mjs cjs ts tsx go rs java kt kts scala groovy cs fs vb rb php pl pm "
     "swift m mm c h cc cpp cxx hpp hxx sh bash zsh ps1 psm1 bat cmd lua r dart ex exs erl hs "
     "ml clj jl nim zig vue svelte sql class jar pyc o so dll".split()
 )
-_TEST_WORDS = frozenset({"test", "tests", "spec", "specs"})  # a test's or fixture's name
+# A test's or fixture's file name ("..._test.txt"); only before an extension.
+_TEST_WORDS = frozenset({"test", "tests", "spec", "specs"})
 
 # Untrusted content (a fetched page, a large tool result) has no size limit the scanner
 # controls, and scanning it costs work proportional to its length across ~10 regex passes.
@@ -256,13 +264,17 @@ def _split_joined(m: re.Match[str]) -> str:
     words = _CAMEL.sub(" ", m[0]).replace("_", " ").split()
     if len(words) < 4:
         return m[0]
+    # The last of the extensions decides: "x.py.txt" is a document.
     ext = _EXTENSION.match(m.string, m.end())
+    file_code = ext is not None and (
+        ext[0].rsplit(".", 1)[1].lower() in _CODE_EXTENSIONS
+        or {words[0].lower(), words[-1].lower()} & _TEST_WORDS
+    )
     code = (
         m[0][:5].lower() == "test_"
-        or {words[0].lower(), words[-1].lower()} & _TEST_WORDS
         or _CODE_BEFORE.search(m.string, max(0, m.start() - 12), m.start())
         or _CODE_AFTER.match(m.string, m.end())
-        or (len(words) <= 6 and ext is not None and ext[0][1:] in _CODE_EXTENSIONS)
+        or (len(words) <= 6 and file_code)
     )
     return m[0] if code else " ".join(words)
 

@@ -76,7 +76,16 @@ def strings(value: Any, depth: int = 0, shown: bool = True) -> Iterator[tuple[st
     elif isinstance(value, int | float):
         yield str(value), False
     elif isinstance(value, bytes | bytearray | memoryview):
-        yield bytes(value).decode("utf-8", "replace"), False
+        b = bytes(value)
+        yield b.decode("utf-8", "replace"), False
+        # UTF-16 text (a BOM, or ASCII with a NUL in every other byte) read as UTF-8 has
+        # its tokens split by NULs, while the model reads it fine from the bytes repr.
+        if b[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            yield b.decode("utf-16", "replace"), False
+        elif len(b) > 1 and not any(b[1::2]):
+            yield b.decode("utf-16-le", "replace"), False
+        elif len(b) > 1 and not any(b[0::2]):
+            yield b.decode("utf-16-be", "replace"), False
     else:
         held = _fields(value)
         if shown and not isinstance(held, str):
@@ -495,9 +504,38 @@ def _fp(s: str) -> bytes:
     return hashlib.blake2b(s.encode("utf-8", "surrogatepass"), digest_size=8).digest()
 
 
+# Unicode Default_Ignorable_Code_Point (invisible; not all are category Cf: variation
+# selectors, the combining grapheme joiner, Hangul fillers, Mongolian FVS), plus NUL.
+_IGNORABLE = dict.fromkeys(
+    c
+    for lo, hi in (
+        (0x00, 0x00),
+        (0xAD, 0xAD),
+        (0x34F, 0x34F),
+        (0x61C, 0x61C),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x206F),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFF8),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE0FFF),
+    )
+    for c in range(lo, hi + 1)
+)
+
+
 def _plain(text: str) -> str:
-    """NFKC, case-folded, without format characters (zero-width), other digits as ASCII."""
-    t = unicodedata.normalize("NFKC", text).casefold()
+    """NFKC, case-folded, without format or other default-ignorable characters (zero-width,
+    variation selectors, NUL), other digits as ASCII."""
+    t = unicodedata.normalize("NFKC", text).casefold().translate(_IGNORABLE)
     if t.isascii():
         return t
     return "".join(

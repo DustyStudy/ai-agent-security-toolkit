@@ -257,6 +257,15 @@ public final class Json {
     if (d == 0) return "0";
     String sign = d < 0 ? "-" : "";
     BigDecimal bd = new BigDecimal(Double.toString(Math.abs(d))).stripTrailingZeros();
+    // Double.toString writes at least two digits (4.9E-324 for 5e-324): take the fewest digits
+    // that still read back as the same double, as ECMAScript does.
+    for (int p = 1; p < bd.precision(); p++) {
+      BigDecimal r = bd.round(new java.math.MathContext(p, java.math.RoundingMode.HALF_EVEN));
+      if (r.doubleValue() == Math.abs(d)) {
+        bd = r.stripTrailingZeros();
+        break;
+      }
+    }
     String digits = bd.unscaledValue().toString();
     int k = digits.length();
     int n = k - bd.scale(); // value = 0.<digits> * 10^n

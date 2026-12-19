@@ -103,3 +103,30 @@ def test_request_pull_and_credential_check_transport_keys(tmp_path, sub, key):
     with pytest.raises(CommandDenied, match=key.lower()):
         r.run("git", sub, cwd="r")
     assert r.run("git", ["log", "-1", "--format=%s"], cwd="r").returncode == 0
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--global", "core.sshCommand", "x"],
+        ["--glob", "core.sshCommand", "x"],
+        ["--system", "core.sshCommand", "x"],
+        ["--file", "../../outside.cfg", "core.sshCommand", "x"],
+        ["-f", "../../outside.cfg", "core.sshCommand", "x"],
+        ["set", "--global", "core.sshCommand", "x"],
+    ],
+)
+def test_config_outside_the_repository_scope_refused(tmp_path, args):
+    # Global and system config are not listed before a command: core.sshCommand written there
+    # would run on the next push to an ssh URL.
+    _repo(tmp_path / "root" / "r")
+    with pytest.raises(CommandDenied):
+        _runner(tmp_path / "root").run("git", ["config", *args], cwd="r")
+    assert not (tmp_path / "outside.cfg").exists()
+
+
+def test_repository_config_still_written(tmp_path):
+    repo = _repo(tmp_path / "root" / "r")
+    res = _runner(tmp_path / "root").run("git", ["config", "user.name", "Ann"], cwd="r")
+    assert res.returncode == 0, res.stderr
+    assert "Ann" in (repo / ".git" / "config").read_text()

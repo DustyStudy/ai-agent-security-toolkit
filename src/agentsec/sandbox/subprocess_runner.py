@@ -684,6 +684,16 @@ def _git_runs_option_command(args: Sequence[str]) -> bool:
         or (sub == "bisect" and words[:1] == ["run"])
         or (sub == "clone" and _git_option(rest, "--config", "c", "obju"))
         or (sub in ("clone", "init") and _git_option(rest, "--template"))
+        # global and system config live outside the roots and are not listed before a command,
+        # so a written core.sshCommand there would run on the next push; --file writes anywhere
+        or (
+            sub == "config"
+            and (
+                _git_option(rest, "--global")
+                or _git_option(rest, "--system")
+                or _git_option(rest, "--file", "f")
+            )
+        )
     )
 
 

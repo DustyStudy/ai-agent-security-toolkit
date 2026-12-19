@@ -26,7 +26,7 @@ type vectors struct {
 		JSON string `json:"json"`
 	} `json:"raw"`
 	RawRejects []string `json:"raw_rejects"`
-	Credential       struct {
+	Credential struct {
 		PublicKeyPEM string         `json:"public_key_pem"`
 		TokenParts   []string       `json:"token_parts"`
 		Token        string         `json:"-"`

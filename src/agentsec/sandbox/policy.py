@@ -233,7 +233,7 @@ class Policy:
                 data[name] = profiles.value("tools." + name, profile)
         for section, keys in (
             ("dataflow", ("dlp_results",)),
-            ("flow", ("value_labels", "plan_waives_taint")),
+            ("flow", ("value_labels", "plan_waives_taint", "action")),
         ):
             raw = data.get(section) or {}
             if isinstance(raw, dict):

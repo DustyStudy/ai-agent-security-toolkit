@@ -193,12 +193,17 @@ def test_commit_does_not_fingerprint_the_call_again() -> None:
         calls += 1
         return real(*a, **kw)  # type: ignore[arg-type]
 
+    call = ToolCall("post_comment", {"body": "hello there"})
+    other = _session(guard)
     argchecks.value_fingerprints = counting  # type: ignore[assignment]
     try:
-        guard.execute(ToolCall("post_comment", {"body": "hello there"}), lambda **kw: "ok", s)
+        guard.evaluate(call, other)
+        checked, calls = calls, 0
+        guard.execute(call, lambda **kw: "ok", s)
     finally:
         argchecks.value_fingerprints = real  # type: ignore[assignment]
-    assert calls == 2  # the body, then the argument names: once, not again at commit
+    # The data-flow and value-label checks fingerprint the call once; commit adds nothing.
+    assert calls == checked
 
 
 def test_memo_is_not_reused_after_the_arguments_change() -> None:

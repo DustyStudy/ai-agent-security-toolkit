@@ -216,6 +216,10 @@ class Session:
     # the integrator sets (agentsec.flow.plan.PlanState): calls must follow it.
     flow: ValueLabels | None = field(default=None, repr=False, compare=False)
     plan: PlanState | None = field(default=None, repr=False, compare=False)
+    # The last value-label answer: (call, labels state, argument digest, finding), so the
+    # commit re-check of an unchanged call with nothing recorded since does not fingerprint
+    # it again.
+    label_memo: tuple[Any, Any, bytes, Any] | None = field(default=None, repr=False, compare=False)
 
     def mark_untrusted(self, source: str) -> None:
         self.tainted = True
@@ -638,15 +642,32 @@ class ToolGuard:
         self, call: ToolCall, rule: ToolRule, session: Session
     ) -> FlowFinding | None:
         labels = session.flow  # created in _evaluate; _commit holds the lock _labels takes
-        if labels is None:
+        if labels is None or not (rule.side_effects or rule.public_sink):
             return None
-        return labels.check_call(
+        # Recorded fingerprints only grow, so their count plus the overflow label name the state.
+        state = (len(labels._fps), labels._overflow)
+        digest = _arguments_digest(call.arguments)
+        memo = session.label_memo
+        if (
+            digest is not None
+            and memo is not None
+            and memo[0] is call
+            and memo[1:3]
+            == (
+                state,
+                digest,
+            )
+        ):
+            return memo[3]
+        finding = labels.check_call(
             call.name,
             call.arguments,
             side_effects=rule.side_effects,
             public_sink=rule.public_sink,
             accepts_untrusted=rule.accepts_untrusted,
         )
+        session.label_memo = (call, state, digest, finding) if digest is not None else None
+        return finding
 
     def _taint_reason(
         self, rule: ToolRule, session: Session, call: ToolCall | None = None

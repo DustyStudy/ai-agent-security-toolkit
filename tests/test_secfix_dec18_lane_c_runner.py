@@ -104,8 +104,8 @@ def test_archive_zip_still_works(tmp_path):
 @pytest.mark.parametrize("args", [["ls-remote", "origin"], ["fetch", "origin"]])
 def test_uploadpack_refused(tmp_path, args):
     repo, marker = _with_remote(tmp_path)
-    r = _runner(repo, [args[0]]).run("git", args)  # no planted key: works
-    assert r.returncode == 0, r.stderr
+    r = _runner(repo, [args[0]]).run("git", args)  # no planted key: a local remote is refused
+    assert "not allowed" in r.stderr, r.stderr  # protocol.file.allow=never (pass 5)
     _g(repo, "config", "remote.origin.uploadpack", _sh(marker, 'git-upload-pack "$@"'))
     _plain(repo, *args)
     assert marker.exists()  # control
@@ -374,7 +374,7 @@ def test_fetch_does_not_recurse_into_submodule(tmp_path):
     assert marker.exists()  # control
     marker.unlink()
     r = _runner(repo, ["fetch"]).run("git", ["fetch", "origin"])
-    assert r.returncode == 0, r.stderr
+    assert "not allowed" in r.stderr, r.stderr  # local transports refused (pass 5)
     assert not marker.exists()
 
 

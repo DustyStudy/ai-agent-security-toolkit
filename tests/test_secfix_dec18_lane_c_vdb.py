@@ -517,15 +517,18 @@ def test_w1_local_composite_action(tmp_path: Path) -> None:
         ".github/actions/inner/action.yaml": _action("anthropics/claude-code-action@v1"),
     }
     assert _agent_findings(_tree(tmp_path / "a", files)) == [".github/workflows/t.yml#triage"]
-    # Near-misses: a composite action with no agent, a looping action, a path out of the repo.
+    # Near-misses: a composite action with no agent, a looping action.
     files = {
         ".github/workflows/t.yml": _WF.format(name="lint")
-        + "      - uses: ./.github/actions/loop\n      - uses: ./../outside\n",
+        + "      - uses: ./.github/actions/loop\n",
         ".github/actions/lint/action.yml": _action("actions/setup-node@v4"),
         ".github/actions/loop/action.yml": _action("./.github/actions/loop"),
     }
-    _tree(tmp_path, {"outside/action.yml": _action("anthropics/claude-code-action@v1")})
     assert _agent_findings(_tree(tmp_path / "b", files)) == []
+    # A path out of the repo cannot be judged: reported as not checked (pass 3), never clean.
+    files[".github/workflows/t.yml"] = _WF.format(name="lint") + "      - uses: ./../outside\n"
+    _tree(tmp_path, {"outside/action.yml": _action("anthropics/claude-code-action@v1")})
+    assert _agent_findings(_tree(tmp_path / "c", files)) == [".github/workflows/t.yml#triage"]
 
 
 # Review: a chain deeper than the scan follows is reported as not checked, never clean.

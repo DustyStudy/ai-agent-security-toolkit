@@ -355,15 +355,16 @@ def test_data_flow_async_execute_records():
     ids=lambda t: f"{t[:3]!r}x{len(t)}",
 )
 def test_checks_stay_fast_on_adversarial_text(text):
-    import time
+    from tests.timing import cpu_budget
 
     guard = _guard()
-    started = time.perf_counter()
-    guard.evaluate(ToolCall(name="fetch", arguments={"target": text, "headers": {}}))
-    session = Session()
-    guard.record_result("get_customer", text, session)
-    guard.evaluate(ToolCall(name="post_comment", arguments={"body": text}), session)
-    assert time.perf_counter() - started < 5
+    # Thread CPU time: the worst case ("--\n") takes about 2 s on one core, so wall time under a
+    # parallel suite run was what failed, not the checks.
+    with cpu_budget(5, repr(text[:3])):
+        guard.evaluate(ToolCall(name="fetch", arguments={"target": text, "headers": {}}))
+        session = Session()
+        guard.record_result("get_customer", text, session)
+        guard.evaluate(ToolCall(name="post_comment", arguments={"body": text}), session)
 
 
 def test_resent_results_do_not_fill_the_fingerprint_cap(monkeypatch):

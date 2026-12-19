@@ -27,6 +27,7 @@ from itertools import pairwise
 
 from agentsec.sandbox.validators import (
     _MAX_PATH,
+    _win32_dos_path,
     has_win32_trailing_dot_or_space,
     path_within_roots,
 )
@@ -492,12 +493,25 @@ _GIT_SAFE_CONFIG = (
     *((f"gpg{fmt}.program", _NULL_PROGRAM) for fmt in ("", ".openpgp", ".x509", ".ssh")),
     ("gpg.ssh.defaultKeyCommand", ""),
     *((f"hook.{event}.enabled", "false") for event in _GIT_HOOK_EVENTS),
+    # A local-path or file:// remote starts receive-pack/upload-pack as a child that drops the
+    # GIT_CONFIG_* pins above, so it would run the target repository's hooks and config.
+    ("protocol.file.allow", "never"),
 )
 _GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatchanged")
 # reflog's other subcommands reject diff options; bare "git reflog [<opts>]" is "reflog show".
 _GIT_REFLOG_NO_DIFF = ("list", "expire", "delete", "exists", "drop", "write")
-# hook run --allow-unknown-hook-name runs a config hook under any event name.
-_GIT_REFUSED_SUBCOMMANDS = ("range-diff", "difftool", "mergetool", "hook")
+# hook run --allow-unknown-hook-name runs a config hook under any event name; filter-branch
+# runs its --*-filter shell commands; send-email runs sendemail.sendmailCmd/smtpServer and the
+# --*-cmd options; imap-send runs imap.tunnel; daemon listens and runs --access-hook;
+# instaweb starts a web server and browser it names.
+_GIT_REFUSED_SUBCOMMANDS = (
+    "range-diff", "difftool", "mergetool", "hook", "filter-branch", "send-email", "imap-send",
+    "daemon", "instaweb",
+)  # fmt: skip
+# Subcommand spelling: Windows finds libexec scripts (git-<name>) case-insensitively, so
+# "Filter-Branch" would get past the lists above, and "--" names internal helpers
+# (difftool--helper, submodule--helper foreach, web--browse) that run commands.
+_GIT_SUBCOMMAND_NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 _GIT_NO_CONVERT = ("--no-ext-diff", "--no-textconv")
 # Global options allowed before the subcommand, exact spelling only: none changes what git runs
 # or which repository and config it reads. Any other option there is refused.
@@ -513,7 +527,7 @@ _GIT_HARMLESS_GLOBALS = frozenset({
 _GIT_CONFIG_LISTING = (
     "config", "--show-scope", "-z", "--get-regexp",
     r"^(tar|remote|url|core|credential|submodule|filter|merge|diff|gpg|pager|trailer"
-    r"|interactive|browser|man|web|extensions|alias)\.",
+    r"|interactive|browser|man|web|extensions|alias|difftool|mergetool)\.",
 )  # fmt: skip
 # Refused for every subcommand: filters run on changed files (status, diff, add), merge drivers
 # in merge/rebase/stash, trailer commands in commit --trailer.
@@ -522,13 +536,13 @@ _GIT_COMMAND_KEYS = re.compile(
     r"|core\.alternaterefscommand|submodule\..+\.update|filter\..+\.(clean|smudge|process)"
     r"|merge\..+\.driver|pager\..+"
     r"|trailer\..+\.(command|cmd)|interactive\.difffilter|(browser|man)\..+\.(cmd|path)"
-    r"|web\.browser"
+    r"|web\.browser|(difftool|mergetool)\..+\.(cmd|path)"
 )
 # Transport commands: refused for subcommands that reach a remote (and all, in a partial clone).
 _GIT_NETWORK_KEYS = re.compile(r"core\.(sshcommand|gitproxy|askpass)|credential\.(.+\.)?helper")
 _GIT_NETWORK_SUBCOMMANDS = frozenset({
     "fetch", "pull", "push", "ls-remote", "clone", "submodule", "remote", "maintenance",
-    "fetch-pack", "send-pack",
+    "fetch-pack", "send-pack", "request-pull", "credential",
 })  # fmt: skip
 # Signing programs: refused for subcommands that sign or verify, and for a signature format
 # (%G?, %(signature)) or --show-signature (log.showSignature is pinned off).
@@ -665,8 +679,21 @@ def _git_runs_option_command(args: Sequence[str]) -> bool:
         or (sub == "submodule" and words[:1] not in ([], ["status"]))
         or (sub in ("ls-remote", "clone") and _git_option(rest, "", "u", "objc"))
         or (sub == "rebase" and _git_option(rest, "", "x", "sXCS"))
+        # grep -O[<cmd>] / --open-files-in-pager[=<cmd>] runs <cmd> on the matching files
+        or (sub == "grep" and _git_option(rest, "--open-files-in-pager", "O", "ABCefm"))
+        or (sub == "bisect" and words[:1] == ["run"])
         or (sub == "clone" and _git_option(rest, "--config", "c", "obju"))
         or (sub in ("clone", "init") and _git_option(rest, "--template"))
+        # global and system config live outside the roots and are not listed before a command,
+        # so a written core.sshCommand there would run on the next push; --file writes anywhere
+        or (
+            sub == "config"
+            and (
+                _git_option(rest, "--global")
+                or _git_option(rest, "--system")
+                or _git_option(rest, "--file", "f")
+            )
+        )
     )
 
 
@@ -846,11 +873,127 @@ def _option_loads_unsafe_code(name: str, value: str, roots: Sequence[str]) -> bo
     return False
 
 
-def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
+def _start_in_job(proc: subprocess.Popen[bytes]) -> int | None:
+    """Put the suspended ``proc`` in a kill-on-close Job Object, then resume it.
+
+    Everything the command starts inherits the job, so terminating or closing it also ends
+    grandchildren whose parent already exited, which taskkill /T cannot find. Returns the job
+    handle, or None (the process still runs, killed by taskkill only) if the system refused.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", Basic),
+            ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    resume = ctypes.WinDLL("ntdll").NtResumeProcess
+    resume.argtypes = [wintypes.HANDLE]
+    handle = int(proc._handle)  # type: ignore[attr-defined]
+    job = None
+    try:
+        job = k32.CreateJobObjectW(None, None)
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if job and not (
+            # 9: JobObjectExtendedLimitInformation. Nested jobs need Windows 8 or later.
+            k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+            and k32.AssignProcessToJobObject(job, handle)
+        ):
+            k32.CloseHandle(job)
+            job = None
+    finally:
+        resume(handle)  # created suspended, so it could start nothing outside the job
+    return job
+
+
+def _close_handle(handle: int | None) -> None:
+    if handle:
+        import ctypes
+
+        # For the job this also kills what is left in it (KILL_ON_JOB_CLOSE).
+        ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(handle))
+
+
+def _hold_dir(path: str) -> int:
+    """Open directory ``path`` without FILE_SHARE_DELETE and require it to be ``path``.
+
+    While the handle is open nobody can rename the directory or one above it, so it cannot
+    be swapped for a junction between the roots check and CreateProcess. ``path`` must be
+    resolved; the handle's final path is compared, not a second lookup of the string.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    # FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES (an attributes-only handle is exempt from sharing
+    # checks); share read|write only; OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS
+    handle = k32.CreateFileW(path, 0x1 | 0x80, 0x1 | 0x2, None, 3, 0x02000000, None)
+    if not handle or handle == wintypes.HANDLE(-1).value:
+        raise CommandDenied("working directory is being changed; try again")
+    buf = ctypes.create_unicode_buffer(32768)
+    n = k32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0)
+    final = _win32_dos_path(buf.value)
+    if not n or n >= len(buf) or os.path.normcase(final) != os.path.normcase(path):
+        _close_handle(handle)
+        raise CommandDenied("working directory changed after it was checked")
+    return int(handle)
+
+
+def _kill_tree(proc: subprocess.Popen[bytes], job: int | None = None) -> None:
     """Kill ``proc`` and the processes it started, not just the direct child."""
     if sys.platform == "win32":
-        # shortcut: taskkill /T walks the tree from the parent's PID, so grandchildren orphaned
-        # after the parent exited survive; use a Job Object if that matters on Windows.
+        if job:
+            import ctypes
+
+            ctypes.WinDLL("kernel32").TerminateJobObject(ctypes.c_void_p(job), 1)
         if proc.poll() is None:
             # Full path: a bare "taskkill" would be looked up on PATH and the cwd.
             taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
@@ -862,11 +1005,18 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
             )
     else:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)  # the child leads its own session/group
+            # The child leads its own session/group. A descendant that calls setsid() leaves
+            # it and survives (documented limit; the Linux no-network namespace covers it).
+            os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass  # group already gone
     if proc.poll() is None:
         proc.kill()
+
+
+# pwsh's documented parameter aliases that are not a prefix of the long name (about_Pwsh), so
+# denying the long name also denies them. -CommandWithArgs (-cwa) is a parameter of its own.
+_PWSH_ALIASES = {"-encodedcommand": "-ec", "-executionpolicy": "-ep", "-workingdirectory": "-wd"}
 
 
 def _denied_spelling(arg: str, denied: str) -> bool:
@@ -874,9 +1024,21 @@ def _denied_spelling(arg: str, denied: str) -> bool:
     if arg == denied:
         return True
     if denied.startswith("--") and arg.startswith("--"):
-        name = arg.split("=", 1)[0]
+        # Node reads "_" in a flag name as "-" ("--inspect_brk"); elsewhere this fails closed.
+        name = arg.split("=", 1)[0].replace("_", "-")
         # getopt_long accepts any unambiguous prefix, so "--outp" means "--output".
-        return len(name) > 2 and denied.startswith(name)
+        return len(name) > 2 and denied.replace("_", "-").startswith(name)
+    if len(denied) > 2 and denied[0] == "-" and denied[1] != "-":
+        # A single-dash long name ("-Command"): pwsh takes any prefix in any case, one or two
+        # dashes ("--command") and "-Command:value". Shorter prefixes ("-C") may mean another
+        # parameter; that fails closed.
+        name = arg.split(":", 1)[0].lower()
+        name = name[1:] if name.startswith("--") else name
+        return (
+            arg.startswith("-")
+            and len(name) > 1
+            and (denied.lower().startswith(name) or _PWSH_ALIASES.get(denied.lower()) == name)
+        )
     if len(denied) == 2 and denied[0] == "-" and denied[1] != "-":
         if not arg.startswith("-") or arg.startswith("--"):
             return False
@@ -887,6 +1049,21 @@ def _denied_spelling(arg: str, denied: str) -> bool:
         # an attached value ("-ofile.c" for a denied "-c"); that fails closed.
         return denied[1] in arg[1:]
     return False
+
+
+# Dash look-alikes pwsh (and others) accept as a parameter prefix: U+2010-U+2015, minus sign,
+# small and fullwidth hyphen-minus. Checks read them as "-" so "\u2013Command" is "-Command".
+_DASH_LIKE = re.compile("^[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]+")
+
+
+def _ascii_dashes(arg: str) -> str:
+    """``arg`` as the option checks read it: leading whitespace dropped (pwsh skips it), a
+    leading run of dash-like characters spelled as ASCII '-' and, on Windows, a leading '/'
+    read as '-' (pwsh and many native tools take "/c" for "-c")."""
+    arg = arg.lstrip() or arg
+    if sys.platform == "win32" and arg.startswith("/") and not arg.startswith("//"):
+        arg = "-" + arg[1:]
+    return _DASH_LIKE.sub(lambda m: "-" * len(m.group()), arg, count=1)
 
 
 def _is_option_like(arg: str) -> bool:
@@ -916,9 +1093,12 @@ def check_options(args: list[str], rule: ExecRule) -> None:
         return
     # allowed_subcommands already pins the first argument to an exact value.
     start = 1 if rule.allowed_subcommands is not None else 0
+    allowed = [_ascii_dashes(o) for o in rule.allowed_options]  # read as the args are
     after_option = False
-    for a in args[start:]:
-        if a == "--" and "--" in rule.allowed_options:
+    for raw in args[start:]:
+        # Only a literal "--" ends options for the program: " --" or two en dashes read as
+        # "--" below but reach it as a positional, and options after them are still parsed.
+        if raw == "--" and "--" in rule.allowed_options:
             if not after_option:
                 return
             # Right after an option, "--" may be that option's value, not the end of options:
@@ -927,9 +1107,10 @@ def check_options(args: list[str], rule: ExecRule) -> None:
             # after it are still checked.
             after_option = False
             continue
+        a = _ascii_dashes(raw)  # dash look-alikes, leading space, Windows "/" read as "-"
         after_option = _is_option_like(a)
-        if after_option and not _option_allowed(a, rule.allowed_options):
-            raise CommandDenied(f"option {a!r} is not in allowed_options")
+        if after_option and not _option_allowed(a, allowed):
+            raise CommandDenied(f"option {raw!r} is not in allowed_options")
 
 
 @dataclass
@@ -1056,7 +1237,7 @@ class SafeCommandRunner:
                     f"starting it looks up a link in {bad}, inside cwd_roots"
                 )
             if rule.allowed_options is not None and not all(
-                isinstance(o, str) and _is_option_like(o) and "=" not in o
+                isinstance(o, str) and _is_option_like(_ascii_dashes(o)) and "=" not in o
                 for o in rule.allowed_options
             ):
                 raise ValueError(
@@ -1146,20 +1327,38 @@ class SafeCommandRunner:
         before ``max_output_bytes`` is ever consulted.
         """
         limit = self.max_output_bytes
-        proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False, allowlisted binary
-            argv,
-            executable=executable,
-            cwd=workdir,
-            env=self._env if child_env is None else child_env,
-            # Never hand the child our stdin: under an MCP stdio server it is the JSON-RPC
-            # channel, and a command that reads stdin would steal protocol frames.
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            # Own process group, so a timeout or overflow can kill what the command spawned.
-            start_new_session=sys.platform != "win32",
-        )
+        # Windows: keep the checked cwd from being swapped for a junction until the child has
+        # it. The child opens its own cwd handle only during startup, after resume, so this is
+        # held until the run ends; the child's own handle blocks renames for as long anyway.
+        held = _hold_dir(workdir) if sys.platform == "win32" else None
+        try:
+            proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False, allowlisted binary
+                argv,
+                executable=executable,
+                cwd=workdir,
+                env=self._env if child_env is None else child_env,
+                # Never hand the child our stdin: under an MCP stdio server it is the JSON-RPC
+                # channel, and a command that reads stdin would steal protocol frames.
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+                # Own process group, so a timeout or overflow can kill what the command spawned.
+                start_new_session=sys.platform != "win32",
+                # Windows: suspended until it is in the Job Object _start_in_job makes.
+                creationflags=0x4 if sys.platform == "win32" else 0,  # CREATE_SUSPENDED
+            )
+        except BaseException:
+            _close_handle(held)
+            raise
+        try:
+            job = _start_in_job(proc) if sys.platform == "win32" else None
+        except BaseException:
+            # A ctypes failure there must not leave a suspended child or the cwd hold open.
+            proc.kill()
+            proc.wait()
+            _close_handle(held)
+            raise
         buffers = {"out": bytearray(), "err": bytearray()}
         overflow = threading.Event()
 
@@ -1177,7 +1376,7 @@ class SafeCommandRunner:
                         buf.extend(chunk[:room])
                     if len(buf) > limit:
                         overflow.set()
-                        _kill_tree(proc)  # stop the producers; keep draining until pipe closes
+                        _kill_tree(proc, job)  # stop the producers; keep draining until pipe closes
 
         threads = [
             threading.Thread(target=pump, args=(proc.stdout, "out"), daemon=True),
@@ -1193,11 +1392,13 @@ class SafeCommandRunner:
                 timed_out = True
             # Also after a normal exit: background children it left behind must not outlive the
             # call or hold the output pipes open past the timeout.
-            _kill_tree(proc)
+            _kill_tree(proc, job)
             proc.wait()
             for t in threads:
                 t.join(timeout=5)
         finally:
+            _close_handle(job)
+            _close_handle(held)
             for t, stream in zip(threads, (proc.stdout, proc.stderr), strict=True):
                 # A reader still blocked after the join (a surviving grandchild holds the pipe
                 # open) keeps its pipe: close() would wait on the lock that read holds. That
@@ -1231,8 +1432,10 @@ class SafeCommandRunner:
             not args or args[0] not in rule.allowed_subcommands
         ):
             raise CommandDenied(f"subcommand must be one of {rule.allowed_subcommands}")
-        for a in args:
-            if any(_denied_spelling(a, d) for d in rule.deny_args):
+        # Option checks see dash look-alikes as "-"; an allowed "\u2013NoProfile" still passes.
+        dashed = [_ascii_dashes(a) for a in args]
+        for a, d_a in zip(args, dashed, strict=True):
+            if any(_denied_spelling(d_a, _ascii_dashes(d)) for d in rule.deny_args):
                 raise CommandDenied(f"argument {a!r} is denied")
             if rule.arg_pattern is not None and not re.fullmatch(rule.arg_pattern, a):
                 raise CommandDenied(f"argument {a!r} does not match allowed pattern")
@@ -1242,7 +1445,7 @@ class SafeCommandRunner:
             rule.allowed_options is not None or bool(rule.deny_args) or rule.arg_pattern is not None
         )
         if checks_args:
-            for a in args:
+            for a in dashed:
                 # gcc/clang, binutils, java/javac and rustc expand "@file" into arguments, on every
                 # platform and even after "--". The agent can write that file inside cwd_roots, so
                 # it would bring in options the checks above never saw (gcc -wrapper runs a command).
@@ -1308,6 +1511,11 @@ class SafeCommandRunner:
             if n < len(args) and args[n].startswith("-"):
                 raise CommandDenied(f"git global option {args[n]!r} may not be used")
             git_globals, args = args[:n], args[n:]
+            if args and not _GIT_SUBCOMMAND_NAME.fullmatch(args[0]):
+                raise CommandDenied(
+                    f"git subcommand {args[0]!r} may not run: only lowercase names without "
+                    "'--' are allowed"
+                )
             if args and args[0] in _GIT_REFUSED_SUBCOMMANDS:
                 raise CommandDenied(
                     f"git {args[0]} may not run: it runs commands from repository config"
@@ -1349,6 +1557,29 @@ class SafeCommandRunner:
             fields = out.decode("utf-8", "replace").split("\0")
             names = _git_submodule_names([f.partition("\n")[0] for f in fields[1::2]])
             top = start([argv0, "rev-parse", "--show-toplevel"])
+            # core.worktree or a .git file (gitdir:) in agent-writable files can move the work
+            # tree or repository outside cwd_roots; a GIT_DIR the caller set in env is trusted.
+            dirs = start(
+                [
+                    argv0,
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--absolute-git-dir",
+                    "--git-common-dir",
+                ]
+            )
+            if top[2] == 0 and dirs[2] != 0:  # git older than 2.31 has no --path-format
+                raise CommandDenied("git may not run: its git directory could not be found")
+            places = [top[0]] if top[2] == 0 else []
+            if dirs[2] == 0 and "GIT_DIR" not in child_env:
+                places += dirs[0].splitlines()
+            for place in places:
+                path = place.decode("utf-8", "replace").strip()
+                if not path_within_roots(os.path.normpath(path), self.cwd_roots)[0]:
+                    raise CommandDenied(
+                        f"git may not run: its work tree or git directory {path!r} is outside "
+                        "the allowed roots"
+                    )
             if top[2] == 0:  # not 0: no work tree, so no submodule to look into
                 gitmodules = os.path.join(top[0].decode("utf-8", "replace").strip(), ".gitmodules")
                 # git reads .gitmodules from the work tree, else the index, else HEAD.

@@ -53,8 +53,11 @@ class Unreadable(ValueError):
 _MAX_DEPTH = 64
 
 
-def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
+def strings(value: Any, depth: int = 0, shown: bool = True) -> Iterator[tuple[str, bool]]:
     """Every string in a JSON-like value (numbers as text), with whether it is a mapping key.
+    An object outside any other object is also read as ``str()``: adapters show the model
+    ``json.dumps(result, default=str)``, which may differ from its fields (a UUID's hex, an
+    IP address, a pydantic field excluded from ``model_dump()``).
     Raises :class:`Unreadable` past 64 levels of nesting."""
     if depth > _MAX_DEPTH:
         raise Unreadable("nested too deeply to check")
@@ -64,18 +67,38 @@ def strings(value: Any, depth: int = 0) -> Iterator[tuple[str, bool]]:
         for k, v in value.items():
             if k is not None and not isinstance(k, bool):
                 yield str(k), True
-            yield from strings(v, depth + 1)
+            yield from strings(v, depth + 1, shown)
     elif isinstance(value, list | tuple | set | frozenset):
         for v in value:
-            yield from strings(v, depth + 1)
+            yield from strings(v, depth + 1, shown)
     elif value is None or isinstance(value, bool):
         return
     elif isinstance(value, int | float):
         yield str(value), False
     elif isinstance(value, bytes | bytearray | memoryview):
-        yield bytes(value).decode("utf-8", "replace"), False
+        b = bytes(value)
+        yield b.decode("utf-8", "replace"), False
+        # UTF-16 text (a BOM, or ASCII with a NUL in every other byte) read as UTF-8 has
+        # its tokens split by NULs, while the model reads it fine from the bytes repr.
+        if b[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            yield b.decode("utf-16", "replace"), False
+        elif len(b) > 1 and not any(b[1::2]):
+            yield b.decode("utf-16-le", "replace"), False
+        elif len(b) > 1 and not any(b[0::2]):
+            yield b.decode("utf-16-be", "replace"), False
     else:
-        yield from strings(_fields(value), depth + 1)
+        held = _fields(value)
+        if shown and not isinstance(held, str):
+            # Only the outermost object: str() of it already holds the reprs inside, so
+            # reading each nested object's str() again would cost depth times the text.
+            try:
+                text = str(value)
+            except Exception as exc:  # noqa: BLE001 - a hostile __str__ fails closed
+                raise Unreadable(f"unreadable {type(value).__name__}") from exc
+            if len(text) > MAX_RECORD_CHARS:
+                raise Unreadable("too large to check")
+            yield text, False
+        yield from strings(held, depth + 1, False)
 
 
 def _fields(value: Any) -> Any:
@@ -93,6 +116,9 @@ def _fields(value: Any) -> Any:
             return {f.name: getattr(value, f.name, None) for f in dataclasses.fields(value)}
         if isinstance(value, Mapping):
             return dict(value.items())
+        # Before the fields: a file object (StringIO, TextIOWrapper) has an empty __dict__.
+        if isinstance(value, Iterator):
+            raise Unreadable("a one-shot iterator cannot be checked")
         held: dict[str, Any] = {}
         for cls in type(value).__mro__:  # __slots__ of every class, also beside a __dict__
             slots = cls.__dict__.get("__slots__", ())
@@ -105,8 +131,6 @@ def _fields(value: Any) -> Any:
             held.update(vars(value))
         if held or hasattr(value, "__dict__"):
             return held
-        if isinstance(value, Iterator):
-            raise Unreadable("a one-shot iterator cannot be checked")
         if isinstance(value, Iterable):
             return list(value)
         return str(value)
@@ -480,9 +504,38 @@ def _fp(s: str) -> bytes:
     return hashlib.blake2b(s.encode("utf-8", "surrogatepass"), digest_size=8).digest()
 
 
+# Unicode Default_Ignorable_Code_Point (invisible; not all are category Cf: variation
+# selectors, the combining grapheme joiner, Hangul fillers, Mongolian FVS), plus NUL.
+_IGNORABLE = dict.fromkeys(
+    c
+    for lo, hi in (
+        (0x00, 0x00),
+        (0xAD, 0xAD),
+        (0x34F, 0x34F),
+        (0x61C, 0x61C),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x206F),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFF8),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE0FFF),
+    )
+    for c in range(lo, hi + 1)
+)
+
+
 def _plain(text: str) -> str:
-    """NFKC, case-folded, without format characters (zero-width), other digits as ASCII."""
-    t = unicodedata.normalize("NFKC", text).casefold()
+    """NFKC, case-folded, without format or other default-ignorable characters (zero-width,
+    variation selectors, NUL), other digits as ASCII."""
+    t = unicodedata.normalize("NFKC", text).casefold().translate(_IGNORABLE)
     if t.isascii():
         return t
     return "".join(
@@ -502,12 +555,76 @@ _DATA_MARK = re.compile(r"[\d@]")
 _NOT_DIGIT = re.compile(r"\D")
 
 
-def _keys(text: str, out: set[str]) -> None:
+# A recorded data token of _INNER_MIN to _INNER_MAX characters is also found inside a longer
+# token ("__key__", "xKEY"). Recording adds markers: the offset of its first digit or "@", its
+# first _INNER_MIN characters with that offset, and its length, also read reversed. A check
+# takes each digit or "@" of a token as that first mark (only offsets reaching back no further
+# than the previous mark), so it hashes about one prefix per character; only a recorded prefix
+# tries the recorded lengths.
+_INNER_MIN = 10
+_INNER_MAX = 128
+_OFFSETS = {_fp(f"o:{o}"): o for o in range(_INNER_MAX)}
+_LENGTHS = {_fp(f"l:{n}"): n for n in range(_INNER_MIN, _INNER_MAX + 1)}
+_PROBES = 100_000  # hashes one call may spend on inner matching; past it, it fails closed
+
+
+class Inner:
+    """What one check looks for inside longer tokens, with a budget every argument of the
+    call shares. Built from what the session recorded."""
+
+    def __init__(self, recorded: set[bytes]) -> None:
+        self.recorded = recorded
+        self.offsets = sorted(o for f, o in _OFFSETS.items() if f in recorded)
+        self.lengths = sorted(n for f, n in _LENGTHS.items() if f in recorded)
+        self.left = _PROBES
+        self.seen: set[str] = set()  # tokens already searched: a repeat adds no new hit
+
+    def _spend(self) -> None:
+        self.left -= 1
+        if self.left < 0:
+            raise Unreadable("too many data tokens to check")
+
+    def windows(self, k: str, out: set[str]) -> None:
+        """Add the windows of ``k`` that may be a recorded token."""
+        if len(k) <= _INNER_MIN or not self.offsets or k in self.seen:
+            return
+        self.seen.add(k)
+        prev = -1
+        for m in _DATA_MARK.finditer(k):
+            p = m.start()
+            for o in self.offsets:
+                if o >= p - prev:
+                    break  # the window would hold an earlier mark, so p is not its first
+                s = p - o
+                if s + _INNER_MIN > len(k):
+                    continue
+                self._spend()
+                if _fp(f"g:{o}:{k[s : s + _INNER_MIN]}") not in self.recorded:
+                    continue
+                for n in self.lengths:
+                    if s + n > len(k):
+                        break
+                    self._spend()
+                    out.add("t:" + _either_way(k[s : s + n]))
+            prev = p
+
+
+def _keys(text: str, out: set[str], inner: Inner | None = None) -> None:
     """Add to ``out`` what :func:`fingerprints` hashes (collected first, so a repeat across
-    readings or within the text is hashed once)."""
+    readings or within the text is hashed once). Without ``inner`` it records (adds the
+    markers); with it, also the windows of longer tokens that may be a recorded token."""
     t = _plain(text)
     toks = {m.strip(".-+") for m in _DATA.findall(t)}
-    out.update("t:" + _either_way(k) for k in toks if len(k) >= 6 and _DATA_MARK.search(k))
+    data = [k for k in toks if len(k) >= 6 and _DATA_MARK.search(k)]
+    out.update("t:" + _either_way(k) for k in data)
+    for k in data:
+        if inner is not None:
+            inner.windows(k, out)
+        elif _INNER_MIN <= len(k) <= _INNER_MAX:
+            out.add(f"l:{len(k)}")
+            for w in (k, k[::-1]):
+                o = _DATA_MARK.search(w).start()  # type: ignore[union-attr]
+                out.update((f"o:{o}", f"g:{o}:{w[:_INNER_MIN]}"))
     runs = {_NOT_DIGIT.sub("", m) for m in _DIGITS.findall(t)}
     out.update("d:" + _either_way(d) for d in runs if len(d) >= 6)
     words = _WORD.findall(t)
@@ -553,10 +670,12 @@ def _decoded_runs(text: str) -> Iterator[str]:
 MAX_RECORD_CHARS = 4_000_000
 
 
-def value_fingerprints(value: Any) -> set[bytes]:
+def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
     """Fingerprints of every string in ``value``, each decoded as :func:`readings` does, and of
     all of them joined (a value split across list items or arguments). Raises
-    :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS."""
+    :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS.
+    To record, leave ``inner`` out; to check, pass an :class:`Inner` of what was recorded (one
+    per call, shared by its arguments), so a recorded token is also found in a longer one."""
     found = list(strings(value))
     parts = [s for s, _key in found]
     if sum(map(len, parts)) > MAX_RECORD_CHARS:
@@ -566,13 +685,22 @@ def value_fingerprints(value: Any) -> set[bytes]:
     values = [s for s, key in found if not key]
     if len(values) > 1:
         texts += ["".join(values), " ".join(values)]
+    if inner is not None:
+        # Checking: the pieces also in reverse order, and with the mapping keys (a name under
+        # allow_extra_args may hold a piece). shortcut: other orders of 3+ pieces are not tried
+        # (n! readings); upgrade if a sink takes many short free-form arguments.
+        if len(values) > 1:
+            texts += ["".join(values[::-1]), " ".join(values[::-1])]
+        if len(parts) > len(values) and len(parts) > 1:
+            texts += ["".join(parts), "".join(parts[::-1])]
+        texts = list(dict.fromkeys(texts))
     for s in texts:
         # Every length is decoded: padding past a cutoff must not hide "carlos%40corp".
         for t in readings(s) if len(s) < _LONG else _long_readings(s):
             keys: set[str] = set()  # hashed per text, so memory stays one text's worth
-            _keys(t, keys)
+            _keys(t, keys, inner)
             for decoded in _decoded_runs(t):
-                _keys(decoded, keys)
+                _keys(decoded, keys, inner)
             out.update(map(_fp, keys))
     return out
 

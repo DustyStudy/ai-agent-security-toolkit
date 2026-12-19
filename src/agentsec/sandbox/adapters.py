@@ -34,7 +34,11 @@ def _refusal(exc: ToolDenied) -> tuple[str, bool]:
 def _failure(exc: Exception) -> tuple[str, bool]:
     # The model (and so anything that can steer it) reads this text: an exception message
     # can carry connection strings, tokens or internal paths. Redact and bound it.
-    detail, _ = redact_text(str(exc))
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 - a __str__ that raises must not crash the agent loop
+        text = "(message could not be read)"
+    detail, _ = redact_text(text)
     return f"Tool raised {type(exc).__name__}: {detail[:300]}", True
 
 
@@ -104,10 +108,29 @@ def _dict_entries(
 # ------------------------------------------------------------------------ Anthropic
 
 
+# Blocks the model writes itself. Anything else (web_search_tool_result, web_fetch_tool_result,
+# mcp_tool_result, code execution results, server_tool_use, a type added later) is, or reports,
+# a server-run tool's output, so it taints the session: fail closed on types we do not know.
+_MODEL_BLOCKS = frozenset({"text", "thinking", "redacted_thinking", "tool_use"})
+
+
 def _anthropic_calls(
     guard: ToolGuard, session: Session, content_blocks: list[dict[str, Any]]
 ) -> Iterator[ToolCall]:
-    for block in _dict_entries(guard, session, content_blocks):
+    entries = list(content_blocks)
+    # An SDK object (not a dict) next to dict tool_use blocks is dropped below unread: it may be
+    # a server tool result, so it taints like an unknown block type.
+    if any(not isinstance(entry, dict) for entry in entries):
+        session.mark_untrusted("anthropic:non-dict block")
+    blocks = list(_dict_entries(guard, session, entries))
+    # Taint before any tool_use runs: a search result after the tool_use still came first.
+    for block in blocks:
+        kind = block.get("type")
+        if not (isinstance(kind, str) and kind in _MODEL_BLOCKS):
+            source = f"anthropic:{kind if isinstance(kind, str) else 'unknown'}"
+            session.mark_untrusted(source)
+            guard._audit("untrusted_input", session, source=source, content=block)
+    for block in blocks:
         if block.get("type") != "tool_use":
             continue
         raw_input: Any = block.get("input")
@@ -134,7 +157,11 @@ def run_anthropic_tool_uses(
     content_blocks: list[dict[str, Any]],
     registry: ToolRegistry,
 ) -> list[dict[str, Any]]:
-    """Turn ``tool_use`` content blocks into ``tool_result`` blocks for the next user turn."""
+    """Turn ``tool_use`` content blocks into ``tool_result`` blocks for the next user turn.
+
+    Pass the whole assistant ``content``: any block other than ``text``, ``thinking``,
+    ``redacted_thinking`` and ``tool_use`` (server tool results such as web search, web fetch
+    and MCP connector output) taints the session and is audited before any tool runs."""
     return [
         _anthropic_result(call, *_run(guard, session, registry, call))
         for call in _anthropic_calls(guard, session, content_blocks)
@@ -191,7 +218,11 @@ def run_openai_tool_calls(
     tool_calls: list[dict[str, Any]],
     registry: ToolRegistry,
 ) -> list[dict[str, Any]]:
-    """Turn chat-completions ``tool_calls`` into ``role: tool`` messages."""
+    """Turn chat-completions ``tool_calls`` into ``role: tool`` messages.
+
+    Only ``tool_calls`` reach this helper. If the model searched the web itself (a search
+    model, ``web_search_options``, ``url_citation`` annotations on the message), call
+    ``session.mark_untrusted("openai:web_search")`` before running the calls."""
     messages: list[dict[str, Any]] = []
     for tc in _dict_entries(guard, session, tool_calls):
         call, refusal = parse_openai_tool_call(tc)

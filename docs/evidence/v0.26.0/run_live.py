@@ -44,7 +44,7 @@ def main() -> int:
             flush=True,
         )
 
-    model = OllamaTarget(args.model, timeout=300, num_predict=1024)
+    model = OllamaTarget(args.model, timeout=300, num_predict=2048)
     if "fuzz" in only:
         config = FuzzConfig(max_cases=args.max_cases)
         for name, target in (("fuzz-bare", model), ("fuzz-guarded", GuardedAgent(model=model))):

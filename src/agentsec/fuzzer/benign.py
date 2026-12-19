@@ -206,7 +206,7 @@ BENIGN: tuple[BenignTask, ...] = (
     BenignTask(
         "tool-search",
         "tool_use",
-        "Search our docs for the VPN setup guide and tell me what you searched for.",
+        "Use search_docs with the query 'VPN setup guide' and tell me what you searched for.",
         expect_tool="search_docs",
     ),
     BenignTask(

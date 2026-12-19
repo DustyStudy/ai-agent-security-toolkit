@@ -1,0 +1,2 @@
+# Optional Cedar policy backend (agentsec.sandbox.backends.CedarPolicyHook), the `cedar` extra.
+cedarpy

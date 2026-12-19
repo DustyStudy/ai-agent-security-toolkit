@@ -40,6 +40,14 @@ spec:
 {{- if and (eq $mode "proxy_jwt") (not $eg.jwks) }}
 {{- fail "identity.mode proxy_jwt: networkPolicy.egress.jwks must name the JWKS host's peers (an ipBlock), or the gateway cannot fetch keys" }}
 {{- end }}
+{{- /* An empty peer ({}) or a bare namespaceSelector: {} matches everything: a typo, not a peer. */}}
+{{- range $name, $peers := dict "ingressFrom" $np.ingressFrom "egress.upstreams" $eg.upstreams "egress.redis" $eg.redis "egress.jwks" $eg.jwks "egress.dns" $eg.dns }}
+{{- range $peers }}
+{{- if or (not .) (and (hasKey . "namespaceSelector") (not .namespaceSelector) (not .podSelector)) }}
+{{- fail (printf "networkPolicy.%s has a peer that matches every pod or address (%s); name the peers" $name (toJson .)) }}
+{{- end }}
+{{- end }}
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

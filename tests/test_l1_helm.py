@@ -181,3 +181,28 @@ def test_mtls_probes_need_no_client_certificate():
     assert gw["livenessProbe"]["tcpSocket"] == {"port": "gateway"}
     assert "exec" in gw["readinessProbe"]
     assert "admin.port" in refused("config.identity.mode=mtls", "config.admin=null", base=PEERS)
+
+
+@pytest.mark.parametrize(
+    "peers",
+    [
+        "networkPolicy.ingressFrom=[{}]",
+        "networkPolicy.egress.upstreams=[{}]",
+        'networkPolicy.ingressFrom=[{"namespaceSelector":{}}]',
+        "networkPolicy.egress.dns=[{}]",
+    ],
+)
+def test_a_peer_that_matches_everything_is_refused(peers):
+    # An empty NetworkPolicy peer allows every source (or destination): a typo, not a peer.
+    args = [HELM, "template", "t", str(CHART)]
+    key = peers.split("=")[0]
+    for s in BASE:  # --set wins over --set-json: leave out the key under test
+        args += [] if s.startswith(key) else ["--set", s]
+    out = subprocess.run([*args, "--set-json", peers], capture_output=True, text=True, timeout=60)
+    assert out.returncode != 0 and "matches every pod or address" in out.stderr
+    # namespaceSelector {} with a podSelector (those pods in any namespace) is a real peer.
+    ok = '[{"namespaceSelector":{},"podSelector":{"matchLabels":{"app":"proxy"}}}]'
+    good = [HELM, "template", "t", str(CHART), "--set-json", "networkPolicy.ingressFrom=" + ok]
+    for s in (*SIDECAR, *SECRET, PEERS[1]):
+        good += ["--set", s]
+    assert subprocess.run(good, capture_output=True, text=True, timeout=60).returncode == 0

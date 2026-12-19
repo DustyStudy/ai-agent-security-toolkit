@@ -433,6 +433,17 @@ def test_rotation_is_anchored_at_once(tmp_path):
     assert anch.last is not None and anch.last["seq"] == rec["seq"]
 
 
+def test_resume_after_rotation_is_fail_closed(tmp_path):
+    p = tmp_path / "a.jsonl"
+    _log(p).rotate_key(NEW)
+    rows = _rows(p)
+    rows[-1]["rotation"]["to"] = "0" * 16  # edited rotation record, the log's last line
+    _write(p, rows)
+    for key in (None, KEY, NEW):
+        with pytest.raises(ValueError):
+            AuditLogger(FileSink(p), chain_key=key)
+
+
 def test_key_change_must_be_a_rotation_event(tmp_path):
     from agentsec.middleware.audit import rotation_sig
 

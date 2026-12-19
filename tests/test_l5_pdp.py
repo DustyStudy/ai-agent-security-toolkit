@@ -618,3 +618,10 @@ def test_profile_comes_from_profiles_module(tmp_path, monkeypatch):
     assert out["reason_code"] == "tool.approval_required"
     with pytest.raises(ValueError):
         Engine(Policy.from_dict(POLICY), tmp_path / "c", profile="lax")
+
+
+def test_pdp_decision_severity_follows_the_action():
+    from agentsec.middleware.cef import severity
+
+    rated = {a: severity("pdp_decision", {"action": a}) for a in ("allow", "log", "ask", "block")}
+    assert rated == {"allow": 3, "log": 3, "ask": 5, "block": 6}

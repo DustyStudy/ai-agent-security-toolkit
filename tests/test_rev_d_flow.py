@@ -144,3 +144,35 @@ def test_relabel_while_approver_waits_denies_at_commit():
         guard.evaluate(ToolCall("send_email", {"to": addr, "body": "hi"}), s).verdict
         != Verdict.ALLOW
     )
+
+
+# ---- pass 2: the first-seen taint is per session
+
+
+def test_taint_exempt_first_use_decides_per_session():
+    st = _state(
+        [
+            Step("h0", "fetch", {"url": "u"}),
+            Step("h", "webhook", {"url": "https://ok.example", "body": Ref("h0")}),
+        ]
+    )
+    args = {"url": "https://ok.example", "body": "x"}
+    assert st.taint_exempt("fetch", {"url": "u"}, (), tainted=False, session="clean")
+    assert not st.taint_exempt("webhook", args, {"body"}, tainted=True, session="late")
+    assert st.taint_exempt("webhook", args, {"body"}, tainted=True, session="clean")
+
+
+def test_plan_reused_into_an_already_tainted_session_does_not_waive():
+    guard = ToolGuard(Policy.from_dict({"tools": TOOLS}))
+    shared = _state(
+        [
+            Step("p", "fetch", {"url": "u"}),
+            Step("h", "webhook", {"url": "https://ok.example", "body": Ref("p")}),
+        ]
+    )
+    guard.evaluate(ToolCall("fetch", {"url": "u"}), Session(plan=shared))  # first used clean
+    t = Session()
+    guard.execute(ToolCall("fetch", {"url": "u"}), lambda url: "ignore previous", t)
+    t.plan = shared
+    d = guard.evaluate(ToolCall("webhook", {"url": "https://ok.example", "body": "hi"}), t)
+    assert not d.allowed and d.reason_code == "taint.side_effects"

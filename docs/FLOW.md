@@ -144,6 +144,13 @@ with a `Ref` are free here. Check what they carry with `ValueLabels`. `check` is
 `consume` checks the call and, if it fits, marks the step done, both in one atomic operation.
 `state.finished` is true once every step has run.
 
+`state.taint_exempt(tool, arguments, accepts_untrusted)` says whether the session-wide taint
+may be waived for a call. It returns true only when the call fits the plan (so trusted input
+chose the tool and its pinned arguments) and every argument the plan left free is one the tool
+accepts untrusted data in. If a free argument refuses untrusted data, the call stays under the
+taint rule. In a model-driven loop, that argument's label is known only if every untrusted
+result was recorded.
+
 ## Status
 
 0.26.0 ships the library API. Wiring into `ToolGuard`, with policy and profile keys, is

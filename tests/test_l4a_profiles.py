@@ -81,6 +81,7 @@ def test_monitor_never_blocks_but_records_would_block():
     assert decisions[0]["would_block"] is True and decisions[0]["reason_code"] == "tool.undeclared"
     assert all(r["action"] == "log" for r in decisions)
     assert s.total_calls == 3
+    assert "unknown" in s.taint_sources  # an unknown tool's output is untrusted
 
 
 def test_rate_limit_is_per_session_and_slides(monkeypatch):

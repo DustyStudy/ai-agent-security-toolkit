@@ -13,6 +13,10 @@
 A component reads its setting with :func:`value`; an explicit setting in its own config always
 wins over the profile. Pick the profile with the component's ``profile`` key or the
 ``AGENTSEC_PROFILE`` environment variable.
+
+Under ``monitor`` (:func:`enforcing` is False) a component must not change what passes either:
+redacting output validators report instead (``OutputGuard.default(report_only=True)``), and
+decisions become ``log`` with ``would_block`` (``Outcome.monitored()``).
 """
 
 from __future__ import annotations
@@ -43,12 +47,10 @@ _KNOBS: dict[str, tuple[Any, Any]] = {
     "tools.rate_limit": ({"max_calls": 30, "window_s": 60}, {"max_calls": 120, "window_s": 60}),
     # Seconds an approver (``ask``) has before the call is refused.
     "tools.approval_timeout_s": (120, 300),
-    # Gateway and LiteLLM checks 0.25.0 shipped off by default (read by those components).
-    "input.reject_assistant_prefill": (True, True),
-    "risk.enabled": (True, True),
-    "risk.action": ("block", "alert"),
-    "litellm.retrieval_policy": (True, True),
-    "scan_config.vector_db": (True, True),
+    # LiteLLM guardrail parameters (agentsec.integrations.litellm_policy check_params).
+    "litellm.agentsec_mode": ("enforce", "enforce"),
+    "litellm.agentsec_reject_assistant_prefill": (True, True),
+    "litellm.agentsec_block_on_injection": (True, True),
     # Detection (L2): risk tiers (agentsec.types.check_tiers), the ML classifier, egress.
     "risk.tiers": ([0.2, 0.5, 0.75], [0.3, 0.6, 0.85]),
     "classifier.enabled": (False, False),  # needs the classifier extra and a local model

@@ -32,6 +32,7 @@ from typing import Any
 from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
 from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
+from agentsec.gateway.tokens import name_key, owner_key
 from agentsec.integrations.litellm_policy import _cross_matches, _Stop
 from agentsec.integrations.mcp import MAX_RESULT_BLOCKS, GuardedMCPClient, ToolPins, _strings
 from agentsec.middleware.audit import AuditLogger
@@ -261,7 +262,9 @@ class McpGateway:
         self._owners: dict[str, tuple[str, float]] = {}
         self._inflight: dict[str, int] = {}  # session id -> requests being served
         self._ended: dict[str, float] = {}  # session id -> when an admin revoked it
-        self._opening: dict[str, int] = {}  # user -> requests that may open a session
+        # owner_key(user) -> requests that may open a session: one person signing in under
+        # several letter cases holds the per-user cap once, as the token cap counts.
+        self._opening: dict[str, int] = {}
         # The SDK opens a session only for these versions (or none); others are sessionless.
         self._handshake = frozenset(HANDSHAKE_PROTOCOL_VERSIONS)
         server = Server(
@@ -326,19 +329,20 @@ class McpGateway:
                 if opened is not None and session_id is None and 200 <= status < 300:
                     self._owners.setdefault(opened, (caller.user, self._clock()))
                     if opening:  # counted as owned from here on, not as opening
-                        _decrement(self._opening, caller.user)
+                        _decrement(self._opening, owner_key(caller.user))
                         opening = False
             await send(message)
 
         if session_id is not None:
             self._inflight[session_id] = self._inflight.get(session_id, 0) + 1
         if opening:
-            self._opening[caller.user] = self._opening.get(caller.user, 0) + 1
+            who = owner_key(caller.user)
+            self._opening[who] = self._opening.get(who, 0) + 1
         try:
             await self._manager.handle_request(scope, receive, recording_send)
         finally:
             if opening:
-                _decrement(self._opening, caller.user)
+                _decrement(self._opening, owner_key(caller.user))
             if session_id is not None:
                 _decrement(self._inflight, session_id)
                 if session_id in self._owners:
@@ -346,17 +350,20 @@ class McpGateway:
 
     def _open_sessions(self, user: str) -> int:
         """Sessions ``user`` holds or is opening. Revoked ones are left out: an admin ended them."""
+        who = owner_key(user)
         held = sum(
-            1 for sid, (o, _) in self._owners.items() if o == user and sid not in self._ended
+            1
+            for sid, (o, _) in self._owners.items()
+            if owner_key(o) == who and sid not in self._ended
         )
-        return held + self._opening.get(user, 0)
+        return held + self._opening.get(who, 0)
 
     def end_sessions(self, user: str) -> int:
         """Refuse every MCP session ``user`` holds from now on. Returns how many."""
         now = self._clock()
-        ended = [
-            sid for sid, (owner, _) in self._owners.items() if owner.casefold() == user.casefold()
-        ]
+        # Unicode caseless, as disables and revokes match: matching more only fails closed.
+        key = name_key(user)
+        ended = [sid for sid, (owner, _) in self._owners.items() if name_key(owner) == key]
         for sid in ended:
             self._ended[sid] = now
         return len(ended)

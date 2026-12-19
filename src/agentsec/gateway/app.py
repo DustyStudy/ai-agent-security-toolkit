@@ -85,6 +85,8 @@ from agentsec.gateway.tokens import (
     TokenSettings,
     TokenStore,
     looks_like_token,
+    name_key,
+    owner_key,
 )
 from agentsec.integrations.litellm_policy import (
     _MAX_LISTED,
@@ -1100,7 +1102,7 @@ class Gateway:
             # Every identified route takes a slot: each writes an audit record, so each counts
             # against the user's limits. The slot covers the chat body read, so stalled uploads
             # count too.
-            with self._limiter.slot(user):
+            with self._limiter.slot(owner_key(user)):  # one person, every letter case
                 if path == "/v1/models" and method == "GET":
                     self._log_request(
                         "gateway_models_listed", user, groups, policies, gp, request_id
@@ -1235,7 +1237,7 @@ class Gateway:
                             body,
                             base,
                         )
-                        renamed = before.casefold() != name.casefold()
+                        renamed = name_key(before) != name_key(name)
                         if renamed:
                             # Renamed: the old sign-in name is no longer this person. Like a
                             # delete, only `token enable` lifts it: no SCIM write can.
@@ -1856,7 +1858,7 @@ class Gateway:
         revoked, disabled = 0, False
         if self._oidc is not None:
             # First: a JWT checked after the store's revocation would otherwise still pass.
-            self._oidc.revoked_before[user.casefold()] = time.time()
+            self._oidc.revoked_before[user] = time.time()  # keyed by name_key
         if self._tokens is not None:
             store = self._tokens
             # Any letter case of the name: SCIM userName is case-insensitive, and the IdP's
@@ -2204,7 +2206,7 @@ class Gateway:
             CANCEL.reset(token)
         if self._budget is not None:
             try:
-                self._budget.check(user)
+                self._budget.check(owner_key(user))
             except HttpError as e:
                 log.log("gateway_budget_exceeded", retry_after_s=e.retry_after)
                 e.audited = True
@@ -2231,12 +2233,12 @@ class Gateway:
             if self._budget is not None:
                 # The model may still be generating: charge the upper bound, or a user who keeps
                 # timing out keeps the model busy without ever reaching the budget.
-                self._budget.charge(user, req["max_tokens"])
+                self._budget.charge(owner_key(user), req["max_tokens"])
             raise HttpError(504, "upstream timeout", "upstream_timeout") from None
         if self._budget is not None:
             # Charged before the checks: a blocked answer still cost the tokens.
             usage = raw.get("usage") if isinstance(raw, dict) else None
-            self._budget.charge(user, _tokens_used(usage, req["max_tokens"]))
+            self._budget.charge(owner_key(user), _tokens_used(usage, req["max_tokens"]))
 
         result = self._check_response(raw, mw, session, enforce, log, gp)
         result.update(
@@ -2360,7 +2362,7 @@ class Gateway:
             upstream_events.close()  # client gone or upstream failed: stop the upstream too
             if self._budget is not None and started:
                 # A cut stream without a usage event is charged max_tokens: an upper bound.
-                self._budget.charge(user, _tokens_used(usage, max_tokens))
+                self._budget.charge(owner_key(user), _tokens_used(usage, max_tokens))
 
         raw = {
             "choices": [

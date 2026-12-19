@@ -578,7 +578,8 @@ def _bidi_line(line: str, base: int = 0) -> str:
     chars: list[str] = []
     types: list[str] = []
     explicit: list[int] = []
-    stack = [(base, None, False)]  # (level, override direction or None, isolate)
+    # (level, override direction or None, isolate)
+    stack: list[tuple[int, bool | None, bool]] = [(base, None, False)]
     over = 0  # openers past max_depth: their closers close nothing real
     fsi_rtl = _fsi_directions(line) if "\u2068" in line else {}
     for at, ch in enumerate(line):
@@ -603,9 +604,11 @@ def _bidi_line(line: str, base: int = 0) -> str:
                 while not stack.pop()[2]:
                     pass
         else:
-            level, rtl, _ = stack[-1]
+            level, forced, _ = stack[-1]
             chars.append(ch)
-            types.append(unicodedata.bidirectional(ch) if rtl is None else "R" if rtl else "L")
+            types.append(
+                unicodedata.bidirectional(ch) if forced is None else "R" if forced else "L"
+            )
             explicit.append(level)
     levels: list[int] = []
     i = 0
@@ -629,7 +632,9 @@ def _bidi_line(line: str, base: int = 0) -> str:
     marks = "".join(chr(0x100 + rank[lv]) for lv in levels)  # a level as a character
     for k in range(max(rank.values(), default=0), 0, -1):
         spans = [m.span() for m in re.finditer(f"[{chr(0x100 + k)}-\U0010ffff]+", marks)]
-        out, out_marks, at = [], [], 0
+        out: list[str] = []
+        out_marks: list[str] = []
+        at = 0
         for i, j in spans:
             out += (shown[at:i], shown[i:j][::-1])
             out_marks += (marks[at:i], marks[i:j][::-1])

@@ -1535,7 +1535,7 @@ class InjectionScanner:
             (tail_norm, *_), cut = self._normalize(tail, self.max_scan_chars)
             norms.append(tail_norm)
             result.truncated |= cut
-        views = (text, *self._decoded(text))
+        views: tuple[str | None, ...] = (text, *self._decoded(text))
         views += (*norms, *(_MARKUP.sub("", n).translate(_EMPHASIS) for n in norms))
         layer = "\n".join(t for t in dict.fromkeys(views) if t)
         for depth in range(_DECODE_DEPTH):

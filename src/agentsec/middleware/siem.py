@@ -30,9 +30,10 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from agentsec.middleware.cef import format_cef, severity
+from agentsec.middleware.cef import _record_severity, format_cef
 from agentsec.middleware.ocsf import to_ocsf
 from agentsec.sandbox.policy_hook import _check_headers, _opener
+from agentsec.types import REASON_CODE
 
 _LOG = logging.getLogger("agentsec.audit")
 
@@ -107,6 +108,8 @@ def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, 
         for k, v in record.items()
         if k != "data" and (text or k in _STUB_BARE_KEYS)
     }
+    if not text and not REASON_CODE.match(str(stub.get("reason_code", "x.y"))):
+        del stub["reason_code"]  # a plugin's free text, not a dotted code
     stub["data"] = {**dict(list(kept.items())[:32]), "siem_stub": True, "record_bytes": size}
     return stub
 
@@ -132,7 +135,9 @@ def _token(value: Any, limit: int = 32) -> str:
 
 def _syslog_severity(record: dict[str, Any]) -> int:
     # CEF 0-10 to syslog 7 (debug) .. 2 (critical).
-    cef = severity(str(record.get("event", "")), record.get("data") or {})
+    data = record.get("data")
+    data = data if isinstance(data, dict) else {}
+    cef = _record_severity(record, str(record.get("event", "")), data)
     return 2 if cef >= 9 else 3 if cef >= 7 else 4 if cef >= 4 else 6
 
 

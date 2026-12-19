@@ -19,6 +19,7 @@ import binascii
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -489,7 +490,7 @@ class Anchoring:
                 "Rekor stores only a hash of each checkpoint: also anchor to S3 or a WORM "
                 "directory, which keep the checkpoints `audit verify --checkpoint` reads"
             )
-        if every < 1 or interval_s <= 0:
+        if every < 1 or not 0 < interval_s < math.inf:  # NaN never anchored on time
             raise ValueError("every and interval_s must be positive")
         if signing_key is not None:
             sign_checkpoint({"seq": -1, "hash": ""}, signing_key)  # fail now on a bad key

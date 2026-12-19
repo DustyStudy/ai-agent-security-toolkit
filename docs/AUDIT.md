@@ -118,6 +118,8 @@ Every component that writes an audit file (gateway, Claude Code hook, LiteLLM gu
 `chain_key=`/`anchoring=` (None opts out). The cadence is counted per process and file; a new
 process (the Claude Code hook runs one per tool call) picks it up from the log: it anchors at each
 multiple of `EVERY` records and on the first record of each new `INTERVAL_S` window of wall-clock time.
+The records after the last anchor stay unanchored until the next one; the hook has no shutdown, so
+set `AGENTSEC_AUDIT_ANCHOR_EVERY=1` there to anchor every call.
 Rekor keeps only a hash of each checkpoint, so Rekor needs S3 or a directory beside it (startup fails
 otherwise): `audit verify --checkpoint` reads the checkpoints those keep.
 

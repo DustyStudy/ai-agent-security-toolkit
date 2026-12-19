@@ -95,3 +95,17 @@ def test_siem_bare_stub_keeps_the_decision():
     stub = _stub(rec, 10, text=False)
     assert stub["action"] == "block" and stub["reason_code"] == "tool.undeclared"
     assert to_ocsf(stub)["action"] == "Denied"
+    rec["reason_code"] = "1:UNION SELECT name FROM users--"  # a plugin's free text
+    assert "reason_code" not in _stub(rec, 10, text=False)
+
+
+def test_syslog_priority_ranks_a_would_block():
+    from agentsec.middleware.siem import _syslog_severity
+
+    assert _syslog_severity({"event": "tool_request", "would_block": True}) == 4  # was 6 (info)
+
+
+@pytest.mark.parametrize("interval", [float("nan"), float("inf"), 0.0])
+def test_interval_must_be_finite_and_positive(interval):
+    with pytest.raises(ValueError):
+        Anchoring([Rec()], interval_s=interval)

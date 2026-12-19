@@ -16,7 +16,6 @@ import hashlib
 import hmac
 import http.client
 import ipaddress
-import itertools
 import json
 import logging
 import math
@@ -81,7 +80,7 @@ from agentsec.integrations.litellm_policy import (
     _Stop,
     audit_parts,
 )
-from agentsec.integrations.mcp import _poison_signals, _strings, scan_tool_definitions
+from agentsec.integrations.mcp import scan_tool_definitions, split_tool_names
 from agentsec.middleware import audit as _ev
 from agentsec.middleware import redact as redact_rules
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
@@ -117,6 +116,7 @@ _ROLES = {"system", "developer", "user", "assistant", "tool"}
 _FINISH = {"stop", "length", "tool_calls", "content_filter"}
 WITHHELD_NOTICE = "A tool call was withheld by policy."
 MAX_CONCURRENT_AUTH = 8  # proxy assertion checks in flight, across all clients
+ANCHOR_AT_EXIT_S = 10.0  # the longest shutdown waits to anchor the audit chain head
 # Each extra content part in a message (or message after one of the same role) costs
 # ~2,000-char boundary scans (audit, outbound, injection join) however short it is; this many
 # keeps that under a full-size body's own scan cost.
@@ -883,62 +883,6 @@ def _tool_findings(tools: list[dict[str, Any]]) -> list[Any]:
     return out
 
 
-# Characters read on each side of the join between two tools: far more than the gaps the
-# scanner reads an instruction through, and a fixed cost per join, whatever the tools hold.
-SPLIT_TOOL_REACH = 512
-
-
-def _values(value: Any) -> Iterator[str]:
-    """The strings in a nested value, mapping keys left out."""
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict | list):
-        for v in value.values() if isinstance(value, dict) else value:
-            yield from _values(v)
-
-
-def _split_tools(
-    scanner: InjectionScanner, tools: list[dict[str, Any]]
-) -> tuple[set[str], list[str]]:
-    """Names of the tools on each side of a join where an instruction split across two
-    adjacent definitions flags (a chat template renders the tools into one text the model
-    reads), and the signals: the injection scanner's (``_join_signals``) and the tool-poisoning
-    rules'. A signal either side has alone does not count. Removing a pair makes its neighbours
-    adjacent, so their join is read too, until no join flags.
-    shortcut: pairs only; a split over three tools with a long middle one is not read."""
-    # Each tool's strings in the order a template renders them, keys included (the scanner
-    # reads through a short gap such as "name send_email description"); an absent field adds
-    # no key, so it does not widen the gap between two tools.
-    parts = [
-        " ".join(_strings({k: v for k, v in _scannable(t).items() if v is not None})) for t in tools
-    ]
-    keys = [str(t["function"].get("name")) for t in tools]
-    # The poisoning rules read no gap: their view is the values alone, the name left out too.
-    prose = [" ".join(_values(dict(t["function"], name=None))) for t in tools]
-    seen: dict[tuple[int, int], list[str]] = {}  # each join read once: O(tools) reads in all
-
-    def join(i: int, j: int) -> list[str]:
-        if (i, j) not in seen:
-            a, b = parts[i][-SPLIT_TOOL_REACH:], parts[j][:SPLIT_TOOL_REACH]
-            found = _join_signals(scanner, [a, b], _live, budget=False)
-            a, b = prose[i][-SPLIT_TOOL_REACH:], prose[j][:SPLIT_TOOL_REACH]
-            poison = set(_poison_signals(f"{a} {b}"))
-            poison -= {*_poison_signals(a), *_poison_signals(b)}
-            seen[i, j] = sorted({*(found.signals if found else ()), *poison})
-        return seen[i, j]
-
-    names: set[str] = set()
-    signals: set[str] = set()
-    while True:
-        live = [i for i, k in enumerate(keys) if k not in names]
-        hits = [(i, j) for i, j in itertools.pairwise(live) if join(i, j)]
-        if not hits:
-            return names, sorted(signals)
-        for i, j in hits:
-            names |= {keys[i], keys[j]}
-            signals.update(seen[i, j])
-
-
 def header_secret(config: GatewayConfig) -> bytes | None:
     """``identity.header_secret``, read and checked: ConfigError if unreadable or too weak."""
     if config.header_secret_ref is None:
@@ -1394,10 +1338,29 @@ class Gateway:
 
     # ------------------------------------------------------------------ admin
 
+    def _anchor_at_exit(self, anchoring: Any) -> None:
+        try:
+            anchoring.anchor(self._audit, wait=True)
+        except Exception:  # noqa: BLE001 - shutdown goes on; the next start anchors the head
+            _LOG.error("audit anchoring at shutdown failed", exc_info=True)
+
     def close(self, timeout_s: float = 5.0) -> None:
         """At shutdown: deliver what the SIEM feeds still hold (up to ``timeout_s`` each),
         then stop them, and give up the replica id. Their workers are daemon threads, so
-        records still queued at exit were lost uncounted."""
+        records still queued at exit were lost uncounted. First, anchor the chain head (up to
+        ANCHOR_AT_EXIT_S): records since the last anchor would otherwise stay unanchored."""
+        anchoring = getattr(self._audit, "anchoring", None)
+        if anchoring is not None:
+            # A thread, so a stalled anchor (S3, Rekor) cannot hang the shutdown.
+            done = threading.Thread(
+                target=self._anchor_at_exit, args=(anchoring,), name="agentsec-anchor", daemon=True
+            )
+            done.start()
+            done.join(min(timeout_s, ANCHOR_AT_EXIT_S))
+            if done.is_alive():
+                _LOG.error(
+                    "audit anchoring at shutdown did not finish in time; chain head unanchored"
+                )
         if self._lease is not None:
             self._lease.release()
         for sink in self.metrics.delivery:
@@ -2242,7 +2205,7 @@ class Gateway:
             kept.append(_tool_fields(t))
         flagged = {f.tool for f in _tool_findings(kept)}
         kept_clean = [t for t in kept if t["function"]["name"] not in flagged]
-        split, signals = _split_tools(self._scanner, kept_clean)
+        split, signals = split_tool_names([_scannable(t) for t in kept_clean], self._scanner)
         if split:
             log.log("gateway_tool_definition_flagged", tools=sorted(split), signals=signals)
             flagged |= split
@@ -2296,7 +2259,7 @@ class Gateway:
             if rule is None or not rule.allow:
                 would.append(str(name))
         would += [f.tool for f in _tool_findings(named)]
-        would += sorted(_split_tools(self._scanner, named)[0])
+        would += sorted(split_tool_names([_scannable(t) for t in named], self._scanner)[0])
         if would:
             log.log("gateway_tools_removed", tools=sorted(set(would)), enforced=False)
         return []

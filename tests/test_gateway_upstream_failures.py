@@ -121,7 +121,9 @@ def completion(text: str = "hello") -> bytes:
     return json.dumps({"choices": [{"index": 0, "message": msg, "finish_reason": "stop"}]}).encode()
 
 
-def real_gateway(tmp_path, monkeypatch, stub, *, holdback=False, timeout=0.5, key=KEY):
+def real_gateway(tmp_path, monkeypatch, stub, *, holdback=False, timeout=10.0, key=KEY):
+    # timeout: tests of a stalled upstream pass a short one; the rest must never race it
+    # (0.5 s turned a slow 429 into a 504 on a loaded machine).
     monkeypatch.setenv("AGENTSEC_TEST_UPSTREAM_KEY", key)
     extra = (
         "upstreams:\n"

@@ -13,6 +13,7 @@ import contextlib
 import contextvars
 import dataclasses
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -129,6 +130,10 @@ PREAUTH_AUDIT_TOTAL_BURST = 100
 PREAUTH_AUDIT_TOTAL_PER_MIN = 60
 PREAUTH_AUDIT_MAX_PEERS = 10_000  # peers tracked; past this, new peers share one bucket
 MAX_STREAM_TOOL_CALLS = 64  # tool-call indexes accepted in one streamed answer
+# header mode with identity.header_secret: the sidecar sends the secret in this header, so a
+# loopback peer without it (kubectl port-forward, another container) cannot name users.
+PROXY_SECRET_HEADER = "x-agentsec-proxy-secret"  # noqa: S105 - a header name
+MIN_HEADER_SECRET_CHARS = 32
 _LOG = logging.getLogger("agentsec.gateway")
 # Decision metadata stays readable with log_content off; prompts and answers are still hashed.
 # These hold policy reasons, names and error kinds, never message text.
@@ -879,7 +884,7 @@ class Gateway:
             from agentsec.gateway.shared import connect
 
             state = config.shared_state
-            client = shared_client or connect(resolve_secret(state.redis_ref))
+            client = shared_client or connect(state.url())
             # The longest a request holds its slot: the body, checks, and the upstream call
             # (holdback sends and MCP get twice upstream_timeout_s), plus a minute.
             longest = config.body_timeout_s + 2 * config.upstream_timeout_s + 2 * MAX_CHECK_S
@@ -924,13 +929,37 @@ class Gateway:
         self.metrics.delivery = delivery
         sink = CountingSink(sink, self.metrics)  # counts a record only once it was written
         # The chain head is read once here; bind() gives each request a logger on that chain.
-        self._audit = AuditLogger(
-            sink,
-            actor="gateway",
-            log_content=config.log_content,
-            keep_fields=AUDIT_KEEP_FIELDS,
-            replica_id=config.replica_id,
-        )
+        try:
+            self._audit = AuditLogger(
+                sink,
+                actor="gateway",
+                log_content=config.log_content,
+                keep_fields=AUDIT_KEEP_FIELDS,
+                replica_id=config.replica_id,
+            )
+        except (ValueError, OSError, ImportError) as e:
+            # The chain key (AGENTSEC_AUDIT_KEY), anchoring variables or the file's last record:
+            # the operator gets a config error, not a traceback. Messages name variables and
+            # paths, never key material.
+            raise ConfigError(f"audit ({config.audit_file}): {e}") from None
+        # header mode: the shared secret a sidecar proves itself with; read once, here.
+        self._header_secret: bytes | None = None
+        if config.header_secret_ref is not None:
+            secret = resolve_secret(config.header_secret_ref).strip()
+            if len(secret) < MIN_HEADER_SECRET_CHARS or not _KEY_CHARS.fullmatch(secret):
+                raise ConfigError(
+                    f"identity.header_secret must be at least {MIN_HEADER_SECRET_CHARS} "
+                    "visible ASCII characters (openssl rand -hex 32)"
+                )
+            self._header_secret = secret.encode("ascii")
+        elif config.identity_mode == "header":
+            _LOG.warning(
+                "identity mode header without identity.header_secret: every loopback peer can "
+                "name any user, including `kubectl port-forward` to this pod and any other "
+                "container in it. Set identity.header_secret (the sidecar sends it in %s), "
+                "or use proxy_jwt or mtls",
+                PROXY_SECRET_HEADER,
+            )
         self._policies = config.policies
         self._reload_lock = threading.Lock()
         self._reload_clock = clock
@@ -1534,7 +1563,13 @@ class Gateway:
         if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
             peer = peer.ipv4_mapped
         # Loopback only: a sidecar proxy in the same pod or host. Anyone else could name any user.
-        return peer is not None and peer.is_loopback
+        if peer is None or not peer.is_loopback:
+            return False
+        if self._header_secret is None:
+            return True
+        # One copy only, compared in constant time: port-forward is loopback too.
+        sent = [v for k, v in scope.get("headers", []) if k.lower() == PROXY_SECRET_HEADER.encode()]
+        return len(sent) == 1 and hmac.compare_digest(sent[0].strip(), self._header_secret)
 
     def _from_trusted_header(self, scope: Scope, request_id: str) -> tuple[str, tuple[str, ...]]:
         """Plain identity headers, from a loopback proxy or one that proved itself by mTLS."""

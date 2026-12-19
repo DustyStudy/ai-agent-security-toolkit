@@ -84,6 +84,9 @@ class GatewayConfig:
     proxy_jwt: ProxyJwtSettings | None = None
     mtls_ca_file: str | None = None  # CA that signs the proxy's client certificate
     mtls_allowed_cns: tuple[str, ...] = ()  # client certificate common names accepted
+    # header mode: env:/file: reference to a secret the sidecar sends in PROXY_SECRET_HEADER.
+    # Without it any loopback peer names users, `kubectl port-forward` included.
+    header_secret_ref: str | None = None
     host: str = "127.0.0.1"
     port: int = 8443
     tls_cert_file: str | None = None
@@ -137,6 +140,11 @@ class SharedStateSettings:
     redis_ref: str  # "env:NAME" or "file:/path" holding a redis:// or rediss:// URL
     key_prefix: str = "agentsec:"
     lease_s: float = 30.0  # the replica id's claim; renewed every lease_s / 3
+    allow_plaintext_redis: bool = False  # redis:// to a non-loopback host
+
+    def url(self) -> str:
+        """The Redis URL; ConfigError for plain redis:// off the host unless allowed."""
+        return redis_url(resolve_secret(self.redis_ref), self.allow_plaintext_redis)
 
 
 @dataclass(frozen=True)
@@ -245,7 +253,15 @@ _SECTIONS: dict[str, set[str]] = {
     },
     "admin": {"host", "port"},
     "tls": {"cert_file", "key_file"},
-    "identity": {"mode", "user_header", "groups_header", "allowed_groups", "proxy_jwt", "mtls"},
+    "identity": {
+        "mode",
+        "user_header",
+        "groups_header",
+        "allowed_groups",
+        "proxy_jwt",
+        "mtls",
+        "header_secret",
+    },
     "proxy_jwt": {
         "header",
         "issuer",
@@ -258,7 +274,7 @@ _SECTIONS: dict[str, set[str]] = {
         "leeway_s",
     },
     "mtls": {"ca_file", "allowed_cns"},
-    "shared_state": {"redis", "key_prefix", "replica_id", "lease_s"},
+    "shared_state": {"redis", "key_prefix", "replica_id", "lease_s", "allow_plaintext_redis"},
     "output": {"allowed_hosts", "protected", "stream_mode", "holdback_chars", "active_content"},
     "input": {"block_on_injection", "spotlight_tool_results", "reject_assistant_prefill"},
     "dlp": {"categories", "detectors", "allow", "fingerprint_key"},
@@ -456,6 +472,27 @@ def _replica_id(data: dict[str, Any]) -> str:
     return rid
 
 
+def redis_url(url: str, allow_plaintext: bool) -> str:
+    """``url`` if it is TLS, a Unix socket or loopback; plain redis:// elsewhere needs
+    ``allow_plaintext``. The message never quotes the URL: it can hold the password."""
+    try:
+        parts = urlsplit(url.strip())
+        host = parts.hostname or ""
+    except ValueError:
+        raise ConfigError("shared_state.redis must be a redis:// or rediss:// URL") from None
+    if parts.scheme in ("rediss", "unix"):
+        return url
+    if parts.scheme != "redis":
+        raise ConfigError("shared_state.redis must be a redis://, rediss:// or unix:// URL")
+    if not (host and _is_loopback(host)) and not allow_plaintext:
+        raise ConfigError(
+            "shared_state.redis: plain redis:// to a non-loopback host sends the Redis "
+            "password and every limit in clear text; use rediss:// (TLS), or set "
+            "shared_state.allow_plaintext_redis: true for a network you trust"
+        )
+    return url
+
+
 def _shared_state(data: dict[str, Any]) -> SharedStateSettings | None:
     section = _section(data, "shared_state")
     if "redis" not in section:
@@ -468,7 +505,12 @@ def _shared_state(data: dict[str, Any]) -> SharedStateSettings | None:
     if not 3 <= lease <= 600:
         raise ConfigError("shared_state.lease_s must be between 3 and 600 seconds")
     prefix = _typed(section.get("key_prefix", "agentsec:"), str, "shared_state.key_prefix")
-    return SharedStateSettings(redis_ref=ref, key_prefix=prefix, lease_s=lease)
+    plain = _typed(
+        section.get("allow_plaintext_redis", False), bool, "shared_state.allow_plaintext_redis"
+    )
+    return SharedStateSettings(
+        redis_ref=ref, key_prefix=prefix, lease_s=lease, allow_plaintext_redis=plain
+    )
 
 
 MCP_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")  # no "_": "__" separates upstream and tool
@@ -876,6 +918,13 @@ def load_config(
         raise ConfigError("identity.proxy_jwt is only read with mode: proxy_jwt")
     if identity_mode != "mtls" and "mtls" in identity:
         raise ConfigError("identity.mtls is only read with mode: mtls")
+    header_secret = identity.get("header_secret")
+    if header_secret is not None:
+        if identity_mode != "header":
+            raise ConfigError("identity.header_secret is only read with mode: header")
+        header_secret = _typed(header_secret, str, "identity.header_secret")
+        if not header_secret.startswith(("env:", "file:")):
+            raise ConfigError("identity.header_secret must be 'env:NAME' or 'file:/path'")
 
     upstreams_raw = data.get("upstreams")
     if not isinstance(upstreams_raw, dict) or not upstreams_raw:
@@ -950,6 +999,7 @@ def load_config(
         proxy_jwt=proxy_jwt,
         mtls_ca_file=mtls_ca,
         mtls_allowed_cns=mtls_cns,
+        header_secret_ref=header_secret,
         user_header=_typed(
             identity.get("user_header", "X-Auth-Request-User"), str, "user_header"
         ).lower(),

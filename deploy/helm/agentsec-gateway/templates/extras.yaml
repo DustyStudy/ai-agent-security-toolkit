@@ -22,8 +22,23 @@ spec:
       {{- include "agentsec.selector" . | nindent 6 }}
 {{- end }}
 {{- if .Values.networkPolicy.enabled }}
-{{- if not .Values.networkPolicy.ingressFrom }}
-{{- fail "networkPolicy.ingressFrom must name the proxy or ingress peers" }}
+{{- $np := .Values.networkPolicy }}
+{{- $eg := default dict $np.egress }}
+{{- if kindIs "slice" $eg }}
+{{- fail "networkPolicy.egress is now a mapping (dns, redis, upstreams, jwks, extra): move your rules to networkPolicy.egress.extra" }}
+{{- end }}
+{{- $mode := (default dict .Values.config.identity).mode | default "header" }}
+{{- if not $np.ingressFrom }}
+{{- fail "networkPolicy.ingressFrom must name the ingress controller or proxy peers that may reach the gateway (or set networkPolicy.enabled: false if another layer filters traffic)" }}
+{{- end }}
+{{- if not $eg.upstreams }}
+{{- fail "networkPolicy.egress.upstreams must name the model and MCP upstreams the gateway calls (NetworkPolicy peers: namespaceSelector, podSelector or ipBlock)" }}
+{{- end }}
+{{- if and .Values.redis.existingSecret (not $eg.redis) }}
+{{- fail "redis.existingSecret is set: networkPolicy.egress.redis must name the Redis peers, or the gateway cannot reach them" }}
+{{- end }}
+{{- if and (eq $mode "proxy_jwt") (not $eg.jwks) }}
+{{- fail "identity.mode proxy_jwt: networkPolicy.egress.jwks must name the JWKS host's peers (an ipBlock), or the gateway cannot fetch keys" }}
 {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -36,14 +51,42 @@ spec:
   podSelector:
     matchLabels:
       {{- include "agentsec.selector" . | nindent 6 }}
-  policyTypes: [Ingress{{ if .Values.networkPolicy.egress }}, Egress{{ end }}]
+  policyTypes: [Ingress, Egress]
   ingress:
     - from:
-        {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+        {{- toYaml $np.ingressFrom | nindent 8 }}
       ports:
         - port: {{ .Values.targetPort }}
-  {{- with .Values.networkPolicy.egress }}
+          protocol: TCP
   egress:
+    {{- with $eg.dns }}
+    - to:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    {{- end }}
+    - to:
+        {{- toYaml $eg.upstreams | nindent 8 }}
+      ports:
+        {{- range (default (list 443) $eg.upstreamPorts) }}
+        - {port: {{ . }}, protocol: TCP}
+        {{- end }}
+    {{- if .Values.redis.existingSecret }}
+    - to:
+        {{- toYaml $eg.redis | nindent 8 }}
+      ports:
+        {{- range (default (list 6379) $eg.redisPorts) }}
+        - {port: {{ . }}, protocol: TCP}
+        {{- end }}
+    {{- end }}
+    {{- if eq $mode "proxy_jwt" }}
+    - to:
+        {{- toYaml $eg.jwks | nindent 8 }}
+      ports:
+        - {port: 443, protocol: TCP}
+    {{- end }}
+    {{- with $eg.extra }}
     {{- toYaml . | nindent 4 }}
-  {{- end }}
+    {{- end }}
 {{- end }}

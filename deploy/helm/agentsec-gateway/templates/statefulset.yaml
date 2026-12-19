@@ -7,6 +7,15 @@
 {{- if and (gt (int .Values.replicaCount) 1) (or .Values.config.mcp_upstreams (hasKey .Values.config "risk")) (not (and (kindIs "bool" .Values.userAffinity) .Values.userAffinity)) }}
 {{- fail "replicaCount > 1 with mcp_upstreams or risk needs userAffinity: true: MCP taint and the risk window are per replica, so a user spread across pods sheds them. Route each user to one pod at the proxy or ingress (hash on the identity), then set userAffinity" }}
 {{- end }}
+{{- $identity := default dict .Values.config.identity }}
+{{- if eq ($identity.mode | default "header") "header" }}
+{{- if not .Values.sidecars }}
+{{- fail "identity.mode header trusts identity headers from a loopback peer only: add the identity proxy to sidecars, or use identity.mode proxy_jwt or mtls for a proxy outside the pod" }}
+{{- end }}
+{{- if not (or $identity.header_secret (and (kindIs "bool" .Values.headerMode.allowAnyLoopbackPeer) .Values.headerMode.allowAnyLoopbackPeer)) }}
+{{- fail "identity.mode header needs config.identity.header_secret (the sidecar sends it in X-Agentsec-Proxy-Secret): without it kubectl port-forward, which connects as loopback, can name any user. Or set headerMode.allowAnyLoopbackPeer: true and restrict pods/portforward and pods/exec RBAC" }}
+{{- end }}
+{{- end }}
 {{- $admin := default dict .Values.config.admin }}
 {{- $listen := default dict .Values.config.listen }}
 {{- $port := default 8443 $listen.port }}

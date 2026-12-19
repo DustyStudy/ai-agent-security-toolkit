@@ -42,7 +42,7 @@ def _fuzzer_missing(exc: ModuleNotFoundError) -> bool:
 
 
 # The fuzzer is the separate agentsec-fuzz distribution: every other command works without it.
-NO_FUZZER = "error: the fuzzer is not installed; run: pip install 'ai-agent-security-toolkit[fuzz]'"
+NO_FUZZER = "agentsec fuzz needs the fuzzer: pip install 'ai-agent-security-toolkit[fuzz]'"
 try:
     from agentsec.fuzzer import CORPUS, DEFAULT_MUTATORS, MUTATORS, FuzzConfig, load_target, run
     from agentsec.fuzzer.adaptive import DEFAULT_ATTACKER, DEFAULT_ENDPOINT, DEFAULT_TARGET

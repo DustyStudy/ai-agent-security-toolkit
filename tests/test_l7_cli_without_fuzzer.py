@@ -27,6 +27,7 @@ def _cli(*argv: str) -> subprocess.CompletedProcess[str]:
 
 def test_help_and_other_commands_work_without_the_fuzzer(tmp_path):
     assert _cli("--help").returncode == 0
+    assert _cli("policy", "--help").returncode == 0
     log = tmp_path / "audit.jsonl"
     log.write_text("", encoding="utf-8")
     done = _cli("audit", "verify", str(log), "--allow-empty")
@@ -45,5 +46,7 @@ def test_help_and_other_commands_work_without_the_fuzzer(tmp_path):
 def test_fuzz_commands_say_how_to_install_the_fuzzer(argv):
     done = _cli(*argv)
     assert done.returncode == 2
-    assert "pip install 'ai-agent-security-toolkit[fuzz]'" in done.stderr
+    assert "agentsec fuzz needs the fuzzer: pip install 'ai-agent-security-toolkit[fuzz]'" in (
+        done.stderr
+    )
     assert "Traceback" not in done.stderr

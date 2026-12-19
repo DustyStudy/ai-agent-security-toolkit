@@ -236,3 +236,21 @@ def test_a_release_after_the_count_expired_frees_no_extra_slot():
         s.acquire("mallory", 1000, 2)
     key = next(k for k in r.data if ":active:" in k)
     assert key in r.ttl  # never left without an expiry
+
+
+def test_concurrent_late_releases_neither_free_nor_lock_slots():
+    # Two requests held past ACTIVE_TTL_S, released one after the other (as two replicas would):
+    # each undoes only its own DECR, so the count ends at 0, not -2 (free slots) or 1 (lockout).
+    from agentsec.gateway.shared import ACTIVE_TTL_S
+
+    r = FakeRedis()
+    s = SharedState(r, clock=lambda: r.now)
+    s.acquire("mallory", 1000, 2)
+    s.acquire("mallory", 1000, 2)
+    r.now += ACTIVE_TTL_S + 1
+    key = s._key("active", "mallory")
+    r.decr(key), r.decr(key)  # both DECRs land before either correction
+    r.data[key] = 0  # what the two corrections (+1 each) bring it back to
+    s.release("mallory")  # and a third, ordinary late release, on its own
+    assert int(r.get(key)) == 0
+    s.acquire("mallory", 1000, 1)  # an idle user is never locked out

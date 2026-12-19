@@ -350,8 +350,25 @@ def test_a_key_cache_shorter_than_two_fetch_cooldowns_is_refused(tmp_path):
         "jwks_url: 'https://i/j', jwks_cache_s: 30}}\npolicy: policy.yaml\n"
         "upstreams: {local: {url: 'http://127.0.0.1:1/v1'}}\naudit: {file: a.jsonl}\n"
     )
-    with pytest.raises(ConfigError, match="jwks_cache_s must be at least 120"):
+    with pytest.raises(ConfigError, match="jwks_cache_s must be at least 180"):
         load_config(tmp_path / "g.yaml")
+
+
+@pytest.mark.parametrize("ttl", [180.0, 600.0])
+def test_one_failed_refresh_is_retried_before_the_keys_expire(ttl):
+    # The first request after the keys turn stale comes 20 s late and its fetch fails: the
+    # retry a cooldown later must still find the keys valid.
+    now, fetch = [0.0], Fetcher()
+    v = verifier(fetch, clock=lambda: now[0], jwks_cache_s=ttl)
+    v.verify(token())
+    now[0], fetch.fail = ttl / 2 + 20, True
+    v.verify(token())
+    assert fetch.calls == 2
+    fetch.fail = False
+    for t in range(int(now[0]), int(now[0]) + 61):
+        now[0] = float(t)
+        v.verify(token())  # never refused
+    assert fetch.calls == 3
 
 
 def test_a_failed_login_is_audited_once(tmp_path):

@@ -411,10 +411,12 @@ def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
             f"{sorted(SUPPORTED_ALGORITHMS)}; refused: {sorted(bad)}"
         )
     cache = _positive(section, "jwks_cache_s", 600.0, float)
-    if cache < 2 * REFRESH_COOLDOWN_S:
-        # Keys must outlive the fetch cooldown, with room for one failed fetch: shorter, and
-        # every valid token is refused for part of each minute.
-        raise ConfigError(f"{where}.jwks_cache_s must be at least {2 * REFRESH_COOLDOWN_S:.0f}")
+    if cache < 3 * REFRESH_COOLDOWN_S:
+        # Refreshed at half its life: under two cooldowns, valid tokens are refused part of each
+        # minute; three leave room to retry one failed fetch (under 30 s late) before expiry.
+        # shortcut: refreshes ride on requests, so a fetch failing in a quiet spell can still
+        # leave a gap; a background refresh closes it if that matters.
+        raise ConfigError(f"{where}.jwks_cache_s must be at least {3 * REFRESH_COOLDOWN_S:.0f}")
     leeway = _typed(section.get("leeway_s", 60.0), float, f"{where}.leeway_s")
     if not 0 <= leeway <= 300:
         raise ConfigError(f"{where}.leeway_s must be between 0 and 300 seconds")

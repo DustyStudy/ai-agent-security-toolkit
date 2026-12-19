@@ -166,6 +166,11 @@ jobs:
           prod-env/bin/python -m pip install --require-hashes -r requirements/requirements-runtime.txt
           prod-env/bin/python -m pip install --no-deps dist/ai_agent_security_toolkit-*.whl
           prod-env/bin/python -c "import importlib.util as u, agentsec.sandbox, agentsec.middleware, agentsec.inventory; assert u.find_spec('agentsec.fuzzer') is None"
+          prod-env/bin/agentsec --help > /dev/null
+          prod-env/bin/agentsec policy --help > /dev/null
+          # The fuzz commands say how to install the fuzzer instead of crashing.
+          set +e; prod-env/bin/agentsec fuzz --target builtin:guarded --quiet 2> fuzz.err; rc=$?; set -e
+          test "$rc" = 2 && grep -q "ai-agent-security-toolkit\[fuzz\]" fuzz.err
 
   fuzz:
     # Coverage-guided fuzzing (Atheris/libFuzzer) of the security-critical parsers and

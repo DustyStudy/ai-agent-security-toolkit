@@ -31,7 +31,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     from agentsec import profiles
     from agentsec.pdp.auth import TokenFile
     from agentsec.pdp.credentials import load_private_key
-    from agentsec.pdp.engine import Engine
+    from agentsec.pdp.engine import Engine, load_tenants
     from agentsec.pdp.server import PdpServer, tls_context
     from agentsec.policy import load_policy
     from agentsec.sandbox.policy import Policy, load_yaml_strict
@@ -41,6 +41,11 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
         return 2
     if not (args.tokens_file or args.session_key):
         print("agentsec pdp: give --tokens-file, --session-key, or both", file=sys.stderr)
+        return 2
+    try:
+        tenants = load_tenants(args.tenants) if args.tenants else {}
+    except ValueError as e:
+        print(f"agentsec pdp: {e}", file=sys.stderr)
         return 2
     # A path, file:, env: or kms: spec; an encrypted PEM reads AGENTSEC_KEY_PASSPHRASE[_FILE].
     key = load_private_key(args.signing_key) if args.signing_key else None
@@ -79,6 +84,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
         credential_ttl_s=args.credential_ttl,
         audience=args.audience,
         block_approvals=True if args.block_approvals else None,
+        tenants=tenants,
     )
     tls = tls_context(args.tls_cert, args.tls_key, args.client_ca) if args.tls_cert else None
     server = PdpServer(
@@ -91,6 +97,8 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
         tls=tls,
         allow_plain_http=args.allow_plain_http,
         envoy_identity_header=args.envoy_identity_header,
+        caller_concurrent=args.caller_concurrent,
+        requests_per_minute=args.requests_per_minute,
     )
     scheme = "https" if tls else "http"
     print(
@@ -149,6 +157,29 @@ def cmd_pdp_mint_session(args: argparse.Namespace) -> int:
         return 2
     print(token)
     return 0
+
+
+def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
+    from agentsec.middleware.audit import AuditLogger, FileSink
+    from agentsec.pdp.engine import state_url
+    from agentsec.pdp.sessions import StoreSessions
+    from agentsec.state import open_store
+
+    store = open_store(args.state_url or state_url(args.state_dir), "pdp")
+    try:
+        cleared = StoreSessions(store).clear(args.caller, session=args.session)
+    finally:
+        store.close()
+    if args.audit:
+        AuditLogger(FileSink(args.audit), actor="operator").log(
+            "pdp_session_cleared", caller=args.caller, session=args.session, cleared=cleared
+        )
+    print(
+        f"agentsec pdp: {'cleared' if cleared else 'no session for'} {args.caller}"
+        + (f" session {args.session}" if args.session else ""),
+        file=sys.stderr,
+    )
+    return 0 if cleared else 1
 
 
 def _taint_unread(raw: bytes, client: Any, state_dir: str | None) -> None:
@@ -252,7 +283,21 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     s.add_argument("--max-body", type=int, default=1 << 20, help="Largest request body, bytes.")
     s.add_argument("--io-timeout", type=float, default=10.0, help="Socket timeout, seconds.")
-    s.add_argument("--max-concurrent", type=int, default=64, help="Requests in flight.")
+    s.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=256,
+        help="Open connections accepted before authentication (per-caller quotas limit work "
+        "after auth).",
+    )
+    s.add_argument("--caller-concurrent", type=int, default=16, help="Checks in flight per caller.")
+    s.add_argument("--requests-per-minute", type=int, help="Checks per caller per minute.")
+    s.add_argument(
+        "--tenants",
+        help="Per-caller policy, profile and quotas (YAML 'version: 1', schema "
+        "agentsec/schemas/tenants-v1.json). Session state goes to $AGENTSEC_STATE_URL, else a "
+        "SQLite file in --state-dir.",
+    )
     s.add_argument(
         "--block-approvals",
         action="store_true",
@@ -291,6 +336,18 @@ def register(sub: argparse._SubParsersAction) -> None:
     m.add_argument("--session", help="Session id the credential binds (recommended).")
     m.add_argument("--ttl", type=int, default=3600, help="Seconds, at most 86400.")
     m.set_defaults(func=cmd_pdp_mint_session)
+
+    c = pdp_sub.add_parser(
+        "clear-session",
+        help="Operator reset: drop a caller's session taint and call counts (exit 1 if none).",
+    )
+    where = c.add_mutually_exclusive_group(required=True)
+    where.add_argument("--state-dir", help="The PDP's --state-dir ($AGENTSEC_STATE_URL wins).")
+    where.add_argument("--state-url", help="State store URL (sqlite:///..., redis://...).")
+    c.add_argument("--caller", required=True, help="Caller name, as in the tokens file.")
+    c.add_argument("--session", help="Session id a per-session credential bound.")
+    c.add_argument("--audit", help="Append the reset to this hash-chained audit log.")
+    c.set_defaults(func=cmd_pdp_clear_session)
 
     hr = sub.add_parser(
         "hook-remote",

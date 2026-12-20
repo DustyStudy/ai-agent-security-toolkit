@@ -30,11 +30,10 @@ import time
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from agentsec import metrics
-from agentsec.pdp import auth as _auth
-from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, bearer_token, find_caller
+from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, authenticate, bearer_token, find_caller
 from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
 from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
 from agentsec.pdp.engine import BadRequest, Engine, decision
@@ -131,19 +130,11 @@ class PdpServer(ThreadingHTTPServer):
             self.slots.release()
 
     def caller(self, presented: str | None) -> str | None:
-        return find_caller(
-            cast("dict[str, str]", self.tokens), presented
-        )  # Mapping once lane C merges
+        return find_caller(self.tokens, presented)
 
     def identify(self, presented: str | None) -> tuple[str, str | None] | None:
         """(caller, the session its credential binds or None), or None when unknown. Looked
         up per request in the live token source: a rotated token works without a restart."""
-        authenticate = getattr(_auth, "authenticate", None)
-        if authenticate is None:
-            # shortcut: lane C's auth.authenticate is not merged here yet; drop this branch
-            # once it is (then plain tokens are the only kind, with no bound session).
-            caller = find_caller(cast("dict[str, str]", self.tokens), presented)
-            return None if caller is None else (caller, None)
         ident = authenticate(self.tokens, presented)
         return None if ident is None else (ident.caller, ident.session)
 

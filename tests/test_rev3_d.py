@@ -265,6 +265,36 @@ def test_balanced_reads_json_config_strings_and_fetcher_tools_as_targets(tool, a
     assert decision.verdict.value != "allow" and decision.reason_code == "arg.ssrf"
 
 
+@pytest.mark.parametrize("tool", ["fetchv2", "fetch_url2", "http_get_v3", "fetchV2", "crawler3"])
+def test_versioned_fetch_tool_names_are_fetchers(tool: str) -> None:
+    from agentsec.sandbox.argchecks import _FETCH_TOOL, _snake
+
+    assert _FETCH_TOOL.search(_snake(tool))
+
+
+@pytest.mark.parametrize("tool", ["fetchv", "prefetch_cache", "webhooks", "uriel", "curling"])
+def test_fetch_tool_names_still_need_a_whole_part(tool: str) -> None:
+    from agentsec.sandbox.argchecks import _FETCH_TOOL, _snake
+
+    assert not _FETCH_TOOL.search(_snake(tool))
+
+
+def test_replay_does_not_learn_a_call_a_later_recheck_denied() -> None:
+    from agentsec.sandbox.replay import ran_calls
+
+    def rec(event: str, **data: Any) -> dict[str, Any]:
+        return {"event": event, "session_id": "s", "data": {"tool_session": "s", **data}}
+
+    recs = [
+        rec("tool_request", tool="read", arguments={"path": "/etc/x"}, call_id="1"),
+        rec("tool_decision", tool="read", verdict="allow", reasons=[], call_id="1"),
+        rec("tool_decision", tool="read", verdict="deny", reasons=["path"], call_id="1"),
+        rec("tool_request", tool="read", arguments={"path": "a.txt"}, call_id="2"),
+        rec("tool_decision", tool="read", verdict="allow", reasons=[], call_id="2"),
+    ]
+    assert [c.arguments for _, c in ran_calls(recs)] == [{"path": "a.txt"}]
+
+
 class _Counted:
     """A signal pattern that tallies the characters it is asked to search."""
 

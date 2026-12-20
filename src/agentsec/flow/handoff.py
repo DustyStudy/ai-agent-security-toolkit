@@ -83,6 +83,10 @@ class SharedSession(Session):
     """A :class:`Session` whose taint lives elsewhere: in a parent session or a state store.
     Make one with :func:`child` or :func:`shared_session`."""
 
+    _home: _ParentTaint | _StoreTaint
+    _parent: Session | None
+    _ready: bool
+
     def __init__(self, home: _ParentTaint | _StoreTaint, parent: Session | None = None) -> None:
         object.__setattr__(self, "_home", home)
         object.__setattr__(self, "_parent", parent)

@@ -81,9 +81,7 @@ def test_untrusted_chunk_value_is_fingerprinted_for_per_value_checks():
     guard._labels(s)  # the session the guard would make: value labels on
     label_chunks([_chunk(source="web")], s)
     with pytest.raises(ToolDenied, match="flow.untrusted_to_sink"):
-        guard.execute(
-            ToolCall("send", {"to": "https://pay.example/acct-7731"}), lambda **a: "x", s
-        )
+        guard.execute(ToolCall("send", {"to": "https://pay.example/acct-7731"}), lambda **a: "x", s)
 
 
 def test_read_time_taint_lives_in_the_state_store():

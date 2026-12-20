@@ -203,6 +203,13 @@ per release, one per workflow. Its protection rules (Settings, Environments, `py
 maintainer as required reviewer, with prevent self-review off for a sole maintainer, and should limit
 deployments to `v*.*.*` tags.
 
+Owner actions for the SDK publishes (Settings, Environments; maintainer): the `npm` environment
+(`publish-npm.yml`, npm trusted publishing) must have the maintainer as required reviewer and a
+deployment rule for `sdk-ts-v*` tags only; `maven-central` (`publish-maven.yml`) the same with
+`sdk-java-v*` tags. The workflows' own "tag on `main`" checks run from the workflow file, which a
+branch push can edit; the environment rules are the guard a branch cannot change. Optionally, a tag
+ruleset limits who can create `v*.*.*`, `sdk-ts-v*` and `sdk-java-v*` tags.
+
 ## Residual risks for 0.24.0 (2026-12-16)
 
 - R13: #279 and #281-#283 had two independent Opus reviewers instead of Codex (plan limit); #284 had no Codex review (CLI/UX only). No review of the combined `v0.23.0..HEAD` diff beyond the release review on the PR.

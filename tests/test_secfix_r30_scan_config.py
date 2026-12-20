@@ -53,9 +53,11 @@ def test_hook_help_flag_exits_2_not_0(monkeypatch, capsys, tmp_path, flag):
     event["hook_event_name"] = "PreToolUse"
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(event).encode())))
     argv = ["hook", "--policy", str(POLICY), "--state-dir", str(tmp_path / "st"), flag]
-    with pytest.raises(SystemExit) as exc:
-        main(argv)
-    assert exc.value.code == 2  # blocks: argparse error, not help and exit 0
+    try:
+        code = main(argv)  # 1.0: the hook wrapper returns 2 (G-H1)
+    except SystemExit as exc:
+        code = exc.code
+    assert code == 2  # blocks: argparse error, not help and exit 0
     assert "usage" not in capsys.readouterr().out
 
 

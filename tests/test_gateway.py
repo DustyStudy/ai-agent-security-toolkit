@@ -478,10 +478,15 @@ def test_serve_caps_connections_and_bounds_shutdown(tmp_path, monkeypatch):
         write_config(tmp_path, extra="limits: {max_connections: 0}\n")
 
 
-def test_serve_check_validates_the_config(tmp_path, capsys):
+IDENTITY_OK = "identity: {mode: header, header_secret: env:AGENTSEC_TEST_HDR_OK}\n"
+HDR_OK = "Zq3vX9pL2mN8rT5wY1bC7dF4gH6jK0sA"
+
+
+def test_serve_check_validates_the_config(tmp_path, capsys, monkeypatch):
     from agentsec.cli import main
 
-    write_config(tmp_path)
+    monkeypatch.setenv("AGENTSEC_TEST_HDR_OK", HDR_OK)
+    write_config(tmp_path, extra=IDENTITY_OK)
     assert main(["serve", "--config", str(tmp_path / "gateway.yaml"), "--check"]) == 0
     assert "config ok" in capsys.readouterr().out
     (tmp_path / "gateway.yaml").write_text("mode: yolo\n")
@@ -754,9 +759,9 @@ def test_secrets_in_model_path_arguments_are_refused_and_audited_without_value(t
 @pytest.mark.parametrize(
     "extra, env, expect",
     [
-        ("", {"AGENTSEC_AUDIT_KEY": "env:AGENTSEC_TEST_UNSET_KEY"}, "audit"),
+        (IDENTITY_OK, {"AGENTSEC_AUDIT_KEY": "env:AGENTSEC_TEST_UNSET_KEY"}, "audit"),
         ("identity: {mode: header, header_secret: env:AGENTSEC_TEST_SHORT}\n", {}, "header_secret"),
-        ("shared_state: {redis: env:AGENTSEC_TEST_REDIS}\n", {}, "rediss"),
+        (IDENTITY_OK + "shared_state: {redis: env:AGENTSEC_TEST_REDIS}\n", {}, "rediss"),
     ],
 )
 def test_serve_check_runs_the_start_up_checks(tmp_path, capsys, monkeypatch, extra, env, expect):
@@ -765,6 +770,7 @@ def test_serve_check_runs_the_start_up_checks(tmp_path, capsys, monkeypatch, ext
 
     monkeypatch.delenv("AGENTSEC_TEST_UNSET_KEY", raising=False)
     monkeypatch.setenv("AGENTSEC_TEST_SHORT", "short")
+    monkeypatch.setenv("AGENTSEC_TEST_HDR_OK", HDR_OK)
     monkeypatch.setenv("AGENTSEC_TEST_REDIS", "redis://cache.internal:6379/0")
     for name, value in env.items():
         monkeypatch.setenv(name, value)

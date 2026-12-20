@@ -82,7 +82,14 @@ def header_secret(config: GatewayConfig) -> bytes | None:
 
 def check_identity(config: GatewayConfig) -> None:
     """The identity part of the start-up checks: ConfigError for any ``serve`` would refuse."""
-    header_secret(config)
+    if header_secret(config) is None and config.identity_mode == "header":
+        # 1.0: no silent fallback to plain headers that any loopback peer can forge.
+        raise ConfigError(
+            "identity.mode is header (the default before 1.0) without identity.header_secret: "
+            "any loopback peer (kubectl port-forward, another container) could name any user. "
+            "Use identity.mode: proxy_jwt or mtls, or set identity.header_secret: env:NAME "
+            "(the sidecar sends it in X-Agentsec-Proxy-Secret); see changelog 1.0 upgrade notes"
+        )
 
 
 def load_header_secret(config: GatewayConfig) -> bytes | None:

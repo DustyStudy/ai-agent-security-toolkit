@@ -354,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Measured on: {result['environment']}\n")
     print("| Metric | value |")
     print("|---|---:|")
-    for name, m in result["metrics"].items():  # type: ignore[union-attr]
+    for name, m in result["metrics"].items():  # type: ignore[attr-defined]
         print(f"| {name} | {m['value']:,.1f} |")
     if args.json:
         Path(args.json).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

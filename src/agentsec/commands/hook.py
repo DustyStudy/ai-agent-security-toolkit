@@ -5,9 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
+from agentsec import profiles
+from agentsec.policy import load_policy
 from agentsec.sandbox import Policy
+from agentsec.sandbox.policy import load_yaml_strict
 
 ORDER = 70
 
@@ -26,6 +30,18 @@ def cmd_hook(args: argparse.Namespace) -> int:
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
         policy = Policy.from_yaml(args.policy)
+        try:
+            profiles.require_allowed(policy.profile, allow=args.allow_monitor, component="hook")
+        except profiles.MonitorNotAllowed:
+            # Raising here would exit 2 on every call; any other code is "no decision". So
+            # monitor without consent enforces under balanced instead, with one warning.
+            print(
+                "agentsec hook: monitor profile ignored without --allow-monitor or "
+                f"{profiles.ALLOW_ENV}=1; enforcing with the balanced profile",
+                file=sys.stderr,
+            )
+            data = load_yaml_strict(Path(args.policy).read_bytes()) or {}
+            policy = load_policy({**data, "profile": "balanced"})
         result = handle(
             event,
             policy,
@@ -78,4 +94,5 @@ def register(sub: Any) -> None:
             "without approval (see docs/REFERENCE.md)."
         ),
     )
+    profiles.add_allow_monitor(hk)
     hk.set_defaults(func=cmd_hook)

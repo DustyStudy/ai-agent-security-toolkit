@@ -142,3 +142,94 @@ def test_f3_middleware_refuses_policy_checks_it_cannot_load():
 
     with pytest.raises(plugins.PluginError, match="ToolGuard.from_config"):
         AgentMiddleware(plugins=["agentsec.policy_checks:acme"])
+
+
+# ---------------------------------------------------------------- monitor consent (A5)
+
+
+def _litellm_params(tmp_path: Any, **extra: Any) -> dict[str, Any]:
+    (tmp_path / "policy.yaml").write_text("version: 2\ntools: {}\n", encoding="utf-8")
+    return {
+        "agentsec_policy": str(tmp_path / "policy.yaml"),
+        "agentsec_audit_log": str(tmp_path / "audit.jsonl"),
+        "agentsec_single_worker": True,
+        **extra,
+    }
+
+
+def test_a5_litellm_monitor_needs_consent(tmp_path, monkeypatch):
+    """A5: the LiteLLM guardrail refuses to load in monitor without AGENTSEC_ALLOW_MONITOR."""
+    from agentsec.integrations.litellm_policy.config import AgentsecConfigError, PluginConfig
+
+    monkeypatch.delenv("AGENTSEC_ALLOW_MONITOR", raising=False)
+    with pytest.raises(AgentsecConfigError, match="monitor"):
+        PluginConfig.from_params(_litellm_params(tmp_path, agentsec_mode="monitor"))
+    monkeypatch.setenv("AGENTSEC_PROFILE", "monitor")
+    with pytest.raises(AgentsecConfigError, match="monitor"):
+        PluginConfig.from_params(_litellm_params(tmp_path))
+
+
+def test_a5_litellm_monitor_with_consent_records_downgrade_once(tmp_path, monkeypatch):
+    """A5: with consent it loads and writes one profile_downgrade record."""
+    import json
+
+    from agentsec.integrations.litellm_policy.config import PluginConfig
+
+    monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")
+    PluginConfig.from_params(_litellm_params(tmp_path, agentsec_mode="monitor"))
+    lines = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    events = [json.loads(x)["event"] for x in lines]
+    assert events.count("profile_downgrade") == 1
+
+
+def _run_hook(tmp_path: Any, monkeypatch: Any, allow: bool) -> tuple[int, bool]:
+    import argparse
+    import io
+    import json
+
+    from agentsec.commands.hook import cmd_hook
+
+    (tmp_path / "p.yaml").write_text("version: 2\nprofile: monitor\ntools: {}\n", "utf-8")
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "s1",
+        "tool_name": "Bash",
+        "tool_input": {"command": "echo hi"},
+    }
+    stdin = io.TextIOWrapper(io.BytesIO(json.dumps(event).encode()))
+    monkeypatch.setattr("sys.stdin", stdin)
+    args = argparse.Namespace(
+        policy=str(tmp_path / "p.yaml"),
+        state_dir=str(tmp_path / "state"),
+        audit=None,
+        block_approvals=False,
+        allow_own_remote_push=False,
+        allow_monitor=allow,
+    )
+    from agentsec.integrations import claude_code
+
+    seen: list[bool] = []
+    real = claude_code.handle
+
+    def spy(event: Any, policy: Any, *rest: Any, **kw: Any) -> Any:
+        seen.append(policy.monitor)
+        return real(event, policy, *rest, **kw)
+
+    monkeypatch.setattr(claude_code, "handle", spy)
+    return cmd_hook(args), seen[0]
+
+
+def test_a5_hook_monitor_without_consent_enforces_balanced(tmp_path, monkeypatch, capsys):
+    """A5: no consent -> the hook enforces (balanced) and warns once; it does not crash."""
+    monkeypatch.delenv("AGENTSEC_ALLOW_MONITOR", raising=False)
+    code, monitor = _run_hook(tmp_path, monkeypatch, allow=False)
+    assert code == 2 and monitor is False  # tool not in policy: denied, under balanced
+    err = capsys.readouterr().err
+    assert err.count("enforcing with the balanced profile") == 1
+
+
+def test_a5_hook_monitor_with_consent_runs_monitor(tmp_path, monkeypatch, capsys):
+    """A5: --allow-monitor keeps the monitor profile."""
+    monkeypatch.delenv("AGENTSEC_ALLOW_MONITOR", raising=False)
+    assert _run_hook(tmp_path, monkeypatch, allow=True)[1] is True
+    assert "balanced" not in capsys.readouterr().err

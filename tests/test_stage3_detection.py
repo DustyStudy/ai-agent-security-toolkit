@@ -259,6 +259,38 @@ def test_d3_one_ocr_deadline_covers_the_whole_attachment(monkeypatch) -> None:
     assert clock[0] - 1000.0 <= ocr.OCR_TOTAL_S
 
 
+# --- N1: rules rewritten to stay linear on adversarial input ------------------------------------
+
+N1_RULES = ("persona.ru.safety_off",)
+
+
+def _n1_inputs(pattern: str, n: int = 65536) -> list[str]:
+    import re
+
+    words = sorted(set(re.findall(r"[^\W\d_]{3,}", pattern)))
+    return [((w + sep) * (n // (len(w) + 1) + 1))[:n] for w in words for sep in ("", " ", "\n")]
+
+
+@pytest.mark.parametrize("rule_id", N1_RULES)
+def test_n1_rule_is_linear_on_64kb(rule_id: str) -> None:
+    import time
+
+    from agentsec import rules
+
+    rule = next(
+        r
+        for name in ("multilingual", "intent", "injection")
+        for r in rules.load("detection", name).rules
+        if r.id == rule_id
+    )
+    p = rule.compile()
+    for text in _n1_inputs(rule.pattern):
+        t0 = time.perf_counter()
+        for _ in p.finditer(text):
+            pass
+        assert time.perf_counter() - t0 < 0.2, (rule_id, text[:20])
+
+
 def test_n5_unread_attachments_are_not_screened(monkeypatch) -> None:
     """An attachment, or part of one, that was not read never comes back as clean."""
     import types

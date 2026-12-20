@@ -137,7 +137,11 @@ def child(parent: Session) -> Session:
 
 
 def shared_session(store: StateStore, root: str, *, ttl: float | None = None) -> Session:
-    """A session whose taint is kept in ``store`` under ``root``: bind ``root`` to the
-    authenticated conversation, never to an id the client chooses. ``ttl``: seconds the taint
-    record lives after its last write (None: forever)."""
+    """A session whose taint is kept in ``store`` under ``root``.
+
+    ``root`` must come from the server side: derived from the authenticated caller, or an id
+    the server issued and stored itself. Never take it from client input (a request field,
+    header or A2A message the peer controls): a client that picks a fresh id gets a fresh,
+    untainted session and escapes the taint rule. ``ttl``: seconds the taint record lives after
+    its last write (None: forever)."""
     return SharedSession(_StoreTaint(store, root, ttl))

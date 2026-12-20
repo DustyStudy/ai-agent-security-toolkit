@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import re
+import re._compiler as _sre_compiler
 import re._constants as _sre  # a pattern's parsed form, for ReDoS probes
 import re._parser as _sre_parser
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
@@ -1195,7 +1196,7 @@ def _detectors(raw: Any) -> tuple[tuple[_Rule, ...], dict[str, str]]:
         for ex in () if counter in (None, []) else _names(counter, f"{where}.counter_examples"):
             if pattern.search(ex) is not None:
                 raise DlpConfigError(f"{where}: pattern matches counter-example {ex!r}")
-        _redos_check(source, where)
+        _redos_check(source, where, sorted(_names(entry.get("examples"), f"{where}.examples")))
         rules.append(_Rule(kind, "pii" if category == "pii" else "secret", pattern))
         custom[kind] = category
     return tuple(rules), custom
@@ -1234,6 +1235,7 @@ import faulthandler, json, re, sys, time
 job = json.load(sys.stdin)
 pattern, n, chars = re.compile(job["pattern"]), job["n"], job["chars"]
 bases = [c * n for c in chars] + [("".join(chars) * (n // len(chars) + 1))[:n]]
+bases += [(u * (n // len(u) + 1))[:n] for u in job["units"]]
 for probe in (p for b in bases for p in (b, b[:-1] + "\\x00")):
     faulthandler.dump_traceback_later(job["wall_s"], exit=True)
     start = time.thread_time()
@@ -1245,12 +1247,50 @@ for probe in (p for b in bases for p in (b, b[:-1] + "\\x00")):
 """
 
 
-def _redos_check(source: str, where: str) -> None:
+def _repeat_units(source: str, examples: Sequence[str] = ()) -> list[str]:
+    """Short strings each repeated group matches once (the "000-" of (?:[0-9]{3}-)+), and the
+    examples: a run of one, with or without a tail that fails, is the slow input for a
+    pattern whose blowup needs a multi-character unit, which single-character runs miss."""
+    parsed = _sre_parser.parse(source)
+    units: list[str] = []
+    candidates = [*_probe_chars(source), *"aA0 -_.:/x\u00e9\u4e2d"]
+    flags = parsed.state.flags
+
+    def one_char(node: Any) -> str:
+        test = _sre_compiler.compile(_sre_parser.SubPattern(parsed.state, [node]), flags)
+        return next((c for c in candidates if test.fullmatch(c)), "")
+
+    def sample(nodes: Any) -> str:
+        out = ""
+        for op, av in nodes:
+            if op is _sre.LITERAL:
+                out += chr(av)
+            elif op in (_sre.IN, _sre.NOT_LITERAL, _sre.ANY):
+                out += one_char((op, av))
+            elif op in (_sre.MAX_REPEAT, _sre.MIN_REPEAT, _sre.POSSESSIVE_REPEAT):
+                unit = sample(av[2])
+                if unit and av[1] > 1:
+                    units.append(unit)
+                out += unit * min(av[0], 64)
+            elif op is _sre.SUBPATTERN:
+                out += sample(av[-1])
+            elif op is _sre.ATOMIC_GROUP:
+                out += sample(av)
+            elif op is _sre.BRANCH:
+                out += [sample(branch) for branch in av[1]][0]  # every branch's units
+        return out[:256]  # nested counts ((?:a{999}){999}) stay small
+
+    sample(parsed)
+    return list(dict.fromkeys(u for u in [*units, *examples] if len(u) > 1))[:16]
+
+
+def _redos_check(source: str, where: str, examples: Sequence[str] = ()) -> None:
     # A catastrophic pattern cannot be interrupted in-process, so it runs in a child we can kill.
     job = json.dumps(
         {
             "pattern": source,
             "chars": _probe_chars(source),
+            "units": _repeat_units(source, examples),
             "n": REDOS_PROBE_CHARS,
             "budget_ms": REDOS_BUDGET_MS,
             "wall_s": REDOS_WALL_S,

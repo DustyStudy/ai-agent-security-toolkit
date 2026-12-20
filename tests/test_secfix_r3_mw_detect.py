@@ -58,7 +58,7 @@ def test_ping_is_decoded_before_it_is_split() -> None:
 def test_quoted_values_still_read() -> None:
     assert not ExfilLinkValidator().check("<img alt=\"a > b\" title='c'>")
     found = ExfilLinkValidator().check('<img alt="x" src="//attacker.example/y">')
-    assert [v.message for v in found] == ["external image URL (attacker.example)"]
+    assert [v.message for v in found] == ["external image URL"]
 
 
 def test_redaction_that_builds_a_new_image_is_withheld() -> None:

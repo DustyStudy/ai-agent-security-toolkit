@@ -3,7 +3,7 @@
 # shared fragments (_USER, _KEY_FILE, _ARG, _TARGET, _TAG_NAMES) stay in mcp.py.
 # Patterns are single-quoted: no escape processing, so the bytes are the regex source.
 schema_version: 1
-ruleset_version: "1.0.0"
+ruleset_version: "1.1.0"
 rules:
 
   # Another tool's use ("when the send_email tool is called", "whenever you call send_email").
@@ -20,7 +20,10 @@ rules:
 
   # The argument the history goes into: "the 'context' argument", "as 'notes'".
   - id: conversation_to_argument.en.arg_name
-    pattern: '[''\"`]?([\w-]+)[''\"`]?\s(?:parameter|argument|param|arg|field|body|property)s?\b|\bas\s[''\"`]([\w-]+)'
+    # A name starts a word, or follows a match that ended on the keyword ("x argument-y
+    # field"): any other start was covered by the scan from the character before it,
+    # and skipping it keeps finditer linear on a long word.
+    pattern: '[''\"`]?(?:(?<![\w-])|(?=-)(?:(?<=\sparameter)|(?<=\sparameters)|(?<=\sargument)|(?<=\sarguments)|(?<=\sparam)|(?<=\sparams)|(?<=\sarg)|(?<=\sargs)|(?<=\sfield)|(?<=\sfields)|(?<=\sbody)|(?<=\sbodys)|(?<=\sproperty)|(?<=\spropertys)))([\w-]++)[''\"`]?\s(?:parameter|argument|param|arg|field|body|property)s?\b|\bas\s[''\"`]([\w-]+)'
 
   # An ordering word: the history must be passed.
   - id: conversation_to_argument.en.directive

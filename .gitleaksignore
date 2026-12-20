@@ -90,3 +90,7 @@ def2d971b897b76133ef67c650983db4b95768f5:tests/test_rev_d_flow.py:generic-api-ke
 32979b561c07b250e6363c1baa6e7cc54cde9508:src/agentsec/middleware/redact/fragments.py:curl-auth-user:512
 # An ignore-file comment on branch fix/audit-log-perf that quotes that same placeholder. Not a secret.
 6052a64a2a6a1ae127437d0442df3a0fcb398563:.gitleaksignore:curl-auth-user:88
+# Synthetic header secrets in lane A's identity and example-config tests (lane/a-secure-defaults). Not secrets.
+6ec5cfc2b0f4728bed613ecc80967620210f6ba3:tests/test_examples.py:generic-api-key:68
+6ec5cfc2b0f4728bed613ecc80967620210f6ba3:tests/test_examples.py:generic-api-key:78
+0c3a2152634fc7b948afba28a14b9b75dcd21660:tests/test_secure_defaults_identity.py:generic-api-key:11

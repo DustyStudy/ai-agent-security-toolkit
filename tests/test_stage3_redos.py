@@ -328,6 +328,30 @@ def test_url_violation_messages_hold_no_host():
     assert other.isdisjoint({v.detail["host_hmac"] for v in found})
 
 
+def test_blocklist_hit_record_keys_the_url():
+    from agentsec.middleware.validators import BlocklistLinkValidator
+    from agentsec.sandbox.blocklist import Blocklist
+
+    canary = "zx81canary4417q"
+    url = f"https://evil.example/{canary}"
+
+    def records(key: bytes | None) -> list[dict]:
+        out: list[dict] = []
+        blocklist = Blocklist.from_entries(domains=["evil.example"])
+        assert BlocklistLinkValidator(blocklist, out.append, fingerprint_key=key).check(
+            f"[l]({url})"
+        )
+        assert out and canary not in str(out), out
+        return out
+
+    for rec in records(None):  # no key: no URL fingerprint at all, never a plain hash
+        assert not {"url_hmac", "url_sha256"} & set(rec), rec
+    keyed = records(_GL6_KEY)
+    assert all(r["url_hmac"] == _redact_hmac(_GL6_KEY, url) for r in keyed), keyed
+    assert all(r["url_hmac"] not in _plain_and_dlp(_GL6_KEY, url) for r in keyed)
+    assert {r["url_hmac"] for r in records(_GL6_KEY2)}.isdisjoint(r["url_hmac"] for r in keyed)
+
+
 def test_redact_hmac_is_not_the_dlp_fingerprint():
     from agentsec.middleware.dlp import DlpPolicy
 

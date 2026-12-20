@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import re
 import unicodedata
 from collections.abc import Callable, Sequence
@@ -414,10 +413,16 @@ class BlocklistLinkValidator(ExfilLinkValidator):
         for hit in hits:
             if host not in self._reported and self._on_hit is not None:
                 self._reported.add(host)
-                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
+                # The URL is withheld output: keyed (a plain hash of a short URL is reversed
+                # from a list), and absent without dlp.fingerprint_key.
+                url_fp = (
+                    {}
+                    if self._redact_key is None
+                    else {"url_hmac": redact_hmac(self._redact_key, url)}
+                )
                 self._on_hit(
                     {"source": "model_text", "tool": None, "argument": None,
-                     "url_sha256": digest, **self.blocklist.record(hit, host, None)}
+                     **url_fp, **self.blocklist.record(hit, host, None)}
                 )  # fmt: skip
         return hits
 

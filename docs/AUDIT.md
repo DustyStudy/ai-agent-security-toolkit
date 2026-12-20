@@ -176,6 +176,9 @@ storing the value, `Violation.detail` can carry a fingerprint:
   `json.dumps(value, sort_keys=True, ensure_ascii=False)`, so a string includes its quotes.
 - `host_hmac` (`ExfilLinkValidator`, `EgressAllowlistValidator`, `BlocklistLinkValidator`): of the
   flagged URL's host as written in the URL.
+- `url_hmac` (the `egress_blocked` record with `source: "model_text"`, from
+  `BlocklistLinkValidator`): of the whole listed URL as it appears in the answer. Tool-call
+  `egress_blocked` records still carry `url_sha256` of the tool's URL argument.
 
 Each is the first 16 hex characters of HMAC-SHA256 under a key derived from `dlp.fingerprint_key`:
 `HMAC-SHA256(fingerprint_key, "agentsec-redact-v1")`. The separate label means they never equal the DLP

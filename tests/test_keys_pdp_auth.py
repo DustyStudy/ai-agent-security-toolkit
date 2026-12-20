@@ -80,15 +80,21 @@ def test_token_file_hot_reload_without_restart(tmp_path, caplog) -> None:
     clock.mono += 2.0
     assert auth.find_caller(tf, B) == "ci"
     assert auth.find_caller(tf, A) is None
-    # A broken or empty file keeps the tokens already loaded, and says so.
-    for bad in ("not a token line at all\n", ""):
-        _write(f, bad)
-        clock.mono += 2.0
-        assert auth.find_caller(tf, B) == "ci"
-    assert "not reloaded" in caplog.text
-    f.unlink()
+    # A broken file keeps only the loaded tokens still in it, and says so (stage 3 C2).
+    _write(f, f"ci {B}\nnot a token line at all\n")
     clock.mono += 2.0
     assert auth.find_caller(tf, B) == "ci"
+    assert "not parsed" in caplog.text
+    # An empty or deleted file revokes every static token.
+    _write(f, "")
+    clock.mono += 2.0
+    assert auth.find_caller(tf, B) is None
+    _write(f, f"ci {B}\n")
+    clock.mono += 2.0
+    assert auth.find_caller(tf, B) == "ci"
+    f.unlink()
+    clock.mono += 2.0
+    assert auth.find_caller(tf, B) is None
 
 
 def test_request_reload_skips_the_poll_wait(tmp_path) -> None:

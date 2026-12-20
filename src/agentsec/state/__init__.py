@@ -12,11 +12,13 @@ A backend is a module ``agentsec.state.<scheme>`` with ``open(url, namespace) ->
 from __future__ import annotations
 
 import importlib
+import ipaddress
 import os
 import re
 from typing import Protocol, runtime_checkable
+from urllib.parse import parse_qs, urlsplit
 
-__all__ = ["ENV", "StateError", "StateStore", "default_url", "open_store"]
+__all__ = ["ENV", "StateError", "StateStore", "default_url", "open_store", "redis_url"]
 
 ENV = "AGENTSEC_STATE_URL"
 DEFAULT_URL = "memory://"
@@ -48,6 +50,53 @@ class StateStore(Protocol):
     def delete(self, key: str) -> None: ...
 
     def close(self) -> None: ...
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def redis_url(
+    url: str,
+    allow_plaintext: bool,
+    field: str = "shared_state.redis",
+    allow: str | None = None,
+) -> str:
+    """``url`` if it is TLS, a Unix socket or loopback; plain redis:// elsewhere, or a query
+    that can turn certificate checks off, needs ``allow_plaintext``. Raises StateError naming
+    ``field`` and the opt-in ``allow`` (default ``<section>.allow_plaintext_redis``). The
+    message never quotes the URL: it can hold the password."""
+    allow = allow or f"{field.split('.')[0]}.allow_plaintext_redis"
+    try:
+        parts = urlsplit(url.strip())
+        host = parts.hostname or ""
+    except ValueError:
+        raise StateError(f"{field} must be a redis:// or rediss:// URL") from None
+    if not url.strip().startswith(f"{parts.scheme}:"):
+        raise StateError(f"{field}: write the URL scheme in lower case (rediss://)")
+    query = {k.lower() for k in parse_qs(parts.query, keep_blank_values=True)}
+    if query & {"ssl_cert_reqs", "ssl_check_hostname"} and not allow_plaintext:
+        # rediss://...?ssl_cert_reqs=none is TLS anyone on the path can read.
+        raise StateError(
+            f"{field}: ssl_cert_reqs and ssl_check_hostname in the URL can turn off "
+            f"certificate checks; remove them, or set {allow}: true"
+        )
+    if parts.scheme in ("rediss", "unix"):
+        return url
+    if parts.scheme != "redis":
+        raise StateError(f"{field} must be a redis://, rediss:// or unix:// URL")
+    if not (host and _is_loopback(host)) and not allow_plaintext:
+        raise StateError(
+            f"{field}: plain redis:// to a non-loopback host sends the Redis "
+            "password and every limit in clear text; use rediss:// (TLS), or set "
+            f"{allow}: true for a network you trust"
+        )
+    return url
 
 
 def default_url() -> str:

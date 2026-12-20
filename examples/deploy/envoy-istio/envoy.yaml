@@ -28,11 +28,15 @@ static_resources:
           # refuses any tools/call without one, so in production set this from the client's
           # authenticated identity (jwt_authn claim_to_headers, or the mTLS SAN), require that
           # authentication on the route, and keep this overwrite (or a remove) in front of both.
+          # The removes drop client copies of the PDP's answer headers: when the PDP sends no
+          # x-agentsec-credential (no signing key, several calls), the client's would go upstream.
           - name: envoy.filters.http.header_mutation
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
               mutations:
                 request_mutations:
+                - remove: x-agentsec-credential
+                - remove: x-agentsec-decision
                 - append:
                     header: {key: x-agentsec-identity, value: demo-run-1}
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD

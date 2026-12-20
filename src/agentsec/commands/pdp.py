@@ -18,6 +18,10 @@ KEYGEN_ENCRYPT_HELP = (
 
 
 ORDER = 130
+PLAINTEXT_REDIS_HELP = (
+    "Accept a redis:// state URL to a non-loopback host, or one whose query sets "
+    "ssl_cert_reqs/ssl_check_hostname (only on a network you trust)."
+)
 
 
 def hook_state_dir() -> Path:
@@ -75,17 +79,24 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     except profiles.MonitorNotAllowed as e:
         print(f"agentsec pdp: {e}", file=sys.stderr)
         return 2
-    engine = Engine(
-        policy,
-        args.state_dir,
-        profile=policy.profile,  # the file's own profile wins for the answers too
-        audit=args.audit,
-        signing_key=key,
-        credential_ttl_s=args.credential_ttl,
-        audience=args.audience,
-        block_approvals=True if args.block_approvals else None,
-        tenants=tenants,
-    )
+    from agentsec.state import StateError
+
+    try:
+        engine = Engine(
+            policy,
+            args.state_dir,
+            profile=policy.profile,  # the file's own profile wins for the answers too
+            audit=args.audit,
+            signing_key=key,
+            credential_ttl_s=args.credential_ttl,
+            audience=args.audience,
+            block_approvals=True if args.block_approvals else None,
+            tenants=tenants,
+            allow_plaintext_redis=args.allow_plaintext_redis,
+        )
+    except StateError as exc:
+        print(f"agentsec pdp: {exc}", file=sys.stderr)
+        return 2
     tls = tls_context(args.tls_cert, args.tls_key, args.client_ca) if args.tls_cert else None
     server = PdpServer(
         (args.host, args.port),
@@ -163,9 +174,16 @@ def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
     from agentsec.middleware.audit import AuditLogger, FileSink
     from agentsec.pdp.engine import state_url
     from agentsec.pdp.sessions import StoreSessions
-    from agentsec.state import open_store
+    from agentsec.state import StateError, open_store
 
-    store = open_store(args.state_url or state_url(args.state_dir), "pdp")
+    try:
+        url = state_url(
+            args.state_dir, url=args.state_url, allow_plaintext_redis=args.allow_plaintext_redis
+        )
+        store = open_store(url, "pdp")
+    except StateError as exc:
+        print(f"agentsec pdp clear-session: {exc}", file=sys.stderr)
+        return 2
     try:
         cleared = StoreSessions(store).clear(args.caller, session=args.session)
     finally:
@@ -310,6 +328,11 @@ def register(sub: argparse._SubParsersAction) -> None:
             "value. Needed for Envoy tool calls."
         ),
     )
+    s.add_argument(
+        "--allow-plaintext-redis",
+        action="store_true",
+        help=PLAINTEXT_REDIS_HELP,
+    )
     s.set_defaults(func=cmd_pdp_serve)
 
     k = pdp_sub.add_parser("keygen", help="Make an Ed25519 key pair for scoped credentials.")
@@ -347,6 +370,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     c.add_argument("--caller", required=True, help="Caller name, as in the tokens file.")
     c.add_argument("--session", help="Session id a per-session credential bound.")
     c.add_argument("--audit", help="Append the reset to this hash-chained audit log.")
+    c.add_argument("--allow-plaintext-redis", action="store_true", help=PLAINTEXT_REDIS_HELP)
     c.set_defaults(func=cmd_pdp_clear_session)
 
     hr = sub.add_parser(

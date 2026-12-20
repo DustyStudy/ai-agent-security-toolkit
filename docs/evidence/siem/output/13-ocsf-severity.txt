@@ -1,0 +1,54 @@
+$ curl -s -XPOST 'http://127.0.0.1:19200/agentsec-ocsf/_search?pretty' -H 'content-type: application/json' -d @queries/ocsf-severity.json
+{
+  "took" : 32,
+  "timed_out" : false,
+  "_shards" : {
+    "total" : 1,
+    "successful" : 1,
+    "skipped" : 0,
+    "failed" : 0
+  },
+  "hits" : {
+    "total" : {
+      "value" : 5,
+      "relation" : "eq"
+    },
+    "max_score" : null,
+    "hits" : [ ]
+  },
+  "aggregations" : {
+    "severity" : {
+      "doc_count_error_upper_bound" : 0,
+      "sum_other_doc_count" : 0,
+      "buckets" : [
+        {
+          "key" : 3,
+          "doc_count" : 5
+        }
+      ]
+    },
+    "tool" : {
+      "doc_count_error_upper_bound" : 0,
+      "sum_other_doc_count" : 0,
+      "buckets" : [
+        {
+          "key" : "rm_rf",
+          "doc_count" : 2
+        },
+        {
+          "key" : "http_get",
+          "doc_count" : 1
+        },
+        {
+          "key" : "read_file",
+          "doc_count" : 1
+        },
+        {
+          "key" : "send_email",
+          "doc_count" : 1
+        }
+      ]
+    }
+  }
+}
+[exit 0]

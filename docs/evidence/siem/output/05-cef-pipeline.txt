@@ -1,0 +1,2 @@
+$ python helpers.py pipeline | curl -s -XPUT http://127.0.0.1:19200/_ingest/pipeline/agentsec-cef -H 'content-type: application/json' --data-binary @-
+{"acknowledged":true}[exit 0]

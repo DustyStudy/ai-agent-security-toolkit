@@ -1,0 +1,85 @@
+$ curl -s -XPOST 'http://127.0.0.1:19200/agentsec-cef/_search?pretty' -H 'content-type: application/json' -d @queries/cef-by-signature.json
+{
+  "took" : 10,
+  "timed_out" : false,
+  "terminated_early" : true,
+  "_shards" : {
+    "total" : 1,
+    "successful" : 1,
+    "skipped" : 0,
+    "failed" : 0
+  },
+  "hits" : {
+    "total" : {
+      "value" : 15,
+      "relation" : "eq"
+    },
+    "max_score" : null,
+    "hits" : [ ]
+  },
+  "aggregations" : {
+    "signature" : {
+      "doc_count_error_upper_bound" : 0,
+      "sum_other_doc_count" : 0,
+      "buckets" : [
+        {
+          "key" : "tool_decision",
+          "doc_count" : 7,
+          "act" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [
+              {
+                "key" : "deny",
+                "doc_count" : 5
+              },
+              {
+                "key" : "allow",
+                "doc_count" : 2
+              }
+            ]
+          }
+        },
+        {
+          "key" : "tool_request",
+          "doc_count" : 7,
+          "act" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [
+              {
+                "key" : "(none)",
+                "doc_count" : 7
+              }
+            ]
+          }
+        },
+        {
+          "key" : "dlp_match",
+          "doc_count" : 1,
+          "act" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [
+              {
+                "key" : "(none)",
+                "doc_count" : 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "vendor" : {
+      "doc_count_error_upper_bound" : 0,
+      "sum_other_doc_count" : 0,
+      "buckets" : [
+        {
+          "key" : "agentsec",
+          "doc_count" : 15
+        }
+      ]
+    }
+  }
+}
+[exit 0]

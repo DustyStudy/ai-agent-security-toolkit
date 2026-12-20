@@ -1,0 +1,47 @@
+# PDP + Envoy + a stand-in upstream. Run from this directory:
+#
+#   export AGENTSEC_PDP_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+#   docker compose up --build
+#   curl -s -i -H 'content-type: application/json' localhost:8080/mcp \
+#     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup","arguments":{"query":"q3"}}}'
+#
+# The token is yours: it is not in this repository. Only Envoy (:8080) is published; the PDP
+# is reachable from Envoy over the compose network and speaks plain HTTP there (--allow-plain-http
+# is for exactly that case: a private network behind TLS termination, not a shared one).
+services:
+  pdp:
+    build:
+      context: ../../..
+      dockerfile: examples/deploy/envoy-istio/Dockerfile.pdp
+    image: agentsec-pdp-example
+    environment:
+      AGENTSEC_PDP_TOKEN: ${AGENTSEC_PDP_TOKEN:?export AGENTSEC_PDP_TOKEN first}
+    volumes:
+      - ./policy.yaml:/etc/agentsec/policy.yaml:ro
+    command:
+      - sh
+      - -c
+      - >-
+        echo "envoy $$AGENTSEC_PDP_TOKEN" > /tmp/pdp.tokens &&
+        exec agentsec pdp serve --policy /etc/agentsec/policy.yaml
+        --state-dir /var/lib/agentsec-pdp --audit /var/lib/agentsec-pdp/audit.jsonl
+        --tokens-file /tmp/pdp.tokens --host 0.0.0.0 --allow-plain-http
+        --envoy-identity-header x-agentsec-identity
+
+  upstream:
+    image: agentsec-pdp-example
+    depends_on: [pdp]
+    volumes:
+      - ./upstream.py:/app/upstream.py:ro
+    command: [python, /app/upstream.py]
+
+  envoy:
+    image: envoyproxy/envoy:v1.39-latest
+    depends_on: [pdp, upstream]
+    environment:
+      AGENTSEC_PDP_TOKEN: ${AGENTSEC_PDP_TOKEN:?export AGENTSEC_PDP_TOKEN first}
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+    command: ["-c", "/etc/envoy/envoy.yaml"]
+    ports:
+      - "127.0.0.1:8080:8080"

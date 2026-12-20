@@ -1,0 +1,9 @@
+$ docker run --rm --user root -v 'C:/repos/ai-agent-security-toolkit/.claude/worktrees/lane-f-integrations-af41cd:/repo' agentsec-pdp-example python /repo/docs/evidence/siem/gen_events.py /repo/docs/evidence/siem/data
+search_docs  -> allow 
+read_file    -> allow 
+read_file    -> block arg.invalid
+http_get     -> block arg.invalid
+rm_rf        -> block tool.undeclared
+send_email   -> block taint.side_effects
+rm_rf        -> block tool.undeclared
+[exit 0]

@@ -1,0 +1,16 @@
+# The PDP (and the demo upstream), installed from this checkout. Build context: the repo root
+# (docker-compose.yml sets it); the root .dockerignore lets only pyproject, README, LICENSE and
+# src into it.
+FROM python:3.12-slim
+
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /src
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+RUN pip install ".[pdp]" \
+    && rm -rf /src \
+    && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin agentsec \
+    && mkdir /var/lib/agentsec-pdp \
+    && chown 10001 /var/lib/agentsec-pdp
+USER 10001
+WORKDIR /tmp

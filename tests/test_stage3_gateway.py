@@ -206,3 +206,27 @@ def test_tainted_mcp_state_whose_taint_is_not_stored_is_not_swept(tmp_path, monk
     mcp._sweep()
     assert "alice" in mcp._states  # taint not yet in the store: kept
     assert "bob" not in mcp._states  # taint stored: may go
+
+
+def test_shared_risk_window_checks_a_bounded_number_of_messages():
+    """B4: novel() with a shared store makes at most MAX_SHARED_NOVEL_CHECKS store calls a
+    request; older messages count as new (the safe direction)."""
+    from agentsec.middleware import risk
+    from agentsec.state import open_store
+
+    class Counting:
+        def __init__(self):
+            self.inner, self.calls = open_store("memory://", "stage3-b4"), 0
+
+        def set_if_absent(self, key, value, ttl=None):
+            self.calls += 1
+            return self.inner.set_if_absent(key, value, ttl=ttl)
+
+    store = Counting()
+    window = risk.RiskWindow(3, 60, store=store)
+    messages = [{"role": "user", "content": f"m{i}"} for i in range(1000)]
+    assert window.novel("alice", messages) == [True] * 1000
+    assert store.calls == risk.MAX_SHARED_NOVEL_CHECKS
+    again = window.novel("alice", messages)
+    cut = 1000 - risk.MAX_SHARED_NOVEL_CHECKS
+    assert again[:cut] == [True] * cut and again[cut:] == [False] * risk.MAX_SHARED_NOVEL_CHECKS

@@ -16,13 +16,15 @@ LINE = re.compile(r"^(agentsec_\w+)(\{[^}]*\})? (\S+)$")
 
 
 def sample(text: str, name: str, **labels: str) -> float | None:
+    """Sum of every series matching the labels (other labels, e.g. reason_code, may vary)."""
+    total = None
     for line in text.splitlines():
         m = LINE.match(line)
         if m and m.group(1) == name:
             got = dict(re.findall(r'(\w+)="([^"]*)"', m.group(2) or ""))
             if all(got.get(k) == v for k, v in labels.items()):
-                return float(m.group(3))
-    return None
+                total = (total or 0.0) + float(m.group(3))
+    return total
 
 
 def test_record_and_render_prometheus_text() -> None:

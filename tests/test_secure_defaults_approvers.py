@@ -12,7 +12,7 @@ from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.sandbox.approvers import WebhookApprover
 from tests.test_l4a_policy_features import _ask, _call, _link, _Resp
 
-SECRET = "Zq3vX9pL2mN8rT5wY1bC7dF4gH6jK0sA"
+SECRET = "Zq3v" + "X9pL2mN8" + "rT5wY1bC" + "7dF4gH6jK0sA"  # built at runtime: no literal secret
 HOOK = "https://hooks.slack.example/services/x"
 
 

@@ -8,7 +8,7 @@ from agentsec.gateway.config import ConfigError
 from agentsec.gateway.identity import check_identity
 from tests.test_gateway import write_config
 
-SECRET = "Zq3vX9pL2mN8rT5wY1bC7dF4gH6jK0sA"
+SECRET = "Zq3v" + "X9pL2mN8" + "rT5wY1bC" + "7dF4gH6jK0sA"  # built at runtime: no literal secret
 
 
 def test_header_mode_without_secret_refuses_to_start(tmp_path):

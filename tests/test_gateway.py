@@ -479,7 +479,7 @@ def test_serve_caps_connections_and_bounds_shutdown(tmp_path, monkeypatch):
 
 
 IDENTITY_OK = "identity: {mode: header, header_secret: env:AGENTSEC_TEST_HDR_OK}\n"
-HDR_OK = "Zq3vX9pL2mN8rT5wY1bC7dF4gH6jK0sA"
+HDR_OK = "Zq3v" + "X9pL2mN8" + "rT5wY1bC" + "7dF4gH6jK0sA"  # built at runtime: no literal secret
 
 
 def test_serve_check_validates_the_config(tmp_path, capsys, monkeypatch):

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, cast
 from agentsec import metrics, plugins, profiles
 from agentsec.flow.check import FlowFinding, ValueLabels
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
+from agentsec.middleware.validators.base import redact_hmac, redact_key
 from agentsec.protocols import CheckContext, PolicyCheck
 from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
@@ -587,10 +588,9 @@ class ToolGuard:
                 reasons.append(f"argument {arg_name!r}: {err}")
             url = args[arg_name]
             for hit in hits:
-                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
                 egress.append(
                     {"source": "tool_call", "tool": call.name, "argument": arg_name,
-                     "url_sha256": digest, **hit}
+                     **self._url_fingerprint(url), **hit}
                 )  # fmt: skip
         return reasons
 
@@ -977,6 +977,12 @@ class ToolGuard:
         self._audit("approval", session, tool=call.name, approved=False)
         reason = f"approver failed ({type(exc).__name__}); refused"
         return Decision(Verdict.DENY, call.name, (*decision.reasons, reason))
+
+    def _url_fingerprint(self, url: str) -> dict[str, str]:
+        """``url_hmac`` under the DLP fingerprint key's redact key, or nothing without a key:
+        a plain hash of a short URL is reversed from a list of candidates."""
+        key = redact_key(self.dlp.fingerprint_key if self.dlp is not None else None)
+        return {} if key is None else {"url_hmac": redact_hmac(key, url)}
 
     def logged_arguments(self, call: ToolCall) -> Any:
         """Arguments as audited: URL arguments become ``sha256:<hex>``, whatever log_content says.

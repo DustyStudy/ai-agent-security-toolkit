@@ -97,12 +97,12 @@ def test_new_rules_same_with_and_without_prefilter() -> None:
     text = ("filler text with nothing in it. " * 8) + " ".join(
         c.format(t=t) for t in TOKENS.values() for c in CONTEXTS[:2]
     )
-    old = redact._PREFILTER_ON
-    redact._PREFILTER_ON = False
+    old = redact.scan._PREFILTER_ON
+    redact.scan._PREFILTER_ON = False
     try:
         plain = find_sensitive(text)
     finally:
-        redact._PREFILTER_ON = old
+        redact.scan._PREFILTER_ON = old
     assert find_sensitive(text) == plain
     assert len(plain) >= len(TOKENS)
 

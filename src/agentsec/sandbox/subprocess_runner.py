@@ -604,7 +604,9 @@ def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
         if signs and _GIT_GPG_KEYS.fullmatch(key):
             return key
         # An alias ("!cmd" runs a command); git only consults it when no builtin has the name.
-        if sub and key == f"alias.{sub.lower()}":
+        # Newer git also reads [alias "name"] command = ... (alias.<name>.command); any key in
+        # that subsection is refused.
+        if sub and (key == f"alias.{sub.lower()}" or key.startswith(f"alias.{sub.lower()}.")):
             return key
         if _GIT_COMMAND_KEYS.fullmatch(key):
             benign = (

@@ -14,7 +14,8 @@ from __future__ import annotations
 import pytest
 
 from agentsec.sandbox import CommandDenied, SafeCommandRunner
-from tests.test_secfix_laneC_sandbox_runner import GIT, _repo, _runner
+from agentsec.sandbox.subprocess_runner import _git_command_key
+from tests.test_secfix_laneC_sandbox_runner import GIT, _marker_cmd, _repo, _runner
 
 needs_git = pytest.mark.skipif(GIT is None, reason="git not installed")
 
@@ -68,3 +69,34 @@ def test_git_for_each_repo_is_refused(monkeypatch, tmp_path, args):
     runner = _never_runs(monkeypatch, tmp_path)
     with pytest.raises(CommandDenied, match="git for-each-repo may not run"):
         runner.run("git", args)
+
+
+# ------------------------------------------------------------------ G-L7: subsection alias
+
+
+@pytest.mark.parametrize(
+    ("listing", "key"),
+    [
+        (b"local\0alias.zz.command\n!x\0", "alias.zz.command"),
+        (b"local\0alias.ZZ.command\n!x\0", "alias.zz.command"),
+        (b"local\0alias.zz\n!x\0", "alias.zz"),
+        (b"local\0alias.other.command\n!x\0", None),
+        (b"global\0alias.zz.command\n!x\0", None),
+    ],
+)
+def test_subsection_alias_is_a_command_key(listing, key):
+    assert _git_command_key(listing, ["zz"]) == key
+
+
+@needs_git
+def test_subsection_alias_does_not_run(tmp_path):
+    repo = _repo(tmp_path)
+    marker = tmp_path / "MARKER.txt"
+    with open(repo / ".git" / "config", "a", encoding="utf-8") as fh:
+        fh.write(f'[alias "zz"]\n\tcommand = !{_marker_cmd(marker)}\n')
+    runner = _runner(repo, None)
+    with pytest.raises(CommandDenied, match="alias.zz.command"):
+        runner.run("git", ["zz"])
+    with pytest.raises(CommandDenied, match="global option"):
+        runner.run("git", ["-c", f"alias.zz.command=!{_marker_cmd(marker)}", "zz"])
+    assert not marker.exists()

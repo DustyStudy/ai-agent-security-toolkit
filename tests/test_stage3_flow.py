@@ -276,3 +276,45 @@ def test_g2_core_only_update_pins_keeps_modelserver_acceptances(tmp_path, monkey
     argv = ["scan-config", "--no-model-servers", "--pins", str(pins), "--update-pins", str(root)]
     assert main(argv) == 0
     assert load_accepted(pins)[item_id]["kinds"] == "modelserver"
+
+
+# ---------------------------------------------------------------- CLI (H1, H2)
+
+
+def test_h2_policy_migrate_output_is_replaced_atomically(tmp_path, monkeypatch):
+    """H2: a failed write leaves -o FILE as it was, and no temp file behind."""
+    import os
+
+    from agentsec.cli import main
+
+    src = tmp_path / "p.yaml"
+    src.write_text("tools: {}\n", encoding="utf-8")
+    before = src.read_bytes()
+
+    def fail(*a: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail)
+    assert main(["policy", "migrate", str(src), "-o", str(src)]) == 2
+    assert src.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["p.yaml"]
+    monkeypatch.undo()
+    assert main(["policy", "migrate", str(src), "-o", str(src)]) == 0
+    assert "version: 2" in src.read_text(encoding="utf-8")
+
+
+def test_h1_cli_registers_only_the_named_modules(tmp_path, monkeypatch):
+    """H1: a stray module in agentsec/commands is not imported by the CLI."""
+    import pkgutil
+    import sys
+
+    import agentsec.commands
+    from agentsec import cli
+
+    present = {m.name for m in pkgutil.iter_modules(agentsec.commands.__path__)}
+    assert set(cli.COMMAND_MODULES) == {n for n in present if not n.startswith("_")}
+    stray = tmp_path / "stray.py"
+    stray.write_text("raise SystemExit('stray module ran')\n", encoding="utf-8")
+    monkeypatch.setattr(agentsec.commands, "__path__", [*agentsec.commands.__path__, str(tmp_path)])
+    cli.build_parser()
+    assert "agentsec.commands.stray" not in sys.modules

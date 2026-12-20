@@ -4,8 +4,11 @@ or rewrite a version 1 policy as version 2."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +61,19 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         print(f"{args.file}: already version 2")
         return 0
     if args.output:
-        Path(args.output).write_text(new, encoding="utf-8")
+        # Temp file beside the target, then os.replace: -o FILE (even the input file) is
+        # either the old text or the new, never half-written.
+        out = Path(args.output)
+        fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(new)
+            os.replace(tmp, out)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         print(f"wrote {args.output}", file=sys.stderr)
     else:
         sys.stdout.write(new)

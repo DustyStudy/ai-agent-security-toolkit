@@ -229,3 +229,19 @@ def test_litellm_monitor_profile_without_explicit_mode_still_loads(tmp_path, mon
     monkeypatch.delenv("AGENTSEC_PROFILE")
     enforced = PluginConfig.from_params(_litellm_params(tmp_path, agentsec_mode="enforce"))
     assert enforced.mode == "enforce"
+
+
+@pytest.mark.parametrize("step", ["warm", "install"])
+def test_litellm_guardrail_startup_errors_are_config_errors(tmp_path, monkeypatch, step):
+    """LiteLLM starts without a guardrail whose __init__ raises ValueError or TypeError."""
+    pytest.importorskip("litellm.integrations.custom_guardrail")
+    from agentsec.integrations import litellm as plugin
+    from tests.test_integration_litellm import _params
+
+    def boom():
+        raise ValueError("broken")
+
+    target = plugin.redact_rules if step == "warm" else plugin.litellm_gate
+    monkeypatch.setattr(target, step, boom)
+    with pytest.raises(plugin.AgentsecConfigError):
+        plugin.AgentsecGuardrail(**_params(tmp_path))

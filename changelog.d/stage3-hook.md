@@ -8,6 +8,9 @@
 - The optional fuzzer and agentsec-scan imports degrade on any `ImportError`, not only a missing
   module: other commands keep working, and `agentsec fuzz` says why the installed fuzzer did not
   load (G-H1).
+- LiteLLM guardrail: a failure in its start-up warm-up or final-body gate install is an
+  `AgentsecConfigError`, never a `ValueError`/`TypeError` (on those LiteLLM starts without the
+  guardrail) (G-H1).
 - LiteLLM guardrail: an explicit `agentsec_mode: enforce` with the monitor profile (from
   `agentsec_profile`, `$AGENTSEC_PROFILE` or a policy file's `profile: monitor`, team policies
   included) now refuses to load with `AgentsecConfigError`. Before, the monitor profile made the

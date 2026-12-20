@@ -246,11 +246,13 @@ class AgentsecGuardrail(CustomGuardrail):
     only_scan_new_messages = _pinned_off("only_scan_new_messages")
 
     def __init__(self, **kwargs: Any) -> None:
-        redact_rules.warm()  # once, before any call's check deadline starts
-        litellm_gate.install()  # checks the body as sent, after LiteLLM's mappers
         ours = {k: kwargs.pop(k) for k in list(kwargs) if k.startswith("agentsec_")}
         _refuse_weakening(kwargs)
         try:
+            # Inside the try: a ValueError or TypeError from either would let LiteLLM start
+            # without the guardrail.
+            redact_rules.warm()  # once, before any call's check deadline starts
+            litellm_gate.install()  # checks the body as sent, after LiteLLM's mappers
             # LiteLLM's own checks first: no litellm_start record for a guardrail it rejects.
             super().__init__(**kwargs)
             # LiteLLM load-balances guardrails that share a name, so a second one (a monitor-mode

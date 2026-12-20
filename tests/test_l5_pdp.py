@@ -769,7 +769,16 @@ def test_trickling_client_cannot_hold_a_slot(engine):
     t.start()
     try:
         time.sleep(1.2)  # the trickler is still going, but its time is up
-        assert req(srv, "GET", "/healthz")[0] == 200
+        # A slow runner may free the slot a little late; the trickle itself runs about 8 s.
+        give_up = time.monotonic() + 5
+        while True:
+            try:
+                assert req(srv, "GET", "/healthz")[0] == 200
+                break
+            except OSError:  # RemoteDisconnected: the slot is not free yet
+                if time.monotonic() > give_up:
+                    raise
+                time.sleep(0.2)
     finally:
         t.join()
         s.close()

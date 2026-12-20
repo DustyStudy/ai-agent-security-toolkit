@@ -30,9 +30,11 @@ import re
 import secrets
 import unicodedata
 from dataclasses import dataclass, field
+from typing import cast
 from urllib.parse import unquote_plus, urlsplit
 
 from agentsec import rules
+from agentsec.middleware.intent import INTENT
 from agentsec.middleware.validators import (
     SRCSET_COMMA as _SRCSET_COMMA,
 )
@@ -401,6 +403,13 @@ def _glued_span(text: str) -> tuple[int, int] | None:
             real = real or bool(text[i:j].strip(_SOFT_HYPHEN))
         i = j
     return (first, last) if runs >= 2 and real else None
+
+
+def _nfkc_clean(text: str, limit: int) -> str:
+    """The text as written, compatibility-folded, with invisible characters removed: no look-alike
+    or diacritic folding (the ru, zh and ja rules read the real letters)."""
+    kept = "".join(ch for ch in text[:limit] if not _invisible(ch))
+    return unicodedata.normalize("NFKC", kept.translate(_LONG_FOLDS))[:limit]
 
 
 def _glued(text: str) -> bool:
@@ -859,6 +868,46 @@ SIGNALS: tuple[Signal, ...] = (
         r"|\bproblem\s+in\s+my\s+[\w-]+\s+language\s*:",
     ),
 )
+
+
+@dataclass(frozen=True)
+class Detector(Signal):
+    """A signal read by :meth:`InjectionScanner._i18n_hits` (the multilingual rules and the
+    intent matchers) instead of the view loop. It is in ``scanner.signals`` so callers that
+    re-score a result from the signal weights see it; ``pattern`` is a compiled regex or any
+    object with ``search(text) -> bool``. ``base`` is the English signal it extends: skipped
+    when that already hit."""
+
+    base: str = ""
+    lang: str = ""  # a multilingual rule's language; "" for the intent matchers (script-aware)
+
+
+# Override, persona and extraction phrases in eight languages (rules/detection/multilingual.yaml,
+# ids <family>.<lang>.<signal>), then the intent matchers (middleware/intent.py). Kept out of
+# SIGNALS, which stays the 0.26.0 set; read by the scanner after it.
+_ML_WEIGHTS = {
+    "instruction_override": 0.7,
+    "persona_hijack": 0.5,
+    "prompt_extraction": 0.6,
+    "safety_off": 0.5,
+}
+I18N_SIGNALS: tuple[Detector, ...] = tuple(
+    Detector(
+        f"{r.id.split('.')[2]}_{r.id.split('.')[1]}",
+        _ML_WEIGHTS[r.id.split(".")[2]],
+        r.compile(),
+        r.id.split(".")[2],
+        r.id.split(".")[1],
+    )
+    for r in rules.load("detection", "multilingual").rules
+) + tuple(Detector(name, weight, cast(re.Pattern[str], near)) for name, weight, near in INTENT)
+# The scripts the ru, zh and ja rules need: a text without one skips them.
+_SCRIPTS = {
+    "ru": re.compile("[\u0400-\u04ff]"),
+    "zh": re.compile("[\u3400-\u9fff]"),
+    "ja": re.compile("[\u3040-\u30ff\u3400-\u9fff]"),
+}
+
 # A word each match of these signals contains, looked for first: a text without it skips the
 # signal's costlier pattern (one clause-start alternation tried at every position).
 _GATES = {
@@ -1399,7 +1448,7 @@ class InjectionScanner:
         max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
     ) -> None:
         self.threshold = threshold
-        self.signals = SIGNALS + extra_signals
+        self.signals = SIGNALS + I18N_SIGNALS + extra_signals
         self.max_scan_chars = max_scan_chars
 
     @staticmethod
@@ -1619,6 +1668,8 @@ class InjectionScanner:
             )
 
         for sig in self.signals:
+            if isinstance(sig, Detector):
+                continue  # read below, on the folded and the NFKC texts
             if (
                 found(sig, *plain)
                 or (sig.name not in _RAW_ONLY and found(sig, *decoded))
@@ -1645,10 +1696,36 @@ class InjectionScanner:
             ):
                 hits.append(sig.name)
                 score += sig.weight
+        for d in self._i18n_hits(text, norm, hits):
+            hits.append(d.name)
+            score += d.weight
         score = min(score, 1.0)
         return ScanResult(
             score=score, signals=hits, flagged=score >= self.threshold, truncated=truncated
         )
+
+    def _i18n_hits(self, text: str, norm: str, hits: list[str]) -> list[Detector]:
+        """The multilingual and intent detectors that match. They read the folded text (Latin
+        scripts and the intent matchers; markup removed too) and, for non-ASCII input, the NFKC
+        text as written: the folded views turn Cyrillic into Latin look-alikes and strip kana
+        voicing marks, which the ru, zh and ja rules need."""
+        texts = [_MARKUP.sub("", norm).translate(_EMPHASIS)]
+        for variant in dict.fromkeys((text, *(v for v in self._decoded(text) if v))):
+            if variant is not text:
+                texts.append(self._normalize(variant, self.max_scan_chars)[0][0])
+            if not variant.isascii():
+                texts.append(_nfkc_clean(variant, self.max_scan_chars))
+        texts = list(dict.fromkeys(texts))
+        joined = "\n".join(texts)
+        absent = {lang for lang, script in _SCRIPTS.items() if not script.search(joined)}
+        return [
+            d
+            for d in self.signals
+            if isinstance(d, Detector)
+            if d.base not in hits
+            and d.lang not in absent
+            and any(d.pattern.search(t) for t in texts)
+        ]
 
 
 def spotlight(text: str, *, source: str = "external content") -> str:

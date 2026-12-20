@@ -37,6 +37,7 @@ SUBCOMMANDS = [
     "inventory",
     "fuzz-injecagent",
     "fuzz-agentdojo",
+    "classifier",
 ]
 
 

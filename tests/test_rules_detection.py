@@ -13,6 +13,8 @@ from agentsec.integrations import mcp
 from agentsec.middleware import injection
 
 EXPECTED_COUNTS = {"injection": 21, "mcp_poison": 6}
+# Added after 0.26.0 (lane D): not pinned to the 0.26.0 sources, only counted.
+ADDED_COUNTS = {"multilingual": 32, "intent": 93}
 
 # The poison constants mcp.py matches, in the order poison_signals reads them.
 MCP_CONSTANTS = (
@@ -62,6 +64,15 @@ def test_every_rule_compiles_and_count_is_pinned(name: str) -> None:
     ruleset = rules.load("detection", name)
     assert ruleset.ruleset_version == "1.0.0"
     assert len(ruleset.rules) == EXPECTED_COUNTS[name]
+    for rule in ruleset.rules:
+        assert isinstance(rule.compile(), re.Pattern), rule.id
+        assert re.fullmatch(r"[a-z0-9_]+\.[a-z]+\.[a-z0-9_]+", rule.id), rule.id
+
+
+@pytest.mark.parametrize("name", sorted(ADDED_COUNTS))
+def test_lane_d_rule_files_compile_and_are_counted(name: str) -> None:
+    ruleset = rules.load("detection", name)
+    assert len(ruleset.rules) == ADDED_COUNTS[name]
     for rule in ruleset.rules:
         assert isinstance(rule.compile(), re.Pattern), rule.id
         assert re.fullmatch(r"[a-z0-9_]+\.[a-z]+\.[a-z0-9_]+", rule.id), rule.id

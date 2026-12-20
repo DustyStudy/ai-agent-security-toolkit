@@ -185,7 +185,9 @@ def test_build_scanner_reads_profile_and_explicit_wins(monkeypatch):
     import agentsec.middleware.classifier as c
 
     monkeypatch.setattr(c, "HFClassifier", lambda *a, **k: keyword_model)
-    assert type(build_scanner(profile="strict")) is InjectionScanner  # classifier off by default
+    assert type(build_scanner(profile="balanced")) is InjectionScanner  # off in balanced
+    strict = build_scanner(profile="strict")  # on in strict, as a preference, not a demand
+    assert strict.classifier_threshold == 0.8 and not strict.fail_closed
     s = build_scanner({"enabled": True}, profile="strict")
     assert s.classifier_threshold == 0.8 and s.fail_closed
     s = build_scanner({"enabled": True}, profile="balanced")

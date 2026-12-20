@@ -247,3 +247,40 @@ def test_d3_one_ocr_deadline_covers_the_whole_attachment(monkeypatch) -> None:
     assert len(ocr_calls) * ocr.OCR_TIMEOUT_S <= ocr.OCR_TOTAL_S
     assert skipped.count(ocr.TIME_LIMIT) == 1
     assert clock[0] - 1000.0 <= ocr.OCR_TOTAL_S
+
+
+# --- D5: the classifier service bounds its concurrent connections ---------------------------------
+
+
+def test_d5_classifier_service_answers_503_past_its_connection_limit(monkeypatch) -> None:
+    import socket
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from agentsec.middleware import classifier as clf
+
+    monkeypatch.setattr(clf, "MAX_CONNECTIONS", 1)
+    srv = clf.serve(lambda ts: [0.0] * len(ts), "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/healthz"
+    held = socket.create_connection(srv.server_address[:2], timeout=30)  # says nothing
+    try:
+        with pytest.raises(urllib.error.HTTPError) as e:
+            for _ in range(50):  # until the server has taken the held connection
+                urllib.request.urlopen(url, timeout=30).close()
+        assert e.value.code == 503
+        held.close()
+        for _ in range(50):  # its slot is given back once the held connection ends
+            try:
+                with urllib.request.urlopen(url, timeout=30) as r:
+                    assert r.status == 200
+                    break
+            except urllib.error.HTTPError as busy:
+                assert busy.code == 503
+        else:
+            pytest.fail("slot never released")
+    finally:
+        held.close()
+        srv.shutdown()
+        srv.server_close()

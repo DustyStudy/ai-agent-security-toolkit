@@ -320,7 +320,8 @@ def serve(
 
     Loopback by default; any other address needs ``token``. Requests are bounded (1 MiB, at most
     :data:`MAX_TEXTS` texts of :data:`MAX_TEXT_CHARS`), and the model runs one request at a time
-    (a lock), so concurrent callers queue instead of multiplying its memory."""
+    (a lock), so concurrent callers queue instead of multiplying its memory; past
+    :data:`MAX_CONNECTIONS` open connections it answers 503."""
     if not _loopback(host) and not token:
         raise ValueError("a classifier service on a non-loopback address needs a token")
     lock = threading.Lock()
@@ -386,7 +387,44 @@ def serve(
                 return self._send(500, {"error": "classifier failed"})
             self._send(200, {"scores": scores})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _BoundedServer((host, port), Handler)
+
+
+MAX_CONNECTIONS = 32  # connections the service handles at once; past this it answers 503
+_BUSY = (
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+    b'Content-Length: 18\r\nConnection: close\r\n\r\n{"error": "busy"}\n'
+)
+
+
+class _BoundedServer(ThreadingHTTPServer):
+    """A thread per connection, at most :data:`MAX_CONNECTIONS` at once: a flood of idle or slow
+    connections gets a 503, not a thread each."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.settimeout(1)
+                request.sendall(_BUSY)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 CHUNK_TOKENS = MAX_TOKENS - 12  # room for the special tokens and re-tokenizing at the edges

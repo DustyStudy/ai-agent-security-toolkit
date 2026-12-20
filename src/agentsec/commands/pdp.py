@@ -73,8 +73,17 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
         log = AuditLogger(FileSink(args.audit), actor="pdp") if args.audit else None
         if log is not None:
             log_unkeyed_start(log, "pdp")
+        # A tenant on monitor blocks nothing for its caller: the same consent, one record.
+        tenant_profiles = [
+            t.profile or (t.policy.profile if t.policy is not None else None)
+            for t in tenants.values()
+        ]
         profiles.require_allowed(
-            policy.profile, allow=args.allow_monitor, audit=log, component="pdp"
+            policy.profile,
+            modes=[p for p in tenant_profiles if p],
+            allow=args.allow_monitor,
+            audit=log,
+            component="pdp",
         )
     except profiles.MonitorNotAllowed as e:
         print(f"agentsec pdp: {e}", file=sys.stderr)

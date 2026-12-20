@@ -151,3 +151,66 @@ def test_summary_says_an_unkeyed_log_can_be_rebuilt(tmp_path, monkeypatch, capsy
     assert "could have rebuilt it" in out.err
     assert main(["audit", "summary", str(path), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["chain"] == "unkeyed"
+
+
+# ------------------------------------------- N2: a monitor tenant needs --allow-monitor
+
+
+def _pdp_args(tmp_path, *extra):
+    import argparse
+
+    from agentsec import cli_l5
+
+    (tmp_path / "t").write_text("ci " + "x" * 40 + "\n")
+    (tmp_path / "p.yaml").write_text("profile: strict\ntools: {}\n")
+    (tmp_path / "tenants.yaml").write_text("version: 1\ntenants:\n  ci: {profile: monitor}\n")
+    p = argparse.ArgumentParser()
+    cli_l5.register(p.add_subparsers(dest="command"))
+    return p.parse_args(
+        ["pdp", "serve", "--policy", str(tmp_path / "p.yaml"), "--state-dir", str(tmp_path)]
+        + ["--tokens-file", str(tmp_path / "t"), "--tenants", str(tmp_path / "tenants.yaml")]
+        + ["--audit", str(tmp_path / "audit.jsonl"), *extra]
+    )
+
+
+@pytest.fixture
+def no_monitor_consent(tmp_path, monkeypatch):
+    from agentsec import profiles
+
+    monkeypatch.delenv(profiles.ALLOW_ENV, raising=False)
+    monkeypatch.delenv(profiles.ENV, raising=False)
+    monkeypatch.setattr(profiles, "_flag_given", False)
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")
+    monkeypatch.setenv("AGENTSEC_AUDIT_ANCHOR", "none")
+
+
+def test_pdp_refuses_a_monitor_tenant_without_consent(
+    tmp_path, no_monitor_consent, monkeypatch, capsys
+) -> None:
+    from agentsec.pdp import server as server_mod
+
+    monkeypatch.setattr(server_mod, "PdpServer", lambda *a, **k: pytest.fail("started"))
+    args = _pdp_args(tmp_path)
+    assert args.func(args) == 2
+    assert "allow-monitor" in capsys.readouterr().err
+
+
+def test_pdp_audits_an_allowed_monitor_tenant_once(
+    tmp_path, no_monitor_consent, monkeypatch
+) -> None:
+    import json
+
+    from agentsec.pdp import server as server_mod
+
+    class Stop(Exception):
+        pass
+
+    def fake(*a, **k):
+        raise Stop
+
+    monkeypatch.setattr(server_mod, "PdpServer", fake)
+    args = _pdp_args(tmp_path, "--allow-monitor")
+    with pytest.raises(Stop):
+        args.func(args)
+    events = [json.loads(x)["event"] for x in (tmp_path / "audit.jsonl").read_text().splitlines()]
+    assert events.count("profile_downgrade") == 1

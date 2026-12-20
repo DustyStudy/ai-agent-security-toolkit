@@ -14,6 +14,7 @@ from agentsec.middleware.audit import AuditLogger, FileSink
 def _env(monkeypatch):
     for name in ("AGENTSEC_AUDIT_KEY", "AGENTSEC_REPLICA_ID"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # unkeyed, no default key file
 
 
 class Rec:

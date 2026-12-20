@@ -10,17 +10,29 @@ from typing import Any
 
 from agentsec.integrations.litellm_policy import (
     JOIN_SCAN_CHARS,
-    _cross_matches,
-    _fmt,
-    _keyed,
-    _Stop,
-    _windows,
 )
-from agentsec.middleware.audit import _REPR_ESCAPE, _unescape
+from agentsec.integrations.litellm_policy import (
+    Stop as _Stop,
+)
+from agentsec.integrations.litellm_policy import (
+    cross_matches as _cross_matches,
+)
+from agentsec.integrations.litellm_policy import (
+    fmt as _fmt,
+)
+from agentsec.integrations.litellm_policy import (
+    keyed as _keyed,
+)
+from agentsec.integrations.litellm_policy import (
+    windows as _windows,
+)
+from agentsec.middleware.audit import REPR_ESCAPE as _REPR_ESCAPE
+from agentsec.middleware.audit import unescape as _unescape
 from agentsec.middleware.cancel import checkpoint
-from agentsec.middleware.dlp import _RANK, DlpMatch, DlpPolicy, ssn_late
+from agentsec.middleware.dlp import RANK as _RANK
+from agentsec.middleware.dlp import DlpMatch, DlpPolicy, ssn_late
 from agentsec.middleware.validators import ENTITY_REF
-from agentsec.middleware.validators import _unescape as _html_unescape
+from agentsec.middleware.validators import unescape as _html_unescape
 
 MODES = ("off", "block", "redact")
 # Decode levels read past the raw text: JSON in JSON doubles each backslash, so 8 levels is a
@@ -100,6 +112,9 @@ def _turn(role: str) -> str:
     """The turn a message's text is read in: templates that take no developer turn render it
     as a system one, run together with the system messages next to it."""
     return "system" if role == "developer" else role
+
+
+turn = _turn
 
 
 def joined(messages: list[Any], policy: DlpPolicy) -> list[DlpMatch]:

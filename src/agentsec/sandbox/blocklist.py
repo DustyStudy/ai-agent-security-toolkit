@@ -123,7 +123,7 @@ class Blocklist:
         return cls(feeds)
 
     def excepted(self, host: str) -> bool:
-        from agentsec.sandbox.validators import _host_matches
+        from agentsec.sandbox.validators import host_matches as _host_matches
 
         return bool(self.except_hosts) and _host_matches(host, self.except_hosts)
 

@@ -14,7 +14,7 @@ import pytest
 
 pytest.importorskip("cryptography")
 
-from agentsec import cli_l5  # noqa: E402
+from agentsec.commands import pdp as cli_l5  # noqa: E402
 from agentsec.integrations import claude_code  # noqa: E402
 from agentsec.integrations.claude_code import BLOCK, handle_remote  # noqa: E402
 from agentsec.pdp import credentials as cr  # noqa: E402

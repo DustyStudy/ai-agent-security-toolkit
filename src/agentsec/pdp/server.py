@@ -16,7 +16,6 @@ are 503. Every failure is a non-200 answer, which every agentsec client reads as
 
 from __future__ import annotations
 
-import hmac
 import json
 import socket
 import ssl
@@ -26,13 +25,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, bearer_token, find_caller
+from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
+from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
 from agentsec.pdp.engine import BadRequest, Engine, decision
-from agentsec.sandbox.policy_hook import _is_loopback, _unique_keys
+from agentsec.sandbox.policy_hook import is_loopback as _is_loopback
+from agentsec.sandbox.policy_hook import unique_keys as _unique_keys
 
-MIN_TOKEN_CHARS = 32
 SPEC = Path(__file__).with_name("openapi.yaml")
 ENVOY_PREFIX = "/envoy/ext_authz"
-ENVOY_TOKEN_HEADER = "x-agentsec-pdp-token"  # noqa: S105 - a header name
 _CHECKS = {
     "/v1/check/input": "check_input",
     "/v1/check/tool-call": "check_tool_call",
@@ -47,27 +48,6 @@ _CALL_KEYS = frozenset({"name", "arguments", "_meta", "task"})
 def _folds_to(method: str, target: str = "tools/call") -> bool:
     # Unicode case folding, as Go's EqualFold also maps the Kelvin sign to "k".
     return method.casefold() == target or method.lower() == target
-
-
-def load_tokens(path: str | Path) -> dict[str, str]:
-    """``{token: caller}`` from a file of ``<caller> <token>`` lines (``#`` comments)."""
-    tokens: dict[str, str] = {}
-    for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) != 2:
-            raise ValueError(f"token file line {n}: expected '<caller> <token>'")
-        caller, token = parts
-        if len(token) < MIN_TOKEN_CHARS:
-            raise ValueError(f"token file line {n}: token shorter than {MIN_TOKEN_CHARS} chars")
-        if token in tokens:
-            raise ValueError(f"token file line {n}: token reused")
-        tokens[token] = caller
-    if not tokens:
-        raise ValueError("token file holds no tokens")
-    return tokens
 
 
 class PdpServer(ThreadingHTTPServer):
@@ -134,14 +114,7 @@ class PdpServer(ThreadingHTTPServer):
             self.slots.release()
 
     def caller(self, presented: str | None) -> str | None:
-        if not presented:
-            return None
-        found = None
-        for token, caller in self.tokens.items():
-            # Every token compared, in constant time each: no early exit to time.
-            if hmac.compare_digest(token.encode(), presented.encode()):
-                found = caller
-        return found
+        return find_caller(self.tokens, presented)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -253,7 +226,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _check(self, method: str) -> None:
         auth = self.headers.get("Authorization", "")
-        caller = self.server.caller(auth[7:] if auth[:7].lower() == "bearer " else None)
+        caller = self.server.caller(bearer_token(auth))
         if caller is None:
             self._fail(401, "pdp.unauthorized", "missing or unknown bearer token")
             return

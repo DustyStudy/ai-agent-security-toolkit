@@ -382,7 +382,7 @@ def test_token_verification_is_bounded_across_clients(tmp_path, monkeypatch):
     import asyncio
     import threading
 
-    import agentsec.gateway.app as app_mod
+    import agentsec.gateway.app.core as app_mod
 
     monkeypatch.setattr(app_mod, "MAX_CONCURRENT_AUTH", 1)
     app, _ = oidc_gateway(tmp_path)

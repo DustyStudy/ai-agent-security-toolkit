@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from agentsec.middleware.audit import AuditLogger
-from agentsec.middleware.injection import _HOMOGLYPHS
+from agentsec.middleware.injection import HOMOGLYPHS as _HOMOGLYPHS
 from agentsec.middleware.redact import fold
 
 ALERT = "risk_threshold_exceeded"

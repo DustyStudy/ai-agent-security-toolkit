@@ -31,7 +31,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from agentsec.middleware.audit import MIN_CHAIN_KEY_BYTES, _canonical
+from agentsec.middleware.audit import MIN_CHAIN_KEY_BYTES
+from agentsec.middleware.audit import canonical as _canonical
 
 _LOG = logging.getLogger("agentsec.audit")
 

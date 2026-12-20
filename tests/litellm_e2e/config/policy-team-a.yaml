@@ -1,6 +1,6 @@
 # Team policy for team e2e-team-a (agentsec_team_policies): the default policy plus
 # lookup_order, which every other team lacks. Used by the tenant-isolation test.
-version: 1
+version: 2
 taint:
   enabled: true
   action: deny

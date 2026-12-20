@@ -1,0 +1,587 @@
+"""The first part of the rule table: AWS and URL credentials, assignments, CLI and file formats."""
+
+from __future__ import annotations
+
+import re
+
+from agentsec.middleware.redact.formats import (
+    _CLOSE_TAGS,
+    _EXPR_VALUE,
+    _KEY_PATH,
+    _LINE_START,
+    _LINE_VALUE,
+    _MD_CELL_CHAR,
+    _NOT_A_FLAG_WORD,
+    _NV_FIELD,
+    _NV_GAP,
+    _NV_LABEL,
+    _NV_VALUE,
+    _NVU_GAP,
+    _NVU_VALUE_KEY,
+    _OPEN_TAGS,
+    _QUALIFIER,
+    _SPLIT_VALUE,
+    _STR_PREFIX,
+    _URL_QUOTE,
+    _YAML_BLOCK,
+    _YAML_INLINE,
+    _YAML_NV_BLOCK,
+    _assignment_rules,
+    _line_rest,
+    _not_scheme_reference,
+    _nvu_name,
+    _yaml_name_first,
+    _yaml_rest,
+    _yaml_value_first,
+)
+from agentsec.middleware.redact.fragments import (
+    _ARGV_END,
+    _ASSIGN_OP,
+    _AUTH_SEP,
+    _CDATA_REST,
+    _CLI_FLAG,
+    _CREDENTIAL_FIELD,
+    _CREDENTIAL_NAME,
+    _EDGE_END,
+    _EDGE_START,
+    _ESC_QUOTE,
+    _FETCH_MODE,
+    _KEY_START,
+    _LINE_OP,
+    _LINE_REST,
+    _MARKUP,
+    _NOT_LITERAL,
+    _NOT_NUMBER,
+    _PS_PARAM,
+    _PS_SECURE,
+    _PW_KEY,
+    _PW_NAME,
+    _REDACTED,
+    _RMAN_CLAUSE,
+    _TAG_REST,
+    _ps_literal,
+    _rman_context,
+)
+from agentsec.middleware.redact.rule import (
+    _PATTERNS,
+    _call_unit,
+    _capped,
+    _json_unit,
+    _rest_to,
+    _Rule,
+    _sql_unit,
+)
+from agentsec.middleware.redact.values import (
+    _REFERENCE,
+    _holds_value,
+    _not_a_reference,
+    _not_mysql_client,
+)
+
+_CONTEXT_RULES: tuple[_Rule, ...] = (
+    _Rule(
+        "aws_access_key_id",
+        "secret",
+        # Access key ids (AKIA, ASIA) have no edges: the prefix and the fixed length bound them.
+        # LiteLLM joins Converse text blocks with no separator, so any letter or digit can sit
+        # on either side ("...KEY" + "AND ...", "Access key ID" + "KEY ..."). The other
+        # prefixes start IAM unique ids, 21 characters long: edges keep those out.
+        re.compile(
+            r"(?:AKIA|ASIA)[A-Z0-9]{16}|"
+            + _EDGE_START
+            + r"(?:AGPA|AIDA|AROA|ANPA)[A-Z0-9]{16}"
+            + _EDGE_END
+        ),
+    ),
+    _Rule(
+        "aws_secret_access_key",
+        "secret",
+        # Also keyed on the STS/boto field names, which have no "aws" before them. The end
+        # is a lookahead, not \b: a key ending in "/" or "+" has no word boundary after it.
+        # A word glued on (Converse text blocks joined) may follow; a longer run with "/", "+"
+        # or "=" in it (a file path) is not a key. The lookahead stops at the first of those:
+        # scanning the whole run made each key prefix in one long run rescan it (quadratic).
+        _PATTERNS.compile("rule.aws_secret_access_key"),
+        group=1,
+    ),
+    _Rule(
+        "url_credentials",
+        "secret",
+        # postgres://user:PASSWORD@host and redis://:PASSWORD@host - redact the password,
+        # keep the rest for context. The scheme is bounded: unbounded, "a.a.a.a..." retries
+        # from every "." (quadratic). Skipping our own placeholder keeps redaction idempotent,
+        # so OutputGuard's recheck does not mistake a redacted value for a leftover secret.
+        # URL parsers end the userinfo at the last "@" before the path (P@ssw0rd@db), so the
+        # password runs on through later "@"s. A quote, "<", ">" or "`" is part of it unless it
+        # ends the URL (a JSON string close: '","email":"a@b'), so the match stays in its field.
+        re.compile(
+            _EDGE_START
+            + r"[a-z][a-z0-9+.-]{0,31}://[^\s:/@]*:"
+            + _REDACTED
+            + r"((?:[^\s/@\"'<>`]|"
+            + _URL_QUOTE
+            + r")+"
+            r"(?:@(?:[^\s/?#@\"'<>`]|" + _URL_QUOTE + r")+)*)@",
+            re.IGNORECASE,
+        ),
+        check=_not_a_reference,  # postgresql://app:${DB_PASSWORD}@db
+        group=1,
+    ),
+    # Azure storage connection strings. Before the assignment rules, which match the same span
+    # as a generic secret_assignment: the named kind wins a tie.
+    _Rule(
+        "azure_storage_key",
+        "secret",
+        re.compile(r"(?i)" + _EDGE_START + r"AccountKey\s*=\s*([A-Za-z0-9+/]{86}==)"),
+        group=1,
+    ),
+    # password=..., DB_PASSWORD=..., PWD: ..., "password": "..." (JSON/YAML/env/connection
+    # strings). A lookbehind, not \b: "_" before PASSWORD is a word character.
+    *_assignment_rules("password_assignment", _PW_KEY, _holds_value),
+    *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD, _holds_value),
+    # credentials: include, S / include<TAB>S: the rule above takes the mode word only; what
+    # follows a blank or a comma is the rest of the value when it is secret-shaped (a digit, a
+    # capital after a small letter, or 12+ characters) and not another mode word, so prose
+    # (include, which sends cookies) and code (include, headers) keep their words.
+    _Rule(
+        "secret_assignment",
+        "secret",
+        re.compile(
+            _KEY_START
+            + r"(?i:credentials)"
+            + _AUTH_SEP
+            + _FETCH_MODE
+            + r"[ \t]*+,?[ \t]*+(?<=[ \t,])"
+            + _REDACTED
+            + r"(?!"
+            + _FETCH_MODE
+            + r"(?![^\s\"',;)\]}]))"
+            + r"(?=[^\s\"',;)\]}]{12}|[^\s\"',;)\]}]{0,4095}?(?:\d|[a-z][A-Z]))"
+            + r"([^\s\"',;)\]}]{1,4096}+)"
+        ),
+        group=1,
+    ),
+    *_assignment_rules("cli_credential", _CLI_FLAG, None),
+    # Value read 128 at most before the context check, the rest only once it passes: a long
+    # line of clauses with no rman on it would otherwise read to its end for every clause.
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(_RMAN_CLAUSE + r"(?!\\{0,7}[\"'])" + _REDACTED + r"([^\s\"'&,;]{4,128}+)"),
+        check=_rman_context,
+        group=1,
+        rest=_PATTERNS.compile("rest.cli_credential"),
+    ),
+    # ssh-keygen -p -P OLD -N NEW: the flag rule takes the first passphrase, this the last.
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(
+            _EDGE_START + r"ssh-keygen\b[^\n;&|]{0,200}[\s\"']-[NP][ \t]++[\"']?"
+            r"((?<=[\"'])[^\"'\n]{1,256}|(?<![\"'])[^\s\"';&|]{1,256})"
+        ),
+        group=1,
+    ),
+    # The rules above read a short dash word (-abc, -sBN, -abcdef db) as the next flag. Outside
+    # mysql-family clients (whose --password never takes a value after a blank) any one-dash
+    # word of 2+ letters is the value: tool --password -sBN. A single letter (-v) stays a flag,
+    # as do --verbose and negated flags (--no-password).
+    _Rule(
+        "cli_credential",
+        "secret",
+        re.compile(
+            r"(?<![\w-])--(?!(?i:no|ask|prompt|skip|without|read)[-_])"
+            r"(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
+            r"|(?:secret|access)[-_]key|api[-_]?key))"
+            r"(?:[ \t]+|" + _ARGV_END + r"\s*|\\{0,7}[\"'][ \t]+)"
+            # Quoted, the word must close the quote: "-abc def" is the value rules' whole span.
+            r"(?:\\{0,7}[\"'](?=-[A-Za-z][A-Za-z-]{0,22}[A-Za-z]\\{0,7}[\"'])|(?!\\{0,7}[\"']))"
+            r"(-[A-Za-z][A-Za-z-]{0,22}[A-Za-z])"
+            r"(?![^\s\"',;|&)\]])"
+        ),
+        check=_not_mysql_client,
+        group=1,
+    ),
+    *_assignment_rules("cli_credential", _PS_PARAM, _ps_literal),
+    *_assignment_rules("cli_credential", _PS_SECURE, _ps_literal),
+    # "x" | ConvertTo-SecureString -AsPlainText
+    *(
+        _Rule(
+            "cli_credential",
+            "secret",
+            re.compile(
+                q
+                + r"([^"
+                + q
+                + r"\n]{1,4096}+)(?=[^"
+                + q
+                + r"\n]*+"
+                + q
+                + r"[ \t]*\|[ \t]*(?i:ConvertTo-SecureString))"
+            ),
+            group=1,
+            rest=re.compile("[^" + q + r"\n]*+"),
+        )
+        for q in "\"'"
+    ),
+    # A key that starts a line (.env, export, compose "- KEY=...", YAML) has no fields after it:
+    # the value runs to whitespace, '&', ',' and ';' included (DB_PASSWORD=xY;9kQ2...).
+    *(
+        _Rule(
+            kind,
+            "secret",
+            re.compile(start + name + _ESC_QUOTE + op + tail + value),
+            check=_holds_value,
+            group=1,
+            rest=_line_rest if start == _LINE_START else None,
+        )
+        for kind, name, tail in (
+            ("password_assignment", _PW_NAME, _NOT_LITERAL),
+            ("secret_assignment", _CREDENTIAL_NAME, _NOT_LITERAL + _NOT_NUMBER),
+        )
+        for start, op, value in (
+            (_LINE_START, _LINE_OP, _LINE_VALUE),
+            ("", _ASSIGN_OP, _SPLIT_VALUE),
+            ("", _ASSIGN_OP, _EXPR_VALUE),
+        )
+    ),
+    # A Markdown table row: | DB password | x |. A one-word cell only, and not a field table's
+    # type or flag column (| password | string | required |).
+    *(
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                # A row starts its line: "grep password | head" is a pipe.
+                r"^[ \t]*(?:\|[^|\n]{0,256}){0,8}?\|[^|\n]{0,64}?"
+                + name
+                + _MARKUP
+                + r"?"
+                + _QUALIFIER
+                + r"[ \t]*:?[ \t]*\|[ \t]*"
+                r"(?:[*_`]{1,3})?"
+                + _REDACTED
+                + r"(?!(?i:required|optional|yes|no|none|n/a)(?:[*_`]{1,3})?[ \t]*(?:\||$))"
+                # An escaped pipe (\|) is part of the cell.
+                r"(?=(?:" + _MD_CELL_CHAR + r"){4})((?:" + _MD_CELL_CHAR + r")+?)"
+                r"(?:[*_`]{1,3})?[ \t]*(?:\||$)",
+                re.MULTILINE,
+            ),
+            check=_holds_value,
+            group=1,
+        )
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+    ),
+    # {"name": "Authorization", "value": "..."} in JSON (escaped too) or a Python repr, and
+    # "- name: DB_PASSWORD\n  value: x" in YAML: HAR and Postman headers, k8s and ECS env
+    # entries, SSM parameters (other fields may sit in between, in either order); a credential
+    # key holding an object with a "value" (terraform output -json); <name>/<value> XML; and a
+    # name and value as adjacent call arguments.
+    *(
+        _Rule(
+            kind,
+            "secret",
+            pattern,
+            # A reference, or one after a scheme ("Bearer $TOKEN"), or a name literal (above).
+            check=_not_scheme_reference(group),
+            group=group,
+            rest=rest,
+        )
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+            ("authorization_header", r"(?i:(?:proxy-)?authorization)"),
+            ("cookie_header", r"(?i:(?:set-)?cookie)"),
+        )
+        for pattern, group, rest in (
+            (
+                re.compile(
+                    r"(\\{0,7}[\"'])"
+                    + _NV_LABEL
+                    + r"\1[ \t]*:\s*\1[^\"'\n]{0,128}?"
+                    + name
+                    + r"\1"
+                    + _NV_GAP
+                    + r",\s*\1"
+                    + _NV_VALUE
+                    + r"\1[ \t]*:\s*\1"
+                    + _REDACTED
+                    + _capped(_json_unit(r"\1"), r"\1")
+                ),
+                2,
+                _rest_to(_json_unit, 1),
+            ),
+            (  # The value first: JSON key order means nothing.
+                re.compile(
+                    r"(\\{0,7}[\"'])"
+                    + _NV_VALUE
+                    + r"\1[ \t]*:\s*\1"
+                    + _REDACTED
+                    + "((?:"
+                    + _json_unit(r"\1")
+                    + "){1,4096}+)(?=(?:"
+                    + _json_unit(r"\1")
+                    + r")*+\1"
+                    + _NV_GAP
+                    + r",\s*\1"
+                    + _NV_LABEL
+                    + r"\1[ \t]*:\s*\1[^\"'\n]{0,128}?"
+                    + name
+                    + r"\1)"
+                ),
+                2,
+                _rest_to(_json_unit, 1),
+            ),
+            (  # terraform output -json, Azure DevOps variables: "db_password": {..., "value": x}
+                re.compile(
+                    r"(\\{0,7}[\"'])[\w.-]{0,64}?"
+                    + name
+                    + r"\1[ \t]*:\s*\{\s*(?:"
+                    + _NV_FIELD
+                    + _NV_GAP
+                    + r",\s*)?\1"
+                    + _NV_VALUE
+                    + r"\1[ \t]*:\s*\1"
+                    + _REDACTED
+                    + _capped(_json_unit(r"\1"), r"\1")
+                ),
+                2,
+                _rest_to(_json_unit, 1),
+            ),
+            # Group: after yi, yd and ys (and bi for a block).
+            (_yaml_name_first(name, _YAML_INLINE), 4, _yaml_rest),
+            (_yaml_name_first(name, _YAML_NV_BLOCK), 5, _LINE_REST),
+            (_yaml_value_first(name, _YAML_INLINE), 4, _yaml_rest),
+            (_yaml_value_first(name, _YAML_NV_BLOCK), 5, _LINE_REST),
+            (  # Hadoop/Hive *-site.xml: <property><name>x.password</name><value>v</value>
+                re.compile(
+                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?"
+                    + name
+                    + r"[ \t]*(?i:</name>)\s*(?:(?i:<description>)[^<]{0,1024}"
+                    r"(?i:</description>)\s*)?(?i:<value>)[ \t]*"
+                    + _REDACTED
+                    # Cut at the cap, the value runs on to the next tag or line end.
+                    + r"([^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=[ \t]*(?i:</value>))"
+                    r"|[^<\n]{4095}+(?=[^<\n])))"
+                ),
+                1,
+                _TAG_REST,
+            ),
+            (  # The same with the value first: <value>v</value><name>x.password</name>
+                re.compile(
+                    r"(?i:<value>)[ \t]*"
+                    + _REDACTED
+                    + r"([^<\s](?:[^<\n]{0,4094}[^<\s])?)(?=[ \t]*(?i:</value>)\s*"
+                    r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)\s*)?"
+                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?" + name + r"[ \t]*(?i:</name>))"
+                ),
+                1,
+                _TAG_REST,
+            ),
+            (  # Adjacent literals in a call: define('DB_PASSWORD', 'x'), Header.Set("Authorization", "x")
+                re.compile(
+                    r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)[\w.:/-]{0,64}?"
+                    + name
+                    + r"\1\s*,\s*(\\{0,7}[\"'])"
+                    + _REDACTED
+                    # No blanks but after an auth scheme: logger.info('token', 'refreshed ok')
+                    # and _('Password', 'Mot de passe') are not credentials.
+                    + r"((?:(?i:basic|bearer|token|digest|negotiate)[ \t]+)?"
+                    + "(?:"
+                    + _call_unit(r"\2")
+                    + r"){1,4096}+)(?:\2|(?="
+                    + _call_unit(r"\2")
+                    + "))"
+                ),
+                3,
+                _rest_to(_call_unit, 2),
+            ),
+        )
+    ),
+    # The same pairs with unquoted keys and "=" (see _NVU_FIELD), in either order.
+    *(
+        _Rule(
+            kind,
+            "secret",
+            re.compile(pattern),
+            check=check,
+            group=1,
+            rest=re.compile("(?:" + unit + ")*+"),
+        )
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+            ("authorization_header", r"(?i:(?:proxy-)?authorization)"),
+            ("cookie_header", r"(?i:(?:set-)?cookie)"),
+        )
+        # Opening quote, one character, closing quote. The first 4096 characters are the group;
+        # the lookahead reads the rest to the closer (one parse each, so linear).
+        for start, unit, close, check in (
+            (_STR_PREFIX + '"', r"[^\"\\\n]|\\.", '"', _not_scheme_reference(1)),
+            (_STR_PREFIX + "'", r"[^'\\\n]|\\.", "'", _not_scheme_reference(1)),
+            (r"(?!" + _STR_PREFIX + r"[\"'])", r"[^\s,;}\]\"']", "", _holds_value),
+        )
+        for value in (start + "((?:" + unit + "){1,4096}+)(?=(?:" + unit + ")*+" + close,)
+        for pattern in (
+            _nvu_name(name) + _NVU_GAP + _KEY_PATH + _NVU_VALUE_KEY + value + ")",
+            _NVU_VALUE_KEY + value + _NVU_GAP + _KEY_PATH + _nvu_name(name) + ")",
+        )
+    ),
+    # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;
+    # the value runs while lines keep the first line's indent.
+    *(
+        _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+    ),
+    # Plain on-disk credential formats with no "=" or ":" after the key: a YAML list under the
+    # key, an XML element (Maven settings.xml <password>x</password>), a .netrc entry. The list
+    # and table forms take a one-token value only: "Password:\n- at least 12 characters" is prose.
+    *(
+        _Rule(kind, "secret", pattern, check=check, group=group, rest=rest)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for pattern, group, check, rest in (
+            (
+                re.compile(
+                    # Comments are bounded: an unbounded one rescans the line per key (quadratic).
+                    name + _ESC_QUOTE + r"[ \t]*:[ \t]*(?:#[^\n]{0,256})?\r?\n(?:[ \t]*\r?\n)*"
+                    r"[ \t]*-[ \t]+"
+                    + _REDACTED
+                    + _NOT_A_FLAG_WORD
+                    + r"(\"[^\"\r\n]{4,256}\"|'[^'\r\n]{4,256}'|\S{4,256})"
+                    r"(?:[ \t]+#[^\n]{0,256})?[ \t]*(?=\r?\n|\Z)"
+                ),
+                1,
+                _holds_value,
+                None,
+            ),
+            (
+                re.compile(
+                    r"<([\w.:-]{0,64}?"
+                    + name
+                    + r")(?:[ \t][^<>\n]{0,256})?>[ \t]*"
+                    + _NOT_LITERAL
+                    + _REDACTED
+                    # Cut at the cap, a value runs on to the end of its CDATA, or to the next
+                    # tag or line end.
+                    + r"((?:<!\[CDATA\[[^\]]{1,4096}\]\]>|[^<\s][^<\n]{3,4095}?)(?=[ \t]*</\1>)"
+                    r"|<!\[CDATA\[[^\]]{4096}+(?=[^\]])|[^<\s][^<\n]{4095}+(?=[^<\n]))"
+                ),
+                2,
+                lambda m: not _REFERENCE.fullmatch(m.group(2)),
+                lambda m: _CDATA_REST if m.group(2).startswith("<![CDATA[") else _TAG_REST,
+            ),
+            (  # An HTML table: <td>Password</td><td>x</td>, any case, tags or line breaks.
+                re.compile(
+                    name
+                    + _QUALIFIER
+                    + r"[ \t]*+:?"
+                    + _CLOSE_TAGS
+                    # A definition list (<dt>Password</dt><dd>x</dd>) renders the same pair.
+                    + r"(?i:</t[dh]>\s*<td|</dt>\s*<dd)(?:\s[^<>]{0,256})?>"
+                    + _OPEN_TAGS
+                    + _REDACTED
+                    + _NOT_A_FLAG_WORD
+                    # One token only: "<td>Must be 12 chars</td>" is prose, not a value. Cut at
+                    # the cap, the token runs on (rest) to a blank or the next tag.
+                    + r"([^\s<]{4,4095}+)(?:"
+                    + _CLOSE_TAGS
+                    + r"(?i:</td>|</dd>)|(?=[^\s<]))"
+                ),
+                1,
+                _holds_value,
+                _PATTERNS.compile("rest.assignment_html_cell"),
+            ),
+        )
+    ),
+    _Rule(
+        "password_assignment",
+        "secret",
+        re.compile(
+            r"(?<![\w-])(?:machine[ \t]+\S{1,256}|default)"
+            r"(?:\s+(?:login|account|port)[ \t]+\S{1,256}){0,4}\s+password[ \t]+"
+            + _REDACTED
+            + r"(\S+)"
+        ),
+        group=1,
+    ),
+    # A .pgpass line: host:port:database:user:password.
+    _Rule(
+        "password_assignment",
+        "secret",
+        re.compile(
+            r"(?m:^)[ \t]*[^\s:#]{1,256}:(?:\d{1,5}|\*):[^\s:]{1,256}:[^\s:]{1,256}:"
+            + _REDACTED
+            + r"(\S[^\r\n]{0,4095})"
+        ),
+        group=1,
+        rest=_LINE_REST,
+    ),
+    # SQL: CREATE USER u IDENTIFIED BY 'x' (MySQL, Oracle), IDENTIFIED WITH plugin BY 'x',
+    # CREATE ROLE u WITH LOGIN PASSWORD 'x' and ALTER USER u PASSWORD 'x' (PostgreSQL).
+    *(
+        _Rule(
+            "password_assignment",
+            "secret",
+            re.compile(head + r"(['\"])" + _REDACTED + _capped(_sql_unit(r"\1"), r"\1")),
+            check=lambda m: not _REFERENCE.fullmatch(m.group(2)),
+            group=2,
+            rest=_rest_to(_sql_unit, 1),
+        )
+        for head in (
+            r"(?i:identified[ \t]+(?:with[ \t]+\S{1,64}[ \t]+)?by[ \t]+(?:password[ \t]+)?)",
+            r"(?i:(?<![\w-])(?:create|alter)[ \t]+(?:user|role|login)[ \t][^;\n]{0,256}?"
+            r"(?<![\w-])password[ \t]+)",
+            # MySQL SET PASSWORD FOR 'u'@'%' = 'x' (or = PASSWORD('x')).
+            r"(?i:(?<![\w-])set[ \t]+password[ \t]+for[ \t][^=;\n]{0,256}=[ \t]*"
+            r"(?:password[ \t]*\([ \t]*)?)",
+        )
+    ),
+    # Key and value split by blanks only: vault kv get's table (password    x), a TSV line,
+    # Dockerfile ENV NAME value, setx NAME value, redis.conf requirepass/masterauth. Line
+    # anchored, and two blanks or a tab unless a keyword leads, so prose is not read as one.
+    # Without a keyword the value is one token or a quoted string, and a leading "-" is a CLI
+    # help listing (--password    Password for the admin user), not a key.
+    *(
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                r"(?m:^)[ \t]*+(?:(?i:ENV|setx)[ \t]+[\w.-]{0,64}?"
+                + name
+                + r"[ \t]+|(?!-)[\w.-]{0,64}?"
+                + name
+                # Possessive: the blanks before a "=" otherwise split quadratically.
+                + r"(?:\t|[ \t]{2})[ \t]*+(?=[\"']|[^\s\"']++[ \t]*+(?:\r?\n|\Z|#))"
+                + (r"|(?i:requirepass|masterauth)[ \t]+" if kind == "password_assignment" else "")
+                + r")"
+                + _REDACTED
+                # Not an aligned operator (password    = x): the assignment rules take that.
+                # The value runs to the line end, blanks inside included (ENV takes it so).
+                + r"(?![=:]|<-)"
+                # Cut at the cap (the quoted form checked to close at the line end), the rest of
+                # the line goes too.
+                r"((?:\"[^\"\n]{1,4096}\"|'[^'\n]{1,4096}'|[^\s\"'][^\r\n]{2,4093}\S)"
+                r"(?=[ \t]*(?:\r?\n|\Z))"
+                r"|\"[^\"\n]{4096}+(?=[^\"\n]*+\"[ \t]*(?:\r?\n|\Z))"
+                r"|'[^'\n]{4096}+(?=[^'\n]*+'[ \t]*(?:\r?\n|\Z))"
+                r"|[^\s\"'][^\r\n]{4094}+(?=[^\r\n]))"
+            ),
+            check=_holds_value,
+            group=1,
+            rest=_LINE_REST,
+        )
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+    ),
+)

@@ -36,6 +36,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise OSError("policy service answered with a redirect; refused")
 
 
+NoRedirect = _NoRedirect
+
+
 # What RFC 9110 allows in a field value and http.client sends (latin-1): visible characters,
 # spaces, tabs and obs-text. http.client refuses a CR, LF or other control character with an
 # error that quotes the whole header, secret included, so such a value is refused up front
@@ -50,6 +53,9 @@ def _check_headers(headers: Mapping[str, str], what: str) -> None:
             raise ValueError(f"{what} header {name!r} is not a valid header value")
 
 
+check_headers = _check_headers
+
+
 def _opener(host: str, *handlers: Any) -> urllib.request.OpenerDirector:
     """An opener from *handlers* that never uses a proxy for a loopback host.
 
@@ -61,12 +67,18 @@ def _opener(host: str, *handlers: Any) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers)
 
 
+opener = _opener
+
+
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     keys = [k for k, _ in pairs]
     if len(set(keys)) != len(keys):
         # Parsers disagree on which duplicate wins: an ambiguous answer is malformed.
         raise ValueError("duplicate key in policy service answer")
     return dict(pairs)
+
+
+unique_keys = _unique_keys
 
 
 def _is_loopback(host: str) -> bool:
@@ -76,6 +88,9 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+is_loopback = _is_loopback
 
 
 class HttpPolicyHook:

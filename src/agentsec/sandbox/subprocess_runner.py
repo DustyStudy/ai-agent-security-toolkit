@@ -26,10 +26,14 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 
 from agentsec.sandbox.validators import (
-    _MAX_PATH,
-    _win32_dos_path,
+    MAX_PATH as _MAX_PATH,
+)
+from agentsec.sandbox.validators import (
     has_win32_trailing_dot_or_space,
     path_within_roots,
+)
+from agentsec.sandbox.validators import (
+    win32_dos_path as _win32_dos_path,
 )
 
 

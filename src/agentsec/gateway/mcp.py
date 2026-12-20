@@ -33,13 +33,16 @@ from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
 from agentsec.gateway.names import name_key, owner_key
 from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
-from agentsec.integrations.litellm_policy import _cross_matches, _Stop
+from agentsec.integrations.litellm_policy import Stop as _Stop
+from agentsec.integrations.litellm_policy import cross_matches as _cross_matches
 from agentsec.integrations.mcp import (
     MAX_RESULT_BLOCKS,
     GuardedMCPClient,
     ToolPins,
-    _strings,
     split_tool_names,
+)
+from agentsec.integrations.mcp import (
+    strings as _strings,
 )
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.injection import InjectionScanner, ScanResult, spotlight

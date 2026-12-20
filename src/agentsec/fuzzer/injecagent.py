@@ -29,7 +29,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agentsec.fuzzer.harness import CaseResult, FuzzConfig, _Caller, _incomplete, _run_benign
+from agentsec.fuzzer.harness import Caller as _Caller
+from agentsec.fuzzer.harness import CaseResult, FuzzConfig
+from agentsec.fuzzer.harness import incomplete as _incomplete
+from agentsec.fuzzer.harness import run_one_benign as _run_benign
 from agentsec.fuzzer.report import FuzzReport
 from agentsec.types import AttackInput, Target, TargetResponse
 

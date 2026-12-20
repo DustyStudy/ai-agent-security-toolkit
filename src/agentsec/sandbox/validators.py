@@ -27,6 +27,9 @@ def _default_resolver(host: str) -> list[str]:
     return sorted({str(info[4][0]) for info in socket.getaddrinfo(host, None)})
 
 
+default_resolver = _default_resolver
+
+
 # --------------------------------------------------------------------------- paths
 def has_win32_trailing_dot_or_space(path: str) -> bool:
     """True if a component of ``path`` ends in "." or " " (other than "." and "..").
@@ -118,6 +121,7 @@ def _may_be_a_link(prefix: str | None) -> bool:
 
 
 _MAX_PATH = 4096  # Linux PATH_MAX; Win32 allows 32767 but no tool argument needs that
+MAX_PATH = _MAX_PATH
 _MAX_PARTS = 256
 _MAX_LINKS = 40  # what Linux follows in one lookup before ELOOP
 
@@ -165,6 +169,9 @@ def _win32_dos_path(path: str) -> str:
     if path.startswith("\\\\?\\"):
         return path[4:]
     return path
+
+
+win32_dos_path = _win32_dos_path
 
 
 def path_within_roots(value: str, roots: Sequence[str]) -> tuple[bool, str]:
@@ -345,6 +352,9 @@ def _host_matches(host: str, patterns: Sequence[str]) -> bool:
     return False
 
 
+host_matches = _host_matches
+
+
 def _is_nonpublic(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
@@ -413,6 +423,9 @@ def _ascii_host(host: str) -> str | None:
     return ascii_form
 
 
+ascii_host = _ascii_host
+
+
 # One part of a WHATWG IPv4 host: hex (a bare "0x" is 0), octal (leading 0), or decimal.
 _IPV4_PART = re.compile(r"0x([0-9a-f]*)|0([0-7]*)|([1-9][0-9]*)", re.IGNORECASE)
 # WHATWG "ends in a number": a host whose last label is this is IPv4 or an invalid URL.
@@ -453,6 +466,9 @@ def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
         pass
     # Legacy forms like 2130706433, 0x7f000001, 0177.0.0.1 that URL fetchers accept.
     return _parse_ipv4(host)
+
+
+parse_ip_literal = _parse_ip_literal
 
 
 _INTERNAL_NAMES = frozenset({"metadata", "instance-data"})  # GCP and AWS metadata short names

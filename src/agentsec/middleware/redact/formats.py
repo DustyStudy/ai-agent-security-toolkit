@@ -1,0 +1,400 @@
+"""Rule families for key/value formats: assignments, YAML, name/value pairs, line values."""
+
+from __future__ import annotations
+
+import functools
+import re
+from collections.abc import Callable
+
+from agentsec.middleware.redact.fragments import _REDACTED
+from agentsec.middleware.redact.rule import _Rule
+from agentsec.middleware.redact.values import (
+    _ESCAPE,
+    _LITERAL_PREFIX,
+    _NAME_LITERAL,
+    _SCHEME_REFERENCE,
+    _fstring_literal,
+    _list_rule,
+    _not_a_closer,
+)
+
+
+def _assignment_rules(
+    kind: str, key: str, check: Callable[[re.Match[str]], bool] | None
+) -> tuple[_Rule, ...]:
+    """Unquoted, double-quoted and single-quoted values after ``key``.
+
+    Quoted values may hold spaces and escapes, so they get their own rules. ``check`` vets
+    the unquoted value only: a quoted one is a literal, unless its "quote" closed the string
+    the key is in (input("Password: ") leaves ")").
+    """
+    return (
+        _Rule(
+            kind,
+            "secret",
+            # A shorter first part counts when a backslash continues it (KEY=ab\, KEY=\).
+            re.compile(
+                key
+                + r"(?!\\{0,7}[\"'])"
+                + _REDACTED
+                + r"([^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n))"
+            ),
+            check=check,
+            group=1,
+            # A trailing backslash continues the value on the next line (shell, .properties).
+            rest=re.compile(r"(?:(?<=\\)\r?\n[ \t]*[^\s\"'&,;]*+)*+"),
+        ),
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                key
+                + _LITERAL_PREFIX
+                + r"\"(?!\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|"
+                + _ESCAPE
+                + r"){1,4096})\"?"
+            ),
+            check=_not_a_closer,
+            group=1,
+            rest=re.compile(r"(?:[^\"\\\n]|" + _ESCAPE + r")*+"),
+        ),
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                key
+                + _LITERAL_PREFIX
+                + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|"
+                + _ESCAPE
+                + r"){1,4096})'?"
+            ),
+            check=_not_a_closer,
+            group=1,
+            rest=re.compile(r"(?:[^'\\\n]|" + _ESCAPE + r")*+"),
+        ),
+        # Python triple quotes ("""x""", '''x'''), which may span lines.
+        *(
+            _Rule(
+                kind,
+                "secret",
+                re.compile(
+                    key
+                    + _LITERAL_PREFIX
+                    + "("
+                    + q
+                    + r")(?!\[REDACTED:[a-z_]+\]\1)((?:(?!\1)[^\\]|\\[\s\S]){1,4096})"
+                ),
+                check=lambda m: _fstring_literal(m, 2),
+                group=2,
+                rest=re.compile("(?:(?!" + q + r")[^\\]|\\[\s\S])*+"),
+            )
+            for q in ('"""', "'''")
+        ),
+        # A value in backslash-escaped quotes (\"x\"): it ends at the next escaped quote.
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                key
+                + r"\\{1,7}\"(?!\[REDACTED:[a-z_]+\]\\)"
+                + r"((?:[^\"\\\n]|\\(?!\\{0,7}\")[^\n]){1,4096})"
+            ),
+            group=1,
+            rest=re.compile(r"(?:[^\"\\\n]|\\(?!\\{0,7}\")[^\n])*+"),
+        ),
+        _list_rule(kind, key),
+    )
+
+
+_LINE_START = r"(?m:^)[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?[\w.-]{0,64}?"
+# The value runs to a blank, so after redaction only a blank or the end follows the placeholder.
+_LINE_VALUE = r"(?!\\{0,7}[\"'])(?!\[REDACTED:[a-z0-9_]+\](?:\s|$))(\S{4,})"
+# Anywhere else (ENV KEY=..., set KEY=..., -e "KEY=...", `KEY=...`), a '&', ',' or ';' in the
+# value's first 4 characters fails closed: the value runs to whitespace or a quote, unless the
+# separator starts the next field (Password=abc;Database=app) or no 4-character run follows
+# (token: str, x: int). The lookaheads are bounded: unbounded, "pw=a;!" repeated is quadratic.
+_SPLIT_VALUE = (
+    r"(?!\\{0,7}[\"'])" + _REDACTED + r"(?![^\s\"'&,;]{4})"
+    r"(?![^\s\"'`]{0,64}?[&,;][\w.-]{1,64}[=:])"
+    r"((?=[^\s\"'`]{0,64}?[^\s\"'`&,;=:]{4})[^\s\"'`]{4,})"
+)
+# A value that is a call or a fallback expression carries its literal later on the line:
+# os.environ.get("X", "lit"), getenv("X") or "lit", process.env.X || "lit", new String("lit"),
+# ConvertTo-SecureString "lit". The value runs to the last literal or closing bracket before ";"
+# or the line end (fail closed: a later field on the line goes too), or through a literal cut
+# off at the end. A bracket closed on a later line (black wraps a long call as
+# get(\n    "X", "lit"\n)) and a backslash continuation carry the value across lines.
+# Also from a quoted first argument whose call the typed operator took (x: str = getenv("X", ...
+_QUOTED = r"\"(?:[^\"\\\n]|\\.){0,4096}\"|'(?:[^'\\\n]|\\.){0,4096}'|`[^`\n]{0,4096}`"
+
+
+def _not_scheme_reference(group: int) -> Callable[[re.Match[str]], bool]:
+    # Adjacent literals (group 3) that are both names are a lookup or a rename:
+    # replace("password", "token").
+    return lambda m: (
+        not _SCHEME_REFERENCE.fullmatch(m.group(group))
+        and (group != 3 or not _NAME_LITERAL.fullmatch(m.group(group)))
+    )
+
+
+def _brackets(inner: str) -> str:
+    return r"\((?:" + inner + r"){0,256}\)|\[(?:" + inner + r"){0,256}\]"
+
+
+# Balanced brackets up to 3 deep, which may span lines. Each element starts with a different
+# character, so there is one parse and a failed match backtracks linearly.
+_IN_BRACKETS = r"[^()\[\]\"'`]|" + _QUOTED
+_BRACKETED = _brackets(_IN_BRACKETS + "|" + _brackets(_IN_BRACKETS + "|" + _brackets(_IN_BRACKETS)))
+# await getSecret(...), not getenv (...), [getenv("X"), "lit"]: keyword prefixes, a blank before
+# the bracket, and a value that opens with a bracket.
+_EXPR_HEAD = (
+    r"(?:(?:new|await|yield|typeof|not)[ \t]+){0,2}[A-Za-z_$][\w$.:\[\]-]{0,128}"
+    r"(?=[ \t]*[(\[]|[ \t]*(?:\|\||\?\?|or\b)|[ \t]+[rRbBuUfF]{0,2}[\"'`])"
+)
+# Atomic: a bracket closed later is never re-read as an unclosed one when the match
+# backtracks. An unclosed bracket is one character and the value stays on its line.
+# One element: a run of up to 64 plain characters, a closing ")" or "]", a quoted string or
+# a whole bracket. Every failed start reads up to the cap, so 256 single characters cost
+# seconds on 200K characters of "pw=a[[" repeated. A run holds no closer, so the value can
+# still end after any ")" or "]".
+_EXPR_ELEM = (
+    r"[^\r\n;\"'`()\[\]\\]{1,64}+|[)\]]|\\(?:\r?\n|(?![\r\n]))|"
+    + _QUOTED
+    + r"|(?>"
+    + _BRACKETED
+    + r"|[(\[])"
+)
+_EXPR_VALUE = (
+    r"((?:(?=[(\[]\s{0,64}"
+    + _EXPR_HEAD
+    + ")|"
+    + _EXPR_HEAD
+    + r"|(?<=\()(?=(?:"
+    + _QUOTED
+    + r")[ \t]*(?:,|\)[ \t]*(?:\|\||\?\?|or\b))))"
+    # 16 elements, then the rest of the line up to ";" (or past it once a quote opens): a
+    # longer expression fails closed rather than ending at an earlier ")" with a literal after
+    # it. Under 16, the value ends at its last closer or quote.
+    r"(?:(?:" + _EXPR_ELEM + r"){16}[^\r\n;\"'`]*+(?:[\"'`][^\r\n]*)?"
+    r"|(?:" + _EXPR_ELEM + r"){0,15}(?:(?<=[\"'`)\]])|[\"'`][^\r\n]*)))"
+)
+
+
+# Each node property must end at a blank, so a run of "!" has one reading (no exponential
+# split). Blank lines inside the block are part of it. ``indicator``: the block header;
+# ``indent``: what the value's indent must start with (group bi is that indent).
+def _yaml_block(indicator: str, indent: str = "") -> str:
+    return (
+        r"[ \t]*+:(?:[ \t]*+(?:!\S{0,64}|&\S{1,64})(?=[ \t])){0,4}[ \t]*+"
+        + indicator
+        + r"[ \t]*+(?:#[^\n]{0,256})?\r?\n(?:[ \t]*+\r?\n)*+(?P<bi>"
+        + indent
+        + r"[ \t]+)"
+        + _REDACTED
+        + r"(\S[^\r\n]*(?:(?:\r?\n[ \t]*(?=\r?\n))*\r?\n(?P=bi)[^\r\n]*){0,256})"
+    )
+
+
+_YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
+
+_URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
+# A field list's flag word under a credential label (Password:\n- required), not a value.
+_NOT_A_FLAG_WORD = r"(?!(?i:required|optional|yes|no|none|n/a)[ \t]*(?:<|\r?\n|\Z))"
+
+# {name, value} objects: the field that names the entry and the one that holds its value
+# (HAR, k8s/ECS env, SSM Name/Value, CloudFormation ParameterKey/ParameterValue, 1Password
+# label/value, Beanstalk OptionName/Value).
+_NV_LABEL = r"(?i:name|key|label|parameter_?(?:key|name)|option_?name|variable)"
+_NV_VALUE = r"(?i:value|parameter_?value)"
+# Other fields of the same object between the two, field by field (so the scan never leaves
+# the object): a string, number or literal, or an object or array ("tags": {}) nested up to 3
+# deep ("meta": {"a": {"b": 1}}). Group 1 is the quote. Lazily, and each field has one parse
+# (runs and repeats are possessive), so a failed scan is linear.
+# shortcut: deeper nesting hides the pair from the text rules (a regex cannot count brackets);
+# scan_args pairs dicts structurally.
+_NEST_RUN = r"[^{}\[\]]{1,1024}+"
+# A string in group 1's quotes, of any length.
+_NV_STR = r"\1(?:(?!\1)(?:[^\\\n]|\\.))*+\1"
+
+
+def _nest(inner: str) -> str:
+    return r"\{(?:" + inner + r"){0,4096}+\}|\[(?:" + inner + r"){0,4096}+\]"
+
+
+def _nested(run: str) -> str:
+    return _nest(run + "|" + _nest(run + "|" + _nest(run)))
+
+
+_NESTED = _nested(_NEST_RUN)
+_NV_FIELD = (
+    # A key or string field of any length (possessive, so one parse): a long one, or one with
+    # a quote or bracket in it, cannot break the pair. Strings in a nested value are read as
+    # strings ({"a": "{"}); if that does not parse (an escaped quote in escaped text), as runs.
+    _NV_STR
+    + r"[ \t]*:\s*(?:"
+    + _NV_STR
+    + "|(?>"
+    + _nested(r"(?:(?!\1)[^{}\[\]]){1,1024}+|" + _NV_STR)
+    + "|"
+    + _NESTED
+    + r")|[\w.+-]{1,64})"
+)
+# shortcut: up to 32 fields between them (a scan per "name"/"value" key reads that many);
+# raise it if real objects carry more.
+_NV_GAP = r"(?:\s*+,\s*+" + _NV_FIELD + r"){0,32}?\s*"
+# YAML lines between "- name: X" and "value: y": comments, blank lines, other keys of the same
+# entry (any key, any value length) and block scalar lines, but not a new list item, a
+# document separator (--- or ...) or a line indented less than the first key (another
+# mapping). _YAML_IN is that indent: the line's own (group yi) plus one if it began "- "
+# (ys: the blanks after the "- " beyond the first).
+# shortcut: at most 16 lines between them; raise it if real entries carry more.
+_YAML_START = r"(?m:^)(?P<yi>[ \t]*)(?P<yd>-[ \t](?P<ys>[ \t]*+))?"
+_YAML_IN = r"(?P=yi)(?(yd)[ \t])"
+# The other key's column: exactly the first key's, so a deeper line in the gap is a
+# nested mapping's field (options:\n    value: x), not the entry's.
+_YAML_KEY_IN = r"(?P=yi)(?(yd)[ \t]{2}(?P=ys))"
+# Each line is atomic: a blank line reads as both branches, and retrying the other one on a
+# failed scan was exponential in the gap length.
+# A dash line deeper than the entry is a nested list inside it (tags:\n    - a).
+_YAML_GAP = (
+    r"(?>(?!(?P=yi)-[ \t])(?!(?:---|\.\.\.)(?!\S))(?:(?=[ \t]*(?:#|\r?\n))|"
+    + _YAML_IN
+    + r")[^\r\n]*+\r?\n){0,16}?"
+)
+# A key in optional quotes ("name":), and anchors and tags before a scalar (&n, !!str).
+_YAML_Q = r"[\"']?"
+_YAML_NODE_PROPS = r"(?:[&!]\S{0,64}+[ \t]++){0,4}+"
+_YAML_NAME = (
+    _YAML_Q + _NV_LABEL + _YAML_Q + r":[ \t]*" + _YAML_NODE_PROPS + r"[\"']?[^\s\"']{0,128}?"
+)
+# An inline value (not a block header): a quoted one runs to its closing quote, across lines,
+# for up to 4096 characters (an unclosed quote does not withhold the rest of the text; past
+# the cap the rest of that line is withheld).
+_YAML_INLINE = (
+    r":[ \t]+(?!"
+    + _YAML_NODE_PROPS
+    + r"[|>][1-9+-]{0,2}[ \t]*(?:#|\r?\n|\Z))"
+    + _REDACTED
+    + r"(\"(?:[^\"\\]|\\[\s\S]){0,4096}+\"?|'[^']{0,4096}+'?|\S[^\r\n]{0,4095}+)"
+)
+
+
+def _yaml_rest(m: re.Match[str]) -> re.Pattern[str]:
+    """An inline value's rest: its line, then the lines deeper than the entry's keys (a plain
+    scalar's continuation lines, or a quoted one's cut at the cap), at most 256."""
+    key_in = re.escape(m["yi"]) + (r"[ \t]{2}" + re.escape(m["ys"]) if m["yd"] else "")
+    return re.compile(r"(?:[^\r\n]*\S)?(?:\r?\n" + key_in + r"[ \t]+\S(?:[^\r\n]*\S)?){0,256}+")
+
+
+# The key's column: its indent, past a list entry's "- ".
+_LINE_INDENT = re.compile(r"[ \t]*+(?:-[ \t]++)?")
+_NO_REST = re.compile("")
+
+
+@functools.lru_cache(maxsize=1024)
+def _deeper_lines(key_col: int) -> re.Pattern[str]:
+    # One token per line, not a comment: a line with blanks (a stack frame under
+    # "Password: expired") is not a secret's continuation. Block scalars have their own rule.
+    return re.compile(
+        r"(?:[ \t]*+\r?\n[ \t]{"
+        + str(key_col)
+        + r"}[ \t]+[^\s#]\S*+(?=[ \t]*+(?:\r?\n|\Z))){0,256}+"
+    )
+
+
+def _line_rest(m: re.Match[str]) -> re.Pattern[str]:
+    """A YAML key's plain value (password: x) goes on over lines deeper than the key, as
+    _yaml_rest reads them; KEY=x has no continuation lines."""
+    ind = _LINE_INDENT.match(m.string, m.start())
+    if ind is None or "=" in m.string[m.start() : m.start(1)]:
+        return _NO_REST
+    return _deeper_lines(ind.end() - m.start())
+
+
+# A block scalar (value: |) or a plain scalar on the next lines, deeper than the entry.
+_YAML_NV_BLOCK = _yaml_block(r"(?:[|>][1-9+-]{0,2})?", _YAML_IN)
+
+
+def _yaml_name_first(name: str, value: str) -> re.Pattern[str]:
+    return re.compile(
+        _YAML_START
+        + _YAML_NAME
+        + name
+        + r"[\"']?[ \t]*(?:#[^\r\n]*)?\r?\n"
+        + _YAML_GAP
+        + _YAML_KEY_IN
+        + _YAML_Q
+        + _NV_VALUE
+        + _YAML_Q
+        + value
+    )
+
+
+def _yaml_value_first(name: str, value: str) -> re.Pattern[str]:
+    return re.compile(
+        _YAML_START
+        + _YAML_Q
+        + _NV_VALUE
+        + _YAML_Q
+        + value
+        + r"[^\r\n]*+\r?\n(?="
+        + _YAML_GAP
+        + _YAML_KEY_IN
+        + _YAML_NAME
+        + name
+        + r"[\"']?[ \t]*(?:#|\r?\n|\Z))"
+    )
+
+
+# The same pair with "=" or ":" after unquoted keys: Terraform HCL (env { name = "X" ... }),
+# TOML, YAML flow mappings ({name: X, value: y}), CloudFormation shorthand
+# (ParameterKey=X,ParameterValue=y) and helm --set (env[0].name=X,env[0].value=y). Fields of
+# the same entry may sit between, but not another entry's name.
+_KEY_PATH = r"(?:[\w\[\]-]{1,32}\.){0,4}"
+_NVU_SEP = r"\s*+[,;]?\s*+"
+_NVU_FIELD = (
+    r"(?!"
+    + _KEY_PATH
+    + _NV_LABEL
+    + r"[ \t]*[:=])"
+    + _KEY_PATH
+    + r"[\w-]{1,64}+[ \t]*[:=][ \t]*(?:\"[^\"\n]{0,1024}\"|'[^'\n]{0,1024}'|"
+    + _NESTED
+    + r"|[^\s,;{}\[\]\"']{1,256}+)"
+)
+
+
+_NVU_GAP = r"(?:" + _NVU_SEP + _NVU_FIELD + r"){0,16}?" + _NVU_SEP
+# The value key's path (env[0].value) only after a gap: a match that starts there would try
+# the path at every word character.
+_NVU_VALUE_KEY = r"(?<![\w-])" + _NV_VALUE + r"[ \t]*[:=][ \t]*" + _REDACTED
+
+
+# A Python string or bytes prefix before a quote (name=b'x-api-key', value=b'...').
+_STR_PREFIX = r"(?i:[rbuf]{1,2})?"
+
+
+def _nvu_name(name: str) -> str:
+    return (
+        r"(?<![\w-])"
+        + _NV_LABEL
+        + r"[ \t]*[:=][ \t]*"
+        + _STR_PREFIX
+        + r"(?:\"[^\"\n]{0,128}?"
+        + name
+        + r"\"|'[^'\n]{0,128}?"
+        + name
+        + r"'|[^\s\"',;{}]{0,128}?"
+        + name
+        + r")(?=[\s,;})\]]|\Z)"
+    )
+
+
+# A character of a Markdown cell's value: an escaped pipe (x7\|y) does not end the cell.
+_MD_CELL_CHAR = r"[^\s|\\]|\\[^\s]|\\(?=\s|$)"
+# A short qualifier after a table label: | Admin password (default) | x |.
+_QUALIFIER = r"(?:[ \t]*\([^()|<>\n]{0,48}\))?"
+# Inline HTML tags around a table cell's text: <td><b>Password</b></td>, <td><code>x</code>.
+_OPEN_TAGS = r"(?:\s{0,64}<[A-Za-z][^<>\n]{0,64}>){0,4}\s*"
+# Possessive end: a "<" must follow, and a backtracking \s* split a blank run quadratically.
+_CLOSE_TAGS = r"(?:\s{0,64}</[A-Za-z][A-Za-z0-9]{0,9}>){0,4}?\s*+"

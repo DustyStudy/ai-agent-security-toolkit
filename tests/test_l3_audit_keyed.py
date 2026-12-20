@@ -8,7 +8,7 @@ import os
 
 import pytest
 
-from agentsec.cli_l3 import add_verify_args, run_verify
+from agentsec.commands.audit_keys import add_verify_args, run_verify
 from agentsec.middleware.audit import (
     AuditLogger,
     FileSink,
@@ -252,7 +252,7 @@ def test_outcome_to_dict_shape_is_accepted():
 
 
 def test_export_prints_only_verified_records(tmp_path, capsys, monkeypatch):
-    from agentsec.cli_l3 import cmd_export
+    from agentsec.commands.audit_keys import cmd_export
 
     monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
     p = tmp_path / "a.jsonl"

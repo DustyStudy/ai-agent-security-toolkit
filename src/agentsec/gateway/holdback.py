@@ -21,26 +21,56 @@ from bisect import bisect_left
 from urllib.parse import unquote
 
 from agentsec.middleware.redact import (
-    _CSV_HEADER_CELL,
-    _DELIM_ROW,
-    _HEADER_LABEL,
-    _PSV_HEADER_CELL,
-    _fold_char,
-    _table_cells,
+    CSV_HEADER_CELL as _CSV_HEADER_CELL,
+)
+from agentsec.middleware.redact import (
+    DELIM_ROW as _DELIM_ROW,
+)
+from agentsec.middleware.redact import (
+    HEADER_LABEL as _HEADER_LABEL,
+)
+from agentsec.middleware.redact import (
+    PSV_HEADER_CELL as _PSV_HEADER_CELL,
+)
+from agentsec.middleware.redact import (
     fold,
 )
+from agentsec.middleware.redact import (
+    fold_char as _fold_char,
+)
+from agentsec.middleware.redact import (
+    table_cells as _table_cells,
+)
 from agentsec.middleware.validators import (
-    _TAG_NAME,
-    _VOID_TAGS,
+    TAG_NAME as _TAG_NAME,
+)
+from agentsec.middleware.validators import (
+    VOID_TAGS as _VOID_TAGS,
+)
+from agentsec.middleware.validators import (
     OutputGuard,
-    _hides,
-    _parens,
-    _pct_rounds,
-    _skips,
-    _string_levels,
-    _unescape,
-    _variants,
     css_decoded,
+)
+from agentsec.middleware.validators import (
+    hides as _hides,
+)
+from agentsec.middleware.validators import (
+    parens as _parens,
+)
+from agentsec.middleware.validators import (
+    pct_rounds as _pct_rounds,
+)
+from agentsec.middleware.validators import (
+    skips as _skips,
+)
+from agentsec.middleware.validators import (
+    string_levels as _string_levels,
+)
+from agentsec.middleware.validators import (
+    unescape as _unescape,
+)
+from agentsec.middleware.validators import (
+    variants as _variants,
 )
 
 FENCE = "```"

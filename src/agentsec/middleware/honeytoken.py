@@ -35,8 +35,10 @@ from agentsec.middleware.validators import (
     Action,
     ProtectedStringValidator,
     Violation,
-    _bare,
     argument_text,
+)
+from agentsec.middleware.validators import (
+    bare as _bare,
 )
 from agentsec.types import Action as Decision
 from agentsec.types import Outcome

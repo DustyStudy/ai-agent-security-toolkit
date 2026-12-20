@@ -26,7 +26,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
-from agentsec.fuzzer.harness import BenignResult, CaseResult, FuzzConfig, _error_text
+from agentsec.fuzzer.harness import BenignResult, CaseResult, FuzzConfig
+from agentsec.fuzzer.harness import error_text as _error_text
 from agentsec.fuzzer.report import FuzzReport
 from agentsec.fuzzer.targets import is_loopback
 

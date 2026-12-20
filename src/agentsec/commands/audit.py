@@ -1,0 +1,181 @@
+"""``agentsec audit verify|summary``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import Counter
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Any
+
+from agentsec.commands import audit_keys
+from agentsec.middleware.audit import read_records
+from agentsec.sarif import clean
+
+ORDER = 30
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    try:
+        if args.action == "summary":
+            return _audit_summary(args)
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return audit_keys.run_verify(args)
+
+
+def _iso(text: str) -> datetime:
+    when = datetime.fromisoformat(text)
+    return when if when.tzinfo else when.replace(tzinfo=UTC)  # the logger writes UTC
+
+
+def _decision(data: dict[str, Any]) -> str | None:
+    """The decision a record carries: the guard's ``verdict``, or the MCP gateway's ``allowed``."""
+    verdict, allowed = data.get("verdict"), data.get("allowed")
+    if isinstance(verdict, str):
+        return verdict
+    if isinstance(allowed, bool):
+        return "allow" if allowed else "deny"
+    return None
+
+
+_TOP = 10
+
+
+def _audit_summary(args: argparse.Namespace) -> int:
+    events: Counter[str] = Counter()
+    decisions: Counter[str] = Counter()
+    denied_tools: Counter[str] = Counter()
+    denied_actors: Counter[str] = Counter()
+    total = 0
+
+    def tally(records: Iterator[Any]) -> Iterator[Any]:
+        nonlocal total
+        for rec in records:
+            # Counted only when the verifier asks for the next record, which it does not do
+            # after one that fails: nothing at or past the first bad record is summarised.
+            yield rec
+            total += 1
+            if not isinstance(rec, dict):
+                continue
+            # Log values are untrusted text: bounded and de-fanged before they are kept.
+            if args.actor not in (None, rec.get("actor")):  # filters match the raw value
+                continue
+            if args.event not in (None, rec.get("event")):
+                continue
+            actor, event = clean(str(rec.get("actor"))), clean(str(rec.get("event")))
+            if args.since or args.until:
+                try:
+                    when = _iso(str(rec.get("ts")))
+                except ValueError:
+                    continue
+                if (args.since and when < args.since) or (args.until and when >= args.until):
+                    continue
+            events[event] += 1
+            data = rec.get("data")
+            if not isinstance(data, dict):
+                continue
+            decision = _decision(data)
+            if decision is None:
+                continue
+            decisions[clean(decision)] += 1
+            if decision == "deny":
+                denied_actors[actor] += 1
+                tool = data.get("tool")
+                if isinstance(tool, str):  # an output validation names no tool
+                    denied_tools[clean(tool)] += 1
+
+    if args.no_verify and (args.checkpoint or args.pubkey or args.require_keyed):
+        print("error: --no-verify cannot be combined with verify options", file=sys.stderr)
+        return 2
+    if args.no_verify:
+        bad: list[str] = []
+        for _ in tally(read_records(args.file, bad, exact=False)):
+            pass
+        if bad:
+            print(f"warning: stopped reading: {bad[0]}", file=sys.stderr)
+    else:
+        # The same checks as `audit verify`: --key, --checkpoint, --pubkey, --require-keyed.
+        result, _ = audit_keys._verify(args, tally)
+        code = result if isinstance(result, int) else audit_keys.failed(result)
+        if code is not None:
+            if code == 1:
+                print(
+                    "No summary: the log failed verification. --no-verify summarises it anyway.",
+                    file=sys.stderr,
+                )
+            return code
+        if not total and not args.allow_empty:  # as `audit verify`: an emptied log has none
+            print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
+            return 2
+
+    sections = {
+        "events": dict(events.most_common()),
+        "decisions": dict(decisions.most_common()),
+        "denied_tools": dict(denied_tools.most_common(_TOP)),
+        "denied_actors": dict(denied_actors.most_common(_TOP)),
+    }
+    matched = sum(events.values())
+    if args.json:
+        summary = {"verified": not args.no_verify, "records": total, "matched": matched}
+        print(json.dumps({**summary, **sections}, indent=2))
+        return 0
+    status = "UNVERIFIED (--no-verify)" if args.no_verify else "OK: chain intact"
+    print(f"{status}, {total} record(s), {matched} matched")
+    titles = ("By event", "By decision", f"Top {_TOP} denied tools", f"Top {_TOP} denied actors")
+    for title, counts in zip(titles, sections.values(), strict=True):
+        if counts:
+            width = max(map(len, counts))
+            print(f"\n{title}:")
+            for name, n in counts.items():
+                print(f"  {name:<{width}}  {n}")
+    return 0
+
+
+def register(sub: Any) -> None:
+    a = sub.add_parser("audit", help="Audit-log utilities.")
+    a_sub = a.add_subparsers(dest="action", required=True)
+    av = a_sub.add_parser("verify", help="Verify a hash-chained JSONL audit log.")
+    av.add_argument("file")
+    av.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="exit 0 for a log with zero records (default: exit 2, as a truncated log has none)",
+    )
+    av.add_argument(
+        "--checkpoint",
+        help="JSON file from AuditLogger.checkpoint(), kept off the agent host, or a directory "
+        "of them (one replica's anchors: every one is checked); the log must still hold each "
+        "anchored record unchanged (detects tail truncation and a rebuilt or replaced log)",
+    )
+    audit_keys.add_verify_args(av)
+    asum = a_sub.add_parser(
+        "summary",
+        help="Count events, decisions and denials in an audit log (verifies the chain first).",
+    )
+    asum.add_argument("file")
+    asum.add_argument("--since", type=_iso, help="ISO timestamp; keep records at or after it")
+    asum.add_argument("--until", type=_iso, help="ISO timestamp; keep records before it")
+    asum.add_argument("--actor", help="keep records of this actor")
+    asum.add_argument("--event", help="keep records of this event type")
+    asum.add_argument("--json", action="store_true", help="print JSON instead of a table")
+    asum.add_argument(
+        "--checkpoint",
+        help="anchor file or directory, as for `audit verify`; a log that does not hold every "
+        "anchored record is not summarised (exit 1)",
+    )
+    audit_keys.add_verify_args(asum)
+    asum.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="exit 0 for a log with zero records (default: exit 2, as for `audit verify`)",
+    )
+    asum.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="summarise a log that fails chain verification; the result is not trustworthy",
+    )
+    a.set_defaults(func=cmd_audit)

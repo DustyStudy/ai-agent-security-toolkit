@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from agentsec.configscan import ConfigFinding
-from agentsec.middleware.injection import InjectionScanner, _emoji_base, _script_or_emoji
+from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.injection import emoji_base as _emoji_base
+from agentsec.middleware.injection import script_or_emoji as _script_or_emoji
 from agentsec.middleware.redact import fold
 
 MAX_FILE_BYTES = 16 * 1024 * 1024

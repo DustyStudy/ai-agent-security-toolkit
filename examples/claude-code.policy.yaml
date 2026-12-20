@@ -12,7 +12,7 @@
 #
 # Add --block-approvals to the command to block, not ask, when a call needs approval.
 # In auto mode a hook's "ask" still goes to the prompt (Claude Code hooks docs); use the flag where nobody answers it.
-version: 1
+version: 2
 
 # Once the session has fetched web content, called an MCP tool or run a shell command, shell
 # commands, file writes and further fetches go to the human through Claude Code's own

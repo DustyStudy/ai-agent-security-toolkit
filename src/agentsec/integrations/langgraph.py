@@ -21,7 +21,8 @@ from __future__ import annotations
 from typing import Any
 
 from agentsec.integrations import refusal
-from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard, _warn_if_shared
+from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
+from agentsec.sandbox.guard import warn_if_shared as _warn_if_shared
 from agentsec.types import ToolCall
 
 __all__ = ["GuardedToolCalls"]

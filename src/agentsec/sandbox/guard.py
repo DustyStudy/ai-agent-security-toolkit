@@ -106,6 +106,7 @@ class ToolDenied(PermissionError):
 
 
 _TAINT_PREFIX = "session has ingested untrusted content"
+TAINT_PREFIX = _TAINT_PREFIX
 _DATAFLOW_PREFIX = "arguments repeat sensitive data a tool returned"
 _RATE_PREFIX = "session rate limit of"
 _RATE_HISTORY_S = 3600.0
@@ -1299,6 +1300,9 @@ def _warn_if_shared(session: Session | None) -> None:
             UserWarning,
             stacklevel=3,
         )
+
+
+warn_if_shared = _warn_if_shared
 
 
 def _is_coroutine_callable(fn: Callable[..., Any]) -> bool:

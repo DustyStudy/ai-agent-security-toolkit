@@ -58,9 +58,11 @@ from agentsec.integrations.claude_code_git import (
 from agentsec.middleware.audit import INJECTION_SIGNAL, AuditLogger, FileSink
 from agentsec.middleware.injection import InjectionScanner, ScanResult
 from agentsec.sandbox import Policy, Session, ToolGuard
-from agentsec.sandbox.guard import _TAINT_PREFIX, Decision, Verdict
+from agentsec.sandbox.guard import TAINT_PREFIX as _TAINT_PREFIX
+from agentsec.sandbox.guard import Decision, Verdict
 from agentsec.sandbox.policy import dns_check_enabled
-from agentsec.sandbox.validators import Resolver, _default_resolver, check_arg
+from agentsec.sandbox.validators import Resolver, check_arg
+from agentsec.sandbox.validators import default_resolver as _default_resolver
 from agentsec.types import ToolCall
 
 BLOCK = 2  # the only exit code Claude Code treats as "do not run the tool"
@@ -147,9 +149,15 @@ def _locked(path: Path) -> Iterator[None]:
         yield
 
 
+locked = _locked
+
+
 def _state_file(state_dir: Path, session_id: str) -> Path:
     # Hashed: the id comes from the hook input and must not be able to name a path.
     return state_dir / (hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32] + ".jsonl")
+
+
+state_file = _state_file
 
 
 def taint_unread(raw: bytes, state_dir: str | Path) -> None:

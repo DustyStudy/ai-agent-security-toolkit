@@ -1,0 +1,10 @@
+# Literal regex sources of agentsec.middleware.dlp, loaded by agentsec.rules.load("dlp", "dlp").
+# Single-quoted: no escapes, so each pattern is byte-for-byte the source string ('' is one ').
+# Bump ruleset_version whenever a pattern changes.
+schema_version: 1
+ruleset_version: "1.0.0"
+rules:
+  - id: named.scheme_var
+    pattern: '\$(?:[A-Z][A-Z0-9_]{0,63}|\{[A-Za-z_][A-Za-z0-9_]{0,63}\})'
+  - id: named.random_name
+    pattern: '[A-Za-z][0-9]+[A-Za-z]+[0-9]'

@@ -28,9 +28,11 @@ from typing import Any
 from urllib.parse import quote
 
 from agentsec import __version__
-from agentsec.configscan import ConfigFinding, _linked, scan_config, show
+from agentsec.configscan import ConfigFinding, scan_config, show
+from agentsec.configscan import linked as _linked
 from agentsec.sarif import INFORMATION_URI, SARIF_SCHEMA, clean
-from agentsec.workflowscan import _AGENT, scan_workflows
+from agentsec.workflowscan import AGENT as _AGENT
+from agentsec.workflowscan import scan_workflows
 
 # Files listed before the walk stops (reported as an "oversized" finding on ".").
 MAX_FILES = 50_000

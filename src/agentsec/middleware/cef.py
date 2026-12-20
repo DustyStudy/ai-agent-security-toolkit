@@ -196,6 +196,9 @@ def _record_severity(record: dict[str, Any], event: str, data: dict[str, Any]) -
     return sev
 
 
+record_severity = _record_severity
+
+
 def _epoch_ms(timestamp: Any) -> int | None:
     try:
         return int(datetime.fromisoformat(str(timestamp)).timestamp() * 1000)

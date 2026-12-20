@@ -41,11 +41,15 @@ from agentsec.integrations.litellm_policy import (
     Blocked,
     Checker,
     PluginConfig,
-    _Mark,
-    _mark,
     apply_edits,
     identity,
     remember,
+)
+from agentsec.integrations.litellm_policy import (
+    Mark as _Mark,
+)
+from agentsec.integrations.litellm_policy import (
+    mark as _mark,
 )
 from agentsec.integrations.litellm_rag import fence_retrieved
 from agentsec.middleware import redact as redact_rules

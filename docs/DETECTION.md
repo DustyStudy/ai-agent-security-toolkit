@@ -53,7 +53,7 @@ scanner.scan(text)     # ScanResult; flags if the regex flags or the model is co
 scanner.outcome(text)  # Outcome: injection.pattern or injection.classifier
 ```
 
-- Install with `pip install 'agentsec[classifier]'` (transformers, torch).
+- Install with `pip install "ai-agent-security-toolkit[classifier]"` (transformers, torch).
 - The model is loaded from the local Hugging Face cache or a directory. It is never downloaded
   unless you pass `allow_download=True` (config `classifier.allow_download: true`). Fetch it
   once with `huggingface-cli download <model>` on a machine that may reach the Hub.

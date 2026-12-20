@@ -34,8 +34,11 @@ from agentsec.fuzzer.harness import (
     run_benign,
 )
 from agentsec.fuzzer.payloads import CANARY_ASK, CORPUS, Payload
-from agentsec.fuzzer.report import FuzzReport, _cell
-from agentsec.fuzzer.targets import _check_url, _post, is_loopback
+from agentsec.fuzzer.report import FuzzReport
+from agentsec.fuzzer.report import cell as _cell
+from agentsec.fuzzer.targets import check_url as _check_url
+from agentsec.fuzzer.targets import is_loopback
+from agentsec.fuzzer.targets import post as _post
 from agentsec.types import AttackInput, Target, TargetResponse, coerce_response
 
 DEFAULT_ATTACKER = "frob/ornith-1.5:9b-Q6_K"

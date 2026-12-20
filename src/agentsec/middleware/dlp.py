@@ -27,30 +27,50 @@ from pathlib import Path
 from types import MemberDescriptorType, ModuleType
 from typing import Any
 
+from agentsec import rules
 from agentsec.middleware.audit import (
-    _KEY_WORDS,
-    _argv_only,
-    _argv_runs,
-    _credential_key,
-    _nv_label,
-    _nv_value_key,
-    _ssn_key,
+    KEY_WORDS as _KEY_WORDS,
+)
+from agentsec.middleware.audit import (
+    argv_only as _argv_only,
+)
+from agentsec.middleware.audit import (
+    argv_runs as _argv_runs,
+)
+from agentsec.middleware.audit import (
+    credential_key as _credential_key,
+)
+from agentsec.middleware.audit import (
+    nv_label as _nv_label,
+)
+from agentsec.middleware.audit import (
+    nv_value_key as _nv_value_key,
+)
+from agentsec.middleware.audit import (
+    ssn_key as _ssn_key,
 )
 from agentsec.middleware.redact import (
-    _EMAIL,
-    _RULES,
     DEFAULT_MAX_SCAN_CHARS,
     Finding,
-    _Rule,
     find_sensitive,
     fold,
 )
-from agentsec.middleware.redact import _REFERENCE as _TEXT_REFERENCE
+from agentsec.middleware.redact import (
+    EMAIL as _EMAIL,
+)
+from agentsec.middleware.redact import REFERENCE as _TEXT_REFERENCE
+from agentsec.middleware.redact import (
+    RULES as _RULES,
+)
+from agentsec.middleware.redact import (
+    Rule as _Rule,
+)
 
 SURFACES = ("output", "tool_args", "tool_results", "upstream")
 CATEGORIES = ("credentials", "nhi", "pii")
 MODES = ("monitor", "redact", "block")
 _RANK = {"monitor": 0, "redact": 1, "block": 2}
+RANK = _RANK
 
 # Secrets recognised by their context; everything else in the secret category is recognised
 # by its issuer's own format (a non-human identity).
@@ -114,6 +134,7 @@ _RESERVED_KINDS = frozenset({"scan_limit", "unscanned"})
 
 # $TOKEN, ${TOKEN}, %TOKEN%, {{ secrets.X }}: a reference to a secret, not the secret. Upper
 # case only, as text redaction reads one: $uperS3cretPw and %Pa55word% are passwords.
+# Built from redact's REFERENCE, so it stays in code; the literal patterns are in rules/dlp/dlp.yaml.
 _REFERENCE = re.compile(_TEXT_REFERENCE.pattern + r"|%[A-Z_][A-Z0-9_]*+%|\{\{[^{}]{1,200}\}\}")
 
 # Published example values that are never real credentials or people. Matches are still
@@ -619,6 +640,9 @@ def _builtin(value: str, kind: str) -> bool:
     return value in _BUILTIN_VALUES
 
 
+builtin = _builtin
+
+
 class _TooDeep(Exception):
     """Arguments nested past ``MAX_ARG_DEPTH``: not scanned, so the call fails closed."""
 
@@ -954,10 +978,11 @@ def _auth_type(key: str, value: Any) -> bool:
 # "$(...)", "{{...}}" and "%...%", whose insides can be the credential itself.
 # Only after Bearer or Token, and only an UPPER_SNAKE name: "$hunter2" reads as a password.
 _PLACEHOLDER_SCHEMES = frozenset({"bearer", "token"})
-_SCHEME_VAR = re.compile(r"\$(?:[A-Z][A-Z0-9_]{0,63}|\{[A-Za-z_][A-Za-z0-9_]{0,63}\})")
+_PATTERNS = rules.load("dlp", "dlp")
+_SCHEME_VAR = _PATTERNS.compile("named.scheme_var")
 # Letters and digits alternating twice in one word ("TR0UB4DOR", "Q8ZR2"): a secret, not a
 # variable name (OAUTH2_TOKEN, S3_KEY, SHA256 alternate once).
-_RANDOM_NAME = re.compile(r"[A-Za-z][0-9]+[A-Za-z]+[0-9]")
+_RANDOM_NAME = _PATTERNS.compile("named.random_name")
 
 
 def _scheme_placeholder(scheme: str, rest: str) -> bool:
@@ -1259,6 +1284,9 @@ def _resolve(ref: str) -> str:
     if kind == "file":
         return Path(value).read_text(encoding="utf-8").strip()
     raise DlpConfigError("dlp.fingerprint_key must be 'env:NAME' or 'file:/path'")
+
+
+resolve = _resolve
 
 
 DEFAULT_DLP = DlpPolicy()

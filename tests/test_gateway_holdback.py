@@ -162,7 +162,7 @@ class BlindHoldback(Holdback):
 
 @pytest.fixture
 def blind_window(monkeypatch):
-    monkeypatch.setattr("agentsec.gateway.app.Holdback", BlindHoldback)
+    monkeypatch.setattr("agentsec.gateway.app.streaming.Holdback", BlindHoldback)
 
 
 def test_a_violation_found_after_release_ends_the_stream_without_done(tmp_path, blind_window):

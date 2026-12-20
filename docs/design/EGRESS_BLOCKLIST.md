@@ -169,8 +169,7 @@ The deny already appears in the tool-call audit record through the decision's re
 | `tool` | `fetch_url` | null for `model_text` |
 | `argument` | `url` | null for `model_text` |
 | `host` | `a.evil.example` | normalised ASCII host, never the full URL |
-| `url_sha256` | `9f2c...` | `tool_call` only: full URL hashed, as query strings can carry secrets or tokens |
-| `url_hmac` | `5a05...` | `model_text` only, and only when `dlp.fingerprint_key` is set: keyed 16-hex fingerprint of the URL (docs/AUDIT.md section 5a) |
+| `url_hmac` | `5a05...` | only when `dlp.fingerprint_key` is set: keyed 16-hex fingerprint of the full URL, as query strings can carry secrets or tokens (docs/AUDIT.md section 5a; replaces `url_sha256`) |
 | `matched` | `domain` or `ip` | |
 | `match_value` | `evil.example` or `203.0.113.7` | what was looked up |
 | `entry` | `evil.example` or `203.0.113.0/24` | the feed line that matched |

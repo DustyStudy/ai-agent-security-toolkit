@@ -578,9 +578,10 @@ def _restrict_windows_acl(path: Path) -> None:
     import getpass
     import subprocess
 
+    icacls = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
     try:
         subprocess.run(  # noqa: S603 - fixed program, path we created
-            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{getpass.getuser()}:F"],
+            [icacls, str(path), "/inheritance:r", "/grant:r", f"{getpass.getuser()}:F"],
             check=True,
             capture_output=True,
             timeout=30,

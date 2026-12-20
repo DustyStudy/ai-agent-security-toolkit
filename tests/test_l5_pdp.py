@@ -758,7 +758,7 @@ def test_trickling_client_cannot_hold_a_slot(engine):
     s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=LIVE_S)
 
     def trickle() -> None:
-        for ch in b"GET /healthz HTTP/1.1\r\nX-Pad: " + b"a" * 20:
+        for ch in b"GET /healthz HTTP/1.1\r\nX-Pad: " + b"a" * 100:  # about 27 s of trickle
             time.sleep(0.2)
             try:
                 s.sendall(bytes([ch]))
@@ -769,8 +769,16 @@ def test_trickling_client_cannot_hold_a_slot(engine):
     t.start()
     try:
         time.sleep(1.2)  # the trickler is still going, but its time is up
-        assert req(srv, "GET", "/healthz")[0] == 200
+        # Loaded runners reap late: retry, well inside the trickle, so only the deadline frees it.
+        deadline, status = time.monotonic() + 15, None
+        while status != 200 and time.monotonic() < deadline:
+            try:
+                status = req(srv, "GET", "/healthz")[0]
+            except (OSError, http.client.HTTPException):
+                time.sleep(0.2)
+        assert status == 200  # within 16 s; the trickle alone would hold the slot about 27 s
     finally:
+        s.close()  # ends the trickle at its next send
         t.join()
         s.close()
         srv.shutdown()

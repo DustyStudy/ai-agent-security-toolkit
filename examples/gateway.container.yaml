@@ -15,6 +15,7 @@ identity:
   # loopback, and any other peer naming a user in a header gets 401. A proxy elsewhere:
   # mode proxy_jwt or mtls (see gateway.yaml).
   mode: header
+  header_secret: env:AGENTSEC_PROXY_SECRET   # required in header mode since 1.0; the sidecar sends it in X-Agentsec-Proxy-Secret
 
 policy: policy.yaml
 

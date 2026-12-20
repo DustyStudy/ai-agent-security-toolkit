@@ -14,6 +14,7 @@ from tests.test_gateway import FakeUpstream, write_config
 def _no_allow(monkeypatch):
     monkeypatch.delenv(profiles.ALLOW_ENV, raising=False)  # conftest allows it suite-wide
     monkeypatch.delenv(profiles.ENV, raising=False)
+    monkeypatch.setattr(profiles, "_flag_given", False)  # restored: the flag is per process
 
 
 def test_monitor_without_allow_is_refused():
@@ -66,14 +67,26 @@ def test_gateway_in_monitor_mode_refuses_then_audits(tmp_path, monkeypatch):
     assert any(r["event"] == "profile_downgrade" for r in sink.records)
 
 
-def test_cli_flag_sets_the_allow_anywhere_on_the_line(monkeypatch, capsys):
-    import os
+def test_allow_monitor_is_an_option_of_the_server_commands_only():
+    from agentsec.cli import build_parser
 
+    p = build_parser()
+    args = p.parse_args(["pdp", "serve", "--policy", "p", "--state-dir", "s", "--tokens-file",
+                         "t", "--allow-monitor"])  # fmt: skip
+    assert args.allow_monitor is True
+    assert p.parse_args(["serve", "--config", "c", "--allow-monitor"]).allow_monitor is True
+    with pytest.raises(SystemExit):
+        p.parse_args(["profile", "monitor", "--allow-monitor"])
+
+
+def test_serve_check_allow_monitor_flag(tmp_path, monkeypatch, capsys):
     from agentsec.cli import main
+    from tests.test_gateway import HDR_OK, IDENTITY_OK
 
-    monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "")  # restored after the test
-    assert main(["profile", "monitor", "--allow-monitor"]) == 0
-    assert os.environ["AGENTSEC_ALLOW_MONITOR"] == "1"
+    monkeypatch.setenv("AGENTSEC_TEST_HDR_OK", HDR_OK)
+    write_config(tmp_path, extra=IDENTITY_OK, mode="monitor")
+    cfg = str(tmp_path / "gateway.yaml")
+    assert main(["serve", "--config", cfg, "--check", "--allow-monitor"]) == 0
 
 
 def test_pdp_serve_refuses_monitor(tmp_path, capsys):

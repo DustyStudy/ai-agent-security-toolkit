@@ -89,6 +89,23 @@ def enforcing(profile: str | None = None) -> bool:
 
 
 ALLOW_ENV = "AGENTSEC_ALLOW_MONITOR"
+ALLOW_FLAG = "--allow-monitor"
+_flag_given = False  # set by `serve --allow-monitor` / `pdp serve --allow-monitor` for this process
+
+
+def allow_monitor_flag() -> None:
+    """Record that this process was started with ``--allow-monitor``."""
+    global _flag_given
+    _flag_given = True
+
+
+def add_allow_monitor(parser: Any) -> None:
+    """The ``--allow-monitor`` option, for commands that start a server."""
+    parser.add_argument(
+        ALLOW_FLAG,
+        action="store_true",
+        help=f"start even in monitor (nothing blocked); containers: {ALLOW_ENV}=1",
+    )
 
 
 class MonitorNotAllowed(ValueError):
@@ -109,7 +126,7 @@ def require_allowed(
     name = resolve(profile)
     if name != "monitor" and "monitor" not in set(modes):
         return
-    by = "flag" if allow else "env" if os.environ.get(ALLOW_ENV) == "1" else None
+    by = "flag" if allow or _flag_given else "env" if os.environ.get(ALLOW_ENV) == "1" else None
     if by is None:
         raise MonitorNotAllowed(
             f"{component or 'agentsec'} would run in monitor (profile {name!r}, modes "

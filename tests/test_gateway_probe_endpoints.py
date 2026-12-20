@@ -63,7 +63,9 @@ def stub(routes: dict[str, tuple[int, bytes, dict[str, str]]]) -> Iterator[tuple
 
 
 def probe(*urls: str, json_out: bool = True) -> int:
-    args = ["probe-isolation", "--timeout", "2"]
+    # Only for stubs that answer: Windows under load retries a dropped loopback connect after
+    # 3 s, past a 2 s budget. Tests of running out of time call cli() with their own --timeout.
+    args = ["probe-isolation", "--timeout", "30"]
     for u in urls:
         args += ["--endpoint", u]
     return cli(args + (["--json"] if json_out else []))

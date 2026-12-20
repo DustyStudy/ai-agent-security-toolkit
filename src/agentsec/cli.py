@@ -11,7 +11,6 @@ from agentsec.commands.fuzz import NO_FUZZER
 from agentsec.commands.fuzz import fuzzer_missing as _fuzzer_missing
 from agentsec.commands.fuzz import no_fuzzer as _no_fuzzer
 
-
 # The modules in agentsec.commands that register subcommands. Named here, not discovered: a
 # stray file dropped into the package directory must not run at every CLI start.
 COMMAND_MODULES = (

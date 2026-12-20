@@ -133,10 +133,10 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
             # No model-server check ran, so its acceptances were not tested: keep them while
             # the entry is unchanged rather than drop a review a full install still needs.
             for item_id, record in accepted.items():
-                item = scan.items.get(item_id)
+                entry = scan.items.get(item_id)
                 if (
-                    item is not None
-                    and record.get("fingerprint") == item.fingerprint
+                    entry is not None
+                    and record.get("fingerprint") == entry.fingerprint
                     and "modelserver" in record.get("kinds", "").split(",")
                 ):
                     keep.setdefault(item_id, record)

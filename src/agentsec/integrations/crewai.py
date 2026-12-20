@@ -55,6 +55,7 @@ _log = logging.getLogger(__name__)
 class _NoScope(Exception):
     """A call with no active scope after scopes were used: blocked."""
 
+
 _SCOPE: contextvars.ContextVar[Session | None] = contextvars.ContextVar(
     "agentsec_crewai_session", default=None
 )

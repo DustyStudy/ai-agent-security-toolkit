@@ -97,12 +97,11 @@ def test_subsection_alias_is_a_command_key(listing, key):
 
 
 @needs_git
-def test_subsection_alias_does_not_run(tmp_path):
-    repo = _repo(tmp_path)
+def test_subsection_alias_does_not_run(monkeypatch, tmp_path):
+    runner = _never_runs(monkeypatch, tmp_path)
     marker = tmp_path / "MARKER.txt"
-    with open(repo / ".git" / "config", "a", encoding="utf-8") as fh:
+    with open(tmp_path / "repo" / ".git" / "config", "a", encoding="utf-8") as fh:
         fh.write(f'[alias "zz"]\n\tcommand = !{_marker_cmd(marker)}\n')
-    runner = _runner(repo, None)
     with pytest.raises(CommandDenied, match="alias.zz.command"):
         runner.run("git", ["zz"])
     with pytest.raises(CommandDenied, match="global option"):
@@ -123,6 +122,23 @@ def test_subsection_alias_does_not_run(tmp_path):
 @pytest.mark.parametrize("key", ["credential.helper", "core.askpass", "core.sshcommand"])
 def test_network_plumbing_refuses_transport_commands(sub, key):
     assert _git_command_key(f"local\0{key}\nx\0".encode(), [sub]) == key
+
+
+@needs_git
+@pytest.mark.parametrize("sub", ["http-fetch", "http-push"])
+@pytest.mark.parametrize("key", ["credential.helper", "core.askPass"])
+def test_http_plumbing_with_a_planted_helper_does_not_run(monkeypatch, tmp_path, sub, key):
+    runner = _never_runs(monkeypatch, tmp_path)
+    marker = tmp_path / "MARKER.txt"
+    with open(tmp_path / "repo" / ".git" / "config", "a", encoding="utf-8") as fh:
+        section, name = key.split(".")
+        fh.write(f"[{section}]\n\t{name} = !{_marker_cmd(marker)}\n")
+    # Never reached: the URL is a reserved name, and the guard stops any real exec.
+    url = "http://example.invalid/r.git"
+    args = ["-a", "0" * 40, url] if sub == "http-fetch" else [url, "main"]
+    with pytest.raises(CommandDenied, match=f"repository config sets {key.lower()}"):
+        runner.run("git", [sub, *args])
+    assert not marker.exists()
 
 
 @needs_git

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from agentsec import profiles
@@ -93,7 +95,7 @@ def test_pdp_serve_refuses_monitor(tmp_path, capsys):
     from agentsec.cli import main
 
     (tmp_path / "policy.yaml").write_text("tools: {}\n")
-    (tmp_path / "tokens").write_text("")
+    (tmp_path / "tokens").write_text("ci " + os.urandom(24).hex() + "\n")  # built at runtime
     rc = main(["pdp", "serve", "--policy", str(tmp_path / "policy.yaml"), "--state-dir",
                str(tmp_path / "s"), "--tokens-file", str(tmp_path / "tokens"),
                "--profile", "monitor"])  # fmt: skip

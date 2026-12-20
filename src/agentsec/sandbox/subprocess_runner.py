@@ -512,6 +512,13 @@ _GIT_REFUSED_SUBCOMMANDS = (
     "range-diff", "difftool", "mergetool", "hook", "filter-branch", "send-email", "imap-send",
     "daemon", "instaweb",
 )  # fmt: skip
+# Refused for what they do rather than for config they read.
+_GIT_ESCAPING_SUBCOMMANDS = {
+    # start/register add an OS scheduled job that runs git later with none of the config pins,
+    # timeout or namespace below; run --schedule's prefetch fetches every remote.
+    "maintenance": "it schedules git runs outside the runner (no config pins, timeout or "
+    "namespace)",
+}
 # Subcommand spelling: Windows finds libexec scripts (git-<name>) case-insensitively, so
 # "Filter-Branch" would get past the lists above, and "--" names internal helpers
 # (difftool--helper, submodule--helper foreach, web--browse) that run commands.
@@ -545,7 +552,7 @@ _GIT_COMMAND_KEYS = re.compile(
 # Transport commands: refused for subcommands that reach a remote (and all, in a partial clone).
 _GIT_NETWORK_KEYS = re.compile(r"core\.(sshcommand|gitproxy|askpass)|credential\.(.+\.)?helper")
 _GIT_NETWORK_SUBCOMMANDS = frozenset({
-    "fetch", "pull", "push", "ls-remote", "clone", "submodule", "remote", "maintenance",
+    "fetch", "pull", "push", "ls-remote", "clone", "submodule", "remote",
     "fetch-pack", "send-pack", "request-pull", "credential",
 })  # fmt: skip
 # Signing programs: refused for subcommands that sign or verify, and for a signature format
@@ -1527,6 +1534,10 @@ class SafeCommandRunner:
             if args and args[0] in _GIT_REFUSED_SUBCOMMANDS:
                 raise CommandDenied(
                     f"git {args[0]} may not run: it runs commands from repository config"
+                )
+            if args and args[0] in _GIT_ESCAPING_SUBCOMMANDS:
+                raise CommandDenied(
+                    f"git {args[0]} may not run: {_GIT_ESCAPING_SUBCOMMANDS[args[0]]}"
                 )
             if _git_verbose(args):
                 raise CommandDenied(f"git {args[0]} -v may not run: its diff runs textconv drivers")

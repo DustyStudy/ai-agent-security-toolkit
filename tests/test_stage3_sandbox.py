@@ -1,0 +1,53 @@
+"""Stage 3 sandbox and gateway fixes.
+
+G-M3  git maintenance start/register scheduled git runs outside the runner.
+G-L7  a git subsection alias ([alias "zz"] command = !cmd) got past the alias check.
+G-L8  git for-each-repo wrapped any subcommand past the subcommand checks.
+G-L9  http-fetch/http-push (and the remote helpers) were not network subcommands.
+G-L10 deny_args missed the single-dash spelling of a denied long option.
+G-L2  a client disconnect mid-holdback ran the cut-stream audit and budget charge on the loop.
+G-L5  honeytokens matched only with their fixed scaffolding ("https://", "project ", "sk-ht-").
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from agentsec.sandbox import CommandDenied, SafeCommandRunner
+from tests.test_secfix_laneC_sandbox_runner import GIT, _repo, _runner
+
+needs_git = pytest.mark.skipif(GIT is None, reason="git not installed")
+
+
+def _never_runs(monkeypatch, tmp_path):
+    """A git runner whose subcommand never executes: maintenance start would register a real
+    OS scheduled task if a refusal regressed."""
+    runner = _runner(_repo(tmp_path), None)
+    real = SafeCommandRunner._run_bounded
+
+    def guarded(self, argv, *a, **kw):
+        assert "config" in argv or "rev-parse" in argv, f"would run {argv}"
+        return real(self, argv, *a, **kw)
+
+    monkeypatch.setattr(SafeCommandRunner, "_run_bounded", guarded)
+    return runner
+
+
+# ------------------------------------------------------------------ G-M3: git maintenance
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["maintenance", "start"],
+        ["maintenance", "register"],
+        ["maintenance", "run", "--schedule=hourly"],
+        ["maintenance", "run"],
+        ["--no-pager", "maintenance", "start"],
+    ],
+)
+def test_git_maintenance_is_refused(monkeypatch, tmp_path, args):
+    runner = _never_runs(monkeypatch, tmp_path)
+    with pytest.raises(CommandDenied, match="git maintenance may not run: it schedules"):
+        runner.run("git", args)

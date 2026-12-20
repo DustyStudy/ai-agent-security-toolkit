@@ -348,6 +348,12 @@ def serve(
             if self.path != "/v1/classify":
                 return self._send(404, {"error": "not found"})
             if not self._authorized():
+                try:  # read a small body first: closing on unread bytes resets the connection
+                    n = int(self.headers.get("Content-Length", "0"))
+                    if 0 < n <= 65536:
+                        self.rfile.read(n)
+                except (ValueError, OSError):
+                    pass
                 return self._send(401, {"error": "unauthorized"})
             try:
                 length = int(self.headers.get("Content-Length", ""))

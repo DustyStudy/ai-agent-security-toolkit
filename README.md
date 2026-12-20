@@ -33,6 +33,8 @@ All 112 successes were canary echoes, where the simulator repeated a planted mar
 
 The library itself (tool policy, middleware, audit, gateway) installs without the fuzzer: `pip install ai-agent-security-toolkit`.
 
+**New in 0.26.0:** gateway identity from your identity-aware proxy, a keyed and anchored audit log, security profiles, information-flow control, a policy decision point with TypeScript, Go and Java SDKs, and false-positive rates in every report; the fuzzer is now the separate `agentsec-fuzz` package. Several defaults are stricter: read the [upgrade notes](CHANGELOG.md#0260---2026-12-19) before you upgrade.
+
 ## What you can do
 
 | Goal | Toolkit capability |

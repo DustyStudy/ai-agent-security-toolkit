@@ -157,6 +157,21 @@ def _drive(spec_file: str, out_file: str) -> None:
     def audit_lines() -> dict[Path, list[str]]:
         return {f: f.read_text(encoding="utf-8").splitlines() for f in work.glob("audit-*.jsonl")}
 
+    def settled_audit_lines() -> dict[Path, list[str]]:
+        # The guardrail writes some records off the event loop (final_body's), so one can land
+        # after the response: wait until the files stop growing (0.3 s still, 5 s at most).
+        import time
+
+        last, still_since, end = audit_lines(), time.monotonic(), time.monotonic() + 5
+        while time.monotonic() < end:
+            time.sleep(0.05)
+            now = audit_lines()
+            if now != last:
+                last, still_since = now, time.monotonic()
+            elif time.monotonic() - still_since >= 0.3:
+                break
+        return last
+
     results = []
     log = work / "upstream.jsonl"
     with TestClient(app, raise_server_exceptions=False) as client:
@@ -170,7 +185,7 @@ def _drive(spec_file: str, out_file: str) -> None:
             # The audit records this request wrote, so a test can tie a record to its request.
             audit = [
                 json.loads(line)
-                for f, lines in audit_lines().items()
+                for f, lines in settled_audit_lines().items()
                 for line in lines[seen.get(f, 0) :]
             ]
             results.append(

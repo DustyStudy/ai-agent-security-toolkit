@@ -668,12 +668,15 @@ def test_upstream_deadline_covers_a_slow_drip(monkeypatch):
             self.send_response(200)
             self.send_header("Content-Length", "100")
             self.end_headers()
-            for _ in range(100):
-                self.wfile.write(b" ")
-                self.wfile.flush()
-                import time
+            import time
 
-                time.sleep(0.05)
+            try:
+                for _ in range(100):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    time.sleep(0.05)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the client gave up at its deadline; that is the test's point
 
         def log_message(self, *args):
             pass
@@ -768,5 +771,7 @@ def test_serve_check_runs_the_start_up_checks(tmp_path, capsys, monkeypatch, ext
     write_config(tmp_path, extra=extra)
     capsys.readouterr()
     assert main(["serve", "--config", str(tmp_path / "gateway.yaml"), "--check"]) == 2
+    # Match the line, not the start of stderr: another test's server thread can write there too.
     err = capsys.readouterr().err
-    assert err.startswith("invalid gateway config") and expect in err
+    line = next(x for x in err.splitlines() if x.startswith("invalid gateway config"))
+    assert expect in line

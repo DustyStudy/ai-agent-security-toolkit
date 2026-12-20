@@ -840,9 +840,13 @@ class AuditLogger:
             if last and chain_key is not None and not _keyed(last):
                 # Keying an unkeyed file in place let anyone with write access rewrite its
                 # history unkeyed before the next start and have the keyed tail vouch for it.
+                # 0.26 wrote these by default; 1.0 keys by default, so this is the upgrade note.
                 raise ValueError(
-                    "audit log is unkeyed: a chain_key needs a new file (move this one aside "
-                    "and verify it with `agentsec audit verify` and no key)"
+                    f"audit log {getattr(sink, 'path', '(this sink)')} is unkeyed (written before "
+                    "1.0, which keys audit logs by default) and a keyed logger will not append "
+                    "to it: move it aside to start a new keyed log (verify the old one with "
+                    "`agentsec audit verify --allow-unkeyed`), or set AGENTSEC_AUDIT_KEY=none "
+                    "to keep logging unkeyed. See the CHANGELOG's 1.0.0 upgrade notes."
                 )
             if last and _keyed(last):
                 # Resuming a keyed chain: without its key, or with another one, the next record

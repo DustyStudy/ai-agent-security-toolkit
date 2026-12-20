@@ -156,3 +156,74 @@ def test_0_26_bundle_with_a_changed_policy_is_refused(tmp_path: Path) -> None:
     with warnings.catch_warnings(), pytest.raises(Exception, match="(?i)hash|sha|digest|match"):
         warnings.simplefilter("ignore", DeprecationWarning)
         load_bundle(tmp_path / "bundle", key, now=datetime(2027, 1, 1, tzinfo=UTC))
+
+
+def _host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A 1.0 host: its own state dir, no key or anchor variables set."""
+    monkeypatch.setenv("AGENTSEC_STATE_DIR", str(tmp_path / "state"))
+    for name in ("AGENTSEC_AUDIT_KEY", "AGENTSEC_AUDIT_ANCHOR", "AGENTSEC_AUDIT_ANCHOR_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    log = tmp_path / "unkeyed.jsonl"
+    shutil.copy(FX / "audit" / "unkeyed.jsonl", log)
+    return log
+
+
+def test_0_26_documented_one_liner_is_refused_with_the_upgrade_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # docs/AUDIT.md in 0.26.0 showed this line; there it gave an unkeyed log, in 1.0 it keys.
+    from agentsec.middleware.anchor import load_chain_key
+
+    log = _host(tmp_path, monkeypatch)
+    before = log.read_bytes()
+    with pytest.raises(ValueError) as caught:
+        AuditLogger(FileSink(log), chain_key=load_chain_key())
+    message = str(caught.value)
+    for part in (str(log), "move it aside", "AGENTSEC_AUDIT_KEY=none", "CHANGELOG", "1.0.0"):
+        assert part in message
+    assert log.read_bytes() == before  # fail closed: the old log is never renamed or touched
+
+
+def test_audit_key_none_keeps_the_0_26_one_liners_unkeyed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentsec.middleware.anchor import anchoring_from_env, load_chain_key
+
+    log = _host(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")
+    assert load_chain_key() is None
+    assert anchoring_from_env() is None
+    AuditLogger(FileSink(log), chain_key=load_chain_key()).log("after_upgrade")
+    AuditLogger(FileSink(log), chain_key=load_chain_key(), anchoring=anchoring_from_env()).log(
+        "after_upgrade_with_anchoring"
+    )
+    result = verify_file(log)
+    assert (result.ok, result.records_checked, result.status) == (True, 7, "unkeyed")
+
+
+def test_verify_of_a_0_26_log_on_a_keyed_host_names_the_cause_and_the_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agentsec.cli import main
+    from agentsec.middleware.audit import default_chain_key
+
+    log = _host(tmp_path, monkeypatch)
+    assert default_chain_key() is not None  # this host has started a 1.0 component once
+    capsys.readouterr()
+    assert main(["audit", "verify", str(log)]) == 1
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "TAMPERED (unkeyed)" in text
+    assert "written before 1.0" in text and "--allow-unkeyed" in text
+    assert main(["audit", "verify", str(log), "--allow-unkeyed"]) == 0
+
+
+def test_verify_of_a_0_26_log_on_a_host_without_a_key_passes_and_makes_no_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentsec.cli import main
+    from agentsec.middleware.audit import default_chain_key_path
+
+    log = _host(tmp_path, monkeypatch)
+    assert main(["audit", "verify", str(log)]) == 0
+    assert not default_chain_key_path().exists()

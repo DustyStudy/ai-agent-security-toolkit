@@ -172,8 +172,8 @@ def _verify(
                 False,
                 result.records_checked,
                 None,
-                "unkeyed log on a host with an audit chain key: a keyed log rewritten without "
-                "the key looks the same; pass --allow-unkeyed if it predates 1.0",
+                "no keyed records: written before 1.0, or rewritten without the key (the two "
+                "look the same); if this log predates 1.0, rerun with --allow-unkeyed",
                 "unkeyed",
             )
     except (OSError, ValueError) as exc:

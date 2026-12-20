@@ -22,12 +22,18 @@ export AGENTSEC_AUDIT_KEY=file:/etc/agentsec/chain.key
 
 ```python
 from agentsec.middleware.anchor import load_chain_key
+# 1.0 keys by default: with AGENTSEC_AUDIT_KEY unset this is the first-run key (0.26: unkeyed).
 logger = AuditLogger(FileSink("audit.jsonl"), chain_key=load_chain_key())
 ```
 
 With `AGENTSEC_AUDIT_KEY` unset, `load_chain_key()` returns the first-run default key, the same one a
 logger uses when `chain_key` is left out. Only `AGENTSEC_AUDIT_KEY=none` (or `chain_key=None`) runs
 unkeyed.
+
+**Upgrading from 0.26:** this line gave an unkeyed log in 0.26. On 1.0 it refuses to append to that
+log (`ValueError` at start-up, naming the file). Move the old log aside to start a keyed one, and
+verify the old one with `agentsec audit verify --allow-unkeyed`; or set `AGENTSEC_AUDIT_KEY=none`
+to keep logging unkeyed.
 
 Key sources (`AGENTSEC_AUDIT_KEY` or `load_chain_key(spec)`):
 
@@ -103,6 +109,7 @@ agentsec audit-keygen signing /etc/agentsec/checkpoint.pem   # writes .pem (0600
 
 ```python
 from agentsec.middleware.anchor import anchoring_from_env, load_chain_key
+# Keyed by default in 1.0 (see the upgrade note above for a 0.26 unkeyed log).
 logger = AuditLogger(sink, chain_key=load_chain_key(), anchoring=anchoring_from_env())
 ```
 

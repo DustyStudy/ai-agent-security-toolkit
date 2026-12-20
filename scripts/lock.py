@@ -84,6 +84,9 @@ LOCKS: dict[str, list[str]] = {
     "l4a": [f"{REQ}l4a.in"],  # installed on top of the dev lock
     "l8": ["pyproject.toml", "--extra", "dev", f"{REQ}l8.in", f"{REQ}build.in"],
     "fuzz": ["pyproject.toml", f"{REQ}fuzz.in", f"{REQ}build.in"],
+    # Attachment OCR (middleware/ocr.py): Pillow, pypdf and pytesseract; tesseract itself is a
+    # system package.
+    "ocr": ["pyproject.toml", "--extra", "dev", "--extra", "ocr", f"{REQ}build.in"],
     "build": [f"{REQ}build.in"],
     "release-tools": [f"{REQ}release-tools.in"],
     "lock-tools": [f"{REQ}lock-tools.in"],

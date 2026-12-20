@@ -13,6 +13,7 @@ import contextlib
 import contextvars
 import dataclasses
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -51,6 +52,7 @@ from agentsec.gateway.config import (
     resolve_secret,
     siem_headers,
     siem_sink,
+    startup_secret,
     unpinned,
 )
 from agentsec.gateway.feeds import FeedSet
@@ -78,7 +80,7 @@ from agentsec.integrations.litellm_policy import (
     _Stop,
     audit_parts,
 )
-from agentsec.integrations.mcp import scan_tool_definitions
+from agentsec.integrations.mcp import scan_tool_definitions, split_tool_names
 from agentsec.middleware import audit as _ev
 from agentsec.middleware import redact as redact_rules
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
@@ -114,6 +116,7 @@ _ROLES = {"system", "developer", "user", "assistant", "tool"}
 _FINISH = {"stop", "length", "tool_calls", "content_filter"}
 WITHHELD_NOTICE = "A tool call was withheld by policy."
 MAX_CONCURRENT_AUTH = 8  # proxy assertion checks in flight, across all clients
+ANCHOR_AT_EXIT_S = 10.0  # the longest shutdown waits to anchor the audit chain head
 # Each extra content part in a message (or message after one of the same role) costs
 # ~2,000-char boundary scans (audit, outbound, injection join) however short it is; this many
 # keeps that under a full-size body's own scan cost.
@@ -129,6 +132,12 @@ PREAUTH_AUDIT_TOTAL_BURST = 100
 PREAUTH_AUDIT_TOTAL_PER_MIN = 60
 PREAUTH_AUDIT_MAX_PEERS = 10_000  # peers tracked; past this, new peers share one bucket
 MAX_STREAM_TOOL_CALLS = 64  # tool-call indexes accepted in one streamed answer
+# header mode with identity.header_secret: the sidecar sends the secret in this header, so a
+# loopback peer without it (kubectl port-forward, another container) cannot name users.
+PROXY_SECRET_HEADER = "x-agentsec-proxy-secret"  # noqa: S105 - a header name
+MIN_HEADER_SECRET_CHARS = 32
+MIN_HEADER_SECRET_DISTINCT = 8  # openssl rand -hex 32 has 16 of 16 almost always, 12+ always
+MIN_HEADER_SECRET_BITS = 128
 _LOG = logging.getLogger("agentsec.gateway")
 # Decision metadata stays readable with log_content off; prompts and answers are still hashed.
 # These hold policy reasons, names and error kinds, never message text.
@@ -780,6 +789,9 @@ def _peer(scope: Scope) -> str | None:
     return str(client[0]) if client else None
 
 
+_TOOL_CHOICES = ("none", "auto", "required")
+
+
 def _content_part(part: Any) -> dict[str, Any]:
     """One message content part, rebuilt: text or an image. Nothing else is forwarded.
 
@@ -789,8 +801,15 @@ def _content_part(part: Any) -> dict[str, Any]:
     kind = part.get("type") if isinstance(part, dict) else None
     if kind == "text" and isinstance(part.get("text"), str):
         return {"type": "text", "text": part["text"]}
-    if kind == "image_url" and part.get("image_url") is not None:
-        return {"type": "image_url", "image_url": part["image_url"]}
+    ref = part.get("image_url") if kind == "image_url" else None
+    if isinstance(ref, dict):
+        # Rebuilt: other keys would reach the model unscanned.
+        out = {"url": ref.get("url")}
+        if ref.get("detail") in ("auto", "low", "high"):
+            out["detail"] = ref["detail"]
+        return {"type": "image_url", "image_url": out}
+    if ref is not None:
+        return {"type": "image_url", "image_url": ref}
     raise HttpError(400, "unsupported message content part", "bad_request")
 
 
@@ -855,6 +874,74 @@ def _tool_fields(tool: dict[str, Any]) -> dict[str, Any]:
     return {"type": "function", "function": out}
 
 
+def _tool_findings(tools: list[dict[str, Any]]) -> list[Any]:
+    """:func:`scan_tool_definitions` of each tool, with a check deadline checkpoint between."""
+    out = []
+    for t in tools:
+        checkpoint()
+        out += scan_tool_definitions([_scannable(t)])
+    return out
+
+
+def header_secret(config: GatewayConfig) -> bytes | None:
+    """``identity.header_secret``, read and checked: ConfigError if unreadable or too weak."""
+    if config.header_secret_ref is None:
+        return None
+    secret = startup_secret(config.header_secret_ref, "identity.header_secret").strip()
+    # Estimated as length x log2(distinct characters): "aaaa..." or "abab..." is long, not random.
+    distinct = len(set(secret))
+    bits = len(secret) * math.log2(distinct) if distinct > 1 else 0.0
+    if (
+        len(secret) < MIN_HEADER_SECRET_CHARS
+        or not _KEY_CHARS.fullmatch(secret)
+        or distinct < MIN_HEADER_SECRET_DISTINCT
+        or bits < MIN_HEADER_SECRET_BITS
+    ):
+        raise ConfigError(
+            f"identity.header_secret must be at least {MIN_HEADER_SECRET_CHARS} random visible "
+            "ASCII characters; generate one with "
+            'python -c "import secrets;print(secrets.token_urlsafe(32))" (or openssl rand -hex 32)'
+        )
+    return secret.encode("ascii")
+
+
+def check_startup(config: GatewayConfig) -> None:
+    """The start-up checks :class:`Gateway` makes, without opening the audit file or connecting
+    to Redis, for ``agentsec serve --check``: the header secret, the Redis URL, the audit chain
+    key (``AGENTSEC_AUDIT_KEY``; a ``kms:`` key is fetched) and the anchoring variables.
+    ConfigError for any that ``serve`` would refuse."""
+    from agentsec.middleware.anchor import anchoring_from_env, load_chain_key
+
+    header_secret(config)
+    if config.shared_state is not None:
+        config.shared_state.url()
+    try:
+        key = load_chain_key(os.environ.get("AGENTSEC_AUDIT_KEY") or None)
+        if key is not None and len(key) < _ev.MIN_CHAIN_KEY_BYTES:
+            raise ValueError(f"chain_key must be at least {_ev.MIN_CHAIN_KEY_BYTES} bytes")
+        anchoring_from_env()
+    except (ValueError, OSError, ImportError) as e:
+        raise ConfigError(f"audit ({config.audit_file}): {e}") from None
+
+
+class _LeasedSink:
+    """The audit sink, closed while the replica id's lease may be lost: another replica may hold
+    the id by then and append to the same chain. A refused write is an OSError (fail closed)."""
+
+    def __init__(self, sink: AuditSink, lease: Any) -> None:
+        self._sink, self._lease = sink, lease
+
+    def write(self, record: dict[str, Any]) -> None:
+        if self._lease.lost:
+            raise OSError("replica lease lost: audit record not written")
+        self._sink.write(record)
+
+    def __getattr__(self, name: str) -> Any:  # chain_key, last_record, ...
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._sink, name)
+
+
 class Gateway:
     """ASGI app. ``transport`` is replaceable so tests can stand in for the upstream."""
 
@@ -879,8 +966,13 @@ class Gateway:
             from agentsec.gateway.shared import connect
 
             state = config.shared_state
-            client = shared_client or connect(resolve_secret(state.redis_ref))
-            self._shared = SharedState(client, state.key_prefix, clock=wall_clock)
+            client = shared_client or connect(state.url())
+            # The longest a request holds its slot: the body, checks, and the upstream call
+            # (holdback sends and MCP get twice upstream_timeout_s), plus a minute.
+            longest = config.body_timeout_s + 2 * config.upstream_timeout_s + 2 * MAX_CHECK_S
+            self._shared = SharedState(
+                client, state.key_prefix, clock=wall_clock, active_ttl_s=longest + 60
+            )
             try:
                 # Before the audit file is opened: two replicas must never append to one chain.
                 self._lease = self._shared.claim(config.replica_id, state.lease_s)
@@ -917,15 +1009,32 @@ class Gateway:
                 sink = TeeSink(sink, *delivery)
         self.metrics = Metrics()
         self.metrics.delivery = delivery
+        if self._lease is not None:
+            sink = _LeasedSink(sink, self._lease)
         sink = CountingSink(sink, self.metrics)  # counts a record only once it was written
         # The chain head is read once here; bind() gives each request a logger on that chain.
-        self._audit = AuditLogger(
-            sink,
-            actor="gateway",
-            log_content=config.log_content,
-            keep_fields=AUDIT_KEEP_FIELDS,
-            replica_id=config.replica_id,
-        )
+        try:
+            self._audit = AuditLogger(
+                sink,
+                actor="gateway",
+                log_content=config.log_content,
+                keep_fields=AUDIT_KEEP_FIELDS,
+                replica_id=config.replica_id,
+            )
+        except (ValueError, OSError, ImportError) as e:
+            # The chain key (AGENTSEC_AUDIT_KEY), anchoring variables or the file's last record:
+            # the operator gets a config error, not a traceback. Messages name variables and
+            # paths, never key material.
+            raise ConfigError(f"audit ({config.audit_file}): {e}") from None
+        # header mode: the shared secret a sidecar proves itself with; read once, here.
+        self._header_secret = header_secret(config)
+        if self._header_secret is None and config.identity_mode == "header":
+            _LOG.warning(
+                "identity mode header without identity.header_secret: every loopback peer can "
+                "name any user, including `kubectl port-forward` to this pod and any other "
+                "container in it. Set identity.header_secret (the sidecar sends it in "
+                "X-Agentsec-Proxy-Secret), or use proxy_jwt or mtls"
+            )
         self._policies = config.policies
         self._reload_lock = threading.Lock()
         self._reload_clock = clock
@@ -1229,10 +1338,29 @@ class Gateway:
 
     # ------------------------------------------------------------------ admin
 
+    def _anchor_at_exit(self, anchoring: Any) -> None:
+        try:
+            anchoring.anchor(self._audit, wait=True)
+        except Exception:  # noqa: BLE001 - shutdown goes on; the next start anchors the head
+            _LOG.error("audit anchoring at shutdown failed", exc_info=True)
+
     def close(self, timeout_s: float = 5.0) -> None:
         """At shutdown: deliver what the SIEM feeds still hold (up to ``timeout_s`` each),
         then stop them, and give up the replica id. Their workers are daemon threads, so
-        records still queued at exit were lost uncounted."""
+        records still queued at exit were lost uncounted. First, anchor the chain head (up to
+        ANCHOR_AT_EXIT_S): records since the last anchor would otherwise stay unanchored."""
+        anchoring = self._audit.anchoring
+        if anchoring is not None:
+            # A thread, so a stalled anchor (S3, Rekor) cannot hang the shutdown.
+            done = threading.Thread(
+                target=self._anchor_at_exit, args=(anchoring,), name="agentsec-anchor", daemon=True
+            )
+            done.start()
+            done.join(min(timeout_s, ANCHOR_AT_EXIT_S))
+            if done.is_alive():
+                _LOG.error(
+                    "audit anchoring at shutdown did not finish in time; chain head unanchored"
+                )
         if self._lease is not None:
             self._lease.release()
         for sink in self.metrics.delivery:
@@ -1529,7 +1657,13 @@ class Gateway:
         if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
             peer = peer.ipv4_mapped
         # Loopback only: a sidecar proxy in the same pod or host. Anyone else could name any user.
-        return peer is not None and peer.is_loopback
+        if peer is None or not peer.is_loopback:
+            return False
+        if self._header_secret is None:
+            return True
+        # One copy only, compared in constant time: port-forward is loopback too.
+        sent = [v for k, v in scope.get("headers", []) if k.lower() == PROXY_SECRET_HEADER.encode()]
+        return len(sent) == 1 and hmac.compare_digest(sent[0].strip(), self._header_secret)
 
     def _from_trusted_header(self, scope: Scope, request_id: str) -> tuple[str, tuple[str, ...]]:
         """Plain identity headers, from a loopback proxy or one that proved itself by mTLS."""
@@ -1638,7 +1772,6 @@ class Gateway:
         )
         session = Session(id=request_id)  # taint is per request: the history is resent each turn
 
-        removed_tools = self._filter_tools(req, log, enforce, gp.policy)
         # Both screens share one deadline, as LiteLLM's check (same formula): a 200k argument
         # must not hold a worker thread and a core for minutes. A check stops at a checkpoint.
         checks = self._check_budget(len(body))
@@ -1646,6 +1779,8 @@ class Gateway:
         token = CANCEL.set(checks)
         stage = "input"
         try:
+            # Within the deadline: a request of many long tool definitions costs seconds to scan.
+            removed_tools = self._filter_tools(req, log, enforce, gp.policy)
             blocked, old = self._screen_messages(req, mw, session)
             if blocked:
                 log.log(
@@ -2033,6 +2168,20 @@ class Gateway:
         self, req: dict[str, Any], log: AuditLogger, enforce: bool, policy: Policy
     ) -> list[str]:
         """Offer the model only tools the policy allows and whose definitions scan clean."""
+        choice, parallel = req.get("tool_choice"), req.get("parallel_tool_calls")
+        # Forwarded as sent otherwise, and unscanned: a string here is free text to the upstream.
+        named = (
+            isinstance(choice, dict)
+            and choice.get("type") == "function"
+            and isinstance(choice.get("function"), dict)
+            and isinstance(choice["function"].get("name"), str)
+        )  # rebuilt as {type, function: {name}} below, in both modes
+        if not (choice is None or named or choice in _TOOL_CHOICES):
+            raise HttpError(
+                400, "tool_choice must be none, auto, required or a tool", "bad_request"
+            )
+        if not (parallel is None or isinstance(parallel, bool)):
+            raise HttpError(400, "parallel_tool_calls must be true or false", "bad_request")
         if not enforce:
             return self._monitor_tools(req, log, policy)
         tools = req.pop("tools", None)
@@ -2054,7 +2203,12 @@ class Gateway:
                 removed.append(str(name))
                 continue
             kept.append(_tool_fields(t))
-        flagged = {f.tool for f in scan_tool_definitions([_scannable(t) for t in kept])}
+        flagged = {f.tool for f in _tool_findings(kept)}
+        kept_clean = [t for t in kept if t["function"]["name"] not in flagged]
+        split, signals = split_tool_names([_scannable(t) for t in kept_clean], self._scanner)
+        if split:
+            log.log("gateway_tool_definition_flagged", tools=sorted(split), signals=signals)
+            flagged |= split
         if flagged:
             log.log("gateway_tool_definition_flagged", tools=sorted(flagged))
             removed += sorted(flagged)
@@ -2104,7 +2258,8 @@ class Gateway:
             rule = rules.get(name) if isinstance(name, str) else None
             if rule is None or not rule.allow:
                 would.append(str(name))
-        would += [f.tool for f in scan_tool_definitions([_scannable(t) for t in named])]
+        would += [f.tool for f in _tool_findings(named)]
+        would += sorted(split_tool_names([_scannable(t) for t in named], self._scanner)[0])
         if would:
             log.log("gateway_tools_removed", tools=sorted(set(would)), enforced=False)
         return []
@@ -2187,10 +2342,14 @@ class Gateway:
             for part in m["content"] if isinstance(m.get("content"), list) else []:
                 ref = part.get("image_url") if isinstance(part, dict) else None
                 url = ref.get("url") if isinstance(ref, dict) else ref
-                if ref is not None and not (isinstance(url, str) and url.startswith("data:")):
-                    # The model server would fetch it from its own network position (SSRF).
+                inline = isinstance(url, str) and url[:11].lower() == "data:image/"
+                if ref is not None and not inline:
+                    # The model server would fetch it from its own network position (SSRF), or
+                    # read data:text/... (or a PDF) as text no check here has read.
                     # shortcut: inline data: images only; add a host allowlist if remote ones are needed.
-                    reasons.append(f"{where}: remote image URL")
+                    data = isinstance(url, str) and url[:5].lower() == "data:"
+                    what = "inline data that is not an image" if data else "remote image URL"
+                    reasons.append(f"{where}: {what}")
                     new_hit[0] = new_hit[0] or new[i]
             for text in _field_strings(
                 {k: v for k, v in m.items() if k not in ("role", "content")}

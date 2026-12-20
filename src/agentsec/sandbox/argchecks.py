@@ -29,6 +29,7 @@ import binascii
 import dataclasses
 import hashlib
 import html
+import ipaddress
 import itertools
 import json
 import re
@@ -40,18 +41,55 @@ from urllib.parse import unquote, urlsplit
 CHECKS = ("traversal", "sql", "shell", "ssrf")
 ACTIONS = ("off", "approve", "deny")
 
-# An argument a tool will fetch or connect to, by its name (snake, kebab or camel case).
+
+def _snake(name: str) -> str:
+    """``name`` with its camel-case words split by ``_`` (``HTTPRequest`` -> ``HTTP_Request``)."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name)
+
+
+# An argument a tool will fetch or connect to, by its name (snake, kebab or camel case), also
+# read without a scheme ("10.0.0.5:8080/x"). The wider _TARGET_ARG names (src, dest, target...)
+# often hold a file path or a version: an argument so named counts only when its whole value is
+# a URL (holds_target), and a nested key so named makes the mapping a target.
+_HOST_ARG = re.compile(
+    r"(?:^|[_\-.])(?:url|uri|urls|uris|endpoint|host|hostname|base_?url|href|webhook|address"
+    r"|addr|server|ip|ip_?address|dsn|conn_?str|connection_?string)$",
+    re.IGNORECASE,
+)
 _TARGET_ARG = re.compile(
-    r"(?:^|[_\-.])(?:url|uri|urls|endpoint|host|hostname|base_?url|href|webhook)$", re.IGNORECASE
+    _HOST_ARG.pattern[:-2] + r"|link|links|target|location|src|site|dest|destination|proxy"
+    r"|callback|redirect|remote|origin|repo|repository)$",
+    re.IGNORECASE,
 )
 # A tool that fetches whatever it is given: every argument is a target.
 _FETCH_TOOL = re.compile(
     r"(?:^|[_\-.])(?:fetch|http|https|request|requests|curl|wget|download|browse|browser|"
-    r"navigate|scrape|crawl|web)(?:$|[_\-.])",
+    r"navigate|scrape|crawl|web|url|uri|visit|httpget|httppost|webfetch|urlfetch|fetchurl|"
+    r"geturl|openurl|webget|fetcher|downloader|scraper|crawler|browser)(?:v?\d+)?(?:$|[_\-.])",
     re.IGNORECASE,
 )
+# An argument that is text the tool writes or sends, not a target, even when it holds a URL.
+_CONTENT_ARG = re.compile(
+    r"(?:^|[_\-.])(?:body|content|contents|text|data|message|msg|payload|new|old|new_string"
+    r"|old_string|code|patch|diff|note|notes|comment|description|prompt|html|markdown)$",
+    re.IGNORECASE,
+)
+# A whole value that is a URL (a scheme, or "//host"), or an scp-style git remote
+# (git@host:org/repo), with nothing else around it.
+_URL_VALUE = re.compile(
+    # "//host" only with forward slashes: a bare "\\server\share" is a Windows file path.
+    r"[a-z][a-z0-9+.\-]*:[/\\]{2}\S+|//\S+|(?:https?|wss?|ftps?):\S+|[\w.\-]+@[\w.\-\[\]:]+:\S*",
+    re.I,
+)
 
-
+# Tools whose job is a shell command or a SQL query, by whole words of the name; exec,
+# execute and run only as the whole name or with what they run (execute_trade is not a shell).
+_SHELL_TOOL = re.compile(
+    r"(?:^|[_\-.])(?:shell|bash|sh|zsh|pwsh|powershell|cmd|command|commands|terminal|console"
+    r"|subprocess)(?:$|[_\-.])"
+    r"|^(?:exec|execute|run)(?:[_\-.](?:code|python|js|node|script|in[_\-.]terminal))?$",
+    re.IGNORECASE,
+)
 _SQL_TOOL = re.compile(
     r"(?:^|[_\-.])(?:sql|query|db|database|sqlite|postgres|postgresql|mysql|bigquery|"
     r"snowflake|duckdb)(?:$|[_\-.])",
@@ -61,32 +99,59 @@ _SQL_TOOL = re.compile(
 
 def is_native(tool: str, check: str) -> bool:
     """Whether ``tool``'s job is the syntax ``check`` looks for (a shell, a SQL query)."""
-    from agentsec.sandbox.policy import _HOST_CONTROL
-
-    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", tool)
+    name = _snake(tool)
     if check == "shell":
-        return bool(_HOST_CONTROL.search(name))
+        return bool(_SHELL_TOOL.search(name))
     if check == "sql":
         return bool(_SQL_TOOL.search(name))
     return False
 
 
+def is_host_arg(arg: str, declared_type: str | None) -> bool:
+    """Whether the argument's own name or declared type says it is a host or URL."""
+    return declared_type == "url" or bool(_HOST_ARG.search(_snake(arg)))
+
+
 def is_fetch_target(tool: str, arg: str, declared_type: str | None) -> bool:
     """Whether ``tool``'s argument ``arg`` names something the tool fetches or connects to."""
+    return is_host_arg(arg, declared_type) or bool(_FETCH_TOOL.search(_snake(tool)))
 
-    def snake(name: str) -> str:
-        return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
 
-    return (
-        declared_type == "url"
-        or bool(_TARGET_ARG.search(snake(arg)))
-        or bool(_FETCH_TOOL.search(snake(tool)))
-    )
+def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
+    """Whether an argument's value is a fetch target whatever the names say: a string that is
+    a whole URL (outside an argument named as content, such as ``body``), or a mapping with a
+    target-named key (``options={"url": ...}``). A URL inside longer text is not a target."""
+    if depth > _MAX_DEPTH:
+        return True  # strings() refuses it too
+    if isinstance(value, str):
+        # Quotes, brackets and invisible characters around it do not stop a client reading it.
+        bare = value.strip().strip("\"'`<>[](){}\u200b\u200c\u200d\u2060\ufeff").strip()
+        if _CONTENT_ARG.search(_snake(arg)):
+            return False
+        if value.lstrip()[:1] in ("{", "["):
+            # A JSON config in a string (spec='{"url": ...}') is read by the tool as a mapping.
+            try:
+                return holds_target(arg, json.loads(value), depth + 1)
+            except (ValueError, RecursionError):
+                pass
+        return bool(_URL_VALUE.fullmatch(bare))
+    if isinstance(value, dict):
+        return any(
+            isinstance(k, str)
+            and (bool(_TARGET_ARG.search(_snake(k))) or holds_target(k, v, depth + 1))
+            for k, v in value.items()
+        )
+    if isinstance(value, list | tuple):
+        return any(holds_target(arg, v, depth + 1) for v in value)
+    return False
 
 
 # A session stops recording past this many fingerprints and then treats every public sink
 # call as a hit (fail closed), so one huge tool result cannot grow memory without bound.
 MAX_FINGERPRINTS = 200_000
+# Chunk windows (see _WINDOW) a session keeps, on their own budget: past it no more are
+# recorded, and nothing else changes (the whole-token fingerprints still guard every sink).
+MAX_WINDOWS = 200_000
 _SHINGLE = 5
 _MAX_TEXT = 1_000_000  # characters of one string read per check; the rest is a hit by itself
 
@@ -429,17 +494,80 @@ _INTERNAL_NAMES = {"metadata", "instance-data", "metadata.google.internal", "kub
                    "kubernetes.default", "host.docker.internal", "gateway.docker.internal"}  # fmt: skip
 _INTERNAL_SUFFIXES = (".internal", ".local", ".localdomain", ".svc", ".cluster.local",
                       ".home.arpa", ".intranet", ".lan")  # fmt: skip
+# Public wildcard DNS: names that resolve to loopback, or to the IP written in the name.
+_LOOPBACK_DOMAINS = ("localtest.me", "lvh.me", "vcap.me")
+_IP_DOMAINS = ("nip.io", "sslip.io", "xip.io", "traefik.me")
+_EMBEDDED_IP = re.compile(r"(\d{1,3})[.\-](\d{1,3})[.\-](\d{1,3})[.\-](\d{1,3})$")
 
 
-def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> list[str]:
+def _internal_name(host: str) -> bool:
+    if host in _INTERNAL_NAMES or host.endswith(_INTERNAL_SUFFIXES):
+        return True
+    if any(host == d or host.endswith("." + d) for d in _LOOPBACK_DOMAINS):
+        return True
+    for d in _IP_DOMAINS:
+        if host == d or host.endswith("." + d):
+            m = _EMBEDDED_IP.search(host[: -len(d)].rstrip("."))
+            try:
+                return not m or not ipaddress.ip_address(".".join(m.groups())).is_global
+            except ValueError:
+                return True  # hex or another form we do not read: treat as internal
+    return False
+
+
+# A whole value that may be a host without a scheme (curl and browsers add "http://"): it has a
+# dot, port, path or bracket, or is a numeric IPv4 form or an internal single-label name.
+_BARE_HOST = re.compile(r"[\w.\-\[\]:%]+(?:[/?#\\]\S*)?")
+
+
+_CONN_HOST = re.compile(
+    r"(?:^|;)\s*(?:server|host|data\s+source|addr|address|network\s+address)\s*=\s*"
+    r"(?:tcp:)?([^;,\s]+)",
+    re.I,
+)
+
+
+def _bare_host(text: str) -> str | None:
+    """``http://`` + ``text`` when the whole of ``text`` reads as a scheme-less host, or the
+    host of a connection string (``Server=10.0.0.5;Database=x``)."""
+    v = text.strip()
+    if m := _CONN_HOST.search(v):
+        v = m.group(1)
+    try:
+        if ipaddress.ip_address(v).version == 6:
+            return f"http://[{v}]/"  # "::1", "fd00:ec2::254"
+    except ValueError:
+        pass
+    if "://" in v or not _BARE_HOST.fullmatch(v) or re.match(r"[a-z][\w+.\-]*:(?!\d)", v, re.I):
+        return None  # a scheme ("mailto:", "http:/x") is read as written
+    head = re.split(r"[/?#\\]", v, maxsplit=1)[0].lower()
+    if (
+        re.search(r"[.:\[]", head)
+        or head in _INTERNAL_NAMES
+        or head == "localhost"
+        or re.fullmatch(r"\d{8,10}|0\d{9,11}|0x[0-9a-f]+", head)
+        or head != v.lower()
+    ):
+        return "http://" + v
+    return None
+
+
+def ssrf_reasons(
+    text: str, *, skip_start: bool = False, bare_host: bool = False, _depth: int = 0
+) -> list[str]:
     """Why a string reaches a non-public address. ``skip_start``: the string is itself a
     ``url`` argument whose own URL its rule already checked, so read only what is nested in it
-    (an open redirect's target)."""
+    (an open redirect's target). ``bare_host``: the string is a whole fetch target, so a value
+    without a scheme (``metadata.google.internal/...``, ``2130706433``) is read as a URL too."""
     from agentsec.sandbox.policy import ArgRule
     from agentsec.sandbox.validators import check_url, shown_host
 
     if _depth > 8:
         return ["URLs nested too deeply to check"]
+    if bare_host and not skip_start and _depth == 0 and (url := _bare_host(text)):
+        # Read as a host only for an internal address: a path or version is not a bad hostname.
+        bare = [r for r in ssrf_reasons(url) if re.search(r"non-public|loopback|internal", r)]
+        return list(dict.fromkeys(ssrf_reasons(text) + bare))
     out: list[str] = []
     try:
         texts = readings(text[:_MAX_TEXT]) if _depth == 0 else [text]
@@ -485,7 +613,7 @@ def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> lis
             except ValueError:
                 shown = ""
             host = shown.lower()
-            if host in _INTERNAL_NAMES or host.endswith(_INTERNAL_SUFFIXES):
+            if _internal_name(host):
                 out.append(f"host {shown!r} is an internal name")
     if len(text) > _MAX_TEXT:
         out.append("too long to check")
@@ -623,6 +751,8 @@ class Inner:
         self.lengths = sorted(n for f, n in _LENGTHS.items() if f in recorded)
         self.left = _PROBES
         self.seen: set[str] = set()  # tokens already searched: a repeat adds no new hit
+        self.chunked = _CHUNKED in recorded
+        self.chunk_left = _CHUNK_PROBES
 
     def _spend(self) -> None:
         self.left -= 1
@@ -653,15 +783,162 @@ class Inner:
                     out.add("t:" + _either_way(k[s : s + n]))
             prev = p
 
+    def chunks(self, data: Iterable[str], out: set[str]) -> None:
+        """Add the recorded windows in ``data``'s pieces, if two pieces hold different ones."""
+        if not self.chunked:
+            return
+        # Per piece, its recorded windows as "c:<window>#<tag>" (the tag names the token).
+        hits: dict[str, frozenset[str]] = {}
+        for k in data:
+            for piece in _IN_TOKEN_SEPARATORS.split(k):
+                if not _WINDOW + _STRIDE - 1 <= len(piece) <= _CHUNK_PIECE_MAX or piece in hits:
+                    continue
+                found: set[str] = set()
+                for w in _windows(piece):
+                    self.chunk_left -= 1
+                    if self.chunk_left < 0:
+                        # shortcut: past this budget pieces are not read (not a hit: the cap
+                        # would deny every large public post); raise it if chunked leaks matter.
+                        return _add_disjoint(hits, out)
+                    if _fp(w) in self.recorded:
+                        self.chunk_left -= _TAGS
+                        found.update(t for t in _tagged(w) if _fp(t) in self.recorded)
+                if found:
+                    hits[piece] = frozenset(found)
+        _add_disjoint(hits, out)
 
-def _keys(text: str, out: set[str], inner: Inner | None = None) -> None:
+
+def _add_disjoint(hits: dict[str, frozenset[str]], out: set[str]) -> None:
+    """Add the windows of two pieces that hold different windows of one token. Two pieces
+    sharing a window are two copies of one spot (two ids with a common prefix), and windows of
+    two different tokens are two values, not two parts of one."""
+    found = list(dict.fromkeys(hits.values()))[:256]  # bounds the pairs
+    for i, a in enumerate(found):
+        for b in found[i + 1 :]:
+            for tag in {t.rsplit("#", 1)[1] for t in a} & {t.rsplit("#", 1)[1] for t in b}:
+                wa = {t for t in a if t.endswith("#" + tag)}
+                wb = {t for t in b if t.endswith("#" + tag)}
+                if wa.isdisjoint(wb):
+                    out.update(wa | wb)
+                    return
+
+
+_TAGS = 32  # a window is also recorded with one of these tags, from its token
+
+
+def _tag(token: str) -> int:
+    return (
+        hashlib.blake2b(token.encode("utf-8", "surrogatepass"), digest_size=1).digest()[0] % _TAGS
+    )
+
+
+def _tagged(window: str) -> Iterator[str]:
+    return (f"{window}#{t}" for t in range(_TAGS))
+
+
+# A sensitive token split into pieces with anything between them ("acct9fqx12 then
+# 2ab34cdzq7", one piece per argument): a recorded token of _CHUNK_TOKEN_MIN to
+# _CHUNK_TOKEN_MAX letters and digits (both, no "@") also records its windows of _WINDOW
+# characters at every _STRIDE-th offset that hold a letter and a digit and occur in no other
+# token of the value (a shared prefix such as "inv2026" is no secret), each also tagged with
+# one of _TAGS values its token hashes to. Any piece of _WINDOW + _STRIDE - 1 characters holds
+# one. A check reads each data token's parts (split at ".", "-", "_", "+") of that length up
+# to _CHUNK_PIECE_MAX as windows, and counts a hit only when two pieces hold different windows
+# of one token: one coincidental window, two copies of one spot or windows of two different
+# values are no hit.
+# shortcut: pieces of fewer than _WINDOW + _STRIDE - 1 characters, pieces sent reversed, and
+# tokens longer than _CHUNK_TOKEN_MAX (still found whole or inside a longer token) are not
+# read: shorter windows would match ordinary identifiers, and each kept window costs two
+# fingerprints toward MAX_FINGERPRINTS. Tokens whose tags collide count as one, a window two
+# separately recorded values share still counts, and a value holding more than _CHUNK_TOKENS
+# such tokens records none of their windows.
+_WINDOW = 8
+_STRIDE = 3  # recorded windows start every third character: a piece needs 10 to hold one
+_CHUNK_TOKEN_MIN = 16
+_CHUNK_TOKEN_MAX = 64
+_CHUNK_PIECE_MAX = 64
+_CHUNK_TOKENS = MAX_FINGERPRINTS // 64  # tokens of one value whose windows are recorded
+_CHUNK_PROBES = 200_000  # windows one check reads for pieces
+_CHUNKED = _fp("c:on")
+_LETTER = re.compile(r"[^\W\d_]")
+
+
+def _windows(k: str, step: int = 1) -> Iterator[str]:
+    for i in range(0, len(k) - _WINDOW + 1, step):
+        w = k[i : i + _WINDOW]
+        if _LETTER.search(w) and any(c.isdigit() for c in w):
+            yield "c:" + w
+
+
+def _chunk_tokens(data: Iterable[str], tokens: set[str]) -> None:
+    """Add ``data``'s chunkable tokens (see _WINDOW) to ``tokens``."""
+    tokens.update(
+        k
+        for k in data
+        if _CHUNK_TOKEN_MIN <= len(k) <= _CHUNK_TOKEN_MAX
+        and "@" not in k
+        and not _IN_TOKEN_SEPARATORS.search(k)
+        and _LETTER.search(k)
+    )
+
+
+def _chunk_keys(tokens: set[str]) -> set[str]:
+    """The windows of ``tokens`` that occur in only one of them, and the marker."""
+    seen: dict[str, int] = {}
+    for k in tokens:
+        for w in set(_windows(k)):
+            seen[w] = seen.get(w, 0) + 1
+    unique = {(w, _tag(k)) for k in tokens for w in _windows(k, _STRIDE) if seen[w] == 1}
+    keys = {w for w, _ in unique} | {f"{w}#{t}" for w, t in unique}
+    return keys | {"c:on"} if keys else keys
+
+
+# Anything but a letter, digit or "@" (kept: an email's mark) separates pieces.
+_SEPARATORS = re.compile(r"(?:[^\w@]|_)+")
+_IN_TOKEN_SEPARATORS = re.compile(r"[._\-+]")
+_SHORT = 4  # pieces this long or shorter, four or more in a row, are read joined
+
+
+def _joined_runs(text: str) -> Iterator[str]:
+    """Runs of four or more short pieces between separators, joined: a value written with a
+    separator between every character or every few ("a c c t 9", "acc|t_9", "['a', 'c']").
+    shortcut: pieces of five or more, filler words between pieces, or a value split across
+    calls are not rejoined."""
+    run: list[str] = []
+    for piece in [*_SEPARATORS.split(text), "-" * (_SHORT + 1)]:
+        if not piece:
+            continue
+        if len(piece) <= _SHORT:
+            run.append(piece)
+            continue
+        if len(run) >= 4:
+            yield "".join(run)
+        run = []
+
+
+def _keys(
+    text: str, out: set[str], inner: Inner | None = None, chunks: set[str] | None = None
+) -> None:
     """Add to ``out`` what :func:`fingerprints` hashes (collected first, so a repeat across
     readings or within the text is hashed once). Without ``inner`` it records (adds the
-    markers); with it, also the windows of longer tokens that may be a recorded token."""
+    markers; ``chunks`` collects the tokens to record windows of); with it, also the windows
+    of longer tokens that may be a recorded token, and of pieces of one."""
     t = _plain(text)
     toks = {m.strip(".-+") for m in _DATA.findall(t)}
+    # Also without separators, on both sides (recording and checking both come here), so a
+    # value sent as "a-c-c-t-9", "acc.t_9.fqx" or "a c c t 9" keeps its fingerprint.
+    toks |= {_IN_TOKEN_SEPARATORS.sub("", k) for k in toks if _IN_TOKEN_SEPARATORS.search(k)}
     data = [k for k in toks if len(k) >= 6 and _DATA_MARK.search(k)]
     out.update("t:" + _either_way(k) for k in data)
+    # Joined runs match whole only: searching inside them (a long list of short numbers is one
+    # run) would spend the inner-match budget on ordinary text.
+    out.update(
+        "t:" + _either_way(r) for r in _joined_runs(t) if len(r) >= 6 and _DATA_MARK.search(r)
+    )
+    if inner is not None:
+        inner.chunks(data, out)
+    elif chunks is not None:
+        _chunk_tokens(data, chunks)
     for k in data:
         if inner is not None:
             inner.windows(k, out)
@@ -728,12 +1005,16 @@ def record_strings(value: Any) -> list[tuple[str, bool]]:
     return found
 
 
-def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
+def value_fingerprints(
+    value: Any, inner: Inner | None = None, windows: set[bytes] | None = None
+) -> set[bytes]:
     """Fingerprints of every string in ``value``, each decoded as :func:`readings` does, and of
     all of them joined (a value split across list items or arguments). Raises
     :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS.
     To record, leave ``inner`` out; to check, pass an :class:`Inner` of what was recorded (one
-    per call, shared by its arguments), so a recorded token is also found in a longer one."""
+    per call, shared by its arguments), so a recorded token is also found in a longer one.
+    Recording, ``windows`` (if given) gets the chunk windows (see _WINDOW) instead of the
+    result, so a caller can count them against MAX_WINDOWS, not MAX_FINGERPRINTS."""
     found = record_strings(value)
     parts = [s for s, _key in found]
     if sum(map(len, parts)) > MAX_RECORD_CHARS:
@@ -752,14 +1033,23 @@ def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
         if len(parts) > len(values) and len(parts) > 1:
             texts += ["".join(parts), "".join(parts[::-1])]
     texts = list(dict.fromkeys(texts))  # a repeated string adds no fingerprint; read it once
+    # Recording: the tokens of each string (not of the joined readings, whose tokens run into
+    # the next string's) whose windows are recorded, if no other token has them.
+    chunks: set[str] | None = set() if inner is None else None
+    single = set(parts)
     for s in texts:
+        if chunks is not None and len(chunks) > _CHUNK_TOKENS:
+            chunks = None  # shortcut: a value this full of tokens records no windows (memory)
+        mine = chunks if s in single else None
         # Every length is decoded: padding past a cutoff must not hide "carlos%40corp".
         for t in readings(s) if len(s) < _LONG else _long_readings(s):
             keys: set[str] = set()  # hashed per text, so memory stays one text's worth
-            _keys(t, keys, inner)
+            _keys(t, keys, inner, mine)
             for decoded in _decoded_runs(t):
-                _keys(decoded, keys, inner)
+                _keys(decoded, keys, inner, mine)
             out.update(map(_fp, keys))
+    if chunks and len(chunks) <= _CHUNK_TOKENS:
+        (out if windows is None else windows).update(map(_fp, _chunk_keys(chunks)))
     return out
 
 

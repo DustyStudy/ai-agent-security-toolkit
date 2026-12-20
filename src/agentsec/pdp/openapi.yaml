@@ -100,7 +100,6 @@ paths:
         - envoy: []
       parameters:
         - {name: path, in: path, required: true, schema: {type: string}}
-        - {name: mcp-session-id, in: header, schema: {type: string}}
         - {name: x-envoy-auth-partial-body, in: header, schema: {type: string}}
       responses:
         "200":

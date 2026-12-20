@@ -5,6 +5,12 @@
 # More than one replica needs shared state (Redis): the chart refuses to render otherwise,
 # since each replica would enforce only its own share of every user's limits.
 replicaCount: 1
+# MCP taint (config.mcp_upstreams) and the risk window (config.risk) are kept per pod, not in
+# Redis: a user whose requests reach two pods sheds them. With more than one replica the chart
+# refuses either until you route each user to one pod at the proxy or ingress (consistent hash
+# on the identity header; the Service's ClientIP affinity sees the proxy, not the user) and set
+# this to true.
+userAffinity: false
 
 image:
   repository: ghcr.io/dustystudy/ai-agent-security-toolkit
@@ -14,7 +20,9 @@ image:
 imagePullSecrets: []
 
 # Redis for rate limits, token budgets and replica id leases. The URL may hold a password, so
-# it is read from a Secret you create (key `url`, a redis:// or rediss:// URL).
+# it is read from a Secret you create (key `url`). Use rediss:// (TLS): the gateway refuses to
+# start on plain redis:// to a non-loopback host unless config.shared_state has
+# allow_plaintext_redis: true.
 redis:
   existingSecret: ""
   secretKey: url
@@ -30,6 +38,21 @@ config:
     allowed_hosts: [gateway.example.internal]
   identity:
     mode: header  # honoured from loopback only: the sidecar below
+    # WARNING, header mode: `kubectl port-forward` connects from inside the pod, so it is a
+    # loopback peer too, as is every other container in the pod. Without header_secret, anyone
+    # allowed pods/portforward (or pods/exec) in this namespace can send X-Auth-Request-User
+    # and act as any user. So in header mode the chart refuses to render unless:
+    #   - `sidecars` holds the identity proxy, and
+    #   - header_secret is set: the proxy sends the secret in X-Agentsec-Proxy-Secret on every
+    #     request (oauth2-proxy alpha config injectRequestHeaders fromEnv; Envoy
+    #     request_headers_to_add; nginx proxy_set_header) and the gateway refuses headers
+    #     without it. Supply the variable from a Secret with `env`/`envFrom` for both
+    #     containers; 32+ characters (openssl rand -hex 32).
+    #   or headerMode.allowAnyLoopbackPeer is true (you accept the risk above and restrict
+    #     pods/portforward and pods/exec RBAC instead).
+    # proxy_jwt and mtls have no such gap: a port-forward peer has no signed assertion or
+    # client certificate.
+    # header_secret: env:AGENTSEC_PROXY_SECRET
   policy: /etc/agentsec/policy/policy.yaml
   upstreams:
     local:
@@ -54,8 +77,15 @@ envFrom: []
 
 # The identity-aware proxy as a sidecar (same pod, so it reaches the gateway on 127.0.0.1).
 # Example: oauth2-proxy with --upstream=http://127.0.0.1:8443 and --set-xauthrequest.
-# Leave empty with identity.mode proxy_jwt or mtls, where the proxy runs elsewhere.
+# Leave empty with identity.mode proxy_jwt or mtls, where the proxy runs elsewhere. Required in
+# header mode: without it no request carries an identity the gateway accepts.
 sidecars: []
+# Pod volumes for the sidecars, e.g. a ConfigMap with oauth2-proxy's alpha config.
+extraVolumes: []
+headerMode:
+  # true: header mode without identity.header_secret. Every loopback peer (kubectl
+  # port-forward, other containers in the pod) can then name any user; see config.identity.
+  allowAnyLoopbackPeer: false
 # Port the Service sends traffic to: the sidecar's, or the gateway's own (8443) without one.
 targetPort: 8443
 
@@ -81,12 +111,35 @@ podDisruptionBudget:
   enabled: true
   minAvailable: 1
 
-# Ingress to the pod only from these peers (namespaces/pods of your ingress or proxy).
-# Empty: no NetworkPolicy is created.
+# Default-deny NetworkPolicy for the gateway pods (sidecars included: they share the pod).
+# On by default; the chart refuses to render until the peers below are named. Kubernetes
+# matches IPs and labels, not host names: name each peer as a NetworkPolicy `to`/`from` entry
+# (namespaceSelector, podSelector or ipBlock). Probes from the kubelet are not affected on most
+# CNIs. Set enabled: false only if another layer (a mesh, a CNI-wide policy) does this job.
 networkPolicy:
-  enabled: false
+  enabled: true
+  # Who may reach targetPort: your ingress controller or the proxy, e.g.
+  #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}
+  #     podSelector: {matchLabels: {app.kubernetes.io/name: ingress-nginx}}
   ingressFrom: []
-  egress: []  # empty with enabled: all egress allowed
+  egress:
+    # DNS (UDP and TCP 53) to the cluster resolver. Set to [] to allow no DNS, or name your
+    # resolver (NodeLocal DNSCache: an ipBlock for its link-local address).
+    dns:
+      - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+        podSelector: {matchLabels: {k8s-app: kube-dns}}
+    # Redis (needed with redis.existingSecret), on redisPorts.
+    redis: []
+    redisPorts: [6379]
+    # Model upstreams and mcp_upstreams (config.upstreams / config.mcp_upstreams), on
+    # upstreamPorts. Required: the gateway is useless without one.
+    upstreams: []
+    upstreamPorts: [443]
+    # The proxy_jwt JWKS host (needed with identity.mode proxy_jwt), on port 443.
+    jwks: []
+    # Anything else, as whole NetworkPolicy egress rules: the sidecar's IdP (OIDC discovery and
+    # token endpoints), audit.siem, policy_hook, anchoring (S3, Rekor), KMS.
+    extra: []
 
 serviceAccount:
   create: true

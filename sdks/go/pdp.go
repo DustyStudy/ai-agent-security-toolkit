@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,6 +26,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -150,9 +152,9 @@ func esNumber(f float64) (string, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return "", errors.New("NaN and infinity are not JSON")
 	}
-	// Past 2^53 neighbouring integers share a double: such a number cannot be bound.
-	if math.Abs(f) > 1<<53 {
-		return "", errors.New("numbers beyond 2**53 cannot be bound to a credential")
+	// 2^53 + 1 reads as the double 2^53: a credential for 2^53 would verify it. So 2^53 is refused too.
+	if math.Abs(f) >= 1<<53 {
+		return "", errors.New("numbers of 2**53 or more cannot be bound to a credential")
 	}
 	if f == 0 {
 		return "0", nil
@@ -189,6 +191,47 @@ func esNumber(f float64) (string, error) {
 		frac = "." + digits[1:]
 	}
 	return sign + digits[:1] + frac + "e" + es + strconv.Itoa(e), nil
+}
+
+// decimalValue is a JSON number's exact value as "<digits>e<exponent>", without padding zeros.
+// The exponent stays a string of digits, so 1e-999999999 costs no big arithmetic.
+func decimalValue(n string) string {
+	neg := strings.HasPrefix(n, "-")
+	n = strings.TrimPrefix(n, "-")
+	mant, expS, _ := strings.Cut(strings.ToLower(n), "e")
+	intPart, frac, _ := strings.Cut(mant, ".")
+	all := strings.TrimLeft(intPart+frac, "0")
+	digits := strings.TrimRight(all, "0")
+	if digits == "" {
+		return "0"
+	}
+	exp, ok := new(big.Int).SetString(strings.TrimPrefix(expS, "+"), 10)
+	if expS == "" {
+		exp, ok = new(big.Int), true
+	}
+	if !ok {
+		return "bad:" + n
+	}
+	exp.Add(exp, big.NewInt(int64(len(all)-len(digits)-len(frac))))
+	sign := ""
+	if neg {
+		sign = "-"
+	}
+	return sign + digits + "e" + exp.String()
+}
+
+// tooLong: every SDK refuses a number over 100 characters or with an exponent over 4 digits
+// (exact decimal arithmetic on a megabyte of digits takes Java's BigDecimal 40 seconds).
+func tooLong(n string) bool {
+	_, exp, _ := strings.Cut(strings.ToLower(n), "e")
+	return len(n) > 100 || len(strings.TrimLeft(exp, "+-")) > 4
+}
+
+func trunc(s string) string {
+	if len(s) > 40 {
+		return s[:40]
+	}
+	return s
 }
 
 func writeString(b *strings.Builder, s string) {
@@ -248,10 +291,25 @@ func canon(b *strings.Builder, v any, depth int) error {
 		if err != nil {
 			return err
 		}
-		return canon(b, f, depth)
+		s, err := esNumber(f)
+		if err != nil {
+			return err
+		}
+		// 9007199254740993 and 1.0000000000000001 read as the doubles 2^53 and 1: a credential
+		// for those would verify numbers a big-integer or decimal parser reads differently.
+		if tooLong(string(t)) {
+			return errors.New("number " + trunc(string(t)) + " is too long to bind")
+		}
+		if decimalValue(string(t)) != decimalValue(s) {
+			return errors.New("number " + trunc(string(t)) + " is not exactly a double and cannot be bound")
+		}
+		b.WriteString(s)
 	case int:
 		return canon(b, float64(t), depth)
 	case string:
+		if !utf8.ValidString(t) {
+			return errors.New("strings that are not valid UTF-8 cannot be bound")
+		}
 		writeString(b, t)
 	case []any:
 		b.WriteByte('[')
@@ -267,6 +325,9 @@ func canon(b *strings.Builder, v any, depth int) error {
 	case map[string]any:
 		keys := make([]string, 0, len(t))
 		for k := range t {
+			if !utf8.ValidString(k) {
+				return errors.New("strings that are not valid UTF-8 cannot be bound")
+			}
 			keys = append(keys, k)
 		}
 		sort.Slice(keys, func(i, j int) bool { return utf16Less(keys[i], keys[j]) })
@@ -321,6 +382,10 @@ type ReplayCache struct {
 
 func NewReplayCache() *ReplayCache { return &ReplayCache{seen: map[string]int64{}, Max: 100_000} }
 
+// DefaultReplay is the cache VerifyCredential uses when VerifyOptions.Replay is nil.
+// Process-wide, so each credential works once in this process.
+var DefaultReplay = NewReplayCache()
+
 func (r *ReplayCache) use(jti string, exp int64, now float64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -358,13 +423,123 @@ func ParsePublicKey(pemBytes []byte) (ed25519.PublicKey, error) {
 	return pub, nil
 }
 
-// VerifyOptions: zero values mean audience "agentsec-tools", no replay cache, the current
-// time and 5 s leeway.
+// VerifyOptions: zero values mean audience "agentsec-tools", the process-wide DefaultReplay
+// cache (each credential works once), the current time and 5 s leeway. AllowReplay turns
+// replay protection off, for a verifier that checks the returned jti in a store of its own.
 type VerifyOptions struct {
-	Audience string
-	Replay   *ReplayCache
-	Now      float64 // Unix seconds
-	Leeway   float64
+	Audience    string
+	Replay      *ReplayCache
+	AllowReplay bool
+	Now         float64 // Unix seconds
+	Leeway      float64
+}
+
+// DecodeArgs decodes a tool call's arguments from the raw request bytes. It refuses invalid
+// UTF-8 and lone UTF-16 surrogate escapes, which encoding/json would turn into U+FFFD: a
+// credential for "\ufffd" would then verify bytes the tool reads differently. VerifyCredential
+// calls it when given []byte or json.RawMessage arguments.
+func DecodeArgs(raw []byte) (any, error) {
+	if !utf8.Valid(raw) {
+		return nil, errors.New("arguments are not valid UTF-8")
+	}
+	if err := loneSurrogate(raw); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("arguments hold more than one JSON value")
+	}
+	if err := duplicateKey(raw); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// duplicateKey refuses an object holding one key twice: encoding/json keeps the last copy,
+// so a tool whose parser keeps the first would run {"a":1,"a":2} as a=1, bound as a=2.
+// raw has already decoded as one valid JSON value.
+func duplicateKey(raw []byte) error {
+	type frame struct {
+		keys      map[string]bool
+		expectKey bool
+	}
+	var stack []*frame
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var top *frame
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		if top != nil && top.keys != nil && top.expectKey {
+			if d, ok := tok.(json.Delim); ok && d == '}' {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			k, _ := tok.(string)
+			if top.keys[k] {
+				return errors.New("arguments with a duplicate key cannot be bound")
+			}
+			top.keys[k], top.expectKey = true, false
+			continue
+		}
+		if top != nil && top.keys != nil {
+			top.expectKey = true // this token starts the value; the next one is a key
+		}
+		switch tok {
+		case json.Delim('{'):
+			stack = append(stack, &frame{keys: map[string]bool{}, expectKey: true})
+		case json.Delim('['):
+			stack = append(stack, &frame{})
+		case json.Delim('}'), json.Delim(']'):
+			stack = stack[:len(stack)-1]
+		}
+	}
+}
+
+// loneSurrogate refuses a \uD800-\uDFFF escape that is not a high-low pair. Escapes occur
+// only inside JSON strings, and a backslash elsewhere fails decoding anyway.
+func loneSurrogate(raw []byte) error {
+	hex4 := func(i int) int {
+		if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+			return -1
+		}
+		n, err := strconv.ParseUint(string(raw[i+2:i+6]), 16, 16)
+		if err != nil {
+			return -1
+		}
+		return int(n)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		c := hex4(i)
+		switch {
+		case c >= 0xd800 && c <= 0xdbff:
+			if low := hex4(i + 6); low < 0xdc00 || low > 0xdfff {
+				return errors.New("strings with a lone UTF-16 surrogate cannot be bound")
+			}
+			i += 11
+		case c >= 0xdc00 && c <= 0xdfff:
+			return errors.New("strings with a lone UTF-16 surrogate cannot be bound")
+		default:
+			i++ // the escaped character, so "\\\\u..." is not read as an escape
+		}
+	}
+	return nil
 }
 
 func unb64(s string) ([]byte, error) {
@@ -375,7 +550,8 @@ func unb64(s string) ([]byte, error) {
 }
 
 // VerifyCredential returns the claims if token allows tool(args) now; args as decoded by
-// encoding/json into any.
+// encoding/json into any, or the raw request bytes ([]byte or json.RawMessage, decoded with
+// DecodeArgs).
 func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any, o VerifyOptions) (map[string]any, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || len(token) > 8192 {
@@ -418,6 +594,10 @@ func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any
 	if aud == "" {
 		aud = defaultAud
 	}
+	// NaN compares false to everything: the expiry checks below would pass.
+	if math.IsNaN(now) || math.IsInf(now, 0) || !(leeway >= 0 && leeway <= MaxTTL) {
+		return nil, refuse("verifier clock or leeway is not a usable number")
+	}
 	if now >= float64(exp)+leeway {
 		return nil, refuse("credential expired")
 	}
@@ -430,6 +610,16 @@ func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any
 	if claims["tool"] != tool {
 		return nil, refuse("credential is for another tool")
 	}
+	var argErr error
+	switch raw := args.(type) {
+	case []byte:
+		args, argErr = DecodeArgs(raw)
+	case json.RawMessage:
+		args, argErr = DecodeArgs(raw)
+	}
+	if argErr != nil {
+		return nil, refuse("arguments cannot be canonicalised: " + argErr.Error())
+	}
 	digest, err := ArgsDigest(args)
 	if err != nil {
 		return nil, refuse("arguments cannot be canonicalised: " + err.Error())
@@ -441,8 +631,13 @@ func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any
 	if jti == "" {
 		return nil, refuse("credential lacks jti")
 	}
-	if o.Replay != nil {
-		if err := o.Replay.use(jti, exp, now); err != nil {
+	if !o.AllowReplay {
+		cache := o.Replay
+		if cache == nil {
+			cache = DefaultReplay
+		}
+		// Kept for as long as the expiry check above accepts the credential.
+		if err := cache.use(jti, exp+int64(math.Ceil(leeway)), now); err != nil {
 			return nil, err
 		}
 	}

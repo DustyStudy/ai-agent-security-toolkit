@@ -12,6 +12,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** A fail-closed client for the agentsec PDP. Every failure is a {@code block} decision. */
 public final class PdpClient {
@@ -90,6 +96,53 @@ public final class PdpClient {
   /** Asks the PDP; never throws for a PDP failure, returns block instead. */
   public Decision check(String kind, Map<String, Object> body) {
     if (!CHECKS.contains(kind)) return unavailable("unknown check " + kind);
+    // HttpRequest.timeout ends at the response headers: a body trickled byte by byte would
+    // hold the caller for ever. So the whole exchange gets the timeout, then is cut: the
+    // worker is interrupted and its stream closed, so it ends rather than read on.
+    Exchange ex = new Exchange();
+    CompletableFuture<Decision> answer = new CompletableFuture<>();
+    Thread worker = Thread.ofVirtual().start(() -> answer.complete(ask(kind, body, ex)));
+    try {
+      return answer.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      ex.cut(worker);
+      Thread.currentThread().interrupt();
+      return unavailable("interrupted");
+    } catch (TimeoutException | ExecutionException e) {
+      ex.cut(worker);
+      return unavailable("no answer within " + timeout);
+    }
+  }
+
+  /** One exchange's response stream, so a late exchange can be cut from the caller's thread. */
+  private static final class Exchange {
+    private final AtomicReference<InputStream> stream = new AtomicReference<>();
+    private final AtomicBoolean cut = new AtomicBoolean();
+
+    /** Records the stream; closes it at once if the exchange was already cut. */
+    void open(InputStream in) {
+      stream.set(in);
+      if (cut.get()) close();
+    }
+
+    void cut(Thread worker) {
+      cut.set(true);
+      worker.interrupt(); // ends a blocked send() or a read waiting for the next buffer
+      close();
+    }
+
+    private void close() {
+      InputStream in = stream.getAndSet(null);
+      if (in == null) return;
+      try {
+        in.close();
+      } catch (Exception ignored) {
+        // closing is best effort: the interrupt above still ends the worker
+      }
+    }
+  }
+
+  private Decision ask(String kind, Map<String, Object> body, Exchange ex) {
     try {
       HttpRequest req =
           HttpRequest.newBuilder(URI.create(base + "/v1/check/" + kind))
@@ -99,6 +152,7 @@ public final class PdpClient {
               .POST(HttpRequest.BodyPublishers.ofString(Json.write(body)))
               .build();
       HttpResponse<InputStream> res = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+      ex.open(res.body());
       try (InputStream in = res.body()) {
         if (res.statusCode() != 200) return unavailable("HTTP " + res.statusCode());
         byte[] raw = in.readNBytes(MAX_ANSWER_BYTES + 1);

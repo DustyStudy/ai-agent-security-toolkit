@@ -16,8 +16,11 @@ Other approvers come from ``agentsec.approvers`` entry points, loaded only when 
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
 import json
+import re
 import secrets
 import threading
 import urllib.request
@@ -30,6 +33,9 @@ from agentsec.types import ToolCall
 
 _MAX_FORM = 64
 _PAGE_ARGS_CHARS = 4000
+# Wrap long lines, so nothing in the arguments sits off-screen beside an Approve button.
+_STYLE = "pre{white-space:pre-wrap;word-break:break-all}"
+_STYLE_CSP = "'sha256-" + base64.b64encode(hashlib.sha256(_STYLE.encode()).digest()).decode() + "'"
 
 
 class WebhookApprover:
@@ -108,14 +114,16 @@ class WebhookApprover:
             if not 200 <= response.status < 300:
                 raise OSError(f"webhook answered {response.status}")
 
-    def _answer(self, token: str, answer: str) -> bool:
+    def _answer(self, token: str, answer: str) -> str | None:
+        """Record an answer; what was recorded ("approve" or "deny"), None if unknown."""
         with self._lock:
             entry = self._pending.pop(token, None)  # single use
         if entry is None:
-            return False
-        entry["answer"] = answer == "approve"
+            return None
+        # The page offers no Approve for arguments too large to show; a hand-made POST gets none.
+        entry["answer"] = answer == "approve" and _shown_args(entry["call"]) is not None
         entry["event"].set()
-        return True
+        return "approve" if entry["answer"] else "deny"
 
     def _landing(self, token: str) -> str | None:
         """What a GET sees (and a chat link preview): no arguments, no answer."""
@@ -135,17 +143,34 @@ class WebhookApprover:
         if entry is None:
             return None
         call: ToolCall = entry["call"]
-        args = json.dumps(call.arguments, indent=2, default=str, ensure_ascii=False)
-        if len(args) > _PAGE_ARGS_CHARS:
-            args = args[:_PAGE_ARGS_CHARS] + "\n... (truncated)"
+        args = _shown_args(call)
+        if args is None:
+            names = html.escape(json.dumps([str(k) for k in call.arguments]))
+            body = f"<p>Arguments {names} are too large to review here: deny only.</p>"
+            approve = ""
+        else:
+            body = f"<style>{_STYLE}</style><pre>{html.escape(args)}</pre>"
+            approve = "<button name=answer value=approve>Approve</button> "
         reasons = "".join(f"<li>{html.escape(r)}</li>" for r in entry["reasons"])
         return (
             "<!doctype html><meta charset=utf-8><title>agentsec approval</title>"
             f"<h1>Run tool {html.escape(str(call.name))}?</h1><ul>{reasons}</ul>"
-            f"<pre>{html.escape(args)}</pre><form method=post>"
-            "<button name=answer value=approve>Approve</button> "
+            f"{body}<form method=post>{approve}"
             "<button name=answer value=deny>Deny</button></form>"
         )
+
+
+def _shown_args(call: ToolCall) -> str | None:
+    """The arguments as the page shows them, or None when too long to show whole. ASCII
+    only, so bidi and zero-width characters show as escapes, not as hidden reordering; long
+    runs of spaces show as a marker (non-ASCII, so the arguments cannot fake one)."""
+    if (
+        len(json.dumps(call.arguments, indent=2, default=str, ensure_ascii=False))
+        > _PAGE_ARGS_CHARS
+    ):
+        return None
+    args = json.dumps(call.arguments, indent=2, default=str, ensure_ascii=True)
+    return re.sub(r"(?<=\S) {21,}", lambda m: f"\u27e8{len(m.group())} spaces\u27e9", args)
 
 
 def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
@@ -161,7 +186,10 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'none'; form-action 'self'")
+            self.send_header(
+                "Content-Security-Policy",
+                f"default-src 'none'; style-src {_STYLE_CSP}; form-action 'self'",
+            )
             self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
             self.wfile.write(data)
@@ -187,10 +215,11 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
                 page = approver._page(token)
                 self._send(200, page) if page else self._send(404, "unknown or answered request")
                 return
-            if answer not in ("approve", "deny") or not approver._answer(token, answer):
+            recorded = approver._answer(token, answer) if answer in ("approve", "deny") else None
+            if recorded is None:
                 self._send(404, "unknown or answered request")
                 return
-            self._send(200, f"Recorded: {answer}.")
+            self._send(200, f"Recorded: {recorded}.")
 
         def log_message(self, *args: Any) -> None:  # the path holds the token: never log it
             return

@@ -79,7 +79,7 @@ def _scan_fold_char(ch: str) -> str:
 def fold(text: str) -> str:
     """``text`` as a reader sees it: invisible characters dropped, compatibility forms
     (fullwidth, circled, math alphanumerics) folded to their plain form."""
-    return text if str.isascii(text) else "".join(map(_fold_char, text))
+    return text if str.isascii(text) else str.translate(text, _fold_table(_fold_char))
 
 
 def _strip_char(ch: str) -> str:
@@ -118,14 +118,51 @@ def _folded(
                 origin.append(m.start())
             cursor = m.end()
             continue
-        for i in range(m.start(), m.end()):
-            folded = fold_char(text[i])
-            out.append(folded)
-            origin += [i] * len(folded)
+        table = _fold_table(fold_char)
+        run = text[m.start() : m.end()]
+        folded_run = run.translate(table)  # each character's fold, computed once per process
+        if table.one.issuperset(run):  # the common case: one character for one
+            out.append(folded_run)
+            origin.extend(range(m.start(), m.end()))
+        else:
+            for i in range(m.start(), m.end()):
+                folded = table[ord(text[i])]
+                out.append(folded)
+                origin += [i] * len(folded)
         cursor = m.end()
     out.append(text[cursor:])
     origin.extend(range(cursor, len(text)))
     return "".join(out), origin
+
+
+class _FoldTable(dict[int, str]):
+    """A str.translate table that computes a character's fold on first use and keeps it (up to
+    _FOLD_CACHE_MAX characters, so text of every code point cannot grow it without bound).
+    ``one``: the characters seen that fold to exactly one character."""
+
+    def __init__(self, fold_char: Callable[[str], str]) -> None:
+        super().__init__()
+        self.fold_char = fold_char
+        self.one: set[str] = set()
+
+    def __missing__(self, code: int) -> str:
+        folded = self.fold_char(chr(code))
+        if len(self) < _FOLD_CACHE_MAX:
+            self[code] = folded
+            if len(folded) == 1:
+                self.one.add(chr(code))
+        return folded
+
+
+_FOLD_CACHE_MAX = 1 << 16
+_FOLD_TABLES: dict[Callable[[str], str], _FoldTable] = {}
+
+
+def _fold_table(fold_char: Callable[[str], str]) -> _FoldTable:
+    table = _FOLD_TABLES.get(fold_char)
+    if table is None:
+        table = _FOLD_TABLES.setdefault(fold_char, _FoldTable(fold_char))
+    return table
 
 
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
@@ -2729,6 +2766,105 @@ _EMAIL = _Rule(
 # _RULES for the unfolded text, with ASCII-only \b, \w and \d: a trailing superscript or
 # fullwidth digit is a word character to a Unicode \b, so it would hide the value's end there too.
 _SECRET_RULES = tuple(r for r in _RULES if r.category == "secret")
+# Vendor-prefixed tokens: next to no false positives, so these alone also run on the decoded
+# base64 and the despaced views below (a ghp_ token sent base64-encoded or as "g h p _ ...").
+_PREFIXED_KINDS = frozenset(
+    {
+        "aws_access_key_id",
+        "gateway_access_token",
+        "github_token",
+        "github_fine_grained_pat",
+        "gitlab_token",
+        "sendgrid_api_key",
+        "digitalocean_token",
+        "shopify_token",
+        "databricks_token",
+        "npm_token",
+        "huggingface_token",
+        "pypi_token",
+        "tailscale_key",
+        "slack_token",
+        "anthropic_api_key",
+        "google_oauth_token",
+        "openai_style_api_key",
+        "google_api_key",
+        "stripe_api_key",
+    }
+)
+_PREFIXED_RULES = tuple(
+    r for r in _RULES if r.kind in _PREFIXED_KINDS and r.group == 0 and r.check is None
+)
+# A run of single characters each followed by one or two spaces or tabs, or a line break:
+# "g h p _ A b C ...".
+_SPACED_RUN = re.compile(r"\S(?:(?:[ \t]{1,2}|\r?\n)\S){15,}+")
+_NON_SPACE = re.compile(r"\S")
+# A base64 or base64url run long enough to hold a token (24 characters = 18 bytes), also
+# wrapped in lines of 16 or more characters (MIME, PEM).
+_B64_CHARS = "[A-Za-z0-9+/_-]"
+_B64_RUN = re.compile(
+    rf"(?<!{_B64_CHARS})(?:{_B64_CHARS}{{16,}}+\r?\n(?={_B64_CHARS}{{16}}))*+{_B64_CHARS}{{16,}}+=?=?"
+)
+_B64_LINE_BREAKS = re.compile(r"[\r\n=]")
+
+
+def _joined_view(
+    parts: Iterable[tuple[str, int, int]],
+) -> list[tuple[str, list[int], list[int]]]:
+    """One view of ``parts`` (text, start, end in the caller's text: every character of the
+    text maps to that span), joined by newlines, so the rules run once however many parts."""
+    text: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    for part, a, b in parts:
+        text.append(part + "\n")
+        starts += [a] * (len(part) + 1)
+        ends += [b] * (len(part) + 1)
+    return [("".join(text), starts, ends)] if text else []
+
+
+def _spaced_views(text: str) -> list[tuple[str, list[int], list[int]]]:
+    """``text``'s spaced-out runs with the spacing taken out, each character mapped back."""
+    out: list[str] = []
+    starts: list[int] = []
+    for m in _SPACED_RUN.finditer(text):
+        for c in _NON_SPACE.finditer(text, m.start(), m.end()):
+            out.append(c[0])
+            starts.append(c.start())
+        out.append("\n")
+        starts.append(m.end() - 1)
+    return [("".join(out), starts, [i + 1 for i in starts])] if out else []
+
+
+def _b64_decoded(run: str) -> str | None:
+    run = run.replace("-", "+").replace("_", "/")
+    run = run[: len(run) - 1] if len(run) % 4 == 1 else run + "=" * (-len(run) % 4)
+    try:
+        raw = base64.b64decode(run, validate=True)
+    except ValueError:
+        return None
+    if len(raw) > 3 and raw[1::2].count(0) * 2 >= len(raw) // 2:  # UTF-16LE (-EncodedCommand)
+        raw = raw.replace(b"\x00", b"")
+    decoded = raw.decode("latin-1")
+    if not decoded.isprintable():
+        decoded = "".join(c if c.isprintable() else " " for c in decoded)
+    return decoded
+
+
+def _b64_views(text: str) -> list[tuple[str, list[int], list[int]]]:
+    """``text``'s base64 runs decoded at each of the four alignments (a path or a word before
+    the encoded text shifts it), every decoded character mapped to its whole run. Linear: the
+    decoded text is shorter than the run, four times over."""
+    parts = []
+    for m in _B64_RUN.finditer(text):
+        run = _B64_LINE_BREAKS.sub("", m[0])
+        if len(run) < 24:
+            continue
+        for shift in range(4):
+            if (decoded := _b64_decoded(run[shift:])) is not None:
+                parts.append((decoded, m.start(), m.end()))
+    return _joined_view(parts)
+
+
 _RAW_RULES = tuple(
     replace(r, pattern=re.compile(r.pattern.pattern, r.pattern.flags & ~re.UNICODE | re.ASCII))
     for r in _RULES
@@ -2957,7 +3093,7 @@ try:  # private modules: a Python without them scans unfiltered
     _REPEATS = (_c.MAX_REPEAT, _c.MIN_REPEAT, _c.POSSESSIVE_REPEAT)
 except Exception:  # pragma: no cover
     _PREFILTER_ON = False
-_PREFILTER_MIN = 96  # below ~90 chars its ~0.6 ms setup costs more than it saves
+_PREFILTER_MIN = 24  # below this its setup (finding ~290 literals) costs more than it saves
 _MAX_SET = 64
 _Lits = frozenset[str] | None
 
@@ -3131,6 +3267,17 @@ def _builtin_analysis() -> dict[re.Pattern[str], tuple[_Lits, _Lits]]:
     return out
 
 
+@functools.cache
+def _analysis_by_id() -> tuple[dict[int, tuple[_Lits, _Lits]], frozenset[str]]:
+    """_builtin_analysis keyed by the pattern's id (hashing a compiled pattern hashes its whole
+    program: that lookup, once per rule per pass, cost more than the scan of a short text), and
+    every literal any rule needs. The built-in patterns live as long as the module, so no other
+    pattern can have one of their ids."""
+    analysis = _builtin_analysis()
+    need = frozenset().union(*(n for n, _ in analysis.values() if n is not None))
+    return {id(p): v for p, v in analysis.items()}, need
+
+
 def _analyze(source: str, flags: int) -> tuple[_Lits, _Lits]:
     """(one of these is in every match, every match starts with one of these); None: unknown.
     Any failure (a parser that changed shape, a deep pattern) gives unknown: the rule runs."""
@@ -3148,14 +3295,13 @@ def _gate(
     need: _Lits,
     heads: _Lits,
     low: str,
-    seen: dict[str, bool],
+    present: frozenset[str],
     at: dict[str, list[int] | None],
 ) -> Callable[[str, int], re.Match[str] | None] | None:
     """The search to run for a rule on a text lowered to low: None when no match can be there
-    (none of need in low), a search of only the start positions when they are rare."""
-    if need is not None and not any(
-        seen[s] if s in seen else seen.setdefault(s, s in low) for s in need
-    ):
+    (none of need in low, as ``present`` says), a search of only the start positions when they
+    are rare."""
+    if need is not None and need.isdisjoint(present):
         return None
     if heads is not None:
         # Every match starts at one of these: try only there (match at a start is what search
@@ -3177,8 +3323,10 @@ def _gate(
 def _search_at(
     pattern: re.Pattern[str], spots: list[int], text: str, pos: int
 ) -> re.Match[str] | None:
-    for i in itertools.islice(spots, bisect.bisect_left(spots, pos), None):
-        if (m := pattern.match(text, i)) is not None:
+    # By index: islice(spots, k, None) steps over the first k spots on every call, which made a
+    # text with one match per spot quadratic (each search resumes past the last match).
+    for j in range(bisect.bisect_left(spots, pos), len(spots)):
+        if (m := pattern.match(text, spots[j])) is not None:
             return m
     return None
 
@@ -3267,6 +3415,12 @@ def find_sensitive(
         # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
         esc = _ESC if escapes else _HTML_REF
         passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin, esc))
+    if builtin:
+        # A vendor token base64-encoded, or spelled out with a space after every character.
+        # shortcut: one decoding round at the run's own alignment; hex, base32 and nested
+        # encodings are not read (docs/DETECTION.md).
+        passes.extend((*view, _PREFIXED_RULES) for view in _spaced_views(prefix))
+        passes.extend((*view, _PREFIXED_RULES) for view in _b64_views(prefix))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char, controls=True)
@@ -3276,19 +3430,24 @@ def find_sensitive(
         # A short text costs the rules little: there the prefilter's own work would dominate.
         filtered = _PREFILTER_ON and len(scanned) >= _PREFILTER_MIN
         low = scanned.translate(_LOWER).lower() if filtered else ""
-        seen: dict[str, bool] = {}
+        present: frozenset[str] = frozenset()  # the needed literals in low, found once
+        if filtered:
+            analysis, needed = _analysis_by_id()
+            present = frozenset(x for x in needed if x in low)
         at: dict[str, list[int] | None] = {}
         for rule in rules:
-            checkpoint()  # an abandoned check stops here instead of scanning to the end
             if rule.category == "pii" and not include_pii:
                 continue
             search: Callable[[str, int], re.Match[str] | None] = rule.pattern.search
-            known = _builtin_analysis().get(rule.pattern) if filtered else None
-            if known is not None:
-                gated = _gate(rule.pattern, *known, low, seen, at)
+            if filtered and (known := analysis.get(id(rule.pattern))) is not None:
+                # Most rules stop here on most texts: the per-rule cost is this check.
+                if known[0] is not None and known[0].isdisjoint(present):
+                    continue
+                gated = _gate(rule.pattern, *known, low, present, at)
                 if gated is None:
                     continue
                 search = gated
+            checkpoint()  # an abandoned check stops here instead of scanning to the end
             pos = 0
             while (m := search(scanned, pos)) is not None:
                 if rule.check and not rule.check(m):

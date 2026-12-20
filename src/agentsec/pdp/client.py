@@ -7,7 +7,10 @@ an exception and never as allow.
 
 from __future__ import annotations
 
+import http.client
 import json
+import socket
+import threading
 import urllib.request
 from typing import Any
 from urllib.parse import urlsplit
@@ -35,6 +38,86 @@ def unavailable(why: str) -> dict[str, Any]:
     }
 
 
+class _Exchange:
+    """Duplicates of one exchange's sockets, so a late exchange can be cut from the caller.
+
+    A duplicate shares the connection, and stays valid after TLS takes the original over: its
+    shutdown ends a read blocked in the worker, in the TLS handshake, the headers or the body.
+    """
+
+    def __init__(self) -> None:
+        self._socks: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self._cut = False
+
+    def add(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._socks.append(sock.dup())
+            if self._cut:
+                self._close(shutdown=True)
+
+    def cut(self) -> None:
+        with self._lock:
+            self._cut = True
+            self._close(shutdown=True)
+
+    def done(self) -> None:
+        with self._lock:
+            self._close(shutdown=False)
+
+    def _close(self, *, shutdown: bool) -> None:
+        for sock in self._socks:
+            try:
+                if shutdown:
+                    sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            finally:
+                sock.close()
+        self._socks.clear()
+
+
+def _tracked(base: type[http.client.HTTPConnection]) -> Any:
+    """``base`` with every socket it opens handed to an :class:`_Exchange`."""
+
+    class Connection(base):  # type: ignore[valid-type,misc]
+        def __init__(self, *args: Any, exchange: _Exchange, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            make = getattr(self, "_create_connection")  # noqa: B009 - private in typeshed
+
+            def create(*args: Any, **kwargs: Any) -> socket.socket:
+                sock = make(*args, **kwargs)
+                exchange.add(sock)
+                return sock
+
+            setattr(self, "_create_connection", create)  # noqa: B010
+
+    return Connection
+
+
+_HTTP = _tracked(http.client.HTTPConnection)
+_HTTPS = _tracked(http.client.HTTPSConnection)
+
+
+class _HttpHandler(urllib.request.HTTPHandler):
+    def __init__(self, exchange: _Exchange) -> None:
+        super().__init__()
+        self.exchange = exchange
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_HTTP, req, exchange=self.exchange)
+
+
+class _HttpsHandler(urllib.request.HTTPSHandler):
+    def __init__(self, exchange: _Exchange) -> None:
+        super().__init__()
+        self.exchange = exchange
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        context = getattr(self, "_context")  # noqa: B009 - private in typeshed
+        return self.do_open(_HTTPS, req, context=context, exchange=self.exchange)
+
+
 class PdpClient:
     def __init__(self, url: str, token: str, *, timeout_s: float = 5.0) -> None:
         parts = urlsplit(url)
@@ -48,23 +131,45 @@ class PdpClient:
         self.base = url.rstrip("/")
         self.timeout_s = timeout_s
         self._headers = headers
-        self._opener = _opener(host, _NoRedirect)
+        self._host = host
 
     def check(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
         if kind not in CHECKS:
             raise ValueError(f"check must be one of {', '.join(CHECKS)}")
+        # urllib's timeout is per socket read: a PDP, or anyone delaying its packets, could
+        # trickle the answer for ever (and a Claude Code hook that times out lets the call
+        # through). So the whole exchange runs in a thread, and when it is late its sockets
+        # are shut down: the thread ends rather than read on.
+        found: list[dict[str, Any]] = []
+        exchange = _Exchange()
+        thread = threading.Thread(
+            target=lambda: found.append(self._ask(kind, body, exchange)),
+            name="agentsec-pdp-check",
+            daemon=True,
+        )
+        thread.start()
+        thread.join(self.timeout_s)
+        if found:
+            return found[0]
+        exchange.cut()
+        return unavailable(f"no answer within {self.timeout_s:g}s")
+
+    def _ask(self, kind: str, body: dict[str, Any], exchange: _Exchange) -> dict[str, Any]:
+        opener = _opener(self._host, _NoRedirect, _HttpHandler(exchange), _HttpsHandler(exchange))
         try:
             data = json.dumps(body).encode()
             request = urllib.request.Request(  # noqa: S310 - scheme checked in __init__
                 f"{self.base}/v1/check/{kind}", data=data, headers=self._headers, method="POST"
             )
-            with self._opener.open(request, timeout=self.timeout_s) as response:
+            with opener.open(request, timeout=self.timeout_s) as response:
                 raw = response.read(MAX_ANSWER_BYTES + 1)
             if len(raw) > MAX_ANSWER_BYTES:
                 return unavailable("answer too large")
             answer = json.loads(raw, object_pairs_hook=_unique_keys)
         except Exception as exc:  # noqa: BLE001 - every failure blocks
             return unavailable(f"{type(exc).__name__}: {exc}")
+        finally:
+            exchange.done()
         if not isinstance(answer, dict) or answer.get("action") not in _ACTIONS:
             return unavailable("malformed answer")
         return answer

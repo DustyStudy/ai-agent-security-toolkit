@@ -29,7 +29,7 @@ from agentsec.configscan import (
     split_accepted,
 )
 from agentsec.inventory import findings_sarif
-from agentsec.middleware.audit import VerifyResult, read_records, verify_file
+from agentsec.middleware.audit import read_records
 from agentsec.middleware.dlp import DlpConfigError, allow_digest, resolve_key
 from agentsec.middleware.redact import find_sensitive, fold
 from agentsec.sandbox import Policy, PolicyError, ToolGuard
@@ -310,14 +310,6 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return cli_l3.run_verify(args)
 
 
-def _print_tampered(result: VerifyResult) -> None:
-    print(
-        f"TAMPERED: {clean(result.reason)} (first bad seq: {clean(str(result.first_bad_seq))}, "
-        f"{result.records_checked} valid before it)",
-        file=sys.stderr,
-    )
-
-
 def _iso(text: str) -> datetime:
     when = datetime.fromisoformat(text)
     return when if when.tzinfo else when.replace(tzinfo=UTC)  # the logger writes UTC
@@ -379,6 +371,9 @@ def _audit_summary(args: argparse.Namespace) -> int:
                 if isinstance(tool, str):  # an output validation names no tool
                     denied_tools[clean(tool)] += 1
 
+    if args.no_verify and (args.checkpoint or args.pubkey or args.require_keyed):
+        print("error: --no-verify cannot be combined with verify options", file=sys.stderr)
+        return 2
     if args.no_verify:
         bad: list[str] = []
         for _ in tally(read_records(args.file, bad, exact=False)):
@@ -386,14 +381,19 @@ def _audit_summary(args: argparse.Namespace) -> int:
         if bad:
             print(f"warning: stopped reading: {bad[0]}", file=sys.stderr)
     else:
-        result = verify_file(args.file, tally, keys=cli_l3.keys_from_args(args))
-        if not result.ok:
-            _print_tampered(result)
-            print(
-                "No summary: the log failed verification. --no-verify summarises it anyway.",
-                file=sys.stderr,
-            )
-            return 1
+        # The same checks as `audit verify`: --key, --checkpoint, --pubkey, --require-keyed.
+        result, _ = cli_l3._verify(args, tally)
+        code = result if isinstance(result, int) else cli_l3.failed(result)
+        if code is not None:
+            if code == 1:
+                print(
+                    "No summary: the log failed verification. --no-verify summarises it anyway.",
+                    file=sys.stderr,
+                )
+            return code
+        if not total and not args.allow_empty:  # as `audit verify`: an emptied log has none
+            print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
+            return 2
 
     sections = {
         "events": dict(events.most_common()),
@@ -563,9 +563,14 @@ def cmd_scan_workflows(args: argparse.Namespace) -> int:
 def cmd_hook(args: argparse.Namespace) -> int:
     # Every failure must end in exit code 2: any other code lets the tool call through.
     try:
-        from agentsec.integrations.claude_code import handle
+        from agentsec.integrations.claude_code import handle, taint_unread
 
-        event = json.loads(sys.stdin.buffer.read())
+        raw = sys.stdin.buffer.read()
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError):
+            taint_unread(raw, args.state_dir)  # then blocks, below
+            raise
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
         policy = Policy.from_yaml(args.policy)
@@ -614,6 +619,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
             print(f"invalid gateway config: egress: {e}", file=sys.stderr)
             return 2
     if args.check:
+        from agentsec.gateway.app import check_startup
+
+        try:
+            check_startup(config)  # what serve refuses at start-up, without connecting
+        except ConfigError as e:
+            print(f"invalid gateway config: {e}", file=sys.stderr)
+            return 2
         print(f"config ok: {len(config.upstreams)} upstream(s), policy {config.policies.revision}")
         return 0
     if config.bundle is not None and config.bundle.state_file is not None:
@@ -944,8 +956,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     av.add_argument(
         "--checkpoint",
-        help="JSON file from AuditLogger.checkpoint(), kept off the agent host; the log must "
-        "still hold that record unchanged (detects tail truncation and a rebuilt log)",
+        help="JSON file from AuditLogger.checkpoint(), kept off the agent host, or a directory "
+        "of them (one replica's anchors: every one is checked); the log must still hold each "
+        "anchored record unchanged (detects tail truncation and a rebuilt or replaced log)",
     )
     cli_l3.add_verify_args(av)
     asum = a_sub.add_parser(
@@ -959,11 +972,15 @@ def build_parser() -> argparse.ArgumentParser:
     asum.add_argument("--event", help="keep records of this event type")
     asum.add_argument("--json", action="store_true", help="print JSON instead of a table")
     asum.add_argument(
-        "--key",
-        action="append",
-        default=[],
-        metavar="SPEC",
-        help="chain key of a keyed log (env:NAME, file:PATH or kms:PATH; repeatable)",
+        "--checkpoint",
+        help="anchor file or directory, as for `audit verify`; a log that does not hold every "
+        "anchored record is not summarised (exit 1)",
+    )
+    cli_l3.add_verify_args(asum)
+    asum.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="exit 0 for a log with zero records (default: exit 2, as for `audit verify`)",
     )
     asum.add_argument(
         "--no-verify",

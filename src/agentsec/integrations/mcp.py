@@ -28,9 +28,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import itertools
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -407,6 +408,68 @@ def scan_tool_definitions(
     return findings
 
 
+# Characters read on each side of the join between two tools: far more than the gaps the
+# scanner reads an instruction through, and a fixed cost per join, whatever the tools hold.
+SPLIT_TOOL_REACH = 512
+
+
+def _values(value: Any) -> Iterator[str]:
+    """The strings in a nested value, mapping keys left out."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping | list | tuple):
+        for v in value.values() if isinstance(value, Mapping) else value:
+            yield from _values(v)
+
+
+def split_tool_names(
+    tools: Iterable[Any], scanner: InjectionScanner | None = None
+) -> tuple[set[str], list[str]]:
+    """Names of the tools on each side of a join where an instruction split across two
+    adjacent definitions flags, and the signals. A client or chat template puts every listed
+    tool into one text the model reads, so definitions that each scan clean
+    (:func:`scan_tool_definitions`) can still carry one instruction between them. Read with
+    the injection scanner (``_join_signals``) and the tool-poisoning rules; a signal either side
+    has alone does not count. Removing a pair makes its neighbours adjacent, so their join is
+    read too, until no join flags.
+    shortcut: pairs only; a split over three tools with a long middle one is not read."""
+    # Imported here: litellm_policy imports this module.
+    from agentsec.integrations.litellm_policy import _join_signals, _live
+
+    scanner = scanner or InjectionScanner()
+    tools = list(tools)
+    defs = [_definition(t) for t in tools]
+    # Each tool's strings in the order they are rendered, keys included (the scanner reads
+    # through a short gap such as "name send_email description"); an absent field adds no key,
+    # so it does not widen the gap between two tools.
+    parts = [" ".join(_strings({k: v for k, v in d.items() if v is not None})) for d in defs]
+    # The poisoning rules read no gap: their view is the values alone, the name left out too.
+    prose = [" ".join(_values({k: v for k, v in d.items() if k != "name"})) for d in defs]
+    keys = [tool_name(t) for t in tools]
+    seen: dict[tuple[int, int], list[str]] = {}  # each join read once: O(tools) reads in all
+
+    def join(i: int, j: int) -> list[str]:
+        if (i, j) not in seen:
+            a, b = parts[i][-SPLIT_TOOL_REACH:], parts[j][:SPLIT_TOOL_REACH]
+            found = _join_signals(scanner, [a, b], _live, budget=False)
+            a, b = prose[i][-SPLIT_TOOL_REACH:], prose[j][:SPLIT_TOOL_REACH]
+            poison = set(_poison_signals(f"{a} {b}"))
+            poison -= {*_poison_signals(a), *_poison_signals(b)}
+            seen[i, j] = sorted({*(found.signals if found else ()), *poison})
+        return seen[i, j]
+
+    names: set[str] = set()
+    signals: set[str] = set()
+    while True:
+        live = [i for i, k in enumerate(keys) if k not in names]
+        hits = [(i, j) for i, j in itertools.pairwise(live) if join(i, j)]
+        if not hits:
+            return names, sorted(signals)
+        for i, j in hits:
+            names |= {keys[i], keys[j]}
+            signals.update(seen[i, j])
+
+
 # ------------------------------------------------------------------------------ pinning
 
 
@@ -537,6 +600,13 @@ class GuardedMCPClient:
         # Off the event loop: a hostile listing must not stall every other request.
         found = await asyncio.to_thread(scan_tool_definitions, tools, self._scanner)
         suspicious = {f.tool for f in found}
+        # The tools the caller would get, read joined: an instruction split between two.
+        # shortcut: per page; a split across pages (or servers) is the caller's to read.
+        shown = [t for t in tools if tool_name(t) not in suspicious and self._allowed(tool_name(t))]
+        split, signals = await asyncio.to_thread(split_tool_names, shown, self._scanner)
+        detail = f"instruction split across adjacent tools: {', '.join(signals)}"
+        found += [ToolFinding(n, "injection", detail) for n in sorted(split)]
+        suspicious |= split
         if self._pins is not None:
             found += self._pins_findings(tools, suspicious, complete=not paged)
         # "removed" is informational: there is no listed tool to hide or refuse.

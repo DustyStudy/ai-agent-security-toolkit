@@ -91,7 +91,86 @@ async function readCapped(res: Response): Promise<string | null> {
     if (size > MAX_ANSWER_BYTES) return null;
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return utf8(Buffer.concat(chunks));
+}
+
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Bytes as UTF-8; throws on invalid UTF-8 rather than writing U+FFFD, as Python and Java do. */
+function utf8(raw: Uint8Array): string {
+  return STRICT_UTF8.decode(raw);
+}
+
+/** A JSON number's exact decimal value as "<digits>e<exponent>", digits without padding zeros. */
+function decimalValue(n: string): string {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(n);
+  if (!m) throw new Error(`bad number ${n.slice(0, 40)}`);
+  const all = (m[2]! + (m[3] ?? "")).replace(/^0+/, "");
+  const digits = all.replace(/0+$/, "");
+  const exp = BigInt(m[4] ?? 0) - BigInt((m[3] ?? "").length) + BigInt(all.length - digits.length);
+  return digits ? `${m[1]}${digits}e${exp}` : "0";
+}
+
+/**
+ * A tool call's arguments from the raw request bytes. Use it, or pass the bytes straight to
+ * verifyCredential: `buf.toString()` turns invalid UTF-8 into U+FFFD, so a credential for
+ * "\ufffd" would verify bytes the tool reads differently. A number must be exactly the double
+ * it reads as: `9007199254740993` and `1.0000000000000001` read as 2**53 and 1, so a credential
+ * for those would verify numbers a big-integer or decimal parser reads differently. Lone
+ * surrogates (`"\ud800"`) are refused later, by canonicalJson.
+ */
+export function parseArgs(raw: Uint8Array): unknown {
+  const text = utf8(raw);
+  const out = JSON.parse(text, (_k: string, v: unknown, ctx?: { source?: string }) => {
+    if (typeof v === "number") {
+      // Node >= 21 passes the source text; without it no number can be checked, so none passes.
+      const src = ctx?.source;
+      // Over 100 characters or a 5-digit exponent is refused in every SDK (Java's BigDecimal
+      // takes 40 s on a megabyte of digits).
+      if (typeof src === "string" && (src.length > 100 || src.toLowerCase().split("e")[1]?.replace(/^[+-]/, "").length! > 4)) {
+        throw new Error(`number ${src.slice(0, 40)} is too long to bind`);
+      }
+      if (typeof src !== "string" || !Number.isFinite(v) || decimalValue(src) !== decimalValue(String(v))) {
+        throw new Error(`number ${String(src).slice(0, 40)} is not exactly a double and cannot be bound`);
+      }
+    }
+    return v;
+  });
+  duplicateKey(text);
+  return out;
+}
+
+/**
+ * Throws on an object holding one key twice: JSON.parse keeps the last copy, so a tool whose
+ * parser keeps the first would run {"a":1,"a":2} as a=1, bound as a=2. `text` is valid JSON.
+ */
+function duplicateKey(text: string): void {
+  const stack: (Set<string> | null)[] = []; // a Set per object, null per array
+  let expectKey = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const keys = stack[stack.length - 1];
+      if (keys && expectKey) {
+        const key = JSON.parse(text.slice(i, j + 1)) as string;
+        if (keys.has(key)) throw new Error("arguments with a duplicate key cannot be bound");
+        keys.add(key);
+        expectKey = false;
+      }
+      i = j;
+    } else if (ch === "{") {
+      stack.push(new Set());
+      expectKey = true;
+    } else if (ch === "[") {
+      stack.push(null);
+    } else if (ch === "}" || ch === "]") {
+      stack.pop();
+    } else if (ch === ",") {
+      expectKey = stack[stack.length - 1] != null;
+    }
+  }
 }
 
 // ---------------------------------------------------------------- canonical JSON
@@ -100,6 +179,8 @@ function str(s: string): string {
   let out = '"';
   for (const ch of s) {
     const c = ch.codePointAt(0)!;
+    // Hashed as UTF-8, a lone surrogate would become U+FFFD: two values, one digest.
+    if (c >= 0xd800 && c <= 0xdfff) throw new Error("strings with a lone UTF-16 surrogate cannot be bound");
     if (ch === '"') out += '\\"';
     else if (ch === "\\") out += "\\\\";
     else if (c < 0x20) {
@@ -118,18 +199,20 @@ export function canonicalJson(v: unknown, depth = 0): string {
   if (v === false) return "false";
   if (typeof v === "number") {
     if (!Number.isFinite(v)) throw new Error("NaN and infinity are not JSON");
-    // Past 2**53 neighbouring integers share a double: such a number cannot be bound.
-    if (Math.abs(v) > 2 ** 53) throw new Error("numbers beyond 2**53 cannot be bound to a credential");
+    // 2**53 + 1 reads as the double 2**53: a credential for 2**53 would verify it. So 2**53 is refused too.
+    if (Math.abs(v) >= 2 ** 53) throw new Error("numbers of 2**53 or more cannot be bound to a credential");
     return String(v === 0 ? 0 : v);
   }
   if (typeof v === "string") return str(v);
   if (Array.isArray(v)) return "[" + v.map((x) => canonicalJson(x, depth + 1)).join(",") + "]";
-  if (typeof v === "object") {
+  const proto = typeof v === "object" ? Object.getPrototypeOf(v) : undefined;
+  // Only plain objects: an ArrayBuffer, Map or Date has no own keys and would hash as "{}".
+  if (proto === Object.prototype || proto === null) {
     const o = v as Record<string, unknown>;
     const keys = Object.keys(o).sort(); // default sort is UTF-16 code-unit order
     return "{" + keys.map((k) => str(k) + ":" + canonicalJson(o[k], depth + 1)).join(",") + "}";
   }
-  throw new Error(`${typeof v} is not a JSON type`);
+  throw new Error(`${proto?.constructor?.name ?? typeof v} is not a JSON type`);
 }
 
 export function argsDigest(args: unknown): string {
@@ -155,9 +238,13 @@ export class ReplayCache {
   }
 }
 
+/** The cache verifyCredential uses when given none. Process-wide. */
+export const DEFAULT_REPLAY = new ReplayCache();
+
 export interface VerifyOptions {
   audience?: string;
-  replay?: ReplayCache;
+  /** Default: DEFAULT_REPLAY, so each credential works once. `false` turns replay protection off. */
+  replay?: ReplayCache | false;
   nowS?: number;
   leewayS?: number;
 }
@@ -169,7 +256,10 @@ function unb64(s: string): Buffer {
   return Buffer.from(s, "base64url");
 }
 
-/** The claims if `token` allows `tool(args)` now; else throws CredentialError. */
+/**
+ * The claims if `token` allows `tool(args)` now; else throws CredentialError. `args`: the
+ * parsed arguments, or the raw request bytes (parsed with parseArgs).
+ */
 export function verifyCredential(
   token: string,
   publicKey: string | KeyObject,
@@ -201,6 +291,10 @@ export function verifyCredential(
   if ((exp as number) - (iat as number) > MAX_TTL_S || (exp as number) <= (iat as number)) {
     throw new CredentialError("credential lifetime exceeds the maximum");
   }
+  // NaN compares false to everything: the expiry checks below would pass.
+  if (!Number.isFinite(now) || !(leeway >= 0 && leeway <= MAX_TTL_S)) {
+    throw new CredentialError("verifier clock or leeway is not a usable number");
+  }
   if (now >= (exp as number) + leeway) throw new CredentialError("credential expired");
   if ((iat as number) > now + leeway) throw new CredentialError("credential issued in the future");
   if (claims.iss !== "agentsec-pdp" || claims.aud !== (opts.audience ?? "agentsec-tools")) {
@@ -209,12 +303,15 @@ export function verifyCredential(
   if (claims.tool !== tool) throw new CredentialError("credential is for another tool");
   let digest: string;
   try {
-    digest = argsDigest(args);
+    digest = argsDigest(args instanceof Uint8Array ? parseArgs(args) : args);
   } catch (e) {
     throw new CredentialError(`arguments cannot be canonicalised: ${e}`);
   }
   if (claims.args_sha256 !== digest) throw new CredentialError("credential is for other arguments");
   if (typeof claims.jti !== "string" || !claims.jti) throw new CredentialError("credential lacks jti");
-  opts.replay?.use(claims.jti, exp as number, now);
+  if (opts.replay !== false) {
+    // Kept for as long as the expiry check above accepts the credential.
+    (opts.replay ?? DEFAULT_REPLAY).use(claims.jti, (exp as number) + leeway, now);
+  }
   return claims;
 }

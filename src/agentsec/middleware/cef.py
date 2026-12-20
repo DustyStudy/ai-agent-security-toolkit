@@ -88,6 +88,7 @@ _EVENTS: dict[str, str] = {
     "mcp_tool_finding": "MCP tool definition finding",
     "mcp_tool_blocked": "MCP tool call blocked",
     "dlp_match": "Sensitive data detected",
+    "audit_key_rotation": "Audit chain key rotated",
 }
 
 
@@ -154,6 +155,7 @@ _SEVERITY: dict[str, int] = {
     "tokens_listed": 1,
     "mcp_request": 1,
     "mcp_list": 1,
+    "audit_key_rotation": 3,
 }
 
 
@@ -183,6 +185,15 @@ def severity(event: str, data: dict[str, Any]) -> int:
     if data.get("blocked") is True:
         return 7
     return _SEVERITY.get(name, 1)
+
+
+def _record_severity(record: dict[str, Any], event: str, data: dict[str, Any]) -> int:
+    """``severity``, raised to 6 for a record whose top-level ``action`` is block or that a
+    stricter profile would have blocked (monitor mode), as the OCSF export ranks it."""
+    sev = severity(event, data)
+    if record.get("action") == "block" or record.get("would_block") is True:
+        sev = max(sev, 6)
+    return sev
 
 
 def _epoch_ms(timestamp: Any) -> int | None:
@@ -227,6 +238,8 @@ def format_cef(
         fields += [("cs2", "; ".join(map(str, data["reasons"]))), ("cs2Label", "reasons")]
     if data.get("tool_session"):
         fields += [("cs5", data["tool_session"]), ("cs5Label", "guardSession")]
+    if isinstance(record.get("reason_code"), str):
+        fields += [("cs6", record["reason_code"]), ("cs6Label", "reasonCode")]
     fields.append(("msg", data))
 
     head = "|".join(
@@ -237,7 +250,7 @@ def format_cef(
             _header(version),
             _header(event),
             _header(_EVENTS.get(event, event)),
-            str(severity(event, data)),
+            str(_record_severity(record, event, data)),
         ]
     )
     return head + "|" + " ".join(f"{key}={_value(value)}" for key, value in fields)

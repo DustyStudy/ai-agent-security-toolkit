@@ -40,11 +40,13 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
 * **Transport**: plain HTTP only on loopback; anything else needs `--tls-cert/--tls-key`
   (TLS 1.3) or an explicit `--allow-plain-http` behind a TLS-terminating proxy or mesh.
 * **Limits**: body over `--max-body` (1 MiB) → 413; no `Content-Length` → 411; a client that
-  stalls longer than `--io-timeout` (10 s) on one read is dropped, TLS handshake included; more
+  has not sent its whole request (TLS handshake, headers, body) within `--io-timeout` (10 s) is
+  dropped, however slowly it trickles; more
   than `--max-concurrent` (64) open connections, stalled ones included, and a new one is closed
   at once. One request per connection.
-* **Profiles**: `--profile strict|balanced|monitor`, default `$AGENTSEC_PROFILE`, else
-  `balanced` (`agentsec.profiles`). Answers are `agentsec.types.Outcome` fields (empty
+* **Profiles**: a `profile:` in the policy file wins, then `--profile strict|balanced|monitor`,
+  then `$AGENTSEC_PROFILE`, else `balanced` (`agentsec.profiles`); the answers and the tool
+  checks use the same one. Answers are `agentsec.types.Outcome` fields (empty
   `reason_code` on allow) plus `reasons`. `strict` answers `block` where approval
   is needed (no approver behind the PDP); `balanced` answers `ask`; `--block-approvals` forces
   `block`. `monitor` answers `log` with `would_block: true` where `strict` would `ask` or
@@ -81,17 +83,28 @@ server with the call; the tool server checks it with the PDP's **public** key (`
 `keygen`), so it cannot mint credentials itself:
 
 ```python
-from agentsec.pdp import ReplayCache, verify_credential
-replay = ReplayCache()          # one per process: each credential works once
-claims = verify_credential(token, public_pem, "send_email", arguments, replay=replay)
+from agentsec.pdp import verify_credential
+claims = verify_credential(token, public_pem, "send_email", raw_request_arguments)
 ```
+
+Each credential works once: every verifier keeps the ids it has accepted in a process-wide
+replay cache by default (Python `single_use=False`, TypeScript `replay: false`, Go
+`AllowReplay: true`, Java `ReplayCache.DISABLED` turn that off, for a fleet that checks the
+returned `jti` in a store of its own; several processes or hosts behind one `--audience` need
+that, or a credential can be spent once per process). Pass the arguments as the raw request
+bytes where you have them (Python `bytes`, TypeScript `Uint8Array`, Go `[]byte` or
+`json.RawMessage`, Java `byte[]`): every SDK then refuses invalid UTF-8, which a loose decoder
+would read as U+FFFD, so one credential cannot verify two different byte strings.
 
 A call the PDP did not allow, with any argument changed, for another tool, expired, or replayed
 is refused. `args_sha256` is the SHA-256 of the arguments in canonical JSON: keys in UTF-16
 code-unit order (RFC 8785), no whitespace, only the escapes JSON requires, every number as a
-double written the way ECMAScript writes it. A number beyond ±2^53 cannot be bound (a double
-cannot tell 2^53 from 2^53 + 1, so a credential for one would verify the other): the call is
-still decided, but carries no credential, and every verifier refuses such arguments. The four
+double written the way ECMAScript writes it. A number of ±2^53 or more cannot be bound (2^53 + 1
+reads as the double 2^53, so a credential for one would verify the other): the call is
+still decided, but carries no credential, and every verifier refuses such arguments. Given raw
+bytes, every verifier also refuses a number that is not exactly the double it reads as
+(`9007199254740993.0`, `1.0000000000000001`), which a big-integer or decimal parser in the tool
+would read as another number; `5.0`, `1E2` and `0.10` are fine. The four
 implementations are tested against the same vectors,
 [`sdks/testdata/vectors.json`](../sdks/testdata/vectors.json).
 
@@ -111,7 +124,7 @@ http_filters:
       max_request_bytes: 1048576
       allow_partial_message: false       # the PDP also refuses x-envoy-auth-partial-body: true
     allowed_headers:
-      patterns: [{exact: mcp-session-id}]
+      patterns: [{exact: x-agentsec-identity}]   # set from the client's JWT claim or mTLS SAN
     http_service:
       server_uri: {uri: "https://pdp.internal:8787", cluster: agentsec_pdp, timeout: 5s}
       path_prefix: /envoy/ext_authz
@@ -124,13 +137,21 @@ http_filters:
 ```
 
 The Envoy route authenticates by `x-agentsec-pdp-token`, not `Authorization` (that header is the
-client's own). A body-less `GET`/`HEAD`/`DELETE`/`OPTIONS` is allowed (nothing to check); any
+client's own). A body-less `GET`/`HEAD`/`DELETE`/`OPTIONS` is allowed (nothing to check; a chunked body still
+counts as a body); two copies of the token or identity header are refused, and so is an
+identity value with a comma (Envoy joins a client's copy and its own into `a,b`); any
 other request without a body, with a partial body or with a body that is not JSON-RPC is 403.
-Session taint follows `mcp-session-id`; a `tools/call` without one is 403. Every client behind
-one Envoy shares its token, so set `--envoy-identity-header` to a header Envoy sets from the
-authenticated client (a `jwt_authn` claim via `claim_to_headers`, or the mTLS SAN): sessions are
-then keyed by that identity too, one client cannot reach another's session, and a request
-without the header is 403.
+Every client behind one Envoy shares its token, so `--envoy-identity-header` names a header
+Envoy sets from the authenticated client (a `jwt_authn` claim via `claim_to_headers`, or the
+mTLS SAN), and a `tools/call` is 403 without it (`pdp.no_identity`, also when the PDP was
+started without the flag). Taint and call limits are kept per identity, not per
+`mcp-session-id`: the client picks that id, and a fresh one would start clean. So pick the
+claim for how long state should last: a per-run claim (a session or run id your identity
+provider issues) gives each agent run its own state; a per-user claim keeps a user tainted
+until the PDP's state directory is cleared. The header is only as good as Envoy's handling of it: require the
+JWT (or client certificate) on the route, so no request reaches `ext_authz` without one, and
+remove any copy the client sent with a header-mutation filter placed before `jwt_authn` and
+`ext_authz` (a route's `request_headers_to_remove` runs too late).
 With a signing key, an allowed request holding one `tools/call` gets `x-agentsec-credential`,
 which Envoy passes upstream so the tool server can verify it.
 
@@ -152,6 +173,10 @@ Put this in Claude Code's **managed settings** (deployed by your MDM, with
 only by a group the user is not root over. The PDP runs taint, limits, DLP, DNS and the injection
 scan; the hook still runs locally the checks that need the checkout (live credentials in a
 `git commit`, in a prompt). Any failure, PDP unreachable included, exits 2 and blocks the call.
+If the PDP misses a tool result and then the call that would taint the session, the hook keeps
+a marker (mode 0600) under `--state-dir` (default `~/.agentsec/hook-remote`) and replays the
+taint before the next tool call, which is blocked until the PDP takes it. Keep that directory
+out of the agent's writable paths, as for the local hook's state.
 `--allow-own-remote-push` is local-only and not available remotely. Serve this PDP with
 `--profile balanced` if Claude Code should show its permission prompt for calls that need
 approval; `strict` blocks them.

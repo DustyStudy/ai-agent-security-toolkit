@@ -77,7 +77,9 @@ class ValueLabels:
 
         self._max = argchecks.MAX_FINGERPRINTS if max_fingerprints is None else max_fingerprints
         self._fps: dict[bytes, Label] = {}
+        self._windows = 0  # chunk windows among _fps: their own budget, never an overflow
         self._overflow = Label()
+        self._version = 0  # bumped when a fingerprint is added or relabeled
         self._lock = threading.Lock()
 
     def record(
@@ -88,24 +90,33 @@ class ValueLabels:
         label = Label(frozenset({source}), untrusted=untrusted, sensitive=sensitive)
         if not (untrusted or sensitive):
             return
+        windows: set[bytes] = set()
         try:
-            found = argchecks.value_fingerprints(value)
+            found = argchecks.value_fingerprints(value, windows=windows)
         except argchecks.Unreadable:
             found = None
         with self._lock:
-            if found is None or len(self._fps) + len(found - self._fps.keys()) > self._max:
+            kept = len(self._fps) - self._windows
+            if found is None or kept + len(found - self._fps.keys()) > self._max:
                 self._overflow = self._overflow | label
                 return
+            added = len(windows - self._fps.keys() - found)
+            if self._windows + added <= argchecks.MAX_WINDOWS:
+                found |= windows
+                self._windows += added
             for fp in found:
                 old = self._fps.get(fp)
-                self._fps[fp] = label if old is None else old | label
+                new = label if old is None else old | label
+                if new != old:
+                    self._fps[fp] = new
+                    self._version += 1
 
     @property
     def state(self) -> tuple[int, Label]:
         """Changes whenever a later :meth:`label` could answer differently (it only grows):
         a memo key for re-checking the same call."""
         with self._lock:
-            return len(self._fps), self._overflow
+            return self._version, self._overflow
 
     def label(self, value: Any) -> Label:
         """What ``value`` carries: the labels of every recorded fingerprint found in it, the

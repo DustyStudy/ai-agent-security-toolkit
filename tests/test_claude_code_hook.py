@@ -333,3 +333,43 @@ def test_curl_body_with_escaped_quotes_is_redacted_in_the_audit_log(workspace, s
     text = audit.read_text(encoding="utf-8")
     assert "tool_request" in text
     assert "Zx9Qm2Lk8Pq4Rt6V" not in text
+
+
+def test_a_result_too_deep_to_parse_blocks_and_taints_the_session(monkeypatch, capsys, cli_args):
+    """Review E1b: the result is already in the model's context, so the next call must ask."""
+    deep = '{"session_id": "deep", "hook_event_name": "PostToolUse", "tool_response": '
+    raw = (deep + "[" * 5000 + "]" * 5000 + "}").encode()
+    # Whether this depth fails to parse depends on the build (Python 3.14 and macOS read it),
+    # so make the parse fail the way a deep enough event does everywhere.
+    real = json.loads
+
+    def loads(text, **kwargs):
+        if len(text) > 9000:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real(text, **kwargs)
+
+    monkeypatch.setattr(json, "loads", loads)
+    code, _, err = run_cli(monkeypatch, capsys, raw, *cli_args)
+    assert code == 2 and "blocked" in err
+    monkeypatch.setattr(json, "loads", real)
+    code, out, _ = run_cli(
+        monkeypatch, capsys, pre("Bash", session="deep", command="ls"), *cli_args
+    )
+    assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    code, out, _ = run_cli(
+        monkeypatch, capsys, pre("Bash", session="other", command="ls"), *cli_args
+    )
+    assert code == 0 and out == ""  # other sessions are not tainted
+
+
+def test_the_hook_policy_takes_the_profile_from_the_environment(monkeypatch, tmp_path):
+    """Review E3 pattern: no --profile flag here; $AGENTSEC_PROFILE, else balanced, and a
+    profile named in the file wins. An empty file still loads."""
+    empty, named = tmp_path / "e.yaml", tmp_path / "n.yaml"
+    empty.write_text("", encoding="utf-8")
+    named.write_text("profile: balanced\ntools: {}\n", encoding="utf-8")
+    monkeypatch.setenv("AGENTSEC_PROFILE", "strict")
+    assert Policy.from_yaml(empty).profile == "strict"
+    assert Policy.from_yaml(named).profile == "balanced"
+    monkeypatch.delenv("AGENTSEC_PROFILE")
+    assert Policy.from_yaml(empty).profile == "balanced"

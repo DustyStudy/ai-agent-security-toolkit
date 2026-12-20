@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import {
-  PdpClient, allowed, canonicalJson, argsDigest, verifyCredential, CredentialError, ReplayCache,
+  PdpClient, allowed, canonicalJson, argsDigest, verifyCredential, CredentialError, ReplayCache, parseArgs,
 } from "../src/index.ts";
 
 const V = JSON.parse(readFileSync(new URL("../../testdata/vectors.json", import.meta.url), "utf8"));
@@ -20,9 +20,26 @@ test("canonical JSON matches the shared vectors", () => {
   assert.throws(() => canonicalJson(undefined));
 });
 
+test("raw numbers must be exactly the double they read as", () => {
+  // 9007199254740993 reads as 2**53 and 1.0000000000000001 as 1: a tool reading it as a big
+  // integer or decimal would run with a number the credential never named.
+  for (const c of V.raw) assert.equal(canonicalJson(parseArgs(Buffer.from(c.raw))), c.json);
+  // An ArrayBuffer (fetch's arrayBuffer()) has no own keys: it must not hash as "{}".
+  const c = V.credential;
+  const buf = new TextEncoder().encode('{"path":"/etc/shadow"}').buffer;
+  for (const odd of [buf, new Map([["a", 1]]), new Date(0), new DataView(buf)]) {
+    assert.throws(() => canonicalJson(odd), /not a JSON type/);
+    assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, odd, { nowS: c.now, replay: false }), /canonicalised/);
+  }
+  assert.equal(canonicalJson(Object.assign(Object.create(null), { a: 1 })), '{"a":1}');
+  for (const raw of V.raw_rejects) {
+    assert.throws(() => canonicalJson(parseArgs(Buffer.from(raw))), /not exactly a double|too long|duplicate|2\*\*53/, raw);
+  }
+});
+
 test("credential vector verifies and its rejects fail", () => {
   const c = V.credential;
-  const claims = verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now });
+  const claims = verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: new ReplayCache() });
   assert.equal(claims.tool, "send_email");
   for (const r of c.rejects) {
     assert.throws(() => verifyCredential(c.token, c.public_key_pem, r.tool, r.arguments, { nowS: r.now }), CredentialError);
@@ -38,6 +55,45 @@ test("credential vector verifies and its rejects fail", () => {
   const cache = new ReplayCache();
   verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: cache });
   assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: cache }), /already used/);
+  // A full cache must not forget a credential still inside the expiry leeway.
+  const one = new ReplayCache(1);
+  verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: one });
+  assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now + 112, replay: one }), /already used/);
+});
+
+test("credentials are single-use by default, with an opt-out", () => {
+  const c = V.credential;
+  for (let i = 0; i < 2; i++) verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: false });
+  verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now });
+  assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now }), /already used/);
+});
+
+test("raw argument bytes must be valid UTF-8", () => {
+  // Decoded loosely, 0xff would read as U+FFFD: one digest for two different byte strings.
+  const ff = Buffer.from([0x7b, 0x22, 0x70, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d]); // {"p":"\xff"}
+  assert.throws(() => parseArgs(ff), TypeError);
+  const cesu = Buffer.from([0x7b, 0x22, 0x70, 0x22, 0x3a, 0x22, 0xed, 0xa0, 0x80, 0x22, 0x7d]); // encoded surrogate
+  assert.throws(() => parseArgs(cesu), TypeError);
+  assert.throws(() => canonicalJson(parseArgs(Buffer.from('{"p":"\\ud800"}'))), /surrogate/);
+  assert.deepEqual(parseArgs(Buffer.from('{"p":"\u00e9"}', "utf8")), { p: "\u00e9" });
+  const c = V.credential;
+  const raw = Buffer.from(JSON.stringify(c.arguments));
+  verifyCredential(c.token, c.public_key_pem, c.tool, raw, { nowS: c.now, replay: false });
+  assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, ff, { nowS: c.now, replay: false }), /canonicalised/);
+});
+
+test("verifier refuses an unusable clock or leeway", () => {
+  const c = V.credential;
+  for (const o of [{ nowS: NaN }, { nowS: c.now + 1e6, leewayS: NaN }, { nowS: c.now, leewayS: -1 }]) {
+    assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, o), /usable/);
+  }
+});
+
+test("lone surrogates cannot be bound", () => {
+  // Hashed as UTF-8 they would equal U+FFFD: a credential for "\ufffd" would verify "\ud800".
+  assert.throws(() => canonicalJson({ p: "\ud800" }), /surrogate/);
+  assert.throws(() => canonicalJson({ "\udc00": 1 }), /surrogate/);
+  assert.equal(canonicalJson({ p: "\ud83d\ude00" }), '{"p":"\ud83d\ude00"}');
 });
 
 function fake(handler: (body: string, auth: string | undefined) => [number, string]): Promise<[Server, string]> {

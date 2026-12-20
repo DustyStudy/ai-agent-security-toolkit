@@ -9,7 +9,7 @@ With ``chain_key`` the hash is HMAC-SHA256 under that key (records carry ``alg``
 chain. Without it anyone can recompute it; such logs still verify and are reported
 ``unkeyed``. Neither form detects truncation of the tail on its own: anchor signed
 checkpoints where the agent host cannot write (``anchoring``, see
-:mod:`agentsec.middleware.anchor`) and verify against the latest one.
+:mod:`agentsec.middleware.anchor`) and verify against all of them.
 """
 
 from __future__ import annotations
@@ -75,6 +75,12 @@ RECORD_FIELDS = (
 )
 _ACTIONS = frozenset({"allow", "log", "ask", "block"})
 _REPLICA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # agreed with the gateway (L1)
+# reason_code, remediation, agent_id: longer text is cut and its SHA-256 kept, like a data key.
+TOP_FIELD_CHARS = 512
+# A keyed chain changes keys only through this record: written under the new key, it carries
+# ``rotation`` = {from, to, sig}, where sig is the old key's HMAC over the new key_id, bound to
+# the record's seq and prev_hash (see rotation_sig).
+KEY_ROTATION = "audit_key_rotation"
 
 # Event type names. Free-form strings are allowed; these are the ones the
 # built-in middleware emits.
@@ -168,19 +174,10 @@ class FileSink:
             if not lines:
                 return None
             record = _parse(lines[-1])
-            valid = (
-                isinstance(record, dict)
-                and type(record.get("seq")) is int
-                and isinstance(record.get("hash"), str)
-                and (
-                    # A keyed record needs the key, which the logger checks on resume.
-                    _keyed(record)
-                    or compute_hash({k: v for k, v in record.items() if k != "hash"})
-                    == record["hash"]
-                )
-                # Text-mode appends end lines in \r\n on Windows.
-                and lines[-1].removesuffix(b"\r") == _line(record).encode()
-            )
+            try:
+                valid = _resumable(record, lines[-1])
+            except (ValueError, RecursionError):  # Python 3.14 reads nesting it cannot re-encode
+                valid = False
             if valid and torn_at is not None:
                 # The record is whole and only its newline was lost (a crash between the two):
                 # finish the line, or the next append would glue onto it ("}{...").
@@ -241,6 +238,22 @@ class FileSink:
 _NOT_JSON = object()
 
 
+def _resumable(record: Any, last: bytes) -> bool:
+    """Whether ``record`` (the log's last line, parsed) is a whole record to chain onto."""
+    return (
+        isinstance(record, dict)
+        and type(record.get("seq")) is int
+        and isinstance(record.get("hash"), str)
+        and (
+            # A keyed record needs the key, which the logger checks on resume.
+            _keyed(record)
+            or compute_hash({k: v for k, v in record.items() if k != "hash"}) == record["hash"]
+        )
+        # Text-mode appends end lines in \r\n on Windows.
+        and last.removesuffix(b"\r") == _line(record).encode()
+    )
+
+
 def _line(record: dict[str, Any]) -> str:
     """The exact text FileSink writes for ``record``, without the newline."""
     return json.dumps(record, sort_keys=True, separators=(",", ":"))
@@ -250,7 +263,7 @@ def _parse(line: bytes) -> Any:
     """The JSON value on ``line``, or ``_NOT_JSON``."""
     try:
         return json.loads(line.decode("utf-8", "replace"))
-    except ValueError:  # JSONDecodeError, or an integer too long to convert
+    except (ValueError, RecursionError):  # bad JSON, an int too long, nesting too deep
         return _NOT_JSON
 
 
@@ -363,6 +376,18 @@ def _keyed(record: Mapping[str, Any]) -> bool:
     return "alg" in record or "key_id" in record
 
 
+def rotation_sig(old_key: bytes, seq: Any, prev_hash: Any, old_kid: str, new_kid: str) -> str:
+    """The old key's HMAC that hands the chain to ``new_kid`` at ``seq`` after ``prev_hash``."""
+    msg = {
+        "purpose": "agentsec-audit-key-rotation",
+        "seq": seq,
+        "prev_hash": prev_hash,
+        "from": old_kid,
+        "to": new_kid,
+    }
+    return hmac.new(old_key, _canonical(msg), hashlib.sha256).hexdigest()
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
@@ -442,6 +467,10 @@ class _ChainHead:
     seq: int = 0
     prev_hash: str = GENESIS_HASH
     lock: threading.Lock = field(default_factory=threading.Lock)
+    # The chain key every logger on this head writes with: rotate_key() changes it for all.
+    secret: bytes | None = None
+    kid: str | None = None
+    ts: Any = None  # the last record's ts: a new process's anchoring cadence starts from it
 
 
 # Chain heads shared by every logger on one file in this process; an entry goes away with
@@ -453,6 +482,49 @@ _HEADS_LOCK = threading.Lock()
 
 class _Unset:
     pass
+
+
+def _version(spec: str) -> str:
+    """Changes when the key ``spec`` names changes: the env value's hash, the file's mtime."""
+    kind, _, ref = spec.partition(":")
+    if kind == "env":
+        return _sha256(os.environ.get(ref, ""))
+    try:
+        return str(os.stat(ref).st_mtime_ns) if ref else ""
+    except OSError:
+        return ""
+
+
+def _env_chain_key(spec: str) -> bytes | None:
+    """The chain key ``AGENTSEC_AUDIT_KEY`` names, loaded again only when it changes (a ``kms:``
+    key is a KMS call), so a rotated key is used by the next logger."""
+    return _load_key(spec, _version(spec)) if spec else None
+
+
+@functools.lru_cache(maxsize=8)
+def _load_key(spec: str, version: str) -> bytes | None:
+    from agentsec.middleware.anchor import load_chain_key  # imports this module
+
+    return load_chain_key(spec)
+
+
+# One Anchoring per audit file and configuration, so loggers made per request or per call on
+# one file share its cadence instead of each counting from zero and never anchoring.
+_ENV_ANCHORING: dict[tuple[str, tuple[tuple[str, str], ...]], Any] = {}
+_ENV_ANCHORING_LOCK = threading.Lock()  # not _HEADS_LOCK: building one can call S3 or disk
+
+
+def _env_anchoring(file_key: str) -> Any:
+    from agentsec.middleware.anchor import anchoring_from_env  # imports this module
+
+    signing = os.environ.get("AGENTSEC_AUDIT_SIGNING_KEY", "")
+    env = tuple(
+        sorted((k, v) for k, v in os.environ.items() if k.startswith("AGENTSEC_AUDIT_ANCHOR_"))
+    ) + ((signing, _version("file:" + signing) if signing else ""),)  # a rotated key reloads
+    with _ENV_ANCHORING_LOCK:
+        if (file_key, env) not in _ENV_ANCHORING:
+            _ENV_ANCHORING[file_key, env] = anchoring_from_env()
+        return _ENV_ANCHORING[file_key, env]
 
 
 _UNSET = _Unset()  # bind(): keep this logger's email key
@@ -484,6 +556,10 @@ class AuditLogger:
             The actor, session id and event name are never changed.
         detectors: DLP custom detectors (``DlpPolicy.detectors``): their matches in logged
             values and keys become ``[REDACTED:<kind>]``, like the built-in ones.
+        chain_key, anchoring: HMAC chain key and :class:`~agentsec.middleware.anchor.Anchoring`.
+            Left out, a logger on a file takes them from ``AGENTSEC_AUDIT_KEY`` and the
+            ``AGENTSEC_AUDIT_ANCHOR_*`` variables, so every component that writes an audit file
+            honours them; pass None to opt out.
     """
 
     def __init__(
@@ -500,15 +576,19 @@ class AuditLogger:
         clock: Callable[[], datetime] | None = None,
         email_key: bytes | None = None,
         detectors: tuple[_Rule, ...] = (),
-        chain_key: bytes | None = None,
+        chain_key: bytes | None | _Unset = _UNSET,
         agent_id: str | None = None,
         replica_id: str | None = None,
-        anchoring: Any = None,
+        anchoring: Any = _UNSET,
     ) -> None:
+        file_key = getattr(sink, "chain_key", None)
+        if isinstance(chain_key, _Unset):
+            spec = os.environ.get("AGENTSEC_AUDIT_KEY") or ""
+            chain_key = _env_chain_key(spec) if file_key else None
+        if isinstance(anchoring, _Unset):
+            anchoring = _env_anchoring(str(file_key)) if file_key else None
         if chain_key is not None and len(chain_key) < MIN_CHAIN_KEY_BYTES:
             raise ValueError(f"chain_key must be at least {MIN_CHAIN_KEY_BYTES} bytes")
-        self._chain_key = chain_key
-        self._key_id = key_id(chain_key) if chain_key is not None else None
         self.agent_id = agent_id
         # One chain per replica (each writes its own file); the env var is set per pod.
         self.replica_id = replica_id or os.environ.get("AGENTSEC_REPLICA_ID") or None
@@ -538,11 +618,27 @@ class AuditLogger:
         key = getattr(sink, "chain_key", None) or f"sink-object:{id(sink)}"
         with _HEADS_LOCK:
             head = _HEADS.get(key)
+            shared = head is not None
             if head is None:
                 head = _ChainHead()
                 _HEADS[key] = head
         with head.lock:
+            new_kid = key_id(chain_key) if chain_key is not None else None
+            if shared and head.kid != new_kid:
+                # Another live logger writes this chain under another key (or none): taking
+                # the head would silently re-key or un-key what that logger writes.
+                raise ValueError(
+                    "another logger in this process writes this audit log under a different "
+                    "chain_key (or none); use the same key, or bind() that logger"
+                )
             last = sink.last_record()
+            if last and chain_key is not None and not _keyed(last):
+                # Keying an unkeyed file in place let anyone with write access rewrite its
+                # history unkeyed before the next start and have the keyed tail vouch for it.
+                raise ValueError(
+                    "audit log is unkeyed: a chain_key needs a new file (move this one aside "
+                    "and verify it with `agentsec audit verify` and no key)"
+                )
             if last and _keyed(last):
                 # Resuming a keyed chain: without its key, or with another one, the next record
                 # would be unverifiable or downgrade the chain, so refuse to start.
@@ -556,6 +652,9 @@ class AuditLogger:
                     )
             head.seq = int(last["seq"]) + 1 if last else 0
             head.prev_hash = str(last["hash"]) if last else GENESIS_HASH
+            head.ts = last.get("ts") if last else None
+            head.secret = chain_key
+            head.kid = new_kid
         self._head = head
 
     # -- public API --------------------------------------------------------
@@ -580,21 +679,75 @@ class AuditLogger:
                 **top,
                 "prev_hash": head.prev_hash,
             }
-            if self._chain_key is not None:
+            if head.secret is not None:
                 record["alg"] = HMAC_ALG
-                record["key_id"] = self._key_id
-            record["hash"] = compute_hash(record, self._chain_key)
+                record["key_id"] = head.kid
+            record["hash"] = compute_hash(record, head.secret)
             self.sink.write(record)
             head.seq += 1
             head.prev_hash = record["hash"]
+            prev_ts, head.ts = head.ts, record["ts"]
+        self._after(record, prev_ts)
+        return record
+
+    def rotate_key(self, new_key: bytes) -> dict[str, Any]:
+        """Hand the chain to ``new_key``: one ``audit_key_rotation`` record, written under the new
+        key, in which the current (old) key signs the new key_id. Every logger on this chain
+        writes under the new key from then on. Verify across it with both keys. A logger only
+        holds a key that verified the log's last record, so rotation needs the old key."""
+        if len(new_key) < MIN_CHAIN_KEY_BYTES:
+            raise ValueError(f"chain_key must be at least {MIN_CHAIN_KEY_BYTES} bytes")
+        new_kid = key_id(new_key)
+        top = self._top_fields({})
+        head = self._head
+        with head.lock:
+            old, old_kid = head.secret, head.kid
+            if old is None or old_kid is None:
+                raise ValueError("audit log is unkeyed: a key rotation needs the current key")
+            if head.seq == 0:
+                raise ValueError("audit log is empty: start it with the new key instead")
+            if hmac.compare_digest(new_kid, old_kid):
+                raise ValueError("the new chain key is the current one")
+            record: dict[str, Any] = {
+                "seq": head.seq,
+                "ts": self._clock().isoformat(),
+                "session_id": self._clean_key(self.session_id),
+                "actor": self._clean_key(self.actor),
+                "event": KEY_ROTATION,
+                "data": {},
+                **top,
+                "rotation": {
+                    "from": old_kid,
+                    "to": new_kid,
+                    "sig": rotation_sig(old, head.seq, head.prev_hash, old_kid, new_kid),
+                },
+                "prev_hash": head.prev_hash,
+                "alg": HMAC_ALG,
+                "key_id": new_kid,
+            }
+            record["hash"] = compute_hash(record, new_key)
+            self.sink.write(record)
+            head.seq += 1
+            head.prev_hash = record["hash"]
+            head.secret, head.kid = new_key, new_kid
+            prev_ts, head.ts = head.ts, record["ts"]
+        self._after(record, prev_ts)
         if self.anchoring is not None:
-            self.anchoring.observe(self, record)
+            # Anchor the handover now: until a checkpoint past it exists, whoever holds the old
+            # key can cut the log at the rotation and go on under the old key.
+            cp = self.anchoring.anchor(self, wait=True)
+            if cp is None or int(cp["seq"]) < record["seq"]:
+                _LOG.error("audit key rotation at seq %s is not anchored yet", record["seq"])
+        return record
+
+    def _after(self, record: dict[str, Any], prev_ts: Any = None) -> None:
+        if self.anchoring is not None:
+            self.anchoring.observe(self, record, prev_ts=prev_ts)
         if self.observer is not None:
             try:
                 self.observer(self, record)
             except Exception:  # noqa: BLE001 - the record is written; the caller goes on
                 _LOG.warning("audit observer failed", exc_info=True)
-        return record
 
     def _top_fields(self, given: Mapping[str, Any]) -> dict[str, Any]:
         unknown = set(given) - set(RECORD_FIELDS)
@@ -620,9 +773,32 @@ class AuditLogger:
                 if value not in _ACTIONS:
                     raise ValueError(f"action must be one of {sorted(_ACTIONS)}")
                 out[name] = str(value)  # an Action StrEnum is written as its plain value
-            else:  # identifiers and dotted reason codes: cleaned like the actor
-                out[name] = self._clean_key(str(value))
+            elif name == "replica_id":
+                if not isinstance(value, str) or not _REPLICA_ID.fullmatch(value):
+                    raise ValueError("replica_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+                out[name] = self._clean_top(value)
+            else:  # reason_code, remediation, agent_id: free text from callers and plugins
+                out[name] = self._clean_top(value)
         return out
+
+    def _clean_top(self, value: Any) -> str:
+        """A top-level text field, redacted as a data string is (custom detectors, emails, named
+        values) and cut at TOP_FIELD_CHARS. Always a string: SIEM mappings read it as one."""
+        if self._redact and not isinstance(value, str):
+            try:  # structure first, as a data value: str() would drop a dict's or tuple's labels
+                value = json.dumps(self._clean_item("", value, keep=True), default=str)
+            except RecursionError:
+                return "[REDACTED:too_deep]"
+        text = _key_text(value)
+        if self._redact:
+            try:
+                text = self._redact_escaped(_relabel_json(text))
+                text = _redact_spans(text, _named_values(text))
+            except RecursionError:
+                return "[REDACTED:too_deep]"
+        if len(text) > TOP_FIELD_CHARS:
+            return f"{text[:TOP_FIELD_CHARS]}...sha256:{_sha256(text)}"
+        return text
 
     def _clean_field(self, key: str, value: Any) -> Any:
         try:
@@ -669,10 +845,11 @@ class AuditLogger:
                 "hash": self._head.prev_hash,
                 "session_id": self._clean_key(self.session_id),
             }
+            kid = self._head.kid  # read with seq and hash: a rotation changes all three
         if self.replica_id is not None:
             cp["replica_id"] = self._clean_key(self.replica_id)
-        if self._key_id is not None:
-            cp["key_id"] = self._key_id
+        if kid is not None:
+            cp["key_id"] = kid
         return cp
 
     # -- internals ---------------------------------------------------------
@@ -1681,7 +1858,8 @@ class VerifyResult:
     records_checked: int
     first_bad_seq: int | None = None
     reason: str = ""
-    # keyed | unkeyed (intact) ; broken | truncated | key_required (failed)
+    # keyed | unkeyed (intact) ; broken | truncated | unknown_key | unkeyed | key_required (failed;
+    # key_required alone means no key was given, a usage error)
     status: str = ""
 
 
@@ -1699,28 +1877,40 @@ def _keyring(keys: bytes | Iterable[bytes] | None) -> dict[str, bytes]:
 
 def verify_records(
     records: Iterable[dict[str, Any]],
-    checkpoint: Mapping[str, Any] | None = None,
+    checkpoint: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
     keys: bytes | Iterable[bytes] | None = None,
+    *,
+    require_keyed: bool | None = None,
 ) -> VerifyResult:
     """Verify the chain. With ``checkpoint`` (from :meth:`AuditLogger.checkpoint`, kept off the
     host), the record at its ``seq`` must carry its ``hash``: a truncated or rebuilt log fails.
+    A list of checkpoints (every anchor of the replica) must all match: an older one alone
+    cannot hide a cut tail, and anchors of a deleted chain fail a new one.
 
     ``keys``: the chain key, or several (old and new after a rotation), for HMAC-keyed records.
-    ``status`` says ``keyed`` when the log ends in keyed records (an unkeyed prefix written
-    before the upgrade is covered by them), ``unkeyed`` when anyone could have rebuilt it.
+    A key_id none of them has fails as ``unknown_key``; with no keys at all, ``key_required``.
+    The key_id may change only at an ``audit_key_rotation`` record signed by the previous key.
+    ``require_keyed`` (default: when ``keys`` are given): an unkeyed record fails with status
+    ``unkeyed``, since anyone with write access could have written it. Otherwise ``status`` says
+    ``keyed`` when the log ends in keyed records, ``unkeyed`` when anyone could have rebuilt it.
     """
     ring = _keyring(keys)
+    if require_keyed is None:
+        require_keyed = bool(ring)
     prev = GENESIS_HASH
     expected_seq: int | None = None
     checked = 0
     seen_keyed = False
-    want_seq = want_hash = None
+    cur_kid: str | None = None  # key_id of the previous keyed record
+    wants: dict[int, str] = {}
 
     def fail(seq: Any, reason: str, status: str = "broken") -> VerifyResult:
         return VerifyResult(False, checked, seq, reason, status)
 
-    if checkpoint is not None:
-        want_seq, want_hash = checkpoint.get("seq"), checkpoint.get("hash")
+    cps = [checkpoint] if isinstance(checkpoint, Mapping) else list(checkpoint or ())
+    for cp in cps:
+        want_seq = cp.get("seq") if isinstance(cp, Mapping) else None
+        want_hash = cp.get("hash") if isinstance(cp, Mapping) else None
         if (
             not isinstance(want_seq, int)
             or isinstance(want_seq, bool)
@@ -1728,7 +1918,9 @@ def verify_records(
         ):
             return fail(None, "checkpoint needs an integer seq and a hash")
         if want_seq < 0:  # taken before the first record: nothing to anchor
-            want_seq = None
+            continue
+        if wants.setdefault(want_seq, want_hash) != want_hash:
+            return fail(want_seq, "two checkpoints disagree on this seq")
     for rec in records:
         if not isinstance(rec, dict):
             return fail(None, "record is not a JSON object")
@@ -1743,26 +1935,50 @@ def verify_records(
         if _keyed(rec):
             if rec.get("alg") != HMAC_ALG:
                 return fail(seq, f"unsupported alg {str(rec.get('alg'))[:32]!r}")
-            key = ring.get(str(rec.get("key_id")))
+            kid = str(rec.get("key_id"))
+            key = ring.get(kid)
+            if key is None and not ring:
+                return fail(seq, "record is HMAC-keyed: no chain key given", "key_required")
             if key is None:
-                why = "no chain key given" if not ring else "no chain key with this key_id"
-                return fail(seq, f"record is HMAC-keyed: {why}", "key_required")
+                # With keys given, a key_id none of them has is a forged or foreign record:
+                # TAMPERED (exit 1), not a usage error, so alerting on exit 1 sees it.
+                return fail(seq, "no given chain key has this record's key_id", "unknown_key")
+            rotated = rec.get("rotation")
+            if (cur_kid is not None and kid != cur_kid) or rotated is not None:
+                # The key changes only by a rotation record the previous key signed.
+                old = ring.get(str(cur_kid))
+                if (
+                    not isinstance(rotated, dict)
+                    or rec.get("event") != KEY_ROTATION
+                    or old is None
+                    or set(rotated) != {"from", "to", "sig"}
+                    or rotated["from"] != cur_kid
+                    or rotated["to"] != kid
+                    or kid == cur_kid
+                    or not hmac.compare_digest(
+                        _b(str(rotated["sig"])),
+                        _b(rotation_sig(old, seq, rec.get("prev_hash"), str(cur_kid), kid)),
+                    )
+                ):
+                    return fail(seq, "chain key changed without a valid signed rotation record")
+            cur_kid = kid
             seen_keyed = True
         elif seen_keyed:
             # Rebuilding the tail unkeyed would otherwise pass as an "unkeyed" log.
             return fail(seq, "unkeyed record after keyed records (downgrade)")
+        elif require_keyed:
+            return fail(seq, "record is not HMAC-keyed but a keyed log was required", "unkeyed")
         if not hmac.compare_digest(_b(compute_hash(body, key)), _b(str(claimed))):
             return fail(seq, "record contents do not match hash")
-        if want_seq is not None and seq == want_seq:
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq in wants:
             # Bytes: compare_digest raises TypeError on a non-ASCII str (a hand-edited checkpoint).
-            if not hmac.compare_digest(_b(str(claimed)), _b(want_hash or "")):
+            if not hmac.compare_digest(_b(str(claimed)), _b(wants.pop(seq))):
                 return fail(seq, "record does not match the checkpoint")
-            want_seq = None
         prev = str(claimed)
         expected_seq = (seq + 1) if isinstance(seq, int) else None
         checked += 1
-    if want_seq is not None:
-        return fail(None, f"log ends before checkpoint seq {want_seq} (truncated)", "truncated")
+    if wants:
+        return fail(None, f"log ends before checkpoint seq {max(wants)} (truncated)", "truncated")
     return VerifyResult(True, checked, status="keyed" if seen_keyed else "unkeyed")
 
 
@@ -1784,11 +2000,16 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
                     continue
                 try:
                     record = json.loads(line)
-                except ValueError:  # JSONDecodeError, or an integer too long to convert
+                except (ValueError, RecursionError):  # bad JSON, a huge int, deep nesting
                     bad.append(f"line {lineno} is not valid JSON")
                     return
                 text = line[:-2] if line.endswith("\r\n") else line.removesuffix("\n")
-                if exact and text != _line(record):
+                try:
+                    canonical = _line(record) if exact else text
+                except (ValueError, RecursionError):  # Python 3.14 reads nesting it cannot write
+                    bad.append(f"line {lineno} is not valid JSON")
+                    return
+                if text != canonical:
                     bad.append(f"line {lineno} is not in the form the audit logger writes")
                     return
                 yield record
@@ -1800,17 +2021,21 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
 def verify_file(
     path: str | Path,
     records: Callable[[Iterator[Any]], Iterator[Any]] | None = None,
-    checkpoint: Mapping[str, Any] | None = None,
+    checkpoint: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
     keys: bytes | Iterable[bytes] | None = None,
+    *,
+    require_keyed: bool | None = None,
 ) -> VerifyResult:
     """Verify a JSONL audit file. Malformed lines are reported as tampering.
 
     ``records`` wraps the record stream, so a caller can read the records in the same pass.
-    ``checkpoint``, ``keys``: see :func:`verify_records`.
+    ``checkpoint``, ``keys``, ``require_keyed``: see :func:`verify_records`.
     """
     bad: list[str] = []
     stream = read_records(path, bad)
-    result = verify_records(records(stream) if records else stream, checkpoint, keys)
+    result = verify_records(
+        records(stream) if records else stream, checkpoint, keys, require_keyed=require_keyed
+    )
     if bad:  # the reader stopped there, so name it rather than a checkpoint "truncated"
         return VerifyResult(False, result.records_checked, None, bad[0], "broken")
     return result

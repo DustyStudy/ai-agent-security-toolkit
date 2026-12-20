@@ -66,9 +66,10 @@ def test_keyed_log_verifies_only_with_its_key(tmp_path):
     assert rec["alg"] == "hmac-sha256" and rec["key_id"] == key_id(KEY)
     assert verify_file(p, keys=KEY).status == "keyed"
     assert verify_file(p, keys=[OTHER, KEY]).ok  # keyring after a rotation
-    for keys in (None, OTHER):
-        r = verify_file(p, keys=keys)
-        assert (r.ok, r.status) == (False, "key_required")
+    r = verify_file(p)
+    assert (r.ok, r.status) == (False, "key_required")
+    r = verify_file(p, keys=OTHER)  # keys given, none matches: tampered, not a usage error
+    assert (r.ok, r.status) == (False, "unknown_key")
 
 
 def test_rebuild_without_key_is_detected(tmp_path):
@@ -82,10 +83,13 @@ def test_rebuild_without_key_is_detected(tmp_path):
     # Own key under the stolen key_id: HMAC mismatch.
     _write(p, _rehash([dict(r) for r in rows], OTHER))
     assert verify_file(p, keys=KEY).status == "broken"
-    # Strip the keyed fields and rebuild unkeyed: verifies, but only as "unkeyed".
+    # Strip the keyed fields and rebuild unkeyed: fails as "unkeyed" once a key is given,
+    # verifies (as "unkeyed") only when no key is.
     stripped = [{k: v for k, v in r.items() if k not in ("alg", "key_id")} for r in rows]
     _write(p, _rehash(stripped))
-    assert verify_file(p, keys=KEY).status == "unkeyed"
+    r = verify_file(p, keys=KEY)
+    assert (r.ok, r.status, r.first_bad_seq) == (False, "unkeyed", 0)
+    assert verify_file(p).status == "unkeyed" and verify_file(p).ok
 
 
 def test_unkeyed_record_after_keyed_is_a_downgrade(tmp_path):
@@ -100,15 +104,14 @@ def test_unkeyed_record_after_keyed_is_a_downgrade(tmp_path):
     assert "downgrade" in r.reason
 
 
-def test_upgrade_keeps_old_prefix_and_protects_it(tmp_path):
+def test_keying_an_unkeyed_file_in_place_is_refused(tmp_path):
+    # Keying in place let someone without the key rewrite the unkeyed history before the next
+    # start and have the keyed tail vouch for it: a new file is needed.
     p = tmp_path / "a.jsonl"
     _log(p, None, n=2)
-    _log(p, KEY, n=2)
-    assert verify_file(p, keys=KEY).status == "keyed"
-    rows = _rows(p)
-    rows[0]["data"]["tool"] = "evil"
-    _write(p, _rehash(rows[:2]) + rows[2:])  # prefix rebuilt unkeyed
-    assert verify_file(p, keys=KEY).status == "broken"
+    with pytest.raises(ValueError, match="unkeyed"):
+        AuditLogger(FileSink(p), chain_key=KEY)
+    assert len(_rows(p)) == 2
 
 
 def test_resuming_keyed_log_needs_the_right_key(tmp_path):

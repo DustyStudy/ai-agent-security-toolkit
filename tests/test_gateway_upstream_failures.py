@@ -121,7 +121,9 @@ def completion(text: str = "hello") -> bytes:
     return json.dumps({"choices": [{"index": 0, "message": msg, "finish_reason": "stop"}]}).encode()
 
 
-def real_gateway(tmp_path, monkeypatch, stub, *, holdback=False, timeout=0.5, key=KEY):
+def real_gateway(tmp_path, monkeypatch, stub, *, holdback=False, timeout=10.0, key=KEY):
+    # timeout: tests of a stalled upstream pass a short one; the rest must never race it
+    # (0.5 s turned a slow 429 into a 504 on a loaded machine).
     monkeypatch.setenv("AGENTSEC_TEST_UPSTREAM_KEY", key)
     extra = (
         "upstreams:\n"
@@ -210,11 +212,13 @@ def test_a_stream_that_stalls_after_release_ends_with_a_timeout_event(tmp_path, 
         time.sleep(10)
 
     stub.handler = handler
-    app, sink = real_gateway(tmp_path, monkeypatch, stub, holdback=True, timeout=0.5)
+    # The deadline covers the whole call, the first release included: 2 s leaves room for that
+    # release on a loaded machine and still ends well inside the 10 s stall.
+    app, sink = real_gateway(tmp_path, monkeypatch, stub, holdback=True, timeout=2.0)
     started = time.monotonic()
     status, text = call(app, body=chat(stream=True))
     events, done = sse(text)
-    assert time.monotonic() - started < 4
+    assert time.monotonic() - started < 6
     assert status == 200 and not done and content(events)
     assert events[-1]["error"]["code"] == "upstream_timeout"
     (error,) = upstream_errors(sink)

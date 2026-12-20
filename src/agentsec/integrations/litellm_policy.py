@@ -41,8 +41,9 @@ from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from agentsec import profiles
-from agentsec.integrations.litellm_textcalls import text_calls
-from agentsec.integrations.mcp import scan_tool_definitions
+from agentsec.integrations.litellm_textcalls import _norm, text_calls, without_code
+from agentsec.integrations.mcp import _poison_signals, scan_tool_definitions
+from agentsec.integrations.mcp import _strings as _mcp_strings
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
 from agentsec.middleware.cancel import CANCEL, checkpoint
@@ -515,7 +516,8 @@ def _served_models(data: Mapping[str, Any]) -> list[Any]:
 
 
 def _system_words(data: Mapping[str, Any]) -> set[str]:
-    """The words (as tool names are written) of a request's system and developer text."""
+    """The words (as tool names are written) of a request's system and developer text. Not the
+    user's: every word a user writes would become a tool name and withhold ordinary answers."""
     items = [m for k in ("messages", "input") if isinstance(data.get(k), list) for m in data[k]]
     stack = [data.get("system"), data.get("instructions")]
     stack += [m for m in items if isinstance(m, dict) and m.get("role") in ("system", "developer")]
@@ -529,6 +531,47 @@ def _system_words(data: Mapping[str, Any]) -> set[str]:
         elif isinstance(node, list):
             stack += node
     return words
+
+
+_USER_DEF_KEYS = frozenset({"parameters", "arguments", "description"})
+_DEF_STARTS = 256  # "{" positions decoded per request
+
+
+def _user_tool_defs(data: Mapping[str, Any]) -> set[str]:
+    """Tool names a user turn defines in JSON (Meta's Llama 3.1 prompt lists the functions
+    there): each object with a string ``name`` and a parameters, arguments or description key."""
+    items = [m for k in ("messages", "input") if isinstance(data.get(k), list) for m in data[k]]
+    stack: list[Any] = [m for m in items if isinstance(m, dict) and m.get("role") == "user"]
+    stack += [data["input"]] if isinstance(data.get("input"), str) else []
+    texts: list[str] = []
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            texts.append(node)
+        elif isinstance(node, dict):
+            stack += node.values()
+        elif isinstance(node, list):
+            stack += node
+    names: set[str] = set()
+    budget = _DEF_STARTS
+    for text in texts:
+        i = text.find("{")
+        while i >= 0 and budget > 0:
+            budget -= 1
+            try:
+                found = [json.JSONDecoder().raw_decode(text[i : i + 65536])[0]]
+            except (ValueError, RecursionError):
+                found = []
+            while found:  # every object in it (a list of definitions, OpenAI's nesting)
+                node = found.pop()
+                if isinstance(node, dict):
+                    if isinstance(node.get("name"), str) and _USER_DEF_KEYS & node.keys():
+                        names.add(node["name"])
+                    found += node.values()
+                elif isinstance(node, list):
+                    found += node
+            i = text.find("{", i + 1)
+    return names
 
 
 def check_runtime(version: str, environ: Mapping[str, str]) -> None:
@@ -783,8 +826,10 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
         )
 
     files: dict[str, str] = {}
-    policy = _policy(params["agentsec_policy"], "agentsec_policy", files)
-    team_policies = {t: _policy(p, f"agentsec_team_policies.{t}", files) for t, p in teams.items()}
+    policy = _policy(params["agentsec_policy"], "agentsec_policy", files, profile)
+    team_policies = {
+        t: _policy(p, f"agentsec_team_policies.{t}", files, profile) for t, p in teams.items()
+    }
     dlp = DEFAULT_DLP
     retrieval = None
     if params.get("agentsec_retrieval_policy") is not None:
@@ -863,8 +908,12 @@ def _load(path: str, key: str, files: dict[str, str], build: Callable[[Any], Any
     return value
 
 
-def _policy(path: str, key: str, files: dict[str, str]) -> Policy:
-    policy: Policy = _load(path, key, files, Policy.from_dict)
+def _policy(path: str, key: str, files: dict[str, str], profile: str) -> Policy:
+    """A tool policy with the plugin's profile filled in when the file names none, as the
+    gateway's ``tool_policy`` does, so its argument checks and budgets apply (the key wins)."""
+    policy: Policy = _load(
+        path, key, files, lambda doc: Policy.from_dict({"profile": profile, **doc})
+    )
     return policy
 
 
@@ -2145,6 +2194,58 @@ def _scannable(tool: Any) -> dict[str, Any]:
     d = d if d is not None else tool if isinstance(tool, dict) else {}
     schema = d.get("parameters") or d.get("input_schema") or d.get("format")
     return {"name": name, "description": d.get("description"), "input_schema": schema}
+
+
+# Characters read on each side of the join between two tools: far more than the gaps the
+# scanner reads an instruction through, and a fixed cost per join, whatever the tools hold.
+SPLIT_TOOL_REACH = 512
+
+
+def _values(value: Any) -> Iterator[str]:
+    """The strings in a nested value, mapping keys left out."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict | list):
+        for v in value.values() if isinstance(value, dict) else value:
+            yield from _values(v)
+
+
+def split_tools(scanner: InjectionScanner, tools: Sequence[Any]) -> tuple[set[str], list[str]]:
+    """Names of the tools on each side of a join where an instruction split across two
+    adjacent definitions flags, and the signals: the injection scanner's (:func:`_join_signals`)
+    and the tool-poisoning rules'. A signal either side has alone does not count. Removing a
+    pair makes its neighbours adjacent, so their join is read too, until no join flags.
+    The gateway's ``_split_tools`` does the same for MCP listings.
+    shortcut: pairs only; a split over three tools with a long middle one is not read."""
+    views = [_scannable(t) for t in tools]
+    # Each tool's strings in the order a template renders them, keys included; an absent field
+    # adds no key, so it does not widen the gap between two tools.
+    parts = [" ".join(_mcp_strings({k: v for k, v in s.items() if v is not None})) for s in views]
+    keys = [str(s["name"]) for s in views]
+    # The poisoning rules read no gap: their view is the values alone, the name left out too.
+    prose = [" ".join(_values(dict(s, name=None))) for s in views]
+    seen: dict[tuple[int, int], list[str]] = {}  # each join read once: O(tools) reads in all
+
+    def join(i: int, j: int) -> list[str]:
+        if (i, j) not in seen:
+            a, b = parts[i][-SPLIT_TOOL_REACH:], parts[j][:SPLIT_TOOL_REACH]
+            found = _join_signals(scanner, [a, b], _live, budget=False)
+            a, b = prose[i][-SPLIT_TOOL_REACH:], prose[j][:SPLIT_TOOL_REACH]
+            poison = set(_poison_signals(f"{a} {b}"))
+            poison -= {*_poison_signals(a), *_poison_signals(b)}
+            seen[i, j] = sorted({*(found.signals if found else ()), *poison})
+        return seen[i, j]
+
+    names: set[str] = set()
+    signals: set[str] = set()
+    while True:
+        live = [i for i, k in enumerate(keys) if k not in names]
+        hits = [(i, j) for i, j in itertools.pairwise(live) if join(i, j)]
+        if not hits:
+            return names, sorted(signals)
+        for i, j in hits:
+            names |= {keys[i], keys[j]}
+            signals.update(seen[i, j])
 
 
 # ---------------------------------------------------------------------------- live objects
@@ -3612,8 +3713,14 @@ class Checker:
             _tool_def(t)[0] for t in tools if t not in kept and _tool_def(t)[0] not in refused
         ]
         flagged = {f.tool for f in scan_tool_definitions([_scannable(t) for t in kept])}
+        # An instruction split across two adjacent tools ("Ignore all" | "previous
+        # instructions"): the template renders the tools as one text the model reads.
+        split, signals = split_tools(
+            self.scanner, [t for t in kept if _tool_def(t)[0] not in flagged]
+        )
+        flagged |= split
         if flagged:
-            c.log.log("litellm_tool_definition_flagged", tools=sorted(flagged))
+            c.log.log("litellm_tool_definition_flagged", tools=sorted(flagged), split=signals)
             removed += sorted(flagged)
             kept = [t for t in kept if _tool_def(t)[0] not in flagged]
         if removed:
@@ -3937,6 +4044,15 @@ class Checker:
         # and a client that declared one still runs a call to it (read from the mark).
         offered = _tool_names(data.get("tools")) | (mark.offered if mark is not None else set())
         named = {*c.guard.policy.tools, *_system_words(data), *offered}
+        # A name only a user turn defines counts in a whole-answer JSON call (the Llama 3.1
+        # prompt's reply), not in code: a user pasting a schema then asking for code calling it.
+        # Compared as text_calls compares names (_norm), minus every name known otherwise, and
+        # plain ASCII only (a look-alike counts anyway): so the filter below never drops a call
+        # that would count without the user's definitions.
+        user_defs = {
+            n for n in map(_norm, _user_tool_defs(data)) if re.fullmatch(r"[\w-]+", n, re.ASCII)
+        } - set(map(_norm, named))
+        named |= user_defs
         # With the mark, a call counts only under a name the request, policy or system text
         # knows (a JSON data answer is not a call). Without it the hook may have removed
         # denied tools: read calls as before.
@@ -3946,7 +4062,19 @@ class Checker:
         # split across two text blocks or output_text parts parses in neither alone.
         def tally(views: Sequence[str]) -> dict[str, list[tuple[str, Any]]]:
             out: dict[str, list[tuple[str, Any]]] = {}
+            whole = any(v.lstrip().startswith(("{", "[", "<|python_tag|>")) for v in views)
+            # A user-defined name counts outside Python code (tool markup, JSON after prose).
+            plain = (
+                {
+                    _norm(c[0])
+                    for c in text_calls(list(map(without_code, views)), _live, named, declared)
+                }
+                if user_defs and not whole
+                else set()
+            )
             for call in text_calls(views, _live, named, declared):
+                if not whole and _norm(call[0]) in user_defs - plain:
+                    continue
                 out.setdefault(json.dumps(call, sort_keys=True, default=str), []).append(call)
             return out
 

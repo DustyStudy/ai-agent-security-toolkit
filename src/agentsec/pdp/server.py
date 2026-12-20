@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import socket
 import ssl
 import sys
 import threading
@@ -39,6 +40,13 @@ _CHECKS = {
     "/v1/check/output": "check_output",
 }
 _BODYLESS = frozenset({"GET", "HEAD", "DELETE", "OPTIONS"})
+_RPC_KEYS = frozenset({"jsonrpc", "id", "method", "params", "result", "error"})
+_CALL_KEYS = frozenset({"name", "arguments", "_meta", "task"})
+
+
+def _folds_to(method: str, target: str = "tools/call") -> bool:
+    # Unicode case folding, as Go's EqualFold also maps the Kelvin sign to "k".
+    return method.casefold() == target or method.lower() == target
 
 
 def load_tokens(path: str | Path) -> dict[str, str]:
@@ -80,8 +88,9 @@ class PdpServer(ThreadingHTTPServer):
         envoy_identity_header: str | None = None,
     ) -> None:
         """``envoy_identity_header``: a header Envoy sets from the client's authenticated
-        identity (a jwt_authn claim, the mTLS SAN); Envoy sessions are then keyed by it as
-        well as by ``mcp-session-id``, so one client cannot reach another's session."""
+        identity (a jwt_authn claim, the mTLS SAN). An Envoy ``tools/call`` needs it: taint and
+        call limits are kept per identity, not per ``mcp-session-id``, which the client picks
+        and could change to start clean. Without it, every Envoy ``tools/call`` is 403."""
         if not tokens:
             raise ValueError("the PDP needs at least one caller token")
         if tls is None and not allow_plain_http and not _is_loopback(address[0]):
@@ -145,6 +154,21 @@ class _Handler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self.request.settimeout(self.server.io_timeout_s)
+        # The timeout above is per read: a client sending a byte just inside it would hold its
+        # slot for ever. So the whole request (TLS handshake, headers, body) gets io_timeout_s.
+        self._deadline = threading.Timer(self.server.io_timeout_s, self._expire)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def _expire(self) -> None:
+        try:
+            socket.socket.shutdown(self.request, socket.SHUT_RDWR)  # the raw socket, TLS or not
+        except OSError:
+            pass
+
+    def finish(self) -> None:
+        self._deadline.cancel()
+        super().finish()
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
         sys.stderr.write(f"agentsec pdp: {self.address_string()} {format % args}\n")
@@ -153,6 +177,7 @@ class _Handler(BaseHTTPRequestHandler):
         self, status: int, body: dict[str, Any] | bytes, headers: dict[str, str] | None = None
     ) -> None:
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self._deadline.cancel()
         self.send_response(status)
         self.send_header(
             "Content-Type", "application/json" if isinstance(body, dict) else "application/yaml"
@@ -173,7 +198,7 @@ class _Handler(BaseHTTPRequestHandler):
             # Read a body within the limit first: closing on unread data makes the OS send a
             # reset, and the client may lose the answer (Windows does).
             length = self.headers.get("Content-Length", "")
-            if length.isdigit() and int(length) <= self.server.max_body:
+            if length.isascii() and length.isdigit() and int(length) <= self.server.max_body:
                 try:
                     self.rfile.read(int(length))
                 except OSError:
@@ -189,13 +214,15 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return None
         length = self.headers.get("Content-Length")
-        if length is None or not length.isdigit():
+        if length is None or not (length.isascii() and length.isdigit()):
             self._fail(411, "pdp.bad_request", "Content-Length required")
             return None
         if int(length) > self.server.max_body:
             self._fail(413, "pdp.too_large", f"body over {self.server.max_body} bytes")
             return None
-        return self.rfile.read(int(length))
+        raw = self.rfile.read(int(length))
+        self._deadline.cancel()  # the request is in: checking it may take longer
+        return raw
 
     def _dispatch(self) -> None:
         # One request per connection: an idle keep-alive connection would hold its slot.
@@ -243,15 +270,25 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(200, out)
 
+    def _one(self, name: str) -> str | None:
+        # Two copies are ambiguous (a proxy may append its own after the client's): none.
+        values = self.headers.get_all(name) or []
+        return values[0] if len(values) == 1 else None
+
     def _envoy(self) -> None:
-        caller = self.server.caller(self.headers.get(ENVOY_TOKEN_HEADER))
+        caller = self.server.caller(self._one(ENVOY_TOKEN_HEADER))
         if caller is None:
             self._fail(401, "pdp.unauthorized", f"missing or unknown {ENVOY_TOKEN_HEADER}")
             return
-        if self.command in _BODYLESS and self.headers.get("Content-Length", "0") == "0":
+        if (
+            self.command in _BODYLESS
+            and self.headers.get_all("Content-Length") in (None, ["0"])  # one copy, or none
+            and "Transfer-Encoding" not in self.headers  # a chunked body is still a body
+        ):
             self._send(200, decision("allow", None, []))  # no message to inspect
             return
-        if self.headers.get("x-envoy-auth-partial-body", "").lower() == "true":
+        partial = [v.lower() for v in self.headers.get_all("x-envoy-auth-partial-body") or []]
+        if partial not in ([], ["false"]):  # a client's "false" before Envoy's "true" included
             self._fail(
                 403, "pdp.partial_body", "Envoy sent part of the body; raise max_request_bytes"
             )
@@ -270,30 +307,40 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send(403, decision("block", "pdp.bad_request", ["body is not JSON"]))
             return
-        # No shared fallback session: it would let one client's taint or limits reach another.
-        # (initialize has no session id yet, so only a tools/call needs one.)
-        session = self.headers.get("mcp-session-id") or ""
+        # The session is the identity Envoy authenticated, never the client's mcp-session-id:
+        # a client that picks a fresh session id would start with no taint and fresh limits.
+        # Every client behind one Envoy shares its token, so there is no other identity.
         header = self.server.envoy_identity_header
-        if header is not None:
-            identity = self.headers.get(header)
-            if not identity:
-                self._send(403, decision("block", "pdp.no_identity", [f"no {header} header"]))
-                return
-            session = f"{identity}\0{session}" if session else ""
+        session = self._one(header) if header is not None else None
+        # Envoy joins a client's copy and the one it appends into one "a,b" value: whoever
+        # picks "a" would get a fresh identity, with no taint and fresh limits.
+        if header is not None and (not session or "," in session):
+            why = f"no single {header} header"
+            self._send(403, decision("block", "pdp.no_identity", [why]))
+            return
         messages = message if isinstance(message, list) else [message]
         verdicts = []
         for m in messages:
-            if not isinstance(m, dict):
+            # Exact key names only: Go's encoding/json (mcp-go and others) also matches "Method"
+            # or "METHOD", case-folded, last copy winning, so it would run a call read here as
+            # something else.
+            if not isinstance(m, dict) or not m.keys() <= _RPC_KEYS:
                 self._send(403, decision("block", "pdp.bad_request", ["not a JSON-RPC message"]))
                 return
-            if m.get("method") != "tools/call":
+            method = m.get("method")
+            if isinstance(method, str) and method != "tools/call" and _folds_to(method):
+                self._send(403, decision("block", "pdp.bad_request", ["method is not exact"]))
+                return
+            if method != "tools/call":
                 continue
             if not session:
-                self._send(403, decision("block", "pdp.no_session", ["no mcp-session-id header"]))
+                why = "start the PDP with --envoy-identity-header to check Envoy tool calls"
+                self._send(403, decision("block", "pdp.no_identity", [why]))
                 return
             params = m.get("params")
-            if not isinstance(params, dict):
-                self._send(403, decision("block", "pdp.bad_request", ["tools/call without params"]))
+            if not isinstance(params, dict) or not params.keys() <= _CALL_KEYS:
+                why = "tools/call params must be an object of name, arguments, _meta, task"
+                self._send(403, decision("block", "pdp.bad_request", [why]))
                 return
             try:
                 out = self.server.engine.check_tool_call(

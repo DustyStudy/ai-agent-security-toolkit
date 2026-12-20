@@ -8,26 +8,43 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
+from typing import Any
 
 TOKEN_ENV = "AGENTSEC_PDP_TOKEN"  # noqa: S105 - a variable name
 
 
+def hook_state_dir() -> Path:
+    """The default ``hook-remote --state-dir``. Resolved when the hook runs, not at import:
+    with no home directory, an import-time error made every ``agentsec`` command exit 1,
+    which Claude Code does not treat as a block."""
+    return Path.home() / ".agentsec" / "hook-remote"
+
+
 def cmd_pdp_serve(args: argparse.Namespace) -> int:
+    from agentsec import profiles
     from agentsec.pdp.credentials import load_private_key
     from agentsec.pdp.engine import Engine
     from agentsec.pdp.server import PdpServer, load_tokens, tls_context
-    from agentsec.sandbox import Policy
+    from agentsec.sandbox.policy import Policy, load_yaml_strict
 
     if bool(args.tls_cert) != bool(args.tls_key):
         print("agentsec pdp: --tls-cert and --tls-key go together", file=sys.stderr)
         return 2
     key = load_private_key(Path(args.signing_key).read_bytes()) if args.signing_key else None
+    profile = profiles.resolve(args.profile)
+    # The server's profile sets the tool checks too, unless the policy file names its own (as
+    # the gateway's policyset.tool_policy does; an empty file is an empty policy).
+    data = load_yaml_strict(Path(args.policy).read_bytes()) or {}
+    if isinstance(data, dict):
+        data.setdefault("profile", profile)
+    policy = Policy.from_dict(data)
     engine = Engine(
-        Policy.from_yaml(args.policy),
+        policy,
         args.state_dir,
-        profile=args.profile,
+        profile=policy.profile,  # the file's own profile wins for the answers too
         audit=args.audit,
         signing_key=key,
         credential_ttl_s=args.credential_ttl,
@@ -74,6 +91,18 @@ def cmd_pdp_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _taint_unread(raw: bytes, client: Any, state_dir: str | None) -> None:
+    """An event Python cannot parse (a tool result nested past its recursion limit) may be a
+    result the model has already seen: taint its session, as for any unread result."""
+    # Claude Code writes session_id first, but a string in the event could fake one: taint
+    # every candidate rather than trust the first (tainting a wrong session only adds asks).
+    head = raw[: 1 << 16].decode("utf-8", "replace")
+    from agentsec.integrations.claude_code import taint_remote
+
+    for session in dict.fromkeys(re.findall(r'"session_id"\s*:\s*"([^"\\]+)"', head)[:4]):
+        taint_remote(client, session, "tool result not parsed", state_dir)
+
+
 def cmd_hook_remote(args: argparse.Namespace) -> int:
     # Every failure must end in exit code 2: any other code lets the tool call through.
     try:
@@ -86,11 +115,20 @@ def cmd_hook_remote(args: argparse.Namespace) -> int:
             token = os.environ.get(TOKEN_ENV, "")
         if not token:
             raise ValueError(f"no PDP token: give --token-file or set {TOKEN_ENV}")
-        event = json.loads(sys.stdin.buffer.read())
+        client = PdpClient(args.pdp_url, token, timeout_s=args.timeout)
+        if args.state_dir is None:
+            args.state_dir = str(hook_state_dir())  # no home: raises, so exit 2
+        raw = sys.stdin.buffer.read()
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError):
+            _taint_unread(raw, client, args.state_dir)
+            raise
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
-        client = PdpClient(args.pdp_url, token, timeout_s=args.timeout)
-        result = handle_remote(event, client, block_approvals=args.block_approvals)
+        result = handle_remote(
+            event, client, block_approvals=args.block_approvals, state_dir=args.state_dir
+        )
         if result.stdout:
             print(result.stdout, flush=True)
         if result.stderr:
@@ -143,7 +181,10 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     s.add_argument(
         "--envoy-identity-header",
-        help="Header Envoy sets from the authenticated client; keys Envoy sessions by it.",
+        help=(
+            "Header Envoy sets from the authenticated client; Envoy session state is kept per "
+            "value. Needed for Envoy tool calls."
+        ),
     )
     s.set_defaults(func=cmd_pdp_serve)
 
@@ -161,5 +202,13 @@ def register(sub: argparse._SubParsersAction) -> None:
     hr.add_argument("--timeout", type=float, default=5.0, help="Seconds; a timeout blocks.")
     hr.add_argument(
         "--block-approvals", action="store_true", help="Block a call that needs approval."
+    )
+    hr.add_argument(
+        "--state-dir",
+        default=None,
+        help=(
+            "Where a taint the PDP could not take is kept until it can (default "
+            "~/.agentsec/hook-remote). Keep it where the agent cannot write."
+        ),
     )
     hr.set_defaults(func=cmd_hook_remote)

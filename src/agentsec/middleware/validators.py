@@ -482,6 +482,7 @@ _BIDI_OPEN = {
     "\u2067": (True, True, False),  # RLI
     "\u2068": (True, False, False),  # FSI: its direction is found per P2/P3
 }
+_BIDI_EXPLICIT = re.compile("[\u202a-\u202e\u2066-\u2069]")  # an opener, PDF or PDI
 _BIDI_PARAGRAPH = re.compile("([\n\r\u2029\x1c-\x1e\x85])")
 _BIDI_DEPTH = 125  # UAX #9 max_depth: a client applies an override nested this deep
 _BIDI_CONTROL = re.compile("[\u061c\u200f\u202a-\u202e\u2066-\u2069]")
@@ -523,7 +524,8 @@ def _bidi_resolve(types: list[str], level: int, sos: str, eos: str) -> list[int]
         types[i] = "R" if t == "AL" else t
     n = len(types)
     num = lambda t: "EN" if t == "EN*" else t  # noqa: E731
-    for i in range(1, n - 1):  # W4
+    # W4 in order (a changed separator is the next one's neighbour); only separators change.
+    for i in [k for k in range(1, n - 1) if types[k] in ("ES", "CS")]:
         a, b = num(types[i - 1]), num(types[i + 1])
         if types[i] in ("ES", "CS") and a == b == "EN" or types[i] == "CS" and a == b == "AN":
             types[i] = types[i - 1]
@@ -532,7 +534,8 @@ def _bidi_resolve(types: list[str], level: int, sos: str, eos: str) -> list[int]
         for i in order:
             if types[i] == "ET" and near:
                 types[i] = near
-            near = types[i] if num(types[i]) == "EN" else near if types[i] == "ET" else None
+            t = types[i]
+            near = t if t in ("EN", "EN*") else near if t == "ET" else None
     types = ["L" if t == "EN*" else "ON" if t in ("ES", "ET", "CS") else t for t in types]  # W6
     out: list[int] = []
     i = 0
@@ -584,6 +587,10 @@ def _bidi_line(line: str, base: int = 0) -> str:
     stack: list[tuple[int, bool | None, bool]] = [(base, None, False)]
     over = 0  # openers past max_depth: their closers close nothing real
     fsi_rtl = _fsi_directions(line) if "\u2068" in line else {}
+    if not _BIDI_EXPLICIT.search(line):
+        # No explicit control: every character at the paragraph level, read in one C pass.
+        chars, types = list(line), list(map(unicodedata.bidirectional, line))
+        explicit, line = [base] * len(chars), ""
     for at, ch in enumerate(line):
         if not at & 4095:
             checkpoint()
@@ -909,6 +916,41 @@ def _find(haystack: str, needle: str) -> Iterator[int]:
         at = haystack.find(needle, at + 1)
 
 
+_BARE_MIN = 12  # letters and digits a protected string needs to be matched stripped
+
+
+# Lisu and Cherokee capitals that read as Latin ones (casefold leaves Lisu as is and folds
+# Cherokee small letters to these capitals). shortcut: a hand list, not confusables.txt.
+_BARE_LOOKALIKES = str.maketrans(
+    "\ua4ee\ua4d0\ua4da\ua4d3\ua4f0\ua4dd\ua4d6\ua4e7\ua4f2\ua4d9\ua4d7\ua4e1\ua4df\ua4e0\ua4f3"
+    "\ua4d1\ua4e3\ua4e2\ua4d4\ua4f4\ua4e6\ua4ea\ua4eb\ua4ec\ua4dc"
+    "\u13aa\u13f4\u13df\u13a0\u13ac\u13c0\u13bb\u13ab\u13e6\u13de\u13b7\u13e2\u13a1\u13da\u13a2"
+    "\u13d9\u13b3\u13c3",
+    "abcdefghijklmnoprstuvwxyzabcdeghjklmprstvwz",
+)
+
+
+def _bare(norm: str, index: list[int]) -> tuple[str, list[int]]:
+    """``norm`` (from ``_norm``, so decomposed) with combining marks and all but letters and
+    digits removed, look-alike letters folded and every script's digits made ASCII, and the
+    ``index`` entry of each kept character (none if ``index`` is empty). A mark on each
+    character ("s\u0332k\u0332"), a Lisu "\ua4da" or Arabic-Indic digits hide a token from a
+    plain comparison but not from a reader."""
+    # Imported here: injection imports this module.
+    from agentsec.middleware.injection import _HOMOGLYPHS
+
+    chars: list[str] = []
+    kept: list[int] = []
+    for i, ch in enumerate(norm.translate(_HOMOGLYPHS).translate(_BARE_LOOKALIKES)):
+        if (digit := unicodedata.digit(ch, None)) is not None:
+            ch = str(digit)
+        elif not ch.isalnum():
+            continue
+        chars.append(ch.lower() if ch.isascii() else ch)
+        kept.append(i)
+    return "".join(chars), [index[i] for i in kept] if index else []
+
+
 class ProtectedStringValidator:
     """Blocks output containing strings that must never leave the system.
 
@@ -959,27 +1001,47 @@ class ProtectedStringValidator:
             run = j + 1
         return "".join(chars), index
 
-    def _spans(self, text: str) -> list[tuple[int, int]]:
+    def _found(self, text: str, protected: Iterable[str]) -> Iterator[tuple[str, int, int]]:
+        """Each match in ``text`` as (protected string, start, end). A token-like string of 12
+        or more letters and digits (see ``_random``) is also looked for as ``_bare`` reads it,
+        on both sides: "s.k-h.t", '"sk-h" + "t..."' or a Cyrillic "а" for "a" hides it from a
+        plain comparison but not from a reader. Other strings (an operator's words or names)
+        only plainly: stripped, they would match across word breaks."""
         haystack, index = self._norm(text)
-        spans: list[tuple[int, int]] = []
-        for p in self._protected:
+        bare: tuple[str, list[int]] | None = None
+        for p in protected:
             needle = self._norm(p)[0]
             if not needle:
                 continue
-            spans += [
-                (index[at], index[at + len(needle) - 1] + 1) for at in _find(haystack, needle)
-            ]
-        return spans
+            for at in _find(haystack, needle):
+                yield p, index[at], index[at + len(needle) - 1] + 1
+            stripped = _bare(needle, [])[0]
+            if len(stripped) < _BARE_MIN or not self._random(stripped):
+                continue
+            if bare is None:
+                bare = _bare(haystack, index)
+            at = bare[0].find(stripped)
+            while at != -1:
+                yield p, bare[1][at], bare[1][at + len(stripped) - 1] + 1
+                at = bare[0].find(stripped, at + 1)
+
+    @staticmethod
+    def _random(stripped: str) -> bool:
+        """Whether a protected string reads as a token (letters and digits mixed), so it is
+        also matched stripped. A word-like one ("ACME-INTERNAL", "Project Nightingale") would
+        match across words ("Acme internal tools", "nightingale-style")."""
+        return any(c.isdigit() for c in stripped) and any(c.isalpha() for c in stripped)
+
+    def _spans(self, text: str) -> list[tuple[int, int]]:
+        return [(start, end) for _, start, end in self._found(text, self._protected)]
 
     def check(self, text: str) -> list[Violation]:
         return _also_decoded(text, self._check)
 
     def _check(self, text: str) -> list[Violation]:
-        haystack = self._norm(text)[0]
         return [
             Violation(self.name, "protected string present in output", self.action)
-            for p in self._protected
-            if (needle := self._norm(p)[0]) and next(_find(haystack, needle), None) is not None
+            for _ in dict.fromkeys(p for p, _, _ in self._found(text, self._protected))
         ]
 
     def sanitize(self, text: str) -> str:

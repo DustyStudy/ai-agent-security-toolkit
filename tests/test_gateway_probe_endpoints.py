@@ -24,13 +24,14 @@ OLLAMA_TAGS = json.dumps({"models": [{"name": "llama3:8b"}]}).encode()
 def stub(routes: dict[str, tuple[int, bytes, dict[str, str]]]) -> Iterator[tuple[str, list]]:
     """A local HTTP server answering ``routes`` (404 otherwise); yields its URL and a request log."""
     seen: list[tuple[str, str, dict[str, str]]] = []
+    released = threading.Event()  # a route that never answers stalls until the test is done
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             seen.append(("GET", self.path, dict(self.headers)))
             code, body, headers = routes.get(self.path, (404, b"not found", {}))
             if code == 0:  # never answer
-                time.sleep(5)
+                released.wait(30)
                 return
             self.send_response(code)
             for k, v in headers.items():
@@ -56,6 +57,7 @@ def stub(routes: dict[str, tuple[int, bytes, dict[str, str]]]) -> Iterator[tuple
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}", seen
     finally:
+        released.set()
         server.shutdown()
         server.server_close()
 
@@ -201,7 +203,9 @@ def test_auth_on_one_route_and_an_oversized_body_on_another_is_unknown(capsys, m
 
 def test_auth_then_a_route_that_stalls_is_unknown(capsys):
     with stub({"/v1/models": (401, b"", {}), "/api/tags": (0, b"", {})}) as (url, _):
-        assert cli(["probe-isolation", "--timeout", "1", "--endpoint", url, "--json"]) == 2
+        # The stall never answers, so the default 3 s (shared with the 401) is all spent
+        # on the stall; with 1 s the 401 itself raced a loaded machine.
+        assert cli(["probe-isolation", "--timeout", "3", "--endpoint", url, "--json"]) == 2
     [row] = endpoints(capsys)
     assert row["status"] == "unknown" and "in time" in row["detail"]
 

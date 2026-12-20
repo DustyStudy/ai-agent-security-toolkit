@@ -30,7 +30,7 @@ DEFAULT_AUDIENCE = "agentsec-tools"
 MAX_TTL_S = 300  # the lane brief's ceiling: a credential outlives its decision by 5 min at most
 DEFAULT_TTL_S = 120
 _MAX_DEPTH = 64
-MAX_SAFE_NUMBER = 2**53  # numbers past this, in either sign, are refused (see canonical_json)
+MAX_SAFE_NUMBER = 2**53  # numbers this large or larger, in either sign, are refused
 
 
 class CredentialError(ValueError):
@@ -67,6 +67,9 @@ def _string(value: str) -> str:
             out.append('\\"')
         elif ch == "\\":
             out.append("\\\\")
+        elif 0xD800 <= ord(ch) <= 0xDFFF:
+            # Other SDKs encode a lone surrogate as U+FFFD or '?': one digest, two values.
+            raise ValueError("strings with a lone UTF-16 surrogate cannot be bound")
         elif ord(ch) < 0x20:
             out.append(
                 {"\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(
@@ -90,10 +93,10 @@ def canonical_json(value: Any, _depth: int = 0) -> str:
     if value is False:
         return "false"
     if isinstance(value, int | float):
-        # Every SDK parses numbers as doubles, which cannot tell 2**53 from 2**53 + 1: a
-        # number past that range could be bound in one form and used in another, so none is.
-        if abs(value) > MAX_SAFE_NUMBER:
-            raise ValueError("numbers beyond 2**53 cannot be bound to a credential")
+        # Every SDK parses numbers as doubles, and 2**53 + 1 reads as the double 2**53: a
+        # credential for 2**53 would verify 2**53 + 1. So 2**53 is refused too.
+        if abs(value) >= MAX_SAFE_NUMBER:
+            raise ValueError("numbers of 2**53 or more cannot be bound to a credential")
         return _es_number(float(value))
     if isinstance(value, str):
         return _string(value)
@@ -109,6 +112,43 @@ def canonical_json(value: Any, _depth: int = 0) -> str:
             + "}"
         )
     raise ValueError(f"{type(value).__name__} is not a JSON type")
+
+
+def _exact_float(literal: str) -> float:
+    """``literal`` as a double, refused unless the double is exactly the number written.
+
+    ``1.0000000000000001`` and ``9007199254740993.0`` read as the doubles 1 and 2**53: a
+    credential for those would verify arguments a decimal or big-integer parser reads as
+    other numbers. ``5.0``, ``1E2`` and ``0.10`` are exact and pass. Every SDK also refuses a
+    literal over 100 characters or with an exponent over 4 digits (exact decimal arithmetic on
+    a megabyte of digits takes Java's BigDecimal 40 seconds).
+    """
+    exp = literal.lower().partition("e")[2].lstrip("+-")
+    if len(literal) > 100 or len(exp) > 4:
+        raise ValueError(f"number {literal[:40]} is too long to bind")
+    value = float(literal)
+    if not math.isfinite(value) or Decimal(literal) != Decimal(_es_number(value)):
+        raise ValueError(f"number {literal[:40]} is not exactly a double and cannot be bound")
+    return value
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # A tool whose parser keeps the first copy would run {"a":1,"a":2} as a=1, bound as a=2.
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise ValueError("arguments with a duplicate key cannot be bound")
+    return dict(pairs)
+
+
+def parse_args(raw: bytes | bytearray) -> Any:
+    """A tool call's arguments from the raw request bytes, as every SDK reads them: strict
+    UTF-8 (no U+FFFD stand-ins), no duplicate keys, and every number exactly a double (see
+    :func:`_exact_float`)."""
+    return json.loads(
+        bytes(raw).decode("utf-8"),
+        object_pairs_hook=_unique,
+        parse_float=_exact_float,
+        parse_int=_exact_float,
+    )
 
 
 def args_digest(arguments: Any) -> str:
@@ -232,6 +272,11 @@ class ReplayCache:
             self._seen[jti] = exp
 
 
+# The cache verify_credential uses when given none: replay protection is on unless a caller
+# opts out with single_use=False. Process-wide, so every verifier in the process shares it.
+DEFAULT_REPLAY = ReplayCache()
+
+
 def verify_credential(
     token: str,
     public_key: Any,
@@ -240,14 +285,21 @@ def verify_credential(
     *,
     audience: str = DEFAULT_AUDIENCE,
     replay: ReplayCache | None = None,
+    single_use: bool = True,
     now: float | None = None,
     leeway_s: int = 5,
 ) -> dict[str, Any]:
     """The credential's claims if it allows ``tool(arguments)`` now; else CredentialError.
 
-    ``public_key``: an Ed25519 public key or its PEM bytes. Pass a shared ``replay`` cache to
-    make each credential single-use.
+    ``public_key``: an Ed25519 public key or its PEM bytes. ``arguments``: the parsed
+    arguments, or the raw request bytes (strict UTF-8). Each credential works once:
+    ``replay`` is the cache of used ids (default: the process-wide :data:`DEFAULT_REPLAY`).
+    Several processes or hosts behind one audience need a shared store of their own; check it
+    with ``single_use=False`` and the returned ``jti``. ``single_use=False`` turns replay
+    protection off.
     """
+    if replay is not None and not single_use:
+        raise ValueError("a replay cache with single_use=False would never be used")
     from cryptography.exceptions import InvalidSignature
 
     if isinstance(public_key, bytes | str):
@@ -276,6 +328,9 @@ def verify_credential(
         raise CredentialError("credential lacks iat/exp")
     if exp - iat > MAX_TTL_S or exp <= iat:
         raise CredentialError("credential lifetime exceeds the maximum")
+    if not (math.isfinite(t) and 0 <= leeway_s <= MAX_TTL_S):
+        # NaN compares false to everything: the expiry checks below would pass.
+        raise CredentialError("verifier clock or leeway is not a usable number")
     if t >= exp + leeway_s:
         raise CredentialError("credential expired")
     if iat > t + leeway_s:
@@ -285,6 +340,8 @@ def verify_credential(
     if claims.get("tool") != tool:
         raise CredentialError("credential is for another tool")
     try:
+        if isinstance(arguments, bytes | bytearray):
+            arguments = parse_args(arguments)
         digest = args_digest(arguments)
     except ValueError as exc:
         raise CredentialError(f"arguments cannot be canonicalised: {exc}") from exc
@@ -293,6 +350,7 @@ def verify_credential(
     jti = claims.get("jti")
     if not isinstance(jti, str) or not jti:
         raise CredentialError("credential lacks jti")
-    if replay is not None:
-        replay.use(jti, exp, t)
+    if single_use:
+        cache = DEFAULT_REPLAY if replay is None else replay
+        cache.use(jti, exp + leeway_s, t)  # kept for as long as the check above accepts it
     return claims

@@ -63,11 +63,14 @@ _LOG_LINE = re.compile(
 
 
 PROSE_MIN_CHARS = 40
+PROSE_MIN_WORDS = 6
+_WORD = re.compile(r"(?<!\S)[^\W\d_]{3,}(?!\S)")  # a word of letters only, between spaces
 
 
 def prose_values(obj: Any) -> list[str]:
     """The string values (and keys) in parsed JSON that read as prose: at least
-    :data:`PROSE_MIN_CHARS` characters, at least 70% letters and spaces."""
+    :data:`PROSE_MIN_CHARS` characters, and at least 70% letters and spaces or
+    :data:`PROSE_MIN_WORDS` words (prose padded with punctuation still reads as prose)."""
     out: list[str] = []
     stack = [obj]
     while stack:
@@ -79,14 +82,56 @@ def prose_values(obj: Any) -> list[str]:
         elif isinstance(item, str) and len(item) >= PROSE_MIN_CHARS:
             if sum(ch.isalpha() or ch.isspace() for ch in item) >= 0.7 * len(item):
                 out.append(item)
+            elif len(_WORD.findall(item)) >= PROSE_MIN_WORDS:
+                out.append(item)
     return out[::-1]
+
+
+# A log line's timestamp, level and logger prefix, and its key=value fields.
+_LOG_PREFIX = re.compile(
+    r"\A\s*(?:\[?(?:\d{4}-\d{2}-\d{2}[T ][\d:.,]+(?:Z|[+-]\d{2}:?\d{2})?|\d{2}:\d{2}:\d{2}[\d.,]*"
+    r"|(?:TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|CRITICAL|FATAL)\b)\]?[\s:|-]*)+"
+)
+# A quoted value (msg="...") is kept as message text, without its key; a bare one only when it
+# is a word (k1=ignore k2=previous ... spells an order the model reads).
+_KEY_VALUE = re.compile(r"""(?<!\S)[^\s=]+=(?:"([^"\n]*)"|'([^'\n]*)'|(\S*))""")
+_DIGITS = re.compile(r"\d+")  # "served in 4 ms" and "served in 7 ms" are one template
+
+
+def _data_prose(text: str, shape: str) -> list[str]:
+    """The prose in JSON or log text for the model: the prose string values, and the shorter
+    ones joined in order (an order split into short values); a log's messages without their
+    prefixes and key=value fields, each repeated template once. Empty if none reads as prose."""
+    if shape == "json":
+        obj = json.loads(text)
+        strings: list[str] = []
+        stack: list[Any] = [obj]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, str):
+                strings.append(item)
+            elif isinstance(item, dict):
+                stack += reversed(list(item.values()))
+            elif isinstance(item, list):
+                stack += reversed(item)
+        short = " ".join(s for s in strings if len(s) < PROSE_MIN_CHARS)
+        return [*prose_values(obj), *prose_values(short)]
+    messages = (
+        _KEY_VALUE.sub(
+            lambda m: m[1] or m[2] or (m[3] if _WORD.fullmatch(m[3] or "") else ""),
+            _LOG_PREFIX.sub("", line),
+        )
+        for line in text.splitlines()
+    )
+    unique = dict.fromkeys(" ".join(_DIGITS.sub("0", m).split()) for m in messages)
+    return prose_values("\n".join(m for m in unique if m))
 
 
 def data_shape(text: str) -> str | None:
     """``json``, ``base64``, ``numbers`` or ``logs`` if ``text`` is that kind of data, else None.
 
-    shortcut: the whole text must have the shape, so an injection padded into log lines is left
-    to the regex alone (JSON is not: EnsembleScanner.scan still classifies its prose values)."""
+    shortcut: the whole text must have the shape. EnsembleScanner.scan still classifies the
+    prose in JSON and log text (see _data_prose); base64 and numbers are left to the regex."""
     t = text.strip()
     if not t:
         return None
@@ -266,9 +311,9 @@ class EnsembleScanner(InjectionScanner):
         skip = (
             "channel" if channel is not None and channel not in self.channels else data_shape(text)
         )
-        if skip == "json":
-            # JSON can wrap an attacker's prose: the model still reads its prose string values.
-            prose = prose_values(json.loads(text))
+        if skip in ("json", "logs"):
+            # JSON and logs can wrap an attacker's prose: the model still reads it.
+            prose = _data_prose(text, skip)
             if prose:
                 skip, text = None, "\n\n".join(prose)
         if skip:

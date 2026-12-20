@@ -34,7 +34,13 @@ from agentsec.gateway.names import name_key, owner_key
 from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.integrations.litellm_policy import _cross_matches, _Stop
-from agentsec.integrations.mcp import MAX_RESULT_BLOCKS, GuardedMCPClient, ToolPins, _strings
+from agentsec.integrations.mcp import (
+    MAX_RESULT_BLOCKS,
+    GuardedMCPClient,
+    ToolPins,
+    _strings,
+    split_tool_names,
+)
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.injection import InjectionScanner, ScanResult, spotlight
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS
@@ -210,6 +216,8 @@ class _State:
     clients: dict[tuple[Rev, str], GuardedMCPClient] = field(default_factory=dict)
     connections: dict[tuple[Rev, str], _Connection] = field(default_factory=dict)
     locks: dict[tuple[Rev, str], asyncio.Lock] = field(default_factory=dict)
+    # Tools the last listing withheld for an instruction split across them: not callable.
+    split: set[str] = field(default_factory=set)
 
     def drop(self, key: tuple[Rev, str]) -> None:
         self.clients.pop(key, None)
@@ -505,6 +513,13 @@ class McpGateway:
                 state.audit.log("gateway_mcp_upstream_error", upstream=name, error=_reason(e))
                 continue
             tools.extend(found)
+        # Each client read its own pages' joins; the client gets every page of every upstream
+        # as one list, so its joins are read here.
+        split, signals = await asyncio.to_thread(split_tool_names, tools, self._scanner)
+        state.split = split
+        if split:
+            state.audit.log("gateway_tool_definition_flagged", tools=sorted(split), signals=signals)
+            tools = [t for t in tools if t.name not in split]
         state.audit.log("gateway_mcp_list", upstreams=self._reachable(caller), tools=len(tools))
         return self._types.ListToolsResult(tools=tools)
 
@@ -515,6 +530,10 @@ class McpGateway:
         if upstream not in self._reachable(caller):
             state.audit.log("gateway_mcp_call", tool=name, allowed=False, reason="no such tool")
             return self._error(f"unknown tool {name!r}")
+        if name in state.split:
+            reason = "tool definition failed a check (instruction split across tools)"
+            state.audit.log("gateway_mcp_call", tool=name, allowed=False, reason=reason)
+            return self._error(f"denied by policy: {reason}")
         arguments = dict(params.arguments or {})
         # As on the model path: a secret (also markdown- or HTML-escaped) or protected string
         # must not ride out in an argument. Handed to the guard as a refusal, so neither DNS
@@ -734,6 +753,13 @@ def _scannable(result: Any) -> tuple[list[str], str, bool]:
     for block in dump["content"]:
         if block["type"] in {"image", "audio"}:
             block.pop("data", None)  # media passes unscanned, like a data: image on the model path
+            # Data labelled as something else (text/plain), or media that is text (SVG is XML),
+            # is a client's to read as text.
+            mime = block.get("mime_type", block.get("mimeType"))
+            kind = mime.lower().split(";")[0].strip() if isinstance(mime, str) else ""
+            binary = binary or not (
+                kind.startswith(f"{block['type']}/") and "xml" not in kind and "text" not in kind
+            )
         elif "blob" in block.get("resource", {}):
             del block["resource"]["blob"]
             binary = True

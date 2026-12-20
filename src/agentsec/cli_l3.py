@@ -1,6 +1,6 @@
 """Audit CLI pieces: keyed/signed verification, key generation and OCSF export.
 
-``register(subparsers)`` adds ``audit-keygen`` and ``audit-export``. ``add_verify_args`` and
+``register(subparsers)`` adds ``audit-keygen``, ``audit-export`` and ``audit-rotate``. ``add_verify_args`` and
 ``run_verify`` back ``agentsec audit verify``; ``keys_from_args`` lets ``audit summary``
 read a keyed log.
 """
@@ -10,17 +10,20 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from agentsec.middleware.anchor import (
+    anchoring_from_env,
     generate_chain_key,
     generate_signing_key,
     load_chain_key,
     verify_checkpoint,
 )
-from agentsec.middleware.audit import VerifyResult, verify_file
+from agentsec.middleware.audit import AuditLogger, FileSink, VerifyResult, key_id, verify_file
 from agentsec.middleware.ocsf import to_ocsf
 
 
@@ -60,12 +63,25 @@ def keys_from_args(args: argparse.Namespace) -> list[bytes]:
     return keys
 
 
-def _load_checkpoint(path: str) -> dict[str, Any] | None:
+def _load_checkpoint(path: str | Path) -> dict[str, Any] | None:
     try:
         cp = json.loads(Path(path).read_text(encoding="utf-8"))
     except ValueError:
         return None
     return cp if isinstance(cp, dict) else None
+
+
+def _load_checkpoints(path: str) -> list[dict[str, Any]] | None:
+    """One checkpoint file, or every ``*.json`` anchor in a directory (one replica's anchors,
+    e.g. a copy of ``<prefix>/<replica_id>/``). None if any of them is not a JSON object."""
+    files = sorted(Path(path).glob("*.json")) if Path(path).is_dir() else [Path(path)]
+    cps = []
+    for f in files:
+        cp = _load_checkpoint(f)
+        if cp is None:
+            return None
+        cps.append(cp)
+    return cps or None
 
 
 def _tampered(result: VerifyResult) -> None:
@@ -76,50 +92,78 @@ def _tampered(result: VerifyResult) -> None:
     )
 
 
-def run_verify(args: argparse.Namespace) -> int:
-    """``agentsec audit verify``: 0 intact, 1 tampered/truncated/policy fail, 2 usage error."""
-    checkpoint = None
+def _verify(
+    args: argparse.Namespace, records: Any = None
+) -> tuple[VerifyResult | int, list[dict[str, Any]]]:
+    """Verify ``args.file`` under ``--key``, ``--checkpoint``, ``--pubkey``, ``--require-keyed``:
+    the result, or an exit code (1 bad signature, 2 usage error), and the checkpoints."""
+    checkpoints: list[dict[str, Any]] = []
     try:
-        if args.checkpoint:
-            checkpoint = _load_checkpoint(args.checkpoint)
-            if checkpoint is None:
-                print("error: --checkpoint must be a JSON object file", file=sys.stderr)
-                return 2
+        if getattr(args, "checkpoint", None):
+            loaded = _load_checkpoints(args.checkpoint)
+            if loaded is None:
+                print(
+                    "error: --checkpoint must be a JSON object file or a directory of them",
+                    file=sys.stderr,
+                )
+                return 2, checkpoints
+            checkpoints = loaded
             if args.pubkey:
-                if not verify_checkpoint(checkpoint, Path(args.pubkey).read_bytes()):
+                public = Path(args.pubkey).read_bytes()
+                if not all(verify_checkpoint(cp, public) for cp in checkpoints):
                     print("FAIL: checkpoint signature is missing or invalid", file=sys.stderr)
-                    return 1
-        elif args.pubkey:
+                    return 1, checkpoints
+        elif getattr(args, "pubkey", None):
             print("error: --pubkey needs --checkpoint", file=sys.stderr)
-            return 2
+            return 2, checkpoints
         keys = keys_from_args(args)
-        result = verify_file(args.file, checkpoint=checkpoint, keys=keys)
+        # A keyed checkpoint over an unkeyed log: the chain was stripped and rebuilt.
+        keyed_cp = any("key_id" in cp for cp in checkpoints)
+        result = verify_file(
+            args.file,
+            records,
+            checkpoint=checkpoints,
+            keys=keys,
+            require_keyed=bool(getattr(args, "require_keyed", False) or keyed_cp or keys),
+        )
     except (OSError, ValueError) as exc:
         print(f"error: {clean(str(exc))}", file=sys.stderr)
-        return 2
+        return 2, checkpoints
+    return result, checkpoints
+
+
+def failed(result: VerifyResult) -> int | None:
+    """The exit code for a failed verification (2: keyed log and no key given; 1: tampered),
+    after printing why; None when it passed. Shared by verify, summary and export."""
     if result.status == "key_required":
         print(f"error: {clean(result.reason)}; pass --key", file=sys.stderr)
         return 2
     if not result.ok:
         _tampered(result)
         return 1
+    return None
+
+
+def run_verify(args: argparse.Namespace) -> int:
+    """``agentsec audit verify``: 0 intact, 1 tampered/truncated/policy fail, 2 usage error."""
+    result, checkpoints = _verify(args)
+    if isinstance(result, int):
+        return result
+    code = failed(result)
+    if code is not None:
+        return code
     if not result.records_checked and not args.allow_empty:
         print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
         return 2
-    keyed_cp = checkpoint is not None and "key_id" in checkpoint
-    if result.status != "keyed" and (args.require_keyed or keyed_cp):
-        # A keyed checkpoint over an unkeyed log: the chain was stripped and rebuilt.
-        why = "the checkpoint is keyed" if keyed_cp else "--require-keyed"
-        print(f"FAIL: chain is unkeyed but {why}", file=sys.stderr)
-        return 1
     print(f"OK: {result.records_checked} record(s), chain intact ({result.status})")
-    if checkpoint is not None:
+    if checkpoints:
         # A signature proves who made a checkpoint, not that it is the newest: an older one
-        # replayed hides a cut tail. The operator compares this with the anchor store.
-        tail = result.records_checked - 1 - int(checkpoint["seq"])
+        # replayed hides a cut tail. Pass the whole anchor directory, so every anchor is checked.
+        newest = max(checkpoints, key=lambda cp: int(cp["seq"]))
+        tail = result.records_checked - 1 - int(newest["seq"])
         print(
-            f"anchored through seq {checkpoint['seq']} ({clean(str(checkpoint.get('ts', '?')))});"
-            f" {tail} record(s) after it are not anchored. Use the newest anchor."
+            f"anchored through seq {newest['seq']} ({clean(str(newest.get('ts', '?')))}); "
+            f"{tail} record(s) after it are not anchored ({len(checkpoints)} anchor(s) checked)."
         )
     return 0
 
@@ -154,12 +198,17 @@ def cmd_export(args: argparse.Namespace) -> int:
     """Print the log as OCSF JSON lines in the same pass that verifies it: a record is printed
     only once the verifier has accepted it (it asks for the next one, or finishes OK), so a
     file swapped between two reads cannot be exported as verified. On failure the records
-    before the bad one are out, and the exit code is 1."""
+    before the bad one are out, and the exit code is 1. With ``--checkpoint`` nothing is printed
+    until every anchor has matched: a rewritten log fails only at its first anchor, after the
+    records before it were read, so they are held in a spool file until then."""
     pending: list[Any] = []
+    spool = tempfile.SpooledTemporaryFile(max_size=8 << 20, mode="w+", encoding="utf-8")
+    out = spool if getattr(args, "checkpoint", None) else sys.stdout
 
     def emit() -> None:
         for rec in pending:
-            print(json.dumps(to_ocsf(rec), sort_keys=True, separators=(",", ":"), default=str))
+            line = json.dumps(to_ocsf(rec), sort_keys=True, separators=(",", ":"), default=str)
+            out.write(line + "\n")
         pending.clear()
 
     def gate(records: Any) -> Any:
@@ -168,15 +217,60 @@ def cmd_export(args: argparse.Namespace) -> int:
             pending.append(rec)
             yield rec
 
+    with spool:
+        result, _ = _verify(args, gate)
+        if isinstance(result, int):
+            return result
+        code = failed(result)
+        if code is not None:
+            return code
+        emit()
+        if out is spool:
+            spool.seek(0)
+            shutil.copyfileobj(spool, sys.stdout)
+    return 0
+
+
+def cmd_rotate(args: argparse.Namespace) -> int:
+    """Append a signed key rotation record to a stopped agent's keyed log (one writer per file),
+    after the whole log verifies under the given keys. Anchored as the agent would anchor it
+    (``AGENTSEC_AUDIT_ANCHOR_*``); exit 1 if that anchor fails."""
     try:
-        result = verify_file(args.file, gate, keys=keys_from_args(args))
+        keys = keys_from_args(args)
+        new = load_chain_key(args.new_key)
+        if not keys or new is None:
+            print("error: --key and --new-key are required", file=sys.stderr)
+            return 2
+        result = verify_file(args.file, keys=keys, require_keyed=True)
+        if not result.ok:
+            print("error: not rotating a log that does not verify", file=sys.stderr)
+            return failed(result) or 1
+        sink = FileSink(args.file)
+        last = sink.last_record() or {}
+        current = next((k for k in keys if key_id(k) == last.get("key_id")), None)
+        if current is None:
+            print("error: no given key is the log's current key", file=sys.stderr)
+            return 2
+        anchoring = anchoring_from_env()
+        if anchoring is None and not args.no_anchor:
+            # Until a checkpoint past the rotation exists, the old key's holder can cut the log
+            # there and go on under the old key: refuse before writing anything.
+            print(
+                "error: no anchoring configured (AGENTSEC_AUDIT_ANCHOR_*): set the agent's "
+                "anchoring variables so the rotation is anchored, or pass --no-anchor",
+                file=sys.stderr,
+            )
+            return 1
+        logger = AuditLogger(sink, actor="agentsec-cli", chain_key=current, anchoring=anchoring)
+        rec = logger.rotate_key(new)
     except (OSError, ValueError) as exc:
         print(f"error: {clean(str(exc))}", file=sys.stderr)
         return 2
-    if not result.ok:
-        _tampered(result)
+    print(f"rotated at seq {rec['seq']}: key_id {rec['rotation']['from']} -> {rec['key_id']}")
+    anchored = logger.anchoring.last if logger.anchoring is not None else None
+    if logger.anchoring is not None and (anchored is None or anchored["seq"] < rec["seq"]):
+        print("FAIL: the rotation is written but not anchored; anchor it", file=sys.stderr)
         return 1
-    emit()
     return 0
 
 
@@ -193,5 +287,31 @@ def register(subparsers: Any) -> None:
     )
     ex.add_argument("file")
     ex.add_argument("--format", choices=["ocsf"], default="ocsf")
-    ex.add_argument("--key", action="append", default=[], metavar="SPEC")
+    ex.add_argument(
+        "--checkpoint",
+        help="anchor file or directory, as for `audit verify`; a log that does not hold every "
+        "anchored record exits 1",
+    )
+    add_verify_args(ex)
     ex.set_defaults(func=cmd_export)
+
+    rot = subparsers.add_parser(
+        "audit-rotate",
+        help="Rotate a keyed audit log's chain key: the old key signs the new one (agent stopped).",
+    )
+    rot.add_argument("file")
+    rot.add_argument(
+        "--key",
+        action="append",
+        required=True,
+        metavar="SPEC",
+        help="current chain key (repeat with the keys from before earlier rotations)",
+    )
+    rot.add_argument("--new-key", required=True, metavar="SPEC", help="new chain key")
+    rot.add_argument(
+        "--no-anchor",
+        action="store_true",
+        help="rotate without anchoring variables set (default: refuse, exit 1); the rotation "
+        "is then unanchored until the agent's next anchor",
+    )
+    rot.set_defaults(func=cmd_rotate)

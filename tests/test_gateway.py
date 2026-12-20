@@ -746,3 +746,27 @@ def test_secrets_in_model_path_arguments_are_refused_and_audited_without_value(t
     status, body = call(app, body=chat(tools=[tool("search")]))
     assert status == 200 and secret not in body
     assert "dlp_match" in events(sink) and secret not in json.dumps(sink.records)
+
+
+@pytest.mark.parametrize(
+    "extra, env, expect",
+    [
+        ("", {"AGENTSEC_AUDIT_KEY": "env:AGENTSEC_TEST_UNSET_KEY"}, "audit"),
+        ("identity: {mode: header, header_secret: env:AGENTSEC_TEST_SHORT}\n", {}, "header_secret"),
+        ("shared_state: {redis: env:AGENTSEC_TEST_REDIS}\n", {}, "rediss"),
+    ],
+)
+def test_serve_check_runs_the_start_up_checks(tmp_path, capsys, monkeypatch, extra, env, expect):
+    """--check refuses what serve refuses at start-up (without connecting to anything)."""
+    from agentsec.cli import main
+
+    monkeypatch.delenv("AGENTSEC_TEST_UNSET_KEY", raising=False)
+    monkeypatch.setenv("AGENTSEC_TEST_SHORT", "short")
+    monkeypatch.setenv("AGENTSEC_TEST_REDIS", "redis://cache.internal:6379/0")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    write_config(tmp_path, extra=extra)
+    capsys.readouterr()
+    assert main(["serve", "--config", str(tmp_path / "gateway.yaml"), "--check"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("invalid gateway config") and expect in err

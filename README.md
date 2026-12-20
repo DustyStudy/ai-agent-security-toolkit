@@ -121,7 +121,7 @@ See the [production checklist](docs/PRODUCTION.md) and [full limitations](docs/R
 
 - [Five-minute tour](docs/TOUR.md) and [command and integration reference](docs/REFERENCE.md)
 - [Production guide](docs/PRODUCTION.md) and [architecture](docs/ARCHITECTURE.md)
-- Guides: [detection](docs/DETECTION.md) and its [measurements](docs/DETECTION-EVAL.md), [tool policy and sandbox](docs/SANDBOX.md), [information flow](docs/FLOW.md), [multi-agent flow](docs/MULTI_AGENT.md), [shared state, tenants and quotas](docs/STATE.md), [audit](docs/AUDIT.md), [policy decision point](docs/PDP.md), [framework integrations](docs/INTEGRATIONS.md), [evaluation](docs/EVAL.md), [gateway](docs/GATEWAY.md), [LiteLLM](docs/LITELLM.md)
+- Guides: [detection](docs/DETECTION.md) and its [measurements](docs/DETECTION-EVAL.md), [tool policy and sandbox](docs/SANDBOX.md), [information flow](docs/FLOW.md), [multi-agent flow](docs/MULTI_AGENT.md), [shared state, tenants and quotas](docs/STATE.md), [audit](docs/AUDIT.md), [signing keys, rotation and KMS](docs/KEYS.md), [policy decision point](docs/PDP.md), [framework integrations](docs/INTEGRATIONS.md), [evaluation](docs/EVAL.md), [gateway](docs/GATEWAY.md), [LiteLLM](docs/LITELLM.md)
 - [Compliance crosswalk](docs/threat-model/frameworks.md): OWASP LLM and Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act, with what is not mitigated
 - [Public API and stability tiers](docs/API.md) and [support](SUPPORT.md)
 - [Test evidence](docs/evidence/) and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for the checks run on each release

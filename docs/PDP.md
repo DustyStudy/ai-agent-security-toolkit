@@ -44,13 +44,17 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   (TLS 1.3) or an explicit `--allow-plain-http` behind a TLS-terminating proxy or mesh.
 * **Limits**: body over `--max-body` (1 MiB) → 413; no `Content-Length` → 411; a client that
   has not sent its whole request (TLS handshake, headers, body) within `--io-timeout` (10 s) is
-  dropped, however slowly it trickles. `--max-concurrent` is a pre-authentication ceiling on
-  open connections (256 in the server; check `agentsec pdp serve --help` for the CLI default):
-  with that many open, stalled ones included, a new one is closed at once, before any token is
-  read. One request per connection.
-* **Per-caller quotas**: `--caller-concurrent` and `--requests-per-minute` (and the per-tenant
-  values below) apply after authentication, per caller. Over a quota the PDP answers `429` with
+  dropped, however slowly it trickles. `--max-concurrent` (default 256) is a
+  pre-authentication ceiling on open connections: with that many open, stalled ones included, a
+  new one is closed at once, before any token is read. It bounds sockets, not work; the per-caller
+  quotas below bound work. One request per connection.
+* **Per-caller quotas**: `--caller-concurrent` (checks in flight per caller, default 16) and
+  `--requests-per-minute` (no limit unless set), and the per-tenant values set with `--tenants`
+  (below), apply after authentication, per caller. Over a quota the PDP answers `429` with
   a `Retry-After` header; every agentsec client reads that as `block`. See [STATE.md](STATE.md).
+* **Clearing a session**: taint outlives restarts, and only an operator can lift it:
+  `agentsec pdp clear-session --state-dir DIR --caller NAME [--session ID] [--audit FILE]`
+  (see [STATE.md](STATE.md#clearing-a-session)).
 * **Profiles**: a `profile:` in the policy file wins, then `--profile strict|balanced|monitor`,
   then `$AGENTSEC_PROFILE`, else `balanced` (`agentsec.profiles`); the answers and the tool
   checks use the same one. Answers are `agentsec.types.Outcome` fields (empty

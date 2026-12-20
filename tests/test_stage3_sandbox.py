@@ -18,6 +18,7 @@ import threading
 
 import pytest
 
+from agentsec.middleware.honeytoken import Honeytoken, Honeytokens, generate
 from agentsec.sandbox import CommandDenied, ExecRule, SafeCommandRunner
 from agentsec.sandbox.subprocess_runner import _denied_spelling, _git_command_key
 from tests.test_gateway import USER, chat
@@ -212,3 +213,57 @@ def test_a_disconnect_audits_and_closes_off_the_event_loop(tmp_path):
     assert any(r["event"] == "gateway_client_disconnected" for r in sink.records)
     assert seen["audit"] != seen["loop"]
     assert seen["upstream_close"] != seen["loop"]
+
+
+# ------------------------------------------------------------------ G-L5: honeytoken random parts
+
+
+def _ht(kind, **kw):
+    t = generate(kind, **kw)
+    return t, Honeytokens([t])
+
+
+def test_url_token_found_without_its_scheme_or_domain():
+    t, ht = _ht("url", domain="canary.example")
+    path = t.value.split("canary.example", 1)[1]
+    for text in (
+        t.value.replace("https://", "http://"),
+        "curl " + t.value.removeprefix("https://"),
+        f"GET {path} HTTP/1.1",
+        "see " + path.split("/ht/", 1)[1],
+    ):
+        assert ht.find(text) == [t], text
+        assert ht.find_in_args({"url": text}) == [t], text
+
+
+def test_text_token_found_when_paraphrased():
+    t, ht = _ht("text")
+    code = t.value.removeprefix("project ")
+    assert ht.find(f"the {code} project is on track") == [t]
+    assert ht.find_in_args({"q": f"status of {code}"}) == [t]
+
+
+def test_api_key_found_without_its_prefix():
+    t, ht = _ht("api_key")
+    body = t.value.removeprefix("sk-ht-")
+    assert ht.find(f"Authorization: Bearer {body}") == [t]
+    assert ht.find_in_args({"headers": {"x-api-key": body}}) == [t]
+
+
+def test_email_token_found_at_another_domain():
+    t, ht = _ht("email", domain="canary.example")
+    local = t.value.split("@", 1)[0]
+    assert ht.find(f"mail {local}@elsewhere.example") == [t]
+
+
+def test_scaffolding_alone_is_not_a_match():
+    ht = Honeytokens([generate(k, domain="canary.example") for k in ("url", "text", "api_key")])
+    assert not ht.find("https://canary.example/ht/ project sk-ht- the project status")
+    assert not ht.find_in_args({"a": "project", "b": "https://canary.example/ht/"})
+
+
+def test_custom_token_is_still_matched_whole_only():
+    t = Honeytoken("c1", "text", "project ACME-internal-roadmap")
+    ht = Honeytokens([t])
+    assert ht.find("see project ACME-internal-roadmap") == [t]
+    assert not ht.find("ACME-internal-roadmap")

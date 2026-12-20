@@ -33,8 +33,10 @@ __all__ = [
     "kid_for",
     "load_private_key",
     "load_public_keys",
+    "passphrase",
     "private_pem",
     "public_pem",
+    "raw_private",
 ]
 
 PASSPHRASE_ENV = "AGENTSEC_KEY_PASSPHRASE"  # noqa: S105 - a variable name
@@ -77,7 +79,9 @@ def _owner_only(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def _passphrase(env: Mapping[str, str]) -> bytes | None:
+def passphrase(env: Mapping[str, str] | None = None) -> bytes | None:
+    """The passphrase for encrypted PEMs from the file or variable named above, or None."""
+    env = os.environ if env is None else env
     if env.get(PASSPHRASE_FILE_ENV):
         return _owner_only(Path(env[PASSPHRASE_FILE_ENV])).rstrip(b"\r\n")
     value = env.get(PASSPHRASE_ENV)
@@ -87,7 +91,7 @@ def _passphrase(env: Mapping[str, str]) -> bytes | None:
 def _from_pem(pem: bytes, env: Mapping[str, str]) -> Any:
     from cryptography.hazmat.primitives import serialization
 
-    password = _passphrase(env) if b"ENCRYPTED" in pem else None
+    password = passphrase(env) if b"ENCRYPTED" in pem else None
     if b"ENCRYPTED" in pem and password is None:
         raise ValueError(
             f"the private key is encrypted: set {PASSPHRASE_FILE_ENV} (a file only you can "
@@ -168,7 +172,22 @@ def private_pem(key: Any, passphrase: bytes | None = None) -> bytes:
         if passphrase
         else serialization.NoEncryption()
     )
-    return bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, enc))
+    return bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, enc)
+    )
+
+
+def raw_private(key: Any) -> bytes:
+    """The 32-byte Ed25519 seed of ``key`` (what a ``kms:`` file wraps)."""
+    from cryptography.hazmat.primitives import serialization
+
+    return bytes(
+        key.private_bytes(
+            serialization.Encoding.Raw,
+            serialization.PrivateFormat.Raw,
+            serialization.NoEncryption(),
+        )
+    )
 
 
 def public_pem(key: Any) -> bytes:
@@ -177,7 +196,9 @@ def public_pem(key: Any) -> bytes:
     if isinstance(key, _ed25519().Ed25519PrivateKey):
         key = key.public_key()
     return bytes(
-        key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        key.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
     )
 
 

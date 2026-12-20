@@ -311,6 +311,7 @@ def verify_credential(
     turns replay protection off.
     """
     from agentsec.keys import KeyRing
+
     if replay is not None and not single_use:
         raise ValueError("a replay cache with single_use=False would never be used")
     from cryptography.exceptions import InvalidSignature

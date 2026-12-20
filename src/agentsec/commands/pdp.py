@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
 from pathlib import Path
 from typing import Any
@@ -25,16 +26,28 @@ def hook_state_dir() -> Path:
 
 def cmd_pdp_serve(args: argparse.Namespace) -> int:
     from agentsec import profiles
+    from agentsec.pdp.auth import TokenFile
     from agentsec.pdp.credentials import load_private_key
     from agentsec.pdp.engine import Engine
-    from agentsec.pdp.server import PdpServer, load_tokens, tls_context
+    from agentsec.pdp.server import PdpServer, tls_context
     from agentsec.policy import load_policy
     from agentsec.sandbox.policy import Policy, load_yaml_strict
 
     if bool(args.tls_cert) != bool(args.tls_key):
         print("agentsec pdp: --tls-cert and --tls-key go together", file=sys.stderr)
         return 2
-    key = load_private_key(Path(args.signing_key).read_bytes()) if args.signing_key else None
+    if not (args.tokens_file or args.session_key):
+        print("agentsec pdp: give --tokens-file, --session-key, or both", file=sys.stderr)
+        return 2
+    # A path, file:, env: or kms: spec; an encrypted PEM reads AGENTSEC_KEY_PASSPHRASE[_FILE].
+    key = load_private_key(args.signing_key) if args.signing_key else None
+    tokens = TokenFile(
+        args.tokens_file,
+        session_keys=Path(args.session_key).read_bytes() if args.session_key else None,
+        poll_s=args.token_poll,
+    )
+    if hasattr(signal, "SIGHUP"):  # POSIX: `kill -HUP` re-reads the token file at once
+        signal.signal(signal.SIGHUP, lambda *_: tokens.request_reload())
     profile = profiles.resolve(args.profile)
     # The server's profile sets the tool checks too, unless the policy file names its own (as
     # the gateway's policyset.tool_policy does; an empty file is an empty policy).
@@ -56,7 +69,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     server = PdpServer(
         (args.host, args.port),
         engine,
-        load_tokens(args.tokens_file),
+        tokens,
         max_body=args.max_body,
         io_timeout_s=args.io_timeout,
         max_concurrent=args.max_concurrent,
@@ -78,17 +91,51 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_pdp_keygen(args: argparse.Namespace) -> int:
-    from agentsec.pdp.credentials import generate_keypair
+    from agentsec import keys
 
-    private, public = generate_keypair()
+    key = keys.generate_private_key()
+    public = keys.public_pem(key)
     out = Path(args.out)
+    if args.kms_key_id:
+        from agentsec.keys.kms import wrap
+
+        raw = keys.raw_private(key)
+        private = (wrap(args.kms_key_id, raw, keys.KMS_PURPOSE) + "\n").encode("ascii")
+    else:
+        passphrase = keys.passphrase() if args.encrypt else None
+        if args.encrypt and not passphrase:
+            print(
+                f"agentsec pdp keygen: --encrypt needs {keys.PASSPHRASE_FILE_ENV} or "
+                f"{keys.PASSPHRASE_ENV}",
+                file=sys.stderr,
+            )
+            return 2
+        private = keys.private_pem(key, passphrase)
     # Created 0600 and never overwritten: a key in place may be in use.
     fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(private)
     pub = out.with_name(out.name + ".pub")
     pub.write_bytes(public)
-    print(f"wrote {out} (private, give to the PDP) and {pub} (public, give to tool servers)")
+    print(
+        f"wrote {out} (private, give to the PDP) and {pub} (public, give to tool servers); "
+        f"kid {keys.kid_for(key)}"
+    )
+    return 0
+
+
+def cmd_pdp_mint_session(args: argparse.Namespace) -> int:
+    from agentsec.keys import load_private_key
+    from agentsec.pdp.auth import mint_session
+
+    try:
+        token = mint_session(
+            load_private_key(args.key), args.caller, session=args.session, ttl_s=args.ttl
+        )
+    except (OSError, ValueError) as exc:
+        print(f"agentsec pdp mint-session: {exc}", file=sys.stderr)
+        return 2
+    print(token)
     return 0
 
 
@@ -151,7 +198,19 @@ def register(sub: argparse._SubParsersAction) -> None:
     s.add_argument("--policy", required=True, help="Tool policy (YAML).")
     s.add_argument("--state-dir", required=True, help="Directory for per-session state.")
     s.add_argument(
-        "--tokens-file", required=True, help="Caller tokens: one '<caller> <token>' per line."
+        "--tokens-file",
+        help=(
+            "Caller tokens: one '<caller> <token> [expires=<ISO time>]' per line; re-read when "
+            "it changes (and on SIGHUP), so tokens rotate without a restart."
+        ),
+    )
+    s.add_argument(
+        "--session-key",
+        help="Public key PEM (one or more keys) that verifies per-session credentials "
+        "from 'agentsec pdp mint-session'.",
+    )
+    s.add_argument(
+        "--token-poll", type=float, default=2.0, help="Seconds between token file checks."
     )
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8787)
@@ -161,7 +220,11 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Default: $AGENTSEC_PROFILE, else balanced (agentsec.profiles).",
     )
     s.add_argument("--audit", help="Append decisions to this hash-chained audit log.")
-    s.add_argument("--signing-key", help="Ed25519 private key (PEM): sign scoped credentials.")
+    s.add_argument(
+        "--signing-key",
+        help="Ed25519 private key that signs scoped credentials: a PEM path (encrypted: "
+        "AGENTSEC_KEY_PASSPHRASE_FILE) or kms:PATH / env:NAME (docs/KEYS.md).",
+    )
     s.add_argument("--credential-ttl", type=int, default=120, help="Seconds, at most 300.")
     s.add_argument("--audience", default="agentsec-tools", help="Credential 'aud' claim.")
     s.add_argument("--tls-cert", help="Server certificate (PEM).")
@@ -191,7 +254,28 @@ def register(sub: argparse._SubParsersAction) -> None:
 
     k = pdp_sub.add_parser("keygen", help="Make an Ed25519 key pair for scoped credentials.")
     k.add_argument("--out", required=True, help="Private key path; the public key gets '.pub'.")
+    k.add_argument(
+        "--encrypt",
+        action="store_true",
+        help="Encrypt the PEM with the passphrase in AGENTSEC_KEY_PASSPHRASE_FILE "
+        "(or AGENTSEC_KEY_PASSPHRASE); never pass it on the command line.",
+    )
+    k.add_argument(
+        "--kms-key-id",
+        help="Write the key wrapped by this AWS KMS key (ARN or alias) instead of a PEM; "
+        "load it as kms:PATH. Needs the aws-kms extra.",
+    )
     k.set_defaults(func=cmd_pdp_keygen)
+
+    m = pdp_sub.add_parser(
+        "mint-session",
+        help="Mint a short-lived per-session PDP credential (run it outside the agent).",
+    )
+    m.add_argument("--key", required=True, help="Session signing key: PEM path, kms: or env:.")
+    m.add_argument("--caller", required=True, help="Caller name the PDP will see.")
+    m.add_argument("--session", help="Session id the credential binds (recommended).")
+    m.add_argument("--ttl", type=int, default=3600, help="Seconds, at most 86400.")
+    m.set_defaults(func=cmd_pdp_mint_session)
 
     hr = sub.add_parser(
         "hook-remote",

@@ -26,8 +26,8 @@ def _key() -> Ed25519PrivateKey:
 
 
 def test_kid_is_sha256_of_raw_public_bytes_and_of_hmac_bytes() -> None:
-    raw = _key().public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    raw = (
+        _key().public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     )
     assert keys.kid_for(_key()) == hashlib.sha256(raw).hexdigest()[:16]
     assert keys.kid_for(_key().public_key()) == keys.kid_for(_key())
@@ -144,8 +144,7 @@ def test_kms_wrong_context_is_refused_and_legacy_fallback_warns() -> None:
     stub.add_response("decrypt", {"Plaintext": b"k" * 32}, {"CiphertextBlob": b"CT"})
     with stub, pytest.warns(DeprecationWarning, match="EncryptionContext"):
         assert (
-            kms.unwrap(blob, "audit-chain", kms_client=client, legacy_no_context=True)
-            == b"k" * 32
+            kms.unwrap(blob, "audit-chain", kms_client=client, legacy_no_context=True) == b"k" * 32
         )
     with pytest.raises(ValueError, match="base64"):
         kms.unwrap("not base64!", "x", kms_client=client)

@@ -5,6 +5,8 @@
   other command module is imported, so a broken optional package (an `agentsec-fuzz` or
   `agentsec-scan` left over from another release) no longer makes the hook exit 1, which Claude
   Code treats as "no decision" and lets every tool call through (G-H1).
+- The `agentsec` console script now starts in `_agentsec_entry`, outside the package, so a broken
+  `agentsec/__init__.py` also makes `hook` and `hook-remote` exit 2 (G-H1).
 - The optional fuzzer and agentsec-scan imports degrade on any `ImportError`, not only a missing
   module: other commands keep working, and `agentsec fuzz` says why the installed fuzzer did not
   load (G-H1).

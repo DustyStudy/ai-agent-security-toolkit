@@ -91,8 +91,18 @@ def test_hook_input_over_the_cap_blocks_unread_and_taints(monkeypatch, capsys, c
 
 def pipe_to_hook(raw: bytes, cli_args) -> tuple[int, str, float]:
     """Run ``agentsec hook`` as a real process with ``raw`` on a real stdin pipe."""
-    command = [sys.executable, "-m", "agentsec.cli", "hook", *cli_args]
-    env = {**os.environ, "PYTHONPATH": child_pythonpath()}
+    code, _, err, took = run_agentsec(raw, ["hook", *cli_args])
+    return code, err, took
+
+
+def run_agentsec(
+    raw: bytes, argv: list[str], prelude: str = "", env: dict[str, str] | None = None
+) -> tuple[int, str, str, float]:
+    """``agentsec *argv`` through the console-script shim, ``prelude`` run first (a stub)."""
+    entry = "import _agentsec_entry,sys; sys.argv=['agentsec',*sys.argv[1:]]"
+    code_text = f"{prelude}\n{entry}; sys.exit(_agentsec_entry.main())"
+    command = [sys.executable, "-c", code_text, *argv]
+    env = {**os.environ, **(env or {}), "PYTHONPATH": child_pythonpath()}
     started = time.monotonic()
     proc = subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
@@ -118,28 +128,41 @@ def pipe_to_hook(raw: bytes, cli_args) -> tuple[int, str, float]:
     for t in threads:
         t.start()
     code = proc.wait(timeout=60)
+    took = time.monotonic() - started
     for t in threads:
         t.join(60)
-    return code, out.get("err", b"").decode("utf-8", "replace"), time.monotonic() - started
+    text = {k: v.decode("utf-8", "replace") for k, v in out.items()}
+    return code, text.get("out", ""), text.get("err", ""), took
 
 
-def test_a_real_9_mib_event_is_refused_at_the_real_cap_and_7_9_mib_is_not(cli_args):
+def bash_event(size: int) -> bytes:
+    """A Bash PreToolUse event of exactly ``size`` bytes of JSON."""
+    raw = json.dumps(pre("Bash", command="")).encode()
+    raw = json.dumps(pre("Bash", command="x" * (size - len(raw)))).encode()
+    assert len(raw) == size
+    return raw
+
+
+def test_a_real_9_mib_event_is_refused_at_the_real_cap_and_1_mib_is_not(cli_args):
     cap = claude_code.MAX_EVENT_BYTES
-
-    def bash_event(size: int) -> bytes:
-        raw = json.dumps(pre("Bash", command="")).encode()
-        raw = json.dumps(pre("Bash", command="x" * (size - len(raw)))).encode()
-        assert len(raw) == size
-        return raw
-
     code, err, took = pipe_to_hook(bash_event(9 << 20), cli_args)
     assert code == 2, err
     assert f"hook input over {cap} bytes" in err
     assert took < 15, took
 
-    code, err, _ = pipe_to_hook(bash_event(int(7.9 * (1 << 20))), cli_args)
+    code, err, _ = pipe_to_hook(bash_event(1 << 20), cli_args)
     assert code in (0, 2), err  # allowed, or a policy decision
     assert f"hook input over {cap} bytes" not in err
+
+
+def test_a_7_9_mib_command_is_denied_for_its_size_within_seconds(cli_args):
+    code, err, took = pipe_to_hook(bash_event(int(7.9 * (1 << 20))), cli_args)
+    assert code == 2, err
+    assert err.strip() == (
+        "agentsec policy: sensitive data in arguments (scan_limit); "
+        "argument 'command': longer than 8000 characters"
+    )
+    assert took < 5, took
 
 
 def run_remote(monkeypatch, capsys, raw, tmp_path):
@@ -322,3 +345,99 @@ def test_mcp_upstream_response_cap(size):
             asyncio.run(main())
     else:
         assert len(asyncio.run(main())) == size
+
+
+# ----------------------------------------------------- early refusal of an oversized argument
+
+
+def test_an_argument_past_the_scan_limit_skips_the_slow_passes(monkeypatch, workspace, state):
+    from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS
+    from agentsec.sandbox import guard as guard_mod
+    from tests.test_claude_code_hook import guard_for
+
+    def never(*_a, **_k):
+        raise AssertionError("a slow pass ran on an argument the DLP scan limit already denies")
+
+    monkeypatch.setattr(claude_code, "unquoted", never)
+    monkeypatch.setattr(claude_code, "check_arg", never)
+    monkeypatch.setattr(guard_mod, "check_arg", never)
+    monkeypatch.setattr(guard_mod.ToolGuard, "_content_reasons", never)
+    command = "git push --force " + "x" * DEFAULT_MAX_SCAN_CHARS
+    result = claude_code.handle(pre("Bash", command=command), guard_for(workspace), state)
+    assert result.exit_code == claude_code.BLOCK
+    assert result.stderr == (
+        "agentsec policy: sensitive data in arguments (scan_limit); "
+        "argument 'command': longer than 8000 characters"
+    )
+
+
+def test_an_argument_under_the_scan_limit_gets_every_check(workspace, state):
+    from tests.test_claude_code_hook import guard_for
+
+    command = "git push --force origin main " + "x" * 9000  # over max_length, under the limit
+    result = claude_code.handle(pre("Bash", command=command), guard_for(workspace), state)
+    assert result.exit_code == claude_code.BLOCK
+    assert "longer than 8000 characters" in result.stderr
+    assert "matches denied pattern" in result.stderr
+
+
+# ------------------------------------------------------------------------ hook deadline
+
+SLOW = (
+    "import time\n"
+    "from agentsec.integrations import claude_code as c\n"
+    "c.handle = c.handle_remote = lambda *a, **k: time.sleep(60)\n"
+)
+ALLOWED = json.dumps(pre("WebSearch", query="q")).encode()
+
+
+def test_a_slow_hook_blocks_at_its_deadline(cli_args):
+    code, out, err, took = run_agentsec(ALLOWED, ["hook", *cli_args, "--deadline", "1"], SLOW)
+    assert (code, out) == (2, "")
+    assert err.strip() == "agentsec hook: blocked, deadline of 1 s passed"
+    assert took < 4, took
+
+
+def test_a_slow_hook_remote_blocks_at_its_deadline_and_marks_taint(tmp_path):
+    argv = ["hook-remote", "--pdp-url", "http://127.0.0.1:9", "--state-dir", str(tmp_path)]
+    env = {cli_pdp.TOKEN_ENV: "t" * 40, "AGENTSEC_HOOK_DEADLINE_S": "1"}
+    code, out, err, took = run_agentsec(ALLOWED, argv, SLOW, env)
+    assert (code, out) == (2, "")
+    assert err.strip() == "agentsec hook-remote: blocked, deadline of 1 s passed"
+    assert took < 4, took
+    assert claude_code._taint_marker(tmp_path, "s1").exists()  # replayed before the next call
+
+
+def test_a_normal_allow_is_unaffected_by_the_deadline(cli_args):
+    code, out, err, _ = run_agentsec(ALLOWED, ["hook", *cli_args, "--deadline", "30"])
+    assert (code, out, err) == (0, "", "")
+
+
+def test_the_watchdog_never_fires_once_a_decision_is_claimed(monkeypatch, capsys):
+    from agentsec.integrations import hook_deadline
+
+    fired: list[int] = []
+    monkeypatch.setattr(hook_deadline.os, "_exit", fired.append)
+    dog = hook_deadline.Watchdog(0.2, "hook")
+    assert dog.claim()
+    time.sleep(0.5)
+    assert fired == [] and capsys.readouterr().err == ""
+    late = hook_deadline.Watchdog(0.1, "hook")
+    time.sleep(0.4)
+    assert fired == [2] and not late.claim()
+    assert capsys.readouterr().err == "agentsec hook: blocked, deadline of 0.1 s passed\n"
+
+
+@pytest.mark.parametrize("flag", ["0", "-1", "nan", "inf", "abc"])
+def test_a_bad_deadline_flag_blocks(monkeypatch, capsys, cli_args, flag):
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(ALLOWED)))
+    assert main(["hook", *cli_args, f"--deadline={flag}"]) == 2
+
+
+def test_a_bad_deadline_env_blocks_and_the_flag_wins(monkeypatch, capsys, cli_args):
+    monkeypatch.setenv("AGENTSEC_HOOK_DEADLINE_S", "abc")
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(ALLOWED)))
+    assert main(["hook", *cli_args]) == 2
+    assert "AGENTSEC_HOOK_DEADLINE_S" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(ALLOWED)))
+    assert main(["hook", *cli_args, "--deadline", "5"]) == 0

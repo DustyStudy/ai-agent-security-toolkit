@@ -29,11 +29,13 @@ import itertools
 import re
 import secrets
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, cast
 from urllib.parse import unquote_plus, urlsplit
 
 from agentsec import rules
+from agentsec.middleware._gate import Gated, lower
 from agentsec.middleware.intent import INTENT
 from agentsec.middleware.validators import (
     SRCSET_COMMA as _SRCSET_COMMA,
@@ -200,6 +202,9 @@ _CODE_ESCAPE = re.compile(
 )  # the last: a three-digit octal escape ("\111gnore")
 # Quoted-printable (raw email): a soft line break "=\n" splits a word, "=49" is "I".
 _QP = re.compile(r"=\r?\n|=([0-7][0-9A-F])")
+# The characters _decoded acts on: "\\" (code escapes), "%" and "+" (URL), "=" (quoted-printable),
+# "&" (HTML references). A text with none of them decodes to itself.
+_NO_ESCAPE = re.compile(r"[\\%+=&]")
 
 
 def _code_char(m: re.Match[str]) -> str:
@@ -895,7 +900,7 @@ I18N_SIGNALS: tuple[Detector, ...] = tuple(
     Detector(
         f"{r.id.split('.')[2]}_{r.id.split('.')[1]}",
         _ML_WEIGHTS[r.id.split(".")[2]],
-        r.compile(),
+        cast(re.Pattern[str], Gated(r.compile())),
         r.id.split(".")[2],
         r.id.split(".")[1],
     )
@@ -1585,12 +1590,43 @@ class InjectionScanner:
             t = unquote_plus(_CODE_ESCAPE.sub(_code_char, t))
             return _QP.sub(lambda m: chr(int(m[1], 16)) if m[1] else "", t) if "=" in t else t
 
+        if _NO_ESCAPE.search(text) is None:  # nothing any of the decoders below acts on
+            return text, None
         html = _unescape(text)
         return unescape(text), unescape(html) if html != text else None
 
+    def _detectors(self) -> list[tuple[Detector, tuple[str, ...] | None, Callable[[str], Any]]]:
+        """The Detector signals, rebuilt only when ``signals`` is replaced or resized."""
+        cached = self.__dict__.get("_detector_cache")
+        if cached is None or cached[0] is not self.signals or cached[1] != len(self.signals):
+            found = [
+                (
+                    d,
+                    getattr(d.pattern, "words", None),
+                    getattr(d.pattern, "raw_search", d.pattern.search),
+                )
+                for d in self.signals
+                if isinstance(d, Detector)
+            ]
+            cached = (self.signals, len(self.signals), found)
+            self.__dict__["_detector_cache"] = cached
+        return cached[2]
+
+    def _weights(self) -> dict[str, float]:
+        """Signal name -> weight, rebuilt only when ``signals`` is replaced."""
+        cached = self.__dict__.get("_weight_cache")
+        if cached is None or cached[0] is not self.signals or cached[1] != len(self.signals):
+            cached = (
+                self.signals,
+                len(self.signals),
+                {s.name: s.weight for s in self.signals} | {"hidden_characters": 0.6},
+            )
+            self.__dict__["_weight_cache"] = cached
+        return cached[2]
+
     def scan(self, text: str) -> ScanResult:
         result = self._scan(text)
-        weight = {s.name: s.weight for s in self.signals} | {"hidden_characters": 0.6}
+        weight = self._weights()
         if (tail := _nfkc_tail(text[: self.max_scan_chars], self.max_scan_chars)) is not None:
             # Compatibility characters expand under NFKC (U+33AF to 6), so 40k of them put an
             # order past the normalized cut. The rest is read once more and its signals are
@@ -1709,7 +1745,12 @@ class InjectionScanner:
         scripts and the intent matchers; markup removed too) and, for non-ASCII input, the NFKC
         text as written: the folded views turn Cyrillic into Latin look-alikes and strip kana
         voicing marks, which the ru, zh and ja rules need."""
-        texts = [_MARKUP.sub("", norm).translate(_EMPHASIS)]
+        base = norm
+        if "<" in base or "[" in base or "_" in base:  # the only things _MARKUP matches
+            base = _MARKUP.sub("", base)
+        if "*" in base or "~" in base or "`" in base:
+            base = base.translate(_EMPHASIS)
+        texts = [base]
         for variant in dict.fromkeys((text, *(v for v in self._decoded(text) if v))):
             if variant is not text:
                 texts.append(self._normalize(variant, self.max_scan_chars)[0][0])
@@ -1717,15 +1758,29 @@ class InjectionScanner:
                 texts.append(_nfkc_clean(variant, self.max_scan_chars))
         texts = list(dict.fromkeys(texts))
         joined = "\n".join(texts)
-        absent = {lang for lang, script in _SCRIPTS.items() if not script.search(joined)}
-        return [
-            d
-            for d in self.signals
-            if isinstance(d, Detector)
-            if d.base not in hits
-            and d.lang not in absent
-            and any(d.pattern.search(t) for t in texts)
-        ]
+        absent = (
+            set(_SCRIPTS)
+            if joined.isascii()
+            else {lang for lang, script in _SCRIPTS.items() if not script.search(joined)}
+        )
+        found: list[Detector] = []
+        if len(texts) > 1:
+            for d, _, _ in self._detectors():
+                if d.base not in hits and d.lang not in absent:
+                    if any(d.pattern.search(t) for t in texts):
+                        found.append(d)
+            return found
+        # The usual case, one text: the gate is read here, not through ``Gated.search``'s calls.
+        one = texts[0]
+        low = lower(one)
+        for d, words, search in self._detectors():
+            if d.base in hits or d.lang in absent:
+                continue
+            if words is not None and not any(map(low.__contains__, words)):
+                continue
+            if search(one):
+                found.append(d)
+        return found
 
 
 def spotlight(text: str, *, source: str = "external content") -> str:

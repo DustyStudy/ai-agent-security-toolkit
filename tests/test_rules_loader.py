@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from importlib import resources
@@ -14,6 +15,7 @@ import pytest
 import yaml
 
 from agentsec import rules
+from tests.conftest import child_pythonpath
 
 RULES_DIR = Path(rules.__file__).parent
 FILES = sorted(RULES_DIR.glob("*/*.yaml"))
@@ -77,5 +79,8 @@ def test_loading_rules_does_not_import_jsonschema() -> None:
         "import sys, agentsec.rules as r; r.load('dlp', 'redact'); r.load('detection', 'injection')"
         "; print('jsonschema' in sys.modules)"
     )
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    env = dict(os.environ, PYTHONPATH=child_pythonpath())  # this checkout, not an installed one
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env
+    )
     assert out.stdout.strip() == "False"

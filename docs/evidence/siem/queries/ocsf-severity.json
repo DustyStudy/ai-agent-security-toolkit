@@ -1,0 +1,1 @@
+{"size":0,"query":{"range":{"severity_id":{"gte":3}}},"aggs":{"severity":{"terms":{"field":"severity_id"}},"tool":{"terms":{"field":"resources.name.keyword"}}}}

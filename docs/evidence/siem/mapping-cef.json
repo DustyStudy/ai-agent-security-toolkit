@@ -1,0 +1,1 @@
+{"mappings":{"properties":{"event_time":{"type":"date","format":"epoch_millis"}}}}

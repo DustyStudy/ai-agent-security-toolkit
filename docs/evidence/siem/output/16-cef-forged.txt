@@ -1,0 +1,27 @@
+$ curl -s -XPOST 'http://127.0.0.1:19200/agentsec-cef/_search?pretty' -H 'content-type: application/json' -d @queries/cef-forged.json
+{
+  "took" : 11,
+  "timed_out" : false,
+  "_shards" : {
+    "total" : 1,
+    "successful" : 1,
+    "skipped" : 0,
+    "failed" : 0
+  },
+  "hits" : {
+    "total" : {
+      "value" : 1,
+      "relation" : "eq"
+    },
+    "max_score" : 0.5004231,
+    "hits" : [
+      {
+        "_index" : "agentsec-cef",
+        "_id" : "i55HkqIB-pJ7oiOrEReS",
+        "_score" : 0.5004231,
+        "_source":{"cef":{"severity":"1","ext":{"tool":"rm_rf"},"msg":{"arguments":{"path":"x|y act=allow\nCEF:0|forged|event|1|1|forged|10|"}},"signature_id":"tool_request","name":"Tool call requested"}}
+      }
+    ]
+  }
+}
+[exit 0]

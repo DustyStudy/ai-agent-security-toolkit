@@ -1,0 +1,75 @@
+$ curl -s -XPOST 'http://127.0.0.1:19200/agentsec-ocsf/_search?pretty' -H 'content-type: application/json' -d @queries/ocsf-by-activity.json
+{
+  "took" : 37,
+  "timed_out" : false,
+  "terminated_early" : true,
+  "_shards" : {
+    "total" : 1,
+    "successful" : 1,
+    "skipped" : 0,
+    "failed" : 0
+  },
+  "hits" : {
+    "total" : {
+      "value" : 15,
+      "relation" : "eq"
+    },
+    "max_score" : null,
+    "hits" : [ ]
+  },
+  "aggregations" : {
+    "activity" : {
+      "doc_count_error_upper_bound" : 0,
+      "sum_other_doc_count" : 0,
+      "buckets" : [
+        {
+          "key" : "tool_decision",
+          "doc_count" : 7,
+          "action" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [
+              {
+                "key" : "Denied",
+                "doc_count" : 5
+              },
+              {
+                "key" : "Allowed",
+                "doc_count" : 2
+              }
+            ]
+          }
+        },
+        {
+          "key" : "tool_request",
+          "doc_count" : 7,
+          "action" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [
+              {
+                "key" : "(none)",
+                "doc_count" : 7
+              }
+            ]
+          }
+        },
+        {
+          "key" : "dlp_match",
+          "doc_count" : 1,
+          "action" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [
+              {
+                "key" : "(none)",
+                "doc_count" : 1
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
+[exit 0]

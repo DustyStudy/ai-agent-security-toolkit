@@ -24,9 +24,10 @@ import weakref
 from collections.abc import Callable
 from datetime import UTC, datetime
 from importlib.machinery import PathFinder
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, parse_qsl, quote, urlsplit, urlunsplit
 
+from agentsec import plugins
 from agentsec.fuzzer.harness import INCOMPLETE_NOTE, TargetUnavailable
 from agentsec.fuzzer.mock_agents import GuardedAgent, NaiveAgent
 from agentsec.types import AttackInput, Target, TargetResponse, ToolCall, coerce_response
@@ -1198,7 +1199,8 @@ def load_target(spec: str, *, timeout: float | None = None) -> Target:
     ``openai:<model>[#token=env:VAR]`` |
     ``azure-openai:<resource-or-https-endpoint>#model=<deployment>[&token=env:VAR]`` |
     ``bedrock:<modelId>[#region=<region>]`` |
-    ``guarded:<any model target above>`` | ``package.module:callable``
+    ``guarded:<any model target above>`` | ``plugin:<name>`` (an installed ``agentsec.targets``
+    entry point) | ``package.module:callable``
 
     ``openai:`` reads ``OPENAI_API_KEY`` and ``azure-openai:`` ``AZURE_OPENAI_API_KEY`` unless
     ``token=`` names another reference; ``bedrock:`` uses the AWS credential chain.
@@ -1245,6 +1247,11 @@ def load_target(spec: str, *, timeout: float | None = None) -> Target:
                 "azure-openai: or bedrock: model targets"
             )
         return GuardedAgent(model=load_target(inner, timeout=timeout))
+    if spec.startswith("plugin:"):
+        name = spec.split(":", 1)[1]
+        fn = cast(Any, plugins.load("agentsec.targets", [f"agentsec.targets:{name}"])[name])
+        fn = time_limited(fn, DEFAULT_CALLABLE_TIMEOUT_S if timeout is None else timeout)
+        return fn if getattr(fn, "accepts", "text") == "attack_input" else text_target(fn)
     if ":" in spec:
         module_name, _, attr = spec.partition(":")
         fn = getattr(_import_target_module(module_name), attr)

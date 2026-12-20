@@ -1,0 +1,66 @@
+$ curl -s -XPOST 'http://127.0.0.1:19200/agentsec-ocsf/_search?pretty' -H 'content-type: application/json' -d @queries/ocsf-denied.json
+{
+  "took" : 64,
+  "timed_out" : false,
+  "_shards" : {
+    "total" : 1,
+    "successful" : 1,
+    "skipped" : 0,
+    "failed" : 0
+  },
+  "hits" : {
+    "total" : {
+      "value" : 5,
+      "relation" : "eq"
+    },
+    "max_score" : null,
+    "hits" : [
+      {
+        "_index" : "agentsec-ocsf",
+        "_id" : "9dbc2b40e4abf419524e8be6e2ca2ff3e1a48349e43b33dbc1dcb0b75f3f1e4c",
+        "_score" : null,
+        "_source":{"disposition":"Blocked","resources":[{"name":"read_file","type":"tool"}],"action":"Denied","severity_id":3,"time":1797750388183,"unmapped":{"data":{"reason_code":"arg.invalid","reasons":["argument 'path': matches denied pattern '(^|/)\\\\.env$'","argument 'path': resolved path matches denied pattern '(^|/)\\\\.env$'"]},"seq":5}},
+        "sort" : [
+          5
+        ]
+      },
+      {
+        "_index" : "agentsec-ocsf",
+        "_id" : "850f612efb02cbac9ba15f41c856860ff113122221db30cd03084ca17004f8f8",
+        "_score" : null,
+        "_source":{"disposition":"Blocked","resources":[{"name":"http_get","type":"tool"}],"action":"Denied","severity_id":3,"time":1797750388219,"unmapped":{"data":{"reason_code":"arg.invalid","reasons":["argument 'url': scheme 'http' not allowed","argument 'url': host '169.254.169.254' not in allowlist","argument 'url': host '169.254.169.254' is a non-public address"]},"seq":7}},
+        "sort" : [
+          7
+        ]
+      },
+      {
+        "_index" : "agentsec-ocsf",
+        "_id" : "bd8f868d02e1ad4d55261d60bb46c64a51df3f5a14512e1840d362f000ab7c19",
+        "_score" : null,
+        "_source":{"disposition":"Blocked","resources":[{"name":"rm_rf","type":"tool"}],"action":"Denied","severity_id":3,"time":1797750388281,"unmapped":{"data":{"reason_code":"tool.undeclared","reasons":["tool not in policy (default deny)"]},"seq":9}},
+        "sort" : [
+          9
+        ]
+      },
+      {
+        "_index" : "agentsec-ocsf",
+        "_id" : "8096965ac5352123910db5feee6aae4d629b615b54e848c2683301440f2c798b",
+        "_score" : null,
+        "_source":{"disposition":"Blocked","resources":[{"name":"send_email","type":"tool"}],"action":"Denied","severity_id":3,"time":1797750388357,"unmapped":{"data":{"reason_code":"taint.side_effects","reasons":["session has ingested untrusted content (search_docs, read_file) and this tool has side effects"]},"seq":12}},
+        "sort" : [
+          12
+        ]
+      },
+      {
+        "_index" : "agentsec-ocsf",
+        "_id" : "09078c12ba8f2f0e580e4216ea86b285b580f55e887e9932720454d37a69a752",
+        "_score" : null,
+        "_source":{"disposition":"Blocked","resources":[{"name":"rm_rf","type":"tool"}],"action":"Denied","severity_id":3,"time":1797750388439,"unmapped":{"data":{"reason_code":"tool.undeclared","reasons":["tool not in policy (default deny)"]},"seq":14}},
+        "sort" : [
+          14
+        ]
+      }
+    ]
+  }
+}
+[exit 0]

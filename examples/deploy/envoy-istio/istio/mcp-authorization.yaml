@@ -1,0 +1,101 @@
+# Sends every request to the MCP server's pods to the agentsec PDP before the app sees it.
+# NOT RUN: there was no cluster to apply it to. See ../README.md.
+---
+# The identity the PDP keeps taint and call limits by. The PDP refuses any tools/call
+# without x-agentsec-identity, so require a verified JWT and copy a claim into that header
+# (outputClaimToHeaders overwrites a copy the client sent; it is marked experimental in Istio).
+# Pick the claim for how long state should last: a per-run id gives each agent run its own
+# taint and limits, a per-user id keeps a tainted user tainted.
+apiVersion: security.istio.io/v1
+kind: RequestAuthentication
+metadata:
+  name: mcp-jwt
+  namespace: mcp
+spec:
+  selector:
+    matchLabels: {app: mcp-server}
+  jwtRules:
+  - issuer: https://idp.example.com/            # REPLACE
+    jwksUri: https://idp.example.com/.well-known/jwks.json
+    outputClaimToHeaders:
+    - {header: x-agentsec-identity, claim: sub}   # or a per-run claim
+---
+# A request with no valid JWT never reaches ext_authz with an identity: refuse it here.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: mcp-require-jwt
+  namespace: mcp
+spec:
+  selector:
+    matchLabels: {app: mcp-server}
+  action: DENY
+  rules:
+  - from:
+    - source: {notRequestPrincipals: ["*"]}
+---
+# The PDP check itself.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: mcp-agentsec-pdp
+  namespace: mcp
+spec:
+  selector:
+    matchLabels: {app: mcp-server}
+  action: CUSTOM
+  provider:
+    name: agentsec-pdp          # extensionProviders[].name in extension-provider.yaml
+  rules:
+  - to:
+    - operation:
+        paths: ["/mcp", "/mcp/*"]
+        methods: ["POST"]       # GET/HEAD/DELETE/OPTIONS carry no tools/call; leave them out
+---
+# The PDP, behind a Service the provider's `service` names. Plain HTTP is only for a mesh
+# with STRICT mTLS (the sidecar terminates TLS); otherwise give the PDP a certificate and
+# drop --allow-plain-http. Build the image from this repo (see Dockerfile.pdp).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentsec-pdp
+  namespace: agentsec
+spec:
+  replicas: 1          # state is files under --state-dir: one process per state directory
+  selector:
+    matchLabels: {app: agentsec-pdp}
+  template:
+    metadata:
+      labels: {app: agentsec-pdp}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001}
+      containers:
+      - name: pdp
+        image: REGISTRY/agentsec-pdp:0.26.0          # REPLACE: built from Dockerfile.pdp
+        command: ["agentsec", "pdp", "serve"]
+        args:
+        - --policy=/etc/agentsec/policy.yaml
+        - --state-dir=/var/lib/agentsec-pdp
+        - --audit=/var/lib/agentsec-pdp/audit.jsonl
+        - --tokens-file=/etc/agentsec-tokens/pdp.tokens   # one "<caller> <token>" line
+        - --host=0.0.0.0
+        - --allow-plain-http
+        - --envoy-identity-header=x-agentsec-identity
+        ports: [{containerPort: 8787}]
+        volumeMounts:
+        - {name: policy, mountPath: /etc/agentsec, readOnly: true}
+        - {name: tokens, mountPath: /etc/agentsec-tokens, readOnly: true}
+        - {name: state, mountPath: /var/lib/agentsec-pdp}
+      volumes:
+      - {name: policy, configMap: {name: agentsec-pdp-policy}}
+      - {name: tokens, secret: {secretName: agentsec-pdp-tokens}}
+      - {name: state, persistentVolumeClaim: {claimName: agentsec-pdp-state}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentsec-pdp
+  namespace: agentsec
+spec:
+  selector: {app: agentsec-pdp}
+  ports: [{name: http, port: 8787, targetPort: 8787}]

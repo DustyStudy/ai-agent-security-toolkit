@@ -1,0 +1,1 @@
+{"size":20,"query":{"bool":{"filter":[{"term":{"cef.signature_id.keyword":"tool_decision"}}],"must_not":[{"term":{"cef.ext.act.keyword":"allow"}}]}},"sort":[{"event_time":"asc"}],"_source":["event_time","cef.severity","cef.ext.act","cef.ext.tool","cef.ext.reasons","cef.msg.reason_code","cef.ext.recordHash"]}

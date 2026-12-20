@@ -64,7 +64,7 @@ from agentsec.integrations.litellm_policy import (
 from agentsec.middleware import redact as redact_rules
 from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
 from agentsec.middleware.cef import CefSink
-from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.risk import RiskWindow
 from agentsec.middleware.siem import BackgroundSink
 from agentsec.sandbox.blocklist import Blocklist
@@ -184,7 +184,7 @@ class _GatewayCore:
         # load_config and here, so a fingerprint taken now could describe another bundle.
         self._bundle_seen: str | None = None
         self._last_reject: str | None = None
-        self._scanner = InjectionScanner()
+        self._scanner = build_scanner(profile=config.profile)
         self._proxy_jwt = proxy_jwt_verifier(config, jwks_fetch)
         self._auth_slots = asyncio.Semaphore(MAX_CONCURRENT_AUTH)
         self._limiter = _Limiter(config.requests_per_min, config.concurrent_requests, clock)

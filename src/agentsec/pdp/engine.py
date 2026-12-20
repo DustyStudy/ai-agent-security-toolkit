@@ -32,7 +32,7 @@ from agentsec import profiles
 from agentsec.integrations.claude_code import BLOCK, handle
 from agentsec.integrations.claude_code_git import prompt_secrets
 from agentsec.middleware.audit import AuditLogger, FileSink
-from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.validators import OutputGuard
 from agentsec.pdp.credentials import DEFAULT_AUDIENCE, DEFAULT_TTL_S, mint_credential
 from agentsec.pdp.sessions import StoreSessions, session_key
@@ -226,7 +226,7 @@ class Engine:
         self.credential_ttl_s = credential_ttl_s
         self.audience = audience
         self.output_guard = output_guard or OutputGuard.default()
-        self.scanner = InjectionScanner()
+        self.scanner = build_scanner(profile=self.profile)
         # None: the profile decides (strict and monitor block, balanced asks).
         self._block_approvals = block_approvals
         self.block_approvals = self._approvals(self.profile)

@@ -54,8 +54,9 @@ from agentsec.integrations.mcp import scan_tool_definitions, split_tool_names
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.cancel import CANCEL, Cancelled, checkpoint
+from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.dlp import MAX_MATCH_RECORDS, DlpMatch
-from agentsec.middleware.injection import InjectionScanner, spotlight
+from agentsec.middleware.injection import spotlight
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.validators import argument_text
 from agentsec.sandbox.adapters import parse_openai_tool_call
@@ -317,7 +318,7 @@ class _Screening(_GatewayCore):
         messages wrote many times its size to the log."""
         # shortcut: the whole history is rescanned on every turn; add a scan cache keyed by
         # message hash when long conversations make this measurable.
-        scanner = mw.scanner or InjectionScanner()
+        scanner = mw.scanner or build_scanner(service_only=True)
         reasons: list[str] = []
         flagged: list[dict[str, Any]] = []
         records: dict[str, list[str]] = {_ev.PROMPT: [], _ev.UNTRUSTED_INPUT: []}

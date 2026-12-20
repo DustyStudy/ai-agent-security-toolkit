@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import itertools
 import json
 import os
 import platform
@@ -153,11 +154,12 @@ def measure(
     }
 
 
-def _wait_healthy(port: int, proc: subprocess.Popen[bytes], host: str = "127.0.0.1") -> None:
+def _wait_healthy(port: int, proc: subprocess.Popen[bytes], log: Path) -> None:
+    host = "127.0.0.1"
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"server exited early: {proc.stderr.read().decode()[-2000:]}")  # type: ignore[union-attr]
+            raise RuntimeError(f"server exited early: {log.read_text(errors='replace')[-2000:]}")
         try:
             conn = http.client.HTTPConnection(host, port, timeout=2)
             conn.request("GET", "/healthz", headers={"Host": host})
@@ -177,17 +179,17 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _spawn(args: list[str], cwd: Path) -> subprocess.Popen[bytes]:
+def _spawn(args: list[str], cwd: Path) -> tuple[subprocess.Popen[bytes], Path]:
     env = dict(os.environ)
     src = str(Path(__file__).resolve().parent.parent / "src")
     env["PYTHONPATH"] = os.pathsep.join(p for p in (src, env.get("PYTHONPATH", "")) if p)
-    return subprocess.Popen(  # noqa: S603 - our own interpreter and CLI
-        [sys.executable, "-c", CLI, *args],
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    # Logs go to a file: an unread pipe fills up and stalls the server's per-request log line.
+    log = cwd / "server.log"
+    with log.open("wb") as out:
+        proc = subprocess.Popen(  # noqa: S603 - our own interpreter and CLI
+            [sys.executable, "-c", CLI, *args], cwd=cwd, env=env, stdout=out, stderr=out
+        )
+    return proc, log
 
 
 def _stop(proc: subprocess.Popen[bytes]) -> None:
@@ -217,7 +219,7 @@ def bench_pdp(tmp: Path, threads: int, seconds: float, rounds: int) -> dict[str,
     (tmp / "policy.yaml").write_text(POLICY, encoding="utf-8")
     (tmp / "pdp.tokens").write_text(f"bench {TOKEN}\n", encoding="utf-8")
     port = _free_port()
-    proc = _spawn(
+    proc, log = _spawn(
         [
             "pdp", "serve", "--policy", "policy.yaml", "--state-dir", "pdp-state",
             "--tokens-file", "pdp.tokens", "--port", str(port),
@@ -226,13 +228,20 @@ def bench_pdp(tmp: Path, threads: int, seconds: float, rounds: int) -> dict[str,
         tmp,
     )  # fmt: skip
     try:
-        _wait_healthy(port, proc)
-        body = json.dumps(
-            {"tool": "search_docs", "arguments": {"query": "Q3 revenue"}, "session_id": "bench"}
-        )
+        _wait_healthy(port, proc, log)
         headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+        sessions = itertools.count()
 
         def call() -> None:
+            # A short session per call: one session's state grows with every call it records,
+            # so thousands of calls in one session would time that growth, not the PDP.
+            body = json.dumps(
+                {
+                    "tool": "search_docs",
+                    "arguments": {"query": "Q3 revenue"},
+                    "session_id": f"bench-{next(sessions) // 20}",
+                }
+            )
             # The PDP serves one request per connection, as real clients see it.
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             conn.request("POST", "/v1/check/tool-call", body=body, headers=headers)
@@ -275,13 +284,15 @@ def bench_gateway(
         "identity: {mode: header}\n"
         "policy: policy.yaml\n"
         f"upstreams: {{bench: {{url: 'http://127.0.0.1:{upstream.server_port}/v1', model: bench}}}}\n"
-        "audit: {file: audit.jsonl}\n",
+        "audit: {file: audit.jsonl}\n"
+        # The default 60 requests a minute per user would cap the load, not measure it.
+        "limits: {requests_per_min: 100000000, concurrent_requests: 1024}\n",
         encoding="utf-8",
     )
-    proc = _spawn(["serve", "--config", "gateway.yaml"], tmp)
+    proc, log = _spawn(["serve", "--config", "gateway.yaml"], tmp)
     local = threading.local()
     try:
-        _wait_healthy(port, proc)
+        _wait_healthy(port, proc, log)
         body = json.dumps({"model": "bench", "messages": [{"role": "user", "content": BENIGN * 4}]})
         headers = {
             "Host": "127.0.0.1",

@@ -316,6 +316,51 @@ jobs:
         run: >
           pytest tests/test_litellm_policy.py tests/test_integration_litellm.py tests/test_integration_litellm_gate.py tests/test_integration_litellm_proxy.py tests/test_integration_litellm_bedrock.py tests/test_integration_litellm_local.py tests/test_integration_litellm_rag.py tests/test_litellm_gate_count_r3.py -v --no-cov
 
+  redis:
+    # The state store tests against a real Redis (they skip in the other jobs): taint, rate
+    # limits and leases must survive restarts and be shared by replicas.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      redis:
+        image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - 127.0.0.1:6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package + dev dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements/requirements-dev.txt
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Redis state store tests
+        env:
+          AGENTSEC_TEST_REDIS_URL: redis://localhost:6379/0
+          AGENTSEC_REQUIRE_REDIS: "1"  # no server fails the job instead of skipping
+        run: >
+          pytest tests/test_state_store.py tests/test_stage3_pdp.py tests/test_stage3_n_pdp.py
+          -v --no-cov -rs
+
   toolkit-self-checks:
     # Dogfooding: the toolkit's own CLI validates its example assets and proves the
     # containment layers still hold against the reference simulator.

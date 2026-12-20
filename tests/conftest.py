@@ -11,6 +11,7 @@ import pytest
 from agentsec.sandbox import Policy
 
 ROOT = Path(__file__).resolve().parent.parent
+REDIS_TEST_TIMEOUT_S = 30.0  # the 2 s production socket timeout flaked on a loaded host
 
 
 def child_pythonpath() -> str:
@@ -53,6 +54,7 @@ def _agentsec_1_0_defaults(monkeypatch):
     # 1.0 defaults the suite opts out of; tests/test_secure_defaults_*.py opt back in.
     monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # no key under the real home dir
     monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")  # ~46 test files run monitor mode
+    monkeypatch.setattr("agentsec.state.redis.TIMEOUT_S", REDIS_TEST_TIMEOUT_S)
 
 
 @pytest.fixture

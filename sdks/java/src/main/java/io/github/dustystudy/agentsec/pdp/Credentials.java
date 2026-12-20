@@ -4,6 +4,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.MessageDigest;
 import java.security.PublicKey;
+import java.util.Arrays;
+import java.util.List;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
@@ -92,6 +94,25 @@ public final class Credentials {
   public static Map<String, Object> verify(
       String token, PublicKey key, String tool, Object args, String audience, ReplayCache replay, double nowS)
       throws CredentialException {
+    return verify(token, List.of(key), tool, args, audience, replay, nowS);
+  }
+
+  /** A key's id: the first 16 hex characters of SHA-256 over the raw 32-byte Ed25519 public key. */
+  public static String kidFor(PublicKey key) throws Exception {
+    byte[] der = key.getEncoded();
+    byte[] raw = Arrays.copyOfRange(der, der.length - 32, der.length);
+    return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw)).substring(0, 16);
+  }
+
+  /**
+   * As above against several keys: the header's kid picks the key, so old and new keys both
+   * verify during a rotation. An unknown kid is refused; a token without a kid (minted before
+   * agentsec 1.0) is tried against every key.
+   */
+  public static Map<String, Object> verify(
+      String token, List<PublicKey> keys, String tool, Object args, String audience, ReplayCache replay, double nowS)
+      throws CredentialException {
+    if (keys == null || keys.isEmpty()) throw new IllegalArgumentException("no verify key");
     String[] p = token == null ? new String[0] : token.split("\\.", -1);
     if (p.length != 3 || token.length() > 8192) throw new CredentialException("credential is not a JWT");
     Object header, body;
@@ -104,12 +125,22 @@ public final class Credentials {
     if (!(header instanceof Map<?, ?> h) || !"EdDSA".equals(h.get("alg")) || h.containsKey("crit")) {
       throw new CredentialException("credential must be signed with EdDSA");
     }
-    boolean ok;
+    Object kid = h.get("kid");
+    if (kid != null && !(kid instanceof String)) throw new CredentialException("credential kid is not a string");
+    boolean ok = false;
     try {
-      Signature sig = Signature.getInstance("Ed25519");
-      sig.initVerify(key);
-      sig.update((p[0] + "." + p[1]).getBytes(StandardCharsets.US_ASCII));
-      ok = sig.verify(unb64(p[2]));
+      byte[] signature = unb64(p[2]);
+      byte[] signed = (p[0] + "." + p[1]).getBytes(StandardCharsets.US_ASCII);
+      for (PublicKey key : keys) {
+        if (kid != null && !kid.equals(kidFor(key))) continue;
+        Signature sig = Signature.getInstance("Ed25519");
+        sig.initVerify(key);
+        sig.update(signed);
+        if (sig.verify(signature)) {
+          ok = true;
+          break;
+        }
+      }
     } catch (CredentialException e) {
       throw e;
     } catch (Exception e) {

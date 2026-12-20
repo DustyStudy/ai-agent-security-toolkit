@@ -154,22 +154,24 @@ def test_spaced_and_base64_views_add_no_false_positive(text):
 
 
 def test_spaced_and_base64_views_are_linear():
-    # 8x the text in under 16x the time (linear is 7-11x); best of 5 on thread CPU, 20 ms floor.
-    # Small and large runs alternate so both see the same machine load (xdist skewed them apart).
+    # One 200k scan against eight 25k scans, the same total text: linear is about 1x, quadratic
+    # 8x. Both sides are long enough for Windows' 15.6 ms CPU-clock tick, and they alternate so
+    # both see the same machine load. Best of 5 on thread CPU.
     import time
 
     from agentsec.middleware.redact import find_sensitive
 
-    def took(text):
+    def took(text, times=1):
         start = time.thread_time()
-        find_sensitive(text, max_scan_chars=len(text))
+        for _ in range(times):
+            find_sensitive(text, max_scan_chars=len(text))
         return time.thread_time() - start
 
     for make in (lambda n: "a " * (n // 2), lambda n: ("QUJD" * 8 + " ") * (n // 33)):
-        texts = make(25_000), make(200_000)
-        runs = [(took(texts[0]), took(texts[1])) for _ in range(5)]
-        small, large = min(r[0] for r in runs), min(r[1] for r in runs)
-        assert large < 16 * max(small, 0.02), (small, large)
+        small, large = make(25_000), make(200_000)
+        runs = [(took(small, 8), took(large)) for _ in range(5)]
+        eight_small, one_large = min(r[0] for r in runs), min(r[1] for r in runs)
+        assert one_large < 3 * eight_small, (eight_small, one_large)
 
 
 def test_cli_rotate_refuses_an_unanchored_rotation(tmp_path, monkeypatch, capsys):

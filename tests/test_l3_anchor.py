@@ -43,8 +43,9 @@ def test_load_chain_key_env_file_kms(tmp_path, monkeypatch):
     assert load_chain_key() is None
 
     class FakeKms:
-        def decrypt(self, CiphertextBlob):  # noqa: N803 - boto3 name
+        def decrypt(self, CiphertextBlob, EncryptionContext):  # noqa: N803 - boto3 names
             assert CiphertextBlob == b"blob"
+            assert EncryptionContext == {"agentsec:purpose": "audit-chain"}
             return {"Plaintext": KEY}
 
     c = tmp_path / "ct"
@@ -216,7 +217,10 @@ def test_anchoring_from_env(tmp_path):
             "AGENTSEC_AUDIT_ANCHOR_EVERY": "5",
         }
     )
-    assert a is not None and a.every == 5 and a.signing_key == priv
+    from agentsec.keys import kid_for, load_private_key
+
+    assert a is not None and a.every == 5
+    assert a.signing_key.kid == kid_for(load_private_key(priv))
     with pytest.raises(ValueError, match="SIGNING_KEY"):
         anchoring_from_env({"AGENTSEC_AUDIT_ANCHOR_REKOR": "https://rekor.example"})
 

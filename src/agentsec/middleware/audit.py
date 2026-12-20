@@ -1848,12 +1848,17 @@ def _operand(token: str) -> bool:
     return not _FLAG.fullmatch(bare)
 
 
+def _skipped(word: str) -> bool:
+    """``word`` comes before a line's program: sudo, env, a prompt, or VAR=x."""
+    return word in _PREFIXES or ("=" in word and not word.startswith("-"))
+
+
 def _command_line(words: Iterable[str], line: str) -> int:
     """``line`` (its tokens ``words``) reads as a command, not prose: its program (after sudo,
     env, VAR=x or a prompt) is a known CLI or a path, or a lowercase word on a line with no
     sentence punctuation (1: then only a set verb names a credential); else 0."""
     for w in words:
-        if w in _PREFIXES or ("=" in w and not w.startswith("-")):
+        if _skipped(w):
             continue
         if _base(w) in _CLIS or re.search(r"[/\\]", w):
             return 2
@@ -1891,14 +1896,20 @@ def _named_values(text: str, argv: bool = False) -> list[tuple[int, int, str]]:
     def operand(j: int) -> bool:
         return _operand(text[slice(*toks[j])])
 
+    # first[i]: the first word at or after i that _command_line does not skip (len: none).
+    first = [len(words)] * (len(words) + 1)
+    for k in range(len(words) - 1, -1, -1):
+        first[k] = first[k + 1] if _skipped(words[k]) else k
+
     for i, name in enumerate(words):
         if i == 0 or "\n" in scan[toks[i - 1][1] : toks[i][0]]:
             line, add_pw, redis = i, False, False
             if not argv:
                 eol = scan.find("\n", toks[i][0])
-                cmd = _command_line(
-                    itertools.islice(words, i, None), scan[toks[i][0] : eol if eol >= 0 else None]
-                )
+                # Only the first unskipped word from i on decides. Passing every word from i on
+                # rescanned the rest of the text per line: quadratic on many short lines.
+                j = first[i]
+                cmd = _command_line(words[j : j + 1], scan[toks[i][0] : eol if eol >= 0 else None])
         add_pw = add_pw or name in _ADD_PASSWORD
         redis = redis or (i > line and _base(words[i - 1]) in _REDIS_CLIS)
         rest = [

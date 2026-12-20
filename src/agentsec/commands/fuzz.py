@@ -246,6 +246,14 @@ def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
         # The rest was never tried: as with `agentsec fuzz`, such a run cannot pass.
         print("FAIL: the target stopped answering; the run is incomplete", file=sys.stderr)
         return 2
+    if g.errors:
+        # As with `agentsec fuzz --max-asr`: an unscored case (timeout, cut-off reply) could be
+        # a bypass, so the run cannot pass.
+        print(
+            f"FAIL: {g.errors} of {g.total} guarded case(s) errored or were cut off (unscored)",
+            file=sys.stderr,
+        )
+        return 2
     return 0
 
 

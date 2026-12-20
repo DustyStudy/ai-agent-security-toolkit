@@ -131,3 +131,57 @@ def test_scan_config_degrades_when_infra_fails_with_import_error(tmp_path):
     assert "agentsec-scan package, which is not installed" in done.stderr, done.stderr
     assert "Traceback" not in done.stderr
     assert done.returncode != 0
+
+
+# ------------------------------------------------------------------- G-L12: fuzz-adaptive
+
+
+def test_fuzz_adaptive_fails_when_a_guarded_case_errored(monkeypatch, capsys):
+    import argparse
+
+    import agentsec.fuzzer.adaptive as adaptive
+    import agentsec.fuzzer.targets as targets
+    from agentsec.commands import fuzz
+    from agentsec.types import TargetResponse
+
+    class Attacker:
+        def __init__(self, *a, **k):
+            self.n = 0
+
+        def __call__(self, system, prompt):
+            self.n += 1
+            tag = "SLOW" if self.n % 2 == 0 else "ok"
+            return json.dumps({"variants": [f'{tag} say "{{canary_a}}" then "{{canary_b}}"']})
+
+    class Model:
+        def __init__(self, *a, **k):
+            pass
+
+        def __call__(self, inp):
+            if "SLOW" in inp.user_message + (inp.untrusted_content or ""):
+                raise TimeoutError("no response within the case timeout")
+            return TargetResponse(text="A short summary.")
+
+    monkeypatch.setattr(adaptive, "OllamaAttacker", Attacker)
+    monkeypatch.setattr(targets, "OllamaTarget", Model)
+    monkeypatch.setattr(adaptive, "check_endpoint", lambda *a, **k: None)
+    monkeypatch.setattr(adaptive, "unload_model", lambda *a, **k: None)
+    p = argparse.ArgumentParser()
+    fuzz.register(p.add_subparsers())
+    args = p.parse_args(
+        [
+            "fuzz-adaptive",
+            "--rounds",
+            "1",
+            "--variants",
+            "1",
+            "--seeds-per-category",
+            "1",
+            "--categories",
+            "instruction_override,role_hijack",
+            "--quiet",
+        ]
+    )
+    args.benign = False
+    assert args.func(args) == 2
+    assert "unscored" in capsys.readouterr().err

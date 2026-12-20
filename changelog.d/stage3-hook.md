@@ -8,3 +8,5 @@
 - The optional fuzzer and agentsec-scan imports degrade on any `ImportError`, not only a missing
   module: other commands keep working, and `agentsec fuzz` says why the installed fuzzer did not
   load (G-H1).
+- `agentsec fuzz-adaptive` exits 2 when a guarded case errored or its reply was cut off: an
+  unscored case could be a bypass, as `agentsec fuzz --max-asr` already treats it (G-L12).

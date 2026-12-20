@@ -10,17 +10,23 @@
 * ``GET /healthz``: no auth, no detail.
 
 Limits: a body over ``max_body`` bytes is 413, a request without Content-Length is 411, a
-slow client times out after ``io_timeout_s``, more than ``max_concurrent`` requests in flight
-are 503. Every failure is a non-200 answer, which every agentsec client reads as ``block``.
+slow client times out after ``io_timeout_s``, more than ``max_concurrent`` connections open
+(a ceiling on threads, taken before the caller is known) are dropped. Per caller, after
+authentication: more than ``caller_concurrent`` checks in flight, or ``requests_per_minute``
+in a minute, are 429 with ``Retry-After``; a tenant entry may set its own. Quotas are counted
+in the engine's state store, so replicas sharing it share them. Every failure is a non-200
+answer, which every agentsec client reads as ``block``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import ssl
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -31,8 +37,10 @@ from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
 from agentsec.pdp.engine import BadRequest, Engine, decision
 from agentsec.sandbox.policy_hook import is_loopback as _is_loopback
 from agentsec.sandbox.policy_hook import unique_keys as _unique_keys
+from agentsec.state import StateError
 
 SPEC = Path(__file__).with_name("openapi.yaml")
+ACTIVE_TTL_S = 900  # a crashed replica's in-flight count is forgotten after this
 ENVOY_PREFIX = "/envoy/ext_authz"
 _CHECKS = {
     "/v1/check/input": "check_input",
@@ -62,10 +70,12 @@ class PdpServer(ThreadingHTTPServer):
         *,
         max_body: int = 1 << 20,
         io_timeout_s: float = 10.0,
-        max_concurrent: int = 64,
+        max_concurrent: int = 256,
         tls: ssl.SSLContext | None = None,
         allow_plain_http: bool = False,
         envoy_identity_header: str | None = None,
+        caller_concurrent: int = 16,
+        requests_per_minute: int | None = None,
     ) -> None:
         """``envoy_identity_header``: a header Envoy sets from the client's authenticated
         identity (a jwt_authn claim, the mTLS SAN). An Envoy ``tools/call`` needs it: taint and
@@ -82,9 +92,13 @@ class PdpServer(ThreadingHTTPServer):
         self.tokens = tokens
         self.max_body = max_body
         self.io_timeout_s = io_timeout_s
+        if caller_concurrent < 1 or (requests_per_minute is not None and requests_per_minute < 1):
+            raise ValueError("per-caller quotas must be at least 1")
         self.slots = threading.BoundedSemaphore(max_concurrent)
         self.tls = tls
         self.envoy_identity_header = envoy_identity_header
+        self.caller_concurrent = caller_concurrent
+        self.requests_per_minute = requests_per_minute
         super().__init__(address, _Handler)
 
     def get_request(self) -> tuple[Any, Any]:
@@ -115,6 +129,37 @@ class PdpServer(ThreadingHTTPServer):
 
     def caller(self, presented: str | None) -> str | None:
         return find_caller(self.tokens, presented)
+
+    def _quota_key(self, kind: str, caller: str, *rest: object) -> str:
+        digest = hashlib.sha256(caller.encode()).hexdigest()[:32]  # names stay out of the store
+        return ":".join([f"quota.{kind}", digest, *map(str, rest)])
+
+    def admit(self, caller: str) -> int | None:
+        """Count a check against ``caller``'s quotas: None if admitted (then :meth:`release`),
+        else the seconds to wait. Raises StateError when the store cannot answer."""
+        tenant = self.engine.tenants.get(caller)
+        concurrent = (tenant and tenant.max_concurrent) or self.caller_concurrent
+        per_minute = (tenant and tenant.requests_per_minute) or self.requests_per_minute
+        store = self.engine.store
+        if per_minute is not None:
+            now = time.time()
+            minute = int(now // 60)
+            if store.incr(self._quota_key("rate", caller, minute), ttl=120) > per_minute:
+                return max(1, 60 - int(now % 60))
+        active = self._quota_key("active", caller)
+        if store.incr(active, ttl=ACTIVE_TTL_S) > concurrent:
+            store.incr(active, -1)
+            return 1
+        return None
+
+    def release(self, caller: str) -> None:
+        active = self._quota_key("active", caller)
+        try:
+            if self.engine.store.incr(active, -1) < 0:
+                # The count expired under this request, so it was not in it: undo this one.
+                self.engine.store.incr(active)
+        except StateError:
+            pass  # the count expires on its own
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -233,6 +278,8 @@ class _Handler(BaseHTTPRequestHandler):
         raw = self._body()
         if raw is None:
             return
+        if not self._admitted(caller):
+            return
         try:
             body = json.loads(raw, object_pairs_hook=_unique_keys)
             if not isinstance(body, dict):
@@ -241,7 +288,25 @@ class _Handler(BaseHTTPRequestHandler):
         except (BadRequest, ValueError) as exc:
             self._send(400, decision("block", "pdp.bad_request", [str(exc)]))
             return
+        finally:
+            self.server.release(caller)
         self._send(200, out)
+
+    def _admitted(self, caller: str) -> bool:
+        """Take a quota slot for ``caller``, or answer 429 (or 503) and return False."""
+        try:
+            wait = self.server.admit(caller)
+        except StateError:
+            self._fail(503, "pdp.unavailable", "state store unavailable")
+            return False
+        if wait is not None:
+            self._send(
+                429,
+                decision("block", "pdp.rate_limited", ["caller quota reached"]),
+                {"Retry-After": str(wait)},
+            )
+            return False
+        return True
 
     def _one(self, name: str) -> str | None:
         # Two copies are ambiguous (a proxy may append its own after the client's): none.
@@ -291,6 +356,14 @@ class _Handler(BaseHTTPRequestHandler):
             why = f"no single {header} header"
             self._send(403, decision("block", "pdp.no_identity", [why]))
             return
+        if not self._admitted(caller):
+            return
+        try:
+            self._envoy_calls(caller, message, session)
+        finally:
+            self.server.release(caller)
+
+    def _envoy_calls(self, caller: str, message: Any, session: str | None) -> None:
         messages = message if isinstance(message, list) else [message]
         verdicts = []
         for m in messages:
@@ -324,6 +397,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "session_id": session,
                         "call_id": str(m.get("id", "")),
                     },
+                    session=session,  # authenticated by Envoy: it binds the session
                 )
             except (BadRequest, ValueError) as exc:
                 self._send(403, decision("block", "pdp.bad_request", [str(exc)]))

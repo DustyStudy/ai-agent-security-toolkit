@@ -1,0 +1,13 @@
+### Added
+- Benchmarks: `scripts/bench_latency.py` measures p50/p99 latency and throughput under load for the library (`ToolGuard.evaluate`, `InjectionScanner.scan`), the PDP (`agentsec pdp serve` over loopback HTTP) and the gateway (`agentsec serve` in front of a stub upstream). `scripts/bench_gate.py` fails when any metric regresses by more than 15% (owner-approved limit). A new `Benchmarks` workflow measures the base ref and the change in the same job on every pull request. Baseline and method: `benchmarks/README.md`, `benchmarks/baseline.json`.
+- Helm chart `deploy/helm/agentsec-pdp` for the policy decision point: one replica with a persistent volume, non-root, read-only root filesystem, no capabilities, caller tokens, signing key and TLS from your own Secrets (`existingSecret`), `/healthz` probes (TCP under mTLS), default-deny NetworkPolicy with no egress. It refuses to render without the tokens Secret, without TLS or an explicit `allowPlainHttp` behind a mesh, without named ingress peers, or with more than one replica.
+- Release: build and publish `agentsec-scan` and `agentsec-litellm` to PyPI next to `agentsec-fuzz`, by trusted publishing (OIDC).
+- CI: `helm lint --strict` and `helm template` for both charts, including checks that unsafe or incomplete values refuse to render.
+
+### Changed
+- CI coverage floor raised from 90% to 92% (measured 93.1%).
+- CI package job: the main wheel must contain every `agentsec/rules/*/*.yaml` and `agentsec/schemas/*.json` file in the source tree; the core/agentsec-scan/agentsec-litellm split is checked by `tests/test_dist_split.py`; the production install check now imports `agentsec.configscan` and `agentsec.integrations.litellm_policy` and asserts `agentsec.inventory` and `agentsec.configscan.infra` are absent.
+
+### Security
+- Release artifacts (wheels, sdists, CycloneDX SBOM and the SLSA provenance files) are signed with cosign keyless signing (GitHub OIDC, Sigstore); each has a `<file>.cosign.bundle` on the GitHub Release, verified in the workflow before publication. Verify with `cosign verify-blob <file> --bundle <file>.cosign.bundle --certificate-identity "https://github.com/DustyStudy/ai-agent-security-toolkit/.github/workflows/release.yml@refs/tags/vX.Y.Z" --certificate-oidc-issuer https://token.actions.githubusercontent.com`.
+- The container image on ghcr.io is signed with cosign (keyless) in addition to its build provenance attestation: `cosign verify ghcr.io/dustystudy/ai-agent-security-toolkit@sha256:<digest> --certificate-identity "https://github.com/DustyStudy/ai-agent-security-toolkit/.github/workflows/image.yml@refs/tags/vX.Y.Z" --certificate-oidc-issuer https://token.actions.githubusercontent.com`.

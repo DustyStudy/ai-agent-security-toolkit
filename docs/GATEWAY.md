@@ -4,6 +4,28 @@
 
 It implements phases 1 to 3 of [the design](design/GATEWAY.md), including an MCP endpoint (below). Read its "hard limit" section first: **the gateway controls what reaches and leaves the model, not what the client runs.** Agents that execute tools should still use `ToolGuard` themselves.
 
+> **Preview in 1.0.** The gateway may change in a minor release, with a CHANGELOG note. The keys under [Frozen keys](#frozen-keys) are stable: they will not be renamed or change meaning without a `DeprecationWarning` for at least one minor release. See [API.md](API.md) for the tiers.
+
+## Frozen keys
+
+Unknown keys are errors, so an unlisted key may be renamed in a minor release and your config will then fail loudly, not silently.
+
+| Section | Frozen keys |
+|---|---|
+| `listen` | `host`, `port`, `tls.cert_file`, `tls.key_file`, `allowed_origins`, `allowed_hosts` |
+| `identity` | `mode`, `user_header`, `groups_header`, `allowed_groups`, `header_secret`, `proxy_jwt.{header,issuer,audience,jwks_url,algorithms,user_claim,groups_claim,leeway_s,replay_cache}`, `mtls.{ca_file,allowed_cns}` |
+| top level | `policy`, `mode` (`enforce` or `monitor`) |
+| `input` | `block_on_injection` |
+| `output` | `allowed_hosts`, `protected`, `stream_mode` |
+| `dlp` | `fingerprint_key`, `categories` |
+| `limits` | `requests_per_min`, `concurrent_requests`, `tokens_per_user_per_day` |
+| `upstreams` | the map of named upstreams |
+| `audit` | `file`, `fsync` |
+| `admin` | `host`, `port` |
+| `state` | `url` (see [the state store](API.md)) |
+
+The HTTP surface (`/v1/chat/completions`, `/healthz`, `/readyz`, `/metrics`) and the audit event names are also stable. Everything else, including the MCP gateway settings, `risk`, `egress` and the SIEM sections, is Preview.
+
 ## Quick start
 
 ```bash

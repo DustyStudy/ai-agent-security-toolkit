@@ -87,9 +87,11 @@ class OutputGuard:
         validators: list[OutputValidator] = [] if keep_bidi_controls else [BidiControlValidator()]
         validators += [
             DlpValidator(dlp),
-            EgressAllowlistValidator(egress_allowlist)
+            EgressAllowlistValidator(egress_allowlist, fingerprint_key=dlp.fingerprint_key)
             if egress_allowlist is not None
-            else ExfilLinkValidator(allowed_hosts, links_action=links_action),
+            else ExfilLinkValidator(
+                allowed_hosts, links_action=links_action, fingerprint_key=dlp.fingerprint_key
+            ),
         ]
         if active_content is not None:
             validators.append(DangerousContentValidator(active_content))

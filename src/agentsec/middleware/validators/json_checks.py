@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from typing import Any
 
 import jsonschema
 
-from agentsec.middleware.validators.base import Action, Violation
+from agentsec.middleware.validators.base import Action, Violation, redact_hmac, redact_key
 
 
 def _not_json(constant: str) -> Any:
@@ -57,15 +56,11 @@ def _too_deep(doc: Any, limit: int = MAX_JSON_DEPTH) -> bool:
     return False
 
 
-def _error_detail(err: jsonschema.ValidationError) -> dict[str, Any]:
-    """The failing value as a value-free fingerprint (the value itself is withheld output)."""
-    value = json.dumps(err.instance, sort_keys=True, ensure_ascii=False, default=str)
-    digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:16]
-    return {"value_sha256": digest, "keyword": err.validator}
-
-
 class JsonSchemaValidator:
-    """For agents whose output feeds a parser: require valid JSON matching a schema."""
+    """For agents whose output feeds a parser: require valid JSON matching a schema.
+
+    ``fingerprint_key`` (the policy's ``dlp.fingerprint_key``) adds ``value_hmac`` to each
+    violation's detail; without it the detail holds only the failing keyword."""
 
     name = "json_schema"
 
@@ -75,11 +70,21 @@ class JsonSchemaValidator:
         action: Action = Action.BLOCK,
         *,
         max_chars: int = MAX_JSON_CHARS,
+        fingerprint_key: bytes | None = None,
     ) -> None:
         jsonschema.Draft202012Validator.check_schema(schema)
         self._validator = jsonschema.Draft202012Validator(schema)
         self.action = action
         self.max_chars = max_chars
+        self._redact_key = redact_key(fingerprint_key)
+
+    def _error_detail(self, err: jsonschema.ValidationError) -> dict[str, Any]:
+        """The failing value is withheld output: only a keyed fingerprint of it, if any."""
+        detail: dict[str, Any] = {"keyword": err.validator}
+        if self._redact_key is not None:
+            value = json.dumps(err.instance, sort_keys=True, ensure_ascii=False, default=str)
+            detail["value_hmac"] = redact_hmac(self._redact_key, value)
+        return detail
 
     def check(self, text: str) -> list[Violation]:
         if len(text) > self.max_chars:
@@ -118,7 +123,7 @@ class JsonSchemaValidator:
                 f"{'/'.join(str(p) for p in err.absolute_schema_path) or '<root>'}: "
                 f"fails {err.validator!r}",
                 self.action,
-                detail=_error_detail(err),
+                detail=self._error_detail(err),
             )
             for err in errors
         ]

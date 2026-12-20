@@ -1,0 +1,180 @@
+"""Unicode folding: the confusable, invisible and compatibility characters a scan reads through."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Callable
+
+# Same rationale as agentsec.middleware.injection.DEFAULT_MAX_SCAN_CHARS: this runs over
+# attacker-influenceable text of unbounded size (audit log fields, tool output, tool-call
+# exception text) across a dozen regex rules, so it needs a cost ceiling.
+DEFAULT_MAX_SCAN_CHARS = 200_000
+
+# Invisible characters outside category Cf, dropped like Cf before matching: the rest of
+# Unicode's Default_Ignorable_Code_Point set. Combining grapheme joiner, Hangul fillers, Khmer
+# inherent vowels, variation selectors (which carry "emoji smuggling") including the Mongolian
+# free ones, and the reserved default-ignorables that renderers also show as nothing.
+_INVISIBLE_NON_CF = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180e\u180f\u2065\u3164\uffa0"
+    + "".join(map(chr, range(0xFE00, 0xFE10)))
+    + "".join(map(chr, range(0xFFF0, 0xFFF9)))
+    + "".join(map(chr, range(0xE0000, 0xE1000)))
+)
+# The longest fold that holds an ASCII letter or digit is 6 characters (U+33AF "rad/s2"). Only
+# two Arabic ligatures fold to more (U+FDFA to 18, U+FDFB to 8); kept as they are, a scan of
+# them costs what a scan of any other text of that length costs, not 18 times as much.
+MAX_FOLD_CHARS = 6
+
+
+# Separators NFKC leaves as they are but a reader takes for ":" or "=" (password, U+A789, x),
+# and the double hyphens that look like "=". Every other dash (U+2011 in an SSN, U+2013,
+# the U+2212 minus) reads as "-", so the SSN, card and flag rules see it.
+_LOOKALIKE = {
+    **dict.fromkeys("\ua789\u2236\u02d0\u02f8\u0589\u05c3\u205a\u1361", ":"),
+    **dict.fromkeys("\ua78a\u30a0\u2e40", "="),
+    # Curly quotes (smart quotes in chat and docs) read as straight ones, so labels match.
+    **dict.fromkeys("\u2018\u2019", "'"),
+    **dict.fromkeys("\u201c\u201d", '"'),
+}
+
+
+def _fold_char(ch: str) -> str:
+    if unicodedata.category(ch) == "Cf" or ch in _INVISIBLE_NON_CF:
+        return ""
+    if ch in _LOOKALIKE:
+        return _LOOKALIKE[ch]
+    folded = unicodedata.normalize("NFKC", ch)
+    if len(folded) == 1 and (folded == "\u2212" or unicodedata.category(folded) == "Pd"):
+        return "-"
+    return folded if len(folded) <= MAX_FOLD_CHARS else ch
+
+
+fold_char = _fold_char
+
+
+# Letters drawn like ASCII ones (Cyrillic, Greek, Latin, Armenian, Cherokee, Lisu): a token with one swapped in (U+0410 for A
+# in AKIA) still reads, and is retyped, as the key. Only the secret scan reads them this way.
+_CONFUSABLE = dict(
+    zip(
+        "АВЕКМНОРСТХаеорсухЅѕІіЈјԚԛԜԝһԁҮкΑΒΕΖΗΙΚΜΝΟΡΤΥΧοινρκυɡԍɑαьτոᎪꓮӀӏıȷ",
+        "ABEKMHOPCTXaeopcyxSsIiJjQqWwhdYkABEZHIKMNOPTYXoivpkuggaabtnAAIlij",
+        strict=True,
+    )
+)
+
+
+def _scan_fold_char(ch: str) -> str:
+    # After NFKC, so a math or fullwidth form of a look-alike (U+1D6A8) maps too.
+    if unicodedata.category(ch) == "Mn":
+        return ""  # a combining mark on a letter (U+0300 after A) is drawn over it
+    return "".join(_CONFUSABLE.get(c, c) for c in _fold_char(ch))
+
+
+def fold(text: str) -> str:
+    """``text`` as a reader sees it: invisible characters dropped, compatibility forms
+    (fullwidth, circled, math alphanumerics) folded to their plain form."""
+    return text if str.isascii(text) else str.translate(text, _fold_table(_fold_char))
+
+
+def _strip_char(ch: str) -> str:
+    """Invisible characters dropped and fullwidth forms folded; superscripts, circled digits
+    and the like kept as written, so one can still end a value under ASCII rules."""
+    if unicodedata.category(ch) == "Cf" or ch in _INVISIBLE_NON_CF:
+        return ""
+    return _fold_char(ch) if unicodedata.decomposition(ch).startswith("<wide>") else ch
+
+
+def _folded(
+    text: str, fold_char: Callable[[str], str] = _fold_char, controls: bool = False
+) -> tuple[str, list[int] | None]:
+    """``fold(text)`` plus, for each folded character, the index it came from in ``text``.
+
+    A zero-width space or a fullwidth letter inside a key ("AKIA\u200b...") hides it from every
+    detector but not from the person or program that reads it, so detectors run on this.
+    ``controls``: also drop terminal escapes and control characters (NUL reads as a space);
+    off for callers that use a control character as a marker.
+    """
+    # str.isascii: a str subclass may override isascii (in-process callers only).
+    if str.isascii(text) and (not controls or _CONTROL.search(text) is None):
+        return text, None
+    out: list[str] = []
+    origin: list[int] = []
+    cursor = 0
+    # ASCII folds to itself: only the other characters go through fold_char, one at a time.
+    # Terminal escapes and control characters print as nothing (grep --color, jq -C put SGR
+    # codes inside a key or token), so they are dropped too.
+    for m in (_FOLD_RUN if controls else _NON_ASCII).finditer(text):
+        out.append(text[cursor : m.start()])
+        origin.extend(range(cursor, m.start()))
+        if controls and m.lastgroup == "ctl":
+            if m.group() == "\x00":  # a field separator (find -print0, git -z), not a join
+                out.append(" ")
+                origin.append(m.start())
+            cursor = m.end()
+            continue
+        table = _fold_table(fold_char)
+        run = text[m.start() : m.end()]
+        folded_run = run.translate(table)  # each character's fold, computed once per process
+        if table.one.issuperset(run):  # the common case: one character for one
+            out.append(folded_run)
+            origin.extend(range(m.start(), m.end()))
+        else:
+            for i in range(m.start(), m.end()):
+                folded = table[ord(text[i])]
+                out.append(folded)
+                origin += [i] * len(folded)
+        cursor = m.end()
+    out.append(text[cursor:])
+    origin.extend(range(cursor, len(text)))
+    return "".join(out), origin
+
+
+folded = _folded
+
+
+class _FoldTable(dict[int, str]):
+    """A str.translate table that computes a character's fold on first use and keeps it (up to
+    _FOLD_CACHE_MAX characters, so text of every code point cannot grow it without bound).
+    ``one``: the characters seen that fold to exactly one character."""
+
+    def __init__(self, fold_char: Callable[[str], str]) -> None:
+        super().__init__()
+        self.fold_char = fold_char
+        self.one: set[str] = set()
+
+    def __missing__(self, code: int) -> str:
+        folded = self.fold_char(chr(code))
+        if len(self) < _FOLD_CACHE_MAX:
+            self[code] = folded
+            if len(folded) == 1:
+                self.one.add(chr(code))
+        return folded
+
+
+_FOLD_CACHE_MAX = 1 << 16
+_FOLD_TABLES: dict[Callable[[str], str], _FoldTable] = {}
+
+
+def _fold_table(fold_char: Callable[[str], str]) -> _FoldTable:
+    table = _FOLD_TABLES.get(fold_char)
+    if table is None:
+        table = _FOLD_TABLES.setdefault(fold_char, _FoldTable(fold_char))
+    return table
+
+
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+# ESC, NUL, DEL and the other C0/C1 controls but tab, line ends and the \x1c-\x1f separators
+# (regex \s, so rules already read them as blanks) and NEL.
+_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")
+_FOLD_RUN = re.compile(
+    r"(?P<ctl>\x1b\[[0-?]{0,64}[ -/]{0,8}[@-~]"  # CSI (SGR colours, erase in line)
+    r"|\x1b\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)"  # OSC (window title, hyperlink)
+    # 8-bit CSI with a parameter (a bare one before a letter is dropped alone below).
+    r"|\x9b[0-?]{1,64}[ -/]{0,8}[@-~]"
+    r"|\x1b[P_^X][^\x1b\x9c]{0,4096}(?:\x1b\\|\x9c)"  # DCS, APC, PM, SOS strings
+    r"|[\x90\x98\x9d\x9e\x9f][^\x1b\x9c\x07]{0,4096}(?:\x07|\x1b\\|\x9c)"  # their 8-bit forms
+    r"|\x1b[ -/]{0,4}[0-~]"  # other escape sequences (charset, keypad)
+    r"|[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f])"
+    r"|[^\x00-\x84\x86-\x9f]+"  # other non-ASCII (C1 controls are matched above)
+)

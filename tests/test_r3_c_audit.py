@@ -212,7 +212,7 @@ def test_short_benign_text_runs_few_rules(text, monkeypatch):
     from agentsec.middleware import redact
 
     calls = []
-    monkeypatch.setattr(redact, "checkpoint", lambda: calls.append(1))
+    monkeypatch.setattr(redact.scan, "checkpoint", lambda: calls.append(1))
     redact.find_sensitive(text, max_scan_chars=len(text), include_email=True, raw=True)
     assert len(calls) <= 12, len(calls)
 

@@ -27,6 +27,7 @@ from pathlib import Path
 from types import MemberDescriptorType, ModuleType
 from typing import Any
 
+from agentsec import rules
 from agentsec.middleware.audit import (
     KEY_WORDS as _KEY_WORDS,
 )
@@ -133,6 +134,7 @@ _RESERVED_KINDS = frozenset({"scan_limit", "unscanned"})
 
 # $TOKEN, ${TOKEN}, %TOKEN%, {{ secrets.X }}: a reference to a secret, not the secret. Upper
 # case only, as text redaction reads one: $uperS3cretPw and %Pa55word% are passwords.
+# Built from redact's REFERENCE, so it stays in code; the literal patterns are in rules/dlp/dlp.yaml.
 _REFERENCE = re.compile(_TEXT_REFERENCE.pattern + r"|%[A-Z_][A-Z0-9_]*+%|\{\{[^{}]{1,200}\}\}")
 
 # Published example values that are never real credentials or people. Matches are still
@@ -976,10 +978,11 @@ def _auth_type(key: str, value: Any) -> bool:
 # "$(...)", "{{...}}" and "%...%", whose insides can be the credential itself.
 # Only after Bearer or Token, and only an UPPER_SNAKE name: "$hunter2" reads as a password.
 _PLACEHOLDER_SCHEMES = frozenset({"bearer", "token"})
-_SCHEME_VAR = re.compile(r"\$(?:[A-Z][A-Z0-9_]{0,63}|\{[A-Za-z_][A-Za-z0-9_]{0,63}\})")
+_PATTERNS = rules.load("dlp", "dlp")
+_SCHEME_VAR = _PATTERNS.compile("named.scheme_var")
 # Letters and digits alternating twice in one word ("TR0UB4DOR", "Q8ZR2"): a secret, not a
 # variable name (OAUTH2_TOKEN, S3_KEY, SHA256 alternate once).
-_RANDOM_NAME = re.compile(r"[A-Za-z][0-9]+[A-Za-z]+[0-9]")
+_RANDOM_NAME = _PATTERNS.compile("named.random_name")
 
 
 def _scheme_placeholder(scheme: str, rest: str) -> bool:

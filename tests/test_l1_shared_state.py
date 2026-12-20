@@ -78,6 +78,8 @@ def test_rate_limits_hold_across_replicas(tmp_path):
     (tmp_path / "b").mkdir()
     a = replica(tmp_path / "a", redis, "a", limits)
     b = replica(tmp_path / "b", redis, "b", limits)
+    for app in (a, b):  # one fixed minute: calls straddling a real minute boundary reset the count
+        app._shared._clock = lambda: 600.0
     statuses = [call(app, body=chat())[0] for app in (a, b, a, b)]
     assert statuses == [200, 200, 200, 429]
 

@@ -67,7 +67,13 @@ jobs:
       - name: Check configuration with Trivy
         run: |
           bash scripts/install-trivy.sh
-          "$RUNNER_TEMP/trivy" config --severity MEDIUM,HIGH,CRITICAL --exit-code 1 .
+          # The charts refuse to render with default values, so a plain scan would skip them
+          # silently. Scan them one by one with placeholder values (ci/scan-values.yaml).
+          "$RUNNER_TEMP/trivy" config --skip-dirs deploy/helm --severity MEDIUM,HIGH,CRITICAL --exit-code 1 .
+          for chart in deploy/helm/*/; do
+            "$RUNNER_TEMP/trivy" config --helm-values "${chart}ci/scan-values.yaml" \
+              --severity MEDIUM,HIGH,CRITICAL --exit-code 1 "$chart"
+          done
 
   trivy:
     name: Vulnerabilities and misconfiguration (Trivy)

@@ -45,6 +45,7 @@ from agentsec.integrations.litellm_policy.families import _JSON_DEPTH, _SERVED, 
 from agentsec.integrations.litellm_policy.joins import _windows
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.cancel import CANCEL
+from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.dlp import (
     MAX_ARG_DEPTH,
     DlpMatch,
@@ -406,7 +407,9 @@ class _CheckerBase:
 
     def __init__(self, config: PluginConfig, scanner: InjectionScanner | None = None) -> None:
         self.config = config
-        self.scanner = _Scanner(scanner or InjectionScanner())  # one for all calls
+        self.scanner = _Scanner(
+            scanner or build_scanner(profile=config.profile)
+        )  # one for all calls
         self.memo = _Memo()
 
     def timeout(self, chars: int) -> float:

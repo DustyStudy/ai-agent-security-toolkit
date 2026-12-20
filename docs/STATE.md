@@ -107,3 +107,8 @@ at startup with a message naming the problem.
   `window_s / 16`.
 - On the gateway, a taint recorded during a tool call reaches the store when that request
   ends. A request on another replica that starts during the call does not see it yet.
+- The SQLite store runs WAL with `synchronous=NORMAL`. A crashed or killed process loses
+  nothing it wrote. A power cut or an OS crash can drop the writes of the last moments
+  (taint, call counts, quota counters) but never corrupts the file. A session tainted just
+  before a power cut can come back clean. Redis keeps what its own persistence settings keep
+  (`appendfsync`).

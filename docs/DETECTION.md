@@ -79,6 +79,37 @@ at least one flagged case; the weaker ones (`authority_claim`, `encoded_blob`,
 only in combination and also feed the LiteLLM policy. Where the egress allowlist below is
 configured, it replaces the markup-based link rules in the output guard.
 
+### The classifier under `strict`
+
+`strict` turns the classifier on, but only as a soft preference: if the extra, the model or the
+service is missing, you get one `RuntimeWarning` and the scanner falls back to the regex rules.
+Setting `classifier.enabled: true` yourself in a config block stays hard: a missing piece is an
+error at build time and `fail_closed` applies.
+
+### Running the classifier as a service
+
+`agentsec classifier serve [--model ID] [--host H] [--port N]` loads the model once in a
+separate process, so agents, the gateway and the PDP do not each load torch.
+
+- Endpoints: `POST /v1/classify` and `GET /healthz`. Bodies are limited to 1 MiB and 64 texts.
+- The bearer token comes only from the `AGENTSEC_CLASSIFIER_TOKEN` environment variable. There
+  is no command-line flag for it, so it never shows in a process list or shell history.
+- It listens on loopback by default; a non-loopback `--host` needs the token. Clients may use
+  plain `http://` for loopback only; a remote service needs `https://`.
+- Point a scanner at it with `classifier.url` or `AGENTSEC_CLASSIFIER_URL`
+  (`agentsec.middleware.classifier.HTTPClassifier` is the client).
+- It keeps no access log, does not echo model errors to callers and does not follow redirects.
+
+### Text in images and PDFs
+
+`pip install "ai-agent-security-toolkit[ocr]"` adds `pillow`, `pytesseract` and `pypdf`. You
+also need the **tesseract binary** on the host: pip cannot install it. Then
+`agentsec.middleware.ocr.screen_attachment(data, mime)` reads the text in an image or a PDF
+(its text layer and embedded images) and scans it like any other untrusted text. Without the
+extra or the binary it returns `available=False` instead of raising, so check that flag: an
+unavailable reader means the attachment was **not** screened. Limits: 20 MiB, 40 megapixels,
+20 pages, 10 s per image and 200,000 characters.
+
 ## Honeytokens
 
 A honeytoken is a fake secret nobody legitimate ever uses. When one shows up in an answer, a
@@ -143,7 +174,7 @@ list the domains they may cite. Reason code: `egress.not_allowlisted`.
 | Key | strict | balanced | monitor |
 |---|---|---|---|
 | `risk.tiers` | `[0.2, 0.5, 0.75]` | `[0.3, 0.6, 0.85]` | `[0.3, 0.6, 0.85]` (never blocks) |
-| `classifier.enabled` | off (needs the extra and a local model) | off | off |
+| `classifier.enabled` | on, as a soft preference (see below) | off | off |
 | `classifier.threshold` | 0.8 | 0.9 | 0.9 |
 | `classifier.fail_closed` | true | false | false |
 | `honeytokens.file` | used when set, blocks | used when set, blocks | used when set, logs |

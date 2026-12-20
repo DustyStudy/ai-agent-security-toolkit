@@ -207,13 +207,16 @@ def _open_shared(url: str) -> StateStore:
 
 
 def _race_worker(url: str, start: float, out: multiprocessing.Queue) -> None:  # type: ignore[type-arg]
-    s = _open_shared(url)
-    while time.time() < start:
-        time.sleep(0.001)
-    won = s.set_if_absent("once", b"x")
-    for _ in range(100):
-        s.incr("count")
-    s.close()
+    try:
+        s = _open_shared(url)
+        while time.time() < start:
+            time.sleep(0.001)
+        won: object = s.set_if_absent("once", b"x")
+        for _ in range(100):
+            s.incr("count")
+        s.close()
+    except BaseException as exc:  # noqa: BLE001 - the parent shows it instead of timing out
+        won = repr(exc)
     out.put(won)
 
 
@@ -225,6 +228,7 @@ def test_atomic_across_processes(shared_url: str) -> None:
     for p in procs:
         p.start()
     wins = [out.get(timeout=60) for _ in procs]
+    assert [w for w in wins if not isinstance(w, bool)] == []
     for p in procs:
         p.join(30)
         assert p.exitcode == 0
@@ -232,6 +236,42 @@ def test_atomic_across_processes(shared_url: str) -> None:
     s = _open_shared(shared_url)
     assert s.get("count") == b"400"
     s.close()
+
+
+def _first_open_worker(folder: str, starts: list[float], out: multiprocessing.Queue) -> None:  # type: ignore[type-arg]
+    errors = []
+    for i, start in enumerate(starts):
+        while time.time() < start:
+            pass
+        try:
+            s = SqliteStore(Path(folder) / f"{i}.db", "race")
+            s.incr("n")
+            s.close()
+        except BaseException as exc:  # noqa: BLE001 - reported to the parent
+            errors.append(repr(exc))
+    out.put(errors)
+
+
+def test_replicas_opening_a_new_sqlite_file_together_all_start(tmp_path: Path) -> None:
+    # Switching a new file to WAL answered "database is locked" at once to about one opener
+    # in five, so replicas starting together on one fresh file failed at startup.
+    ctx = multiprocessing.get_context("spawn")
+    out = ctx.Queue()
+    t0 = time.time() + 3  # spawn is slow on Windows
+    starts = [t0 + 0.2 * i for i in range(8)]
+    procs = [
+        ctx.Process(target=_first_open_worker, args=(str(tmp_path), starts, out)) for _ in range(8)
+    ]
+    for p in procs:
+        p.start()
+    errors = [e for _ in procs for e in out.get(timeout=90)]
+    for p in procs:
+        p.join(30)
+    assert errors == []
+    for i in range(len(starts)):
+        s = SqliteStore(tmp_path / f"{i}.db", "race")
+        assert s.get("n") == b"8"
+        s.close()
 
 
 def _write_then_exit(url: str) -> None:

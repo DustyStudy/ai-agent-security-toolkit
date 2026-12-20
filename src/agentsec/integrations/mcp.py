@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agentsec import rules
+from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.sandbox.guard import Decision, Session, ToolDenied, ToolGuard, Verdict
 from agentsec.types import ToolCall
@@ -357,7 +358,7 @@ def scan_tool_definitions(
     parameter schema (descriptions, enums, defaults, property names), ``_meta``, icons and any
     other field, where injected instructions are usually hidden. This is a heuristic tripwire, not a guarantee: pin definitions and review them as well.
     """
-    scanner = scanner or InjectionScanner()
+    scanner = scanner or build_scanner(service_only=True)
     findings: list[ToolFinding] = []
     for tool in tools:
         name = tool_name(tool)
@@ -428,7 +429,7 @@ def split_tool_names(
     from agentsec.integrations.litellm_policy import join_signals as _join_signals
     from agentsec.integrations.litellm_policy import live as _live
 
-    scanner = scanner or InjectionScanner()
+    scanner = scanner or build_scanner(service_only=True)
     tools = list(tools)
     defs = [_definition(t) for t in tools]
     # Each tool's strings in the order they are rendered, keys included (the scanner reads
@@ -567,7 +568,7 @@ class GuardedMCPClient:
         self._guard = guard
         self._session = session or guard.default_session
         self._pins = pins
-        self._scanner = scanner or InjectionScanner()
+        self._scanner = scanner or build_scanner(service_only=True)
         self._pin_new = pin_new
         self._on_finding = on_finding
         self._taint = taint_results

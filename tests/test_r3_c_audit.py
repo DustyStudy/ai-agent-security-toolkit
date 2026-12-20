@@ -153,21 +153,21 @@ def test_spaced_and_base64_views_add_no_false_positive(text):
 
 
 def test_spaced_and_base64_views_are_linear():
-    # 8x the text in under 16x the time (linear is 7-9x); best of 3 on thread CPU, 20 ms floor.
+    # 8x the text in under 16x the time (linear is 7-11x); best of 5 on thread CPU, 20 ms floor.
+    # Small and large runs alternate so both see the same machine load (xdist skewed them apart).
     import time
 
     from agentsec.middleware.redact import find_sensitive
 
     def took(text):
-        runs = []
-        for _ in range(3):
-            start = time.thread_time()
-            find_sensitive(text, max_scan_chars=len(text))
-            runs.append(time.thread_time() - start)
-        return min(runs)
+        start = time.thread_time()
+        find_sensitive(text, max_scan_chars=len(text))
+        return time.thread_time() - start
 
     for make in (lambda n: "a " * (n // 2), lambda n: ("QUJD" * 8 + " ") * (n // 33)):
-        small, large = took(make(25_000)), took(make(200_000))
+        texts = make(25_000), make(200_000)
+        runs = [(took(texts[0]), took(texts[1])) for _ in range(5)]
+        small, large = min(r[0] for r in runs), min(r[1] for r in runs)
         assert large < 16 * max(small, 0.02), (small, large)
 
 

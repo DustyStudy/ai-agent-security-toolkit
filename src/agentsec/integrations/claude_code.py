@@ -56,7 +56,8 @@ from agentsec.integrations.claude_code_git import (
     prompt_secrets,
 )
 from agentsec.middleware.audit import INJECTION_SIGNAL, AuditLogger, FileSink
-from agentsec.middleware.injection import InjectionScanner, ScanResult
+from agentsec.middleware.classifier import build_scanner
+from agentsec.middleware.injection import ScanResult
 from agentsec.sandbox import Policy, Session, ToolGuard
 from agentsec.sandbox.guard import TAINT_PREFIX as _TAINT_PREFIX
 from agentsec.sandbox.guard import Decision, Verdict
@@ -298,7 +299,7 @@ def _scan_result(
 ) -> HookResult:
     """Scan a PostToolUse event's ``tool_response``; on a hit, taint the session and tell the
     model. The result is already in the model's context, so this only warns and taints."""
-    scanner = InjectionScanner()
+    scanner = build_scanner(service_only=True)
     # A failed call's error text ("error") can carry an order as well (an MCP error body).
     text = "\n".join(_strings([event.get("tool_response"), event.get("error")]))
     limit = scanner.max_scan_chars

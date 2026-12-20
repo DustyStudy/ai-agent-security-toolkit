@@ -11,7 +11,7 @@ import pytest
 
 from agentsec.pdp.engine import BadRequest, Engine, Tenant
 from agentsec.pdp.server import PdpServer
-from agentsec.pdp.sessions import StoreSessions
+from agentsec.pdp.sessions import SessionBusy, StoreSessions
 from agentsec.sandbox import Policy
 from agentsec.state import open_store
 from tests.test_l5_pdp import AUTH, TOKEN, req
@@ -255,3 +255,31 @@ def test_the_hook_without_a_backend_still_uses_state_dir_files(tmp_path: Path) -
     assert ".lock" in files and any(f.endswith(".jsonl") for f in files)
     record = next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8")
     assert record == '{"call": "read_web", "untrusted": true}\n'  # the 0.26.0 format
+
+
+def test_threads_queue_for_a_session_and_still_honour_other_processes_leases() -> None:
+    store = open_store("memory://", "pdp")
+    mine, other_process = StoreSessions(store, wait_s=0.2), StoreSessions(store, wait_s=0.2)
+    held, done = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with mine.locked("s"):
+            held.set()
+            done.wait(5)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    held.wait(5)
+    with pytest.raises(SessionBusy):  # a thread of the same process waits, then fails closed
+        with mine.locked("s"):
+            pass
+    with pytest.raises(SessionBusy):  # the store lease still keeps other processes out
+        with other_process.locked("s"):
+            pass
+    with mine.locked("other"):  # other sessions never wait
+        pass
+    done.set()
+    t.join()
+    with mine.locked("s"), other_process.locked("t"):
+        pass
+    assert mine._local == {}  # no per-session lock outlives its users

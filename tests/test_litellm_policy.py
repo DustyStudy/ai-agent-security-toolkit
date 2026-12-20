@@ -353,7 +353,7 @@ def test_injection_not_blocked_when_disabled_but_audited(setup, tmp_path):
 def test_text_past_the_injection_scan_limit_is_refused(
     setup, tmp_path, monkeypatch, data, call_type
 ):
-    import agentsec.integrations.litellm_policy as policy
+    import agentsec.integrations.litellm_policy.scanning as policy  # where it is read
 
     monkeypatch.setattr(policy, "FINAL_MAX_CHARS", DEFAULT_MAX_SCAN_CHARS)  # the longest read
     b = _blocked("injection", setup().check_request, data, call_type, WHO)
@@ -366,7 +366,7 @@ def test_text_past_the_injection_scan_limit_is_refused(
 def test_text_past_the_scan_limit_is_audited_when_injection_blocking_is_off(
     setup, tmp_path, monkeypatch
 ):
-    import agentsec.integrations.litellm_policy as policy
+    import agentsec.integrations.litellm_policy.scanning as policy  # where it is read
 
     monkeypatch.setattr(policy, "FINAL_MAX_CHARS", DEFAULT_MAX_SCAN_CHARS)
     setup(agentsec_block_on_injection=False).check_request(_chat("a" * 200_001), "acompletion", WHO)
@@ -5711,7 +5711,7 @@ def test_a_string_past_the_scan_limit_is_read_in_windows(setup, monkeypatch) -> 
     read in overlapping windows by both layers, not refused for its size. What a window finds
     still refuses (a secret there is not redacted in place), and past FINAL_MAX_CHARS the
     string is refused unread."""
-    import agentsec.integrations.litellm_policy as policy
+    import agentsec.integrations.litellm_policy.scanning as policy  # where it is read
 
     code = _source(DEFAULT_MAX_SCAN_CHARS + 100_000)
     checker = setup(dlp=REDACT_DLP)
@@ -5976,7 +5976,7 @@ def test_final_body_team_policy_by_the_key(setup, tmp_path) -> None:
 
 
 def test_final_body_bounds_and_unreadable_bodies(setup, monkeypatch) -> None:
-    import agentsec.integrations.litellm_policy as policy
+    import agentsec.integrations.litellm_policy.scanning as policy  # where it is read
 
     checker = setup(agentsec_unguarded_call_types=["arerank"])
     assert _final(checker, None) == ("unreadable", "")

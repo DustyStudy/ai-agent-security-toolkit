@@ -82,3 +82,14 @@ def test_replay_entry_expires_with_the_token():
     v.use_store(store)
     v.verify(token(jti="x", exp=int(time.time()) + 100))
     assert 100 <= seen["ttl"] <= 111  # exp - now + leeway (10)
+
+
+def test_replay_cache_on_memory_store_warns_at_start(tmp_path, caplog):
+    import logging
+
+    from agentsec.gateway.identity import proxy_jwt_verifier
+
+    config = _config(tmp_path, ", replay_cache: true")
+    with caplog.at_level(logging.WARNING, logger="agentsec"):
+        v = proxy_jwt_verifier(config, lambda url: {"keys": []})
+    assert v is not None and any("memory://" in r.getMessage() for r in caplog.records)

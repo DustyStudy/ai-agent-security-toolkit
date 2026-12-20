@@ -119,6 +119,12 @@ def proxy_jwt_verifier(
     if config.proxy_jwt.replay_cache:
         from agentsec.state import open_store
 
+        if config.state_url.startswith("memory:"):
+            _LOG.warning(
+                "identity.proxy_jwt.replay_cache with state.url memory:// remembers tokens in "
+                "this process only: a second replica accepts a token the first already used. "
+                "Set state.url (or AGENTSEC_STATE_URL) to a shared sqlite:// or redis:// store"
+            )
         verifier.use_store(open_store(config.state_url, "gateway"))
     return verifier
 

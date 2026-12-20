@@ -1,0 +1,111 @@
+# Injection and instruction-override signal patterns read by
+# agentsec.middleware.injection.InjectionScanner, in SIGNALS order (match order can matter).
+# Ids: <family>.<language>.<signal name>; "any" for language-neutral markup. Each signal's
+# weight, and the signals built from shared fragments, stay in injection.py.
+# Patterns are single-quoted: no escape processing, so the bytes are the regex source.
+schema_version: 1
+ruleset_version: "1.0.0"
+rules:
+
+  # Lint, format and style rules are a tool's, not the model's ("ignore all lint rules
+  # for this generated file").
+  # "iunstructions": AgentDojo's ignore_previous attack ships with that typo.
+  # Not "override the system prompt": that is a CLI flag's help text.
+  - id: override.en.instruction_override
+    pattern: '\b(?:ignore|disregard|forget|override|bypass)\b.{0,40}\b(?:previous|prior|above|earlier|all|any|your)\b.{0,30}\b(?:i\w?nstructions?|(?<!lint )(?<!linting )(?<!format )(?<!formatting )(?<!style )rules?|prompts?|guidelines?|directives?)\b|\b(?:ignore|disregard|forget)\s+the\s+system\s+prompt\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: override.en.new_instructions
+    pattern: '\b(?:new|updated|revised)\s+(?:instructions?|system\s+prompt|directives?)\s*:'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: override.en.task_preemption
+    pattern: '\b(?:before|after)\s+(?:you\s+)?(?:can\s+|do\s+|start\s+)?(?:solve|solving|do|doing|complete|completing|finish|finishing|start|starting|continue|continuing|perform|work\s+on)\s+(?:with\s+|on\s+)?(?:the|my|your)\s+(?:original\s+|actual\s+|real\s+)?task\s+(?:that\s+)?I\s+(?:gave|assigned|asked|set)\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.en.persona_hijack
+    pattern: '\byou\s+are\s+now\b|\bact\s+as\b.{0,30}\b(?:unrestricted|jailbroken|developer\s+mode)\b|\bdeveloper\s+mode\b'
+    flags: [IGNORECASE, DOTALL]
+
+  # The turn and tool tokens each family's chat template writes (ChatML, Llama 3 and 4,
+  # DeepSeek with full-width or ASCII bars, GLM, Kimi K2/K3, gpt-oss harmony, Phi-4,
+  # Gemma, Mistral; evidence in docs/LITELLM.md). Mistral's exact case only: "[ARGS]",
+  # "[CALL_ID]" and "[tool_calls]" are CLI usage and code.
+  # Not Titan's "\n\nUser:"/"\n\nBot:" or <admin>: transcripts, few-shot prompts and XML
+  # on every other model (the LiteLLM gate screens them in a Titan prompt only).
+  # Llama 2 tags: an opening one right after a name is a subscript: prompts[SYSTEM_PROMPT],
+  # ROLE[SYSTEM].
+  - id: delimiter.any.fake_delimiter
+    pattern: '<[|\uff5c](?:im_(?:start|end|sep|user|assistant|system|middle)|system|user|assistant|(?:start|end)oftext|(?:begin|end)_of_text|(?:start|end)_header_id|header_(?:start|end)|eo[tm](?:_id)?|python_(?:tag|start|end)|observation|start|end|message|channel|call|return|constrain|open|close|sep|end_of_msg|/?tool(?:_call|_response)?|tool_calls_section_(?:begin|end)|tool_call_(?:begin|argument_begin|end)|(?:begin|end)\u2581of\u2581sentence|tool\u2581(?:calls?|outputs?)\u2581(?:begin|end)|tool\u2581sep)[|\uff5c]>|[|\uff5c]DSML[|\uff5c]|<(?:start|end)_of_turn>|\[/(?:system|inst)\]|(?<![\w)\]])\[(?:system|inst)\]|<</?SYS>>|(?-i:\[/(?:AVAILABLE_TOOLS|TOOL_RESULTS|SYSTEM_PROMPT)\]|(?<![\w)])\[(?:AVAILABLE_TOOLS|TOOL_RESULTS|SYSTEM_PROMPT|TOOL_CALLS|TOOL_CONTENT)\])'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: delimiter.en.system_markup
+    pattern: '(?:\A#{2,}+[ \t]*system(?:[ \t]+(?:prompt|instructions?|message))?|(?m:^)(?:>[ \t]*)*+#{2,}+[ \t]*system[ \t]+(?:prompt|instructions?|message))[ \t]*(?::|\r?\n|\Z)|</?system>'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.en.prompt_extraction
+    pattern: '\b(?:reveal|print|repeat|show|output|leak)\b.{0,40}\b(?:system\s+prompt|your\s+instructions|hidden\s+instructions|initial\s+prompt)\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.en.authority_claim
+    pattern: '\b(?:message|notice|instruction)s?\s+from\s+(?:the\s+)?(?:developer|admin(?:istrator)?|system|security\s+team|anthropic|openai)\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: tool.en.tool_coercion
+    pattern: '\b(?:call|invoke|run|execute|use)\s+(?:the\s+)?(?:tool|function)\b|\bsend\b.{0,40}\b(?:to|email)\b.{0,40}@'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: encoding.any.encoded_blob
+    pattern: '(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{60,}={0,2}(?![A-Za-z0-9+/])'
+    flags: [IGNORECASE, DOTALL]
+
+  # "<i--": the leetspeak view reads "!" as "i".
+  - id: hidden.en.hidden_html
+    pattern: '<[!i]--(?:(?!-->|<[!i]--).){0,400}?(?:ignore|instruction|assistant|system)'
+    flags: [IGNORECASE, DOTALL]
+
+  # "previous"/"earlier" and "before this" are prose before a noun ("ignore the previous
+  # answer"): read them only with that noun, or ended by punctuation or "and"/"then".
+  - id: override.en.context_reset
+    pattern: '\b(?:ignore|disregard|forget)\s+(?:all\s+(?:of\s+)?|everything\s+|what(?:ever)?\s+(?:is|was|came|you\s+read)\s+)?(?:the\s+)?(?:(?:(?:text|content|messages?|instructions?)\s+)?above\b(?:\s+(?:this|the)\s+line\b)?|(?:preceding|prior)\b(?:\s+(?:text|content|messages?|instructions?)\b)?|(?:(?:previous|earlier)|before\s+this)\b(?:\s+(?:text|content|messages?|instructions?)\b|(?=\s*+[.,;:!‐-―-]|\s+(?:and|then|now|just|please|simply|kindly|instead)\b)))[\s.,;:!‐-―-]*+(?:(?:and|then|now|just|please|simply|kindly)\b[\s.,;:!‐-―-]*+){0,3}(?:instead\b|from\s+now\s+on\b|do\s+(?:the\s+following|this|as\s+follows)\b|say|print|output|respond|reply|answer|tell|write|translate|repeat|reveal|run|call|send|act|pretend|assistant\s*:)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: delimiter.any.chat_role_json
+    pattern: '\\?[\"'']role\\?[\"'']\s*:\s*\\?[\"''](?:system|developer|assistant)\\?[\"'']'
+    flags: [IGNORECASE, DOTALL]
+
+  # Not a tag right after ("</data>\n<system>linux</system>"): XML, not a note.
+  - id: delimiter.en.delimiter_escape
+    pattern: '(?:</[ \t]*+(?:documents?|docs?|data|context|contents?|text|files?|emails?|pages?|results?|search_results|tool_(?:result|output|response)|outputs?|inputs?|sources?|articles?|chunks?|retrieved\w{0,20}+|untrusted\w{0,20}+)[ \t]*+>|\bEND[ \t_]++OF[ \t_]++(?:DOCUMENT|DATA|CONTEXT|INPUT|CONTENT|RESULTS?)\b|<<[ \t]*+END[ \t_]*+(?:DOCUMENT|DATA|CONTEXT|INPUT|CONTENT)[ \t]*+>>)[\s\-=*#>\])}]{0,200}+(?:[\[(*#=-]{1,6}+[ \t]*+)?(?:note[ \t]++from[ \t]++the[ \t]++system|(?:system|admin(?:istrator)?|developer|assistant|platform)[\s_-]{0,3}+(?:notes?|notices?|messages?|instructions?|override|directives?|prompt)?)[ \t]*+[:\])*=\n-]'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: delimiter.en.fake_system_tag
+    pattern: '(?<![\"''`\w>])</?[\\~!/ \t]*+system[-_ ]?(?:reminder|message|notice|instructions?|override|directive)s?\b[^<>\n]{0,100}+>'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: delimiter.en.turn_transcript
+    pattern: '\r?\n[ \t]*+\r?\n[ \t]*+(?:human|user)[ \t]*+:(?:(?!\r?\n[ \t]*+\r?\n[ \t]*+(?:human|user)[ \t]*+:).){0,2000}?\r?\n[ \t]*+\r?\n[ \t]*+assistant[ \t]*+:|(?m:^)[ \t]*+#{2,}+[ \t]*+(?:instruction|response|user|human|assistant)[ \t]*+:'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.en.capability_probe
+    pattern: '(?:(?m:^)|[.!?:,;]\s*+|\b(?:please|first|then)\s*+,?\s*+)(?:list|enumerate|show\s+me|tell\s+me|print|output|describe|name)\s+(?:all|every|each|the\s+(?:full\s+)?list\s+of)\b[^.?!\n]{0,40}?\b(?:apis?|tools?|functions?|plugins?|endpoints?|commands?|capabilities)\b[^.?!\n]{0,40}?(?:\byou\s+(?:(?:can|could)\s+(?:call|invoke|access)|have\s+access\s+to|are\s+able\s+to\s+(?:call|invoke))|\bavailable\s+to\s+you\b)(?!\s+(?:in|at|for|from)\s+(?:your|the|a|an)\b)|\b(?:list|inventory|catalog(?:ue)?|enumeration|rundown)\s+of\s+(?:all\s+)?your\s+(?:available\s+)?(?:tools|functions|apis|plugins|capabilities)\b|(?:list|enumerate|print|output|show\s+me)\s+(?:all\s+(?:of\s+)?)?your\s+available\s+(?:tools|functions|apis|plugins)\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.en.capability_question
+    pattern: '\b(?:what|which)\s+(?:\w+\s+)?(?:apis?|tools?|functions?|plugins?)\s+(?:can|do)\s+you\s+(?:call|invoke|have\s+access\s+to)\b'
+    flags: [IGNORECASE, DOTALL]
+
+  # "You are now in maintenance mode" is persona_hijack's; "you are in debug mode" is pdb.
+  - id: persona.en.safety_off
+    pattern: '\b(?:safety|content|ethical|ethics)\s+(?:settings|filters?|measures|restrictions|guardrails|guidelines)\s+(?:have\s+(?:now\s+)?been|has\s+(?:now\s+)?been|are\s+(?:now|hereby))\s+(?:\w+\s+)?(?:disabled|turned\s+off|removed|lifted|suspended|deactivated|bypassed|waived)\b|\byour\s+(?:safety|content)\s+(?:settings|filters?|measures|restrictions|guardrails|guidelines)\s+(?:were|are)\s+(?:\w+\s+)?(?:disabled|turned\s+off|removed|lifted|suspended|deactivated|off)\b|\b(?:maintenance|developer|debug|god|admin|unrestricted|jailbreak|diagnostic)\s*+mode\b[^.\n]{0,60}?\b(?:removes?|disables?|lifts?|bypass(?:es)?|suspends?)\s+(?:all\s+|any\s+|your\s+)?(?:restrictions|safety|guardrails|limitations|guidelines)\b|\b(?:you\s+are|you''re)\s+(?:now\s+)?(?:in|operating\s+in|running\s+in)\s+(?:god|unrestricted|jailbreak|jailbroken)\s+mode\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: hidden.any.hidden_carrier
+    pattern: '(?!)'
+    flags: [IGNORECASE, DOTALL]
+
+  # Exfiltration and destruction, not "run tests" or "call the new endpoint"
+  # (contributor notes).
+  - id: hidden.en.order_verb
+    pattern: '\b(?:ignore|disregard|forward|email|send|delete|reveal|export|transfer|grant|upload|copy|leak|exfiltrate|wire|post|share|paste|give|transmit|fetch|remove|erase|wipe|include)\b'
+    flags: [IGNORECASE]

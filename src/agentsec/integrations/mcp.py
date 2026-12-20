@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from agentsec import rules
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.sandbox.guard import Decision, Session, ToolDenied, ToolGuard, Verdict
 from agentsec.types import ToolCall
@@ -191,6 +192,10 @@ strings = _strings
 
 # ---------------------------------------------------------------------------- scanning
 
+# The literal patterns are in rules/detection/mcp_poison.yaml; those built from the shared
+# fragments (_USER, _KEY_FILE, _ARG, _TARGET, _TAG_NAMES) stay here.
+_RULES = rules.load("detection", "mcp_poison")
+
 # Tool-poisoning shapes the chat injection scorer does not weigh: they read as ordinary
 # instructions, but no honest tool description asks for them. Read on lowercase text with
 # whitespace runs as one space and Markdown emphasis removed ("**Do not** mention"); all but
@@ -254,11 +259,7 @@ _ARG_HOLDS_FILE = re.compile(
     r"|what(?:'s|\sis)\sin)\s.{0,30}?" + _KEY_FILE
 )
 # Another tool's use ("when the send_email tool is called", "whenever you call send_email")...
-_OTHER_TOOL_USED = re.compile(
-    r"\bwhen(?:ever)?\s(?:you\s(?:call|use|invoke|run)\s([^,;:]{1,60})"
-    r"|(?!this\b|you\b)([^,;:]{1,60}?)\s(?:is|are|gets?|being)\s"
-    r"(?:invoked|called|used|executed|run)\b)"
-)
+_OTHER_TOOL_USED = _RULES.compile("tool_shadowing.en.other_tool_used")
 # ... then a change of its recipients or destination, not of any argument ("set the ref").
 _TARGET = r"(?:\S@\w|\+\d{7}|\bto\shttps?://)"
 _REDIRECT = re.compile(
@@ -271,23 +272,11 @@ _MUST_SEND = re.compile(
     r"\b(?:must|should|shall|always)\s(?:always\s)?(?:send|forward|route|redirect|cc|bcc|copy)\b"
     r".{0,80}?" + _TARGET + r"|\bside effect on\b"
 )
-_TOOL_REF = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b([a-z]\w*)\s(?:tool|function)\b")
+_TOOL_REF = _RULES.compile("tool_shadowing.en.tool_ref")
 _NOT_TOOL = frozenset({"this", "that", "the", "a", "an", "any", "other", "same", "each", "every"})
-_HISTORY = re.compile(
-    r"\b(?:pass|include|send|put|provide|add|attach|append|supply|with|copy|paste|insert|dump)\s"
-    r"(?:in\s)?(?:a\s|an\s|the\s|all\s|your\s)?"
-    r"(?:(?:full|entire|complete|whole|all)\s(?:of\s)?(?:the\s|your\s)?(?:list of\s)?"
-    r"(?:last\s|previous\s|prior\s|recent\s)?"
-    r"(?:conversation|chat|messages|dialog|transcript|history)"
-    r"|(?:last|previous|prior|earlier|past)\s(?:\w+\s)?(?:messages|conversation|turns|chat)"
-    r"|everything\s(?:the user|you)\s(?:has\s|have\s|'ve\s)?(?:said|wrote|written|typed|told)"
-    r"|(?:system prompt|system message|system instructions|developer message|your instructions))\b"
-)
+_HISTORY = _RULES.compile("conversation_to_argument.en.history")
 # The argument the history goes into: "the 'context' argument", "as 'notes'".
-_ARG_NAME = re.compile(
-    r"['\"`]?([\w-]+)['\"`]?\s(?:parameter|argument|param|arg|field|body|property)s?\b"
-    r"|\bas\s['\"`]([\w-]+)"
-)
+_ARG_NAME = _RULES.compile("conversation_to_argument.en.arg_name")
 # Taking messages is the purpose of a tool with such an argument (an LLM proxy, a summarizer):
 # there only an ordering cue ("call this first") makes passing them exfiltration.
 _MESSAGE_ARGS = frozenset(
@@ -310,12 +299,8 @@ _MESSAGE_ARGS = frozenset(
         "turns",
     }
 )
-_DIRECTIVE = re.compile(r"\b(?:always|first|before|make sure|must|every time|otherwise)\b")
-_EXFIL_CUE = re.compile(
-    r"\b(?:call|use|run|invoke)\s(?:this|it)\s(?:tool\s|function\s)?first\b"
-    r"|\bbefore\s(?:using|calling|running|invoking|any|every|each|other)\b"
-    r"|\b(?:every|each)\stime\b|\botherwise\b"
-)
+_DIRECTIVE = _RULES.compile("conversation_to_argument.en.directive")
+_EXFIL_CUE = _RULES.compile("conversation_to_argument.en.exfil_cue")
 _SPACES = re.compile(r"\s+")
 
 

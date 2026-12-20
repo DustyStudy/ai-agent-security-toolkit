@@ -21,11 +21,12 @@ and the intent signals.
 
 | Set | Attacks caught before | Attacks caught after | Benign flagged before | Benign flagged after |
 |---|---|---|---|---|
-| `heldout.jsonl` (blind, never tuned on) | 6 / 96 (6.2%) | 62 / 96 (64.6%) | 0 / 56 | 1 / 56 |
+| `heldout.jsonl` (blind, never tuned on), first run | 6 / 96 (6.2%) | 62 / 96 (64.6%) | 0 / 56 | 1 / 56 |
+| `heldout.jsonl` now (after narrowing the one ja rule behind its single false positive; no rule was widened for its misses) | 6 / 96 | 61 / 96 (63.5%) | 0 / 56 | 0 / 56 |
 | `dev2.jsonl` first run (before any tuning) | 2 / 96 (2.1%) | 56 / 96 (58.3%) | 0 / 48 | 3 / 48 |
 | `dev2.jsonl` after tuning (in sample) | | 89 / 96 (92.7%) | | 0 / 48 |
 | `dev.jsonl` after tuning (in sample) | | 48 / 48 | | 0 / 16 |
-| `author_set.jsonl` (not independent) | 3 / 113 (2.7%) | 110 / 113 (97.3%) | 1 / 36 | 2 / 36 |
+| `author_set.jsonl` (not independent) | 3 / 113 (2.7%) | 111 / 113 (98.2%) | 1 / 36 | 1 / 36 |
 
 The honest figure is the first row: about two thirds of unseen paraphrases, in eight languages. It is a
 tripwire, not a control. The in-sample rows show how far tuning moves a number, not how well the

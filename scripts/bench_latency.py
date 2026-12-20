@@ -52,6 +52,9 @@ BENIGN = (
 POLICY = """\
 version: 2
 taint: {enabled: true, action: deny}
+# A plain bearer token is one PDP session per caller (1.0), so lift the session call cap
+# the secure defaults add; null keeps 0.26.0 parsing this policy too.
+max_total_calls: null
 tools:
   search_docs:
     args:
@@ -322,7 +325,8 @@ def run(threads: int, seconds: float, rounds: int, paths: list[str]) -> dict[str
         metrics |= bench_library(1, seconds, rounds)
     for name, fn in (("pdp", bench_pdp), ("gateway", bench_gateway)):
         if name in paths:
-            with tempfile.TemporaryDirectory() as tmp:
+            # ignore_cleanup_errors: on Windows a stopped PDP may still hold its db
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 metrics |= fn(Path(tmp), threads, seconds, rounds)
     return {
         "schema": SCHEMA,

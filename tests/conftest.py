@@ -57,6 +57,29 @@ def _agentsec_1_0_defaults(monkeypatch):
     monkeypatch.setattr("agentsec.state.redis.TIMEOUT_S", REDIS_TEST_TIMEOUT_S)
 
 
+def pytest_collection_modifyitems(items):
+    # A backend parameter "redis" (store fixtures, backend=) means a real server: mark it so
+    # the CI redis job selects it with -m redis.
+    for item in items:
+        callspec = getattr(item, "callspec", None)
+        if callspec is not None and "redis" in callspec.params.values():
+            item.add_marker(pytest.mark.redis)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    # CI's redis job: a redis test that skips, for any reason, fails instead.
+    report = (yield).get_result()
+    if (
+        report.skipped
+        and not hasattr(report, "wasxfail")
+        and os.environ.get("AGENTSEC_REQUIRE_REDIS") == "1"
+        and item.get_closest_marker("redis")
+    ):
+        report.outcome = "failed"
+        report.longrepr = f"AGENTSEC_REQUIRE_REDIS=1 but this redis test skipped: {report.longrepr}"
+
+
 @pytest.fixture
 def sample_policy(tmp_path) -> Policy:
     root = tmp_path / "workspace"

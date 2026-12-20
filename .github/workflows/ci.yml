@@ -356,10 +356,9 @@ jobs:
       - name: Redis state store tests
         env:
           AGENTSEC_TEST_REDIS_URL: redis://localhost:6379/0
-          AGENTSEC_REQUIRE_REDIS: "1"  # no server fails the job instead of skipping
-        run: >
-          pytest tests/test_state_store.py tests/test_stage3_pdp.py tests/test_stage3_n_pdp.py
-          -v --no-cov -rs
+          AGENTSEC_REQUIRE_REDIS: "1"  # a redis-marked test that skips fails the job
+        # tests/conftest.py marks every test run on the "redis" backend parameter.
+        run: pytest -m redis tests/ -v --no-cov -rs
 
   toolkit-self-checks:
     # Dogfooding: the toolkit's own CLI validates its example assets and proves the

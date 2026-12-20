@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 from agentsec.state import StateError, prefix
 
@@ -125,6 +126,16 @@ class RedisStore:
                 pass
 
 
+def tls_kwargs(url: str) -> dict[str, Any]:
+    """Extra ``Redis.from_url`` arguments that make ``rediss://`` check the host name."""
+    parts = urlsplit(url)
+    if parts.scheme.lower() == "rediss" and "ssl_cert_reqs" not in parts.query.lower():
+        # redis-py 5 does not check the host name by default (6 does); the URL's own
+        # ssl_check_hostname (allowed only past --allow-plaintext-redis) still wins.
+        return {"ssl_check_hostname": True}
+    return {}
+
+
 def open(url: str, namespace: str) -> RedisStore:  # noqa: A001 - the backend entry point
     try:
         import redis
@@ -133,9 +144,10 @@ def open(url: str, namespace: str) -> RedisStore:  # noqa: A001 - the backend en
             'the redis state backend needs the redis extra: pip install "ai-agent-security-toolkit'
             '[redis]"'
         ) from None
+    extra = tls_kwargs(url)
     try:
         client = redis.Redis.from_url(
-            url, socket_timeout=TIMEOUT_S, socket_connect_timeout=TIMEOUT_S
+            url, socket_timeout=TIMEOUT_S, socket_connect_timeout=TIMEOUT_S, **extra
         )
     except ValueError:
         raise StateError("redis state url is not valid (redis://host:port/db)") from None

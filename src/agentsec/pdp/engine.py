@@ -38,7 +38,7 @@ from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.validators import OutputGuard
 from agentsec.pdp.credentials import DEFAULT_AUDIENCE, DEFAULT_TTL_S, mint_credential
 from agentsec.pdp.sessions import StoreSessions, session_key
-from agentsec.sandbox import Policy
+from agentsec.sandbox import Policy, Session, ToolGuard
 from agentsec.state import ENV as STATE_ENV
 from agentsec.state import StateError, StateStore, open_store, redis_url
 from agentsec.types import Action, Outcome
@@ -55,6 +55,7 @@ REMEDIATION = {
     "tool.approval_required": "A person must approve this call.",
     "tool.secret_in_args": "Remove the credential or sensitive data from the arguments.",
     "budget.exceeded": "The session reached a tool-call limit; start a new session.",
+    "budget.rate_limited": "The session reached the policy's rate limit; wait and retry.",
     "flow.untrusted_to_sink": "The session read untrusted content; a person must approve side effects.",
     "flow.sensitive_to_sink": "The call would send data a sensitive tool returned to a public sink.",
     "input.secret": "Remove the credential from the input and rotate it if it is real.",
@@ -67,11 +68,22 @@ REMEDIATION = {
 }
 
 
+def _flow_state(session: Session) -> tuple[int, int, bool, int, int]:
+    return (
+        len(session.sensitive),
+        len(session.dlp_sensitive),
+        session.sensitive_overflow,
+        len(session.sensitive_sources),
+        session.sensitive_windows,
+    )
+
+
 def _tool_reason_code(reasons: list[str]) -> str:
     text = " ".join(reasons)
     for needle, code in (
         ("not in policy", "tool.undeclared"),
         ("explicitly disabled", "tool.disabled"),
+        ("session rate limit of", "budget.rate_limited"),
         ("limit of", "budget.exceeded"),
         ("sensitive data in arguments", "tool.secret_in_args"),
         ("git commit", "tool.secret_in_args"),
@@ -421,14 +433,24 @@ class Engine:
             "tool_name": tool,
             "tool_response": body["result"],
         }
+        policy = self.rules(caller).policy
         result = handle(
             event,
-            self.rules(caller).policy,
+            policy,
             self.state_dir,
             audit=self.audit,
             local_checks=False,
             sessions=self.sessions,
         )
+        # Write-back data flow, as ToolGuard.record_result does in process: a later call that
+        # sends this result to a public sink is refused, on any replica.
+        key = event["session_id"]
+        with self.sessions.locked(key):
+            state = self.sessions.load(key)
+            before = _flow_state(state)
+            ToolGuard(policy).record_result(tool, body["result"], state)
+            if _flow_state(state) != before:
+                self.sessions.save_flow(key, state)
         if result.stdout:
             context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
             return self._finish(

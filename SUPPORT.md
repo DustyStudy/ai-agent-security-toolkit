@@ -13,6 +13,7 @@ agentsec is free, MIT-licensed and has no telemetry. Support is free too: commun
 - The latest minor release gets bug and security fixes. The previous minor gets security fixes for 90 days after a new minor ships.
 - Stable APIs follow the rules in [docs/API.md](docs/API.md). Preview features (the gateway in 1.0) may change in a minor release with a CHANGELOG note.
 - Not supported: forks, unreleased branches, and agentsec behind a modified or unlisted integration.
+- Releases are published only from tags on `main`, each behind a maintainer approval in a protected GitHub environment (`pypi`, `npm`, `maven-central`; see [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)). PyPI and npm packages carry provenance pointing at this repository: check it (`npm audit signatures`) before you rely on a package.
 
 ## What helps us help you
 

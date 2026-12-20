@@ -4,10 +4,17 @@ name: Publish npm (@agentsec/pdp)
 # exchanges the publish job's OIDC token for a short-lived credential, so no NPM_TOKEN or
 # other static token exists anywhere. The npm trusted publisher must name this workflow
 # (publish-npm.yml) and the `npm` environment. Provenance is generated from the same token.
+#
+# The checks below run from this file, so whoever can push a branch can edit them away and
+# push a sdk-ts-v* tag at that branch. The `npm` environment is the guard they cannot edit:
+# its protection rules (Settings, Environments, `npm`) must require the maintainer as
+# reviewer and limit deployments to sdk-ts-v* tags (RELEASE_CHECKLIST.md, owner actions).
+#
+# Tag pushes only, on purpose (as image.yml): a manual run would execute the workflow file of
+# whatever branch it was started from, with an OIDC token npm accepts.
 on:
   push:
     tags: ["sdk-ts-v*"]
-  workflow_dispatch: # run it against a sdk-ts-v* tag; any other ref stops at the tag check
 
 permissions:
   contents: read
@@ -64,6 +71,8 @@ jobs:
 
   publish:
     needs: verify
+    # Belt and braces with verify's checks: only a sdk-ts-v* tag push reaches the environment.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-ts-v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:

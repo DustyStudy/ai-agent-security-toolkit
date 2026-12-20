@@ -348,6 +348,12 @@ def serve(
             if self.path != "/v1/classify":
                 return self._send(404, {"error": "not found"})
             if not self._authorized():
+                try:  # read a small body first: closing on unread bytes resets the connection
+                    n = int(self.headers.get("Content-Length", "0"))
+                    if 0 < n <= 65536:
+                        self.rfile.read(n)
+                except (ValueError, OSError):
+                    pass
                 return self._send(401, {"error": "unauthorized"})
             try:
                 length = int(self.headers.get("Content-Length", ""))
@@ -532,7 +538,10 @@ def _scan_outcome(result: ScanResult, tiers: tuple[float, float, float]) -> Outc
 
 
 def build_scanner(
-    config: dict[str, Any] | None = None, *, profile: str | None = None
+    config: dict[str, Any] | None = None,
+    *,
+    profile: str | None = None,
+    service_only: bool = False,
 ) -> InjectionScanner:
     """The scanner a config block asks for: ``{"enabled", "url", "model", "threshold",
     "fail_closed", "allow_download", "labels", "channels"}`` under ``classifier``. ``channels``
@@ -547,7 +556,12 @@ def build_scanner(
     and ``fail_closed`` applies. When only the profile turns the classifier on (``strict``), it
     is a preference: if the service does not answer or the model cannot be loaded, the regex
     scanner is returned with one warning, and a later failure of the classifier leaves the regex
-    result standing (``ml_classifier_error`` is recorded) instead of blocking."""
+    result standing (``ml_classifier_error`` is recorded) instead of blocking.
+
+    ``service_only``: a profile-derived preference uses only a classifier service (``url`` or
+    ``$AGENTSEC_CLASSIFIER_URL``), never a model loaded in this process, and falls back to the
+    regex scanner without a warning when none is named. For hooks and library helpers that run
+    once per call or per process."""
     cfg = dict(config or {})
 
     def setting(key: str) -> Any:
@@ -556,6 +570,10 @@ def build_scanner(
     if not setting("enabled"):
         return InjectionScanner()
     demanded = "enabled" in cfg
+    if service_only and not demanded and not (cfg.get("url") or os.environ.get(URL_ENV)):
+        # A short-lived process (a hook, a one-off scan) does not load a model for a profile's
+        # preference: it uses a service if one is named, else the regex scanner, silently.
+        return InjectionScanner()
     try:
         clf = _make_classifier(cfg, require_up=not demanded)
     except (RuntimeError, OSError, ValueError, ImportError) as exc:

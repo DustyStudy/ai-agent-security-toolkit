@@ -173,6 +173,7 @@ class PluginConfig:
     risk: RiskWindow | None = None  # flagged requests per actor (alert only)
     reject_prefill: bool = True  # refuse a request whose last turn is the assistant's
     retrieval: RetrievalPolicy | None = None  # vector-store context: ACL, caps, fences
+    profile: str = profiles.DEFAULT
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any]) -> PluginConfig:
@@ -347,6 +348,7 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
             "risk": risk,
             "reject_prefill": flags["agentsec_reject_assistant_prefill"],
             "retrieval": retrieval,
+            "profile": profile,
         },
         files,
         flags["agentsec_log_content"],

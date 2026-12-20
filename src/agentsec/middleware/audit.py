@@ -573,6 +573,9 @@ def default_chain_key_path() -> Path:
     return base / "audit-chain.key"
 
 
+_WINDOWS_ACL = os.name == "nt"  # its own flag: tests cover the ACL path on any OS
+
+
 def _restrict_windows_acl(path: Path) -> None:
     """Owner-only ACL: inheritance off, full control for the current user and nobody else."""
     import getpass
@@ -612,7 +615,7 @@ def default_chain_key() -> bytes | None:
         if fd >= 0:
             with os.fdopen(fd, "w", encoding="ascii") as fh:
                 fh.write(generate_chain_key() + "\n")
-            if os.name == "nt":
+            if _WINDOWS_ACL:
                 try:
                     _restrict_windows_acl(path)
                 except OSError as e:

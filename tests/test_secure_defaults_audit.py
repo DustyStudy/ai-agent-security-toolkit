@@ -83,7 +83,7 @@ def test_windows_acl_failure_warns_not_crashes(tmp_path, state_dir, monkeypatch,
         raise OSError("icacls missing")
 
     monkeypatch.setattr(audit, "_restrict_windows_acl", boom)
-    monkeypatch.setattr(audit.os, "name", "nt")
+    monkeypatch.setattr(audit, "_WINDOWS_ACL", True)  # not os.name: pathlib would break
     with caplog.at_level(logging.WARNING, logger="agentsec"):
         key = audit.default_chain_key()
     assert key is not None and len(key) >= audit.MIN_CHAIN_KEY_BYTES

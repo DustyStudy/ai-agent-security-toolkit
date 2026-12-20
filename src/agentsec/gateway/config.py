@@ -130,8 +130,8 @@ class GatewayConfig:
     # This process's name among replicas: its audit chain id and the {replica_id} in audit.file.
     replica_id: str = "local"
     shared_state: SharedStateSettings | None = None  # set: limits are shared through Redis
-    state_url: str = "memory://"  # state.url: the jti replay cache and pre-auth limit
-    preauth_per_min: int = 600  # requests per client address a minute before identity; 0: off
+    state_url: str = "memory://"  # state.url: the jti replay cache and auth failure limit
+    auth_failures_per_min: int = 60  # failed authentications per client address a minute; 0: off
     audit_fsync: bool = False
     # agentsec.profiles: fills policy-group mode and tool policy profile where config leaves them
     profile: str = profiles.DEFAULT
@@ -266,7 +266,7 @@ _SECTIONS: dict[str, set[str]] = {
         "allowed_hosts",
         "allowed_origins",
         "allowed_clients",
-        "preauth_per_min",
+        "auth_failures_per_min",
     },
     "admin": {"host", "port"},
     "tls": {"cert_file", "key_file"},
@@ -370,10 +370,10 @@ def _strs(value: Any, where: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _preauth(listen: dict[str, Any]) -> int:
-    value = _typed(listen.get("preauth_per_min", 600), int, "listen.preauth_per_min")
+def _auth_failures(listen: dict[str, Any]) -> int:
+    value = _typed(listen.get("auth_failures_per_min", 60), int, "listen.auth_failures_per_min")
     if value < 0:
-        raise ConfigError("listen.preauth_per_min must be 0 (off) or more")
+        raise ConfigError("listen.auth_failures_per_min must be 0 (off) or more")
     return int(value)
 
 
@@ -1083,7 +1083,7 @@ def load_config(
         replica_id=replica_id,
         shared_state=shared_state,
         state_url=_typed(_section(data, "state").get("url", default_state_url()), str, "state.url"),
-        preauth_per_min=_preauth(listen),
+        auth_failures_per_min=_auth_failures(listen),
         audit_fsync=_typed(audit.get("fsync", False), bool, "audit.fsync"),
         profile=profile,
         sink_plugins=tuple(allow),

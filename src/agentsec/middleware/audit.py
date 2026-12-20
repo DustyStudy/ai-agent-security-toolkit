@@ -139,10 +139,12 @@ class StreamSink:
 class FileSink:
     """Appends JSON lines to a file and resumes the hash chain on restart."""
 
-    def __init__(self, path: str | Path, *, fsync: bool = False) -> None:
+    def __init__(self, path: str | Path, *, fsync: bool | None = None) -> None:
         # Absolute now, so a later chdir neither moves the file nor splits its chain key.
         self.path = Path(os.path.abspath(path))
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if fsync is None:  # AGENTSEC_AUDIT_FSYNC=1: every record on disk before the call returns
+            fsync = os.environ.get(ENV_FSYNC, "").lower() in ("1", "true", "yes")
         self._fsync = fsync
         self._lock = threading.Lock()
 
@@ -542,6 +544,91 @@ def _env_anchoring(file_key: str) -> Any:
 
 _UNSET = _Unset()  # bind(): keep this logger's email key
 
+ENV_STATE_DIR = "AGENTSEC_STATE_DIR"
+ENV_FSYNC = "AGENTSEC_AUDIT_FSYNC"
+ENV_ANCHOR_OPT_OUT = "AGENTSEC_AUDIT_ANCHOR"  # "none": no anchor on purpose, no warning
+_WARNED: set[tuple[str, str]] = set()  # (what, file): each start-up warning once per process
+
+
+def _warn_once(what: str, file_key: str, message: str, *args: Any) -> None:
+    if (what, file_key) not in _WARNED:
+        _WARNED.add((what, file_key))
+        _LOG.warning(message, *args)
+
+
+def default_chain_key_path() -> Path:
+    """Where the chain key made on first run lives: ``$AGENTSEC_STATE_DIR``, else the user's
+    state directory (``%LOCALAPPDATA%\\agentsec``, ``$XDG_STATE_HOME/agentsec`` or
+    ``~/.local/state/agentsec``). Not beside the log: write access to the log should not
+    mean read access to the key."""
+    if os.environ.get(ENV_STATE_DIR):
+        base = Path(os.environ[ENV_STATE_DIR])
+    elif os.name == "nt":
+        base = (
+            Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "agentsec"
+        )
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+        base = Path(xdg) / "agentsec"
+    return base / "audit-chain.key"
+
+
+def _restrict_windows_acl(path: Path) -> None:
+    """Owner-only ACL: inheritance off, full control for the current user and nobody else."""
+    import getpass
+    import subprocess
+
+    try:
+        subprocess.run(  # noqa: S603 - fixed program, path we created
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{getpass.getuser()}:F"],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    except subprocess.SubprocessError as e:
+        raise OSError(str(e)) from None
+
+
+def default_chain_key() -> bytes | None:
+    """The chain key at :func:`default_chain_key_path`, created on first run (32 random bytes,
+    hex, mode 0600; an owner-only ACL on Windows)."""
+    from agentsec.middleware.anchor import generate_chain_key  # imports this module
+
+    path = default_chain_key_path()
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass  # another process made it first: use theirs
+        else:
+            with os.fdopen(fd, "w", encoding="ascii") as fh:
+                fh.write(generate_chain_key() + "\n")
+            if os.name == "nt":
+                try:
+                    _restrict_windows_acl(path)
+                except OSError as e:
+                    _LOG.warning(
+                        "could not set an owner-only ACL on the audit chain key %s (%s): other "
+                        "local users may read it; restrict it, or set AGENTSEC_AUDIT_KEY",
+                        path,
+                        e,
+                    )
+            _LOG.warning(
+                "audit chain key generated at %s (back it up: verifying the log needs it)", path
+            )
+    spec = f"file:{path}"
+    return _load_key(spec, _version(spec))
+
+
+def _blocking(record: Mapping[str, Any]) -> bool:
+    """A block or deny that was enforced: anchored at once, not at the next cadence."""
+    data = record.get("data")
+    data = data if isinstance(data, Mapping) else {}
+    if "block" in (record.get("action"), data.get("action")) or data.get("verdict") == "deny":
+        return True
+    return str(record.get("event", "")).endswith("_blocked") and data.get("enforced") is not False
+
 
 class AuditLogger:
     """Append-only, hash-chained structured logger.
@@ -597,9 +684,36 @@ class AuditLogger:
         file_key = getattr(sink, "chain_key", None)
         if isinstance(chain_key, _Unset):
             spec = os.environ.get("AGENTSEC_AUDIT_KEY") or ""
-            chain_key = _env_chain_key(spec) if file_key else None
+            if not file_key or spec.lower() == "none":
+                chain_key = None
+            elif spec:
+                chain_key = _env_chain_key(spec)
+            else:
+                last = sink.last_record()
+                if last and not _keyed(last):
+                    # Keying an unkeyed file in place is refused below; never fail an upgrade.
+                    chain_key = None
+                    _warn_once(
+                        "unkeyed",
+                        str(file_key),
+                        "audit log %s is unkeyed (written before 1.0 or with "
+                        "AGENTSEC_AUDIT_KEY=none): anyone who can write it can rebuild its "
+                        "chain. Move it aside to start a keyed log",
+                        file_key,
+                    )
+                else:
+                    chain_key = default_chain_key()
         if isinstance(anchoring, _Unset):
             anchoring = _env_anchoring(str(file_key)) if file_key else None
+            if file_key and anchoring is None and os.environ.get(ENV_ANCHOR_OPT_OUT) != "none":
+                _warn_once(
+                    "unanchored",
+                    str(file_key),
+                    "audit log %s is NOT ANCHORED: whoever can write it can cut off its tail "
+                    "undetected. Set AGENTSEC_AUDIT_ANCHOR_DIR, _S3 or _REKOR (and "
+                    "AGENTSEC_AUDIT_SIGNING_KEY), or AGENTSEC_AUDIT_ANCHOR=none to accept this",
+                    file_key,
+                )
         if chain_key is not None and len(chain_key) < MIN_CHAIN_KEY_BYTES:
             raise ValueError(f"chain_key must be at least {MIN_CHAIN_KEY_BYTES} bytes")
         self.agent_id = agent_id
@@ -756,6 +870,9 @@ class AuditLogger:
     def _after(self, record: dict[str, Any], prev_ts: Any = None) -> None:
         if self.anchoring is not None:
             self.anchoring.observe(self, record, prev_ts=prev_ts)
+            if _blocking(record):
+                # Anchored now: a deny is what an intruder most wants to cut from the tail.
+                self.anchoring.anchor(self, wait=True)
         if self.observer is not None:
             try:
                 self.observer(self, record)

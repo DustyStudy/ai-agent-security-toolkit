@@ -23,7 +23,8 @@ def check_startup(config: GatewayConfig) -> None:
     if config.shared_state is not None:
         config.shared_state.url()
     try:
-        key = load_chain_key(os.environ.get("AGENTSEC_AUDIT_KEY") or None)
+        spec = os.environ.get("AGENTSEC_AUDIT_KEY") or ""
+        key = None if spec.lower() == "none" else load_chain_key(spec)  # "": the default key
         if key is not None and len(key) < _ev.MIN_CHAIN_KEY_BYTES:
             raise ValueError(f"chain_key must be at least {_ev.MIN_CHAIN_KEY_BYTES} bytes")
         anchoring_from_env()

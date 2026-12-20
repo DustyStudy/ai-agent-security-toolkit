@@ -130,7 +130,7 @@ class _GatewayCore:
         delivery: list[Any] = []
         self._audit_probe: Callable[[], None] | None = None
         if sink is None:
-            sink = FileSink(config.audit_file)
+            sink = FileSink(config.audit_file, fsync=config.audit_fsync or None)
             # Created owner-only (POSIX; Windows uses the folder's ACL).
             os.close(os.open(sink.path, os.O_CREAT | os.O_WRONLY, 0o600))
             self._audit_probe = sink.check_writable

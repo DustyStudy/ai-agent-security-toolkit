@@ -7,7 +7,7 @@ import json
 import sys
 from typing import Any
 
-from agentsec.commands.evaluate import _write
+from agentsec.commands.evaluate import write as _write
 
 ORDER = 140
 

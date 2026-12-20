@@ -9,7 +9,9 @@ import sys
 
 import agentsec.commands
 from agentsec import __version__
-from agentsec.commands.fuzz import NO_FUZZER, _fuzzer_missing, _no_fuzzer
+from agentsec.commands.fuzz import NO_FUZZER
+from agentsec.commands.fuzz import fuzzer_missing as _fuzzer_missing
+from agentsec.commands.fuzz import no_fuzzer as _no_fuzzer
 
 
 def build_parser() -> argparse.ArgumentParser:

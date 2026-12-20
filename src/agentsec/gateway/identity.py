@@ -15,14 +15,15 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
-from agentsec.gateway.app.common import _LOG, HttpError, Scope
-from agentsec.gateway.app.upstream import _KEY_CHARS
+from agentsec.gateway.app.common import LOG as _LOG
+from agentsec.gateway.app.common import HttpError, Scope
+from agentsec.gateway.app.upstream import KEY_CHARS as _KEY_CHARS
 from agentsec.gateway.config import ConfigError, GatewayConfig, startup_secret
 from agentsec.gateway.proxy_jwt import ProxyJwtVerifier, TokenRejected
 from agentsec.middleware.audit import AuditLogger
 
 if TYPE_CHECKING:
-    from agentsec.gateway.app.limits import _AuditBudget
+    from agentsec.gateway.app.limits import AuditBudget as _AuditBudget
 
 # header mode with identity.header_secret: the sidecar sends the secret in this header, so a
 # loopback peer without it (kubectl port-forward, another container) cannot name users.
@@ -46,9 +47,15 @@ def _client_allowed(
     return peer is not None and any(peer in net for net in nets)
 
 
+client_allowed = _client_allowed
+
+
 def _peer(scope: Scope) -> str | None:
     client = scope.get("client")
     return str(client[0]) if client else None
+
+
+peer = _peer
 
 
 def header_secret(config: GatewayConfig) -> bytes | None:

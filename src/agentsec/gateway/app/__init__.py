@@ -111,9 +111,13 @@ from agentsec.gateway.identity import (
     MIN_HEADER_SECRET_CHARS,
     MIN_HEADER_SECRET_DISTINCT,
     PROXY_SECRET_HEADER,
-    _client_allowed,
-    _peer,
     header_secret,
+)
+from agentsec.gateway.identity import (
+    client_allowed as _client_allowed,
+)
+from agentsec.gateway.identity import (
+    peer as _peer,
 )
 from agentsec.gateway.metrics import CountingSink as CountingSink
 from agentsec.gateway.metrics import Metrics as Metrics

@@ -18,6 +18,9 @@ def _write(path: str | None, text: str) -> None:
         Path(path).write_text(text, encoding="utf-8", newline="\n")
 
 
+write = _write
+
+
 def _positive(value: str) -> int:
     n = int(value)
     if n < 1:

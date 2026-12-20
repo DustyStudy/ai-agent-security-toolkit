@@ -134,6 +134,9 @@ def _verify(
     return result, checkpoints
 
 
+verify = _verify
+
+
 def failed(result: VerifyResult) -> int | None:
     """The exit code for a failed verification (2: keyed log and no key given; 1: tampered),
     after printing why; None when it passed. Shared by verify, summary and export."""

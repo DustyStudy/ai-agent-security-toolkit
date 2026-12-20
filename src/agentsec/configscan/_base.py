@@ -124,6 +124,7 @@ _PINNED_WHOLE = frozenset(
 
 
 _YAML_SUFFIXES = (".yaml", ".yml")
+YAML_SUFFIXES = _YAML_SUFFIXES
 _YAML_SET = "tag:yaml.org,2002:set"
 _YAML_MERGE = "tag:yaml.org,2002:merge"
 # What YAML 1.2 reads as a number where PyYAML (YAML 1.1) reads a string: 1e3, 0o17, 08.

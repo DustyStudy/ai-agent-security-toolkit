@@ -6,10 +6,11 @@ import re
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-from agentsec.configscan.hooks import _unquote
+from agentsec.configscan.hooks import unquote as _unquote
 
 # NAME=value and PowerShell's $env:NAME=value (export, set and declare -x put a word before it).
 _ASSIGNMENT = re.compile(r"(?:\$env:)?([A-Za-z_]\w*)=(.*)", re.DOTALL | re.IGNORECASE)
+ASSIGNMENT = _ASSIGNMENT
 # A shell word (quoted runs kept whole, an unclosed quote runs to the end) or a separator
 # outside quotes: ;, &, | and line breaks end a command line; (, $(, ) and ` open and close
 # a nested one.
@@ -24,6 +25,7 @@ _SH_TOKEN = re.compile(
 )
 _WIN_TOKEN = re.compile(r"""((?:"[^"]*"?|'[^']*'?|\$(?!\()|[^\s"';&|()$])+)|([;&|\n\r()]|\$\()""")
 _LOOSE = re.compile(r"[\\'\"$`^{}]")  # quoting and expansion characters
+LOOSE = _LOOSE
 _SH_PART = re.compile(r"""'([^']*)'?|"((?:\\[\s\S]|[^"\\])*)"?|\\([\s\S])|([^'"\\]+)""")
 # What the shell would still change in a word and agentsec does not work out: a variable,
 # $'...', a brace list, cmd's ^ and %VAR%, PowerShell's backtick; with the shell unknown, also a
@@ -44,6 +46,9 @@ class _Word(str):
 
 def _opaque(word: str) -> bool:
     return getattr(word, "opaque", False)
+
+
+opaque = _opaque
 
 
 def _sh_word(word: str) -> str:
@@ -92,6 +97,7 @@ _PWSH_ENV_EQ = re.compile(r"\$env:[A-Za-z_]\w*=", re.IGNORECASE)
 
 
 _Env = dict[str, list[str]]
+Env = _Env
 _Line = tuple[list[str], _Env]  # a command line's words and the variables its launcher set
 
 
@@ -171,6 +177,9 @@ def _program(word: str) -> str:
     return name[:-4] if name.endswith(".exe") else name
 
 
+program = _program
+
+
 def _pwsh_env(words: list[str]) -> list[str]:
     """PowerShell's ``$env:NAME = value`` and ``${env:NAME}=value`` as one ``$env:NAME=value``."""
     out: list[str] = []
@@ -219,6 +228,9 @@ def _command(words: list[str]) -> tuple[list[str], list[str]]:
     return assigns, words[i:]
 
 
+command = _command
+
+
 def _shell_script(words: list[str]) -> tuple[str, str] | None:
     """The command string a shell launcher runs and the shell (sh, cmd, pwsh): ``sh -c "..."``,
     ``cmd /c ...``, ``pwsh -Command ...``, also behind ``X=1`` words and wrappers (``nohup sh -c``)."""
@@ -260,6 +272,9 @@ def _env_of(assigns: list[str]) -> _Env:
     return {m[1].upper(): [m[2]] for w in assigns if (m := _ASSIGNMENT.fullmatch(w))}
 
 
+env_of = _env_of
+
+
 def _command_lines(value: Any) -> Iterator[_Line]:
     """Each command line a config entry runs, as words with the environment its launching
     shells set: the executable fields only."""
@@ -288,6 +303,9 @@ def _command_lines(value: Any) -> Iterator[_Line]:
             yield from _command_lines(member)
 
 
+command_lines = _command_lines
+
+
 def _env_values(value: Any, env: _Env) -> None:
     """Every string-valued key in the entry (an MCP ``env`` block, settings ``env``), each
     value kept: a dangerous value anywhere is reported."""
@@ -299,6 +317,9 @@ def _env_values(value: Any, env: _Env) -> None:
     elif isinstance(value, list):
         for member in value:
             _env_values(member, env)
+
+
+env_values = _env_values
 
 
 def _assignments(words: list[str], env: _Env) -> tuple[_Env, _Env]:
@@ -318,12 +339,18 @@ def _assignments(words: list[str], env: _Env) -> tuple[_Env, _Env]:
     return _env_of(assigns), _env_of(carried)
 
 
+assignments = _assignments
+
+
 def _docker_options(words: list[str]) -> list[tuple[str, str]]:
     """docker's options as (name, value), read as its flag parser reads them: ``--name=value``
     split at the first ``=``, and a cluster of one-letter options (``-dp 8080:8080``,
     ``-p8080:8080``) whose first value-taking letter takes the rest of the word or the next.
     A word that is not an option or its value is ("", word)."""
     return [(name, value) for name, value, _ in _docker_parse(words)]
+
+
+docker_options = _docker_options
 
 
 def _docker_parse(words: list[str]) -> list[tuple[str, str, int]]:
@@ -352,3 +379,6 @@ def _docker_parse(words: list[str]) -> list[tuple[str, str, int]]:
                     break
                 options.append(("-" + letter, "", i - 1))
     return options
+
+
+docker_parse = _docker_parse

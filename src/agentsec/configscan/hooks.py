@@ -66,6 +66,9 @@ def _unquote(word: str) -> str:
     return _QUOTED.sub(lambda m: m[1] if m[1] is not None else m[2], word)
 
 
+unquote = _unquote
+
+
 def _outside_repo(path: str, *, tilde: bool) -> bool:
     """An absolute path the repository cannot redirect: not relative, not through a ``.`` or
     ``..`` part, not under /proc or /dev (``/proc/self/cwd`` is the working directory), and no

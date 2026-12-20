@@ -9,18 +9,40 @@ from typing import Any
 
 from agentsec.configscan._base import ConfigFinding, ConfigScan, show
 from agentsec.configscan.infra.shell import (
-    _ASSIGNMENT,
-    _LOOSE,
-    _assignments,
-    _command,
-    _command_lines,
-    _docker_options,
-    _docker_parse,
-    _Env,
-    _env_of,
-    _env_values,
-    _opaque,
-    _program,
+    ASSIGNMENT as _ASSIGNMENT,
+)
+from agentsec.configscan.infra.shell import (
+    LOOSE as _LOOSE,
+)
+from agentsec.configscan.infra.shell import (
+    Env as _Env,
+)
+from agentsec.configscan.infra.shell import (
+    assignments as _assignments,
+)
+from agentsec.configscan.infra.shell import (
+    command as _command,
+)
+from agentsec.configscan.infra.shell import (
+    command_lines as _command_lines,
+)
+from agentsec.configscan.infra.shell import (
+    docker_options as _docker_options,
+)
+from agentsec.configscan.infra.shell import (
+    docker_parse as _docker_parse,
+)
+from agentsec.configscan.infra.shell import (
+    env_of as _env_of,
+)
+from agentsec.configscan.infra.shell import (
+    env_values as _env_values,
+)
+from agentsec.configscan.infra.shell import (
+    opaque as _opaque,
+)
+from agentsec.configscan.infra.shell import (
+    program as _program,
 )
 
 # llama.cpp's llama-server (default host 127.0.0.1, no API key) and Ollama, as a config entry

@@ -150,6 +150,7 @@ _OPENER = urllib.request.build_opener(
 # What an API key may hold to be sent as a header: visible ASCII. http.client refuses anything
 # else with an error that quotes the header, key included, into the gateway's own log.
 _KEY_CHARS = re.compile(r"[\x21-\x7e]+")
+KEY_CHARS = _KEY_CHARS
 
 
 def _upstream_request(upstream: Upstream, body: bytes, accept: str) -> urllib.request.Request:

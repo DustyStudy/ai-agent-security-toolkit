@@ -11,7 +11,9 @@ from agentsec.gateway.app.admin import _Admin
 from agentsec.gateway.app.common import HttpError, Receive, Scope, Send
 from agentsec.gateway.app.core import _check_origin_host
 from agentsec.gateway.app.forwarding import _Forwarding
-from agentsec.gateway.identity import IdentityMixin, _client_allowed, _peer
+from agentsec.gateway.identity import IdentityMixin
+from agentsec.gateway.identity import client_allowed as _client_allowed
+from agentsec.gateway.identity import peer as _peer
 from agentsec.gateway.names import owner_key
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
 

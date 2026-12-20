@@ -287,6 +287,9 @@ class _AuditBudget:
             bucket[2] = 0
 
 
+AuditBudget = _AuditBudget
+
+
 def _budget_key(peer: str) -> str:
     """An IPv6 peer's /64, since one host usually owns the whole /64 and can rotate within it."""
     try:

@@ -11,8 +11,10 @@ from typing import Any
 
 import yaml
 
-from agentsec.configscan._base import _YAML_SUFFIXES, MAX_FILE_BYTES, ConfigFinding, show
-from agentsec.configscan.scanner import _read_small, _within
+from agentsec.configscan._base import MAX_FILE_BYTES, ConfigFinding, show
+from agentsec.configscan._base import YAML_SUFFIXES as _YAML_SUFFIXES
+from agentsec.configscan.scanner import read_small as _read_small
+from agentsec.configscan.scanner import within as _within
 
 # ---------------------------------------------------------------------------- vector DBs
 # Self-hosted vector stores ship with authentication off (OWASP RAG cheat sheet §7). Names

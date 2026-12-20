@@ -46,6 +46,7 @@ from agentsec.middleware.validators import (
     SecretLeakValidator,
     Violation,
 )
+from agentsec.policy import load_policy
 from agentsec.sandbox.guard import Session, ToolGuard
 from agentsec.sandbox.policy import Policy, PolicyError, load_yaml_strict
 
@@ -392,9 +393,7 @@ def _load(path: str, key: str, files: dict[str, str], build: Callable[[Any], Any
 def _policy(path: str, key: str, files: dict[str, str], profile: str) -> Policy:
     """A tool policy with the plugin's profile filled in when the file names none, as the
     gateway's ``tool_policy`` does, so its argument checks and budgets apply (the key wins)."""
-    policy: Policy = _load(
-        path, key, files, lambda doc: Policy.from_dict({"profile": profile, **doc})
-    )
+    policy: Policy = _load(path, key, files, lambda doc: load_policy(doc, profile=profile))
     return policy
 
 

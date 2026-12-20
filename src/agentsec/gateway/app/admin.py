@@ -9,7 +9,7 @@ from typing import Any
 
 from agentsec.gateway.app.common import _LOG, ANCHOR_AT_EXIT_S, HttpError, Receive, Scope, Send
 from agentsec.gateway.app.core import _check_origin_host, _GatewayCore
-from agentsec.gateway.identity import _peer
+from agentsec.gateway.identity import peer as _peer
 from agentsec.middleware.siem import BackgroundSink
 
 

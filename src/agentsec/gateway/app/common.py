@@ -45,6 +45,7 @@ PREAUTH_AUDIT_TOTAL_PER_MIN = 60
 PREAUTH_AUDIT_MAX_PEERS = 10_000  # peers tracked; past this, new peers share one bucket
 MAX_STREAM_TOOL_CALLS = 64  # tool-call indexes accepted in one streamed answer
 _LOG = logging.getLogger("agentsec.gateway")
+LOG = _LOG
 # Decision metadata stays readable with log_content off; prompts and answers are still hashed.
 # These hold policy reasons, names and error kinds, never message text.
 AUDIT_KEEP_FIELDS = frozenset(

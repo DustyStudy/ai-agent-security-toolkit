@@ -16,6 +16,9 @@ def _fuzzer_missing(exc: ModuleNotFoundError) -> bool:
     return exc.name == "agentsec.fuzzer" or (exc.name or "").startswith("agentsec.fuzzer.")
 
 
+fuzzer_missing = _fuzzer_missing
+
+
 # The fuzzer is the separate agentsec-fuzz distribution: every other command works without it.
 NO_FUZZER = "agentsec fuzz needs the fuzzer: pip install 'ai-agent-security-toolkit[fuzz]'"
 try:
@@ -253,6 +256,9 @@ def _rate(text: str) -> float:
 def _no_fuzzer(args: argparse.Namespace) -> int:
     print(NO_FUZZER, file=sys.stderr)
     return 2
+
+
+no_fuzzer = _no_fuzzer
 
 
 def _add_fuzz_parsers(sub: Any) -> None:

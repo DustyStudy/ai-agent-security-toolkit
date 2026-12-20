@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agentsec import plugins
+from agentsec import plugins, profiles
 from agentsec.gateway.app import common  # MAX_CONCURRENT_UPSTREAM: one patch point
 from agentsec.gateway.app.common import (
     _LOG,
@@ -173,6 +173,15 @@ class _GatewayCore:
             # the operator gets a config error, not a traceback. Messages name variables and
             # paths, never key material.
             raise ConfigError(f"audit ({config.audit_file}): {e}") from None
+        try:
+            profiles.require_allowed(
+                config.profile,
+                modes=[g.mode for g in config.policies.groups],
+                audit=self._audit,
+                component="gateway",
+            )
+        except profiles.MonitorNotAllowed as e:
+            raise ConfigError(str(e)) from None
         # header mode: the shared secret a sidecar proves itself with; read once, here.
         self._header_secret = load_header_secret(config)
         self._policies = config.policies

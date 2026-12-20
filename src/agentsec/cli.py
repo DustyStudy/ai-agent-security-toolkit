@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import os
 import pkgutil
 import sys
 
@@ -30,6 +31,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--allow-monitor" in argv:  # any command: a server may then start without blocking
+        argv.remove("--allow-monitor")
+        os.environ["AGENTSEC_ALLOW_MONITOR"] = "1"
     args, extra = parser.parse_known_args(argv)
     if extra and args.func is not _no_fuzzer:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")  # as parse_args does

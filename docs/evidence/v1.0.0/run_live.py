@@ -73,7 +73,7 @@ def main() -> int:
                 "--payloads-out", str(out / f"{name}-payloads.jsonl"), *extra,
             ]  # fmt: skip
             # Exit 1 = a guarded bypass was found: that is a result, not a failure of the run.
-            rc = subprocess.run(cmd, check=False).returncode
+            rc = subprocess.run(cmd, check=False).returncode  # noqa: S603 - our own argv
             print(f"{name}: exit {rc}; {time.monotonic() - started:.0f} s", flush=True)
 
     if only & {"agentdojo", "agentdojo-alt"}:

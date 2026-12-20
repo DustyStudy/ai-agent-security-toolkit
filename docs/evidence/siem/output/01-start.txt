@@ -1,0 +1,3 @@
+$ docker run -d --name agentsec-siem-evidence -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true -e DISABLE_INSTALL_DEMO_CONFIG=true -e OPENSEARCH_JAVA_OPTS='-Xms512m -Xmx512m' opensearchproject/opensearch:3
+8f7e771a81633bbd96d0faadee0fee67abda84a6b3905bd9b4c1c34a8c1eb0fa
+[exit 0]

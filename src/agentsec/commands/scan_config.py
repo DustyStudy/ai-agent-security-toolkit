@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from agentsec.commands._scan_shim import INSTALL, have_scan, need_scan
 from agentsec.configscan import (
     ACCEPTABLE,
     ConfigFinding,
@@ -17,16 +18,20 @@ from agentsec.configscan import (
     load_pins,
     save_pins,
     scan_config,
-    scan_vector_dbs,
     show,
     split_accepted,
 )
-from agentsec.inventory import findings_sarif
 
 ORDER = 40
 
 
 def cmd_scan_config(args: argparse.Namespace) -> int:
+    if args.vector_db and not need_scan("scan-config --vector-db"):
+        return 1
+    if args.sarif and not need_scan("scan-config --sarif"):
+        return 1
+    if not have_scan():  # the model-server checks are not registered either
+        print(f"note: model-server checks need agentsec-scan: {INSTALL}", file=sys.stderr)
     if args.update_pins and not args.pins:
         print("error: --update-pins needs --pins FILE", file=sys.stderr)
         return 2
@@ -62,6 +67,8 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
         accepted[item_id] = acceptance(fingerprint, args.reason, tuple(sorted(kinds)))
     blocking, waived = split_accepted(scan, accepted)
     if args.vector_db:  # blocking: also stops --update-pins
+        from agentsec.configscan import scan_vector_dbs
+
         try:
             blocking += scan_vector_dbs(args.path)
         except OSError as exc:
@@ -69,6 +76,8 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
             return 2
     findings = blocking + pin_findings
     if args.sarif:
+        from agentsec.inventory import findings_sarif
+
         Path(args.sarif).write_text(
             json.dumps(findings_sarif(findings), indent=2), encoding="utf-8", newline="\n"
         )

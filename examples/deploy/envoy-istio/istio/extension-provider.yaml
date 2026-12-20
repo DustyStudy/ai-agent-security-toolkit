@@ -1,0 +1,29 @@
+# Mesh config: registers the agentsec PDP as an ext_authz provider named "agentsec-pdp".
+# Merge `extensionProviders` into the `mesh` key of the `istio` ConfigMap in istio-system
+# (or set it as meshConfig in your IstioOperator / Helm values, as below).
+#
+# NOT RUN: there was no cluster to apply it to. See ../README.md.
+apiVersion: install.istio.io/v1alpha1
+kind: IstioOperator
+metadata:
+  name: agentsec-pdp-provider
+spec:
+  meshConfig:
+    extensionProviders:
+    - name: agentsec-pdp
+      envoyExtAuthzHttp:
+        service: agentsec-pdp.agentsec.svc.cluster.local
+        port: 8787
+        pathPrefix: /envoy/ext_authz
+        failOpen: false                  # PDP down = denied
+        statusOnError: "403"
+        timeout: 5s
+        includeRequestBodyInCheck:
+          maxRequestBytes: 1048576
+          allowPartialMessage: false     # over the limit: 413 (the PDP also refuses partial bodies)
+        includeRequestHeadersInCheck: ["x-agentsec-identity"]
+        # The PDP authenticates its caller by this header. The value here is fixed text in the
+        # mesh config, readable by whoever can read the istio ConfigMap: see the README.
+        includeAdditionalHeadersInCheck:
+          x-agentsec-pdp-token: REPLACE_WITH_A_PDP_TOKEN_OF_32_OR_MORE_CHARACTERS
+        headersToUpstreamOnAllow: ["x-agentsec-credential", "x-agentsec-decision"]

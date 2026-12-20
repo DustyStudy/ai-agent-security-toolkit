@@ -1,0 +1,8 @@
+agentsec PDP {{ .Chart.AppVersion }}: one replica, {{ if .Values.tls.existingSecret }}TLS{{ if .Values.tls.clientCaSecret }} with client certificates{{ end }}{{ else }}plain HTTP behind your mesh's TLS{{ end }}, port {{ .Values.service.port }}.
+
+Callers send Authorization: Bearer <token> from the tokens Secret ({{ .Values.tokens.existingSecret }}).
+{{- if .Values.audit }}
+Audit chain: /var/lib/agentsec/audit.jsonl in the pod (verify with agentsec audit verify).
+{{- end }}
+
+Check it:  kubectl logs {{ include "agentsec.fullname" . }}-0 -c pdp   (prints "agentsec pdp: listening on ...")

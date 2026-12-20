@@ -63,7 +63,7 @@ jobs:
         env:
           AGENTSEC_REQUIRE_NETNS: "1"  # fail, not skip, the isolation tests if setup is missing
         run: >
-          pytest -v --cov=agentsec --cov-report=term-missing --cov-fail-under=90
+          pytest -v --cov=agentsec --cov-report=term-missing --cov-fail-under=92
           --junitxml=reports/junit.xml --cov-report=xml:reports/coverage.xml
           --cov-report=html:reports/htmlcov
 
@@ -143,15 +143,23 @@ jobs:
           python -m pip install --require-hashes -r requirements/requirements-release-tools.txt
           python -m build --no-isolation  # same as release: backend from the hashed lock
           python scripts/build_fuzz_dist.py
+          python scripts/build_scan_dist.py
+          python scripts/build_litellm_dist.py
           python -m twine check --strict dist/*
 
       - name: Main wheel has its data files and no fuzzer; agentsec-fuzz has only the fuzzer
         run: |
           python - <<'PY'
-          import glob, zipfile
+          import glob, os, zipfile
           names = zipfile.ZipFile(glob.glob("dist/ai_agent_security_toolkit-*.whl")[0]).namelist()
           for needed in ("agentsec/py.typed", "agentsec/pdp/openapi.yaml"):
               assert needed in names, f"missing from wheel: {needed}"
+          # Every rule file and JSON schema in the source tree ships: a missing one fails at import.
+          for pattern in ("agentsec/rules/*/*.yaml", "agentsec/schemas/*.json"):
+              tree = sorted(os.path.relpath(p, "src").replace(os.sep, "/") for p in glob.glob("src/" + pattern))
+              assert tree, f"nothing matches {pattern} in the source tree"
+              missing = [p for p in tree if p not in names]
+              assert not missing, f"missing from wheel: {missing}"
           leaked = [n for n in names if n.startswith("agentsec/fuzzer/")]
           assert not leaked, f"fuzzer in the main wheel: {leaked}"
           fuzz = zipfile.ZipFile(glob.glob("dist/agentsec_fuzz-*.whl")[0]).namelist()
@@ -160,12 +168,19 @@ jobs:
           assert not other, f"agentsec-fuzz ships more than the fuzzer: {other}"
           PY
 
+      - name: Core, agentsec-scan and agentsec-litellm split (tests/test_dist_split.py)
+        # Builds the wheels itself (about 70 s): the core wheel has no scan infra, workflowscan,
+        # inventory or LiteLLM modules; the two new distributions ship only their own files.
+        run: |
+          python -m pip install --require-hashes -r requirements/requirements-dev.txt
+          python -m pytest tests/test_dist_split.py -v --no-cov -p no:cacheprovider
+
       - name: Production install (main wheel only) works without the fuzzer
         run: |
           python -m venv prod-env
           prod-env/bin/python -m pip install --require-hashes -r requirements/requirements-runtime.txt
           prod-env/bin/python -m pip install --no-deps dist/ai_agent_security_toolkit-*.whl
-          prod-env/bin/python -c "import importlib.util as u, agentsec.sandbox, agentsec.middleware, agentsec.inventory; assert u.find_spec('agentsec.fuzzer') is None"
+          prod-env/bin/python -c "import importlib.util as u, agentsec.sandbox, agentsec.middleware, agentsec.configscan, agentsec.integrations.litellm_policy; assert all(u.find_spec(m) is None for m in ('agentsec.fuzzer', 'agentsec.inventory', 'agentsec.configscan.infra'))"
           prod-env/bin/agentsec --help > /dev/null
           prod-env/bin/agentsec policy --help > /dev/null
           # The fuzz commands say how to install the fuzzer instead of crashing.
@@ -349,6 +364,46 @@ jobs:
             fuzz-report.html
           if-no-files-found: ignore
           retention-days: 14
+
+  helm:
+    # Both charts lint and render with the values a real install must supply; the defaults
+    # must refuse to render (missing peers, secrets or identity), which is part of the hardening.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: helm lint and template (helm from the runner image)
+        run: |
+          helm version
+          gw=(--set 'sidecars[0].name=proxy' --set 'sidecars[0].image=proxy:1'
+              --set 'config.identity.header_secret=env:AGENTSEC_PROXY_SECRET'
+              --set 'networkPolicy.ingressFrom[0].podSelector.matchLabels.app=ingress'
+              --set 'networkPolicy.egress.upstreams[0].ipBlock.cidr=10.0.0.0/8')
+          pdp=(--set tokens.existingSecret=pdp-tokens --set tls.existingSecret=pdp-tls
+               --set 'networkPolicy.ingressFrom[0].podSelector.matchLabels.app=agent')
+          helm lint --strict deploy/helm/agentsec-gateway "${gw[@]}"
+          helm template t deploy/helm/agentsec-gateway "${gw[@]}" > /dev/null
+          helm lint --strict deploy/helm/agentsec-pdp "${pdp[@]}"
+          helm template t deploy/helm/agentsec-pdp "${pdp[@]}" --set tls.clientCaSecret=pdp-ca \
+            --set signingKey.existingSecret=pdp-signing > /dev/null
+          helm template t deploy/helm/agentsec-pdp "${pdp[@]}" --set tls.existingSecret= --set allowPlainHttp=true > /dev/null
+          # Unsafe or incomplete values must fail.
+          for chart in agentsec-gateway agentsec-pdp; do
+            if helm template t "deploy/helm/$chart" > /dev/null 2>&1; then
+              echo "::error::$chart rendered with default values"; exit 1
+            fi
+          done
+          if helm template t deploy/helm/agentsec-pdp "${pdp[@]}" --set tls.existingSecret= > /dev/null 2>&1; then
+            echo "::error::agentsec-pdp rendered plain HTTP without allowPlainHttp"; exit 1
+          fi
 
   container:
     # The gateway image builds from the hash-pinned locks and serves /healthz as it should be

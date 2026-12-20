@@ -1,0 +1,2 @@
+$ curl -s -XPUT http://127.0.0.1:19200/agentsec-ocsf -H 'content-type: application/json' -d @mapping-ocsf.json
+{"acknowledged":true,"shards_acknowledged":true,"index":"agentsec-ocsf"}[exit 0]

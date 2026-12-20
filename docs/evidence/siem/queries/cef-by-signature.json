@@ -1,0 +1,1 @@
+{"size":0,"aggs":{"vendor":{"terms":{"field":"cef.vendor.keyword"}},"signature":{"terms":{"field":"cef.signature_id.keyword"},"aggs":{"act":{"terms":{"field":"cef.ext.act.keyword","missing":"(none)"}}}}}}

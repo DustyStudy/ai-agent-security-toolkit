@@ -76,6 +76,7 @@ from agentsec.middleware.risk import RiskWindow
 from agentsec.middleware.siem import BackgroundSink
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.policy_hook import HttpPolicyHook
+from agentsec.state import StateStore, default_url, open_store
 
 
 class _LeasedSink:
@@ -212,8 +213,26 @@ class _GatewayCore:
                 if self._shared is None
                 else _SharedBudget(self._shared, config.tokens_per_user_per_day)
             )
+        # AGENTSEC_STATE_URL (sqlite:/// or redis://): MCP taint and the risk window are shared
+        # by every replica and survive a restart. Unset: per process, as before.
+        state_url = default_url()
+        self._state: StateStore | None = (
+            None if state_url.startswith("memory:") else open_store(state_url, "gateway")
+        )
+        if self._state is None and (config.risk is not None or config.mcp_upstreams):
+            _LOG.warning(
+                "state: memory:// keeps MCP taint and the risk window per process; a restart "
+                "or another replica starts clean. Set AGENTSEC_STATE_URL to share them."
+            )
         self._risk = (
-            None if config.risk is None else RiskWindow(**config.risk, clock=clock, key=owner_key)
+            None
+            if config.risk is None
+            else RiskWindow(
+                **config.risk,
+                clock=clock if self._state is None else wall_clock,
+                key=owner_key,
+                store=self._state,
+            )
         )
         self._preauth_audit = _AuditBudget(PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_PER_MIN, clock)
         self._refused_audit = _AuditBudget(
@@ -283,6 +302,7 @@ class _GatewayCore:
                 clock=clock,
                 blocklist=self._blocklist,
                 hook_args=self.policy_hook_args,
+                store=self._state,
                 **extra,
             )
         self._audit.log(

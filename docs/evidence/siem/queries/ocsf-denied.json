@@ -1,0 +1,1 @@
+{"size":20,"query":{"bool":{"filter":[{"term":{"activity_name.keyword":"tool_decision"}},{"term":{"action.keyword":"Denied"}}]}},"sort":[{"unmapped.seq":"asc"}],"_source":["unmapped.seq","time","severity_id","action","disposition","resources","unmapped.data.reason_code","unmapped.data.reasons"]}

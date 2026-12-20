@@ -1,0 +1,47 @@
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "agentsec.serviceAccount" . }}
+  labels:
+    {{- include "agentsec.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+{{- end }}
+{{- /* No PodDisruptionBudget: the chart runs one replica, and minAvailable 1 would block node drains. */}}
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+{{- if not $np.ingressFrom }}
+{{- fail "networkPolicy.ingressFrom must name the callers that may reach the PDP (agents, gateways, Envoy), or set networkPolicy.enabled: false if another layer filters traffic" }}
+{{- end }}
+{{- /* An empty peer ({}) or a bare namespaceSelector: {} matches everything: a typo, not a peer. */}}
+{{- range $np.ingressFrom }}
+{{- $ns := and (kindIs "map" .) (hasKey . "namespaceSelector") (not (default dict .namespaceSelector).matchLabels) (not (default dict .namespaceSelector).matchExpressions) }}
+{{- $pod := or (not (kindIs "map" .)) (not .podSelector) (and (not .podSelector.matchLabels) (not .podSelector.matchExpressions)) }}
+{{- if or (not .) (and $ns $pod) }}
+{{- fail (printf "networkPolicy.ingressFrom has a peer that matches every pod or address (%s); name the peers" (toJson .)) }}
+{{- end }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "agentsec.fullname" . }}
+  labels:
+    {{- include "agentsec.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "agentsec.selector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- toYaml $np.ingressFrom | nindent 8 }}
+      ports:
+        - port: {{ .Values.port }}
+          protocol: TCP
+  egress:
+    {{- with $np.egress }}
+    {{- toYaml . | nindent 4 }}
+    {{- else }} []
+    {{- end }}
+{{- end }}

@@ -1,0 +1,191 @@
+"""``sqlite:///path``: a store in one SQLite file, shared by every process on this host.
+
+``sqlite:///state.db`` is relative to the working directory, ``sqlite:////var/lib/x.db`` (four
+slashes) is absolute, and on Windows ``sqlite:///C:/agentsec/state.db``. The file is opened in
+WAL mode, so readers do not block the writer; ``set_if_absent`` and ``incr`` are single
+transactions, atomic across threads and processes. It survives a restart. It is not for a
+network filesystem (WAL needs shared memory on one host): use Redis across hosts.
+
+Expiry uses the wall clock, because a monotonic clock is not shared between processes: a
+clock stepped backwards keeps entries alive longer, never shorter. Expired rows read as absent
+and are purged now and then.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from agentsec.state import StateError, prefix
+
+__all__ = ["SqliteStore", "open"]
+
+BUSY_TIMEOUT_S = 10.0  # a writer waits this long for another process's transaction
+PURGE_EVERY = 256  # writes between sweeps of expired rows
+
+_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS kv ("
+    "key TEXT PRIMARY KEY, value BLOB NOT NULL, expires REAL) WITHOUT ROWID"
+)
+
+
+class SqliteStore:
+    def __init__(
+        self, path: str | Path, namespace: str, *, clock: Callable[[], float] = time.time
+    ) -> None:
+        self._prefix = prefix(namespace)
+        self._now = clock
+        self._lock = threading.Lock()  # one connection, shared by this process's threads
+        self._writes = 0
+        path = str(path)
+        if path != ":memory:":
+            _create_private(Path(path))
+        try:
+            # Autocommit (isolation_level=None): transactions are the explicit BEGIN IMMEDIATE.
+            self._db: sqlite3.Connection | None = sqlite3.connect(
+                path, timeout=BUSY_TIMEOUT_S, isolation_level=None, check_same_thread=False
+            )
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.execute(_SCHEMA)
+        except sqlite3.Error as exc:
+            raise StateError(f"sqlite state store {path!r}: {exc}") from None
+
+    def _key(self, key: str) -> str:
+        return self._prefix + key
+
+    def _expires(self, ttl: float | None) -> float | None:
+        if ttl is None:
+            return None
+        if ttl <= 0:
+            raise ValueError("ttl must be positive seconds, or None for no expiry")
+        return self._now() + ttl
+
+    def _run(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        with self._lock:
+            if self._db is None:
+                raise StateError("state store is closed")
+            try:
+                return fn(self._db)
+            except sqlite3.Error as exc:
+                # Locked past the timeout, disk full, a corrupt file: callers fail closed.
+                raise StateError(f"sqlite state store: {exc}") from None
+
+    def _wrote(self, db: sqlite3.Connection) -> None:
+        self._writes += 1
+        if self._writes % PURGE_EVERY == 0:
+            db.execute("DELETE FROM kv WHERE expires IS NOT NULL AND expires <= ?", (self._now(),))
+
+    def get(self, key: str) -> bytes | None:
+        def run(db: sqlite3.Connection) -> bytes | None:
+            row = db.execute(
+                "SELECT value FROM kv WHERE key = ? AND (expires IS NULL OR expires > ?)",
+                (self._key(key), self._now()),
+            ).fetchone()
+            return None if row is None else bytes(row[0])
+
+        result: bytes | None = self._run(run)
+        return result
+
+    def set(self, key: str, value: bytes, ttl: float | None = None) -> None:
+        expires = self._expires(ttl)
+
+        def run(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT OR REPLACE INTO kv (key, value, expires) VALUES (?, ?, ?)",
+                (self._key(key), bytes(value), expires),
+            )
+            self._wrote(db)
+
+        self._run(run)
+
+    def set_if_absent(self, key: str, value: bytes, ttl: float | None = None) -> bool:
+        expires = self._expires(ttl)
+
+        def run(db: sqlite3.Connection) -> bool:
+            # One statement, so atomic: insert, or take over a row only if it has expired.
+            cur = db.execute(
+                "INSERT INTO kv (key, value, expires) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                "expires = excluded.expires WHERE kv.expires IS NOT NULL AND kv.expires <= ?",
+                (self._key(key), bytes(value), expires, self._now()),
+            )
+            self._wrote(db)
+            return cur.rowcount == 1
+
+        stored: bool = self._run(run)
+        return stored
+
+    def incr(self, key: str, amount: int = 1, ttl: float | None = None) -> int:
+        expires = self._expires(ttl)
+
+        def run(db: sqlite3.Connection) -> int:
+            k = self._key(key)
+            db.execute("BEGIN IMMEDIATE")  # takes the write lock first: no lost update
+            try:
+                now = self._now()
+                row = db.execute(
+                    "SELECT value, expires FROM kv WHERE key = ? "
+                    "AND (expires IS NULL OR expires > ?)",
+                    (k, now),
+                ).fetchone()
+                if row is None:
+                    value, deadline = amount, expires
+                else:
+                    try:
+                        value = int(bytes(row[0])) + amount
+                    except ValueError:
+                        raise StateError(f"state key {key!r} does not hold an integer") from None
+                    deadline = row[1]  # an existing key keeps its window
+                db.execute(
+                    "INSERT OR REPLACE INTO kv (key, value, expires) VALUES (?, ?, ?)",
+                    (k, str(value).encode(), deadline),
+                )
+                self._wrote(db)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            return value
+
+        result: int = self._run(run)
+        return result
+
+    def delete(self, key: str) -> None:
+        self._run(lambda db: db.execute("DELETE FROM kv WHERE key = ?", (self._key(key),)))
+
+    def close(self) -> None:
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
+
+
+def _create_private(path: Path) -> None:
+    """Create the file owner-only (0600 on POSIX): it holds taint and replay state."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+    except OSError as exc:
+        raise StateError(f"sqlite state store {str(path)!r}: {exc}") from None
+
+
+def path_of(url: str) -> str:
+    """The file a ``sqlite:///...`` URL names (SQLAlchemy's convention)."""
+    scheme, sep, rest = url.partition("://")
+    if scheme.lower() != "sqlite" or not sep or not rest.startswith("/") or len(rest) < 2:
+        raise StateError(f"sqlite state url must be sqlite:///path, got {url!r}")
+    path = rest[1:]  # sqlite:///rel.db -> rel.db, sqlite:////abs.db -> /abs.db
+    if "?" in path or "#" in path:
+        raise StateError("sqlite state url takes no query or fragment")
+    return path
+
+
+def open(url: str, namespace: str) -> SqliteStore:  # noqa: A001 - the backend entry point
+    return SqliteStore(path_of(url), namespace)

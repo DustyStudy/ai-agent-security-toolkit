@@ -1,0 +1,21 @@
+{
+  "properties": {
+    "schema": {
+      "name": "AgentSec_CL",
+      "columns": [
+        {"name": "TimeGenerated", "type": "datetime"},
+        {"name": "Activity", "type": "string", "description": "agentsec event: tool_request, tool_decision, dlp_match, ..."},
+        {"name": "Action", "type": "string", "description": "OCSF action: Allowed, Denied, Observed, Ask"},
+        {"name": "Severity", "type": "int", "description": "OCSF severity_id 1 (informational) to 5 (critical)"},
+        {"name": "Actor", "type": "string"},
+        {"name": "SessionId", "type": "string"},
+        {"name": "Tool", "type": "string"},
+        {"name": "ReasonCode", "type": "string"},
+        {"name": "Seq", "type": "long", "description": "position in the hash-chained audit file"},
+        {"name": "RecordHash", "type": "string"},
+        {"name": "PrevHash", "type": "string"},
+        {"name": "Data", "type": "dynamic", "description": "the audit record's redacted data"}
+      ]
+    }
+  }
+}

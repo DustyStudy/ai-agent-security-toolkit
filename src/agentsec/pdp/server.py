@@ -10,29 +10,40 @@
 * ``GET /healthz``: no auth, no detail.
 
 Limits: a body over ``max_body`` bytes is 413, a request without Content-Length is 411, a
-slow client times out after ``io_timeout_s``, more than ``max_concurrent`` requests in flight
-are 503. Every failure is a non-200 answer, which every agentsec client reads as ``block``.
+slow client times out after ``io_timeout_s``, more than ``max_concurrent`` connections open
+(a ceiling on threads, taken before the caller is known) are dropped. Per caller, after
+authentication: more than ``caller_concurrent`` checks in flight, or ``requests_per_minute``
+in a minute, are 429 with ``Retry-After``; a tenant entry may set its own. Quotas are counted
+in the engine's state store, so replicas sharing it share them. Every failure is a non-200
+answer, which every agentsec client reads as ``block``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import ssl
 import sys
 import threading
+import time
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+from agentsec import metrics
+from agentsec.pdp import auth as _auth
 from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, bearer_token, find_caller
 from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
 from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
 from agentsec.pdp.engine import BadRequest, Engine, decision
 from agentsec.sandbox.policy_hook import is_loopback as _is_loopback
 from agentsec.sandbox.policy_hook import unique_keys as _unique_keys
+from agentsec.state import StateError
 
 SPEC = Path(__file__).with_name("openapi.yaml")
+ACTIVE_TTL_S = 900  # a crashed replica's in-flight count is forgotten after this
 ENVOY_PREFIX = "/envoy/ext_authz"
 _CHECKS = {
     "/v1/check/input": "check_input",
@@ -58,14 +69,16 @@ class PdpServer(ThreadingHTTPServer):
         self,
         address: tuple[str, int],
         engine: Engine,
-        tokens: dict[str, str],
+        tokens: Mapping[str, str],
         *,
         max_body: int = 1 << 20,
         io_timeout_s: float = 10.0,
-        max_concurrent: int = 64,
+        max_concurrent: int = 256,
         tls: ssl.SSLContext | None = None,
         allow_plain_http: bool = False,
         envoy_identity_header: str | None = None,
+        caller_concurrent: int = 16,
+        requests_per_minute: int | None = None,
     ) -> None:
         """``envoy_identity_header``: a header Envoy sets from the client's authenticated
         identity (a jwt_authn claim, the mTLS SAN). An Envoy ``tools/call`` needs it: taint and
@@ -82,9 +95,13 @@ class PdpServer(ThreadingHTTPServer):
         self.tokens = tokens
         self.max_body = max_body
         self.io_timeout_s = io_timeout_s
+        if caller_concurrent < 1 or (requests_per_minute is not None and requests_per_minute < 1):
+            raise ValueError("per-caller quotas must be at least 1")
         self.slots = threading.BoundedSemaphore(max_concurrent)
         self.tls = tls
         self.envoy_identity_header = envoy_identity_header
+        self.caller_concurrent = caller_concurrent
+        self.requests_per_minute = requests_per_minute
         super().__init__(address, _Handler)
 
     def get_request(self) -> tuple[Any, Any]:
@@ -114,7 +131,52 @@ class PdpServer(ThreadingHTTPServer):
             self.slots.release()
 
     def caller(self, presented: str | None) -> str | None:
-        return find_caller(self.tokens, presented)
+        return find_caller(
+            cast("dict[str, str]", self.tokens), presented
+        )  # Mapping once lane C merges
+
+    def identify(self, presented: str | None) -> tuple[str, str | None] | None:
+        """(caller, the session its credential binds or None), or None when unknown. Looked
+        up per request in the live token source: a rotated token works without a restart."""
+        authenticate = getattr(_auth, "authenticate", None)
+        if authenticate is None:
+            # shortcut: lane C's auth.authenticate is not merged here yet; drop this branch
+            # once it is (then plain tokens are the only kind, with no bound session).
+            caller = find_caller(cast("dict[str, str]", self.tokens), presented)
+            return None if caller is None else (caller, None)
+        ident = authenticate(self.tokens, presented)
+        return None if ident is None else (ident.caller, ident.session)
+
+    def _quota_key(self, kind: str, caller: str, *rest: object) -> str:
+        digest = hashlib.sha256(caller.encode()).hexdigest()[:32]  # names stay out of the store
+        return ":".join([f"quota.{kind}", digest, *map(str, rest)])
+
+    def admit(self, caller: str) -> int | None:
+        """Count a check against ``caller``'s quotas: None if admitted (then :meth:`release`),
+        else the seconds to wait. Raises StateError when the store cannot answer."""
+        tenant = self.engine.tenants.get(caller)
+        concurrent = (tenant and tenant.max_concurrent) or self.caller_concurrent
+        per_minute = (tenant and tenant.requests_per_minute) or self.requests_per_minute
+        store = self.engine.store
+        if per_minute is not None:
+            now = time.time()
+            minute = int(now // 60)
+            if store.incr(self._quota_key("rate", caller, minute), ttl=120) > per_minute:
+                return max(1, 60 - int(now % 60))
+        active = self._quota_key("active", caller)
+        if store.incr(active, ttl=ACTIVE_TTL_S) > concurrent:
+            store.incr(active, -1)
+            return 1
+        return None
+
+    def release(self, caller: str) -> None:
+        active = self._quota_key("active", caller)
+        try:
+            if self.engine.store.incr(active, -1) < 0:
+                # The count expired under this request, so it was not in it: undo this one.
+                self.engine.store.incr(active)
+        except StateError:
+            pass  # the count expires on its own
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -152,15 +214,15 @@ class _Handler(BaseHTTPRequestHandler):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self._deadline.cancel()
         self.send_response(status)
-        self.send_header(
-            "Content-Type", "application/json" if isinstance(body, dict) else "application/yaml"
-        )
+        kind = "application/json" if isinstance(body, dict) else "application/yaml"
+        self.send_header("Content-Type", (headers or {}).get("Content-Type", kind))
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (headers or {}).items():
-            self.send_header(k, v)
+            if k != "Content-Type":
+                self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
@@ -207,6 +269,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, {"status": "ok"})
             elif path == "/v1/openapi.yaml" and self.command in ("GET", "HEAD"):
                 self._send(200, SPEC.read_bytes())
+            elif path == "/metrics" and self.command in ("GET", "HEAD"):
+                self._metrics()
             elif path == ENVOY_PREFIX or path.startswith(ENVOY_PREFIX + "/"):
                 self._envoy()
             elif path in _CHECKS and self.command == "POST":
@@ -226,22 +290,57 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _check(self, method: str) -> None:
         auth = self.headers.get("Authorization", "")
-        caller = self.server.caller(bearer_token(auth))
-        if caller is None:
+        ident = self.server.identify(bearer_token(auth))
+        if ident is None:
             self._fail(401, "pdp.unauthorized", "missing or unknown bearer token")
             return
+        caller, session = ident
         raw = self._body()
         if raw is None:
+            return
+        if not self._admitted(caller):
             return
         try:
             body = json.loads(raw, object_pairs_hook=_unique_keys)
             if not isinstance(body, dict):
                 raise BadRequest("body must be a JSON object")
-            out = getattr(self.server.engine, method)(caller, body)
+            # A per-session credential binds the session: the body cannot name another.
+            started = time.monotonic()
+            out = getattr(self.server.engine, method)(caller, body, session=session)
+            _count(out, started)
         except (BadRequest, ValueError) as exc:
             self._send(400, decision("block", "pdp.bad_request", [str(exc)]))
             return
+        finally:
+            self.server.release(caller)
         self._send(200, out)
+
+    def _metrics(self) -> None:
+        """Prometheus text; the same bearer token as the checks (label values carry no input)."""
+        if self.server.identify(bearer_token(self.headers.get("Authorization", ""))) is None:
+            self._fail(401, "pdp.unauthorized", "missing or unknown bearer token")
+            return
+        self._send(
+            200,
+            metrics.render().encode(),
+            {"Content-Type": "text/plain; version=0.0.4; charset=utf-8"},
+        )
+
+    def _admitted(self, caller: str) -> bool:
+        """Take a quota slot for ``caller``, or answer 429 (or 503) and return False."""
+        try:
+            wait = self.server.admit(caller)
+        except StateError:
+            self._fail(503, "pdp.unavailable", "state store unavailable")
+            return False
+        if wait is not None:
+            self._send(
+                429,
+                decision("block", "pdp.rate_limited", ["caller quota reached"]),
+                {"Retry-After": str(wait)},
+            )
+            return False
+        return True
 
     def _one(self, name: str) -> str | None:
         # Two copies are ambiguous (a proxy may append its own after the client's): none.
@@ -291,6 +390,14 @@ class _Handler(BaseHTTPRequestHandler):
             why = f"no single {header} header"
             self._send(403, decision("block", "pdp.no_identity", [why]))
             return
+        if not self._admitted(caller):
+            return
+        try:
+            self._envoy_calls(caller, message, session)
+        finally:
+            self.server.release(caller)
+
+    def _envoy_calls(self, caller: str, message: Any, session: str | None) -> None:
         messages = message if isinstance(message, list) else [message]
         verdicts = []
         for m in messages:
@@ -316,6 +423,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(403, decision("block", "pdp.bad_request", [why]))
                 return
             try:
+                started = time.monotonic()
                 out = self.server.engine.check_tool_call(
                     caller,
                     {
@@ -324,10 +432,12 @@ class _Handler(BaseHTTPRequestHandler):
                         "session_id": session,
                         "call_id": str(m.get("id", "")),
                     },
+                    session=session,  # authenticated by Envoy: it binds the session
                 )
             except (BadRequest, ValueError) as exc:
                 self._send(403, decision("block", "pdp.bad_request", [str(exc)]))
                 return
+            _count(out, started)
             if out["action"] not in ("allow", "log"):
                 self._send(403, out)  # ask: Envoy has no one to ask
                 return
@@ -336,6 +446,12 @@ class _Handler(BaseHTTPRequestHandler):
         if len(verdicts) == 1 and verdicts[0].get("credential"):
             headers["x-agentsec-credential"] = verdicts[0]["credential"]
         self._send(200, decision("allow", None, []), headers)
+
+
+def _count(out: Mapping[str, Any], started: float) -> None:
+    metrics.record_decision(
+        "pdp", out["action"], out.get("reason_code"), time.monotonic() - started
+    )
 
 
 def tls_context(cert: str, key: str, client_ca: str | None = None) -> ssl.SSLContext:

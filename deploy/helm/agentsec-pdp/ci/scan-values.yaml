@@ -1,0 +1,11 @@
+# Placeholder values so scanners (trivy config) can render the chart. Not for installs:
+# every name below is a stand-in, and the chart's required-value checks stay in force.
+tokens:
+  existingSecret: example-pdp-tokens
+tls:
+  existingSecret: example-pdp-tls
+networkPolicy:
+  ingressFrom:
+    - podSelector:
+        matchLabels:
+          app: example-agent

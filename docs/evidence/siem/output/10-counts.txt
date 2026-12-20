@@ -1,0 +1,20 @@
+$ curl -s 'http://127.0.0.1:19200/agentsec-ocsf/_count?pretty'; curl -s 'http://127.0.0.1:19200/agentsec-cef/_count?pretty'
+{
+  "count" : 15,
+  "_shards" : {
+    "total" : 1,
+    "successful" : 1,
+    "skipped" : 0,
+    "failed" : 0
+  }
+}
+{
+  "count" : 15,
+  "_shards" : {
+    "total" : 1,
+    "successful" : 1,
+    "skipped" : 0,
+    "failed" : 0
+  }
+}
+[exit 0]

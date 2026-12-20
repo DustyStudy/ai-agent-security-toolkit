@@ -55,7 +55,9 @@ def test_relay_carries_bytes_both_ways_and_survives_a_dead_target():
         writer.close()
 
         reader, writer = await asyncio.open_connection("127.0.0.1", dead_relay_port)
-        closed = await asyncio.wait_for(reader.read(100), 5)  # relay closes, does not hang
+        # The relay closes, it does not hang. Windows takes about 2 s to refuse a loopback
+        # connect (SYN retries), so 5 s left little room on a loaded machine.
+        closed = await asyncio.wait_for(reader.read(100), 20)
         writer.close()
 
         for s in [*relays, target]:

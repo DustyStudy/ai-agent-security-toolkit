@@ -18,6 +18,10 @@ KEYGEN_ENCRYPT_HELP = (
 
 
 ORDER = 130
+PLAINTEXT_REDIS_HELP = (
+    "Accept a redis:// state URL to a non-loopback host, or one whose query sets "
+    "ssl_cert_reqs/ssl_check_hostname (only on a network you trust)."
+)
 
 
 def hook_state_dir() -> Path:
@@ -75,17 +79,24 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     except profiles.MonitorNotAllowed as e:
         print(f"agentsec pdp: {e}", file=sys.stderr)
         return 2
-    engine = Engine(
-        policy,
-        args.state_dir,
-        profile=policy.profile,  # the file's own profile wins for the answers too
-        audit=args.audit,
-        signing_key=key,
-        credential_ttl_s=args.credential_ttl,
-        audience=args.audience,
-        block_approvals=True if args.block_approvals else None,
-        tenants=tenants,
-    )
+    from agentsec.state import StateError
+
+    try:
+        engine = Engine(
+            policy,
+            args.state_dir,
+            profile=policy.profile,  # the file's own profile wins for the answers too
+            audit=args.audit,
+            signing_key=key,
+            credential_ttl_s=args.credential_ttl,
+            audience=args.audience,
+            block_approvals=True if args.block_approvals else None,
+            tenants=tenants,
+            allow_plaintext_redis=args.allow_plaintext_redis,
+        )
+    except StateError as exc:
+        print(f"agentsec pdp: {exc}", file=sys.stderr)
+        return 2
     tls = tls_context(args.tls_cert, args.tls_key, args.client_ca) if args.tls_cert else None
     server = PdpServer(
         (args.host, args.port),
@@ -131,12 +142,22 @@ def cmd_pdp_keygen(args: argparse.Namespace) -> int:
             print(KEYGEN_ENCRYPT_HELP, file=sys.stderr)
             return 2
         private = keys.private_pem(key, passphrase)
-    # Created 0600 and never overwritten: a key in place may be in use.
-    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # Created 0600 (private) and 0644 (public) and never overwritten: a key in place may be in
+    # use. O_EXCL also refuses a link planted at either path, and the mode ignores a loose
+    # umask, so no one else can swap the verify key. Both are opened before either is written.
+    pub = out.with_name(out.name + ".pub")
+    excl = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(out, excl, 0o600)
+    try:
+        pub_fd = os.open(pub, excl, 0o644)
+    except BaseException:
+        os.close(fd)
+        out.unlink()
+        raise
     with os.fdopen(fd, "wb") as fh:
         fh.write(private)
-    pub = out.with_name(out.name + ".pub")
-    pub.write_bytes(public)
+    with os.fdopen(pub_fd, "wb") as fh:
+        fh.write(public)
     print(
         f"wrote {out} (private, give to the PDP) and {pub} (public, give to tool servers); "
         f"kid {keys.kid_for(key)}"
@@ -163,9 +184,16 @@ def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
     from agentsec.middleware.audit import AuditLogger, FileSink
     from agentsec.pdp.engine import state_url
     from agentsec.pdp.sessions import StoreSessions
-    from agentsec.state import open_store
+    from agentsec.state import StateError, open_store
 
-    store = open_store(args.state_url or state_url(args.state_dir), "pdp")
+    try:
+        url = state_url(
+            args.state_dir, url=args.state_url, allow_plaintext_redis=args.allow_plaintext_redis
+        )
+        store = open_store(url, "pdp")
+    except StateError as exc:
+        print(f"agentsec pdp clear-session: {exc}", file=sys.stderr)
+        return 2
     try:
         cleared = StoreSessions(store).clear(args.caller, session=args.session)
     finally:
@@ -310,6 +338,11 @@ def register(sub: argparse._SubParsersAction) -> None:
             "value. Needed for Envoy tool calls."
         ),
     )
+    s.add_argument(
+        "--allow-plaintext-redis",
+        action="store_true",
+        help=PLAINTEXT_REDIS_HELP,
+    )
     s.set_defaults(func=cmd_pdp_serve)
 
     k = pdp_sub.add_parser("keygen", help="Make an Ed25519 key pair for scoped credentials.")
@@ -347,6 +380,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     c.add_argument("--caller", required=True, help="Caller name, as in the tokens file.")
     c.add_argument("--session", help="Session id a per-session credential bound.")
     c.add_argument("--audit", help="Append the reset to this hash-chained audit log.")
+    c.add_argument("--allow-plaintext-redis", action="store_true", help=PLAINTEXT_REDIS_HELP)
     c.set_defaults(func=cmd_pdp_clear_session)
 
     hr = sub.add_parser(

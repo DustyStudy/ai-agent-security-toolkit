@@ -97,6 +97,25 @@ class MemoryStore:
         with self._lock:
             self._data.pop(self._key(key), None)
 
+    def compare_and_delete(self, key: str, expected: bytes) -> bool:
+        with self._lock:
+            k = self._key(key)
+            entry = self._live(k)
+            if entry is None or entry[0] != bytes(expected):
+                return False
+            del self._data[k]
+            return True
+
+    def set_fenced(
+        self, key: str, value: bytes, fence_key: str, fence_value: bytes, ttl: float | None = None
+    ) -> bool:
+        with self._lock:
+            fence = self._live(self._key(fence_key))
+            if fence is None or fence[0] != bytes(fence_value):
+                return False
+            self._data[self._key(key)] = (bytes(value), self._deadline(ttl))
+            return True
+
     def close(self) -> None:
         with self._lock:
             self._data.clear()

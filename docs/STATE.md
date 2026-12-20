@@ -21,6 +21,11 @@ upper-case scheme or a malformed SQLite path stops the gateway. So does plain `r
 host other than loopback, or `rediss://` with `ssl_cert_reqs`/`ssl_check_hostname` in it,
 unless you set `state: {allow_plaintext_redis: true}`.
 
+The PDP applies the same Redis checks (`agentsec.state.redis_url`) to every Redis URL it opens:
+`AGENTSEC_STATE_URL` for `agentsec pdp serve`, and `--state-url` or `AGENTSEC_STATE_URL` for
+`agentsec pdp clear-session`. A URL that fails them exits with code 2 before any connection is
+made. The opt-in is `--allow-plaintext-redis` on either command.
+
 gateway.yaml never holds a password. A `state.url` with one (`rediss://:password@cache:6380/0`)
 stops the gateway at startup. Write a reference instead, `state: {url: 'env:STATE_REDIS_URL'}`
 or `state: {url: 'file:/run/secrets/state-url'}`, resolved as for `shared_state.redis`, and
@@ -99,7 +104,32 @@ tainted it: the taint is there because the session read untrusted content. To re
 session at once, stop the PDP and delete `pdp-state.db`.
 
 Each session is changed under a short lease in the store, so two replicas cannot both admit
-the last call a limit allows. A crashed replica's lease runs out after 30 seconds.
+the last call a limit allows. A crashed replica's lease runs out after 30 seconds. The lease
+is fenced by its owner token:
+
+- Every write of the session record is `set_fenced` on the lease key and token.
+- Release is `compare_and_delete`.
+
+A check that runs past its lease, after another replica has taken the lease, cannot write:
+it fails closed (`SessionBusy`, a block). Its release cannot delete the new holder's lease.
+
+0.26 kept PDP sessions as `<hash>.jsonl` files in `--state-dir`, and 1.0 does not read them.
+At startup the PDP logs a warning naming how many such files it found. Drain 0.26 sessions
+before you upgrade, then delete the files.
+
+## Store interface
+
+A backend implements `get`, `set`, `set_if_absent`, `incr`, `delete` and `close`, plus two
+atomic methods the PDP's session lease needs (new in 1.0):
+
+- `compare_and_delete(key, expected) -> bool` deletes `key` only if it holds `expected`.
+- `set_fenced(key, value, fence_key, fence_value, ttl=None) -> bool` stores `value` only while
+  `fence_key` holds `fence_value`.
+
+Memory and SQLite do each of these in one lock or one statement, and Redis in one Lua script.
+On Redis Cluster both keys would have to share a hash slot, and the bundled backend does not
+support Cluster. A custom store passed as `Engine(store=...)` that lacks either method fails
+closed: every PDP session write is refused.
 
 ## PDP tenants
 

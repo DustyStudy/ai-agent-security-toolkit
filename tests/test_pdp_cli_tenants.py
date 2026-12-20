@@ -77,7 +77,9 @@ def _taint(state_dir, caller: str, session: str | None = None) -> None:
     from agentsec.state import open_store
 
     store = open_store(state_url(state_dir), "pdp")
-    StoreSessions(store).record(session_key(caller, session), "fetch", True)
+    sessions, sid = StoreSessions(store), session_key(caller, session)
+    with sessions.locked(sid):  # writes are fenced by the session lease
+        sessions.record(sid, "fetch", True)
     store.close()
 
 

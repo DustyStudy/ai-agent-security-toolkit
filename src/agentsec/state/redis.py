@@ -30,6 +30,28 @@ return value
 """
 
 
+# DEL only if the key still holds ARGV[1] (a lease released late keeps the new holder's).
+_CAD = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+# SET KEYS[1] only while the fence KEYS[2] holds ARGV[2]; ARGV[3]: PX in ms, or ''.
+_FENCED = """
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then
+  return 0
+end
+if ARGV[3] ~= '' then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
+else
+  redis.call('SET', KEYS[1], ARGV[1])
+end
+return 1
+"""
+
+
 def _ms(ttl: float | None) -> int | None:
     if ttl is None:
         return None
@@ -81,6 +103,18 @@ class RedisStore:
 
     def delete(self, key: str) -> None:
         self._call(lambda: self._r.delete(self._key(key)))
+
+    def compare_and_delete(self, key: str, expected: bytes) -> bool:
+        keys = [self._key(key)]
+        return bool(self._call(lambda: self._r.eval(_CAD, 1, *keys, bytes(expected))))
+
+    def set_fenced(
+        self, key: str, value: bytes, fence_key: str, fence_value: bytes, ttl: float | None = None
+    ) -> bool:
+        px = _ms(ttl)
+        keys = [self._key(key), self._key(fence_key)]
+        args = [bytes(value), bytes(fence_value), "" if px is None else str(px)]
+        return bool(self._call(lambda: self._r.eval(_FENCED, 2, *keys, *args)))
 
     def close(self) -> None:
         if not self._closed:

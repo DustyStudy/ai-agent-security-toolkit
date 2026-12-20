@@ -4,8 +4,9 @@ per-session credentials.
 Token file: one ``<caller> <token> [expires=<ISO 8601 time with zone>]`` per line (``#``
 comments). :class:`TokenFile` re-reads it when it changes (checked every ``poll_s`` seconds,
 and at once on SIGHUP where there is one), so rotating a token is an edit of the file: add the
-new token, move callers over, delete the old line. A file that no longer parses is ignored
-with an error logged; the tokens already loaded stay.
+new token, move callers over, delete the old line. An empty or missing file means no static
+tokens (per-session credentials still work). A file that no longer parses is logged as an
+error, and of the tokens already loaded only those whose text is still in the file stay.
 
 Per-session credentials (recommended for agents): an EdDSA JWT minted outside the agent with
 :func:`mint_session` (``agentsec pdp mint-session``) that names the caller and the session and
@@ -149,7 +150,7 @@ def verify_session(token: str, keys: Any, *, now: float | None = None) -> Identi
         header = json.loads(_unb64(head_b64))
         claims = json.loads(_unb64(body_b64))
         sig = _unb64(sig_b64)
-    except (ValueError, UnicodeDecodeError, binascii.Error):
+    except (ValueError, UnicodeDecodeError, binascii.Error, RecursionError):
         return None
     if not (isinstance(header, dict) and isinstance(claims, dict)):
         return None
@@ -226,19 +227,44 @@ class TokenFile(Mapping[str, str]):
         self._force = True
 
     def reload(self) -> bool:
-        """Re-read the file now. On any error the loaded tokens stay; returns False."""
+        """Re-read the file now. Fails closed: an empty or missing file leaves no static
+        tokens; a file that does not parse keeps only the loaded tokens whose text is still in
+        it (a deleted line stays revoked). Returns False on an error."""
         if self.path is None:
             return True
         try:
-            entries, stamp = self._read()
-            if not entries:
-                raise ValueError("token file holds no tokens")
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
-            _LOG.error("pdp token file %s not reloaded, keeping the old tokens: %s", self.path, exc)
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            _LOG.warning("pdp token file %s is gone: no static tokens are accepted", self.path)
+            with self._lock:
+                self._entries, self._stamp = {}, None
+            return True
+        except OSError as exc:
+            _LOG.error("pdp token file %s not read, no static tokens accepted: %s", self.path, exc)
+            with self._lock:
+                self._entries, self._stamp = {}, None  # the next poll reads it again
+            return False
+        stamp = hashlib.sha256(raw).digest()
+        try:
+            entries = _parse(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            words = set(raw.decode("utf-8", "replace").split())
+            with self._lock:
+                self._entries = {t: e for t, e in self._entries.items() if t in words}
+                self._stamp, kept = stamp, len(self._entries)
+            _LOG.error(
+                "pdp token file %s not parsed, keeping only the %d old tokens still in it: %s",
+                self.path,
+                kept,
+                exc,
+            )
             return False
         with self._lock:
             self._entries, self._stamp = entries, stamp
-        _LOG.info("pdp token file %s reloaded: %d tokens", self.path, len(entries))
+        if not entries:
+            _LOG.warning("pdp token file %s holds no tokens: no static tokens accepted", self.path)
+        else:
+            _LOG.info("pdp token file %s reloaded: %d tokens", self.path, len(entries))
         return True
 
     def _maybe_reload(self) -> None:
@@ -252,8 +278,10 @@ class TokenFile(Mapping[str, str]):
         # file-time tick (coarse on Windows) leaves both unchanged. The file is small.
         try:
             changed = hashlib.sha256(self.path.read_bytes()).digest() != self._stamp
+        except FileNotFoundError:
+            changed = self._stamp is not None  # already dropped: say so once
         except OSError:
-            changed = True  # reload() logs it and keeps the old tokens
+            changed = True  # reload() logs it and drops the static tokens
         if changed:
             self.reload()
 
@@ -282,12 +310,15 @@ class TokenFile(Mapping[str, str]):
 TokenSource = Mapping[str, str]  # a dict of tokens or a TokenFile
 
 
-def authenticate(tokens: TokenSource, presented: str | None) -> Identity | None:
+def authenticate(
+    tokens: TokenSource, presented: str | None, *, sessions: bool = True
+) -> Identity | None:
     """Who ``presented`` authenticates as: a per-session credential (when ``tokens`` is a
-    :class:`TokenFile` with session keys) or a static token. None when neither matches."""
+    :class:`TokenFile` with session keys and ``sessions``) or a static token. None when neither
+    matches."""
     if not presented:
         return None
-    keys = getattr(tokens, "session_keys", None)
+    keys = getattr(tokens, "session_keys", None) if sessions else None
     if keys is not None and presented.count(".") == 2:
         ident = verify_session(presented, keys)
         if ident is not None:

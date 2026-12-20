@@ -22,7 +22,9 @@ Tenancy: ``tenants`` gives a caller its own policy and profile (and the server i
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,8 +40,10 @@ from agentsec.pdp.credentials import DEFAULT_AUDIENCE, DEFAULT_TTL_S, mint_crede
 from agentsec.pdp.sessions import StoreSessions, session_key
 from agentsec.sandbox import Policy
 from agentsec.state import ENV as STATE_ENV
-from agentsec.state import StateStore, open_store
+from agentsec.state import StateError, StateStore, open_store, redis_url
 from agentsec.types import Action, Outcome
+
+_LOG = logging.getLogger("agentsec.pdp")
 
 ACTIONS = ("allow", "log", "ask", "block")
 RISK = {"allow": 0.0, "log": 0.45, "ask": 0.7, "block": 1.0}
@@ -188,10 +192,40 @@ def load_tenants(path: str | Path) -> dict[str, Tenant]:
     return out
 
 
-def state_url(state_dir: str | Path) -> str:
-    """``AGENTSEC_STATE_URL``, else a SQLite file in ``state_dir`` (one host, any processes)."""
-    default = f"sqlite:///{(Path(state_dir) / 'pdp-state.db').as_posix()}"
-    return os.environ.get(STATE_ENV) or default
+def state_url(
+    state_dir: str | Path | None, *, url: str | None = None, allow_plaintext_redis: bool = False
+) -> str:
+    """``url``, else ``AGENTSEC_STATE_URL``, else a SQLite file in ``state_dir`` (one host, any
+    processes). A redis URL gets the gateway's checks (:func:`agentsec.state.redis_url`):
+    plain redis:// off the host, or a query that can turn TLS checks off, raises StateError
+    unless ``allow_plaintext_redis``."""
+    chosen = url or os.environ.get(STATE_ENV)
+    if not chosen:
+        if state_dir is None:
+            raise StateError("give a state directory or a state URL")
+        return f"sqlite:///{(Path(state_dir) / 'pdp-state.db').as_posix()}"
+    if chosen.partition("://")[0].lower() in ("redis", "rediss"):
+        redis_url(chosen, allow_plaintext_redis, "state url", "--allow-plaintext-redis")
+    return chosen
+
+
+_V026_SESSION = re.compile(r"^[0-9a-f]{32}\.jsonl$")
+
+
+def _warn_v026_sessions(state_dir: Path) -> None:
+    """0.26 kept sessions as ``<hash>.jsonl`` files in the state dir; 1.0 ignores them."""
+    try:
+        found = [p for p in state_dir.iterdir() if _V026_SESSION.match(p.name)]
+    except OSError:
+        return  # no directory yet: nothing left over
+    if found:
+        _LOG.warning(
+            "pdp: %d 0.26 session file(s) (*.jsonl) in %s are IGNORED: their taint and call "
+            "counts are not in the state store. Drain 0.26 sessions before upgrading, then "
+            "delete the files.",
+            len(found),
+            state_dir,
+        )
 
 
 class Engine:
@@ -212,13 +246,18 @@ class Engine:
         block_approvals: bool | None = None,
         store: StateStore | None = None,
         tenants: Mapping[str, Tenant] | None = None,
+        allow_plaintext_redis: bool = False,
     ) -> None:
         self.policy = policy
         self.state_dir = Path(state_dir)
         # None: the policy's profile (its file's own, else $AGENTSEC_PROFILE, else balanced), so
         # an explicit profile in the policy file wins over the environment.
         self.profile = profiles.resolve(profile if profile is not None else policy.profile)
-        self.store = store if store is not None else open_store(state_url(state_dir), "pdp")
+        if store is None:
+            url = state_url(state_dir, allow_plaintext_redis=allow_plaintext_redis)
+            store = open_store(url, "pdp")
+            _warn_v026_sessions(self.state_dir)
+        self.store = store
         self.sessions = StoreSessions(self.store)
         self.tenants: dict[str, Tenant] = dict(tenants or {})
         self.audit = audit

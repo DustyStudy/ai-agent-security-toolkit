@@ -34,6 +34,37 @@ spec:
   - from:
     - source: {notRequestPrincipals: ["*"]}
 ---
+# Drop client copies of the PDP's answer headers before ext_authz: headersToUpstreamOnAllow
+# forwards the PDP's own, but when the PDP sends none (no signing key, several calls in one
+# batch) a client-sent x-agentsec-credential or x-agentsec-decision would reach the app.
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: mcp-strip-agentsec-headers
+  namespace: mcp
+spec:
+  workloadSelector:
+    labels: {app: mcp-server}
+  configPatches:
+  - applyTo: HTTP_FILTER
+    match:
+      context: SIDECAR_INBOUND
+      listener:
+        filterChain:
+          filter:
+            name: envoy.filters.network.http_connection_manager
+            subFilter: {name: envoy.filters.http.ext_authz}
+    patch:
+      operation: INSERT_BEFORE
+      value:
+        name: agentsec.strip_client_headers
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+          mutations:
+            request_mutations:
+            - remove: x-agentsec-credential
+            - remove: x-agentsec-decision
+---
 # The PDP check itself.
 apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy

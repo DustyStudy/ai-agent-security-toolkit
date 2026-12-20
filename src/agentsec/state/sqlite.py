@@ -191,6 +191,44 @@ class SqliteStore:
     def delete(self, key: str) -> None:
         self._run(lambda db: db.execute("DELETE FROM kv WHERE key = ?", (self._key(key),)))
 
+    def compare_and_delete(self, key: str, expected: bytes) -> bool:
+        def run(db: sqlite3.Connection) -> bool:
+            # One statement, so atomic across processes.
+            cur = db.execute(
+                "DELETE FROM kv WHERE key = ? AND value = ? AND (expires IS NULL OR expires > ?)",
+                (self._key(key), bytes(expected), self._now()),
+            )
+            return cur.rowcount == 1
+
+        deleted: bool = self._run(run)
+        return deleted
+
+    def set_fenced(
+        self, key: str, value: bytes, fence_key: str, fence_value: bytes, ttl: float | None = None
+    ) -> bool:
+        expires = self._expires(ttl)
+
+        def run(db: sqlite3.Connection) -> bool:
+            now = self._now()
+            # One statement: written only while the fence row holds fence_value.
+            cur = db.execute(
+                "INSERT OR REPLACE INTO kv (key, value, expires) SELECT ?, ?, ? WHERE EXISTS ("
+                "SELECT 1 FROM kv WHERE key = ? AND value = ? AND (expires IS NULL OR expires > ?))",
+                (
+                    self._key(key),
+                    bytes(value),
+                    expires,
+                    self._key(fence_key),
+                    bytes(fence_value),
+                    now,
+                ),
+            )
+            self._wrote(db)
+            return cur.rowcount == 1
+
+        stored: bool = self._run(run)
+        return stored
+
     def close(self) -> None:
         self._stop.set()
         if self._checkpointer is not None:

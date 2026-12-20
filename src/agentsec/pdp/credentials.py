@@ -323,7 +323,7 @@ def verify_credential(
     try:
         header = json.loads(_unb64(head_b64))
         claims = json.loads(_unb64(body_b64))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise CredentialError("credential is not a JWT") from exc
     if not isinstance(header, dict) or header.get("alg") != "EdDSA" or "crit" in header:
         raise CredentialError("credential must be signed with EdDSA")

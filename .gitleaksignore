@@ -85,3 +85,8 @@ feae52678ba513facc56fd8a4eb1bb04ef93a0e8:src/agentsec/middleware/anchor.py:gener
 62dccb03b5e946c2b30f19fbd77309f7ce55b735:tests/test_rev_d_flow.py:generic-api-key:12
 # The same synthetic lane D test token, in the squash merge of #347. Not a secret.
 def2d971b897b76133ef67c650983db4b95768f5:tests/test_rev_d_flow.py:generic-api-key:12
+# Doc comment in the redact package split (s1/redact, merged in Stage 1): it shows the shape of a
+# curl user option with a placeholder, no credential. Reviewed: not a secret.
+32979b561c07b250e6363c1baa6e7cc54cde9508:src/agentsec/middleware/redact/fragments.py:curl-auth-user:512
+# An ignore-file comment on branch fix/audit-log-perf that quotes that same placeholder. Not a secret.
+6052a64a2a6a1ae127437d0442df3a0fcb398563:.gitleaksignore:curl-auth-user:88

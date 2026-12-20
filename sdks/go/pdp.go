@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -151,9 +152,9 @@ func esNumber(f float64) (string, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return "", errors.New("NaN and infinity are not JSON")
 	}
-	// Past 2^53 neighbouring integers share a double: such a number cannot be bound.
-	if math.Abs(f) > 1<<53 {
-		return "", errors.New("numbers beyond 2**53 cannot be bound to a credential")
+	// 2^53 + 1 reads as the double 2^53: a credential for 2^53 would verify it. So 2^53 is refused too.
+	if math.Abs(f) >= 1<<53 {
+		return "", errors.New("numbers of 2**53 or more cannot be bound to a credential")
 	}
 	if f == 0 {
 		return "0", nil
@@ -190,6 +191,47 @@ func esNumber(f float64) (string, error) {
 		frac = "." + digits[1:]
 	}
 	return sign + digits[:1] + frac + "e" + es + strconv.Itoa(e), nil
+}
+
+// decimalValue is a JSON number's exact value as "<digits>e<exponent>", without padding zeros.
+// The exponent stays a string of digits, so 1e-999999999 costs no big arithmetic.
+func decimalValue(n string) string {
+	neg := strings.HasPrefix(n, "-")
+	n = strings.TrimPrefix(n, "-")
+	mant, expS, _ := strings.Cut(strings.ToLower(n), "e")
+	intPart, frac, _ := strings.Cut(mant, ".")
+	all := strings.TrimLeft(intPart+frac, "0")
+	digits := strings.TrimRight(all, "0")
+	if digits == "" {
+		return "0"
+	}
+	exp, ok := new(big.Int).SetString(strings.TrimPrefix(expS, "+"), 10)
+	if expS == "" {
+		exp, ok = new(big.Int), true
+	}
+	if !ok {
+		return "bad:" + n
+	}
+	exp.Add(exp, big.NewInt(int64(len(all)-len(digits)-len(frac))))
+	sign := ""
+	if neg {
+		sign = "-"
+	}
+	return sign + digits + "e" + exp.String()
+}
+
+// tooLong: every SDK refuses a number over 100 characters or with an exponent over 4 digits
+// (exact decimal arithmetic on a megabyte of digits takes Java's BigDecimal 40 seconds).
+func tooLong(n string) bool {
+	_, exp, _ := strings.Cut(strings.ToLower(n), "e")
+	return len(n) > 100 || len(strings.TrimLeft(exp, "+-")) > 4
+}
+
+func trunc(s string) string {
+	if len(s) > 40 {
+		return s[:40]
+	}
+	return s
 }
 
 func writeString(b *strings.Builder, s string) {
@@ -249,7 +291,19 @@ func canon(b *strings.Builder, v any, depth int) error {
 		if err != nil {
 			return err
 		}
-		return canon(b, f, depth)
+		s, err := esNumber(f)
+		if err != nil {
+			return err
+		}
+		// 9007199254740993 and 1.0000000000000001 read as the doubles 2^53 and 1: a credential
+		// for those would verify numbers a big-integer or decimal parser reads differently.
+		if tooLong(string(t)) {
+			return errors.New("number " + trunc(string(t)) + " is too long to bind")
+		}
+		if decimalValue(string(t)) != decimalValue(s) {
+			return errors.New("number " + trunc(string(t)) + " is not exactly a double and cannot be bound")
+		}
+		b.WriteString(s)
 	case int:
 		return canon(b, float64(t), depth)
 	case string:
@@ -400,7 +454,59 @@ func DecodeArgs(raw []byte) (any, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("arguments hold more than one JSON value")
 	}
+	if err := duplicateKey(raw); err != nil {
+		return nil, err
+	}
 	return v, nil
+}
+
+// duplicateKey refuses an object holding one key twice: encoding/json keeps the last copy,
+// so a tool whose parser keeps the first would run {"a":1,"a":2} as a=1, bound as a=2.
+// raw has already decoded as one valid JSON value.
+func duplicateKey(raw []byte) error {
+	type frame struct {
+		keys      map[string]bool
+		expectKey bool
+	}
+	var stack []*frame
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var top *frame
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		if top != nil && top.keys != nil && top.expectKey {
+			if d, ok := tok.(json.Delim); ok && d == '}' {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			k, _ := tok.(string)
+			if top.keys[k] {
+				return errors.New("arguments with a duplicate key cannot be bound")
+			}
+			top.keys[k], top.expectKey = true, false
+			continue
+		}
+		if top != nil && top.keys != nil {
+			top.expectKey = true // this token starts the value; the next one is a key
+		}
+		switch tok {
+		case json.Delim('{'):
+			stack = append(stack, &frame{keys: map[string]bool{}, expectKey: true})
+		case json.Delim('['):
+			stack = append(stack, &frame{})
+		case json.Delim('}'), json.Delim(']'):
+			stack = stack[:len(stack)-1]
+		}
+	}
 }
 
 // loneSurrogate refuses a \uD800-\uDFFF escape that is not a high-low pair. Escapes occur

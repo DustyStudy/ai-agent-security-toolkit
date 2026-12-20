@@ -21,7 +21,12 @@ type vectors struct {
 		SHA256 string `json:"sha256"`
 	} `json:"canonical"`
 	CanonicalRejects []float64 `json:"canonical_rejects"`
-	Credential       struct {
+	Raw              []struct {
+		Raw  string `json:"raw"`
+		JSON string `json:"json"`
+	} `json:"raw"`
+	RawRejects []string `json:"raw_rejects"`
+	Credential struct {
 		PublicKeyPEM string         `json:"public_key_pem"`
 		TokenParts   []string       `json:"token_parts"`
 		Token        string         `json:"-"`
@@ -66,6 +71,31 @@ func TestCanonicalVectors(t *testing.T) {
 	}
 	if _, err := CanonicalJSON(struct{}{}); err == nil {
 		t.Error("struct accepted")
+	}
+}
+
+// Read as a double, 9007199254740993 is 2^53 and 1.0000000000000001 is 1: a tool reading it as
+// a big integer or decimal would run with a number the credential never named.
+func TestRawNumbersMustBeExact(t *testing.T) {
+	v := load(t)
+	for _, c := range v.Raw {
+		a, err := DecodeArgs([]byte(c.Raw))
+		got, err2 := CanonicalJSON(a)
+		if err != nil || err2 != nil || got != c.JSON {
+			t.Errorf("%s: got %q (%v %v), want %q", c.Raw, got, err, err2, c.JSON)
+		}
+	}
+	for _, raw := range v.RawRejects {
+		a, err := DecodeArgs([]byte(raw))
+		if err == nil {
+			_, err = CanonicalJSON(a)
+		}
+		if err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	if _, err := CanonicalJSON([]any{9007199254740993}); err == nil {
+		t.Error("int 2^53+1 accepted")
 	}
 }
 

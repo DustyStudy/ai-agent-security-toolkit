@@ -53,7 +53,8 @@ agentsec audit-rotate audit.jsonl --key file:/etc/agentsec/chain.key --new-key f
 or `logger.rotate_key(new_key)` in a running process (every logger on that file follows).
 `audit-rotate` first verifies the whole log (repeat `--key` with the keys from earlier rotations),
 anchors the rotation as the agent would (`AGENTSEC_AUDIT_ANCHOR_*`), and exits 1 if the log does not
-verify or the anchor fails. The
+verify or the anchor fails. With no anchoring variables set it refuses (exit 1) and writes nothing,
+unless you pass `--no-anchor`. The
 `audit_key_rotation` record is written under the new key and carries `rotation: {from, to, sig}`,
 where `sig` is the old key's HMAC over the new `key_id`, the record's `seq` and its `prev_hash`.
 Rotation needs the old key: the logger holds only a key that verified the log's last record. Verify
@@ -115,8 +116,13 @@ A failed anchor is logged at ERROR and counted (`Anchoring.failures`); the recor
 and the agent is not interrupted. Call `logger.anchoring.anchor(logger)` at shutdown to anchor the tail.
 Every component that writes an audit file (gateway, Claude Code hook, LiteLLM guardrail, PDP) picks up
 `AGENTSEC_AUDIT_KEY` and these variables: an `AuditLogger` on a file reads them unless given
-`chain_key=`/`anchoring=` (None opts out). The cadence is counted per process and file. The Claude
-Code hook runs one process per tool call, so set `AGENTSEC_AUDIT_ANCHOR_EVERY=1` there.
+`chain_key=`/`anchoring=` (None opts out). The cadence is counted per process and file; a new
+process (the Claude Code hook runs one per tool call) picks it up from the log: it anchors at each
+multiple of `EVERY` records and on the first record of each new `INTERVAL_S` window of wall-clock time.
+The records after the last anchor stay unanchored until the next one; the hook has no shutdown, so
+set `AGENTSEC_AUDIT_ANCHOR_EVERY=1` there to anchor every call.
+Rekor keeps only a hash of each checkpoint, so Rekor needs S3 or a directory beside it (startup fails
+otherwise): `audit verify --checkpoint` reads the checkpoints those keep.
 
 **S3:** create the bucket with Object Lock enabled. Give the agent role only `s3:PutObject` and
 `s3:PutObjectRetention` on the prefix: no delete, no `s3:BypassGovernanceRetention`.

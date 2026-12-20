@@ -19,6 +19,7 @@ import binascii
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -451,6 +452,14 @@ class RekorAnchor:
 
 
 # -- automatic anchoring ---------------------------------------------------------------------
+def _window(ts: Any, interval_s: float) -> int | None:
+    """Which ``interval_s`` window of wall-clock time the record timestamp ``ts`` falls in."""
+    try:
+        return int(datetime.fromisoformat(str(ts)).timestamp() // interval_s)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
 class Anchoring:
     """Anchors the chain head every ``every`` records or ``interval_s`` seconds.
 
@@ -474,7 +483,14 @@ class Anchoring:
         self.anchors = list(anchors)
         if not self.anchors:
             raise ValueError("Anchoring needs at least one anchor")
-        if every < 1 or interval_s <= 0:
+        if all(isinstance(a, RekorAnchor) for a in self.anchors):
+            # Rekor keeps only each checkpoint's SHA-256: `audit verify --checkpoint` needs the
+            # checkpoints themselves, so Rekor alone left nothing to verify a log against.
+            raise ValueError(
+                "Rekor stores only a hash of each checkpoint: also anchor to S3 or a WORM "
+                "directory, which keep the checkpoints `audit verify --checkpoint` reads"
+            )
+        if every < 1 or not 0 < interval_s < math.inf:  # NaN never anchored on time
             raise ValueError("every and interval_s must be positive")
         if signing_key is not None:
             sign_checkpoint({"seq": -1, "hash": ""}, signing_key)  # fail now on a bad key
@@ -485,13 +501,34 @@ class Anchoring:
         self._lock = threading.Lock()
         self._since = 0
         self._last_at = monotonic()
+        self._fresh = True
         self.failures = 0
         self.last: dict[str, Any] | None = None
 
-    def observe(self, logger: Any, record: Mapping[str, Any]) -> None:
+    def observe(self, logger: Any, record: Mapping[str, Any], prev_ts: Any = None) -> None:
+        """Count ``record`` and anchor when due. ``prev_ts``: the ts of the record before it."""
         with self._lock:
+            crossed = False
+            if self._fresh:
+                # A new process (the Claude Code hook runs one per tool call) starts its count
+                # from the log, not from zero, or it never reached `every` or `interval_s`:
+                # anchor at each multiple of `every`, and when this record is the first in a
+                # new `interval_s` window after the one before it.
+                self._fresh = False
+                seq = record.get("seq")
+                if type(seq) is int and seq >= 0:
+                    self._since = seq % self.every
+                now, before = (
+                    _window(record.get("ts"), self.interval_s),
+                    _window(prev_ts, self.interval_s),
+                )
+                crossed = None not in (now, before) and now != before
             self._since += 1
-            due = self._since >= self.every or self._monotonic() - self._last_at >= self.interval_s
+            due = (
+                crossed
+                or self._since >= self.every
+                or self._monotonic() - self._last_at >= self.interval_s
+            )
         if due:
             self.anchor(logger)
 

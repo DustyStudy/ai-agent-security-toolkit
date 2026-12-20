@@ -19,15 +19,21 @@ import java.util.TreeMap;
 public final class Json {
   private static final int MAX_DEPTH = 64;
   private final String s;
+  private final boolean exact;
   private int i;
 
-  private Json(String s) {
+  private Json(String s, boolean exact) {
     this.s = s;
+    this.exact = exact;
   }
 
   /** Parses one JSON value; throws IllegalArgumentException on anything else, duplicate keys included. */
   public static Object parse(String text) {
-    Json p = new Json(text);
+    return parse(text, false);
+  }
+
+  private static Object parse(String text, boolean exact) {
+    Json p = new Json(text, exact);
     p.ws();
     Object v = p.value(0);
     p.ws();
@@ -38,7 +44,7 @@ public final class Json {
   /**
    * Parses one JSON value from raw UTF-8 bytes. Invalid UTF-8 is refused, not read as U+FFFD
    * as {@code new String(raw, UTF_8)} would: a credential for "\ufffd" would then verify
-   * bytes the tool reads differently.
+   * bytes the tool reads differently. Every number must be exactly the double it reads as.
    */
   public static Object parse(byte[] raw) {
     String text;
@@ -53,7 +59,7 @@ public final class Json {
     } catch (CharacterCodingException e) {
       throw new IllegalArgumentException("JSON: not valid UTF-8");
     }
-    return parse(text);
+    return parse(text, true);
   }
 
   private IllegalArgumentException err(String why) {
@@ -154,8 +160,20 @@ public final class Json {
       while (i < s.length() && Character.isDigit(s.charAt(i))) i++;
       if (i == d) throw err("bad exponent");
     }
-    double v = Double.parseDouble(s.substring(start, i));
+    String lit = s.substring(start, i);
+    // Over 100 characters or a 5-digit exponent is refused in every SDK: BigDecimal takes 40 s
+    // on a megabyte of digits.
+    int e = Math.max(lit.indexOf('e'), lit.indexOf('E'));
+    if (exact && (lit.length() > 100 || (e >= 0 && lit.substring(e + 1).replaceFirst("^[+-]", "").length() > 4))) {
+      throw err("number is too long to bind");
+    }
+    double v = Double.parseDouble(lit);
     if (Double.isInfinite(v)) throw err("number out of range");
+    // 9007199254740993 and 1.0000000000000001 read as the doubles 2^53 and 1: a credential for
+    // those would verify numbers a big-integer or decimal parser reads differently.
+    if (exact && (Math.abs(v) >= 9007199254740992.0 || new BigDecimal(lit).compareTo(new BigDecimal(esNumber(v))) != 0)) {
+      throw err("number is not exactly a double");
+    }
     return v;
   }
 
@@ -284,8 +302,8 @@ public final class Json {
   /** {@code d} as ECMAScript's Number::toString writes it (needs JDK 19+ shortest Double.toString). */
   static String esNumber(double d) {
     if (Double.isNaN(d) || Double.isInfinite(d)) throw new IllegalArgumentException("NaN and infinity are not JSON");
-    // Past 2^53 neighbouring integers share a double: such a number cannot be bound.
-    if (Math.abs(d) > 9007199254740992.0) throw new IllegalArgumentException("numbers beyond 2**53 cannot be bound to a credential");
+    // 2^53 + 1 reads as the double 2^53: a credential for 2^53 would verify it. So 2^53 is refused too.
+    if (Math.abs(d) >= 9007199254740992.0) throw new IllegalArgumentException("numbers of 2**53 or more cannot be bound to a credential");
     if (d == 0) return "0";
     String sign = d < 0 ? "-" : "";
     BigDecimal bd = new BigDecimal(Double.toString(Math.abs(d))).stripTrailingZeros();

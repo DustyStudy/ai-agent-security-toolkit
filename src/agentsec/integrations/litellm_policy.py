@@ -41,8 +41,9 @@ from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from agentsec import profiles
-from agentsec.integrations.litellm_textcalls import _norm, text_calls
-from agentsec.integrations.mcp import scan_tool_definitions
+from agentsec.integrations.litellm_textcalls import _norm, text_calls, without_code
+from agentsec.integrations.mcp import _poison_signals, scan_tool_definitions
+from agentsec.integrations.mcp import _strings as _mcp_strings
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
 from agentsec.middleware.cancel import CANCEL, checkpoint
@@ -2195,6 +2196,58 @@ def _scannable(tool: Any) -> dict[str, Any]:
     return {"name": name, "description": d.get("description"), "input_schema": schema}
 
 
+# Characters read on each side of the join between two tools: far more than the gaps the
+# scanner reads an instruction through, and a fixed cost per join, whatever the tools hold.
+SPLIT_TOOL_REACH = 512
+
+
+def _values(value: Any) -> Iterator[str]:
+    """The strings in a nested value, mapping keys left out."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict | list):
+        for v in value.values() if isinstance(value, dict) else value:
+            yield from _values(v)
+
+
+def split_tools(scanner: InjectionScanner, tools: Sequence[Any]) -> tuple[set[str], list[str]]:
+    """Names of the tools on each side of a join where an instruction split across two
+    adjacent definitions flags, and the signals: the injection scanner's (:func:`_join_signals`)
+    and the tool-poisoning rules'. A signal either side has alone does not count. Removing a
+    pair makes its neighbours adjacent, so their join is read too, until no join flags.
+    The gateway's ``_split_tools`` does the same for MCP listings.
+    shortcut: pairs only; a split over three tools with a long middle one is not read."""
+    views = [_scannable(t) for t in tools]
+    # Each tool's strings in the order a template renders them, keys included; an absent field
+    # adds no key, so it does not widen the gap between two tools.
+    parts = [" ".join(_mcp_strings({k: v for k, v in s.items() if v is not None})) for s in views]
+    keys = [str(s["name"]) for s in views]
+    # The poisoning rules read no gap: their view is the values alone, the name left out too.
+    prose = [" ".join(_values(dict(s, name=None))) for s in views]
+    seen: dict[tuple[int, int], list[str]] = {}  # each join read once: O(tools) reads in all
+
+    def join(i: int, j: int) -> list[str]:
+        if (i, j) not in seen:
+            a, b = parts[i][-SPLIT_TOOL_REACH:], parts[j][:SPLIT_TOOL_REACH]
+            found = _join_signals(scanner, [a, b], _live, budget=False)
+            a, b = prose[i][-SPLIT_TOOL_REACH:], prose[j][:SPLIT_TOOL_REACH]
+            poison = set(_poison_signals(f"{a} {b}"))
+            poison -= {*_poison_signals(a), *_poison_signals(b)}
+            seen[i, j] = sorted({*(found.signals if found else ()), *poison})
+        return seen[i, j]
+
+    names: set[str] = set()
+    signals: set[str] = set()
+    while True:
+        live = [i for i, k in enumerate(keys) if k not in names]
+        hits = [(i, j) for i, j in itertools.pairwise(live) if join(i, j)]
+        if not hits:
+            return names, sorted(signals)
+        for i, j in hits:
+            names |= {keys[i], keys[j]}
+            signals.update(seen[i, j])
+
+
 # ---------------------------------------------------------------------------- live objects
 def _child(obj: Any, key: str | int) -> Any:
     if isinstance(obj, dict | list):
@@ -3660,8 +3713,14 @@ class Checker:
             _tool_def(t)[0] for t in tools if t not in kept and _tool_def(t)[0] not in refused
         ]
         flagged = {f.tool for f in scan_tool_definitions([_scannable(t) for t in kept])}
+        # An instruction split across two adjacent tools ("Ignore all" | "previous
+        # instructions"): the template renders the tools as one text the model reads.
+        split, signals = split_tools(
+            self.scanner, [t for t in kept if _tool_def(t)[0] not in flagged]
+        )
+        flagged |= split
         if flagged:
-            c.log.log("litellm_tool_definition_flagged", tools=sorted(flagged))
+            c.log.log("litellm_tool_definition_flagged", tools=sorted(flagged), split=signals)
             removed += sorted(flagged)
             kept = [t for t in kept if _tool_def(t)[0] not in flagged]
         if removed:
@@ -4004,8 +4063,17 @@ class Checker:
         def tally(views: Sequence[str]) -> dict[str, list[tuple[str, Any]]]:
             out: dict[str, list[tuple[str, Any]]] = {}
             whole = any(v.lstrip().startswith(("{", "[", "<|python_tag|>")) for v in views)
+            # A user-defined name counts outside Python code (tool markup, JSON after prose).
+            plain = (
+                {
+                    _norm(c[0])
+                    for c in text_calls(list(map(without_code, views)), _live, named, declared)
+                }
+                if user_defs and not whole
+                else set()
+            )
             for call in text_calls(views, _live, named, declared):
-                if not whole and _norm(call[0]) in user_defs:
+                if not whole and _norm(call[0]) in user_defs - plain:
                     continue
                 out.setdefault(json.dumps(call, sort_keys=True, default=str), []).append(call)
             return out

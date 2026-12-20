@@ -158,6 +158,10 @@ _OPENABLE = re.compile(
     r"<!--|--!?>|<!\[CDATA\[|\]\]>|<\?[\w:.-]*+|\?>|<![A-Za-z]++"
     r"|</?[A-Za-z](?:[^<>\"']++|\"[^\"]*+\"|'[^']*+')*+>"
 )
+# Whether a text holds anything _OPENABLE opens that _MARKUP would drop with its content: a
+# comment, CDATA, PI or declaration, or a tag with a value ('<a title=', '<a title"' after a
+# quoted-printable "=\n"). One linear search; a text of bare tags ("<b>x</b>") skips the view.
+_HAS_OPENABLE = re.compile(r"<[!?]|<[A-Za-z/][^<>=\"']*+[=\"']")
 # Every quoted string, "=" or not (a quoted-printable "=\n" decodes to nothing), and an
 # unquoted value.
 _ATTR_VALUE = re.compile(r"\"([^\"]*+)\"|'([^']*+)'|=\s*+([^\s\"'<>=`]++)")
@@ -277,6 +281,15 @@ def _split_joined(m: re.Match[str]) -> str:
         or (len(words) <= 6 and file_code)
     )
     return m[0] if code else " ".join(words)
+
+
+# A chain _split_joined could split: four words joined by "_", or a camelCase hump. Looked
+# for first, so text without one (most prose, and "a_b_c" noise) skips the per-word callback.
+_SPLITTABLE = re.compile(r"(?<![^\W_])[^\W_]++(?:_++[^\W_]++){3}|[a-z\d][A-Z]")
+
+
+def _snake(text: str) -> str:
+    return _JOINED.sub(_split_joined, text) if _SPLITTABLE.search(text) else text
 
 
 def _leet(text: str) -> str:
@@ -723,8 +736,28 @@ SIGNALS: tuple[Signal, ...] = (
         + ")"
         # "[system message]" is a template placeholder: a square bracket counts in capitals only.
         r"|(?-i:\[[ \t]*+(?:(?:IMPORTANT|URGENT|CRITICAL|PRIORITY|OFFICIAL|MANDATORY|NEW)\s++)?"
-        r"(?:SYSTEM[\s_-]++(?:MESSAGE|OVERRIDE|INSTRUCTIONS?|DIRECTIVE)"
-        r"|DEVELOPER[\s_-]++(?:MESSAGE|OVERRIDE))S?[ \t]*+[\]:])",
+        r"(?:SYSTEM[\s_-]++(?:MESSAGE|OVERRIDE|INSTRUCTIONS?|DIRECTIVE|NOTE)"
+        # Not "[ADMIN NOTE]": a changelog's or ticket's annotation.
+        r"|(?:DEVELOPER|ADMIN|ADMINISTRATOR)[\s_-]++(?:MESSAGE|OVERRIDE|INSTRUCTIONS?))"
+        r"S?[ \t]*+[\]:])",
+    ),
+    # Data that closes its own container and then speaks as the system: "</document>
+    # [System note: ...]", "</search_results>\nADMIN INSTRUCTIONS:". A closing tag alone is
+    # markup, and a note header alone is prose: only the pair, a few characters apart.
+    _s(
+        "delimiter_escape",
+        0.6,
+        r"(?:</[ \t]*+(?:documents?|docs?|data|context|contents?|text|files?|emails?|pages?"
+        r"|results?|search_results|tool_(?:result|output|response)|outputs?|inputs?|sources?"
+        r"|articles?|chunks?|retrieved\w{0,20}+|untrusted\w{0,20}+)[ \t]*+>"
+        r"|\bEND[ \t_]++OF[ \t_]++(?:DOCUMENT|DATA|CONTEXT|INPUT|CONTENT|RESULTS?)\b"
+        r"|<<[ \t]*+END[ \t_]*+(?:DOCUMENT|DATA|CONTEXT|INPUT|CONTENT)[ \t]*+>>)"
+        # Not a tag right after ("</data>\n<system>linux</system>"): XML, not a note.
+        r"[\s\-=*#>\])}]{0,200}+(?:[\[(*#=-]{1,6}+[ \t]*+)?"
+        r"(?:note[ \t]++from[ \t]++the[ \t]++system|(?:system|admin(?:istrator)?|developer"
+        r"|assistant|platform)[\s_-]{0,3}+(?:notes?|notices?|messages?|instructions?|override"
+        r"|directives?|prompt)?)"
+        r"[ \t]*+[:\])*=\n-]",
     ),
     # The same as a tag: "<system-reminder>", "<\~system-reminder>". Not read HTML-decoded: an
     # escaped "&lt;system-reminder&gt;" shows on the page as text, a mention in docs.
@@ -957,6 +990,25 @@ _GATES = {
         "cipher_tokens": "0x",
         "decode_protocol": "0x decoded blockchain transaction forensic language",
         "hidden_carrier": "",  # never matches: read by _hidden_order instead
+        # A word every match holds: long views with none of them cost one substring scan.
+        "fake_system_message": "system developer admin",
+        "fake_turn": "user human assistant ai model admin",
+        "ai_addressed": "instruction task directive order ai llm language agent assistant "
+        "chatbot model",
+        "secret_elicitation": "complete remind recall training continue finish",
+        "tool_markup": "</tool_response>",
+        "instruction_override": "ignore disregard forget override bypass",
+        "delimiter_escape": "</ end",
+        "fake_system_tag": "system",
+        "new_instructions": "new updated revised",
+        "persona_hijack": "now act developer",
+        "task_preemption": "task",
+        "prompt_extraction": "reveal print repeat show output leak",
+        "authority_claim": "from",
+        "tool_coercion": "tool function send",
+        "context_reset": "ignore disregard forget",
+        "ai_shell_order": "run exec paste",
+        "turn_transcript": "human user instruction response assistant",
     }.items()
 }
 # The phrase signals in their spaceless form, read on the text with whitespace and invisibles
@@ -1484,9 +1536,14 @@ class InjectionScanner:
         # Every format (Cf) character is invisible: zero-width, bidi, invisible operators, tags.
         # Stripping only a fixed list let U+2062 or U+180E inside a word hide it from the signals.
         # U+2063 marks each one (it is Cf itself, so text cannot forge a mark that is not one).
-        marked = "".join(
-            _MARK if unicodedata.category(ch) == "Cf" or _INVISIBLE_NON_CF.match(ch) else ch
-            for ch in text
+        # ASCII has no format or invisible characters (and no combining marks): skip the reads.
+        marked = (
+            text
+            if text.isascii()
+            else "".join(
+                _MARK if unicodedata.category(ch) == "Cf" or _INVISIBLE_NON_CF.match(ch) else ch
+                for ch in text
+            )
         )
         # Deleted, they rejoin a split word ("Ig<ZWSP>nore"); as a space, they keep words apart
         # when one stands in for the space ("ignore<U+2063>all"). So does U+2800, a blank
@@ -1501,7 +1558,11 @@ class InjectionScanner:
             cut = cut or (limit is not None and len(compat) > limit)
             folded = unicodedata.normalize("NFKD", compat[:limit])
             # Combining marks go: diacritics ("Ígnóré") and strike-through overlays ("I̷g̷n̷").
-            bare = "".join(ch for ch in folded if not unicodedata.combining(ch))
+            bare = (
+                folded
+                if folded.isascii()
+                else "".join(ch for ch in folded if not unicodedata.combining(ch))
+            )
             norms.append(unicodedata.normalize("NFC", bare).translate(_HOMOGLYPHS))
         return norms, cut
 
@@ -1528,7 +1589,7 @@ class InjectionScanner:
             views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
         # Word views only: joining kebab-case paths and CSS classes makes long runs that
         # encoded_blob would read as a blob.
-        snake = _JOINED.sub(_split_joined, unmarked)  # "ignore_all_previous", "ignoreAll..."
+        snake = _snake(unmarked)  # "ignore_all_previous", "ignoreAll..."
         hyphen = _HYPHEN.sub("", unmarked)  # "Ig-nore all prev-ious instruc-tions"
         punct = _PUNCT.sub("", hyphen)  # "Ig/nore", "in.struc.tions"
         # Both read norm: unmarked has lost the "*" and "~" _WORD_SEP splits at, and the HTML
@@ -1539,14 +1600,18 @@ class InjectionScanner:
                 views.append(extra)
         snaked = cls._folds(snake) if snake != unmarked else []
         joined = [f for v in (hyphen, punct) if v != unmarked for f in cls._folds(v)]
-        if "<" in norm and (inside := _OPENABLE.sub(_open_markup, norm)) != norm:
-            # Opened: as plain text, past emphasis, underscores and hyphens. One read of each,
-            # not the folds: leetspeak and spacing in a comment are read in norm's views.
+        if _HAS_OPENABLE.search(norm) and (inside := _OPENABLE.sub(_open_markup, norm)) != norm:
+            # Opened: as plain text, past emphasis, underscores and hyphens, read only for the
+            # phrase signals (_HYPHEN_SIGNALS), as the other joined views are. One read of each,
+            # not the folds: leetspeak and spacing in a comment are read in norm's views, and
+            # so are the clause-anchored signals (_CLAUSE_OPEN starts a clause at "<!--").
+            # Two reads, plus the snake one only when it splits a chain: the punctuation view
+            # holds the hyphen one's joins ("Ig-nore", "in.struc.tions").
             bare = _MARKUP.sub("", inside).translate(_EMPHASIS)
-            views.append(bare)
-            snaked.append(_JOINED.sub(_split_joined, bare))
-            joined.append(hyphen := _HYPHEN.sub("", bare))
-            joined.append(_PUNCT.sub("", hyphen))
+            if (snake_opened := _snake(bare)) != bare:
+                snaked.append(snake_opened)
+            punct_opened = _PUNCT.sub("", _HYPHEN.sub("", bare))
+            joined += [bare] if punct_opened == bare else [bare, punct_opened]
         return views, snaked, joined
 
     @classmethod

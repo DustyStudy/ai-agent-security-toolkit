@@ -26,6 +26,8 @@ ALLOWED_EXTENSION_KEYS = {
     "cs4Label",
     "cs5",
     "cs5Label",
+    "cs6",
+    "cs6Label",
     "msg",
 }
 

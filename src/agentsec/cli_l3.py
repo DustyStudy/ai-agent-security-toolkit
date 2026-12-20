@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from agentsec.middleware.anchor import (
+    anchoring_from_env,
     generate_chain_key,
     generate_signing_key,
     load_chain_key,
@@ -250,7 +251,17 @@ def cmd_rotate(args: argparse.Namespace) -> int:
         if current is None:
             print("error: no given key is the log's current key", file=sys.stderr)
             return 2
-        logger = AuditLogger(sink, actor="agentsec-cli", chain_key=current)
+        anchoring = anchoring_from_env()
+        if anchoring is None and not args.no_anchor:
+            # Until a checkpoint past the rotation exists, the old key's holder can cut the log
+            # there and go on under the old key: refuse before writing anything.
+            print(
+                "error: no anchoring configured (AGENTSEC_AUDIT_ANCHOR_*): set the agent's "
+                "anchoring variables so the rotation is anchored, or pass --no-anchor",
+                file=sys.stderr,
+            )
+            return 1
+        logger = AuditLogger(sink, actor="agentsec-cli", chain_key=current, anchoring=anchoring)
         rec = logger.rotate_key(new)
     except (OSError, ValueError) as exc:
         print(f"error: {clean(str(exc))}", file=sys.stderr)
@@ -297,4 +308,10 @@ def register(subparsers: Any) -> None:
         help="current chain key (repeat with the keys from before earlier rotations)",
     )
     rot.add_argument("--new-key", required=True, metavar="SPEC", help="new chain key")
+    rot.add_argument(
+        "--no-anchor",
+        action="store_true",
+        help="rotate without anchoring variables set (default: refuse, exit 1); the rotation "
+        "is then unanchored until the agent's next anchor",
+    )
     rot.set_defaults(func=cmd_rotate)

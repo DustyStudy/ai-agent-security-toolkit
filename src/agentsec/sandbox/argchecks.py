@@ -65,7 +65,7 @@ _TARGET_ARG = re.compile(
 _FETCH_TOOL = re.compile(
     r"(?:^|[_\-.])(?:fetch|http|https|request|requests|curl|wget|download|browse|browser|"
     r"navigate|scrape|crawl|web|url|uri|visit|httpget|httppost|webfetch|urlfetch|fetchurl|"
-    r"geturl|openurl|webget)(?:$|[_\-.])",
+    r"geturl|openurl|webget|fetcher|downloader|scraper|crawler|browser)(?:v?\d+)?(?:$|[_\-.])",
     re.IGNORECASE,
 )
 # An argument that is text the tool writes or sends, not a target, even when it holds a URL.
@@ -126,7 +126,15 @@ def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
     if isinstance(value, str):
         # Quotes, brackets and invisible characters around it do not stop a client reading it.
         bare = value.strip().strip("\"'`<>[](){}\u200b\u200c\u200d\u2060\ufeff").strip()
-        return not _CONTENT_ARG.search(_snake(arg)) and bool(_URL_VALUE.fullmatch(bare))
+        if _CONTENT_ARG.search(_snake(arg)):
+            return False
+        if value.lstrip()[:1] in ("{", "["):
+            # A JSON config in a string (spec='{"url": ...}') is read by the tool as a mapping.
+            try:
+                return holds_target(arg, json.loads(value), depth + 1)
+            except (ValueError, RecursionError):
+                pass
+        return bool(_URL_VALUE.fullmatch(bare))
     if isinstance(value, dict):
         return any(
             isinstance(k, str)
@@ -141,6 +149,9 @@ def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
 # A session stops recording past this many fingerprints and then treats every public sink
 # call as a hit (fail closed), so one huge tool result cannot grow memory without bound.
 MAX_FINGERPRINTS = 200_000
+# Chunk windows (see _WINDOW) a session keeps, on their own budget: past it no more are
+# recorded, and nothing else changes (the whole-token fingerprints still guard every sink).
+MAX_WINDOWS = 200_000
 _SHINGLE = 5
 _MAX_TEXT = 1_000_000  # characters of one string read per check; the rest is a hit by itself
 
@@ -994,12 +1005,16 @@ def record_strings(value: Any) -> list[tuple[str, bool]]:
     return found
 
 
-def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
+def value_fingerprints(
+    value: Any, inner: Inner | None = None, windows: set[bytes] | None = None
+) -> set[bytes]:
     """Fingerprints of every string in ``value``, each decoded as :func:`readings` does, and of
     all of them joined (a value split across list items or arguments). Raises
     :class:`Unreadable` for a value too deep, too encoded or longer than MAX_RECORD_CHARS.
     To record, leave ``inner`` out; to check, pass an :class:`Inner` of what was recorded (one
-    per call, shared by its arguments), so a recorded token is also found in a longer one."""
+    per call, shared by its arguments), so a recorded token is also found in a longer one.
+    Recording, ``windows`` (if given) gets the chunk windows (see _WINDOW) instead of the
+    result, so a caller can count them against MAX_WINDOWS, not MAX_FINGERPRINTS."""
     found = record_strings(value)
     parts = [s for s, _key in found]
     if sum(map(len, parts)) > MAX_RECORD_CHARS:
@@ -1034,7 +1049,7 @@ def value_fingerprints(value: Any, inner: Inner | None = None) -> set[bytes]:
                 _keys(decoded, keys, inner, mine)
             out.update(map(_fp, keys))
     if chunks and len(chunks) <= _CHUNK_TOKENS:
-        out.update(map(_fp, _chunk_keys(chunks)))
+        (out if windows is None else windows).update(map(_fp, _chunk_keys(chunks)))
     return out
 
 

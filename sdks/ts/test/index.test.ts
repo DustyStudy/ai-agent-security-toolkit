@@ -20,6 +20,23 @@ test("canonical JSON matches the shared vectors", () => {
   assert.throws(() => canonicalJson(undefined));
 });
 
+test("raw numbers must be exactly the double they read as", () => {
+  // 9007199254740993 reads as 2**53 and 1.0000000000000001 as 1: a tool reading it as a big
+  // integer or decimal would run with a number the credential never named.
+  for (const c of V.raw) assert.equal(canonicalJson(parseArgs(Buffer.from(c.raw))), c.json);
+  // An ArrayBuffer (fetch's arrayBuffer()) has no own keys: it must not hash as "{}".
+  const c = V.credential;
+  const buf = new TextEncoder().encode('{"path":"/etc/shadow"}').buffer;
+  for (const odd of [buf, new Map([["a", 1]]), new Date(0), new DataView(buf)]) {
+    assert.throws(() => canonicalJson(odd), /not a JSON type/);
+    assert.throws(() => verifyCredential(c.token, c.public_key_pem, c.tool, odd, { nowS: c.now, replay: false }), /canonicalised/);
+  }
+  assert.equal(canonicalJson(Object.assign(Object.create(null), { a: 1 })), '{"a":1}');
+  for (const raw of V.raw_rejects) {
+    assert.throws(() => canonicalJson(parseArgs(Buffer.from(raw))), /not exactly a double|too long|duplicate|2\*\*53/, raw);
+  }
+});
+
 test("credential vector verifies and its rejects fail", () => {
   const c = V.credential;
   const claims = verifyCredential(c.token, c.public_key_pem, c.tool, c.arguments, { nowS: c.now, replay: new ReplayCache() });

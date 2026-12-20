@@ -144,10 +144,32 @@ def _segments(command: str) -> list[tuple[str, list[str]]]:
 
 
 _GIT = re.compile(r"^(?:.*[\\/])?git(?:\.exe)?$", re.IGNORECASE)
+# git-core's dashed programs: /usr/lib/git-core/git-commit is git commit.
+_GIT_DASHED = re.compile(r"^(?:.*[\\/])?git-commit(?:\.exe)?$", re.IGNORECASE)
+
+
+def _wrapper_moves(words: list[str]) -> bool:
+    """Whether the words before git change its folder: env -C dir / -iC / --chdir / --ch=
+    (any prefix), sudo -D dir / -i / --login (home), find -execdir. Not followed."""
+    sudo = any(re.split(r"[\\/]", w)[-1].lower() in ("sudo", "sudo.exe") for w in words)
+    for word in words:
+        option = word.partition("=")[0]
+        if option.startswith("--"):
+            if option.startswith("--ch") or (
+                sudo and len(option) > 3 and "--login".startswith(option)
+            ):
+                return True
+        elif option in ("-execdir", "-okdir") or (
+            option.startswith("-") and re.search(r"[CD]" + ("|i" if sudo else ""), option[1:])
+        ):
+            return True
+    return False
+
+
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # Global options that take the next word: -C and the ones that move git elsewhere.
 _GLOBAL_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
-                  "--exec-path", "--super-prefix"}  # fmt: skip
+                  "--exec-path", "--super-prefix", "--attr-source"}  # fmt: skip
 
 
 # Folder changes (bash, cmd and PowerShell names and aliases, any case), the words in front
@@ -328,12 +350,16 @@ def _git_calls(
             else:
                 here_, chain = _move(here_, target), chain or not fresh
             continue
-        at = next((i for i, w in enumerate(words) if _GIT.match(w)), None)
+        at = next((i for i, w in enumerate(words) if _GIT.match(w) or _GIT_DASHED.match(w)), None)
         if at is None:
             continue
         env += [w for w in words[:at] if _ASSIGN.match(w)]  # env A=b git, sudo A=b git
-        words = words[at:]
-        here, options, i = here_, [], 1
+        here = None if _wrapper_moves(words[:at]) else here_
+        if _GIT_DASHED.match(words[at]):
+            words = ["git", "commit", *words[at + 1 :]]
+        else:
+            words = words[at:]
+        options, i = [], 1
         while i < len(words) and words[i].startswith("-"):
             option, eq, value = words[i].partition("=")
             if words[i].startswith("-C") and len(words[i]) > 2:

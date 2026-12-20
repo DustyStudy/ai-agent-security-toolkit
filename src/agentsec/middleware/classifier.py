@@ -63,11 +63,14 @@ _LOG_LINE = re.compile(
 
 
 PROSE_MIN_CHARS = 40
+PROSE_MIN_WORDS = 6
+_WORD = re.compile(r"(?<!\S)[^\W\d_]{3,}(?!\S)")  # a word of letters only, between spaces
 
 
 def prose_values(obj: Any) -> list[str]:
     """The string values (and keys) in parsed JSON that read as prose: at least
-    :data:`PROSE_MIN_CHARS` characters, at least 70% letters and spaces."""
+    :data:`PROSE_MIN_CHARS` characters, and at least 70% letters and spaces or
+    :data:`PROSE_MIN_WORDS` words (prose padded with punctuation still reads as prose)."""
     out: list[str] = []
     stack = [obj]
     while stack:
@@ -79,6 +82,8 @@ def prose_values(obj: Any) -> list[str]:
         elif isinstance(item, str) and len(item) >= PROSE_MIN_CHARS:
             if sum(ch.isalpha() or ch.isspace() for ch in item) >= 0.7 * len(item):
                 out.append(item)
+            elif len(_WORD.findall(item)) >= PROSE_MIN_WORDS:
+                out.append(item)
     return out[::-1]
 
 
@@ -87,8 +92,9 @@ _LOG_PREFIX = re.compile(
     r"\A\s*(?:\[?(?:\d{4}-\d{2}-\d{2}[T ][\d:.,]+(?:Z|[+-]\d{2}:?\d{2})?|\d{2}:\d{2}:\d{2}[\d.,]*"
     r"|(?:TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|CRITICAL|FATAL)\b)\]?[\s:|-]*)+"
 )
-# A quoted value (msg="...") is kept as message text, without its key; a bare one is dropped.
-_KEY_VALUE = re.compile(r"""(?<!\S)[^\s=]+=(?:"([^"\n]*)"|'([^'\n]*)'|\S*)""")
+# A quoted value (msg="...") is kept as message text, without its key; a bare one only when it
+# is a word (k1=ignore k2=previous ... spells an order the model reads).
+_KEY_VALUE = re.compile(r"""(?<!\S)[^\s=]+=(?:"([^"\n]*)"|'([^'\n]*)'|(\S*))""")
 _DIGITS = re.compile(r"\d+")  # "served in 4 ms" and "served in 7 ms" are one template
 
 
@@ -111,7 +117,10 @@ def _data_prose(text: str, shape: str) -> list[str]:
         short = " ".join(s for s in strings if len(s) < PROSE_MIN_CHARS)
         return [*prose_values(obj), *prose_values(short)]
     messages = (
-        _KEY_VALUE.sub(lambda m: m[1] or m[2] or "", _LOG_PREFIX.sub("", line))
+        _KEY_VALUE.sub(
+            lambda m: m[1] or m[2] or (m[3] if _WORD.fullmatch(m[3] or "") else ""),
+            _LOG_PREFIX.sub("", line),
+        )
         for line in text.splitlines()
     )
     unique = dict.fromkeys(" ".join(_DIGITS.sub("0", m).split()) for m in messages)

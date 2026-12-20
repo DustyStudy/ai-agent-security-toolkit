@@ -41,12 +41,14 @@ def test_pdp_serve_exits_2_when_the_classifier_cannot_be_built(
 
 
 def test_litellm_guardrail_refuses_to_start_when_the_classifier_cannot_be_built(
-    monkeypatch,
+    tmp_path, monkeypatch
 ) -> None:
-    pytest.importorskip("litellm")
+    pytest.importorskip("litellm.integrations.custom_guardrail")
     from agentsec.integrations import litellm as plugin
     from agentsec.integrations.litellm_policy import scanning
+    from tests.test_integration_litellm import _params
 
     monkeypatch.setattr(scanning, "build_scanner", _broken)
+    params = _params(tmp_path, guardrail_name="agentsec-startup-test")
     with pytest.raises(plugin.AgentsecConfigError, match="classifier cannot be built"):
-        plugin.AgentsecGuardrail(guardrail_name="agentsec-startup-test", default_on=True)
+        plugin.AgentsecGuardrail(**params)

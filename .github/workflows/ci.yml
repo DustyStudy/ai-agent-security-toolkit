@@ -314,7 +314,7 @@ jobs:
         env:
           AGENTSEC_REQUIRE_LITELLM_PROXY: "1"  # a broken proxy import fails the job, not a skip
         run: >
-          pytest tests/test_litellm_policy.py tests/test_integration_litellm.py tests/test_integration_litellm_gate.py tests/test_integration_litellm_proxy.py tests/test_integration_litellm_bedrock.py tests/test_integration_litellm_local.py tests/test_integration_litellm_rag.py tests/test_litellm_gate_count_r3.py -v --no-cov
+          pytest tests/test_litellm_policy.py tests/test_integration_litellm.py tests/test_integration_litellm_gate.py tests/test_integration_litellm_proxy.py tests/test_integration_litellm_bedrock.py tests/test_integration_litellm_local.py tests/test_integration_litellm_rag.py tests/test_litellm_gate_count_r3.py tests/test_laneb_p2_cancel.py tests/test_release_024_cli.py tests/test_stage3_hook.py tests/test_stage3_startup.py -v --no-cov
 
   toolkit-self-checks:
     # Dogfooding: the toolkit's own CLI validates its example assets and proves the

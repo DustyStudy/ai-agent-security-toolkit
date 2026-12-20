@@ -445,6 +445,9 @@ class Run:
             "PYTHONPATH": child_pythonpath(),
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
         }
+        env.pop("AGENTSEC_ALLOW_MONITOR", None)  # 1.0 refuses monitor without consent (A5)
+        if spec.get("mode") == "monitor":
+            env["AGENTSEC_ALLOW_MONITOR"] = "1"
         with open(work / "driver.log", "wb") as log:
             self.proc = subprocess.Popen(
                 [sys.executable, __file__, "spec.json", "out.json"],

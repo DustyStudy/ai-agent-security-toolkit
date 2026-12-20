@@ -380,7 +380,9 @@ def _config(work: Path, dlp: str | None = None, **guardrail: Any) -> None:
     (work / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
 
-def _start(work: Path, requests: dict[str, Any], **options: Any) -> subprocess.Popen[bytes]:
+def _start(
+    work: Path, requests: dict[str, Any], allow_monitor: bool = False, **options: Any
+) -> subprocess.Popen[bytes]:
     spec = {"requests": list(requests.values()), **options}
     (work / "requests.json").write_text(json.dumps(spec), encoding="utf-8")
     env = {**os.environ, "PYTHONPATH": child_pythonpath(), "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
@@ -388,6 +390,9 @@ def _start(work: Path, requests: dict[str, Any], **options: Any) -> subprocess.P
     # the run's directory rather than the runner's home.
     env.pop("AGENTSEC_AUDIT_KEY", None)
     env["AGENTSEC_STATE_DIR"] = str(work / "state")
+    env.pop("AGENTSEC_ALLOW_MONITOR", None)  # 1.0 refuses monitor without consent (A5)
+    if allow_monitor:
+        env["AGENTSEC_ALLOW_MONITOR"] = "1"
     with open(work / "driver.log", "wb") as log:  # a file, not a pipe: runs go in parallel
         return subprocess.Popen(
             [sys.executable, __file__, "config.yaml", "requests.json", "out.json"],
@@ -432,7 +437,7 @@ def runs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Run]:
     base = tmp_path_factory.mktemp("litellm-proxy")
     plans: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {
         "enforce": ({}, ENFORCE, {}),
-        "monitor": ({"agentsec_mode": "monitor"}, MONITOR, {}),
+        "monitor": ({"agentsec_mode": "monitor"}, MONITOR, {"allow_monitor": True}),
         "dlp_block": ({"dlp": "categories:\n  nhi: {upstream: block}\n"}, DLP_BLOCK, {}),
         "broken": ({}, BROKEN, {"break_checker": True}),
         "bad_policy": ({"agentsec_policy": "missing-policy.yaml"}, BROKEN, {}),

@@ -83,8 +83,11 @@ def test_installed_target_imports_nothing_from_the_folder_agentsec_runs_in(tmp_p
         f"import sys; sys.path[:0] = [{str(ROOT / 'src')!r}, {str(inst.parent)!r}]\n"
         "from agentsec.fuzzer.targets import load_target\n"
         "load_target('instpkg_r024.agent:respond')\n"
-        "import importlib.util\n"
-        "assert importlib.util.find_spec('litellm') is None, 'litellm resolves'\n"
+        "import importlib.util, os\n"
+        # An installed litellm may resolve; the planted one in the folder must not.
+        "spec = importlib.util.find_spec('litellm')\n"
+        "assert spec is None or not os.path.samefile(os.path.dirname(spec.origin), os.getcwd()),"
+        " 'litellm resolves from the folder'\n"
         "assert importlib.util.find_spec('nspkg_r024') is None, 'namespace folder resolves'\n"
         "print('CLEAN')"
     )

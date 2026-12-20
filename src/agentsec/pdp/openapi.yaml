@@ -139,7 +139,7 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/Decision"}
     Error:
-      description: Bad request (400), unauthorized (401), too large (413), Content-Length missing (411), busy (503) or error (500). Always action block.
+      description: Bad request (400), unauthorized (401), too large (413), Content-Length missing (411), caller quota reached (429, with Retry-After), state store unavailable (503) or error (500). Always action block.
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Decision"}

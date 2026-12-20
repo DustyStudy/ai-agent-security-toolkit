@@ -28,6 +28,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     from agentsec.pdp.credentials import load_private_key
     from agentsec.pdp.engine import Engine
     from agentsec.pdp.server import PdpServer, load_tokens, tls_context
+    from agentsec.policy import load_policy
     from agentsec.sandbox.policy import Policy, load_yaml_strict
 
     if bool(args.tls_cert) != bool(args.tls_key):
@@ -38,9 +39,9 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     # The server's profile sets the tool checks too, unless the policy file names its own (as
     # the gateway's policyset.tool_policy does; an empty file is an empty policy).
     data = load_yaml_strict(Path(args.policy).read_bytes()) or {}
-    if isinstance(data, dict):
-        data.setdefault("profile", profile)
-    policy = Policy.from_dict(data)
+    policy = (
+        load_policy(data, profile=profile) if isinstance(data, dict) else Policy.from_dict(data)
+    )
     engine = Engine(
         policy,
         args.state_dir,

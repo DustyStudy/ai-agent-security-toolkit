@@ -138,3 +138,18 @@ def test_schema_lists_every_key_the_loader_accepts() -> None:
         "arg_checks_native_off",
     }
     assert set(props) == top
+
+
+def test_cli_policy_migrate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from agentsec.cli import main
+
+    src = tmp_path / "p.yaml"
+    src.write_text((FIXTURES / "policy-v1-0.26.0.yaml").read_text(encoding="utf-8"), "utf-8")
+    assert main(["policy", "migrate", str(src), "--check"]) == 1
+    assert main(["policy", "migrate", str(src)]) == 0
+    assert "version: 2" in capsys.readouterr().out
+    assert main(["policy", "migrate", str(src), "-o", str(src)]) == 0
+    assert main(["policy", "migrate", str(src), "--check"]) == 0
+    src.write_text("version: 7\n", encoding="utf-8")
+    assert main(["policy", "migrate", str(src), "--check"]) == 2
+    assert "upgrade agentsec" in capsys.readouterr().err

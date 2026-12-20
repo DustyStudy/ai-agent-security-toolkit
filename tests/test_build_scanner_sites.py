@@ -40,9 +40,17 @@ def test_gateway(tmp_path, service):
     from agentsec.gateway import Gateway
     from tests.test_gateway import FakeUpstream, write_config
 
-    strict = Gateway(write_config(tmp_path, "profile: strict\n"), transport=FakeUpstream())
+    strict = Gateway(
+        write_config(tmp_path, "profile: strict\n"),
+        transport=FakeUpstream(),
+        allow_unprotected_header_identity=True,
+    )
     assert kind(strict._scanner) is EnsembleScanner
-    balanced = Gateway(write_config(tmp_path, "profile: balanced\n"), transport=FakeUpstream())
+    balanced = Gateway(
+        write_config(tmp_path, "profile: balanced\n"),
+        transport=FakeUpstream(),
+        allow_unprotected_header_identity=True,
+    )
     assert kind(balanced._scanner) is InjectionScanner
 
 
@@ -84,7 +92,11 @@ def test_strict_without_a_service_or_extra_warns_once_and_uses_the_regex(tmp_pat
     from tests.test_gateway import FakeUpstream, write_config
 
     with pytest.warns(RuntimeWarning, match="regex scanner"):
-        app = Gateway(write_config(tmp_path, "profile: strict\n"), transport=FakeUpstream())
+        app = Gateway(
+            write_config(tmp_path, "profile: strict\n"),
+            transport=FakeUpstream(),
+            allow_unprotected_header_identity=True,
+        )
     assert kind(app._scanner) is InjectionScanner
 
 

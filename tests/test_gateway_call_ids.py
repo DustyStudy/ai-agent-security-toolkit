@@ -40,7 +40,12 @@ def run(tmp_path, calls, result_id, name=None):
     write_config(tmp_path)
     (tmp_path / "policy.yaml").write_text(POLICY)  # replaces the one write_config wrote
     config = load_config(tmp_path / "gateway.yaml")
-    app = Gateway(config, transport=FakeUpstream(reply), sink=MemorySink())
+    app = Gateway(
+        config,
+        transport=FakeUpstream(reply),
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
+    )
     names = ("get_customer", "get_weather", "post_comment")
     body = chat("look up customer 4471", tools=[tool(n) for n in names])
     body["messages"] += [

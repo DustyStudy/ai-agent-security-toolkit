@@ -128,7 +128,11 @@ def app_with(tmp_path, extra="", outbound=None):
         )
         path.write_text(text_)
     up, sink = FakeUpstream(), MemorySink()
-    return Gateway(load_config(path), transport=up, sink=sink), up, sink
+    return (
+        Gateway(load_config(path), transport=up, sink=sink, allow_unprotected_header_identity=True),
+        up,
+        sink,
+    )
 
 
 def chat_with(content):
@@ -275,7 +279,10 @@ def test_each_request_hashes_addresses_with_its_groups_key(tmp_path, monkeypatch
     write_config(tmp_path, extra)
     sink = MemorySink()
     app = Gateway(
-        load_config(tmp_path / "gateway.yaml"), transport=FakeUpstream(message), sink=sink
+        load_config(tmp_path / "gateway.yaml"),
+        transport=FakeUpstream(message),
+        sink=sink,
+        allow_unprotected_header_identity=True,
     )
     from tests.test_gateway import tool
 

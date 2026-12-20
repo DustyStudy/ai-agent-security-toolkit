@@ -25,7 +25,12 @@ def test_the_pair_differs_under_casefold_but_not_name_key():
 
 @pytest.fixture
 def mcp_app(tmp_path):
-    return Gateway(mcp_config(tmp_path), sink=MemorySink(), mcp_connector=lambda *a: None)
+    return Gateway(
+        mcp_config(tmp_path),
+        sink=MemorySink(),
+        mcp_connector=lambda *a: None,
+        allow_unprotected_header_identity=True,
+    )
 
 
 def test_ending_sessions_reaches_every_form_of_the_name(mcp_app):

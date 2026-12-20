@@ -53,7 +53,13 @@ def test_holdback_streams_ask_upstream_for_usage_but_only_show_it_when_asked(tmp
     cfg = write_config(
         tmp_path, budget(10) + "output:\n  stream_mode: holdback\n  holdback_chars: 256\n"
     )
-    app = Gateway(cfg, transport=FakeUpstream(), stream_transport=stream, sink=MemorySink())
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        stream_transport=stream,
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
+    )
     status, text = call(app, body=chat(stream=True))
     assert status == 200
     assert stream.requests[0]["stream_options"] == {"include_usage": True}

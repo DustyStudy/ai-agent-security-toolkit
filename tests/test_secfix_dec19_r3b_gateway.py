@@ -70,7 +70,12 @@ def test_clean_tools_are_still_offered(tmp_path):
 
 def test_monitor_mode_records_the_split_injection(tmp_path):
     up = FakeUpstream()
-    app = Gateway(write_config(tmp_path, mode="monitor"), transport=up, sink=(sink := MemorySink()))
+    app = Gateway(
+        write_config(tmp_path, mode="monitor"),
+        transport=up,
+        sink=(sink := MemorySink()),
+        allow_unprotected_header_identity=True,
+    )
     assert call(app, body=chat(tools=split_tools()))[0] == 200
     removed = [r["data"] for r in sink.records if r["event"] == "gateway_tools_removed"]
     assert removed and {"search", "send_email"} <= set(removed[0]["tools"])
@@ -87,7 +92,12 @@ def test_monitor_mode_records_the_split_injection(tmp_path):
 @pytest.mark.parametrize("mode", ["enforce", "monitor"])
 def test_tool_choice_and_parallel_tool_calls_are_validated(tmp_path, extra, mode):
     up = FakeUpstream()
-    app = Gateway(write_config(tmp_path, mode=mode), transport=up, sink=MemorySink())
+    app = Gateway(
+        write_config(tmp_path, mode=mode),
+        transport=up,
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
+    )
     status, _ = call(app, body=chat(tools=[fn("search", "Search the docs")], **extra))
     assert status == 400 and not up.requests
 
@@ -141,7 +151,13 @@ def test_no_audit_record_is_written_after_the_lease_is_lost(tmp_path):
 
     redis, sink = FakeRedis(), MemorySink()
     cfg = write_config(tmp_path, extra=SHARED.format(rid="r1"))
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, shared_client=redis)
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        sink=sink,
+        shared_client=redis,
+        allow_unprotected_header_identity=True,
+    )
     assert call(app, body=chat())[0] == 200
     before = len(sink.records)
     redis.delete("agentsec:replica:r1")  # expired during a partition; renewal finds it gone
@@ -193,7 +209,13 @@ def test_a_released_lease_stops_audit_writes(tmp_path):
 
     sink = MemorySink()
     cfg = write_config(tmp_path, extra=SHARED.format(rid="r1"))
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, shared_client=FakeRedis())
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        sink=sink,
+        shared_client=FakeRedis(),
+        allow_unprotected_header_identity=True,
+    )
     app._lease.release()  # Gateway.close() at shutdown, with requests still running
     before = len(sink.records)
     assert call(app, body=chat())[0] == 503
@@ -216,7 +238,12 @@ def test_a_low_entropy_header_secret_is_refused(tmp_path, monkeypatch, build):
 
     monkeypatch.setenv("AGENTSEC_TEST_PROXY_SECRET", build())  # built at run time (Gitleaks)
     with pytest.raises(ConfigError, match="secrets.token_urlsafe"):
-        Gateway(write_config(tmp_path, HEADER_SECRET), transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            write_config(tmp_path, HEADER_SECRET),
+            transport=FakeUpstream(),
+            sink=MemorySink(),
+            allow_unprotected_header_identity=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -224,7 +251,12 @@ def test_a_low_entropy_header_secret_is_refused(tmp_path, monkeypatch, build):
 )
 def test_a_random_header_secret_is_accepted(tmp_path, monkeypatch, build):
     monkeypatch.setenv("AGENTSEC_TEST_PROXY_SECRET", build())
-    Gateway(write_config(tmp_path, HEADER_SECRET), transport=FakeUpstream(), sink=MemorySink())
+    Gateway(
+        write_config(tmp_path, HEADER_SECRET),
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
+    )
 
 
 # -- Codex review ---------------------------------------------------------------------------
@@ -251,7 +283,12 @@ def test_a_tool_poisoning_shape_split_across_tools_is_read():
 @pytest.mark.parametrize("mode", ["enforce", "monitor"])
 def test_a_malformed_tool_choice_object_is_refused(tmp_path, choice, mode):
     up = FakeUpstream()
-    app = Gateway(write_config(tmp_path, mode=mode), transport=up, sink=MemorySink())
+    app = Gateway(
+        write_config(tmp_path, mode=mode),
+        transport=up,
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
+    )
     status, _ = call(app, body=chat(tools=[fn("search", "Search the docs")], tool_choice=choice))
     assert status == 400 and not up.requests
 

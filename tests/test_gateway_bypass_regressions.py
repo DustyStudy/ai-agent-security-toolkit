@@ -41,7 +41,12 @@ REFUSAL_EVENTS = {"gateway_start", "gateway_auth_failed", "gateway_rejected", "g
 
 def gateway(tmp_path, extra=MCP):
     upstream, sink = FakeUpstream(), MemorySink()
-    app = Gateway(write_config(tmp_path, extra), transport=upstream, sink=sink)
+    app = Gateway(
+        write_config(tmp_path, extra),
+        transport=upstream,
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     return app, sink, upstream
 
 

@@ -33,7 +33,12 @@ def _plugin(monkeypatch, name="mem", value="tests.test_l1_followups:Collector"):
 def test_every_audit_record_carries_the_replica_id(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTSEC_REPLICA_ID", "pod-3")
     sink = MemorySink()
-    app = Gateway(write_config(tmp_path), transport=FakeUpstream(), sink=sink)
+    app = Gateway(
+        write_config(tmp_path),
+        transport=FakeUpstream(),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     assert call(app, body=chat())[0] == 200
     assert sink.records and {r["replica_id"] for r in sink.records} == {"pod-3"}
 
@@ -43,7 +48,7 @@ def test_an_allowed_sink_plugin_gets_a_copy_and_the_file_stays_the_record(tmp_pa
     _plugin(monkeypatch)
     Collector.records = []
     cfg = write_config(tmp_path, extra="plugins:\n  allow: [agentsec.sinks:mem]\n")
-    app = Gateway(cfg, transport=FakeUpstream())
+    app = Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     assert call(app, body=chat())[0] == 200
     deadline = time.monotonic() + 5
     while not Collector.records and time.monotonic() < deadline:
@@ -57,7 +62,9 @@ def test_an_allowed_sink_plugin_gets_a_copy_and_the_file_stays_the_record(tmp_pa
 def test_an_installed_but_unlisted_sink_is_not_loaded(tmp_path, monkeypatch):
     _plugin(monkeypatch)
     Collector.records = []
-    app = Gateway(write_config(tmp_path), transport=FakeUpstream())
+    app = Gateway(
+        write_config(tmp_path), transport=FakeUpstream(), allow_unprotected_header_identity=True
+    )
     call(app, body=chat())
     app.close()
     assert Collector.records == []
@@ -68,7 +75,7 @@ def test_an_allowed_sink_that_is_not_installed_stops_the_gateway(tmp_path, monke
     monkeypatch.setattr(plugins, "entry_points", lambda group: [])
     cfg = write_config(tmp_path, extra="plugins:\n  allow: [agentsec.sinks:missing]\n")
     with pytest.raises(ConfigError, match="not installed"):
-        Gateway(cfg, transport=FakeUpstream())
+        Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
 
 
 @pytest.mark.parametrize("entry", ["agentsec.scanners:acme", "agentsec.approvers:x", "sinks:x"])
@@ -92,7 +99,9 @@ def _config(tmp_path, top: str = ""):
 def _run(cfg):
     message = {"role": "assistant", "content": "ok", "tool_calls": [tool_call("delete_repo", "{}")]}
     sink = MemorySink()
-    app = Gateway(cfg, transport=FakeUpstream(message), sink=sink)
+    app = Gateway(
+        cfg, transport=FakeUpstream(message), sink=sink, allow_unprotected_header_identity=True
+    )
     status, out = call(app, body=chat(tools=[tool("delete_repo")]))
     return status, out, {r["event"]: r["data"] for r in sink.records}
 

@@ -68,7 +68,13 @@ SHARED = "shared_state:\n  redis: env:AGENTSEC_TEST_REDIS\n  replica_id: {rid}\n
 
 def replica(tmp_path, redis, rid="r1", extra=""):
     cfg = write_config(tmp_path, extra=SHARED.format(rid=rid) + extra)
-    return Gateway(cfg, transport=FakeUpstream(), sink=MemorySink(), shared_client=redis)
+    return Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+        shared_client=redis,
+        allow_unprotected_header_identity=True,
+    )
 
 
 def test_rate_limits_hold_across_replicas(tmp_path):

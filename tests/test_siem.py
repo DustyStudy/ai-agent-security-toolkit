@@ -252,7 +252,7 @@ def test_gateway_ships_every_audit_record_to_the_siem(tmp_path, monkeypatch):
     )
     from tests.test_gateway import FakeUpstream
 
-    app = Gateway(cfg, transport=FakeUpstream())
+    app = Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     app.metrics.delivery[0]._wait = lambda s: None  # no real backoff sleep in the test
     assert call(app, body=chat())[0] == 200
     assert app.metrics.delivery[0].drain(5)

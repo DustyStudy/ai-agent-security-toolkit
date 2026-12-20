@@ -52,7 +52,7 @@ from agentsec.gateway.config import (
     unpinned,
 )
 from agentsec.gateway.feeds import FeedSet
-from agentsec.gateway.identity import load_header_secret, proxy_jwt_verifier
+from agentsec.gateway.identity import check_identity, load_header_secret, proxy_jwt_verifier
 from agentsec.gateway.metrics import CountingSink, Metrics
 from agentsec.gateway.names import owner_key
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
@@ -112,7 +112,13 @@ class _GatewayCore:
         mcp_connector: Any = None,
         wall_clock: Callable[[], float] = time.time,
         shared_client: Any = None,
+        allow_unprotected_header_identity: bool = False,
     ) -> None:
+        # 1.0: header mode without identity.header_secret lets any loopback peer name any user.
+        # Refused here as in `agentsec serve`, before anything is opened; the keyword is for
+        # embedders that listen on a Unix socket or check the peer themselves.
+        if not allow_unprotected_header_identity:
+            check_identity(config)
         redact_rules.warm()  # once, before any request's check deadline starts
         self.config = config
         self._shared: SharedState | None = None

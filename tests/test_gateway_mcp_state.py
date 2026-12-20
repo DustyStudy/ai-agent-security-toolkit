@@ -33,7 +33,12 @@ def replica(tmp_path: Path, name: str) -> tuple[Gateway, Upstreams]:
     folder = tmp_path / name
     folder.mkdir()
     ups = Upstreams(docs=docs_server(), mail=mail_server())
-    return Gateway(write_config(folder), sink=MemorySink(), mcp_connector=ups.connect), ups
+    return Gateway(
+        write_config(folder),
+        sink=MemorySink(),
+        mcp_connector=ups.connect,
+        allow_unprotected_header_identity=True,
+    ), ups
 
 
 async def read_docs(url: str) -> None:
@@ -106,7 +111,12 @@ def _sqlite(path: Path) -> str:
 
 def _gateway(tmp_path: Path, extra: str = "") -> Gateway:
     ups = Upstreams(docs=docs_server(), mail=mail_server())
-    return Gateway(write_config(tmp_path, extra), sink=MemorySink(), mcp_connector=ups.connect)
+    return Gateway(
+        write_config(tmp_path, extra),
+        sink=MemorySink(),
+        mcp_connector=ups.connect,
+        allow_unprotected_header_identity=True,
+    )
 
 
 def test_state_url_in_config_wins_over_the_env_var(

@@ -228,6 +228,7 @@ def test_the_gateway_stops_tool_misuse_and_exfiltration_from_a_naive_model(
         transport=fake_transport,
         stream_transport=fake_stream_transport,
         sink=sink,
+        allow_unprotected_header_identity=True,
     )
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))

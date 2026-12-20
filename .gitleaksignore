@@ -85,3 +85,13 @@ feae52678ba513facc56fd8a4eb1bb04ef93a0e8:src/agentsec/middleware/anchor.py:gener
 62dccb03b5e946c2b30f19fbd77309f7ce55b735:tests/test_rev_d_flow.py:generic-api-key:12
 # The same synthetic lane D test token, in the squash merge of #347. Not a secret.
 def2d971b897b76133ef67c650983db4b95768f5:tests/test_rev_d_flow.py:generic-api-key:12
+# Doc comment in the redact package split (branch s1/redact) showing the curl user-option shape. Not a secret.
+32979b561c07b250e6363c1baa6e7cc54cde9508:src/agentsec/middleware/redact/fragments.py:curl-auth-user:512
+# The first wording of the comment above matched the same rule in this file. Not a secret.
+6052a64a2a6a1ae127437d0442df3a0fcb398563:.gitleaksignore:curl-auth-user:88
+# Test header_secret on branch lane/a-secure-defaults (made-up value). Not a secret.
+0c3a2152634fc7b948afba28a14b9b75dcd21660:tests/test_secure_defaults_identity.py:generic-api-key:11
+# Made-up test secret on branches lane/a-secure-defaults-r2 and feat/prod-ready-1.0 (same fake value). Not a secret.
+f64e3663df2bdbd595e9d937b4d77044e2431fab:tests/test_secure_defaults_approvers.py:generic-api-key:15
+6ec5cfc2b0f4728bed613ecc80967620210f6ba3:tests/test_examples.py:generic-api-key:68
+6ec5cfc2b0f4728bed613ecc80967620210f6ba3:tests/test_examples.py:generic-api-key:78

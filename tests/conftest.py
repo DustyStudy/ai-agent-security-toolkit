@@ -48,6 +48,13 @@ def fake_private_key_header() -> str:
     return "-----BEGIN " + "RSA PRIVATE KEY-----"
 
 
+@pytest.fixture(autouse=True)
+def _agentsec_1_0_defaults(monkeypatch):
+    # 1.0 defaults the suite opts out of; tests/test_secure_defaults_*.py opt back in.
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # no key under the real home dir
+    monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")  # ~46 test files run monitor mode
+
+
 @pytest.fixture
 def sample_policy(tmp_path) -> Policy:
     root = tmp_path / "workspace"

@@ -43,9 +43,11 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
         load_policy(data, profile=profile) if isinstance(data, dict) else Policy.from_dict(data)
     )
     try:
-        from agentsec.middleware.audit import AuditLogger, FileSink
+        from agentsec.middleware.audit import AuditLogger, FileSink, log_unkeyed_start
 
         log = AuditLogger(FileSink(args.audit), actor="pdp") if args.audit else None
+        if log is not None:
+            log_unkeyed_start(log, "pdp")
         profiles.require_allowed(
             policy.profile, allow=args.allow_monitor, audit=log, component="pdp"
         )

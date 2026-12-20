@@ -597,12 +597,19 @@ def default_chain_key() -> bytes | None:
 
     path = default_chain_key_path()
     if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass  # another process made it first: use theirs
-        else:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                fd = -1  # another process made it first: use theirs
+        except OSError as e:  # a read-only home in a container, say
+            raise ValueError(
+                f"cannot create the audit chain key {path} ({e.strerror or e}): set "
+                f"AGENTSEC_AUDIT_KEY=file:/path (or env:NAME, kms:PATH) to a key you made with "
+                f"`agentsec audit-keygen`, or {ENV_STATE_DIR} to a writable directory"
+            ) from None
+        if fd >= 0:
             with os.fdopen(fd, "w", encoding="ascii") as fh:
                 fh.write(generate_chain_key() + "\n")
             if os.name == "nt":
@@ -620,6 +627,22 @@ def default_chain_key() -> bytes | None:
             )
     spec = f"file:{path}"
     return _load_key(spec, _version(spec))
+
+
+def _opted_out_of_key() -> bool:
+    return (os.environ.get("AGENTSEC_AUDIT_KEY") or "").strip().lower() == "none"
+
+
+def log_unkeyed_start(logger: AuditLogger, component: str) -> None:
+    """At a server's start: an ``audit_chain_unkeyed`` record when ``AGENTSEC_AUDIT_KEY=none``
+    left a file chain unkeyed (a downgrade, audited like the monitor profile)."""
+    if _opted_out_of_key() and logger._head.secret is None:  # callers: file-backed loggers only
+        logger.log(
+            "audit_chain_unkeyed",
+            {"action": "log"},
+            component=component,
+            reason="AGENTSEC_AUDIT_KEY=none",
+        )
 
 
 def _blocking(record: Mapping[str, Any]) -> bool:
@@ -685,8 +708,17 @@ class AuditLogger:
         file_key = getattr(sink, "chain_key", None)
         if isinstance(chain_key, _Unset):
             spec = os.environ.get("AGENTSEC_AUDIT_KEY") or ""
-            if not file_key or spec.lower() == "none":
+            if not file_key:
                 chain_key = None
+            elif _opted_out_of_key():
+                chain_key = None
+                _warn_once(
+                    "opt-out",
+                    str(file_key),
+                    "AUDIT CHAIN UNKEYED: AGENTSEC_AUDIT_KEY=none, so anyone who can write %s can "
+                    "rewrite its history undetected. Unset it to use the default key",
+                    file_key,
+                )
             elif spec:
                 chain_key = _env_chain_key(spec)
             else:

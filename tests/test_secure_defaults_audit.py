@@ -142,3 +142,47 @@ def test_block_and_deny_anchor_immediately(event, fields, data, anchored):
     a = CountingAnchoring()
     AuditLogger(audit.MemorySink(), anchoring=a, chain_key=None).log(event, fields, **data)
     assert a.now == (1 if anchored else 0)
+
+
+def test_unwritable_key_dir_names_the_settings(tmp_path, state_dir, monkeypatch):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setenv("AGENTSEC_STATE_DIR", str(blocker / "agentsec"))
+    with pytest.raises(ValueError) as e:
+        AuditLogger(FileSink(tmp_path / "a.jsonl"))
+    assert "AGENTSEC_AUDIT_KEY" in str(e.value) and "AGENTSEC_STATE_DIR" in str(e.value)
+
+
+def test_opt_out_warns_and_servers_audit_it(tmp_path, state_dir, monkeypatch, caplog):
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")
+    with caplog.at_level(logging.WARNING, logger="agentsec"):
+        log = AuditLogger(FileSink(tmp_path / "a.jsonl"))
+    assert any("UNKEYED" in r.getMessage() for r in caplog.records)
+    audit.log_unkeyed_start(log, "gateway")
+    (rec,) = _records(tmp_path / "a.jsonl")
+    assert rec["event"] == "audit_chain_unkeyed" and rec["data"]["component"] == "gateway"
+
+
+def test_keyed_logger_writes_no_unkeyed_event(tmp_path, state_dir):
+    log = AuditLogger(FileSink(tmp_path / "a.jsonl"))
+    audit.log_unkeyed_start(log, "gateway")
+    assert not (tmp_path / "a.jsonl").exists() or _records(tmp_path / "a.jsonl") == []
+
+
+def test_gateway_start_with_opt_out_records_it_first(tmp_path, state_dir, monkeypatch):
+    from agentsec.gateway import Gateway
+    from tests.test_gateway import FakeUpstream, write_config
+
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")
+    Gateway(write_config(tmp_path), transport=FakeUpstream())
+    assert _records(tmp_path / "audit.jsonl")[0]["event"] == "audit_chain_unkeyed"
+
+
+def test_0_26_unkeyed_log_verifies_with_a_default_key_present(tmp_path, state_dir, monkeypatch):
+    log = tmp_path / "old.jsonl"
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")
+    AuditLogger(FileSink(log)).log("written by 0.26")
+    monkeypatch.delenv("AGENTSEC_AUDIT_KEY")
+    key = audit.default_chain_key()  # the 1.0 install made its key
+    result = audit.verify_file(log, keys=[key], require_keyed=False)
+    assert result.ok and result.status == "unkeyed"  # the CLI prints the warning (lane C)

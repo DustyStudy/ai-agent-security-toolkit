@@ -18,7 +18,11 @@ ORDER = 70
 
 def cmd_hook(args: argparse.Namespace) -> int:
     # Every failure must end in exit code 2: any other code lets the tool call through.
+    from agentsec.integrations import hook_deadline
+
+    dog: hook_deadline.Watchdog | None = None
     try:
+        dog = hook_deadline.Watchdog(hook_deadline.seconds(getattr(args, "deadline", None)), "hook")
         from agentsec.integrations import claude_code
         from agentsec.integrations.claude_code import handle, taint_unread
 
@@ -54,6 +58,8 @@ def cmd_hook(args: argparse.Namespace) -> int:
             block_approvals=args.block_approvals,
             own_remote=args.allow_own_remote_push,
         )
+        if not dog.claim():
+            return 2  # the deadline passed first: the watchdog is ending the process
         # Written and flushed inside the try: an "ask" that never reaches Claude Code would
         # otherwise read as "no decision", and a flush error at exit is not exit code 2.
         if result.stdout:
@@ -62,6 +68,8 @@ def cmd_hook(args: argparse.Namespace) -> int:
             print(result.stderr, file=sys.stderr, flush=True)
         return result.exit_code
     except Exception as exc:
+        if dog is not None and not dog.claim():
+            return 2
         try:
             print(f"agentsec hook: blocked, {type(exc).__name__}: {exc}", file=sys.stderr)
         except OSError:
@@ -98,5 +106,19 @@ def register(sub: Any) -> None:
             "without approval (see docs/REFERENCE.md)."
         ),
     )
+    add_deadline(hk)
     profiles.add_allow_monitor(hk)
     hk.set_defaults(func=cmd_hook)
+
+
+def add_deadline(parser: Any) -> None:
+    parser.add_argument(
+        "--deadline",
+        type=float,
+        default=None,
+        help=(
+            "Seconds before the hook blocks (exit 2) whatever it is doing (default "
+            "$AGENTSEC_HOOK_DEADLINE_S, else 30). Keep it below the hook timeout in Claude "
+            "Code's settings."
+        ),
+    )

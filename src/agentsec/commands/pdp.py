@@ -234,7 +234,13 @@ def _taint_unread(raw: bytes, client: Any, state_dir: str | None) -> None:
 
 def cmd_hook_remote(args: argparse.Namespace) -> int:
     # Every failure must end in exit code 2: any other code lets the tool call through.
+    from agentsec.integrations import hook_deadline
+
+    dog: hook_deadline.Watchdog | None = None
     try:
+        dog = hook_deadline.Watchdog(
+            hook_deadline.seconds(getattr(args, "deadline", None)), "hook-remote"
+        )
         from agentsec.integrations import claude_code
         from agentsec.integrations.claude_code import handle_remote
         from agentsec.pdp.client import PdpClient
@@ -259,15 +265,24 @@ def cmd_hook_remote(args: argparse.Namespace) -> int:
             raise
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
+        sid, state_dir = event.get("session_id"), args.state_dir
+        if isinstance(sid, str) and sid:
+            # A timed-out PostToolUse result may already be in the model's context. The local
+            # marker only (no PDP call, which could hang): replayed before the next tool call.
+            dog.on_expire = lambda: claude_code.mark_taint(state_dir, sid, "hook deadline passed")
         result = handle_remote(
             event, client, block_approvals=args.block_approvals, state_dir=args.state_dir
         )
+        if not dog.claim():
+            return 2  # the deadline passed first: the watchdog is ending the process
         if result.stdout:
             print(result.stdout, flush=True)
         if result.stderr:
             print(result.stderr, file=sys.stderr, flush=True)
         return result.exit_code
     except Exception as exc:  # noqa: BLE001 - every failure blocks
+        if dog is not None and not dog.claim():
+            return 2
         try:
             print(f"agentsec hook-remote: blocked, {type(exc).__name__}: {exc}", file=sys.stderr)
         except OSError:
@@ -416,4 +431,7 @@ def register(sub: argparse._SubParsersAction) -> None:
             "~/.agentsec/hook-remote). Keep it where the agent cannot write."
         ),
     )
+    from agentsec.commands.hook import add_deadline
+
+    add_deadline(hr)
     hr.set_defaults(func=cmd_hook_remote)

@@ -155,14 +155,22 @@ def test_a_real_9_mib_event_is_refused_at_the_real_cap_and_1_mib_is_not(cli_args
     assert f"hook input over {cap} bytes" not in err
 
 
+def startup_s(cli_args) -> float:
+    """How long a trivial allowed call takes end to end: interpreter start and imports."""
+    code, err, took = pipe_to_hook(ALLOWED, cli_args)
+    assert code == 0, err
+    return took
+
+
 def test_a_7_9_mib_command_is_denied_for_its_size_within_seconds(cli_args):
+    base = startup_s(cli_args)
     code, err, took = pipe_to_hook(bash_event(int(7.9 * (1 << 20))), cli_args)
     assert code == 2, err
     assert err.strip() == (
         "agentsec policy: sensitive data in arguments (scan_limit); "
         "argument 'command': longer than 8000 characters"
     )
-    assert took < 5, took
+    assert took - base < 5, (took, base)
 
 
 def run_remote(monkeypatch, capsys, raw, tmp_path):
@@ -279,7 +287,12 @@ def small_mcp(tmp_path):
     from tests.test_gateway_mcp import Upstreams, docs_server, serving, write_config
 
     cfg = dataclasses.replace(write_config(tmp_path), max_body_bytes=CAP)
-    app = Gateway(cfg, sink=MemorySink(), mcp_connector=Upstreams(docs=docs_server()).connect)
+    app = Gateway(
+        cfg,
+        sink=MemorySink(),
+        mcp_connector=Upstreams(docs=docs_server()).connect,
+        allow_unprotected_header_identity=True,  # as test_gateway_mcp's own fixture
+    )
     with serving(app) as url:
         yield url
 
@@ -391,20 +404,26 @@ SLOW = (
 ALLOWED = json.dumps(pre("WebSearch", query="q")).encode()
 
 
+# The deadline counts from the command's start, after the interpreter and imports: the
+# timings below are measured over a fast call's own time (startup_s).
+
+
 def test_a_slow_hook_blocks_at_its_deadline(cli_args):
+    base = startup_s(cli_args)
     code, out, err, took = run_agentsec(ALLOWED, ["hook", *cli_args, "--deadline", "1"], SLOW)
     assert (code, out) == (2, "")
     assert err.strip() == "agentsec hook: blocked, deadline of 1 s passed"
-    assert took < 4, took
+    assert took - base < 2.5, (took, base)
 
 
-def test_a_slow_hook_remote_blocks_at_its_deadline_and_marks_taint(tmp_path):
+def test_a_slow_hook_remote_blocks_at_its_deadline_and_marks_taint(cli_args, tmp_path):
+    base = startup_s(cli_args)
     argv = ["hook-remote", "--pdp-url", "http://127.0.0.1:9", "--state-dir", str(tmp_path)]
     env = {cli_pdp.TOKEN_ENV: "t" * 40, "AGENTSEC_HOOK_DEADLINE_S": "1"}
     code, out, err, took = run_agentsec(ALLOWED, argv, SLOW, env)
     assert (code, out) == (2, "")
     assert err.strip() == "agentsec hook-remote: blocked, deadline of 1 s passed"
-    assert took < 4, took
+    assert took - base < 2.5, (took, base)
     assert claude_code._taint_marker(tmp_path, "s1").exists()  # replayed before the next call
 
 

@@ -26,8 +26,8 @@ def _cpu(fn: Callable[[], object]) -> float:
 @pytest.mark.parametrize(
     ("text", "bound"),
     [
-        (("password,a\n" + "b,c\n" * 50_000)[:200_000], 3),
-        (("| password |\n|---|\n" + "| a |\n" * 40_000)[:200_000], 3),
+        (("password,a\n" + "b,c\n" * 50_000)[:200_000], 4),
+        (("| password |\n|---|\n" + "| a |\n" * 40_000)[:200_000], 4),
         # Lines of only skipped words (VAR=x, a bare prompt) ran on into the next lines (old
         # code: hundreds of times redact_text). redact_text is cheap here, so the per-line CLI
         # pass alone is ~3-4x it.

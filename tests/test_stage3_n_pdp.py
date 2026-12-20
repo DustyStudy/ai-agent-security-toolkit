@@ -134,6 +134,21 @@ def test_n6_plain_redis_and_explicit_cert_reqs_are_left_alone(
     assert "ssl_check_hostname" not in _from_url_kwargs(monkeypatch, url)
 
 
+def test_n6_gateway_shared_state_rediss_sets_check_hostname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = pytest.importorskip("redis")
+    from agentsec.gateway import shared
+
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(redis.Redis, "from_url", staticmethod(lambda u, **kw: seen.update(kw)))
+    shared.connect("rediss://cache.internal:6380/0")
+    assert seen.get("ssl_check_hostname") is True
+    seen.clear()
+    shared.connect("redis://127.0.0.1:6379/0")
+    assert "ssl_check_hostname" not in seen
+
+
 # --- A6: a sidecar with the header secret is never 429'd by secretless peers -------------
 
 

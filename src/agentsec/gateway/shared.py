@@ -42,8 +42,14 @@ def connect(url: str) -> Any:
             'shared_state needs the redis extra: pip install "ai-agent-security-toolkit'
             '[gateway,redis]"'
         ) from e
+    from agentsec.state.redis import tls_kwargs
+
     return redis.Redis.from_url(
-        url, socket_timeout=TIMEOUT_S, socket_connect_timeout=TIMEOUT_S, decode_responses=True
+        url,
+        socket_timeout=TIMEOUT_S,
+        socket_connect_timeout=TIMEOUT_S,
+        decode_responses=True,
+        **tls_kwargs(url),
     )
 
 

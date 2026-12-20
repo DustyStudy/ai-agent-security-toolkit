@@ -22,10 +22,12 @@ import hmac
 import html
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
 import threading
+import unicodedata
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -36,6 +38,7 @@ from agentsec.sandbox.policy_hook import check_headers as _check_headers
 from agentsec.sandbox.policy_hook import opener as _opener
 from agentsec.types import ToolCall
 
+_LOG = logging.getLogger("agentsec.approvers")
 _MAX_FORM = 64
 _PAGE_ARGS_CHARS = 4000
 # Wrap long lines, so nothing in the arguments sits off-screen beside an Approve button.
@@ -80,6 +83,13 @@ class WebhookApprover:
             raise ValueError(
                 "a public_url off loopback needs identity: {header: X-Auth-Request-User, "
                 "secret: env:NAME} behind your SSO proxy, or {proxy_jwt: {...}} (new in 1.0)"
+            )
+        if requester is not None and not _norm(requester):
+            raise ValueError("requester must name a user")
+        if identity is not None and requester is None:
+            # shortcut: one requester per approver; a per-request requester is not bound yet.
+            _LOG.warning(
+                "approver has an identity but no requester: the self-approval check is off"
             )
         self.requester = requester
         self.audit = audit
@@ -174,7 +184,7 @@ class WebhookApprover:
         call: ToolCall = entry["call"]
         reason = None
         own = who is not None and self.requester is not None
-        if answer == "approve" and own and who.casefold() == self.requester.casefold():  # type: ignore[union-attr]
+        if answer == "approve" and own and _same_user(who, self.requester):  # type: ignore[arg-type]
             reason = "self-approval"  # four eyes: the requester never approves their own call
         # The page offers no Approve for arguments too large to show; a hand-made POST gets none.
         entry["answer"] = reason is None and answer == "approve" and _shown_args(call) is not None
@@ -229,6 +239,15 @@ class WebhookApprover:
 _PROXY_SECRET_HEADER = "X-Agentsec-Proxy-Secret"  # noqa: S105 - a header name, as the gateway uses
 
 
+def _same_user(a: str, b: str) -> bool:
+    """Names compared as people read them: spaces trimmed, NFKC, case folded."""
+    return bool(_norm(a)) and _norm(a) == _norm(b)
+
+
+def _norm(name: str) -> str:
+    return unicodedata.normalize("NFKC", name.strip()).casefold()
+
+
 def _is_loopback(host: str) -> bool:
     if host.lower() == "localhost":
         return True
@@ -258,10 +277,14 @@ def _identity(spec: dict[str, Any]) -> tuple[tuple[str, bytes] | None, Any]:
             raise ValueError("identity.secret must be at least 32 random characters")
         return (header, secret.strip().encode()), None
     if set(spec) == {"proxy_jwt"}:
+        from agentsec.gateway.config import _proxy_jwt
         from agentsec.gateway.proxy_jwt import ProxyJwtSettings, ProxyJwtVerifier
 
         raw = spec["proxy_jwt"]
-        settings = raw if isinstance(raw, ProxyJwtSettings) else ProxyJwtSettings(**raw)
+        if not isinstance(raw, ProxyJwtSettings | dict):
+            raise ValueError("identity.proxy_jwt must be a mapping")
+        # The gateway's checks: leeway cap, https jwks_url, asymmetric algorithms.
+        settings = raw if isinstance(raw, ProxyJwtSettings) else _proxy_jwt(raw)
         return None, ProxyJwtVerifier(settings)
     raise ValueError("identity must be {header, secret} or {proxy_jwt: {...}}")
 

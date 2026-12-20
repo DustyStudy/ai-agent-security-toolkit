@@ -600,31 +600,44 @@ def default_chain_key() -> bytes | None:
 
     path = default_chain_key_path()
     if not path.exists():
+        # Written whole to a temp file, then linked into place (never replacing): a process
+        # starting at the same time sees no key or a complete one, and the first link wins.
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        fd = -1
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            if _WINDOWS_ACL:
+                try:  # owner-only while still empty: the secret is never readable by others
+                    _restrict_windows_acl(tmp)
+                except OSError as e:
+                    raise ValueError(
+                        f"cannot set an owner-only ACL on the audit chain key {path} ({e}): "
+                        f"set AGENTSEC_AUDIT_KEY=file:/path (or env:NAME, kms:PATH) to a key "
+                        f"you made with `agentsec audit-keygen` and restricted yourself, or "
+                        f"AGENTSEC_AUDIT_KEY=none to run unkeyed"
+                    ) from None
+            with os.fdopen(fd, "w", encoding="ascii") as fh:
+                fd = -1
+                fh.write(generate_chain_key() + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.link(tmp, path)
+                created = True
             except FileExistsError:
-                fd = -1  # another process made it first: use theirs
+                created = False  # another process made it first: use theirs
         except OSError as e:  # a read-only home in a container, say
             raise ValueError(
                 f"cannot create the audit chain key {path} ({e.strerror or e}): set "
                 f"AGENTSEC_AUDIT_KEY=file:/path (or env:NAME, kms:PATH) to a key you made with "
                 f"`agentsec audit-keygen`, or {ENV_STATE_DIR} to a writable directory"
             ) from None
-        if fd >= 0:
-            with os.fdopen(fd, "w", encoding="ascii") as fh:
-                fh.write(generate_chain_key() + "\n")
-            if _WINDOWS_ACL:
-                try:
-                    _restrict_windows_acl(path)
-                except OSError as e:
-                    _LOG.warning(
-                        "could not set an owner-only ACL on the audit chain key %s (%s): other "
-                        "local users may read it; restrict it, or set AGENTSEC_AUDIT_KEY",
-                        path,
-                        e,
-                    )
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            tmp.unlink(missing_ok=True)
+        if created:
             _LOG.warning(
                 "audit chain key generated at %s (back it up: verifying the log needs it)", path
             )

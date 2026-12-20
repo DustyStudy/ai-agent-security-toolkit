@@ -1,0 +1,151 @@
+"""1.0 secure defaults: Slack/Teams approvals name who approved, refuse self-approval and
+plain-http public URLs (lane A)."""
+
+from __future__ import annotations
+
+import urllib.error
+import urllib.request
+
+import pytest
+
+from agentsec.middleware.audit import AuditLogger, MemorySink
+from agentsec.sandbox.approvers import WebhookApprover
+from tests.test_l4a_policy_features import _ask, _call, _link, _Resp
+
+SECRET = "Zq3vX9pL2mN8rT5wY1bC7dF4gH6jK0sA"
+HOOK = "https://hooks.slack.example/services/x"
+
+
+def _make(monkeypatch, **kw):
+    monkeypatch.setenv("AGENTSEC_TEST_APPROVER_SECRET", SECRET)
+    sink = MemorySink()
+    a = WebhookApprover(
+        HOOK,
+        public_url="http://127.0.0.1:0",
+        listen=("127.0.0.1", 0),
+        timeout_s=5,
+        audit=AuditLogger(sink),
+        **kw,
+    )
+    host, port = a.address
+    a._public = f"http://{host}:{port}"
+    posted: list = []
+
+    def fake_open(request, timeout):
+        import json
+
+        posted.append(json.loads(request.data))
+        return _Resp()
+
+    a._opener.open = fake_open
+    a.posted = posted
+    a.sink = sink
+    return a
+
+
+SSO = {"header": "X-Auth-Request-User", "secret": "env:AGENTSEC_TEST_APPROVER_SECRET"}
+
+
+def _post(link, answer, user=None, secret=SECRET):
+    headers = {}
+    if user is not None:
+        headers = {"X-Auth-Request-User": user, "X-Agentsec-Proxy-Secret": secret}
+    req = urllib.request.Request(link, data=f"answer={answer}".encode(), headers=headers)
+    return urllib.request.urlopen(req, timeout=5).read().decode()  # noqa: S310 - local server
+
+
+@pytest.mark.parametrize("url", ["http://approvals.corp.example", "http://10.0.0.5:8787"])
+def test_plain_http_public_url_refused_off_loopback(url):
+    with pytest.raises(ValueError, match="https"):
+        WebhookApprover(HOOK, public_url=url, listen=("127.0.0.1", 0), identity=SSO)
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:1", "http://[::1]:1", "http://localhost:1"])
+def test_plain_http_public_url_ok_on_loopback(url):
+    WebhookApprover(HOOK, public_url=url, listen=("127.0.0.1", 0)).close()
+
+
+def test_non_loopback_public_url_needs_an_identity():
+    with pytest.raises(ValueError, match="identity"):
+        WebhookApprover(HOOK, public_url="https://approvals.corp.example", listen=("127.0.0.1", 0))
+
+
+def test_approve_without_identity_is_forbidden(monkeypatch):
+    a = _make(monkeypatch, identity=SSO, requester="alice")
+    try:
+        out = _ask(a, _call("send_mail", to="bob", body="x"))
+        link = _link(a)
+        with pytest.raises(urllib.error.HTTPError) as e:
+            _post(link, "approve")
+        assert e.value.code == 403
+        with pytest.raises(urllib.error.HTTPError):
+            _post(link, "approve", user="bob", secret="wrong" * 8)
+        with pytest.raises(urllib.error.HTTPError):
+            _post(link, "view")  # arguments only for an identified approver
+        assert out["thread"].is_alive()
+        _post(link, "approve", user="bob")
+        out["thread"].join(5)
+        assert out["answer"] is True
+    finally:
+        a.close()
+    (rec,) = [r for r in a.sink.records if r["event"] == "approval_answered"]
+    assert rec["data"]["approved_by"] == "bob" and rec["data"]["requester"] == "alice"
+    assert rec["data"]["answer"] == "approve"
+
+
+def test_requester_cannot_approve_their_own_request(monkeypatch):
+    a = _make(monkeypatch, identity=SSO, requester="alice")
+    try:
+        out = _ask(a, _call("send_mail", to="bob", body="x"))
+        page = _post(_link(a), "approve", user="Alice")  # any letter case
+        out["thread"].join(5)
+        assert out["answer"] is False and "own request" in page
+    finally:
+        a.close()
+    rec = next(r for r in a.sink.records if r["event"] == "approval_answered")
+    assert rec["data"]["answer"] == "deny" and rec["data"]["reason"] == "self-approval"
+
+
+def test_loopback_without_identity_still_records_the_answer(monkeypatch):
+    a = _make(monkeypatch)
+    try:
+        out = _ask(a, _call("send_mail", to="bob", body="x"))
+        _post(_link(a), "approve")
+        out["thread"].join(5)
+        assert out["answer"] is True
+    finally:
+        a.close()
+    rec = next(r for r in a.sink.records if r["event"] == "approval_answered")
+    assert rec["data"]["approved_by"] is None
+
+
+def test_identity_config_is_checked(monkeypatch):
+    for bad in ({"header": "X-User"}, {"header": "X-User", "secret": "plain"}, {"other": 1}):
+        with pytest.raises(ValueError, match="identity"):
+            WebhookApprover(HOOK, public_url="http://127.0.0.1:1", listen=("127.0.0.1", 0),
+                            identity=bad)  # fmt: skip
+
+
+def test_signed_identity_approves(monkeypatch):
+    pytest.importorskip("jwt")
+    from tests.test_l1_proxy_jwt import AUD, HEADER, ISS, token, verifier
+
+    pj = {"header": HEADER, "issuer": ISS, "audience": AUD, "jwks_url": "https://idp/jwks"}
+    a = _make(monkeypatch, identity={"proxy_jwt": pj}, requester="alice")
+    a._verifier = verifier()  # the same settings, with a fake JWKS fetch
+    try:
+        out = _ask(a, _call("send_mail", to="bob", body="x"))
+        link = _link(a)
+        bad = urllib.request.Request(link, data=b"answer=approve", headers={HEADER: "x.y.z"})
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(bad, timeout=5)  # noqa: S310 - local server
+        good = urllib.request.Request(
+            link, data=b"answer=approve", headers={HEADER: token(sub="bob")}
+        )
+        urllib.request.urlopen(good, timeout=5).read()  # noqa: S310 - local server
+        out["thread"].join(5)
+        assert out["answer"] is True
+    finally:
+        a.close()
+    rec = next(r for r in a.sink.records if r["event"] == "approval_answered")
+    assert rec["data"]["approved_by"] == "bob"

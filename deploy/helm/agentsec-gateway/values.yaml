@@ -48,8 +48,6 @@ config:
     #     request_headers_to_add; nginx proxy_set_header) and the gateway refuses headers
     #     without it. Supply the variable from a Secret with `env`/`envFrom` for both
     #     containers; 32+ characters (openssl rand -hex 32).
-    #   or headerMode.allowAnyLoopbackPeer is true (you accept the risk above and restrict
-    #     pods/portforward and pods/exec RBAC instead).
     # proxy_jwt and mtls have no such gap: a port-forward peer has no signed assertion or
     # client certificate.
     # header_secret: env:AGENTSEC_PROXY_SECRET
@@ -82,10 +80,6 @@ envFrom: []
 sidecars: []
 # Pod volumes for the sidecars, e.g. a ConfigMap with oauth2-proxy's alpha config.
 extraVolumes: []
-headerMode:
-  # true: header mode without identity.header_secret. Every loopback peer (kubectl
-  # port-forward, other containers in the pod) can then name any user; see config.identity.
-  allowAnyLoopbackPeer: false
 # Port the Service sends traffic to: the sidecar's, or the gateway's own (8443) without one.
 targetPort: 8443
 

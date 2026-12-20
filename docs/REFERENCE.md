@@ -406,7 +406,7 @@ Every CEF value is escaped and bounded, so attacker-influenced text cannot forge
 
 ## 4. Framework crosswalk
 
-The OWASP LLM Top 10, OWASP Agentic Top 10 and MITRE ATLAS mappings are a static page, [threat-model/frameworks.md](threat-model/frameworks.md), last generated with 0.25.0. The threat-model generator (`agentsec threatmodel`) was removed in 0.26.0.
+The OWASP LLM Top 10, OWASP Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act mappings are one hand-maintained page, [threat-model/frameworks.md](threat-model/frameworks.md), written for 1.0. Each row says what is mitigated, what is partly covered and what is not.
 
 ## 5. Put a gateway in front of local models and MCP servers (preview)
 
@@ -482,7 +482,7 @@ Removed in 0.26.0: `tokens`, `scim`, `saml`, `identity.oidc`, `identity.trusted_
 | LLM09 Misinformation | Out of scope |
 | LLM10 Unbounded consumption | Per-session call limits, subprocess timeouts and output caps; per-user rate, concurrency, body and response limits in the gateway |
 
-The [crosswalk](threat-model/frameworks.md) (a static page from 0.25.0) shows which toolkit controls back each of the ten OWASP agentic risks. A mapping means a threat is an instance of, or contributes to, that entry, not that the entry is mitigated. NIST AI RMF and ISO/IEC 42001 are not mapped.
+The [crosswalk](threat-model/frameworks.md) shows which toolkit controls back each of the ten OWASP agentic risks, and maps NIST AI RMF, ISO/IEC 42001 and EU AI Act articles. A mapping means a control helps with an entry, not that the entry is mitigated; the page marks gaps "not mitigated".
 
 ## Honest limitations
 

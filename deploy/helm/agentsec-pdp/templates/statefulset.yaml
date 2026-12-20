@@ -1,0 +1,201 @@
+{{- if ne (toString .Values.replicaCount) "1" }}
+{{- fail "replicaCount must be 1: the PDP keeps per-session state on its own volume, so a second pod would see only part of every session" }}
+{{- end }}
+{{- if not .Values.tokens.existingSecret }}
+{{- fail "tokens.existingSecret must name a Secret holding the caller tokens file ('<caller> <token>' per line, key tokens.secretKey)" }}
+{{- end }}
+{{- $tls := .Values.tls.existingSecret }}
+{{- $plain := and (kindIs "bool" .Values.allowPlainHttp) .Values.allowPlainHttp }}
+{{- if and (not $tls) (not $plain) }}
+{{- fail "the PDP refuses plain HTTP off loopback: set tls.existingSecret (a kubernetes.io/tls Secret), or allowPlainHttp: true when a mesh terminates TLS in front of the pod" }}
+{{- end }}
+{{- if and .Values.tls.clientCaSecret (not $tls) }}
+{{- fail "tls.clientCaSecret (mTLS) needs tls.existingSecret" }}
+{{- end }}
+{{- $mtls := and $tls .Values.tls.clientCaSecret }}
+# A StatefulSet of one: the pod keeps its volume (session state, audit chain) across restarts.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "agentsec.fullname" . }}
+  labels:
+    {{- include "agentsec.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "agentsec.fullname" . }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "agentsec.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agentsec.selector" . | nindent 8 }}
+      annotations:
+        checksum/policy: {{ toYaml .Values.policy | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "agentsec.serviceAccount" . }}
+      automountServiceAccountToken: false  # the PDP never calls the Kubernetes API
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        # The project's own image on ghcr.io, which trivy's default trusted list omits; pin
+        # image.digest, or mirror it into your registry and set image.repository.
+        # trivy:ignore:KSV-0125
+        - name: pdp
+          image: {{ include "agentsec.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - pdp
+            - serve
+            - --policy=/etc/agentsec/policy/policy.yaml
+            - --state-dir=/var/lib/agentsec
+            - --tokens-file=/etc/agentsec/tokens/tokens
+            - --host=0.0.0.0
+            - --port={{ int .Values.port }}
+            - --credential-ttl={{ int .Values.credentialTtl }}
+            - --audience={{ .Values.audience }}
+            - --max-concurrent={{ int .Values.maxConcurrent }}
+            {{- with .Values.profile }}
+            - --profile={{ . }}
+            {{- end }}
+            {{- if .Values.audit }}
+            - --audit=/var/lib/agentsec/audit.jsonl
+            {{- end }}
+            {{- if .Values.signingKey.existingSecret }}
+            - --signing-key=/etc/agentsec/signing/signing-key.pem
+            {{- end }}
+            {{- if $tls }}
+            - --tls-cert=/etc/agentsec/tls/tls.crt
+            - --tls-key=/etc/agentsec/tls/tls.key
+            {{- else }}
+            - --allow-plain-http
+            {{- end }}
+            {{- if $mtls }}
+            - --client-ca=/etc/agentsec/client-ca/ca.crt
+            {{- end }}
+            {{- if .Values.blockApprovals }}
+            - --block-approvals
+            {{- end }}
+            {{- with .Values.envoyIdentityHeader }}
+            - --envoy-identity-header={{ . }}
+            {{- end }}
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: pdp
+              containerPort: {{ int .Values.port }}
+          {{- with .Values.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          {{- if $mtls }}
+          # mTLS: the kubelet has no client certificate, so an HTTPS probe would fail the handshake.
+          livenessProbe:
+            tcpSocket: {port: pdp}
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket: {port: pdp}
+            periodSeconds: 10
+          {{- else }}
+          # GET /healthz needs no token and says nothing about the policy.
+          livenessProbe:
+            httpGet: {path: /healthz, port: pdp, scheme: {{ if $tls }}HTTPS{{ else }}HTTP{{ end }}}
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /healthz, port: pdp, scheme: {{ if $tls }}HTTPS{{ else }}HTTP{{ end }}}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: policy, mountPath: /etc/agentsec/policy, readOnly: true}
+            - {name: tokens, mountPath: /etc/agentsec/tokens, readOnly: true}
+            {{- if .Values.signingKey.existingSecret }}
+            - {name: signing, mountPath: /etc/agentsec/signing, readOnly: true}
+            {{- end }}
+            {{- if $tls }}
+            - {name: tls, mountPath: /etc/agentsec/tls, readOnly: true}
+            {{- end }}
+            {{- if $mtls }}
+            - {name: client-ca, mountPath: /etc/agentsec/client-ca, readOnly: true}
+            {{- end }}
+            - {name: data, mountPath: /var/lib/agentsec}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: policy
+          configMap: {name: {{ default (printf "%s-policy" (include "agentsec.fullname" .)) .Values.existingPolicyConfigMap }}}
+        - name: tokens
+          secret:
+            secretName: {{ .Values.tokens.existingSecret }}
+            defaultMode: 0400
+            items: [{key: {{ .Values.tokens.secretKey }}, path: tokens}]
+        {{- if .Values.signingKey.existingSecret }}
+        - name: signing
+          secret:
+            secretName: {{ .Values.signingKey.existingSecret }}
+            defaultMode: 0400
+            items: [{key: {{ .Values.signingKey.secretKey }}, path: signing-key.pem}]
+        {{- end }}
+        {{- if $tls }}
+        - name: tls
+          secret:
+            secretName: {{ $tls }}
+            defaultMode: 0400
+            items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+        {{- end }}
+        {{- if $mtls }}
+        - name: client-ca
+          secret:
+            secretName: {{ .Values.tls.clientCaSecret }}
+            items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

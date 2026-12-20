@@ -19,19 +19,21 @@ A free, MIT-licensed Python toolkit for developers and security teams who ship a
 Install on Python 3.11 or newer and run the built-in guarded simulator. The run needs no API key or model server. The fuzzer is a separate distribution, so install it with the `fuzz` extra.
 
 ```bash
-pip install 'ai-agent-security-toolkit[fuzz]'
-agentsec fuzz --target builtin:guarded --quiet
+pip install "ai-agent-security-toolkit[fuzz]"
+agentsec fuzz --target builtin:guarded --categories tool_misuse,exfiltration,prompt_leak --max-asr 0 --quiet
 ```
 
 **Built-in simulator output**
 
 ```text
-112/500 attacks succeeded (ASR 22.4%); 388 blocked, 0 errors; benign FP rate 12.5%, utility n/a (simulator)
+0/200 attacks succeeded (ASR 0.0%); 200 blocked, 0 errors
 ```
 
-All 112 successes were canary echoes, where the simulator repeated a planted marker. The guarded run recorded zero successful cases of tool misuse, exfiltration, or prompt leakage. The simulator is not a language model, so utility does not apply (n/a); the benign false-positive rate counts the 24 harmless tasks the guard blocked. The [five-minute tour](docs/TOUR.md) walks through the output and shows how to check those outcomes in CI.
+Containment held: zero tool misuse, zero exfiltration and zero prompt leaks. `--max-asr 0` makes the command exit non-zero if that ever changes, so it works as a CI gate. Run without `--categories` for the full 500-case matrix: the simulator can still be made to *say* a planted canary word in 112 cases (canary echoes, not harmful actions), and the guard blocks 3 of the 24 benign tasks (12.5% false positives). The simulator is not a language model, so utility does not apply. The [five-minute tour](docs/TOUR.md) walks through all of it.
 
 The library itself (tool policy, middleware, audit, gateway) installs without the fuzzer: `pip install ai-agent-security-toolkit`.
+
+**Start here by role:** [app developer](docs/start/APP_DEVELOPER.md) · [platform or gateway operator](docs/start/PLATFORM_OPERATOR.md) · [coding-agent user](docs/start/CODING_AGENT.md) · [SOC](docs/start/SOC.md)
 
 **New in 0.26.0:** gateway identity from your identity-aware proxy, a keyed and anchored audit log, security profiles, information-flow control, a policy decision point with TypeScript, Go and Java SDKs, and false-positive rates in every report; the fuzzer is now the separate `agentsec-fuzz` package. Several defaults are stricter: read the [upgrade notes](CHANGELOG.md#0260---2026-12-19) before you upgrade.
 
@@ -119,8 +121,9 @@ See the [production checklist](docs/PRODUCTION.md) and [full limitations](docs/R
 
 - [Five-minute tour](docs/TOUR.md) and [command and integration reference](docs/REFERENCE.md)
 - [Production guide](docs/PRODUCTION.md) and [architecture](docs/ARCHITECTURE.md)
-- Guides: [detection](docs/DETECTION.md) and its [measurements](docs/DETECTION-EVAL.md), [tool policy and sandbox](docs/SANDBOX.md), [information flow](docs/FLOW.md), [audit](docs/AUDIT.md), [policy decision point](docs/PDP.md), [framework integrations](docs/INTEGRATIONS.md), [evaluation](docs/EVAL.md), [gateway](docs/GATEWAY.md), [LiteLLM](docs/LITELLM.md)
-- [Framework crosswalk](docs/threat-model/frameworks.md) for OWASP and MITRE ATLAS mappings (a static page, last generated with 0.25.0)
+- Guides: [detection](docs/DETECTION.md) and its [measurements](docs/DETECTION-EVAL.md), [tool policy and sandbox](docs/SANDBOX.md), [information flow](docs/FLOW.md), [multi-agent flow](docs/MULTI_AGENT.md), [audit](docs/AUDIT.md), [policy decision point](docs/PDP.md), [framework integrations](docs/INTEGRATIONS.md), [evaluation](docs/EVAL.md), [gateway](docs/GATEWAY.md), [LiteLLM](docs/LITELLM.md)
+- [Compliance crosswalk](docs/threat-model/frameworks.md): OWASP LLM and Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act, with what is not mitigated
+- [Public API and stability tiers](docs/API.md) and [support](SUPPORT.md)
 - [Test evidence](docs/evidence/) and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for the checks run on each release
 - [Changelog](CHANGELOG.md) and [releases](https://github.com/DustyStudy/ai-agent-security-toolkit/releases)
 

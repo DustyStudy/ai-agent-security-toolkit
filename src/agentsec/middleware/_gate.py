@@ -8,11 +8,12 @@ literal run of a sequence); :class:`Gated` checks those on the lower-cased text 
 the regex only when one is there. A pattern with no usable literal (a character class first,
 say) is never skipped. Skipping never changes a result: the gate is a necessary condition.
 
-Lower-casing: both sides are lowered with ``str.lower()``, with "i" + U+0307 (what
-``"\\u0130".lower()`` gives) mapped back to "i", so the one character whose full lower-casing is
-longer than the simple mapping the regex engine uses cannot hide a word. shortcut: the engine's
-other case equivalences (long s, final sigma) are not modelled; the scanner's views are
-NFKC-folded before this runs, which maps them to the plain letter.
+Lower-casing (:func:`fold`): both sides are lowered with ``str.lower()``, with "i" + U+0307
+(what ``"\\u0130".lower()`` gives) mapped back to "i", so the one character whose full
+lower-casing is longer than the simple mapping the regex engine uses cannot hide a word. The
+engine's other case equivalences (``re._casefix._EXTRA_CASES``: dotless i, long s, final sigma,
+the Cyrillic Extended-C letters U+1C80-1C88 that match "в", "о", "т" and so on) are then folded
+to one letter per class, on the text and on the words alike, so no IGNORECASE match is skipped.
 """
 
 from __future__ import annotations
@@ -32,16 +33,45 @@ _RARE = frozenset("@~/\\$#")  # one of these is a usable word alone: rare in pro
 _last: tuple[str, str] = ("", "")
 
 
+def _extra_cases() -> tuple[dict[int, str], re.Pattern[str] | None]:
+    """A translate table taking every letter the regex engine's IGNORECASE equates beyond
+    ``lower()`` to one letter of its class (the class's ``upper().lower()``, where that is in
+    it), and a pattern that finds a letter the table changes."""
+    try:
+        from re._casefix import _EXTRA_CASES as extra
+    except ImportError:  # pragma: no cover
+        return {}, None
+    table: dict[int, str] = {}
+    for k, v in extra.items():
+        cls = sorted(map(chr, (k, *v)))
+        rep = next((u for c in cls if (u := c.upper().lower()) in cls), cls[0])
+        table.update((ord(c), rep) for c in cls if c != rep)
+    chars = "".join(map(chr, table))
+    return table, re.compile(f"[{re.escape(chars)}]") if chars else None
+
+
+_FOLD, _ODD = _extra_cases()
+
+
+def fold(text: str) -> str:
+    """``text`` as the gate compares it: lower-cased, with the regex engine's extra case
+    equivalences folded to one letter of each class."""
+    low = text.lower()
+    if "\u0307" in low:
+        low = low.replace("i\u0307", "i")
+    if _ODD is not None and _ODD.search(low):
+        low = low.translate(_FOLD)
+    return low
+
+
 def lower(text: str) -> str:
-    """``text`` lower-cased as the gate reads it, cached for the text it was last called with
-    (a scan asks about the same string for every rule)."""
+    """:func:`fold` of ``text``, cached for the text it was last called with (a scan asks about
+    the same string for every rule)."""
     global _last
     cached = _last
     if cached[0] is text:
         return cached[1]
-    low = text.lower()
-    if "\u0307" in low:
-        low = low.replace("i\u0307", "i")
+    low = fold(text)
     _last = (text, low)
     return low
 
@@ -74,7 +104,7 @@ def _required(parsed: Any) -> list[str] | None:
 
     for op, av in parsed:
         if op is _c.LITERAL:
-            run.append(chr(av).lower())
+            run.append(fold(chr(av)))
             continue
         flush()
         if op is _c.SUBPATTERN:

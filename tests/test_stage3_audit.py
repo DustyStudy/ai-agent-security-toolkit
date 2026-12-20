@@ -246,3 +246,31 @@ def test_kms_unwrap_passes_key_id_when_known():
     unwrap("AAAA", "audit-chain", kms_client=kms)
     assert kms.calls[0]["KeyId"] == arn
     assert "KeyId" not in kms.calls[1]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_file_sink_creates_the_log_without_world_bits(tmp_path: Path) -> None:
+    """M1: under umask 000 a new audit log was created 0666 (world-writable)."""
+    old = os.umask(0)
+    try:
+        audit.FileSink(tmp_path / "a.jsonl").write({"x": 1})
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((tmp_path / "a.jsonl").stat().st_mode) == 0o640
+
+
+def test_file_sink_creates_the_file_with_an_explicit_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M1 on any OS: the create goes through os.open with 0o640, not the umask default."""
+    seen: list[int] = []
+    real = os.open
+
+    def spy(path, flags, mode=0o777, *a, **k):
+        if str(path).endswith("a.jsonl"):
+            seen.append(mode)
+        return real(path, flags, mode, *a, **k)
+
+    monkeypatch.setattr(audit.os, "open", spy)
+    audit.FileSink(tmp_path / "a.jsonl").write({"x": 1})
+    assert seen and seen[0] == 0o640

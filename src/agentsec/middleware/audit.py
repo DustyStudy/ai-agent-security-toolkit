@@ -147,6 +147,8 @@ class FileSink:
             fsync = os.environ.get(ENV_FSYNC, "").lower() in ("1", "true", "yes")
         self._fsync = fsync
         self._lock = threading.Lock()
+        # Create it 0640 whatever the umask: a umask-000 service otherwise made it world-writable.
+        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640))
 
     def write(self, record: dict[str, Any]) -> None:
         line = _line(record) + "\n"

@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from agentsec import rules
+from agentsec import _files, rules
 from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.sandbox.guard import Decision, Session, ToolDenied, ToolGuard, Verdict
@@ -511,8 +511,8 @@ class ToolPins:
 
     def save(self, path: str | Path) -> None:
         payload = {"version": PIN_FILE_VERSION, "tools": self._pins}
-        Path(path).write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+        _files.write_file(
+            path, json.dumps(payload, indent=2, sort_keys=True) + "\n", _files.PUBLIC, newline="\n"
         )
 
     @classmethod

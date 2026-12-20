@@ -15,6 +15,7 @@ checkpoints where the agent host cannot write (``anchoring``, see
 from __future__ import annotations
 
 import bisect
+import contextlib
 import copy
 import functools
 import hashlib
@@ -46,6 +47,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Protocol, TypeVar
 
+from agentsec import _files
 from agentsec.middleware.redact import (
     DEFAULT_MAX_SCAN_CHARS,
     find_sensitive,
@@ -139,16 +141,19 @@ class StreamSink:
 class FileSink:
     """Appends JSON lines to a file and resumes the hash chain on restart."""
 
-    def __init__(self, path: str | Path, *, fsync: bool | None = None) -> None:
+    def __init__(
+        self, path: str | Path, *, fsync: bool | None = None, mode: int = _files.LOG
+    ) -> None:
         # Absolute now, so a later chdir neither moves the file nor splits its chain key.
         self.path = Path(os.path.abspath(path))
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _files.make_dirs(self.path.parent, 0o750)
         if fsync is None:  # AGENTSEC_AUDIT_FSYNC=1: every record on disk before the call returns
             fsync = os.environ.get(ENV_FSYNC, "").lower() in ("1", "true", "yes")
         self._fsync = fsync
         self._lock = threading.Lock()
-        # Create it 0640 whatever the umask: a umask-000 service otherwise made it world-writable.
-        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640))
+        # Create it 0640 (or ``mode``) whatever the umask: a umask-000 service otherwise made it
+        # world-writable.
+        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode))
 
     def write(self, record: dict[str, Any]) -> None:
         line = _line(record) + "\n"
@@ -157,6 +162,15 @@ class FileSink:
             fh.flush()
             if self._fsync:
                 os.fsync(fh.fileno())
+
+    def first_record(self) -> dict[str, Any] | None:
+        """The first record, or None (no file, empty, or not a JSON object)."""
+        try:
+            with self.path.open("rb") as fh:
+                rec = _parse(fh.readline())
+        except FileNotFoundError:
+            return None
+        return rec if isinstance(rec, dict) else None
 
     def check_writable(self) -> None:
         """Raise OSError if the file cannot be opened for append (a /readyz probe, no record)."""
@@ -229,7 +243,7 @@ class FileSink:
     def _set_aside(self, fragment: bytes, offset: int) -> None:
         aside = self.path.with_name(f"{self.path.name}.torn-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}")
         # Copy first, then cut: a crash between the two leaves the fragment in both places.
-        with aside.open("xb") as out:
+        with _files.open_write(aside, _files.LOG, exclusive=True, binary=True) as out:
             out.write(fragment)
             out.flush()
             os.fsync(out.fileno())
@@ -607,7 +621,7 @@ def default_chain_key() -> bytes | None:
         tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         fd = -1
         try:
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _files.make_dirs(path.parent)
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             if _WINDOWS_ACL:
                 try:  # owner-only while still empty: the secret is never readable by others
@@ -638,7 +652,10 @@ def default_chain_key() -> bytes | None:
         finally:
             if fd >= 0:
                 os.close(fd)
-            tmp.unlink(missing_ok=True)
+            # Suppressed: under a parent that is a file this raises ENOTDIR (not ENOENT), which
+            # replaced the ValueError naming the settings to change.
+            with contextlib.suppress(OSError):
+                tmp.unlink()
         if created:
             _LOG.warning(
                 "audit chain key generated at %s (back it up: verifying the log needs it)", path
@@ -810,6 +827,16 @@ class AuditLogger:
                     "chain_key (or none); use the same key, or bind() that logger"
                 )
             last = sink.last_record()
+            if last and chain_key is None and not _keyed(last):
+                first_record = getattr(sink, "first_record", None)
+                first = first_record() if first_record is not None else None
+                if first and _keyed(first):
+                    # A keyed log whose tail (or all but its first line) was rewritten without
+                    # the key: appending unkeyed would carry the downgrade on.
+                    raise ValueError(
+                        "audit log starts HMAC-keyed but ends unkeyed (a downgrade); run "
+                        "`agentsec audit verify` on it with its key and start a new file"
+                    )
             if last and chain_key is not None and not _keyed(last):
                 # Keying an unkeyed file in place let anyone with write access rewrite its
                 # history unkeyed before the next start and have the keyed tail vouch for it.

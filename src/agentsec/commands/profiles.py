@@ -6,12 +6,11 @@ import argparse
 import itertools
 import json
 import sys
-from pathlib import Path
 from typing import Any
 
 import yaml
 
-from agentsec import profiles
+from agentsec import _files, profiles
 
 ORDER = 120
 
@@ -71,7 +70,7 @@ def cmd_learn(args: argparse.Namespace) -> int:
         + yaml.safe_dump(proposal, sort_keys=False)
     )
     if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
+        _files.write_file(args.out, text, _files.PUBLIC)
         print(f"wrote {len(proposal['tools'])} tool(s) to {args.out}")
     else:
         print(text, end="")
@@ -96,5 +95,5 @@ def cmd_replay(args: argparse.Namespace) -> int:
     for code, n in report["reason_codes"].items():
         print(f"  {n:6d}  {code}")
     if args.json:
-        Path(args.json).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        _files.write_file(args.json, json.dumps(report, indent=2), _files.PUBLIC)
     return 1 if args.fail_on_block and acts.get("block", 0) else 0

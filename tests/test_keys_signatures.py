@@ -157,7 +157,9 @@ def test_unkeyed_log_verifies_with_only_the_fallback_key_and_warns(
     f.chmod(0o600)
     monkeypatch.setattr(audit, "default_chain_key_path", lambda: f, raising=False)
     monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
-    assert main(["audit", "verify", str(log)]) == 0
+    # N4: this host keys its logs, so a wholly unkeyed one needs --allow-unkeyed.
+    assert main(["audit", "verify", str(log)]) == 1
+    assert main(["audit", "verify", str(log), "--allow-unkeyed"]) == 0
     assert "is unkeyed" in capsys.readouterr().err
     # An explicit key still means "this log must be keyed".
     assert main(["audit", "verify", str(log), "--key", f"file:{f}"]) != 0

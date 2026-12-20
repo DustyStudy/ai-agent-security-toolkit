@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from agentsec import configscan
+from agentsec import _files, configscan
 from agentsec.commands._scan_shim import INSTALL, need_scan
 from agentsec.configscan import (
     ACCEPTABLE,
@@ -85,8 +85,8 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
     if args.sarif:
         from agentsec.inventory import findings_sarif
 
-        Path(args.sarif).write_text(
-            json.dumps(findings_sarif(findings), indent=2), encoding="utf-8", newline="\n"
+        _files.write_file(
+            args.sarif, json.dumps(findings_sarif(findings), indent=2), _files.PUBLIC, newline="\n"
         )
     if not scan.items and not blocking and (args.update_pins or Path(args.path).is_file()):
         # A wrong path must not pass, and an empty pin file would pin nothing.

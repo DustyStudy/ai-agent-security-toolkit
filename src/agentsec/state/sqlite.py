@@ -30,6 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from agentsec import _files
 from agentsec.state import StateError, prefix
 
 __all__ = ["SqliteStore", "open"]
@@ -287,7 +288,7 @@ def _create_private(path: Path) -> None:
     """Create the file owner-only (0600 on POSIX): it holds taint and replay state. A file
     that already exists is set to 0600 too."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _files.make_dirs(path.parent)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             if os.name == "posix":

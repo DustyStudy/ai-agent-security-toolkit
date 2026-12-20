@@ -56,8 +56,10 @@ bedrock = ["boto3>=1.36"]
 # The prompt-injection fuzzer, attack corpus and mock agents ship separately so production
 # installs do not carry them. A source checkout (pip install -e .) has them already.
 fuzz = ["agentsec-fuzz==0.26.0"]
-# The guardrail runs inside the LiteLLM proxy, which needs the [proxy] extra. Tested with 1.113.4.
-litellm = ["litellm[proxy]==1.113.4"]
+# Infrastructure linting (model servers, Docker/Compose, vector DBs), workflow scan, inventory.
+scan = ["agentsec-scan==0.26.0"]
+# The LiteLLM guardrail ships as agentsec-litellm, which carries the litellm pin.
+litellm = ["agentsec-litellm==0.26.0"]
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
@@ -78,8 +80,9 @@ agentsec = "agentsec.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-# Built as the agentsec-fuzz distribution by scripts/build_fuzz_dist.py.
-exclude = ["agentsec.fuzzer", "agentsec.fuzzer.*"]
+# Built as agentsec-fuzz / agentsec-scan by scripts/build_*_dist.py. Single modules are skipped
+# by setup.py (SPLIT_MODULES).
+exclude = ["agentsec.fuzzer", "agentsec.fuzzer.*", "agentsec.configscan.infra", "agentsec.configscan.infra.*"]
 
 [tool.setuptools.package-data]
 agentsec = ["py.typed", "pdp/openapi.yaml", "schemas/*.json", "rules/*/*.yaml"]

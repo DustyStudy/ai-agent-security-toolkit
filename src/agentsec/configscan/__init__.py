@@ -36,21 +36,6 @@ from agentsec.configscan.hooks import (
     _bad_hook_args,
     _names_agentsec_hook,
 )
-
-# Infra linters (docker, compose, llama.cpp, Ollama, vector DBs): see the registration below.
-from agentsec.configscan.infra.modelservers import (
-    _any_origin,
-    _check_model_servers,
-    _llama_findings,
-)
-from agentsec.configscan.infra.shell import (
-    _docker_options,
-    _split_command,
-)
-from agentsec.configscan.infra.vectordb import (
-    _interpolated,
-    scan_vector_dbs,
-)
 from agentsec.configscan.loaders import (
     _MAX_ENV_SECRETS,
     _MAX_SCAN_SECRETS,
@@ -90,10 +75,24 @@ from agentsec.configscan.scanner import (
 )
 
 # --- infra registration point ----------------------------------------------------------
-# The only place core reaches the infra linters. No core submodule (_base, hooks, loaders,
-# reader, scanner, pins) imports agentsec.configscan.infra; scan_config runs the model server
-# check on each config entry through reader.ENTRY_CHECKS, registered here.
-reader.ENTRY_CHECKS.append(_check_model_servers)
+# The infra linters (docker, compose, llama.cpp, Ollama, vector DBs) ship in the agentsec-scan
+# distribution. No core submodule imports them; scan_config runs the model server check on each
+# config entry through reader.ENTRY_CHECKS, registered here when agentsec-scan is installed.
+try:
+    from agentsec.configscan.infra.modelservers import (
+        _any_origin,
+        _check_model_servers,
+        _llama_findings,
+    )
+    from agentsec.configscan.infra.shell import _docker_options, _split_command
+    from agentsec.configscan.infra.vectordb import _interpolated, scan_vector_dbs
+except ModuleNotFoundError as _missing:
+    if _missing.name is None or not _missing.name.startswith("agentsec.configscan.infra"):
+        raise
+    INFRA = False
+else:
+    INFRA = True
+    reader.ENTRY_CHECKS.append(_check_model_servers)
 
 __all__ = [
     "ACCEPTABLE",
@@ -102,6 +101,7 @@ __all__ = [
     "ConfigItem",
     "ConfigScan",
     "ENTRY_CHECKS",
+    "INFRA",
     "MAX_FILE_BYTES",
     "MAX_IMPORTS",
     "MAX_SCANNED_CHARS",
@@ -112,17 +112,12 @@ __all__ = [
     "_MAX_SCAN_SECRETS",
     "_SHELL",
     "_YamlLoader",
-    "_any_origin",
     "_bad_hook_args",
-    "_check_model_servers",
-    "_docker_options",
     "_imports",
-    "_interpolated",
     "_isjunction",
     "_isjunction_311",
     "_link_leaves",
     "_linked",
-    "_llama_findings",
     "_load_env",
     "_load_jsonc",
     "_names_agentsec_hook",
@@ -131,7 +126,6 @@ __all__ = [
     "_python_dotenv",
     "_read_small",
     "_secret_digest",
-    "_split_command",
     "_through_link",
     "_within",
     "acceptance",
@@ -142,9 +136,19 @@ __all__ = [
     "read_small",
     "save_pins",
     "scan_config",
-    "scan_vector_dbs",
     "show",
     "split_accepted",
     "through_link",
     "within",
 ]
+
+if INFRA:
+    __all__ += [
+        "_any_origin",
+        "_check_model_servers",
+        "_docker_options",
+        "_interpolated",
+        "_llama_findings",
+        "_split_command",
+        "scan_vector_dbs",
+    ]

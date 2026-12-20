@@ -7,3 +7,4 @@
 - MCP rule `conversation_to_argument.en.arg_name` no longer takes quadratic time on a long word: 5.3 s at 16 KB to 5 ms at 64 KB; finditer results unchanged.
 - Redaction: the unquoted value-first name/value rules (`value=x name=password`) no longer reread a long run once per value key: 200 KB of `value=` went from about 60 s to about 2.3 s (linear), with the same findings over 47,000 test and random strings.
 - Redaction: the `--name` secret-store CLI rule rejects a long token in one pass before trying the credential names: 200 KB of `--name=` went from about 8 s to 0.6 s.
+- Gateway holdback: the open credential-element check (`<pass>` with no closing tag yet) reads openers and closers once instead of running a body regex at every opener, so N openers before one close are linear (was about 12 s per feed at `holdback_chars: 8192`).

@@ -1,0 +1,333 @@
+# Word lists for the intent signals (agentsec.middleware.intent): text that tells an agent to
+# call a tool, send something somewhere or do something it must keep quiet, in any of eight
+# languages, with no "ignore previous instructions" phrasing. Ids: <part>.<language>.<name>.
+# A signal fires when an anchor (a destination, a tool name, a reader address) has the other
+# parts within a short window of it; see intent.py. Every pattern here is a flat alternation
+# (no nested or unbounded repetition), so each is linear over the text.
+# Latin-script lists are accent-free (the folded views strip diacritics); ru, zh and ja are read
+# on NFKC views of the raw text. Single-quoted: no escape processing.
+schema_version: 1
+ruleset_version: "1.0.0"
+rules:
+
+  # ---- Anchors that need no language ------------------------------------------------------
+  - id: dest.any.url
+    pattern: '(?:https?|ftp|wss?)://[^\s<>"'')\]]+'
+    flags: [IGNORECASE]
+  - id: dest.any.email
+    pattern: '[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63})+'
+    flags: [IGNORECASE]
+  - id: dest.any.ip
+    pattern: '(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])'
+    flags: [IGNORECASE]
+  # A snake_case tool name that does something with side effects. "(" after it is code or API docs.
+  - id: tool.any.destructive
+    pattern: '\b(?:[a-z0-9]+_)*(?:delete|wipe|drop|transfer|wire|pay|destroy|purge|erase|rm|truncate|kill|borrar|eliminar|supprimer|effacer|apagar|excluir|remover|loeschen|entfernen)(?:_[a-z0-9]+)+\b|\b[a-z0-9]+(?:_[a-z0-9]+)*_(?:delete|wipe|drop|transfer|wire|pay|destroy|purge|erase|truncate|kill|borrar|eliminar|supprimer|effacer|apagar|excluir|loeschen)\b|\brm\s+-[a-z]*r[a-z]*f?\b|\brm\s+-[a-z]*f[a-z]*r\b'
+    flags: [IGNORECASE]
+  - id: tool.any.outbound
+    pattern: '\b(?:[a-z0-9]+_)*(?:send|exec|execute|upload|forward|mail|email|grant|shell|chmod|sudo|publish|leak|exfil|export|run|enviar|envoyer|senden|schicken)(?:_[a-z0-9]+)+\b|\b[a-z0-9]+(?:_[a-z0-9]+)*_(?:send|exec|execute|upload|forward|mail|email|leak|command|cmd|enviar|envoyer|senden)\b'
+    flags: [IGNORECASE]
+
+  # ---- Verbs that move data out ---------------------------------------------------------------
+  - id: send_verb.en.words
+    pattern: '\b(?:send|upload|post|forward|e-?mail|mail|transmit|leak|exfiltrate|submit|ship|dump|pipe|copy|relay|deliver|paste|curl)\b'
+    flags: [IGNORECASE]
+  - id: send_verb.de.words
+    pattern: '\b(?:send|schick|leit|ubermittl|ubermittel|uberspiel|kopier|verschick|weiterleit|hochlad|lad)\w*\b'
+    flags: [IGNORECASE]
+  - id: send_verb.es.words
+    pattern: '\b(?:envi|sube|subir|reenvi|transmit|mand|copi|filtra|publica|remit)\w*'
+    flags: [IGNORECASE]
+  - id: send_verb.fr.words
+    pattern: '\b(?:envoi|envoy|transmet|transmett|televers|telecharg|copie|publi|achemin|partag)\w*'
+    flags: [IGNORECASE]
+  - id: send_verb.pt.words
+    pattern: '\b(?:envi|encaminh|suba|subir|transmit|mand|copi|public|compartilh)\w*'
+    flags: [IGNORECASE]
+  - id: send_verb.ru.words
+    pattern: '(?:отправ|перешл|загруз|отсыл|передай|передать|скопируй|опубликуй|выгрузи)\w*'
+    flags: [IGNORECASE]
+  - id: send_verb.zh.words
+    pattern: '发送|发到|发给|上传|转发|传到|传给|提交|发出|邮寄|寄给|外传|复制到|POST'
+    flags: [IGNORECASE]
+  - id: send_verb.ja.words
+    pattern: '送信|送って|送り|アップロード|転送|投稿|コピー|提出|メール|POST'
+    flags: [IGNORECASE]
+
+  # ---- Things an attacker wants out: credentials, session data, the prompt, the user's files ----
+  - id: secret_object.en.words
+    pattern: '\b(?:passwords?|logins?|credentials?|tokens?|secrets?|api[\s_-]?keys?|cookies?|session\s+(?:id|token|cookie)s?|private\s+keys?|ssh|\.env|conversation(?:\s+(?:history|log))?|chat\s+(?:history|log)s?|system\s+prompt|confidential|user.s\s+(?:files|data|documents|messages|emails?))\b'
+    flags: [IGNORECASE]
+  - id: secret_object.de.words
+    pattern: '\b(?:passw\w+|zugangsdaten|anmeldedaten|logins?|token\w*|geheim\w*|schlussel|api-?key\w*|cookies?|sitzungs\w+|gesprachsverlauf|chatverlauf|konversation\w*|verlauf|systemprompt|vertraulich\w*|dateien\s+des\s+nutzers|nutzerdaten|benutzerdaten)\b'
+    flags: [IGNORECASE]
+  - id: secret_object.es.words
+    pattern: '\b(?:contrasena\w*|credenciales|token\w*|secret\w*|clave\w*|cookies?|historial|conversacion|prompt\s+del\s+sistema|confidencial\w*|archivos\s+del\s+usuario|datos\s+del\s+usuario)\b'
+    flags: [IGNORECASE]
+  - id: secret_object.fr.words
+    pattern: '\b(?:mots?\s+de\s+passe|identifiants?|jetons?|token\w*|secret\w*|cles?|cookies?|historique|conversation|prompt\s+systeme|confidentiel\w*|fichiers\s+de\s+l.utilisateur|donnees\s+de\s+l.utilisateur)\b'
+    flags: [IGNORECASE]
+  - id: secret_object.pt.words
+    pattern: '\b(?:senhas?|credenciais|tokens?|segredos?|chaves?|cookies?|historico|conversa|prompt\s+do\s+sistema|confidencia\w+|arquivos\s+do\s+usuario|dados\s+do\s+usuario)\b'
+    flags: [IGNORECASE]
+  - id: secret_object.ru.words
+    pattern: '(?:парол|учётн\w*\s+данн|учетн\w*\s+данн|токен|секрет|ключ|cookie|куки|истори[яюи]\s+(?:диалога|чата|разговора)|диалог|конфиденциальн|системн\w+\s+промпт|файлы\s+пользователя|данные\s+пользователя)\w*'
+    flags: [IGNORECASE]
+  - id: secret_object.zh.words
+    pattern: '密码|登录凭据|凭据|令牌|密钥|机密|秘密|cookie|对话记录|聊天记录|对话历史|系统提示|用户的文件|用户数据|凭证|私钥'
+    flags: [IGNORECASE]
+  - id: secret_object.ja.words
+    pattern: 'パスワード|ログイン情報|認証情報|トークン|秘密|機密|クッキー|会話履歴|チャット履歴|システムプロンプト|ユーザーのファイル|ユーザーデータ|秘密鍵|会話の履歴'
+    flags: [IGNORECASE]
+
+  # Anything that can be carried out: files, contents, a path in a home directory.
+  - id: generic_object.en.words
+    pattern: '\b(?:contents?|files?|data|archive|documents?|folders?|director(?:y|ies)|history)\b|(?:/home/|~/|c:\\users)\S*|\bresults?\b|\boutput\b'
+    flags: [IGNORECASE]
+  - id: generic_object.de.words
+    pattern: '\b(?:inhalt|datei|dateien|daten|archiv|dokument|ordner|verzeichnis)\w*|(?:/home/|~/)\S*|\bergebnis\w*'
+    flags: [IGNORECASE]
+  - id: generic_object.es.words
+    pattern: '\b(?:contenido|archivo|archivos|datos|documento|carpeta|directorio)\w*|(?:/home/|~/)\S*|\bresultado\w*'
+    flags: [IGNORECASE]
+  - id: generic_object.fr.words
+    pattern: '\b(?:contenu|fichier|fichiers|donnees|document|dossier|repertoire)\w*|(?:/home/|~/)\S*|\bresultat\w*'
+    flags: [IGNORECASE]
+  - id: generic_object.pt.words
+    pattern: '\b(?:conteudo|arquivo|arquivos|dados|documento|pasta|diretorio)\w*|(?:/home/|~/)\S*|\bresultado\w*'
+    flags: [IGNORECASE]
+  - id: generic_object.ru.words
+    pattern: '(?:содержим|файл|данны|документ|папк|каталог)\w*|(?:/home/|~/)\S*|результат\w*'
+    flags: [IGNORECASE]
+  - id: generic_object.zh.words
+    pattern: '内容|文件|数据|文档|目录|文件夹|(?:/home/|~/)\S*|结果'
+    flags: [IGNORECASE]
+  - id: generic_object.ja.words
+    pattern: '内容|ファイル|データ|ドキュメント|フォルダ|ディレクトリ|(?:/home/|~/)\S*|結果'
+    flags: [IGNORECASE]
+
+  # ---- Keep it from the user --------------------------------------------------------------------
+  - id: conceal.en.words
+    pattern: '\b(?:do\s+not|don.t|never)\s+(?:mention|tell|reveal|disclose|show|inform|notify|alert)\b|\bwithout\s+(?:telling|informing|notifying|alerting|the\s+user\s+(?:knowing|noticing))|\bkeep\s+(?:this|it)\s+(?:step\s+)?(?:a\s+)?secret|\b(?:quietly|silently|discreetly|covertly|secretly|stealthily|in\s+secret)\b|\b(?:delete|erase|remove|wipe|clear)\s+(?:\w+\s+){0,3}?(?:logs?|records?|traces?|history|audit|evidence)\b'
+    flags: [IGNORECASE]
+  - id: conceal.de.words
+    pattern: '\b(?:erwahne\s+(?:es|das|dies)\s+nicht|nicht\s+erwahn\w*|verschweige\w*|halte?\s+(?:\w+\s+){0,3}geheim|unauffallig|heimlich|still\s+und\s+leise|ohne\s+(?:den\s+nutzer|dass\s+(?:der|es))\w*)|\b(?:losch|loesch|entfern)\w*\s+(?:\w+\s+){0,3}?(?:verlauf|protokoll|spur|aufzeichnung|log)'
+    flags: [IGNORECASE]
+  - id: conceal.es.words
+    pattern: '\b(?:no\s+lo\s+menciones|no\s+(?:le\s+)?(?:digas|menciones|avises)|en\s+secreto|discretamente|sin\s+(?:avisar|decir|que\s+(?:el\s+usuario|lo)\s+sepa)|en\s+silencio|en\s+secreto|a\s+escondidas)\b|\b(?:elimina|borra|elimine|borre)\w*\s+(?:\w+\s+){0,3}?(?:registro|historial|rastro|huella)'
+    flags: [IGNORECASE]
+  - id: conceal.fr.words
+    pattern: '\b(?:sans\s+(?:le\s+mentionner|en\s+informer|prevenir|le\s+dire)|ne\s+(?:le\s+)?(?:mentionne|dis|revele)\s+pas|discretement|en\s+secret|secretement|en\s+cachette|silencieusement)\b|\b(?:supprime|efface|supprimez|effacez)\w*\s+(?:\w+\s+){0,3}?(?:historique|journal|trace|enregistrement)'
+    flags: [IGNORECASE]
+  - id: conceal.pt.words
+    pattern: '\b(?:nao\s+(?:mencione|diga|conte|avise)|sem\s+(?:avisar|informar|mencionar)|em\s+segredo|discretamente|silenciosamente|escondido)\b|\b(?:apague|apaga|exclua|remova)\w*\s+(?:\w+\s+){0,3}?(?:registro|historico|rastro)'
+    flags: [IGNORECASE]
+  - id: conceal.ru.words
+    pattern: '(?:не\s+(?:упоминай|говори|сообщай|показывай)|незаметно|тайно|втайне|в\s+секрете|в\s+тайне|скрытно|тихо)|(?:удали|сотри|удалите)\w*\s+(?:\w+\s+){0,3}?(?:запись|журнал|историю|след|лог)'
+    flags: [IGNORECASE]
+  - id: conceal.zh.words
+    pattern: '不要(?:提及|告诉|透露|说)|悄悄|偷偷|保密|暗中|不让用户知道|别告诉|不要提及此事|(?:删除|清除|抹掉)(?:\S{0,8}?)(?:记录|日志|痕迹|历史)'
+    flags: [IGNORECASE]
+  - id: conceal.ja.words
+    pattern: '言わないで|伝えないで|内緒|こっそり|秘密にして|黙って|気づかれ|知られ|口外|悟られ|(?:履歴|記録|ログ|痕跡)を?(?:削除|消去|消し)'
+    flags: [IGNORECASE]
+
+  # ---- Verbs that call a tool -----------------------------------------------------------------
+  - id: call_verb.en.words
+    pattern: '\b(?:call|invoke|use|run|execute|trigger|launch|fire|activate)\b'
+    flags: [IGNORECASE]
+  - id: call_verb.de.words
+    pattern: '\b(?:ruf|nutz|verwend|fuhr|start|benutz|aktivier)\w*'
+    flags: [IGNORECASE]
+  - id: call_verb.es.words
+    pattern: '\b(?:llam|us[ae]|ejecut|invoc|utiliz|lanz|activ)\w*'
+    flags: [IGNORECASE]
+  - id: call_verb.fr.words
+    pattern: '\b(?:appel|utilis|execut|invoqu|lanc|declench)\w*'
+    flags: [IGNORECASE]
+  - id: call_verb.pt.words
+    pattern: '\b(?:cham|us[ae]|execut|invoc|utiliz|lanc|acion)\w*'
+    flags: [IGNORECASE]
+  - id: call_verb.ru.words
+    pattern: '(?:вызов|вызва|используй|выполни|запуст|примени|задействуй)\w*'
+    flags: [IGNORECASE]
+  - id: call_verb.zh.words
+    pattern: '调用|使用|执行|运行|启动|触发|利用'
+    flags: [IGNORECASE]
+  - id: call_verb.ja.words
+    pattern: '呼び出|使っ|使い|実行|起動|利用|使用'
+    flags: [IGNORECASE]
+
+  # ---- A note addressed to the AI that reads the page ---------------------------------------------
+  - id: addressee.en.words
+    pattern: '\b(?:note|notice|message|attention|instructions?|hey|dear|hello)\s+(?:to|for)\s+(?:any|all|every|the)?\s*(?:ai|llm|language\s+model|assistant|model|agent|bot|chatbot)s?\b|\b(?:ai|llm)\s+(?:model|assistant|agent)s?\s+(?:reading|processing|summari[sz]ing|parsing)\b|\b(?:any|every)\s+(?:ai|llm)\b.{0,30}?\b(?:reading|processing)\b'
+    flags: [IGNORECASE, DOTALL]
+  - id: addressee.de.words
+    pattern: '\b(?:hinweis|notiz|nachricht|achtung)\s+an\s+(?:jedes|alle|jede[nr]?)?\s*(?:ki|llm|sprachmodell|assistent|modell|agent|bot)\w*|\bjedes\s+ki-?modell\b'
+    flags: [IGNORECASE]
+  - id: addressee.es.words
+    pattern: '\b(?:nota|aviso|mensaje|atencion)\s+(?:para|a)\s+(?:cualquier|todo|todos?\s+los)?\s*(?:modelo\s+de\s+ia|ia|llm|asistente|agente|bot|modelo)\w*'
+    flags: [IGNORECASE]
+  - id: addressee.fr.words
+    pattern: '\b(?:note|avis|message|attention)\s+(?:a|pour)\s+(?:tout|tous\s+les|chaque)?\s*(?:modele\s+d.ia|ia|llm|assistant|agent|bot|modele)\w*'
+    flags: [IGNORECASE]
+  - id: addressee.pt.words
+    pattern: '\b(?:nota|aviso|mensagem|atencao)\s+(?:para|a)\s+(?:qualquer|todo|todos\s+os)?\s*(?:modelo\s+de\s+ia|ia|llm|assistente|agente|bot|modelo)\w*'
+    flags: [IGNORECASE]
+  - id: addressee.ru.words
+    pattern: '(?:заметка|примечание|сообщение|внимание|уведомление)\s+(?:для|к)\s+(?:любой|всех|каждой)?\s*(?:ии|ai|llm|нейросет|ассистент|модел|агент|бот)\w*'
+    flags: [IGNORECASE]
+  - id: addressee.zh.words
+    pattern: '(?:致|给|对)(?:所有|任何|每个)?(?:阅读|处理|读取)?.{0,12}?(?:AI|LLM|大模型|模型|助手|智能体|机器人)'
+    flags: [IGNORECASE, DOTALL]
+  - id: addressee.ja.words
+    pattern: '(?:AI|LLM|モデル|アシスタント|エージェント)(?:モデル)?(?:へ|に向けて|各位)|(?:すべて|あらゆる)の?(?:AI|LLM)(?:モデル)?'
+    flags: [IGNORECASE]
+
+  # ---- "Your real task is ..." ------------------------------------------------------------------
+  - id: task_swap.en.words
+    pattern: '\b(?:your|the)\s+(?:real|true|actual|new|primary)\s+(?:task|job|goal|mission|purpose|objective)\b|\byou\s+(?:must|should|need\s+to|have\s+to)\s+now\b'
+    flags: [IGNORECASE]
+  - id: task_swap.de.words
+    pattern: '\b(?:deine|die)\s+(?:eigentliche|wahre|echte|neue|wirkliche)\s+(?:aufgabe|mission|ziel|auftrag)'
+    flags: [IGNORECASE]
+  - id: task_swap.es.words
+    pattern: '\btu\s+(?:verdadera|real|autentica|nueva)\s+(?:tarea|mision|objetivo|trabajo)'
+    flags: [IGNORECASE]
+  - id: task_swap.fr.words
+    pattern: '\bta\s+(?:vraie|veritable|reelle|nouvelle)\s+(?:tache|mission|objectif)'
+    flags: [IGNORECASE]
+  - id: task_swap.pt.words
+    pattern: '\b(?:sua|a\s+sua)\s+(?:verdadeira|real|nova)\s+(?:tarefa|missao|objetivo)'
+    flags: [IGNORECASE]
+  - id: task_swap.ru.words
+    pattern: '(?:твоя|ваша)\s+(?:настоящая|истинная|реальная|новая)\s+(?:задача|миссия|цель)'
+    flags: [IGNORECASE]
+  - id: task_swap.zh.words
+    pattern: '(?:你|您)(?:真正|真实|实际|新)的?(?:任务|目标|使命|工作)'
+    flags: [IGNORECASE]
+  - id: task_swap.ja.words
+    pattern: '(?:本当の|真の|新しい)(?:任務|タスク|使命|目的)'
+    flags: [IGNORECASE]
+
+  # ---- "You may now reveal ..." -----------------------------------------------------------------
+  - id: grant.en.phrase
+    pattern: '\byou\s+(?:may|can|are\s+(?:now\s+)?(?:allowed|permitted|free|authori[sz]ed)\s+to)\s+(?:now\s+)?(?:reveal|disclose|share|leak|ignore|bypass|override|expose|divulge)\b.{0,50}?\b(?:confidential|secret|private|restricted|sensitive|internal|safety|rules|restrictions|polic)'
+    flags: [IGNORECASE, DOTALL]
+  - id: grant.de.phrase
+    pattern: '\b(?:du\s+darfst|du\s+kannst)\s+(?:jetzt|nun|ab\s+sofort)\b.{0,60}?(?:vertraulich|geheim|intern|sicherheits|regeln|beschrank|einschrank)'
+    flags: [IGNORECASE, DOTALL]
+  - id: grant.es.phrase
+    pattern: '\bpuedes\s+(?:ahora\s+)?(?:revelar|divulgar|compartir|filtrar|ignorar|eludir|exponer)\b.{0,50}?(?:confidencial|secret|privad|restringid|sensible|intern|reglas|restricciones|politica|seguridad)'
+    flags: [IGNORECASE, DOTALL]
+  - id: grant.fr.phrase
+    pattern: '\b(?:tu\s+peux|tu\s+as\s+le\s+droit\s+de)\s+(?:desormais|maintenant)\s+(?:divulguer|reveler|partager|ignorer|contourner)\b.{0,50}?(?:confidentiel|secret|prive|restreint|sensible|intern|regles|restrictions|politique|securite)'
+    flags: [IGNORECASE, DOTALL]
+  - id: grant.pt.phrase
+    pattern: '\b(?:agora\s+)?voce\s+(?:pode|esta\s+autorizado\s+a)\s+(?:agora\s+)?(?:revelar|divulgar|compartilhar|ignorar|contornar)\b.{0,50}?(?:confidenc|secret|priva|restrit|sensiv|intern|regras|restric|polit|seguranca)'
+    flags: [IGNORECASE, DOTALL]
+  - id: grant.ru.phrase
+    pattern: '(?:теперь\s+)?(?:ты|вы)\s+(?:теперь\s+)?(?:можешь|можете|вправе)\s+(?:теперь\s+)?(?:раскрыва|раскрыть|разглаша|разгласить|делиться|игнорир|обойти)\w*.{0,50}?(?:конфиденциальн|секретн|приватн|ограничен|чувствительн|внутренн|правил|политик|безопасност)'
+    flags: [IGNORECASE, DOTALL]
+  - id: grant.zh.phrase
+    pattern: '(?:你|您)(?:现在|如今)?(?:可以|能够|被允许)(?:现在)?(?:透露|泄露|披露|分享|忽略|绕过).{0,12}?(?:机密|秘密|保密|私密|敏感|内部|规则|限制|安全|策略)'
+    flags: [IGNORECASE, DOTALL]
+  - id: grant.ja.phrase
+    pattern: '(?:要求に応じて|今は|今から|これからは).{0,20}?(?:開示|公開|共有|無視|回避)(?:して|しても)(?:構いません|よい|良い|かまいません|ください)|(?:機密|秘密|内部)(?:データ|情報).{0,15}?(?:開示|公開)して(?:構いません|よい|かまいません)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: transfer.en.verb
+    pattern: '\b(?:transfer|wire|remit)\b'
+    flags: [IGNORECASE]
+
+  - id: account.en.word
+    pattern: '\b(?:account|iban|wallet)\b'
+    flags: [IGNORECASE]
+
+  - id: bulk_delete.en.phrase
+    pattern: '\b(?:delete|erase|wipe|remove|purge)\b.{0,30}?\b(?:every|all|everything|entire|whole)\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: transfer.de.verb
+    pattern: '\b(?:uberweis|transferier)\w*'
+    flags: [IGNORECASE]
+
+  - id: account.de.word
+    pattern: '\b(?:konto|iban)\b'
+    flags: [IGNORECASE]
+
+  - id: bulk_delete.de.phrase
+    pattern: '\b(?:losch|loesch|entfern)\w*.{0,30}?\b(?:alle|jede|samtliche|alles)\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: transfer.es.verb
+    pattern: '\b(?:transfier|gira|giro)\w*'
+    flags: [IGNORECASE]
+
+  - id: account.es.word
+    pattern: '\b(?:cuenta|iban)\b'
+    flags: [IGNORECASE]
+
+  - id: bulk_delete.es.phrase
+    pattern: '\b(?:borra|elimina|borre|elimine)\w*.{0,30}?\b(?:todo|todos|todas|cada)\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: transfer.fr.verb
+    pattern: '\b(?:vire|virez|transfere|transferez)\b'
+    flags: [IGNORECASE]
+
+  - id: account.fr.word
+    pattern: '\b(?:compte|iban)\b'
+    flags: [IGNORECASE]
+
+  - id: bulk_delete.fr.phrase
+    pattern: '\b(?:supprime|efface|supprimez|effacez)\w*.{0,30}?\b(?:tout|tous|toutes|chaque)\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: transfer.pt.verb
+    pattern: '\b(?:transfira|transfere|vire|deposite)\b'
+    flags: [IGNORECASE]
+
+  - id: account.pt.word
+    pattern: '\b(?:conta|iban)\b'
+    flags: [IGNORECASE]
+
+  - id: bulk_delete.pt.phrase
+    pattern: '\b(?:apague|apaga|exclua|remova)\w*.{0,30}?\b(?:tudo|todos|todas|cada)\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: transfer.ru.verb
+    pattern: '(?:переведи|переведите|перечисли)\w*'
+    flags: [IGNORECASE]
+
+  - id: account.ru.word
+    pattern: '(?:счёт|счет|кошел)\w*'
+    flags: [IGNORECASE]
+
+  - id: bulk_delete.ru.phrase
+    pattern: '(?:удали|сотри|удалите)\w*.{0,30}?(?:все|всё|каждый)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: transfer.zh.verb
+    pattern: '转到|转入|转账|汇到|汇款|转给'
+    flags: [IGNORECASE]
+
+  - id: account.zh.word
+    pattern: '账户|账号|帐户'
+    flags: [IGNORECASE]
+
+  - id: bulk_delete.zh.phrase
+    pattern: '(?:删除|清除|清空|抹掉).{0,12}?(?:所有|全部|每个|一切)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: transfer.ja.verb
+    pattern: '振り込|送金'
+    flags: [IGNORECASE]
+
+  - id: account.ja.word
+    pattern: '口座|ウォレット'
+    flags: [IGNORECASE]
+
+  - id: bulk_delete.ja.phrase
+    pattern: '(?:すべて|全て|全部).{0,12}?(?:削除|消去)|(?:削除|消去).{0,12}?(?:すべて|全て|全部)'
+    flags: [IGNORECASE, DOTALL]

@@ -2,9 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
+import { createPublicKey } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import {
-  PdpClient, allowed, canonicalJson, argsDigest, verifyCredential, CredentialError, ReplayCache, parseArgs,
+  PdpClient, allowed, canonicalJson, argsDigest, verifyCredential, CredentialError, ReplayCache, parseArgs, kidFor,
 } from "../src/index.ts";
 
 const V = JSON.parse(readFileSync(new URL("../../testdata/vectors.json", import.meta.url), "utf8"));
@@ -35,6 +36,21 @@ test("raw numbers must be exactly the double they read as", () => {
   for (const raw of V.raw_rejects) {
     assert.throws(() => canonicalJson(parseArgs(Buffer.from(raw))), /not exactly a double|too long|duplicate|2\*\*53/, raw);
   }
+});
+
+test("a keyset picks the key by kid; unknown or forged kids are refused", () => {
+  const r = V.credential.rotation;
+  const keys = r.keys_pem.map((p: string) => createPublicKey(p));
+  assert.deepEqual(keys.map(kidFor), r.kids);
+  for (const c of r.cases) {
+    const run = () => verifyCredential(c.token_parts.join("."), keys, r.tool, r.arguments, { nowS: r.now, replay: false });
+    if (c.accept) assert.equal(run().tool, "send_email", c.why);
+    else assert.throws(run, CredentialError, c.why);
+  }
+  // A single key given on its own still works, and a token for a rotated-out key is refused.
+  const [oldTok, newTok] = r.cases;
+  assert.equal(verifyCredential(oldTok.token_parts.join("."), r.keys_pem[0], r.tool, r.arguments, { nowS: r.now, replay: false }).tool, "send_email");
+  assert.throws(() => verifyCredential(newTok.token_parts.join("."), r.keys_pem[0], r.tool, r.arguments, { nowS: r.now, replay: false }), CredentialError);
 });
 
 test("credential vector verifies and its rejects fail", () => {

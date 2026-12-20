@@ -12,6 +12,9 @@ from pathlib import Path
 from typing import Any
 
 TOKEN_ENV = "AGENTSEC_PDP_TOKEN"  # noqa: S105 - a variable name
+KEYGEN_ENCRYPT_HELP = (
+    "agentsec pdp keygen: --encrypt needs AGENTSEC_KEY_PASSPHRASE_FILE or AGENTSEC_KEY_PASSPHRASE"
+)
 
 
 ORDER = 130
@@ -112,11 +115,8 @@ def cmd_pdp_keygen(args: argparse.Namespace) -> int:
     else:
         passphrase = keys.passphrase() if args.encrypt else None
         if args.encrypt and not passphrase:
-            print(
-                f"agentsec pdp keygen: --encrypt needs {keys.PASSPHRASE_FILE_ENV} or "
-                f"{keys.PASSPHRASE_ENV}",
-                file=sys.stderr,
-            )
+            # The variables' names, written out: tests/test_keys.py checks they match keys.
+            print(KEYGEN_ENCRYPT_HELP, file=sys.stderr)
             return 2
         private = keys.private_pem(key, passphrase)
     # Created 0600 and never overwritten: a key in place may be in use.

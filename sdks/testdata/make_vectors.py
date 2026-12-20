@@ -15,7 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from cryptography.hazmat.primitives import serialization  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 
+from agentsec.keys import kid_for  # noqa: E402
 from agentsec.pdp.credentials import (  # noqa: E402
+    _b64,
     args_digest,
     canonical_json,
     mint_credential,
@@ -62,6 +64,57 @@ RAW_REJECTS = [
 ]
 
 
+def _pem(key: Ed25519PrivateKey) -> str:
+    return (
+        key.public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        .decode()
+    )
+
+
+def _forge(key: Ed25519PrivateKey, header: dict, jti: str, args: dict) -> str:
+    """A token with a hand-built header (to omit, forge or garble the kid)."""
+    claims = {
+        "iss": "agentsec-pdp", "aud": "agentsec-tools", "sub": "ci", "sid": "s1",
+        "tool": "send_email", "args_sha256": args_digest(args),
+        "iat": NOW, "exp": NOW + 120, "jti": jti,
+    }  # fmt: skip
+    signing = (
+        _b64(json.dumps(header, separators=(",", ":")).encode())
+        + "."
+        + _b64(json.dumps(claims, separators=(",", ":")).encode())
+    )
+    return signing + "." + _b64(key.sign(signing.encode("ascii")))
+
+
+def rotation(args: dict) -> dict:
+    """Old and new keys in one keyset; each case says whether the set must accept the token."""
+    old = Ed25519PrivateKey.from_private_bytes(SEED)
+    new = Ed25519PrivateKey.from_private_bytes(bytes(range(1, 33)))  # TEST ONLY
+    other = Ed25519PrivateKey.from_private_bytes(bytes(range(2, 34)))  # TEST ONLY, not in the set
+    plain = {"alg": "EdDSA", "typ": "JWT"}
+    with_kid = {**plain, "kid": None}
+    cases = [
+        ("signed by the old key", _forge(old, {**with_kid, "kid": kid_for(old)}, "rot-old", args), True),
+        ("signed by the new key", _forge(new, {**with_kid, "kid": kid_for(new)}, "rot-new", args), True),
+        ("no kid, old key (pre-1.0 token)", _forge(old, plain, "rot-nokid-old", args), True),
+        ("no kid, new key (pre-1.0 token)", _forge(new, plain, "rot-nokid-new", args), True),
+        ("unknown kid", _forge(other, {**with_kid, "kid": kid_for(other)}, "rot-unknown", args), False),
+        ("no kid, key not in the set", _forge(other, plain, "rot-nokid-other", args), False),
+        ("kid names the old key, new key signed", _forge(new, {**with_kid, "kid": kid_for(old)}, "rot-mismatch", args), False),
+        ("kid is not a string", _forge(old, {**plain, "kid": 7}, "rot-kid-int", args), False),
+        ("unknown kid, signed by a set member", _forge(old, {**plain, "kid": "0" * 16}, "rot-kid-zero", args), False),
+    ]  # fmt: skip
+    return {
+        "keys_pem": [_pem(old), _pem(new)],
+        "kids": [kid_for(old), kid_for(new)],
+        "tool": "send_email",
+        "arguments": args,
+        "now": NOW + 10,
+        "cases": [{"why": w, "token_parts": t.split("."), "accept": a} for w, t, a in cases],
+    }
+
+
 def build() -> dict:
     key = Ed25519PrivateKey.from_private_bytes(SEED)
     public = key.public_key().public_bytes(
@@ -94,6 +147,7 @@ def build() -> dict:
             "tool": "send_email",
             "arguments": args,
             "now": NOW + 10,
+            "rotation": rotation(args),
             "rejects": [
                 {"why": "other tool", "tool": "delete_file", "arguments": args, "now": NOW + 10},
                 {

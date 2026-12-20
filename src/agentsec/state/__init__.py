@@ -125,8 +125,11 @@ def open_store(url: str, namespace: str) -> StateStore:
     scheme, sep, _ = url.partition("://")
     module = _SCHEMES.get(scheme.lower()) if sep else None
     if module is None:
+        # Name only a plain scheme: the rest of the URL (or all of it, with no "://") can hold
+        # the password.
+        shown = f"{scheme}://" if sep and re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", scheme) else "?"
         raise StateError(
-            f"state url must start with memory://, sqlite:/// or redis://, got {scheme or url!r}"
+            f"state url must start with memory://, sqlite:/// or redis://, got {shown!r}"
         )
     try:
         backend = importlib.import_module(f"agentsec.state.{module}")

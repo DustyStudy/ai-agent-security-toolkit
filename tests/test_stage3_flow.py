@@ -233,3 +233,46 @@ def test_a5_hook_monitor_with_consent_runs_monitor(tmp_path, monkeypatch, capsys
     monkeypatch.delenv("AGENTSEC_ALLOW_MONITOR", raising=False)
     assert _run_hook(tmp_path, monkeypatch, allow=True)[1] is True
     assert "balanced" not in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- scan-config (G1, G2)
+
+
+def _mcp_tree(tmp_path: Any) -> Any:
+    import json
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    servers = {"mcpServers": {"files": {"command": "npx", "args": ["-y", "server-files"]}}}
+    (root / ".mcp.json").write_text(json.dumps(servers), encoding="utf-8")
+    return root
+
+
+def test_g1_scan_config_without_infra_exits_2_unless_opted_out(tmp_path, monkeypatch, capsys):
+    """G1: core-only scan-config must not silently skip the model-server checks."""
+    import agentsec.configscan as configscan
+    from agentsec.cli import main
+
+    root = _mcp_tree(tmp_path)
+    monkeypatch.setattr(configscan, "INFRA", False)
+    assert main(["scan-config", str(root)]) == 2
+    assert "ai-agent-security-toolkit[scan]" in capsys.readouterr().err
+    assert main(["scan-config", "--no-model-servers", str(root)]) == 0
+
+
+def test_g2_core_only_update_pins_keeps_modelserver_acceptances(tmp_path, monkeypatch):
+    """G2: --update-pins without agentsec-scan keeps acceptances of modelserver findings."""
+    import agentsec.configscan as configscan
+    from agentsec.cli import main
+    from agentsec.configscan import acceptance, load_accepted, save_pins, scan_config
+
+    root = _mcp_tree(tmp_path)
+    scan = scan_config(str(root))
+    (item_id, item), *_ = scan.items.items()
+    pins = tmp_path / "pins.json"
+    record = acceptance(item.fingerprint, "reviewed: loopback only", ("modelserver",))
+    save_pins(str(pins), scan.fingerprints, {item_id: record})
+    monkeypatch.setattr(configscan, "INFRA", False)
+    argv = ["scan-config", "--no-model-servers", "--pins", str(pins), "--update-pins", str(root)]
+    assert main(argv) == 0
+    assert load_accepted(pins)[item_id]["kinds"] == "modelserver"

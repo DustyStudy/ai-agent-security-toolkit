@@ -89,6 +89,8 @@ service:
 
 # The audit chain is evidence: one volume per replica that outlives the pod (and ship it with
 # audit.siem). Disabled, the chain lives in an emptyDir and is lost with the pod.
+# The first-run audit chain key is kept on this volume too (the image's AGENTSEC_STATE_DIR):
+# for production, mount the audit key from a Secret and set AGENTSEC_AUDIT_KEY=file:/path.
 persistence:
   enabled: true
   size: 5Gi

@@ -27,6 +27,7 @@ import itertools
 import json
 import os
 import platform
+import secrets
 import statistics
 import subprocess
 import sys
@@ -181,8 +182,10 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _spawn(args: list[str], cwd: Path) -> tuple[subprocess.Popen[bytes], Path]:
-    env = dict(os.environ)
+def _spawn(
+    args: list[str], cwd: Path, extra_env: dict[str, str] | None = None
+) -> tuple[subprocess.Popen[bytes], Path]:
+    env = dict(os.environ) | (extra_env or {})
     src = str(Path(__file__).resolve().parent.parent / "src")
     env["PYTHONPATH"] = os.pathsep.join(p for p in (src, env.get("PYTHONPATH", "")) if p)
     # Logs go to a file: an unread pipe fills up and stalls the server's per-request log line.
@@ -295,7 +298,8 @@ def bench_gateway(
     (tmp / "policy.yaml").write_text(POLICY, encoding="utf-8")
     (tmp / "gateway.yaml").write_text(
         f"listen: {{host: 127.0.0.1, port: {port}}}\n"
-        "identity: {mode: header}\n"
+        # 1.0 refuses header mode without a secret; 0.26.0 reads this form too.
+        "identity: {mode: header, header_secret: env:AGENTSEC_BENCH_PROXY_SECRET}\n"
         "policy: policy.yaml\n"
         f"upstreams: {{bench: {{url: 'http://127.0.0.1:{upstream.server_port}/v1', model: bench}}}}\n"
         "audit: {file: audit.jsonl}\n"
@@ -303,7 +307,10 @@ def bench_gateway(
         "limits: {requests_per_min: 100000000, concurrent_requests: 1024}\n",
         encoding="utf-8",
     )
-    proc, log = _spawn(["serve", "--config", "gateway.yaml"], tmp)
+    secret = secrets.token_hex(32)  # throwaway, per run
+    proc, log = _spawn(
+        ["serve", "--config", "gateway.yaml"], tmp, {"AGENTSEC_BENCH_PROXY_SECRET": secret}
+    )
     local = threading.local()
     try:
         _wait_healthy(port, proc, log)
@@ -312,6 +319,7 @@ def bench_gateway(
             "Host": "127.0.0.1",
             "Content-Type": "application/json",
             "X-Auth-Request-User": "bench-user",
+            "X-Agentsec-Proxy-Secret": secret,
         }
 
         def call() -> None:

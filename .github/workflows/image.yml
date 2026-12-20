@@ -124,7 +124,11 @@ jobs:
 
       - name: The image runs the tagged version
         run: |
-          docker run --rm -v "$PWD/examples:/etc/agentsec:ro" "${IMAGE}:${VERSION}" \
+          # A throwaway proxy secret for the example's header mode (1.0 requires one).
+          AGENTSEC_PROXY_SECRET="$(openssl rand -hex 32)"
+          echo "::add-mask::$AGENTSEC_PROXY_SECRET"
+          export AGENTSEC_PROXY_SECRET
+          docker run --rm -e AGENTSEC_PROXY_SECRET -v "$PWD/examples:/etc/agentsec:ro" "${IMAGE}:${VERSION}" \
             serve --config /etc/agentsec/gateway.container.yaml --check
           installed="$(docker run --rm --entrypoint python "${IMAGE}:${VERSION}" -c 'import agentsec; print(agentsec.__version__)')"
           test "$installed" = "$VERSION"

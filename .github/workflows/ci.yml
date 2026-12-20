@@ -423,15 +423,21 @@ jobs:
       - name: Build the image
         run: docker build -t agentsec-gateway:ci .
 
+      - name: A throwaway proxy secret for the example's header mode (1.0 requires one)
+        run: |
+          secret="$(openssl rand -hex 32)"
+          echo "::add-mask::$secret"
+          echo "AGENTSEC_PROXY_SECRET=$secret" >> "$GITHUB_ENV"
+
       - name: The example container config is valid inside the image
         run: >
-          docker run --rm -v "$PWD/examples:/etc/agentsec:ro" agentsec-gateway:ci
-          serve --config /etc/agentsec/gateway.container.yaml --check
+          docker run --rm -e AGENTSEC_PROXY_SECRET -v "$PWD/examples:/etc/agentsec:ro"
+          agentsec-gateway:ci serve --config /etc/agentsec/gateway.container.yaml --check
 
       - name: Smoke test - hardened run answers /healthz and refuses a request without identity
         run: |
           docker run -d --name gateway --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /var/lib/agentsec:uid=10001,gid=10001,mode=0700 \
+            --tmpfs /var/lib/agentsec:uid=10001,gid=10001,mode=0700 -e AGENTSEC_PROXY_SECRET \
             -v "$PWD/examples:/etc/agentsec:ro" agentsec-gateway:ci \
             serve --config /etc/agentsec/gateway.container.yaml
           probe='

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import bisect
 import functools
+import hashlib
 import itertools
 import re
 import unicodedata
@@ -3254,17 +3255,46 @@ def _prefixes(lits: frozenset[str]) -> frozenset[str]:
     return frozenset(kept)
 
 
+def _builtin_keys() -> list[tuple[re.Pattern[str], tuple[str, int]]]:
+    # re.ASCII (and re.UNICODE) change no literal: _RAW_RULES share _RULES' analysis.
+    return [
+        (r.pattern, (r.pattern.pattern, r.pattern.flags & ~(re.ASCII | re.UNICODE)))
+        for r in (*_RULES, *_RAW_RULES, _EMAIL)
+    ]
+
+
+def computed_builtin_analysis() -> dict[tuple[str, int], tuple[_Lits, _Lits]]:
+    """_analyze for every built-in rule, from scratch (about 2 s): what
+    scripts/gen_redact_analysis.py writes to _redact_analysis.py."""
+    done: dict[tuple[str, int], tuple[_Lits, _Lits]] = {}
+    for _pattern, key in _builtin_keys():
+        if key not in done:
+            done[key] = _analyze(*key)
+    return done
+
+
 @functools.cache
 def _builtin_analysis() -> dict[re.Pattern[str], tuple[_Lits, _Lits]]:
     """_analyze for every built-in rule, once. Rules passed in ``extra`` (operator-written
-    DLP detectors, PII matchers) are not in it: they always run unfiltered."""
+    DLP detectors, PII matchers) are not in it: they always run unfiltered. Read from the
+    generated table, so a short-lived process (a hook, one per tool call) does not parse
+    every rule on its first scan; a rule missing from the table is analysed here."""
+    from agentsec.middleware._redact_analysis import ANALYSIS
+
     done: dict[tuple[str, int], tuple[_Lits, _Lits]] = {}
     out = {}
-    for r in (*_RULES, *_RAW_RULES, _EMAIL):
-        # re.ASCII (and re.UNICODE) change no literal: _RAW_RULES share _RULES' analysis.
-        key = r.pattern.pattern, r.pattern.flags & ~(re.ASCII | re.UNICODE)
-        out[r.pattern] = done[key] if key in done else done.setdefault(key, _analyze(*key))
+    for pattern, key in _builtin_keys():
+        if key not in done:
+            found = ANALYSIS.get(analysis_key(*key))
+            done[key] = found if found is not None else _analyze(*key)
+        out[pattern] = done[key]
     return out
+
+
+def analysis_key(source: str, flags: int) -> str:
+    """The generated table's key for a rule: its pattern's SHA-256 (the sources are 300 KB)
+    and its flags, so an edited rule misses the table and is analysed afresh."""
+    return f"{hashlib.sha256(source.encode('utf-8', 'surrogatepass')).hexdigest()}:{int(flags)}"
 
 
 @functools.cache
@@ -3529,7 +3559,6 @@ def redact_text(
 
 
 def warm() -> None:
-    """Analyse the built-in rules now (~0.6 s, once per process). A long-lived host (the
-    gateway, LiteLLM) calls this at startup so the cost does not land inside a check's
-    deadline; a short-lived one (the CLI, a hook) pays it only if it scans a long text."""
+    """Load the built-in rules' analysis now (read from the generated table: milliseconds,
+    once per process). A long-lived host (the gateway, LiteLLM) calls this at startup."""
     _builtin_analysis()

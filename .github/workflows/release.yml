@@ -207,11 +207,19 @@ jobs:
           name: dist
           path: dist/
 
-      - name: Keep only the wheel and sdist
-        # The artifact also holds the SBOM, which PyPI would reject as an upload.
+      - name: Keep exactly the two projects' wheels and sdists
+        # The artifact also holds the SBOM, which PyPI would reject as an upload. Exactly
+        # these four files, named for the tag's version, or the job fails before any upload.
         run: |
+          VER="${GITHUB_REF_NAME#v}"
           mkdir pypi-dist
-          mv dist/*.whl dist/*.tar.gz pypi-dist/
+          for f in "agentsec_fuzz-$VER.tar.gz" "agentsec_fuzz-$VER-py3-none-any.whl" \
+                   "ai_agent_security_toolkit-$VER.tar.gz" "ai_agent_security_toolkit-$VER-py3-none-any.whl"; do
+            test -f "dist/$f" || { echo "::error::missing dist/$f"; exit 1; }
+            mv "dist/$f" pypi-dist/
+          done
+          extra="$(find dist -maxdepth 1 -type f \( -name '*.whl' -o -name '*.tar.gz' \) -print)"
+          if [ -n "$extra" ]; then echo "::error::unexpected dist files: $extra"; exit 1; fi
           ls -l pypi-dist
 
       - name: Publish to PyPI
@@ -219,6 +227,11 @@ jobs:
         # tag rather than an image digest, so PyPA could repoint it without this pin
         # changing. Accepted: the same maintainers control the pinned action code, and a
         # fork pinned by digest would be more code to keep current than it protects.
+        # One step for both projects (PyPA does not support calling the action twice in a
+        # job). twine uploads in sorted filename order, so agentsec_fuzz-* goes before
+        # ai_agent_security_toolkit-*: the dependency is on PyPI before the project whose
+        # `fuzz` extra pins it. No skip-existing: a rerun must not pass over files whose bytes
+        # differ. If an upload fails part way, release a new version; do not rerun.
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: pypi-dist/

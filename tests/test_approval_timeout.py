@@ -21,17 +21,19 @@ def approvals(sink):
 
 
 def test_a_sync_approver_that_hangs_refuses_the_call_in_time():
-    release, sink = threading.Event(), MemorySink()
-    guard = ToolGuard(
-        POLICY,
-        approver=lambda c, d: release.wait(10),
-        audit=AuditLogger(sink),
-        approval_timeout_s=0.05,
-    )
-    started = time.monotonic()
+    release, sink, asked = threading.Event(), MemorySink(), []
+
+    def hang(call, decision):
+        asked.append(time.monotonic())
+        return release.wait(10)
+
+    guard = ToolGuard(POLICY, approver=hang, audit=AuditLogger(sink), approval_timeout_s=0.05)
     decision = guard.authorize(CALL)
+    answered = time.monotonic()
     release.set()  # its late True is ignored
-    assert time.monotonic() - started < 5
+    # Timed from the moment the approver was asked: the timeout's own bound, not the call's
+    # other work (a cold process's first audit record once cost seconds here).
+    assert asked and answered - asked[0] < 2
     assert not decision.allowed
     assert "approver failed (TimeoutError); refused" in decision.reasons
     assert approvals(sink) == [False]

@@ -1,0 +1,66 @@
+$ curl -s -XPOST 'http://127.0.0.1:19200/agentsec-cef/_search?pretty' -H 'content-type: application/json' -d @queries/cef-denied.json
+{
+  "took" : 9,
+  "timed_out" : false,
+  "_shards" : {
+    "total" : 1,
+    "successful" : 1,
+    "skipped" : 0,
+    "failed" : 0
+  },
+  "hits" : {
+    "total" : {
+      "value" : 5,
+      "relation" : "eq"
+    },
+    "max_score" : null,
+    "hits" : [
+      {
+        "_index" : "agentsec-cef",
+        "_id" : "g55HkqIB-pJ7oiOrEReS",
+        "_score" : null,
+        "_source":{"cef":{"severity":"6","ext":{"reasons":"argument 'path': matches denied pattern '(^|/)\\\\.env$'; argument 'path': resolved path matches denied pattern '(^|/)\\\\.env$'","act":"deny","recordHash":"9dbc2b40e4abf419524e8be6e2ca2ff3e1a48349e43b33dbc1dcb0b75f3f1e4c","tool":"read_file"},"msg":{"reason_code":"arg.invalid"}},"event_time":1797750388183},
+        "sort" : [
+          1797750388183
+        ]
+      },
+      {
+        "_index" : "agentsec-cef",
+        "_id" : "hZ5HkqIB-pJ7oiOrEReS",
+        "_score" : null,
+        "_source":{"cef":{"severity":"6","ext":{"reasons":"argument 'url': scheme 'http' not allowed; argument 'url': host '169.254.169.254' not in allowlist; argument 'url': host '169.254.169.254' is a non-public address","act":"deny","recordHash":"850f612efb02cbac9ba15f41c856860ff113122221db30cd03084ca17004f8f8","tool":"http_get"},"msg":{"reason_code":"arg.invalid"}},"event_time":1797750388219},
+        "sort" : [
+          1797750388219
+        ]
+      },
+      {
+        "_index" : "agentsec-cef",
+        "_id" : "h55HkqIB-pJ7oiOrEReS",
+        "_score" : null,
+        "_source":{"cef":{"severity":"6","ext":{"reasons":"tool not in policy (default deny)","act":"deny","recordHash":"bd8f868d02e1ad4d55261d60bb46c64a51df3f5a14512e1840d362f000ab7c19","tool":"rm_rf"},"msg":{"reason_code":"tool.undeclared"}},"event_time":1797750388281},
+        "sort" : [
+          1797750388281
+        ]
+      },
+      {
+        "_index" : "agentsec-cef",
+        "_id" : "ip5HkqIB-pJ7oiOrEReS",
+        "_score" : null,
+        "_source":{"cef":{"severity":"6","ext":{"reasons":"session has ingested untrusted content (search_docs, read_file) and this tool has side effects","act":"deny","recordHash":"8096965ac5352123910db5feee6aae4d629b615b54e848c2683301440f2c798b","tool":"send_email"},"msg":{"reason_code":"taint.side_effects"}},"event_time":1797750388357},
+        "sort" : [
+          1797750388357
+        ]
+      },
+      {
+        "_index" : "agentsec-cef",
+        "_id" : "jJ5HkqIB-pJ7oiOrEReS",
+        "_score" : null,
+        "_source":{"cef":{"severity":"6","ext":{"reasons":"tool not in policy (default deny)","act":"deny","recordHash":"09078c12ba8f2f0e580e4216ea86b285b580f55e887e9932720454d37a69a752","tool":"rm_rf"},"msg":{"reason_code":"tool.undeclared"}},"event_time":1797750388439},
+        "sort" : [
+          1797750388439
+        ]
+      }
+    ]
+  }
+}
+[exit 0]

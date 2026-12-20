@@ -17,6 +17,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from agentsec.metrics import REASON_CODE
 from agentsec.middleware.ocsf import decision
 
 _TOOL_EVENTS = frozenset(
@@ -73,13 +74,19 @@ class OtelSink:
 
     Args:
         tracer: An OpenTelemetry tracer; default ``trace.get_tracer("agentsec")``.
+        meter: An OpenTelemetry meter; default ``metrics.get_meter("agentsec")``. Each record
+            that carries a decision also adds 1 to the ``agentsec.decisions`` counter
+            (attributes ``agentsec.action`` and, when it is a dotted code, ``agentsec.reason_code``).
     """
 
-    def __init__(self, tracer: Any = None) -> None:
-        from opentelemetry import trace  # optional: pip install opentelemetry-api
+    def __init__(self, tracer: Any = None, meter: Any = None) -> None:
+        from opentelemetry import metrics, trace  # optional: pip install opentelemetry-api
 
         self._trace = trace
         self._tracer = tracer or trace.get_tracer("agentsec")
+        self._decisions = (meter or metrics.get_meter("agentsec")).create_counter(
+            "agentsec.decisions", unit="1", description="Decisions in the audit trail."
+        )
 
     def write(self, record: dict[str, Any]) -> None:
         name, attrs = span_name_and_attributes(record)
@@ -90,6 +97,13 @@ class OtelSink:
         if attrs.get("agentsec.action") == "block":
             span.set_status(self._trace.Status(self._trace.StatusCode.ERROR, "blocked"))
         span.end(end_time=when)
+        action = attrs.get("agentsec.action")
+        if action is not None:
+            counted = {"agentsec.action": action}
+            code = attrs.get("agentsec.reason_code")
+            if isinstance(code, str) and REASON_CODE.match(code):
+                counted["agentsec.reason_code"] = code
+            self._decisions.add(1, counted)
 
     def last_record(self) -> dict[str, Any] | None:
         return None

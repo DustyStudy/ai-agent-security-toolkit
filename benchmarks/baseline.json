@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "environment": "agentsec 0.26.0, Python 3.12.16, Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.41, 24 CPUs",
+  "settings": {
+    "threads": 4,
+    "seconds": 3.0,
+    "rounds": 5
+  },
+  "calibration_us": 2905.568,
+  "metrics": {
+    "library.toolguard_evaluate.p50_us": {
+      "value": 328.352,
+      "better": "lower"
+    },
+    "library.toolguard_evaluate.p99_us": {
+      "value": 4076.879,
+      "better": "lower"
+    },
+    "library.toolguard_evaluate.throughput_ops_s": {
+      "value": 1863.959286945447,
+      "better": "higher"
+    },
+    "library.injection_scan_1kb.p50_us": {
+      "value": 1478.643,
+      "better": "lower"
+    },
+    "library.injection_scan_1kb.p99_us": {
+      "value": 4143.121,
+      "better": "lower"
+    },
+    "library.injection_scan_1kb.throughput_ops_s": {
+      "value": 580.2815813408048,
+      "better": "higher"
+    },
+    "pdp.check_tool_call.p50_us": {
+      "value": 19585.942,
+      "better": "lower"
+    },
+    "pdp.check_tool_call.p99_us": {
+      "value": 32202.869,
+      "better": "lower"
+    },
+    "pdp.check_tool_call.throughput_ops_s": {
+      "value": 200.38444916284118,
+      "better": "higher"
+    },
+    "gateway.chat_completion.p50_us": {
+      "value": 76297.022,
+      "better": "lower"
+    },
+    "gateway.chat_completion.p99_us": {
+      "value": 110706.145,
+      "better": "lower"
+    },
+    "gateway.chat_completion.throughput_ops_s": {
+      "value": 51.038647001391595,
+      "better": "higher"
+    }
+  }
+}

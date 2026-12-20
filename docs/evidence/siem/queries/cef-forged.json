@@ -1,0 +1,1 @@
+{"size":5,"query":{"match_phrase":{"cef.msg.arguments.path":"forged"}},"_source":["cef.signature_id","cef.name","cef.severity","cef.ext.tool","cef.msg.arguments.path"]}

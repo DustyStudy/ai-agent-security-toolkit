@@ -1,0 +1,47 @@
+// agentsec searches for Splunk. NOT RUN against Splunk: written against the field names the
+// OCSF and CEF formatters produce (see ../README.md). Adjust index and sourcetype names.
+
+// --- OCSF (sourcetype agentsec:ocsf) ---
+
+// Every refused tool call, newest first, with why.
+index=agentsec sourcetype=agentsec:ocsf activity_name=tool_decision action=Denied
+| table _time, user, session_id, "resources{}.name", unmapped.data.reason_code, unmapped.data.reasons{}
+
+// Refusals by tool and reason code, last 24 hours.
+index=agentsec sourcetype=agentsec:ocsf activity_name=tool_decision action=Denied earliest=-24h
+| stats count by "resources{}.name", unmapped.data.reason_code
+| sort - count
+
+// Allow-to-deny ratio per agent actor.
+index=agentsec sourcetype=agentsec:ocsf activity_name=tool_decision
+| stats count(eval(action="Allowed")) AS allowed, count(eval(action="Denied")) AS denied by user
+| eval deny_pct = round(100*denied/(allowed+denied), 1)
+
+// Taint refusals: a session read untrusted content, then asked for a side-effecting tool.
+index=agentsec sourcetype=agentsec:ocsf unmapped.data.reason_code="taint.*"
+
+// Severity 3 and above (OCSF severity_id: 1 informational .. 5 critical).
+index=agentsec sourcetype=agentsec:ocsf severity_id>=3
+| timechart span=1h count by severity_id
+
+// Chain check against the audit file: each event's prev_hash is the previous event's hash,
+// so a gap in seq or a break in the link means a record is missing from the feed.
+index=agentsec sourcetype=agentsec:ocsf
+| eval seq='unmapped.seq', uid='metadata.uid', prev_hash='unmapped.prev_hash'
+| sort 0 seq
+| streamstats current=f last(uid) AS expected_prev, last(seq) AS prev_seq
+| where seq>0 AND (prev_hash!=expected_prev OR seq!=prev_seq+1)
+
+// --- CEF (sourcetype agentsec:cef) ---
+
+// Denied tool calls: the guard's own verdict is in act (allow | deny | needs_approval).
+index=agentsec sourcetype=agentsec:cef signature_id=tool_decision act!=allow
+| table _time, user, session_id, tool, act, reasons, severity
+
+// Severity 6 and above (CEF 0-10): blocks, injection findings, DLP blocks.
+index=agentsec sourcetype=agentsec:cef severity>=6
+| stats count by signature_id, tool
+
+// A value that tried to forge an event arrives escaped: a literal backslash-n, never a new line.
+index=agentsec sourcetype=agentsec:cef msg="*\\\\n*"
+| table _time, signature_id, tool, msg

@@ -1,8 +1,18 @@
 name: Release
 
-# Push a tag like v0.1.0 to build the package, generate an SBOM, attest build
-# provenance, publish a GitHub Release with the artifacts attached, and then upload
-# the wheel and sdist to PyPI with trusted publishing (OIDC, no stored API token).
+# Push a tag like v0.1.0 to build the packages, generate an SBOM, attest build
+# provenance, sign every artifact with cosign (keyless, GitHub OIDC), publish a GitHub
+# Release with the artifacts and signatures attached, and then upload the wheels and sdists
+# to PyPI with trusted publishing (OIDC, no stored API token).
+#
+# Verify a downloaded artifact (each has a <file>.cosign.bundle beside it on the release):
+#
+#   cosign verify-blob ai_agent_security_toolkit-X.Y.Z-py3-none-any.whl \
+#     --bundle ai_agent_security_toolkit-X.Y.Z-py3-none-any.whl.cosign.bundle \
+#     --certificate-identity "https://github.com/DustyStudy/ai-agent-security-toolkit/.github/workflows/release.yml@refs/tags/vX.Y.Z" \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+#
+# or its SLSA provenance: gh attestation verify <file> --repo DustyStudy/ai-agent-security-toolkit
 on:
   push:
     tags: ["v*.*.*"]
@@ -69,6 +79,8 @@ jobs:
           python -m pip install --require-hashes -r requirements/requirements-release-tools.txt
           python -m build --no-isolation  # backend comes from the hashed lock above
           python scripts/build_fuzz_dist.py  # agentsec-fuzz: the fuzzer, kept out of the main wheel
+          python scripts/build_scan_dist.py  # agentsec-scan: infra scan checks, workflowscan, inventory
+          python scripts/build_litellm_dist.py  # agentsec-litellm: the LiteLLM guardrail
           python -m twine check --strict dist/*
 
       - name: Generate CycloneDX SBOM of the installed wheel
@@ -92,10 +104,11 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write # create the release
-      id-token: write # sign the provenance attestation
+      id-token: write # sign the provenance attestation and the cosign signatures
       attestations: write # store it
     steps:
       - name: Harden Runner
+        # release-assets/objects.githubusercontent.com: cosign-installer downloads cosign.
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
@@ -103,10 +116,13 @@ jobs:
             github.com:443
             api.github.com:443
             uploads.github.com:443
+            release-assets.githubusercontent.com:443
+            objects.githubusercontent.com:443
             *.actions.githubusercontent.com:443
             *.blob.core.windows.net:443
             fulcio.sigstore.dev:443
             rekor.sigstore.dev:443
+            timestamp.sigstore.dev:443
             tuf-repo-cdn.sigstore.dev:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,6 +163,19 @@ jobs:
           head -n 1 "$BUNDLE" > "dist/${base}.sigstore.json"
           for f in dist/*.whl dist/*.tar.gz dist/sbom.cdx.json; do
             gh attestation verify "$f" --bundle "dist/${base}.sigstore.json" --repo "$GITHUB_REPOSITORY"
+          done
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign every artifact with cosign (keyless) and verify the signatures
+        # Wheels, sdists, the SBOM and the provenance files each get a Sigstore bundle
+        # (<file>.cosign.bundle) bound to this workflow and tag; see the comment at the top.
+        run: |
+          identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}"
+          for f in dist/*.whl dist/*.tar.gz dist/sbom.cdx.json dist/*.intoto.jsonl dist/*.sigstore.json; do
+            cosign sign-blob --yes --bundle "$f.cosign.bundle" "$f"
+            cosign verify-blob "$f" --bundle "$f.cosign.bundle" --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com
           done
 
       - name: Create GitHub Release
@@ -207,13 +236,15 @@ jobs:
           name: dist
           path: dist/
 
-      - name: Keep exactly the two projects' wheels and sdists
+      - name: Keep exactly the four projects' wheels and sdists
         # The artifact also holds the SBOM, which PyPI would reject as an upload. Exactly
-        # these four files, named for the tag's version, or the job fails before any upload.
+        # these eight files, named for the tag's version, or the job fails before any upload.
         run: |
           VER="${GITHUB_REF_NAME#v}"
           mkdir pypi-dist
           for f in "agentsec_fuzz-$VER.tar.gz" "agentsec_fuzz-$VER-py3-none-any.whl" \
+                   "agentsec_litellm-$VER.tar.gz" "agentsec_litellm-$VER-py3-none-any.whl" \
+                   "agentsec_scan-$VER.tar.gz" "agentsec_scan-$VER-py3-none-any.whl" \
                    "ai_agent_security_toolkit-$VER.tar.gz" "ai_agent_security_toolkit-$VER-py3-none-any.whl"; do
             test -f "dist/$f" || { echo "::error::missing dist/$f"; exit 1; }
             mv "dist/$f" pypi-dist/
@@ -227,10 +258,11 @@ jobs:
         # tag rather than an image digest, so PyPA could repoint it without this pin
         # changing. Accepted: the same maintainers control the pinned action code, and a
         # fork pinned by digest would be more code to keep current than it protects.
-        # One step for both projects (PyPA does not support calling the action twice in a
-        # job). twine uploads in sorted filename order, so agentsec_fuzz-* goes before
-        # ai_agent_security_toolkit-*: the dependency is on PyPI before the project whose
-        # `fuzz` extra pins it. No skip-existing: a rerun must not pass over files whose bytes
+        # One step for all four projects (PyPA does not support calling the action twice in a
+        # job). twine uploads in sorted filename order, so agentsec_fuzz-*, agentsec_litellm-*
+        # and agentsec_scan-* go before ai_agent_security_toolkit-*: each dependency is on PyPI
+        # before the project whose `fuzz`, `litellm` and `scan` extras pin it. Each project has
+        # its own PyPI trusted publisher naming this workflow and the `pypi` environment. No skip-existing: a rerun must not pass over files whose bytes
         # differ. If an upload fails part way, release a new version; do not rerun.
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:

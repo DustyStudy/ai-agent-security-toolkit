@@ -67,4 +67,4 @@ The same call needs a human's approval normally and is refused outright once the
 
 - Wire the guard into your agent loop: [`examples/agent_loop.py`](../examples/agent_loop.py) (sync) or [`examples/async_agent_loop.py`](../examples/async_agent_loop.py).
 - Take it to production: [PRODUCTION.md](PRODUCTION.md).
-- Framework crosswalk (OWASP, MITRE ATLAS): [threat-model/frameworks.md](threat-model/frameworks.md).
+- Compliance crosswalk (OWASP, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001, EU AI Act): [threat-model/frameworks.md](threat-model/frameworks.md).

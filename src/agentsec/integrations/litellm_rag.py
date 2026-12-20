@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from agentsec.middleware.rag import Chunk, RetrievalPolicy, fence, new_nonce, select
+from agentsec.middleware.rag import Chunk, RetrievalPolicy, fence, label_chunks, new_nonce, select
 
 PREFIX = "Context:\n\n"  # LiteLLM's VectorStorePreCallHook.CONTENT_PREFIX_STRING
 _STATE = "_agentsec_retrieval"
@@ -34,6 +34,7 @@ class _Plan:
     replace: dict[str, list[str | None]] = field(default_factory=dict)  # original -> new
     joined: str = ""  # every kept chunk, unfenced, in retrieval order
     source: Any = None  # the search_results list this plan filtered
+    taint: tuple[str, ...] = ()  # ``rag:<source>`` of each kept chunk that is not trusted
 
 
 def _texts(result: Any) -> list[str]:
@@ -89,6 +90,12 @@ def _plan(
     # The fences between chunks would hide an instruction split across two of them, and each
     # store's message is checked on its own: the kept chunks are also checked as one text.
     plan.joined = "\n\n".join(chunks[i].text for i in kept)
+    # Taint at read time, per chunk: no source is listed as trusted here, so every kept chunk
+    # taints, under the name of its source (or document) for the audit trail.
+    labels = label_chunks([chunks[i] for i in kept])
+    plan.taint = tuple(
+        sorted({s for lab in labels if lab.label.untrusted for s in lab.label.sources})
+    )
     n = 1
     i = 0
     for response, results, original in stores:
@@ -107,6 +114,12 @@ def _plan(
             )
         n += len(texts)
     return plan, rows
+
+
+def retrieval_taint(call: Any) -> tuple[str, ...]:
+    """``rag:<source>`` names of the untrusted chunks kept for this call (empty if none)."""
+    plan = getattr(call, _STATE, None)
+    return plan.taint if isinstance(plan, _Plan) else ()
 
 
 def fence_retrieved(

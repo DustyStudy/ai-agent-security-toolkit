@@ -25,11 +25,12 @@ from urllib.parse import unquote, unquote_to_bytes, urlsplit
 import jsonschema
 
 from agentsec import profiles
-from agentsec.middleware.audit import _REPR_ESCAPE
-from agentsec.middleware.audit import _unescape as _repr_unescape
+from agentsec.middleware.audit import REPR_ESCAPE as _REPR_ESCAPE
+from agentsec.middleware.audit import unescape as _repr_unescape
 from agentsec.middleware.cancel import checkpoint
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
-from agentsec.middleware.redact import _folded, redact_text
+from agentsec.middleware.redact import folded as _folded
+from agentsec.middleware.redact import redact_text
 
 
 class Action(StrEnum):
@@ -89,6 +90,9 @@ def _unescape(text: str) -> str:
     return html.unescape(_NUM_REF.sub(_num_ref, text) if "&#" in text else text)
 
 
+unescape = _unescape
+
+
 _MD_INLINE = re.compile(r"\\|`+|<")
 # Raw HTML a client shows as nothing, opener and closer: comment ("<!-->" included),
 # processing instruction, CDATA, declaration (an ASCII letter after "<!").
@@ -109,6 +113,7 @@ _LAX_TAG = re.compile(
     r"""</?[A-Za-z][^\t\n\f\r /<>]*+(?:[^<>=]++|=[\t\n\f\r ]*+(?:"[^"<]*+"|'[^'<]*+')?+)*+>"""
 )
 _TAG_NAME = re.compile(r"</?([^\t\n\f\r />]+)")
+TAG_NAME = _TAG_NAME
 _TAG_ATTR = re.compile(r"""[\s/]([^\s/>="']+)(?:\s*=\s*([^\s"'=<>`]+|'[^']*'|"[^"]*"))?""")
 # Elements whose content a browser never shows inline (or only on a click: details, dialog).
 # svg too: only its <text> shows, as a drawing, so reading all of it as hidden fails closed.
@@ -120,6 +125,7 @@ _HIDDEN_TAGS = frozenset(
 _VOID_TAGS = frozenset(
     "area base br col embed hr img input link meta param source track wbr keygen".split()
 )
+VOID_TAGS = _VOID_TAGS
 # A declaration that can hide an element's text (on the style with whitespace and comments
 # removed, lowercased): a size or opacity under 1, display/visibility, or moving it away.
 _HIDING_STYLE = re.compile(
@@ -146,6 +152,9 @@ def _hides(tag: str, name: str, mode: int) -> bool:
             if _HIDING_STYLE.search(style):
                 return True
     return False
+
+
+hides = _hides
 
 
 def _img_alt(tag: str) -> str:
@@ -364,6 +373,9 @@ def _string_levels(text: str) -> list[str]:
     return levels
 
 
+string_levels = _string_levels
+
+
 _PERCENT_ROUNDS = 3  # "%25255A" -> "%255A" -> "%5A" -> "Z"
 # Characters of a line read around each %XX run or form "+" run. shortcut: a protected string
 # longer than this with only one end encoded is not read whole; raise it if one shows up.
@@ -437,6 +449,9 @@ def _pct_rounds(text: str) -> list[str]:
             break
         rounds.append(text := decoded)
     return rounds
+
+
+pct_rounds = _pct_rounds
 
 
 def _percent_view(*sources: str) -> str:
@@ -779,6 +794,9 @@ def _variants(text: str) -> list[str]:
     return out
 
 
+variants = _variants
+
+
 class SecretLeakValidator:
     """Credentials and keys in output. Redacts by default."""
 
@@ -893,6 +911,9 @@ def _skips(ch: str, gap: bool) -> tuple[bool, bool]:
     return False, False
 
 
+skips = _skips
+
+
 def _find(haystack: str, needle: str) -> Iterator[int]:
     """Starts of ``needle`` in ``haystack`` (both from ``_norm``), except where the marks or
     jamo after a match compose (NFC) with its last character into another one: "jose" is not
@@ -937,7 +958,7 @@ def _bare(norm: str, index: list[int]) -> tuple[str, list[int]]:
     character ("s\u0332k\u0332"), a Lisu "\ua4da" or Arabic-Indic digits hide a token from a
     plain comparison but not from a reader."""
     # Imported here: injection imports this module.
-    from agentsec.middleware.injection import _HOMOGLYPHS
+    from agentsec.middleware.injection import HOMOGLYPHS as _HOMOGLYPHS
 
     chars: list[str] = []
     kept: list[int] = []
@@ -949,6 +970,9 @@ def _bare(norm: str, index: list[int]) -> tuple[str, list[int]]:
         chars.append(ch.lower() if ch.isascii() else ch)
         kept.append(i)
     return "".join(chars), [index[i] for i in kept] if index else []
+
+
+bare = _bare
 
 
 class ProtectedStringValidator:
@@ -1087,6 +1111,9 @@ def _parens(atom: str, depth: int = 32) -> str:
     return f"(?:{inner})*"
 
 
+parens = _parens
+
+
 _MD_POINTY = r"\(\s*(?:<((?:\\.|[^<>\n\\])*)>"
 _MD_DEST = re.compile(
     rf"{_MD_POINTY}|<?("
@@ -1181,11 +1208,14 @@ _CHILD_PASSES = 8
 # A <style> element's text, to its end tag or the next <style>. The tag name must end there,
 # so a custom element such as <style-guide> is not one.
 _STYLE_START = re.compile(r"<style(?=[\s/>])", re.IGNORECASE)
+STYLE_START = _STYLE_START
 _STYLE_END = re.compile(r"</style(?=[\s/>])", re.IGNORECASE)
+STYLE_END = _STYLE_END
 # What a <style> nested deeper than _CHILD_PASSES reads as: an untrusted fetch with data.
 _NESTED_FETCH = " url(https://nested-style.invalid/?nested=1)"
 # A srcset comma, written or as a character reference ("&#44;" splits a browser's list too).
 _SRCSET_COMMA = re.compile(r",|&(?:#0*44|#x0*2c);?|&comma;", re.IGNORECASE)
+SRCSET_COMMA = _SRCSET_COMMA
 # HTML splits srcset and ping on ASCII whitespace only: a raw U+00A0 is part of the URL.
 _ASCII_WS = "\t\n\f\r "
 _ASCII_WS_RUN = re.compile(f"[{_ASCII_WS}]+")
@@ -1239,6 +1269,7 @@ _NO_HOST = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?[/\\]*", re.IGNORECASE)
 # Stripped from both ends before a URL is read: the URL parser's C0 controls and space, plus
 # the Unicode spaces a markdown renderer's JS trim() removes first (markdown-it's mdurl).
 _URL_TRIM = "".join(map(chr, range(0x21))) + "\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004"
+URL_TRIM = _URL_TRIM
 _URL_TRIM += "\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 # Autolinks and bare URLs end only at an ASCII space or control, as in CommonMark and
 # cmark-gfm: NBSP and U+3000 are part of "<https://ok.com\xa0@evil.com>" (host evil.com).
@@ -1324,6 +1355,9 @@ def _fetched_urls(text: str) -> list[str]:
     return urls + list(dict.fromkeys(_CSS_KEPT.sub(r"\1", u) for g in found for u in g if u))
 
 
+fetched_urls = _fetched_urls
+
+
 def _child_text(text: str) -> str:
     """Text as an SVG <style>'s CSS: child elements dropped with their content ("u<b>zz</b>rl("
     is "url("), innermost first, at most _CHILD_PASSES levels; then any markup left. Each
@@ -1367,6 +1401,9 @@ def _attr_urls(tag_name: str, name: str, value: str) -> list[str]:
     if name in _FETCH_ATTRS or (name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS):
         return [value]
     return []
+
+
+attr_urls = _attr_urls
 
 
 def _css_gap_end(css: str, pos: int, closes: list[int], memo: dict[int, int]) -> int:
@@ -1440,6 +1477,9 @@ def _html_tags(text: str) -> Iterator[tuple[str, list[tuple[str, str]]]]:
             if (v := m[3] or m[4] or m[5])
         ]
         yield name[1:].lower(), attrs
+
+
+html_tags = _html_tags
 
 
 def css_decoded(text: str) -> str:
@@ -1589,6 +1629,9 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     ]
 
 
+code_spans = _code_spans
+
+
 def _md_target(text: str, pos: int, dests: list[str], refs: list[str]) -> bool:
     """Record the inline destination or reference label that starts at ``pos``, if any."""
     if (m := _MD_DEST.match(text, pos)) and (found := _md_urls(_md_dest(m))):
@@ -1736,6 +1779,9 @@ def _outside_fences(text: str) -> str:
     return "".join(out) + text[pos:]
 
 
+outside_fences = _outside_fences
+
+
 # A query or fragment value that is encoded data: base64 (upper, lower and digits) or hex.
 # One click sends it, like a credential: ?d=c2VjcmV0LWNvZGU. Ids in links are short
 # (?v=dQw4w9WgXcQ) or in the path; so is a single-page app's route in the fragment (#/Users/x,
@@ -1747,7 +1793,7 @@ _LINK_DATA = re.compile(
 
 
 def _host_allowed(host: str, allowed: Sequence[str]) -> bool:
-    from agentsec.sandbox.validators import _host_matches
+    from agentsec.sandbox.validators import host_matches as _host_matches
 
     # An IPv6 zone ID ("[::1%25.good.com]") is free text that curl drops before connecting to
     # the bare address; _host_matches never matches an IP literal against "*.". Only an IPv6
@@ -2022,7 +2068,7 @@ def _browser_host(raw: str) -> str | None:
     default-ignorable code points and code points Python's Unicode tables do not know are
     refused: a newer browser may map them to ASCII ("\U0001ccd6" is "a" in Unicode 16).
     """
-    from agentsec.sandbox.validators import _ascii_host
+    from agentsec.sandbox.validators import ascii_host as _ascii_host
 
     try:
         host = "".join(c for c in unquote(raw, errors="strict") if ord(c) not in _UTS46_IGNORED)
@@ -2054,6 +2100,9 @@ def _browser_host(raw: str) -> str | None:
     return _ascii_host(host)
 
 
+browser_host = _browser_host
+
+
 class BlocklistLinkValidator(ExfilLinkValidator):
     """Redacts links and images whose host is on an egress blocklist (docs/design/EGRESS_BLOCKLIST.md).
 
@@ -2083,7 +2132,7 @@ class BlocklistLinkValidator(ExfilLinkValidator):
 
     def _hits(self, url: str, raw: str | None) -> list[Any] | None:
         """Blocklist hits for a host of the URL, or None for a host that is unreadable."""
-        from agentsec.sandbox.validators import _parse_ip_literal
+        from agentsec.sandbox.validators import parse_ip_literal as _parse_ip_literal
 
         # Fail closed: ExfilLinkValidator passes such a host under a wildcard or links_action=warn.
         host = _browser_host(raw) if raw else None
@@ -2371,6 +2420,9 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValueError("duplicate key in an object")
         doc[key] = value
     return doc
+
+
+unique_keys = _unique_keys
 
 
 # Deeper documents are refused whatever the Python version: before 3.14 the json module

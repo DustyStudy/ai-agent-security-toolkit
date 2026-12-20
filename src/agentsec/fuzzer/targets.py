@@ -124,6 +124,9 @@ def _check_url(url: str, kind: str) -> None:
         raise ValueError(f"{kind}: credentials in the URL are not supported")
 
 
+check_url = _check_url
+
+
 def _check_headers(headers: dict[str, str]) -> None:
     """Refuse a header that http.client would reject per case, quoting its value in the error."""
     for name, value in headers.items():
@@ -148,6 +151,9 @@ def _resolve_ref(ref: str, what: str) -> str:
         # secret included, in the exception text the report records.
         raise ValueError(f"{what} {ref.partition(':')[0]}: reference is empty or not printable")
     return secret
+
+
+resolve_ref = _resolve_ref
 
 
 def _post(
@@ -228,6 +234,9 @@ def _post(
                 dup.close()
         with resp:
             return _read_within(resp, deadline, timeout)
+
+
+post = _post
 
 
 def _read_within(resp: Any, deadline: float, timeout: float) -> bytes:

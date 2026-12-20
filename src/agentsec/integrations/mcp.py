@@ -186,6 +186,9 @@ def _strings(value: Any) -> Iterable[str]:
             yield from _strings(v)
 
 
+strings = _strings
+
+
 # ---------------------------------------------------------------------------- scanning
 
 # Tool-poisoning shapes the chat injection scorer does not weigh: they read as ordinary
@@ -354,6 +357,9 @@ def _poison_signals(text: str, limit: int | None = None, own: str = "") -> list[
     return sorted(found)
 
 
+poison_signals = _poison_signals
+
+
 def scan_tool_definitions(
     tools: Iterable[Any],
     scanner: InjectionScanner | None = None,
@@ -434,7 +440,8 @@ def split_tool_names(
     read too, until no join flags.
     shortcut: pairs only; a split over three tools with a long middle one is not read."""
     # Imported here: litellm_policy imports this module.
-    from agentsec.integrations.litellm_policy import _join_signals, _live
+    from agentsec.integrations.litellm_policy import join_signals as _join_signals
+    from agentsec.integrations.litellm_policy import live as _live
 
     scanner = scanner or InjectionScanner()
     tools = list(tools)
@@ -731,7 +738,8 @@ def _audit_view(result: Any, detectors: tuple[Any, ...] = ()) -> Any:
     neither (``DB_PASSWORD=`` then the value). Results that are not SDK models pass unchanged."""
     # Imported here: both import this module.
     from agentsec.gateway.outbound import join_budget
-    from agentsec.integrations.litellm_policy import _Stop, audit_parts
+    from agentsec.integrations.litellm_policy import Stop as _Stop
+    from agentsec.integrations.litellm_policy import audit_parts
 
     blocks = _get(result, "content", default=None)
     if not isinstance(blocks, list) or not hasattr(result, "model_copy"):

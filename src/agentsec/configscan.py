@@ -33,7 +33,7 @@ from typing import Any
 
 import yaml
 
-from agentsec.integrations.mcp import _strings
+from agentsec.integrations.mcp import strings as _strings
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.redact import find_sensitive, redact_text
 
@@ -1968,6 +1968,9 @@ def _linked(path: Path) -> bool:
     return path.is_symlink() or _isjunction(path)
 
 
+linked = _linked
+
+
 def _tree(scan: ConfigScan, top: Path) -> list[str] | None:
     """Every file under ``top``, as a POSIX path relative to it; None once the scan has listed
     :data:`MAX_WALK` files. Walked once per scan: a folder under one already walked (a nested
@@ -2008,6 +2011,9 @@ def _through_link(base: Path, ref: str) -> bool:
     return False
 
 
+through_link = _through_link
+
+
 def _within(tops: tuple[str, ...], path: str) -> bool:
     path = os.path.normcase(path)
     for top in map(os.path.normcase, tops):
@@ -2017,6 +2023,9 @@ def _within(tops: tuple[str, ...], path: str) -> bool:
         except ValueError:  # another drive
             continue
     return False
+
+
+within = _within
 
 
 def _link_leaves(path: Path, tops: tuple[str, ...], budget: list[int] | None = None) -> bool:
@@ -2647,6 +2656,9 @@ def _read_small(path: Path) -> str | None:
         return raw.decode("utf-8-sig") if len(raw) <= MAX_FILE_BYTES else None
     except (OSError, UnicodeDecodeError):
         return None
+
+
+read_small = _read_small
 
 
 def _truthy(value: Any, true: frozenset[str] = _VDB_TRUE) -> bool:

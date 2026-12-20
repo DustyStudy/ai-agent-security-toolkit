@@ -28,7 +28,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from agentsec.sandbox.policy_hook import _check_headers, _NoRedirect, _opener
+from agentsec.sandbox.policy_hook import NoRedirect as _NoRedirect
+from agentsec.sandbox.policy_hook import check_headers as _check_headers
+from agentsec.sandbox.policy_hook import opener as _opener
 from agentsec.types import ToolCall
 
 _MAX_FORM = 64

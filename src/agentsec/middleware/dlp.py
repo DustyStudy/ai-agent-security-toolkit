@@ -28,29 +28,48 @@ from types import MemberDescriptorType, ModuleType
 from typing import Any
 
 from agentsec.middleware.audit import (
-    _KEY_WORDS,
-    _argv_only,
-    _argv_runs,
-    _credential_key,
-    _nv_label,
-    _nv_value_key,
-    _ssn_key,
+    KEY_WORDS as _KEY_WORDS,
+)
+from agentsec.middleware.audit import (
+    argv_only as _argv_only,
+)
+from agentsec.middleware.audit import (
+    argv_runs as _argv_runs,
+)
+from agentsec.middleware.audit import (
+    credential_key as _credential_key,
+)
+from agentsec.middleware.audit import (
+    nv_label as _nv_label,
+)
+from agentsec.middleware.audit import (
+    nv_value_key as _nv_value_key,
+)
+from agentsec.middleware.audit import (
+    ssn_key as _ssn_key,
 )
 from agentsec.middleware.redact import (
-    _EMAIL,
-    _RULES,
     DEFAULT_MAX_SCAN_CHARS,
     Finding,
-    _Rule,
     find_sensitive,
     fold,
 )
-from agentsec.middleware.redact import _REFERENCE as _TEXT_REFERENCE
+from agentsec.middleware.redact import (
+    EMAIL as _EMAIL,
+)
+from agentsec.middleware.redact import REFERENCE as _TEXT_REFERENCE
+from agentsec.middleware.redact import (
+    RULES as _RULES,
+)
+from agentsec.middleware.redact import (
+    Rule as _Rule,
+)
 
 SURFACES = ("output", "tool_args", "tool_results", "upstream")
 CATEGORIES = ("credentials", "nhi", "pii")
 MODES = ("monitor", "redact", "block")
 _RANK = {"monitor": 0, "redact": 1, "block": 2}
+RANK = _RANK
 
 # Secrets recognised by their context; everything else in the secret category is recognised
 # by its issuer's own format (a non-human identity).
@@ -617,6 +636,9 @@ def _builtin(value: str, kind: str) -> bool:
     if kind in ("payment_card", "us_ssn"):
         value = "".join(c for c in value if c.isdigit())
     return value in _BUILTIN_VALUES
+
+
+builtin = _builtin
 
 
 class _TooDeep(Exception):
@@ -1259,6 +1281,9 @@ def _resolve(ref: str) -> str:
     if kind == "file":
         return Path(value).read_text(encoding="utf-8").strip()
     raise DlpConfigError("dlp.fingerprint_key must be 'env:NAME' or 'file:/path'")
+
+
+resolve = _resolve
 
 
 DEFAULT_DLP = DlpPolicy()

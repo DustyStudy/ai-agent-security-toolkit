@@ -409,8 +409,14 @@ def _reject_unknown(data: dict[str, Any], allowed: set[str], where: str) -> None
         raise PolicyError(f"{where}: unknown key(s) {sorted(unknown)}")
 
 
+reject_unknown = _reject_unknown
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+is_int = _is_int
 
 
 # kind -> (predicate, description). A quoted "false" is a truthy string, so a wrongly typed
@@ -491,6 +497,9 @@ def _build(cls: type, raw: Any, where: str) -> Any:
         if key in raw and not _KINDS[kind][0](raw[key]):
             raise PolicyError(f"{where}.{key} must be {_KINDS[kind][1]}")
     return cls(**raw)
+
+
+build = _build
 
 
 def _inside(path: str, roots: list[str]) -> bool:

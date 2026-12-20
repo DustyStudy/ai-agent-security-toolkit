@@ -21,9 +21,13 @@ from typing import Any
 from agentsec import profiles
 from agentsec.integrations.claude_code import (
     BLOCK,
-    _locked,
-    _state_file,
     handle,
+)
+from agentsec.integrations.claude_code import (
+    locked as _locked,
+)
+from agentsec.integrations.claude_code import (
+    state_file as _state_file,
 )
 from agentsec.integrations.claude_code_git import prompt_secrets
 from agentsec.middleware.audit import AuditLogger, FileSink

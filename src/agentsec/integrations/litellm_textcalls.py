@@ -26,7 +26,8 @@ import unicodedata
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from agentsec.middleware.validators import _outside_fences, _unique_keys
+from agentsec.middleware.validators import outside_fences as _outside_fences
+from agentsec.middleware.validators import unique_keys as _unique_keys
 
 _FW, _SP = "｜", "▁"  # DeepSeek's full-width bar and its space mark
 _NAME = r"[\w.-]{1,128}"
@@ -911,6 +912,9 @@ def _norm(name: str) -> str:
         ch for ch in unicodedata.normalize("NFKC", name) if unicodedata.category(ch) != "Cf"
     )
     return _NAMESPACE.split(name.strip())[-1].casefold()
+
+
+norm = _norm
 
 
 def _listed(name: str, known: frozenset[str]) -> bool:

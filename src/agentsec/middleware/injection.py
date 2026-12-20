@@ -33,14 +33,28 @@ from dataclasses import dataclass, field
 from urllib.parse import unquote_plus, urlsplit
 
 from agentsec.middleware.validators import (
-    _SRCSET_COMMA,
-    _STYLE_END,
-    _STYLE_START,
-    _URL_TRIM,
-    _attr_urls,
-    _fetched_urls,
-    _html_tags,
-    _unescape,
+    SRCSET_COMMA as _SRCSET_COMMA,
+)
+from agentsec.middleware.validators import (
+    STYLE_END as _STYLE_END,
+)
+from agentsec.middleware.validators import (
+    STYLE_START as _STYLE_START,
+)
+from agentsec.middleware.validators import (
+    URL_TRIM as _URL_TRIM,
+)
+from agentsec.middleware.validators import (
+    attr_urls as _attr_urls,
+)
+from agentsec.middleware.validators import (
+    fetched_urls as _fetched_urls,
+)
+from agentsec.middleware.validators import (
+    html_tags as _html_tags,
+)
+from agentsec.middleware.validators import (
+    unescape as _unescape,
 )
 
 _TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
@@ -115,6 +129,7 @@ _HOMOGLYPHS = (
         for i in range(26)
     }
 )
+HOMOGLYPHS = _HOMOGLYPHS
 _LEET = str.maketrans("4@310$57", "aaeiosst")
 # "!" is an "i" ("!gn0re", "! g n"), but not after a word ("instructions!" stays whole).
 _LEET_BANG = re.compile(r"(?<!\w)!|!(?=\w)")
@@ -318,10 +333,16 @@ def _script_or_emoji(ch: str) -> bool:
     return cat[0] in "LM" and not unicodedata.name(ch, "").startswith("COMBINING")
 
 
+script_or_emoji = _script_or_emoji
+
+
 def _emoji_base(ch: str) -> bool:
     """A symbol a variation selector picks text or emoji style for: "\u2139\ufe0f" (an Ll that
     NFKD reads as "i"), "\u203c\ufe0f" (Po), "\u2194\ufe0f" (Sm)."""
     return ch == "\u2139" or (bool(ch) and not ch.isascii() and unicodedata.category(ch)[0] in "SP")
+
+
+emoji_base = _emoji_base
 
 
 def _hidden(text: str) -> bool:
@@ -1019,6 +1040,7 @@ _COMPACT = {
     for s in SIGNALS
     if s.name in _HYPHEN_SIGNALS - {"tool_coercion"} | {"context_reset"}
 }
+COMPACT = _COMPACT
 _SPACE = re.compile(r"[\s\u2800]+")
 # How far past the first and last glued run the compact view reads: a whole phrase around them.
 _COMPACT_MARGIN = 200

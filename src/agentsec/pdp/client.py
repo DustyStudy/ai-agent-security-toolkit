@@ -16,11 +16,19 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agentsec.sandbox.policy_hook import (
-    _check_headers,
-    _is_loopback,
-    _NoRedirect,
-    _opener,
-    _unique_keys,
+    NoRedirect as _NoRedirect,
+)
+from agentsec.sandbox.policy_hook import (
+    check_headers as _check_headers,
+)
+from agentsec.sandbox.policy_hook import (
+    is_loopback as _is_loopback,
+)
+from agentsec.sandbox.policy_hook import (
+    opener as _opener,
+)
+from agentsec.sandbox.policy_hook import (
+    unique_keys as _unique_keys,
 )
 
 MAX_ANSWER_BYTES = 1 << 20

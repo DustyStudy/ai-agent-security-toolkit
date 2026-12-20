@@ -59,6 +59,9 @@ def _fold_char(ch: str) -> str:
     return folded if len(folded) <= MAX_FOLD_CHARS else ch
 
 
+fold_char = _fold_char
+
+
 # Letters drawn like ASCII ones (Cyrillic, Greek, Latin, Armenian, Cherokee, Lisu): a token with one swapped in (U+0410 for A
 # in AKIA) still reads, and is retyped, as the key. Only the secret scan reads them this way.
 _CONFUSABLE = dict(
@@ -134,6 +137,9 @@ def _folded(
     out.append(text[cursor:])
     origin.extend(range(cursor, len(text)))
     return "".join(out), origin
+
+
+folded = _folded
 
 
 class _FoldTable(dict[int, str]):
@@ -473,6 +479,9 @@ class _Rule:
     # group's end: a long secret is redacted whole, not only its first 4096 characters. A
     # function of the match when the closer is one of its groups (see _rest_to).
     rest: re.Pattern[str] | Callable[[re.Match[str]], re.Pattern[str]] | None = None
+
+
+Rule = _Rule
 
 
 def _discord_id(match: re.Match[str]) -> bool:
@@ -1162,6 +1171,7 @@ _REFERENCE = re.compile(
     # Not $(echo x) or $(printf x): the literal there is the value.
     r"|\((?![ \t]*(?:echo|printf)\b)[^()\n]{0,256}\)?)"
 )
+REFERENCE = _REFERENCE
 _SCHEME_REFERENCE = re.compile(r"(?:[A-Za-z][\w-]{0,31}[ \t]+)?(?:" + _REFERENCE.pattern + ")")
 _PLACEHOLDER = r"%[A-Za-z_]\w*+%|(?i:your[-_][a-z_-]*+)|<[\w -]{1,64}>"
 # A name for a credential: lowercase or camelCase (db_password, apiKey), or a constant with an
@@ -2751,6 +2761,7 @@ _RULES: tuple[_Rule, ...] = (
         check=lambda m: _card_ok(m.group()),
     ),
 )
+RULES = _RULES
 
 # Not in _RULES: the audit log redacts _RULES everywhere, and an email address is often the
 # actor's own name there. DLP asks for it with include_email=True.
@@ -2763,6 +2774,7 @@ _EMAIL = _Rule(
         r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){1,8}[A-Za-z]{2,63}(?![A-Za-z0-9-])"
     ),
 )
+EMAIL = _EMAIL
 
 # _RULES for the unfolded text, with ASCII-only \b, \w and \d: a trailing superscript or
 # fullwidth digit is a word character to a Unicode \b, so it would hide the value's end there too.
@@ -2881,6 +2893,7 @@ _TABLE_LABEL = re.compile(
 # GFM's delimiter row, psql's (----+----) and a MySQL border (+----+----+). Matched on the
 # stripped line: blanks at both ends split quadratically.
 _DELIM_ROW = re.compile(r"[|+]?[ \t]*+:?-+:?[ \t]*+(?:[|+][ \t]*+:?-+:?[ \t]*+)*[|+]?")
+DELIM_ROW = _DELIM_ROW
 # A header column holds credentials only under an unambiguous name: a bare token, secret,
 # key or sig column is often a word list (| Token | ID |, CSV "token,count").
 _HEADER_LABEL = re.compile(
@@ -2892,6 +2905,7 @@ _HEADER_LABEL = re.compile(
     r"|(?:private|secret|signing|encryption|account|shared[_ -]?access|secret[_ -]?access)"
     r"[_ -]?key))" + _QUALIFIER
 )
+HEADER_LABEL = _HEADER_LABEL
 # A header cell: one name, or up to 4 plain words right after the separator (the AWS console
 # CSV's "Secret access key"). Prose after a comma has a blank first ("a token, not a key").
 _HEADER_WORD = r"[A-Za-z][\w()/-]{0,63}+"
@@ -2899,8 +2913,10 @@ _CSV_HEADER_CELL = re.compile(
     r"[ \t]*(?:\"[\w .()/#-]{1,64}\"|[\w.()/#-]{1,64})[ \t]*"
     r"|" + _HEADER_WORD + r"(?: " + _HEADER_WORD + r"){1,3}"
 )
+CSV_HEADER_CELL = _CSV_HEADER_CELL
 # sqlite3's a|b|c header, with no delimiter row: one-word cells only, so a shell pipe is not one.
 _PSV_HEADER_CELL = re.compile(r"[ \t]*[\w.-]{1,64}[ \t]*")
+PSV_HEADER_CELL = _PSV_HEADER_CELL
 _CSV_CELL = {
     sep: re.compile(r"(?:^|" + sep + r")[ \t]*(\"(?:[^\"\n]|\"\"){0,4096}\"|[^" + sep + r"\n]*)")
     for sep in ",;"
@@ -2942,6 +2958,9 @@ def _table_cells(line: str, kind: str) -> list[tuple[int, int]]:
             a, b = a + 1, b - 1
         out.append((a, b))
     return out
+
+
+table_cells = _table_cells
 
 
 def _value_cell(text: str, a: int, b: int) -> bool:

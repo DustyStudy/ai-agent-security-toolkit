@@ -27,7 +27,8 @@ from pathlib import Path
 from typing import Any
 
 from agentsec.pdp.engine import BadRequest, Engine, decision
-from agentsec.sandbox.policy_hook import _is_loopback, _unique_keys
+from agentsec.sandbox.policy_hook import is_loopback as _is_loopback
+from agentsec.sandbox.policy_hook import unique_keys as _unique_keys
 
 MIN_TOKEN_CHARS = 32
 SPEC = Path(__file__).with_name("openapi.yaml")

@@ -60,7 +60,6 @@ from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.metrics import CountingSink, Metrics
 from agentsec.gateway.names import owner_key
 from agentsec.gateway.outbound import (
-    _turn,
     attachments,
     join_budget,
     joined,
@@ -69,16 +68,27 @@ from agentsec.gateway.outbound import (
     screen,
     upstream_policy,
 )
+from agentsec.gateway.outbound import (
+    turn as _turn,
+)
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.gateway.proxy_jwt import ProxyJwtVerifier, TokenRejected, fetch_jwks
 from agentsec.gateway.shared import Limited, SharedState, SharedStateError
 from agentsec.integrations.litellm_policy import (
-    _MAX_LISTED,
     MAX_CHECK_S,
-    _join_signals,
-    _live,
-    _Stop,
     audit_parts,
+)
+from agentsec.integrations.litellm_policy import (
+    MAX_LISTED as _MAX_LISTED,
+)
+from agentsec.integrations.litellm_policy import (
+    Stop as _Stop,
+)
+from agentsec.integrations.litellm_policy import (
+    join_signals as _join_signals,
+)
+from agentsec.integrations.litellm_policy import (
+    live as _live,
 )
 from agentsec.integrations.mcp import scan_tool_definitions, split_tool_names
 from agentsec.middleware import audit as _ev

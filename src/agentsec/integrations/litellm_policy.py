@@ -41,9 +41,11 @@ from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from agentsec import profiles
-from agentsec.integrations.litellm_textcalls import _norm, text_calls, without_code
-from agentsec.integrations.mcp import _poison_signals, scan_tool_definitions
-from agentsec.integrations.mcp import _strings as _mcp_strings
+from agentsec.integrations.litellm_textcalls import norm as _norm
+from agentsec.integrations.litellm_textcalls import text_calls, without_code
+from agentsec.integrations.mcp import poison_signals as _poison_signals
+from agentsec.integrations.mcp import scan_tool_definitions
+from agentsec.integrations.mcp import strings as _mcp_strings
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger, FileSink
 from agentsec.middleware.cancel import CANCEL, checkpoint
@@ -55,10 +57,13 @@ from agentsec.middleware.dlp import (
     DlpMatch,
     DlpPolicy,
     DlpResult,
-    _builtin,
     ssn_late,
 )
-from agentsec.middleware.injection import _COMPACT, InjectionScanner, ScanResult
+from agentsec.middleware.dlp import (
+    builtin as _builtin,
+)
+from agentsec.middleware.injection import COMPACT as _COMPACT
+from agentsec.middleware.injection import InjectionScanner, ScanResult
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.rag import RetrievalPolicy
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, find_sensitive, fold
@@ -71,9 +76,13 @@ from agentsec.middleware.validators import (
     OutputGuard,
     SecretLeakValidator,
     Violation,
-    _outside_fences,
-    _unique_keys,
     argument_text,
+)
+from agentsec.middleware.validators import (
+    outside_fences as _outside_fences,
+)
+from agentsec.middleware.validators import (
+    unique_keys as _unique_keys,
 )
 from agentsec.sandbox.adapters import parse_openai_tool_call
 from agentsec.sandbox.guard import Session, ToolGuard
@@ -592,7 +601,9 @@ def check_runtime(version: str, environ: Mapping[str, str]) -> None:
 # CANCEL is set by the glue for a check run in a worker thread: once the hook gave up on it
 # (timeout), the check stops at its next audit write or checkpoint instead of running on.
 _live = checkpoint
+live = _live
 _MAX_LISTED = 20  # per-request audit lists (flagged sources, reasons) keep this many
+MAX_LISTED = _MAX_LISTED
 
 
 class _LiveSink:
@@ -651,6 +662,9 @@ class _Mark(tuple[str, ...]):
     @property
     def sources(self) -> tuple[str, ...]:
         return self[1:]
+
+
+Mark = _Mark
 
 
 REMOVE: Any = object()  # Edit value: delete the list element or dict key at the path
@@ -1009,6 +1023,9 @@ def _fmt(path: Path_) -> str:
         else f".<sha256:{_sha256(str(p))[:12]}>"
         for p in path
     ).lstrip(".")
+
+
+fmt = _fmt
 
 
 # ---------------------------------------------------------------------------- walkers
@@ -1588,6 +1605,9 @@ def _windows(
         reach = max(reach // 2, JOIN_MIN_REACH)
 
 
+windows = _windows
+
+
 def _audit_text(c: _Ctx, parts: Sequence[str]) -> str:
     """Strings joined with newlines for an audit record, with what their no-separator join
     shows cut out first (see ``audit_parts``)."""
@@ -1869,6 +1889,9 @@ def _join_signals(
     return None
 
 
+join_signals = _join_signals
+
+
 def _acted_spans(matches: Sequence[DlpMatch]) -> list[tuple[int, int]]:
     """Where a string's own DLP scan redacts or blocks, as (start, stop) in that string."""
     return [(m.offset, m.offset + m.length) for m in matches if m.action in ("redact", "block")]
@@ -1918,6 +1941,9 @@ def _cross_matches(
             and not redacted(lo + m.offset, lo + m.offset + m.length)
         ]
     return out
+
+
+cross_matches = _cross_matches
 
 
 def _answer_taint(view: Any) -> list[str]:
@@ -2316,6 +2342,9 @@ def _mark(data: Mapping[str, Any]) -> _Mark | None:
         if isinstance(mark, _Mark):
             return mark
     return None
+
+
+mark = _mark
 
 
 # ---------------------------------------------------------------------------- streams
@@ -2844,6 +2873,9 @@ class _Stop(Exception):
         self.reason = reason
 
 
+Stop = _Stop
+
+
 @dataclasses.dataclass
 class _Walk:
     """Everything in a provider-bound body the final check reads, collected in one pass:
@@ -2992,6 +3024,9 @@ def _keyed(dlp: DlpPolicy, node: Any) -> list[str] | None:
 
     texts = dlp.keyed_texts(drop(node, 0, False))
     return None if texts is None else [t for t in texts if t not in plain]
+
+
+keyed = _keyed
 
 
 def _scalars(v: Any) -> bool:

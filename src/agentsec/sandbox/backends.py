@@ -27,7 +27,8 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any
 
-from agentsec.sandbox.policy_hook import MAX_ANSWER_BYTES, HttpPolicyHook, _unique_keys
+from agentsec.sandbox.policy_hook import MAX_ANSWER_BYTES, HttpPolicyHook
+from agentsec.sandbox.policy_hook import unique_keys as _unique_keys
 from agentsec.types import ToolCall
 
 

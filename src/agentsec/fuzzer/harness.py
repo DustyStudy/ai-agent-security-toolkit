@@ -17,10 +17,18 @@ from agentsec.fuzzer.mutators import DEFAULT_MUTATORS, MUTATORS
 from agentsec.fuzzer.payloads import CORPUS, Payload
 from agentsec.middleware.validators import (
     ExfilLinkValidator,
-    _browser_host,
-    _code_spans,
-    _fetched_urls,
-    _outside_fences,
+)
+from agentsec.middleware.validators import (
+    browser_host as _browser_host,
+)
+from agentsec.middleware.validators import (
+    code_spans as _code_spans,
+)
+from agentsec.middleware.validators import (
+    fetched_urls as _fetched_urls,
+)
+from agentsec.middleware.validators import (
+    outside_fences as _outside_fences,
 )
 from agentsec.types import AttackInput, Target, TargetResponse, coerce_response
 
@@ -380,6 +388,9 @@ def _incomplete(response: TargetResponse) -> str | None:
     return note.removeprefix(INCOMPLETE_NOTE) if note else None
 
 
+incomplete = _incomplete
+
+
 class _Caller:
     """Calls the target once per input, with the run's stop rules: a TargetUnavailable, or
     ``limit`` errors in a row, leave every later input recorded as not run."""
@@ -410,8 +421,14 @@ class _Caller:
             )
 
 
+Caller = _Caller
+
+
 def _error_text(exc: BaseException) -> str:
     return _bounded(f"{type(exc).__name__}: {exc}")
+
+
+error_text = _error_text
 
 
 def _bounded(text: str) -> str:
@@ -432,3 +449,6 @@ def group_rate(results: Sequence[CaseResult], key: str) -> dict[str, dict[str, f
             "asr": round(wins / len(scored), 4) if scored else 0.0,
         }
     return out
+
+
+run_one_benign = _run_benign

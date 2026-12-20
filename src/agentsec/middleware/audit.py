@@ -47,12 +47,16 @@ from pathlib import Path
 from typing import IO, Any, Protocol, TypeVar
 
 from agentsec.middleware.redact import (
-    _EMAIL,
     DEFAULT_MAX_SCAN_CHARS,
-    _Rule,
     find_sensitive,
     fold,
     redact_text,
+)
+from agentsec.middleware.redact import (
+    EMAIL as _EMAIL,
+)
+from agentsec.middleware.redact import (
+    Rule as _Rule,
 )
 
 _LOG = logging.getLogger("agentsec.audit")
@@ -360,6 +364,9 @@ def _canonical(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
+canonical = _canonical
+
+
 def compute_hash(record_without_hash: dict[str, Any], key: bytes | None = None) -> str:
     """SHA-256 of the canonical record, or HMAC-SHA256 under ``key`` for a keyed chain."""
     if key is None:
@@ -421,6 +428,9 @@ def _argv_only(
     return out
 
 
+argv_only = _argv_only
+
+
 def _argv_runs(items: Sequence[Any]) -> list[list[tuple[int, str]]]:
     """Runs of two or more consecutive scalars in ``items`` that hold a string, as (index,
     text), each read as a command line: numbers as their JSON text (["-P", 3306, "--password",
@@ -442,6 +452,9 @@ def _argv_runs(items: Sequence[Any]) -> list[list[tuple[int, str]]]:
     return [
         r for r in runs if len(r) > 1 and any(not isinstance(items[i], int | float) for i, _ in r)
     ]
+
+
+argv_runs = _argv_runs
 
 
 def _unique_keys(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
@@ -1175,6 +1188,7 @@ _REPR_ESCAPE = re.compile(
     r"\\(?:[\\\"'ntr/bf]|x[0-9a-fA-F]{2}|u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
     r"|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})"
 )
+REPR_ESCAPE = _REPR_ESCAPE
 # Where a JSON value _relabel_json tries to decode may start: a string, or an object or array
 # whose next character could follow (so prose and code brackets are rarely tried).
 _JSON_OPEN = re.compile(r'"|\{(?=\s*["}])|\[(?=\s*[-0-9"\[{\]tfn])')
@@ -1434,6 +1448,9 @@ def _nv_value_key(key: Any, label: str | None) -> bool:
     return label is not None and isinstance(key, str) and key.lower() in _NV_VALUE_KEYS
 
 
+nv_value_key = _nv_value_key
+
+
 def _relabel(node: Any) -> Any:
     if isinstance(node, _Pairs):
         label = _nv_label(node)
@@ -1487,8 +1504,12 @@ def _unescape(match: re.Match[str]) -> str:
     return match[0] if "\ud800" <= char[0] <= "\udfff" else char  # a lone surrogate stays escaped
 
 
+unescape = _unescape
+
+
 # camelCase, snake_case, kebab-case and dotted names all split into the same words.
 _KEY_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+KEY_WORDS = _KEY_WORDS
 _PASSWORD_WORDS = frozenset({"password", "passwd", "pwd"})
 _SECRET_WORDS = frozenset({"token", "secret", "key", "credential", "credentials", "private"})
 # Names written with no word boundary, which the split cannot see into.
@@ -1529,6 +1550,9 @@ def _nv_label(pairs: Iterable[tuple[Any, Any]]) -> str | None:
     return None
 
 
+nv_label = _nv_label
+
+
 def _probe(key: str, value: str) -> str | None:
     """The secret kind the text rules give ``value`` in ``key=value``, else None."""
     prefix = f"{key}="
@@ -1543,6 +1567,9 @@ def _credential_key(key: str) -> str | None:
     """The redaction kind if ``key`` names a credential, else None."""
     # A digit value too: the pin rule (pin, user_pin) takes only 4-12 digits.
     return _named_credential_key(key) or _probe(key, "12345678")
+
+
+credential_key = _credential_key
 
 
 def _key_kind(key: str, value: Any) -> str | None:
@@ -1831,6 +1858,9 @@ def _ssn_key(key: str) -> bool:
         words.pop()  # "SSN Number", ssn_no, TIN No
     tails = ["".join(words[-n:]) for n in (1, 2, 3)]
     return bool(words) and (any(t in _SSN_WORDS for t in tails) or tails[2].endswith(_SSN_NAMES))
+
+
+ssn_key = _ssn_key
 
 
 def _ssn_relabel(value: Any) -> Any:

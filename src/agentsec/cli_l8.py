@@ -125,7 +125,7 @@ def cmd_fuzz_injecagent(args: argparse.Namespace) -> int:
 
 def cmd_fuzz_agentdojo(args: argparse.Namespace) -> int:
     from agentsec.fuzzer.agentdojo import AgentDojoConfig, run_agentdojo
-    from agentsec.fuzzer.targets import _resolve_ref
+    from agentsec.fuzzer.targets import resolve_ref as _resolve_ref
     from agentsec.sarif import clean
 
     try:  # a reference, never a literal key: env:NAME or file:/path

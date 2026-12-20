@@ -26,10 +26,16 @@ from agentsec.sandbox.policy import (
     Policy,
     PolicyError,
     RateLimit,
-    _build,
-    _is_int,
-    _reject_unknown,
     load_yaml_strict,
+)
+from agentsec.sandbox.policy import (
+    build as _build,
+)
+from agentsec.sandbox.policy import (
+    is_int as _is_int,
+)
+from agentsec.sandbox.policy import (
+    reject_unknown as _reject_unknown,
 )
 
 

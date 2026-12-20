@@ -204,7 +204,7 @@ def placeholder_key_resolver(unavailable: list[str]) -> Callable[[str], str]:
     bundle (``bundle verify``, ``probe-isolation``) and never fingerprint anything. A malformed
     reference, or a key that is present but too short, still fails."""
 
-    from agentsec.middleware.dlp import _resolve
+    from agentsec.middleware.dlp import resolve as _resolve
 
     def resolve(ref: str) -> str:
         kind, _, value = ref.partition(":")
@@ -395,6 +395,9 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+is_loopback = _is_loopback
 
 
 def loopback_hosts(host: str) -> frozenset[str] | None:

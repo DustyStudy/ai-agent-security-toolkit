@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from agentsec import rules
 from agentsec.middleware.cancel import checkpoint
 
 # Same rationale as agentsec.middleware.injection.DEFAULT_MAX_SCAN_CHARS: this runs over
@@ -503,6 +504,10 @@ def _b64_head(text: str) -> bytes:
         return b""
 
 
+# Literal detection patterns live in rules/dlp/redact.yaml; the ones joined from fragments, or
+# built in loops, stay in code because their source is computed.
+_PATTERNS = rules.load("dlp", "redact")
+
 # The base64 of "-----BEGIN " after no, or a few, leading blanks (each only its fixed chars).
 _B64_BEGIN = "|".join(
     base64.b64encode(p).decode()[: len(p) * 4 // 3]
@@ -510,9 +515,7 @@ _B64_BEGIN = "|".join(
 )
 
 # "kty" with a real key type: JSON (also escaped inside a string), a Python repr or YAML.
-_JWK_KTY = re.compile(
-    r"(?<![A-Za-z0-9_-])kty\\{0,7}[\"']?[ \t]*:[ \t]*\\{0,7}[\"']?(?:RSA|EC|OKP|oct)(?![A-Za-z0-9])"
-)
+_JWK_KTY = _PATTERNS.compile("named.jwk_kty")
 _JWK_WINDOW = 16384
 
 
@@ -1007,7 +1010,7 @@ _RMAN_CLAUSE = (
     r"(?<![\w-])(?i:auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)\\{0,7}[\"']?"
     r"[^\s/@\"']{1,128}+/(?=[^\s/@\"'])"
 )
-_RMAN_LINE = re.compile(r"(?<![\w-])(?i:rman)(?![\w-])|(?<![\w-])(?i:conn(?:ect)?)[ \t]++\Z")
+_RMAN_LINE = _PATTERNS.compile("named.rman_line")
 
 
 def _rman_context(m: re.Match[str]) -> bool:
@@ -1054,10 +1057,7 @@ def _ps_literal(m: re.Match[str]) -> bool:
     return not re.match(r"[$@(]", m.group(1))
 
 
-_PS_NOT_A_VALUE = re.compile(
-    r"\[?<[^<>\n]*>\]*|\[[^\[\]\n]*\][.,:;]?|(?i:string|int|bool|securestring|pscredential"
-    r"|flag|option|parameter|switch|argument|value|required|optional|none|is|to|for|the)[.,:;]?"
-)
+_PS_NOT_A_VALUE = _PATTERNS.compile("named.ps_not_a_value")
 
 
 # curl -u user:PASSWORD - the user name stays for context.
@@ -1128,26 +1128,16 @@ def _list_rule(kind: str, key: str, first: str = "") -> _Rule:
 # interpolates one (f"Bearer {token}") or a placeholder (your-api-key-here, <password>).
 # A literal anywhere else is the value: getenv("X", "lit"), getenv("X") or "lit", SecretStr("lit").
 # Rust's expect("OPENAI_API_KEY must be set") is a message.
-_LOOKUP_KEY = re.compile(
-    r"((?:(?<![\w$])(?i:get\w*|\w*env|fetch|var|input|prompt|pop|expect)[ \t]*\("
-    r"(?:[ \t]*(?!(?i:\w*(?:default|fallback|value)))\w+[ \t]*=)?"  # a fallback's is a value
-    r"|[\w$)\]]\[)\s*)"
-    r"(?:\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`)"
-)
+_LOOKUP_KEY = _PATTERNS.compile("named.lookup_key")
 _IDENT = r"[A-Za-z_$][\w$]*+"
 # Nor is a literal in a call that is a keyword argument's other than a fallback's
 # (algorithm='HS256', name="X-API-Key"; a credential-named one has its own match), a separator
 # (split(" ")), or a credential's or header's name (FormValue("password"), token_type="bearer").
-_ARG_LITERAL = re.compile(
-    r"(?<![\w$])(\w+[ \t]*=[ \t]*)?(\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`)"
-)
-_NAME_LITERAL = re.compile(
-    r"\s*|.|(?i:(?:x-)?(?:[a-z0-9]+[-_])*(?:password|passwd|token|secret|api[-_]?key"
-    r"|authorization|bearer|basic))"
-)
+_ARG_LITERAL = _PATTERNS.compile("named.arg_literal")
+_NAME_LITERAL = _PATTERNS.compile("named.name_literal")
 # The second argument of an environment lookup is its fallback: getenv("X", "lit"). Not a secret
 # store's or env()'s: get_secret("prod/db", "password") names a field, django-environ's a cast.
-_ENV_FALLBACK = re.compile(r"(?i:\w*getenv|environ\.get)[ \t]*\([^(),]*,\s*\Z")
+_ENV_FALLBACK = _PATTERNS.compile("named.env_fallback")
 
 
 def _not_a_value(lit: re.Match[str]) -> str:
@@ -1166,11 +1156,7 @@ def _not_a_value(lit: re.Match[str]) -> str:
 # A variable the shell, a .env loader, CI or Terraform fills in: $GITHUB_TOKEN, ${DB_PASSWORD},
 # ${{ secrets.X }}, ${var.db_password}, $(cat /run/secrets/db). Not $uperS3cret: environment
 # variables are upper case, and many passwords start with "$". ${X:-fallback} holds one.
-_REFERENCE = re.compile(
-    r"\$(?:\{\{[ \t]*[\w.]+[ \t]*\}\}|\{[A-Za-z_][\w.]*\}|[A-Z_][A-Z0-9_]*+"
-    # Not $(echo x) or $(printf x): the literal there is the value.
-    r"|\((?![ \t]*(?:echo|printf)\b)[^()\n]{0,256}\)?)"
-)
+_REFERENCE = _PATTERNS.compile("named.reference")
 REFERENCE = _REFERENCE
 _SCHEME_REFERENCE = re.compile(r"(?:[A-Za-z][\w-]{0,31}[ \t]+)?(?:" + _REFERENCE.pattern + ")")
 _PLACEHOLDER = r"%[A-Za-z_]\w*+%|(?i:your[-_][a-z_-]*+)|<[\w -]{1,64}>"
@@ -1204,16 +1190,16 @@ _NO_VALUE = re.compile(
 # --password=x, ?token=x), a value is never code, whatever it looks like (Hunter(two),
 # company.secret): only a reference (see _REFERENCE), a placeholder or an upper-case setting
 # (process.env.API_KEY in a JS object) holds none.
-_LITERAL_KEY = re.compile(r"(?:(?<![\w$.-])[A-Z][A-Z0-9_]*|--[\w-]+|[?&][\w.-]+)(?:=|:[ \t]+)\Z")
+_LITERAL_KEY = _PATTERNS.compile("named.literal_key")
 _NAMED = re.compile(
     _REFERENCE.pattern + "|" + _PLACEHOLDER + "|(?:" + _IDENT + r"\.)+[A-Z][A-Z0-9_]*+"
 )
 # A config file's line (.properties, INI, my.cnf: key=value with no blanks; YAML key: value)
 # that the value ends: a bare lowercase name there is the value. With blanks around "=" it is
 # a Python or Ruby assignment (password = db_password), and a trailing "," a keyword argument.
-_CONFIG_KEY = re.compile(r"(?m:^)[ \t]*(?:-[ \t]+)?[\w.-]+(?:=|:[ \t]+)\Z")
+_CONFIG_KEY = _PATTERNS.compile("named.config_key")
 _CONFIG_END = re.compile(r"[ \t]*(?:[#;][^\n]*)?(?:\r?\n|\Z)")
-_TEMPLATE = re.compile(r"[fF]?([\"'`])(?:(?i:bearer|basic|token)[ \t]+)?(?:\$?\{[^{}\"'`\n]*\})+\1")
+_TEMPLATE = _PATTERNS.compile("named.template")
 
 
 # A whole call or subscript chain: get_secret(name), config.get(name)[0], os.environ[] (its
@@ -1321,7 +1307,7 @@ def _not_a_closer(m: re.Match[str]) -> bool:
 
 # An f prefix right before the opening quote(s), and an f-string's replacement field (one
 # nested level, {x:{w}}; one cut off by the 4096 cap runs to the end) or its {{ and }}.
-_F_PREFIX = re.compile(r"(?<![\w$])(?i:fr|rf|f)(?:\"{1,3}|'{1,3})\Z")
+_F_PREFIX = _PATTERNS.compile("named.f_prefix")
 _F_FIELD = re.compile(r"\{\{|\}\}|\{(?:[^{}]|\{[^{}]*+\})*+\}?")
 
 
@@ -1783,10 +1769,7 @@ _RULES: tuple[_Rule, ...] = (
         # A word glued on (Converse text blocks joined) may follow; a longer run with "/", "+"
         # or "=" in it (a file path) is not a key. The lookahead stops at the first of those:
         # scanning the whole run made each key prefix in one long run rescan it (quadratic).
-        re.compile(
-            r"(?i)(?:aws.{0,30}?(?:secret|sk)|secret[ \t_-]?access[ \t_-]?key).{0,20}?[\"'=:\s]+"
-            r"([A-Za-z0-9/+=]{40})(?![A-Za-z0-9]*[/+=])"
-        ),
+        _PATTERNS.compile("rule.aws_secret_access_key"),
         group=1,
     ),
     _Rule(
@@ -1855,7 +1838,7 @@ _RULES: tuple[_Rule, ...] = (
         re.compile(_RMAN_CLAUSE + r"(?!\\{0,7}[\"'])" + _REDACTED + r"([^\s\"'&,;]{4,128}+)"),
         check=_rman_context,
         group=1,
-        rest=re.compile(r"[^\s\"'&,;]*+"),
+        rest=_PATTERNS.compile("rest.cli_credential"),
     ),
     # ssh-keygen -p -P OLD -N NEW: the flag rule takes the first passphrase, this the last.
     _Rule(
@@ -2183,7 +2166,7 @@ _RULES: tuple[_Rule, ...] = (
                 ),
                 1,
                 _holds_value,
-                re.compile(r"[^\s<]*+"),
+                _PATTERNS.compile("rest.assignment_html_cell"),
             ),
         )
     ),
@@ -2416,7 +2399,7 @@ _RULES: tuple[_Rule, ...] = (
         + r"\s*[=:]\s*",
         r"(?=[a-z][a-z0-9-]*[ \t]+[^\s\"'\\]|[A-Za-z0-9._~+/=:-]{12,}|" + _AUTH_PARAM + ")",
     ),
-    _Rule("gateway_access_token", "secret", re.compile(r"agt_[A-Za-z0-9_-]{43}")),
+    _Rule("gateway_access_token", "secret", _PATTERNS.compile("rule.gateway_access_token")),
     _Rule(
         "github_token",
         "secret",
@@ -2429,33 +2412,29 @@ _RULES: tuple[_Rule, ...] = (
         # Also CI build, OAuth app secret, pipeline trigger, agent, incoming mail, feature flag
         # client, SCIM, workspace and routable runner tokens; those newer prefixes need a digit
         # in the body, so a kebab-case slug after the prefix is not one.
-        re.compile(
-            r"gl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}"
-            r"|gl(?:cbt|oas|ptt|agent|imt|ffct|soat|wt|rtr)-(?=[A-Za-z_-]{0,64}[0-9])"
-            r"[A-Za-z0-9_-]{20,}+"
-        ),
+        _PATTERNS.compile("rule.gitlab_token"),
     ),
     _Rule(
         "sendgrid_api_key",
         "secret",
-        re.compile(r"SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}"),
+        _PATTERNS.compile("rule.sendgrid_api_key"),
     ),
     _Rule(
         "digitalocean_token",
         "secret",
-        re.compile(r"do[opr]_v1_[a-f0-9]{64}"),
+        _PATTERNS.compile("rule.digitalocean_token"),
     ),
     _Rule(
         "shopify_token",
         "secret",
-        re.compile(r"shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}"),
+        _PATTERNS.compile("rule.shopify_token"),
     ),
     _Rule(
         "databricks_token",
         "secret",
-        re.compile(r"dapi[a-f0-9]{32}(?:-\d)?"),
+        _PATTERNS.compile("rule.databricks_token"),
     ),
-    _Rule("npm_token", "secret", re.compile(r"npm_[A-Za-z0-9]{36}")),
+    _Rule("npm_token", "secret", _PATTERNS.compile("rule.npm_token")),
     _Rule(
         "huggingface_token",
         "secret",
@@ -2466,13 +2445,13 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "pypi_token",
         "secret",
-        re.compile(r"pypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[A-Za-z0-9_-]{16,}+"),
+        _PATTERNS.compile("rule.pypi_token"),
     ),
     # The prefix is specific enough to match glued to a word (KEY_tskey-..., xtskey-...).
     _Rule(
         "tailscale_key",
         "secret",
-        re.compile(r"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+"),
+        _PATTERNS.compile("rule.tailscale_key"),
     ),
     # Fixed-prefix tokens that leaked when they stood alone (argv, CLI output, prose): only a
     # credential key name caught them before. Vault service/batch/recovery tokens, Stripe
@@ -2535,12 +2514,7 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "private_key_block",
         "secret",
-        re.compile(
-            r"(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
-            r"|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k)"
-            r"|[{,][ \t]*+(?:\r?\n[ \t]*+)?(?:d|p|q|dp|dq|qi|k))"
-            r"[ \t]*:[ \t]*+(?:\r?\n[ \t]*+)?(?:\\{0,7}[\"'])?([A-Za-z0-9_-]{16,}+=*+)(?![+/.])"
-        ),
+        _PATTERNS.compile("rule.private_key_block"),
         check=_in_jwk,
         group=1,
     ),
@@ -2549,16 +2523,7 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "password_hash",
         "secret",
-        re.compile(
-            r"\$(?:(?:1|apr1)\$[./0-9A-Za-z]{1,8}\$[./0-9A-Za-z]{22}"
-            r"|2[abxy]\$\d\d\$[./0-9A-Za-z]{53}"
-            r"|[56]\$(?:rounds=\d{1,9}\$)?[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43,86}"
-            r"|g?y\$[./0-9A-Za-z]{1,32}\$[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43}"
-            r"|7\$[./0-9A-Za-z]{11,64}\$[./0-9A-Za-z]{43}"
-            r"|argon2(?:id|i|d)\$(?:v=\d{1,4}\$)?m=\d{1,10},t=\d{1,10},p=\d{1,4}"
-            r"\$[A-Za-z0-9+/]{8,64}\$[A-Za-z0-9+/]{16,}+)"
-            r"(?![./0-9A-Za-z])"
-        ),
+        _PATTERNS.compile("rule.password_hash"),
     ),
     _Rule(
         "github_fine_grained_pat",
@@ -2570,7 +2535,7 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "slack_token",
         "secret",
-        re.compile(r"(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}+"),
+        _PATTERNS.compile("rule.slack_token"),
     ),
     # The path of an incoming webhook is its credential: anyone holding it can post.
     _Rule(
@@ -2586,9 +2551,7 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "discord_webhook",
         "secret",
-        re.compile(
-            r"discord(?:app)?\.com/api/(?:v[0-9]{1,2}/)?webhooks/([0-9]{5,20}/[A-Za-z0-9_-]{60,}+)"
-        ),
+        _PATTERNS.compile("rule.discord_webhook"),
         group=1,
     ),
     # Telegram bot token (id:AA...); "bot" glued before it in an API URL.
@@ -2616,12 +2579,10 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "azure_client_secret",
         "secret",
-        re.compile(
-            r"(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.-]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])"
-        ),
+        _PATTERNS.compile("rule.azure_client_secret"),
     ),
-    _Rule("anthropic_api_key", "secret", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}+")),
-    _Rule("google_oauth_token", "secret", re.compile(r"ya29\.[A-Za-z0-9_-]{20,}+")),
+    _Rule("anthropic_api_key", "secret", _PATTERNS.compile("rule.anthropic_api_key")),
+    _Rule("google_oauth_token", "secret", _PATTERNS.compile("rule.google_oauth_token")),
     # Current OpenAI keys are sk-proj-/sk-svcacct-/sk-admin- with "-" and "_" in the body.
     _Rule(
         "openai_style_api_key",
@@ -2639,7 +2600,7 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "google_api_key",
         "secret",
-        re.compile(r"AIza[0-9A-Za-z_-]{35}"),
+        _PATTERNS.compile("rule.google_api_key"),
     ),
     _Rule(
         "private_key_block",
@@ -2649,24 +2610,7 @@ _RULES: tuple[_Rule, ...] = (
         # output) is redacted to the end of the text rather than left exposed.
         # Also RFC 4716 (SSH2) armor, a PuTTY .ppk file's private lines and MAC, and an age
         # secret key.
-        re.compile(
-            # Any case and spacing: a hand-edited "-----begin  private\tkey-----" kept its body.
-            r"(?i:-----BEGIN[ \t]++(?:[A-Z0-9]+[ \t]++)*PRIVATE[ \t]++KEY(?:[ \t]++BLOCK)?-----)"
-            r"[\s\S]*?"
-            r"(?:(?i:-----END[ \t]++(?:[A-Z0-9]+[ \t]++)*PRIVATE[ \t]++KEY(?:[ \t]++BLOCK)?-----)"
-            r"|\Z)"
-            # "-" only inside a label word: a word able to take "----" ran each header on to
-            # the next one, a rescan of the rest of the text per header.
-            r"|(?i:---- BEGIN (?:[A-Z0-9]++(?:-[A-Z0-9]++)*+ ){0,8}PRIVATE KEY ----)[\s\S]*?"
-            r"(?:(?i:---- END (?:[A-Z0-9]++(?:-[A-Z0-9]++)*+ ){0,8}PRIVATE KEY ----)|\Z)"
-            # .ppk lines also indented, with trailing blanks, or in a JSON string (escaped \n).
-            r"|(?:(?<![A-Za-z0-9-])|(?<=\\[nr]))(?i:private-lines):[ \t]*+\d{1,6}[ \t]*+"
-            r"(?:\r?\n|\\r\\n|\\n)"
-            r"(?:[ \t]*+[A-Za-z0-9+/=]++[ \t]*+(?:\r?\n|\\r\\n|\\n|\Z))*+"
-            r"(?:[ \t]*+(?i:private-mac):[ \t]*+[0-9A-Fa-f]*+)?"
-            # Bech32 is one case throughout; the prefix is specific enough to match glued.
-            r"|(?i:AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58,}+)"
-        ),
+        _PATTERNS.compile("rule.private_key_block.2"),
     ),
     _Rule(
         "private_key_block",
@@ -2692,13 +2636,7 @@ _RULES: tuple[_Rule, ...] = (
         # One start per run of token characters ("-" included in the lookbehind): with \b,
         # "eyJ-eyJ-eyJ-..." restarted at every "eyJ" and rescanned the rest of the run. Text
         # glued before it (MY_eyJ..., tokeneyJ..., x-eyJ...) is skipped up to the run's first eyJ.
-        re.compile(
-            r"(?<![A-Za-z0-9_-])(?:(?!eyJ)[A-Za-z0-9_-])*+"
-            # Further segments too: a decoy "eyJabcdefghij." glued before a real token shifted
-            # the match by one segment and left its signature.
-            r"(eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+"
-            r"(?:\.[A-Za-z0-9_-]{8,}+)*+)"
-        ),
+        _PATTERNS.compile("rule.jwt"),
         group=1,
     ),
     _Rule(
@@ -2721,7 +2659,7 @@ _RULES: tuple[_Rule, ...] = (
             + r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
         ),
         group=1,
-        rest=re.compile(r"(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"']))*+"),
+        rest=_PATTERNS.compile("rest.cookie_header"),
     ),
     _list_rule(
         "cookie_header",
@@ -2769,10 +2707,7 @@ _EMAIL = _Rule(
     "email",
     "pii",
     # One start per run of address characters, bounded parts: linear on "a@a@a@...".
-    re.compile(
-        r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@"
-        r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){1,8}[A-Za-z]{2,63}(?![A-Za-z0-9-])"
-    ),
+    _PATTERNS.compile("email"),
 )
 EMAIL = _EMAIL
 
@@ -2892,7 +2827,7 @@ _TABLE_LABEL = re.compile(
 )
 # GFM's delimiter row, psql's (----+----) and a MySQL border (+----+----+). Matched on the
 # stripped line: blanks at both ends split quadratically.
-_DELIM_ROW = re.compile(r"[|+]?[ \t]*+:?-+:?[ \t]*+(?:[|+][ \t]*+:?-+:?[ \t]*+)*[|+]?")
+_DELIM_ROW = _PATTERNS.compile("named.delim_row")
 DELIM_ROW = _DELIM_ROW
 # A header column holds credentials only under an unambiguous name: a bare token, secret,
 # key or sig column is often a word list (| Token | ID |, CSV "token,count").
@@ -2915,13 +2850,13 @@ _CSV_HEADER_CELL = re.compile(
 )
 CSV_HEADER_CELL = _CSV_HEADER_CELL
 # sqlite3's a|b|c header, with no delimiter row: one-word cells only, so a shell pipe is not one.
-_PSV_HEADER_CELL = re.compile(r"[ \t]*[\w.-]{1,64}[ \t]*")
+_PSV_HEADER_CELL = _PATTERNS.compile("named.psv_header_cell")
 PSV_HEADER_CELL = _PSV_HEADER_CELL
 _CSV_CELL = {
     sep: re.compile(r"(?:^|" + sep + r")[ \t]*(\"(?:[^\"\n]|\"\"){0,4096}\"|[^" + sep + r"\n]*)")
     for sep in ",;"
 }
-_HTML_TABLE_TAG = re.compile(r"<(/?)(table|tr|t[dh])(?:\s[^<>]{0,256})?>", re.IGNORECASE)
+_HTML_TABLE_TAG = _PATTERNS.compile("named.html_table_tag")
 _HTML_CELL_TEXT = re.compile(r"(?:\s|<[^<>]{0,256}>)*+")
 # A type, flag or masked cell, not a value.
 _NOT_A_CELL_VALUE = re.compile(

@@ -30,7 +30,7 @@ import re
 import secrets
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any
+from typing import cast
 from urllib.parse import unquote_plus, urlsplit
 
 from agentsec import rules
@@ -868,15 +868,16 @@ SIGNALS: tuple[Signal, ...] = (
         r"|\bproblem\s+in\s+my\s+[\w-]+\s+language\s*:",
     ),
 )
-@dataclass(frozen=True)
-class Detector:
-    """A signal read on the text views by :meth:`InjectionScanner._i18n_hits` (the multilingual
-    rules and the intent matchers): ``pattern`` only needs a ``search(text) -> bool``-like
-    method. ``base`` is the English signal it extends: skipped when that already hit."""
 
-    name: str
-    weight: float
-    pattern: Any
+
+@dataclass(frozen=True)
+class Detector(Signal):
+    """A signal read by :meth:`InjectionScanner._i18n_hits` (the multilingual rules and the
+    intent matchers) instead of the view loop. It is in ``scanner.signals`` so callers that
+    re-score a result from the signal weights see it; ``pattern`` is a compiled regex or any
+    object with ``search(text) -> bool``. ``base`` is the English signal it extends: skipped
+    when that already hit."""
+
     base: str = ""
     lang: str = ""  # a multilingual rule's language; "" for the intent matchers (script-aware)
 
@@ -894,8 +895,7 @@ I18N_SIGNALS: tuple[Detector, ...] = tuple(
         r.id.split(".")[1],
     )
     for r in rules.load("detection", "multilingual").rules
-) + tuple(Detector(name, weight, near) for name, weight, near in INTENT)
-_I18N_WEIGHTS = {d.name: d.weight for d in I18N_SIGNALS}
+) + tuple(Detector(name, weight, cast(re.Pattern[str], near)) for name, weight, near in INTENT)
 # The scripts the ru, zh and ja rules need: a text without one skips them.
 _SCRIPTS = {
     "ru": re.compile("[\u0400-\u04ff]"),
@@ -1443,7 +1443,7 @@ class InjectionScanner:
         max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
     ) -> None:
         self.threshold = threshold
-        self.signals = SIGNALS + extra_signals
+        self.signals = SIGNALS + I18N_SIGNALS + extra_signals
         self.max_scan_chars = max_scan_chars
 
     @staticmethod
@@ -1587,7 +1587,6 @@ class InjectionScanner:
         result = self._scan(text)
         weight = (
             {s.name: s.weight for s in self.signals}
-            | _I18N_WEIGHTS
             | {"hidden_characters": 0.6}
         )
         if (tail := _nfkc_tail(text[: self.max_scan_chars], self.max_scan_chars)) is not None:
@@ -1667,6 +1666,8 @@ class InjectionScanner:
             )
 
         for sig in self.signals:
+            if isinstance(sig, Detector):
+                continue  # read below, on the folded and the NFKC texts
             if (
                 found(sig, *plain)
                 or (sig.name not in _RAW_ONLY and found(sig, *decoded))
@@ -1717,7 +1718,8 @@ class InjectionScanner:
         absent = {lang for lang, script in _SCRIPTS.items() if not script.search(joined)}
         return [
             d
-            for d in I18N_SIGNALS
+            for d in self.signals
+            if isinstance(d, Detector)
             if d.base not in hits
             and d.lang not in absent
             and any(d.pattern.search(t) for t in texts)

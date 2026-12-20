@@ -99,7 +99,7 @@ def test_gateway_outbound_timeout_follows_the_outbound_policy(
     """Not the group's mode: a secret outbound DLP would block or redact is never forwarded
     unchecked, even in a monitor group; where outbound only audits, the request goes on."""
     spin = Spin()
-    monkeypatch.setattr(gateway_app, "labelled", spin)  # inside the outbound screen
+    monkeypatch.setattr(gateway_app.screening, "labelled", spin)  # inside the outbound screen
     app, up, sink = app_for(tmp_path, mode, on_secret)
     start = time.monotonic()
     status, body = call(app, body=chat(SECRET))
@@ -120,7 +120,7 @@ def test_gateway_outbound_timeout_follows_the_outbound_policy(
 @pytest.mark.parametrize("mode", ["enforce", "monitor"])
 def test_gateway_input_screen_timeout_fails_closed(tmp_path, monkeypatch, mode):
     spin = Spin()
-    monkeypatch.setattr(gateway_app, "join_budget", spin)  # inside the input screen
+    monkeypatch.setattr(gateway_app.screening, "join_budget", spin)  # inside the input screen
     app, up, sink = app_for(tmp_path, mode)
     start = time.monotonic()
     status, body = call(app, body=chat("hello"))

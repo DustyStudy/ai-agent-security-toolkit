@@ -104,7 +104,7 @@ def test_any_audit_key_failure_at_start_up_is_a_config_error(tmp_path, monkeypat
     def broken(*a, **kw):
         raise error
 
-    monkeypatch.setattr(gateway_app, "AuditLogger", broken)
+    monkeypatch.setattr(gateway_app.core, "AuditLogger", broken)
     with pytest.raises(ConfigError, match="^audit "):
         Gateway(write_config(tmp_path), transport=FakeUpstream())
 

@@ -114,7 +114,7 @@ def scope(path, method, user, body=b""):
 
 
 def test_a_full_upstream_pool_answers_busy_and_does_not_starve_other_work(tmp_path, monkeypatch):
-    monkeypatch.setattr(gw, "MAX_CONCURRENT_UPSTREAM", 2)
+    monkeypatch.setattr(gw.common, "MAX_CONCURRENT_UPSTREAM", 2)
     release, entered = threading.Event(), threading.Semaphore(0)
     statuses = {}
 

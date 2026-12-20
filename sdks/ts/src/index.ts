@@ -256,19 +256,26 @@ function unb64(s: string): Buffer {
   return Buffer.from(s, "base64url");
 }
 
+/** A key's id: the first 16 hex characters of SHA-256 over the raw 32-byte Ed25519 public key. */
+export function kidFor(key: KeyObject): string {
+  const der = key.export({ format: "der", type: "spki" });
+  return createHash("sha256").update(der.subarray(der.length - 32)).digest("hex").slice(0, 16);
+}
+
 /**
  * The claims if `token` allows `tool(args)` now; else throws CredentialError. `args`: the
  * parsed arguments, or the raw request bytes (parsed with parseArgs).
  */
 export function verifyCredential(
   token: string,
-  publicKey: string | KeyObject,
+  publicKey: string | KeyObject | (string | KeyObject)[],
   tool: string,
   args: unknown,
   opts: VerifyOptions = {},
 ): Record<string, unknown> {
-  const key = typeof publicKey === "string" ? createPublicKey(publicKey) : publicKey;
-  if (key.asymmetricKeyType !== "ed25519") throw new Error("verify key must be Ed25519");
+  const keys = (Array.isArray(publicKey) ? publicKey : [publicKey]).map((k) => (typeof k === "string" ? createPublicKey(k) : k));
+  if (keys.length === 0) throw new Error("no verify key");
+  for (const k of keys) if (k.asymmetricKeyType !== "ed25519") throw new Error("verify key must be Ed25519");
   const parts = typeof token === "string" ? token.split(".") : [];
   if (parts.length !== 3 || token.length > 8192) throw new CredentialError("credential is not a JWT");
   const [h, b, s] = parts as [string, string, string];
@@ -280,7 +287,14 @@ export function verifyCredential(
     throw new CredentialError("credential is not a JWT");
   }
   if (header?.alg !== "EdDSA" || "crit" in header) throw new CredentialError("credential must be signed with EdDSA");
-  if (!edVerify(null, Buffer.from(`${h}.${b}`, "ascii"), key, unb64(s))) {
+  // The header's kid picks the key, so a rotation keeps verifying. An unknown kid is refused;
+  // a token without one (minted before agentsec 1.0) is tried against every key.
+  const kid = header.kid;
+  if (kid !== undefined && kid !== null && typeof kid !== "string") throw new CredentialError("credential kid is not a string");
+  const candidates = kid == null ? keys : keys.filter((k) => kidFor(k) === kid);
+  const signed = Buffer.from(`${h}.${b}`, "ascii");
+  const sigBytes = unb64(s);
+  if (!candidates.some((k) => edVerify(null, signed, k, sigBytes))) {
     throw new CredentialError("credential signature is invalid");
   }
   if (typeof claims !== "object" || claims === null) throw new CredentialError("credential claims are not an object");

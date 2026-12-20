@@ -197,6 +197,42 @@ def test_cli_rotate_refuses_an_unanchored_rotation(tmp_path, monkeypatch, capsys
     assert (tmp_path / "anchors" / "default" / "000000000003.json").exists()  # the rotation
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "word " * 19,  # 95 characters: below the old 96-character prefilter floor
+        "The quick brown fox jumps over the lazy dog, again and again.",
+        "\u05e9\u05dc\u05d5\u05dd <b>world</b> 12-34 &amp; *x* " * 3,
+    ],
+)
+def test_short_benign_text_runs_few_rules(text, monkeypatch):
+    # Work count, not time: every rule that runs a search passes the cancellation checkpoint.
+    # Was 180 per pass on a short text (535 for the Hebrew one), which made 10,000 argv items
+    # take ~8 s of a 10 s budget.
+    from agentsec.middleware import redact
+
+    calls = []
+    monkeypatch.setattr(redact, "checkpoint", lambda: calls.append(1))
+    redact.find_sensitive(text, max_scan_chars=len(text), include_email=True, raw=True)
+    assert len(calls) <= 12, len(calls)
+
+
+def test_each_character_is_folded_once_per_process(monkeypatch):
+    from agentsec.middleware import redact
+
+    seen = []
+
+    def counting(ch):
+        seen.append(ch)
+        return redact._fold_char(ch)
+
+    text = "\u05e9\u05dc\u05d5\u05dd \uff21\u200b x " * 5000
+    first = redact._folded(text, counting)
+    assert redact._folded(text, counting) == first
+    assert len(seen) == len(set(seen)) == 6  # was once per occurrence: 60,000 calls
+    assert first[0] == "".join(map(redact._fold_char, text))
+
+
 @pytest.mark.parametrize("interval", [float("nan"), float("inf"), 0.0])
 def test_interval_must_be_finite_and_positive(interval):
     with pytest.raises(ValueError):

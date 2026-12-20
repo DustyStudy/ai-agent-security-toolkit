@@ -11,12 +11,17 @@ G-L5  honeytokens matched only with their fixed scaffolding ("https://", "projec
 
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
+import threading
 
 import pytest
 
 from agentsec.sandbox import CommandDenied, ExecRule, SafeCommandRunner
 from agentsec.sandbox.subprocess_runner import _denied_spelling, _git_command_key
+from tests.test_gateway import USER, chat
+from tests.test_gateway_holdback import FakeStream, app_for, words
 from tests.test_secfix_laneC_sandbox_runner import GIT, _marker_cmd, _repo, _runner
 
 needs_git = pytest.mark.skipif(GIT is None, reason="git not installed")
@@ -160,3 +165,50 @@ def test_single_dash_spelling_is_refused_by_the_runner(tmp_path):
     for a in ("-output=x", "-output", "-outp"):
         with pytest.raises(CommandDenied, match="is denied"):
             runner.run("py", ["-c", "pass", a])
+
+
+# ------------------------------------------------------------------ G-L2: disconnect off the loop
+
+
+def test_a_disconnect_audits_and_closes_off_the_event_loop(tmp_path):
+    stream = FakeStream(pieces=words(400))
+    app, sink = app_for(tmp_path, stream)
+    seen: dict[str, str] = {}
+    audit = app._audit_cut_stream
+
+    def recording(*a):
+        seen["audit"] = threading.current_thread().name
+        return audit(*a)
+
+    app._audit_cut_stream = recording
+    close = stream._events
+
+    def events():
+        try:
+            yield from close()
+        finally:
+            seen["upstream_close"] = threading.current_thread().name
+
+    stream._events = events
+    scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions"}
+    scope |= {"headers": USER, "client": ("127.0.0.1", 1)}
+    body = json.dumps(chat(stream=True)).encode()
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        if message["type"] == "http.response.body" and len(sent) > 2:
+            raise OSError("client went away")
+        sent.append(message)
+
+    async def run():
+        seen["loop"] = threading.current_thread().name
+        await app(scope, receive, send)
+
+    asyncio.run(run())
+    assert stream.closed
+    assert any(r["event"] == "gateway_client_disconnected" for r in sink.records)
+    assert seen["audit"] != seen["loop"]
+    assert seen["upstream_close"] != seen["loop"]

@@ -76,7 +76,10 @@ class Near:
     def search(self, text: str) -> bool:
         langs = _scripts(text)
         found = [
-            (m.start(), m.end()) for lang, p in self.anchors if lang in langs for m in p.finditer(text)
+            (m.start(), m.end())
+            for lang, p in self.anchors
+            if lang in langs
+            for m in p.finditer(text)
         ]
         if not found:
             return False

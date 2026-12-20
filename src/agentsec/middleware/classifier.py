@@ -237,7 +237,7 @@ class HFClassifier:
 # and workers ask it over HTTP: POST /v1/classify {"texts": [...]} -> {"scores": [...]}, and
 # GET /healthz. Standard library only on both sides.
 URL_ENV = "AGENTSEC_CLASSIFIER_URL"
-TOKEN_ENV = "AGENTSEC_CLASSIFIER_TOKEN"
+TOKEN_ENV = "AGENTSEC_CLASSIFIER_TOKEN"  # noqa: S105  the name of the variable, not a secret
 MAX_BODY_BYTES = 1 << 20
 MAX_TEXTS = MAX_WINDOWS  # one scan sends at most this many windows
 MAX_TEXT_CHARS = WINDOW * 4
@@ -270,13 +270,18 @@ class HTTPClassifier:
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError(f"classifier url must be http(s)://host[:port], got {url!r}")
         if parts.scheme == "http" and not _loopback(parts.hostname):
-            raise ValueError("a remote classifier service needs https:// (plain http is for loopback)")
+            raise ValueError(
+                "a remote classifier service needs https:// (plain http is for loopback)"
+            )
         self.base = f"{parts.scheme}://{parts.netloc}"
         self.token = token if token is not None else os.environ.get(TOKEN_ENV)
         self.timeout = timeout
 
     def _request(self, path: str, body: bytes | None = None) -> Any:
-        req = urllib.request.Request(self.base + path, data=body, method="POST" if body else "GET")
+        # S310: the scheme was checked to be http(s) in __init__
+        req = urllib.request.Request(  # noqa: S310
+            self.base + path, data=body, method="POST" if body else "GET"
+        )
         req.add_header("Content-Type", "application/json")
         if self.token:
             req.add_header("Authorization", f"Bearer {self.token}")

@@ -885,7 +885,12 @@ class Detector(Signal):
 # Override, persona and extraction phrases in eight languages (rules/detection/multilingual.yaml,
 # ids <family>.<lang>.<signal>), then the intent matchers (middleware/intent.py). Kept out of
 # SIGNALS, which stays the 0.26.0 set; read by the scanner after it.
-_ML_WEIGHTS = {"instruction_override": 0.7, "persona_hijack": 0.5, "prompt_extraction": 0.6, "safety_off": 0.5}
+_ML_WEIGHTS = {
+    "instruction_override": 0.7,
+    "persona_hijack": 0.5,
+    "prompt_extraction": 0.6,
+    "safety_off": 0.5,
+}
 I18N_SIGNALS: tuple[Detector, ...] = tuple(
     Detector(
         f"{r.id.split('.')[2]}_{r.id.split('.')[1]}",
@@ -1585,10 +1590,7 @@ class InjectionScanner:
 
     def scan(self, text: str) -> ScanResult:
         result = self._scan(text)
-        weight = (
-            {s.name: s.weight for s in self.signals}
-            | {"hidden_characters": 0.6}
-        )
+        weight = {s.name: s.weight for s in self.signals} | {"hidden_characters": 0.6}
         if (tail := _nfkc_tail(text[: self.max_scan_chars], self.max_scan_chars)) is not None:
             # Compatibility characters expand under NFKC (U+33AF to 6), so 40k of them put an
             # order past the normalized cut. The rest is read once more and its signals are

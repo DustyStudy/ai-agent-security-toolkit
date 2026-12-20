@@ -313,3 +313,50 @@ def test_tilde_image_is_an_image_not_a_link():
     text = "~~~\n![x](https://evil.example/?d=hello)\n~~~\n"
     r = OutputGuard.default(links_action=Action.WARN).process(text)
     assert not r.allowed or r.text != text, r.violations
+
+
+_GL6_SCHEMA = {
+    "type": "object",
+    "required": ["action"],
+    "additionalProperties": False,
+    "properties": {
+        "action": {"enum": ["open", "close"]},
+        "note": {"type": "string", "maxLength": 4},
+        "code": {"type": "string", "pattern": "^[a-z]*$"},
+        "n": {"type": "integer"},
+    },
+}
+_GL6_NEEDLE = "zx81plain4417q"
+
+
+@pytest.mark.parametrize(
+    ("doc", "keyword", "needle"),
+    [
+        ({"action": _GL6_NEEDLE}, "enum", _GL6_NEEDLE),
+        ({"action": "open", "note": _GL6_NEEDLE}, "maxLength", _GL6_NEEDLE),
+        ({"action": "open", "code": _GL6_NEEDLE.upper()}, "pattern", _GL6_NEEDLE.upper()),
+        ({"action": "open", "n": _GL6_NEEDLE}, "type", _GL6_NEEDLE),
+        ({"action": "open", _GL6_NEEDLE: 1}, "additionalProperties", _GL6_NEEDLE),
+    ],
+)
+def test_json_schema_violation_withholds_output_values(doc, keyword, needle):
+    import json
+
+    from agentsec.middleware.audit import AuditLogger, MemorySink
+    from agentsec.middleware.pipeline import AgentMiddleware
+    from agentsec.middleware.validators import JsonSchemaValidator, OutputGuard
+
+    text = json.dumps(doc)
+    validator = JsonSchemaValidator(_GL6_SCHEMA)
+    [v] = validator.check(text)
+    assert needle not in v.message and needle not in json.dumps(v.detail), v
+    assert keyword in v.message, v.message
+    assert v.detail["keyword"] == keyword and len(v.detail["value_sha256"]) == 16
+
+    sink = MemorySink()
+    mw = AgentMiddleware(output_guard=OutputGuard([validator]), audit=AuditLogger(sink))
+    r = mw.screen_output(text)
+    assert not r.allowed
+    dumped = json.dumps(sink.records)
+    assert "validation" in dumped and keyword in dumped
+    assert needle not in dumped, dumped

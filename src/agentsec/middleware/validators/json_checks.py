@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from typing import Any
@@ -56,6 +57,13 @@ def _too_deep(doc: Any, limit: int = MAX_JSON_DEPTH) -> bool:
     return False
 
 
+def _error_detail(err: jsonschema.ValidationError) -> dict[str, Any]:
+    """The failing value as a value-free fingerprint (the value itself is withheld output)."""
+    value = json.dumps(err.instance, sort_keys=True, ensure_ascii=False, default=str)
+    digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return {"value_sha256": digest, "keyword": err.validator}
+
+
 class JsonSchemaValidator:
     """For agents whose output feeds a parser: require valid JSON matching a schema."""
 
@@ -102,11 +110,15 @@ class JsonSchemaValidator:
             errors = sorted(self._validator.iter_errors(doc), key=lambda e: list(e.path))
         except RecursionError:
             return [Violation(self.name, "output is nested too deeply to validate", self.action)]
+        # Name the schema path, not err.message or the instance path: both quote model output
+        # (the failing value, or an unexpected key), and the message reaches the audit log.
         return [
             Violation(
                 self.name,
-                f"{'/'.join(str(p) for p in err.absolute_path) or '<root>'}: {err.message}",
+                f"{'/'.join(str(p) for p in err.absolute_schema_path) or '<root>'}: "
+                f"fails {err.validator!r}",
                 self.action,
+                detail=_error_detail(err),
             )
             for err in errors
         ]

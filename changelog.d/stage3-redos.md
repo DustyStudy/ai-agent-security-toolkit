@@ -11,3 +11,8 @@
 - DLP custom detectors: the ReDoS gate also probes a 64 KB run of each repeated group's unit and of each example, so a pattern whose slow input repeats several characters (`\b(?:\d{3}-)+\d{4}\b` on `000-000-...`) is refused at load.
 - Output checks (dangerous content, bidi, exfil image classification) no longer skip HTML inside a tilde fence, or inside a backtick fence with a blank line or an inner fence-length run in its body: Python-Markdown renders that HTML live (without fenced_code a tilde fence is text and a blank line ends the backtick code span), so `<img onerror>`, `<form>` and `<meta refresh>` there were delivered under `active_content: block`. `outside_fences` (the prose view used by the LiteLLM tool-call checks) is unchanged.
 - Exfil, egress-allowlist and blocklist violation messages no longer carry the flagged URL's host, which is withheld output and reached the audit log; `detail` holds a `host_sha256` fingerprint instead.
+- `JsonSchemaValidator` violation messages no longer quote the failing value or name an output key (jsonschema's message and the instance path both reached the audit log): they name the schema path and keyword (`properties/action/enum: fails 'enum'`), and `detail` holds `value_sha256` and `keyword`.
+
+## Changed
+
+- HTML inside a tilde fence, or inside a backtick fence with a blank line, is now checked as rendered HTML (Python-Markdown renders it live): such blocks can now be flagged by the dangerous-content, bidi and exfil checks.

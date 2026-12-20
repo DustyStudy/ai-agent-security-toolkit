@@ -323,6 +323,33 @@ def test_sqlite_purges_expired_rows(tmp_path: Path) -> None:
     s.close()
 
 
+def test_sqlite_checkpoints_in_the_background_and_the_wal_stays_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentsec.state.sqlite as backend
+
+    monkeypatch.setattr(backend, "CHECKPOINT_EVERY_S", 0.05)
+    path = tmp_path / "w.db"
+    wal = Path(f"{path}-wal")
+    s = SqliteStore(path, "t")
+    assert s._db is not None
+    # Commits checkpoint only as a backstop, which caps the WAL at about 40 MB.
+    backstop = s._db.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+    assert backstop == backend.WAL_BACKSTOP_PAGES
+    for i in range(1500):  # about 1500 WAL pages: under the backstop, over SQLite's 1000
+        s.set(f"a{i}", b"v")
+    first = wal.stat().st_size
+    time.sleep(0.5)  # idle: the background thread finishes a checkpoint
+    for i in range(1500):
+        s.set(f"b{i}", b"v")
+    # Checkpointed, the WAL restarts from its start and is reused: it did not double.
+    assert wal.stat().st_size < first * 1.5
+    thread = s._checkpointer
+    assert thread is not None and thread.is_alive()
+    s.close()
+    assert not thread.is_alive()
+
+
 @pytest.mark.parametrize(
     ("url", "path"),
     [

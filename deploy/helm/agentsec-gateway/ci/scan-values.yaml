@@ -1,0 +1,22 @@
+# Placeholder values so scanners (trivy config) can render the chart. Not for installs:
+# every name below is a stand-in, and the chart's required-value checks stay in force.
+config:
+  identity:
+    mode: proxy_jwt
+    proxy_jwt:
+      header: x-example-jwt-assertion
+      issuer: https://idp.example.invalid
+      audience: example-audience
+      jwks_url: https://idp.example.invalid/keys
+networkPolicy:
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          ns: example-ingress
+  egress:
+    upstreams:
+      - ipBlock:
+          cidr: 192.0.2.0/24
+    jwks:
+      - ipBlock:
+          cidr: 198.51.100.0/24

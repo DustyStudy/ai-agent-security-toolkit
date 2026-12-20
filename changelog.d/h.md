@@ -10,3 +10,6 @@
 
 ## Breaking (upgrade note)
 - Helm (gateway chart): `headerMode.allowAnyLoopbackPeer` is removed. Header mode now always needs `config.identity.header_secret`, because the gateway refuses to start without it.
+
+## Changed
+- CI: the trivy config scan renders each Helm chart with its `ci/scan-values.yaml` placeholder values, so neither chart is skipped. Real installs still need their own values.

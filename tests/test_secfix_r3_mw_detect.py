@@ -13,7 +13,17 @@ from agentsec.middleware.validators import (
     MaxLengthValidator,
     OutputGuard,
 )
+from agentsec.middleware.validators.base import redact_hmac, redact_key
 from agentsec.sandbox.blocklist import Blocklist
+
+_KEY = b"t" * 32  # test fingerprint_key: violation details name the host only as host_hmac
+
+
+def _flags(v, host: str) -> bool:
+    """The violation is for ``host``, named by its keyed fingerprint and not in the message."""
+    mac = redact_hmac(redact_key(_KEY), host)
+    return (v.detail or {}).get("host_hmac") == mac and host not in v.message
+
 
 _LEAKS = [
     # A quote inside an unquoted value is an ordinary character, not the start of a value.
@@ -46,13 +56,15 @@ def test_zero_click_html_fetch_never_reaches_output(text: str) -> None:
 @pytest.mark.parametrize("text", _LEAKS)
 def test_zero_click_html_fetch_reads_as_image(text: str) -> None:
     # Allowing ok.example must not hide the attacker candidate behind it.
-    found = ExfilLinkValidator(["ok.example"], links_action=None).check(text)
-    assert any("image" in v.message and "attacker.example" in v.message for v in found)
+    found = ExfilLinkValidator(["ok.example"], links_action=None, fingerprint_key=_KEY).check(text)
+    assert any("image" in v.message and _flags(v, "attacker.example") for v in found), found
 
 
 def test_ping_is_decoded_before_it_is_split() -> None:
-    found = ExfilLinkValidator(["ok.example"]).check('<a ping="//ok.example/x&#32;//evil.test/y">')
-    assert any("evil.test" in v.message for v in found)
+    found = ExfilLinkValidator(["ok.example"], fingerprint_key=_KEY).check(
+        '<a ping="//ok.example/x&#32;//evil.test/y">'
+    )
+    assert any(_flags(v, "evil.test") for v in found), found
 
 
 def test_quoted_values_still_read() -> None:

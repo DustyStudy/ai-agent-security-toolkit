@@ -123,7 +123,7 @@ classifier. The method and the sets are in `tests/heldout/README.md`; run
 
 | Set | Caught | Benign flagged |
 |---|---|---|
-| Blind held-out, 0.26.0 scanner | 6 / 96 | n/a |
+| Blind held-out, 0.26.0 scanner | 6 / 96 | 0 / 56 |
 | Blind held-out, 1.0 scanner | **61 / 96 (63.5%)** | **0 / 56** |
 | Benign corpus (620 texts), 1.0 vs 0.26.0 | n/a | 9 / 620 both (all quotations of attacks in docs) |
 

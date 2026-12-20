@@ -512,6 +512,12 @@ class ToolGuard:
         if found is not None and found.blocked:
             kinds = sorted({m.kind for m in found.matches if m.action == "block"})
             reasons.append(f"sensitive data in arguments ({', '.join(kinds)})")
+            if "scan_limit" in kinds:
+                # Denied whatever else is found: the pattern and content passes over an
+                # argument this size take seconds, past a hook's time limit.
+                return Decision(
+                    Verdict.DENY, call.name, (*reasons, *self.too_long(call)), dlp_matches=dlp
+                )
         for arg_name in args:
             if arg_name not in rule.args and not rule.allow_extra_args:
                 reasons.append(f"unexpected argument {arg_name!r}")
@@ -556,6 +562,26 @@ class ToolGuard:
         if needs_approval:
             return decide(Verdict.APPROVE, tuple(needs_approval))
         return decide(Verdict.ALLOW)
+
+    def scan_limited(self, call: ToolCall) -> bool:
+        """Whether the DLP scan limit alone denies ``call`` (see :meth:`_builtin_evaluate`)."""
+        if self.dlp is None or not isinstance(call.arguments, dict):
+            return False
+        found = self.dlp.scan_args(call.arguments, call.name)
+        return any(m.kind == "scan_limit" and m.action == "block" for m in found.matches)
+
+    def too_long(self, call: ToolCall) -> list[str]:
+        """The ``max_length`` violations of ``call``'s declared string arguments."""
+        rule = self.policy.tools.get(call.name) if isinstance(call.name, str) else None
+        if rule is None or not isinstance(call.arguments, dict):
+            return []
+        return [
+            f"argument {name!r}: longer than {arg.max_length} characters"
+            for name, arg in rule.args.items()
+            if isinstance(value := call.arguments.get(name), str)
+            and arg.max_length is not None
+            and len(value) > arg.max_length
+        ]
 
     def _arg_reasons(
         self, call: ToolCall, rule: ToolRule, egress: list[dict[str, Any]], *, resolve: bool

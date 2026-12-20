@@ -72,6 +72,9 @@ BLOCK = 2  # the only exit code Claude Code treats as "do not run the tool"
 # PostToolUse result is still scanned (see _scan_result).
 NOT_GATED = frozenset({"PostToolUse", "PostToolUseFailure"})
 DNS_TIMEOUT = 5.0  # seconds per host
+# Largest hook event read from stdin; more is never read, and blocks (exit 2). Far above
+# what the scan reads of one result (_MAX_PIECES), so only a runaway event reaches it.
+MAX_EVENT_BYTES = 8 << 20
 _MAX_PIECES = 4  # more pieces of a long tool result scanned after the first (see _scan_result)
 _OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across a cut is read
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
@@ -624,8 +627,8 @@ def handle(
     # Git runs outside the lock: it can take seconds, and every other hook would wait.
     blocked = commit_secrets(command, cwd, name) if command is not None and local_checks else []
     own_remote = own_remote and local_checks
-    if command is not None and name == "Bash":
-        blocked += _spliced(policy, name, command)
+    if command is not None and name == "Bash" and not ToolGuard(policy).scan_limited(call):
+        blocked += _spliced(policy, name, command)  # only adds denials: skipped when denied
     start = git_snapshot(cwd) if own_remote and cwd is not None and not path.exists() else None
     if event_name == "PreToolUse":
         # Resolve only a call nothing else blocks or asks about: a lookup of

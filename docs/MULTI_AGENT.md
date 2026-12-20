@@ -82,10 +82,12 @@ The taint lives in the state store under `agentsec:flow:taint:<conversation_id>`
 another replica, a Bedrock action-group Lambda or a remote agent called over A2A that opens the
 same id on the same store sees it, and `child(session)` children write to it too.
 
-Bind `conversation_id` to the authenticated conversation, never to an id the client or a
-remote agent chooses: a fresh id is a fresh, untainted session. For A2A, the calling side passes
-its conversation id to the callee over its authenticated channel, and the callee opens
-`shared_session(store, that_id)`.
+**The conversation id must come from the server side**: derived from the authenticated caller,
+or an id your server issued and stored itself. Never take it from client input (a request
+field, a header, or an A2A message the peer controls). A client that can pick the id can pick
+a fresh one, get a fresh, untainted session, and escape the taint rule. For A2A, the callee
+maps the authenticated calling agent and its server-issued conversation to the id. It does not
+trust an id named in the message body.
 
 Only taint and its source names are shared through the store. Call counters, write-back
 fingerprints and value labels stay in the process. The source list is updated read-modify-write,

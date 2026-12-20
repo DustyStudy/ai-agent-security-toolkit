@@ -10,6 +10,7 @@ AuditLogger serialises a file's chain within a process (give each process its ow
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import time
@@ -20,10 +21,17 @@ from typing import Any
 from agentsec.sandbox import Session
 from agentsec.state import StateError, StateStore
 
-__all__ = ["SessionBusy", "StoreSessions"]
+__all__ = ["SessionBusy", "StoreSessions", "session_key"]
 
 LEASE_S = 30.0  # a crashed holder's lease runs out after this
 WAIT_S = 10.0  # how long a check waits for another replica holding the session
+
+
+def session_key(caller: str, session: str | None = None) -> str:
+    """The store id of ``caller``'s session (or of the session its credential bound)."""
+    # Callers share no state: one caller cannot taint, or reset, another's session.
+    bound = "" if session is None else f"\0{session}"
+    return hashlib.sha256(f"{caller}{bound}".encode()).hexdigest()
 
 
 class SessionBusy(StateError):
@@ -105,3 +113,14 @@ class StoreSessions:
         if source not in record["taint"]:
             record["taint"].append(source)
             self._write(session_id, record)
+
+    def clear(self, caller: str, session: str | None = None) -> bool:
+        """Drop ``caller``'s session record (taint and call counts); True if there was one.
+
+        An operator's deliberate reset: no client request can do this.
+        """
+        sid = session_key(caller, session)
+        with self.locked(sid):
+            existed = self._store.get(f"session:{sid}") is not None
+            self._store.delete(f"session:{sid}")
+        return existed

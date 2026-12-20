@@ -97,7 +97,7 @@ TTL.
 ### PDP bearer tokens (static)
 
 Token file lines: `<caller> <token> [expires=2027-03-31T00:00:00Z]`. The PDP re-reads the
-file when its mtime or size changes (checked every `--token-poll` seconds, default 2, on
+file when its contents change (checked every `--token-poll` seconds, default 2, on
 every OS) and at once on `SIGHUP` (POSIX). No restart is needed:
 
 1. Add a line with the new token for the same caller.

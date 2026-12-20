@@ -191,7 +191,7 @@ class HFClassifier:
         except ImportError as exc:  # pragma: no cover - exercised without the extra
             raise RuntimeError(
                 "the ML injection classifier needs the 'classifier' extra: "
-                "pip install 'agentsec[classifier]'"
+                'pip install "ai-agent-security-toolkit[classifier]"'
             ) from exc
         self.labels = frozenset(label.upper() for label in injection_labels)
         self.batch_size = batch_size

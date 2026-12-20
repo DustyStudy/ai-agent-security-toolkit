@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from agentsec import profiles
+from agentsec import metrics, profiles
 from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
 from agentsec.types import Action, Outcome, action_for_risk, check_tiers
 
@@ -238,9 +238,17 @@ class HFClassifier:
 # GET /healthz. Standard library only on both sides.
 URL_ENV = "AGENTSEC_CLASSIFIER_URL"
 TOKEN_ENV = "AGENTSEC_CLASSIFIER_TOKEN"  # noqa: S105  the name of the variable, not a secret
-MAX_BODY_BYTES = 1 << 20
 MAX_TEXTS = MAX_WINDOWS  # one scan sends at most this many windows
 MAX_TEXT_CHARS = WINDOW * 4
+# The client sends UTF-8 (:func:`_body`): a character is at most 6 bytes (a control character or
+# lone surrogate written as a \\uXXXX escape), so the largest scan a client sends always fits.
+MAX_BODY_BYTES = max(1 << 20, MAX_TEXTS * (WINDOW * 6 + 4) + 64)
+
+
+def _body(texts: list[str]) -> bytes:
+    """The request body for ``texts``: UTF-8, not ASCII escapes (an astral character is 4
+    bytes, not 12); a lone surrogate is written as its JSON escape, as ``ensure_ascii`` did."""
+    return json.dumps({"texts": texts}, ensure_ascii=False).encode("utf-8", "backslashreplace")
 
 
 def _loopback(host: str) -> bool:
@@ -291,7 +299,7 @@ class HTTPClassifier:
             return json.loads(resp.read(MAX_BODY_BYTES))
 
     def __call__(self, texts: list[str]) -> list[float]:
-        out = self._request("/v1/classify", json.dumps({"texts": texts}).encode())
+        out = self._request("/v1/classify", _body(texts))
         return [float(x) for x in out["scores"]]
 
     def ping(self) -> bool:
@@ -407,8 +415,10 @@ class EnsembleScanner(InjectionScanner):
 
     ``score`` is the larger of the regex score and the classifier's probability; the result is
     flagged when either flags (the classifier at ``classifier_threshold``) and then names the
-    signal ``ml_classifier``. If the classifier fails the regex result stands and
-    ``ml_classifier_error`` is added; with ``fail_closed=True`` that also flags the text.
+    signal ``ml_classifier``. If the classifier fails, ``ml_classifier_error`` is added and
+    counted (``agentsec_decisions_total{surface="middleware",reason_code=
+    "injection.classifier_error"}``); with ``fail_closed=True`` the text is flagged, otherwise
+    the regex result stands and :func:`scan_outcome` reports it as a degraded ``log``.
     """
 
     def __init__(
@@ -479,6 +489,12 @@ class EnsembleScanner(InjectionScanner):
         prob = self.probability(text)
         if prob is None:
             result.signals.append(SIGNAL_ERROR)
+            metrics.REGISTRY.record_decision(
+                "middleware",
+                "block" if self.fail_closed else "log",
+                "injection.classifier_error",
+                0.0,
+            )
             if self.fail_closed:
                 result.score = 1.0
                 result.flagged = True
@@ -526,6 +542,15 @@ def _scan_outcome(result: ScanResult, tiers: tuple[float, float, float]) -> Outc
     action = action_for_risk(result.score, tiers)
     if result.flagged and action in (Action.ALLOW, Action.LOG):
         action = Action.ASK
+    if action is Action.ALLOW and SIGNAL_ERROR in result.signals:
+        # Fail open, but visibly: the regex result stands and the record says it was degraded.
+        return Outcome(
+            Action.LOG,
+            "injection.classifier_error",
+            "degraded: the injection classifier failed and only the regex scanner ran; "
+            "check the model or service",
+            result.score,
+        )
     if action is Action.ALLOW:
         return Outcome(Action.ALLOW, risk=result.score)
     code = "injection.classifier" if SIGNAL in result.signals else "injection.pattern"
@@ -552,11 +577,11 @@ def build_scanner(
     The model is a classifier service (``url``, or ``$AGENTSEC_CLASSIFIER_URL``: see
     :func:`serve`) or, without one, a local Hugging Face model.
 
-    ``enabled: true`` in the block is a demand: a missing extra, model or service is an error,
-    and ``fail_closed`` applies. When only the profile turns the classifier on (``strict``), it
-    is a preference: if the service does not answer or the model cannot be loaded, the regex
-    scanner is returned with one warning, and a later failure of the classifier leaves the regex
-    result standing (``ml_classifier_error`` is recorded) instead of blocking.
+    ``enabled: true`` in the block is a demand: a missing extra, model or service is an error.
+    When only the profile turns the classifier on (``strict``), it is a preference: if the
+    service does not answer or the model cannot be loaded, the regex scanner is returned with
+    one warning. Either way ``fail_closed`` (on in ``strict``) applies to a classifier that was
+    built: a later error or timeout flags the text instead of leaving the regex result standing.
 
     ``service_only``: a profile-derived preference uses only a classifier service (``url`` or
     ``$AGENTSEC_CLASSIFIER_URL``), never a model loaded in this process, and falls back to the
@@ -589,7 +614,7 @@ def build_scanner(
     return EnsembleScanner(
         clf,
         classifier_threshold=float(setting("threshold")),
-        fail_closed=bool(setting("fail_closed")) and demanded,
+        fail_closed=bool(setting("fail_closed")),
         channels=frozenset(cfg.get("channels") or DEFAULT_CHANNELS),
     )
 

@@ -208,6 +208,28 @@ def test_tainted_mcp_state_whose_taint_is_not_stored_is_not_swept(tmp_path, monk
     assert "bob" not in mcp._states  # taint stored: may go
 
 
+def test_port_forward_failures_cannot_rate_limit_the_sidecar(tmp_path, monkeypatch):
+    """A6: the sidecar (loopback, with the header secret) is never 429'd by failures that a
+    port-forward client (loopback, no secret) runs up; that client is still limited."""
+    from tests.test_gateway import USER, call, chat
+    from tests.test_secure_defaults_identity import SECRET
+
+    monkeypatch.setenv("AGENTSEC_TEST_HDR", SECRET)
+    app = Gateway(
+        write_config(
+            tmp_path,
+            extra="identity: {mode: header, header_secret: env:AGENTSEC_TEST_HDR}\n"
+            "listen: {auth_failures_per_min: 3}\n",
+        ),
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+    )
+    sidecar = [*USER, (b"x-agentsec-proxy-secret", SECRET.encode())]
+    assert [call(app, body=chat(), headers=USER)[0] for _ in range(4)] == [401, 401, 401, 429]
+    assert call(app, body=chat(), headers=sidecar)[0] == 200
+    assert call(app, body=chat(), headers=USER)[0] == 429
+
+
 def test_shared_risk_window_checks_a_bounded_number_of_messages():
     """B4: novel() with a shared store makes at most MAX_SHARED_NOVEL_CHECKS store calls a
     request; older messages count as new (the safe direction)."""

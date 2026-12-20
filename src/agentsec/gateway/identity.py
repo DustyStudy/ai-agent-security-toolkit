@@ -174,7 +174,11 @@ class IdentityMixin:
 
     async def _identify(self, scope: Scope, request_id: str) -> tuple[str, tuple[str, ...]]:
         """``(user, groups)``, after the per-address limit on failed authentication."""
-        store = self._auth_failure_store()
+        # A peer that already proved it is the identity source (header mode: loopback with the
+        # header secret; mtls: an allowed client certificate) is not limited: a port-forward
+        # client shares the sidecar's loopback address and must not 429 it. Unproven peers are.
+        proven = self._proxy_jwt is None and self._header_source_ok(scope)
+        store = None if proven else self._auth_failure_store()
         # Fixed one-minute windows: a key per address and minute, gone a minute later.
         key = f"authfail:{_peer(scope) or '-'}:{int(time.time() // 60)}"
         # Off the event loop: a slow Redis or a locked sqlite file must not stall every request.

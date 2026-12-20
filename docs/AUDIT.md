@@ -25,6 +25,10 @@ from agentsec.middleware.anchor import load_chain_key
 logger = AuditLogger(FileSink("audit.jsonl"), chain_key=load_chain_key())
 ```
 
+With `AGENTSEC_AUDIT_KEY` unset, `load_chain_key()` returns the first-run default key, the same one a
+logger uses when `chain_key` is left out. Only `AGENTSEC_AUDIT_KEY=none` (or `chain_key=None`) runs
+unkeyed.
+
 Key sources (`AGENTSEC_AUDIT_KEY` or `load_chain_key(spec)`):
 
 - `file:PATH`: hex key in a file only its owner can read (refused if group/other can read it).

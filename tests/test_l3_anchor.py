@@ -40,7 +40,7 @@ def test_load_chain_key_env_file_kms(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTSEC_AUDIT_KEY", f"file:{f}")
     assert load_chain_key() == KEY
     monkeypatch.delenv("AGENTSEC_AUDIT_KEY")
-    assert load_chain_key() is None
+    assert load_chain_key("") is None
 
     class FakeKms:
         def decrypt(self, CiphertextBlob, EncryptionContext):  # noqa: N803 - boto3 names

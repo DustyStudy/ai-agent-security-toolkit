@@ -64,7 +64,7 @@ def _chain_keys(args: argparse.Namespace) -> tuple[list[bytes], bool]:
     keys = [k for k in (load_chain_key(s) for s in specs) if k is not None]
     if specs:
         return keys, False
-    default = load_chain_key()
+    default = load_chain_key(os.environ.get(ENV_CHAIN_KEY) or "")  # never makes a key
     if default is not None:
         return [default], False
     if os.environ.get(ENV_CHAIN_KEY):

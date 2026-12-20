@@ -512,6 +512,21 @@ _GIT_REFUSED_SUBCOMMANDS = (
     "range-diff", "difftool", "mergetool", "hook", "filter-branch", "send-email", "imap-send",
     "daemon", "instaweb",
 )  # fmt: skip
+# Refused for what they do rather than for config they read.
+_GIT_ESCAPING_SUBCOMMANDS = {
+    # start/register add an OS scheduled job that runs git later with none of the config pins,
+    # timeout or namespace below; run --schedule's prefetch fetches every remote.
+    "maintenance": "it schedules git runs outside the runner (no config pins, timeout or "
+    "namespace)",
+    # Runs `git -C <repo> <any subcommand>` for each repository a config key names: every check
+    # here reads args[0], and the repositories are never checked against cwd_roots.
+    "for-each-repo": "it runs any git subcommand, in repositories its config names, past "
+    "these checks",
+    # Transport helpers run as subcommands: remote-ext runs the command its argument names,
+    # remote-fd talks over file descriptors its argument names. Nothing needs them directly.
+    "remote-ext": "it is a transport helper that runs the command its argument names",
+    "remote-fd": "it is a transport helper for file descriptors its argument names",
+}
 # Subcommand spelling: Windows finds libexec scripts (git-<name>) case-insensitively, so
 # "Filter-Branch" would get past the lists above, and "--" names internal helpers
 # (difftool--helper, submodule--helper foreach, web--browse) that run commands.
@@ -543,10 +558,14 @@ _GIT_COMMAND_KEYS = re.compile(
     r"|web\.browser|(difftool|mergetool)\..+\.(cmd|path)"
 )
 # Transport commands: refused for subcommands that reach a remote (and all, in a partial clone).
+# The plumbing counts too: http-fetch/http-push and the remote-<scheme> helpers ask
+# credential.helper and core.askPass on a 401, and git-lfs asks `git credential`.
 _GIT_NETWORK_KEYS = re.compile(r"core\.(sshcommand|gitproxy|askpass)|credential\.(.+\.)?helper")
 _GIT_NETWORK_SUBCOMMANDS = frozenset({
-    "fetch", "pull", "push", "ls-remote", "clone", "submodule", "remote", "maintenance",
-    "fetch-pack", "send-pack", "request-pull", "credential",
+    "fetch", "pull", "push", "ls-remote", "clone", "submodule", "remote",
+    "fetch-pack", "send-pack", "request-pull", "credential", "http-fetch", "http-push",
+    "remote-http", "remote-https", "remote-ftp", "remote-ftps", "upload-pack", "receive-pack",
+    "lfs",
 })  # fmt: skip
 # Signing programs: refused for subcommands that sign or verify, and for a signature format
 # (%G?, %(signature)) or --show-signature (log.showSignature is pinned off).
@@ -593,7 +612,9 @@ def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
         if signs and _GIT_GPG_KEYS.fullmatch(key):
             return key
         # An alias ("!cmd" runs a command); git only consults it when no builtin has the name.
-        if sub and key == f"alias.{sub.lower()}":
+        # Newer git also reads [alias "name"] command = ... (alias.<name>.command); any key in
+        # that subsection is refused.
+        if sub and (key == f"alias.{sub.lower()}" or key.startswith(f"alias.{sub.lower()}.")):
             return key
         if _GIT_COMMAND_KEYS.fullmatch(key):
             benign = (
@@ -1036,6 +1057,13 @@ def _denied_spelling(arg: str, denied: str) -> bool:
         name = arg.split("=", 1)[0].replace("_", "-")
         # getopt_long accepts any unambiguous prefix, so "--outp" means "--output".
         return len(name) > 2 and denied.replace("_", "-").startswith(name)
+    if denied.startswith("--") and arg.startswith("-") and len(arg) > 1:
+        # Go's flag package reads "-name" (and "-name=x") as "--name"; getopt_long_only also
+        # takes a prefix. One or two letters are left alone: a short option or a cluster
+        # ("-am" is -a -m in git commit). A longer cluster that happens to spell a prefix of
+        # the denied name fails closed.
+        name = arg[1:].split("=", 1)[0].replace("_", "-")
+        return len(name) > 2 and denied[2:].replace("_", "-").startswith(name)
     if len(denied) > 2 and denied[0] == "-" and denied[1] != "-":
         # A single-dash long name ("-Command"): pwsh takes any prefix in any case, one or two
         # dashes ("--command") and "-Command:value". Shorter prefixes ("-C") may mean another
@@ -1527,6 +1555,10 @@ class SafeCommandRunner:
             if args and args[0] in _GIT_REFUSED_SUBCOMMANDS:
                 raise CommandDenied(
                     f"git {args[0]} may not run: it runs commands from repository config"
+                )
+            if args and args[0] in _GIT_ESCAPING_SUBCOMMANDS:
+                raise CommandDenied(
+                    f"git {args[0]} may not run: {_GIT_ESCAPING_SUBCOMMANDS[args[0]]}"
                 )
             if _git_verbose(args):
                 raise CommandDenied(f"git {args[0]} -v may not run: its diff runs textconv drivers")

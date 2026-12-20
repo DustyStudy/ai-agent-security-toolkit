@@ -274,7 +274,9 @@ class _Streaming(_Screening):
             # upstream and audits the disconnect.
         finally:
             try:
-                events.close()  # also audits the disconnect when the stream was cut short
+                # Closing audits a cut stream (an output-guard pass and an audit write) and
+                # charges the budget (a Redis call with shared state): off the loop too.
+                await self._off_loop(self._upstream_pool, events.close)
             except ValueError:
                 # "generator already executing": this task was cancelled while a worker ran a
                 # step. That step ends by the upstream deadline; do not mask the cancellation.

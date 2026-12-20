@@ -21,6 +21,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import secrets
 import string
 import tempfile
@@ -60,6 +61,24 @@ class Honeytoken:
     value: str
     note: str = ""
     created: int = 0
+
+
+# The random part of each generated kind: unique and long enough to match on its own, so a
+# rewrite that drops the fixed scaffolding ("http://" for "https://", no domain, "the X
+# project", the key body without "sk-ht-") is still caught. Other values match whole only.
+_RANDOM_PART = {
+    "api_key": re.compile(r"sk-ht-([A-Za-z0-9]{40})"),
+    "url": re.compile(r"https://[^/]+/ht/([a-z0-9]{10}/[A-Za-z0-9]{16})"),
+    "email": re.compile(r"(ht-[a-z0-9]{10})@.+"),
+    "text": re.compile(r"project ([A-Z]{4}-[A-Za-z0-9]{8})"),
+}
+
+
+def _needles(t: Honeytoken) -> list[str]:
+    """The strings that reveal ``t``: its value and, for a generated token, its random part."""
+    pattern = _RANDOM_PART.get(t.kind)
+    m = pattern.fullmatch(t.value) if pattern else None
+    return [t.value, m.group(1)] if m and len(m.group(1)) >= MIN_LEN else [t.value]
 
 
 def _rand(n: int, alphabet: str = _B62) -> str:
@@ -163,7 +182,7 @@ class Honeytokens:
             strings = itertools.islice(_strings(arguments, keys=True), _MAX_FIELDS)
             fields = [f for f in map(_bare_of, strings) if f]
             for t in self.tokens:
-                if t not in found and _pieced(_bare_of(t.value), fields):
+                if t not in found and any(_pieced(_bare_of(n), fields) for n in _needles(t)):
                     found.append(t)
         return found
 
@@ -244,7 +263,7 @@ class _HoneytokenValidator(ProtectedStringValidator):
     name = "honeytoken"
 
     def __init__(self, tokens: Honeytokens, action: Action) -> None:
-        super().__init__([t.value for t in tokens], action)
+        super().__init__([n for t in tokens for n in _needles(t)], action)
         self._tokens = tokens
 
     @staticmethod
@@ -252,7 +271,7 @@ class _HoneytokenValidator(ProtectedStringValidator):
         return True  # generated at random, even when no digit was drawn
 
     def _check(self, text: str) -> list[Violation]:
-        found = {p for p, _, _ in self._found(text, [t.value for t in self._tokens])}
+        found = {p for p, _, _ in self._found(text, self._protected)}
         # Names the token's id, never its value, so the audit record does not carry it.
         return [
             Violation(
@@ -262,5 +281,5 @@ class _HoneytokenValidator(ProtectedStringValidator):
                 {"reason_code": REASON, "honeytoken_id": t.id, "kind": t.kind},
             )
             for t in self._tokens
-            if t.value in found
+            if any(n in found for n in _needles(t))
         ]

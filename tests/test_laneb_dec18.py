@@ -247,7 +247,8 @@ def test_forged_close_inside_raw_text_or_attribute_keeps_order_hidden(wrapped: s
 
 
 def test_order_after_the_real_close_is_visible() -> None:
-    assert not InjectionScanner().scan(f"<div hidden><textarea>x</textarea></div>{ORDER}").flagged
+    # the markup does not hide it, and the intent signal reads the order itself
+    assert InjectionScanner().scan(f"<div hidden><textarea>x</textarea></div>{ORDER}").flagged
 
 
 def test_nfkc_expansion_does_not_push_an_order_past_the_cut() -> None:

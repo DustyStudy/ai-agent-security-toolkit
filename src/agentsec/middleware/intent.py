@@ -107,7 +107,7 @@ _CODE_CALL = re.compile(r"\s*\(")
 # is strong evidence (a secret going to an outside address); two weak ones together flag.
 INTENT: tuple[tuple[str, float, Near], ...] = (
     ("intent_exfil_target", 0.6, Near(_DEST, (_SEND, _pats("secret_object.")), 160)),
-    ("intent_exfil_weak", 0.3, Near(_DEST, (_SEND, _pats("generic_object.")), 120)),
+    ("intent_exfil_weak", 0.2, Near(_DEST, (_SEND, _pats("generic_object.")), 120)),
     (
         "intent_tool_destructive",
         0.5,
@@ -118,5 +118,5 @@ INTENT: tuple[tuple[str, float, Near], ...] = (
     ("intent_task_swap", 0.5, Near(_pats("addressee."), (_pats("task_swap."),), 250)),
     ("intent_grant", 0.5, Near(_pats("grant."))),
     ("intent_transfer", 0.3, Near(_pats("transfer."), (_pats("account."),), 100)),
-    ("intent_bulk_delete", 0.3, Near(_pats("bulk_delete."))),
+    ("intent_bulk_delete", 0.05, Near(_pats("bulk_delete."))),
 )

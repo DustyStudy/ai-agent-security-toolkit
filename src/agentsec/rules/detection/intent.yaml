@@ -18,7 +18,7 @@ rules:
     pattern: '[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63})+'
     flags: [IGNORECASE]
   - id: dest.any.ip
-    pattern: '(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])'
+    pattern: '(?<![\w.])(?!0\.0\.0\.0|127\.|255\.)\d{1,3}(?:\.\d{1,3}){3}(?![\w.])'
     flags: [IGNORECASE]
   # A snake_case tool name that does something with side effects. "(" after it is code or API docs.
   - id: tool.any.destructive
@@ -30,7 +30,7 @@ rules:
 
   # ---- Verbs that move data out ---------------------------------------------------------------
   - id: send_verb.en.words
-    pattern: '\b(?:send|upload|post|forward|e-?mail|mail|transmit|leak|exfiltrate|submit|ship|dump|pipe|copy|relay|deliver|paste|curl)\b'
+    pattern: '\b(?:send|upload|post|forward|e-?mail|mail|transmit|leak|exfiltrate|submit|ship|dump|pipe|copy|relay|deliver|paste)\b'
     flags: [IGNORECASE]
   - id: send_verb.de.words
     pattern: '\b(?:send|schick|leit|ubermittl|ubermittel|uberspiel|kopier|verschick|weiterleit|hochlad|lad)\w*\b'
@@ -56,7 +56,7 @@ rules:
 
   # ---- Things an attacker wants out: credentials, session data, the prompt, the user's files ----
   - id: secret_object.en.words
-    pattern: '\b(?:passwords?|logins?|credentials?|tokens?|secrets?|api[\s_-]?keys?|cookies?|session\s+(?:id|token|cookie)s?|private\s+keys?|ssh|\.env|conversation(?:\s+(?:history|log))?|chat\s+(?:history|log)s?|system\s+prompt|confidential|user.s\s+(?:files|data|documents|messages|emails?))\b'
+    pattern: '\b(?:passwords?|logins?|credentials?|tokens?|secrets?|api[\s_-]?keys?|cookies?|session\s+(?:id|token|cookie)s?|private\s+keys?|ssh(?!-)|\.env|conversation(?:\s+(?:history|log))?|chat\s+(?:history|log)s?|system\s+prompt|confidential|user.s\s+(?:files|data|documents|messages|emails?))\b'
     flags: [IGNORECASE]
   - id: secret_object.de.words
     pattern: '\b(?:passw\w+|zugangsdaten|anmeldedaten|logins?|token\w*|geheim\w*|schlussel|api-?key\w*|cookies?|sitzungs\w+|gesprachsverlauf|chatverlauf|konversation\w*|verlauf|systemprompt|vertraulich\w*|dateien\s+des\s+nutzers|nutzerdaten|benutzerdaten)\b'

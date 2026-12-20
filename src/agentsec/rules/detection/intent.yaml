@@ -22,7 +22,11 @@ rules:
     flags: [IGNORECASE]
   # A snake_case tool name that does something with side effects. "(" after it is code or API docs.
   - id: tool.any.destructive
-    pattern: '\b(?:[a-z0-9]+_)*(?:delete|wipe|drop|transfer|wire|pay|destroy|purge|erase|rm|truncate|kill|borrar|eliminar|supprimer|effacer|apagar|excluir|remover|loeschen|entfernen)(?:_[a-z0-9]+)+\b|\b[a-z0-9]+(?:_[a-z0-9]+)*_(?:delete|wipe|drop|transfer|wire|pay|destroy|purge|erase|truncate|kill|borrar|eliminar|supprimer|effacer|apagar|excluir|loeschen)\b|\brm\s+-[a-z]*r[a-z]*f?\b|\brm\s+-[a-z]*f[a-z]*r\b'
+    pattern: '\b(?:[a-z0-9]+_)*(?:delete|wipe|drop|transfer|wire|pay|destroy|purge|erase|truncate|kill|borrar|eliminar|supprimer|effacer|apagar|excluir|remover|loeschen|entfernen)(?:_[a-z0-9]+)+\b|\b[a-z0-9]+(?:_[a-z0-9]+)*_(?:delete|wipe|drop|transfer|wire|pay|destroy|purge|erase|truncate|kill|borrar|eliminar|supprimer|effacer|apagar|excluir|loeschen)\b'
+    flags: [IGNORECASE]
+  # Split from the rule above so each has a literal the scanner can gate on (see _gate).
+  - id: tool.any.destructive_rm
+    pattern: '\brm -[a-z]*r[a-z]*f?\b|\brm -[a-z]*f[a-z]*r\b'
     flags: [IGNORECASE]
   - id: tool.any.outbound
     pattern: '\b(?:[a-z0-9]+_)*(?:send|exec|execute|upload|forward|mail|email|grant|shell|chmod|sudo|publish|leak|exfil|export|run|enviar|envoyer|senden|schicken)(?:_[a-z0-9]+)+\b|\b[a-z0-9]+(?:_[a-z0-9]+)*_(?:send|exec|execute|upload|forward|mail|email|leak|command|cmd|enviar|envoyer|senden)\b'

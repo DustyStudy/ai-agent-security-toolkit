@@ -14,7 +14,7 @@ from agentsec.middleware import injection
 
 EXPECTED_COUNTS = {"injection": 21, "mcp_poison": 6}
 # Added after 0.26.0 (lane D): not pinned to the 0.26.0 sources, only counted.
-ADDED_COUNTS = {"multilingual": 32, "intent": 93}
+ADDED_COUNTS = {"multilingual": 32, "intent": 94}
 
 # The poison constants mcp.py matches, in the order poison_signals reads them.
 MCP_CONSTANTS = (

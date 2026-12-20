@@ -30,6 +30,7 @@ import re
 from dataclasses import dataclass
 
 from agentsec import rules
+from agentsec.middleware._gate import Gated, lower, union
 
 _RULES = rules.load("detection", "intent")
 
@@ -37,17 +38,29 @@ _RULES = rules.load("detection", "intent")
 _HAN = re.compile("[\u3400-\u9fff]")
 _KANA = re.compile("[\u3040-\u30ff]")
 _CYRILLIC = re.compile("[\u0400-\u04ff]")
-Pats = tuple[tuple[str, re.Pattern[str]], ...]  # (language, pattern)
+Pats = tuple[tuple[str, Gated], ...]  # (language, pattern behind its literal gate)
+
+
+_NEEDS = {"dest.any.ip": re.compile(r"\d\.\d")}
 
 
 def _pats(prefix: str) -> Pats:
-    return tuple((r.id.split(".")[1], r.compile()) for r in _RULES.rules if r.id.startswith(prefix))
+    return tuple(
+        (r.id.split(".")[1], Gated(r.compile(), _NEEDS.get(r.id)))
+        for r in _RULES.rules
+        if r.id.startswith(prefix)
+    )
+
+
+_LATIN = frozenset({"any", "en", "de", "es", "fr", "pt"})
 
 
 def _scripts(text: str) -> frozenset[str]:
     """The languages worth trying on this text: every Latin-script one, and ru, zh or ja only
     when the text holds that script (their lists are the costly half of the rules)."""
-    langs = {"any", "en", "de", "es", "fr", "pt"}
+    if text.isascii():
+        return _LATIN
+    langs = set(_LATIN)
     if _CYRILLIC.search(text):
         langs.add("ru")
     if _HAN.search(text):
@@ -73,7 +86,20 @@ class Near:
     veto: re.Pattern[str] | None = None
     after: int | None = None  # the others may follow the anchor by this much (default: window)
 
+    def _gates(self) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+        """The anchor words of every language, and of the Latin ones (what an ASCII text
+        can match): one check of either stands in for every anchor's own."""
+        cached = self.__dict__.get("_gate_cache")
+        if cached is None:
+            latin = [p for lang, p in self.anchors if lang in _LATIN]
+            cached = (union(p for _, p in self.anchors), union(latin))
+            self.__dict__["_gate_cache"] = cached
+        return cached
+
     def search(self, text: str) -> bool:
+        gate = self._gates()[1 if text.isascii() else 0]
+        if gate is not None and not any(map(lower(text).__contains__, gate)):
+            return False
         langs = _scripts(text)
         found = [
             (m.start(), m.end())

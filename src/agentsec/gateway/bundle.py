@@ -18,6 +18,7 @@ import binascii
 import hashlib
 import json
 import os
+import warnings
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -104,15 +105,16 @@ def _referenced_files(manifest: dict[str, Any]) -> list[str]:
 # ----------------------------------------------------------------------------- signing
 
 
-def sign_bundle(root: str | Path, private_key_pem: bytes) -> Path:
-    """Write ``manifest.sig`` for the bundle in ``root``. Run it where the signing key lives."""
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+def sign_bundle(root: str | Path, private_key_pem: Any) -> Path:
+    """Write ``manifest.sig`` for the bundle in ``root``. Run it where the signing key lives.
+    ``private_key_pem``: PEM bytes (encrypted: see :mod:`agentsec.keys`), a key spec or a key."""
+    from agentsec.keys import KeyRing
 
     root = Path(root)
-    key = load_pem_private_key(private_key_pem, password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise BundleError("the signing key must be an Ed25519 private key")
+    try:
+        key = KeyRing(signing=private_key_pem)
+    except ValueError as e:
+        raise BundleError(f"bundle signing key: {e}") from None
     manifest_bytes = _read(root, MANIFEST)
     manifest = _parse_manifest(manifest_bytes)
     files = {rel: _sha(_read(root, rel)) for rel in _referenced_files(manifest)}
@@ -121,6 +123,7 @@ def sign_bundle(root: str | Path, private_key_pem: bytes) -> Path:
         "format": FORMAT,
         "manifest_sha256": _sha(manifest_bytes),
         "files": files,
+        "kid": key.kid,
         "signature": base64.b64encode(key.sign(payload)).decode(),
     }
     out = root / SIGNATURE
@@ -176,20 +179,27 @@ def write_state(path: str | Path, policies: PolicySet) -> None:
 
 
 def load_public_key(pem: bytes) -> Any:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    """The verify keys in ``pem`` as a :class:`agentsec.keys.KeyRing`. One PEM block per key:
+    during a rotation the file holds the new key and the old one."""
+    from agentsec.keys import KeyRing
 
-    key = load_pem_public_key(pem)
-    if not isinstance(key, Ed25519PublicKey):
-        raise BundleError("the bundle public key must be an Ed25519 public key")
-    return key
+    try:
+        return KeyRing.of(pem)
+    except ValueError as e:
+        raise BundleError(f"the bundle public key file: {e}") from None
 
 
 def verify_bundle(root: str | Path, public_key: Any) -> tuple[bytes, dict[str, bytes]]:
-    """Check the signature and every hash. Returns the manifest and file bytes that were checked."""
+    """Check the signature and every hash. Returns the manifest and file bytes that were checked.
+    ``public_key``: a key, a :class:`agentsec.keys.KeyRing` or PEM bytes; ``manifest.sig``'s
+    ``kid`` picks the key. A signature without a ``kid`` (agentsec before 1.0) is checked
+    against every key, with a ``DeprecationWarning``."""
     from cryptography.exceptions import InvalidSignature
 
+    from agentsec.keys import KeyRing
+
     root = Path(root)
+    ring = KeyRing.of(public_key)
     manifest_bytes = _read(root, MANIFEST)
     try:
         sig = json.loads(_read(root, SIGNATURE))
@@ -201,13 +211,21 @@ def verify_bundle(root: str | Path, public_key: Any) -> tuple[bytes, dict[str, b
         not isinstance(files, dict)
         or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items())
         or sig.get("format") != FORMAT
+        or not isinstance(sig.get("kid", ""), str)
     ):
         raise BundleError("manifest.sig is missing or malformed")
     try:
         # Rebuilt from the manifest bytes on disk, so the signed hash is the one checked.
-        public_key.verify(signature, _payload(_sha(manifest_bytes), files))
+        ring.verify(signature, _payload(_sha(manifest_bytes), files), sig.get("kid"))
     except InvalidSignature:
         raise BundleError("bundle signature does not verify") from None
+    if "kid" not in sig:
+        warnings.warn(
+            "bundle manifest.sig has no kid (signed before agentsec 1.0): re-sign it with "
+            "`agentsec bundle sign`; accepted until 2.0",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     contents = {}
     for rel, expected in files.items():
         data = _read(root, rel)

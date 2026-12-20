@@ -55,6 +55,12 @@ def add_verify_args(parser: argparse.ArgumentParser) -> None:
         help="fail an intact log whose chain is unkeyed (anyone with write access could "
         "have rebuilt it)",
     )
+    parser.add_argument(
+        "--allow-unkeyed",
+        action="store_true",
+        help="accept a wholly unkeyed log on a host that has a first-run chain key (a log "
+        "from before 1.0, or written with AGENTSEC_AUDIT_KEY=none)",
+    )
 
 
 def _chain_keys(args: argparse.Namespace) -> tuple[list[bytes], bool]:
@@ -153,6 +159,23 @@ def _verify(
             keys=keys,
             require_keyed=bool(getattr(args, "require_keyed", False) or keyed_cp or explicit_key),
         )
+        if (
+            fallback_only
+            and result.ok
+            and result.status == "unkeyed"
+            and result.records_checked
+            and not getattr(args, "allow_unkeyed", False)
+        ):
+            # This host keys its logs, so a wholly unkeyed one may be a keyed log rewritten by
+            # someone without the key. Nothing in the file can tell the two apart.
+            result = VerifyResult(
+                False,
+                result.records_checked,
+                None,
+                "unkeyed log on a host with an audit chain key: a keyed log rewritten without "
+                "the key looks the same; pass --allow-unkeyed if it predates 1.0",
+                "unkeyed",
+            )
     except (OSError, ValueError) as exc:
         print(f"error: {clean(str(exc))}", file=sys.stderr)
         return 2, checkpoints

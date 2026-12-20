@@ -45,3 +45,88 @@ def test_an_explicit_empty_spec_is_still_no_key(monkeypatch) -> None:
 
     monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
     assert load_chain_key("") is None
+
+
+# ------------------------------------------------- N4: a keyed log cannot be downgraded
+
+
+def _keyed_log(path, key):
+    import json
+
+    from agentsec.middleware.audit import AuditLogger, FileSink
+
+    lg = AuditLogger(FileSink(path), chain_key=key, anchoring=None)
+    lg.log("tool_decision", tool="read", verdict="allow")
+    lg.log("tool_decision", tool="read", verdict="allow")
+    del lg
+    return [json.loads(x) for x in path.read_text().splitlines()]
+
+
+def _unkeyed(records):
+    """Rebuild ``records`` as a valid unkeyed chain, as someone without the key could."""
+    from agentsec.middleware.audit import GENESIS_HASH, compute_hash
+
+    out, prev = [], GENESIS_HASH
+    for r in records:
+        body = {k: v for k, v in r.items() if k not in ("hash", "alg", "key_id")}
+        body["prev_hash"] = prev
+        body["hash"] = prev = compute_hash(body, None)
+        out.append(body)
+    return out
+
+
+def _write(path, records):
+    from agentsec.middleware.audit import _line
+
+    path.write_text("".join(_line(r) + "\n" for r in records), encoding="utf-8")
+
+
+@pytest.fixture
+def default_key(tmp_path, monkeypatch):
+    from agentsec.middleware import audit
+
+    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    monkeypatch.setenv("AGENTSEC_AUDIT_ANCHOR", "none")
+    monkeypatch.setenv("AGENTSEC_STATE_DIR", str(tmp_path / "state"))
+    return audit.default_chain_key()
+
+
+def test_the_logger_refuses_to_append_unkeyed_after_a_keyed_start(tmp_path, default_key) -> None:
+    from agentsec.middleware.audit import AuditLogger, FileSink, compute_hash
+
+    path = tmp_path / "a.jsonl"
+    records = _keyed_log(path, default_key)
+    tail = {"seq": 2, "event": "x", "prev_hash": records[-1]["hash"]}
+    tail["hash"] = compute_hash(tail, None)
+    _write(path, [*records, tail])
+    with pytest.raises(ValueError, match="keyed"):
+        AuditLogger(FileSink(path))  # the default resolution
+    with pytest.raises(ValueError, match="keyed"):
+        AuditLogger(FileSink(path), chain_key=None, anchoring=None)
+
+
+def test_verify_without_a_key_fails_a_keyed_log_rewritten_unkeyed(
+    tmp_path, default_key, capsys
+) -> None:
+    from agentsec.cli import main
+
+    path = tmp_path / "a.jsonl"
+    _write(path, _unkeyed(_keyed_log(path, default_key)))
+    assert main(["audit", "verify", str(path)]) == 1
+    assert "TAMPERED (unkeyed)" in capsys.readouterr().err
+    # An old unkeyed log is accepted when asked for.
+    assert main(["audit", "verify", str(path), "--allow-unkeyed"]) == 0
+
+
+def test_verify_without_a_key_fails_an_unkeyed_tail_after_keyed_records(
+    tmp_path, default_key
+) -> None:
+    from agentsec.cli import main
+    from agentsec.middleware.audit import compute_hash
+
+    path = tmp_path / "a.jsonl"
+    records = _keyed_log(path, default_key)
+    tail = {"seq": 2, "event": "x", "prev_hash": records[-1]["hash"]}
+    tail["hash"] = compute_hash(tail, None)
+    _write(path, [*records, tail])
+    assert main(["audit", "verify", str(path), "--allow-unkeyed"]) == 1

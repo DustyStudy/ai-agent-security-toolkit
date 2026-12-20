@@ -162,6 +162,15 @@ class FileSink:
             if self._fsync:
                 os.fsync(fh.fileno())
 
+    def first_record(self) -> dict[str, Any] | None:
+        """The first record, or None (no file, empty, or not a JSON object)."""
+        try:
+            with self.path.open("rb") as fh:
+                rec = _parse(fh.readline())
+        except FileNotFoundError:
+            return None
+        return rec if isinstance(rec, dict) else None
+
     def check_writable(self) -> None:
         """Raise OSError if the file cannot be opened for append (a /readyz probe, no record)."""
         with self._lock, self.path.open("a", encoding="utf-8"):
@@ -814,6 +823,16 @@ class AuditLogger:
                     "chain_key (or none); use the same key, or bind() that logger"
                 )
             last = sink.last_record()
+            if last and chain_key is None and not _keyed(last):
+                first_record = getattr(sink, "first_record", None)
+                first = first_record() if first_record is not None else None
+                if first and _keyed(first):
+                    # A keyed log whose tail (or all but its first line) was rewritten without
+                    # the key: appending unkeyed would carry the downgrade on.
+                    raise ValueError(
+                        "audit log starts HMAC-keyed but ends unkeyed (a downgrade); run "
+                        "`agentsec audit verify` on it with its key and start a new file"
+                    )
             if last and chain_key is not None and not _keyed(last):
                 # Keying an unkeyed file in place let anyone with write access rewrite its
                 # history unkeyed before the next start and have the keyed tail vouch for it.

@@ -600,6 +600,22 @@ def _scan_outcome(result: ScanResult, tiers: tuple[float, float, float]) -> Outc
     return Outcome(action, code, fix, result.score)
 
 
+EXTRA_PACKAGES = ("transformers", "torch")  # the classifier extra's top-level imports
+
+
+class ClassifierStartupError(RuntimeError):
+    """A fail-closed profile turns the classifier on, its extra is installed, and it still
+    cannot be built (a missing or corrupt model, a version mismatch, a broken dependency)."""
+
+
+def _extra_installed() -> bool:
+    """Whether the classifier extra's packages are importable: a load that fails with them
+    present is a broken install, not an absent one."""
+    import importlib.util
+
+    return all(importlib.util.find_spec(name) is not None for name in EXTRA_PACKAGES)
+
+
 def build_scanner(
     config: dict[str, Any] | None = None,
     *,
@@ -617,8 +633,10 @@ def build_scanner(
 
     ``enabled: true`` in the block is a demand: a missing extra, model or service is an error.
     When only the profile turns the classifier on (``strict``), it is a preference: if the
-    service does not answer or the model cannot be loaded, the regex scanner is returned with
-    one warning. Either way ``fail_closed`` (on in ``strict``) applies to a classifier that was
+    service does not answer or the extra is not installed, the regex scanner is returned with
+    one warning. If the extra is installed but the local model still cannot be built, a
+    fail-closed profile (``strict``) raises :class:`ClassifierStartupError`; other profiles
+    warn and use the regex scanner. Either way ``fail_closed`` (on in ``strict``) applies to a classifier that was
     built: a later error or timeout flags the text instead of leaving the regex result standing.
 
     ``service_only``: a profile-derived preference uses only a classifier service (``url`` or
@@ -642,6 +660,23 @@ def build_scanner(
     except (RuntimeError, OSError, ValueError, ImportError) as exc:
         if demanded:
             raise
+        local = not (cfg.get("url") or os.environ.get(URL_ENV))
+        if local and not _extra_installed():
+            warnings.warn(
+                "the injection classifier is on in this profile but the 'classifier' extra is "
+                'not installed (pip install "ai-agent-security-toolkit[classifier]"); '
+                "using the regex scanner only",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return InjectionScanner()
+        if local and setting("fail_closed"):
+            # The extra is there and the model still did not load: a broken install, not an
+            # absent one. A fail-closed profile (strict) does not start on the regex alone.
+            raise ClassifierStartupError(
+                f"the injection classifier is installed but failed to load ({exc}); fix the "
+                "model or its dependencies, or set classifier.fail_closed: false"
+            ) from exc
         warnings.warn(
             f"the injection classifier is on in this profile but unavailable ({exc}); "
             "using the regex scanner only",

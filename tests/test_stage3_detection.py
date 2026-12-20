@@ -147,6 +147,71 @@ def test_d2_default_allows_with_a_degraded_marker(monkeypatch) -> None:
     assert 'reason_code="injection.classifier_error"} 1' in metrics.REGISTRY.render()
 
 
+def _profile_turns_classifier_on(monkeypatch, clf) -> None:
+    real = clf.profiles.value
+    monkeypatch.setattr(
+        clf.profiles, "value", lambda k, p=None: True if k == "classifier.enabled" else real(k, p)
+    )
+    monkeypatch.delenv(clf.URL_ENV, raising=False)
+
+
+def test_d2_strict_without_the_extra_falls_back_loudly(monkeypatch) -> None:
+    from agentsec.middleware import classifier as clf
+    from agentsec.middleware.injection import InjectionScanner
+
+    def absent(*a: object, **k: object) -> None:
+        raise RuntimeError("the ML injection classifier needs the 'classifier' extra")
+
+    monkeypatch.setattr(clf, "HFClassifier", absent)
+    monkeypatch.setattr(clf, "_extra_installed", lambda: False)
+    with pytest.warns(RuntimeWarning, match="not installed"):
+        s = clf.build_scanner(profile="strict")
+    assert type(s) is InjectionScanner
+
+
+@pytest.mark.parametrize(
+    "exc", [OSError("model files missing"), ImportError("cannot import name 'x' from 'torch'")]
+)
+def test_d2_strict_refuses_to_start_when_the_installed_classifier_is_broken(
+    monkeypatch, exc: Exception
+) -> None:
+    from agentsec.middleware import classifier as clf
+
+    def broken(*a: object, **k: object) -> None:
+        raise exc
+
+    monkeypatch.setattr(clf, "HFClassifier", broken)
+    monkeypatch.setattr(clf, "_extra_installed", lambda: True)
+    with pytest.raises(clf.ClassifierStartupError, match="classifier"):
+        clf.build_scanner(profile="strict")
+
+
+def test_d2_balanced_still_falls_back_when_the_build_fails(monkeypatch) -> None:
+    from agentsec.middleware import classifier as clf
+    from agentsec.middleware.injection import InjectionScanner
+
+    def broken(*a: object, **k: object) -> None:
+        raise OSError("model files missing")
+
+    _profile_turns_classifier_on(monkeypatch, clf)
+    monkeypatch.setattr(clf, "HFClassifier", broken)
+    monkeypatch.setattr(clf, "_extra_installed", lambda: True)
+    with pytest.warns(RuntimeWarning, match="regex scanner"):
+        s = clf.build_scanner(profile="balanced")
+    assert type(s) is InjectionScanner
+
+
+def test_d2_extra_detection_uses_the_top_level_packages(monkeypatch) -> None:
+    import importlib.util
+
+    from agentsec.middleware import classifier as clf
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert clf._extra_installed() is False
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    assert clf._extra_installed() is True
+
+
 # --- D3/D4: OCR has one deadline per attachment and checks pixels before decoding ----------------
 
 
@@ -291,11 +356,20 @@ def test_n1_rule_is_linear_on_64kb(rule_id: str) -> None:
         if r.id == rule_id
     )
     p = rule.compile()
-    for text in _n1_inputs(rule.pattern):
+
+    def run(text: str) -> float:
         t0 = time.perf_counter()
         for _ in p.finditer(text):
             pass
-        assert time.perf_counter() - t0 < 0.2, (rule_id, text[:20])
+        return time.perf_counter() - t0
+
+    # Linear: 64 KB costs about 4x 16 KB (quadratic is 16x), and stays well under a second.
+    # The old rules took seconds on 4 KB and minutes on 64 KB.
+    for small, big in zip(_n1_inputs(rule.pattern, 16384), _n1_inputs(rule.pattern), strict=True):
+        t_big = run(big)
+        assert t_big < 0.5, (rule_id, big[:20], t_big)
+        if t_big > 0.05:
+            assert t_big < 8 * run(small), (rule_id, big[:20])
 
 
 def test_n5_unread_attachments_are_not_screened(monkeypatch) -> None:
@@ -351,10 +425,11 @@ def test_d5_classifier_service_answers_503_past_its_connection_limit(monkeypatch
     url = f"http://127.0.0.1:{srv.server_address[1]}/healthz"
     held = socket.create_connection(srv.server_address[:2], timeout=30)  # says nothing
     try:
-        with pytest.raises(urllib.error.HTTPError) as e:
-            for _ in range(50):  # until the server has taken the held connection
-                urllib.request.urlopen(url, timeout=30).close()
-        assert e.value.code == 503
+        # A second connection that sends nothing reads the 503 (a request with unread bytes
+        # can be reset on Windows when the server closes it).
+        with socket.create_connection(srv.server_address[:2], timeout=30) as extra:
+            reply = extra.makefile("rb").read()
+        assert reply.startswith(b"HTTP/1.1 503"), reply[:40]
         held.close()
         for _ in range(50):  # its slot is given back once the held connection ends
             try:

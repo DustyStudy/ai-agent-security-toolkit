@@ -363,7 +363,7 @@ def test_a_bundle_published_before_the_gateway_starts_is_still_picked_up(tmp_pat
 
 
 def test_a_huge_signature_file_is_not_read_into_memory(tmp_path, monkeypatch):
-    import agentsec.gateway.app as app_mod
+    import agentsec.gateway.app.core as app_mod
 
     root = make_bundle(tmp_path / "b")
     app, sink, clock = gateway(tmp_path, root)

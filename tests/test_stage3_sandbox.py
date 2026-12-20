@@ -100,3 +100,26 @@ def test_subsection_alias_does_not_run(tmp_path):
     with pytest.raises(CommandDenied, match="global option"):
         runner.run("git", ["-c", f"alias.zz.command=!{_marker_cmd(marker)}", "zz"])
     assert not marker.exists()
+
+
+# ------------------------------------------------------------------ G-L9: network plumbing
+
+
+@pytest.mark.parametrize(
+    "sub",
+    [
+        "http-fetch", "http-push", "remote-http", "remote-https", "remote-ftp", "remote-ftps",
+        "upload-pack", "lfs",
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("key", ["credential.helper", "core.askpass", "core.sshcommand"])
+def test_network_plumbing_refuses_transport_commands(sub, key):
+    assert _git_command_key(f"local\0{key}\nx\0".encode(), [sub]) == key
+
+
+@needs_git
+@pytest.mark.parametrize("sub", ["remote-ext", "remote-fd"])
+def test_git_command_transports_are_refused(monkeypatch, tmp_path, sub):
+    runner = _never_runs(monkeypatch, tmp_path)
+    with pytest.raises(CommandDenied, match=f"git {sub} may not run"):
+        runner.run("git", [sub, "origin", "sh -c x"])

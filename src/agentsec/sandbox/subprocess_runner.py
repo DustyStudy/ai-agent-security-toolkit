@@ -522,6 +522,10 @@ _GIT_ESCAPING_SUBCOMMANDS = {
     # here reads args[0], and the repositories are never checked against cwd_roots.
     "for-each-repo": "it runs any git subcommand, in repositories its config names, past "
     "these checks",
+    # Transport helpers run as subcommands: remote-ext runs the command its argument names,
+    # remote-fd talks over file descriptors its argument names. Nothing needs them directly.
+    "remote-ext": "it is a transport helper that runs the command its argument names",
+    "remote-fd": "it is a transport helper for file descriptors its argument names",
 }
 # Subcommand spelling: Windows finds libexec scripts (git-<name>) case-insensitively, so
 # "Filter-Branch" would get past the lists above, and "--" names internal helpers
@@ -554,10 +558,14 @@ _GIT_COMMAND_KEYS = re.compile(
     r"|web\.browser|(difftool|mergetool)\..+\.(cmd|path)"
 )
 # Transport commands: refused for subcommands that reach a remote (and all, in a partial clone).
+# The plumbing counts too: http-fetch/http-push and the remote-<scheme> helpers ask
+# credential.helper and core.askPass on a 401, and git-lfs asks `git credential`.
 _GIT_NETWORK_KEYS = re.compile(r"core\.(sshcommand|gitproxy|askpass)|credential\.(.+\.)?helper")
 _GIT_NETWORK_SUBCOMMANDS = frozenset({
     "fetch", "pull", "push", "ls-remote", "clone", "submodule", "remote",
-    "fetch-pack", "send-pack", "request-pull", "credential",
+    "fetch-pack", "send-pack", "request-pull", "credential", "http-fetch", "http-push",
+    "remote-http", "remote-https", "remote-ftp", "remote-ftps", "upload-pack", "receive-pack",
+    "lfs",
 })  # fmt: skip
 # Signing programs: refused for subcommands that sign or verify, and for a signature format
 # (%G?, %(signature)) or --show-signature (log.showSignature is pinned off).

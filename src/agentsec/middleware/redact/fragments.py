@@ -198,7 +198,12 @@ _P_VALUE = r"-p(?:" + _ARGV_SEP + r"|[ \t]*+(?!" + _ARGV_END + r"))"
 _FLAG_GAP = r"(?:=|[ \t]+|" + _ARGV_SEP + r")"
 # A secret store's entry named like a credential, then its value, in either order: aws ssm
 # put-parameter --name /prod/db/password --value x, az keyvault secret set --name db-password.
-_CRED_ENTRY = r"[\"']?[^\s\"']{0,128}?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + r")[\"']?(?=\s|\Z)"
+# The lookahead is implied by the rest (the first blank or quote comes within 128 + a name's
+# length): it fails a long token in one pass instead of trying the names at 128 offsets.
+_CRED_ENTRY = (
+    r"(?=[\"']?[^\s\"']{0,192}+(?:[\s\"']|\Z))"
+    r"[\"']?[^\s\"']{0,128}?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + r")[\"']?(?=\s|\Z)"
+)
 _VALUE_FLAG = r"--(?:value|body|secret-string)"
 _OTHER_ARGS = r"(?:[ \t]+\S{1,256}+){0,8}?[ \t]+"
 # mysqladmin password, then the gap before NEW (a blank, or the next argv item).

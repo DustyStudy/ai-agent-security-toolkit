@@ -166,7 +166,7 @@ class Blocklist:
         ]
 
     def record(self, hit: Hit, host: str, resolved: Sequence[str] | None) -> dict[str, Any]:
-        """Audit fields for one hit (no URL: the caller adds ``url_sha256``)."""
+        """Audit fields for one hit (no URL: the caller adds ``url_sha256`` or ``url_hmac``)."""
         age = hit.feed.age(self.clock())
         return {
             "host": host,

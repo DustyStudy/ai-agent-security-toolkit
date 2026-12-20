@@ -8,7 +8,7 @@ from typing import Any
 
 import jsonschema
 
-from agentsec.middleware.validators.base import Action, Violation
+from agentsec.middleware.validators.base import Action, Violation, redact_hmac, redact_key
 
 
 def _not_json(constant: str) -> Any:
@@ -57,7 +57,10 @@ def _too_deep(doc: Any, limit: int = MAX_JSON_DEPTH) -> bool:
 
 
 class JsonSchemaValidator:
-    """For agents whose output feeds a parser: require valid JSON matching a schema."""
+    """For agents whose output feeds a parser: require valid JSON matching a schema.
+
+    ``fingerprint_key`` (the policy's ``dlp.fingerprint_key``) adds ``value_hmac`` to each
+    violation's detail; without it the detail holds only the failing keyword."""
 
     name = "json_schema"
 
@@ -67,11 +70,21 @@ class JsonSchemaValidator:
         action: Action = Action.BLOCK,
         *,
         max_chars: int = MAX_JSON_CHARS,
+        fingerprint_key: bytes | None = None,
     ) -> None:
         jsonschema.Draft202012Validator.check_schema(schema)
         self._validator = jsonschema.Draft202012Validator(schema)
         self.action = action
         self.max_chars = max_chars
+        self._redact_key = redact_key(fingerprint_key)
+
+    def _error_detail(self, err: jsonschema.ValidationError) -> dict[str, Any]:
+        """The failing value is withheld output: only a keyed fingerprint of it, if any."""
+        detail: dict[str, Any] = {"keyword": err.validator}
+        if self._redact_key is not None:
+            value = json.dumps(err.instance, sort_keys=True, ensure_ascii=False, default=str)
+            detail["value_hmac"] = redact_hmac(self._redact_key, value)
+        return detail
 
     def check(self, text: str) -> list[Violation]:
         if len(text) > self.max_chars:
@@ -102,11 +115,15 @@ class JsonSchemaValidator:
             errors = sorted(self._validator.iter_errors(doc), key=lambda e: list(e.path))
         except RecursionError:
             return [Violation(self.name, "output is nested too deeply to validate", self.action)]
+        # Name the schema path, not err.message or the instance path: both quote model output
+        # (the failing value, or an unexpected key), and the message reaches the audit log.
         return [
             Violation(
                 self.name,
-                f"{'/'.join(str(p) for p in err.absolute_path) or '<root>'}: {err.message}",
+                f"{'/'.join(str(p) for p in err.absolute_schema_path) or '<root>'}: "
+                f"fails {err.validator!r}",
                 self.action,
+                detail=self._error_detail(err),
             )
             for err in errors
         ]

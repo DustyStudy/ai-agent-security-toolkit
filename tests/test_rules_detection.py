@@ -36,7 +36,8 @@ MCP_CONSTANTS = (
 # sha256 of _injection_view() and _mcp_view() computed on 0.26.0 (origin/main b1f7b7df, before
 # the patterns moved to YAML).
 INJECTION_SHA256 = "5479e9f0a903f4c9d9445bb7d55472cbc2d79e5c261f53bbd5550ba7a0ef6b95"
-MCP_SHA256 = "8b0333e6646f38803832fe8a0fdbbe25f7fff5822603c8b7a68a513cba6636d2"
+# _ARG_NAME changed in mcp_poison 1.1.0 (stage 3, linear with the same matches).
+MCP_SHA256 = "4015e9e222b5bb2c437ecb3600c7b0eba3b1146568b8e22cc0bf4635e338af18"
 
 
 def _line(name: str, pattern: re.Pattern[str]) -> str:
@@ -62,7 +63,7 @@ def _sha(text: str) -> str:
 @pytest.mark.parametrize("name", sorted(EXPECTED_COUNTS))
 def test_every_rule_compiles_and_count_is_pinned(name: str) -> None:
     ruleset = rules.load("detection", name)
-    assert ruleset.ruleset_version == "1.0.0"
+    assert ruleset.ruleset_version == {"mcp_poison": "1.1.0"}.get(name, "1.0.0")
     assert len(ruleset.rules) == EXPECTED_COUNTS[name]
     for rule in ruleset.rules:
         assert isinstance(rule.compile(), re.Pattern), rule.id

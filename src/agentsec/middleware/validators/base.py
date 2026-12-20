@@ -2,9 +2,26 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
+
+REDACT_LABEL = b"agentsec-redact-v1"
+
+
+def redact_key(fingerprint_key: bytes | None) -> bytes | None:
+    """The key for value fingerprints in violation details, derived from ``dlp.fingerprint_key``
+    so these never equal a DLP match fingerprint of the same value."""
+    if fingerprint_key is None:
+        return None
+    return hmac.new(fingerprint_key, REDACT_LABEL, hashlib.sha256).digest()
+
+
+def redact_hmac(key: bytes, value: str) -> str:
+    """Keyed, so a low-entropy value (an enum member, a domain) is not reversed from a list."""
+    return hmac.new(key, value.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()[:16]
 
 
 class Action(StrEnum):

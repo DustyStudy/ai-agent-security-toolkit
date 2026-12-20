@@ -2,7 +2,8 @@
 
 FROZEN holds each moved constant's pattern and flags as 0.26.0 compiled them (taken from
 origin/main's validators.py before the split), so a YAML edit that changes a pattern fails here
-until the freeze and ruleset_version are bumped together.
+until the freeze and ruleset_version are bumped together. 1.1.0 (stage 3) made refresh,
+no_host, fence_open and table_rule linear with the same matches (tests/test_stage3_redos.py).
 """
 
 from __future__ import annotations
@@ -119,14 +120,14 @@ FROZEN = [
     (
         "urls",
         "_REFRESH",
-        "[\\t\\n\\f\\r ]*[\\d.]+(?![^\\t\\n\\f\\r ;,])[\\t\\n\\f\\r ]*[;,]?[\\t\\n\\f\\r ]*(?:url[\\t\\n\\f\\r ]*=[\\t\\n\\f\\r ]*)?(?:\"([^\"]*)|'([^']*)|(.+))",
+        "(?<![\\t\\n\\f\\r \\d.])[\\t\\n\\f\\r ]*+[\\d.]++(?![^\\t\\n\\f\\r ;,])[\\t\\n\\f\\r ]*[;,]?[\\t\\n\\f\\r ]*(?:url[\\t\\n\\f\\r ]*=[\\t\\n\\f\\r ]*)?(?:\"([^\"]*)|'([^']*)|(.+))",
         50,
     ),
     ("css", "_CSS_STRING", "\\\\.|\"((?:\\\\.|[^\"\\\\])*)\"?|'((?:\\\\.|[^'\\\\])*)'?", 48),
     ("css", "_CSS_KEPT", "\\\\(.)", 48),
     ("css", "_CSS_NEWLINE", "\\r\\n?|\\f", 32),
     ("css", "_CSS_ESCAPE", "\\\\(?:([0-9a-fA-F]{1,6})[ \\t\\n\\r\\f]?|\\n|(.))", 48),
-    ("urls", "_NO_HOST", "(?:[a-z][a-z0-9+.-]*:)?[/\\\\]*", 34),
+    ("urls", "_NO_HOST", "(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*+:)?[/\\\\]*+", 34),
     ("urls", "_URL", "https?://[^\\x00-\\x20<>\\\"')\\]]+", 34),
     ("urls", "_AUTOLINK", "<([a-z][a-z0-9+.-]{1,31}:[^\\x00-\\x20<>]*)>", 34),
     ("urls", "_WWW", "(?<![\\w.@/-])www\\.[^\\x00-\\x20<>\\\"')\\]]+", 34),
@@ -139,12 +140,12 @@ FROZEN = [
     ("urls", "_DATA_URL", "data:([^,]*),", 34),
     ("urls", "_DATA_BASE64", ";[ ]*base64\\Z", 34),
     ("markdown", "_LINE", "([^\\r\\n]*)(\\r\\n|\\r|\\n|$)", 32),
-    ("markdown", "_FENCE_OPEN", "( *)(`{3,}(?=[^`]*\\Z)|~{3,})", 32),
+    ("markdown", "_FENCE_OPEN", "(?<![ `~])( *+)(`{3,}+(?=[^`]*+\\Z)|~{3,}+)", 32),
     ("markdown", "_FENCE_LIKE", "```|~~~", 32),
     (
         "markdown",
         "_TABLE_RULE",
-        " {0,3}\\|?(?:[ \\t]*:?-+:?[ \\t]*\\|)+(?:[ \\t]*:?-+:?[ \\t]*)?",
+        "(?<![ \\t|:-]) {0,3}\\|?(?:[ \\t]*+:?-++:?[ \\t]*+\\|)++(?:[ \\t]*+:?-++:?[ \\t]*+)?+",
         32,
     ),
     (
@@ -182,7 +183,7 @@ FROZEN = [
 
 def test_every_rule_compiles_and_the_count_is_pinned() -> None:
     ruleset = rules.load("detection", "validators")
-    assert ruleset.ruleset_version == "1.0.0"
+    assert ruleset.ruleset_version == "1.1.0"
     assert len(ruleset.rules) == EXPECTED_RULES == len(FROZEN)
     for rule in ruleset.rules:
         assert isinstance(rule.compile(), re.Pattern), rule.id

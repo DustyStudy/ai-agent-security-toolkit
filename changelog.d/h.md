@@ -7,3 +7,6 @@
 ## Changed
 - The README quickstart now leads with containment (`0/200 attacks succeeded` for tool misuse, exfiltration and prompt leak, gated by `--max-asr 0`) instead of the 112/500 canary-echo figure.
 - Removed stale references to the threat-model generator, `/dashboard` and the old gateway token commands from the docs index and checklists.
+
+## Breaking (upgrade note)
+- Helm (gateway chart): `headerMode.allowAnyLoopbackPeer` is removed. Header mode now always needs `config.identity.header_secret`, because the gateway refuses to start without it.

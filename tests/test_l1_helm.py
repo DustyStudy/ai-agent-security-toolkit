@@ -167,8 +167,8 @@ def test_header_mode_needs_the_sidecar_and_its_secret():
     assert "sidecars" in refused(base=SECRET + PEERS)
     err = refused(base=SIDECAR + PEERS)
     assert "header_secret" in err and "port-forward" in err
-    assert "header_secret" in refused("headerMode.allowAnyLoopbackPeer=yes", base=SIDECAR + PEERS)
-    assert render("headerMode.allowAnyLoopbackPeer=true", base=SIDECAR + PEERS)
+    # 1.0: the gateway refuses to start in header mode without the secret, so there is no opt-out.
+    assert "header_secret" in refused("headerMode.allowAnyLoopbackPeer=true", base=SIDECAR + PEERS)
     # Other modes have no loopback trust: no sidecar or secret asked for.
     mtls = kind(render("config.identity.mode=mtls", base=PEERS), "StatefulSet")
     assert len(mtls["spec"]["template"]["spec"]["containers"]) == 1

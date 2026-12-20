@@ -12,8 +12,8 @@
 {{- if not .Values.sidecars }}
 {{- fail "identity.mode header trusts identity headers from a loopback peer only: add the identity proxy to sidecars, or use identity.mode proxy_jwt or mtls for a proxy outside the pod" }}
 {{- end }}
-{{- if not (or $identity.header_secret (and (kindIs "bool" .Values.headerMode.allowAnyLoopbackPeer) .Values.headerMode.allowAnyLoopbackPeer)) }}
-{{- fail "identity.mode header needs config.identity.header_secret (the sidecar sends it in X-Agentsec-Proxy-Secret): without it kubectl port-forward, which connects as loopback, can name any user. Or set headerMode.allowAnyLoopbackPeer: true and restrict pods/portforward and pods/exec RBAC" }}
+{{- if not $identity.header_secret }}
+{{- fail "identity.mode header needs config.identity.header_secret (the sidecar sends it in X-Agentsec-Proxy-Secret): without it kubectl port-forward, which connects as loopback, can name any user, and the gateway refuses to start" }}
 {{- end }}
 {{- end }}
 {{- $admin := default dict .Values.config.admin }}

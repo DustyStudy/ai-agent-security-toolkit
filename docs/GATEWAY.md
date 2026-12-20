@@ -12,17 +12,17 @@ Unknown keys are errors, so an unlisted key may be renamed in a minor release an
 
 | Section | Frozen keys |
 |---|---|
-| `listen` | `host`, `port`, `tls.cert_file`, `tls.key_file`, `allowed_origins`, `allowed_hosts` |
-| `identity` | `mode`, `user_header`, `groups_header`, `allowed_groups`, `header_secret`, `proxy_jwt.{header,issuer,audience,jwks_url,algorithms,user_claim,groups_claim,leeway_s,replay_cache}`, `mtls.{ca_file,allowed_cns}` |
+| `listen` | `host`, `port`, `tls.cert_file`, `tls.key_file`, `allowed_origins`, `allowed_hosts`, `auth_failures_per_min` (failed authentications per client address; default 60, 0 = off; shared through `state.url`) |
+| `identity` | `mode`, `user_header`, `groups_header`, `allowed_groups`, `header_secret` (required in header mode; the gateway refuses to start without it), `proxy_jwt.{header,issuer,audience,jwks_url,algorithms,user_claim,groups_claim,leeway_s,replay_cache}` (`leeway_s` defaults to 10, max 60; `replay_cache` defaults to off: Cloudflare Access and Pomerium reuse one assertion for a whole session, so leave it off for them; Google IAP is unverified; with `memory://` state the cache is per process and the gateway warns at start-up), `mtls.{ca_file,allowed_cns}` |
 | top level | `policy`, `mode` (`enforce` or `monitor`) |
 | `input` | `block_on_injection` |
 | `output` | `allowed_hosts`, `protected`, `stream_mode` |
 | `dlp` | `fingerprint_key`, `categories` |
 | `limits` | `requests_per_min`, `concurrent_requests`, `tokens_per_user_per_day` |
 | `upstreams` | the map of named upstreams |
-| `audit` | `file`, `fsync` |
+| `audit` | `file`, `fsync` (or `AGENTSEC_AUDIT_FSYNC=1`) |
 | `admin` | `host`, `port` |
-| `state` | `url` (see [the state store](API.md)) |
+| `state` | `url` (default `$AGENTSEC_STATE_URL`, else `memory://`; see [the state store](API.md)). The separate `shared_state` (Redis) section is Preview. |
 
 The HTTP surface (`/v1/chat/completions`, `/healthz`, `/readyz`, `/metrics`) and the audit event names are also stable. Everything else, including the MCP gateway settings, `risk`, `egress` and the SIEM sections, is Preview.
 
@@ -283,7 +283,7 @@ Without `shared_state`, limits are per process as before, and the supported depl
 - **Probes.** Liveness is `GET /healthz` on the main listener. When `config.admin.port` is set, readiness runs `/readyz` on the loopback admin listener through an exec probe inside the pod (the kubelet cannot reach a loopback listener), so a lost replica lease takes the pod out of service.
 - `sidecars`: the identity proxy, as a container in the pod, so it reaches the gateway on `127.0.0.1`; `extraVolumes` adds pod volumes for it (its config file). A `podDisruptionBudget` is in `values.yaml`.
 - A **NetworkPolicy, on by default**: ingress only from `networkPolicy.ingressFrom` on `targetPort`; egress only to DNS, `egress.upstreams` (`upstreamPorts`, default 443), `egress.redis` (with Redis), `egress.jwks` (proxy_jwt) and `egress.extra` (the sidecar's IdP, SIEM, policy hook, S3/Rekor anchors, KMS). The chart refuses to render until these peers are named, and refuses a peer that matches everything. Peers are NetworkPolicy `from`/`to` entries (namespaceSelector, podSelector, ipBlock), not host names. Set `networkPolicy.enabled: false` only when another layer does this job.
-- In header mode the chart requires a sidecar and `config.identity.header_secret` (or `headerMode.allowAnyLoopbackPeer: true`).
+- In header mode the chart requires a sidecar and `config.identity.header_secret` (the `headerMode.allowAnyLoopbackPeer` opt-out was removed in 1.0: the gateway refuses to start in header mode without the secret).
 
 Install with a Redis secret and an oauth2-proxy sidecar. This is a sketch: set the proxy's provider, redirect URL and account rules for your IdP, and check which headers your proxy version sends to its upstream (they must be the ones named in `identity.user_header` and `groups_header`).
 

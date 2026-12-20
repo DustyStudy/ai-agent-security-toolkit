@@ -14,14 +14,12 @@ Callers use ``load(kind, name)``; each file is parsed, validated and compiled on
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from functools import cache
 from importlib import resources
 from typing import Any
 
-import jsonschema
 import yaml
 
 SCHEMA_VERSION = 1
@@ -62,11 +60,56 @@ class Ruleset:
         return tuple(r.pattern for r in self.rules if r.id.startswith(prefix))
 
 
-@cache
-def _schema() -> dict[str, Any]:
-    text = resources.files("agentsec.schemas").joinpath("rules.schema.json").read_text("utf-8")
-    loaded: dict[str, Any] = json.loads(text)
-    return loaded
+_TOP_KEYS = {"schema_version", "ruleset_version", "description", "rules"}
+_RULE_KEYS = {"id", "pattern", "flags", "description"}
+_FLAGS = {"IGNORECASE", "MULTILINE", "DOTALL", "VERBOSE", "ASCII", "UNICODE"}
+_ID = re.compile(r"[a-z0-9_.-]+")
+_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
+
+def _validate(data: Any, where: str) -> None:
+    """The checks of schemas/rules.schema.json, by hand: jsonschema costs ~0.2 s of import
+    time in every short-lived process (one per hook call). A test runs the real schema too."""
+
+    def bad(why: str) -> ValueError:
+        return ValueError(f"{where}: {why}")
+
+    if not isinstance(data, dict):
+        raise bad("must be a mapping")
+    if unknown := set(data) - _TOP_KEYS:
+        raise bad(f"unknown key(s) {sorted(unknown)}")
+    for key in ("schema_version", "ruleset_version", "rules"):
+        if key not in data:
+            raise bad(f"{key!r} is required")
+    version = data["schema_version"]
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise bad("schema_version must be a positive integer")
+    if not isinstance(data["ruleset_version"], str) or not _VERSION.fullmatch(
+        data["ruleset_version"]
+    ):
+        raise bad("ruleset_version must look like 1.2.3")
+    if not isinstance(data.get("description", ""), str):
+        raise bad("description must be a string")
+    if not isinstance(data["rules"], list):
+        raise bad("rules must be a list")
+    for i, raw in enumerate(data["rules"]):
+        if not isinstance(raw, dict):
+            raise bad(f"rules[{i}] must be a mapping")
+        if unknown := set(raw) - _RULE_KEYS:
+            raise bad(f"rules[{i}]: unknown key(s) {sorted(unknown)}")
+        if not isinstance(raw.get("id"), str) or not _ID.fullmatch(raw["id"]):
+            raise bad(f"rules[{i}]: id must match ^[a-z0-9_.-]+$")
+        if not isinstance(raw.get("pattern"), str):
+            raise bad(f"rules[{i}] ({raw['id']}): pattern must be a string")
+        flags = raw.get("flags", [])
+        if (
+            not isinstance(flags, list)
+            or len(set(map(str, flags))) != len(flags)
+            or not set(flags) <= _FLAGS
+        ):
+            raise bad(f"rules[{i}] ({raw['id']}): flags must be unique names from {sorted(_FLAGS)}")
+        if not isinstance(raw.get("description", ""), str):
+            raise bad(f"rules[{i}] ({raw['id']}): description must be a string")
 
 
 @cache
@@ -76,10 +119,7 @@ def load(kind: str, name: str) -> Ruleset:
     data = yaml.safe_load(
         resources.files("agentsec.rules").joinpath(kind, f"{name}.yaml").read_text("utf-8")
     )
-    try:
-        jsonschema.validate(data, _schema())
-    except jsonschema.ValidationError as exc:
-        raise ValueError(f"{where}: {exc.message}") from exc
+    _validate(data, where)
     if data["schema_version"] != SCHEMA_VERSION:
         raise ValueError(
             f"{where}: schema_version {data['schema_version']} is not {SCHEMA_VERSION}"

@@ -39,6 +39,8 @@ class _Admin(_GatewayCore):
                 )
         if self._lease is not None:
             self._lease.release()
+        if self._state is not None:
+            self._state.close()
         for sink in self.metrics.delivery:
             try:  # one failing feed must not keep the others from delivering
                 if isinstance(sink, BackgroundSink):

@@ -11,8 +11,9 @@ drains.
 
 It sees only what the existing checks flag. A split whose every piece is clean, pieces sent
 from several identities, providers or a local model, or pieces spread wider than the window
-are out of its reach. State is in memory, per process: a restart forgets it and each replica
-or worker counts on its own.
+are out of its reach. Without ``store`` state is in memory, per process: a restart forgets it
+and each replica or worker counts on its own. With a shared :class:`~agentsec.state.StateStore`
+(``sqlite:///`` or ``redis://``) every replica counts into one window and a restart keeps it.
 """
 
 from __future__ import annotations
@@ -25,11 +26,16 @@ import time
 import unicodedata
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.injection import HOMOGLYPHS as _HOMOGLYPHS
 from agentsec.middleware.redact import fold
+
+if TYPE_CHECKING:
+    from agentsec.state import StateStore
+
+BUCKETS = 16  # a shared window is counted in this many time buckets
 
 ALERT = "risk_threshold_exceeded"
 ACTIONS = ("alert", "block")
@@ -134,6 +140,11 @@ class RiskWindow:
     Memory is bounded: at most ``threshold`` timestamps per actor, and at most ``max_actors``
     actors (the least recently flagged is forgotten first, so an attacker holding many
     identities can push another actor out, and an actor flagged only once is forgotten soon).
+
+    ``store``: keep the window there instead (every entry expires with the window, so nothing
+    is evicted early). ``clock`` must then be a wall clock shared by the replicas (default
+    ``time.time``). shortcut: counted in :data:`BUCKETS` buckets, so the window's far edge
+    moves in steps of ``window_s / BUCKETS``; a sorted set per actor would make it exact.
     """
 
     def __init__(
@@ -143,8 +154,9 @@ class RiskWindow:
         *,
         action: str = "alert",
         max_actors: int = 10_000,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] | None = None,
         key: Callable[[str], str] | None = None,
+        store: StateStore | None = None,
     ) -> None:
         if not 2 <= threshold <= MAX_THRESHOLD:
             raise ValueError(f"risk threshold must be from 2 to {MAX_THRESHOLD}")
@@ -155,7 +167,9 @@ class RiskWindow:
         if max_actors < 1:
             raise ValueError("risk max_actors must be at least 1")
         self.threshold, self.window_s, self.action = threshold, window_s, action
-        self._max_actors, self._clock = max_actors, clock
+        self._max_actors = max_actors
+        self._store = store
+        self._clock = clock or (time.monotonic if store is None else time.time)
         # Actor name -> the key it is counted under (the gateway: one person, any spelling).
         self._key: Callable[[str], str] = key or (lambda a: a)
         # actor -> [deque of (time, request id), alerted in this run]
@@ -190,6 +204,11 @@ class RiskWindow:
                     out.append(True)
                     continue
                 key = hashlib.blake2b(blob.encode(), digest_size=16).digest()
+                if self._store is not None:
+                    # Atomic: of two replicas reading one message, exactly one counts it.
+                    seen = self._sk("seen", actor, key.hex())
+                    out.append(self._store.set_if_absent(seen, b"1", ttl=self.window_s))
+                    continue
                 out.append(key not in known)
                 if key in known:
                     known.move_to_end(key)
@@ -204,6 +223,30 @@ class RiskWindow:
             ):
                 self._known_total -= len(self._known.popitem(last=False)[1])
         return out
+
+    def _sk(self, kind: str, actor: str, *rest: object) -> str:
+        # Hashed: names stay out of the store, and no character in one can reach another key.
+        digest = hashlib.sha256(actor.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+        return ":".join([f"risk.{kind}", digest, *map(str, rest)])
+
+    def _shared_hits(self, store: StateStore, actor: str, now: float) -> int:
+        width = self.window_s / BUCKETS
+        last = int(now // width)
+        keys = (self._sk("hits", actor, b) for b in range(last - BUCKETS + 1, last + 1))
+        return sum(int(store.get(k) or 0) for k in keys)
+
+    def _count_shared(self, s: StateStore, actor: str, request: str) -> bool:
+        """Count ``request`` in the shared window; True when this call should alert."""
+        req = hashlib.sha256(request.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+        if not s.set_if_absent(self._sk("req", actor, req), b"1", ttl=self.window_s):
+            return False  # one count per request, on every replica
+        now = self._clock()
+        width = self.window_s / BUCKETS
+        s.incr(self._sk("hits", actor, int(now // width)), ttl=self.window_s + width)
+        if self._shared_hits(s, actor, now) < self.threshold:
+            return False
+        # One alert per window across replicas.
+        return s.set_if_absent(self._sk("alert", actor), b"1", ttl=self.window_s)
 
     def _expire(self, state: list[Any], now: float) -> None:
         hits: deque[tuple[float, str]] = state[0]
@@ -224,6 +267,21 @@ class RiskWindow:
         # The logger's own actor, not the record's: the record's is redacted, and two names
         # that redact alike must not share a count (or, with "block", a refusal).
         actor = self._key(log.actor)
+        if self._store is not None:
+            if not self._count_shared(self._store, actor, request):
+                return
+        else:
+            if not self._count_local(actor, request):
+                return
+        log.log(
+            ALERT,
+            flagged_requests=self.threshold,
+            window_s=self.window_s,
+            threshold=self.threshold,
+            action=self.action,
+        )
+
+    def _count_local(self, actor: str, request: str) -> bool:
         with self._lock:
             now = self._clock()
             state = self._actors.pop(actor, None) or [deque(maxlen=self.threshold), False]
@@ -233,23 +291,19 @@ class RiskWindow:
             self._expire(state, now)
             hits = state[0]
             if any(r == request for _, r in hits):
-                return  # one count per request, however many records flag it
+                return False  # one count per request, however many records flag it
             hits.append((now, request))
             if len(hits) < self.threshold or state[1]:
-                return
+                return False
             state[1] = True
-        log.log(
-            ALERT,
-            flagged_requests=self.threshold,
-            window_s=self.window_s,
-            threshold=self.threshold,
-            action=self.action,
-        )
+            return True
 
     def blocked(self, actor: str) -> bool:
         """With ``action="block"``: whether the actor is at the threshold now."""
         if self.action != "block":
             return False
+        if self._store is not None:
+            return self._shared_hits(self._store, self._key(actor), self._clock()) >= self.threshold
         with self._lock:
             state = self._actors.get(self._key(actor))
             if state is None:
@@ -279,6 +333,19 @@ class RiskWindow:
             return
         actor = self._key(log.actor)
         alerts: list[tuple[str, list[str]]] = []
+        if self._store is not None:
+            s, ttl = self._store, self.window_s
+            for name, groups in found.items():
+                for g in groups:
+                    s.set(self._sk("comp", actor, name, g), b"1", ttl=ttl)
+                named = [g for g in COMPOSITIONS[name] if s.get(self._sk("comp", actor, name, g))]
+                if len(named) >= COMPOSITION_MIN and s.set_if_absent(
+                    self._sk("comp_alert", actor, name), b"1", ttl=ttl
+                ):
+                    alerts.append((name, sorted(named)))
+            for name, named in alerts:
+                log.log(COMPOSITION, template=name, groups=named, window_s=self.window_s)
+            return
         with self._lock:
             now = self._clock()
             seen = self._seen.pop(actor, None) or {}

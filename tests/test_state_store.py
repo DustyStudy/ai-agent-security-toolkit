@@ -338,8 +338,17 @@ def test_sqlite_checkpoints_in_the_background_and_the_wal_stays_bounded(
     assert backstop == backend.WAL_BACKSTOP_PAGES
     for i in range(1500):  # about 1500 WAL pages: under the backstop, over SQLite's 1000
         s.set(f"a{i}", b"v")
-    first = wal.stat().st_size
-    time.sleep(0.5)  # idle: the background thread finishes a checkpoint
+    first, before = wal.stat().st_size, path.stat().st_size
+    # Idle: wait for the background checkpoint to copy the WAL into the database file, which then
+    # grows and settles. A fixed sleep was too short for loaded CI runners.
+    deadline, last = time.monotonic() + 30, -1
+    while time.monotonic() < deadline:
+        size = path.stat().st_size
+        if size > before and size == last:
+            break
+        last = size
+        time.sleep(0.2)
+    assert path.stat().st_size > before, "the background thread never checkpointed"
     for i in range(1500):
         s.set(f"b{i}", b"v")
     # Checkpointed, the WAL restarts from its start and is reused: it did not double.

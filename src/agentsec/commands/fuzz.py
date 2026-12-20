@@ -27,10 +27,14 @@ try:
     from agentsec.fuzzer.harness import DEFAULT_SCENARIOS, NOT_RUN_PREFIX, SCENARIOS, build_cases
     from agentsec.fuzzer.payloads import categories
     from agentsec.fuzzer.targets import redact_spec
-except ModuleNotFoundError as exc:
-    if not _fuzzer_missing(exc):
+except ImportError as exc:
+    # Not only "not installed": an agentsec-fuzz left over from an older release fails with
+    # ImportError against this core, and every other command must still run.
+    if isinstance(exc, ModuleNotFoundError) and not _fuzzer_missing(exc):
         raise
     FUZZER = False
+    if not isinstance(exc, ModuleNotFoundError):
+        NO_FUZZER += f" (the installed fuzzer does not load: {exc}; install the matching version)"
 else:
     FUZZER = True
 

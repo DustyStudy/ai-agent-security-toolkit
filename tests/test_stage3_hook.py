@@ -1,0 +1,133 @@
+"""Stage 3: the Claude Code hook blocks (exit 2) on any startup failure, optional imports that
+fail with ImportError degrade instead of crashing, and fuzz-adaptive fails on unscored cases."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+from tests.conftest import child_pythonpath
+from tests.test_claude_code_hook import example_policy, pre
+
+# Runs ``python -m agentsec.cli`` with one module replaced by one whose import raises, as a
+# leftover agentsec-fuzz 0.26 does after ``pip install -U`` of the core.
+RUN = """\
+import importlib.abc, importlib.util, runpy, sys
+name, kind = sys.argv[1], sys.argv[2]
+class Broken(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    def find_spec(self, fullname, path, target=None):
+        if fullname != name:
+            return None
+        return importlib.util.spec_from_loader(fullname, self, is_package=True)
+    def create_module(self, spec):
+        return None
+    def exec_module(self, module):
+        if kind == "ImportError":
+            raise ImportError("cannot import name '_code_spans' from 'agentsec.middleware.x'")
+        if kind == "KeyboardInterrupt":
+            raise KeyboardInterrupt
+        raise RuntimeError("broken module")
+if name:
+    sys.meta_path.insert(0, Broken())
+sys.argv = ["agentsec", *sys.argv[3:]]
+runpy.run_module("agentsec.cli", run_name="__main__", alter_sys=True)
+"""
+
+
+def _run(broken: str, kind: str, *argv: str, stdin: str = "", cwd=None):
+    env = dict(os.environ, PYTHONPATH=child_pythonpath())
+    env.pop("AGENTSEC_PROFILE", None)
+    return subprocess.run(
+        [sys.executable, "-c", RUN, broken, kind, *argv],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=cwd,
+        timeout=120,
+    )
+
+
+@pytest.fixture
+def hook_args(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(yaml.safe_dump(example_policy(workspace)), encoding="utf-8")
+    return ["hook", "--policy", str(policy), "--state-dir", str(tmp_path / "state")]
+
+
+BAD = json.dumps(pre("DeleteEverything", path="/"))  # not in the policy: denied
+GOOD = json.dumps(pre("Bash", command="pytest -q"))
+
+
+@pytest.mark.parametrize("broken", ["", "agentsec.fuzzer", "agentsec.configscan.infra"])
+@pytest.mark.parametrize("kind", ["ImportError", "RuntimeError"])
+def test_hook_still_allows_and_blocks_with_a_broken_optional_module(hook_args, broken, kind):
+    assert _run(broken, kind, *hook_args, stdin=GOOD).returncode == 0
+    done = _run(broken, kind, *hook_args, stdin=BAD)
+    assert done.returncode == 2, done.stderr
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "agentsec.commands.hook",
+        "agentsec.integrations.claude_code",
+        "agentsec.sandbox",
+        "agentsec.commands.fuzz",
+    ],
+)
+@pytest.mark.parametrize("kind", ["ImportError", "RuntimeError", "KeyboardInterrupt"])
+def test_hook_blocks_when_anything_it_loads_fails(hook_args, broken, kind):
+    done = _run(broken, kind, *hook_args, stdin=GOOD)
+    if broken == "agentsec.commands.fuzz":
+        assert done.returncode == 0, done.stderr  # never loaded on the hook path
+        return
+    assert done.returncode == 2, done.stderr
+    assert "agentsec hook: blocked" in done.stderr
+
+
+@pytest.mark.parametrize("kind", ["ImportError", "RuntimeError"])
+def test_hook_remote_blocks_when_its_module_fails(kind):
+    done = _run("agentsec.commands.pdp", kind, "hook-remote", "--pdp-url", "http://127.0.0.1:9")
+    assert done.returncode == 2
+    assert "agentsec hook-remote: blocked" in done.stderr
+
+
+def test_hook_option_errors_still_exit_2(hook_args):
+    for argv in (["hook"], [*hook_args, "--help"], [*hook_args, "--nope"]):
+        assert _run("", "", *argv, stdin=GOOD).returncode == 2
+
+
+def test_in_process_main_blocks_on_keyboard_interrupt(hook_args, monkeypatch, capsys):
+    from agentsec import cli
+    from agentsec.commands import hook
+
+    def boom(args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(hook, "cmd_hook", boom)
+    assert cli.main(hook_args) == 2
+    assert "agentsec hook: blocked, KeyboardInterrupt" in capsys.readouterr().err
+
+
+def test_other_commands_degrade_when_the_fuzzer_fails_with_import_error(tmp_path):
+    assert _run("agentsec.fuzzer", "ImportError", "policy", "--help").returncode == 0
+    done = _run("agentsec.fuzzer", "ImportError", "fuzz", "--target", "builtin:guarded")
+    assert done.returncode == 2
+    assert "pip install 'ai-agent-security-toolkit[fuzz]'" in done.stderr
+    assert "_code_spans" in done.stderr  # says why the installed fuzzer did not load
+    assert "Traceback" not in done.stderr
+
+
+def test_scan_config_degrades_when_infra_fails_with_import_error(tmp_path):
+    done = _run("agentsec.configscan.infra", "ImportError", "scan-config", str(tmp_path))
+    assert "agentsec-scan package, which is not installed" in done.stderr, done.stderr
+    assert "Traceback" not in done.stderr
+    assert done.returncode != 0

@@ -86,8 +86,11 @@ try:
     )
     from agentsec.configscan.infra.shell import _docker_options, _split_command
     from agentsec.configscan.infra.vectordb import _interpolated, scan_vector_dbs
-except ModuleNotFoundError as _missing:
-    if _missing.name is None or not _missing.name.startswith("agentsec.configscan.infra"):
+except ImportError as _missing:
+    # ImportError too: an agentsec-scan from another release must not break every command.
+    if isinstance(_missing, ModuleNotFoundError) and not (_missing.name or "").startswith(
+        "agentsec.configscan.infra"
+    ):
         raise
     INFRA = False
 else:

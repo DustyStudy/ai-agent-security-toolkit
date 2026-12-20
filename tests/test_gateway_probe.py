@@ -11,6 +11,9 @@ from agentsec.cli import main as cli
 from agentsec.gateway import config as gateway_config
 from tests.test_gateway import write_config
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 
 @pytest.fixture
 def no_secrets(monkeypatch):
@@ -57,7 +60,7 @@ def config(tmp_path, model_port: int, mcp_port: int):
 
 
 def probe(path, *extra):
-    return cli(["probe-isolation", "--config", path, "--timeout", "2", *extra])
+    return cli(["probe-isolation", "--config", path, "--timeout", str(LIVE_S), *extra])
 
 
 def test_a_reachable_upstream_is_a_finding(tmp_path, capsys, no_secrets):
@@ -67,10 +70,10 @@ def test_a_reachable_upstream_is_a_finding(tmp_path, capsys, no_secrets):
         rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["upstreams"]}
         assert rows["local"]["status"] == "reachable" and rows["local"]["kind"] == "model"
         assert rows["jira"]["status"] == "isolated" and rows["jira"]["kind"] == "mcp"
-        sock.settimeout(2)
+        sock.settimeout(LIVE_S)
         conn, _ = sock.accept()
         with conn:
-            conn.settimeout(2)
+            conn.settimeout(LIVE_S)
             assert conn.recv(1) == b""  # connected and closed: not one byte was sent
 
 

@@ -12,6 +12,9 @@ from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.sandbox.approvers import WebhookApprover
 from tests.test_l4a_policy_features import _ask, _call, _link, _Resp
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 SECRET = "Zq3v" + "X9pL2mN8" + "rT5wY1bC" + "7dF4gH6jK0sA"  # built at runtime: no literal secret
 HOOK = "https://hooks.slack.example/services/x"
 
@@ -23,7 +26,7 @@ def _make(monkeypatch, **kw):
         HOOK,
         public_url="http://127.0.0.1:0",
         listen=("127.0.0.1", 0),
-        timeout_s=5,
+        timeout_s=LIVE_S,
         audit=AuditLogger(sink),
         **kw,
     )
@@ -51,7 +54,7 @@ def _post(link, answer, user=None, secret=SECRET):
     if user is not None:
         headers = {"X-Auth-Request-User": user, "X-Agentsec-Proxy-Secret": secret}
     req = urllib.request.Request(link, data=f"answer={answer}".encode(), headers=headers)
-    return urllib.request.urlopen(req, timeout=5).read().decode()  # noqa: S310 - local server
+    return urllib.request.urlopen(req, timeout=LIVE_S).read().decode()  # noqa: S310 - local server
 
 
 @pytest.mark.parametrize("url", ["http://approvals.corp.example", "http://10.0.0.5:8787"])
@@ -84,7 +87,7 @@ def test_approve_without_identity_is_forbidden(monkeypatch):
             _post(link, "view")  # arguments only for an identified approver
         assert out["thread"].is_alive()
         _post(link, "approve", user="bob")
-        out["thread"].join(5)
+        out["thread"].join(LIVE_S)
         assert out["answer"] is True
     finally:
         a.close()
@@ -98,7 +101,7 @@ def test_requester_cannot_approve_their_own_request(monkeypatch):
     try:
         out = _ask(a, _call("send_mail", to="bob", body="x"))
         page = _post(_link(a), "approve", user="Alice")  # any letter case
-        out["thread"].join(5)
+        out["thread"].join(LIVE_S)
         assert out["answer"] is False and "own request" in page
     finally:
         a.close()
@@ -111,7 +114,7 @@ def test_loopback_without_identity_still_records_the_answer(monkeypatch):
     try:
         out = _ask(a, _call("send_mail", to="bob", body="x"))
         _post(_link(a), "approve")
-        out["thread"].join(5)
+        out["thread"].join(LIVE_S)
         assert out["answer"] is True
     finally:
         a.close()
@@ -138,12 +141,12 @@ def test_signed_identity_approves(monkeypatch):
         link = _link(a)
         bad = urllib.request.Request(link, data=b"answer=approve", headers={HEADER: "x.y.z"})
         with pytest.raises(urllib.error.HTTPError):
-            urllib.request.urlopen(bad, timeout=5)  # noqa: S310 - local server
+            urllib.request.urlopen(bad, timeout=LIVE_S)  # noqa: S310 - local server
         good = urllib.request.Request(
             link, data=b"answer=approve", headers={HEADER: token(sub="bob")}
         )
-        urllib.request.urlopen(good, timeout=5).read()  # noqa: S310 - local server
-        out["thread"].join(5)
+        urllib.request.urlopen(good, timeout=LIVE_S).read()  # noqa: S310 - local server
+        out["thread"].join(LIVE_S)
         assert out["answer"] is True
     finally:
         a.close()

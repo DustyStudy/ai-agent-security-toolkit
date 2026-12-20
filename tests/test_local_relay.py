@@ -8,6 +8,9 @@ from pathlib import Path
 
 import pytest
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("local_relay", ROOT / "scripts" / "local_relay.py")
 assert _spec and _spec.loader
@@ -51,7 +54,7 @@ def test_relay_carries_bytes_both_ways_and_survives_a_dead_target():
         reader, writer = await asyncio.open_connection("127.0.0.1", live_port)
         writer.write(b"hello")
         await writer.drain()
-        reply = await asyncio.wait_for(reader.read(100), 5)
+        reply = await asyncio.wait_for(reader.read(100), LIVE_S)
         writer.close()
 
         reader, writer = await asyncio.open_connection("127.0.0.1", dead_relay_port)

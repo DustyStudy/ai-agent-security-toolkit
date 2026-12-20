@@ -32,7 +32,7 @@ except Exception as exc:  # noqa: BLE001 - any import failure means no usable pr
     pytest.skip(f"LiteLLM proxy not importable: {exc}", allow_module_level=True)
 import yaml  # noqa: E402
 
-from tests.conftest import fake_aws_key  # noqa: E402
+from tests.conftest import child_pythonpath, fake_aws_key  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MASTER_KEY = "sk-" + "agentsec-gate-test-master"
@@ -440,8 +440,11 @@ class Run:
         (work / "spec.json").write_text(
             json.dumps({"requests": list(requests.values()), **spec}), encoding="utf-8"
         )
-        path = os.pathsep.join(p for p in (str(ROOT), os.environ.get("PYTHONPATH")) if p)
-        env = {**os.environ, "PYTHONPATH": path, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
+        env = {
+            **os.environ,
+            "PYTHONPATH": child_pythonpath(),
+            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+        }
         with open(work / "driver.log", "wb") as log:
             self.proc = subprocess.Popen(
                 [sys.executable, __file__, "spec.json", "out.json"],

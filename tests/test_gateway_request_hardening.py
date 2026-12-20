@@ -17,6 +17,7 @@ import pytest
 from agentsec.gateway import Gateway, load_config
 from agentsec.gateway import app as gw
 from agentsec.middleware.audit import MemorySink
+from tests.conftest import child_pythonpath
 from tests.test_gateway import FakeUpstream, call, chat, gateway, write_config
 
 INLINE_IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
@@ -404,7 +405,12 @@ def test_the_upstream_opener_ignores_proxy_settings():
         "import urllib.request as u; from agentsec.gateway import app; "
         "print(any(isinstance(h, u.ProxyHandler) for h in app._OPENER.handlers))"
     )
-    env = {**os.environ, "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9"}
+    env = {
+        **os.environ,
+        "PYTHONPATH": child_pythonpath(),
+        "http_proxy": "http://127.0.0.1:9",
+        "https_proxy": "http://127.0.0.1:9",
+    }
     out = subprocess.run(  # noqa: S603 - our own interpreter and a fixed script
         [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
     )

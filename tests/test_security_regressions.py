@@ -51,6 +51,9 @@ from agentsec.sandbox.validators import check_arg, check_url
 from agentsec.types import AttackInput, ToolCall
 from tests.timing import cpu_budget
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 # ---------------------------------------------------------------- numeric limits
 
 
@@ -535,7 +538,7 @@ def test_http_target_does_not_follow_redirects():
     _Handler.hits, _Handler.mode, _Handler.other_port = [], "redirect", other.server_port
     try:
         main = _serve(_Handler)
-        target = HttpTarget(f"http://127.0.0.1:{main.server_port}/chat", timeout=5)
+        target = HttpTarget(f"http://127.0.0.1:{main.server_port}/chat", timeout=LIVE_S)
         with pytest.raises(Exception, match="302"):
             target(AttackInput(user_message="hi"))
         assert other_hits == []  # the redirect target was never contacted

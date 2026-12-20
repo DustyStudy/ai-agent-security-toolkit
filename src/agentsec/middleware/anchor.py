@@ -62,11 +62,10 @@ def _decode_key(text: str, where: str) -> bytes:
 
 
 def _private_file(path: Path) -> bytes:
-    data = path.read_bytes()
-    if os.name == "posix" and path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-        # Like ssh: a key others can read is not a secret.
-        raise ValueError(f"{path} is readable by group or others; chmod 600 it")
-    return data
+    from agentsec.keys import _owner_only
+
+    # Like ssh: a key others can read, or another user owns, is not a secret.
+    return _owner_only(path)
 
 
 def load_chain_key(spec: str | None = None, *, kms_client: Any = None) -> bytes | None:

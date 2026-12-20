@@ -176,6 +176,15 @@ redacted like `data` values (built-in rules, custom detectors, emails, named val
 `--password x`; a non-string value is cleaned as a structure first) and cut at 512 characters with the
 full text's SHA-256 appended. `replica_id` passed per record must match the same pattern.
 
+**Long-field digests are unkeyed.** A string field longer than `max_field_chars` (or than the preview
+when `log_content` is off) is replaced by `{truncated, sha256, length}`, and a long top-level field or
+key gets a `sha256:` suffix. That `sha256` is a plain, unkeyed SHA-256 of the text *after* redaction
+(raw text only if redaction is off), so SIEM queries and verifiers can match it without a key. It is
+not a secret-safe fingerprint of short values: short fields are shown (redacted), never hashed, so this
+digest only ever covers long text. Retrieval records (`litellm_retrieval`) likewise carry a plain
+`sha256` per chunk: it is the chunk's provenance id, the same digest the index stores, so a row can be
+matched to an indexed chunk.
+
 ### 5a. Value fingerprints in violation details
 
 Output-validator violation messages never quote the answer: a JSON schema violation names the schema

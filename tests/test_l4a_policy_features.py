@@ -276,7 +276,7 @@ def test_replay_reports_what_a_policy_would_block(tmp_path):
 def test_cli_learn_replay_profile(tmp_path, capsys):
     import argparse
 
-    from agentsec import cli_l4a
+    from agentsec.commands import profiles as cli_l4a
 
     parser = argparse.ArgumentParser()
     cli_l4a.register(parser.add_subparsers(dest="cmd", required=True))

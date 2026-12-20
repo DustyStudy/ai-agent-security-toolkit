@@ -2,16 +2,16 @@
 restart and that every replica sharing the store sees.
 
 Each session is one JSON record (``{"calls": {tool: n}, "total": n, "taint": [source]}``).
-A session is changed only under its lock: a store lease (``set_if_absent`` with a TTL, so a
-crashed replica's lease runs out) taken inside one lock per process. The process lock also
-serialises this process's audit writes, as the hook's lock file did; no lock file is used.
+A session is changed only under its lease (``set_if_absent`` with a TTL, so a crashed
+replica's lease runs out), which threads, processes and replicas all honour. Different
+sessions never wait for each other, and no lock file is used. Audit appends need no lock here:
+AuditLogger serialises a file's chain within a process (give each process its own file).
 """
 
 from __future__ import annotations
 
 import json
 import secrets
-import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -37,33 +37,30 @@ class StoreSessions:
         self,
         store: StateStore,
         *,
-        lock: threading.RLock | None = None,
         lease_s: float = LEASE_S,
         wait_s: float = WAIT_S,
     ) -> None:
         self._store = store
-        self.lock = lock or threading.RLock()
         self._lease_s, self._wait_s = lease_s, wait_s
 
     @contextmanager
     def locked(self, session_id: str) -> Iterator[None]:
         key = f"lock:{session_id}"
-        with self.lock:
-            token = secrets.token_hex(16).encode()
-            deadline = time.monotonic() + self._wait_s
-            delay = 0.002
-            while not self._store.set_if_absent(key, token, ttl=self._lease_s):
-                if time.monotonic() >= deadline:
-                    raise SessionBusy("session is busy on another PDP replica")
-                time.sleep(delay)
-                delay = min(delay * 2, 0.05)
-            try:
-                yield
-            finally:
-                # shortcut: get-then-delete is not atomic; a lease that expired and was taken
-                # in between is deleted early. Holds last milliseconds against a 30 s lease.
-                if self._store.get(key) == token:
-                    self._store.delete(key)
+        token = secrets.token_hex(16).encode()
+        deadline = time.monotonic() + self._wait_s
+        delay = 0.001
+        while not self._store.set_if_absent(key, token, ttl=self._lease_s):
+            if time.monotonic() >= deadline:
+                raise SessionBusy("session is busy (another check of it is still running)")
+            time.sleep(delay)
+            delay = min(delay * 2, 0.02)
+        try:
+            yield
+        finally:
+            # shortcut: get-then-delete is not atomic; a lease that expired and was taken in
+            # between is deleted early. Holds last milliseconds against a 30 s lease.
+            if self._store.get(key) == token:
+                self._store.delete(key)
 
     def _read(self, session_id: str) -> dict[str, Any]:
         raw = self._store.get(f"session:{session_id}")

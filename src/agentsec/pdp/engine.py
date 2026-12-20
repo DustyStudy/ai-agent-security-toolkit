@@ -24,7 +24,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -221,9 +220,7 @@ class Engine:
         # an explicit profile in the policy file wins over the environment.
         self.profile = profiles.resolve(profile if profile is not None else policy.profile)
         self.store = store if store is not None else open_store(state_url(state_dir), "pdp")
-        # One lock per process: it serialises audit appends (the chain reads its last record).
-        self._lock = threading.RLock()
-        self.sessions = StoreSessions(self.store, lock=self._lock)
+        self.sessions = StoreSessions(self.store)
         self.tenants: dict[str, Tenant] = dict(tenants or {})
         self.audit = audit
         self.signing_key = signing_key
@@ -273,15 +270,16 @@ class Engine:
         if not profiles.enforcing(self.rules(caller).profile):
             out = {**out, **outcome_of(out).monitored().to_dict()}
         if self.audit:
-            with self._lock:
-                AuditLogger(FileSink(self.audit), actor=caller).log(
-                    "pdp_decision",
-                    check=check,
-                    action=out["action"],
-                    reason_code=out["reason_code"],
-                    risk=out["risk"],
-                    would_block=out.get("would_block", False),
-                )
+            # AuditLogger serialises appends to one file within a process; across processes
+            # each needs its own audit file.
+            AuditLogger(FileSink(self.audit), actor=caller).log(
+                "pdp_decision",
+                check=check,
+                action=out["action"],
+                reason_code=out["reason_code"],
+                risk=out["risk"],
+                would_block=out.get("would_block", False),
+            )
         return out
 
     def check_input(

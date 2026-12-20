@@ -26,6 +26,7 @@ from agentsec.middleware.injection import InjectionScanner, ScanResult
 MAX_BYTES = 20 << 20
 MAX_PIXELS = 40_000_000
 MAX_PAGES = 20
+MAX_PAGE_IMAGES = 8
 MAX_CHARS = 200_000
 OCR_TIMEOUT_S = 10
 
@@ -86,7 +87,10 @@ def _pdf_text(data: bytes, skipped: list[str]) -> str:
                 skipped.append(f"pdf: pages after {MAX_PAGES}")
                 break
             parts.append(page.extract_text() or "")
-            for image in page.images:  # scanned pages and screenshots inside the PDF
+            for k, image in enumerate(page.images):  # scanned pages and screenshots inside
+                if k >= MAX_PAGE_IMAGES:
+                    skipped.append(f"pdf: images after {MAX_PAGE_IMAGES} on a page")
+                    break
                 parts.append(_image_text(image.data, skipped))
     except Exception as exc:  # noqa: BLE001
         skipped.append(f"pdf: {type(exc).__name__}")

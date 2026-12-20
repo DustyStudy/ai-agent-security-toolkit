@@ -137,3 +137,32 @@ def test_explicit_enable_stays_hard_and_records_runtime_failures():
 def test_url_from_environment(url, monkeypatch):
     monkeypatch.setenv(clf.URL_ENV, url)
     assert isinstance(build_scanner({"enabled": True}), EnsembleScanner)
+
+
+def test_deeply_nested_json_is_a_400_not_a_crash(url):
+    assert post(url, b'{"texts":' + b"[" * 200_000)[0] == 400
+
+
+def test_client_ignores_proxy_environment(url, monkeypatch):
+    seen: list[bytes] = []
+
+    import socket
+
+    spy = socket.socket()
+    spy.bind(("127.0.0.1", 0))
+    spy.listen(1)
+    spy.settimeout(0.5)
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{spy.getsockname()[1]}")
+    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{spy.getsockname()[1]}")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    try:
+        assert HTTPClassifier(url)(["an attack"]) == [0.99]
+        try:
+            spy.accept()
+            seen.append(b"connected")
+        except TimeoutError:
+            pass
+    finally:
+        spy.close()
+    assert not seen

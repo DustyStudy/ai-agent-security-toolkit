@@ -285,7 +285,9 @@ class HTTPClassifier:
         req.add_header("Content-Type", "application/json")
         if self.token:
             req.add_header("Authorization", f"Bearer {self.token}")
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=self.timeout) as resp:
+        # ProxyHandler({}): the texts and the token go to the service, never to an HTTP(S)_PROXY
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+        with opener.open(req, timeout=self.timeout) as resp:
             return json.loads(resp.read(MAX_BODY_BYTES))
 
     def __call__(self, texts: list[str]) -> list[float]:
@@ -317,6 +319,7 @@ def serve(
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "agentsec-classifier"
+        timeout = 10  # a socket that stalls (half a request, a short body) frees its thread
 
         def log_message(self, *args: Any) -> None:  # no access log: the bodies are untrusted text
             pass
@@ -360,7 +363,7 @@ def serve(
                     or not all(isinstance(t, str) and len(t) <= MAX_TEXT_CHARS for t in texts)
                 ):
                     raise ValueError
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, RecursionError):
                 return self._send(400, {"error": "expected a JSON object with a list of texts"})
             try:
                 with lock:
@@ -577,8 +580,8 @@ def _make_classifier(cfg: dict[str, Any], *, require_up: bool) -> Classifier:
     url = cfg.get("url") or os.environ.get(URL_ENV)
     if url:
         client = HTTPClassifier(
-            str(url), token=cfg.get("token"), timeout=float(cfg.get("timeout", 5.0))
-        )
+            str(url), timeout=float(cfg.get("timeout", 5.0))
+        )  # the token comes from $AGENTSEC_CLASSIFIER_TOKEN, never from a config file
         if require_up and not client.ping():
             raise RuntimeError(f"no classifier service answers at {client.base}")
         return client

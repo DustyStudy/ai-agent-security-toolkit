@@ -18,6 +18,12 @@ services:
       AGENTSEC_PDP_TOKEN: ${AGENTSEC_PDP_TOKEN:?export AGENTSEC_PDP_TOKEN first}
     volumes:
       - ./policy.yaml:/etc/agentsec/policy.yaml:ro
+    read_only: true
+    tmpfs:  # the only paths the PDP writes: the tokens file and its state
+      - /tmp:uid=10001,gid=10001,mode=0700
+      - /var/lib/agentsec-pdp:uid=10001,gid=10001,mode=0700
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     command:
       - sh
       - -c
@@ -33,6 +39,9 @@ services:
     depends_on: [pdp]
     volumes:
       - ./upstream.py:/app/upstream.py:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     command: [python, /app/upstream.py]
 
   envoy:
@@ -42,6 +51,8 @@ services:
       AGENTSEC_PDP_TOKEN: ${AGENTSEC_PDP_TOKEN:?export AGENTSEC_PDP_TOKEN first}
     volumes:
       - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+    # No cap_drop/read_only: the image's entrypoint drops from root to the envoy user itself.
+    security_opt: [no-new-privileges:true]
     command: ["-c", "/etc/envoy/envoy.yaml"]
     ports:
       - "127.0.0.1:8080:8080"

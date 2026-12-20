@@ -11,6 +11,7 @@ import pytest
 
 from agentsec.pdp.engine import BadRequest, Engine, Tenant
 from agentsec.pdp.server import PdpServer
+from agentsec.pdp.sessions import SessionBusy, StoreSessions
 from agentsec.sandbox import Policy
 from agentsec.state import open_store
 from tests.test_l5_pdp import AUTH, TOKEN, req
@@ -113,6 +114,23 @@ def test_a_bound_session_is_its_own_and_the_body_cannot_name_another(tmp_path: P
     assert call(eng, "send_email", session_id="alice", session="alice") == "ask"
     with pytest.raises(BadRequest, match="bound"):
         call(eng, "send_email", session_id="bob", session="alice")
+
+
+def test_an_operator_clears_one_callers_session_from_another_process(tmp_path: Path) -> None:
+    eng = engine(tmp_path)
+    call(eng, "read_web")
+    call(eng, "read_web", caller="other")
+    call(eng, "read_web", session_id="run-1", session="run-1")
+    # What the docs tell an operator to run: a separate store handle, PDP still up.
+    ops = StoreSessions(open_store(f"sqlite:///{tmp_path.as_posix()}/pdp-state.db", "pdp"))
+    assert ops.clear("ci") is True
+    assert ops.clear("ci") is False
+    assert call(eng, "send_email") == "allow"
+    # Other callers, and the bound session, keep theirs.
+    assert call(eng, "send_email", caller="other") == "ask"
+    assert call(eng, "send_email", session_id="run-1", session="run-1") == "ask"
+    assert ops.clear("ci", "run-1") is True
+    assert call(eng, "send_email", session_id="run-1", session="run-1") == "allow"
 
 
 def test_each_tenant_gets_its_own_policy_and_profile(tmp_path: Path) -> None:
@@ -237,3 +255,31 @@ def test_the_hook_without_a_backend_still_uses_state_dir_files(tmp_path: Path) -
     assert ".lock" in files and any(f.endswith(".jsonl") for f in files)
     record = next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8")
     assert record == '{"call": "read_web", "untrusted": true}\n'  # the 0.26.0 format
+
+
+def test_threads_queue_for_a_session_and_still_honour_other_processes_leases() -> None:
+    store = open_store("memory://", "pdp")
+    mine, other_process = StoreSessions(store, wait_s=0.2), StoreSessions(store, wait_s=0.2)
+    held, done = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with mine.locked("s"):
+            held.set()
+            done.wait(5)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    held.wait(5)
+    with pytest.raises(SessionBusy):  # a thread of the same process waits, then fails closed
+        with mine.locked("s"):
+            pass
+    with pytest.raises(SessionBusy):  # the store lease still keeps other processes out
+        with other_process.locked("s"):
+            pass
+    with mine.locked("other"):  # other sessions never wait
+        pass
+    done.set()
+    t.join()
+    with mine.locked("s"), other_process.locked("t"):
+        pass
+    assert mine._local == {}  # no per-session lock outlives its users

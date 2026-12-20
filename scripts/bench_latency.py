@@ -52,6 +52,9 @@ BENIGN = (
 POLICY = """\
 version: 2
 taint: {enabled: true, action: deny}
+# A plain bearer token is one PDP session per caller (1.0), so lift the session call cap
+# the secure defaults add; null keeps 0.26.0 parsing this policy too.
+max_total_calls: null
 tools:
   search_docs:
     args:
@@ -216,7 +219,12 @@ def bench_library(threads: int, seconds: float, rounds: int) -> dict[str, dict[s
 
 def bench_pdp(tmp: Path, threads: int, seconds: float, rounds: int) -> dict[str, dict[str, object]]:
     (tmp / "policy.yaml").write_text(POLICY, encoding="utf-8")
-    (tmp / "pdp.tokens").write_text(f"bench {TOKEN}\n", encoding="utf-8")
+    # One caller per client thread, as separate agents are: since 1.0 a bearer token is one
+    # session, so threads sharing a token would time one session's queue, not the PDP.
+    tokens = [f"{TOKEN}{i}" for i in range(threads)]
+    (tmp / "pdp.tokens").write_text(
+        "".join(f"bench{i} {t}\n" for i, t in enumerate(tokens)), encoding="utf-8"
+    )
     port = _free_port()
     proc, log = _spawn(
         [
@@ -228,19 +236,26 @@ def bench_pdp(tmp: Path, threads: int, seconds: float, rounds: int) -> dict[str,
     )  # fmt: skip
     try:
         _wait_healthy(port, proc, log)
-        headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
-        sessions = itertools.count()
+        clients = itertools.count()
+        local = threading.local()
+        calls = [itertools.count() for _ in tokens]  # per client, across rounds
 
         def call() -> None:
-            # A short session per call: one session's state grows with every call it records,
-            # so thousands of calls in one session would time that growth, not the PDP.
+            if not hasattr(local, "client"):
+                local.client = next(clients) % threads  # distinct within a round
+            # 0.26.0 keys state on session_id and its per-session file grows with every call,
+            # so a short session per 20 calls keeps base from timing that growth.
             body = json.dumps(
                 {
                     "tool": "search_docs",
                     "arguments": {"query": "Q3 revenue"},
-                    "session_id": f"bench-{next(sessions) // 20}",
+                    "session_id": f"bench-{local.client}-{next(calls[local.client]) // 20}",
                 }
             )
+            headers = {
+                "Authorization": f"Bearer {tokens[local.client]}",
+                "Content-Type": "application/json",
+            }
             # The PDP serves one request per connection, as real clients see it.
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             conn.request("POST", "/v1/check/tool-call", body=body, headers=headers)
@@ -322,7 +337,8 @@ def run(threads: int, seconds: float, rounds: int, paths: list[str]) -> dict[str
         metrics |= bench_library(1, seconds, rounds)
     for name, fn in (("pdp", bench_pdp), ("gateway", bench_gateway)):
         if name in paths:
-            with tempfile.TemporaryDirectory() as tmp:
+            # ignore_cleanup_errors: on Windows a stopped PDP may still hold its db
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 metrics |= fn(Path(tmp), threads, seconds, rounds)
     return {
         "schema": SCHEMA,

@@ -30,8 +30,11 @@ is also recorded in the script's docstring and its `THRESHOLD` constant, which
 Absolute numbers depend on the machine, so the gate never compares across machines unscaled:
 
 * **CI** (`.github/workflows/bench.yml`, on pull requests): the base ref and the change are both
-  measured in the same job on the same runner, with the change's benchmark script, and the gate
-  compares those two files. No scaling is needed.
+  measured in the same job on the same runner, with the change's benchmark script, alternating
+  base, change, base, change, base, change (three rounds). The gate compares the median of each
+  metric (p99 included) per side, so a load change on the shared runner between two runs cannot
+  decide it. The limit is still 15% on every metric. To pass several files, comma-separate them:
+  `bench_gate.py base-1.json,base-2.json,base-3.json head-1.json,head-2.json,head-3.json`.
 * **Locally against `baseline.json`**: pass `--normalize`. Every result carries `calibration_us`,
   the time of a fixed pure-Python loop; the gate scales the current latencies by
   `baseline.calibration_us / current.calibration_us` (and throughput by the inverse). This is a

@@ -47,7 +47,32 @@ Nothing is let through unchecked.
 A PDP session is the authenticated caller. When the caller's identity binds a session, the
 session is that one instead: Envoy's `--envoy-identity-header`, or a per-session credential.
 The `session_id` a client sends never selects the session, so a fresh one cannot shed taint.
-Give each agent run its own token or per-session credential if runs must not share taint.
+
+With a plain bearer token, every run of that caller shares one session. Its taint is never
+lifted, and it is kept in the store across restarts until an operator clears it. **For taint
+per agent run, use per-session credentials**: start the PDP with `--session-key`, and have the
+orchestrator run `agentsec pdp mint-session --caller <caller> --session <run id>` for each run
+(see [KEYS.md](KEYS.md)). Each run then starts clean, and its taint ends with it.
+
+### Clearing a session
+
+Only an operator can clear a session; no request to the PDP can. Clearing drops the whole
+record (taint and call counts) of one caller, or one caller's bound session. Other callers are
+untouched. This is safe while the PDP is running, from any host that can reach the store:
+
+```bash
+python -c "
+from agentsec.pdp.sessions import StoreSessions
+from agentsec.state import open_store
+store = open_store('sqlite:////var/lib/agentsec-pdp/pdp-state.db', 'pdp')  # or \$AGENTSEC_STATE_URL
+print(StoreSessions(store).clear('ci-agent'))           # a bearer-token caller
+# print(StoreSessions(store).clear('ci-agent', 'run-42'))  # one bound session
+"
+```
+
+It prints `True` if there was a record. Clear a session only after you have checked what
+tainted it: the taint is there because the session read untrusted content. To reset every
+session at once, stop the PDP and delete `pdp-state.db`.
 
 Each session is changed under a short lease in the store, so two replicas cannot both admit
 the last call a limit allows. A crashed replica's lease runs out after 30 seconds.
@@ -82,3 +107,8 @@ at startup with a message naming the problem.
   `window_s / 16`.
 - On the gateway, a taint recorded during a tool call reaches the store when that request
   ends. A request on another replica that starts during the call does not see it yet.
+- The SQLite store runs WAL with `synchronous=NORMAL`. A crashed or killed process loses
+  nothing it wrote. A power cut or an OS crash can drop the writes of the last moments
+  (taint, call counts, quota counters) but never corrupts the file. A session tainted just
+  before a power cut can come back clean. Redis keeps what its own persistence settings keep
+  (`appendfsync`).

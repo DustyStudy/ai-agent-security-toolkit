@@ -19,11 +19,19 @@ cache or a directory unless ``allow_download=True``.
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
 import numbers
+import os
 import re
+import threading
+import urllib.request
+import warnings
 from collections.abc import Callable, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 from agentsec import profiles
 from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
@@ -224,6 +232,155 @@ class HFClassifier:
         return best
 
 
+# ---- the classifier as a sidecar service -------------------------------------------------------
+# One process holds the model (seconds to load, hundreds of MB) and any number of gateways, hooks
+# and workers ask it over HTTP: POST /v1/classify {"texts": [...]} -> {"scores": [...]}, and
+# GET /healthz. Standard library only on both sides.
+URL_ENV = "AGENTSEC_CLASSIFIER_URL"
+TOKEN_ENV = "AGENTSEC_CLASSIFIER_TOKEN"  # noqa: S105  the name of the variable, not a secret
+MAX_BODY_BYTES = 1 << 20
+MAX_TEXTS = MAX_WINDOWS  # one scan sends at most this many windows
+MAX_TEXT_CHARS = WINDOW * 4
+
+
+def _loopback(host: str) -> bool:
+    if host in ("localhost", "ip6-localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None  # a classifier service has no redirects; following one would leak the texts
+
+
+class HTTPClassifier:
+    """A :data:`Classifier` that asks a classifier service (:func:`serve`) over HTTP.
+
+    Plain ``http://`` is for a loopback or sidecar address only (the texts are untrusted
+    content and the scores gate requests); a remote service needs ``https://``. The token, if
+    any, is sent as a bearer token and read from ``$AGENTSEC_CLASSIFIER_TOKEN`` by default.
+    Any failure raises, and :class:`EnsembleScanner` reports it as ``ml_classifier_error``."""
+
+    def __init__(self, url: str, *, token: str | None = None, timeout: float = 5.0) -> None:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"classifier url must be http(s)://host[:port], got {url!r}")
+        if parts.scheme == "http" and not _loopback(parts.hostname):
+            raise ValueError(
+                "a remote classifier service needs https:// (plain http is for loopback)"
+            )
+        self.base = f"{parts.scheme}://{parts.netloc}"
+        self.token = token if token is not None else os.environ.get(TOKEN_ENV)
+        self.timeout = timeout
+
+    def _request(self, path: str, body: bytes | None = None) -> Any:
+        # S310: the scheme was checked to be http(s) in __init__
+        req = urllib.request.Request(  # noqa: S310
+            self.base + path, data=body, method="POST" if body else "GET"
+        )
+        req.add_header("Content-Type", "application/json")
+        if self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        # ProxyHandler({}): the texts and the token go to the service, never to an HTTP(S)_PROXY
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+        with opener.open(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read(MAX_BODY_BYTES))
+
+    def __call__(self, texts: list[str]) -> list[float]:
+        out = self._request("/v1/classify", json.dumps({"texts": texts}).encode())
+        return [float(x) for x in out["scores"]]
+
+    def ping(self) -> bool:
+        try:
+            return bool(self._request("/healthz").get("ok"))
+        except Exception:  # noqa: BLE001  any failure means the service is not there
+            return False
+
+
+def serve(
+    classifier: Classifier,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    token: str | None = None,
+) -> ThreadingHTTPServer:
+    """A classifier service around ``classifier``; call ``serve_forever()`` on the result.
+
+    Loopback by default; any other address needs ``token``. Requests are bounded (1 MiB, at most
+    :data:`MAX_TEXTS` texts of :data:`MAX_TEXT_CHARS`), and the model runs one request at a time
+    (a lock), so concurrent callers queue instead of multiplying its memory."""
+    if not _loopback(host) and not token:
+        raise ValueError("a classifier service on a non-loopback address needs a token")
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "agentsec-classifier"
+        timeout = 10  # a socket that stalls (half a request, a short body) frees its thread
+
+        def log_message(self, *args: Any) -> None:  # no access log: the bodies are untrusted text
+            pass
+
+        def _send(self, status: int, body: dict[str, Any]) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _authorized(self) -> bool:
+            if not token:
+                return True
+            presented = self.headers.get("Authorization", "")
+            return hmac.compare_digest(presented.encode(), f"Bearer {token}".encode())
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/healthz":
+                self._send(200, {"ok": True})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/v1/classify":
+                return self._send(404, {"error": "not found"})
+            if not self._authorized():
+                try:  # read a small body first: closing on unread bytes resets the connection
+                    n = int(self.headers.get("Content-Length", "0"))
+                    if 0 < n <= 65536:
+                        self.rfile.read(n)
+                except (ValueError, OSError):
+                    pass
+                return self._send(401, {"error": "unauthorized"})
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return self._send(411, {"error": "content-length required"})
+            if not 0 < length <= MAX_BODY_BYTES:
+                return self._send(413, {"error": "body too large"})
+            try:
+                texts = json.loads(self.rfile.read(length))["texts"]
+                if (
+                    not isinstance(texts, list)
+                    or not 0 < len(texts) <= MAX_TEXTS
+                    or not all(isinstance(t, str) and len(t) <= MAX_TEXT_CHARS for t in texts)
+                ):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, RecursionError):
+                return self._send(400, {"error": "expected a JSON object with a list of texts"})
+            try:
+                with lock:
+                    scores = [float(x) for x in classifier(texts)]
+            except Exception:  # noqa: BLE001  never echo a model error to the caller
+                return self._send(500, {"error": "classifier failed"})
+            self._send(200, {"scores": scores})
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
 CHUNK_TOKENS = MAX_TOKENS - 12  # room for the special tokens and re-tokenizing at the edges
 CHUNK_OVERLAP = 64
 
@@ -381,12 +538,30 @@ def _scan_outcome(result: ScanResult, tiers: tuple[float, float, float]) -> Outc
 
 
 def build_scanner(
-    config: dict[str, Any] | None = None, *, profile: str | None = None
+    config: dict[str, Any] | None = None,
+    *,
+    profile: str | None = None,
+    service_only: bool = False,
 ) -> InjectionScanner:
-    """The scanner a config block asks for: ``{"enabled", "model", "threshold", "fail_closed",
-    "allow_download", "labels", "channels"}`` under ``classifier``. ``channels`` is never
-    taken from a profile: tool results reach the model only when the block lists them. A key the block leaves out takes the
-    profile's ``classifier.*`` value; disabled, the regex scanner alone."""
+    """The scanner a config block asks for: ``{"enabled", "url", "model", "threshold",
+    "fail_closed", "allow_download", "labels", "channels"}`` under ``classifier``. ``channels``
+    is never taken from a profile: tool results reach the model only when the block lists them
+    (the default is prose: user input and documents). A key the block leaves out takes the
+    profile's own ``classifier`` value.
+
+    The model is a classifier service (``url``, or ``$AGENTSEC_CLASSIFIER_URL``: see
+    :func:`serve`) or, without one, a local Hugging Face model.
+
+    ``enabled: true`` in the block is a demand: a missing extra, model or service is an error,
+    and ``fail_closed`` applies. When only the profile turns the classifier on (``strict``), it
+    is a preference: if the service does not answer or the model cannot be loaded, the regex
+    scanner is returned with one warning, and a later failure of the classifier leaves the regex
+    result standing (``ml_classifier_error`` is recorded) instead of blocking.
+
+    ``service_only``: a profile-derived preference uses only a classifier service (``url`` or
+    ``$AGENTSEC_CLASSIFIER_URL``), never a model loaded in this process, and falls back to the
+    regex scanner without a warning when none is named. For hooks and library helpers that run
+    once per call or per process."""
     cfg = dict(config or {})
 
     def setting(key: str) -> Any:
@@ -394,15 +569,43 @@ def build_scanner(
 
     if not setting("enabled"):
         return InjectionScanner()
-    labels = cfg.get("labels")
-    clf = HFClassifier(
-        str(cfg.get("model") or DEFAULT_MODEL),
-        injection_labels=frozenset(labels) if labels else INJECTION_LABELS,
-        allow_download=bool(cfg.get("allow_download", False)),
-    )
+    demanded = "enabled" in cfg
+    if service_only and not demanded and not (cfg.get("url") or os.environ.get(URL_ENV)):
+        # A short-lived process (a hook, a one-off scan) does not load a model for a profile's
+        # preference: it uses a service if one is named, else the regex scanner, silently.
+        return InjectionScanner()
+    try:
+        clf = _make_classifier(cfg, require_up=not demanded)
+    except (RuntimeError, OSError, ValueError, ImportError) as exc:
+        if demanded:
+            raise
+        warnings.warn(
+            f"the injection classifier is on in this profile but unavailable ({exc}); "
+            "using the regex scanner only",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return InjectionScanner()
     return EnsembleScanner(
         clf,
         classifier_threshold=float(setting("threshold")),
-        fail_closed=bool(setting("fail_closed")),
+        fail_closed=bool(setting("fail_closed")) and demanded,
         channels=frozenset(cfg.get("channels") or DEFAULT_CHANNELS),
+    )
+
+
+def _make_classifier(cfg: dict[str, Any], *, require_up: bool) -> Classifier:
+    url = cfg.get("url") or os.environ.get(URL_ENV)
+    if url:
+        client = HTTPClassifier(
+            str(url), timeout=float(cfg.get("timeout", 5.0))
+        )  # the token comes from $AGENTSEC_CLASSIFIER_TOKEN, never from a config file
+        if require_up and not client.ping():
+            raise RuntimeError(f"no classifier service answers at {client.base}")
+        return client
+    labels = cfg.get("labels")
+    return HFClassifier(
+        str(cfg.get("model") or DEFAULT_MODEL),
+        injection_labels=frozenset(labels) if labels else INJECTION_LABELS,
+        allow_download=bool(cfg.get("allow_download", False)),
     )

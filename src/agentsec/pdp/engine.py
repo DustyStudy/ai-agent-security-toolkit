@@ -21,7 +21,6 @@ Tenancy: ``tenants`` gives a caller its own policy and profile (and the server i
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -33,10 +32,10 @@ from agentsec import profiles
 from agentsec.integrations.claude_code import BLOCK, handle
 from agentsec.integrations.claude_code_git import prompt_secrets
 from agentsec.middleware.audit import AuditLogger, FileSink
-from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.validators import OutputGuard
 from agentsec.pdp.credentials import DEFAULT_AUDIENCE, DEFAULT_TTL_S, mint_credential
-from agentsec.pdp.sessions import StoreSessions
+from agentsec.pdp.sessions import StoreSessions, session_key
 from agentsec.sandbox import Policy
 from agentsec.state import ENV as STATE_ENV
 from agentsec.state import StateStore, open_store
@@ -227,7 +226,7 @@ class Engine:
         self.credential_ttl_s = credential_ttl_s
         self.audience = audience
         self.output_guard = output_guard or OutputGuard.default()
-        self.scanner = InjectionScanner()
+        self.scanner = build_scanner(profile=self.profile)
         # None: the profile decides (strict and monitor block, balanced asks).
         self._block_approvals = block_approvals
         self.block_approvals = self._approvals(self.profile)
@@ -254,10 +253,8 @@ class Engine:
 
     @staticmethod
     def _session(caller: str, session: str | None) -> str:
-        # Callers share no state: one caller cannot taint, or reset, another's session. The
-        # session is the caller itself unless its credential (or Envoy) bound one.
-        bound = "" if session is None else f"\0{session}"
-        return hashlib.sha256(f"{caller}{bound}".encode()).hexdigest()
+        # The session is the caller itself unless its credential (or Envoy) bound one.
+        return session_key(caller, session)
 
     @staticmethod
     def _bound(body: dict[str, Any], session: str | None) -> None:

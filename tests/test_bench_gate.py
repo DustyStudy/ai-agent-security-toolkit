@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from scripts.bench_gate import THRESHOLD, compare, main
+from scripts.bench_gate import THRESHOLD, compare, load, main, merge
 
 
 def run(metrics, calibration=100.0):
@@ -65,3 +65,35 @@ def test_main_exit_codes(tmp_path):
     bad.write_text(json.dumps(run({"a.p50_us": 200.0, "a.throughput_ops_s": 1000.0})))
     assert main([str(base), str(good)]) == 0
     assert main([str(base), str(bad)]) == 1
+
+
+def test_merge_takes_the_median_of_every_metric():
+    runs = [
+        run({"a.p50_us": 100.0, "a.throughput_ops_s": 1000.0}, calibration=90.0),
+        run({"a.p50_us": 500.0, "a.throughput_ops_s": 200.0}, calibration=110.0),  # one noisy round
+        run({"a.p50_us": 104.0, "a.throughput_ops_s": 990.0}, calibration=100.0),
+    ]
+    merged = merge(runs)
+    assert merged["metrics"]["a.p50_us"] == {"value": 104.0, "better": "lower"}
+    assert merged["metrics"]["a.throughput_ops_s"]["value"] == 990.0
+    assert merged["calibration_us"] == 100.0
+    assert merge(runs[:1]) is runs[0]
+
+
+def test_merge_drops_a_metric_missing_from_any_round():
+    merged = merge([run({"a.p50_us": 1.0, "b.p50_us": 2.0}), run({"a.p50_us": 1.0})])
+    assert set(merged["metrics"]) == {"a.p50_us"}
+
+
+def test_one_noisy_round_does_not_fail_but_a_real_regression_does(tmp_path):
+    def write(name, p99):
+        path = tmp_path / name
+        path.write_text(json.dumps(run({"a.p99_us": p99})))
+        return str(path)
+
+    base = ",".join(write(f"b{i}.json", 100.0) for i in range(3))
+    noisy = ",".join(write(f"n{i}.json", v) for i, v in enumerate((100.0, 300.0, 102.0)))
+    slow = ",".join(write(f"s{i}.json", v) for i, v in enumerate((130.0, 125.0, 300.0)))
+    assert load(noisy)["metrics"]["a.p99_us"]["value"] == 102.0
+    assert main([base, noisy]) == 0
+    assert main([base, slow]) == 1  # median 130: +30%, still gated

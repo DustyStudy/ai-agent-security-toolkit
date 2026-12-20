@@ -3,15 +3,19 @@ restart and that every replica sharing the store sees.
 
 Each session is one JSON record (``{"calls": {tool: n}, "total": n, "taint": [source]}``).
 A session is changed only under its lease (``set_if_absent`` with a TTL, so a crashed
-replica's lease runs out), which threads, processes and replicas all honour. Different
-sessions never wait for each other, and no lock file is used. Audit appends need no lock here:
+replica's lease runs out), which threads, processes and replicas all honour. Threads of one
+process queue on an in-process lock first, so parallel checks of one session (an agent making
+parallel tool calls) wait their turn instead of polling the store. Different sessions never
+wait for each other, and no lock file is used. Audit appends need no lock here:
 AuditLogger serialises a file's chain within a process (give each process its own file).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -20,10 +24,17 @@ from typing import Any
 from agentsec.sandbox import Session
 from agentsec.state import StateError, StateStore
 
-__all__ = ["SessionBusy", "StoreSessions"]
+__all__ = ["SessionBusy", "StoreSessions", "session_key"]
 
 LEASE_S = 30.0  # a crashed holder's lease runs out after this
 WAIT_S = 10.0  # how long a check waits for another replica holding the session
+
+
+def session_key(caller: str, session: str | None = None) -> str:
+    """The store id of ``caller``'s session (or of the session its credential bound)."""
+    # Callers share no state: one caller cannot taint, or reset, another's session.
+    bound = "" if session is None else f"\0{session}"
+    return hashlib.sha256(f"{caller}{bound}".encode()).hexdigest()
 
 
 class SessionBusy(StateError):
@@ -42,12 +53,37 @@ class StoreSessions:
     ) -> None:
         self._store = store
         self._lease_s, self._wait_s = lease_s, wait_s
+        # session id -> [lock, users]; an entry lives only while some thread wants the session
+        self._local: dict[str, list[Any]] = {}
+        self._local_guard = threading.Lock()
 
     @contextmanager
     def locked(self, session_id: str) -> Iterator[None]:
+        deadline = time.monotonic() + self._wait_s
+        with self._local_guard:
+            entry = self._local.setdefault(session_id, [threading.Lock(), 0])
+            entry[1] += 1
+        try:
+            # Polling the store alone starves threads: the holder's own next check usually
+            # wins the lease again, and 4 parallel checks of one session had a p99 of 78 ms.
+            if not entry[0].acquire(timeout=self._wait_s):
+                raise SessionBusy("session is busy (another check of it is still running)")
+            try:
+                with self._leased(session_id, deadline):
+                    yield
+            finally:
+                entry[0].release()
+        finally:
+            with self._local_guard:
+                entry[1] -= 1
+                if not entry[1]:
+                    del self._local[session_id]
+
+    @contextmanager
+    def _leased(self, session_id: str, deadline: float) -> Iterator[None]:
+        """The store lease, which other processes and replicas honour."""
         key = f"lock:{session_id}"
         token = secrets.token_hex(16).encode()
-        deadline = time.monotonic() + self._wait_s
         delay = 0.001
         while not self._store.set_if_absent(key, token, ttl=self._lease_s):
             if time.monotonic() >= deadline:
@@ -105,3 +141,14 @@ class StoreSessions:
         if source not in record["taint"]:
             record["taint"].append(source)
             self._write(session_id, record)
+
+    def clear(self, caller: str, session: str | None = None) -> bool:
+        """Drop ``caller``'s session record (taint and call counts); True if there was one.
+
+        An operator's deliberate reset: no client request can do this.
+        """
+        sid = session_key(caller, session)
+        with self.locked(sid):
+            existed = self._store.get(f"session:{sid}") is not None
+            self._store.delete(f"session:{sid}")
+        return existed

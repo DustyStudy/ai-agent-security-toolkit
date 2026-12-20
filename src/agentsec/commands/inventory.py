@@ -13,6 +13,10 @@ ORDER = 140
 
 
 def cmd_inventory(args: argparse.Namespace) -> int:
+    from agentsec.commands._scan_shim import need_scan
+
+    if not need_scan("agentsec inventory"):
+        return 1
     from agentsec.configscan import show
     from agentsec.inventory import scan_inventory
 

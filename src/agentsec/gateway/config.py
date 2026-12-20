@@ -294,6 +294,7 @@ _SECTIONS: dict[str, set[str]] = {
         "jwks_cache_s",
         "leeway_s",
         "replay_cache",
+        "email_verified_by_issuer",
     },
     "mtls": {"ca_file", "allowed_cns"},
     "shared_state": {"redis", "key_prefix", "replica_id", "lease_s", "allow_plaintext_redis"},
@@ -480,6 +481,11 @@ def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
         jwks_cache_s=cache,
         leeway_s=float(leeway),
         replay_cache=_typed(section.get("replay_cache", False), bool, f"{where}.replay_cache"),
+        email_verified_by_issuer=_typed(
+            section.get("email_verified_by_issuer", False),
+            bool,
+            f"{where}.email_verified_by_issuer",
+        ),
     )
 
 

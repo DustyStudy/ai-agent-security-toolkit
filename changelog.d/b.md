@@ -5,6 +5,7 @@
 - `RiskWindow(..., store=)`: with a shared store every replica counts into one window, alerts fire once per window across replicas, and a restart keeps the window. The gateway uses it when `AGENTSEC_STATE_URL` is set.
 - Gateway MCP taint is read from and written to the state store on every `/mcp` request when `AGENTSEC_STATE_URL` is set, so a user tainted on one replica is tainted on all of them and after a restart.
 - `agentsec.integrations.claude_code.SessionBackend`: an optional `sessions=` argument to `handle()` that keeps session state somewhere other than `state_dir` files. The hook's default is unchanged.
+- `StoreSessions.clear(caller, session=None)` in `agentsec.pdp.sessions`: an operator clears one caller's PDP session (taint and call counts) while the PDP runs. No request to the PDP can do this. See docs/STATE.md, "Clearing a session".
 
 ## Changed
 - PDP session state (taint and call counts) lives in a state store instead of one JSONL file per session: `AGENTSEC_STATE_URL` if set, else `<state-dir>/pdp-state.db` (SQLite). A PDP restart keeps taint, and replicas that share a Redis (or, on one host, a SQLite file) share it.
@@ -13,7 +14,7 @@
 - The gateway logs a startup warning when MCP upstreams or a risk window are configured and `AGENTSEC_STATE_URL` is unset (state per process).
 
 ## Breaking (upgrade note)
-- **PDP sessions are keyed on the authenticated caller, not on the request's `session_id`.** All checks from one bearer token share one session: a new `session_id` no longer starts with no taint and fresh call limits. That was a bypass, and closing it is the point of the change. A session is narrower only when the caller's identity binds one: Envoy's `--envoy-identity-header` value, or a per-session credential (lane C). A body `session_id` that disagrees with a bound session is a 400. **Upgrade:** give each agent run its own token or per-session credential if you relied on `session_id` to separate runs. `session_id` is still required in tool-call and tool-result bodies and is still bound into scoped credentials.
+- **PDP sessions are keyed on the authenticated caller, not on the request's `session_id`.** All checks from one bearer token share one session: a new `session_id` no longer starts with no taint and fresh call limits. That was a bypass, and closing it is the point of the change. A session is narrower only when the caller's identity binds one: Envoy's `--envoy-identity-header` value, or a per-session credential (lane C). A body `session_id` that disagrees with a bound session is a 400. **Upgrade:** if you relied on `session_id` to separate runs, use per-session credentials (`agentsec pdp mint-session`), the recommended way to get taint per run, or give each run its own token. A bearer-token caller's taint is kept until an operator clears it. `session_id` is still required in tool-call and tool-result bodies and is still bound into scoped credentials.
 - **PDP state from 0.26.0 is not carried over.** The per-session `<state-dir>/*.jsonl` files are no longer read, and the session keys changed with the keying fix. **Upgrade:** drain running agent sessions before you upgrade the PDP, then delete the old `*.jsonl` and `.lock` files in `--state-dir`.
 
 ## Security

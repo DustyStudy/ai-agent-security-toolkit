@@ -36,7 +36,10 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
 
 * **Auth**: `Authorization: Bearer <token>`; the caller name from the tokens file namespaces
   sessions (caller A cannot taint or reset caller B's session) and is the audit actor. Add
-  `--client-ca` for mTLS on top.
+  `--client-ca` for mTLS on top. A bearer token is one session for all of its caller's runs:
+  once tainted, it stays tainted across restarts until an operator clears it
+  ([STATE.md](STATE.md#clearing-a-session)). **For taint per agent run, use per-session
+  credentials** (`--session-key`, `agentsec pdp mint-session`; see [KEYS.md](KEYS.md)).
 * **Transport**: plain HTTP only on loopback; anything else needs `--tls-cert/--tls-key`
   (TLS 1.3) or an explicit `--allow-plain-http` behind a TLS-terminating proxy or mesh.
 * **Limits**: body over `--max-body` (1 MiB) → 413; no `Content-Length` → 411; a client that

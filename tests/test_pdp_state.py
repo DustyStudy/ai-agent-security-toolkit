@@ -11,6 +11,7 @@ import pytest
 
 from agentsec.pdp.engine import BadRequest, Engine, Tenant
 from agentsec.pdp.server import PdpServer
+from agentsec.pdp.sessions import StoreSessions
 from agentsec.sandbox import Policy
 from agentsec.state import open_store
 from tests.test_l5_pdp import AUTH, TOKEN, req
@@ -113,6 +114,23 @@ def test_a_bound_session_is_its_own_and_the_body_cannot_name_another(tmp_path: P
     assert call(eng, "send_email", session_id="alice", session="alice") == "ask"
     with pytest.raises(BadRequest, match="bound"):
         call(eng, "send_email", session_id="bob", session="alice")
+
+
+def test_an_operator_clears_one_callers_session_from_another_process(tmp_path: Path) -> None:
+    eng = engine(tmp_path)
+    call(eng, "read_web")
+    call(eng, "read_web", caller="other")
+    call(eng, "read_web", session_id="run-1", session="run-1")
+    # What the docs tell an operator to run: a separate store handle, PDP still up.
+    ops = StoreSessions(open_store(f"sqlite:///{tmp_path.as_posix()}/pdp-state.db", "pdp"))
+    assert ops.clear("ci") is True
+    assert ops.clear("ci") is False
+    assert call(eng, "send_email") == "allow"
+    # Other callers, and the bound session, keep theirs.
+    assert call(eng, "send_email", caller="other") == "ask"
+    assert call(eng, "send_email", session_id="run-1", session="run-1") == "ask"
+    assert ops.clear("ci", "run-1") is True
+    assert call(eng, "send_email", session_id="run-1", session="run-1") == "allow"
 
 
 def test_each_tenant_gets_its_own_policy_and_profile(tmp_path: Path) -> None:

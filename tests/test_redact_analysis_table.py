@@ -57,8 +57,8 @@ print(time.process_time() - t)
 
 
 def test_the_first_audit_record_in_a_fresh_process_is_fast():
-    # Was about 2 s of CPU (5.8 s wall on a loaded CI runner): the first scan parsed every
-    # rule. CPU time of this process only, so other load on the machine does not count.
+    # Was about 0.4 s of CPU (5.8 s wall on a loaded CI runner): the first scan parsed every
+    # rule. Now about 0.02 s. CPU time of this process only, so other load does not count.
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
     out = subprocess.run(
         [sys.executable, "-c", FIRST_CALL],
@@ -68,4 +68,4 @@ def test_the_first_audit_record_in_a_fresh_process_is_fast():
         env=env,
         timeout=120,
     ).stdout
-    assert float(out.strip()) < 0.5, out
+    assert float(out.strip()) < 0.15, out

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 
+from agentsec import profiles
 from agentsec.gateway.config import (
     ConfigError,
     GatewayConfig,
@@ -20,6 +21,12 @@ def check_startup(config: GatewayConfig) -> None:
     from agentsec.middleware.anchor import anchoring_from_env, load_chain_key
 
     check_identity(config)
+    try:
+        profiles.require_allowed(
+            config.profile, modes=[g.mode for g in config.policies.groups], component="gateway"
+        )
+    except profiles.MonitorNotAllowed as e:
+        raise ConfigError(str(e)) from None
     if config.shared_state is not None:
         config.shared_state.url()
     try:

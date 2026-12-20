@@ -12,6 +12,8 @@ You run shared infrastructure that many agents and apps use, and you want one pl
 
 The gateway takes identity from your identity-aware proxy (oauth2-proxy, Cloudflare Access, IAP, Pomerium or mTLS). It does not sign users in. Without a proxy in front, it is not safe to expose.
 
+Several agents sharing one taint state across processes or hosts: [MULTI_AGENT.md](../MULTI_AGENT.md).
+
 ## Deploy
 
 - Container image and Helm charts for the gateway and the PDP are under `deploy/helm`. Release images and artifacts are signed with cosign (keyless); verify them before you deploy.

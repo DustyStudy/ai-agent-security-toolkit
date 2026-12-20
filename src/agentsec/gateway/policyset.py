@@ -30,10 +30,12 @@ def default_mode(profile: str) -> str:
 def tool_policy(raw: bytes | str, profile: str) -> Policy:
     """A tool policy YAML file, with ``profile`` filled in when the file names none, so the
     profile's argument checks, budgets and approval timeout apply (an explicit key wins)."""
+    from agentsec.policy import load_policy
+
     data = load_yaml_strict(raw)
-    if isinstance(data, dict):
-        data.setdefault("profile", profile)
-    return Policy.from_dict(data)
+    if not isinstance(data, dict):
+        return Policy.from_dict(data)  # its own "must be a mapping" error, as before
+    return load_policy(data, profile=profile)
 
 
 STREAM_MODES = {"buffer", "holdback"}

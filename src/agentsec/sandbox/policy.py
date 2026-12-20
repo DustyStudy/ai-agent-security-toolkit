@@ -9,6 +9,7 @@ is worse than a crash.
 from __future__ import annotations
 
 import dataclasses
+import difflib
 import math
 import os
 import re
@@ -287,9 +288,9 @@ class Policy:
         max_total = data.get("max_total_calls")
         if max_total is not None and not (_is_int(max_total) and max_total >= 0):
             raise PolicyError("max_total_calls must be a non-negative integer")
-        version = data.get("version", 1)
-        if not _is_int(version):
-            raise PolicyError("version must be an integer")
+        from agentsec.policy import check_version
+
+        version = check_version(data)  # 1 or 2; a newer version needs a newer agentsec
         return cls(
             tools=tools,
             taint=taint,
@@ -307,9 +308,10 @@ class Policy:
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> Policy:
-        with Path(path).open(encoding="utf-8") as fh:
-            data = load_yaml_strict(fh)
-        return cls.from_dict(data or {})
+        """Same as :func:`agentsec.policy.load_policy` (v1 files migrate with a warning)."""
+        from agentsec.policy import load_policy
+
+        return load_policy(path)
 
     # --------------------------------------------------------------- inspection
     def lint(self) -> list[str]:
@@ -406,7 +408,13 @@ def dns_check_enabled(rule: ArgRule) -> bool:
 def _reject_unknown(data: dict[str, Any], allowed: set[str], where: str) -> None:
     unknown = set(data) - allowed
     if unknown:
-        raise PolicyError(f"{where}: unknown key(s) {sorted(unknown)}")
+        hints = [
+            f"{key!r} -> {close[0]!r}"
+            for key in sorted(unknown, key=str)
+            if (close := difflib.get_close_matches(str(key), sorted(allowed), n=1))
+        ]
+        hint = f"; did you mean {', '.join(hints)}?" if hints else ""
+        raise PolicyError(f"{where}: unknown key(s) {sorted(unknown)}{hint}")
 
 
 reject_unknown = _reject_unknown

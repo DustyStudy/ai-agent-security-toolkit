@@ -1,7 +1,7 @@
 # Example tool policy for a document-assistant agent.
 # Deny-by-default: anything not listed here is refused.
 # Validate in CI:  agentsec policy validate --strict examples/policy.yaml
-version: 1
+version: 2
 
 # strict | balanced | monitor: fills in any setting left out below (see docs/SANDBOX.md).
 profile: balanced

@@ -1,0 +1,385 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agentsec tool policy, version 2",
+  "description": "Generated from agentsec.sandbox.policy; a test keeps it in step with the loader. A lane that adds a key adds it here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version"
+  ],
+  "properties": {
+    "version": {
+      "const": 2
+    },
+    "profile": {
+      "enum": [
+        "balanced",
+        "monitor",
+        "strict",
+        null
+      ]
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "allow": {
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "side_effects": {
+            "type": "boolean"
+          },
+          "returns_untrusted": {
+            "type": "boolean"
+          },
+          "require_approval": {
+            "type": "boolean"
+          },
+          "max_calls": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "allow_extra_args": {
+            "type": "boolean"
+          },
+          "args": {
+            "type": "object",
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "any",
+                        "boolean",
+                        "integer",
+                        "number",
+                        "path",
+                        "string",
+                        "url"
+                      ]
+                    },
+                    "required": {
+                      "type": "boolean"
+                    },
+                    "enum": {
+                      "anyOf": [
+                        {
+                          "type": "array",
+                          "items": {}
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "pattern": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "deny_patterns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "max_length": {
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "minimum": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "maximum": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "roots": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "schemes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "hosts": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "block_private": {
+                      "type": "boolean"
+                    },
+                    "resolve_dns": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "returns_sensitive": {
+            "type": "boolean"
+          },
+          "public_sink": {
+            "type": "boolean"
+          },
+          "arg_checks": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "traversal": {
+                "enum": [
+                  "off",
+                  "approve",
+                  "deny"
+                ]
+              },
+              "sql": {
+                "enum": [
+                  "off",
+                  "approve",
+                  "deny"
+                ]
+              },
+              "shell": {
+                "enum": [
+                  "off",
+                  "approve",
+                  "deny"
+                ]
+              },
+              "ssrf": {
+                "enum": [
+                  "off",
+                  "approve",
+                  "deny"
+                ]
+              }
+            }
+          },
+          "accepts_untrusted": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "taint": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "action": {
+          "enum": [
+            "deny",
+            "approve"
+          ]
+        }
+      }
+    },
+    "max_total_calls": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "read_roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write_roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "arg_checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "traversal": {
+          "enum": [
+            "off",
+            "approve",
+            "deny"
+          ]
+        },
+        "sql": {
+          "enum": [
+            "off",
+            "approve",
+            "deny"
+          ]
+        },
+        "shell": {
+          "enum": [
+            "off",
+            "approve",
+            "deny"
+          ]
+        },
+        "ssrf": {
+          "enum": [
+            "off",
+            "approve",
+            "deny"
+          ]
+        }
+      }
+    },
+    "arg_checks_targets_only": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "traversal",
+          "sql",
+          "shell",
+          "ssrf"
+        ]
+      }
+    },
+    "arg_checks_native_off": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "traversal",
+          "sql",
+          "shell",
+          "ssrf"
+        ]
+      }
+    },
+    "dataflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "deny",
+            "approve"
+          ]
+        },
+        "dlp_results": {
+          "type": "boolean"
+        }
+      }
+    },
+    "rate_limit": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_calls": {
+              "type": "integer"
+            },
+            "window_s": {
+              "type": "number"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "flow": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "value_labels": {
+          "type": "boolean"
+        },
+        "action": {
+          "enum": [
+            "deny",
+            "approve"
+          ]
+        },
+        "plan_waives_taint": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

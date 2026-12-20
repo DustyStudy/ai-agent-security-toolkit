@@ -135,3 +135,115 @@ def test_d2_default_allows_with_a_degraded_marker(monkeypatch) -> None:
     assert not out.blocks
     assert out.action is Action.LOG and out.reason_code == "injection.classifier_error"
     assert 'reason_code="injection.classifier_error"} 1' in metrics.REGISTRY.render()
+
+
+# --- D3/D4: OCR has one deadline per attachment and checks pixels before decoding ----------------
+
+
+class _FakeImg:
+    def __init__(self, size: tuple[int, int], log: list[str]) -> None:
+        self.size, self.log = size, log
+
+    def __enter__(self) -> _FakeImg:
+        return self
+
+    def __exit__(self, *a: object) -> None:
+        pass
+
+    def load(self) -> None:
+        self.log.append("load")
+
+    def convert(self, mode: str) -> _FakeImg:
+        self.log.append("convert")
+        return self
+
+
+def _fake_ocr_libs(monkeypatch, size: tuple[int, int], on_ocr=None) -> list[str]:
+    import sys
+    import types
+
+    log: list[str] = []
+    image_mod = types.SimpleNamespace(open=lambda f: _FakeImg(size, log))
+    pil = types.ModuleType("PIL")
+    pil.Image = image_mod  # type: ignore[attr-defined]
+    tess = types.ModuleType("pytesseract")
+
+    def image_to_string(img: object, timeout: float) -> str:
+        log.append(f"ocr {timeout:g}")
+        if on_ocr:
+            on_ocr()
+        return "text"
+
+    tess.image_to_string = image_to_string  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "PIL", pil)
+    monkeypatch.setitem(sys.modules, "PIL.Image", image_mod)
+    monkeypatch.setitem(sys.modules, "pytesseract", tess)
+    return log
+
+
+def test_d4_image_over_the_pixel_cap_is_skipped_before_decoding(monkeypatch) -> None:
+    from agentsec.middleware import ocr
+
+    log = _fake_ocr_libs(monkeypatch, (8000, 6000))  # 48 MP: over 40 MP, under Pillow's 89 MP
+    skipped: list[str] = []
+    assert ocr._image_text(b"x", skipped) == ""
+    assert log == [] and skipped and "pixel" in skipped[0]
+    log = _fake_ocr_libs(monkeypatch, (100, 100))
+    assert ocr._image_text(b"x", []) == "text"
+    assert log[:2] == ["load", "convert"]
+
+
+class _FakePdfImage:
+    def __init__(self, w: int, h: int) -> None:
+        self.width, self.height = w, h
+
+    @property
+    def data(self) -> bytes:
+        raise AssertionError("decoded an image over the pixel cap")
+
+
+def _fake_pdf(monkeypatch, pages: list[list[object]]) -> None:
+    import sys
+    import types
+
+    class Reader:
+        def __init__(self, f: object) -> None:
+            self.is_encrypted = False
+            self.pages = [
+                types.SimpleNamespace(extract_text=lambda: "", images=imgs) for imgs in pages
+            ]
+
+    mod = types.ModuleType("pypdf")
+    mod.PdfReader = Reader  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pypdf", mod)
+
+
+def test_d4_pdf_image_size_is_checked_before_its_data_is_read(monkeypatch) -> None:
+    from agentsec.middleware import ocr
+
+    _fake_pdf(monkeypatch, [[_FakePdfImage(10_000, 10_000)]])
+    skipped: list[str] = []
+    ocr._pdf_text(b"%PDF", skipped)
+    assert any("pixel" in s for s in skipped)
+
+
+def test_d3_one_ocr_deadline_covers_the_whole_attachment(monkeypatch) -> None:
+    import types
+
+    from agentsec.middleware import ocr
+
+    clock = [1000.0]
+    monkeypatch.setattr(ocr, "_now", lambda: clock[0], raising=False)
+
+    def slow() -> None:
+        clock[0] += ocr.OCR_TIMEOUT_S  # every OCR call runs to its own timeout
+
+    log = _fake_ocr_libs(monkeypatch, (100, 100), on_ocr=slow)
+    img = types.SimpleNamespace(data=b"x", width=100, height=100)
+    _fake_pdf(monkeypatch, [[img] * ocr.MAX_PAGE_IMAGES] * ocr.MAX_PAGES)
+    skipped: list[str] = []
+    ocr._pdf_text(b"%PDF", skipped)
+    ocr_calls = [e for e in log if e.startswith("ocr")]
+    assert len(ocr_calls) * ocr.OCR_TIMEOUT_S <= ocr.OCR_TOTAL_S
+    assert skipped.count(ocr.TIME_LIMIT) == 1
+    assert clock[0] - 1000.0 <= ocr.OCR_TOTAL_S

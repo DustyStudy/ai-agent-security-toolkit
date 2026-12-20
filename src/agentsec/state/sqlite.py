@@ -6,6 +6,12 @@ WAL mode, so readers do not block the writer; ``set_if_absent`` and ``incr`` are
 transactions, atomic across threads and processes. It survives a restart. It is not for a
 network filesystem (WAL needs shared memory on one host): use Redis across hosts.
 
+WAL checkpoints run in a background thread with its own connection, so a check does not pay
+for one (SQLite's default runs one inside whichever commit crosses 1000 WAL pages, with its
+fsyncs: a slow request every few hundred). A commit still checkpoints itself, as a backstop,
+once the WAL reaches :data:`WAL_BACKSTOP_PAGES`: the file stays bounded when the background
+thread cannot finish one under constant writes.
+
 Expiry uses the wall clock, because a monotonic clock is not shared between processes: a
 clock stepped backwards keeps entries alive longer, never shorter. Expired rows read as absent
 and are purged now and then.
@@ -18,6 +24,7 @@ import random
 import sqlite3
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -28,6 +35,8 @@ __all__ = ["SqliteStore", "open"]
 
 BUSY_TIMEOUT_S = 10.0  # a writer waits this long for another process's transaction
 PURGE_EVERY = 256  # writes between sweeps of expired rows
+CHECKPOINT_EVERY_S = 0.5  # how often the background thread checkpoints the WAL
+WAL_BACKSTOP_PAGES = 10_000  # about 40 MB of WAL: past it, a commit checkpoints itself
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS kv ("
@@ -58,6 +67,18 @@ class SqliteStore:
         except BaseException:
             self._db.close()
             raise
+        self._stop = threading.Event()
+        self._checkpointer: threading.Thread | None = None
+        if path != ":memory:":
+            self._checkpointer = threading.Thread(
+                target=_checkpoint_loop,
+                args=(path, self._stop),
+                name="agentsec-state-checkpoint",
+                daemon=True,
+            )
+            self._checkpointer.start()
+            # A store dropped without close() still stops its thread.
+            weakref.finalize(self, self._stop.set)
 
     def _key(self, key: str) -> str:
         return self._prefix + key
@@ -163,10 +184,29 @@ class SqliteStore:
         self._run(lambda db: db.execute("DELETE FROM kv WHERE key = ?", (self._key(key),)))
 
     def close(self) -> None:
+        self._stop.set()
+        if self._checkpointer is not None:
+            self._checkpointer.join(timeout=BUSY_TIMEOUT_S)
         with self._lock:
             if self._db is not None:
                 self._db.close()
                 self._db = None
+
+
+def _checkpoint_loop(path: str, stop: threading.Event) -> None:
+    """PASSIVE checkpoints off the request path: they never wait for, or block, a writer."""
+    try:
+        db = sqlite3.connect(path, timeout=0, isolation_level=None, check_same_thread=False)
+    except sqlite3.Error:
+        return  # the backstop in the writers' connection still bounds the WAL
+    try:
+        while not stop.wait(CHECKPOINT_EVERY_S):
+            try:
+                db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+            except sqlite3.Error:
+                pass  # busy (another process is checkpointing) or the file is gone: next turn
+    finally:
+        db.close()
 
 
 def _setup(db: sqlite3.Connection, path: str) -> None:
@@ -181,6 +221,8 @@ def _setup(db: sqlite3.Connection, path: str) -> None:
             mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
             if str(mode).lower() == "wal" or path == ":memory:":
                 db.execute("PRAGMA synchronous=NORMAL")
+                # The background thread checkpoints; this is only the backstop.
+                db.execute(f"PRAGMA wal_autocheckpoint={WAL_BACKSTOP_PAGES}")
                 db.execute(_SCHEMA)
                 return
             error = f"journal mode is {mode!r}, not WAL"  # another process held the file

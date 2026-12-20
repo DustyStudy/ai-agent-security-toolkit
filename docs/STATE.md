@@ -112,3 +112,7 @@ at startup with a message naming the problem.
   (taint, call counts, quota counters) but never corrupts the file. A session tainted just
   before a power cut can come back clean. Redis keeps what its own persistence settings keep
   (`appendfsync`).
+- Each process using a SQLite store runs a background thread that checkpoints the WAL every
+  0.5 s, so checks do not pay for checkpoints. Under writes that never pause, a commit
+  checkpoints itself once the WAL reaches 10,000 pages (about 40 MB), which bounds the
+  `-wal` file.

@@ -102,9 +102,8 @@ def test_failed_auth_limiter_store_calls_run_off_the_event_loop(tmp_path):
 
 
 def _monitor_bundle(root, revision, how):
-    from tests.test_gateway_bundle import KEY, make_bundle, pem
-
     from agentsec.gateway.bundle import sign_bundle
+    from tests.test_gateway_bundle import KEY, make_bundle, pem
 
     make_bundle(root, revision=revision)
     if how == "group-mode":
@@ -133,8 +132,8 @@ def no_monitor_consent(monkeypatch):
 def test_reload_to_monitor_without_consent_is_rejected(tmp_path, how, no_monitor_consent):
     """A3: a hot-reloaded bundle cannot turn off blocking without --allow-monitor."""
     pytest.importorskip("cryptography")
-    from tests.test_gateway_bundle import gateway, rev_of_last_request, who
     from tests.test_gateway import call, chat
+    from tests.test_gateway_bundle import gateway, rev_of_last_request, who
 
     root = _monitor_bundle(tmp_path / "b", 1, None)
     app, sink, clock = gateway(tmp_path, root)
@@ -152,8 +151,8 @@ def test_reload_to_monitor_with_consent_is_recorded(tmp_path, how, no_monitor_co
     """A3: with consent the downgrade is audited and the loaded record names the modes."""
     pytest.importorskip("cryptography")
     from agentsec import profiles
-    from tests.test_gateway_bundle import gateway, rev_of_last_request, who
     from tests.test_gateway import call, chat
+    from tests.test_gateway_bundle import gateway, rev_of_last_request, who
 
     root = _monitor_bundle(tmp_path / "b", 1, None)
     app, sink, clock = gateway(tmp_path, root)
@@ -172,9 +171,8 @@ def test_reload_to_monitor_with_consent_is_recorded(tmp_path, how, no_monitor_co
 def test_start_with_a_monitor_tool_profile_needs_consent(tmp_path, no_monitor_consent, monkeypatch):
     """A3: the start-up gate also reads each group's tool-policy profile."""
     pytest.importorskip("cryptography")
-    from tests.test_gateway_bundle import write_config as bundle_config
-
     from agentsec.gateway.app import check_startup, startup
+    from tests.test_gateway_bundle import write_config as bundle_config
 
     root = _monitor_bundle(tmp_path / "b", 1, "tool-profile")
     config = bundle_config(tmp_path, root)
@@ -188,10 +186,9 @@ def test_start_with_a_monitor_tool_profile_needs_consent(tmp_path, no_monitor_co
 def test_tainted_mcp_state_whose_taint_is_not_stored_is_not_swept(tmp_path, monkeypatch):
     """B3: after a failed _save_taint the in-memory state is the only copy of the taint."""
     pytest.importorskip("mcp")
-    from tests.test_gateway_mcp_state import _gateway
-
     from agentsec.gateway.mcp import _State
     from agentsec.sandbox.guard import Session
+    from tests.test_gateway_mcp_state import _gateway
 
     monkeypatch.setenv("AGENTSEC_STATE_URL", f"sqlite:///{(tmp_path / 's.db').as_posix()}")
     mcp = _gateway(tmp_path)._mcp

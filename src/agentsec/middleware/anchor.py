@@ -85,6 +85,8 @@ def load_chain_key(spec: str | None = None, *, kms_client: Any = None) -> bytes 
     spec = spec if spec is not None else os.environ.get(ENV_CHAIN_KEY)
     if not spec:
         return None
+    if spec.strip().lower() == "none":
+        return None  # AGENTSEC_AUDIT_KEY=none: unkeyed on purpose (1.0)
     kind, _, ref = spec.partition(":")
     if kind == "env":
         value = os.environ.get(ref)

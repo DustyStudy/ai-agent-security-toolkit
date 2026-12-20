@@ -21,6 +21,7 @@ import socket
 import ssl
 import sys
 import threading
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -58,7 +59,7 @@ class PdpServer(ThreadingHTTPServer):
         self,
         address: tuple[str, int],
         engine: Engine,
-        tokens: dict[str, str],
+        tokens: Mapping[str, str],
         *,
         max_body: int = 1 << 20,
         io_timeout_s: float = 10.0,

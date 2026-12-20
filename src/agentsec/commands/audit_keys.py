@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from agentsec.middleware.anchor import (
+    ENV_CHAIN_KEY,
     anchoring_from_env,
     generate_chain_key,
     generate_signing_key,
@@ -60,9 +61,23 @@ def keys_from_args(args: argparse.Namespace) -> list[bytes]:
     keys = [k for k in (load_chain_key(s) for s in specs) if k is not None]
     if not specs:
         default = load_chain_key()
+        if default is None and not os.environ.get(ENV_CHAIN_KEY):
+            default = _first_run_key()
         if default is not None:
             keys.append(default)
     return keys
+
+
+def _first_run_key() -> bytes | None:
+    """The chain key 1.0 writes on first run (lane A's default path), if that file exists."""
+    from agentsec.middleware import audit
+
+    # shortcut: getattr until lane A's default_chain_key_path is merged; then call it directly.
+    locate = getattr(audit, "default_chain_key_path", None)
+    path = locate() if locate is not None else None
+    if path is None or not Path(path).is_file():
+        return None
+    return load_chain_key(f"file:{path}")
 
 
 def _load_checkpoint(path: str | Path) -> dict[str, Any] | None:

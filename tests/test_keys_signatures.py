@@ -112,3 +112,31 @@ def test_anchoring_reads_an_encrypted_signing_key(tmp_path) -> None:
         }
     )
     assert a is not None and a.signing_key.kid == keys.kid_for(key)
+
+
+def test_chain_key_none_is_an_explicit_opt_out(monkeypatch) -> None:
+    from agentsec.middleware.anchor import load_chain_key
+
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")
+    assert load_chain_key() is None
+    assert load_chain_key(" NONE ") is None
+
+
+def test_verify_falls_back_to_the_first_run_key_file(tmp_path, monkeypatch) -> None:
+    import argparse
+
+    from agentsec.commands import audit_keys
+    from agentsec.middleware import audit
+
+    key = "ab" * 32
+    f = tmp_path / "audit-chain.key"
+    f.write_text(key + "\n")
+    f.chmod(0o600)
+    monkeypatch.setattr(audit, "default_chain_key_path", lambda: f, raising=False)
+    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    assert audit_keys.keys_from_args(argparse.Namespace(key=None)) == [bytes.fromhex(key)]
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # opt-out wins over the file
+    assert audit_keys.keys_from_args(argparse.Namespace(key=None)) == []
+    monkeypatch.delenv("AGENTSEC_AUDIT_KEY")
+    f.unlink()
+    assert audit_keys.keys_from_args(argparse.Namespace(key=None)) == []

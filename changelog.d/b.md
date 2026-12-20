@@ -11,6 +11,7 @@
 - PDP session state (taint and call counts) lives in a state store instead of one JSONL file per session: `AGENTSEC_STATE_URL` if set, else `<state-dir>/pdp-state.db` (SQLite). A PDP restart keeps taint, and replicas that share a Redis (or, on one host, a SQLite file) share it.
 - The PDP no longer takes the global `<state-dir>/.lock` file lock. A session is changed under a per-session lease in the store (30 s TTL, so a crashed replica cannot hold it). Audit appends are serialised per process.
 - `agentsec pdp serve --max-concurrent` now defaults to 256 and is only a ceiling on open connections, taken before the caller is known. Fairness between callers comes from the per-caller quotas.
+- The SQLite state store checkpoints its WAL in a background thread (every 0.5 s, PASSIVE) instead of inside whichever commit crossed 1,000 pages, which made one PDP check in a few hundred pay for the checkpoint and its fsyncs. A commit still checkpoints at 10,000 pages, so the WAL stays bounded.
 - The gateway logs a startup warning when MCP upstreams or a risk window are configured and `AGENTSEC_STATE_URL` is unset (state per process).
 
 ## Breaking (upgrade note)

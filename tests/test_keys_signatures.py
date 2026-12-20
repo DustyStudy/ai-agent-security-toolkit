@@ -140,3 +140,24 @@ def test_verify_falls_back_to_the_first_run_key_file(tmp_path, monkeypatch) -> N
     monkeypatch.delenv("AGENTSEC_AUDIT_KEY")
     f.unlink()
     assert audit_keys.keys_from_args(argparse.Namespace(key=None)) == []
+
+
+def test_unkeyed_log_verifies_with_only_the_fallback_key_and_warns(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from agentsec.cli import main
+    from agentsec.middleware import audit
+    from agentsec.middleware.audit import AuditLogger, FileSink
+
+    log = tmp_path / "audit.jsonl"
+    lg = AuditLogger(FileSink(str(log)), chain_key=None)
+    lg.log("tool_decision", tool="read", verdict="allow")
+    f = tmp_path / "audit-chain.key"
+    f.write_text("cd" * 32)
+    f.chmod(0o600)
+    monkeypatch.setattr(audit, "default_chain_key_path", lambda: f, raising=False)
+    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    assert main(["audit", "verify", str(log)]) == 0
+    assert "is unkeyed" in capsys.readouterr().err
+    # An explicit key still means "this log must be keyed".
+    assert main(["audit", "verify", str(log), "--key", f"file:{f}"]) != 0

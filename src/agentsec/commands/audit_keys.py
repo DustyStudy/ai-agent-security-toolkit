@@ -56,16 +56,24 @@ def add_verify_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def keys_from_args(args: argparse.Namespace) -> list[bytes]:
+def _chain_keys(args: argparse.Namespace) -> tuple[list[bytes], bool]:
+    """The verify keys, and whether the only one is the first-run fallback key (which must not
+    make a pre-1.0 unkeyed log fail: nobody asked for a keyed log)."""
     specs = list(getattr(args, "key", None) or [])
     keys = [k for k in (load_chain_key(s) for s in specs) if k is not None]
-    if not specs:
-        default = load_chain_key()
-        if default is None and not os.environ.get(ENV_CHAIN_KEY):
-            default = _first_run_key()
-        if default is not None:
-            keys.append(default)
-    return keys
+    if specs:
+        return keys, False
+    default = load_chain_key()
+    if default is not None:
+        return [default], False
+    if os.environ.get(ENV_CHAIN_KEY):
+        return [], False  # AGENTSEC_AUDIT_KEY=none: unkeyed on purpose
+    fallback = _first_run_key()
+    return ([fallback], True) if fallback is not None else ([], False)
+
+
+def keys_from_args(args: argparse.Namespace) -> list[bytes]:
+    return _chain_keys(args)[0]
 
 
 def _first_run_key() -> bytes | None:
@@ -133,15 +141,16 @@ def _verify(
         elif getattr(args, "pubkey", None):
             print("error: --pubkey needs --checkpoint", file=sys.stderr)
             return 2, checkpoints
-        keys = keys_from_args(args)
+        keys, fallback_only = _chain_keys(args)
         # A keyed checkpoint over an unkeyed log: the chain was stripped and rebuilt.
         keyed_cp = any("key_id" in cp for cp in checkpoints)
+        explicit_key = bool(keys) and not fallback_only
         result = verify_file(
             args.file,
             records,
             checkpoint=checkpoints,
             keys=keys,
-            require_keyed=bool(getattr(args, "require_keyed", False) or keyed_cp or keys),
+            require_keyed=bool(getattr(args, "require_keyed", False) or keyed_cp or explicit_key),
         )
     except (OSError, ValueError) as exc:
         print(f"error: {clean(str(exc))}", file=sys.stderr)
@@ -176,6 +185,12 @@ def run_verify(args: argparse.Namespace) -> int:
         print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
         return 2
     print(f"OK: {result.records_checked} record(s), chain intact ({result.status})")
+    if result.status == "unkeyed":
+        print(
+            f"warning: {clean(str(args.file))} is unkeyed (written before 1.0 or with "
+            "AGENTSEC_AUDIT_KEY=none): anyone with write access could have rebuilt it",
+            file=sys.stderr,
+        )
     if checkpoints:
         # A signature proves who made a checkpoint, not that it is the newest: an older one
         # replayed hides a cut tail. Pass the whole anchor directory, so every anchor is checked.

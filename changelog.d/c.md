@@ -6,6 +6,7 @@
 - PDP token expiry (`<caller> <token> expires=<ISO time>`) and hot reload. `pdp serve` re-reads the token file when it changes (every `--token-poll` seconds, default 2) and on SIGHUP, with no restart. A broken edit keeps the old tokens.
 - Per-session PDP credentials, minted outside the agent: `agentsec pdp mint-session` and `pdp serve --session-key`. `agentsec.pdp.auth.authenticate()` returns an `Identity(caller, session)`.
 - Shared jti replay store: `verify_credential(..., replay=open_store(url, "credentials"))` stops a credential from being replayed across hosts. A store error fails closed.
+- `agentsec pdp clear-session --state-dir DIR|--state-url URL --caller NAME [--session ID] [--audit FILE]`: an operator reset of one caller's session taint and call counts. It exits 0 if a session was cleared and 1 if none matched. With `--audit`, it writes a `pdp_session_cleared` record (actor `operator`, CEF severity 3). No client request can do this.
 
 ## Changed
 - `pdp serve --tokens-file` is optional when `--session-key` is given.

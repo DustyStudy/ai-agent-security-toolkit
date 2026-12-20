@@ -12,7 +12,16 @@ import pytest
 from agentsec.gateway import ConfigError, Gateway
 from agentsec.gateway.metrics import _label
 from agentsec.middleware.audit import verify_file
-from tests.test_gateway import USER, FakeUpstream, call, chat, gateway, write_config
+from tests.test_gateway import (
+    HDR_OK,
+    IDENTITY_OK,
+    USER,
+    FakeUpstream,
+    call,
+    chat,
+    gateway,
+    write_config,
+)
 
 
 def admin(app, path, method="GET"):
@@ -163,7 +172,7 @@ def test_counting_sink_can_be_copied():
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-def test_serve_refuses_to_run_when_the_admin_port_is_taken(tmp_path):  # uvicorn exits its thread
+def test_serve_refuses_to_run_when_the_admin_port_is_taken(tmp_path, monkeypatch):  # uvicorn exits
     import socket
 
     pytest.importorskip("uvicorn")
@@ -173,7 +182,8 @@ def test_serve_refuses_to_run_when_the_admin_port_is_taken(tmp_path):  # uvicorn
         taken.bind(("127.0.0.1", 0))
         taken.listen()
         port = taken.getsockname()[1]
-        cfg = write_config(tmp_path, f"admin:\n  port: {port}\n")
+        monkeypatch.setenv("AGENTSEC_TEST_HDR_OK", HDR_OK)
+        cfg = write_config(tmp_path, IDENTITY_OK + f"admin:\n  port: {port}\n")
         with pytest.raises(SystemExit, match="admin listener failed"):
             serve(cfg)
 

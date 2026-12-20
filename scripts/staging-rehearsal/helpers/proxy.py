@@ -4,6 +4,7 @@ dropped. Runs as a sidecar in the gateway's network namespace, so the gateway se
 
 import http.client
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UP = ("127.0.0.1", 8443)
@@ -37,7 +38,7 @@ class H(BaseHTTPRequestHandler):
             k: v
             for k, v in self.headers.items()
             if k.lower() not in HOP
-            and not k.lower().startswith("x-auth-request-")
+            and not k.lower().startswith(("x-auth-request-", "x-agentsec-proxy-secret"))
             and k.lower() != "cookie"
         }
         if user:
@@ -50,6 +51,7 @@ class H(BaseHTTPRequestHandler):
                 return
             hdrs["X-Auth-Request-User"] = user
             hdrs["X-Auth-Request-Groups"] = ",".join(users[user])
+            hdrs["X-Agentsec-Proxy-Secret"] = os.environ["AGENTSEC_PROXY_SECRET"]
         else:
             b = b'{"error":"login_required"}'
             self.send_response(401)

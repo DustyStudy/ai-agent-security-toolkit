@@ -18,6 +18,7 @@ mkdir -p "$WORK/conf/pki"; cp ca.crt "$WORK/conf/pki/ca.crt"; cp ca.crt "$WORK/c
 openssl genpkey -algorithm ed25519 -out "$WORK/host/bundle-signing.pem"
 openssl pkey -in "$WORK/host/bundle-signing.pem" -pubout -out "$WORK/conf/bundle-signing.pub"
 openssl rand -hex 32 > "$WORK/host/dlp.key"
+openssl rand -hex 32 > "$WORK/host/proxy.secret"   # identity.header_secret: the sidecar proves itself
 sed -e "s/\${PORT_MODEL_A}/$PORT_MODEL_A/; s/\${PORT_MODEL_B}/$PORT_MODEL_B/; s/\${PORT_ROGUE}/$PORT_ROGUE/" \
     -e "s/\${PORT_MCP}/$PORT_MCP/; s/\${PORT_SIEM}/$PORT_SIEM/" "$KIT/conf/gateway.yaml.tmpl" > "$WORK/conf/gateway.yaml"
 for rev in 1 2; do

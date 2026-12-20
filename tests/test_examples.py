@@ -8,6 +8,7 @@ import pytest
 
 from agentsec.cli import main
 from agentsec.middleware import verify_file
+from tests.test_gateway import HDR_OK
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,6 +66,7 @@ def test_example_policy_is_valid_and_lint_clean():
 @pytest.mark.parametrize("name", ["gateway.yaml", "gateway.container.yaml"])
 def test_example_gateway_config_is_valid(name, monkeypatch):
     monkeypatch.setenv("AGENTSEC_DLP_FINGERPRINT_KEY", "k" * 64)  # gateway.yaml reads it via env:
+    monkeypatch.setenv("AGENTSEC_PROXY_SECRET", HDR_OK)
     assert main(["serve", "--config", str(ROOT / "examples" / name), "--check"]) == 0
 
 
@@ -74,6 +76,7 @@ def test_example_gateway_egress_block_is_valid_once_uncommented(tmp_path, monkey
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     monkeypatch.setenv("AGENTSEC_DLP_FINGERPRINT_KEY", "k" * 64)
+    monkeypatch.setenv("AGENTSEC_PROXY_SECRET", HDR_OK)
     lines, on = [], False
     for line in (ROOT / "examples" / "gateway.yaml").read_text(encoding="utf-8").splitlines():
         on = line.startswith("# egress:") or (on and line.startswith("#  "))

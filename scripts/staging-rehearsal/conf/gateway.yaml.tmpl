@@ -4,6 +4,7 @@ listen:
   allowed_hosts: [gateway.stg.internal]
 identity:
   mode: header      # honoured only from a loopback peer (the sidecar proxy)
+  header_secret: env:AGENTSEC_PROXY_SECRET   # the sidecar sends it in X-Agentsec-Proxy-Secret
   user_header: X-Auth-Request-User
   groups_header: X-Auth-Request-Groups
 bundle:

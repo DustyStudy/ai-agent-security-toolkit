@@ -58,6 +58,18 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     policy = (
         load_policy(data, profile=profile) if isinstance(data, dict) else Policy.from_dict(data)
     )
+    try:
+        from agentsec.middleware.audit import AuditLogger, FileSink, log_unkeyed_start
+
+        log = AuditLogger(FileSink(args.audit), actor="pdp") if args.audit else None
+        if log is not None:
+            log_unkeyed_start(log, "pdp")
+        profiles.require_allowed(
+            policy.profile, allow=args.allow_monitor, audit=log, component="pdp"
+        )
+    except profiles.MonitorNotAllowed as e:
+        print(f"agentsec pdp: {e}", file=sys.stderr)
+        return 2
     engine = Engine(
         policy,
         args.state_dir,
@@ -220,6 +232,9 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Default: $AGENTSEC_PROFILE, else balanced (agentsec.profiles).",
     )
     s.add_argument("--audit", help="Append decisions to this hash-chained audit log.")
+    from agentsec.profiles import add_allow_monitor
+
+    add_allow_monitor(s)
     s.add_argument(
         "--signing-key",
         help="Ed25519 private key that signs scoped credentials: a PEM path (encrypted: "

@@ -28,6 +28,7 @@ from agentsec.gateway.proxy_jwt import REFRESH_COOLDOWN_S, SUPPORTED_ALGORITHMS,
 from agentsec.middleware.dlp import DlpConfigError, DlpPolicy
 from agentsec.middleware.risk import RiskWindow
 from agentsec.sandbox.policy import load_yaml_strict
+from agentsec.state import default_url as default_state_url
 
 
 class ConfigError(ValueError):
@@ -129,6 +130,9 @@ class GatewayConfig:
     # This process's name among replicas: its audit chain id and the {replica_id} in audit.file.
     replica_id: str = "local"
     shared_state: SharedStateSettings | None = None  # set: limits are shared through Redis
+    state_url: str = "memory://"  # state.url: the jti replay cache and auth failure limit
+    auth_failures_per_min: int = 60  # failed authentications per client address a minute; 0: off
+    audit_fsync: bool = False
     # agentsec.profiles: fills policy-group mode and tool policy profile where config leaves them
     profile: str = profiles.DEFAULT
     # plugins.allow entries (agentsec.sinks:<name>): audit copies behind the hash-chained file
@@ -249,6 +253,7 @@ _TOP = {
     "policy_hook",
     "risk",
     "shared_state",
+    "state",
     "profile",
     "plugins",
 }
@@ -261,6 +266,7 @@ _SECTIONS: dict[str, set[str]] = {
         "allowed_hosts",
         "allowed_origins",
         "allowed_clients",
+        "auth_failures_per_min",
     },
     "admin": {"host", "port"},
     "tls": {"cert_file", "key_file"},
@@ -283,6 +289,7 @@ _SECTIONS: dict[str, set[str]] = {
         "groups_claim",
         "jwks_cache_s",
         "leeway_s",
+        "replay_cache",
     },
     "mtls": {"ca_file", "allowed_cns"},
     "shared_state": {"redis", "key_prefix", "replica_id", "lease_s", "allow_plaintext_redis"},
@@ -305,7 +312,8 @@ _SECTIONS: dict[str, set[str]] = {
         "header_timeout_s",
         "shutdown_timeout_s",
     },
-    "audit": {"file", "log_content", "cef_file", "siem"},
+    "audit": {"file", "log_content", "cef_file", "siem", "fsync"},
+    "state": {"url"},
     "risk": {"threshold", "window_s", "action", "max_actors"},
     "siem": {
         "url",
@@ -360,6 +368,13 @@ def _strs(value: Any, where: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise ConfigError(f"{where} must be a list of strings")
     return tuple(value)
+
+
+def _auth_failures(listen: dict[str, Any]) -> int:
+    value = _typed(listen.get("auth_failures_per_min", 60), int, "listen.auth_failures_per_min")
+    if value < 0:
+        raise ConfigError("listen.auth_failures_per_min must be 0 (off) or more")
+    return int(value)
 
 
 def _positive(section: dict[str, Any], key: str, default: Any, kind: type = int) -> Any:
@@ -447,9 +462,9 @@ def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
         # shortcut: refreshes ride on requests, so a fetch failing in a quiet spell can still
         # leave a gap; a background refresh closes it if that matters.
         raise ConfigError(f"{where}.jwks_cache_s must be at least {3 * REFRESH_COOLDOWN_S:.0f}")
-    leeway = _typed(section.get("leeway_s", 60.0), float, f"{where}.leeway_s")
-    if not 0 <= leeway <= 300:
-        raise ConfigError(f"{where}.leeway_s must be between 0 and 300 seconds")
+    leeway = _typed(section.get("leeway_s", 10.0), float, f"{where}.leeway_s")
+    if not 0 <= leeway <= 60:
+        raise ConfigError(f"{where}.leeway_s must be between 0 and 60 seconds (default 10)")
     return ProxyJwtSettings(
         header=header,
         issuer=issuer,
@@ -460,6 +475,7 @@ def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
         groups_claim=_typed(section.get("groups_claim", "groups"), str, f"{where}.groups_claim"),
         jwks_cache_s=cache,
         leeway_s=float(leeway),
+        replay_cache=_typed(section.get("replay_cache", False), bool, f"{where}.replay_cache"),
     )
 
 
@@ -1066,6 +1082,9 @@ def load_config(
         risk=_risk(data),
         replica_id=replica_id,
         shared_state=shared_state,
+        state_url=_typed(_section(data, "state").get("url", default_state_url()), str, "state.url"),
+        auth_failures_per_min=_auth_failures(listen),
+        audit_fsync=_typed(audit.get("fsync", False), bool, "audit.fsync"),
         profile=profile,
         sink_plugins=tuple(allow),
     )

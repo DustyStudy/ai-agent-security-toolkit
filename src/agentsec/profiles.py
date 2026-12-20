@@ -88,6 +88,62 @@ def enforcing(profile: str | None = None) -> bool:
     return resolve(profile) != "monitor"
 
 
+ALLOW_ENV = "AGENTSEC_ALLOW_MONITOR"
+ALLOW_FLAG = "--allow-monitor"
+_flag_given = False  # set by `serve --allow-monitor` / `pdp serve --allow-monitor` for this process
+
+
+def allow_monitor_flag() -> None:
+    """Record that this process was started with ``--allow-monitor``."""
+    global _flag_given
+    _flag_given = True
+
+
+def add_allow_monitor(parser: Any) -> None:
+    """The ``--allow-monitor`` option, for commands that start a server."""
+    parser.add_argument(
+        ALLOW_FLAG,
+        action="store_true",
+        help=f"start even in monitor (nothing blocked); containers: {ALLOW_ENV}=1",
+    )
+
+
+class MonitorNotAllowed(ValueError):
+    """A server would start without blocking, and nobody said that was intended."""
+
+
+def require_allowed(
+    profile: str | None,
+    *,
+    modes: Any = (),
+    allow: bool = False,
+    audit: Any = None,
+    component: str = "",
+) -> None:
+    """Refuse to start a server that would not block (the ``monitor`` profile, or a ``monitor``
+    mode in ``modes``) unless ``--allow-monitor`` (``allow``) or ``AGENTSEC_ALLOW_MONITOR=1``.
+    An allowed downgrade is written to ``audit`` as ``profile_downgrade``."""
+    name = resolve(profile)
+    if name != "monitor" and "monitor" not in set(modes):
+        return
+    by = "flag" if allow or _flag_given else "env" if os.environ.get(ALLOW_ENV) == "1" else None
+    if by is None:
+        raise MonitorNotAllowed(
+            f"{component or 'agentsec'} would run in monitor (profile {name!r}, modes "
+            f"{sorted(set(modes)) or '-'}): nothing is blocked. Pass --allow-monitor, or set "
+            f"{ALLOW_ENV}=1 in a container, if that is intended (new in 1.0)"
+        )
+    if audit is not None:
+        audit.log(
+            "profile_downgrade",
+            {"action": "log"},
+            component=component,
+            profile=name,
+            modes=sorted(set(modes)),
+            allowed_by=by,
+        )
+
+
 def knobs(profile: str | None = None) -> dict[str, Any]:
     """Every known setting under ``profile``, for docs and ``agentsec profile show``."""
     return {key: value(key, profile) for key in sorted(_KNOBS)}

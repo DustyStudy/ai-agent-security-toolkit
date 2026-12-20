@@ -195,7 +195,7 @@ def _verify_cli(argv):
 
 
 def test_cli_verify_statuses(tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # unkeyed, no default key file
     p = tmp_path / "a.jsonl"
     lg = _log(p, KEY)
     kf = tmp_path / "k"
@@ -254,7 +254,7 @@ def test_outcome_to_dict_shape_is_accepted():
 def test_export_prints_only_verified_records(tmp_path, capsys, monkeypatch):
     from agentsec.commands.audit_keys import cmd_export
 
-    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # unkeyed, no default key file
     p = tmp_path / "a.jsonl"
     _log(p, None, n=3)
     ns = argparse.Namespace(file=str(p), key=[])
@@ -269,7 +269,7 @@ def test_export_prints_only_verified_records(tmp_path, capsys, monkeypatch):
 
 
 def test_verify_reports_anchor_position(tmp_path, capsys, monkeypatch):
-    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # unkeyed, no default key file
     p = tmp_path / "a.jsonl"
     lg = _log(p, None, n=2)
     cpf = tmp_path / "cp.json"

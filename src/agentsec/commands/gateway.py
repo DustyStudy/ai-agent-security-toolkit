@@ -10,6 +10,7 @@ import time
 from collections import Counter
 from typing import Any
 
+from agentsec import profiles
 from agentsec.sandbox import PolicyError
 
 ORDER = 80
@@ -19,6 +20,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from agentsec.gateway import ConfigError, load_config, serve
     from agentsec.sandbox.policy import PolicyError
 
+    if args.allow_monitor:
+        profiles.allow_monitor_flag()
     try:
         config = load_config(args.config)
     except (ConfigError, PolicyError, OSError) as e:
@@ -190,6 +193,7 @@ def register(sub: Any) -> None:
     sv = sub.add_parser("serve", help="Run the policy-enforcing gateway (the gateway extra).")
     sv.add_argument("--config", required=True, help="gateway YAML config")
     sv.add_argument("--check", action="store_true", help="validate the config and exit")
+    profiles.add_allow_monitor(sv)
     sv.set_defaults(func=cmd_serve)
 
     pi = sub.add_parser(

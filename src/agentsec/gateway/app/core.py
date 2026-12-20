@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agentsec import plugins
+from agentsec import plugins, profiles
 from agentsec.gateway.app import common  # MAX_CONCURRENT_UPSTREAM: one patch point
 from agentsec.gateway.app.common import (
     _LOG,
@@ -62,7 +62,14 @@ from agentsec.integrations.litellm_policy import (
     MAX_CHECK_S,
 )
 from agentsec.middleware import redact as redact_rules
-from agentsec.middleware.audit import AuditLogger, AuditSink, FileSink, RetrySink, TeeSink
+from agentsec.middleware.audit import (
+    AuditLogger,
+    AuditSink,
+    FileSink,
+    RetrySink,
+    TeeSink,
+    log_unkeyed_start,
+)
 from agentsec.middleware.cef import CefSink
 from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.risk import RiskWindow
@@ -131,7 +138,7 @@ class _GatewayCore:
         delivery: list[Any] = []
         self._audit_probe: Callable[[], None] | None = None
         if sink is None:
-            sink = FileSink(config.audit_file)
+            sink = FileSink(config.audit_file, fsync=config.audit_fsync or None)
             # Created owner-only (POSIX; Windows uses the folder's ACL).
             os.close(os.open(sink.path, os.O_CREAT | os.O_WRONLY, 0o600))
             self._audit_probe = sink.check_writable
@@ -174,6 +181,17 @@ class _GatewayCore:
             # the operator gets a config error, not a traceback. Messages name variables and
             # paths, never key material.
             raise ConfigError(f"audit ({config.audit_file}): {e}") from None
+        if self._audit_probe is not None:  # the audit file (not a sink passed in code)
+            log_unkeyed_start(self._audit, component="gateway")
+        try:
+            profiles.require_allowed(
+                config.profile,
+                modes=[g.mode for g in config.policies.groups],
+                audit=self._audit,
+                component="gateway",
+            )
+        except profiles.MonitorNotAllowed as e:
+            raise ConfigError(str(e)) from None
         # header mode: the shared secret a sidecar proves itself with; read once, here.
         self._header_secret = load_header_secret(config)
         self._policies = config.policies

@@ -36,10 +36,11 @@ docker create --name stg-gateway --network stg-edge --ip 172.28.0.10 $pub $ADD_H
   -v "$WORK/conf/gateway.yaml:/etc/agentsec/gateway.yaml:ro" -v "$WORK/conf/bundle-signing.pub:/etc/agentsec/bundle-signing.pub:ro" \
   -v "$WORK/conf/pki:/etc/agentsec/pki:ro" -v "$WORK/conf/$BUNDLE:/etc/agentsec/bundle:ro" -v stg-data:/var/lib/agentsec \
   -e AGENTSEC_DLP_FINGERPRINT_KEY="$(cat "$WORK/host/dlp.key")" -e SIEM_TOKEN=siem-staging-token-0123456789 \
-  -e SSL_CERT_FILE=/etc/agentsec/pki/trust-bundle.crt \
+  -e SSL_CERT_FILE=/etc/agentsec/pki/trust-bundle.crt -e AGENTSEC_PROXY_SECRET="$(cat "$WORK/host/proxy.secret")" \
   "$GW_IMAGE" serve --config /etc/agentsec/gateway.yaml >/dev/null
 [ "$MODE" = local ] && docker network connect --ip 172.29.0.20 stg-backend stg-gateway
 docker start stg-gateway >/dev/null
 docker run -d --name stg-proxy --network container:stg-gateway --read-only --cap-drop ALL --label agentsec-staging=1 \
-  -v "$KIT/helpers:/helpers:ro" -v "$WORK/idp:/idp:ro" --entrypoint python "$HELPER_IMAGE" /helpers/proxy.py >/dev/null
+  -v "$KIT/helpers:/helpers:ro" -v "$WORK/idp:/idp:ro" -e AGENTSEC_PROXY_SECRET="$(cat "$WORK/host/proxy.secret")" \
+  --entrypoint python "$HELPER_IMAGE" /helpers/proxy.py >/dev/null
 sleep 4; docker ps --filter label=agentsec-staging=1 --format '{{.Names}} {{.Status}}'

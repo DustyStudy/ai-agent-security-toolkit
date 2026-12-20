@@ -127,20 +127,39 @@ class Rules:
     block_approvals: bool
 
 
+TENANTS_VERSION = 1
 _TENANT_KEYS = {"policy", "profile", "max_concurrent", "requests_per_minute"}
 
 
 def load_tenants(path: str | Path) -> dict[str, Tenant]:
-    """Read a tenants file: ``tenants: {<caller>: {policy, profile, max_concurrent,
-    requests_per_minute}}``, every key optional. A ``policy`` path is relative to the file.
-    Any mistake raises ValueError: a typo must not leave a caller on the default policy."""
+    """Read a tenants file (schema ``agentsec/schemas/tenants-v1.json``)::
+
+        version: 1
+        tenants:
+          <caller>: {policy, profile, max_concurrent, requests_per_minute}
+
+    Every setting is optional; a ``policy`` path is relative to the file. A caller not listed
+    gets the server's policy, profile and quotas. Any mistake raises ValueError, naming it: a
+    typo must not leave a caller on the default policy without anyone noticing."""
     from agentsec.policy import load_policy
     from agentsec.sandbox.policy import load_yaml_strict
 
     path = Path(path)
     data = load_yaml_strict(path.read_bytes()) or {}
-    if not isinstance(data, dict) or set(data) - {"tenants"}:
-        raise ValueError(f"{path}: expected one top-level key 'tenants'")
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a mapping with 'version' and 'tenants'")
+    version = data.get("version")
+    if type(version) is not int:
+        raise ValueError(f"{path}: 'version: {TENANTS_VERSION}' is required")
+    if version > TENANTS_VERSION:
+        raise ValueError(
+            f"{path}: tenants file version {version} needs a newer agentsec "
+            f"(this one reads version {TENANTS_VERSION}); upgrade agentsec"
+        )
+    if version < 1:
+        raise ValueError(f"{path}: version must be {TENANTS_VERSION}")
+    if unknown := sorted(set(data) - {"version", "tenants"}, key=str):
+        raise ValueError(f"{path}: unknown top-level key(s) {unknown}; use version, tenants")
     entries = data.get("tenants") or {}
     if not isinstance(entries, dict):
         raise ValueError(f"{path}: 'tenants' must map caller names to settings")

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agentsec PDP tenants file",
+  "description": "Per-caller settings for agentsec pdp serve --tenants. Keys of 'tenants' are caller names from the tokens file; a caller not listed gets the server's policy, profile and quotas.",
+  "type": "object",
+  "required": ["version", "tenants"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {"const": 1},
+    "tenants": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["object", "null"],
+        "additionalProperties": false,
+        "properties": {
+          "policy": {"type": "string", "description": "Tool policy file, relative to the tenants file."},
+          "profile": {"enum": ["strict", "balanced", "monitor"]},
+          "max_concurrent": {"type": "integer", "minimum": 1},
+          "requests_per_minute": {"type": "integer", "minimum": 1}
+        }
+      }
+    }
+  }
+}

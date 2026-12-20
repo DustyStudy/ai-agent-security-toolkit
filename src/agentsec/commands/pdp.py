@@ -26,7 +26,7 @@ def hook_state_dir() -> Path:
 def cmd_pdp_serve(args: argparse.Namespace) -> int:
     from agentsec import profiles
     from agentsec.pdp.credentials import load_private_key
-    from agentsec.pdp.engine import Engine, load_tenants
+    from agentsec.pdp.engine import Engine
     from agentsec.pdp.server import PdpServer, load_tokens, tls_context
     from agentsec.policy import load_policy
     from agentsec.sandbox.policy import Policy, load_yaml_strict
@@ -42,11 +42,6 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     policy = (
         load_policy(data, profile=profile) if isinstance(data, dict) else Policy.from_dict(data)
     )
-    tokens = load_tokens(args.tokens_file)
-    tenants = load_tenants(args.tenants) if args.tenants else {}
-    if unknown := sorted(set(tenants) - set(tokens.values())):
-        print(f"agentsec pdp: --tenants names unknown callers {unknown}", file=sys.stderr)
-        return 2
     engine = Engine(
         policy,
         args.state_dir,
@@ -56,21 +51,18 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
         credential_ttl_s=args.credential_ttl,
         audience=args.audience,
         block_approvals=True if args.block_approvals else None,
-        tenants=tenants,
     )
     tls = tls_context(args.tls_cert, args.tls_key, args.client_ca) if args.tls_cert else None
     server = PdpServer(
         (args.host, args.port),
         engine,
-        tokens,
+        load_tokens(args.tokens_file),
         max_body=args.max_body,
         io_timeout_s=args.io_timeout,
         max_concurrent=args.max_concurrent,
         tls=tls,
         allow_plain_http=args.allow_plain_http,
         envoy_identity_header=args.envoy_identity_header,
-        caller_concurrent=args.caller_concurrent,
-        requests_per_minute=args.requests_per_minute,
     )
     scheme = "https" if tls else "http"
     print(
@@ -182,19 +174,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     s.add_argument("--max-body", type=int, default=1 << 20, help="Largest request body, bytes.")
     s.add_argument("--io-timeout", type=float, default=10.0, help="Socket timeout, seconds.")
-    s.add_argument(
-        "--max-concurrent",
-        type=int,
-        default=256,
-        help="Connections open at once, all callers (a thread ceiling, taken before auth).",
-    )
-    s.add_argument("--caller-concurrent", type=int, default=16, help="Checks in flight per caller.")
-    s.add_argument("--requests-per-minute", type=int, help="Checks per caller per minute.")
-    s.add_argument(
-        "--tenants",
-        help="Per-caller policy, profile and quotas (YAML, see docs/PDP.md). Session state "
-        "goes to $AGENTSEC_STATE_URL, else a SQLite file in --state-dir.",
-    )
+    s.add_argument("--max-concurrent", type=int, default=64, help="Requests in flight.")
     s.add_argument(
         "--block-approvals",
         action="store_true",

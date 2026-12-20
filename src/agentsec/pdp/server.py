@@ -27,10 +27,12 @@ import ssl
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+from agentsec.pdp import auth as _auth
 from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, bearer_token, find_caller
 from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
 from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
@@ -66,7 +68,7 @@ class PdpServer(ThreadingHTTPServer):
         self,
         address: tuple[str, int],
         engine: Engine,
-        tokens: dict[str, str],
+        tokens: Mapping[str, str],
         *,
         max_body: int = 1 << 20,
         io_timeout_s: float = 10.0,
@@ -128,7 +130,21 @@ class PdpServer(ThreadingHTTPServer):
             self.slots.release()
 
     def caller(self, presented: str | None) -> str | None:
-        return find_caller(self.tokens, presented)
+        return find_caller(
+            cast("dict[str, str]", self.tokens), presented
+        )  # Mapping once lane C merges
+
+    def identify(self, presented: str | None) -> tuple[str, str | None] | None:
+        """(caller, the session its credential binds or None), or None when unknown. Looked
+        up per request in the live token source: a rotated token works without a restart."""
+        authenticate = getattr(_auth, "authenticate", None)
+        if authenticate is None:
+            # shortcut: lane C's auth.authenticate is not merged here yet; drop this branch
+            # once it is (then plain tokens are the only kind, with no bound session).
+            caller = find_caller(cast("dict[str, str]", self.tokens), presented)
+            return None if caller is None else (caller, None)
+        ident = authenticate(self.tokens, presented)
+        return None if ident is None else (ident.caller, ident.session)
 
     def _quota_key(self, kind: str, caller: str, *rest: object) -> str:
         digest = hashlib.sha256(caller.encode()).hexdigest()[:32]  # names stay out of the store
@@ -271,10 +287,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _check(self, method: str) -> None:
         auth = self.headers.get("Authorization", "")
-        caller = self.server.caller(bearer_token(auth))
-        if caller is None:
+        ident = self.server.identify(bearer_token(auth))
+        if ident is None:
             self._fail(401, "pdp.unauthorized", "missing or unknown bearer token")
             return
+        caller, session = ident
         raw = self._body()
         if raw is None:
             return
@@ -284,7 +301,8 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(raw, object_pairs_hook=_unique_keys)
             if not isinstance(body, dict):
                 raise BadRequest("body must be a JSON object")
-            out = getattr(self.server.engine, method)(caller, body)
+            # A per-session credential binds the session: the body cannot name another.
+            out = getattr(self.server.engine, method)(caller, body, session=session)
         except (BadRequest, ValueError) as exc:
             self._send(400, decision("block", "pdp.bad_request", [str(exc)]))
             return

@@ -170,26 +170,70 @@ def test_a_corrupt_session_record_blocks(tmp_path: Path) -> None:
         call(eng, "send_email")
 
 
+GOOD_TENANTS = (
+    "version: 1\n"
+    "tenants:\n"
+    "  ci: {policy: strict.yaml, profile: strict, max_concurrent: 4}\n"
+    "  bot: {requests_per_minute: 60}\n"
+    "  plain:\n"
+)
+BAD_TENANTS = [
+    ("version: 1\ntenants: {ci: {polcy: x.yaml}}", "unknown key"),
+    ("version: 1\ntenants: {ci: {max_concurrent: 0}}", "at least 1"),
+    ("version: 1\ntenants: {ci: {profile: lax}}", "lax"),
+    ("version: 1\ntenant: {}", "unknown top-level"),
+    ("tenants: {}", "version"),
+    ("version: 2\ntenants: {}", "needs a newer agentsec"),
+]
+
+
 def test_tenants_file_loads_and_refuses_mistakes(tmp_path: Path) -> None:
     from agentsec.pdp.engine import load_tenants
 
     (tmp_path / "strict.yaml").write_text("version: 2\ntools: {send_email: {side_effects: true}}\n")
-    good = tmp_path / "tenants.yaml"
-    good.write_text(
-        "tenants:\n"
-        "  ci: {policy: strict.yaml, profile: strict, max_concurrent: 4}\n"
-        "  bot: {requests_per_minute: 60}\n"
-    )
-    tenants = load_tenants(good)
+    path = tmp_path / "tenants.yaml"
+    path.write_text(GOOD_TENANTS)
+    tenants = load_tenants(path)
     assert tenants["ci"].profile == "strict" and tenants["ci"].max_concurrent == 4
     assert tenants["ci"].policy is not None and "send_email" in tenants["ci"].policy.tools
     assert tenants["bot"].policy is None and tenants["bot"].requests_per_minute == 60
-    for bad, error in [
-        ("tenants: {ci: {polcy: x.yaml}}", "unknown key"),
-        ("tenants: {ci: {max_concurrent: 0}}", "at least 1"),
-        ("tenants: {ci: {profile: lax}}", "lax"),
-        ("tenant: {}", "top-level"),
-    ]:
-        good.write_text(bad)
+    assert tenants["plain"] == Tenant()
+    for bad, error in BAD_TENANTS:
+        path.write_text(bad)
         with pytest.raises(ValueError, match=error):
-            load_tenants(good)
+            load_tenants(path)
+
+
+def test_tenants_schema_agrees_with_the_loader() -> None:
+    import json
+    from importlib.resources import files
+
+    import jsonschema
+    import yaml
+
+    schema = json.loads(files("agentsec.schemas").joinpath("tenants-v1.json").read_text())
+    jsonschema.validate(yaml.safe_load(GOOD_TENANTS), schema)
+    for bad, _ in BAD_TENANTS:
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(yaml.safe_load(bad), schema)
+
+
+def test_an_unlisted_caller_gets_the_server_defaults(tmp_path: Path) -> None:
+    eng = engine(tmp_path, tenants={"ci": Tenant(profile="strict")})
+    srv = PdpServer(("127.0.0.1", 0), eng, {TOKEN: "ci"}, caller_concurrent=2)
+    try:
+        assert eng.rules("stranger") == eng.rules("nobody") and eng.rules("ci").profile == "strict"
+        assert [srv.admit("stranger") for _ in range(3)] == [None, None, 1]
+    finally:
+        srv.server_close()
+
+
+def test_the_hook_without_a_backend_still_uses_state_dir_files(tmp_path: Path) -> None:
+    from agentsec.integrations.claude_code import handle
+
+    event = {"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "read_web"}
+    assert handle(event, Policy.from_dict(POLICY), tmp_path).exit_code == 0
+    files = sorted(p.name for p in tmp_path.iterdir())
+    assert ".lock" in files and any(f.endswith(".jsonl") for f in files)
+    record = next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8")
+    assert record == '{"call": "read_web", "untrusted": true}\n'  # the 0.26.0 format

@@ -305,3 +305,16 @@ def test_clean_chunks_with_dlp_are_unchanged(setup) -> None:
     out, _ = _run(setup(OPEN, agentsec_dlp=DLP), stores)
     assert "Refunds within 30 days." in out[0]["content"]
     assert "Ships in 2 days." in out[0]["content"] and "[REDACTED:" not in out[0]["content"]
+
+
+def test_kept_chunks_taint_under_their_source(setup) -> None:
+    stores = [
+        _store(
+            _result("Refunds within 30 days.", "a1", source="wiki"),
+            _result("Unlabelled provenance.", "a2"),
+        )
+    ]
+    _, call = _run(setup("acl:\n  require: []\n"), stores)
+    taint = call.request["metadata"]["agentsec_taint"]
+    assert "retrieved:vector_store" in taint
+    assert "rag:wiki" in taint and "rag:a2" in taint  # unlabelled: named by document

@@ -6,6 +6,11 @@
   guardrail. It carries the `litellm[proxy]==` pin, so a LiteLLM upgrade no longer rides on the
   core release.
 - `scan` extra on the core package (`pip install "ai-agent-security-toolkit[scan]"`).
+- LiteLLM guardrail: every check decision is counted in `agentsec.metrics.record_decision`
+  (source `litellm`, action, reason code, seconds) when the core has `agentsec.metrics`.
+- LiteLLM retrieved context: each kept chunk taints the request at read time under
+  `rag:<source>` (the chunk's `source` attribute, else its document id), through
+  `agentsec.middleware.rag.label_chunks`, next to the existing `retrieved:vector_store`.
 - `tests/test_dist_split.py`: the core wheel holds none of the moved modules; each new wheel
   holds only its files and requires the same core version.
 

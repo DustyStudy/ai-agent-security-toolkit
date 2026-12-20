@@ -5,3 +5,5 @@
 - Detection rule `no_host` no longer takes quadratic time on a long scheme-like run: about 6.6 s to 1.3 ms at 64 KB; fullmatch results unchanged.
 - Detection rule `refresh` (meta refresh URL) no longer takes quadratic time on a long run of blanks: about 24 s to 2 ms at 64 KB; match and finditer results unchanged.
 - MCP rule `conversation_to_argument.en.arg_name` no longer takes quadratic time on a long word: 5.3 s at 16 KB to 5 ms at 64 KB; finditer results unchanged.
+- Redaction: the unquoted value-first name/value rules (`value=x name=password`) no longer reread a long run once per value key: 200 KB of `value=` went from about 60 s to about 2.3 s (linear), with the same findings over 47,000 test and random strings.
+- Redaction: the `--name` secret-store CLI rule rejects a long token in one pass before trying the credential names: 200 KB of `--name=` went from about 8 s to 0.6 s.

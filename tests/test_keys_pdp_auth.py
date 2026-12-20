@@ -218,6 +218,28 @@ def test_cli_keygen_kms_wraps_with_context(tmp_path, monkeypatch) -> None:
     assert out.read_text().strip() == "Q1Q="  # base64 of the stubbed ciphertext
 
 
+def test_keys_doc_names_only_real_commands_and_flags() -> None:
+    import re
+    from pathlib import Path
+
+    from agentsec.cli import build_parser
+
+    doc = (Path(__file__).parents[1] / "docs" / "KEYS.md").read_text(encoding="utf-8")
+    parser = build_parser()
+    commands = set(re.findall(r"`agentsec ([a-z-]+(?: [a-z-]+)?)((?: --?[a-z-]+[^`]*)?)`", doc))
+    assert commands
+    for cmd, rest in commands:
+        sub = parser
+        for word in cmd.split():
+            choices = next(a for a in sub._actions if a.choices).choices  # noqa: SLF001
+            if word not in choices:
+                break  # a positional argument, not a subcommand
+            sub = choices[word]
+        flags = {o for a in sub._actions for o in a.option_strings}  # noqa: SLF001
+        for flag in re.findall(r"(--[a-z-]+)", rest):
+            assert flag in flags, f"agentsec {cmd} has no {flag}"
+
+
 def test_cli_serve_needs_tokens_or_session_key(tmp_path, capsys) -> None:
     from agentsec.cli import main
 

@@ -1,16 +1,27 @@
-"""agentsec.state: the StateStore contract, run against the memory backend.
+"""agentsec.state: the StateStore contract, run against every backend.
 
-Lane B's sqlite and redis backends parametrize the ``store`` fixture to run these too.
+Redis tests run when ``AGENTSEC_TEST_REDIS_URL`` names a server (or one answers on
+localhost:6379, db 15) and skip otherwise.
 """
 
 from __future__ import annotations
 
+import multiprocessing
+import os
+import sys
 import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import pytest
 
 from agentsec.state import StateError, StateStore, default_url, open_store
 from agentsec.state.memory import MemoryStore
+from agentsec.state.sqlite import SqliteStore, path_of
+
+MakeStore = Callable[..., StateStore]
 
 
 class _Clock:
@@ -21,9 +32,60 @@ class _Clock:
         return self.t
 
 
+def redis_url() -> str | None:
+    """A Redis server for tests, or None (then redis tests skip)."""
+    url = os.environ.get("AGENTSEC_TEST_REDIS_URL") or "redis://localhost:6379/15"
+    try:
+        import redis
+    except ImportError:
+        return None
+    try:
+        redis.Redis.from_url(url, socket_timeout=0.5, socket_connect_timeout=0.5).ping()
+    except Exception:  # noqa: BLE001 - no server: skip
+        return None
+    return url
+
+
+def backend_url(backend: str, tmp_path: Path) -> str:
+    if backend == "memory":
+        return "memory://"
+    if backend == "sqlite":
+        return f"sqlite:///{(tmp_path / 'state.db').as_posix()}"
+    found = redis_url()
+    if found is None:
+        pytest.skip("no redis server (set AGENTSEC_TEST_REDIS_URL)")
+    return found
+
+
+def _maker(url: str) -> Iterator[MakeStore]:
+    run = uuid.uuid4().hex[:12]  # keeps redis runs apart
+    opened: list[StateStore] = []
+
+    def make(namespace: str = "test") -> StateStore:
+        s = open_store(url, f"{namespace}-{run}")
+        opened.append(s)
+        return s
+
+    yield make
+    for s in opened:
+        s.close()
+
+
+@pytest.fixture(params=["memory", "sqlite", "redis"])
+def make_store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[MakeStore]:
+    """``make_store(namespace)``: stores of one backend sharing one file or server."""
+    yield from _maker(backend_url(request.param, tmp_path))
+
+
+@pytest.fixture(params=["sqlite", "redis"])
+def shared_url(request: pytest.FixtureRequest, tmp_path: Path) -> str:
+    """A backend other processes see, with a fresh namespace suffix appended after '#'."""
+    return backend_url(request.param, tmp_path) + "#" + uuid.uuid4().hex[:12]
+
+
 @pytest.fixture
-def store() -> StateStore:
-    return open_store("memory://", "test")
+def store(make_store: MakeStore) -> StateStore:
+    return make_store("test")
 
 
 def test_open_store_returns_a_state_store(store: StateStore) -> None:
@@ -34,29 +96,65 @@ def test_get_set_delete(store: StateStore) -> None:
     assert store.get("k") is None
     store.set("k", b"v")
     assert store.get("k") == b"v"
+    store.set("k", b"w")
+    assert store.get("k") == b"w"
     store.delete("k")
     store.delete("k")  # deleting a missing key is fine
     assert store.get("k") is None
+
+
+def test_any_bytes_and_any_key(store: StateStore) -> None:
+    blob = bytes(range(256)) * 4096  # 1 MiB with NULs
+    for key in ("a:b", "../x", "with space", "ключ", "x" * 300):
+        store.set(key, blob)
+        assert store.get(key) == blob
 
 
 def test_set_if_absent_once(store: StateStore) -> None:
     assert store.set_if_absent("jti", b"1")
     assert not store.set_if_absent("jti", b"2")
     assert store.get("jti") == b"1"
+    store.delete("jti")
+    assert store.set_if_absent("jti", b"3")
 
 
 def test_incr_counts_from_zero(store: StateStore) -> None:
     assert store.incr("n") == 1
     assert store.incr("n", 5) == 6
-    assert store.get("n") == b"6"
+    assert store.incr("n", -10) == -4
+    assert store.get("n") == b"-4"
     store.set("s", b"text")
     with pytest.raises(StateError):
         store.incr("s")
+    assert store.get("s") == b"text"
 
 
-def test_ttl_expiry_on_a_monotonic_clock() -> None:
+def test_ttl_in_real_time(store: StateStore) -> None:
+    store.set("k", b"v", ttl=0.3)
+    assert store.set_if_absent("j", b"1", ttl=0.3)
+    assert store.incr("q", ttl=0.3) == 1
+    store.set("forever", b"v")
+    store.set("k2", b"v", ttl=0.3)
+    store.set("k2", b"v")  # a set without ttl clears the expiry
+    assert store.incr("q", ttl=100) == 2  # an existing key keeps its window
+    time.sleep(0.5)
+    assert store.get("k") is None and store.get("q") is None
+    assert store.set_if_absent("j", b"2", ttl=5)  # the first one expired
+    assert store.get("forever") == b"v" and store.get("k2") == b"v"
+    with pytest.raises(ValueError):
+        store.set("k", b"v", ttl=0)
+    with pytest.raises(ValueError):
+        store.incr("k", ttl=-1)
+
+
+@pytest.mark.parametrize("cls", [MemoryStore, "sqlite"])
+def test_ttl_expiry_on_an_injected_clock(cls: object, tmp_path: Path) -> None:
     clock = _Clock()
-    s = MemoryStore("t", clock=clock)
+    s = (
+        MemoryStore("t", clock=clock)
+        if cls is MemoryStore
+        else SqliteStore(tmp_path / "c.db", "t", clock=clock)
+    )
     s.set("k", b"v", ttl=10)
     assert s.set_if_absent("j", b"1", ttl=5) and not s.set_if_absent("j", b"2", ttl=5)
     assert s.incr("q", ttl=10) == 1
@@ -65,8 +163,8 @@ def test_ttl_expiry_on_a_monotonic_clock() -> None:
     assert s.incr("q", ttl=100) == 2  # an existing key keeps its window
     clock.t += 5
     assert s.get("k") is None and s.get("q") is None
-    with pytest.raises(ValueError):
-        s.set("k", b"v", ttl=0)
+    assert s.incr("q") == 1  # expired: counts from zero again
+    s.close()
 
 
 def test_set_if_absent_and_incr_are_atomic_across_threads(store: StateStore) -> None:
@@ -88,16 +186,132 @@ def test_set_if_absent_and_incr_are_atomic_across_threads(store: StateStore) -> 
     assert store.get("count") == b"1600"
 
 
-def test_namespaces_and_stores_do_not_share_keys() -> None:
-    a, b = open_store("memory://", "a"), open_store("memory://", "b")
+def test_namespaces_and_stores_do_not_share_keys(make_store: MakeStore) -> None:
+    a, b, a2 = make_store("a"), make_store("b"), make_store("a")
     a.set("k", b"1")
     assert b.get("k") is None
+    if not isinstance(a, MemoryStore):  # one file or server: a second handle sees it
+        assert a2.get("k") == b"1"
 
 
 def test_closed_store_refuses(store: StateStore) -> None:
     store.close()
     with pytest.raises(StateError):
         store.get("k")
+    store.close()  # twice is fine
+
+
+def _open_shared(url: str) -> StateStore:
+    url, _, ns = url.rpartition("#")
+    return open_store(url, f"proc-{ns}")
+
+
+def _race_worker(url: str, start: float, out: multiprocessing.Queue) -> None:  # type: ignore[type-arg]
+    s = _open_shared(url)
+    while time.time() < start:
+        time.sleep(0.001)
+    won = s.set_if_absent("once", b"x")
+    for _ in range(100):
+        s.incr("count")
+    s.close()
+    out.put(won)
+
+
+def test_atomic_across_processes(shared_url: str) -> None:
+    ctx = multiprocessing.get_context("spawn")
+    out = ctx.Queue()
+    start = time.time() + 3  # spawn is slow on Windows: start together
+    procs = [ctx.Process(target=_race_worker, args=(shared_url, start, out)) for _ in range(4)]
+    for p in procs:
+        p.start()
+    wins = [out.get(timeout=60) for _ in procs]
+    for p in procs:
+        p.join(30)
+        assert p.exitcode == 0
+    assert wins.count(True) == 1
+    s = _open_shared(shared_url)
+    assert s.get("count") == b"400"
+    s.close()
+
+
+def _write_then_exit(url: str) -> None:
+    s = _open_shared(url)
+    s.set("taint", b"tool result", ttl=600)
+    s.close()
+
+
+def test_survives_a_restart(shared_url: str) -> None:
+    ctx = multiprocessing.get_context("spawn")
+    p = ctx.Process(target=_write_then_exit, args=(shared_url,))
+    p.start()
+    p.join(60)
+    assert p.exitcode == 0
+    s = _open_shared(shared_url)
+    assert s.get("taint") == b"tool result"
+    s.close()
+
+
+def test_sqlite_file_is_private_and_wal(tmp_path: Path) -> None:
+    path = tmp_path / "sub" / "s.db"
+    s = open_store(f"sqlite:///{path.as_posix()}", "ns")
+    s.set("k", b"v")
+    import sqlite3
+
+    db = sqlite3.connect(path)
+    assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    (key,) = db.execute("SELECT key FROM kv").fetchone()
+    assert key == "agentsec:ns:k"
+    db.close()
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o077 == 0
+    s.close()
+
+
+def test_sqlite_purges_expired_rows(tmp_path: Path) -> None:
+    clock = _Clock()
+    s = SqliteStore(tmp_path / "p.db", "t", clock=clock)
+    for i in range(300):
+        s.set(f"k{i}", b"v", ttl=1)
+    clock.t += 2
+    for i in range(300):
+        s.set(f"n{i}", b"v")
+    import sqlite3
+
+    db = sqlite3.connect(tmp_path / "p.db")
+    assert db.execute("SELECT count(*) FROM kv WHERE key LIKE '%:k%'").fetchone()[0] < 300
+    db.close()
+    s.close()
+
+
+@pytest.mark.parametrize(
+    ("url", "path"),
+    [
+        ("sqlite:///state.db", "state.db"),
+        ("sqlite:////var/lib/agentsec/s.db", "/var/lib/agentsec/s.db"),
+        ("sqlite:///C:/agentsec/s.db", "C:/agentsec/s.db"),
+    ],
+)
+def test_sqlite_url_paths(url: str, path: str) -> None:
+    assert path_of(url) == path
+
+
+@pytest.mark.parametrize(
+    "url", ["sqlite://", "sqlite:///", "sqlite://host/x.db", "sqlite:///x?mode=ro"]
+)
+def test_bad_sqlite_urls(url: str) -> None:
+    with pytest.raises(StateError):
+        open_store(url, "ns")
+
+
+def test_redis_down_fails_closed_without_echoing_the_url() -> None:
+    pytest.importorskip("redis")
+    s = open_store("redis://:hunter2secret@127.0.0.1:1/0", "ns")
+    started = time.monotonic()
+    with pytest.raises(StateError) as info:
+        s.get("k")
+    assert time.monotonic() - started < 10
+    assert "hunter2secret" not in str(info.value)
+    s.close()
 
 
 @pytest.mark.parametrize("url", ["", "memory", "ftp://x", "memory://host/path", "postgres://db"])

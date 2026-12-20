@@ -7,34 +7,39 @@ treats ``ask`` as ``block`` unless it has an approver.
 
 Tool calls and results go through the Claude Code hook's own handler
 (:func:`agentsec.integrations.claude_code.handle`), so taint, call limits, DLP and DNS checks
-behave exactly as they do locally, with per-session state kept in ``state_dir`` on the PDP
-host, where the agent cannot edit it.
+behave exactly as they do locally. Session state lives in a state store on the PDP side, where
+the agent cannot edit it: ``AGENTSEC_STATE_URL`` (``redis://`` for replicas on several hosts),
+else a SQLite file in ``state_dir``. A restart or a second replica keeps taint.
+
+A session is the authenticated caller, plus the session its credential is bound to when it
+has one (Envoy's identity header, a per-session credential). The ``session_id`` in a request
+body never picks the session: a client that sent a fresh one would start with no taint and
+fresh call limits.
+
+Tenancy: ``tenants`` gives a caller its own policy and profile (and the server its quotas).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from agentsec import profiles
-from agentsec.integrations.claude_code import (
-    BLOCK,
-    handle,
-)
-from agentsec.integrations.claude_code import (
-    locked as _locked,
-)
-from agentsec.integrations.claude_code import (
-    state_file as _state_file,
-)
+from agentsec.integrations.claude_code import BLOCK, handle
 from agentsec.integrations.claude_code_git import prompt_secrets
 from agentsec.middleware.audit import AuditLogger, FileSink
 from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.validators import OutputGuard
 from agentsec.pdp.credentials import DEFAULT_AUDIENCE, DEFAULT_TTL_S, mint_credential
+from agentsec.pdp.sessions import StoreSessions
 from agentsec.sandbox import Policy
+from agentsec.state import ENV as STATE_ENV
+from agentsec.state import StateStore, open_store
 from agentsec.types import Action, Outcome
 
 ACTIONS = ("allow", "log", "ask", "block")
@@ -102,9 +107,97 @@ def outcome_of(out: dict[str, Any]) -> Outcome:
     )
 
 
+@dataclass(frozen=True)
+class Tenant:
+    """One caller's own settings. ``None``: the server's."""
+
+    policy: Policy | None = None
+    profile: str | None = None
+    max_concurrent: int | None = None  # requests in flight
+    requests_per_minute: int | None = None
+
+
+@dataclass(frozen=True)
+class Rules:
+    """What one caller is checked under."""
+
+    policy: Policy
+    profile: str
+    block_approvals: bool
+
+
+TENANTS_VERSION = 1
+_TENANT_KEYS = {"policy", "profile", "max_concurrent", "requests_per_minute"}
+
+
+def load_tenants(path: str | Path) -> dict[str, Tenant]:
+    """Read a tenants file (schema ``agentsec/schemas/tenants-v1.json``)::
+
+        version: 1
+        tenants:
+          <caller>: {policy, profile, max_concurrent, requests_per_minute}
+
+    Every setting is optional; a ``policy`` path is relative to the file. A caller not listed
+    gets the server's policy, profile and quotas. Any mistake raises ValueError, naming it: a
+    typo must not leave a caller on the default policy without anyone noticing."""
+    from agentsec.policy import load_policy
+    from agentsec.sandbox.policy import load_yaml_strict
+
+    path = Path(path)
+    data = load_yaml_strict(path.read_bytes()) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a mapping with 'version' and 'tenants'")
+    version = data.get("version")
+    if type(version) is not int:
+        raise ValueError(f"{path}: 'version: {TENANTS_VERSION}' is required")
+    if version > TENANTS_VERSION:
+        raise ValueError(
+            f"{path}: tenants file version {version} needs a newer agentsec "
+            f"(this one reads version {TENANTS_VERSION}); upgrade agentsec"
+        )
+    if version < 1:
+        raise ValueError(f"{path}: version must be {TENANTS_VERSION}")
+    if unknown := sorted(set(data) - {"version", "tenants"}, key=str):
+        raise ValueError(f"{path}: unknown top-level key(s) {unknown}; use version, tenants")
+    entries = data.get("tenants") or {}
+    if not isinstance(entries, dict):
+        raise ValueError(f"{path}: 'tenants' must map caller names to settings")
+    out: dict[str, Tenant] = {}
+    for caller, raw in entries.items():
+        where = f"{path}: tenants.{caller}"
+        raw = raw or {}
+        if not isinstance(caller, str) or not isinstance(raw, dict):
+            raise ValueError(f"{where}: must be a caller name mapping to settings")
+        if unknown := sorted(set(raw) - _TENANT_KEYS):
+            raise ValueError(f"{where}: unknown key(s) {unknown}; use {sorted(_TENANT_KEYS)}")
+        for key in ("max_concurrent", "requests_per_minute"):
+            n = raw.get(key)
+            if n is not None and (type(n) is not int or n < 1):
+                raise ValueError(f"{where}.{key}: must be a whole number of at least 1")
+        profile = raw.get("profile")
+        if profile is not None:
+            profile = profiles.resolve(profile)  # raises on an unknown profile
+        policy = raw.get("policy")
+        if policy is not None and not isinstance(policy, str):
+            raise ValueError(f"{where}.policy: must be a file path")
+        out[caller] = Tenant(
+            policy=load_policy(path.parent / policy) if policy else None,
+            profile=profile,
+            max_concurrent=raw.get("max_concurrent"),
+            requests_per_minute=raw.get("requests_per_minute"),
+        )
+    return out
+
+
+def state_url(state_dir: str | Path) -> str:
+    """``AGENTSEC_STATE_URL``, else a SQLite file in ``state_dir`` (one host, any processes)."""
+    default = f"sqlite:///{(Path(state_dir) / 'pdp-state.db').as_posix()}"
+    return os.environ.get(STATE_ENV) or default
+
+
 class Engine:
-    """Answers the four checks for authenticated callers. Thread-safe: state is on disk under
-    a file lock, as for the hook."""
+    """Answers the four checks for authenticated callers. Thread-safe, and safe across
+    processes and replicas that share its state store."""
 
     def __init__(
         self,
@@ -118,12 +211,17 @@ class Engine:
         audience: str = DEFAULT_AUDIENCE,
         output_guard: OutputGuard | None = None,
         block_approvals: bool | None = None,
+        store: StateStore | None = None,
+        tenants: Mapping[str, Tenant] | None = None,
     ) -> None:
         self.policy = policy
         self.state_dir = Path(state_dir)
         # None: the policy's profile (its file's own, else $AGENTSEC_PROFILE, else balanced), so
         # an explicit profile in the policy file wins over the environment.
         self.profile = profiles.resolve(profile if profile is not None else policy.profile)
+        self.store = store if store is not None else open_store(state_url(state_dir), "pdp")
+        self.sessions = StoreSessions(self.store)
+        self.tenants: dict[str, Tenant] = dict(tenants or {})
         self.audit = audit
         self.signing_key = signing_key
         self.credential_ttl_s = credential_ttl_s
@@ -131,41 +229,70 @@ class Engine:
         self.output_guard = output_guard or OutputGuard.default()
         self.scanner = InjectionScanner()
         # None: the profile decides (strict and monitor block, balanced asks).
-        self.block_approvals = (
-            profiles.value("pdp.block_approvals", self.profile)
-            if block_approvals is None
-            else block_approvals
-        )
+        self._block_approvals = block_approvals
+        self.block_approvals = self._approvals(self.profile)
+        self._default = Rules(self.policy, self.profile, self.block_approvals)
+        self._rules = {caller: self._resolve(t) for caller, t in self.tenants.items()}
+
+    def _approvals(self, profile: str) -> bool:
+        if self._block_approvals is not None:
+            return self._block_approvals
+        return bool(profiles.value("pdp.block_approvals", profile))
+
+    def _resolve(self, tenant: Tenant) -> Rules:
+        if tenant.profile is not None:
+            profile = profiles.resolve(tenant.profile)
+        elif tenant.policy is not None:
+            profile = profiles.resolve(tenant.policy.profile)
+        else:
+            profile = self.profile
+        return Rules(tenant.policy or self.policy, profile, self._approvals(profile))
+
+    def rules(self, caller: str) -> Rules:
+        """The policy, profile and approval setting ``caller`` is checked under."""
+        return self._rules.get(caller, self._default)
 
     @staticmethod
-    def _session(caller: str, session_id: str) -> str:
-        # Callers share no state: one caller cannot taint, or reset, another's session.
-        return hashlib.sha256(f"{caller}\0{session_id}".encode()).hexdigest()
+    def _session(caller: str, session: str | None) -> str:
+        # Callers share no state: one caller cannot taint, or reset, another's session. The
+        # session is the caller itself unless its credential (or Envoy) bound one.
+        bound = "" if session is None else f"\0{session}"
+        return hashlib.sha256(f"{caller}{bound}".encode()).hexdigest()
+
+    @staticmethod
+    def _bound(body: dict[str, Any], session: str | None) -> None:
+        """Refuse a body ``session_id`` that disagrees with the session the credential holds."""
+        claimed = _opt_str(body, "session_id")
+        if session is not None and claimed is not None and claimed != session:
+            raise BadRequest("'session_id' is not the session this credential is bound to")
 
     def _finish(self, caller: str, check: str, out: dict[str, Any]) -> dict[str, Any]:
-        if not profiles.enforcing(self.profile):
+        if not profiles.enforcing(self.rules(caller).profile):
             out = {**out, **outcome_of(out).monitored().to_dict()}
         if self.audit:
-            with _locked(self.state_dir / ".lock"):
-                AuditLogger(FileSink(self.audit), actor=caller).log(
-                    "pdp_decision",
-                    check=check,
-                    action=out["action"],
-                    reason_code=out["reason_code"],
-                    risk=out["risk"],
-                    would_block=out.get("would_block", False),
-                )
+            # AuditLogger serialises appends to one file within a process; across processes
+            # each needs its own audit file.
+            AuditLogger(FileSink(self.audit), actor=caller).log(
+                "pdp_decision",
+                check=check,
+                action=out["action"],
+                reason_code=out["reason_code"],
+                risk=out["risk"],
+                would_block=out.get("would_block", False),
+            )
         return out
 
-    def check_input(self, caller: str, body: dict[str, Any]) -> dict[str, Any]:
+    def check_input(
+        self, caller: str, body: dict[str, Any], *, session: str | None = None
+    ) -> dict[str, Any]:
         text = _req_str(body, "text")
-        session_id = _opt_str(body, "session_id")
+        self._bound(body, session)
         untrusted = body.get("untrusted", False)
         if not isinstance(untrusted, bool):
             raise BadRequest("'untrusted' must be true or false")
         source = _opt_str(body, "source") or ("untrusted" if untrusted else "user")
-        if untrusted and session_id:
-            self._taint(caller, session_id, f"{source} input")
+        if untrusted:
+            self._taint(caller, session, f"{source} input")
         secret = None if untrusted else prompt_secrets(text)
         if secret is not None:
             return self._finish(caller, "input", decision("block", "input.secret", [secret]))
@@ -184,32 +311,36 @@ class Engine:
         out["risk"] = round(min(0.29, scan.score), 2)
         return self._finish(caller, "input", out)
 
-    def _taint(self, caller: str, session_id: str, source: str) -> None:
-        with _locked(self.state_dir / ".lock"):
-            path = _state_file(self.state_dir, self._session(caller, session_id))
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"taint": source}) + "\n")
+    def _taint(self, caller: str, session: str | None, source: str) -> None:
+        key = self._session(caller, session)
+        with self.sessions.locked(key):
+            self.sessions.taint(key, source)
 
-    def check_tool_call(self, caller: str, body: dict[str, Any]) -> dict[str, Any]:
+    def check_tool_call(
+        self, caller: str, body: dict[str, Any], *, session: str | None = None
+    ) -> dict[str, Any]:
         tool = _req_str(body, "tool")
         session_id = _req_str(body, "session_id")
+        self._bound(body, session)
         arguments = body.get("arguments", {})
         if not isinstance(arguments, dict):
             raise BadRequest("'arguments' must be an object")
+        rules = self.rules(caller)
         event = {
             "hook_event_name": "PreToolUse",
-            "session_id": self._session(caller, session_id),
+            "session_id": self._session(caller, session),
             "tool_name": tool,
             "tool_input": arguments,
             "tool_use_id": _opt_str(body, "call_id") or "",
         }
         result = handle(
             event,
-            self.policy,
+            rules.policy,
             self.state_dir,
             audit=self.audit,
-            block_approvals=self.block_approvals,
+            block_approvals=rules.block_approvals,
             local_checks=False,
+            sessions=self.sessions,
         )
         if result.exit_code == BLOCK:
             reason = result.stderr.removeprefix("agentsec policy: ")
@@ -240,18 +371,28 @@ class Engine:
                 out["reasons"] = [f"no credential: {exc}"]
         return self._finish(caller, "tool-call", out)
 
-    def check_tool_result(self, caller: str, body: dict[str, Any]) -> dict[str, Any]:
+    def check_tool_result(
+        self, caller: str, body: dict[str, Any], *, session: str | None = None
+    ) -> dict[str, Any]:
         tool = _req_str(body, "tool")
-        session_id = _req_str(body, "session_id")
+        _req_str(body, "session_id")
+        self._bound(body, session)
         if "result" not in body:
             raise BadRequest("'result' is required")
         event = {
             "hook_event_name": "PostToolUse",
-            "session_id": self._session(caller, session_id),
+            "session_id": self._session(caller, session),
             "tool_name": tool,
             "tool_response": body["result"],
         }
-        result = handle(event, self.policy, self.state_dir, audit=self.audit, local_checks=False)
+        result = handle(
+            event,
+            self.rules(caller).policy,
+            self.state_dir,
+            audit=self.audit,
+            local_checks=False,
+            sessions=self.sessions,
+        )
         if result.stdout:
             context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
             return self._finish(
@@ -259,7 +400,9 @@ class Engine:
             )
         return self._finish(caller, "tool-result", decision("allow", None, []))
 
-    def check_output(self, caller: str, body: dict[str, Any]) -> dict[str, Any]:
+    def check_output(
+        self, caller: str, body: dict[str, Any], *, session: str | None = None
+    ) -> dict[str, Any]:
         text = _req_str(body, "text")
         result = self.output_guard.process(text)
         reasons = [f"{v.validator}: {v.message}" for v in result.violations]

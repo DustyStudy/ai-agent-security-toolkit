@@ -43,10 +43,10 @@ import sys
 import threading
 import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from agentsec.integrations.claude_code_git import (
     commit_secrets,
@@ -158,6 +158,21 @@ def _state_file(state_dir: Path, session_id: str) -> Path:
 
 
 state_file = _state_file
+
+
+class SessionBackend(Protocol):
+    """Where :func:`handle` keeps sessions instead of ``state_dir`` files (the PDP's store).
+
+    ``locked`` must serialise everything :func:`handle` does for the session, audit writes
+    included (the chain reads its last record when the logger is made)."""
+
+    def locked(self, session_id: str) -> AbstractContextManager[None]: ...
+
+    def load(self, session_id: str) -> Session: ...
+
+    def record(self, session_id: str, call: str, untrusted: bool) -> None: ...
+
+    def taint(self, session_id: str, source: str) -> None: ...
 
 
 def taint_unread(raw: bytes, state_dir: str | Path) -> None:
@@ -276,7 +291,10 @@ def _strings(value: Any) -> Iterator[str]:
 
 
 def _scan_result(
-    event: Mapping[str, Any], state_dir: str | Path, audit: str | Path | None
+    event: Mapping[str, Any],
+    state_dir: str | Path,
+    audit: str | Path | None,
+    sessions: SessionBackend | None = None,
 ) -> HookResult:
     """Scan a PostToolUse event's ``tool_response``; on a hit, taint the session and tell the
     model. The result is already in the model's context, so this only warns and taints."""
@@ -325,10 +343,13 @@ def _scan_result(
         raise ValueError("hook input lacks tool_name or session_id")
     signals = ", ".join(result.signals) if result.flagged else "scan_truncated"
     state_dir = Path(state_dir)
-    with _locked(state_dir / ".lock"):
+    with _locked(state_dir / ".lock") if sessions is None else sessions.locked(session_id):
         source = f"{name} result read as prompt injection ({signals})"
-        with _state_file(state_dir, session_id).open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"taint": source}) + "\n")
+        if sessions is not None:
+            sessions.taint(session_id, source)
+        else:
+            with _state_file(state_dir, session_id).open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"taint": source}) + "\n")
         if audit:
             AuditLogger(FileSink(audit), actor="claude-code").log(
                 INJECTION_SIGNAL,
@@ -545,6 +566,7 @@ def handle(
     block_approvals: bool = False,
     own_remote: bool = False,
     local_checks: bool = True,
+    sessions: SessionBackend | None = None,
 ) -> HookResult:
     """Decide one hook event. Raises on malformed input; the caller must turn that into BLOCK.
 
@@ -555,12 +577,18 @@ def handle(
     ``audit`` is a path, not a logger: the logger reads the chain's last record when it is
     made, so it has to be made inside the lock or two parallel hooks would chain off the same
     record.
+
+    ``sessions``: keep session state there instead of ``state_dir`` files (the PDP's shared
+    store); not with ``own_remote``, whose starting git state is file-only.
     """
+    if sessions is not None and own_remote:
+        raise ValueError("own_remote needs file sessions")
+
     event_name = event.get("hook_event_name")
     if event_name == "UserPromptSubmit" and "tool_name" not in event:
         return _prompt(event)
     if event_name in NOT_GATED and "tool_name" in event:
-        return _scan_result(event, state_dir, audit)
+        return _scan_result(event, state_dir, audit, sessions)
     # Fail closed: an input that names a tool is a call to gate unless its event is known not
     # to be one. A missing or misspelt event name must not wave a tool call through unaudited.
     if event_name != "PreToolUse" and (event_name in NOT_GATED or "tool_name" not in event):
@@ -570,6 +598,14 @@ def handle(
         raise ValueError("hook input lacks tool_name or session_id")
     state_dir = Path(state_dir)
     path = _state_file(state_dir, session_id)
+    lock_file, sid = state_dir / ".lock", session_id  # narrowed, for the closures
+
+    def lock() -> AbstractContextManager[None]:
+        return _locked(lock_file) if sessions is None else sessions.locked(sid)
+
+    def load() -> Session:
+        return load_session(path, sid) if sessions is None else sessions.load(sid)
+
     call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
     raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
     if event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str):
@@ -593,14 +629,14 @@ def handle(
         # Resolve only a call nothing else blocks or asks about: a lookup of
         # <data>.attacker.example is itself exfiltration, so a call that taint, DLP or a limit
         # refuses, or that the person may decline, must not reach a name server.
-        with _locked(state_dir / ".lock"):
-            early = ToolGuard(policy)._evaluate(call, load_session(path, session_id))
+        with lock():
+            early = ToolGuard(policy)._evaluate(call, load())
         if early.verdict == Verdict.ALLOW:
             resolver = _resolve_urls(policy, name, call.arguments)
-    with _locked(state_dir / ".lock"):
+    with lock():
         logger = AuditLogger(FileSink(audit), actor="claude-code") if audit else None
         guard = ToolGuard(policy, audit=logger, resolver=resolver)
-        session = load_session(path, session_id)
+        session = load()
         if event_name == "PreToolUse":
             # As ToolGuard does: audit the request, evaluate, and record each DLP finding.
             decision = guard._first_check(call, session, None)
@@ -639,11 +675,14 @@ def handle(
             return HookResult(BLOCK, stderr=reason)
         # Counted and tainted now, before the human answers a prompt and before the tool runs.
         untrusted = guard.policy.tools[name].returns_untrusted
-        with path.open("a", encoding="utf-8") as fh:
-            if own_remote and fh.tell() == 0:
-                # Taken before this file existed, so before any tool the hook let through ran.
-                fh.write(json.dumps({"git": start}) + "\n")
-            fh.write(json.dumps({"call": name, "untrusted": untrusted}) + "\n")
+        if sessions is not None:
+            sessions.record(session_id, name, untrusted)
+        else:
+            with path.open("a", encoding="utf-8") as fh:
+                if own_remote and fh.tell() == 0:
+                    # Taken before this file existed, so before any tool the hook let through.
+                    fh.write(json.dumps({"git": start}) + "\n")
+                fh.write(json.dumps({"call": name, "untrusted": untrusted}) + "\n")
     if decision.verdict == Verdict.APPROVE:
         reason = f"agentsec policy: {decision.message()}"
         if any(

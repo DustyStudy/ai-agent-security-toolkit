@@ -49,6 +49,20 @@ class StateStore(Protocol):
 
     def delete(self, key: str) -> None: ...
 
+    def compare_and_delete(self, key: str, expected: bytes) -> bool:
+        """Delete ``key`` only if it holds ``expected`` (and has not expired); True if deleted.
+        Atomic: a lease released late never deletes the lease another holder took since."""
+        ...
+
+    def set_fenced(
+        self, key: str, value: bytes, fence_key: str, fence_value: bytes, ttl: float | None = None
+    ) -> bool:
+        """Store ``value`` at ``key`` only if ``fence_key`` holds ``fence_value`` (and has not
+        expired); True if stored. Atomic: a holder whose lease expired and was taken over
+        cannot overwrite what the new holder wrote. Both keys are in this store's namespace
+        (on Redis Cluster they would need one hash slot)."""
+        ...
+
     def close(self) -> None: ...
 
 

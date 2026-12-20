@@ -229,20 +229,84 @@ def test_gateway_still_re_exports_redis_url() -> None:
 
 
 # -- B5 ---------------------------------------------------------------------------------------
-@pytest.mark.xfail(reason="B5 not fixed yet", strict=True)
-def test_a_write_after_the_lease_was_lost_fails_closed() -> None:
-    """B5: the lease is checked before each write; a lost lease blocks the write."""
-    store = MemoryStore("pdp")
-    sessions = StoreSessions(store)
-    with sessions.locked("s1"):
-        sessions.record("s1", "read_web", True)  # the lease is held: written
-        store.delete("lock:s1")
-        store.set("lock:s1", b"another replica")  # expired and taken over
-        with pytest.raises(SessionBusy):
-            sessions.record("s1", "send_email", False)
-    assert sessions.load("s1").total_calls == 1
+BACKENDS = ["memory", "sqlite", "redis"]
+
+
+def _store(backend: str, tmp_path: Path):  # type: ignore[no-untyped-def]
+    import uuid
+
+    from agentsec.state import open_store
+    from tests.test_state_store import backend_url
+
+    return open_store(backend_url(backend, tmp_path), f"b5-{uuid.uuid4().hex[:12]}")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_fenced_set_and_compare_and_delete(backend, tmp_path) -> None:
+    """B5: the two atomic store methods the lease relies on."""
+    store = _store(backend, tmp_path)
+    try:
+        assert not store.set_fenced("rec", b"x", "lock", b"me")  # no fence: refused
+        store.set("lock", b"other")
+        assert not store.set_fenced("rec", b"x", "lock", b"me")  # someone else's
+        assert store.get("rec") is None
+        store.set("lock", b"me")
+        assert store.set_fenced("rec", b"x", "lock", b"me")
+        assert store.get("rec") == b"x"
+        assert not store.compare_and_delete("lock", b"other")
+        assert store.get("lock") == b"me"
+        assert store.compare_and_delete("lock", b"me")
+        assert store.get("lock") is None
+        assert not store.compare_and_delete("lock", b"me")
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_slow_holder_whose_lease_expired_cannot_write(backend, tmp_path) -> None:
+    """B5: a check that outlived its lease cannot overwrite the new holder's taint."""
+    store = _store(backend, tmp_path)
+    slow, fast = StoreSessions(store, lease_s=0.3), StoreSessions(store, lease_s=30)
+    try:
+        with slow.locked("s"):
+            slow.record("s", "lookup", False)  # under its lease: written
+            with fast.locked("s"):  # waits out the slow holder's lease, then takes it
+                fast.record("s", "read_web", True)
+                with pytest.raises(SessionBusy):
+                    slow.record("s", "lookup", False)
+                with pytest.raises(SessionBusy):
+                    slow.taint("s", "x")
+        session = fast.load("s")
+        assert session.total_calls == 2 and session.tainted  # the taint survived
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_release_by_an_old_holder_keeps_the_new_holders_lease(backend, tmp_path) -> None:
+    """B5: the old holder's release deletes only its own lease."""
+    from contextlib import ExitStack
+
+    store = _store(backend, tmp_path)
+    slow, fast = StoreSessions(store, lease_s=0.3), StoreSessions(store, lease_s=30)
+    try:
+        old = ExitStack()
+        old.enter_context(slow.locked("s"))
+        with fast.locked("s"):
+            held = store.get("lock:s")
+            old.close()  # the slow holder finishes late
+            assert store.get("lock:s") == held is not None
+            fast.record("s", "read_web", True)  # still fenced by its own lease
+        assert store.get("lock:s") is None
+    finally:
+        store.close()
+
+
+def test_a_write_without_a_lease_fails_closed() -> None:
+    """B5: a record or taint outside locked() is refused, not written unfenced."""
+    sessions = StoreSessions(MemoryStore("pdp"))
     with pytest.raises(SessionBusy):
-        sessions.taint("s2", "x")  # no lease at all
+        sessions.taint("s2", "x")
 
 
 # -- B7 ---------------------------------------------------------------------------------------

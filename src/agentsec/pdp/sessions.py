@@ -3,7 +3,10 @@ restart and that every replica sharing the store sees.
 
 Each session is one JSON record (``{"calls": {tool: n}, "total": n, "taint": [source]}``).
 A session is changed only under its lease (``set_if_absent`` with a TTL, so a crashed
-replica's lease runs out), which threads, processes and replicas all honour. Threads of one
+replica's lease runs out), which threads, processes and replicas all honour. The lease is
+fenced: each write is ``set_fenced`` on the lease's own token, and release is
+``compare_and_delete``, so a check that ran past its lease fails closed instead of
+overwriting the next holder's state or deleting its lease. Threads of one
 process queue on an in-process lock first, so parallel checks of one session (an agent making
 parallel tool calls) wait their turn instead of polling the store. Different sessions never
 wait for each other, and no lock file is used. Audit appends need no lock here:
@@ -56,6 +59,8 @@ class StoreSessions:
         # session id -> [lock, users]; an entry lives only while some thread wants the session
         self._local: dict[str, list[Any]] = {}
         self._local_guard = threading.Lock()
+        # session id -> this instance's lease token (one thread per session holds it)
+        self._held: dict[str, bytes] = {}
 
     @contextmanager
     def locked(self, session_id: str) -> Iterator[None]:
@@ -90,13 +95,13 @@ class StoreSessions:
                 raise SessionBusy("session is busy (another check of it is still running)")
             time.sleep(delay)
             delay = min(delay * 2, 0.02)
+        self._held[session_id] = token
         try:
             yield
         finally:
-            # shortcut: get-then-delete is not atomic; a lease that expired and was taken in
-            # between is deleted early. Holds last milliseconds against a 30 s lease.
-            if self._store.get(key) == token:
-                self._store.delete(key)
+            del self._held[session_id]
+            # Atomic: a lease that expired and was taken since is the new holder's to delete.
+            self._store.compare_and_delete(key, token)
 
     def _read(self, session_id: str) -> dict[str, Any]:
         raw = self._store.get(f"session:{session_id}")
@@ -116,7 +121,14 @@ class StoreSessions:
         return record
 
     def _write(self, session_id: str, record: dict[str, Any]) -> None:
-        self._store.set(f"session:{session_id}", json.dumps(record, sort_keys=True).encode())
+        # Fenced by the lease token: a check that outlived its lease (taken over since) must
+        # not overwrite the new holder's taint or counts. It fails closed instead.
+        token = self._held.get(session_id)
+        data = json.dumps(record, sort_keys=True).encode()
+        if token is None or not self._store.set_fenced(
+            f"session:{session_id}", data, f"lock:{session_id}", token
+        ):
+            raise SessionBusy("session lease lost (the check ran past it); not written")
 
     def load(self, session_id: str) -> Session:
         record = self._read(session_id)
@@ -150,5 +162,7 @@ class StoreSessions:
         sid = session_key(caller, session)
         with self.locked(sid):
             existed = self._store.get(f"session:{sid}") is not None
+            # shortcut: the delete is not fenced (no fenced delete in StateStore); an operator
+            # reset that stalls past the 30 s lease could drop a newer check's taint.
             self._store.delete(f"session:{sid}")
         return existed

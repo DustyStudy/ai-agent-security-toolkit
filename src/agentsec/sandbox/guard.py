@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, cast
 
-from agentsec import plugins, profiles
+from agentsec import metrics, plugins, profiles
 from agentsec.flow.check import FlowFinding, ValueLabels
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
 from agentsec.protocols import CheckContext, PolicyCheck
@@ -996,11 +996,15 @@ class ToolGuard:
     def _first_check(self, call: ToolCall, session: Session, refuse: str | None) -> Decision:
         """Audit the request; :meth:`_evaluate`, denied with ``refuse`` when it is given."""
         self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
+        started = time.perf_counter()
         decision = self._evaluate(call, session)
         if refuse is not None and decision.verdict != Verdict.DENY:
             decision = Decision(
                 Verdict.DENY, call.name, (refuse,), dlp_matches=decision.dlp_matches
             )
+        metrics.record_decision(
+            "toolguard", decision.action, decision.reason_code, time.perf_counter() - started
+        )
         return self._audit_dlp(decision, session)
 
     def _begin(self, call: ToolCall, session: Session, refuse: str | None = None) -> Decision:

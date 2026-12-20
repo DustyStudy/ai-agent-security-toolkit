@@ -68,10 +68,16 @@ spec:
     metadata:
       labels: {app: agentsec-pdp}
     spec:
-      securityContext: {runAsNonRoot: true, runAsUser: 10001}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
       containers:
+      # The project's own image on ghcr.io, which trivy's default trusted list omits; pin a
+      # digest, or mirror it into your registry.
+      # trivy:ignore:KSV-0125
       - name: pdp
-        image: REGISTRY/agentsec-pdp:0.26.0          # REPLACE: built from Dockerfile.pdp
+        image: ghcr.io/dustystudy/agentsec-pdp:0.26.0   # REPLACE: built from Dockerfile.pdp
         command: ["agentsec", "pdp", "serve"]
         args:
         - --policy=/etc/agentsec/policy.yaml
@@ -82,11 +88,19 @@ spec:
         - --allow-plain-http
         - --envoy-identity-header=x-agentsec-identity
         ports: [{containerPort: 8787}]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          capabilities: {drop: [ALL]}
+          seccompProfile: {type: RuntimeDefault}
         volumeMounts:
         - {name: policy, mountPath: /etc/agentsec, readOnly: true}
         - {name: tokens, mountPath: /etc/agentsec-tokens, readOnly: true}
         - {name: state, mountPath: /var/lib/agentsec-pdp}
+        - {name: tmp, mountPath: /tmp}       # the image's WORKDIR; the root filesystem is read-only
       volumes:
+      - {name: tmp, emptyDir: {}}
       - {name: policy, configMap: {name: agentsec-pdp-policy}}
       - {name: tokens, secret: {secretName: agentsec-pdp-tokens}}
       - {name: state, persistentVolumeClaim: {claimName: agentsec-pdp-state}}

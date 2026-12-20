@@ -1,7 +1,9 @@
 """PDP sessions in a :class:`~agentsec.state.StateStore`: taint and call counts that survive a
 restart and that every replica sharing the store sees.
 
-Each session is one JSON record (``{"calls": {tool: n}, "total": n, "taint": [source]}``).
+Each session is one JSON record (``{"calls": {tool: n}, "total": n, "taint": [source]}``,
+plus ``times``, the wall-clock times of the last hour's calls for ``rate_limit``, and ``flow``,
+the write-back data-flow fingerprints of sensitive results, hex-encoded).
 A session is changed only under its lease (``set_if_absent`` with a TTL, so a crashed
 replica's lease runs out), which threads, processes and replicas all honour. The lease is
 fenced: each write is ``set_fenced`` on the lease's own token, and release is
@@ -25,6 +27,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from agentsec.sandbox import Session
+from agentsec.sandbox.guard import _RATE_HISTORY_S
 from agentsec.state import StateError, StateStore
 
 __all__ = ["SessionBusy", "StoreSessions", "session_key"]
@@ -38,6 +41,13 @@ def session_key(caller: str, session: str | None = None) -> str:
     # Callers share no state: one caller cannot taint, or reset, another's session.
     bound = "" if session is None else f"\0{session}"
     return hashlib.sha256(f"{caller}{bound}".encode()).hexdigest()
+
+
+_FLOW_LISTS = ("sensitive", "dlp_sensitive", "sources")
+
+
+def _str_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
 
 
 class SessionBusy(StateError):
@@ -106,7 +116,7 @@ class StoreSessions:
     def _read(self, session_id: str) -> dict[str, Any]:
         raw = self._store.get(f"session:{session_id}")
         if raw is None:
-            return {"calls": {}, "total": 0, "taint": []}
+            return {"calls": {}, "total": 0, "taint": [], "times": [], "flow": {}}
         record = json.loads(raw)
         calls, total, taint = record.get("calls"), record.get("total"), record.get("taint")
         # A corrupt record raises, which blocks: it must never read as a clean session.
@@ -116,6 +126,16 @@ class StoreSessions:
             and type(total) is int
             and isinstance(taint, list)
             and all(isinstance(t, str) for t in taint)
+        ):
+            raise ValueError("PDP session record is malformed")
+        times, flow = record.setdefault("times", []), record.setdefault("flow", {})
+        if not (
+            isinstance(times, list)
+            and all(type(t) in (int, float) for t in times)
+            and isinstance(flow, dict)
+            and all(_str_list(flow.get(k, [])) for k in _FLOW_LISTS)
+            and type(flow.get("overflow", False)) is bool
+            and type(flow.get("windows", 0)) is int
         ):
             raise ValueError("PDP session record is malformed")
         return record
@@ -138,12 +158,37 @@ class StoreSessions:
         session.total_calls = record["total"]
         for source in record["taint"]:
             session.mark_untrusted(source)
+        # Stored as wall-clock times (replicas share no monotonic clock), read back onto this
+        # process's monotonic clock, which ToolGuard's rate check reads.
+        # shortcut: clock skew between replicas shifts the window by the skew; fine under NTP.
+        offset = time.monotonic() - time.time()
+        session.call_times.extend(sorted(t + offset for t in record["times"]))
+        flow = record["flow"]
+        session.sensitive = {bytes.fromhex(x) for x in flow.get("sensitive", [])}
+        session.dlp_sensitive = {bytes.fromhex(x) for x in flow.get("dlp_sensitive", [])}
+        session.sensitive_sources = list(flow.get("sources", []))
+        session.sensitive_overflow = flow.get("overflow", False)
+        session.sensitive_windows = flow.get("windows", 0)
         return session
+
+    def save_flow(self, session_id: str, session: Session) -> None:
+        """Store ``session``'s write-back data-flow state (call under :meth:`locked`)."""
+        record = self._read(session_id)
+        record["flow"] = {
+            "sensitive": sorted(x.hex() for x in session.sensitive),
+            "dlp_sensitive": sorted(x.hex() for x in session.dlp_sensitive),
+            "sources": list(session.sensitive_sources),
+            "overflow": session.sensitive_overflow,
+            "windows": session.sensitive_windows,
+        }
+        self._write(session_id, record)
 
     def record(self, session_id: str, call: str, untrusted: bool) -> None:
         record = self._read(session_id)
         record["calls"][call] = record["calls"].get(call, 0) + 1
         record["total"] += 1
+        now = time.time()
+        record["times"] = [t for t in record["times"] if t > now - _RATE_HISTORY_S] + [now]
         if untrusted and call not in record["taint"]:
             record["taint"].append(call)
         self._write(session_id, record)

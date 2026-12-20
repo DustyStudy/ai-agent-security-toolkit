@@ -41,8 +41,7 @@ import yaml
 
 from agentsec import __version__
 from agentsec.middleware import InjectionScanner
-from agentsec.policy import load_policy
-from agentsec.sandbox import ToolGuard
+from agentsec.sandbox import Policy, ToolGuard
 from agentsec.types import ToolCall
 
 SCHEMA = 1
@@ -202,7 +201,7 @@ def _stop(proc: subprocess.Popen[bytes]) -> None:
 
 
 def bench_library(threads: int, seconds: float, rounds: int) -> dict[str, dict[str, object]]:
-    guard = ToolGuard(load_policy(yaml.safe_load(POLICY)))
+    guard = ToolGuard(Policy.from_dict(yaml.safe_load(POLICY)))  # 0.26.0 has no agentsec.policy
     call = ToolCall("search_docs", {"query": "Q3 revenue"})
     scanner = InjectionScanner()
     text = (BENIGN * 8)[:1000]

@@ -8,6 +8,8 @@ exists keeps its mode (only :func:`write_atomic` replaces it with a new file).
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
 import uuid
 from pathlib import Path
@@ -33,8 +35,8 @@ def make_dirs(path: str | os.PathLike[str], mode: int = PRIVATE_DIR) -> None:
     try:
         os.mkdir(path, mode)
     except FileExistsError:
-        if not path.is_dir():
-            raise
+        if not path.is_dir():  # a regular file in the way: say so, not "File exists"
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(path)) from None
 
 
 def open_fd(
@@ -93,5 +95,6 @@ def write_atomic(path: str | os.PathLike[str], data: str, mode: int) -> None:
             os.fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):  # the write error is the one to report
+            tmp.unlink()
         raise

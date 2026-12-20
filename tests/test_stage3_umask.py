@@ -149,13 +149,13 @@ def test_reports_are_not_group_or_world_writable(tmp_path: Path, umask0: None) -
 
 @posix
 def test_audit_dirs_and_torn_aside_are_not_writable_by_others(tmp_path: Path, umask0: None) -> None:
-    from agentsec.middleware.audit import FileSink
+    from agentsec.middleware.audit import AuditLogger, FileSink
 
     path = tmp_path / "logs" / "audit.jsonl"
-    FileSink(path).write({"x": 1})
+    AuditLogger(FileSink(path), chain_key=None, anchoring=None).log("x")
     with path.open("ab") as fh:
         fh.write(b"{torn")
-    FileSink(path).last_record()
+    assert FileSink(path).last_record() is not None  # the torn tail was moved aside
     _no_write_for_others(tmp_path / "logs")
     for p in (tmp_path / "logs").iterdir():
         assert not _mode(p) & 0o027, f"{p} is {oct(_mode(p))}"
@@ -203,3 +203,45 @@ def test_gateway_first_run_state_is_owner_only(tmp_path: Path, umask0: None) -> 
 
     write_bundle_state(tmp_path / "bundle.state", _Rev())  # type: ignore[arg-type]
     _owner_only(tmp_path / "bundle.state")
+
+
+# ----------------------------------------------- a parent that is a regular file
+
+
+def test_make_dirs_under_a_file_says_not_a_directory(tmp_path: Path) -> None:
+    (tmp_path / "f").write_text("x")
+    with pytest.raises(NotADirectoryError):
+        _files.make_dirs(tmp_path / "f" / "a" / "b")
+
+
+def test_chain_key_dir_under_a_file_raises_the_settings_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentsec.middleware import audit
+
+    (tmp_path / "f").write_text("x")
+    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    monkeypatch.setenv("AGENTSEC_STATE_DIR", str(tmp_path / "f" / "agentsec"))
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:  # POSIX: ENOTDIR, not ENOENT
+        raise NotADirectoryError(20, "Not a directory", str(self))
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(ValueError, match="Not a directory") as e:
+        audit.default_chain_key()
+    assert "AGENTSEC_STATE_DIR" in str(e.value) and "File exists" not in str(e.value)
+
+
+def test_write_atomic_cleanup_error_does_not_hide_the_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*a: object, **k: object) -> int:
+        raise PermissionError(13, "Permission denied")
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        raise NotADirectoryError(20, "Not a directory", str(self))
+
+    monkeypatch.setattr(_files.os, "open", boom)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(PermissionError):
+        _files.write_atomic(tmp_path / "s.json", "{}", _files.PRIVATE)

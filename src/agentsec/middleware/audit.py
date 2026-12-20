@@ -15,6 +15,7 @@ checkpoints where the agent host cannot write (``anchoring``, see
 from __future__ import annotations
 
 import bisect
+import contextlib
 import copy
 import functools
 import hashlib
@@ -651,7 +652,10 @@ def default_chain_key() -> bytes | None:
         finally:
             if fd >= 0:
                 os.close(fd)
-            tmp.unlink(missing_ok=True)
+            # Suppressed: under a parent that is a file this raises ENOTDIR (not ENOENT), which
+            # replaced the ValueError naming the settings to change.
+            with contextlib.suppress(OSError):
+                tmp.unlink()
         if created:
             _LOG.warning(
                 "audit chain key generated at %s (back it up: verifying the log needs it)", path

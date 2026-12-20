@@ -153,12 +153,17 @@ def test_losing_the_first_start_race_uses_the_winners_key(state_dir, monkeypatch
     real_link = os.link
 
     def racing_link(src, dst):
-        Path(dst).write_text(winner + "\n", encoding="ascii")  # the other process got there
+        # The other process got there, with the 0600 file default_chain_key itself makes.
+        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(winner + "\n")
         real_link(src, dst)
 
     monkeypatch.setattr(audit.os, "link", racing_link)
     assert audit.default_chain_key() == bytes.fromhex(winner)
     assert [p.name for p in state_dir.iterdir()] == ["audit-chain.key"]
+    if os.name == "posix":
+        assert stat.S_IMODE((state_dir / "audit-chain.key").stat().st_mode) == 0o600
 
 
 # -- key file owner --------------------------------------------------------------------------

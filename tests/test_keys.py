@@ -163,3 +163,10 @@ def test_kms_without_boto3_names_the_extra(monkeypatch) -> None:
     monkeypatch.setattr(builtins, "__import__", fake)
     with pytest.raises(RuntimeError, match=r"ai-agent-security-toolkit\[aws-kms\]"):
         kms.client()
+
+
+def test_keygen_encrypt_help_names_the_passphrase_variables() -> None:
+    # Written out in the message (so no passphrase-named value reaches a print); kept in step here.
+    from agentsec.commands.pdp import KEYGEN_ENCRYPT_HELP
+
+    assert f"{keys.PASSPHRASE_FILE_ENV} or {keys.PASSPHRASE_ENV}" in KEYGEN_ENCRYPT_HELP

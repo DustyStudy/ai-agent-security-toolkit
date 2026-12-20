@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from agentsec import cli_l8
+from agentsec.commands import evaluate as cli_l8
+from agentsec.commands import inventory
 from agentsec.configscan import ConfigFinding
 from agentsec.fuzzer import BENIGN, FuzzConfig, FuzzReport, GuardedAgent, NaiveAgent, run
 from agentsec.fuzzer.benign import BenignTask
@@ -186,7 +187,9 @@ def main(argv: list[str]) -> int:
     import argparse
 
     parser = argparse.ArgumentParser()
-    cli_l8.register(parser.add_subparsers(dest="cmd", required=True))
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    inventory.register(sub)
+    cli_l8.register(sub)
     args = parser.parse_args(argv)
     return args.func(args)
 

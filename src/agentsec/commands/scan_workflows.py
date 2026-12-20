@@ -1,0 +1,50 @@
+"""``agentsec scan-workflows``: GitHub Actions jobs that run an agent on outsider text."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from agentsec.configscan import show
+from agentsec.inventory import findings_sarif
+
+ORDER = 60
+
+
+def cmd_scan_workflows(args: argparse.Namespace) -> int:
+    from agentsec.workflowscan import scan_workflows, workflow_files
+
+    try:
+        scanned = len(workflow_files(args.path))
+        findings = scan_workflows(args.path)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.sarif:
+        Path(args.sarif).write_text(
+            json.dumps(findings_sarif(findings), indent=2), encoding="utf-8", newline="\n"
+        )
+    if args.json:
+        rows = [{"item": show(f.item), "kind": f.kind, "detail": f.detail} for f in findings]
+        print(json.dumps({"files_scanned": scanned, "findings": rows}, indent=2))
+    else:
+        for f in findings:
+            print(f"{f.kind.upper()} {show(f.item)}: {f.detail}")
+        print(f"{scanned} file(s) scanned, {len(findings)} finding(s)")
+    return 1 if findings else 0
+
+
+def register(sub: Any) -> None:
+    sw = sub.add_parser(
+        "scan-workflows",
+        help="Find GitHub Actions jobs that run an AI agent on text an outsider controls.",
+    )
+    sw.add_argument(
+        "path", nargs="?", default=".", help="Repository or workflow file (default: .)."
+    )
+    sw.add_argument("--json", action="store_true", help="Print findings as JSON.")
+    sw.add_argument("--sarif", metavar="FILE", help="Also write the findings as SARIF 2.1.0.")
+    sw.set_defaults(func=cmd_scan_workflows)

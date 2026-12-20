@@ -1,0 +1,81 @@
+"""``agentsec hook``: the Claude Code hook."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+from agentsec.sandbox import Policy
+
+ORDER = 70
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    # Every failure must end in exit code 2: any other code lets the tool call through.
+    try:
+        from agentsec.integrations.claude_code import handle, taint_unread
+
+        raw = sys.stdin.buffer.read()
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError):
+            taint_unread(raw, args.state_dir)  # then blocks, below
+            raise
+        if not isinstance(event, dict):
+            raise ValueError("hook input must be a JSON object")
+        policy = Policy.from_yaml(args.policy)
+        result = handle(
+            event,
+            policy,
+            args.state_dir,
+            audit=args.audit,
+            block_approvals=args.block_approvals,
+            own_remote=args.allow_own_remote_push,
+        )
+        # Written and flushed inside the try: an "ask" that never reaches Claude Code would
+        # otherwise read as "no decision", and a flush error at exit is not exit code 2.
+        if result.stdout:
+            print(result.stdout, flush=True)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr, flush=True)
+        return result.exit_code
+    except Exception as exc:
+        try:
+            print(f"agentsec hook: blocked, {type(exc).__name__}: {exc}", file=sys.stderr)
+        except OSError:
+            pass  # stderr is gone; the exit code still blocks
+        return 2
+
+
+def register(sub: Any) -> None:
+    hk = sub.add_parser(
+        "hook",
+        help=(
+            "Claude Code hook (PreToolUse, UserPromptSubmit): tool policy, taint tracking and "
+            "secret checks (reads stdin)."
+        ),
+        # -h/--help (or --h) would print usage and exit 0 before any policy runs, which Claude
+        # Code reads as "no decision": an unknown option exits 2 and blocks instead.
+        add_help=False,
+    )
+    hk.add_argument("--policy", required=True, help="Tool policy (YAML).")
+    hk.add_argument(
+        "--state-dir", required=True, help="Directory for per-session taint and call counts."
+    )
+    hk.add_argument("--audit", help="Append decisions to this hash-chained audit log.")
+    hk.add_argument(
+        "--block-approvals",
+        action="store_true",
+        help="Block (exit code 2) a call that needs approval instead of answering 'ask'.",
+    )
+    hk.add_argument(
+        "--allow-own-remote-push",
+        action="store_true",
+        help=(
+            "After taint, let a plain 'git push' to a remote the session began with through "
+            "without approval (see docs/REFERENCE.md)."
+        ),
+    )
+    hk.set_defaults(func=cmd_hook)

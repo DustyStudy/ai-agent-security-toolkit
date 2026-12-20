@@ -136,6 +136,7 @@ def _lg(name: str, **args: Any) -> FakeRequest:
 
 
 def test_langgraph_subgraph_taint_blocks_parent():
+    pytest.importorskip("langchain_core")
     guard = _guard()
     parent = langgraph.GuardedToolCalls(guard, Session())
     sub = parent.child()  # the subgraph's ToolNode hooks

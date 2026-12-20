@@ -74,8 +74,8 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
       # The project's own image on ghcr.io, which trivy's default trusted list omits; pin a
-      # digest, or mirror it into your registry.
-      # trivy:ignore:KSV-0125
+      # digest, or mirror it into your registry. (KSV-0125 is ignored for this file in
+      # .trivyignore.yaml: inline trivy:ignore comments do not apply to plain Kubernetes YAML.)
       - name: pdp
         image: ghcr.io/dustystudy/agentsec-pdp:0.26.0   # REPLACE: built from Dockerfile.pdp
         command: ["agentsec", "pdp", "serve"]

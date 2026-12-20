@@ -12,7 +12,7 @@ You run shared infrastructure that many agents and apps use, and you want one pl
 
 The gateway takes identity from your identity-aware proxy (oauth2-proxy, Cloudflare Access, IAP, Pomerium or mTLS). It does not sign users in. Without a proxy in front, it is not safe to expose.
 
-Several agents sharing one taint state across processes or hosts: [MULTI_AGENT.md](../MULTI_AGENT.md).
+Several agents sharing one taint state across processes or hosts: [MULTI_AGENT.md](../MULTI_AGENT.md). State that survives restarts and is shared between replicas (SQLite, Redis), plus PDP tenants and quotas: [STATE.md](../STATE.md).
 
 ## Deploy
 

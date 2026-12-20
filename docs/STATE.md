@@ -61,6 +61,18 @@ record (taint and call counts) of one caller, or one caller's bound session. Oth
 untouched. This is safe while the PDP is running, from any host that can reach the store:
 
 ```bash
+agentsec pdp clear-session --state-dir /var/lib/agentsec-pdp --caller ci-agent
+agentsec pdp clear-session --state-url "$AGENTSEC_STATE_URL" --caller ci-agent --session run-42 \
+  --audit /var/log/agentsec/pdp-audit.jsonl
+```
+
+Give the PDP's `--state-dir` or a `--state-url` (`sqlite:///...`, `redis://...`); `$AGENTSEC_STATE_URL`
+wins over `--state-dir`, as it does for `pdp serve`. `--session` clears one bound session and
+leaves the caller's other sessions alone. The command exits 0 if a session was cleared and 1 if
+none matched. With `--audit` it appends a `pdp_session_cleared` record (actor `operator`) to a
+hash-chained audit log, so a reset is on the record. From Python the same reset is:
+
+```bash
 python -c "
 from agentsec.pdp.sessions import StoreSessions
 from agentsec.state import open_store
@@ -70,7 +82,7 @@ print(StoreSessions(store).clear('ci-agent'))           # a bearer-token caller
 "
 ```
 
-It prints `True` if there was a record. Clear a session only after you have checked what
+That prints `True` if there was a record. Clear a session only after you have checked what
 tainted it: the taint is there because the session read untrusted content. To reset every
 session at once, stop the PDP and delete `pdp-state.db`.
 

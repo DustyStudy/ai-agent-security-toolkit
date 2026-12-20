@@ -91,6 +91,8 @@ all of which must match).
 
 ## 3. Signed checkpoints and automatic anchoring
 
+Checkpoints carry a key id (`kid`). Rotating the signing key, a KMS-wrapped key and encrypted PEM files are in [KEYS.md](KEYS.md).
+
 ```bash
 agentsec audit-keygen signing /etc/agentsec/checkpoint.pem   # writes .pem (0600) and .pem.pub
 ```

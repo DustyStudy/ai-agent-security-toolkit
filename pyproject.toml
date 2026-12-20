@@ -99,6 +99,9 @@ agentsec = ["py.typed", "pdp/openapi.yaml", "schemas/*.json", "rules/*/*.yaml"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]  # this checkout's src first, ahead of a shared editable install
+markers = [
+    "redis: needs a real Redis server (AGENTSEC_TEST_REDIS_URL); added by tests/conftest.py",
+]
 
 [tool.coverage.run]
 source = ["agentsec"]

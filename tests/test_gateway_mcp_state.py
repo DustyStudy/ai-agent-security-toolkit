@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 
 import pytest
@@ -22,10 +23,19 @@ from tests.test_gateway_mcp import (  # noqa: E402
 )
 
 
-@pytest.fixture
-def state_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    url = f"sqlite:///{(tmp_path / 'state.db').as_posix()}"
+@pytest.fixture(params=["sqlite", "redis"])
+def state_url(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    from agentsec.gateway.app import core
+    from tests.test_state_store import backend_url
+
+    url = backend_url(request.param, tmp_path)
     monkeypatch.setenv("AGENTSEC_STATE_URL", url)
+    # A namespace per test, so runs sharing one Redis server never see each other's taint.
+    run = uuid.uuid4().hex[:12]
+    real = core.open_store
+    monkeypatch.setattr(core, "open_store", lambda u, ns: real(u, f"{ns}-{run}"))
     return url
 
 

@@ -44,6 +44,13 @@ def _host_allowed(host: str, allowed: Sequence[str]) -> bool:
     return not (":" in host and "%" in host) and _host_matches(host, allowed)
 
 
+def _host_detail(host: str | None) -> dict[str, Any]:
+    """A flagged URL's host as a value-free fingerprint (the host itself is withheld output)."""
+    if not host:
+        return {"host": None}
+    return {"host_sha256": hashlib.sha256(host.encode("utf-8", "surrogatepass")).hexdigest()[:16]}
+
+
 class ExfilLinkValidator:
     """Flags URLs that could smuggle data out when a client renders or fetches them.
 
@@ -185,13 +192,13 @@ class ExfilLinkValidator:
     def check(self, text: str) -> list[Violation]:
         images, links = self._external_urls(text)
 
-        def host(u: str) -> str:
-            return self._bad_hosts(u)[0] or "unparseable host"
+        # Messages reach the audit log: the host is withheld output (a canary or key can sit in
+        # it), so the record carries only its fingerprint.
+        def found(what: str, u: str, action: Action) -> Violation:
+            return Violation(self.name, what, action, detail=_host_detail(self._bad_hosts(u)[0]))
 
-        out = [Violation(self.name, f"external image URL ({host(u)})", self.action) for u in images]
-        out += [
-            Violation(self.name, f"external URL ({host(u)})", self._link_action(u)) for u in links
-        ]
+        out = [found("external image URL", u, self.action) for u in images]
+        out += [found("external URL", u, self._link_action(u)) for u in links]
         return out
 
     def sanitize(self, text: str) -> str:
@@ -397,9 +404,8 @@ class BlocklistLinkValidator(ExfilLinkValidator):
     def check(self, text: str) -> list[Violation]:
         images, links = self._external_urls(text)
 
-        def reason(host: str | None) -> str:
-            return f"blocklisted URL ({host})" if host else "URL with unreadable host"
+        def found(host: str | None) -> Violation:
+            what = "blocklisted URL" if host else "URL with unreadable host"
+            return Violation(self.name, what, self.action, detail=_host_detail(host))
 
-        return [
-            Violation(self.name, reason(self._bad_hosts(u)[0]), self.action) for u in images + links
-        ]
+        return [found(self._bad_hosts(u)[0]) for u in images + links]

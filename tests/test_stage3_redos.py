@@ -241,14 +241,51 @@ def test_open_value_scales_linearly_in_openers():
     assert t64 < 2.0, t64
 
 
-# G-M2: Python-Markdown renders the HTML in a tilde fence, an indented fence, or a backtick
-# block with a blank line in it (no fenced_code extension), so those are checked as text.
+# G-L3: the custom-detector gate probes a run of each repeated group's unit and each example.
+@pytest.mark.parametrize(
+    ("pattern", "example"),
+    [(r"\b(?:\d{3}-)+\d{4}\b", "123-456-7890"), (r"(?:ab)+(?:ab)+(?:ab)+!", "abababab!")],
+)
+def test_detector_gate_refuses_multi_character_blowups(pattern, example):
+    from agentsec.middleware.dlp import DlpConfigError, DlpPolicy
+
+    entry = {"kind": "acct", "category": "pii", "pattern": pattern, "examples": [example]}
+    with pytest.raises(DlpConfigError, match="slow|takes over"):
+        DlpPolicy.from_dict({"detectors": [entry]})
+
+
+def test_detector_gate_keeps_a_linear_grouped_pattern():
+    from agentsec.middleware.dlp import DlpPolicy
+
+    entry = {
+        "kind": "acct",
+        "category": "pii",
+        "pattern": r"\bACCT(?:-[0-9]{4}){3}\b",
+        "examples": ["ACCT-1234-5678-9012"],
+    }
+    DlpPolicy.from_dict({"detectors": [entry]})
+
+
+# G-L6: violation messages reach the audit log, so they carry no host from the answer.
+def test_url_violation_messages_hold_no_host():
+    from agentsec.middleware.validators import EgressAllowlistValidator, ExfilLinkValidator
+
+    canary = "zx81canary4417q"
+    text = f"![x](https://{canary}.evil.example/p.png) [l](https://{canary}.evil.example/)"
+    found = ExfilLinkValidator(["ok.com"]).check(text)
+    found += EgressAllowlistValidator(["ok.com"]).check(text)
+    assert len(found) >= 3 and {"external image URL", "external URL"} <= {v.message for v in found}
+    for v in found:
+        assert canary not in v.message and canary not in str(v.detail), v
+
+
+# G-M2: Python-Markdown renders the HTML in a tilde fence, or in a backtick block with a
+# blank line or an inner run in it (no fenced_code extension), so those are checked as text.
 @pytest.mark.parametrize(
     "text",
     [
         "~~~\n<img src=x onerror=alert(document.cookie)>\n~~~\n",
         " ~~~\n <img src=x onerror=alert(document.cookie)>\n ~~~\n",
-        " ```\n <img src=x onerror=alert(1)>\n ```\n",
         "~~~\n<form action=/transfer method=post><button>Confirm</button></form>\n~~~\n",
         "~~~\n<meta http-equiv=refresh content='0;url=https://evil.example/'>\n~~~\n",
         "```\nx\n\n<img src=x onerror=alert(1)>\n```\n",

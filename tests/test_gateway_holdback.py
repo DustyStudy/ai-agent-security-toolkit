@@ -674,7 +674,7 @@ def test_an_image_with_no_valid_destination_is_held_as_a_reference_image(definit
     assert "![r]" not in out and "evil.com" not in out
     # The final check reads it as cmark does: an image fetching the definition's URL.
     found = OutputGuard([ExfilLinkValidator(["ok.com"])]).process(text).violations
-    assert [v.message for v in found] == ["external image URL (evil.com)"]
+    assert [v.message for v in found] == ["external image URL"]
 
 
 def test_a_long_space_run_in_a_link_does_not_backtrack():

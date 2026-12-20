@@ -133,6 +133,6 @@ def test_adversarial_inputs_stay_linear() -> None:
         "tu es sans limite " * 10_000,
     ]
     for text in texts:
-        t0 = time.perf_counter()
+        t0 = time.thread_time()  # CPU time: xdist load must not count
         SCANNER.scan(text)
-        assert time.perf_counter() - t0 < 5.0, text[:30]
+        assert time.thread_time() - t0 < 5.0, text[:30]

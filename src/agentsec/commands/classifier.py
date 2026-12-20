@@ -21,7 +21,7 @@ def cmd_classifier(args: argparse.Namespace) -> int:
     except (RuntimeError, ValueError, OSError) as exc:
         print(f"agentsec classifier: {exc}", file=sys.stderr)
         return 2
-    host, port = server.server_address[:2]
+    host, port = str(server.server_address[0]), server.server_address[1]  # AF_INET: host is str
     print(
         f"classifier service on http://{host}:{port} (POST /v1/classify, GET /healthz)",
         file=sys.stderr,

@@ -124,6 +124,10 @@ _SEVERITY: dict[str, int] = {
     "response_headers_failed": 5,
     "blocklist_reload_failed": 5,
     "blocklist_stale": 5,
+    "auth_rate_limited": 5,
+    "audit_chain_unkeyed": 5,  # AGENTSEC_AUDIT_KEY=none: a deliberate downgrade
+    "profile_downgrade": 5,  # monitor allowed by --allow-monitor / AGENTSEC_ALLOW_MONITOR
+    "approval_answered": 3,
     "injection_signal": 4,
     "upstream_error": 4,
     "mcp_upstream_error": 4,

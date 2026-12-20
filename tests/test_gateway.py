@@ -469,9 +469,11 @@ def test_serve_caps_connections_and_bounds_shutdown(tmp_path, monkeypatch):
     uvicorn = pytest.importorskip("uvicorn")
     seen = {}
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: seen.update(kw))
-    serve(write_config(tmp_path, extra="limits: {max_connections: 50, shutdown_timeout_s: 12.4}\n"))
+    monkeypatch.setenv("AGENTSEC_TEST_HDR_OK", HDR_OK)
+    limits = "limits: {max_connections: 50, shutdown_timeout_s: 12.4}\n"
+    serve(write_config(tmp_path, extra=IDENTITY_OK + limits))
     assert seen["limit_concurrency"] == 50 and seen["timeout_graceful_shutdown"] == 12
-    serve(write_config(tmp_path))
+    serve(write_config(tmp_path, extra=IDENTITY_OK))
     assert seen["limit_concurrency"] == 1000 and seen["timeout_graceful_shutdown"] == 30
     assert seen["http"].__name__ == "HeaderTimeoutProtocol" and seen["ws"] == "none"
     with pytest.raises(ConfigError, match="positive"):

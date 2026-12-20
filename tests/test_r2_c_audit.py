@@ -38,7 +38,7 @@ NEW = bytes(range(100, 132))
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
-    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # unkeyed, no default key file
     monkeypatch.setenv("R2C_KEY", KEY.hex())
     monkeypatch.setenv("R2C_NEW", NEW.hex())
 

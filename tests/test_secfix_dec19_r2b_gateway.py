@@ -109,8 +109,9 @@ def test_any_audit_key_failure_at_start_up_is_a_config_error(tmp_path, monkeypat
         Gateway(write_config(tmp_path), transport=FakeUpstream())
 
 
-def test_serve_reports_a_bad_audit_key_as_invalid_config(tmp_path, capsys):
-    cfg = write_config(tmp_path)
+def test_serve_reports_a_bad_audit_key_as_invalid_config(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("AGENTSEC_TEST_PROXY_SECRET", SECRET)
+    cfg = write_config(tmp_path, HEADER_SECRET)
     AuditLogger(FileSink(cfg.audit_file), chain_key=os.urandom(32)).log("earlier", n=1)
     assert cli.main(["serve", "--config", str(tmp_path / "gateway.yaml")]) == 2
     err = capsys.readouterr().err

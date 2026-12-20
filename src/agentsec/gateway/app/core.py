@@ -181,7 +181,7 @@ class _GatewayCore:
             # paths, never key material.
             raise ConfigError(f"audit ({config.audit_file}): {e}") from None
         if self._audit_probe is not None:  # the audit file (not a sink passed in code)
-            log_unkeyed_start(self._audit, "gateway")
+            log_unkeyed_start(self._audit, component="gateway")
         try:
             profiles.require_allowed(
                 config.profile,

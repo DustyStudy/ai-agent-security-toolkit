@@ -1,8 +1,11 @@
 """Fail when a benchmark metric regresses by more than 15% against a baseline.
 
-    python scripts/bench_gate.py BASELINE.json CURRENT.json [--threshold 0.15] [--normalize]
+    python scripts/bench_gate.py BASELINE CURRENT [--threshold 0.15] [--normalize]
 
-Both files are scripts/bench_latency.py output. A latency metric (``better: lower``) regresses
+BASELINE and CURRENT are each one scripts/bench_latency.py output file or several, comma-separated
+(``base1.json,base2.json,base3.json``). With several, every metric (p99 included) is the median
+across the files, so one noisy sample on a shared runner cannot decide the gate; CI alternates the
+base and the change for three rounds and passes all three files per side. A latency metric (``better: lower``) regresses
 when it grows by more than the threshold; a throughput metric (``better: higher``) when it
 falls by more than the threshold. A metric in the baseline but missing from the current run
 fails too (a benchmark that silently stopped running is not a pass); a new metric is listed
@@ -21,11 +24,35 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import sys
 from pathlib import Path
 from typing import Any
 
 THRESHOLD = 0.15  # owner-approved: see the docstring
+
+
+def merge(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Median of every metric (and of calibration_us) across runs of the same script.
+
+    A metric must be in every run: one missing from some run is dropped, so the gate reports it
+    missing from the merged result (a benchmark that stopped running is not a pass).
+    """
+    if len(results) == 1:
+        return results[0]
+    names = set.intersection(*(set(r["metrics"]) for r in results))
+    metrics = {}
+    for name in sorted(names):
+        first = results[0]["metrics"][name]
+        values = [float(r["metrics"][name]["value"]) for r in results]
+        metrics[name] = {**first, "value": statistics.median(values)}
+    calibration = statistics.median(float(r["calibration_us"]) for r in results)
+    return {"calibration_us": calibration, "metrics": metrics}
+
+
+def load(spec: str) -> dict[str, Any]:
+    """One result file, or the merge of comma-separated ones."""
+    return merge([json.loads(Path(p).read_text(encoding="utf-8")) for p in spec.split(",") if p])
 
 
 def compare(
@@ -70,8 +97,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threshold", type=float, default=THRESHOLD)
     parser.add_argument("--normalize", action="store_true", help="scale by calibration_us")
     args = parser.parse_args(argv)
-    baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-    current = json.loads(Path(args.current).read_text(encoding="utf-8"))
+    baseline = load(args.baseline)
+    current = load(args.current)
     failures, lines = compare(baseline, current, args.threshold, args.normalize)
     print("\n".join(lines))
     if failures:

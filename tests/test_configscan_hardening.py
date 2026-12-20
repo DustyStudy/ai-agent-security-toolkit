@@ -224,7 +224,7 @@ def test_a_chained_hook_does_not_cover_for_a_narrow_one(tmp_path):
 
 
 def test_a_file_over_the_limit_is_not_read_past_it(tmp_path, monkeypatch):
-    monkeypatch.setattr(configscan, "MAX_FILE_BYTES", 10)
+    monkeypatch.setattr(configscan.reader, "MAX_FILE_BYTES", 10)
     write(tmp_path, "AGENTS.md", "0123456789")
     assert scan_config(tmp_path).findings == []
     write(tmp_path, "AGENTS.md", "0123456789x")

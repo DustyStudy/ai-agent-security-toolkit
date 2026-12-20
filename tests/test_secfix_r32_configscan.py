@@ -186,7 +186,7 @@ def test_env_file_outside_the_root_is_reported(tmp_path):
 
 
 def _chain(monkeypatch, links: dict[str, str]) -> list[str]:
-    monkeypatch.setattr(configscan, "_linked", lambda p: Path(p).name in links)
+    monkeypatch.setattr(configscan.scanner, "_linked", lambda p: Path(p).name in links)
     monkeypatch.setattr(configscan.os, "readlink", lambda p: links[Path(p).name])
     resolved: list[str] = []
     real = configscan.os.path.realpath

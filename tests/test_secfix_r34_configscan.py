@@ -164,7 +164,7 @@ def test_one_assigned_secret_past_the_cap_fails():
 
 # Review: the scan has one digest budget across all its .env files; past it they are unparsed.
 def test_secret_digests_have_a_scan_wide_budget(tmp_path, monkeypatch):
-    monkeypatch.setattr(configscan, "_MAX_SCAN_SECRETS", 10)
+    monkeypatch.setattr(configscan.loaders, "_MAX_SCAN_SECRETS", 10)
     for d in range(10):
         write(tmp_path, f"d{d}/.env", secret_lines(10, f"d{d}-"))
     configscan._secret_digest.cache_clear()
@@ -177,7 +177,7 @@ def test_secret_digests_have_a_scan_wide_budget(tmp_path, monkeypatch):
 
 
 def test_repeated_secret_values_count_once(tmp_path, monkeypatch):
-    monkeypatch.setattr(configscan, "_MAX_SCAN_SECRETS", 10)
+    monkeypatch.setattr(configscan.loaders, "_MAX_SCAN_SECRETS", 10)
     for d in range(5):
         write(tmp_path, f"d{d}/.env", secret_lines(10))
     scan = scan_config(tmp_path)

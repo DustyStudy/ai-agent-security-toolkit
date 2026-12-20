@@ -95,7 +95,7 @@ def test_glob_matches_as_before(tmp_path):
 
 
 def test_walk_cap_is_reported(tmp_path, monkeypatch):
-    monkeypatch.setattr(configscan, "MAX_WALK", 10)
+    monkeypatch.setattr(configscan.scanner, "MAX_WALK", 10)
     for i in range(20):
         write(tmp_path, f"docs/f{i}.md", "x")
     write(tmp_path, "opencode.json", json.dumps({"instructions": ["docs/*.md"]}))
@@ -103,7 +103,7 @@ def test_walk_cap_is_reported(tmp_path, monkeypatch):
 
 
 def test_folder_cap_is_reported(tmp_path, monkeypatch):
-    monkeypatch.setattr(configscan, "MAX_WALK", 10)
+    monkeypatch.setattr(configscan.scanner, "MAX_WALK", 10)
     for i in range(20):
         write(tmp_path, f"docs/f{i}.md", "x")
     write(tmp_path, "opencode.json", json.dumps({"instructions": ["docs"]}))

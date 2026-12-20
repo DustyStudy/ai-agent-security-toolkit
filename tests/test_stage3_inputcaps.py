@@ -1,0 +1,266 @@
+"""Input size caps at each entry point: over the cap is refused fail-closed, at the cap works.
+
+* Claude Code hook stdin (``agentsec hook``, ``agentsec hook-remote``): MAX_EVENT_BYTES.
+* PDP HTTP server: ``max_body`` (413), Content-Length required (411).
+* Gateway /mcp: ``max_body_bytes`` on requests (413), ``max_response_bytes`` on upstream answers.
+  The per-result scan cap (DEFAULT_MAX_SCAN_CHARS) is covered in test_secfix_r30_mcp_gateway.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import socket
+import sys
+
+import pytest
+
+from agentsec.cli import main
+from agentsec.commands import pdp as cli_pdp
+from agentsec.integrations import claude_code
+from tests.test_claude_code_hook import cli_args, pre, state, workspace
+from tests.test_l5_pdp import AUTH, LIVE_S, FakeClient, engine, key, req, server
+
+__all__ = ["cli_args", "engine", "key", "server", "state", "workspace"]  # fixtures, reused
+
+CAP = 4096
+
+
+def sized(event: dict, size: int) -> bytes:
+    """``event`` padded (in a field the hook ignores) to exactly ``size`` bytes of JSON."""
+    event["transcript_pad"] = ""
+    raw = json.dumps(event).encode()
+    event["transcript_pad"] = "x" * (size - len(raw))
+    raw = json.dumps(event).encode()
+    assert len(raw) == size
+    return raw
+
+
+class Stdin:
+    """A binary stdin that records how much each read asked for."""
+
+    def __init__(self, raw: bytes) -> None:
+        self.buffer = self
+        self._io = io.BytesIO(raw)
+        self.asked: list[int] = []
+
+    def read(self, n: int = -1) -> bytes:
+        self.asked.append(n)
+        return self._io.read(n)
+
+
+# ------------------------------------------------------------------------- hook stdin
+
+
+def test_hook_input_cap_default_is_8_mib():
+    assert claude_code.MAX_EVENT_BYTES == 8 << 20
+
+
+def run_hook(monkeypatch, capsys, raw, cli_args):
+    stdin = Stdin(raw)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    code = main(["hook", *cli_args])
+    return code, capsys.readouterr(), stdin.asked
+
+
+def test_hook_input_at_the_cap_is_handled(monkeypatch, capsys, cli_args):
+    monkeypatch.setattr(claude_code, "MAX_EVENT_BYTES", CAP)
+    raw = sized(pre("WebSearch", query="q"), CAP)
+    code, out, asked = run_hook(monkeypatch, capsys, raw, cli_args)
+    assert code == 0, out.err
+    assert asked == [CAP + 1]  # never an unbounded read
+
+
+def test_hook_input_over_the_cap_blocks_unread_and_taints(monkeypatch, capsys, cli_args, state):
+    monkeypatch.setattr(claude_code, "MAX_EVENT_BYTES", CAP)
+    raw = sized(pre("WebSearch", query="q"), CAP * 4)
+    code, out, asked = run_hook(monkeypatch, capsys, raw, cli_args)
+    assert (code, out.out) == (2, "")
+    assert out.err.strip() == f"agentsec hook: blocked, ValueError: hook input over {CAP} bytes"
+    assert asked == [CAP + 1]
+    # It may be a tool result the model has already seen: its session is tainted.
+    record = claude_code._state_file(state, "s1").read_text()
+    assert "tool result not parsed" in record
+
+
+def run_remote(monkeypatch, capsys, raw, tmp_path):
+    fake = FakeClient({"action": "allow"})
+    monkeypatch.setattr("agentsec.pdp.client.PdpClient", lambda *a, **k: fake)
+    monkeypatch.setenv(cli_pdp.TOKEN_ENV, "t" * 40)
+    stdin = Stdin(raw)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    args = argparse.Namespace(
+        pdp_url="http://127.0.0.1:9",
+        token_file=None,
+        timeout=1,
+        block_approvals=False,
+        state_dir=str(tmp_path),
+    )
+    code = cli_pdp.cmd_hook_remote(args)
+    return code, capsys.readouterr(), stdin.asked, fake.calls
+
+
+def test_hook_remote_input_at_the_cap_is_checked(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(claude_code, "MAX_EVENT_BYTES", CAP)
+    raw = sized(pre("WebSearch", query="q"), CAP)
+    code, out, asked, calls = run_remote(monkeypatch, capsys, raw, tmp_path)
+    assert code == 0, out.err
+    assert asked == [CAP + 1] and [k for k, _ in calls] == ["tool-call"]
+
+
+def test_hook_remote_input_over_the_cap_blocks_and_is_never_checked(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(claude_code, "MAX_EVENT_BYTES", CAP)
+    raw = sized(pre("WebSearch", query="q"), CAP * 4)
+    code, out, asked, calls = run_remote(monkeypatch, capsys, raw, tmp_path)
+    assert (code, out.out) == (2, "")
+    assert f"hook input over {CAP} bytes" in out.err
+    assert asked == [CAP + 1]
+    # Only the taint reaches the PDP, never the call itself.
+    assert [k for k, _ in calls] == ["input"]
+
+
+# ------------------------------------------------------------------------- PDP server
+
+
+def check_input_body(size: int) -> bytes:
+    raw = json.dumps({"text": "", "session_id": "s"}).encode()
+    body = json.dumps({"text": "x" * (size - len(raw)), "session_id": "s"}).encode()
+    assert len(body) == size
+    return body
+
+
+def test_pdp_body_at_max_body_is_checked(server):
+    status, _, body = req(
+        server, "POST", "/v1/check/input", raw=check_input_body(server.max_body), headers=AUTH
+    )
+    assert status == 200 and json.loads(body)["action"] != "block"
+
+
+def test_pdp_body_over_max_body_is_413_block(server):
+    status, _, body = req(
+        server, "POST", "/v1/check/input", raw=check_input_body(server.max_body + 1), headers=AUTH
+    )
+    answer = json.loads(body)
+    assert status == 413 and answer["action"] == "block"
+    assert answer["reason_code"] == "pdp.too_large"
+
+
+def test_pdp_body_without_content_length_is_411(server):
+    head = "".join(f"{k}: {v}\r\n" for k, v in AUTH.items())
+    msg = "POST /v1/check/input HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + head + "\r\n"
+    with socket.create_connection(("127.0.0.1", server.server_port), timeout=LIVE_S) as s:
+        s.sendall(msg.encode() + b'{"text":"x"}')
+        s.shutdown(socket.SHUT_WR)
+        answer = b""
+        while chunk := s.recv(65536):
+            answer += chunk
+    assert answer.startswith(b"HTTP/1.0 411") or answer.startswith(b"HTTP/1.1 411")
+    assert b'"action": "block"' in answer
+
+
+# ------------------------------------------------------------------------- gateway /mcp
+
+
+def mcp_imports():
+    pytest.importorskip("mcp")
+    pytest.importorskip("uvicorn")
+    return pytest.importorskip("httpx2")
+
+
+def initialize_body(size: int) -> bytes:
+    def body(pad: str) -> bytes:
+        return json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t" + pad, "version": "1"},
+                },
+            }
+        ).encode()
+
+    out = body("x" * (size - len(body(""))))
+    assert len(out) == size
+    return out
+
+
+@pytest.fixture
+def small_mcp(tmp_path):
+    mcp_imports()
+    import dataclasses
+
+    from agentsec.gateway import Gateway
+    from agentsec.middleware.audit import MemorySink
+    from tests.test_gateway_mcp import Upstreams, docs_server, serving, write_config
+
+    cfg = dataclasses.replace(write_config(tmp_path), max_body_bytes=CAP)
+    app = Gateway(cfg, sink=MemorySink(), mcp_connector=Upstreams(docs=docs_server()).connect)
+    with serving(app) as url:
+        yield url
+
+
+def post_mcp(url, content):
+    import asyncio
+
+    httpx2 = mcp_imports()
+    from tests.test_gateway_mcp import headers
+
+    async def main():
+        hdrs = {
+            **headers(),
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        async with httpx2.AsyncClient(timeout=LIVE_S) as http:
+            return await http.post(url, content=content, headers=hdrs)
+
+    return asyncio.run(main())
+
+
+def test_mcp_request_at_max_body_bytes_is_served(small_mcp):
+    resp = post_mcp(small_mcp, initialize_body(CAP))
+    assert resp.status_code == 200 and resp.headers.get("mcp-session-id")
+
+
+def test_mcp_request_over_max_body_bytes_is_413(small_mcp):
+    resp = post_mcp(small_mcp, initialize_body(CAP + 1))
+    assert resp.status_code == 413 and not resp.headers.get("mcp-session-id")
+
+
+def test_mcp_chunked_request_over_max_body_bytes_is_413(small_mcp):
+    body = initialize_body(CAP * 4)
+
+    async def chunks():
+        for i in range(0, len(body), 1000):
+            yield body[i : i + 1000]
+
+    resp = post_mcp(small_mcp, chunks())
+    assert resp.status_code == 413 and not resp.headers.get("mcp-session-id")
+
+
+@pytest.mark.parametrize("size", [5000, 5001])
+def test_mcp_upstream_response_cap(size):
+    import asyncio
+
+    httpx2 = mcp_imports()
+    from agentsec.gateway import mcp as gwmcp
+
+    async def main():
+        async def body():
+            for i in range(0, size, 1000):
+                yield b"x" * min(1000, size - i)
+
+        big = httpx2.MockTransport(lambda request: httpx2.Response(200, content=body()))
+        capped = gwmcp._capped_transport(httpx2, big, 5000)
+        async with httpx2.AsyncClient(transport=capped) as http:
+            return (await http.get("http://upstream.internal/mcp")).content
+
+    if size > 5000:
+        with pytest.raises(gwmcp.UpstreamTooLarge):
+            asyncio.run(main())
+    else:
+        assert len(asyncio.run(main())) == size

@@ -71,6 +71,9 @@ BLOCK = 2  # the only exit code Claude Code treats as "do not run the tool"
 # PostToolUse result is still scanned (see _scan_result).
 NOT_GATED = frozenset({"PostToolUse", "PostToolUseFailure"})
 DNS_TIMEOUT = 5.0  # seconds per host
+# Largest hook event read from stdin; more is never read, and blocks (exit 2). Far above
+# what the scan reads of one result (_MAX_PIECES), so only a runaway event reaches it.
+MAX_EVENT_BYTES = 8 << 20
 _MAX_PIECES = 4  # more pieces of a long tool result scanned after the first (see _scan_result)
 _OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across a cut is read
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets

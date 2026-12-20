@@ -225,6 +225,7 @@ def _taint_unread(raw: bytes, client: Any, state_dir: str | None) -> None:
 def cmd_hook_remote(args: argparse.Namespace) -> int:
     # Every failure must end in exit code 2: any other code lets the tool call through.
     try:
+        from agentsec.integrations import claude_code
         from agentsec.integrations.claude_code import handle_remote
         from agentsec.pdp.client import PdpClient
 
@@ -237,8 +238,11 @@ def cmd_hook_remote(args: argparse.Namespace) -> int:
         client = PdpClient(args.pdp_url, token, timeout_s=args.timeout)
         if args.state_dir is None:
             args.state_dir = str(hook_state_dir())  # no home: raises, so exit 2
-        raw = sys.stdin.buffer.read()
+        cap = claude_code.MAX_EVENT_BYTES
+        raw = sys.stdin.buffer.read(cap + 1)
         try:
+            if len(raw) > cap:
+                raise ValueError(f"hook input over {cap} bytes")
             event = json.loads(raw)
         except (ValueError, RecursionError):
             _taint_unread(raw, client, args.state_dir)

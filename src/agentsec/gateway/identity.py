@@ -8,6 +8,7 @@ imports this module.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hmac
 import ipaddress
 import math
@@ -176,15 +177,18 @@ class IdentityMixin:
         store = self._auth_failure_store()
         # Fixed one-minute windows: a key per address and minute, gone a minute later.
         key = f"authfail:{_peer(scope) or '-'}:{int(time.time() // 60)}"
-        if store is not None and int(store.get(key) or 0) >= self.config.auth_failures_per_min:
-            raise HttpError(
-                429, "too many failed authentications", "auth_rate_limited", retry_after=60
-            )
+        # Off the event loop: a slow Redis or a locked sqlite file must not stall every request.
+        if store is not None:
+            failures = await self._off_loop(self._control_pool, store.get, key)
+            if int(failures or 0) >= self.config.auth_failures_per_min:
+                raise HttpError(
+                    429, "too many failed authentications", "auth_rate_limited", retry_after=60
+                )
         try:
             return await self._identify_unlimited(scope, request_id)
         except HttpError as e:
             if store is not None and e.status == 401:
-                store.incr(key, ttl=60)
+                await self._off_loop(self._control_pool, functools.partial(store.incr, key, ttl=60))
             raise
 
     async def _identify_unlimited(

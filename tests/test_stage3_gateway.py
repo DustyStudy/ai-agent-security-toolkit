@@ -56,3 +56,46 @@ def test_issuer_verified_email_setting_accepts_a_missing_claim_only():
         v.verify(token(email="alice@corp.example", email_verified=False))
     # sub as the identity (IAP's accounts.google.com:123) never needed the claim
     assert verifier().verify(token(sub="accounts.google.com:123"))[0] == "accounts.google.com:123"
+
+
+class _LoopCheckingStore:
+    """A state store that records whether each call ran on an event loop thread."""
+
+    def __init__(self):
+        from agentsec.state import open_store
+
+        self._inner = open_store("memory://", "stage3-a1")
+        self.on_loop: list[bool] = []
+
+    def _mark(self):
+        import asyncio
+
+        try:
+            asyncio.get_running_loop()
+            self.on_loop.append(True)
+        except RuntimeError:
+            self.on_loop.append(False)
+
+    def get(self, key):
+        self._mark()
+        return self._inner.get(key)
+
+    def incr(self, key, ttl=None):
+        self._mark()
+        return self._inner.incr(key, ttl=ttl)
+
+
+def test_failed_auth_limiter_store_calls_run_off_the_event_loop(tmp_path):
+    """A1: store.get/incr of the failed-auth limiter must not block the event loop."""
+    from tests.test_gateway import USER, call, chat
+
+    app = Gateway(
+        write_config(tmp_path, extra="listen: {auth_failures_per_min: 3}\n"),
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
+    )
+    store = _LoopCheckingStore()
+    app.use_auth_failure_store(store)
+    assert call(app, body=chat(), headers=USER, peer="10.0.0.5")[0] == 401
+    assert store.on_loop and not any(store.on_loop)

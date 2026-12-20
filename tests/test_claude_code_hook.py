@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ from agentsec.integrations import claude_code
 from agentsec.integrations.claude_code import BLOCK, handle, load_session
 from agentsec.middleware.audit import verify_file
 from agentsec.sandbox import Policy
+from tests.conftest import child_pythonpath
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "claude-code.policy.yaml"
@@ -290,7 +292,8 @@ def test_parallel_hook_processes_keep_one_audit_chain_and_every_count(cli_args, 
     audit = tmp_path / "audit.jsonl"
     event = json.dumps(pre("Bash", command="git status")).encode()
     command = [sys.executable, "-m", "agentsec.cli", "hook", *cli_args, "--audit", str(audit)]
-    procs = [subprocess.Popen(command, stdin=subprocess.PIPE) for _ in range(6)]
+    env = {**os.environ, "PYTHONPATH": child_pythonpath()}  # this checkout, not an older install
+    procs = [subprocess.Popen(command, stdin=subprocess.PIPE, env=env) for _ in range(6)]
     for proc in procs:
         proc.communicate(event, timeout=60)
     assert [proc.returncode for proc in procs] == [0] * 6

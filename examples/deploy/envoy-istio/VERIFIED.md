@@ -83,3 +83,7 @@ the non-JSON-RPC body write none. The last record, in full:
 ```
 {"actor":"envoy","data":{"action":"block","check":"tool-call","reason_code":"tool.args_denied","risk":1.0,"would_block":false},"event":"pdp_decision","hash":"d810bdb40ee8a6a5ab3d2c956cf4a536cdedcd17010fd6787a1ec5fd99282934","prev_hash":"58bd538429c2cf63c0ffb84abd6b9ccc076b6685bc323b07503e3f431fbc0b6f","seq":11,"session_id":"a2e1108d8ba44d6ab791fcb1b5a40f7a","ts":"2026-12-20T06:56:27.064316+00:00"}
 ```
+
+## Rerun with the hardened docker-compose.yml (2026-12-20)
+
+Re-run after read_only, cap_drop ALL, no-new-privileges and tmpfs were added to the pdp and upstream services. `docker compose up --build -d` then `bash verify.sh`: all seven requests gave the same results as above (lookup 200, tools/list 200, rm_rf 403 tool.undeclared, deploy 403 tool.approval_required, long argument 403 tool.args_denied, non-JSON-RPC 403 pdp.bad_request, PDP without token 401). Containers removed afterwards.

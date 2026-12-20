@@ -130,3 +130,24 @@ def test_verify_without_a_key_fails_an_unkeyed_tail_after_keyed_records(
     tail["hash"] = compute_hash(tail, None)
     _write(path, [*records, tail])
     assert main(["audit", "verify", str(path), "--allow-unkeyed"]) == 1
+
+
+# ------------------------------------------- G-L11: summary says when a log is unkeyed
+
+
+def test_summary_says_an_unkeyed_log_can_be_rebuilt(tmp_path, monkeypatch, capsys) -> None:
+    import json
+
+    from agentsec.cli import main
+    from agentsec.middleware.audit import AuditLogger, FileSink
+
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # verified as unkeyed on purpose
+    monkeypatch.setenv("AGENTSEC_AUDIT_ANCHOR", "none")
+    path = tmp_path / "a.jsonl"
+    AuditLogger(FileSink(path), chain_key=None, anchoring=None).log("x")
+    assert main(["audit", "summary", str(path)]) == 0
+    out = capsys.readouterr()
+    assert "chain intact (unkeyed)" in out.out
+    assert "could have rebuilt it" in out.err
+    assert main(["audit", "summary", str(path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["chain"] == "unkeyed"

@@ -94,3 +94,9 @@ def2d971b897b76133ef67c650983db4b95768f5:tests/test_rev_d_flow.py:generic-api-ke
 6ec5cfc2b0f4728bed613ecc80967620210f6ba3:tests/test_examples.py:generic-api-key:68
 6ec5cfc2b0f4728bed613ecc80967620210f6ba3:tests/test_examples.py:generic-api-key:78
 0c3a2152634fc7b948afba28a14b9b75dcd21660:tests/test_secure_defaults_identity.py:generic-api-key:11
+# Synthetic header and approval secrets in lane A's tests, after lane A's rebase (lane/a-secure-defaults-r2). Not secrets.
+578cf725ff67c0d41b815e425de165d792952d7d:tests/test_secure_defaults_approvers.py:generic-api-key:15
+f64e3663df2bdbd595e9d937b4d77044e2431fab:tests/test_secure_defaults_approvers.py:generic-api-key:15
+33359aafeb2910979f1555122f9e8f56621d9690:tests/test_examples.py:generic-api-key:68
+33359aafeb2910979f1555122f9e8f56621d9690:tests/test_examples.py:generic-api-key:78
+3f07396a32fe3c1a0a29a6cb3c4663df3275500f:tests/test_secure_defaults_identity.py:generic-api-key:11

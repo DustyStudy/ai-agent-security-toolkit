@@ -41,6 +41,8 @@ langgraph = ["langgraph>=1.0"]
 # are large and platform-specific; pin them in your own environment.
 # torch<2.10: 2.10 removed torch.jit.script, which DeBERTa in transformers 4.x uses.
 classifier = ["transformers>=4.40,<5", "torch>=2.2,<2.10"]
+# Screen the text in images and PDFs (agentsec.middleware.ocr). Also needs a tesseract binary.
+ocr = ["pillow>=10", "pytesseract>=0.3.10", "pypdf>=5"]
 # Cedar policy backend (agentsec.sandbox CedarPolicyHook).
 cedar = ["cedarpy>=4.12"]
 # Ed25519 audit checkpoints, S3 Object Lock anchoring and KMS chain keys.

@@ -185,3 +185,47 @@ def test_fuzz_adaptive_fails_when_a_guarded_case_errored(monkeypatch, capsys):
     args.benign = False
     assert args.func(args) == 2
     assert "unscored" in capsys.readouterr().err
+
+
+# ----------------------------------------------- G-M4: LiteLLM explicit enforce vs monitor
+
+
+def _litellm_params(tmp_path, policy="version: 2\ntools:\n  read_file: {}\n", **extra):
+    (tmp_path / "p.yaml").write_text(policy, encoding="utf-8")
+    return {
+        "agentsec_policy": str(tmp_path / "p.yaml"),
+        "agentsec_audit_log": str(tmp_path / "a.jsonl"),
+        "agentsec_single_worker": True,
+        **extra,
+    }
+
+
+@pytest.mark.parametrize("via", ["param", "env", "policy"])
+def test_litellm_explicit_enforce_with_a_monitor_profile_is_refused(tmp_path, monkeypatch, via):
+    from agentsec import profiles
+    from agentsec.integrations.litellm_policy import AgentsecConfigError, PluginConfig
+
+    monkeypatch.setenv(profiles.ALLOW_ENV, "1")  # consent given: only the contradiction refuses
+    monkeypatch.delenv("AGENTSEC_PROFILE", raising=False)
+    extra = {"agentsec_mode": "enforce"}
+    policy = "version: 2\ntools:\n  read_file: {}\n"
+    if via == "param":
+        extra["agentsec_profile"] = "monitor"
+    elif via == "env":
+        monkeypatch.setenv("AGENTSEC_PROFILE", "monitor")
+    else:
+        policy = "version: 2\nprofile: monitor\ntools:\n  read_file: {}\n"
+    with pytest.raises(AgentsecConfigError, match="agentsec_mode: enforce"):
+        PluginConfig.from_params(_litellm_params(tmp_path, policy, **extra))
+
+
+def test_litellm_monitor_profile_without_explicit_mode_still_loads(tmp_path, monkeypatch):
+    from agentsec import profiles
+    from agentsec.integrations.litellm_policy import PluginConfig
+
+    monkeypatch.setenv(profiles.ALLOW_ENV, "1")
+    monkeypatch.setenv("AGENTSEC_PROFILE", "monitor")
+    assert PluginConfig.from_params(_litellm_params(tmp_path)).mode == "monitor"
+    monkeypatch.delenv("AGENTSEC_PROFILE")
+    enforced = PluginConfig.from_params(_litellm_params(tmp_path, agentsec_mode="enforce"))
+    assert enforced.mode == "enforce"

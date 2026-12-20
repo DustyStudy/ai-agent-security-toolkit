@@ -40,10 +40,10 @@ Guard the handoff target's (or `agent.as_tool()` sub-agent's) tools with a child
 
 ```python
 session = Session()
+researcher = Agent(name="researcher", tools=guard_tools([fetch], guard, child(session)))
 triage = Agent(
     name="triage", tools=guard_tools([send_email], guard, session), handoffs=[researcher]
 )
-researcher = Agent(name="researcher", tools=guard_tools([fetch], guard, child(session)))
 ```
 
 ### CrewAI

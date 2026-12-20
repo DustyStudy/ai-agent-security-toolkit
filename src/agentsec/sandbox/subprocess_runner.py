@@ -1057,6 +1057,13 @@ def _denied_spelling(arg: str, denied: str) -> bool:
         name = arg.split("=", 1)[0].replace("_", "-")
         # getopt_long accepts any unambiguous prefix, so "--outp" means "--output".
         return len(name) > 2 and denied.replace("_", "-").startswith(name)
+    if denied.startswith("--") and arg.startswith("-") and len(arg) > 1:
+        # Go's flag package reads "-name" (and "-name=x") as "--name"; getopt_long_only also
+        # takes a prefix. One or two letters are left alone: a short option or a cluster
+        # ("-am" is -a -m in git commit). A longer cluster that happens to spell a prefix of
+        # the denied name fails closed.
+        name = arg[1:].split("=", 1)[0].replace("_", "-")
+        return len(name) > 2 and denied[2:].replace("_", "-").startswith(name)
     if len(denied) > 2 and denied[0] == "-" and denied[1] != "-":
         # A single-dash long name ("-Command"): pwsh takes any prefix in any case, one or two
         # dashes ("--command") and "-Command:value". Shorter prefixes ("-C") may mean another

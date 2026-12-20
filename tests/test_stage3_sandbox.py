@@ -11,10 +11,12 @@ G-L5  honeytokens matched only with their fixed scaffolding ("https://", "projec
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
-from agentsec.sandbox import CommandDenied, SafeCommandRunner
-from agentsec.sandbox.subprocess_runner import _git_command_key
+from agentsec.sandbox import CommandDenied, ExecRule, SafeCommandRunner
+from agentsec.sandbox.subprocess_runner import _denied_spelling, _git_command_key
 from tests.test_secfix_laneC_sandbox_runner import GIT, _marker_cmd, _repo, _runner
 
 needs_git = pytest.mark.skipif(GIT is None, reason="git not installed")
@@ -123,3 +125,38 @@ def test_git_command_transports_are_refused(monkeypatch, tmp_path, sub):
     runner = _never_runs(monkeypatch, tmp_path)
     with pytest.raises(CommandDenied, match=f"git {sub} may not run"):
         runner.run("git", [sub, "origin", "sh -c x"])
+
+
+# ------------------------------------------------------------------ G-L10: single-dash long names
+
+
+@pytest.mark.parametrize(
+    ("arg", "denied", "hit"),
+    [
+        ("-output", "--output", True),
+        ("-output=/tmp/x", "--output", True),
+        ("-outp", "--output", True),  # getopt_long_only prefix
+        ("-out=x", "--output", True),
+        ("-inspect_brk", "--inspect-brk", True),
+        ("-o", "--output", False),  # a short option, maybe another one
+        ("-ou", "--output", False),  # a two-letter cluster
+        ("-am", "--amend", False),  # git commit -am
+        ("-amend", "--amend", True),
+        ("-outputs", "--output", False),  # not a spelling of --output
+        ("-", "--output", False),
+        ("--output", "--output", True),
+        ("--outp=x", "--output", True),
+    ],
+)
+def test_denied_long_option_single_dash(arg, denied, hit):
+    assert _denied_spelling(arg, denied) is hit
+
+
+def test_single_dash_spelling_is_refused_by_the_runner(tmp_path):
+    runner = SafeCommandRunner(
+        {"py": ExecRule(executable=sys.executable, deny_args=["--output"])},
+        cwd_roots=[str(tmp_path)],
+    )
+    for a in ("-output=x", "-output", "-outp"):
+        with pytest.raises(CommandDenied, match="is denied"):
+            runner.run("py", ["-c", "pass", a])

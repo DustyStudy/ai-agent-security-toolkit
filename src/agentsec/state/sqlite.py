@@ -14,6 +14,7 @@ and are purged now and then.
 from __future__ import annotations
 
 import os
+import random
 import sqlite3
 import threading
 import time
@@ -50,11 +51,13 @@ class SqliteStore:
             self._db: sqlite3.Connection | None = sqlite3.connect(
                 path, timeout=BUSY_TIMEOUT_S, isolation_level=None, check_same_thread=False
             )
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA synchronous=NORMAL")
-            self._db.execute(_SCHEMA)
         except sqlite3.Error as exc:
             raise StateError(f"sqlite state store {path!r}: {exc}") from None
+        try:
+            _setup(self._db, path)
+        except BaseException:
+            self._db.close()
+            raise
 
     def _key(self, key: str) -> str:
         return self._prefix + key
@@ -164,6 +167,32 @@ class SqliteStore:
             if self._db is not None:
                 self._db.close()
                 self._db = None
+
+
+def _setup(db: sqlite3.Connection, path: str) -> None:
+    """WAL mode and the table, retried while another process is setting up the same file.
+
+    Switching to WAL needs the file to itself, and SQLite answers "database is locked" at once
+    there instead of waiting out the busy timeout: replicas starting together would fail.
+    """
+    deadline = time.monotonic() + BUSY_TIMEOUT_S
+    while True:
+        try:
+            mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            if str(mode).lower() == "wal" or path == ":memory:":
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.execute(_SCHEMA)
+                return
+            error = f"journal mode is {mode!r}, not WAL"  # another process held the file
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) and "busy" not in str(exc):
+                raise StateError(f"sqlite state store {path!r}: {exc}") from None
+            error = str(exc)
+        except sqlite3.Error as exc:
+            raise StateError(f"sqlite state store {path!r}: {exc}") from None
+        if time.monotonic() >= deadline:
+            raise StateError(f"sqlite state store {path!r}: {error}")
+        time.sleep(0.005 + random.random() * 0.02)  # noqa: S311 - jitter, not a secret
 
 
 def _create_private(path: Path) -> None:

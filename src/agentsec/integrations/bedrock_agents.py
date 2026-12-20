@@ -20,7 +20,11 @@ refused, since the guard could not check it.
 ``session_for(event) -> Session`` is required. Each Lambda invocation is a separate process
 moment, often in a different container or a different action group's Lambda, so taint from one
 tool (a web fetch) only stops a later side-effecting tool if the session lives somewhere all of
-them share: a store keyed by the event's ``sessionId``.
+them share: a store keyed by the event's ``sessionId``. :func:`agentsec.flow.handoff.shared_session`
+is that session::
+
+    store = open_store("redis://cache:6379/0", "flow")
+    session_for = lambda event: shared_session(store, event["sessionId"])
 """
 
 from __future__ import annotations

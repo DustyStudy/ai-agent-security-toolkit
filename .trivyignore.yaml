@@ -1,0 +1,7 @@
+# Passed to trivy with --ignorefile (security-scan.yml). Every entry is scoped to a path:
+# never ignore a check repo-wide.
+misconfigurations:
+  - id: KSV-0125
+    paths:
+      - examples/deploy/envoy-istio/istio/mcp-authorization.yaml
+    statement: project image on ghcr.io; example manifest, users pin a digest or mirror

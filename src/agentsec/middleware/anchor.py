@@ -26,6 +26,7 @@ import stat
 import threading
 import time
 import urllib.request
+import warnings
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,7 +38,9 @@ from agentsec.middleware.audit import canonical as _canonical
 _LOG = logging.getLogger("agentsec.audit")
 
 ENV_CHAIN_KEY = "AGENTSEC_AUDIT_KEY"
+CHAIN_KEY_PURPOSE = "audit-chain"  # KMS EncryptionContext agentsec:purpose of a kms: chain key
 SIG_ALG = "ed25519"
+# kid is not here: it is signed, so a pre-1.0 verifier (which knows only these) still verifies.
 _SIG_FIELDS = ("sig", "sig_alg", "pub_id")
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
 
@@ -71,14 +74,19 @@ def load_chain_key(spec: str | None = None, *, kms_client: Any = None) -> bytes 
 
     - ``env:NAME``: hex key in environment variable NAME.
     - ``file:PATH``: hex key in a file only its owner can read.
-    - ``kms:PATH``: base64 KMS ciphertext in PATH (``aws kms generate-data-key`` /
-      ``encrypt``), decrypted with KMS at startup; the plaintext never touches disk.
+    - ``kms:PATH``: base64 KMS ciphertext in PATH, decrypted with KMS at startup under
+      EncryptionContext ``agentsec:purpose=audit-chain``; the plaintext never touches disk.
+      Make it with ``aws kms encrypt --encryption-context agentsec:purpose=audit-chain`` (or
+      :func:`agentsec.keys.kms.wrap`). A ciphertext made without that context still loads,
+      with a ``DeprecationWarning``, until agentsec 2.0.
 
     Returns None when no spec is set (an unkeyed chain).
     """
     spec = spec if spec is not None else os.environ.get(ENV_CHAIN_KEY)
     if not spec:
         return None
+    if spec.strip().lower() == "none":
+        return None  # AGENTSEC_AUDIT_KEY=none: unkeyed on purpose (1.0)
     kind, _, ref = spec.partition(":")
     if kind == "env":
         value = os.environ.get(ref)
@@ -88,15 +96,14 @@ def load_chain_key(spec: str | None = None, *, kms_client: Any = None) -> bytes 
     if kind == "file":
         return _decode_key(_private_file(Path(ref)).decode("ascii", "replace"), ref)
     if kind == "kms":
-        try:
-            blob = base64.b64decode(Path(ref).read_text(encoding="ascii").strip(), validate=True)
-        except (ValueError, binascii.Error):
-            raise ValueError(f"{ref} must hold base64 KMS ciphertext") from None
-        if kms_client is None:
-            import boto3  # optional: pip install boto3
+        from agentsec.keys.kms import unwrap
 
-            kms_client = boto3.client("kms")
-        key = bytes(kms_client.decrypt(CiphertextBlob=blob)["Plaintext"])
+        key = unwrap(
+            Path(ref).read_text(encoding="ascii"),
+            CHAIN_KEY_PURPOSE,
+            kms_client=kms_client,
+            legacy_no_context=True,
+        )
         if len(key) < MIN_CHAIN_KEY_BYTES:
             raise ValueError(f"KMS data key is shorter than {MIN_CHAIN_KEY_BYTES} bytes")
         return key
@@ -137,40 +144,60 @@ def checkpoint_body(checkpoint: Mapping[str, Any]) -> bytes:
     return _canonical({k: v for k, v in checkpoint.items() if k not in _SIG_FIELDS})
 
 
-def sign_checkpoint(checkpoint: Mapping[str, Any], private_pem: bytes) -> dict[str, Any]:
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+def sign_checkpoint(checkpoint: Mapping[str, Any], private_pem: Any) -> dict[str, Any]:
+    """``checkpoint`` signed, with the signing key's ``kid`` (signed too) and the legacy
+    ``pub_id``. ``private_pem``: PEM bytes (encrypted: see :mod:`agentsec.keys`), a key spec,
+    a key or a :class:`agentsec.keys.KeyRing`."""
+    from agentsec.keys import KeyRing
 
-    key = serialization.load_pem_private_key(private_pem, password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise ValueError("checkpoint signing key must be Ed25519")
+    try:
+        ring = private_pem if isinstance(private_pem, KeyRing) else KeyRing(signing=private_pem)
+        kid = ring.kid
+    except ValueError as e:
+        raise ValueError(f"checkpoint signing key must be Ed25519: {e}") from None
     unsigned = {k: v for k, v in checkpoint.items() if k not in _SIG_FIELDS}
-    sig = key.sign(checkpoint_body(unsigned))
+    unsigned["kid"] = kid
+    sig = ring.sign(checkpoint_body(unsigned))
     return {
         **unsigned,
         "sig_alg": SIG_ALG,
-        "pub_id": _pub_id(_public_pem(key.public_key())),
+        "pub_id": _pub_id(_public_pem(ring.public_key())),  # pre-1.0 readers; drop in 2.0
         "sig": base64.b64encode(sig).decode(),
     }
 
 
-def verify_checkpoint(checkpoint: Mapping[str, Any], public_pem: bytes) -> bool:
-    """True when ``checkpoint`` carries a valid Ed25519 signature by ``public_pem``."""
+def verify_checkpoint(checkpoint: Mapping[str, Any], public_pem: Any) -> bool:
+    """True when ``checkpoint`` carries a valid Ed25519 signature by a key in ``public_pem``
+    (PEM bytes with one or more keys, a key, or a :class:`agentsec.keys.KeyRing`), picked by
+    its ``kid``. A checkpoint without a ``kid`` (signed before agentsec 1.0) is checked against
+    every key, with a ``DeprecationWarning``."""
     from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-    public = serialization.load_pem_public_key(public_pem)
-    if not isinstance(public, Ed25519PublicKey):
-        raise ValueError("checkpoint public key must be Ed25519")
-    if checkpoint.get("sig_alg") != SIG_ALG or not isinstance(checkpoint.get("sig"), str):
+    from agentsec.keys import KeyRing
+
+    try:
+        ring = KeyRing.of(public_pem)
+    except ValueError as e:
+        raise ValueError(f"checkpoint public key must be Ed25519: {e}") from None
+    kid = checkpoint.get("kid")
+    if (
+        checkpoint.get("sig_alg") != SIG_ALG
+        or not isinstance(checkpoint.get("sig"), str)
+        or not isinstance(kid, str | None)
+    ):
         return False
     try:
-        public.verify(
-            base64.b64decode(checkpoint["sig"], validate=True), checkpoint_body(checkpoint)
+        ring.verify(
+            base64.b64decode(checkpoint["sig"], validate=True), checkpoint_body(checkpoint), kid
         )
     except (InvalidSignature, ValueError, binascii.Error):
         return False
+    if kid is None:
+        warnings.warn(
+            "audit checkpoint has no kid (signed before agentsec 1.0): accepted until 2.0",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     return True
 
 
@@ -475,7 +502,7 @@ class Anchoring:
         self,
         anchors: Iterable[Anchor],
         *,
-        signing_key: bytes | None = None,
+        signing_key: Any = None,  # PEM bytes, key spec or agentsec.keys.KeyRing
         every: int = 1000,
         interval_s: float = 300.0,
         monotonic: Callable[[], float] = time.monotonic,
@@ -567,7 +594,8 @@ class Anchoring:
             self._lock.release()
 
 
-ENV_SIGNING_KEY = "AGENTSEC_AUDIT_SIGNING_KEY"  # path to the Ed25519 private PEM
+# Path to the Ed25519 private PEM (encrypted: AGENTSEC_KEY_PASSPHRASE[_FILE]), or kms:/env:.
+ENV_SIGNING_KEY = "AGENTSEC_AUDIT_SIGNING_KEY"
 ENV_ANCHOR_DIR = "AGENTSEC_AUDIT_ANCHOR_DIR"
 ENV_ANCHOR_S3 = "AGENTSEC_AUDIT_ANCHOR_S3"  # bucket or bucket/prefix/
 ENV_ANCHOR_REKOR = "AGENTSEC_AUDIT_ANCHOR_REKOR"  # Rekor base URL
@@ -583,12 +611,18 @@ def anchoring_from_env(env: Mapping[str, str] | None = None) -> Anchoring | None
     ``AuditLogger(sink, chain_key=load_chain_key(), anchoring=anchoring_from_env())``.
     """
     env = os.environ if env is None else env
-    signing = public = None
+    signing: Any = None
+    public = None
     if env.get(ENV_SIGNING_KEY):
-        signing = _private_file(Path(env[ENV_SIGNING_KEY]))
-        from cryptography.hazmat.primitives import serialization
+        from agentsec.keys import KeyRing, load_private_key
 
-        public = _public_pem(serialization.load_pem_private_key(signing, None).public_key())
+        ref = env[ENV_SIGNING_KEY]
+        if ref.startswith(("kms:", "env:")):
+            key = load_private_key(ref, env=env)
+        else:  # a path (or file:path) to a PEM, encrypted or not, only its owner can read
+            key = load_private_key(_private_file(Path(ref.removeprefix("file:"))), env=env)
+        signing = KeyRing(signing=key)
+        public = _public_pem(key.public_key())
     anchors: list[Anchor] = []
     if env.get(ENV_ANCHOR_DIR):
         anchors.append(WormDirAnchor(env[ENV_ANCHOR_DIR]))

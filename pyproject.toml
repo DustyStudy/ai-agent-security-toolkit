@@ -51,6 +51,8 @@ audit = ["cryptography>=42", "boto3>=1.36"]
 otel = ["opentelemetry-api>=1.30"]
 # Scoped credentials for the policy decision point (the server itself is stdlib only).
 pdp = ["cryptography>=42"]
+# KMS-wrapped signing and audit keys (kms:PATH specs, docs/KEYS.md).
+aws-kms = ["cryptography>=42", "boto3>=1.36"]
 # Shared gateway state (rate limits, budgets, replica leases) across replicas.
 redis = ["redis>=5"]
 # bedrock:<modelId> fuzz targets.

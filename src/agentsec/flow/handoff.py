@@ -17,7 +17,9 @@ Taint is never cleared through these sessions: assigning ``tainted = False`` doe
 from __future__ import annotations
 
 import json
+import math
 import threading
+import time
 from typing import Any
 
 from agentsec.sandbox.guard import Session
@@ -54,12 +56,20 @@ class _StoreTaint:
         if ttl is not None and ttl <= 0:
             raise ValueError("ttl must be positive seconds or None")
         self.store, self.key, self.ttl = store, f"taint:{root}", ttl
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # add() holds it while get() may refresh
+        self._touched = -math.inf  # monotonic time this process last wrote the record
 
     def get(self) -> tuple[bool, list[str]]:
         raw = self.store.get(self.key)
         if raw is None:
             return False, []
+        if self.ttl is not None and time.monotonic() - self._touched >= self.ttl / 4:
+            # Every guarded call reads the taint: rewrite it so its TTL counts from the last
+            # use, not the last write, and taint does not expire mid-conversation.
+            with self._lock:  # re-read under add()'s lock so a source just added is kept
+                raw = self.store.get(self.key) or raw
+                self.store.set(self.key, raw, self.ttl)
+                self._touched = time.monotonic()
         try:
             sources = json.loads(raw)
         except ValueError:
@@ -77,6 +87,7 @@ class _StoreTaint:
             if source not in sources:
                 sources.append(source)
             self.store.set(self.key, json.dumps(sources).encode(), self.ttl)
+            self._touched = time.monotonic()
 
 
 class SharedSession(Session):
@@ -143,5 +154,7 @@ def shared_session(store: StateStore, root: str, *, ttl: float | None = None) ->
     the server issued and stored itself. Never take it from client input (a request field,
     header or A2A message the peer controls): a client that picks a fresh id gets a fresh,
     untainted session and escapes the taint rule. ``ttl``: seconds the taint record lives after
-    its last write (None: forever)."""
+    its last use (None: forever). Every read of the taint (each guarded call) renews it, at
+    most once per quarter of ``ttl`` per process, so taint expires only after the conversation
+    has been idle for at least 3/4 of ``ttl``."""
     return SharedSession(_StoreTaint(store, root, ttl))

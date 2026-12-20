@@ -32,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
 
+from agentsec import metrics
 from agentsec.pdp import auth as _auth
 from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, bearer_token, find_caller
 from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
@@ -213,15 +214,15 @@ class _Handler(BaseHTTPRequestHandler):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self._deadline.cancel()
         self.send_response(status)
-        self.send_header(
-            "Content-Type", "application/json" if isinstance(body, dict) else "application/yaml"
-        )
+        kind = "application/json" if isinstance(body, dict) else "application/yaml"
+        self.send_header("Content-Type", (headers or {}).get("Content-Type", kind))
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (headers or {}).items():
-            self.send_header(k, v)
+            if k != "Content-Type":
+                self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
@@ -268,6 +269,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, {"status": "ok"})
             elif path == "/v1/openapi.yaml" and self.command in ("GET", "HEAD"):
                 self._send(200, SPEC.read_bytes())
+            elif path == "/metrics" and self.command in ("GET", "HEAD"):
+                self._metrics()
             elif path == ENVOY_PREFIX or path.startswith(ENVOY_PREFIX + "/"):
                 self._envoy()
             elif path in _CHECKS and self.command == "POST":
@@ -302,13 +305,26 @@ class _Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise BadRequest("body must be a JSON object")
             # A per-session credential binds the session: the body cannot name another.
+            started = time.monotonic()
             out = getattr(self.server.engine, method)(caller, body, session=session)
+            _count(out, started)
         except (BadRequest, ValueError) as exc:
             self._send(400, decision("block", "pdp.bad_request", [str(exc)]))
             return
         finally:
             self.server.release(caller)
         self._send(200, out)
+
+    def _metrics(self) -> None:
+        """Prometheus text; the same bearer token as the checks (label values carry no input)."""
+        if self.server.identify(bearer_token(self.headers.get("Authorization", ""))) is None:
+            self._fail(401, "pdp.unauthorized", "missing or unknown bearer token")
+            return
+        self._send(
+            200,
+            metrics.render().encode(),
+            {"Content-Type": "text/plain; version=0.0.4; charset=utf-8"},
+        )
 
     def _admitted(self, caller: str) -> bool:
         """Take a quota slot for ``caller``, or answer 429 (or 503) and return False."""
@@ -407,6 +423,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(403, decision("block", "pdp.bad_request", [why]))
                 return
             try:
+                started = time.monotonic()
                 out = self.server.engine.check_tool_call(
                     caller,
                     {
@@ -420,6 +437,7 @@ class _Handler(BaseHTTPRequestHandler):
             except (BadRequest, ValueError) as exc:
                 self._send(403, decision("block", "pdp.bad_request", [str(exc)]))
                 return
+            _count(out, started)
             if out["action"] not in ("allow", "log"):
                 self._send(403, out)  # ask: Envoy has no one to ask
                 return
@@ -428,6 +446,12 @@ class _Handler(BaseHTTPRequestHandler):
         if len(verdicts) == 1 and verdicts[0].get("credential"):
             headers["x-agentsec-credential"] = verdicts[0]["credential"]
         self._send(200, decision("allow", None, []), headers)
+
+
+def _count(out: Mapping[str, Any], started: float) -> None:
+    metrics.record_decision(
+        "pdp", out["action"], out.get("reason_code"), time.monotonic() - started
+    )
 
 
 def tls_context(cert: str, key: str, client_ca: str | None = None) -> ssl.SSLContext:

@@ -6,6 +6,7 @@
 - PDP session lease is fenced. Each session write is atomic on the lease's owner token, and release deletes only the releaser's own lease. A check that runs past its 30 s lease now fails closed. Before, it could overwrite a newer check's taint or call counts, or delete the new holder's lease.
 - PDP per-caller in-flight quota: a release after the count expired no longer leaves the counter without a TTL. Before, leaked slots could lock a caller out for good.
 - A per-session or scoped credential nested deeply enough to raise `RecursionError` is now refused cleanly.
+- `agentsec pdp keygen` creates `<out>.pub` with mode 0644 whatever the umask (it was 0666 under umask 000, so anyone could swap the verify key). The command never overwrites the file or follows a link planted there. If the `.pub` already exists, no private key is left behind.
 - `examples/deploy/envoy-istio`: Envoy and Istio strip client-sent `x-agentsec-credential` and `x-agentsec-decision` before ext_authz.
 
 ## Changed

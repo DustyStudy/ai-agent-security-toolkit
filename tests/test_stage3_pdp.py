@@ -336,3 +336,35 @@ def test_envoy_examples_strip_client_sent_agentsec_headers() -> None:
         text = json.dumps(docs)
         for header in ("x-agentsec-credential", "x-agentsec-decision"):
             assert json.dumps({"remove": header}) in text, (path.name, header)
+
+
+# -- M2 ---------------------------------------------------------------------------------------
+def test_keygen_public_key_is_0644_and_never_overwritten(tmp_path, monkeypatch) -> None:
+    """M2: <out>.pub is created 0644 with O_EXCL, whatever the umask, and an existing file
+    (or a link planted in its place) is neither followed nor overwritten."""
+    from agentsec.cli import main
+
+    real_open = os.open
+    modes: dict[str, tuple[int, int]] = {}
+
+    def spy(path, flags, mode=0o777):  # type: ignore[no-untyped-def]
+        modes[Path(path).name] = (flags, mode)
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", spy)
+    old = os.umask(0) if os.name == "posix" else None
+    try:
+        assert main(["pdp", "keygen", "--out", str(tmp_path / "k.pem")]) == 0
+    finally:
+        if old is not None:
+            os.umask(old)
+    flags, mode = modes["k.pem.pub"]
+    assert mode == 0o644 and flags & os.O_EXCL and flags & os.O_CREAT
+    if os.name == "posix":
+        assert (tmp_path / "k.pem.pub").stat().st_mode & 0o777 == 0o644
+    # An existing .pub stays as it was, and no private key is left behind.
+    (tmp_path / "j.pem.pub").write_bytes(b"planted")
+    with pytest.raises(FileExistsError):
+        main(["pdp", "keygen", "--out", str(tmp_path / "j.pem")])
+    assert (tmp_path / "j.pem.pub").read_bytes() == b"planted"
+    assert not (tmp_path / "j.pem").exists()

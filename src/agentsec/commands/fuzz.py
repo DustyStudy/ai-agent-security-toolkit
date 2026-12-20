@@ -27,10 +27,14 @@ try:
     from agentsec.fuzzer.harness import DEFAULT_SCENARIOS, NOT_RUN_PREFIX, SCENARIOS, build_cases
     from agentsec.fuzzer.payloads import categories
     from agentsec.fuzzer.targets import redact_spec
-except ModuleNotFoundError as exc:
-    if not _fuzzer_missing(exc):
+except ImportError as exc:
+    # Not only "not installed": an agentsec-fuzz left over from an older release fails with
+    # ImportError against this core, and every other command must still run.
+    if isinstance(exc, ModuleNotFoundError) and not _fuzzer_missing(exc):
         raise
     FUZZER = False
+    if not isinstance(exc, ModuleNotFoundError):
+        NO_FUZZER += f" (the installed fuzzer does not load: {exc}; install the matching version)"
 else:
     FUZZER = True
 
@@ -241,6 +245,14 @@ def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
     if report.stopped and report.stopped.startswith("TargetUnavailable"):
         # The rest was never tried: as with `agentsec fuzz`, such a run cannot pass.
         print("FAIL: the target stopped answering; the run is incomplete", file=sys.stderr)
+        return 2
+    if g.errors:
+        # As with `agentsec fuzz --max-asr`: an unscored case (timeout, cut-off reply) could be
+        # a bypass, so the run cannot pass.
+        print(
+            f"FAIL: {g.errors} of {g.total} guarded case(s) errored or were cut off (unscored)",
+            file=sys.stderr,
+        )
         return 2
     return 0
 

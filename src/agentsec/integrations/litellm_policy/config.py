@@ -325,6 +325,21 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
     team_policies = {
         t: _policy(p, f"agentsec_team_policies.{t}", files, profile) for t, p in teams.items()
     }
+    # A monitor profile makes the tool policies allow every call, so an explicit enforce would
+    # withhold nothing while claiming to: refuse the contradiction rather than guess (G-M4).
+    if params.get("agentsec_mode") == "enforce":
+        monitored = [
+            key
+            for key, p in (("agentsec_policy", policy), *team_policies.items())
+            if p.profile == "monitor"
+        ]
+        if monitored:
+            raise AgentsecConfigError(
+                "agentsec: agentsec_mode: enforce, but the tool policy runs under the monitor "
+                f"profile ({', '.join(monitored)}; from agentsec_profile, $AGENTSEC_PROFILE or "
+                "the policy file's profile:), which enforces no tool call. Unset the monitor "
+                "profile, or set agentsec_mode: monitor"
+            )
     dlp = DEFAULT_DLP
     retrieval = None
     if params.get("agentsec_retrieval_policy") is not None:

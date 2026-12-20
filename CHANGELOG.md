@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- `AuditLogger.log` writes large records at redaction speed again. On a 200k-character text of short lines (CSV, Markdown tables, `KEY=value` dumps), the audit logger's command-line value pass rescanned words on every line, which is quadratic. A CSV-shaped text took about 6.6 s against 0.33 s for `redact_text`, and a `.env`-shaped one took minutes. It now takes 0.5 s. What gets redacted and the record bytes are unchanged.
+
 ## [0.26.0] - 2026-12-19
 
 Nine lanes of work: gateway identity from a proxy, detection (classifier, honeytokens, egress allowlist, reason codes), a keyed and anchored audit log, security profiles with learn and replay, information-flow control, a policy decision point with SDKs, framework integrations and plugins, false-positive rates in every evaluation report, and a smaller package (no fuzzer, threat-model generator, model pinning, accounts or dashboard), then a three-round security review of all of it (the Security section). Minor release with breaking changes: read the upgrade notes.

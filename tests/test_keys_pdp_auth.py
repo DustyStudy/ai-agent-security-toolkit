@@ -101,6 +101,26 @@ def test_request_reload_skips_the_poll_wait(tmp_path) -> None:
     assert auth.find_caller(tf, B) == "ci"
 
 
+def test_same_size_rewrite_in_one_mtime_tick_is_seen(tmp_path) -> None:
+    # Coarse file times (Windows runners): a rotated token of the same length, written in the
+    # same tick, leaves mtime and size unchanged. The reload must still pick it up.
+    f = tmp_path / "tokens"
+    f.write_text(f"ci {A}\n", encoding="utf-8")
+    st = f.stat()
+    clock = Clock()
+    tf = _tf(f, clock, poll_s=2.0)
+    f.write_text(f"ci {B}\n", encoding="utf-8")
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert f.stat().st_size == st.st_size
+    clock.mono += 2.0
+    assert auth.find_caller(tf, B) == "ci"  # the poll path
+    assert auth.find_caller(tf, A) is None
+    f.write_text(f"ci {A}\n", encoding="utf-8")
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    tf.request_reload()  # the SIGHUP path, inside one poll interval
+    assert auth.find_caller(tf, A) == "ci"
+
+
 def test_session_credential_identity_expiry_and_rotation() -> None:
     old, new = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
     ring = keys.KeyRing(verify=[keys.public_pem(old), keys.public_pem(new)])

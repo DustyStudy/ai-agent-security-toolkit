@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import hmac
 import json
 import logging
 import math
-import os
 import threading
 import time
 import uuid
@@ -184,7 +184,7 @@ class TokenFile(Mapping[str, str]):
     changes, plus the keys that verify per-session credentials. Pass it where a token dict
     goes: ``PdpServer(..., tokens=TokenFile(path))``.
 
-    ``poll_s``: how often the file's mtime and size are checked (every OS; also call
+    ``poll_s``: how often the file's contents are checked (every OS; also call
     :meth:`request_reload`, e.g. from a SIGHUP handler, to re-read at the next request).
     """
 
@@ -207,7 +207,7 @@ class TokenFile(Mapping[str, str]):
         self._clock, self._monotonic = clock, monotonic
         self._lock = threading.Lock()
         self._entries: dict[str, tuple[str, float | None]] = {}
-        self._stamp: tuple[int, int] | None = None
+        self._stamp: bytes | None = None  # SHA-256 of the loaded file
         self._checked = monotonic()
         self._force = False
         if self.path is not None:
@@ -215,11 +215,11 @@ class TokenFile(Mapping[str, str]):
             if not self._entries:
                 raise ValueError("token file holds no tokens")
 
-    def _read(self) -> tuple[dict[str, tuple[str, float | None]], tuple[int, int]]:
+    def _read(self) -> tuple[dict[str, tuple[str, float | None]], bytes]:
         if self.path is None:
             raise ValueError("no token file")
-        st = os.stat(self.path)
-        return _parse(self.path.read_text(encoding="utf-8")), (st.st_mtime_ns, st.st_size)
+        raw = self.path.read_bytes()
+        return _parse(raw.decode("utf-8")), hashlib.sha256(raw).digest()
 
     def request_reload(self) -> None:
         """Re-read the file at the next lookup. Safe to call from a signal handler."""
@@ -248,9 +248,10 @@ class TokenFile(Mapping[str, str]):
         if not self._force and now - self._checked < self.poll_s:
             return
         self._checked, self._force = now, False
+        # Compare contents, not mtime and size: a same-length token rotated within one
+        # file-time tick (coarse on Windows) leaves both unchanged. The file is small.
         try:
-            st = os.stat(self.path)
-            changed = (st.st_mtime_ns, st.st_size) != self._stamp
+            changed = hashlib.sha256(self.path.read_bytes()).digest() != self._stamp
         except OSError:
             changed = True  # reload() logs it and keeps the old tokens
         if changed:

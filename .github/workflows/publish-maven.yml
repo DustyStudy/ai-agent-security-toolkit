@@ -1,7 +1,9 @@
 name: Publish Maven Central (io.github.dustystudy:agentsec-pdp)
 
-# Push a tag like sdk-java-v0.26.0 to sign sdks/java and publish it to Maven Central
-# through the Central Portal.
+# MANUAL DISPATCH ONLY: pushing a tag does not run this. Run it from the Actions UI with
+# "Use workflow from" set to a tag like sdk-java-v0.26.0 to sign sdks/java and publish it
+# to Maven Central through the Central Portal. It needs Central Portal credentials, so the
+# owner decides whether to keep this workflow at all.
 #
 # THE ONE STATIC-CREDENTIAL EXCEPTION: the Central Portal has no OIDC trusted publishing.
 # Its documented publishing path (central-publishing-maven-plugin) authenticates only with
@@ -12,9 +14,7 @@ name: Publish Maven Central (io.github.dustystudy:agentsec-pdp)
 # tags only) and only the publish job reads them. Replace them with OIDC once Central
 # offers it.
 on:
-  push:
-    tags: ["sdk-java-v*"]
-  workflow_dispatch: # run it against a sdk-java-v* tag; any other ref stops at the tag check
+  workflow_dispatch: # pick a sdk-java-v* tag as the ref; any other ref stops at the tag check
 
 permissions:
   contents: read

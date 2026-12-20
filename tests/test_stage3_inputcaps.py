@@ -11,14 +11,19 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import socket
+import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
 from agentsec.cli import main
 from agentsec.commands import pdp as cli_pdp
 from agentsec.integrations import claude_code
+from tests.conftest import child_pythonpath
 from tests.test_claude_code_hook import cli_args, pre, state, workspace
 from tests.test_l5_pdp import AUTH, LIVE_S, FakeClient, engine, key, req, server
 
@@ -82,6 +87,59 @@ def test_hook_input_over_the_cap_blocks_unread_and_taints(monkeypatch, capsys, c
     # It may be a tool result the model has already seen: its session is tainted.
     record = claude_code._state_file(state, "s1").read_text()
     assert "tool result not parsed" in record
+
+
+def pipe_to_hook(raw: bytes, cli_args) -> tuple[int, str, float]:
+    """Run ``agentsec hook`` as a real process with ``raw`` on a real stdin pipe."""
+    command = [sys.executable, "-m", "agentsec.cli", "hook", *cli_args]
+    env = {**os.environ, "PYTHONPATH": child_pythonpath()}
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+    )
+    out: dict[str, bytes] = {}
+
+    def write() -> None:
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(raw)
+            proc.stdin.close()
+        except OSError:
+            pass  # the child stopped reading at the cap (BrokenPipe, or EINVAL on Windows)
+
+    def drain(name: str, stream) -> None:
+        out[name] = stream.read()
+
+    threads = [
+        threading.Thread(target=write, daemon=True),
+        threading.Thread(target=drain, args=("err", proc.stderr), daemon=True),
+        threading.Thread(target=drain, args=("out", proc.stdout), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    code = proc.wait(timeout=60)
+    for t in threads:
+        t.join(60)
+    return code, out.get("err", b"").decode("utf-8", "replace"), time.monotonic() - started
+
+
+def test_a_real_9_mib_event_is_refused_at_the_real_cap_and_7_9_mib_is_not(cli_args):
+    cap = claude_code.MAX_EVENT_BYTES
+
+    def bash_event(size: int) -> bytes:
+        raw = json.dumps(pre("Bash", command="")).encode()
+        raw = json.dumps(pre("Bash", command="x" * (size - len(raw)))).encode()
+        assert len(raw) == size
+        return raw
+
+    code, err, took = pipe_to_hook(bash_event(9 << 20), cli_args)
+    assert code == 2, err
+    assert f"hook input over {cap} bytes" in err
+    assert took < 15, took
+
+    code, err, _ = pipe_to_hook(bash_event(int(7.9 * (1 << 20))), cli_args)
+    assert code in (0, 2), err  # allowed, or a policy decision
+    assert f"hook input over {cap} bytes" not in err
 
 
 def run_remote(monkeypatch, capsys, raw, tmp_path):

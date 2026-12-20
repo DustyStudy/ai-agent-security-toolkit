@@ -13,6 +13,9 @@ Unlike :func:`agentsec.integrations.langchain.guard_tools`, this also covers too
 and tools with injected arguments (``InjectedState``, ``InjectedToolCallId``): ``ToolNode``
 injects those after the hook, so the guard sees only what the model sent.
 
+A subgraph with its own ``ToolNode`` takes ``hooks.child()``: what its tools read taints this
+conversation too (docs/MULTI_AGENT.md).
+
 Requires ``langgraph`` (``ToolNode`` hooks need langgraph-prebuilt 1.0 or later).
 """
 
@@ -41,6 +44,13 @@ class GuardedToolCalls:
         _warn_if_shared(session)
         self.guard = guard
         self.session = session
+
+    def child(self) -> GuardedToolCalls:
+        """Hooks for a subgraph's ``ToolNode``: their own call counters, and taint and labels
+        shared both ways with this conversation (:func:`agentsec.flow.handoff.child`)."""
+        from agentsec.flow.handoff import child
+
+        return GuardedToolCalls(self.guard, child(self.session or self.guard.default_session))
 
     @staticmethod
     def _call(request: Any) -> ToolCall:

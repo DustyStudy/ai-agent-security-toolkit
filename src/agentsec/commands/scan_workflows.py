@@ -8,13 +8,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from agentsec.commands._scan_shim import need_scan
 from agentsec.configscan import show
-from agentsec.inventory import findings_sarif
 
 ORDER = 60
 
 
 def cmd_scan_workflows(args: argparse.Namespace) -> int:
+    if not need_scan("agentsec scan-workflows"):
+        return 1
+    from agentsec.inventory import findings_sarif
     from agentsec.workflowscan import scan_workflows, workflow_files
 
     try:

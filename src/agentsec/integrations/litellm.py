@@ -15,6 +15,7 @@ import functools
 import json
 import os
 import threading
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from types import MappingProxyType
@@ -51,8 +52,13 @@ from agentsec.integrations.litellm_policy import (
 from agentsec.integrations.litellm_policy import (
     mark as _mark,
 )
-from agentsec.integrations.litellm_rag import fence_retrieved
+from agentsec.integrations.litellm_rag import fence_retrieved, retrieval_taint
 from agentsec.middleware import redact as redact_rules
+
+try:  # core metrics (agentsec >= 1.0); an older core runs without them
+    from agentsec import metrics
+except ImportError:  # pragma: no cover
+    metrics = None  # type: ignore[assignment,unused-ignore]
 
 __all__ = ["AgentsecConfigError", "AgentsecGuardrail"]
 
@@ -363,7 +369,8 @@ class AgentsecGuardrail(CustomGuardrail):
             for key in ("litellm_metadata", "metadata"):
                 bucket = request_data.get(key)
                 if isinstance(bucket, dict) and isinstance(mark := bucket.get(TAINT_KEY), _Mark):
-                    bucket[TAINT_KEY] = _Mark((*mark, "retrieved:vector_store"), mark.offered)
+                    sources = ("retrieved:vector_store", *retrieval_taint(call))
+                    bucket[TAINT_KEY] = _Mark((*mark, *sources), mark.offered)
                     return
             raise RuntimeError("retrieved context for a request with no agentsec mark")
 
@@ -613,6 +620,13 @@ class AgentsecGuardrail(CustomGuardrail):
         except Exception:  # noqa: BLE001 - no thread: no record
             self._error_slots.release()
 
+    @staticmethod
+    def _decided(action: str, code: str | None, started: float) -> None:
+        """One check decision into agentsec.metrics (labels are bounded there, no user text)."""
+        if metrics is not None:
+            with contextlib.suppress(Exception):
+                metrics.record_decision("litellm", action, code, time.perf_counter() - started)
+
     async def _guarded(
         self,
         data: dict[str, Any],
@@ -623,9 +637,12 @@ class AgentsecGuardrail(CustomGuardrail):
     ) -> None:
         """Run a check: a block becomes LiteLLM's error or notice, any failure fails closed in
         enforce mode with no exception text for the client (monitor mode lets it through)."""
+        started = time.perf_counter()
         try:
             await work()
+            self._decided("allow", None, started)
         except Blocked as b:
+            self._decided("block", b.code, started)
             if b.passthrough and not data.get("stream"):
                 self.raise_passthrough_exception(
                     violation_message=b.message, request_data=data, original_response=response
@@ -633,6 +650,7 @@ class AgentsecGuardrail(CustomGuardrail):
             detail = {"error": f"agentsec: {b.message} [agentsec:{b.code}]"}
             raise HTTPException(status_code=b.status, detail=detail) from None
         except Exception as exc:  # incl. TimeoutError and a failed write-back or audit write
+            self._decided("block" if self._checker.enforce else "log", "internal_error", started)
             self._record_error(data, stage, exc, who)
             if self._checker.enforce:
                 raise HTTPException(status_code=500, detail=dict(_INTERNAL)) from None

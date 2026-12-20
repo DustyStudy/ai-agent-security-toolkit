@@ -81,6 +81,15 @@ _ACTIONS = frozenset({"allow", "log", "ask", "block"})
 _REPLICA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # agreed with the gateway (L1)
 # reason_code, remediation, agent_id: longer text is cut and its SHA-256 kept, like a data key.
 TOP_FIELD_CHARS = 512
+# A string is cut to its kept length plus this many chars before it is redacted: the rest is
+# dropped from the record anyway, and a secret across the kept length is still read whole.
+REDACT_LOOKAHEAD = 4096
+# Chars redacted per record (keys, values and argv lines). Redaction CPU grows with chars, so
+# a char budget bounds it where a field count would not (256 fields of 8k chars is 2M). Past
+# it each string is RECORD_CAP_MARKER: dropped, never written unredacted.
+MAX_RECORD_CHARS = 1 << 20
+RECORD_CAP_MARKER = "[TRUNCATED:record_cap]"
+_RECORD = threading.local()  # .budget: chars left to redact in the record this thread builds
 # A keyed chain changes keys only through this record: written under the new key, it carries
 # ``rotation`` = {from, to, sig}, where sig is the old key's HMAC over the new key_id, bound to
 # the record's seq and prev_hash (see rotation_sig).
@@ -397,6 +406,22 @@ def rotation_sig(old_key: bytes, seq: Any, prev_hash: Any, old_kid: str, new_kid
         "to": new_kid,
     }
     return hmac.new(old_key, _canonical(msg), hashlib.sha256).hexdigest()
+
+
+def _kept(text: str, limit: int, cut: bool) -> str:
+    """The first ``limit`` chars of redacted ``text``. Of a text cut before redaction, also
+    REDACT_LOOKAHEAD fewer than it has: a secret the cut split may not have matched, and a
+    long redaction before it (a key block) would otherwise shift it into the kept part."""
+    return text[: max(min(limit, len(text) - REDACT_LOOKAHEAD), 0) if cut else limit]
+
+
+def _spend(chars: int) -> bool:
+    """Take ``chars`` from the record's redaction budget: False once it is spent."""
+    left = getattr(_RECORD, "budget", None)
+    if left is None:  # not inside log()
+        return True
+    _RECORD.budget = left - chars
+    return left >= chars
 
 
 def _sha256(text: str) -> str:
@@ -842,6 +867,7 @@ class AuditLogger:
         """Append one record. ``fields`` (positional, so a ``data`` key can never set it): the
         optional top-level fields in ``RECORD_FIELDS`` (``reason_code``, ``action``, ``risk``,
         ``would_block``; ``agent_id`` and ``replica_id`` default to this logger's)."""
+        _RECORD.budget = MAX_RECORD_CHARS
         top = self._top_fields(fields or {})
         head = self._head
         with head.lock:
@@ -857,6 +883,7 @@ class AuditLogger:
                 **top,
                 "prev_hash": head.prev_hash,
             }
+            _RECORD.budget = None
             if head.secret is not None:
                 record["alg"] = HMAC_ALG
                 record["key_id"] = head.kid
@@ -971,12 +998,17 @@ class AuditLogger:
             except RecursionError:
                 return "[REDACTED:too_deep]"
         text = _key_text(value)
+        cut = len(text) > TOP_FIELD_CHARS + REDACT_LOOKAHEAD
+        if cut:  # as _redact_head: the cut tail is dropped and the kept part is short of it
+            text = text[: TOP_FIELD_CHARS + REDACT_LOOKAHEAD]
         if self._redact:
             try:
                 text = self._redact_escaped(_relabel_json(text))
                 text = _redact_spans(text, _named_values(text))
             except RecursionError:
                 return "[REDACTED:too_deep]"
+        if cut:
+            return f"{_kept(text, TOP_FIELD_CHARS, cut)}...sha256:{_sha256(text)}"
         if len(text) > TOP_FIELD_CHARS:
             return f"{text[:TOP_FIELD_CHARS]}...sha256:{_sha256(text)}"
         return text
@@ -1187,6 +1219,13 @@ class AuditLogger:
                 )
             return [(f.start, f.end, f.kind) for f in found] + _named_values(text, argv=True)
 
+        # Each part is cut as _redact_head cuts it: its tail is dropped from the record. The
+        # line is not cut, as the parts after a cut would be logged with their flags unread;
+        # the record budget bounds it instead.
+        whole, cap = parts, self._max_field_chars + REDACT_LOOKAHEAD
+        parts = [p[:cap] for p in parts]
+        if not _spend(sum(map(len, parts)) + len(parts)):
+            return [RECORD_CAP_MARKER] * len(parts)
         merged: list[list[Any]] = []
         for a, b, kind in sorted(_argv_only(parts, find)):
             if merged and a < merged[-1][1]:
@@ -1202,6 +1241,13 @@ class AuditLogger:
                 lo, hi = max(a - starts[i], 0), min(b - starts[i], len(parts[i]))
                 if lo < hi:  # a span may start or end on the space between two parts
                     out[i] = out[i][:lo] + f"[REDACTED:{kind}]" + out[i][hi:]
+        # A part left alone is returned whole (its cleaning cuts it); a redacted one that was cut
+        # is trimmed as _kept trims, so the cut cannot leave a split secret in view.
+        for i, (w, p, o) in enumerate(zip(whole, parts, out, strict=True)):
+            if o is p:
+                out[i] = w
+            elif len(w) > cap:
+                out[i] = _kept(o, self._max_field_chars, True)
         return out
 
     def _clean_item(self, key: Any, value: Any, keep: bool) -> Any:
@@ -1225,18 +1271,25 @@ class AuditLogger:
         # Custom detectors apply to data, not to the actor, session id or event name: an
         # employee-ID pattern must not erase who did what. A key is read like a value: JSON or
         # repr text in it keeps its labels.
-        text = (
-            self._redact_escaped(_relabel_json(_key_text(key))) if self._redact else _key_text(key)
-        )
+        text = _key_text(key)
+        cut = len(text) > self._max_field_chars + REDACT_LOOKAHEAD
+        if cut:  # as _redact_head: the cut tail is dropped and the kept part is short of it
+            text = text[: self._max_field_chars + REDACT_LOOKAHEAD]
+        if self._redact:
+            if not _spend(len(text)):
+                return RECORD_CAP_MARKER
+            text = self._redact_escaped(_relabel_json(text))
         # A key carries content as easily as a value, so it gets the same length policy. The
         # hash stays in the key, so two long keys cannot collapse into one. A literal
         # "sha256:..." key is hashed too, so it cannot pose as another key's hash.
         if (
             not self._log_content
             and not keep
-            and (len(text) > self._preview_chars or text.startswith("sha256:"))
+            and (cut or len(text) > self._preview_chars or text.startswith("sha256:"))
         ):
             return f"sha256:{_sha256(text)}"
+        if cut:
+            return f"{_kept(text, self._max_field_chars, cut)}...sha256:{_sha256(text)}"
         if len(text) > self._max_field_chars:
             return f"{text[: self._max_field_chars]}...sha256:{_sha256(text)}"
         return text
@@ -1331,14 +1384,38 @@ class AuditLogger:
         out.append(deepest[cursor:])
         return self._redact_data("".join(out))
 
-    def _clean_str(self, text: str, keep: bool = False) -> Any:
+    def _redact_head(self, text: str, keep_chars: int) -> tuple[str | None, int, bool]:
+        """``text`` cut to ``keep_chars`` + REDACT_LOOKAHEAD, then redacted, so a huge string
+        costs what a short one does. Returns (text, its length with the cut tail counted,
+        whether it was cut); text is None past the record's budget."""
+        size = len(text)
+        cut = size > keep_chars + REDACT_LOOKAHEAD
+        if cut:
+            text = text[: keep_chars + REDACT_LOOKAHEAD]
         if self._redact:
+            if not _spend(len(text)):
+                return None, 0, False
             # Data only: the actor (often an address) goes through _clean_key and stays.
             text = self._redact_escaped(_relabel_json(text))
             # After the label rules, so a value they redact whole is not cut first.
             text = _redact_spans(text, _named_values(text))
-        if not self._log_content and not keep and len(text) > self._preview_chars:
-            return {"sha256": _sha256(text), "length": len(text)}
+        if not cut:
+            return text, len(text), False
+        return text, len(text) + size - keep_chars - REDACT_LOOKAHEAD, True
+
+    def _clean_str(self, text: str, keep: bool = False) -> Any:
+        cleaned, length, cut = self._redact_head(text, self._max_field_chars)
+        if cleaned is None:
+            return RECORD_CAP_MARKER
+        text = cleaned
+        if not self._log_content and not keep and length > self._preview_chars:
+            return {"sha256": _sha256(text), "length": length}
+        if cut:
+            return {
+                "truncated": _kept(text, self._max_field_chars, cut),
+                "sha256": _sha256(text),
+                "length": length,
+            }
         if len(text) > self._max_field_chars:
             return {
                 "truncated": text[: self._max_field_chars],

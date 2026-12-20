@@ -75,6 +75,21 @@ class AgentMiddleware:
         plugins: Sequence[str] = (),
     ) -> None:
         self.guard = guard
+        # Policy checks run inside ToolGuard: an allowed one the guard did not load would
+        # otherwise be skipped without a word.
+        loaded = guard.policy_checks if guard is not None else {}
+        checks = [
+            p
+            for p in plugins
+            if isinstance(p, str)
+            and p.startswith("agentsec.policy_checks:")
+            and p.split(":", 1)[1] not in loaded
+        ]
+        if checks:
+            raise _plugins.PluginError(
+                f"AgentMiddleware(plugins=) does not load policy checks {checks}: build the guard "
+                "with ToolGuard.from_config(policy, config) and pass it as guard="
+            )
         self.plugin_scanners = [
             (name, _plugins.instance(obj))
             for name, obj in _plugins.load("agentsec.scanners", plugins).items()

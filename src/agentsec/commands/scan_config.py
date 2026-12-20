@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from agentsec.commands._scan_shim import INSTALL, have_scan, need_scan
+from agentsec import configscan
+from agentsec.commands._scan_shim import INSTALL, need_scan
 from agentsec.configscan import (
     ACCEPTABLE,
     ConfigFinding,
@@ -30,8 +31,14 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
         return 1
     if args.sarif and not need_scan("scan-config --sarif"):
         return 1
-    if not have_scan():  # the model-server checks are not registered either
-        print(f"note: model-server checks need agentsec-scan: {INSTALL}", file=sys.stderr)
+    if not configscan.INFRA and not args.no_model_servers:
+        # 0.26 ran these checks and exited 1 on their findings: skipping them must be asked for.
+        print(
+            "error: scan-config's model-server checks are in the agentsec-scan package, which "
+            f"is not installed.\n  {INSTALL}\n  or pass --no-model-servers to scan without them",
+            file=sys.stderr,
+        )
+        return 2
     if args.update_pins and not args.pins:
         print("error: --update-pins needs --pins FILE", file=sys.stderr)
         return 2
@@ -121,7 +128,19 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
         return 1
     try:
         # Only acceptances still in use are kept: one whose entry changed has lapsed.
-        save_pins(args.pins, scan.fingerprints, {f.item: accepted[f.item] for f in waived})
+        keep = {f.item: accepted[f.item] for f in waived}
+        if not configscan.INFRA:
+            # No model-server check ran, so its acceptances were not tested: keep them while
+            # the entry is unchanged rather than drop a review a full install still needs.
+            for item_id, record in accepted.items():
+                entry = scan.items.get(item_id)
+                if (
+                    entry is not None
+                    and record.get("fingerprint") == entry.fingerprint
+                    and "modelserver" in record.get("kinds", "").split(",")
+                ):
+                    keep.setdefault(item_id, record)
+        save_pins(args.pins, scan.fingerprints, keep)
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -156,6 +175,12 @@ def register(sub: Any) -> None:
         action="store_true",
         help="Also flag Qdrant, Weaviate, Milvus and Chroma deployments (compose, .env, config "
         "files) with authentication off or an example credential. Not pinned or acceptable.",
+    )
+    sc.add_argument(
+        "--no-model-servers",
+        action="store_true",
+        help="Scan without the model-server checks when agentsec-scan is not installed "
+        "(otherwise that exits 2).",
     )
     sc.add_argument("--json", action="store_true", help="Print findings as JSON.")
     sc.add_argument("--sarif", metavar="FILE", help="Also write the findings as SARIF 2.1.0.")

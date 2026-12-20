@@ -266,17 +266,87 @@ def test_detector_gate_keeps_a_linear_grouped_pattern():
     DlpPolicy.from_dict({"detectors": [entry]})
 
 
-# G-L6: violation messages reach the audit log, so they carry no host from the answer.
-def test_url_violation_messages_hold_no_host():
-    from agentsec.middleware.validators import EgressAllowlistValidator, ExfilLinkValidator
+_GL6_KEY = b"k" * 32
+_GL6_KEY2 = b"j" * 32
 
-    canary = "zx81canary4417q"
+
+def _redact_hmac(key: bytes, value: str) -> str:
+    """The documented formula, written out: HMAC-SHA256 under HMAC(key, label), 16 hex."""
+    import hashlib
+    import hmac
+
+    derived = hmac.new(key, b"agentsec-redact-v1", hashlib.sha256).digest()
+    return hmac.new(derived, value.encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def _plain_and_dlp(key: bytes, *values: str) -> set[str]:
+    """What a fingerprint must never equal: a plain SHA-256 and the DLP match fingerprint."""
+    import hashlib
+    import hmac
+
+    out = set()
+    for value in values:
+        out.add(hashlib.sha256(value.encode()).hexdigest()[:16])
+        out.add(hmac.new(key, value.encode(), hashlib.sha256).hexdigest()[:16])
+    return out
+
+
+def _url_findings(key: bytes | None, canary: str):
+    from agentsec.middleware.validators import (
+        BlocklistLinkValidator,
+        EgressAllowlistValidator,
+        ExfilLinkValidator,
+    )
+    from agentsec.sandbox.blocklist import Blocklist
+
     text = f"![x](https://{canary}.evil.example/p.png) [l](https://{canary}.evil.example/)"
-    found = ExfilLinkValidator(["ok.com"]).check(text)
-    found += EgressAllowlistValidator(["ok.com"]).check(text)
-    assert len(found) >= 3 and {"external image URL", "external URL"} <= {v.message for v in found}
+    blocklist = Blocklist.from_entries(domains=["evil.example"])
+    found = ExfilLinkValidator(["ok.com"], fingerprint_key=key).check(text)
+    found += EgressAllowlistValidator(["ok.com"], fingerprint_key=key).check(text)
+    found += BlocklistLinkValidator(blocklist, fingerprint_key=key).check(text)
+    assert len(found) >= 4 and {"external image URL", "external URL"} <= {v.message for v in found}
+    assert "blocklisted URL" in {v.message for v in found}
+    return found
+
+
+# G-L6: violation messages reach the audit log, so they carry no host from the answer, and
+# the detail only a keyed fingerprint of it (a plain hash of a domain is reversed from a list).
+def test_url_violation_messages_hold_no_host():
+    canary = "zx81canary4417q"
+    host = f"{canary}.evil.example"
+    for v in _url_findings(None, canary):
+        assert canary not in v.message and canary not in str(v.detail), v
+        # No key: no fingerprint at all, never a plain hash.
+        assert not {"host_hmac", "host_sha256", "host"} & set(v.detail or {}), v
+    bad = _plain_and_dlp(_GL6_KEY, host)
+    found = _url_findings(_GL6_KEY, canary)
     for v in found:
         assert canary not in v.message and canary not in str(v.detail), v
+        assert v.detail["host_hmac"] == _redact_hmac(_GL6_KEY, host), v
+        assert not bad & set(map(str, v.detail.values())), v
+    other = {v.detail["host_hmac"] for v in _url_findings(_GL6_KEY2, canary)}
+    assert other.isdisjoint({v.detail["host_hmac"] for v in found})
+
+
+def test_redact_hmac_is_not_the_dlp_fingerprint():
+    from agentsec.middleware.dlp import DlpPolicy
+
+    fp = DlpPolicy(fingerprint_key=_GL6_KEY)._fingerprint("zx81canary4417q.evil.example")
+    assert fp is not None and fp.split(":")[1] != _redact_hmac(
+        _GL6_KEY, "zx81canary4417q.evil.example"
+    )
+
+
+def test_dlp_hash_purpose_redact_prints_the_detail_fingerprint(monkeypatch, capsys):
+    import io
+    import sys
+
+    from agentsec.cli import main
+
+    monkeypatch.setenv("GL6_KEY", _GL6_KEY.decode())
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b'"open"\n'), encoding="utf-8"))
+    assert main(["dlp", "hash", "--key", "env:GL6_KEY", "--purpose", "redact"]) == 0
+    assert capsys.readouterr().out.strip() == _redact_hmac(_GL6_KEY, '"open"')
 
 
 # G-M2: Python-Markdown renders the HTML in a tilde fence, or in a backtick block with a
@@ -330,16 +400,26 @@ _GL6_NEEDLE = "zx81plain4417q"
 
 
 @pytest.mark.parametrize(
-    ("doc", "keyword", "needle"),
+    ("doc", "keyword", "needle", "instance"),
     [
-        ({"action": _GL6_NEEDLE}, "enum", _GL6_NEEDLE),
-        ({"action": "open", "note": _GL6_NEEDLE}, "maxLength", _GL6_NEEDLE),
-        ({"action": "open", "code": _GL6_NEEDLE.upper()}, "pattern", _GL6_NEEDLE.upper()),
-        ({"action": "open", "n": _GL6_NEEDLE}, "type", _GL6_NEEDLE),
-        ({"action": "open", _GL6_NEEDLE: 1}, "additionalProperties", _GL6_NEEDLE),
+        ({"action": _GL6_NEEDLE}, "enum", _GL6_NEEDLE, _GL6_NEEDLE),
+        ({"action": "open", "note": _GL6_NEEDLE}, "maxLength", _GL6_NEEDLE, _GL6_NEEDLE),
+        (
+            {"action": "open", "code": _GL6_NEEDLE.upper()},
+            "pattern",
+            _GL6_NEEDLE.upper(),
+            _GL6_NEEDLE.upper(),
+        ),
+        ({"action": "open", "n": _GL6_NEEDLE}, "type", _GL6_NEEDLE, _GL6_NEEDLE),
+        (
+            {"action": "open", _GL6_NEEDLE: 1},
+            "additionalProperties",
+            _GL6_NEEDLE,
+            {"action": "open", _GL6_NEEDLE: 1},
+        ),
     ],
 )
-def test_json_schema_violation_withholds_output_values(doc, keyword, needle):
+def test_json_schema_violation_withholds_output_values(doc, keyword, needle, instance):
     import json
 
     from agentsec.middleware.audit import AuditLogger, MemorySink
@@ -347,12 +427,23 @@ def test_json_schema_violation_withholds_output_values(doc, keyword, needle):
     from agentsec.middleware.validators import JsonSchemaValidator, OutputGuard
 
     text = json.dumps(doc)
-    validator = JsonSchemaValidator(_GL6_SCHEMA)
-    [v] = validator.check(text)
+    [v] = JsonSchemaValidator(_GL6_SCHEMA).check(text)
     assert needle not in v.message and needle not in json.dumps(v.detail), v
     assert keyword in v.message, v.message
-    assert v.detail["keyword"] == keyword and len(v.detail["value_sha256"]) == 16
+    assert v.detail == {"keyword": keyword}, v  # no key: no fingerprint, never a plain hash
 
+    [v1] = JsonSchemaValidator(_GL6_SCHEMA, fingerprint_key=_GL6_KEY).check(text)
+    [v1b] = JsonSchemaValidator(_GL6_SCHEMA, fingerprint_key=_GL6_KEY).check(text)
+    [v2] = JsonSchemaValidator(_GL6_SCHEMA, fingerprint_key=_GL6_KEY2).check(text)
+    assert needle not in v1.message and needle not in json.dumps(v1.detail), v1
+    mac = v1.detail["value_hmac"]
+    assert v1.detail["keyword"] == keyword and re.fullmatch("[0-9a-f]{16}", mac)
+    assert mac == v1b.detail["value_hmac"] != v2.detail["value_hmac"]
+    serialised = json.dumps(instance, sort_keys=True, ensure_ascii=False)
+    assert mac == _redact_hmac(_GL6_KEY, serialised)
+    assert mac not in _plain_and_dlp(_GL6_KEY, needle, serialised)
+
+    validator = JsonSchemaValidator(_GL6_SCHEMA, fingerprint_key=_GL6_KEY)
     sink = MemorySink()
     mw = AgentMiddleware(output_guard=OutputGuard([validator]), audit=AuditLogger(sink))
     r = mw.screen_output(text)

@@ -1,0 +1,8 @@
+# Default rules, plus one allowlisted literal: a made-up test secret used across
+# test branches. Rebases re-commit it under new SHAs, so .gitleaksignore cannot keep up.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Made-up test secret, not a credential"
+regexes = ['''^Zq3vX9pL2mN8rT5wY1bC7dF4gH6jK0sA$''']

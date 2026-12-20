@@ -776,8 +776,21 @@ def test_trickling_client_cannot_hold_a_slot(engine):
 
 def test_envoy_chunked_body_on_get_is_still_a_body(server):
     body = json.dumps(rpc("rm_rf")).encode()
-    status, _, _ = req(server, "GET", "/envoy/ext_authz/mcp", raw=iter([body]), headers=ENVOY)
-    assert status == 411  # not "200, nothing to inspect"
+    # Raw socket: the server answers 411 before the last chunk, so http.client's final send
+    # can hit a closed socket (BrokenPipe on macOS). Send it all, then read the status line.
+    head = "".join(f"{k}: {v}\r\n" for k, v in ENVOY.items())
+    s = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
+    try:
+        s.sendall(
+            f"GET /envoy/ext_authz/mcp HTTP/1.1\r\nHost: x\r\n{head}Transfer-Encoding: chunked\r\n\r\n".encode()
+            + f"{len(body):x}\r\n".encode()
+            + body
+            + b"\r\n0\r\n\r\n"
+        )
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    assert s.recv(100).split(b" ")[1] == b"411"  # not "200, nothing to inspect"
+    s.close()
     s = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
     s.sendall(
         f"GET /envoy/ext_authz/mcp HTTP/1.1\r\nHost: x\r\n{ENVOY_TOKEN_HEADER}: {TOKEN}\r\n".encode()

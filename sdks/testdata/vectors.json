@@ -124,9 +124,9 @@
     "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\n-----END PUBLIC KEY-----\n",
     "audience": "agentsec-tools",
     "token_parts": [
-      "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9",
+      "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6IjU2NDc1YWE3NTQ2MzQ3NGMifQ",
       "eyJpc3MiOiJhZ2VudHNlYy1wZHAiLCJhdWQiOiJhZ2VudHNlYy10b29scyIsInN1YiI6ImNpIiwic2lkIjoiczEiLCJ0b29sIjoic2VuZF9lbWFpbCIsImFyZ3Nfc2hhMjU2IjoiYWE2MmUwZDMzNzg4MGYwNmViYTY3ODljYjI4YTRjYTg5MGE4YTdkZDRmMTI4OTVjNjc2ZTI1YTA2MGQxMDgyMyIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMTIwLCJqdGkiOiJ2ZWN0b3ItMSJ9",
-      "JGFCpcGF1gWR2z7ZCoT4SqQPkctPtyDLX38oxOJ8oynSZEkOQ0sslzIZ_aglYoQ3RX7eaeKg0-3nsgmGdnhbDg"
+      "EY1bDaVJqgNz4o8MSMQVT5iRHdirQe5KaFWyf6k-4Hrp8hR3xUcp1jkJPTdbkjTURZq0Kwo6x5ilCqNmrb4qCg"
     ],
     "tool": "send_email",
     "arguments": {

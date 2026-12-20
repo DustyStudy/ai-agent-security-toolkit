@@ -21,9 +21,13 @@ import math
 import threading
 import time
 import uuid
+import warnings
 from collections.abc import Mapping
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from agentsec.state import StateStore
 
 ISSUER = "agentsec-pdp"
 DEFAULT_AUDIENCE = "agentsec-tools"
@@ -181,13 +185,14 @@ def _crypto() -> Any:
     return serialization
 
 
-def load_private_key(pem: bytes) -> Any:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+def load_private_key(pem: Any) -> Any:
+    """An Ed25519 private key from PEM bytes (an encrypted PEM reads its passphrase from
+    ``AGENTSEC_KEY_PASSPHRASE_FILE`` / ``AGENTSEC_KEY_PASSPHRASE``) or a key spec
+    (``file:``, ``env:``, ``kms:``; see :mod:`agentsec.keys`)."""
+    _crypto()
+    from agentsec.keys import load_private_key as load
 
-    key = _crypto().load_pem_private_key(pem, password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise ValueError("signing key must be an Ed25519 private key (PEM)")
-    return key
+    return load(pem)
 
 
 def load_public_key(pem: bytes) -> Any:
@@ -228,11 +233,15 @@ def mint_credential(
     now: float | None = None,
     jti: str | None = None,
 ) -> str:
-    """A JWT allowing exactly ``tool(arguments)`` until ``now + ttl_s``."""
+    """A JWT allowing exactly ``tool(arguments)`` until ``now + ttl_s``. ``private_key``: an
+    Ed25519 private key or a :class:`agentsec.keys.KeyRing`; its ``kid`` goes in the header."""
+    from agentsec.keys import KeyRing
+
     if not 1 <= ttl_s <= MAX_TTL_S:
         raise ValueError(f"credential TTL must be 1..{MAX_TTL_S} seconds")
+    ring = KeyRing.of(private_key)
     iat = int(time.time() if now is None else now)
-    header = {"alg": "EdDSA", "typ": "JWT"}
+    header = {"alg": "EdDSA", "typ": "JWT", "kid": ring.kid}
     claims = {
         "iss": ISSUER,
         "aud": audience,
@@ -249,7 +258,7 @@ def mint_credential(
         + "."
         + _b64(json.dumps(claims, separators=(",", ":"), ensure_ascii=False).encode())
     )
-    return signing + "." + _b64(private_key.sign(signing.encode("ascii")))
+    return signing + "." + _b64(ring.sign(signing.encode("ascii")))
 
 
 class ReplayCache:
@@ -284,28 +293,29 @@ def verify_credential(
     arguments: Any,
     *,
     audience: str = DEFAULT_AUDIENCE,
-    replay: ReplayCache | None = None,
+    replay: ReplayCache | StateStore | None = None,
     single_use: bool = True,
     now: float | None = None,
     leeway_s: int = 5,
 ) -> dict[str, Any]:
     """The credential's claims if it allows ``tool(arguments)`` now; else CredentialError.
 
-    ``public_key``: an Ed25519 public key or its PEM bytes. ``arguments``: the parsed
-    arguments, or the raw request bytes (strict UTF-8). Each credential works once:
-    ``replay`` is the cache of used ids (default: the process-wide :data:`DEFAULT_REPLAY`).
-    Several processes or hosts behind one audience need a shared store of their own; check it
-    with ``single_use=False`` and the returned ``jti``. ``single_use=False`` turns replay
-    protection off.
+    ``public_key``: an Ed25519 public key, PEM bytes (several PEM blocks: any of them), a list
+    of keys, or a :class:`agentsec.keys.KeyRing`. The header's ``kid`` picks the key, so the
+    old and new keys both verify while a PDP signing key rotates. A credential without a
+    ``kid`` (minted before agentsec 1.0) still verifies, with a ``DeprecationWarning``.
+    ``arguments``: the parsed arguments, or the raw request bytes (strict UTF-8). Each
+    credential works once: ``replay`` is the cache of used ids (default: the process-wide
+    :data:`DEFAULT_REPLAY`), or an :class:`agentsec.state.StateStore` that every process and
+    host behind one audience shares (``open_store(url, "credentials")``). ``single_use=False``
+    turns replay protection off.
     """
+    from agentsec.keys import KeyRing
     if replay is not None and not single_use:
         raise ValueError("a replay cache with single_use=False would never be used")
     from cryptography.exceptions import InvalidSignature
 
-    if isinstance(public_key, bytes | str):
-        public_key = load_public_key(
-            public_key.encode() if isinstance(public_key, str) else public_key
-        )
+    ring = KeyRing.of(public_key)
     if not isinstance(token, str) or token.count(".") != 2 or len(token) > 8192:
         raise CredentialError("credential is not a JWT")
     head_b64, body_b64, sig_b64 = token.split(".")
@@ -316,10 +326,19 @@ def verify_credential(
         raise CredentialError("credential is not a JWT") from exc
     if not isinstance(header, dict) or header.get("alg") != "EdDSA" or "crit" in header:
         raise CredentialError("credential must be signed with EdDSA")
+    kid = header.get("kid")
+    if kid is not None and not isinstance(kid, str):
+        raise CredentialError("credential kid is not a string")
     try:
-        public_key.verify(_unb64(sig_b64), f"{head_b64}.{body_b64}".encode("ascii"))
+        ring.verify(_unb64(sig_b64), f"{head_b64}.{body_b64}".encode("ascii"), kid)
     except InvalidSignature as exc:
         raise CredentialError("credential signature is invalid") from exc
+    if kid is None:
+        warnings.warn(
+            "credential has no kid (minted before agentsec 1.0): accepted until 2.0",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     if not isinstance(claims, dict):
         raise CredentialError("credential claims are not an object")
     t = time.time() if now is None else now
@@ -352,5 +371,18 @@ def verify_credential(
         raise CredentialError("credential lacks jti")
     if single_use:
         cache = DEFAULT_REPLAY if replay is None else replay
-        cache.use(jti, exp + leeway_s, t)  # kept for as long as the check above accepts it
+        if isinstance(cache, ReplayCache):
+            cache.use(jti, exp + leeway_s, t)  # kept for as long as the check above accepts it
+        else:
+            _use_shared(cache, jti, exp + leeway_s - t)
     return claims
+
+
+def _use_shared(store: StateStore, jti: str, ttl: float) -> None:
+    """Mark ``jti`` used in a shared store, atomically; fail closed if the store cannot answer."""
+    try:
+        fresh = store.set_if_absent("jti:" + jti, b"1", ttl=max(ttl, 1.0))
+    except Exception as exc:  # noqa: BLE001 - a store that cannot answer must not admit
+        raise CredentialError(f"replay store unavailable: {type(exc).__name__}") from exc
+    if not fresh:
+        raise CredentialError("credential already used")

@@ -83,6 +83,13 @@ def test_core_wheel_has_none_of_the_moved_modules(wheels):
     assert "agentsec/integrations/litellm_textcalls.py" in names
 
 
+def test_core_wheel_ships_the_console_script_shim(wheels):
+    with zipfile.ZipFile(wheels["ai_agent_security_toolkit"]) as z:
+        assert "_agentsec_entry.py" in z.namelist()
+        eps = z.read(next(n for n in z.namelist() if n.endswith("entry_points.txt"))).decode()
+    assert "agentsec = _agentsec_entry:main" in eps
+
+
 @pytest.mark.parametrize(
     ("key", "paths"),
     [("agentsec_scan", build_scan_dist.PATHS), ("agentsec_litellm", build_litellm_dist.PATHS)],

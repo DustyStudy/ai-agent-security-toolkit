@@ -10,8 +10,8 @@ checked under the identity and group policy of the HTTP request that carried it:
   refuses any tool that did not pass a listing first;
 - taint and listing state live per user, shared by all their sessions and upstreams, so
   they cannot be dropped by opening a new session; a session id is bound to its opener;
-  with a shared state store (``AGENTSEC_STATE_URL``) taint is also read and written there
-  on every request, so another replica or a restart keeps it;
+  with a shared state store (``state.url`` or ``AGENTSEC_STATE_URL``) taint is also read and
+  written there on every request, so another replica or a restart keeps it;
 - a tool result is scanned for injection, has secrets redacted, and is withheld if it is
   flagged, too large or impossible to scan, before the client sees it.
 

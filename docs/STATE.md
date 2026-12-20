@@ -13,7 +13,14 @@ agent clean. agentsec keeps that state in a **state store**, chosen by one URL:
 Set it with `AGENTSEC_STATE_URL`. For SQLite, three slashes give a relative path
 (`sqlite:///state.db`), four an absolute one (`sqlite:////var/lib/agentsec/state.db`), and on
 Windows use `sqlite:///C:/agentsec/state.db`. Don't put a SQLite file on a network filesystem:
-use Redis across hosts. Redis needs the extra:
+use Redis across hosts.
+
+The gateway also reads `state: {url: ...}` from gateway.yaml, and that value wins over
+`AGENTSEC_STATE_URL`. Either one is checked at startup: a URL with another scheme, an
+upper-case scheme or a malformed SQLite path stops the gateway. So does plain `redis://` to a
+host other than loopback, or `rediss://` with `ssl_cert_reqs`/`ssl_check_hostname` in it,
+unless you set `state: {allow_plaintext_redis: true}`. A Redis URL with a password belongs in
+the environment variable, not in gateway.yaml. Redis needs the extra:
 
 ```
 pip install "ai-agent-security-toolkit[redis]"

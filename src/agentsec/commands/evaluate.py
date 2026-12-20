@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from agentsec import _files
 
 if TYPE_CHECKING:
     from agentsec.fuzzer.report import FuzzReport
@@ -15,7 +16,7 @@ ORDER = 150
 
 def _write(path: str | None, text: str) -> None:
     if path:
-        Path(path).write_text(text, encoding="utf-8", newline="\n")
+        _files.write_file(path, text, _files.PUBLIC, newline="\n")
 
 
 write = _write

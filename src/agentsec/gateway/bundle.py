@@ -17,7 +17,6 @@ import base64
 import binascii
 import hashlib
 import json
-import os
 import warnings
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -26,7 +25,7 @@ from typing import Any
 
 import yaml
 
-from agentsec import profiles
+from agentsec import _files, profiles
 from agentsec.gateway.policyset import (
     ANY_GROUP,
     GroupPolicy,
@@ -127,7 +126,7 @@ def sign_bundle(root: str | Path, private_key_pem: Any) -> Path:
         "signature": base64.b64encode(key.sign(payload)).decode(),
     }
     out = root / SIGNATURE
-    out.write_text(json.dumps(sig, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _files.write_file(out, json.dumps(sig, indent=2, sort_keys=True) + "\n", _files.PUBLIC)
     return out
 
 
@@ -168,11 +167,9 @@ def check_state(policies: PolicySet, state: tuple[int, str] | None) -> None:
 
 
 def write_state(path: str | Path, policies: PolicySet) -> None:
-    path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
     doc = {"revision": policies.numeric_revision, "policy_rev": policies.revision}
-    tmp.write_text(json.dumps(doc) + "\n", encoding="utf-8")
-    os.replace(tmp, path)  # atomic: a crash leaves the old state or the new, never half
+    # Atomic: a crash leaves the old state or the new, never half.
+    _files.write_atomic(path, json.dumps(doc) + "\n", _files.PRIVATE)
 
 
 # ------------------------------------------------------------------------ verification

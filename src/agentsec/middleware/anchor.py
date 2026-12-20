@@ -32,6 +32,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
+from agentsec import _files
 from agentsec.middleware.audit import MIN_CHAIN_KEY_BYTES
 from agentsec.middleware.audit import canonical as _canonical
 
@@ -228,8 +229,9 @@ class WormDirAnchor:
 
     def put(self, checkpoint: dict[str, Any]) -> None:
         path = self.root / _name(checkpoint)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("xb") as fh:  # exclusive: an existing anchor is never replaced
+        _files.make_dirs(path.parent, _files.PUBLIC_DIR)
+        # Exclusive: an existing anchor is never replaced. Read-only from the start.
+        with _files.open_write(path, 0o444, exclusive=True, binary=True) as fh:
             fh.write(_blob(checkpoint))
             fh.flush()
             os.fsync(fh.fileno())

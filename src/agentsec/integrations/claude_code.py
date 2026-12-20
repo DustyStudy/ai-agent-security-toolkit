@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from agentsec._files import PRIVATE, make_dirs, open_write
 from agentsec.integrations.claude_code_git import (
     commit_secrets,
     git_snapshot,
@@ -135,8 +136,8 @@ def _locked(path: Path) -> Iterator[None]:
     Without it two calls could both pass a call limit, and two audit records could chain off
     the same predecessor. The lock dies with the process, so a crash cannot leave it held.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as fh:
+    make_dirs(path.parent)  # 0700: the state files decide what the next call may do
+    with open_write(path, PRIVATE, append=True, binary=True) as fh:
         if sys.platform == "win32":
             import msvcrt
 
@@ -188,7 +189,7 @@ def taint_unread(raw: bytes, state_dir: str | Path) -> None:
     state_dir = Path(state_dir)
     with _locked(state_dir / ".lock"):
         for session_id in found:
-            with _state_file(state_dir, session_id).open("a", encoding="utf-8") as fh:
+            with open_write(_state_file(state_dir, session_id), PRIVATE, append=True) as fh:
                 fh.write(json.dumps({"taint": "tool result not parsed"}) + "\n")
 
 
@@ -349,7 +350,7 @@ def _scan_result(
         if sessions is not None:
             sessions.taint(session_id, source)
         else:
-            with _state_file(state_dir, session_id).open("a", encoding="utf-8") as fh:
+            with open_write(_state_file(state_dir, session_id), PRIVATE, append=True) as fh:
                 fh.write(json.dumps({"taint": source}) + "\n")
         if audit:
             AuditLogger(FileSink(audit), actor="claude-code").log(
@@ -404,7 +405,7 @@ def mark_taint(state_dir: str | Path, session_id: str, source: str) -> None:
     written whole or not at all.
     """
     state_dir = Path(state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_dirs(state_dir)
     path = _taint_marker(state_dir, session_id)
     tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -679,7 +680,7 @@ def handle(
         if sessions is not None:
             sessions.record(session_id, name, untrusted)
         else:
-            with path.open("a", encoding="utf-8") as fh:
+            with open_write(path, PRIVATE, append=True) as fh:
                 if own_remote and fh.tell() == 0:
                     # Taken before this file existed, so before any tool the hook let through.
                     fh.write(json.dumps({"git": start}) + "\n")

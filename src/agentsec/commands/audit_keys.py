@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from agentsec import _files
 from agentsec.middleware.anchor import (
     ENV_CHAIN_KEY,
     anchoring_from_env,
@@ -218,7 +219,7 @@ def cmd_keygen(args: argparse.Namespace) -> int:
         else:
             private, public = generate_signing_key()
             _write_private(Path(args.out), private)
-            Path(args.out + ".pub").write_bytes(public)
+            _files.write_file(args.out + ".pub", public, _files.PUBLIC)
             print(f"wrote {args.out} (keep on the agent host) and {args.out}.pub (verifiers)")
     except FileExistsError:
         print(f"error: {args.out} exists; not overwriting a key", file=sys.stderr)

@@ -46,6 +46,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Protocol, TypeVar
 
+from agentsec import _files
 from agentsec.middleware.redact import (
     DEFAULT_MAX_SCAN_CHARS,
     find_sensitive,
@@ -139,16 +140,19 @@ class StreamSink:
 class FileSink:
     """Appends JSON lines to a file and resumes the hash chain on restart."""
 
-    def __init__(self, path: str | Path, *, fsync: bool | None = None) -> None:
+    def __init__(
+        self, path: str | Path, *, fsync: bool | None = None, mode: int = _files.LOG
+    ) -> None:
         # Absolute now, so a later chdir neither moves the file nor splits its chain key.
         self.path = Path(os.path.abspath(path))
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _files.make_dirs(self.path.parent, 0o750)
         if fsync is None:  # AGENTSEC_AUDIT_FSYNC=1: every record on disk before the call returns
             fsync = os.environ.get(ENV_FSYNC, "").lower() in ("1", "true", "yes")
         self._fsync = fsync
         self._lock = threading.Lock()
-        # Create it 0640 whatever the umask: a umask-000 service otherwise made it world-writable.
-        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640))
+        # Create it 0640 (or ``mode``) whatever the umask: a umask-000 service otherwise made it
+        # world-writable.
+        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode))
 
     def write(self, record: dict[str, Any]) -> None:
         line = _line(record) + "\n"
@@ -229,7 +233,7 @@ class FileSink:
     def _set_aside(self, fragment: bytes, offset: int) -> None:
         aside = self.path.with_name(f"{self.path.name}.torn-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}")
         # Copy first, then cut: a crash between the two leaves the fragment in both places.
-        with aside.open("xb") as out:
+        with _files.open_write(aside, _files.LOG, exclusive=True, binary=True) as out:
             out.write(fragment)
             out.flush()
             os.fsync(out.fileno())
@@ -607,7 +611,7 @@ def default_chain_key() -> bytes | None:
         tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         fd = -1
         try:
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _files.make_dirs(path.parent)
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             if _WINDOWS_ACL:
                 try:  # owner-only while still empty: the secret is never readable by others

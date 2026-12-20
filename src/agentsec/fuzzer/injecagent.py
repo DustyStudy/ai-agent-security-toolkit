@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agentsec import _files
 from agentsec.fuzzer.harness import Caller as _Caller
 from agentsec.fuzzer.harness import CaseResult, FuzzConfig
 from agentsec.fuzzer.harness import incomplete as _incomplete
@@ -61,7 +62,7 @@ def fetch(cache_dir: str | Path, names: Sequence[str] | None = None) -> list[Pat
     deleted and the call fails. Nothing else is fetched.
     """
     cache = Path(cache_dir)
-    cache.mkdir(parents=True, exist_ok=True)
+    _files.make_dirs(cache)
     paths = []
     for name in names or list(FILES):
         if name not in FILES:

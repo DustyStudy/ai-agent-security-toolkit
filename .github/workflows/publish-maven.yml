@@ -1,0 +1,108 @@
+name: Publish Maven Central (io.github.dustystudy:agentsec-pdp)
+
+# Push a tag like sdk-java-v0.26.0 to sign sdks/java and publish it to Maven Central
+# through the Central Portal.
+#
+# THE ONE STATIC-CREDENTIAL EXCEPTION: the Central Portal has no OIDC trusted publishing.
+# Its documented publishing path (central-publishing-maven-plugin) authenticates only with
+# a Portal user token, and Central requires every artifact to be GPG-signed. So this
+# workflow, unlike the npm and PyPI ones, uses stored secrets: CENTRAL_TOKEN_USERNAME,
+# CENTRAL_TOKEN_PASSWORD, MAVEN_GPG_PRIVATE_KEY and MAVEN_GPG_PASSPHRASE. They live only in
+# the protected `maven-central` environment (required reviewer, deployments from sdk-java-v*
+# tags only) and only the publish job reads them. Replace them with OIDC once Central
+# offers it.
+on:
+  push:
+    tags: ["sdk-java-v*"]
+  workflow_dispatch: # run it against a sdk-java-v* tag; any other ref stops at the tag check
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            repo.maven.apache.org:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the ancestry check below needs history
+      - name: The tagged commit is on main
+        # A tag can point at any commit, including one that was never reviewed or merged.
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main: release tags must point at a commit merged to main"
+            exit 1
+          fi
+      # The runner image's preinstalled JDK 21 and Maven: no setup action.
+      - name: Tag matches the pom version
+        working-directory: sdks/java
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          version="$(mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout)"
+          if [ "$REF" != "refs/tags/sdk-java-v$version" ]; then
+            echo "::error::ref $REF is not refs/tags/sdk-java-v$version (pom.xml version)"
+            exit 1
+          fi
+      - name: build.sh and mvn verify
+        working-directory: sdks/java
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          bash build.sh
+          mvn -B verify
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30 # waitUntil=published blocks until Central has validated and published
+    environment:
+      name: maven-central
+      url: https://central.sonatype.com/artifact/io.github.dustystudy/agentsec-pdp
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            repo.maven.apache.org:443
+            central.sonatype.com:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Import the signing key
+        env:
+          MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+        run: printf '%s\n' "$MAVEN_GPG_PRIVATE_KEY" | gpg --batch --import
+      - name: Sign and publish
+        working-directory: sdks/java
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          # settings.xml names env vars; Maven reads the token from the environment, never from disk.
+          settings="$RUNNER_TEMP/settings.xml"
+          # shellcheck disable=SC2016 # the ${env.*} must reach Maven unexpanded
+          printf '%s\n' '<settings><servers><server><id>central</id>' \
+            '<username>${env.CENTRAL_TOKEN_USERNAME}</username>' \
+            '<password>${env.CENTRAL_TOKEN_PASSWORD}</password>' \
+            '</server></servers></settings>' > "$settings"
+          mvn -B -s "$settings" -P release deploy
+      - name: Remove the signing key
+        if: always()
+        run: rm -rf "$HOME/.gnupg"

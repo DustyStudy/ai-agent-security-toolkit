@@ -5,10 +5,10 @@ name: PDP SDKs
 # current). The SDKs have no runtime dependencies; TypeScript installs only its compiler.
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
     paths: ["sdks/**", ".github/workflows/pdp-sdks.yml"]
   pull_request:
-    branches: [main]
+    branches: [main, "feat/**"]
     paths: ["sdks/**", ".github/workflows/pdp-sdks.yml"]
 
 concurrency:
@@ -45,9 +45,15 @@ jobs:
       - name: Typecheck
         working-directory: sdks/ts
         run: npm run typecheck
-      - name: Test
+      - name: Build (dist/ JS and .d.ts)
+        working-directory: sdks/ts
+        run: npm run build
+      - name: Test (source and the built package)
         working-directory: sdks/ts
         run: npm test
+      - name: Package contents
+        working-directory: sdks/ts
+        run: npm pack --dry-run
 
   go:
     runs-on: ubuntu-latest

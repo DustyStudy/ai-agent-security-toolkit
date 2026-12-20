@@ -1,0 +1,2 @@
+## Security
+- Injection and intent scanner: the literal prefilter (`agentsec.middleware._gate`) now folds the regex engine's extra case equivalences (dotless i, long s, final sigma, micro sign, the Cyrillic Extended-C letters U+1C80-1C88 and the rest of `re._casefix._EXTRA_CASES`) on both the text and the rule words. Before, a Russian override written with those look-alike letters scored 0.0 because the prefilter skipped rules the case-insensitive regex would have matched.

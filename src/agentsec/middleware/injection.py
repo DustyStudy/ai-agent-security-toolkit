@@ -35,7 +35,7 @@ from typing import Any, cast
 from urllib.parse import unquote_plus, urlsplit
 
 from agentsec import rules
-from agentsec.middleware._gate import Gated, lower
+from agentsec.middleware._gate import Gated, fold, lower
 from agentsec.middleware.intent import INTENT
 from agentsec.middleware.validators import (
     SRCSET_COMMA as _SRCSET_COMMA,
@@ -1687,7 +1687,7 @@ class InjectionScanner:
         truncated = truncated or cut
         compacts = [c for c in map(_compact, raws) if c[1]]
 
-        lower = functools.cache(str.lower)
+        lower = functools.cache(fold)
 
         def found(sig: Signal, views: list[str], snaked: list[str], joined: list[str]) -> bool:
             gate = _GATES.get(sig.name)

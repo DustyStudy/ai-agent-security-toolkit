@@ -11,6 +11,7 @@ import asyncio
 import hmac
 import ipaddress
 import math
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,7 @@ from agentsec.middleware.audit import AuditLogger
 
 if TYPE_CHECKING:
     from agentsec.gateway.app.limits import AuditBudget as _AuditBudget
+    from agentsec.state import StateStore
 
 # header mode with identity.header_secret: the sidecar sends the secret in this header, so a
 # loopback peer without it (kubectl port-forward, another container) cannot name users.
@@ -147,7 +149,39 @@ class IdentityMixin:
         if self._preauth_audit.allow(peer or ""):
             self._audit.log("gateway_auth_failed", request_id=request_id, reason=reason, peer=peer)
 
+    def use_auth_failure_store(self, store: StateStore) -> None:
+        """Where failed authentications are counted per client address (``state.url``)."""
+        self._auth_failures = store
+
+    def _auth_failure_store(self) -> StateStore | None:
+        if self.config.auth_failures_per_min <= 0:
+            return None
+        store: StateStore | None = getattr(self, "_auth_failures", None)
+        if store is None:
+            from agentsec.state import open_store
+
+            store = self._auth_failures = open_store(self.config.state_url, "gateway")
+        return store
+
     async def _identify(self, scope: Scope, request_id: str) -> tuple[str, tuple[str, ...]]:
+        """``(user, groups)``, after the per-address limit on failed authentication."""
+        store = self._auth_failure_store()
+        # Fixed one-minute windows: a key per address and minute, gone a minute later.
+        key = f"authfail:{_peer(scope) or '-'}:{int(time.time() // 60)}"
+        if store is not None and int(store.get(key) or 0) >= self.config.auth_failures_per_min:
+            raise HttpError(
+                429, "too many failed authentications", "auth_rate_limited", retry_after=60
+            )
+        try:
+            return await self._identify_unlimited(scope, request_id)
+        except HttpError as e:
+            if store is not None and e.status == 401:
+                store.incr(key, ttl=60)
+            raise
+
+    async def _identify_unlimited(
+        self, scope: Scope, request_id: str
+    ) -> tuple[str, tuple[str, ...]]:
         """``(user, groups)`` as the identity-aware proxy asserted them. Raises HttpError."""
         if self._proxy_jwt is not None:
             # Unauthenticated work is bounded before any per-user limiter can apply: a flood of

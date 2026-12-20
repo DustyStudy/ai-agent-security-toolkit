@@ -4,10 +4,10 @@ The release tracker for the next version. Each criterion has a pass/fail check t
 
 - **Release branch:** `release/0.26.0` (PR into `main`; requested through the review's main session on 2026-12-19: release PR, merge when green, tag `v0.26.0` on the merge commit; the `pypi` approvals are the maintainer's)
 - **Baseline:** `main` at `def2d971`: 0.25.0 + #331 (flaky audit check) + #344 (all Dec 19 lane work) + #347 (the three-round Dec 19 security review)
-- **Candidate:** `def2d971` + the release commit (CHANGELOG `[0.26.0]`, README "New in 0.26.0", POC version pins, the two-step PyPI upload in `release.yml`, this file). The package version was already 0.26.0 on `main` (`pyproject.toml`, `agentsec.__version__`, the `fuzz` extra's `agentsec-fuzz==0.26.0` pin, the Helm chart's `version` and `appVersion`, the TypeScript SDK); the Go SDK carries no version and the Java SDK has no build manifest version
+- **Candidate:** `def2d971` + the release commit (CHANGELOG `[0.26.0]`, README "New in 0.26.0", POC version pins, the two-project PyPI upload in `release.yml`, this file). The package version was already 0.26.0 on `main` (`pyproject.toml`, `agentsec.__version__`, the `fuzz` extra's `agentsec-fuzz==0.26.0` pin, the Helm chart's `version` and `appVersion`, the TypeScript SDK); the Go SDK carries no version and the Java SDK has no build manifest version
 - **Verdict (2026-12-19):** READY for the release PR. R1, R2, R5 and R7 ran on the release code; R4, R9, R12 and R15 wait for CI on the PR and the tag; R6, R10 and R11's local pip-audit were not rerun (CI's `audit` job runs pip-audit on every lock); R19 is the maintainer's; R20 is per deployment
 - **Scope (0.26.0):** nine lanes of new work (gateway identity from a proxy, detection, keyed and anchored audit, profiles with learn and replay, information flow, a PDP with SDKs, integrations and plugins, false-positive rates in reports, a smaller package) and the Dec 19 security review. Minor release with breaking changes: the CHANGELOG upgrade notes list them (keyed audit start-up refusal, Helm NetworkPolicy and header-mode requirements, TLS-only Redis off the host, single-use PDP credentials, Envoy identity header, Rekor-only anchoring refused, `audit-rotate --no-anchor`, the removed CLI features, the fuzzer moved to `agentsec-fuzz`)
-- **Target users, supported environments, distribution:** Python 3.11-3.14 on Linux, Windows and macOS; gateway image on Linux. PyPI now gets two projects from one tag: `ai-agent-security-toolkit` (sdist + wheel) and `agentsec-fuzz` (sdist + wheel, built by `scripts/build_fuzz_dist.py`), uploaded in two steps so a problem with the fuzz project cannot hold back the main one; plus the ghcr.io image (`release.yml`, `image.yml`). Since `v0.25.0`, `requirements/` adds the `l4a` and `l8` locks and refreshes `dev`, `gateway` and `integrations`; the `Dockerfile` changed (3 lines); `.github/` adds `policy-backends.yml`
+- **Target users, supported environments, distribution:** Python 3.11-3.14 on Linux, Windows and macOS; gateway image on Linux. PyPI now gets two projects from one tag: `ai-agent-security-toolkit` (sdist + wheel) and `agentsec-fuzz` (sdist + wheel, built by `scripts/build_fuzz_dist.py`), uploaded in one step, the fuzz project first since the main project's `fuzz` extra pins it; plus the ghcr.io image (`release.yml`, `image.yml`). Since `v0.25.0`, `requirements/` adds the `l4a` and `l8` locks and refreshes `dev`, `gateway` and `integrations`; the `Dockerfile` changed (3 lines); `.github/` adds `policy-backends.yml`
 - **Owner key:** `claude` = the release session; `maintainer` = the repository owner (decisions, approvals, access); `CI` = GitHub Actions on the PR
 
 Status values: `PASS` (evidence attached), `FAIL`, `OPEN` (not yet run), `BLOCKED` (needs something outside the branch), `NOT RUN` (skipped this release, reason given).
@@ -34,7 +34,7 @@ Status values: `PASS` (evidence attached), `FAIL`, `OPEN` (not yet run), `BLOCKE
 | R16 | Docs and CHANGELOG match behaviour | Each change has a CHANGELOG line; README current | claude | PASS | CHANGELOG `[0.26.0]` has a summary, upgrade notes, Security (every review round), Added, Changed and Removed; README has "New in 0.26.0" and the 0.26.0 live and benign results; `docs/litellm-poc/VERSION_PINS.md` pins `v0.26.0` |
 | R17 | Live model evaluation | Fuzz matrix against a real model | claude | PASS (before the review fixes) | 2026-12-19, `dec19/integration` at `6d840c30`, Ollama `gemma4-12b-64k`, seed 0: a 100-case fuzz sample, benign tasks and AgentDojo slack ([docs/evidence/v0.26.0](docs/evidence/v0.26.0/README.md)). The review fixes in #347 came after this run and were not re-measured live |
 | R18 | Version set | `pyproject.toml` and `agentsec.__version__` = tag; CHANGELOG dated | claude | PASS | `pyproject.toml`, `agentsec.__version__`, the `fuzz` extra pin, the Helm chart and the TypeScript SDK are 0.26.0; CHANGELOG `[0.26.0] - 2026-12-19` with compare links for `[Unreleased]` and `[0.26.0]` |
-| R19 | Release published from `main` | PR merged, tag on `main`, `release.yml` and `image.yml` succeed | maintainer | OPEN | Release PR merge, tag `v0.26.0` on the merge commit, then `release.yml` (two PyPI uploads; the `agentsec-fuzz` trusted publisher is set up) and `image.yml` after the `pypi` approval |
+| R19 | Release published from `main` | PR merged, tag on `main`, `release.yml` and `image.yml` succeed | maintainer | OPEN | Release PR merge, tag `v0.26.0` on the merge commit, then `release.yml` (one upload of both projects; the `agentsec-fuzz` trusted publisher is set up) and `image.yml` after the `pypi` approval |
 | R20 | Staging acceptance for gateway deployments | `docs/PRODUCTION.md` acceptance in each real deployment | maintainer | BLOCKED | Per deployment. 0.26.0 changes gateway identity (proxy only, `header_secret`), Helm defaults (NetworkPolicy) and Redis TLS: rehearse before rollout |
 
 ## Bugs found this cycle
@@ -187,10 +187,12 @@ Pushing a `vX.Y.Z` tag on a commit of `main` starts two workflows. Both first re
 not match `pyproject.toml`.
 
 - `release.yml`: build, SBOM, provenance attestation, GitHub Release, then PyPI through trusted
-  publishing (OIDC; no PyPI token is stored anywhere). From 0.26.0 it uploads two projects in two
-  steps of the same job: `ai-agent-security-toolkit` first, then `agentsec-fuzz`, each with
-  `skip-existing`, so a failed fuzz upload can be rerun without failing on the main one. Each
-  project needs its own trusted publisher on PyPI naming `release.yml` and the `pypi` environment.
+  publishing (OIDC; no PyPI token is stored anywhere). From 0.26.0 one upload step sends two
+  projects: exactly four files named for the tag's version (the job fails on anything else), in
+  sorted order, so `agentsec-fuzz` reaches PyPI before `ai-agent-security-toolkit`, whose `fuzz`
+  extra pins it. There is no `skip-existing`: if an upload fails part way, release a new version
+  rather than rerunning. Each project needs its own trusted publisher on PyPI naming `release.yml`
+  and the `pypi` environment.
 - `image.yml`: build, smoke test, Trivy scan, push to ghcr.io with the workflow's own `GITHUB_TOKEN`,
   provenance attestation by image digest, verify. The base image is pinned by digest in `Dockerfile`.
 

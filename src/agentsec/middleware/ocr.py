@@ -6,9 +6,10 @@ text layer plus OCR of the page images for PDFs) and runs it through the injecti
 the caller can withhold the attachment or flag it.
 
 It needs the ``ocr`` extra (Pillow, pytesseract, pypdf) and a ``tesseract`` binary on PATH. When
-either is missing, :func:`screen_attachment` returns ``available=False`` and the caller decides
-(fail open to the old behaviour, or refuse the attachment); it never raises for a missing
-extra. Untrusted input is bounded: bytes, pixels, pages, OCR time (per image and per attachment) and extracted text.
+either is missing, or a limit stopped it reading part of the file, :func:`screen_attachment`
+returns ``available=False`` and the caller decides (fail open to the old behaviour, or refuse
+the attachment); it never raises for a missing extra. Untrusted input is bounded: bytes,
+pixels, pages, OCR time (per image and per attachment) and extracted text.
 
 OCR is lossy (small or stylised text is missed, and a model may read what OCR cannot), so a
 clean result is not proof of a clean image. Like the rest of the scanner it is a tripwire.
@@ -42,7 +43,9 @@ PDF_TYPE = "application/pdf"
 
 @dataclass
 class OcrResult:
-    available: bool  # False: the extra or the tesseract binary is missing, nothing was read
+    # False: not screened. The extra or the tesseract binary is missing, or part of the file
+    # was not read (see skipped). The caller treats it like a missing extra, never as clean.
+    available: bool
     text: str = ""
     scan: ScanResult | None = None
     skipped: list[str] = field(default_factory=list)  # why part of the file was not read
@@ -145,6 +148,7 @@ def extract_text(data: bytes, mime: str, skipped: list[str] | None = None) -> st
     elif mime == PDF_TYPE:
         text = _pdf_text(data, skipped)
     else:
+        skipped.append(f"type not read: {mime[:80]}")
         return ""
     if len(text) > MAX_CHARS:
         skipped.append(f"text after {MAX_CHARS} characters")
@@ -154,10 +158,12 @@ def extract_text(data: bytes, mime: str, skipped: list[str] | None = None) -> st
 def screen_attachment(
     data: bytes, mime: str, scanner: InjectionScanner | None = None, **_: Any
 ) -> OcrResult:
-    """Read the text in an image or PDF and scan it. ``available=False`` if OCR cannot run."""
+    """Read the text in an image or PDF and scan it. ``available=False`` if OCR cannot run or
+    any part of the attachment was not read (``skipped`` says why): an unread part is not
+    screened, never clean. What was read is still scanned, so ``flagged`` can be true."""
     if not available():
         return OcrResult(available=False)
     skipped: list[str] = []
     text = extract_text(data, mime, skipped)
     scan = (scanner or InjectionScanner()).scan(text) if text.strip() else None
-    return OcrResult(available=True, text=text, scan=scan, skipped=skipped)
+    return OcrResult(available=not skipped, text=text, scan=scan, skipped=skipped)

@@ -113,3 +113,32 @@ def test_e5_crewai_calls_outside_scope_are_blocked_once_scopes_are_used():
         assert g.before(_ctx("fetch", url="u")) is None
     assert g.before(_ctx("fetch", url="u")) is False
     g.after(_ctx("fetch", url="u"))  # nothing to record into: no error
+
+
+# ---------------------------------------------------------------- plugins
+
+
+def test_f1_plugin_verdict_that_is_not_a_verdict_member_denies():
+    """F1: a plugin Decision with verdict "DENY" (a str) is a plugin error: deny, not ask."""
+    from agentsec.sandbox.guard import Decision, Verdict
+
+    class Stringy:
+        def check(self, call: Any, ctx: Any) -> Any:
+            d = Decision(Verdict.ALLOW, call.name)
+            object.__setattr__(d, "verdict", "DENY")
+            return d
+
+    guard = ToolGuard(
+        Policy.from_dict({"tools": {"echo": {"args": {"x": {"type": "string"}}}}}),
+        policy_checks={"s": Stringy()},
+    )
+    assert guard.evaluate(ToolCall("echo", {"x": "1"})).verdict == Verdict.DENY
+
+
+def test_f3_middleware_refuses_policy_checks_it_cannot_load():
+    """F3: AgentMiddleware(plugins=) with a policy_checks entry the guard did not load raises."""
+    from agentsec import plugins
+    from agentsec.middleware.pipeline import AgentMiddleware
+
+    with pytest.raises(plugins.PluginError, match="ToolGuard.from_config"):
+        AgentMiddleware(plugins=["agentsec.policy_checks:acme"])

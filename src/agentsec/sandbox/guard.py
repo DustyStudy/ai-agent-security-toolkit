@@ -459,6 +459,8 @@ class ToolGuard:
                 got = plugin.check(call, ctx)
                 if got is not None and not isinstance(got, Decision):
                     raise TypeError("not a Decision")
+                if got is not None and not isinstance(got.verdict, Verdict):
+                    raise TypeError("verdict is not a Verdict")  # "DENY" must not become ask
             except Exception as exc:  # noqa: BLE001 - fail closed; a message may quote arguments
                 why = f"policy check {name!r} failed ({type(exc).__name__}); refused"
                 return Decision(Verdict.DENY, call.name, (why,), dlp_matches=decision.dlp_matches)

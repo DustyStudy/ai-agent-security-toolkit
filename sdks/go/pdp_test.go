@@ -2,6 +2,7 @@ package pdp
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,19 @@ type vectors struct {
 		Tool         string         `json:"tool"`
 		Arguments    map[string]any `json:"arguments"`
 		Now          float64        `json:"now"`
-		Rejects      []struct {
+		Rotation     struct {
+			KeysPEM   []string       `json:"keys_pem"`
+			Kids      []string       `json:"kids"`
+			Tool      string         `json:"tool"`
+			Arguments map[string]any `json:"arguments"`
+			Now       float64        `json:"now"`
+			Cases     []struct {
+				Why        string   `json:"why"`
+				TokenParts []string `json:"token_parts"`
+				Accept     bool     `json:"accept"`
+			} `json:"cases"`
+		} `json:"rotation"`
+		Rejects []struct {
 			Tool      string         `json:"tool"`
 			Arguments map[string]any `json:"arguments"`
 			Now       float64        `json:"now"`
@@ -261,5 +274,33 @@ func TestRawArgumentsMustBeValid(t *testing.T) {
 	}
 	if _, err := VerifyCredential(c.Token, pub, c.Tool, json.RawMessage(`{"p":"\ud800"}`), VerifyOptions{Now: c.Now, AllowReplay: true}); !errors.Is(err, ErrCredential) {
 		t.Errorf("lone surrogate not refused: %v", err)
+	}
+}
+
+func TestKeysetPicksTheKeyByKid(t *testing.T) {
+	r := load(t).Credential.Rotation
+	var keys []ed25519.PublicKey
+	for i, p := range r.KeysPEM {
+		k, err := ParsePublicKey([]byte(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if KidFor(k) != r.Kids[i] {
+			t.Errorf("kid %d: got %s want %s", i, KidFor(k), r.Kids[i])
+		}
+		keys = append(keys, k)
+	}
+	for _, c := range r.Cases {
+		_, err := VerifyCredentialKeys(strings.Join(c.TokenParts, "."), keys, r.Tool, r.Arguments, VerifyOptions{Now: r.Now, AllowReplay: true})
+		if c.Accept && err != nil {
+			t.Errorf("%s: refused: %v", c.Why, err)
+		}
+		if !c.Accept && err == nil {
+			t.Errorf("%s: accepted", c.Why)
+		}
+	}
+	// A token from the new key is refused by a set that holds only the old one.
+	if _, err := VerifyCredential(strings.Join(r.Cases[1].TokenParts, "."), keys[0], r.Tool, r.Arguments, VerifyOptions{Now: r.Now, AllowReplay: true}); err == nil {
+		t.Error("new-key token accepted by the old key alone")
 	}
 }

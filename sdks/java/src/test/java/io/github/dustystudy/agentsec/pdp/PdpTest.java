@@ -89,6 +89,28 @@ public final class PdpTest {
       check(refused(null, token, key, (String) r.get("tool"), r.get("arguments"), null, (Double) r.get("now")), "reject " + r.get("why"));
     }
     check(refused(null, token, key, tool, args, "other", now), "wrong audience");
+
+    Map<String, Object> rot = (Map<String, Object>) cr.get("rotation");
+    List<PublicKey> keys = new java.util.ArrayList<>();
+    List<String> kids = (List<String>) rot.get("kids");
+    for (Object pem : (List<Object>) rot.get("keys_pem")) {
+      PublicKey k = Credentials.publicKey((String) pem);
+      check(kids.get(keys.size()).equals(Credentials.kidFor(k)), "kidFor");
+      keys.add(k);
+    }
+    double rnow = (Double) rot.get("now");
+    for (Object o : (List<Object>) rot.get("cases")) {
+      Map<String, Object> c = (Map<String, Object>) o;
+      String t = String.join(".", (List<String>) c.get("token_parts"));
+      boolean accepted;
+      try {
+        Credentials.verify(t, keys, (String) rot.get("tool"), rot.get("arguments"), null, Credentials.ReplayCache.DISABLED, rnow);
+        accepted = true;
+      } catch (Credentials.CredentialException e) {
+        accepted = false;
+      }
+      check(accepted == (Boolean) c.get("accept"), "keyset " + c.get("why"));
+    }
     String[] p = token.split("\\.");
     String none = Base64.getUrlEncoder().withoutPadding().encodeToString("{\"alg\":\"none\"}".getBytes(StandardCharsets.UTF_8));
     check(refused(null, none + "." + p[1] + "." + p[2], key, tool, args, null, now), "alg none");

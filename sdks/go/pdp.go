@@ -553,6 +553,22 @@ func unb64(s string) ([]byte, error) {
 // encoding/json into any, or the raw request bytes ([]byte or json.RawMessage, decoded with
 // DecodeArgs).
 func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any, o VerifyOptions) (map[string]any, error) {
+	return VerifyCredentialKeys(token, []ed25519.PublicKey{pub}, tool, args, o)
+}
+
+// KidFor is a key's id: the first 16 hex characters of SHA-256 over the raw public key.
+func KidFor(pub ed25519.PublicKey) string {
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// VerifyCredentialKeys is VerifyCredential against several keys: the header's kid picks the
+// key, so old and new keys both verify during a rotation. An unknown kid is refused; a token
+// without a kid (minted before agentsec 1.0) is tried against every key.
+func VerifyCredentialKeys(token string, keys []ed25519.PublicKey, tool string, args any, o VerifyOptions) (map[string]any, error) {
+	if len(keys) == 0 {
+		return nil, errors.New("no verify key")
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || len(token) > 8192 {
 		return nil, refuse("credential is not a JWT")
@@ -567,7 +583,23 @@ func VerifyCredential(token string, pub ed25519.PublicKey, tool string, args any
 	if json.Unmarshal(hb, &header) != nil || header["alg"] != "EdDSA" || header["crit"] != nil {
 		return nil, refuse("credential must be signed with EdDSA")
 	}
-	if !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
+	kid := header["kid"]
+	kidStr, kidIsStr := kid.(string)
+	if kid != nil && !kidIsStr {
+		return nil, refuse("credential kid is not a string")
+	}
+	signed := []byte(parts[0] + "." + parts[1])
+	verified := false
+	for _, k := range keys {
+		if kid != nil && KidFor(k) != kidStr {
+			continue
+		}
+		if ed25519.Verify(k, signed, sig) {
+			verified = true
+			break
+		}
+	}
+	if !verified {
 		return nil, refuse("credential signature is invalid")
 	}
 	dec := json.NewDecoder(bytes.NewReader(bb))

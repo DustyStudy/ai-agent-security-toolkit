@@ -52,6 +52,28 @@ Give each agent run its own token or per-session credential if runs must not sha
 Each session is changed under a short lease in the store, so two replicas cannot both admit
 the last call a limit allows. A crashed replica's lease runs out after 30 seconds.
 
+## PDP tenants
+
+`agentsec pdp serve --tenants tenants.yaml` gives callers their own settings. The schema is
+`agentsec/schemas/tenants-v1.json`:
+
+```yaml
+version: 1
+tenants:
+  ci-agent:              # a caller name from the tokens file
+    policy: ci-policy.yaml   # relative to this file
+    profile: strict
+    max_concurrent: 8
+    requests_per_minute: 600
+  support-bot:
+    profile: monitor
+```
+
+Every setting is optional. **A caller not listed gets the server's policy, profile and quotas**
+(`--policy`, `--profile`, `--caller-concurrent`, `--requests-per-minute`). An unknown key, a
+bad number, an unknown profile or a `version` newer than this agentsec reads stops the server
+at startup with a message naming the problem.
+
 ## Limits
 
 - Audit appends are serialised per process. Give each PDP or gateway process its own audit

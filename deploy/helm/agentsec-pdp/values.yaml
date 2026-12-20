@@ -59,6 +59,8 @@ service:
 
 # Session state and the audit chain: a volume that outlives the pod. Disabled, both live in an
 # emptyDir and are lost with the pod (every session's taint is forgotten on restart).
+# The first-run audit chain key is kept on this volume too (the image's AGENTSEC_STATE_DIR):
+# for production, mount the audit key from a Secret and set AGENTSEC_AUDIT_KEY=file:/path.
 persistence:
   enabled: true
   size: 1Gi

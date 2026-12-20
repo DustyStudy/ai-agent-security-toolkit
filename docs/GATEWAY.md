@@ -654,6 +654,7 @@ docker run -d --name agentsec-gateway \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -v "$PWD/examples:/etc/agentsec:ro" \
   -v agentsec-data:/var/lib/agentsec \
+  -e AGENTSEC_PROXY_SECRET \
   -p 127.0.0.1:8443:8443 \
   agentsec-gateway serve --config /etc/agentsec/gateway.container.yaml
 ```
@@ -663,7 +664,8 @@ docker run -d --name agentsec-gateway \
 - **User.** The process runs as uid and gid 10001 with no shell login, and the image has no pip. A volume mounted over `/var/lib/agentsec` must be writable by 10001 (Kubernetes: `fsGroup: 10001`).
 - **Listening.** Inside a container `listen.host` must be `0.0.0.0`, which needs `listen.tls` or `tls_terminated_by_proxy: true`. Run the auth proxy in the gateway's network namespace (`docker run --network container:<gateway>`, or a sidecar in the same Pod) so the gateway sees it as a loopback peer in `header` mode, and publish the proxy's port, not the gateway's. A request to the gateway's own port from any other container gets 401. A proxy elsewhere uses `proxy_jwt` or `mtls` ([Identity](#identity)).
 - **Probes.** The image has no `HEALTHCHECK`, because the port and TLS come from your config. Probe `GET /healthz` on the listener, or `/readyz` on the admin listener. That listener is loopback only: it is reachable from the container's own network namespace, which in Kubernetes means every container in the same Pod, and from nowhere else.
-- **Secrets** are `env:NAME` or `file:/path` references as elsewhere: pass them with `-e` or mount them, never bake them into an image built on top of this one.
+- **Secrets** are `env:NAME` or `file:/path` references as elsewhere: pass them with `-e` or mount them, never bake them into an image built on top of this one. The example config's `header_secret` reads `AGENTSEC_PROXY_SECRET` (make one with `openssl rand -hex 32`); the sidecar sends the same value.
+- **Audit chain key.** The image sets `AGENTSEC_STATE_DIR=/var/lib/agentsec/keys`, so the key made on first run is kept on the data volume, where anyone who can write the log can also read it. For production, mount the audit key from a Secret and set `AGENTSEC_AUDIT_KEY=file:/path` (or `kms:`).
 - **Internal CA.** If your model or MCP upstreams use certificates from an internal CA, mount a PEM bundle and set `SSL_CERT_FILE` to it (`-e SSL_CERT_FILE=/etc/agentsec/pki/ca-bundle.pem`). Both the model and the MCP clients use it, and it replaces the image's default trust store, so include any public CAs your upstreams need. A certificate that does not chain to it gets a 502 `upstream_error`. `audit.siem` entries use their own `ca_file`.
 - **Shutdown.** `docker stop` sends SIGTERM; see `limits.shutdown_timeout_s` and give the container a stop timeout a little above it (`--stop-timeout`).
 

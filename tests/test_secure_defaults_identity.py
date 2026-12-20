@@ -39,3 +39,14 @@ def test_serve_check_refuses_header_mode_without_secret(tmp_path, capsys):
     assert main(["serve", "--config", str(tmp_path / "gateway.yaml"), "--check"]) == 2
     err = capsys.readouterr().err
     assert any("header_secret" in x for x in err.splitlines() if x.startswith("invalid gateway"))
+
+
+def test_serve_itself_refuses_header_mode_without_secret(tmp_path, monkeypatch):
+    pytest.importorskip("uvicorn")
+    import agentsec.gateway as gw
+
+    built = []
+    monkeypatch.setattr(gw, "Gateway", lambda *a, **k: built.append(1))
+    with pytest.raises(ConfigError, match="header_secret"):
+        gw.serve(write_config(tmp_path))
+    assert built == []  # refused before anything listens

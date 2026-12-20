@@ -101,8 +101,10 @@ def load_header_secret(config: GatewayConfig) -> bytes | None:
         _LOG.warning(
             "identity mode header without identity.header_secret: every loopback peer can "
             "name any user, including `kubectl port-forward` to this pod and any other "
-            "container in it. Set identity.header_secret (the sidecar sends it in "
-            "X-Agentsec-Proxy-Secret), or use proxy_jwt or mtls"
+            "container in it. `agentsec serve` refuses this config; a Gateway(config) built "
+            "directly in code does NOT enforce that default and is starting anyway. Set "
+            "identity.header_secret (the sidecar sends it in X-Agentsec-Proxy-Secret), or use "
+            "proxy_jwt or mtls"
         )
     return secret
 

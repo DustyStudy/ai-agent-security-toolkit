@@ -165,3 +165,59 @@ def test_plain_redis_off_the_host_needs_an_explicit_yes(
     config = write_config(tmp_path, f"state: {{url: '{url}', allow_plaintext_redis: true}}\n")
     assert config.state_url == url
     assert write_config(tmp_path, "state: {url: 'redis://127.0.0.1:6379/0'}\n").state_url
+
+
+# A placeholder password: low entropy on purpose, never a real secret.
+PASSWORD = "pw-not-real"
+WITH_PASSWORD = f"rediss://:{PASSWORD}@cache.internal:6380/0"
+
+
+@pytest.mark.parametrize("url", [WITH_PASSWORD, f"redis://agent:{PASSWORD}@127.0.0.1:6379/0"])
+def test_a_password_written_into_state_url_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    from agentsec.gateway import ConfigError
+
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    with pytest.raises(ConfigError, match=r"state\.url.*env:.*file:") as caught:
+        write_config(tmp_path, f"state: {{url: '{url}'}}\n")
+    assert PASSWORD not in str(caught.value)
+
+
+def test_state_url_takes_env_and_file_references(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentsec.gateway import ConfigError
+
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    monkeypatch.setenv("STATE_REDIS_URL", WITH_PASSWORD)
+    config = write_config(tmp_path, "state: {url: 'env:STATE_REDIS_URL'}\n")
+    assert config.state_url == WITH_PASSWORD
+    assert PASSWORD not in repr(config)  # a config printed in a log does not leak it
+    secret = tmp_path / "state-url"
+    secret.write_text(WITH_PASSWORD + "\n")
+    config = write_config(tmp_path, f"state: {{url: 'file:{secret.as_posix()}'}}\n")
+    assert config.state_url == WITH_PASSWORD
+    # Once resolved, a reference is checked like a literal URL.
+    monkeypatch.setenv("STATE_REDIS_URL", f"redis://:{PASSWORD}@cache.internal:6379/0")
+    with pytest.raises(ConfigError, match="plain redis") as caught:
+        write_config(tmp_path, "state: {url: 'env:STATE_REDIS_URL'}\n")
+    assert PASSWORD not in str(caught.value)
+    monkeypatch.delenv("STATE_REDIS_URL")
+    with pytest.raises(ConfigError, match=r"state\.url"):
+        write_config(tmp_path, "state: {url: 'env:STATE_REDIS_URL'}\n")
+
+
+def test_a_redis_url_without_a_password_may_be_written_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    for url in ("rediss://cache.internal:6380/0", "redis://agent@127.0.0.1:6379/0"):
+        assert write_config(tmp_path, f"state: {{url: '{url}'}}\n").state_url == url
+
+
+def test_the_env_var_may_still_hold_a_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSEC_STATE_URL", WITH_PASSWORD)
+    assert write_config(tmp_path).state_url == WITH_PASSWORD

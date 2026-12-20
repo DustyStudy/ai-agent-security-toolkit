@@ -133,7 +133,7 @@ class GatewayConfig:
     replica_id: str = "local"
     shared_state: SharedStateSettings | None = None  # set: limits are shared through Redis
     # state.url, else AGENTSEC_STATE_URL: jti replay cache, auth failure limit, MCP taint, risk
-    state_url: str = "memory://"
+    state_url: str = field(default="memory://", repr=False)  # may hold a Redis password
     auth_failures_per_min: int = 60  # failed authentications per client address a minute; 0: off
     audit_fsync: bool = False
     # agentsec.profiles: fills policy-group mode and tool policy profile where config leaves them
@@ -536,11 +536,37 @@ def redis_url(url: str, allow_plaintext: bool, field: str = "shared_state.redis"
     return url
 
 
+def _has_password(url: str) -> bool:
+    try:
+        return urlsplit(url).password is not None
+    except ValueError:
+        return False  # not a URL: the scheme check refuses it
+
+
 def _state_url(data: dict[str, Any]) -> str:
     """``state.url``, else AGENTSEC_STATE_URL, else memory://; checked here so a bad one stops
-    startup. The messages never quote the URL: a redis:// one can hold the password."""
+    startup. The messages never quote the URL: a redis:// one can hold the password.
+
+    In gateway.yaml a URL with a password must be a reference (``env:NAME``, ``file:/path``),
+    as for ``shared_state.redis``; the environment variable may hold one directly."""
     section = _section(data, "state")
-    url = _typed(section.get("url", default_state_url()), str, "state.url").strip()
+    if "url" not in section:
+        url = default_state_url().strip()
+    else:
+        url = _typed(section["url"], str, "state.url").strip()
+        if url.startswith(("env:", "file:")):
+            try:
+                url = startup_secret(url, "state.url").strip()
+            except ConfigError as exc:
+                why = str(exc)
+                raise ConfigError(
+                    why if why.startswith("state.url") else f"state.url: {why}"
+                ) from None
+        elif _has_password(url):
+            raise ConfigError(
+                "state.url: a URL with a password does not belong in gateway.yaml; put it in "
+                "an environment variable or a file and write 'env:NAME' or 'file:/path'"
+            )
     plain = _typed(section.get("allow_plaintext_redis", False), bool, "state.allow_plaintext_redis")
     scheme, sep, _ = url.partition("://")
     if not sep or scheme not in ("memory", "sqlite", "redis", "rediss"):

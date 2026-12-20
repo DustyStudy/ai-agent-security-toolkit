@@ -19,8 +19,13 @@ The gateway also reads `state: {url: ...}` from gateway.yaml, and that value win
 `AGENTSEC_STATE_URL`. Either one is checked at startup: a URL with another scheme, an
 upper-case scheme or a malformed SQLite path stops the gateway. So does plain `redis://` to a
 host other than loopback, or `rediss://` with `ssl_cert_reqs`/`ssl_check_hostname` in it,
-unless you set `state: {allow_plaintext_redis: true}`. A Redis URL with a password belongs in
-the environment variable, not in gateway.yaml. Redis needs the extra:
+unless you set `state: {allow_plaintext_redis: true}`.
+
+gateway.yaml never holds a password. A `state.url` with one (`rediss://:password@cache:6380/0`)
+stops the gateway at startup. Write a reference instead, `state: {url: 'env:STATE_REDIS_URL'}`
+or `state: {url: 'file:/run/secrets/state-url'}`, resolved as for `shared_state.redis`, and
+checked like a written URL once resolved. `AGENTSEC_STATE_URL` itself may hold the password.
+Redis needs the extra:
 
 ```
 pip install "ai-agent-security-toolkit[redis]"

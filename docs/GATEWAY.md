@@ -22,7 +22,7 @@ Unknown keys are errors, so an unlisted key may be renamed in a minor release an
 | `upstreams` | the map of named upstreams |
 | `audit` | `file`, `fsync` (or `AGENTSEC_AUDIT_FSYNC=1`) |
 | `admin` | `host`, `port` |
-| `state` | `url` (default `$AGENTSEC_STATE_URL`, else `memory://`; see [the state store](STATE.md)): the jti replay cache, the auth failure limit, MCP taint and the risk window. `allow_plaintext_redis` (default false) allows plain `redis://` to another host. A bad URL stops startup. The separate `shared_state` (Redis) section is Preview. |
+| `state` | `url` (default `$AGENTSEC_STATE_URL`, else `memory://`; see [the state store](STATE.md)): the jti replay cache, the auth failure limit, MCP taint and the risk window. A URL with a password must be a reference, `env:NAME` or `file:/path`: written in, it stops startup. `allow_plaintext_redis` (default false) allows plain `redis://` to another host. A bad URL stops startup. The separate `shared_state` (Redis) section is Preview. |
 
 The HTTP surface (`/v1/chat/completions`, `/healthz`, `/readyz`, `/metrics`) and the audit event names are also stable. Everything else, including the MCP gateway settings, `risk`, `egress` and the SIEM sections, is Preview.
 

@@ -14,6 +14,9 @@ import pytest
 
 from agentsec.middleware.siem import HttpSink, SyslogSink
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 REC = {
     "seq": 7,
     "ts": "2026-12-18T00:00:00+00:00",
@@ -97,7 +100,7 @@ def test_syslog_tcp_reconnects_after_the_collector_closes() -> None:
     def serve() -> None:
         for _ in range(2):
             conn, _ = lsn.accept()
-            conn.settimeout(5)
+            conn.settimeout(LIVE_S)
             got.append(conn.recv(65536))
             conn.close()  # an idle timeout after one record
 
@@ -107,7 +110,7 @@ def test_syslog_tcp_reconnects_after_the_collector_closes() -> None:
     sink.write(REC)
     time.sleep(0.3)  # the collector has closed by now
     sink.write({**REC, "seq": 8})
-    t.join(5)
+    t.join(LIVE_S)
     sink.close()
     lsn.close()
     assert len(got) == 2 and b"externalId=8" in got[1]
@@ -126,7 +129,7 @@ def test_syslog_tcp_keeps_an_open_connection() -> None:
     sink.write({**REC, "seq": 8})
     assert sink._sock is first
     sink.close()
-    t.join(5)
+    t.join(LIVE_S)
     for c in accepted:
         c.close()
     lsn.close()

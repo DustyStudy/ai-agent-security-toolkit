@@ -29,6 +29,9 @@ from tests.test_gateway_holdback import (  # noqa: F401 - blind_window is a fixt
     words,
 )
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 KEY = "test-upstream-key-" + "q7" * 6  # not secret-shaped: only its absence is checked
 INTERNAL = "http://10.9.8.7:9999/internal/billing"  # what an upstream error body may name
 
@@ -311,7 +314,7 @@ def test_malformed_upstream_answers_are_502(tmp_path, monkeypatch, stub, handler
     monkeypatch.setenv("AGENTSEC_TEST_UPSTREAM_KEY", KEY)
     extra = (
         f"upstreams:\n  local:\n    url: {stub.url}\n    model: m\n"
-        "limits:\n  upstream_timeout_s: 2\n  max_response_bytes: 65536\n"
+        f"limits:\n  upstream_timeout_s: {LIVE_S}\n  max_response_bytes: 65536\n"
     )
     sink = MemorySink()
     app = Gateway(write_config(tmp_path, extra), sink=sink)
@@ -531,7 +534,7 @@ def test_failed_upstream_calls_still_count_against_the_rate_limit(tmp_path, monk
     monkeypatch.setenv("AGENTSEC_TEST_UPSTREAM_KEY", KEY)
     extra = (
         f"upstreams:\n  local:\n    url: {stub.url}\n    model: m\n"
-        "limits:\n  upstream_timeout_s: 2\n  requests_per_min: 2\n"
+        f"limits:\n  upstream_timeout_s: {LIVE_S}\n  requests_per_min: 2\n"
     )
     app = Gateway(write_config(tmp_path, extra), sink=MemorySink())
     assert [call(app, body=chat())[0] for _ in range(3)] == [502, 502, 429]  # ours, not theirs

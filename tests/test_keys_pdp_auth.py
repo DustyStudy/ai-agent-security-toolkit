@@ -16,6 +16,9 @@ from agentsec import keys  # noqa: E402
 from agentsec.pdp import auth  # noqa: E402
 from agentsec.pdp.credentials import mint_credential  # noqa: E402
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 A = "a" * 40
 B = "b" * 40
 NOW = 1_800_000_000  # 2027-01-15
@@ -173,7 +176,7 @@ def test_pdp_server_rotates_tokens_without_restart(tmp_path) -> None:
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     def status(token: str) -> int:
-        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=LIVE_S)
         body = json.dumps({"text": "hi"})
         conn.request("POST", "/v1/check/input", body, {"Authorization": f"Bearer {token}"})
         code = conn.getresponse().status

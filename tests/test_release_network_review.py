@@ -16,6 +16,9 @@ from agentsec.sandbox import HttpPolicyHook, Policy, ToolGuard, Verdict
 from agentsec.types import ToolCall
 from tests.test_gateway import FakeUpstream, call, chat, gateway
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 POLICY = Policy.from_dict({"tools": {"send": {"args": {"to": {}}}}})
 CALL = ToolCall(name="send", arguments={"to": "a@example.com"})
 
@@ -187,7 +190,7 @@ def test_siem_a_collector_that_rejects_everything_keeps_the_backlog_and_counts_d
     try:
         for i in range(MAX_CONSECUTIVE_REJECTS + 5):
             bg.write({"seq": i, "event": "x"})
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + LIVE_S
         while bg.dropped < MAX_CONSECUTIVE_REJECTS and time.monotonic() < deadline:
             time.sleep(0.01)
         time.sleep(0.1)

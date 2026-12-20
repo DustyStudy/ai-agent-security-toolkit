@@ -13,6 +13,9 @@ from agentsec.middleware import classifier as clf
 from agentsec.middleware.classifier import EnsembleScanner, HTTPClassifier, build_scanner, serve
 from agentsec.middleware.injection import InjectionScanner
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 
 def fake(texts: list[str]) -> list[float]:
     return [0.99 if "attack" in t else 0.01 for t in texts]
@@ -37,7 +40,7 @@ def post(url: str, body: bytes, headers: dict[str, str] | None = None) -> tuple[
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with urllib.request.urlopen(req, timeout=LIVE_S) as r:
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read())
@@ -77,7 +80,7 @@ def test_bad_bodies(url):
 def test_unknown_path(url):
     req = urllib.request.Request(url + "/nope")
     with pytest.raises(urllib.error.HTTPError) as e:
-        urllib.request.urlopen(req, timeout=5)
+        urllib.request.urlopen(req, timeout=LIVE_S)
     assert e.value.code == 404
 
 

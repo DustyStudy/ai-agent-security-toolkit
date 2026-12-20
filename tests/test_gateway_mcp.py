@@ -24,6 +24,9 @@ from agentsec.gateway import ConfigError, Gateway, load_config  # noqa: E402
 from agentsec.integrations.mcp import ToolPins  # noqa: E402
 from agentsec.middleware.audit import MemorySink  # noqa: E402
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 POLICY = """
 version: 1
 taint: {enabled: true, action: deny}
@@ -121,7 +124,7 @@ def serving(app):
         yield f"http://127.0.0.1:{port}/mcp"
     finally:
         srv.should_exit = True
-        thread.join(5)
+        thread.join(LIVE_S)
 
 
 @pytest.fixture
@@ -591,7 +594,7 @@ def test_the_real_connector_reaches_an_http_upstream_with_its_token(tmp_path, mo
             capped_names = run(capped())
     finally:
         up.should_exit = True
-        thread.join(5)
+        thread.join(LIVE_S)
     assert capped_names == []
     assert names == ["docs__search"]
     assert text(result) == "results for pins"

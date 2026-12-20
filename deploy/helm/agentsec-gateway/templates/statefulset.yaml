@@ -8,7 +8,7 @@
 {{- fail "replicaCount > 1 with mcp_upstreams or risk needs userAffinity: true: MCP taint and the risk window are per replica, so a user spread across pods sheds them. Route each user to one pod at the proxy or ingress (hash on the identity), then set userAffinity" }}
 {{- end }}
 {{- $identity := default dict .Values.config.identity }}
-{{- if .Values.headerMode }}
+{{- if and .Values.headerMode .Values.headerMode.allowAnyLoopbackPeer }}
 {{- fail "headerMode.allowAnyLoopbackPeer was removed in 1.0: header mode now requires config.identity.header_secret (see the CHANGELOG upgrade notes)" }}
 {{- end }}
 {{- if eq ($identity.mode | default "header") "header" }}

@@ -168,10 +168,11 @@ def test_header_mode_needs_the_sidecar_and_its_secret():
     err = refused(base=SIDECAR + PEERS)
     assert "header_secret" in err and "port-forward" in err
     # 1.0: the gateway refuses to start in header mode without the secret, so there is no opt-out.
-    # Helm ignores unknown values, so a leftover 0.26 setting must fail loudly, even with the secret.
-    for old in ("true", "false"):
-        err = refused(f"headerMode.allowAnyLoopbackPeer={old}", base=SIDECAR + SECRET + PEERS)
-        assert "was removed in 1.0" in err
+    # Helm ignores unknown values, so a leftover 0.26 opt-out must fail loudly, even with the secret.
+    err = refused("headerMode.allowAnyLoopbackPeer=true", base=SIDECAR + SECRET + PEERS)
+    assert "was removed in 1.0" in err
+    # 0.26's default values carried the safe value: a copy of it still renders.
+    assert render("headerMode.allowAnyLoopbackPeer=false", base=SIDECAR + SECRET + PEERS)
     # Other modes have no loopback trust: no sidecar or secret asked for.
     mtls = kind(render("config.identity.mode=mtls", base=PEERS), "StatefulSet")
     assert len(mtls["spec"]["template"]["spec"]["containers"]) == 1

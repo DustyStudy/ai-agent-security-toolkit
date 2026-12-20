@@ -16,14 +16,15 @@ import time
 import uuid
 import warnings
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from agentsec import profiles
+from agentsec import plugins, profiles
 from agentsec.flow.check import FlowFinding, ValueLabels
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
+from agentsec.protocols import CheckContext, PolicyCheck
 from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg, check_path
@@ -358,6 +359,7 @@ class ToolGuard:
         approval_timeout_s: float | None = None,
         policy_hook: Approver | None = None,
         policy_hook_timeout_s: float = 5.0,
+        policy_checks: Mapping[str, PolicyCheck] | None = None,
     ) -> None:
         """``dlp`` checks every string in a call's arguments for credentials, non-human
         identities and PII (see :mod:`agentsec.middleware.dlp`); ``None`` turns that off.
@@ -369,7 +371,12 @@ class ToolGuard:
         ``policy_hook``: called as ``hook(call, decision)`` for every call the local policy
         does not deny, before any approver, e.g. :class:`agentsec.sandbox.HttpPolicyHook` for
         an external DLP or policy service. Only ``True`` lets the call go on. Anything else, an
-        exception, or no answer within ``policy_hook_timeout_s`` denies it (fail closed)."""
+        exception, or no answer within ``policy_hook_timeout_s`` denies it (fail closed).
+
+        ``policy_checks``: name -> :class:`~agentsec.protocols.PolicyCheck` plugins, run after
+        the built-in checks (see :meth:`from_config`). ``None`` is no opinion; a deny from any
+        check wins; a check cannot turn a built-in deny into an allow; one that raises or
+        returns anything but a Decision or ``None`` denies the call (fail closed)."""
         for name, value in (
             ("approval_timeout_s", approval_timeout_s),
             ("policy_hook_timeout_s", policy_hook_timeout_s),
@@ -386,6 +393,7 @@ class ToolGuard:
             approval_timeout_s = profiles.value("tools.approval_timeout_s", policy.profile)
         self.approval_timeout_s = approval_timeout_s
         self.policy_hook = policy_hook
+        self.policy_checks = dict(policy_checks or {})
         self.policy_hook_timeout_s = policy_hook_timeout_s
         self.policy = policy
         self.dlp = dlp
@@ -424,7 +432,54 @@ class ToolGuard:
         session = session or self.default_session
         return self._dns_checked(call, self._evaluate(call, session))
 
+    @classmethod
+    def from_config(
+        cls, policy: Policy, config: Mapping[str, Any] | None, **kwargs: Any
+    ) -> ToolGuard:
+        """A guard with the ``agentsec.policy_checks`` plugins that ``plugins.allow`` names."""
+        found = plugins.load("agentsec.policy_checks", plugins.allow_list(config))
+        return cls(
+            policy,
+            policy_checks={n: cast(PolicyCheck, plugins.instance(o)) for n, o in found.items()},
+            **kwargs,
+        )
+
     def _evaluate(self, call: ToolCall, session: Session) -> Decision:
+        decision = self._builtin_evaluate(call, session)
+        if not self.policy_checks or decision.verdict == Verdict.DENY:
+            return decision
+        ctx = CheckContext(
+            self.policy,
+            session.id,
+            {"tainted": session.tainted, "total_calls": session.total_calls},
+        )
+        asks: list[str] = []
+        for name, plugin in self.policy_checks.items():
+            try:
+                got = plugin.check(call, ctx)
+                if got is not None and not isinstance(got, Decision):
+                    raise TypeError("not a Decision")
+            except Exception as exc:  # noqa: BLE001 - fail closed; a message may quote arguments
+                why = f"policy check {name!r} failed ({type(exc).__name__}); refused"
+                return Decision(Verdict.DENY, call.name, (why,), dlp_matches=decision.dlp_matches)
+            if got is None or got.verdict == Verdict.ALLOW:
+                continue
+            msgs = tuple(f"policy check {name!r}: {r}" for r in got.reasons) or (
+                f"policy check {name!r}",
+            )
+            if got.verdict == Verdict.DENY:
+                return Decision(Verdict.DENY, call.name, msgs, dlp_matches=decision.dlp_matches)
+            asks.extend(msgs)
+        if asks:
+            return Decision(
+                Verdict.APPROVE,
+                call.name,
+                decision.reasons + tuple(asks),
+                dlp_matches=decision.dlp_matches,
+            )
+        return decision
+
+    def _builtin_evaluate(self, call: ToolCall, session: Session) -> Decision:
         """:meth:`evaluate` without the URL checks that need DNS (see :meth:`_dns_checked`).
 
         A lookup of ``<data>.attacker.example`` hands ``<data>`` to that domain's name server,

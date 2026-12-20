@@ -207,18 +207,31 @@ jobs:
           name: dist
           path: dist/
 
-      - name: Keep only the wheel and sdist
-        # The artifact also holds the SBOM, which PyPI would reject as an upload.
+      - name: Keep only the wheels and sdists, one folder per project
+        # The artifact also holds the SBOM, which PyPI would reject as an upload. The main
+        # project and agentsec-fuzz upload in separate steps, so a problem with the fuzz
+        # project (its trusted publisher, say) cannot hold back the main one.
         run: |
-          mkdir pypi-dist
+          mkdir pypi-dist pypi-fuzz
+          mv dist/agentsec_fuzz-* pypi-fuzz/
           mv dist/*.whl dist/*.tar.gz pypi-dist/
-          ls -l pypi-dist
+          ls -l pypi-dist pypi-fuzz
+          test "$(ls pypi-dist | wc -l)" -eq 2 && test "$(ls pypi-fuzz | wc -l)" -eq 2
 
-      - name: Publish to PyPI
+      - name: Publish to PyPI (ai-agent-security-toolkit)
         # Known limit: the action runs ghcr.io/pypa/gh-action-pypi-publish:<this commit>, a
         # tag rather than an image digest, so PyPA could repoint it without this pin
         # changing. Accepted: the same maintainers control the pinned action code, and a
         # fork pinned by digest would be more code to keep current than it protects.
+        # skip-existing: a rerun after the fuzz upload failed must not fail on this one.
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: pypi-dist/
+          skip-existing: true
+
+      - name: Publish to PyPI (agentsec-fuzz)
+        # The main extra `fuzz` pins agentsec-fuzz to this same version.
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: pypi-fuzz/
+          skip-existing: true

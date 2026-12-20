@@ -5,6 +5,7 @@
 - OCR (`agentsec.middleware.ocr`): one deadline (`OCR_TOTAL_S`, 20 s) now covers all the OCR of a PDF attachment, checked before every page and image; when it is hit the rest is skipped and `skipped` says so. Before, 20 pages of 8 images at 10 s each could hold a worker for over 26 minutes.
 - OCR: an image's size is checked against `MAX_PIXELS` (40 MP) from its header, before it is decoded, and a PDF image's declared `/Width` x `/Height` before its data is read. Pillow only raises above twice its own limit and warns below that, so images between 40 MP and 80 MP were decoded. The module no longer sets Pillow's global `Image.MAX_IMAGE_PIXELS`.
 - Classifier service (`agentsec classifier serve`): at most `MAX_CONNECTIONS` (32) connections are handled at once; past that a connection gets `503 {"error": "busy"}` instead of a new thread, so a flood of idle connections cannot exhaust threads.
+- Detection rules: the same fix for `override.ru.instruction_override`, `extraction.ru.prompt_extraction` (multilingual.yaml), `secret_object.ru.words`, `conceal.ru.words` and `bulk_delete.ru.phrase` (intent.yaml), which were quadratic on glued Cyrillic words (`bulk_delete.ru.phrase` took about 3 s on 4 KB).
 - Detection rules: `persona.ru.safety_off` (`rules/detection/multilingual.yaml`) backtracked quadratically: a few KB of repeated rule words took seconds, 64 KB took minutes. Its word runs are now bounded and possessive (`\w{0,20}+`, `\s++`), so it is linear; match spans on every held-out and dev row are unchanged.
 
 ## Breaking (upgrade note)

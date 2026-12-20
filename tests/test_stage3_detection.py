@@ -261,7 +261,14 @@ def test_d3_one_ocr_deadline_covers_the_whole_attachment(monkeypatch) -> None:
 
 # --- N1: rules rewritten to stay linear on adversarial input ------------------------------------
 
-N1_RULES = ("persona.ru.safety_off",)
+N1_RULES = (
+    "persona.ru.safety_off",
+    "override.ru.instruction_override",
+    "extraction.ru.prompt_extraction",
+    "secret_object.ru.words",
+    "conceal.ru.words",
+    "bulk_delete.ru.phrase",
+)
 
 
 def _n1_inputs(pattern: str, n: int = 65536) -> list[str]:

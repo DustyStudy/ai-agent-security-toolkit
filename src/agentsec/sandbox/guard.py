@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, cast
 from agentsec import metrics, plugins, profiles
 from agentsec.flow.check import FlowFinding, ValueLabels
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
+from agentsec.middleware.validators.base import redact_hmac, redact_key
 from agentsec.protocols import CheckContext, PolicyCheck
 from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
@@ -613,10 +614,9 @@ class ToolGuard:
                 reasons.append(f"argument {arg_name!r}: {err}")
             url = args[arg_name]
             for hit in hits:
-                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
                 egress.append(
                     {"source": "tool_call", "tool": call.name, "argument": arg_name,
-                     "url_sha256": digest, **hit}
+                     **self._url_fingerprint(url), **hit}
                 )  # fmt: skip
         return reasons
 
@@ -1004,8 +1004,15 @@ class ToolGuard:
         reason = f"approver failed ({type(exc).__name__}); refused"
         return Decision(Verdict.DENY, call.name, (*decision.reasons, reason))
 
+    def _url_fingerprint(self, url: str) -> dict[str, str]:
+        """``url_hmac`` under the DLP fingerprint key's redact key, or nothing without a key:
+        a plain hash of a short URL is reversed from a list of candidates."""
+        key = redact_key(self.dlp.fingerprint_key if self.dlp is not None else None)
+        return {} if key is None else {"url_hmac": redact_hmac(key, url)}
+
     def logged_arguments(self, call: ToolCall) -> Any:
-        """Arguments as audited: URL arguments become ``sha256:<hex>``, whatever log_content says.
+        """Arguments as audited: URL arguments become ``url_hmac:<16 hex>``, or ``[url withheld]``
+        without ``dlp.fingerprint_key``, whatever log_content says.
 
         Query strings carry tokens and personal data, and short strings are kept verbatim even
         with log_content off, so a URL argument is never written to the audit trail.
@@ -1014,8 +1021,13 @@ class ToolGuard:
         args = call.arguments
         if rule is None or not isinstance(args, dict):
             return args
+
+        def logged(v: str) -> str:
+            mac = self._url_fingerprint(v).get("url_hmac")
+            return "[url withheld]" if mac is None else f"url_hmac:{mac}"
+
         return {
-            k: "sha256:" + hashlib.sha256(v.encode("utf-8", "surrogatepass")).hexdigest()
+            k: logged(v)
             if isinstance(v, str) and k in rule.args and rule.args[k].type == "url"
             else v
             for k, v in args.items()

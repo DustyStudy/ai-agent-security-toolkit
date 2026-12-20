@@ -217,7 +217,35 @@ def test_guard_denies_and_audits_without_the_url():
     assert rec["source"] == "tool_call" and rec["tool"] == "fetch" and rec["argument"] == "url"
     assert rec["host"] == "a.evil.example" and rec["entry"] == "evil.example"
     assert rec["list"] == "inline-domains" and len(rec["list_sha256"]) == 64
-    assert len(rec["url_sha256"]) == 64
+    # No dlp.fingerprint_key: no URL fingerprint at all, never a plain hash.
+    assert not {"url_hmac", "url_sha256"} & set(rec), rec
+    assert "hunter2" not in json.dumps(rec) and SECRET_URL not in json.dumps(rec)
+
+
+def _url_hmac_record(key: bytes) -> dict:
+    from agentsec.middleware.dlp import DlpPolicy
+
+    audit = Sink()
+    guard = ToolGuard(POLICY, audit=audit, blocklist=bl(), dlp=DlpPolicy(fingerprint_key=key))
+    assert not guard.authorize(ToolCall(name="fetch", arguments={"url": SECRET_URL})).allowed
+    (rec,) = [r["data"] for r in audit.records if r["event"] == "egress_blocked"]
+    return rec
+
+
+def test_guard_audits_a_keyed_url_fingerprint():
+    import hashlib
+    import hmac
+
+    from agentsec.middleware.validators.base import redact_hmac, redact_key
+
+    key = b"k" * 32
+    rec = _url_hmac_record(key)
+    assert rec["url_hmac"] == redact_hmac(redact_key(key), SECRET_URL) and "url_sha256" not in rec
+    plain = hashlib.sha256(SECRET_URL.encode()).hexdigest()
+    dlp = hmac.new(key, SECRET_URL.encode(), hashlib.sha256).hexdigest()
+    assert rec["url_hmac"] not in (plain[:16], dlp[:16])
+    assert _url_hmac_record(key)["url_hmac"] == rec["url_hmac"]
+    assert _url_hmac_record(b"j" * 32)["url_hmac"] != rec["url_hmac"]
     assert "hunter2" not in json.dumps(rec) and SECRET_URL not in json.dumps(rec)
 
 
@@ -619,18 +647,33 @@ def test_readyz_names_a_feed_once_it_goes_stale(tmp_path, keys):
     assert status == 200 and sorted(json.loads(body)["blocklist_stale"]) == ["drop", "urlhaus"]
 
 
-def test_tool_request_records_hash_url_arguments_whatever_log_content_says():
+@pytest.mark.parametrize("key", [None, b"k" * 32, b"j" * 32])
+def test_tool_request_records_hash_url_arguments_whatever_log_content_says(key):
+    import hashlib
+
     from agentsec.middleware.audit import AuditLogger, MemorySink
+    from agentsec.middleware.dlp import DlpPolicy
+    from agentsec.middleware.validators.base import redact_hmac, redact_key
+    from agentsec.sandbox.replay import _HASHED
 
     sink = MemorySink()
     policy = Policy.from_dict(
         {"tools": {"fetch": {"args": {"url": {"type": "url"}, "note": {"type": "string"}}}}}
     )
     guard = ToolGuard(
-        policy, audit=AuditLogger(sink, log_content=True), resolver=lambda h: [GOOD_IP]
+        policy,
+        audit=AuditLogger(sink, log_content=True),
+        resolver=lambda h: [GOOD_IP],
+        dlp=DlpPolicy(fingerprint_key=key),
     )
     url = "https://ok.test/?t=hunter2"
     guard.authorize(ToolCall(name="fetch", arguments={"url": url, "note": "hi"}))
     (req,) = [r["data"] for r in sink.records if r["event"] == "tool_request"]
-    assert req["arguments"]["url"].startswith("sha256:") and req["arguments"]["note"] == "hi"
+    logged = req["arguments"]["url"]
+    if key is None:  # no fingerprint at all, never a plain hash
+        assert logged == "[url withheld]"
+    else:
+        assert logged == "url_hmac:" + redact_hmac(redact_key(key), url)
+    assert hashlib.sha256(url.encode()).hexdigest()[:16] not in json.dumps(sink.records)
+    assert req["arguments"]["note"] == "hi" and _HASHED.fullmatch(logged)
     assert "hunter2" not in json.dumps(sink.records)

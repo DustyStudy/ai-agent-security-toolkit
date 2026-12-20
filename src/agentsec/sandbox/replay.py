@@ -35,7 +35,8 @@ from agentsec.types import ToolCall
 # monitor-mode reasons that mean "the policy does not know this yet", not "this looks bad".
 _LEARNABLE = {"tool.undeclared", "tool.unexpected_arg", "tool.missing_arg", "arg.invalid",
               "budget.exceeded", "budget.rate_limited"}  # fmt: skip
-_HASHED = re.compile(r"sha256:[0-9a-f]{64}")
+# A URL argument as ToolGuard logs it (sha256: in logs written before url_hmac).
+_HASHED = re.compile(r"sha256:[0-9a-f]{64}|url_hmac:[0-9a-f]{16}|\[url withheld\]")
 _URLISH = re.compile(r"[a-z][a-z0-9+.-]*://", re.IGNORECASE)
 # No whitespace, and a separator, a drive prefix (C:x) or a file extension.
 _RELPATH = re.compile(r"\A(?=\S+\Z)(?:.*[/\\]|[A-Za-z]:|.*\.[A-Za-z][A-Za-z0-9]{0,7}\Z)")

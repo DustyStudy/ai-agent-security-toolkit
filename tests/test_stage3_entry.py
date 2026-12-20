@@ -78,8 +78,11 @@ def test_other_commands_keep_the_traceback_and_exit_1(tmp_path):
 
 
 def test_hook_through_the_shim_still_allows_and_blocks(hook_args):
-    assert _run(*hook_args, stdin=GOOD).returncode == 0
-    assert _run(*hook_args, stdin=BAD).returncode == 2
+    allowed = _run(*hook_args, stdin=GOOD)
+    # Allow is exit 0 with nothing written: no block line, no traceback, no decision JSON.
+    assert (allowed.returncode, allowed.stdout, allowed.stderr) == (0, "", ""), allowed.stderr
+    denied = _run(*hook_args, stdin=BAD)
+    assert denied.returncode == 2 and denied.stdout == "" and denied.stderr, denied.stderr
 
 
 def test_other_commands_through_the_shim_are_unchanged():

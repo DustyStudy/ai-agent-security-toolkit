@@ -64,11 +64,14 @@ def test_bad_bodies(url):
     assert post(url, json.dumps({"texts": ["x"] * (clf.MAX_TEXTS + 1)}).encode())[0] == 400
     assert post(url, json.dumps({"texts": ["x" * (clf.MAX_TEXT_CHARS + 1)]}).encode())[0] == 400
     # The server answers 413 without reading the body, so a client still sending it may see the
-    # connection reset instead of the answer (Windows does): both mean the body was refused.
+    # connection reset instead of the answer (Windows does; Linux may give a broken pipe, which
+    # urllib wraps in URLError): all mean the body was refused.
     try:
         assert post(url, b"x" * (clf.MAX_BODY_BYTES + 1))[0] == 413
     except ConnectionError:
         pass
+    except urllib.error.URLError as exc:
+        assert isinstance(exc.reason, ConnectionError), exc
 
 
 def test_unknown_path(url):

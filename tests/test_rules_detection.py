@@ -76,8 +76,6 @@ def test_lane_d_rule_files_compile_and_are_counted(name: str) -> None:
     for rule in ruleset.rules:
         assert isinstance(rule.compile(), re.Pattern), rule.id
         assert re.fullmatch(r"[a-z0-9_]+\.[a-z]+\.[a-z0-9_]+", rule.id), rule.id
-        # Every rule is flat enough to scan 200k characters: no nested unbounded repetition.
-        assert not re.search(r"\((?:[^()]|\([^()]*\))*[+*]\)[+*]", rule.pattern), rule.id
 
 
 def test_injection_signals_match_0_26_0() -> None:

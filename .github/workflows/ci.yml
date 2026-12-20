@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "feat/**"]
   # release.yml and image.yml rerun the whole suite on the tagged commit before publishing.
   workflow_call:
 

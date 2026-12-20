@@ -1,0 +1,89 @@
+# agentsec policy decision point (docs/PDP.md): `agentsec pdp serve` from the same image as the
+# gateway. Callers authenticate with a bearer token from the tokens file; the policy, the
+# per-session state (taint, call counts) and the audit log stay in this pod.
+
+# The per-session state is a directory on this pod's volume, so the chart runs exactly one
+# replica and refuses any other count: two pods would each see only part of every session.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/dustystudy/ai-agent-security-toolkit
+  tag: ""  # default: the chart's appVersion
+  digest: ""  # set (sha256:...) to pin; wins over tag
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Secrets are never written here: each is read from a Secret you create.
+# Caller tokens, one '<caller> <token>' line per caller, tokens 32+ characters (docs/PDP.md).
+# Required.
+tokens:
+  existingSecret: ""
+  secretKey: tokens
+# Ed25519 private key (PEM, `agentsec pdp keygen`) to sign scoped credentials. Optional.
+signingKey:
+  existingSecret: ""
+  secretKey: signing-key.pem
+
+# The PDP refuses plain HTTP on a non-loopback address. Either serve TLS from a
+# kubernetes.io/tls Secret (tls.crt, tls.key), optionally requiring client certificates signed
+# by the CA in clientCaSecret (key ca.crt), or set allowPlainHttp: true when a mesh sidecar
+# terminates TLS in front of the pod. The chart refuses to render with neither.
+tls:
+  existingSecret: ""
+  clientCaSecret: ""
+allowPlainHttp: false
+
+port: 8787
+profile: ""  # strict | balanced | monitor; empty: the policy file's, else balanced
+audit: true  # hash-chained decision log at /var/lib/agentsec/audit.jsonl
+credentialTtl: 120
+audience: agentsec-tools
+blockApprovals: false
+maxConcurrent: 64
+envoyIdentityHeader: ""  # see docs/PDP.md, "Envoy ext_authz"
+extraArgs: []
+
+# The policy file, mounted at /etc/agentsec/policy. Ignored when existingPolicyConfigMap is set.
+policy:
+  policy.yaml: |
+    version: 2
+    taint: {enabled: true, action: deny}
+    tools: {}  # no tool is allowed until you list it
+existingPolicyConfigMap: ""
+
+env: []
+
+service:
+  type: ClusterIP
+  port: 8787
+
+# Session state and the audit chain: a volume that outlives the pod. Disabled, both live in an
+# emptyDir and are lost with the pod (every session's taint is forgotten on restart).
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClass: ""
+
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {memory: 1Gi}
+
+# Default-deny NetworkPolicy. The PDP calls nothing, so it gets no egress unless you add some.
+# The chart refuses to render until ingressFrom names the callers (agents, gateways, Envoy):
+# NetworkPolicy peers (namespaceSelector, podSelector or ipBlock). Set enabled: false only if
+# another layer (a mesh, a CNI-wide policy) does this job.
+networkPolicy:
+  enabled: true
+  ingressFrom: []
+  # Whole NetworkPolicy egress rules, if a deployment needs any.
+  egress: []
+
+serviceAccount:
+  create: true
+  name: ""
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+terminationGracePeriodSeconds: 30

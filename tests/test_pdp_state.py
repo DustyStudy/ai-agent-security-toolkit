@@ -168,3 +168,28 @@ def test_a_corrupt_session_record_blocks(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="malformed"):
         call(eng, "send_email")
+
+
+def test_tenants_file_loads_and_refuses_mistakes(tmp_path: Path) -> None:
+    from agentsec.pdp.engine import load_tenants
+
+    (tmp_path / "strict.yaml").write_text("version: 2\ntools: {send_email: {side_effects: true}}\n")
+    good = tmp_path / "tenants.yaml"
+    good.write_text(
+        "tenants:\n"
+        "  ci: {policy: strict.yaml, profile: strict, max_concurrent: 4}\n"
+        "  bot: {requests_per_minute: 60}\n"
+    )
+    tenants = load_tenants(good)
+    assert tenants["ci"].profile == "strict" and tenants["ci"].max_concurrent == 4
+    assert tenants["ci"].policy is not None and "send_email" in tenants["ci"].policy.tools
+    assert tenants["bot"].policy is None and tenants["bot"].requests_per_minute == 60
+    for bad, error in [
+        ("tenants: {ci: {polcy: x.yaml}}", "unknown key"),
+        ("tenants: {ci: {max_concurrent: 0}}", "at least 1"),
+        ("tenants: {ci: {profile: lax}}", "lax"),
+        ("tenant: {}", "top-level"),
+    ]:
+        good.write_text(bad)
+        with pytest.raises(ValueError, match=error):
+            load_tenants(good)

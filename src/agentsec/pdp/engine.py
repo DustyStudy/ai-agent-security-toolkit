@@ -127,6 +127,50 @@ class Rules:
     block_approvals: bool
 
 
+_TENANT_KEYS = {"policy", "profile", "max_concurrent", "requests_per_minute"}
+
+
+def load_tenants(path: str | Path) -> dict[str, Tenant]:
+    """Read a tenants file: ``tenants: {<caller>: {policy, profile, max_concurrent,
+    requests_per_minute}}``, every key optional. A ``policy`` path is relative to the file.
+    Any mistake raises ValueError: a typo must not leave a caller on the default policy."""
+    from agentsec.policy import load_policy
+    from agentsec.sandbox.policy import load_yaml_strict
+
+    path = Path(path)
+    data = load_yaml_strict(path.read_bytes()) or {}
+    if not isinstance(data, dict) or set(data) - {"tenants"}:
+        raise ValueError(f"{path}: expected one top-level key 'tenants'")
+    entries = data.get("tenants") or {}
+    if not isinstance(entries, dict):
+        raise ValueError(f"{path}: 'tenants' must map caller names to settings")
+    out: dict[str, Tenant] = {}
+    for caller, raw in entries.items():
+        where = f"{path}: tenants.{caller}"
+        raw = raw or {}
+        if not isinstance(caller, str) or not isinstance(raw, dict):
+            raise ValueError(f"{where}: must be a caller name mapping to settings")
+        if unknown := sorted(set(raw) - _TENANT_KEYS):
+            raise ValueError(f"{where}: unknown key(s) {unknown}; use {sorted(_TENANT_KEYS)}")
+        for key in ("max_concurrent", "requests_per_minute"):
+            n = raw.get(key)
+            if n is not None and (type(n) is not int or n < 1):
+                raise ValueError(f"{where}.{key}: must be a whole number of at least 1")
+        profile = raw.get("profile")
+        if profile is not None:
+            profile = profiles.resolve(profile)  # raises on an unknown profile
+        policy = raw.get("policy")
+        if policy is not None and not isinstance(policy, str):
+            raise ValueError(f"{where}.policy: must be a file path")
+        out[caller] = Tenant(
+            policy=load_policy(path.parent / policy) if policy else None,
+            profile=profile,
+            max_concurrent=raw.get("max_concurrent"),
+            requests_per_minute=raw.get("requests_per_minute"),
+        )
+    return out
+
+
 def state_url(state_dir: str | Path) -> str:
     """``AGENTSEC_STATE_URL``, else a SQLite file in ``state_dir`` (one host, any processes)."""
     default = f"sqlite:///{(Path(state_dir) / 'pdp-state.db').as_posix()}"

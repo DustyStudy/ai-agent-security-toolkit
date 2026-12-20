@@ -183,3 +183,26 @@ def test_start_with_a_monitor_tool_profile_needs_consent(tmp_path, no_monitor_co
     monkeypatch.setattr(startup, "check_identity", lambda config: None)  # the next check
     with pytest.raises(ConfigError, match="monitor"):
         check_startup(config)
+
+
+def test_tainted_mcp_state_whose_taint_is_not_stored_is_not_swept(tmp_path, monkeypatch):
+    """B3: after a failed _save_taint the in-memory state is the only copy of the taint."""
+    pytest.importorskip("mcp")
+    from tests.test_gateway_mcp_state import _gateway
+
+    from agentsec.gateway.mcp import _State
+    from agentsec.sandbox.guard import Session
+
+    monkeypatch.setenv("AGENTSEC_STATE_URL", f"sqlite:///{(tmp_path / 's.db').as_posix()}")
+    mcp = _gateway(tmp_path)._mcp
+    unsaved, saved = Session(id="a"), Session(id="b")
+    unsaved.mark_untrusted("docs")
+    saved.mark_untrusted("docs")
+    audit = MemorySink()
+    mcp._states["alice"] = _State(user="alice", session=unsaved, audit=audit, last_used=-1e9)
+    mcp._states["bob"] = _State(
+        user="bob", session=saved, audit=audit, last_used=-1e9, stored=frozenset({"docs"})
+    )
+    mcp._sweep()
+    assert "alice" in mcp._states  # taint not yet in the store: kept
+    assert "bob" not in mcp._states  # taint stored: may go

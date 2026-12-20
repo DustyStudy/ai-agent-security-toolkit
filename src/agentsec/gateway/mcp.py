@@ -411,9 +411,12 @@ class McpGateway:
         # Without a store only untainted state goes, idle or over capacity: evicting a tainted
         # user would reset their taint (wait out the idle time, come back clean). An idle
         # tainted user's upstream connections still close. Users are authenticated, so tainted
-        # state is bounded by the users. With a store the taint is kept there, so any may go.
+        # state is bounded by the users. With a store the taint is kept there, so any may go
+        # once all its taint is stored (a failed _save_taint leaves this copy the only one).
         def keep(st: _State) -> bool:
-            return st.session.tainted and self._store is None
+            return st.session.tainted and (
+                self._store is None or not st.stored.issuperset(st.session.taint_sources)
+            )
 
         for st in self._states.values():
             if now - st.last_used > idle and keep(st):

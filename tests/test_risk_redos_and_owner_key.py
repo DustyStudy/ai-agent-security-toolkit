@@ -26,7 +26,13 @@ def test_digits_for_letters_still_fold_only_in_mixed_words():
 
 def test_risk_block_holds_for_every_letter_case_of_the_name(tmp_path):
     cfg = write_config(tmp_path, "risk:\n  threshold: 3\n  window_s: 600\n  action: block\n")
-    app = Gateway(cfg, transport=FakeUpstream(), sink=MemorySink(), clock=Clock())
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+        clock=Clock(),
+        allow_unprotected_header_identity=True,
+    )
     assert [call(app, body=chat(INJECTION))[0] for _ in range(3)] == [400, 400, 400]
     other_case = [(b"x-auth-request-user", b"ALICE"), (b"x-auth-request-groups", b"eng")]
     status, body = call(app, body=chat("hi"), headers=other_case)

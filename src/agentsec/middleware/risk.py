@@ -36,6 +36,9 @@ if TYPE_CHECKING:
     from agentsec.state import StateStore
 
 BUCKETS = 16  # a shared window is counted in this many time buckets
+# With a shared store, novel() checks only the newest this many messages (a store round trip and
+# a key each); older ones count as new, the safe direction (their findings count again).
+MAX_SHARED_NOVEL_CHECKS = 64
 
 ALERT = "risk_threshold_exceeded"
 ACTIONS = ("alert", "block")
@@ -192,11 +195,15 @@ class RiskWindow:
             actor = self._key(actor)
             known = self._known.pop(actor, None) or OrderedDict()
             self._known[actor] = known
-            for m in messages:
+            unchecked = len(messages) - MAX_SHARED_NOVEL_CHECKS if self._store is not None else 0
+            for i, m in enumerate(messages):
                 if isinstance(m, dict) and (
                     m.get("role") == "assistant" or m.get("type") in _MODEL_ITEMS
                 ):
                     out.append(False)
+                    continue
+                if i < unchecked:
+                    out.append(True)
                     continue
                 try:
                     blob = json.dumps(_strip(m), sort_keys=True, default=str)

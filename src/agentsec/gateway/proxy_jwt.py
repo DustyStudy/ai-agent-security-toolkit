@@ -53,6 +53,10 @@ class ProxyJwtSettings:
     # Each jti accepted once (shared state store). Off by default: Cloudflare Access and Pomerium
     # forward the same session assertion on every request. Turn on for per-request tokens.
     replay_cache: bool = False
+    # The issuer only signs verified addresses, so an assertion without email_verified is
+    # accepted when the address is the identity (Google IAP and Cloudflare Access send none).
+    # Off: a missing claim is refused. An explicit false is refused either way.
+    email_verified_by_issuer: bool = False
 
 
 def fetch_jwks(url: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -217,7 +221,12 @@ class ProxyJwtVerifier:
             raise TokenRejected(f"claim {s.user_claim!r} is missing or not a usable string")
         # A proxy passing on an IdP's "unverified address" lets anyone claim alice@corp.
         as_email = s.user_claim.casefold() == "email" or "@" in user
-        if as_email and claims.get("email_verified", True) not in (True, "true"):
+        verified = claims.get("email_verified")
+        if as_email and not (
+            verified is True
+            or verified == "true"
+            or (verified is None and s.email_verified_by_issuer)
+        ):
             raise TokenRejected("claim 'email' is not verified (email_verified)")
         raw_groups = claims.get(s.groups_claim, [])
         if not isinstance(raw_groups, list) or not all(isinstance(g, str) for g in raw_groups):

@@ -62,10 +62,15 @@ def test_monitor_mode_is_a_downgrade_too():
 def test_gateway_in_monitor_mode_refuses_then_audits(tmp_path, monkeypatch):
     config = write_config(tmp_path, mode="monitor")
     with pytest.raises(ConfigError, match="allow-monitor"):
-        Gateway(config, transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            config,
+            transport=FakeUpstream(),
+            sink=MemorySink(),
+            allow_unprotected_header_identity=True,
+        )
     monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")
     sink = MemorySink()
-    Gateway(config, transport=FakeUpstream(), sink=sink)
+    Gateway(config, transport=FakeUpstream(), sink=sink, allow_unprotected_header_identity=True)
     assert any(r["event"] == "profile_downgrade" for r in sink.records)
 
 

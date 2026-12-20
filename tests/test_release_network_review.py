@@ -249,7 +249,9 @@ def test_gateway_refuses_to_start_with_secrets_that_are_not_header_values(tmp_pa
         tmp_path, "policy_hook:\n  url: https://dlp.example/check\n  auth: env:HOOK_KEY\n"
     )
     with pytest.raises(ValueError) as e:
-        Gateway(cfg, transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            cfg, transport=FakeUpstream(), sink=MemorySink(), allow_unprotected_header_identity=True
+        )
     assert marker not in str(e.value)
 
     monkeypatch.setenv("SIEM_KEY", f"{marker}\r\nX-Extra: 1")
@@ -259,7 +261,7 @@ def test_gateway_refuses_to_start_with_secrets_that_are_not_header_values(tmp_pa
         "    - url: https://siem.example/events\n      auth: env:SIEM_KEY\n",
     )
     with pytest.raises(ValueError) as e:
-        Gateway(cfg, transport=FakeUpstream())
+        Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     assert marker not in str(e.value)
 
 
@@ -292,7 +294,11 @@ def test_serve_reports_an_unusable_secret_as_a_config_error(tmp_path, monkeypatc
         "    - url: https://siem.example/events\n      auth: env:SIEM_KEY\n",
     )
     monkeypatch.setattr(
-        agentsec.gateway, "serve", lambda config: Gateway(config, transport=FakeUpstream())
+        agentsec.gateway,
+        "serve",
+        lambda config: Gateway(
+            config, transport=FakeUpstream(), allow_unprotected_header_identity=True
+        ),
     )
     assert main(["serve", "--config", str(tmp_path / "gateway.yaml")]) == 2
     out, err = capsys.readouterr()

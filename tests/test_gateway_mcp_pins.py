@@ -87,6 +87,7 @@ def test_require_pins_refuses_a_reloaded_bundle_that_drops_the_pins(tmp_path):
         transport=tb.FakeUpstream(),
         sink=sink,
         clock=clock,
+        allow_unprotected_header_identity=True,
     )
     tb.make_bundle(root, revision=2)  # signed and newer, but without mcp_pins
     clock.t = 11
@@ -102,7 +103,12 @@ def test_require_pins_refuses_a_reloaded_bundle_that_drops_the_pins(tmp_path):
 def test_the_startup_record_names_the_unpinned_upstreams(tmp_path):
     write_config(tmp_path)
     sink = MemorySink()
-    Gateway(pin(tmp_path, "docs"), sink=sink, mcp_connector=Upstreams().connect)
+    Gateway(
+        pin(tmp_path, "docs"),
+        sink=sink,
+        mcp_connector=Upstreams().connect,
+        allow_unprotected_header_identity=True,
+    )
     start = next(r for r in sink.records if r["event"] == "gateway_start")
     assert start["data"]["unpinned_mcp_upstreams"] == ["mail"]
 
@@ -111,7 +117,11 @@ def test_a_reloaded_bundle_records_the_upstreams_it_leaves_unpinned(tmp_path):
     root = tb.mcp_bundle(tmp_path / "b")
     sink, clock = MemorySink(), tb.Clock()
     app = Gateway(
-        bundle_config(tmp_path, root, DOCS), transport=tb.FakeUpstream(), sink=sink, clock=clock
+        bundle_config(tmp_path, root, DOCS),
+        transport=tb.FakeUpstream(),
+        sink=sink,
+        clock=clock,
+        allow_unprotected_header_identity=True,
     )
     tb.make_bundle(root, revision=2)
     clock.t = 11
@@ -123,7 +133,12 @@ def test_a_reloaded_bundle_records_the_upstreams_it_leaves_unpinned(tmp_path):
 def test_an_unpinned_tool_that_changes_after_its_first_listing_is_blocked(tmp_path):
     upstreams = Upstreams(docs=docs_server(), mail=mail_server())
     sink = MemorySink()
-    app = Gateway(write_config(tmp_path), sink=sink, mcp_connector=upstreams.connect)
+    app = Gateway(
+        write_config(tmp_path),
+        sink=sink,
+        mcp_connector=upstreams.connect,
+        allow_unprotected_header_identity=True,
+    )
     with serving(app) as url:
 
         async def listing(user):

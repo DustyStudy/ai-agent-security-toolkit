@@ -12,7 +12,12 @@ LISTEN = "listen: {auth_failures_per_min: 3}\n"
 
 def _gw(tmp_path, store=None):
     tmp_path.mkdir(exist_ok=True)
-    gw = Gateway(write_config(tmp_path, extra=LISTEN), transport=FakeUpstream(), sink=MemorySink())
+    gw = Gateway(
+        write_config(tmp_path, extra=LISTEN),
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
+    )
     if store is not None:
         gw.use_auth_failure_store(store)
     return gw
@@ -49,5 +54,6 @@ def test_zero_turns_it_off(tmp_path):
         write_config(tmp_path, extra="listen: {auth_failures_per_min: 0}\n"),
         transport=FakeUpstream(),
         sink=MemorySink(),
+        allow_unprotected_header_identity=True,
     )
     assert {_try(app, "10.0.0.5") for _ in range(5)} == {401}

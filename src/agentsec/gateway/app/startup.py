@@ -10,7 +10,15 @@ from agentsec.gateway.config import (
     GatewayConfig,
 )
 from agentsec.gateway.identity import check_identity
+from agentsec.gateway.policyset import PolicySet
 from agentsec.middleware import audit as _ev
+
+
+def monitor_modes(policies: PolicySet) -> list[str]:
+    """What the monitor gate reads: each group's mode, and ``monitor`` for each group whose tool
+    policy runs under the monitor profile (ToolGuard then allows every call)."""
+    groups = policies.groups
+    return [g.mode for g in groups] + ["monitor" for g in groups if g.policy.monitor]
 
 
 def check_startup(config: GatewayConfig) -> None:
@@ -23,7 +31,7 @@ def check_startup(config: GatewayConfig) -> None:
     check_identity(config)
     try:
         profiles.require_allowed(
-            config.profile, modes=[g.mode for g in config.policies.groups], component="gateway"
+            config.profile, modes=monitor_modes(config.policies), component="gateway"
         )
     except profiles.MonitorNotAllowed as e:
         raise ConfigError(str(e)) from None

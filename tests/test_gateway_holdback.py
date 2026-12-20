@@ -50,7 +50,13 @@ class FakeStream:
 def app_for(tmp_path, stream, extra=HOLDBACK, mode="enforce"):
     sink = MemorySink()
     cfg = write_config(tmp_path, extra, mode=mode)
-    return Gateway(cfg, transport=FakeUpstream(), stream_transport=stream, sink=sink), sink
+    return Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        stream_transport=stream,
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    ), sink
 
 
 def sse(text):

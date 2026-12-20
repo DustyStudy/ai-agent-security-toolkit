@@ -25,7 +25,11 @@ def app_for(tmp_path, mode):
         )
         path.write_text(text)
     up, sink = FakeUpstream(), MemorySink()
-    return Gateway(load_config(path), transport=up, sink=sink), up, sink
+    return (
+        Gateway(load_config(path), transport=up, sink=sink, allow_unprotected_header_identity=True),
+        up,
+        sink,
+    )
 
 
 def _tool_call(args):

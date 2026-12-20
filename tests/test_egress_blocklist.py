@@ -421,7 +421,12 @@ def gw(tmp_path, keys, message, **kw):
     from tests.test_gateway import FakeUpstream
 
     sink = MemorySink()
-    app = Gateway(gw_config(tmp_path, keys, **kw), transport=FakeUpstream(message), sink=sink)
+    app = Gateway(
+        gw_config(tmp_path, keys, **kw),
+        transport=FakeUpstream(message),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     return app, sink
 
 
@@ -488,7 +493,11 @@ def test_gateway_refuses_to_start_with_an_unsigned_feed(tmp_path, keys):
     cfg = gw_config(tmp_path, keys)
     (tmp_path / "u.txt.sig").unlink()
     with pytest.raises(FeedError):
-        Gateway(cfg, sink=__import__("agentsec.middleware.audit", fromlist=["x"]).MemorySink())
+        Gateway(
+            cfg,
+            sink=__import__("agentsec.middleware.audit", fromlist=["x"]).MemorySink(),
+            allow_unprotected_header_identity=True,
+        )
 
 
 def test_readyz_and_metrics_show_stale_feeds(tmp_path, keys):
@@ -578,7 +587,10 @@ def test_mcp_gateway_denies_a_blocklisted_url_before_the_upstream(tmp_path, keys
     )
     sink = MemorySink()
     app = Gateway(
-        load_config(tmp_path / "gateway.yaml"), sink=sink, mcp_connector=Upstreams(web=srv).connect
+        load_config(tmp_path / "gateway.yaml"),
+        sink=sink,
+        mcp_connector=Upstreams(web=srv).connect,
+        allow_unprotected_header_identity=True,
     )
 
     async def main(url):

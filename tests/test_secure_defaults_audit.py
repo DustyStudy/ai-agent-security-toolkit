@@ -162,7 +162,9 @@ def test_gateway_start_with_opt_out_records_it_first(tmp_path, state_dir, monkey
     from tests.test_gateway import FakeUpstream, write_config
 
     monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")
-    Gateway(write_config(tmp_path), transport=FakeUpstream())
+    Gateway(
+        write_config(tmp_path), transport=FakeUpstream(), allow_unprotected_header_identity=True
+    )
     assert _records(tmp_path / "audit.jsonl")[0]["event"] == "audit_chain_unkeyed"
 
 

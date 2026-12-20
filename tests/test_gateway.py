@@ -118,7 +118,12 @@ def chat(content="hi", **kw):
 
 def gateway(tmp_path, upstream=None, **kw):
     sink = MemorySink()
-    app = Gateway(write_config(tmp_path, **kw), transport=upstream or FakeUpstream(), sink=sink)
+    app = Gateway(
+        write_config(tmp_path, **kw),
+        transport=upstream or FakeUpstream(),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     return app, sink
 
 
@@ -171,7 +176,10 @@ def test_allowed_groups_gate_access(tmp_path):
     )
     (tmp_path / "gateway.yaml").write_text(cfg_text)
     app = Gateway(
-        load_config(tmp_path / "gateway.yaml"), transport=FakeUpstream(), sink=MemorySink()
+        load_config(tmp_path / "gateway.yaml"),
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
     )
     assert call(app, body=chat())[0] == 403
 
@@ -416,7 +424,12 @@ def test_audit_failure_refuses_the_request(tmp_path):
 
     sink = BrokenSink()
     upstream = FakeUpstream()
-    app = Gateway(write_config(tmp_path), transport=upstream, sink=sink)
+    app = Gateway(
+        write_config(tmp_path),
+        transport=upstream,
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     sink.fail = True
     assert call(app, body=chat())[0] == 503
     assert upstream.requests == []
@@ -425,7 +438,9 @@ def test_audit_failure_refuses_the_request(tmp_path):
 def test_audit_log_on_disk_verifies(tmp_path):
     from agentsec.middleware.audit import verify_file
 
-    app = Gateway(write_config(tmp_path), transport=FakeUpstream())
+    app = Gateway(
+        write_config(tmp_path), transport=FakeUpstream(), allow_unprotected_header_identity=True
+    )
     call(app, body=chat())
     call(app, body=chat(), headers=[])
     assert verify_file(tmp_path / "audit.jsonl").ok

@@ -4,7 +4,7 @@
 # whenever one changes. Single-quoted where the pattern is printable ASCII; double-quoted
 # (with \x/\u escapes) only where it holds control or non-ASCII characters.
 schema_version: 1
-ruleset_version: "1.0.0"
+ruleset_version: "1.1.0"
 rules:
   - id: num_ref
     pattern: '&#(?:([xX])0*([0-9a-fA-F]+)|0*([0-9]+))'
@@ -81,8 +81,10 @@ rules:
     flags: [DOTALL]
   - id: css_ws
     pattern: '\s*'
+  # The lookbehind skips starts a scan from the previous character already covered,
+  # so finditer stays linear on long runs of blanks or digits (match is unchanged).
   - id: refresh
-    pattern: '[\t\n\f\r ]*[\d.]+(?![^\t\n\f\r ;,])[\t\n\f\r ]*[;,]?[\t\n\f\r ]*(?:url[\t\n\f\r ]*=[\t\n\f\r ]*)?(?:"([^"]*)|''([^'']*)|(.+))'
+    pattern: '(?<![\t\n\f\r \d.])[\t\n\f\r ]*+[\d.]++(?![^\t\n\f\r ;,])[\t\n\f\r ]*[;,]?[\t\n\f\r ]*(?:url[\t\n\f\r ]*=[\t\n\f\r ]*)?(?:"([^"]*)|''([^'']*)|(.+))'
     flags: [IGNORECASE, DOTALL]
   - id: css_string
     pattern: '\\.|"((?:\\.|[^"\\])*)"?|''((?:\\.|[^''\\])*)''?'
@@ -96,7 +98,8 @@ rules:
     pattern: '\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\n|(.))'
     flags: [DOTALL]
   - id: no_host
-    pattern: '(?:[a-z][a-z0-9+.-]*:)?[/\\]*'
+    # Read with fullmatch; the lookbehind keeps a finditer over a long run linear.
+    pattern: '(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*+:)?[/\\]*+'
     flags: [IGNORECASE]
   - id: url
     pattern: 'https?://[^\x00-\x20<>\"'')\]]+'
@@ -119,11 +122,14 @@ rules:
   - id: line
     pattern: '([^\r\n]*)(\r\n|\r|\n|$)'
   - id: fence_open
-    pattern: '( *)(`{3,}(?=[^`]*\Z)|~{3,})'
+    # Read with match; possessive runs and the lookbehind keep it linear anywhere.
+    pattern: '(?<![ `~])( *+)(`{3,}+(?=[^`]*+\Z)|~{3,}+)'
   - id: fence_like
     pattern: '```|~~~'
   - id: table_rule
-    pattern: ' {0,3}\|?(?:[ \t]*:?-+:?[ \t]*\|)+(?:[ \t]*:?-+:?[ \t]*)?'
+    # Read with fullmatch; a cell holds no "|", so possessive cells give the same
+    # answer, and the lookbehind keeps a finditer over a long row linear.
+    pattern: '(?<![ \t|:-]) {0,3}\|?(?:[ \t]*+:?-++:?[ \t]*+\|)++(?:[ \t]*+:?-++:?[ \t]*+)?+'
   - id: link_data
     pattern: '(?:[?&;=]|#(?!!?/))(?:(?=[\w+/-]*\d)(?=[\w+/-]*[A-Z])(?=[\w+/-]*[a-z])[\w+/-]{12,}|(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{16,})(?![\w+/-])'
   - id: any_url

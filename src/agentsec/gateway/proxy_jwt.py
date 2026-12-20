@@ -9,6 +9,7 @@ which key and which rules apply. Fail closed: any doubt is a 401.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -17,7 +18,10 @@ import time
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from agentsec.state import StateStore
 
 # Asymmetric only. HS* would let anyone holding the (public) JWKS mint tokens if a key were ever
 # loaded as an HMAC secret, and "none" is not a signature.
@@ -44,7 +48,11 @@ class ProxyJwtSettings:
     user_claim: str = "sub"
     groups_claim: str = "groups"
     jwks_cache_s: float = 600.0
-    leeway_s: float = 60.0
+    # 10 s: NTP-synced hosts drift far less; the 0.26 default of 60 s let an expired token live a minute.
+    leeway_s: float = 10.0
+    # Each jti accepted once (shared state store). Off by default: Cloudflare Access and Pomerium
+    # forward the same session assertion on every request. Turn on for per-request tokens.
+    replay_cache: bool = False
 
 
 def fetch_jwks(url: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -92,6 +100,7 @@ class ProxyJwtVerifier:
         *,
         fetch: Callable[[str], dict[str, Any]] = fetch_jwks,
         clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         import jwt  # the gateway extra; imported here so the base install never needs it
 
@@ -103,6 +112,26 @@ class ProxyJwtVerifier:
         self._keys: dict[str, tuple[Any, Any]] = {}  # kid -> (PyJWK, the JWK's own "alg")
         self._fetched_at: float | None = None
         self._last_attempt = -math.inf
+        self._store: StateStore | None = None
+        self._wall = wall
+
+    def use_store(self, store: StateStore) -> None:
+        """The replay cache's store: share one across replicas (``state.url``)."""
+        self._store = store
+
+    def _check_replay(self, claims: dict[str, Any]) -> None:
+        jti = claims.get("jti")
+        if not isinstance(jti, str) or not jti or len(jti) > 256:
+            raise TokenRejected("token has no usable jti (replay_cache is on)")
+        if self._store is None:
+            from agentsec.state import open_store
+
+            self._store = open_store("memory://", "gateway-jti")
+        digest = hashlib.sha256(f"{self.settings.issuer}\0{jti}".encode()).hexdigest()
+        # Kept until the token could no longer pass: exp plus the leeway.
+        ttl = max(1.0, float(claims["exp"]) - self._wall() + self.settings.leeway_s)
+        if not self._store.set_if_absent(f"jti:{digest}", b"1", ttl=ttl):
+            raise TokenRejected("replayed token (jti seen before)")
 
     # ------------------------------------------------------------------ keys
     def _refresh(self) -> None:
@@ -193,4 +222,6 @@ class ProxyJwtVerifier:
         raw_groups = claims.get(s.groups_claim, [])
         if not isinstance(raw_groups, list) or not all(isinstance(g, str) for g in raw_groups):
             raise TokenRejected(f"claim {s.groups_claim!r} must be a list of strings")
+        if s.replay_cache:
+            self._check_replay(claims)  # last: only a token that is otherwise valid uses its jti
         return user, tuple(g for g in raw_groups if g)

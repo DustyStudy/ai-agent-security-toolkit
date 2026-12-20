@@ -109,9 +109,14 @@ def proxy_jwt_verifier(
     config: GatewayConfig, jwks_fetch: Callable[[str], dict[str, Any]]
 ) -> ProxyJwtVerifier | None:
     """The proxy assertion verifier for ``identity.mode: proxy_jwt``, else None."""
-    return (
-        None if config.proxy_jwt is None else ProxyJwtVerifier(config.proxy_jwt, fetch=jwks_fetch)
-    )
+    if config.proxy_jwt is None:
+        return None
+    verifier = ProxyJwtVerifier(config.proxy_jwt, fetch=jwks_fetch)
+    if config.proxy_jwt.replay_cache:
+        from agentsec.state import open_store
+
+        verifier.use_store(open_store(config.state_url, "gateway"))
+    return verifier
 
 
 class IdentityMixin:

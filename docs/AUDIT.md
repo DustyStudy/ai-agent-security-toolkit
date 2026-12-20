@@ -165,6 +165,38 @@ redacted like `data` values (built-in rules, custom detectors, emails, named val
 `--password x`; a non-string value is cleaned as a structure first) and cut at 512 characters with the
 full text's SHA-256 appended. `replica_id` passed per record must match the same pattern.
 
+### 5a. Value fingerprints in violation details
+
+Output-validator violation messages never quote the answer: a JSON schema violation names the schema
+path and keyword (`properties/action/enum: fails 'enum'`), and an exfil, egress-allowlist or blocklist
+violation names only what was found (`external image URL`). To let you correlate repeats without
+storing the value, `Violation.detail` can carry a fingerprint:
+
+- `value_hmac` (`JsonSchemaValidator`): of the failing JSON value, serialised as
+  `json.dumps(value, sort_keys=True, ensure_ascii=False)`, so a string includes its quotes.
+- `host_hmac` (`ExfilLinkValidator`, `EgressAllowlistValidator`, `BlocklistLinkValidator`): of the
+  flagged URL's host as written in the URL.
+
+Each is the first 16 hex characters of HMAC-SHA256 under a key derived from `dlp.fingerprint_key`:
+`HMAC-SHA256(fingerprint_key, "agentsec-redact-v1")`. The separate label means they never equal the DLP
+match fingerprint (`hmac-sha256:...`) of the same value. They are keyed because a plain hash of a
+low-entropy value (an enum member, a short code, a domain) is reversed by trying a list of candidates.
+
+The trade-off: they appear only when `dlp.fingerprint_key` is set (`OutputGuard.default(dlp=...)`, the
+gateway and the LiteLLM guard pass it on; a validator you build yourself takes `fingerprint_key=`).
+Without it the field is absent and there is no plain-hash fallback: the detail keeps only value-free
+parts such as `{"keyword": "enum"}`, and a repeated value cannot be correlated.
+
+To check whether a value you suspect produced a fingerprint, compute it with the same key:
+
+```
+printf '%s' '"open"' | agentsec dlp hash --key env:DLP_KEY --purpose redact
+printf '%s' 'evil.example' | agentsec dlp hash --key env:DLP_KEY --purpose redact
+```
+
+`--purpose redact` hashes stdin exactly (one trailing newline dropped, no folding), unlike the default
+`--purpose allow`, which prints the full `dlp.allow` `match.hmac_sha256` digest of the folded value.
+
 ## 6. Export: OCSF and OpenTelemetry
 
 - **OCSF** (Security Lake, Splunk, Sentinel, Elastic): `SyslogSink(format="ocsf")`,

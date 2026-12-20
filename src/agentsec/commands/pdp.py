@@ -88,6 +88,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     except profiles.MonitorNotAllowed as e:
         print(f"agentsec pdp: {e}", file=sys.stderr)
         return 2
+    from agentsec.middleware.classifier import ClassifierStartupError
     from agentsec.state import StateError
 
     try:
@@ -103,7 +104,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
             tenants=tenants,
             allow_plaintext_redis=args.allow_plaintext_redis,
         )
-    except StateError as exc:
+    except (StateError, ClassifierStartupError) as exc:
         print(f"agentsec pdp: {exc}", file=sys.stderr)
         return 2
     tls = tls_context(args.tls_cert, args.tls_key, args.client_ca) if args.tls_cert else None

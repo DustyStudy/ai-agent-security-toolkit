@@ -266,11 +266,11 @@ class AgentsecGuardrail(CustomGuardrail):
                     "each guardrail_name must be unique"
                 )
             config = PluginConfig.from_params(ours)
+            self._checker = Checker(config)  # builds the scanner: a broken classifier stops here
         except AgentsecConfigError:
             raise
         except Exception as exc:  # never ValueError/TypeError: LiteLLM would start unguarded
             raise AgentsecConfigError(f"agentsec: {exc}") from exc
-        self._checker = Checker(config)
         self._pool = ThreadPoolExecutor(max(_WORKERS, 1), thread_name_prefix="agentsec")
         self._slots = threading.Semaphore(_WORKERS)
         self._error_slots = threading.Semaphore(_ERROR_WRITERS)

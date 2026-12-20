@@ -58,10 +58,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
         except OSError as e:
             print(f"invalid gateway config: bundle: {e}", file=sys.stderr)
             return 2
+    from agentsec.middleware.classifier import ClassifierStartupError
+
     try:
         serve(config)
     except ConfigError as e:  # found at start-up: a secret that is missing or unusable
         print(f"invalid gateway config: {e}", file=sys.stderr)
+        return 2
+    except ClassifierStartupError as e:  # strict, the extra installed, the model unusable
+        print(f"agentsec serve: {e}", file=sys.stderr)
         return 2
     return 0
 

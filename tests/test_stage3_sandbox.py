@@ -51,3 +51,20 @@ def test_git_maintenance_is_refused(monkeypatch, tmp_path, args):
     runner = _never_runs(monkeypatch, tmp_path)
     with pytest.raises(CommandDenied, match="git maintenance may not run: it schedules"):
         runner.run("git", args)
+
+
+# ------------------------------------------------------------------ G-L8: git for-each-repo
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["for-each-repo", "--config=x.repo", "status"],
+        ["--no-pager", "for-each-repo", "--config=x.repo", "zz"],
+    ],
+)
+def test_git_for_each_repo_is_refused(monkeypatch, tmp_path, args):
+    runner = _never_runs(monkeypatch, tmp_path)
+    with pytest.raises(CommandDenied, match="git for-each-repo may not run"):
+        runner.run("git", args)

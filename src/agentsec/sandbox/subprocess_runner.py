@@ -518,6 +518,10 @@ _GIT_ESCAPING_SUBCOMMANDS = {
     # timeout or namespace below; run --schedule's prefetch fetches every remote.
     "maintenance": "it schedules git runs outside the runner (no config pins, timeout or "
     "namespace)",
+    # Runs `git -C <repo> <any subcommand>` for each repository a config key names: every check
+    # here reads args[0], and the repositories are never checked against cwd_roots.
+    "for-each-repo": "it runs any git subcommand, in repositories its config names, past "
+    "these checks",
 }
 # Subcommand spelling: Windows finds libexec scripts (git-<name>) case-insensitively, so
 # "Filter-Branch" would get past the lists above, and "--" names internal helpers

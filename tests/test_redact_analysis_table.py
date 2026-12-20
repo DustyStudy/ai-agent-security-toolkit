@@ -8,11 +8,9 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 from agentsec.middleware import _redact_analysis, redact
-
-ROOT = Path(__file__).resolve().parents[1]
+from tests.conftest import child_pythonpath
 
 
 def test_the_table_matches_the_rules():
@@ -59,7 +57,7 @@ print(time.process_time() - t)
 def test_the_first_audit_record_in_a_fresh_process_is_fast():
     # Was about 0.4 s of CPU (5.8 s wall on a loaded CI runner): the first scan parsed every
     # rule. Now about 0.02 s. CPU time of this process only, so other load does not count.
-    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    env = {**os.environ, "PYTHONPATH": child_pythonpath()}
     out = subprocess.run(
         [sys.executable, "-c", FIRST_CALL],
         capture_output=True,

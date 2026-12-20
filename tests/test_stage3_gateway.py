@@ -99,3 +99,87 @@ def test_failed_auth_limiter_store_calls_run_off_the_event_loop(tmp_path):
     app.use_auth_failure_store(store)
     assert call(app, body=chat(), headers=USER, peer="10.0.0.5")[0] == 401
     assert store.on_loop and not any(store.on_loop)
+
+
+def _monitor_bundle(root, revision, how):
+    from tests.test_gateway_bundle import KEY, make_bundle, pem
+
+    from agentsec.gateway.bundle import sign_bundle
+
+    make_bundle(root, revision=revision)
+    if how == "group-mode":
+        text = (
+            (root / "manifest.yaml")
+            .read_text()
+            .replace("group: eng", "group: eng\n    mode: monitor")
+        )
+        (root / "manifest.yaml").write_text(text)
+    elif how == "tool-profile":
+        eng = root / "policies" / "eng.yaml"
+        eng.write_text(eng.read_text() + "profile: monitor\n")
+    sign_bundle(root, pem(KEY))
+    return root
+
+
+@pytest.fixture
+def no_monitor_consent(monkeypatch):
+    from agentsec import profiles
+
+    monkeypatch.delenv(profiles.ALLOW_ENV, raising=False)
+    monkeypatch.setattr(profiles, "_flag_given", False)
+
+
+@pytest.mark.parametrize("how", ["group-mode", "tool-profile"])
+def test_reload_to_monitor_without_consent_is_rejected(tmp_path, how, no_monitor_consent):
+    """A3: a hot-reloaded bundle cannot turn off blocking without --allow-monitor."""
+    pytest.importorskip("cryptography")
+    from tests.test_gateway_bundle import gateway, rev_of_last_request, who
+    from tests.test_gateway import call, chat
+
+    root = _monitor_bundle(tmp_path / "b", 1, None)
+    app, sink, clock = gateway(tmp_path, root)
+    _monitor_bundle(root, 2, how)
+    clock.t = 11
+    assert call(app, body=chat(), headers=who("eng"))[0] == 200
+    assert rev_of_last_request(sink).startswith("bundle:1:")
+    rejected = [r for r in sink.records if r["event"] == "gateway_bundle_rejected"]
+    assert rejected and "monitor" in rejected[-1]["data"]["reason"]
+    assert not [r for r in sink.records if r["event"] == "profile_downgrade"]
+
+
+@pytest.mark.parametrize("how", ["group-mode", "tool-profile"])
+def test_reload_to_monitor_with_consent_is_recorded(tmp_path, how, no_monitor_consent, monkeypatch):
+    """A3: with consent the downgrade is audited and the loaded record names the modes."""
+    pytest.importorskip("cryptography")
+    from agentsec import profiles
+    from tests.test_gateway_bundle import gateway, rev_of_last_request, who
+    from tests.test_gateway import call, chat
+
+    root = _monitor_bundle(tmp_path / "b", 1, None)
+    app, sink, clock = gateway(tmp_path, root)
+    _monitor_bundle(root, 2, how)
+    monkeypatch.setenv(profiles.ALLOW_ENV, "1")
+    clock.t = 11
+    call(app, body=chat(), headers=who("eng"))
+    assert rev_of_last_request(sink).startswith("bundle:2:")
+    assert [r for r in sink.records if r["event"] == "profile_downgrade"]
+    loaded = [r for r in sink.records if r["event"] == "gateway_bundle_loaded"][-1]["data"]
+    eng = "monitor" if how == "group-mode" else "enforce"
+    assert loaded["modes"]["eng"] == eng
+    assert loaded["tool_profiles"]["eng"] == ("monitor" if how == "tool-profile" else "balanced")
+
+
+def test_start_with_a_monitor_tool_profile_needs_consent(tmp_path, no_monitor_consent, monkeypatch):
+    """A3: the start-up gate also reads each group's tool-policy profile."""
+    pytest.importorskip("cryptography")
+    from tests.test_gateway_bundle import write_config as bundle_config
+
+    from agentsec.gateway.app import check_startup, startup
+
+    root = _monitor_bundle(tmp_path / "b", 1, "tool-profile")
+    config = bundle_config(tmp_path, root)
+    with pytest.raises(ConfigError, match="monitor"):
+        Gateway(config, sink=MemorySink(), allow_unprotected_header_identity=True)
+    monkeypatch.setattr(startup, "check_identity", lambda config: None)  # the next check
+    with pytest.raises(ConfigError, match="monitor"):
+        check_startup(config)

@@ -121,7 +121,9 @@ def test_catastrophic_patterns_are_rejected_quickly(pattern, example):
     start = time.monotonic()
     with pytest.raises(DlpConfigError, match="adversarial"):
         policy(detector(pattern=pattern, examples=[example], counter_examples=[]))
-    assert time.monotonic() - start < 5  # the child stops at the first slow probe
+    # The child stops at the first slow probe (about REDOS_WALL_S plus spawn), well under the
+    # 30 s REDOS_TIMEOUT_S fallback; 15 s leaves room for a loaded host (7.4 s seen under -n auto).
+    assert time.monotonic() - start < 15
 
 
 def test_custom_matches_never_reach_the_audit_log_and_the_actor_stays():

@@ -235,3 +235,25 @@ def test_signed_identity_approves(monkeypatch):
         a.close()
     rec = next(r for r in a.sink.records if r["event"] == "approval_answered")
     assert rec["data"]["approved_by"] == "bob"
+
+
+def test_connections_past_the_cap_are_closed_not_threaded(monkeypatch):
+    import socket
+    import time
+
+    from agentsec.sandbox import approvers
+
+    monkeypatch.setattr(approvers, "MAX_CONNECTIONS", 1, raising=False)
+    a = _make(monkeypatch)
+    try:
+        with socket.create_connection(a.address, timeout=5) as stalled:
+            stalled.sendall(b"GET /approval/x HTTP/1.1\r\n")  # half a request: holds its slot
+            time.sleep(0.2)  # let the listener take it
+            # The client waits 5 s at most; a threaded second connection gets its 404.
+            try:
+                out = _raw(a, b"GET /approval/x HTTP/1.1\r\nHost: x\r\n\r\n", wait=5.0)
+            except (ConnectionResetError, ConnectionAbortedError):
+                out = b""  # closed with the request unread: a reset is a refusal too
+            assert status_lines(out) == []
+    finally:
+        a.close()

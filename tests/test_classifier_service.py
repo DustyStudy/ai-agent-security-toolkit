@@ -231,3 +231,34 @@ def test_client_ignores_proxy_environment(url, monkeypatch):
     finally:
         spy.close()
     assert not seen
+
+
+def test_a_header_trickle_is_closed_at_the_whole_request_deadline(monkeypatch):
+    # The socket timeout is per read: a byte every 0.5 s stays inside it for ever, so the whole
+    # request gets a deadline of its own (shortened to 1 s here).
+    import select
+    import socket
+    import time
+
+    srv = serve(fake, "127.0.0.1", 0)
+    monkeypatch.setattr(srv.RequestHandlerClass, "timeout", 1.0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        trickle = b"POST /v1/classify"  # 17 bytes, 8.5 s at most: the bounded test deadline
+        closed = None
+        with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5) as s:
+            started = time.monotonic()
+            for byte in trickle:
+                try:
+                    s.send(bytes([byte]))
+                    if select.select([s], [], [], 0.5)[0] and not s.recv(1024):
+                        closed = time.monotonic() - started
+                        break
+                except OSError:
+                    closed = time.monotonic() - started
+                    break
+        assert closed is not None, "the trickling client was never closed"
+        assert closed < 1.0 + 2.0, closed
+    finally:
+        srv.shutdown()
+        srv.server_close()

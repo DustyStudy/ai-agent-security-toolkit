@@ -408,10 +408,6 @@ def serve(
 
 
 MAX_CONNECTIONS = 32  # connections the service handles at once; past this it answers 503
-_BUSY = (
-    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
-    b'Content-Length: 18\r\nConnection: close\r\n\r\n{"error": "busy"}\n'
-)
 
 
 class _BoundedServer(CappedServer):
@@ -419,14 +415,7 @@ class _BoundedServer(CappedServer):
     connections gets a 503, not a thread each."""
 
     def __init__(self, address: Any, handler: Any) -> None:
-        super().__init__(address, handler, max_concurrent=MAX_CONNECTIONS)
-
-    def refuse(self, request: Any) -> None:
-        try:
-            request.settimeout(1)
-            request.sendall(_BUSY)
-        except OSError:
-            pass
+        super().__init__(address, handler, max_concurrent=MAX_CONNECTIONS, busy=True)
 
 
 CHUNK_TOKENS = MAX_TOKENS - 12  # room for the special tokens and re-tokenizing at the edges

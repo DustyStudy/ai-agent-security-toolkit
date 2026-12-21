@@ -33,7 +33,13 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from agentsec._httpserve import DRAIN_S, CappedServer, conflicting_framing, drain_unread
+from agentsec._httpserve import (
+    DRAIN_S,
+    CappedServer,
+    DeadlineHandler,
+    conflicting_framing,
+    drain_unread,
+)
 from agentsec.sandbox.policy_hook import NoRedirect as _NoRedirect
 from agentsec.sandbox.policy_hook import check_headers as _check_headers
 from agentsec.sandbox.policy_hook import opener as _opener
@@ -41,7 +47,7 @@ from agentsec.types import ToolCall
 
 _LOG = logging.getLogger("agentsec.approvers")
 _MAX_FORM = 64
-MAX_CONNECTIONS = 64  # approval links served at once: past this a connection is closed unread
+MAX_CONNECTIONS = 64  # approval links served at once: past this a 503, then the close
 _PAGE_ARGS_CHARS = 4000
 # Wrap long lines, so nothing in the arguments sits off-screen beside an Approve button.
 _STYLE = "pre{white-space:pre-wrap;word-break:break-all}"
@@ -104,7 +110,9 @@ class WebhookApprover:
         self._public = public_url.rstrip("/")
         self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
-        self._server = CappedServer(listen, _handler(self), max_concurrent=MAX_CONNECTIONS)
+        self._server = CappedServer(
+            listen, _handler(self), max_concurrent=MAX_CONNECTIONS, busy=True
+        )
         self._server.daemon_threads = True
         threading.Thread(
             target=self._server.serve_forever, name="agentsec-approver", daemon=True
@@ -305,8 +313,8 @@ def _shown_args(call: ToolCall) -> str | None:
 
 
 def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
-    class Handler(BaseHTTPRequestHandler):
-        timeout = 10  # per socket read: a stalled client (half a request) frees its thread
+    class Handler(DeadlineHandler):
+        timeout = 10  # per read and (DeadlineHandler) per request: a stall frees its slot
 
         def _token(self) -> str | None:
             parts = self.path.split("?", 1)[0].split("/")
@@ -331,6 +339,7 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(data)
 
         def do_GET(self) -> None:  # noqa: N802 - http.server API
+            self._deadline.cancel()  # the request is in
             token = self._token()
             page = approver._landing(token) if token else None
             self._send(200, page) if page else self._send(404, "unknown or answered request")
@@ -353,6 +362,7 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
                 return
             try:
                 raw = self.rfile.read(length)
+                self._deadline.cancel()  # the request is in
             except OSError:  # the socket timeout on a stalled body: drop the client
                 self.close_connection = True
                 return

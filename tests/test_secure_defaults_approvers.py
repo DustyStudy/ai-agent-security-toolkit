@@ -302,7 +302,8 @@ def test_trickling_clients_at_the_cap_do_not_lock_out_a_click(monkeypatch):
                 break
             time.sleep(0.2)
         assert got == [b"404"], f"no answer to a click within 3 s; last: {got}"
-        assert first == [b"503"], f"a click over the cap got {first}, not a 503"
+        # Refused in the accept thread, which cannot drain: Windows may reset the 503 away.
+        assert first in ([], [b"503"]), f"a click over the cap was answered: {first}"
     finally:
         stop.set()
         for t in threads:

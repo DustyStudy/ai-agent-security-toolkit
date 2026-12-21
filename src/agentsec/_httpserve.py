@@ -72,16 +72,34 @@ def drain_unread(
         pass
 
 
+BUSY = (
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+    b'Content-Length: 18\r\nConnection: close\r\n\r\n{"error": "busy"}\n'
+)
+
+
 class CappedServer(ThreadingHTTPServer):
     """A thread per connection, at most ``max_concurrent`` at once: past that a connection is
-    refused (:meth:`refuse`) and closed, so a flood of idle or slow clients gets no thread each."""
+    refused and closed (with :data:`BUSY` first when ``busy``), so a flood of idle or slow
+    clients gets no thread each."""
 
-    def __init__(self, address: Any, handler: Any, *, max_concurrent: int) -> None:
+    def __init__(
+        self, address: Any, handler: Any, *, max_concurrent: int, busy: bool = False
+    ) -> None:
         self.slots = threading.BoundedSemaphore(max_concurrent)
+        self.busy = busy
         super().__init__(address, handler)
 
     def refuse(self, request: Any) -> None:
-        """Called on a connection past the cap, just before it is closed."""
+        """Called on a connection past the cap, just before it is closed. The 503 is best effort:
+        this runs in the accept thread, which must not wait to drain the request, so on Windows
+        the close may reset the answer away."""
+        if self.busy:
+            try:
+                request.settimeout(1)
+                request.sendall(BUSY)
+            except OSError:
+                pass
 
     def process_request(self, request: Any, client_address: Any) -> None:
         # The slot is taken here, before a thread starts, so a client stalling in the TLS

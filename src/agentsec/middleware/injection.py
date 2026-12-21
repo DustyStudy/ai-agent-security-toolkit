@@ -1723,10 +1723,10 @@ class InjectionScanner:
         for sig in self.signals:
             if isinstance(sig, Detector):
                 continue  # read below, on the folded and the NFKC texts
-            p, d = (plain_nw, decoded_nw) if sig.name in _NO_WIDE_GAP else (plain, decoded)
+            pv, dv = (plain_nw, decoded_nw) if sig.name in _NO_WIDE_GAP else (plain, decoded)
             if (
-                found(sig, *p)
-                or (sig.name not in _RAW_ONLY and found(sig, *d))
+                found(sig, *pv)
+                or (sig.name not in _RAW_ONLY and found(sig, *dv))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
                 # Raw, folded (look-alike letters, invisibles) and leetspeak: three linear reads.
                 or (

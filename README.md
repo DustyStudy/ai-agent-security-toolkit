@@ -35,7 +35,9 @@ The library itself (tool policy, middleware, audit, gateway) installs without th
 
 **Start here by role:** [app developer](docs/start/APP_DEVELOPER.md) · [platform or gateway operator](docs/start/PLATFORM_OPERATOR.md) · [coding-agent user](docs/start/CODING_AGENT.md) · [SOC](docs/start/SOC.md)
 
-**New in 0.26.0:** gateway identity from your identity-aware proxy, a keyed and anchored audit log, security profiles, information-flow control, a policy decision point with TypeScript, Go and Java SDKs, and false-positive rates in every report; the fuzzer is now the separate `agentsec-fuzz` package. Several defaults are stricter: read the [upgrade notes](CHANGELOG.md#0260---2026-12-19) before you upgrade.
+**1.0.0 is the first stable release:** the stable API, policy schema v2, CLI and audit record format follow semantic versioning ([API tiers](docs/API.md)); the gateway stays Preview. New: audit logs keyed by default, shared state across replicas and restarts ([state store](docs/STATE.md)), PDP tenants, quotas and per-session credentials, key rotation and KMS-wrapped keys ([keys](docs/KEYS.md)), multilingual and intent detection, multi-agent taint ([multi-agent flow](docs/MULTI_AGENT.md)), and signed release artifacts. The infrastructure scanners and the LiteLLM guardrail are now the `scan` and `litellm` extras.
+
+**Upgrading from 0.26:** several defaults are stricter (keyed audit logs, the hook's deadline and input cap, monitor mode needs consent, gateway header identity needs a secret, PDP sessions keyed on the caller). Read the [1.0.0 upgrade notes](CHANGELOG.md#100---2026-12-20) before you upgrade.
 
 ## What you can do
 
@@ -50,8 +52,8 @@ The library itself (tool policy, middleware, audit, gateway) installs without th
 | **Use your agent framework** | LangChain, LangGraph, OpenAI Agents SDK, CrewAI, Semantic Kernel, Amazon Bedrock Agents and MCP, plus a plugin loader for third-party scanners, validators, sinks and approvers. [Guide](docs/INTEGRATIONS.md) |
 | **Centralize enforcement** · Preview | A gateway for local models and MCP servers. Identity comes from your identity-aware proxy (oauth2-proxy sidecar, Cloudflare Access, IAP, Pomerium, or mTLS); the gateway verifies it and enforces per-group policy. It runs as several replicas with optional Redis, and there is a Helm chart in `deploy/helm`. [Gateway guide](docs/GATEWAY.md) |
 | **Use it inside LiteLLM** | Add injection screening, DLP, tool policy, output checks and the audit trail to a LiteLLM proxy as a guardrail, and keep LiteLLM's providers, keys, budgets and router. [LiteLLM guide](docs/LITELLM.md) |
-| **Guard a coding agent** | `agentsec hook` is a Claude Code `PreToolUse` hook that applies the tool policy and taint to the agent's shell, file, fetch and MCP tools; `agentsec hook-remote` asks a remote decision point instead. `agentsec scan-config` pins the MCP servers, hooks and instruction files an agent loads from a repository. [Reference](docs/REFERENCE.md#2-constrain-tool-calls) |
-| **Find agents in your repos** | `agentsec inventory` lists agent configs, MCP servers, model servers, AI SDK dependencies and agent workflows, as a table, JSON or SARIF. `scan-config` and `scan-workflows` also write SARIF. [Reference](docs/REFERENCE.md#scan-and-pin-agent-configuration) |
+| **Guard a coding agent** | `agentsec hook` is a Claude Code `PreToolUse` hook that applies the tool policy and taint to the agent's shell, file, fetch and MCP tools; `agentsec hook-remote` asks a remote decision point instead. `agentsec scan-config` pins the MCP servers, hooks and instruction files an agent loads from a repository (with the `scan` extra, or `--no-model-servers` without it). [Reference](docs/REFERENCE.md#2-constrain-tool-calls) |
+| **Find agents in your repos** | `agentsec inventory` lists agent configs, MCP servers, model servers, AI SDK dependencies and agent workflows, as a table, JSON or SARIF. `scan-config` and `scan-workflows` also write SARIF. Needs the `scan` extra: `pip install "ai-agent-security-toolkit[scan]"`. [Reference](docs/REFERENCE.md#scan-and-pin-agent-configuration) |
 
 For repository checks, see [configuration scanning and pinning](docs/REFERENCE.md#scan-and-pin-agent-configuration) and [agent workflow scanning](docs/REFERENCE.md#check-ci-workflows-that-run-an-agent).
 

@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from agentsec._httpdrain import drain_unread
 from agentsec.sandbox.policy_hook import NoRedirect as _NoRedirect
 from agentsec.sandbox.policy_hook import check_headers as _check_headers
 from agentsec.sandbox.policy_hook import opener as _opener
@@ -308,9 +309,12 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
             parts = self.path.split("?", 1)[0].split("/")
             return parts[2] if len(parts) == 3 and parts[1] == "approval" else None
 
-        def _send(self, status: int, text: str) -> None:
+        def _send(self, status: int, text: str, close: bool = False) -> None:
             data = text.encode()
             self.send_response(status)
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
@@ -335,7 +339,12 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
             except ValueError:
                 length = -1
             if token is None or not 0 <= length <= _MAX_FORM:
-                self._send(400, "bad request")
+                self._send(400, "bad request", close=True)
+                try:
+                    self.wfile.flush()
+                except OSError:
+                    return
+                drain_unread(self.request, self.headers.get("Content-Length"))
                 return
             form = parse_qs(self.rfile.read(length).decode("latin-1"))
             answer = (form.get("answer") or [""])[0]

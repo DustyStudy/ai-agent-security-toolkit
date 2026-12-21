@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from agentsec import metrics
+from agentsec._httpdrain import DRAIN_S, drain_unread
 from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, authenticate, bearer_token
 from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
 from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
@@ -54,10 +55,6 @@ _CHECKS = {
 _BODYLESS = frozenset({"GET", "HEAD", "DELETE", "OPTIONS"})
 _RPC_KEYS = frozenset({"jsonrpc", "id", "method", "params", "result", "error"})
 _CALL_KEYS = frozenset({"name", "arguments", "_meta", "task"})
-# Most of a rejected body read and discarded (see _Handler._reject). 64 KiB still lost 1-4
-# answers in 20 to a reset on a 256 KiB body (Windows); the time limit is what bounds the cost.
-_DRAIN_BYTES = 1024 * 1024
-_DRAIN_S = 1.0  # and for at most this long
 
 
 def _folds_to(method: str, target: str = "tools/call") -> bool:
@@ -245,28 +242,18 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(status, decision("block", code, [why]))
 
     def _reject(self, status: int, code: str, why: str) -> None:
-        """Answer a request whose body will not be read, then discard a bounded part of it.
-
-        Closing on unread data makes the OS reset the connection, and the client may lose the
-        answer (Windows does): so stop writing, then drain at most _DRAIN_BYTES for at most
-        _DRAIN_S. The drained bytes are never parsed, and a stalled client is dropped."""
+        """Answer a request whose body will not be read, then drain it (see drain_unread)."""
         self._consumed = True
         self._fail(status, code, why)
-        length = self.headers.get("Content-Length", "")
-        left = int(length) if length.isascii() and length.isdigit() else _DRAIN_BYTES
-        left = min(left, _DRAIN_BYTES)
-        end = time.monotonic() + min(_DRAIN_S, self.server.io_timeout_s)
         try:
             self.wfile.flush()
-            socket.socket.shutdown(self.request, socket.SHUT_WR)  # the raw socket, TLS or not
-            while left > 0 and (wait := end - time.monotonic()) > 0:
-                self.request.settimeout(wait)
-                chunk = self.request.recv(min(left, 16384))
-                if not chunk:
-                    break
-                left -= len(chunk)
-        except OSError:  # a timeout, a reset or a TLS error: the answer is sent, stop here
-            pass
+        except OSError:
+            return
+        drain_unread(
+            self.request,
+            self.headers.get("Content-Length"),
+            max_s=min(DRAIN_S, self.server.io_timeout_s),
+        )
 
     def _body(self) -> bytes | None:
         self._consumed = True

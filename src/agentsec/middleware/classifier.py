@@ -34,6 +34,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agentsec import metrics, profiles
+from agentsec._httpdrain import DRAIN_S, drain_unread
 from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
 from agentsec.types import Action, Outcome, action_for_risk, check_tiers
 
@@ -333,13 +334,31 @@ def serve(
         def log_message(self, *args: Any) -> None:  # no access log: the bodies are untrusted text
             pass
 
-        def _send(self, status: int, body: dict[str, Any]) -> None:
+        def _send(self, status: int, body: dict[str, Any], close: bool = False) -> None:
             data = json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(data)
+
+        def _reject(self, status: int, body: dict[str, Any]) -> None:
+            """Answer a request whose body will not be read, then drain it (see drain_unread)."""
+            self._send(status, body, close=True)
+            try:
+                self.wfile.flush()
+            except OSError:
+                return
+            # The body is over MAX_BODY_BYTES: drain past it, so the close does not reset.
+            drain_unread(
+                self.request,
+                self.headers.get("Content-Length"),
+                max_bytes=2 * MAX_BODY_BYTES,
+                max_s=min(DRAIN_S, self.timeout or DRAIN_S),
+            )
 
         def _authorized(self) -> bool:
             if not token:
@@ -357,19 +376,13 @@ def serve(
             if self.path != "/v1/classify":
                 return self._send(404, {"error": "not found"})
             if not self._authorized():
-                try:  # read a small body first: closing on unread bytes resets the connection
-                    n = int(self.headers.get("Content-Length", "0"))
-                    if 0 < n <= 65536:
-                        self.rfile.read(n)
-                except (ValueError, OSError):
-                    pass
-                return self._send(401, {"error": "unauthorized"})
+                return self._reject(401, {"error": "unauthorized"})
             try:
                 length = int(self.headers.get("Content-Length", ""))
             except ValueError:
-                return self._send(411, {"error": "content-length required"})
+                return self._reject(411, {"error": "content-length required"})
             if not 0 < length <= MAX_BODY_BYTES:
-                return self._send(413, {"error": "body too large"})
+                return self._reject(413, {"error": "body too large"})
             try:
                 texts = json.loads(self.rfile.read(length))["texts"]
                 if (

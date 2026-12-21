@@ -223,8 +223,13 @@ def _post(
             attempt += 1
             _sleep(wait)
             continue
-        except (OSError, http.client.HTTPException):
-            if fired.is_set():  # the timer shut the socket mid-head
+        except (OSError, http.client.HTTPException) as e:
+            # The timer shut the socket mid-head, or the connect itself timed out (urllib wraps
+            # that as URLError(reason=TimeoutError)).
+            connect_timeout = isinstance(e, urllib.error.URLError) and isinstance(
+                e.reason, TimeoutError
+            )
+            if fired.is_set() or connect_timeout:
                 raise TimeoutError(f"no response within the {timeout:g}s case timeout") from None
             raise
         finally:

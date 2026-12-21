@@ -222,6 +222,19 @@ def test_a_response_head_that_arrives_after_the_deadline_is_a_case_timeout(stub)
         oai(s.url, timeout=0.3)(INP)
 
 
+def test_a_connect_that_times_out_is_the_same_case_timeout(stub, monkeypatch):
+    """A connect that times out (a loaded machine or an unreachable model) is the case timeout
+    too, not a bare "<urlopen error timed out>"."""
+    s = stub(lambda h, _body: None)
+
+    def slow_connect(*_a, **_kw):
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr(targets_mod._DIRECT, "open", slow_connect)
+    with pytest.raises(TimeoutError, match="0.3s case timeout"):
+        oai(s.url, timeout=0.3)(INP)
+
+
 def test_a_response_head_trickled_a_byte_at_a_time_is_cut_at_the_deadline(stub):
     """Regression (lane C pass 3): each header byte reset the socket timeout, so a head sent
     one byte at a time held a 0.5 s case open for as long as the server liked."""

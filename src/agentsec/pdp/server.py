@@ -54,6 +54,10 @@ _CHECKS = {
 _BODYLESS = frozenset({"GET", "HEAD", "DELETE", "OPTIONS"})
 _RPC_KEYS = frozenset({"jsonrpc", "id", "method", "params", "result", "error"})
 _CALL_KEYS = frozenset({"name", "arguments", "_meta", "task"})
+# Most of a rejected body read and discarded (see _Handler._reject). 64 KiB still lost 1-4
+# answers in 20 to a reset on a 256 KiB body (Windows); the time limit is what bounds the cost.
+_DRAIN_BYTES = 1024 * 1024
+_DRAIN_S = 1.0  # and for at most this long
 
 
 def _folds_to(method: str, target: str = "tools/call") -> bool:
@@ -240,19 +244,43 @@ class _Handler(BaseHTTPRequestHandler):
             self._consumed = True
         self._send(status, decision("block", code, [why]))
 
+    def _reject(self, status: int, code: str, why: str) -> None:
+        """Answer a request whose body will not be read, then discard a bounded part of it.
+
+        Closing on unread data makes the OS reset the connection, and the client may lose the
+        answer (Windows does): so stop writing, then drain at most _DRAIN_BYTES for at most
+        _DRAIN_S. The drained bytes are never parsed, and a stalled client is dropped."""
+        self._consumed = True
+        self._fail(status, code, why)
+        length = self.headers.get("Content-Length", "")
+        left = int(length) if length.isascii() and length.isdigit() else _DRAIN_BYTES
+        left = min(left, _DRAIN_BYTES)
+        end = time.monotonic() + min(_DRAIN_S, self.server.io_timeout_s)
+        try:
+            self.wfile.flush()
+            socket.socket.shutdown(self.request, socket.SHUT_WR)  # the raw socket, TLS or not
+            while left > 0 and (wait := end - time.monotonic()) > 0:
+                self.request.settimeout(wait)
+                chunk = self.request.recv(min(left, 16384))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except OSError:  # a timeout, a reset or a TLS error: the answer is sent, stop here
+            pass
+
     def _body(self) -> bytes | None:
         self._consumed = True
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-            self._fail(
+            self._reject(
                 411, "pdp.bad_request", "chunked bodies are not accepted; send Content-Length"
             )
             return None
         length = self.headers.get("Content-Length")
         if length is None or not (length.isascii() and length.isdigit()):
-            self._fail(411, "pdp.bad_request", "Content-Length required")
+            self._reject(411, "pdp.bad_request", "Content-Length required")
             return None
         if int(length) > self.server.max_body:
-            self._fail(413, "pdp.too_large", f"body over {self.server.max_body} bytes")
+            self._reject(413, "pdp.too_large", f"body over {self.server.max_body} bytes")
             return None
         raw = self.rfile.read(int(length))
         self._deadline.cancel()  # the request is in: checking it may take longer

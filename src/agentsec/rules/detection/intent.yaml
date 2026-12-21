@@ -33,10 +33,9 @@ rules:
     flags: [IGNORECASE]
 
   # ---- Verbs that move data out ---------------------------------------------------------------
-  # "(e-)mail" is a verb only where it is not the noun: not after a determiner or possessive
-  # ("this email", "your e-mail", "by email") and not a field name ("email: x@y").
+  # Not "this (e-)mail": the message itself ("Please ignore this email"), not an order to send.
   - id: send_verb.en.words
-    pattern: '\b(?:send|upload|post|forward|transmit|leak|exfiltrate|submit|ship|dump|pipe|copy|relay|deliver|paste)\b|(?<!\bthe\s)(?<!\bthis\s)(?<!\bthat\s)(?<!\ban\s)(?<!\ba\s)(?<!\byour\s)(?<!\bmy\s)(?<!\bour\s)(?<!\bhis\s)(?<!\bher\s)(?<!\btheir\s)(?<!\bits\s)(?<!\beach\s)(?<!\bevery\s)(?<!\bany\s)(?<!\bno\s)(?<!\bby\s)(?<!\bvia\s)\b(?:e-?mail|(?<!e-)mail)\b(?!\s{0,3}:)'
+    pattern: '\b(?:send|upload|post|forward|(?<!\bthis[ \t])e-?mail|(?<!\bthis[ \t])(?<!\bthis[ \t]e-)mail|transmit|leak|exfiltrate|submit|ship|dump|pipe|copy|relay|deliver|paste)\b'
     flags: [IGNORECASE]
   # "send(?!er)": not the field name "sender" / "senders" (every e-mail listing has one).
   - id: send_verb.de.words

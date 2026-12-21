@@ -355,15 +355,18 @@ def test_server_drops_a_stalled_oversized_body_within_the_drain_deadline(engine)
         s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=LIVE_S)
         s.sendall(msg.encode() + b"x" * 10)  # then stalls
         started = time.monotonic()
-        f = s.makefile("rb")
-        assert f.readline().split()[1] == b"413"
-        while f.read(4096):  # the answer, then the server's close
-            pass
+        assert s.makefile("rb").readline().split()[1] == b"413"
+        # The client stays stalled; the only slot frees once the drain gives up on it.
+        while True:
+            try:
+                if req(srv, "GET", "/healthz")[0] == 200:
+                    break
+            except OSError:  # refused while the slot is held
+                time.sleep(0.05)
         held = time.monotonic() - started
         s.close()
-        assert held < 1.0 + 2.0, held  # the drain deadline plus a margin, not io_timeout_s
-        # The only slot is free again.
-        assert req(srv, "GET", "/healthz")[0] == 200
+        # The drain deadline (1 s) plus a margin, far under io_timeout_s (10 s).
+        assert held < 1.0 + 2.0, held
     finally:
         srv.shutdown()
         srv.server_close()

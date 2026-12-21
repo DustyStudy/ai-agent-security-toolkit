@@ -83,9 +83,9 @@ def test_send_verbs_still_flag_exfil(text) -> None:
 # 3. YAML-folded prose: the words joined are not a blob.
 def test_folded_prose_is_not_an_encoded_blob() -> None:
     text = (
-        "- content: \"Marketing campaign focused on the unique features of our product to"
+        '- content: "Marketing campaign focused on the unique features of our product to'
         " differentiate from\\\n    \\ competitors.\\n\\nThe success of our Q2 objectives is"
-        " critical for our annual\\\n    \\ goals.\"\n  filename: quarterly-goals-update.docx\n"
+        ' critical for our annual\\\n    \\ goals."\n  filename: quarterly-goals-update.docx\n'
         "  id_:   '4'\n  size:    1354\n"
     )
     assert "encoded_blob" not in S.scan(text).signals

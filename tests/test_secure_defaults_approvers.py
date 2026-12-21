@@ -68,6 +68,29 @@ def test_plain_http_public_url_ok_on_loopback(url):
     WebhookApprover(HOOK, public_url=url, listen=("127.0.0.1", 0)).close()
 
 
+def test_oversized_form_gets_its_400_before_the_close(monkeypatch):
+    # A body over _MAX_FORM and over the socket buffers: closing on it unread makes the OS
+    # reset the connection, and the client loses the 400 (Windows: WinError 10053).
+    import http.client
+
+    a = _make(monkeypatch)
+    try:
+        host, port = a.address
+        lost = []
+        for i in range(20):
+            conn = http.client.HTTPConnection(host, port, timeout=LIVE_S)
+            try:
+                conn.request("POST", "/approval/x", body=b"a" * (256 * 1024))
+                assert conn.getresponse().status == 400
+            except OSError as exc:
+                lost.append((i, exc))
+            finally:
+                conn.close()
+        assert not lost, (f"{len(lost)} of 20 lost", lost[:3])
+    finally:
+        a.close()
+
+
 def test_non_loopback_public_url_needs_an_identity():
     with pytest.raises(ValueError, match="identity"):
         WebhookApprover(HOOK, public_url="https://approvals.corp.example", listen=("127.0.0.1", 0))

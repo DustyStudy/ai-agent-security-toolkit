@@ -77,6 +77,35 @@ def test_bad_bodies(url):
         assert isinstance(exc.reason, ConnectionError), exc
 
 
+def test_early_answers_reach_the_client_before_the_close(server):
+    # A body over the limit (413) or chunked (411), larger than the socket buffers: closing
+    # on it unread makes the OS reset the connection, and the client loses the answer (Windows).
+    import http.client
+    import socket
+
+    port = server.server_address[1]
+    big = b"x" * (clf.MAX_BODY_BYTES + 256 * 1024)
+    lost = []
+    for i in range(20):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=LIVE_S)
+        try:
+            conn.request("POST", "/v1/classify", body=big)
+            assert conn.getresponse().status == 413
+        except OSError as exc:
+            lost.append(("413", i, exc))
+        finally:
+            conn.close()
+        chunk = b"x" * (256 * 1024)
+        msg = b"POST /v1/classify HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=LIVE_S) as s:
+                s.sendall(msg + b"%x\r\n" % len(chunk) + chunk + b"\r\n0\r\n\r\n")
+                assert s.makefile("rb").readline().split()[1] == b"411"
+        except OSError as exc:
+            lost.append(("411", i, exc))
+    assert not lost, (f"{len(lost)} of 40 lost", lost[:3])
+
+
 def test_unknown_path(url):
     req = urllib.request.Request(url + "/nope")
     with pytest.raises(urllib.error.HTTPError) as e:

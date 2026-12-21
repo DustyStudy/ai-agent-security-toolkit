@@ -91,6 +91,59 @@ def test_oversized_form_gets_its_400_before_the_close(monkeypatch):
         a.close()
 
 
+def _raw(a, data: bytes, wait: float = LIVE_S) -> bytes:
+    """What the listener sends back to ``data``, read to its close (``wait`` s at most)."""
+    import socket
+
+    with socket.create_connection(a.address, timeout=wait) as s:
+        s.sendall(data)
+        out = b""
+        while chunk := s.recv(65536):
+            out += chunk
+    return out
+
+
+def test_chunked_with_a_content_length_gets_one_400(monkeypatch):
+    # Both framings at once (RFC 9112 6.1): refused, not read as Content-Length bytes.
+    a = _make(monkeypatch)
+    try:
+        msg = (
+            b"POST /approval/x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+            b"Content-Length: 14\r\n\r\nanswer=approve"
+        )
+        out = _raw(a, msg)
+        assert [ln.split()[1] for ln in out.split(b"\r\n") if ln.startswith(b"HTTP/1.")] == [b"400"]
+    finally:
+        a.close()
+
+
+@pytest.mark.parametrize(
+    "stall",
+    [
+        b"POST /approval/x HTTP/1.1\r\nHost: x\r\n",  # mid-headers
+        b"POST /approval/x HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\nanswer=",  # mid-body
+    ],
+    ids=["headers", "body"],
+)
+def test_stalled_client_is_dropped_after_the_socket_timeout(monkeypatch, stall):
+    import time
+
+    a = _make(monkeypatch)
+    # The listener has a socket timeout of its own (None: a stalled client holds its thread
+    # for ever); shortened here so the test runs quickly.
+    assert a._server.RequestHandlerClass.timeout is not None
+    a._server.RequestHandlerClass.timeout = 0.5
+    try:
+        started = time.monotonic()
+        # The client waits 5 s at most: a listener with no timeout would hold it for ever.
+        out = _raw(a, stall, wait=5.0)
+        held = time.monotonic() - started
+        assert held < 0.5 + 2.0, held
+        assert b"200" not in out.split(b"\r\n", 1)[0]
+    finally:
+        a.close()
+
+
 def test_non_loopback_public_url_needs_an_identity():
     with pytest.raises(ValueError, match="identity"):
         WebhookApprover(HOOK, public_url="https://approvals.corp.example", listen=("127.0.0.1", 0))

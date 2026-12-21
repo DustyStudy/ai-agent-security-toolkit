@@ -106,6 +106,23 @@ def test_early_answers_reach_the_client_before_the_close(server):
     assert not lost, (f"{len(lost)} of 40 lost", lost[:3])
 
 
+def test_chunked_with_a_content_length_gets_one_400(server):
+    # Both framings at once (RFC 9112 6.1): refused, not read as Content-Length bytes.
+    import socket
+
+    body = json.dumps({"texts": ["an attack"]}).encode()
+    msg = (
+        b"POST /v1/classify HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+        b"Content-Length: %d\r\n\r\n" % len(body) + body
+    )
+    with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=LIVE_S) as s:
+        s.sendall(msg)
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+    assert [ln.split()[1] for ln in data.split(b"\r\n") if ln.startswith(b"HTTP/1.")] == [b"400"]
+
+
 def test_unknown_path(url):
     req = urllib.request.Request(url + "/nope")
     with pytest.raises(urllib.error.HTTPError) as e:

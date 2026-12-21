@@ -395,19 +395,22 @@ def test_server_early_answers_on_an_unread_body_reach_the_client(default_server)
         assert not lost, (path, f"{len(lost)} of 20 lost", lost[:3])
 
 
-def test_server_chunked_with_a_content_length_gets_one_411(default_server):
+def test_server_chunked_with_a_content_length_gets_one_400(default_server):
+    # Both framings at once (RFC 9112 6.1): a request smuggling shape, refused with 400.
     head = "".join(f"{k}: {v}\r\n" for k, v in AUTH.items()).encode()
     start = b"POST /v1/check/input HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n" + head
-    # A Content-Length too long for int() (over 4300 digits): one 411, not a 411 then a 500.
+    # A Content-Length too long for int() (over 4300 digits): one answer, not one then a 500.
     huge = start + b"Content-Length: " + b"9" * 5000 + b"\r\n\r\n1\r\nx\r\n0\r\n\r\n"
-    assert _answers(default_server, huge) == [b"411"]
+    assert _answers(default_server, huge) == [b"400"]
     # Content-Length does not apply to a chunked body: CL 0 must not stop the drain.
     chunk = b"x" * (256 * 1024)
     body = b"%x\r\n" % len(chunk) + chunk + b"\r\n0\r\n\r\n"
     lost = _lost(
-        lambda: _answers(default_server, start + b"Content-Length: 0\r\n\r\n" + body), [b"411"]
+        lambda: _answers(default_server, start + b"Content-Length: 0\r\n\r\n" + body), [b"400"]
     )
     assert not lost, (f"{len(lost)} of 20 lost", lost[:3])
+    # Chunked alone stays 411.
+    assert _answers(default_server, start + b"\r\n1\r\nx\r\n0\r\n\r\n") == [b"411"]
 
 
 def test_server_answers_a_huge_digit_content_length(default_server):

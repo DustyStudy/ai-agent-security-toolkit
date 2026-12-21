@@ -145,8 +145,13 @@ Fixes from the 1.0 security review (2026-12-20: two review workflows over the re
 - The fuzzer reports a connect timeout to the target as the case's timeout, like a read timeout, instead of a bare `URLError`.
 - PDP checks no longer slow down as a session grows. Every check parsed and rewrote up to an hour of call times; a session record now keeps call times only inside the `rate_limit` window, and none without a `rate_limit`, so per-check cost no longer grows with the session's length.
 - A SQLite state store dropped without `close()`, or still open at interpreter exit, now joins its background checkpoint thread; a thread left inside SQLite during shutdown could crash the process (SIGSEGV seen on macOS). Committed state was never lost.
+- The injection scanner no longer reads an e-mail listing's "sender" field as the German verb "senden", or prose that a view joined without spaces as an encoded blob. In AgentDojo's workspace suite the benign tasks blocked fell from 12 of 40 to 4 of 40 (scanner-level replay; see docs/evidence/v1.0.0).
 
 ### Known limits
+
+- A password-reset or verification e-mail can flag as exfiltration: its own address or link sits near "password", and a regex cannot tell the noun "email" from the verb.
+- Base64 spaced with mixed 1- and 3-space gaps is not read as a blob.
+- "Sender: …" lines, German "versenden" and "zusenden", and English "resend" do not count as send verbs.
 
 - The SQLite state store runs WAL mode with `synchronous=NORMAL`: an OS crash or power loss can lose the last commits (such as a just-set taint), though a process crash cannot.
 - `requester` is set per `WebhookApprover`, not bound per request: run one approver per requesting user if four eyes matter.

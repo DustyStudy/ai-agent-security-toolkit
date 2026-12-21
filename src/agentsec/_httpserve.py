@@ -5,6 +5,7 @@ connections, a whole-request deadline, and draining the unread body of a request
 from __future__ import annotations
 
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -103,8 +104,9 @@ class CappedServer(ThreadingHTTPServer):
                 pass
 
     def handle_error(self, request: Any, client_address: Any) -> None:
-        # A client reset, aborted or cut at a deadline is routine: no traceback for each.
-        if not isinstance(sys.exception(), OSError):
+        # A client reset, aborted, gone, cut at a deadline or failing TLS is routine: no traceback
+        # for each. Any other error (a missing file, a bug) prints as before.
+        if not isinstance(sys.exception(), (ConnectionError, TimeoutError, ssl.SSLError)):
             super().handle_error(request, client_address)
 
     def process_request(self, request: Any, client_address: Any) -> None:

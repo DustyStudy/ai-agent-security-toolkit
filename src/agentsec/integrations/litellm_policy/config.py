@@ -41,6 +41,7 @@ from agentsec.middleware.redact import find_sensitive, fold
 from agentsec.middleware.risk import RiskWindow
 from agentsec.middleware.validators import (
     ACTIVE_CONTENT,
+    MARKDOWN_RENDERERS,
     Action,
     OutputGuard,
     SecretLeakValidator,
@@ -267,6 +268,11 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
         raise AgentsecConfigError(
             f"agentsec: agentsec_active_content must be one of {', '.join(ACTIVE_CONTENT)}"
         )
+    renderer = params.get("agentsec_markdown_renderer", "commonmark")
+    if not isinstance(renderer, str) or renderer not in MARKDOWN_RENDERERS:
+        raise AgentsecConfigError(
+            "agentsec: agentsec_markdown_renderer must be one of " + ", ".join(MARKDOWN_RENDERERS)
+        )
     # Either spelling: the request hook gets the proxy's name (transcription), the gate
     # LiteLLM's async one (atranscription).
     listed = {
@@ -364,6 +370,7 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
             dlp=dlp,
             links_action=Action.WARN,
             active_content=ACTIVE_CONTENT[active],
+            markdown_renderer=renderer,
         ),
         # Tool arguments: secrets only, as in the gateway (PII and links are normal).
         "argument_guard": OutputGuard([_ArgSecrets()]),

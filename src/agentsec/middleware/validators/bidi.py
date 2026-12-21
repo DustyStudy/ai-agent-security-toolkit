@@ -11,6 +11,7 @@ from agentsec.middleware.validators.base import Action, Violation
 from agentsec.middleware.validators.content import _blank_code_spans
 from agentsec.middleware.validators.css import css_decoded
 from agentsec.middleware.validators.markdown import _outside_fences
+from agentsec.middleware.validators.markdown import markdown_renderer as _check_renderer
 
 _RULES = rules.load("detection", "validators")
 
@@ -236,12 +237,12 @@ _BIDI_ATTR = _RULES.compile("bidi_attr")
 _BIDI_CSS = _RULES.compile("bidi_css")
 
 
-def _bidi_markup_spans(text: str) -> list[tuple[int, int]]:
+def _bidi_markup_spans(text: str, renderer: str = "commonmark") -> list[tuple[int, int]]:
     """Where ``text`` sets direction in markup a client renders (not in fenced code or
     code spans, which show it as text)."""
     if "<" not in text or not _BIDI_HINT.search(text):
         return []
-    view = _blank_code_spans(_outside_fences(text))
+    view = _blank_code_spans(_outside_fences(text, renderer))
     if len(view) != len(text):
         view = text
     spans: list[tuple[int, int]] = []
@@ -282,14 +283,17 @@ class BidiControlValidator:
 
     name = "bidi_controls"
 
+    def __init__(self, *, markdown_renderer: str = "commonmark") -> None:
+        self.markdown_renderer = _check_renderer(markdown_renderer)
+
     def check(self, text: str) -> list[Violation]:
-        n = len(_BIDI_FORMAT.findall(text)) + len(_bidi_markup_spans(text))
+        n = len(_BIDI_FORMAT.findall(text)) + len(_bidi_markup_spans(text, self.markdown_renderer))
         if n:
             return [Violation(self.name, "bidi controls removed", Action.REDACT, {"count": n})]
-        if "<" in text and _bidi_markup_spans(css_decoded(text)):
+        if "<" in text and _bidi_markup_spans(css_decoded(text), self.markdown_renderer):
             return [Violation(self.name, "escaped bidi markup", Action.BLOCK)]
         return []
 
     def sanitize(self, text: str) -> str:
         text = _BIDI_FORMAT.sub("", text)
-        return _drop_spans(text, _bidi_markup_spans(text))
+        return _drop_spans(text, _bidi_markup_spans(text, self.markdown_renderer))

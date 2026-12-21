@@ -9,6 +9,7 @@ from agentsec import rules
 from agentsec.middleware.validators.base import Action, Violation
 from agentsec.middleware.validators.decoding import _unescape
 from agentsec.middleware.validators.markdown import _code_spans, _outside_fences
+from agentsec.middleware.validators.markdown import markdown_renderer as _check_renderer
 from agentsec.middleware.validators.tags import _InTagEventHandler, _InTagFormAttribute
 
 _RULES = rules.load("detection", "validators")
@@ -92,14 +93,18 @@ class DangerousContentValidator:
 
     name = "dangerous_content"
 
-    def __init__(self, action: Action = Action.BLOCK) -> None:
+    def __init__(
+        self, action: Action = Action.BLOCK, *, markdown_renderer: str = "commonmark"
+    ) -> None:
         self.action = action
+        self.markdown_renderer = _check_renderer(markdown_renderer)
 
     # Browsers (and CommonMark link destinations) decode character references in URLs,
     # so href="&#106;avascript:..." runs script: URL schemes are also checked decoded.
     # Tags are not: "&lt;script&gt;" is displayed as text, never parsed as a tag.
     def check(self, text: str) -> list[Violation]:
-        text = _outside_fences(text)  # code in a fenced block is shown, never rendered
+        # Code in a fenced block is shown, never rendered.
+        text = _outside_fences(text, self.markdown_renderer)
         decoded = _unescape(text)
         prose = _blank_code_spans(text)
         found = [

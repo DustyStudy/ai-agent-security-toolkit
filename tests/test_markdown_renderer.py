@@ -61,8 +61,13 @@ CHECKED = {
     "closer_shorter_than_opener": f"````\n{LIVE_LINE}\n```\n",
     "closer_of_the_other_character": f"```\n{LIVE_LINE}\n~~~\n",
 }
-# CommonMark reads these as code to the end, as above; this view checks them.
-FAIL_CLOSED = {"never_closed", "closer_shorter_than_opener", "closer_of_the_other_character"}
+# Code to CommonMark (to the end, or a code span) but not to every renderer: checked.
+FAIL_CLOSED = {
+    "never_closed",
+    "closer_shorter_than_opener",
+    "closer_of_the_other_character",
+    "indented_4_after_paragraph",  # a code span to CommonMark, a block to lazy renderers
+}
 
 
 def _flags(text: str, renderer: str) -> tuple[bool, bool]:
@@ -117,8 +122,8 @@ def test_commonmark_view_against_markdown_it(name):
     assert all(f for f, lv in zip(flagged, live, strict=True) if lv), html
     if name in WELL_FORMED or name in FAIL_CLOSED:
         assert live == (False, False), html
-    else:
-        assert live == (True, True), html
+    else:  # the script is live (the image may be text inside its HTML block)
+        assert live[0], html
 
 
 def _renderers(guard: OutputGuard) -> set[str]:

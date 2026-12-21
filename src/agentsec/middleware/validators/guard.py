@@ -58,12 +58,19 @@ class OutputGuard:
         egress_allowlist: Sequence[str] | None | _FromProfile = FROM_PROFILE,
         report_only: bool | None = None,
         profile: str | None = None,
+        markdown_renderer: str = "commonmark",
     ) -> OutputGuard:
         """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup.
 
         ``active_content``: the action on script, frames, forms and other markup that runs or
         submits once rendered as HTML (:class:`DangerousContentValidator`); None turns it off,
         for clients that never render answers as HTML or markdown.
+
+        ``markdown_renderer``: how the client renders answers, which decides what fenced code
+        the image, active-content and bidi-markup checks skip. ``"commonmark"`` (the default:
+        what most chat UIs use, and the client is unknown here) skips CommonMark code blocks;
+        ``"python-markdown"`` also checks the fences Python-Markdown renders live (a ``~~~``
+        fence, a backtick fence with a blank line). Any other value is a ValueError.
 
         ``keep_bidi_controls``: False (the default) removes explicit bidi controls and
         directional marks (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) from the
@@ -84,17 +91,30 @@ class OutputGuard:
             egress_allowlist = None if base is None else [*base, *allowed_hosts]
         if report_only is None:
             report_only = not profiles.enforcing(profile)
-        validators: list[OutputValidator] = [] if keep_bidi_controls else [BidiControlValidator()]
+        validators: list[OutputValidator] = (
+            []
+            if keep_bidi_controls
+            else [BidiControlValidator(markdown_renderer=markdown_renderer)]
+        )
         validators += [
             DlpValidator(dlp),
-            EgressAllowlistValidator(egress_allowlist, fingerprint_key=dlp.fingerprint_key)
+            EgressAllowlistValidator(
+                egress_allowlist,
+                fingerprint_key=dlp.fingerprint_key,
+                markdown_renderer=markdown_renderer,
+            )
             if egress_allowlist is not None
             else ExfilLinkValidator(
-                allowed_hosts, links_action=links_action, fingerprint_key=dlp.fingerprint_key
+                allowed_hosts,
+                links_action=links_action,
+                fingerprint_key=dlp.fingerprint_key,
+                markdown_renderer=markdown_renderer,
             ),
         ]
         if active_content is not None:
-            validators.append(DangerousContentValidator(active_content))
+            validators.append(
+                DangerousContentValidator(active_content, markdown_renderer=markdown_renderer)
+            )
         if protected:
             validators.append(ProtectedStringValidator(protected))
         return cls(validators, report_only=report_only)

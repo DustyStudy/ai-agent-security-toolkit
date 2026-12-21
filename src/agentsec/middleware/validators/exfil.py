@@ -14,6 +14,7 @@ from agentsec.middleware.validators.base import Action, Violation, redact_hmac, 
 from agentsec.middleware.validators.decoding import _unescape
 from agentsec.middleware.validators.leaks import SecretLeakValidator
 from agentsec.middleware.validators.markdown import _outside_fences
+from agentsec.middleware.validators.markdown import markdown_renderer as _check_renderer
 from agentsec.middleware.validators.readings import _variants
 from agentsec.middleware.validators.urls import (
     _DATA_URL_DEPTH,
@@ -71,14 +72,16 @@ class ExfilLinkValidator:
         action: Action = Action.REDACT,
         links_action: Action | None = None,
         fingerprint_key: bytes | None = None,
+        markdown_renderer: str = "commonmark",
     ) -> None:
         self.allowed_hosts = tuple(allowed_hosts)
         self.action = action
         self.links_action = links_action or action
         self._redact_key = redact_key(fingerprint_key)  # host_hmac in details; none without
+        self.markdown_renderer = _check_renderer(markdown_renderer)
 
     def _external_urls(self, text: str) -> tuple[list[str], list[str]]:
-        images = _fetched_urls(_outside_fences(text))
+        images = _fetched_urls(_outside_fences(text, self.markdown_renderer))
         image_set = set(images)
         bad_images = [u for u in images if self._bad_hosts(u)]
         # A link with no host ("//", "https:") cannot reach another host, and sanitize cannot
@@ -263,10 +266,15 @@ class EgressAllowlistValidator(ExfilLinkValidator):
         *,
         action: Action = Action.REDACT,
         fingerprint_key: bytes | None = None,
+        markdown_renderer: str = "commonmark",
     ) -> None:
         # WARN reports every URL off the list and changes nothing: profile monitor.
         super().__init__(
-            allowed, action=action, links_action=action, fingerprint_key=fingerprint_key
+            allowed,
+            action=action,
+            links_action=action,
+            fingerprint_key=fingerprint_key,
+            markdown_renderer=markdown_renderer,
         )
 
     def _bad_hosts(self, url: str) -> list[str | None]:

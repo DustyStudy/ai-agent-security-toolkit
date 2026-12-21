@@ -1315,6 +1315,9 @@ _RAW_ONLY = frozenset({"hidden_html", "fake_system_tag", "hidden_carrier"})
 # What the nested scan may not count alone: a decoded blob that only holds a blob or invisible
 # characters is no order.
 _DECODE_WEAK = frozenset({"encoded_blob", "hidden_characters"})
+# Read only on the raw, escaped and normalized texts: the joining views (unspaced, leetspeak,
+# wide-gap) turn prose into a 60-letter run.
+_UNJOINED = frozenset({"encoded_blob"})
 # Control characters (not tab or line breaks) and U+FFFD, deleted with str.translate.
 _CONTROLS = dict.fromkeys([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F, 0xFFFD])
 
@@ -1703,9 +1706,16 @@ class InjectionScanner:
                 or (sig.name in _HYPHEN_SIGNALS and any(map(search, joined)))
             )
 
+        # Read as written, not in the joining views: those glue ordinary words into a long run.
+        unjoined = list(dict.fromkeys((*raws, norm, _MARKUP.sub("", norm).translate(_EMPHASIS))))
         for sig in self.signals:
             if isinstance(sig, Detector):
                 continue  # read below, on the folded and the NFKC texts
+            if sig.name in _UNJOINED:
+                if any(map(sig.pattern.search, unjoined)):
+                    hits.append(sig.name)
+                    score += sig.weight
+                continue
             if (
                 found(sig, *plain)
                 or (sig.name not in _RAW_ONLY and found(sig, *decoded))

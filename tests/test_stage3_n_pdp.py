@@ -66,6 +66,27 @@ def test_n3_rate_limit_trips_at_the_pdp(store: StateStore, tmp_path: Path) -> No
     )
 
 
+def test_no_rate_limit_stores_no_call_times(store: StateStore, tmp_path: Path) -> None:
+    """Without a rate_limit the record keeps no call times: an hour of them made every check
+    parse and rewrite a record that grew with the session (the 1.0 PDP latency regression)."""
+    import json
+
+    from agentsec.pdp.sessions import session_key
+
+    a, b = _engines({"tools": RATE["tools"], "rate_limit": None}, store, tmp_path)
+    for i in range(4):
+        assert (a, b)[i % 2].check_tool_call("ci", {"tool": "ping", "session_id": "s"})[
+            "action"
+        ] == "allow"
+    record = json.loads(store.get(f"session:{session_key('ci')}") or b"{}")
+    assert record["times"] == [] and record["total"] == 4
+    # With a rate_limit the times are kept, so replicas share the window (N3).
+    a, b = _engines(RATE, store, tmp_path)
+    a.check_tool_call("rl", {"tool": "ping", "session_id": "s"})
+    record = json.loads(store.get(f"session:{session_key('rl')}") or b"{}")
+    assert len(record["times"]) == 1
+
+
 def test_n3_sensitive_result_to_public_sink_is_blocked(store: StateStore, tmp_path: Path) -> None:
     a, b = _engines(FLOW, store, tmp_path)
     assert a.check_tool_call("ci", {"tool": "get_ticket", "session_id": "s"})["action"] == "allow"

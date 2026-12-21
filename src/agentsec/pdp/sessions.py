@@ -183,12 +183,16 @@ class StoreSessions:
         }
         self._write(session_id, record)
 
-    def record(self, session_id: str, call: str, untrusted: bool) -> None:
+    def record(self, session_id: str, call: str, untrusted: bool, *, timed: bool = True) -> None:
+        """``timed=False`` (no ``rate_limit``) stores no call time, as ToolGuard keeps none:
+        an hour of them made every check parse and rewrite a record that grew with each call."""
         record = self._read(session_id)
         record["calls"][call] = record["calls"].get(call, 0) + 1
         record["total"] += 1
         now = time.time()
-        record["times"] = [t for t in record["times"] if t > now - _RATE_HISTORY_S] + [now]
+        record["times"] = [t for t in record["times"] if t > now - _RATE_HISTORY_S]
+        if timed:
+            record["times"].append(now)
         if untrusted and call not in record["taint"]:
             record["taint"].append(call)
         self._write(session_id, record)

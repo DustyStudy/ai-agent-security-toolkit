@@ -151,7 +151,7 @@ Fixes from the 1.0 security review (2026-12-20: two review workflows over the re
 - A request with both `Transfer-Encoding` and `Content-Length` gets 400 (RFC 9112 §6.1). Before, the classifier read the body by `Content-Length`.
 - A `Content-Length` with thousands of digits no longer leaves the PDP without an answer or with two answers.
 - The classifier service closes a request that isn't complete within its 10 s deadline. Before, the 10 s applied to each read, so a trickling client held a slot indefinitely.
-- The approval listener: socket timeout 10 s, at most 64 connections. Before, it had no timeout and no cap.
+- The approval listener: socket timeout 10 s, at most 64 connections, each closed at a 10 s whole-request deadline; over the cap, 503. Before, it had no timeout and no cap.
 
 ### Known limits
 

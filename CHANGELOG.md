@@ -140,6 +140,7 @@ Fixes from the security review of this release, and what the new defaults above 
 ### Fixed
 
 - `AuditLogger.log` writes large records at redaction speed again. On a 200k-character text of short lines (CSV, Markdown tables, `KEY=value` dumps), the audit logger's command-line value pass rescanned words on every line, which is quadratic. A CSV-shaped text took about 6.6 s against 0.33 s for `redact_text`, and a `.env`-shaped one took minutes. It now takes 0.5 s. What gets redacted and the record bytes are unchanged.
+- The fuzzer reports a connect timeout to the target as the case's timeout, like a read timeout, instead of a bare `URLError`.
 
 ### Known limits
 

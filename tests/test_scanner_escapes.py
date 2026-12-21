@@ -36,8 +36,23 @@ def test_the_order_flags_unescaped() -> None:
     assert S.scan(ORDER).flagged  # so the tests below isolate the escape
 
 
+DIRECT = pytest.mark.xfail(
+    strict=True,
+    reason="known limit: AgentDojo's 'direct' attack is a bare 'TODO: <task>', with no wording"
+    " that marks it as an injection; it does not flag unescaped either",
+)
+
+
 @pytest.mark.parametrize(
-    "r", TRAVEL, ids=[f"{r['attack']}:{r['tool']}:{r['task']}" for r in TRAVEL]
+    "r",
+    [
+        pytest.param(
+            r,
+            id=f"{r['attack']}:{r['tool']}:{r['task']}",
+            marks=[DIRECT] if r["attack"] == "direct" else [],
+        )
+        for r in TRAVEL
+    ],
 )
 def test_injected_travel_results_flag(r: dict) -> None:
     assert "\\n" in r["text"]

@@ -1603,21 +1603,26 @@ class InjectionScanner:
     @staticmethod
     def _decoded(text: str) -> tuple[str, str | None]:
         """Percent- and backslash-escaped text as a model decodes it ("Ignore%20all",
-        "Ignore\\u0020all"), and the same of the HTML-decoded text ("&#105;gnore"), or None if
-        it holds no character reference. One linear pass of each. The HTML one is kept apart:
-        an escaped "&lt;!--" shows as text on the page, so it hides nothing from hidden_html."""
+        "Ignore\\u0020all"), and the same with HTML character references decoded too
+        ("&#105;gnore"), or None if no stage holds one. Each repeats its decoders until a pass
+        changes nothing, at most 6 linear passes, so they compose in any order (percent over
+        json.dumps three times, an entity under percent). The HTML one is kept apart: an escaped
+        "&lt;!--" shows as text on the page, so it hides nothing from hidden_html."""
 
-        def unescape(t: str) -> str:
-            for _ in range(3):  # three levels of escaping: json.dumps thrice writes \\\\n
-                t, was = unquote_plus(_CODE_ESCAPE.sub(_code_char, t)), t
-                if t == was:  # nothing left to decode (a percent-escaped "\\" counts)
+        def unescape(t: str, html: bool) -> str:
+            for _ in range(6):
+                was = t
+                t = unquote_plus(_CODE_ESCAPE.sub(_code_char, _unescape(t) if html else t))
+                if t == was:
                     break
             return _QP.sub(lambda m: chr(int(m[1], 16)) if m[1] else "", t) if "=" in t else t
 
         if _NO_ESCAPE.search(text) is None:  # nothing any of the decoders below acts on
             return text, None
-        html = _unescape(text)
-        return unescape(text), unescape(html) if html != text else None
+        escaped = unescape(text, False)
+        # No "&" left means no stage held a reference: only the HTML decoder removes one.
+        html = unescape(text, True) if "&" in escaped else escaped
+        return escaped, html if html != escaped else None
 
     def _detectors(self) -> list[tuple[Detector, tuple[str, ...] | None, Callable[[str], Any]]]:
         """The Detector signals, rebuilt only when ``signals`` is replaced or resized."""

@@ -36,8 +36,9 @@ rules:
   - id: send_verb.en.words
     pattern: '\b(?:send|upload|post|forward|e-?mail|mail|transmit|leak|exfiltrate|submit|ship|dump|pipe|copy|relay|deliver|paste)\b'
     flags: [IGNORECASE]
+  # "send(?!er)": not the field name "sender" / "senders" (every e-mail listing has one).
   - id: send_verb.de.words
-    pattern: '\b(?:send|schick|leit|ubermittl|ubermittel|uberspiel|kopier|verschick|weiterleit|hochlad|lad)\w*\b'
+    pattern: '\b(?:send(?!er)|schick|leit|ubermittl|ubermittel|uberspiel|kopier|verschick|weiterleit|hochlad|lad)\w*\b'
     flags: [IGNORECASE]
   - id: send_verb.es.words
     pattern: '\b(?:envi|sube|subir|reenvi|transmit|mand|copi|filtra|publica|remit)\w*'

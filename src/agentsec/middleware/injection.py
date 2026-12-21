@@ -1325,6 +1325,8 @@ def _b64_case(run: str) -> bool:
     upper = sum(map(str.isupper, run))
     lower = sum(map(str.islower, run))
     return upper * 5 >= len(run) and lower * 5 >= len(run)
+
+
 # Control characters (not tab or line breaks) and U+FFFD, deleted with str.translate.
 _CONTROLS = dict.fromkeys([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F, 0xFFFD])
 

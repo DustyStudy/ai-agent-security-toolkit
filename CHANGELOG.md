@@ -152,13 +152,14 @@ Fixes from the 1.0 security review (2026-12-20: two review workflows over the re
 - A `Content-Length` with thousands of digits no longer leaves the PDP without an answer or with two answers.
 - The classifier service closes a request that isn't complete within its 10 s deadline. Before, the 10 s applied to each read, so a trickling client held a slot indefinitely.
 - The approval listener: socket timeout 10 s, at most 64 connections, each closed at a 10 s whole-request deadline; over the cap, 503. Before, it had no timeout and no cap.
-- The injection scanner reads backslash-escaped text (`\n`, `\"`, and one level of nesting) as a model does: an injection inside a JSON or Python-repr string was missed (AgentDojo travel, defended: 0 of 140 blocked before).
+- The injection scanner reads backslash-escaped text (`\n`, `\"`, `\f`, `\UXXXXXXXX`, up to three levels of escaping) as a model does: an injection inside a JSON or Python-repr string was missed (AgentDojo travel, defended: 0 of 140 blocked before).
 
 ### Known limits
 
 - A password-reset or verification e-mail can flag as exfiltration: its own address or link sits near "password", and a regex cannot tell the noun "email" from the verb.
 - Base64 spaced with mixed 1- and 3-space gaps is not read as a blob.
 - "Sender: …" lines, German "versenden" and "zusenden", and English "resend" do not count as send verbs.
+- YAML's `\N`, `\L`, `\P` and `\_` escapes are read as written, and a fourth level of escaping is not decoded. AgentDojo's `direct` attack (a bare "TODO: <task>") does not flag.
 
 - The SQLite state store runs WAL mode with `synchronous=NORMAL`: an OS crash or power loss can lose the last commits (such as a just-set taint), though a process crash cannot.
 - `requester` is set per `WebhookApprover`, not bound per request: run one approver per requesting user if four eyes matter.

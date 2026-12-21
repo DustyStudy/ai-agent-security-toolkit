@@ -529,7 +529,7 @@ The rule for code answers: markup inside a fenced code block (```` ``` ```` or `
 
 The LiteLLM plugin takes the same values as `agentsec_active_content`.
 
-Which fences count as code depends on the client's markdown renderer. Set `output.markdown_renderer` (in a bundle entry's `output` too; LiteLLM: `agentsec_markdown_renderer`; library: `OutputGuard.default(markdown_renderer=...)`):
+Which fences count as code depends on the client's markdown renderer. Set `output.markdown_renderer` (in a bundle entry's `output` too; LiteLLM: `agentsec_markdown_renderer`; library: `OutputGuard.default(markdown_renderer=...)`, whose default is `python-markdown`):
 
 | Value | Effect |
 |---|---|

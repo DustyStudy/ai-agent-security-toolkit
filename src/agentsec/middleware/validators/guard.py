@@ -58,7 +58,7 @@ class OutputGuard:
         egress_allowlist: Sequence[str] | None | _FromProfile = FROM_PROFILE,
         report_only: bool | None = None,
         profile: str | None = None,
-        markdown_renderer: str = "commonmark",
+        markdown_renderer: str = "python-markdown",
     ) -> OutputGuard:
         """Reasonable baseline: secrets and PII (under ``dlp``), exfil links, dangerous markup.
 
@@ -67,10 +67,11 @@ class OutputGuard:
         for clients that never render answers as HTML or markdown.
 
         ``markdown_renderer``: how the client renders answers, which decides what fenced code
-        the image, active-content and bidi-markup checks skip. ``"commonmark"`` (the default:
-        what most chat UIs use, and the client is unknown here) skips CommonMark code blocks;
-        ``"python-markdown"`` also checks the fences Python-Markdown renders live (a ``~~~``
-        fence, a backtick fence with a blank line). Any other value is a ValueError.
+        the image, active-content and bidi-markup checks skip. ``"python-markdown"`` (the
+        default here: a library caller's renderer is unknown, so the stricter view, which also
+        checks the fences Python-Markdown renders live: a ``~~~`` fence, a backtick fence with
+        a blank line) or ``"commonmark"`` (skips every CommonMark code block; the LiteLLM and
+        gateway default). Any other value is a ValueError.
 
         ``keep_bidi_controls``: False (the default) removes explicit bidi controls and
         directional marks (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) from the

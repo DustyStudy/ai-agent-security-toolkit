@@ -1,9 +1,10 @@
 """The markdown renderer setting: which fenced code the output checks read as code.
 
-``commonmark`` (the default) blanks what a CommonMark renderer shows as code; anything it may
-render live is still checked, and fences it might read differently fail closed (checked).
-``python-markdown`` also checks what Python-Markdown renders live: a tilde fence, and a
-backtick fence with a blank line or an inner run of its opener (ca20b465, G-M2)."""
+``commonmark`` (the LiteLLM and gateway default) blanks what a CommonMark renderer shows as
+code; anything it may render live is still checked, and fences it might read differently fail
+closed (checked). ``python-markdown`` (the library default) also checks what Python-Markdown
+renders live: a tilde fence, and a backtick fence with a blank line or an inner run of its
+opener (ca20b465, G-M2)."""
 
 from __future__ import annotations
 
@@ -81,7 +82,7 @@ def _flags(text: str, renderer: str) -> tuple[bool, bool]:
 def test_code_in_a_commonmark_fence_reaches_the_client_unchanged(name):
     text = WELL_FORMED[name]
     assert _flags(text, "commonmark") == (False, False)
-    r = OutputGuard.default(links_action=Action.WARN).process(text)
+    r = OutputGuard.default(links_action=Action.WARN, markdown_renderer="commonmark").process(text)
     assert r.allowed and r.text == text
     assert all(v.action == Action.WARN for v in r.violations)
 
@@ -130,9 +131,11 @@ def _renderers(guard: OutputGuard) -> set[str]:
     return {r for v in guard.validators if (r := getattr(v, "markdown_renderer", None))}
 
 
-def test_commonmark_is_the_default(tmp_path):
+def test_config_defaults_to_commonmark_the_library_to_python_markdown(tmp_path):
     policy = Policy.from_dict({"tools": {}})
-    assert _renderers(OutputGuard.default()) == {"commonmark"}
+    # The library default stays the stricter view: a library caller's renderer is unknown.
+    assert _renderers(OutputGuard.default()) == {PM}
+    assert _renderers(OutputGuard([DangerousContentValidator(), BidiControlValidator()])) == {PM}
     assert _renderers(group_policy("*", policy).output_guard) == {"commonmark"}
     kw, _, _ = check_params(litellm_params(tmp_path))
     assert _renderers(kw["output_guard"]) == {"commonmark"}
@@ -140,10 +143,10 @@ def test_commonmark_is_the_default(tmp_path):
     assert _renderers(cfg.policies.groups[0].output_guard) == {"commonmark"}
 
 
-def test_python_markdown_is_opt_in_everywhere(tmp_path):
+def test_either_renderer_can_be_chosen_everywhere(tmp_path):
     policy = Policy.from_dict({"tools": {}})
-    guard = OutputGuard.default(markdown_renderer=PM)
-    assert _renderers(guard) == {PM}
+    guard = OutputGuard.default(markdown_renderer="commonmark")
+    assert _renderers(guard) == {"commonmark"}
     assert {"bidi_controls", "exfil_link", "dangerous_content"} <= {
         v.name for v in guard.validators if getattr(v, "markdown_renderer", None)
     }

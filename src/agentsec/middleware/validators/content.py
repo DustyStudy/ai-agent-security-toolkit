@@ -94,7 +94,7 @@ class DangerousContentValidator:
     name = "dangerous_content"
 
     def __init__(
-        self, action: Action = Action.BLOCK, *, markdown_renderer: str = "commonmark"
+        self, action: Action = Action.BLOCK, *, markdown_renderer: str = "python-markdown"
     ) -> None:
         self.action = action
         self.markdown_renderer = _check_renderer(markdown_renderer)

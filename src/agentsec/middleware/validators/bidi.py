@@ -237,7 +237,7 @@ _BIDI_ATTR = _RULES.compile("bidi_attr")
 _BIDI_CSS = _RULES.compile("bidi_css")
 
 
-def _bidi_markup_spans(text: str, renderer: str = "commonmark") -> list[tuple[int, int]]:
+def _bidi_markup_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int, int]]:
     """Where ``text`` sets direction in markup a client renders (not in fenced code or
     code spans, which show it as text)."""
     if "<" not in text or not _BIDI_HINT.search(text):
@@ -283,7 +283,7 @@ class BidiControlValidator:
 
     name = "bidi_controls"
 
-    def __init__(self, *, markdown_renderer: str = "commonmark") -> None:
+    def __init__(self, *, markdown_renderer: str = "python-markdown") -> None:
         self.markdown_renderer = _check_renderer(markdown_renderer)
 
     def check(self, text: str) -> list[Violation]:

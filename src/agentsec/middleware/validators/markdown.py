@@ -396,7 +396,7 @@ def markdown_renderer(value: object) -> str:
     return value
 
 
-def _outside_fences(text: str, renderer: str = "commonmark") -> str:
+def _outside_fences(text: str, renderer: str = "python-markdown") -> str:
     """What a renderer runs: code blanked as CommonMark reads it ("commonmark", see
     outside_fences), or only where CommonMark and Python-Markdown agree ("python-markdown")."""
     return _fence_bodies_blanked(text, python_markdown=renderer == "python-markdown")

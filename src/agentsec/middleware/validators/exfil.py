@@ -72,7 +72,7 @@ class ExfilLinkValidator:
         action: Action = Action.REDACT,
         links_action: Action | None = None,
         fingerprint_key: bytes | None = None,
-        markdown_renderer: str = "commonmark",
+        markdown_renderer: str = "python-markdown",
     ) -> None:
         self.allowed_hosts = tuple(allowed_hosts)
         self.action = action
@@ -266,7 +266,7 @@ class EgressAllowlistValidator(ExfilLinkValidator):
         *,
         action: Action = Action.REDACT,
         fingerprint_key: bytes | None = None,
-        markdown_renderer: str = "commonmark",
+        markdown_renderer: str = "python-markdown",
     ) -> None:
         # WARN reports every URL off the list and changes nothing: profile monitor.
         super().__init__(

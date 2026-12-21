@@ -369,6 +369,34 @@ def test_sqlite_checkpoints_in_the_background_and_the_wal_stays_bounded(
     assert not thread.is_alive()
 
 
+def test_a_dropped_sqlite_store_joins_its_checkpoint_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+
+    import agentsec.state.sqlite as backend
+
+    real = backend._checkpoint_loop
+
+    def slow_to_finish(path: str, stop: threading.Event) -> None:
+        real(path, stop)
+        time.sleep(0.5)  # still busy after the stop signal, as a thread inside SQLite can be
+
+    monkeypatch.setattr(backend, "_checkpoint_loop", slow_to_finish)
+    s = SqliteStore(tmp_path / "d.db", "t")
+    thread = s._checkpointer
+    assert thread is not None and thread.is_alive()
+    del s
+    gc.collect()
+    # Joined, not just signalled: no daemon thread may be inside SQLite at interpreter exit.
+    assert not thread.is_alive()
+    # close() then the finalizer (at exit) is harmless: the join is on a finished thread.
+    s2 = SqliteStore(tmp_path / "e.db", "t")
+    s2.close()
+    del s2
+    gc.collect()
+
+
 @pytest.mark.parametrize(
     ("url", "path"),
     [

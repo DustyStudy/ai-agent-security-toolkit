@@ -81,8 +81,10 @@ class SqliteStore:
                 daemon=True,
             )
             self._checkpointer.start()
-            # A store dropped without close() still stops its thread.
-            weakref.finalize(self, self._stop.set)
+            # A store dropped without close(), or still open at exit (finalize runs at atexit),
+            # stops AND joins its thread: one left inside SQLite during interpreter
+            # finalization can crash the process (SIGSEGV seen on macOS).
+            weakref.finalize(self, _stop_checkpointer, self._stop, self._checkpointer)
 
     def _key(self, key: str) -> str:
         return self._prefix + key
@@ -238,6 +240,12 @@ class SqliteStore:
             if self._db is not None:
                 self._db.close()
                 self._db = None
+
+
+def _stop_checkpointer(stop: threading.Event, thread: threading.Thread) -> None:
+    stop.set()
+    if thread is not threading.current_thread():
+        thread.join(timeout=BUSY_TIMEOUT_S)
 
 
 def _checkpoint_loop(path: str, stop: threading.Event) -> None:

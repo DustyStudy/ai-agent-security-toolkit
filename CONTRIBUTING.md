@@ -18,7 +18,7 @@ bash scripts/check.sh   # ruff, format check, mypy, the CLI's self-checks (~20 s
 pytest --cov=agentsec
 ```
 
-`scripts/check.sh lint` and `scripts/check.sh self` run one part each; CI's `lint-and-test` and `toolkit-self-checks` jobs call those parts. The suite also runs in CI. Tests run on Linux with Python 3.11 to 3.14, and on Windows and macOS with 3.11 and 3.12, with a 90% coverage floor (Linux job). Add a line to `CHANGELOG.md` under "Unreleased" for user-visible changes.
+`scripts/check.sh lint` and `scripts/check.sh self` run one part each; CI's `lint-and-test` and `toolkit-self-checks` jobs call those parts. The suite also runs in CI. Tests run on Linux with Python 3.11 to 3.14, and on Windows and macOS with 3.11 and 3.12, with a 92% coverage floor (Linux job). Add a line to `CHANGELOG.md` under "Unreleased" for user-visible changes.
 
 ## Pinned CI dependencies
 

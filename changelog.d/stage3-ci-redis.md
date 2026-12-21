@@ -1,2 +1,0 @@
-### Changed
-- CI: a new `redis` job runs every test marked `redis` (each test on the `redis` backend parameter, marked by `tests/conftest.py`) against a real Redis 7.4 service container (pinned by digest), including the gateway's shared taint, jti replay cache, failed-auth limiter, replica lease and concurrency slots; with `AGENTSEC_REQUIRE_REDIS=1` a skipped Redis test, or fewer than `REDIS_MIN_TESTS` collected, fails the job.

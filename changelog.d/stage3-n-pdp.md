@@ -1,5 +1,0 @@
-## Fixed
-
-- PDP: `rate_limit` and the write-back data flow (`returns_sensitive` results sent to a `public_sink`, and `dataflow.dlp_results`) now fire at the PDP. The session record in the state store keeps the last hour's call times and the result fingerprints, so a later check on any replica sees them. Before, every check started with an empty window and no fingerprints, so both controls were silently off for PDP and `hook-remote` users. A rate-limited call answers `reason_code: budget.rate_limited`.
-- State store: a `rediss://` URL now checks the server's host name with redis-py 5.x too (redis-py 5 left it off; 6 turns it on). A URL that sets `ssl_cert_reqs` itself, allowed only with `--allow-plaintext-redis`, is left as written. The gateway's own `shared_state.redis` client does the same.
-- `publish-npm.yml` runs on `sdk-ts-v*` tag pushes only (no manual dispatch), and its publish job runs only for such a tag. Maintainer action: give the `npm` environment a required reviewer and a `sdk-ts-v*` tag deployment rule (RELEASE_CHECKLIST.md).

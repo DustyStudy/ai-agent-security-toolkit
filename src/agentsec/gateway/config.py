@@ -298,7 +298,14 @@ _SECTIONS: dict[str, set[str]] = {
     },
     "mtls": {"ca_file", "allowed_cns"},
     "shared_state": {"redis", "key_prefix", "replica_id", "lease_s", "allow_plaintext_redis"},
-    "output": {"allowed_hosts", "protected", "stream_mode", "holdback_chars", "active_content"},
+    "output": {
+        "allowed_hosts",
+        "protected",
+        "stream_mode",
+        "holdback_chars",
+        "active_content",
+        "markdown_renderer",
+    },
     "input": {"block_on_injection", "spotlight_tool_results", "reject_assistant_prefill"},
     "dlp": {"categories", "detectors", "allow", "fingerprint_key"},
     "limits": {
@@ -770,6 +777,7 @@ def _single_policy(
             stream_mode=stream_mode,
             holdback_chars=holdback_chars,
             active_content=output.get("active_content", "block"),
+            markdown_renderer=output.get("markdown_renderer", "commonmark"),
             mcp=None,  # one policy for everyone: every configured MCP upstream, gated by its keys
             dlp=dlp,
             **flags,

@@ -45,7 +45,14 @@ MAX_FILE_BYTES = 1024 * 1024
 
 _ENTRY_KEYS = {"group", "tools", "mode", "models", "output", "input", "mcp", "dlp"}
 _INPUT_KEYS = ("block_on_injection", "spotlight_tool_results", "reject_assistant_prefill")
-_OUTPUT_KEYS = {"allowed_hosts", "protected", "stream_mode", "holdback_chars", "active_content"}
+_OUTPUT_KEYS = {
+    "allowed_hosts",
+    "protected",
+    "stream_mode",
+    "holdback_chars",
+    "active_content",
+    "markdown_renderer",
+}
 _MANIFEST_KEYS = {"revision", "created", "expires", "group_policies", "mcp_pins"}
 
 
@@ -372,6 +379,7 @@ def load_bundle(
                 stream_mode=stream_mode,
                 holdback_chars=holdback_chars,
                 active_content=output.get("active_content", "block"),
+                markdown_renderer=output.get("markdown_renderer", "commonmark"),
                 mcp=mcp,
                 dlp=dlp,
                 **flags,

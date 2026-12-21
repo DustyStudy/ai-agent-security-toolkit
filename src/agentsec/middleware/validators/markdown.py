@@ -385,9 +385,21 @@ def _fence_bodies_blanked(text: str, python_markdown: bool) -> str:
     return "".join(out) + text[pos:]
 
 
-def _outside_fences(text: str) -> str:
-    """What a renderer runs: code blanked only where CommonMark and Python-Markdown agree."""
-    return _fence_bodies_blanked(text, python_markdown=True)
+# How the client renders answers, which decides what fenced code the output checks skip.
+MARKDOWN_RENDERERS = ("commonmark", "python-markdown")
+
+
+def markdown_renderer(value: object) -> str:
+    """``value`` if it names one of MARKDOWN_RENDERERS, else ValueError (refused at load)."""
+    if not isinstance(value, str) or value not in MARKDOWN_RENDERERS:
+        raise ValueError(f"markdown_renderer must be one of {', '.join(MARKDOWN_RENDERERS)}")
+    return value
+
+
+def _outside_fences(text: str, renderer: str = "python-markdown") -> str:
+    """What a renderer runs: code blanked as CommonMark reads it ("commonmark", see
+    outside_fences), or only where CommonMark and Python-Markdown agree ("python-markdown")."""
+    return _fence_bodies_blanked(text, python_markdown=renderer == "python-markdown")
 
 
 def outside_fences(text: str) -> str:

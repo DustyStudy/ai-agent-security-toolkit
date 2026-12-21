@@ -234,8 +234,9 @@ def test_litellm_hook_timeout_stops_the_worker(tmp_path, monkeypatch):
 
 
 def test_gateway_real_scan_of_a_large_request_stops_at_its_deadline(tmp_path):
-    # No patch: outbound.py's own checkpoints stop a 144k-char scan at the deadline.
-    app, up, _ = app_for(tmp_path, "enforce", "block")
+    # No patch: outbound.py's own checkpoints stop a 144k-char scan at the deadline. The scan
+    # takes ~0.2 s of CPU, so a 0.2 s deadline was a coin flip; 0.02 s leaves a 10x margin.
+    app, up, _ = app_for(tmp_path, "enforce", "block", timeout_s=0.02)
     status, body = call(app, body=chat("lorem ipsum dolor " * 8_000))
     assert status == 503 and body["error"]["code"] == "check_timeout" and up.requests == []
 

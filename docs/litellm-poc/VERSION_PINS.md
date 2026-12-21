@@ -10,7 +10,7 @@ Every item is pinned by digest, exact version or commit. No `:latest`, no ranges
 |---|---|---|
 | LiteLLM base image | `ghcr.io/berriai/litellm:v1.113.0@sha256:fa0193a7d76e0c23df25d7dc1012724a18e833267242572001a7b470f4e1c982` | The table in [LITELLM.md, Supported versions](../LITELLM.md#supported-versions); the `LITELLM_IMAGE` default in `examples/litellm/docker/Dockerfile` |
 | LiteLLM version string | `1.113.0` | `litellm._version.version` inside the image |
-| agentsec | `v0.26.0` (0.21.0 is the first release that contains `fc87e74`, PR 243). See below. | The tag you build from |
+| agentsec | `v1.0.0` (0.21.0 is the first release that contains `fc87e74`, PR 243). See below. | The tag you build from |
 | `agentsec-litellm` image | The digest of the image you build from `examples/litellm/docker/Dockerfile`, in your registry | Your build output |
 | Build stage image | `python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e` | The Dockerfile |
 | Wheel build tools | `requirements/requirements-release-tools.txt`, installed with `--require-hashes` in the Dockerfile | The repository |
@@ -34,7 +34,7 @@ What 0.20.0 lacks, checked against `git diff v0.20.0 fc87e74` and the 0.20.0 cop
 
 Build from the release tag and pin the tag:
 
-- Build from `v0.26.0` and label the image with the tag's commit (`docker build --label org.opencontainers.image.revision=<sha>`). An image built from a later `main` commit also reports 0.25.0 until the next release, so the version string alone does not name the source: pin the tag, or the commit if you build from one.
+- Build from `v1.0.0` and label the image with the tag's commit (`docker build --label org.opencontainers.image.revision=<sha>`). An image built from a later `main` commit also reports 1.0.0 until the next release, so the version string alone does not name the source: pin the tag, or the commit if you build from one.
 - The Docker path installs agentsec from the build context (`COPY src`, then a wheel), not from PyPI. The ghcr image of each agentsec release is the gateway (`agentsec serve`), not a LiteLLM image. There is no published `agentsec-litellm` image: you build it, so the digest you pin is yours.
 - Docker end-to-end evidence (67/67 on 1.113.0 and 1.113.0rc1) is dated 2026-12-10, before PR 243. The PR 243 tests run in-process against local fakes on 1.113.0. Run the Docker e2e suite on the commit or tag you pin before the POC relies on it (command in [LITELLM.md](../LITELLM.md#supported-versions)).
 
@@ -120,7 +120,7 @@ This repository's Dependabot does not manage `requirements/`, so nothing propose
     "import importlib.metadata as m, litellm._version as v; print(v.version, m.version('ai-agent-security-toolkit'))"
   ```
 
-  It prints, for example, `1.113.0 0.26.0`. The first must be in `TESTED_LITELLM`. The second is the package version string only: for a build from a commit after the release it is still `0.25.0`, so compare the image's revision label too.
+  It prints, for example, `1.113.4 1.0.0`. The first must be in `TESTED_LITELLM`. The second is the package version string only: for a build from a commit after the release it is still `0.25.0`, so compare the image's revision label too.
 - **Check at start.** Four checks. None replaces another:
   1. The container is running and stays up. A failed preflight, or an untested LiteLLM, exits non-zero with `AgentsecConfigError` in the log. When the image's own entrypoint runs (no `entryPoint` or `entrypoint:` override), a start is itself proof that the LiteLLM version is in `TESTED_LITELLM` and that `LITELLM_RUST_FIRST` is unset. An override skips the preflight, and LiteLLM can then start with the guardrail rejected.
   2. The log has no "WITHOUT this guardrail" line. Empty output alone proves nothing, so use it with check 1.

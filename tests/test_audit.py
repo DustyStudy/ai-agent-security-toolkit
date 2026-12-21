@@ -193,6 +193,7 @@ def test_summary_counts_events_decisions_and_denials(tmp_path, capsys):
     assert code == 0
     assert json.loads(out) == {
         "verified": True,
+        "chain": "unkeyed",
         "records": 6,
         "matched": 6,
         "events": {"tool_decision": 3, "gateway_mcp_call": 2, "tool_request": 1},
@@ -202,7 +203,7 @@ def test_summary_counts_events_decisions_and_denials(tmp_path, capsys):
     }
     code, out, _ = _summary(capsys, path)
     assert code == 0
-    assert out.startswith("OK: chain intact, 6 record(s), 6 matched")
+    assert out.startswith("OK: chain intact (unkeyed), 6 record(s), 6 matched")
     assert "By decision:\n  deny   3\n  allow  2\n" in out
     assert "Top 10 denied tools:\n  shell   2\n  search  1\n" in out
 
@@ -272,7 +273,7 @@ def test_summary_of_empty_and_missing_logs(tmp_path, capsys):
     path.write_text("")
     # As `audit verify`: an emptied log is not "intact" unless empty is expected.
     assert _summary(capsys, str(path))[0] == 2
-    expected = (0, "OK: chain intact, 0 record(s), 0 matched\n", "")
+    expected = (0, "OK: chain intact (unkeyed), 0 record(s), 0 matched\n", "")
     assert _summary(capsys, str(path), "--allow-empty") == expected
     code, _, err = _summary(capsys, str(tmp_path / "missing.jsonl"))
     assert code == 2 and err.startswith("error:")

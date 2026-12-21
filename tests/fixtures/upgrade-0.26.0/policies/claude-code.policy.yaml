@@ -1,0 +1,280 @@
+# Example tool policy for Claude Code, enforced by `agentsec hook` (docs/SANDBOX.md).
+# Deny-by-default: a tool or an argument not listed here is blocked.
+# Replace /home/me/project with the absolute path of your checkout.
+#
+# Register it in Claude Code's settings on every tool (matcher "*") and failing closed
+# ("onFailure": "block"); `agentsec scan-config` flags a registration that does neither:
+#
+#   {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{
+#     "type": "command", "onFailure": "block",
+#     "command": "agentsec hook --policy /etc/agentsec/claude-code.policy.yaml --state-dir /var/lib/agentsec/hook"
+#   }]}]}}
+#
+# Add --block-approvals to the command to block, not ask, when a call needs approval.
+# In auto mode a hook's "ask" still goes to the prompt (Claude Code hooks docs); use the flag where nobody answers it.
+version: 1
+
+# Once the session has fetched web content, called an MCP tool or run a shell command, shell
+# commands, file writes and further fetches go to the human through Claude Code's own
+# permission prompt. `deny` blocks them.
+taint:
+  enabled: true
+  action: approve
+
+# Folders the agent may read, for every path argument of every tool (Read, Grep, Glob, ...).
+# A tool's own roots must sit inside these; a path argument without roots gets them.
+files:
+  read_roots: [/home/me/project]
+  deny_patterns: ['(^|[\\/])\.env', '\.pem$', '(^|[\\/])id_(rsa|ed25519)']
+
+tools:
+  # Grep and Glob take a folder and visit every file in it, so the file deny_patterns above
+  # never see those files (docs/SANDBOX.md, Limits). `path` is required: left out, the tool
+  # searches the working directory and no roots check runs.
+  Glob:
+    description: Find files by name in the checkout.
+    args:
+      pattern:
+        type: string
+        required: true
+        max_length: 500
+        # Stay under path. Braces are refused: brace expansion builds "../" or "/etc" after
+        # this text check ("{..,x}/*"), so search each alternative on its own.
+        deny_patterns: ['^[\\/~]', '^[A-Za-z]:', '(^|[\\/])\.\.([\\/]|$)', '[{}]']
+      path: {type: path, required: true}
+
+  Grep:
+    description: Search file contents in the checkout.
+    args:
+      pattern: {type: string, required: true, max_length: 1000}
+      path: {type: path, required: true}
+      # No `glob`: any ripgrep glob that matches a file overrides .gitignore for it, so even
+      # "[!.]*.json" reaches a git-ignored service-account.json that Read is denied. Filter
+      # by `type` ("py", "json"), for which ripgrep still skips git-ignored files.
+      type: {type: string, max_length: 50}
+      output_mode: {type: string, enum: [content, files_with_matches, count]}
+      head_limit: {type: integer, minimum: 0}
+      offset: {type: integer, minimum: 0}
+      multiline: {type: boolean}
+      "-i": {type: boolean}
+      "-n": {type: boolean}
+      "-A": {type: integer, minimum: 0}
+      "-B": {type: integer, minimum: 0}
+      "-C": {type: integer, minimum: 0}
+      context: {type: integer, minimum: 0}
+
+  Read:
+    description: Read a file in the checkout.
+    # Not marked returns_untrusted: an agent reads files first thing, so every session would be
+    # tainted and every shell command would ask. Set it to true when you work in repositories
+    # you did not write: a planted README is then treated like a fetched web page.
+    args:
+      file_path:
+        type: path
+        required: true
+        roots: [/home/me/project]
+        deny_patterns: ['(^|[\\/])\.env', '\.pem$', '(^|[\\/])id_(rsa|ed25519)']
+      offset: {type: integer, minimum: 0}
+      limit: {type: integer, minimum: 1}
+      pages: {type: string, max_length: 20}
+
+  Edit:
+    description: Edit a file in the checkout.
+    # A write is a side effect: a tainted session could otherwise plant code that runs later
+    # (package.json, Makefile, conftest.py) with nobody asked.
+    side_effects: true
+    args:
+      file_path: &writable
+        type: path
+        required: true
+        roots: [/home/me/project]
+        # Files that run code or steer the agent later: keep them out of the agent's reach
+        # and pin them with `agentsec scan-config`. Denied even when the session is clean,
+        # because a planted CLAUDE.md steers the next session, which starts untainted.
+        # A `.git` file ("gitdir: <path>", as in worktrees and submodules) and a bare-repo HEAD
+        # each make git load a config the agent wrote (core.fsmonitor runs on `git status`).
+        # `:` stops an NTFS stream name (`.git::$DATA`) from slipping past `$`.
+        deny_patterns:
+          - '(^|[\\/])\.git([\\/:]|$)'
+          - '(^|[\\/])\.gitmodules$'
+          - '(^|[\\/])HEAD(:|$)'
+          - '[\\/]\.github[\\/](workflows|actions|instructions)[\\/]'
+          - '[\\/]\.github[\\/]copilot-instructions\.md$'
+          - '[\\/]\.(claude|cursor|codex|gemini|vscode|husky|windsurf)[\\/]'
+          - '(^|[\\/])\.(cursor|windsurf|cline)rules([\\/]|$)'
+          - '(^|[\\/])\.mcp\.json$'
+          - '(^|[\\/])(CLAUDE(\.local)?|AGENTS(\.override)?|GEMINI)\.md$'
+      old_string: {type: string, required: true, max_length: 200000}
+      new_string: {type: string, required: true, max_length: 200000}
+      replace_all: {type: boolean}
+
+  Write:
+    description: Create or overwrite a file in the checkout.
+    side_effects: true             # as for Edit
+    args:
+      file_path: *writable
+      content: {type: string, required: true, max_length: 1000000}
+
+  Bash:
+    description: Run a shell command.
+    side_effects: true             # can send data anywhere, and can delete the hook's state
+    # Output can carry third-party text (curl, gh, git log). The cost: the first shell command
+    # taints the session, so every later shell command, write and fetch asks. Set it to false
+    # if that is too many prompts and you accept that a command's output is trusted.
+    returns_untrusted: true
+    args:
+      command:
+        type: string
+        required: true
+        max_length: 8000
+        # Denied even in a clean session: commands that destroy what cannot be restored, print
+        # a stored credential, or rewrite the files and settings that steer the agent. Ported
+        # from claude-code-guardrails (destructive-guard, secret-read-guard, config-guard).
+        # These are regexes on the raw command line: they stop the plainly spelled command,
+        # not one built from a variable, an alias, `bash -c "$(...)"` or a script. Taint stays
+        # the control for the shell (docs/SANDBOX.md, "Shell command rules").
+        deny_patterns:
+          # --- git: force push (-f, --force, --force-with-lease, +refspec) to main, master,
+          # release*, HEAD, or naming no branch; reset --hard; clean without -n/--dry-run.
+          - '(?m)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+(?!-)\S+|--(git-dir|work-tree|namespace|super-prefix|config-env)\s+(?!-)\S+|--?\w[\w-]*(=\S+)?))*\s+push\b(?=[^;&|\n]*\s(-[A-Za-z]*f[A-Za-z]*|--for(ce?)?(-[\w-]*)?(=\S*)?|\+\S+)(\s|$))(?=[^;&|\n]*([\s:+][''"]?|refs/heads/)(main|master|release[^\s;&|''"]*|HEAD)[''"]?(\s|$|[;&|)]))'
+          - '(?m)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+(?!-)\S+|--(git-dir|work-tree|namespace|super-prefix|config-env)\s+(?!-)\S+|--?\w[\w-]*(=\S+)?))*\s+push(?=[^;&|\n]*\s(-[A-Za-z]*f[A-Za-z]*|--for(ce?)?(-[\w-]*)?(=\S*)?|\+\S+)(\s|$))(\s+-\S+)*(\s+[^\s;&|-]\S*)?(\s+-\S+)*\s*($|[;&|)])'
+          # --mirror (by any prefix) overwrites and deletes every remote branch; so does deleting
+          # main, master, release* or HEAD by :branch, --delete or -d.
+          - '(?m)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+(?!-)\S+|--(git-dir|work-tree|namespace|super-prefix|config-env)\s+(?!-)\S+|--?\w[\w-]*(=\S+)?))*\s+push\b(?=[^;&|\n]*\s--m(i(r(r(or?)?)?)?)?(\s|$|[;&|)]))'
+          - '(?m)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+(?!-)\S+|--(git-dir|work-tree|namespace|super-prefix|config-env)\s+(?!-)\S+|--?\w[\w-]*(=\S+)?))*\s+push\b[^;&|\n]*\s[''"]?\+?:[''"]?(refs/heads/)?(main|master|release[^\s;&|''"]*|HEAD)[''"]?(\s|$|[;&|)])'
+          - '(?m)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+(?!-)\S+|--(git-dir|work-tree|namespace|super-prefix|config-env)\s+(?!-)\S+|--?\w[\w-]*(=\S+)?))*\s+push\b(?=[^;&|\n]*\s(-[A-Za-z]*d[A-Za-z]*|--de(l(e(te?)?)?)?)(\s|$))[^;&|\n]*\s[''"]?(refs/heads/)?(main|master|release[^\s;&|''"]*|HEAD)[''"]?(\s|$|[;&|)])'
+          - '(?m)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+(?!-)\S+|--(git-dir|work-tree|namespace|super-prefix|config-env)\s+(?!-)\S+|--?\w[\w-]*(=\S+)?))*\s+reset\b[^;&|\n]*\s--h(a(rd?)?)?\b'
+          - '(?m)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+(?!-)\S+|--(git-dir|work-tree|namespace|super-prefix|config-env)\s+(?!-)\S+|--?\w[\w-]*(=\S+)?))*\s+clean\b(?!(?:[ \t]+(?:-[A-Za-z]*e[ \t]+[^\s;&|]+|--e[\w-]*[ \t]+[^\s;&|]+|(?!-[A-Za-z]*e(?:\s|$)|--e[\w-]*(?:\s|$)|--(?:\s|$))[^\s;&|]+))*?[ \t]+(-[a-df-zA-Z]*n[A-Za-z]*|--d(r(y(-(r(un?)?)?)?)?)?)(\s|$|[;&|)]))'
+          # --- recursive delete of /, a top-level folder, a drive root or its top folder, the
+          # home folder (~, $HOME, $env:USERPROFILE, %USERPROFILE%) or the parent folder (..).
+          - '(?im)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?(rm|rmdir|rd|del|erase|remove-item|ri)(?=\s)(?=[^;&|\n]*\s(-(?!force\b)[a-z]*r[a-z]*|--recursive|/s)(\s|$))[^;&|\n]*\s[''"]?(/(home|users|c/users)/[^\s/;&|'']+/?\*?|[a-z]:[\\/]users[\\/][^\s\\/;&|'']+[\\/]?\*?|/(?![a-z](\s|$))[^\s/;&|''"]*/?\*?|~([\\/]\.?)?\*?|\$\{?home\}?[\\/]?\*?|\$env:(userprofile|homedrive|systemdrive)[\\/]?\*?|%(userprofile|systemdrive)%[\\/]?\*?|[a-z]:[\\/]?\*?|(\.[\\/])?\.\.([\\/]\.\.)*([\\/]\.?)?\*?|(/|~|\$\{?home\}?)[^\s;&|''"]*[\\/]\.\.([\\/][^\s;&|''"]*)?)[''"]?(\s|$|[;&|)])'
+          # --- disks: mkfs, wipefs, diskpart, Format-Volume, Clear-Disk, format C:, dd or >
+          # onto a device, diskutil erase.
+          - '(?im)(^|[;&|(]|\s)(sudo\s+)?(mkfs(\.\w+)?|wipefs|diskpart(\.exe)?|format-volume|clear-disk|initialize-disk)(\s|$)'
+          - '(?im)(^|[;&|(])[ \t]*(sudo\s+)?format(\.com)?\s+[a-z]:'
+          - '\bdd\b[^;&|\n]*\sof=/dev/(?!(null|zero|stdout|stderr)\b)'
+          - '>\s*/dev/(sd[a-z]|nvme\d|hd[a-z]|xvd[a-z]|vd[a-z]|disk\d|mmcblk\d)'
+          - '\bdiskutil\s+(eraseDisk|eraseVolume|partitionDisk|zeroDisk|secureErase)\b'
+          # --- SQL sent to psql, mysql, mariadb, sqlite3 or sqlcmd (an argument, a heredoc or
+          # a pipe, docker/kubectl exec too): DROP DATABASE/TABLE/SCHEMA, TRUNCATE, and DELETE
+          # with no WHERE. The client must be at a command's start, so a commit message that
+          # mentions both passes.
+          - '(?im)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*((docker|podman)(\s+compose)?\s+exec\b[^;&|\n]*\s|kubectl\s+exec\b[^;&|\n]*\s)?([^\s;&|]*[\\/])?(psql|mysql|mariadb|sqlite3|sqlcmd)(\.exe)?\b([^;&|]|;(?=\s*(drop|truncate|delete|select|insert|update|create|alter|with|begin|commit)\b))*?\b(drop\s+(database|table|schema)\b|truncate\s+(table\s+)?[\w."`\[]|delete\s+from\s+[\w."`\[\]]+(?![^;''"]*\bwhere\b))'
+          - '(?im)\b(drop\s+(database|table|schema)\b|truncate\s+(table\s+)?[\w."`\[]|delete\s+from\s+[\w."`\[\]]+(?![^;''"]*\bwhere\b))[^&|\n]*\|\s*(\w+=\S*\s+)*(sudo(\s+-\w+(\s+(?!-)[\w.-]+)?)*\s+|(docker|podman)(\s+compose)?\s+exec\b[^;&|\n]*\s|kubectl\s+exec\b[^;&|\n]*\s)?([^\s;&|]*[\\/])?(psql|mysql|mariadb|sqlite3|sqlcmd)\b'
+          # --- Claude Code started with permission checks or hooks off.
+          - '--(allow-)?dangerously-skip-permissions\b'
+          - '--permission-mode[\s=]+[''"]?bypassPermissions'
+          - '(?m)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*((npx|bunx|pnpm\s+dlx)\s+)?([^\s;&|]*[\\/])?claude(-code)?(\.exe|\.cmd)?\s([^;&|\n]*\s)?--(bare|safe-mode|settings|setting-sources)\b'
+          - '(?im)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*((npx|bunx|pnpm\s+dlx)\s+)?([^\s;&|]*[\\/])?claude(-code)?(\.exe|\.cmd)?\s[^;&|\n]*(bypass_?permissions|disableallhooks)'
+          # --- secrets: dumping the whole environment (env, printenv, Get-ChildItem Env:).
+          - '(?m)(^|[;&|(`)]|\s--)[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?(env(\s+(-0|--null))?|printenv(\s+(-0|--null))?|export(\s+-p)?|(declare|typeset)(\s+-[a-zA-Z]*[px][a-zA-Z]*)*|set)\s*($|[;&|>)])'
+          - '/proc/[^\s/;&|]+/(task/[^\s/;&|]+/)?environ\b'
+          - '(?im)(^|[;&|(]|\s)(get-childitem|gci|ls|dir|get-item|gi)\s+(-(literal)?path\s+)?[''"]?env:[\\/]?\*?[''"]?\s*($|[;&|)])'
+          - '(?i)GetEnvironmentVariables\s*\('
+          # Printing one variable named for a credential ($GITHUB_TOKEN, $env:AWS_SECRET_ACCESS_KEY),
+          # unless piped straight into `gh auth login` or `docker login --password-stdin`.
+          - '(?im)(^|[;&|(]|\s)(echo|printf|print|write-output|write-host|write)\s[^;&|\n]*(\$\{?|\$env:|%)\w*(token|secret|password|passwd|api_?key|access_key|private_key|credential)\w*(?![^;&\n]*\|\s*(gh\s+auth\s+login\b|docker\s+login\b[^;&|\n]*--password-stdin))'
+          - '(?im)(^|[;&|(])[ \t]*[''"]?\$(env:|\{)?\w*(token|secret|password|passwd|api_?key|access_key|private_key|credential)\w*\}?[''"]?\s*($|[;|)])'
+          # A credential variable as a here-string (cat <<< $GITHUB_TOKEN), unless fed to a login.
+          - '(?im)(^|[;&|(])(?![ \t]*(gh(\.exe)?\s+auth\s+login|docker\s+login)\b)[^;&|\n]*<<<\s*[''"]?(\$\{?|\$env:)\w*(token|secret|password|passwd|api_?key|access_key|private_key|credential)'
+          - '(?i)\bprintenv\s[^;&|\n]*(token|secret|password|passwd|api_?key|access_key|private_key|credential)'
+          # Commands that print a stored credential.
+          # Reading the credential files Read is denied (.env, *.pem, id_rsa) and other stored ones.
+          - '(?im)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?(cat|less|more|head|tail|bat|batcat|tac|nl|od|xxd|hexdump|strings|base64|base32|type|get-content|gc|grep|egrep|fgrep|rg|awk|gawk|sed|cut|sort|uniq|diff|jq|curl|wget|scp)(\.exe)?\s[^;&|\n]*?(?<![\w.-])(\.env\b(?!\.(example|sample|template|dist)\b)|[^\s;&|''"]*\.pem\b|id_(rsa|ecdsa|ed25519|dsa)\b(?!\.pub)|\.aws[\\/](credentials|config)\b|\.git-credentials\b|\.netrc\b|\.pgpass\b|\.docker[\\/]config\.json\b|\.kube[\\/]config\b)'
+          - '\bgh(\.exe)?\s+auth\s+(token\b|status\b[^;&|\n]*\s(-t|--show-token)\b)'
+          - '(?m)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?git(\.exe)?(\s+(-[Cc]\s+(?!-)\S+|--(git-dir|work-tree|namespace|super-prefix|config-env)\s+(?!-)\S+|--?\w[\w-]*(=\S+)?))*\s+credential(-[\w-]+)?\s+(fill|get)\b'
+          - '\baws(\.exe)?\s[^;&|\n]*\bconfigure\s+get\s+\S*(aws_secret_access_key|aws_session_token)\b'
+          - '\baws(\.exe)?\s[^;&|\n]*\bsecretsmanager\s+(batch-)?get-secret-value\b'
+          - '\baws(\.exe)?\s(?=[^;&|\n]*\bssm\s+get-parameters?(-by-path)?\b)[^;&|\n]*\s--with-decryption\b'
+          - '\baws(\.exe)?\s[^;&|\n]*\becr(-public)?\s+get-login-password\b(?![^;&\n]*\|\s*(docker|podman|helm|oras|crane)\b[^;&|\n]*--password-stdin)'
+          - '\b(terraform|tofu)(\.exe)?(?=[^;&|\n]*\soutput\b)[^;&|\n]*\s-json\b'
+          - '(?i)\b(terraform|tofu)(\.exe)?\s([^;&|\n]*\s)?output\s+(-\S+\s+)*\w*(password|passwd|secret|token|private_key|kube_?config|access_key)'
+          - '\b(terraform|tofu|terragrunt)(\.exe)?\s[^;&|\n]*\bstate\s+pull\b'
+          - '\bkubectl(\.exe)?\s(?=[^;&|\n]*\bget\s+secrets?\b)[^;&|\n]*(\s-o\s*=?\s*|\s--output[\s=]+)[''"]?(yaml|json|jsonpath|go-template|custom-columns)'
+          - '\bvault(\.exe)?\s+(kv\s+get|read)\b'
+          - '(?m)(^|[;&|(]|\s)op(\.exe)?\s+(read\b|item\s+get\b[^;&|\n]*--reveal)'
+          - '\bsops(\.exe)?\s([^;&|\n]*\s)?(-d|--decrypt)\b'
+          - '\baws(\.exe)?\s[^;&|\n]*\bconfigure\s+export-credentials\b'
+          - '(?m)\b(terraform|tofu)(\.exe)?\s([^;&|\n]*\s)?show\s+(-\S+\s+)*-json\s*($|[;&|>)])'
+          # --- config: writing the files Edit and Write may not touch (.claude/, .mcp.json,
+          # CLAUDE.md, AGENTS.md, .vscode/, .husky/, .github/workflows/, .git, ...) by a redirect,
+          # tee, sed/perl -i, cp/mv/ln onto them, rm, dd of=, or a PowerShell write cmdlet.
+          - '(?i)>[|&]?\s*[''"]?[^\s;&|''"<>]*(\.claude[\\/]|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|\.github[\\/]copilot-instructions\.md\b|\.(cursor|windsurf|cline)rules\b|(?<![\w.-])\.git([\\/:''"]|\s|$)|(?<![\w.-])\.gitmodules\b)'
+          - '(?i)\btee\b[^;&|\n]*(\.claude[\\/]|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|\.github[\\/]copilot-instructions\.md\b|\.(cursor|windsurf|cline)rules\b|(?<![\w.-])\.git([\\/:''"]|\s|$)|(?<![\w.-])\.gitmodules\b)'
+          - '(?i)\b(sed|perl|ruby|g?awk)\b(?=[^;&|\n]*\s(-[a-z]*i|--i[\w-]*))[^;&|\n]*(\.claude[\\/]|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|\.github[\\/]copilot-instructions\.md\b|\.(cursor|windsurf|cline)rules\b|(?<![\w.-])\.git([\\/:''"]|\s|$)|(?<![\w.-])\.gitmodules\b)'
+          - '(?im)(?:^|[;&|])(?>[^;&|\n]*?\b(cp|mv|ln|install|rsync|copy|move|robocopy|xcopy)\b)[^;&|\n]*\s[''"]?[^\s;&|''"]*(\.claude[\\/]|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|\.github[\\/]copilot-instructions\.md\b|\.(cursor|windsurf|cline)rules\b|(?<![\w.-])\.git([\\/:]|$)|(?<![\w.-])\.gitmodules\b|(?<![\w.-])\.(claude|cursor|codex|gemini|vscode|husky|windsurf|github|git)[''"]?(?=\s|$|[;&|)]))[^\s;&|]*\s*($|[;&|)])'
+          - '(?im)(?:^|[;&|])(?>[^;&|\n]*?\b(cp|mv|ln|install)\b)[^;&|\n]*\s(-[a-z]*t[ \t]*|--target(-(d(i(r(e(c(t(o(ry?)?)?)?)?)?)?)?)?)?(=|[ \t]+))[''"]?([^\s;&|''"]*[\\/])?\.(claude|cursor|codex|gemini|vscode|husky|windsurf|github|git)([\\/''"]|\s|$)'
+          - '(?i)(^|[;&|(`)])[ \t]*(?:[!{][ \t]+|(?:if|then|elif|else|do|while|until)[ \t]+|\w+=\S*[ \t]+|(?:sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel)(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+|timeout(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+\d[\d.]*[smhd]?[ \t]+|function[ \t]+[^\s;&|()]+(?:[ \t]*\(\))?[ \t]+|flock(?:[ \t]+-[^\s;&|]*(?:[ \t]+(?!-|[!{][ \t]|(?:if|then|elif|else|do|while|until|sudo|doas|env|exec|nohup|command|builtin|time|nice|ionice|stdbuf|watch|xargs|setsid|eval|coproc|strace|ltrace|chronic|unbuffer|parallel|timeout|find|flock|function)[ \t]|\w+=)[^\s;&|]+)??)*[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|(?>script\b[^;&|\n]*?[ \t](?:-[A-Za-z]*c|--command)(?:[ \t]+|=)[''"]?)|(?>env(?:[ \t]+(?:-[uC][ \t]+[^\s;&|-][^\s;&|]*|-(?![A-Za-z]*S)[^\s;&|]*|\w+=[^\s;&|]*))*[ \t]+(?:-[A-Za-z]*S|--split-string)(?:=|[ \t]*)[''"]?)|(?>find\b[^;&|\n]*?[ \t]-(?:exec|execdir|ok|okdir)[ \t]+))*([^\s;&|]*[\\/])?(curl|wget|invoke-webrequest|iwr|touch|truncate|patch|rm|rmdir|unlink|del|erase|mklink|set-content|add-content|out-file|new-item|remove-item|clear-content|copy-item|move-item|rename-item)\s[^;&|\n]*(\.(claude|vscode|husky|github)([\\/]|\s|$|[''"])|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|\.github[\\/]copilot-instructions\.md\b|\.(cursor|windsurf|cline)rules\b|(?<![\w.-])\.git([\\/:''"]|\s|$)|(?<![\w.-])\.gitmodules\b)'
+          - '(?i)\bdd\b[^;&|\n]*\sof=[''"]?[^\s;&|]*(\.claude[\\/]|\.claude\.json\b|\.mcp\.json\b|\b(claude(\.local)?|agents(\.override)?|gemini)\.md(?![\w.])|\.(cursor|codex|gemini|vscode|husky|windsurf)[\\/]|\.github[\\/](workflows|actions|instructions)[\\/]|(?<![\w.-])\.git([\\/:]|\s|$))'
+          # Git config that runs a program: a hooks folder, fsmonitor, sshCommand, pager, editor,
+          # a credential helper, diff/merge/filter drivers, include.path, a shell (!) alias.
+          - '(?im)(?:^|[;&|])(?>[^;&|\n]*?\bgit(\.exe)?(\s+(-[Cc]\s+(?!-)\S+|--(git-dir|work-tree|namespace|super-prefix|config-env)\s+(?!-)\S+|--?\w[\w-]*(=\S+)?))*+\s+config\b)[^;&|\n]*?\s[''"]?((core\.(hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)|uploadpack\.packobjectshook|sequence\.editor|pager\.[^\s=''"]+|diff\.external|[^\s=''"]*\.(program|helper|textconv|clean|smudge|process|driver|command|cmd)|include(if\.[^\s=]+)?\.path|remote\.[^\s=''"]+\.(uploadpack|receivepack))[''"]?\s+[''"]?[^\s''"-]|alias\.[^\s=''"]+[''"]?\s+[''"]?!)'
+          - '(?im)(?:^|[;&|])(?>[^;&|\n]*?\bgit(\.exe)?\s)([^;&|\n]*\s)?(-c\s*|--config-env[\s=])[''"]?((core\.(hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)|uploadpack\.packobjectshook|sequence\.editor|pager\.[^\s=''"]+|diff\.external|[^\s=''"]*\.(program|helper|textconv|clean|smudge|process|driver|command|cmd)|include(if\.[^\s=]+)?\.path|remote\.[^\s=''"]+\.(uploadpack|receivepack))=|alias\.[^\s=''"]+=)'
+          # Pointing Claude Code at another settings or plugin folder (export, X=v cmd, $env:,
+          # set, setx, unset, env -u, [Environment]::SetEnvironmentVariable).
+          - '(?i)\b(claude_config_dir|claude_code_plugin_dirs)[''"]?\s*='
+          - '(?i)\b(setx|unset|set-item|remove-item|new-item|set-variable|setenvironmentvariable|env\s+-u)\b[^;&|\n]*\b(claude_config_dir|claude_code_plugin_dirs)\b'
+      description: {type: string, max_length: 500}
+      timeout: {type: integer, minimum: 0, maximum: 600000}
+      run_in_background: {type: boolean}
+
+  WebFetch:
+    description: Fetch a web page.
+    returns_untrusted: true        # the page may hold instructions
+    side_effects: true             # the URL itself can carry data out
+    args:
+      url: {type: url, required: true, schemes: [https], block_private: true}
+      prompt: {type: string, required: true, max_length: 4000}
+      offset: {type: integer, minimum: 0}
+
+  WebSearch:
+    description: Search the web.
+    returns_untrusted: true
+    side_effects: true             # the query is sent to the search service
+    args:
+      query: {type: string, required: true, max_length: 500}
+      mode: {type: string, enum: [standard, extended]}
+      allowed_domains: {type: any}   # lists are not validated by the policy
+      blocked_domains: {type: any}
+
+  # MCP tools are named mcp__<server>__<tool>. List each one you allow.
+  mcp__sentry__get_issue_details:
+    description: Read an error event. Anyone who can send your project an event writes this text.
+    returns_untrusted: true
+    args:
+      issue_id: {type: string, required: true, max_length: 100}
+
+  # Claude Code desktop app tools. Left commented, so they stay denied; uncomment the ones
+  # you use. Their results are text someone else wrote, or they act outside this machine.
+  # ReadMcpResourceTool:
+  #   description: Read an MCP server's resource.
+  #   returns_untrusted: true
+  #   args:
+  #     server: {type: string, required: true, max_length: 200}
+  #     uri: {type: string, required: true, max_length: 2000}
+  # ReadNotifications:
+  #   description: Read queued notifications (GitHub activity, other sessions' messages).
+  #   returns_untrusted: true
+  # FetchInboxMessage:
+  #   description: Read a message relayed into this session.
+  #   returns_untrusted: true
+  #   args:
+  #     file_id: {type: string, required: true, pattern: '^file_[A-Za-z0-9_]{8,80}$'}
+  # SendToProject:
+  #   description: Post a message to a Claude Project as the user.
+  #   side_effects: true
+  #   args:
+  #     project_name: {type: string, required: true, max_length: 200}
+  #     project_id: {type: string, max_length: 160}
+  #     attach_git_remote: {type: boolean, required: true}
+  #     proposal: {type: any, required: true}
+  # RemoteTrigger:
+  #   description: Create, change or run a cloud scheduled task.
+  #   side_effects: true
+  #   require_approval: true         # a scheduled task runs later, with no hook in front of it
+  #   args:
+  #     action: {type: string, required: true, enum: [list, get, create, update, run, create_webhook_trigger, list_runs, get_run_log]}
+  #     body: {type: any}
+  #     trigger_id: {type: string, max_length: 200}
+  #     session_id: {type: string, max_length: 200}
+  #     cursor: {type: string, max_length: 1036}

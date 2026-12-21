@@ -6,10 +6,18 @@ import unicodedata
 from collections.abc import Iterable, Iterator
 
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
+from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, redact_text
 from agentsec.middleware.redact import folded as _folded
-from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators.base import Action, Violation
 from agentsec.middleware.validators.readings import _BARE_MIN, _also_decoded, _bare
+
+
+def _too_long(name: str, text: str) -> list[Violation]:
+    """Fail closed past the scan limit, as DlpPolicy.scan does: a secret can sit past any cap."""
+    if len(text) <= DEFAULT_MAX_SCAN_CHARS:
+        return []
+    message = f"output exceeds {DEFAULT_MAX_SCAN_CHARS} chars: too long to scan"
+    return [Violation(name, message, Action.BLOCK, {"kind": "scan_limit", "length": len(text)})]
 
 
 class SecretLeakValidator:
@@ -21,7 +29,7 @@ class SecretLeakValidator:
         self.action = action
 
     def check(self, text: str) -> list[Violation]:
-        return _also_decoded(text, self._check)
+        return _too_long(self.name, text) or _also_decoded(text, self._check)
 
     def _check(self, text: str) -> list[Violation]:
         _, findings = redact_text(
@@ -30,6 +38,8 @@ class SecretLeakValidator:
         return [Violation(self.name, f"{f.kind} detected in output", self.action) for f in findings]
 
     def sanitize(self, text: str) -> str:
+        if _too_long(self.name, text):
+            return "[REDACTED:scan_limit]"
         return redact_text(
             text, include_pii=False, max_scan_chars=len(text), raw=True, escapes=False
         )[0]
@@ -44,7 +54,7 @@ class PIIValidator:
         self.action = action
 
     def check(self, text: str) -> list[Violation]:
-        return _also_decoded(text, self._check)
+        return _too_long(self.name, text) or _also_decoded(text, self._check)
 
     def _check(self, text: str) -> list[Violation]:
         _, findings = redact_text(text, max_scan_chars=len(text), raw=True)
@@ -56,6 +66,8 @@ class PIIValidator:
 
     def sanitize(self, text: str) -> str:
         # Redact only PII here; secrets are handled by SecretLeakValidator.
+        if _too_long(self.name, text):
+            return "[REDACTED:scan_limit]"
         out: list[str] = []
         _, findings = redact_text(text, max_scan_chars=len(text), raw=True)
         cursor = 0

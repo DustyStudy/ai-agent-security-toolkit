@@ -16,7 +16,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import threading
 import time
 from collections.abc import Callable
@@ -24,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agentsec import _files
 from agentsec.sandbox.blocklist import Blocklist, Feed, parse_feed
 
 FORMAT = "agentsec-feed-v1"
@@ -95,7 +95,7 @@ def sign_feed(
         "signature": base64.b64encode(key.sign(_payload(name, sha, issued))).decode(),
     }
     out = path.with_name(path.name + ".sig")
-    out.write_text(json.dumps(sig, sort_keys=True) + "\n", encoding="utf-8")
+    _files.write_file(out, json.dumps(sig, sort_keys=True) + "\n", _files.PUBLIC)
     return out
 
 
@@ -165,12 +165,7 @@ def read_state(path: str | None) -> dict[str, int]:
 
 
 def write_state(path: str, state: dict[str, int]) -> None:
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, sort_keys=True)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    _files.write_atomic(path, json.dumps(state, sort_keys=True), _files.PRIVATE)
 
 
 class FeedSet:

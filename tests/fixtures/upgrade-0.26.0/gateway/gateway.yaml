@@ -1,0 +1,112 @@
+# Example config for `agentsec serve` (pip install "ai-agent-security-toolkit[gateway]").
+# Check it with:  agentsec serve --config examples/gateway.yaml --check
+# Unknown keys are errors. Paths are relative to this file.
+
+listen:
+  host: 127.0.0.1          # a non-loopback host needs tls below, or tls_terminated_by_proxy: true
+  port: 8443
+  # tls:
+  #   cert_file: /etc/agentsec/tls/server.crt
+  #   key_file: /etc/agentsec/tls/server.key
+  # DNS rebinding and cross-site requests (see docs/GATEWAY.md, "Origin and Host checks").
+  allowed_origins: []      # a request with an Origin header outside this list gets a 403
+  # allowed_hosts: [gateway.corp.example]   # Host names clients use; default: loopback names
+
+# admin:                   # /healthz, /readyz and /metrics (Prometheus); no auth, so loopback only
+#   host: 127.0.0.1
+#   port: 9090
+
+# Identity comes only from an identity-aware proxy in front (docs/GATEWAY.md, "Identity").
+identity:
+  mode: header             # an auth proxy (such as oauth2-proxy) on this host or in this pod
+  user_header: X-Auth-Request-User
+  groups_header: X-Auth-Request-Groups   # headers count from a loopback peer only; others get 401
+  allowed_groups: []                # empty: any user the proxy authenticated
+  # A proxy elsewhere signs who the user is (Cloudflare Access, Google IAP, Pomerium...):
+  # mode: proxy_jwt
+  # proxy_jwt:
+  #   header: cf-access-jwt-assertion   # or x-goog-iap-jwt-assertion, x-pomerium-jwt-assertion
+  #   issuer: https://corp.cloudflareaccess.com
+  #   audience: <the application's AUD tag>
+  #   jwks_url: https://corp.cloudflareaccess.com/cdn-cgi/access/certs
+  #   algorithms: [RS256, ES256]    # asymmetric only
+  #   user_claim: email
+  #   groups_claim: groups          # a list of strings in the assertion, if the proxy sends one
+  # Or the proxy proves itself with a client certificate (needs listen.tls):
+  # mode: mtls
+  # mtls:
+  #   ca_file: proxy-ca.pem         # a CA that signs only the proxy's certificate
+  #   allowed_cns: [oauth2-proxy]   # the proxy's certificate CN; then its headers count
+
+policy: policy.yaml        # the existing ToolGuard policy format; its sha256 is logged as policy_rev
+mode: enforce              # monitor: log every decision, change nothing (try a policy before enforcing)
+
+input:
+  block_on_injection: true
+  spotlight_tool_results: false     # true wraps role:tool content in spotlight markers
+
+output:
+  allowed_hosts: [corp.example]     # links and images to other hosts are stripped from answers
+  protected: []                     # strings that must never appear in output (system-prompt canaries)
+  stream_mode: buffer               # holdback: stream text once checked and holdback_chars behind
+  # holdback_chars: 256             # 32-8192; secrets shorter than this are caught before release
+
+dlp:                       # data-loss prevention (see docs/GATEWAY.md, "Data-loss prevention")
+  fingerprint_key: env:AGENTSEC_DLP_FINGERPRINT_KEY   # at least 32 bytes; keys audit fingerprints
+  categories:
+    credentials: {output: redact, tool_args: block}   # password=, Authorization, cookies, JWTs, private keys
+    nhi: {output: redact, tool_args: block}           # AWS, GitHub, GitLab, Slack, Stripe, OpenAI, ... keys
+    pii:
+      output: redact                                  # SSNs and payment cards
+      tool_args: monitor
+      kinds:
+        email: {output: monitor}                      # addresses are normal in answers and send_email
+
+limits:
+  max_body_bytes: 1048576
+  body_timeout_s: 30       # a slow or stalled upload gets a 408
+  max_response_bytes: 5242880
+  max_tokens_cap: 4096
+  upstream_timeout_s: 120
+  requests_per_min: 60     # per user, per gateway process
+  concurrent_requests: 4   # per user
+  # tokens_per_user_per_day: 200000  # per user, rolling 24 h, per gateway process; over it, 429
+  max_connections: 1000    # all clients together, before authentication; above it, 503
+  header_timeout_s: 10     # a connection that has not sent a whole request head by then is closed
+  shutdown_timeout_s: 30   # on SIGTERM, requests in flight get this long to finish
+
+upstreams:                 # "model" in a request selects one of these by name; clients never pass a URL
+  llama3.1-8b:
+    url: http://127.0.0.1:11434/v1   # Ollama's OpenAI-compatible API; reachable from the gateway only
+    model: llama3.1:8b
+    # api_key: env:VLLM_API_KEY      # env:NAME or file:/path; literal keys are refused
+  # hosted-model:                    # a third-party provider: set on_secret: block (recommended)
+  #   url: https://api.provider.example/v1
+  #   model: provider-model-name
+  #   api_key: env:PROVIDER_API_KEY
+  #   outbound: {on_secret: block}   # never send credentials or cloud tokens to the provider
+
+# egress:                 # deny tool calls to hosts on signed threat feeds (docs/GATEWAY.md, "Egress blocklist")
+#   public_key_file: feeds.pub        # Ed25519 key of the FEED signer, never the bundle key
+#   blocklists:                       # each file needs FILE.sig from `agentsec egress sign-feed`
+#     - {name: drop, kind: ip, file: feeds/drop.txt, max_age_h: 48}
+#     - {name: urlhaus, kind: domain, file: feeds/urlhaus-hosts.txt, max_age_h: 48}
+#   except_hosts: []
+#   on_stale: warn                    # deny: refuse URL arguments while a feed is stale
+#   check_model_links: true
+#   state_file: egress-state.json     # refuse a feed rollback across restarts
+
+# mcp_upstreams:          # one /mcp endpoint for IDEs and agents (needs the mcp extra)
+#   jira: {url: https://mcp-jira.internal/mcp, auth: file:/run/secrets/jira-mcp-token}
+#   docs: {url: https://mcp-docs.internal/mcp, pins: pins/docs.json}
+# mcp: {require_pins: true}   # refuse to start while an mcp_upstream has no pins (jira, above)
+
+# shared_state:            # more than one replica: limits shared through Redis (redis extra)
+#   redis: env:AGENTSEC_REDIS_URL   # redis:// or rediss:// URL, from the environment or a file
+#   replica_id: gw-1               # default: $AGENTSEC_REPLICA_ID, else the host name
+
+audit:
+  file: audit.jsonl        # hash-chained; verify with `agentsec audit verify audit.jsonl`
+  # file: audit-{replica_id}.jsonl   # with replicas: one chain (one file) per replica
+  log_content: false       # strings over 64 characters are stored as sha256 + length
+  # cef_file: audit.cef    # a CEF copy for a SIEM forwarder to tail

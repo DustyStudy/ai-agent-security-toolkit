@@ -14,6 +14,9 @@ from agentsec.middleware.cef import format_cef
 from agentsec.middleware.redact import find_sensitive, redact_text
 from agentsec.middleware.siem import MAX_UDP_BYTES, SyslogSink
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 _H = "0123456789abcdef"
 _M = "aB3xQ9"  # mixed alphanumerics
 
@@ -145,7 +148,7 @@ def test_cef_puts_chain_hashes_before_caller_text() -> None:
 def test_udp_cut_keeps_valid_utf8_and_hashes() -> None:
     rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     rx.bind(("127.0.0.1", 0))
-    rx.settimeout(5)
+    rx.settimeout(LIVE_S)
     rec = {
         "seq": 1,
         "ts": "2026-12-18T00:00:00+00:00",

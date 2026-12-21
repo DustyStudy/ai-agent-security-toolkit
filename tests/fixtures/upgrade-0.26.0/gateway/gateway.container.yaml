@@ -1,0 +1,27 @@
+# Example config for the container image (see docs/GATEWAY.md, "Container image").
+# Mount this directory read-only at /etc/agentsec and a writable volume at /var/lib/agentsec.
+# Everything not shown here works as in gateway.yaml.
+
+listen:
+  host: 0.0.0.0                    # inside the container; publish the port only to the auth proxy
+  port: 8443
+  tls_terminated_by_proxy: true    # or mount a certificate and set listen.tls
+  # Use the Host name forwarded by your proxy. /healthz also accepts probes by address.
+  allowed_hosts: [gateway.corp.example]
+
+identity:
+  # The auth proxy runs as a sidecar in this container's network namespace (docker run
+  # --network container:<gateway>, or the same Kubernetes pod): its headers come from
+  # loopback, and any other peer naming a user in a header gets 401. A proxy elsewhere:
+  # mode proxy_jwt or mtls (see gateway.yaml).
+  mode: header
+
+policy: policy.yaml
+
+upstreams:
+  llama3.1-8b:
+    url: https://models.corp.example/v1    # internal TLS endpoint serving the model
+    model: llama3.1:8b
+
+audit:
+  file: /var/lib/agentsec/audit.jsonl   # absolute: the config directory is mounted read-only

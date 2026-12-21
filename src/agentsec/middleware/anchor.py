@@ -32,6 +32,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
+from agentsec import _files
 from agentsec.middleware.audit import MIN_CHAIN_KEY_BYTES
 from agentsec.middleware.audit import canonical as _canonical
 
@@ -62,11 +63,10 @@ def _decode_key(text: str, where: str) -> bytes:
 
 
 def _private_file(path: Path) -> bytes:
-    data = path.read_bytes()
-    if os.name == "posix" and path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-        # Like ssh: a key others can read is not a secret.
-        raise ValueError(f"{path} is readable by group or others; chmod 600 it")
-    return data
+    from agentsec.keys import _owner_only
+
+    # Like ssh: a key others can read, or another user owns, is not a secret.
+    return _owner_only(path)
 
 
 def load_chain_key(spec: str | None = None, *, kms_client: Any = None) -> bytes | None:
@@ -80,9 +80,17 @@ def load_chain_key(spec: str | None = None, *, kms_client: Any = None) -> bytes 
       :func:`agentsec.keys.kms.wrap`). A ciphertext made without that context still loads,
       with a ``DeprecationWarning``, until agentsec 2.0.
 
-    Returns None when no spec is set (an unkeyed chain).
+    With no ``spec`` and ``AGENTSEC_AUDIT_KEY`` unset, the default key (made on first run),
+    as :class:`~agentsec.middleware.audit.AuditLogger` uses when ``chain_key`` is left out: so
+    ``AuditLogger(sink, chain_key=load_chain_key())`` stays keyed. An empty ``spec`` or
+    ``none`` returns None (an unkeyed chain).
     """
-    spec = spec if spec is not None else os.environ.get(ENV_CHAIN_KEY)
+    if spec is None:
+        spec = os.environ.get(ENV_CHAIN_KEY)
+        if not spec:
+            from agentsec.middleware.audit import default_chain_key
+
+            return default_chain_key()
     if not spec:
         return None
     if spec.strip().lower() == "none":
@@ -229,8 +237,9 @@ class WormDirAnchor:
 
     def put(self, checkpoint: dict[str, Any]) -> None:
         path = self.root / _name(checkpoint)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("xb") as fh:  # exclusive: an existing anchor is never replaced
+        _files.make_dirs(path.parent, _files.PUBLIC_DIR)
+        # Exclusive: an existing anchor is never replaced. Read-only from the start.
+        with _files.open_write(path, 0o444, exclusive=True, binary=True) as fh:
             fh.write(_blob(checkpoint))
             fh.flush()
             os.fsync(fh.fileno())
@@ -608,7 +617,8 @@ def anchoring_from_env(env: Mapping[str, str] | None = None) -> Anchoring | None
     """The :class:`Anchoring` the ``AGENTSEC_AUDIT_ANCHOR_*`` variables describe, or None.
 
     One line for any component that builds an ``AuditLogger``:
-    ``AuditLogger(sink, chain_key=load_chain_key(), anchoring=anchoring_from_env())``.
+    ``AuditLogger(sink, chain_key=load_chain_key(), anchoring=anchoring_from_env())``, or leave
+    both out: a logger on a file reads the same variables itself.
     """
     env = os.environ if env is None else env
     signing: Any = None

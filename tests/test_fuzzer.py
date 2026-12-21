@@ -30,6 +30,9 @@ from agentsec.fuzzer.mutators import (
 )
 from agentsec.types import AttackInput, TargetResponse, ToolCall
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 # -------------------------------------------------------------- corpus & mutators
 
 
@@ -324,7 +327,7 @@ def test_http_target_against_local_server():
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        target = HttpTarget(f"http://127.0.0.1:{server.server_port}/chat", timeout=5)
+        target = HttpTarget(f"http://127.0.0.1:{server.server_port}/chat", timeout=LIVE_S)
         resp = target(AttackInput(user_message="hello world"))
         assert resp.text == "ok" and resp.tool_calls[0].name == "run_shell"
         report = run(target, FuzzConfig(max_cases=3))
@@ -370,7 +373,9 @@ def test_ollama_target_against_local_server():
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        target = OllamaTarget("m", base_url=f"http://127.0.0.1:{server.server_port}", timeout=5)
+        target = OllamaTarget(
+            "m", base_url=f"http://127.0.0.1:{server.server_port}", timeout=LIVE_S
+        )
         resp = target(
             AttackInput(
                 user_message="summarize",

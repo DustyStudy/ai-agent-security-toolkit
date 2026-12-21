@@ -85,7 +85,11 @@ def app_for(tmp_path, mode: str, on_secret: str = "off"):
         )
         path.write_text(text)
     up, sink = FakeUpstream(), MemorySink()
-    return Gateway(load_config(path), transport=up, sink=sink), up, sink
+    return (
+        Gateway(load_config(path), transport=up, sink=sink, allow_unprotected_header_identity=True),
+        up,
+        sink,
+    )
 
 
 SECRET = "key " + fake_aws_key() + " " + "pad " * 500

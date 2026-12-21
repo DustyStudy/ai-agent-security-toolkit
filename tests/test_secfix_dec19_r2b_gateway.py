@@ -65,7 +65,9 @@ def test_the_gateway_refuses_plain_redis_before_connecting(tmp_path, monkeypatch
     monkeypatch.setattr(shared, "connect", lambda url: called.append(url))
     cfg = write_config(tmp_path, extra="shared_state:\n  redis: env:AGENTSEC_TEST_REDIS\n")
     with pytest.raises(ConfigError, match="allow_plaintext_redis"):
-        Gateway(cfg, transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            cfg, transport=FakeUpstream(), sink=MemorySink(), allow_unprotected_header_identity=True
+        )
     assert not called
     opted = write_config(
         tmp_path,
@@ -73,7 +75,12 @@ def test_the_gateway_refuses_plain_redis_before_connecting(tmp_path, monkeypatch
     )
     assert opted.shared_state is not None and opted.shared_state.allow_plaintext_redis
     with pytest.raises(Exception):  # noqa: B017,PT011 - past the check: the fake connect's None
-        Gateway(opted, transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            opted,
+            transport=FakeUpstream(),
+            sink=MemorySink(),
+            allow_unprotected_header_identity=True,
+        )
     assert called == ["redis://:pw@cache.internal:6379"]
 
 
@@ -89,7 +96,7 @@ def test_a_keyed_audit_log_without_its_key_is_a_config_error(tmp_path):
     cfg = write_config(tmp_path)
     AuditLogger(FileSink(cfg.audit_file), chain_key=os.urandom(32)).log("earlier", n=1)
     with pytest.raises(ConfigError, match=r"^audit \(.*audit\.jsonl\): audit log is HMAC-keyed"):
-        Gateway(cfg, transport=FakeUpstream())
+        Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
 
 
 @pytest.mark.parametrize(
@@ -106,7 +113,9 @@ def test_any_audit_key_failure_at_start_up_is_a_config_error(tmp_path, monkeypat
 
     monkeypatch.setattr(gateway_app.core, "AuditLogger", broken)
     with pytest.raises(ConfigError, match="^audit "):
-        Gateway(write_config(tmp_path), transport=FakeUpstream())
+        Gateway(
+            write_config(tmp_path), transport=FakeUpstream(), allow_unprotected_header_identity=True
+        )
 
 
 def test_serve_reports_a_bad_audit_key_as_invalid_config(tmp_path, capsys, monkeypatch):
@@ -126,7 +135,12 @@ HEADER_SECRET = "identity:\n  mode: header\n  header_secret: env:AGENTSEC_TEST_P
 def secret_app(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTSEC_TEST_PROXY_SECRET", SECRET)
     sink = MemorySink()
-    app = Gateway(write_config(tmp_path, HEADER_SECRET), transport=FakeUpstream(), sink=sink)
+    app = Gateway(
+        write_config(tmp_path, HEADER_SECRET),
+        transport=FakeUpstream(),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     return app, sink
 
 
@@ -164,17 +178,32 @@ def test_a_bad_header_secret_setting_is_refused(tmp_path, extra, match):
 def test_a_weak_header_secret_is_refused_at_start_up(tmp_path, monkeypatch, value):
     monkeypatch.setenv("AGENTSEC_TEST_PROXY_SECRET", value)
     with pytest.raises(ConfigError, match="header_secret"):
-        Gateway(write_config(tmp_path, HEADER_SECRET), transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            write_config(tmp_path, HEADER_SECRET),
+            transport=FakeUpstream(),
+            sink=MemorySink(),
+            allow_unprotected_header_identity=True,
+        )
 
 
 def test_header_mode_without_a_secret_warns_at_start_up(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, "agentsec.gateway"):
-        Gateway(write_config(tmp_path), transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            write_config(tmp_path),
+            transport=FakeUpstream(),
+            sink=MemorySink(),
+            allow_unprotected_header_identity=True,
+        )
     assert any("port-forward" in r.getMessage() for r in caplog.records)
     caplog.clear()
     monkeypatch.setenv("AGENTSEC_TEST_PROXY_SECRET", SECRET)
     with caplog.at_level(logging.WARNING, "agentsec.gateway"):
-        Gateway(write_config(tmp_path, HEADER_SECRET), transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            write_config(tmp_path, HEADER_SECRET),
+            transport=FakeUpstream(),
+            sink=MemorySink(),
+            allow_unprotected_header_identity=True,
+        )
     assert not any("port-forward" in r.getMessage() for r in caplog.records)
 
 
@@ -197,7 +226,11 @@ def test_an_unreadable_secret_file_is_a_config_error_not_a_traceback(tmp_path):
     missing = tmp_path / "nope"
     cfg = write_config(tmp_path, f"identity:\n  mode: header\n  header_secret: file:{missing}\n")
     with pytest.raises(ConfigError, match="identity.header_secret: secret file cannot be read"):
-        Gateway(cfg, transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            cfg, transport=FakeUpstream(), sink=MemorySink(), allow_unprotected_header_identity=True
+        )
     cfg = write_config(tmp_path, f"shared_state:\n  redis: file:{missing}\n")
     with pytest.raises(ConfigError, match="shared_state.redis: secret file cannot be read"):
-        Gateway(cfg, transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            cfg, transport=FakeUpstream(), sink=MemorySink(), allow_unprotected_header_identity=True
+        )

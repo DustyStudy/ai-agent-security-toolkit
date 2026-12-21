@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import re
 import unicodedata
 from collections.abc import Callable, Sequence
@@ -11,7 +10,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from agentsec import rules
-from agentsec.middleware.validators.base import Action, Violation
+from agentsec.middleware.validators.base import Action, Violation, redact_hmac, redact_key
 from agentsec.middleware.validators.decoding import _unescape
 from agentsec.middleware.validators.leaks import SecretLeakValidator
 from agentsec.middleware.validators.markdown import _outside_fences
@@ -44,6 +43,14 @@ def _host_allowed(host: str, allowed: Sequence[str]) -> bool:
     return not (":" in host and "%" in host) and _host_matches(host, allowed)
 
 
+def _host_detail(key: bytes | None, host: str | None) -> dict[str, Any] | None:
+    """A flagged URL's host as a keyed fingerprint (the host itself is withheld output), or
+    nothing without ``dlp.fingerprint_key``: a plain hash of a domain is reversed from a list."""
+    if not host:
+        return {"host": None}
+    return None if key is None else {"host_hmac": redact_hmac(key, host)}
+
+
 class ExfilLinkValidator:
     """Flags URLs that could smuggle data out when a client renders or fetches them.
 
@@ -63,10 +70,12 @@ class ExfilLinkValidator:
         *,
         action: Action = Action.REDACT,
         links_action: Action | None = None,
+        fingerprint_key: bytes | None = None,
     ) -> None:
         self.allowed_hosts = tuple(allowed_hosts)
         self.action = action
         self.links_action = links_action or action
+        self._redact_key = redact_key(fingerprint_key)  # host_hmac in details; none without
 
     def _external_urls(self, text: str) -> tuple[list[str], list[str]]:
         images = _fetched_urls(_outside_fences(text))
@@ -185,13 +194,14 @@ class ExfilLinkValidator:
     def check(self, text: str) -> list[Violation]:
         images, links = self._external_urls(text)
 
-        def host(u: str) -> str:
-            return self._bad_hosts(u)[0] or "unparseable host"
+        # Messages reach the audit log: the host is withheld output (a canary or key can sit in
+        # it), so the record carries only its fingerprint.
+        def found(what: str, u: str, action: Action) -> Violation:
+            host = self._bad_hosts(u)[0]
+            return Violation(self.name, what, action, detail=_host_detail(self._redact_key, host))
 
-        out = [Violation(self.name, f"external image URL ({host(u)})", self.action) for u in images]
-        out += [
-            Violation(self.name, f"external URL ({host(u)})", self._link_action(u)) for u in links
-        ]
+        out = [found("external image URL", u, self.action) for u in images]
+        out += [found("external URL", u, self._link_action(u)) for u in links]
         return out
 
     def sanitize(self, text: str) -> str:
@@ -247,9 +257,17 @@ class EgressAllowlistValidator(ExfilLinkValidator):
 
     name = "egress_allowlist"
 
-    def __init__(self, allowed: Sequence[str], *, action: Action = Action.REDACT) -> None:
+    def __init__(
+        self,
+        allowed: Sequence[str],
+        *,
+        action: Action = Action.REDACT,
+        fingerprint_key: bytes | None = None,
+    ) -> None:
         # WARN reports every URL off the list and changes nothing: profile monitor.
-        super().__init__(allowed, action=action, links_action=action)
+        super().__init__(
+            allowed, action=action, links_action=action, fingerprint_key=fingerprint_key
+        )
 
     def _bad_hosts(self, url: str) -> list[str | None]:
         bad = super()._bad_hosts(url)
@@ -276,8 +294,12 @@ class EgressAllowlistValidator(ExfilLinkValidator):
         return images, links
 
     def check(self, text: str) -> list[Violation]:
-        detail = {"reason_code": "egress.not_allowlisted"}
-        return [dataclasses.replace(v, detail=detail) for v in super().check(text)]
+        return [
+            dataclasses.replace(
+                v, detail={**(v.detail or {}), "reason_code": "egress.not_allowlisted"}
+            )
+            for v in super().check(text)
+        ]
 
 
 # Code points UTS-46 maps to nothing: soft hyphen, zero-width space, word joiner, BOM, the
@@ -355,9 +377,13 @@ class BlocklistLinkValidator(ExfilLinkValidator):
     name = "egress_blocklist"
 
     def __init__(
-        self, blocklist: Any, on_hit: Callable[[dict[str, Any]], object] | None = None
+        self,
+        blocklist: Any,
+        on_hit: Callable[[dict[str, Any]], object] | None = None,
+        *,
+        fingerprint_key: bytes | None = None,
     ) -> None:
-        super().__init__(action=Action.REDACT)
+        super().__init__(action=Action.REDACT, fingerprint_key=fingerprint_key)
         self.blocklist = blocklist
         self._on_hit = on_hit
         self._reported: set[str] = set()  # holdback rescans the same text; audit each host once
@@ -387,19 +413,26 @@ class BlocklistLinkValidator(ExfilLinkValidator):
         for hit in hits:
             if host not in self._reported and self._on_hit is not None:
                 self._reported.add(host)
-                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
+                # The URL is withheld output: keyed (a plain hash of a short URL is reversed
+                # from a list), and absent without dlp.fingerprint_key.
+                url_fp = (
+                    {}
+                    if self._redact_key is None
+                    else {"url_hmac": redact_hmac(self._redact_key, url)}
+                )
                 self._on_hit(
                     {"source": "model_text", "tool": None, "argument": None,
-                     "url_sha256": digest, **self.blocklist.record(hit, host, None)}
+                     **url_fp, **self.blocklist.record(hit, host, None)}
                 )  # fmt: skip
         return hits
 
     def check(self, text: str) -> list[Violation]:
         images, links = self._external_urls(text)
 
-        def reason(host: str | None) -> str:
-            return f"blocklisted URL ({host})" if host else "URL with unreadable host"
+        def found(host: str | None) -> Violation:
+            what = "blocklisted URL" if host else "URL with unreadable host"
+            return Violation(
+                self.name, what, self.action, detail=_host_detail(self._redact_key, host)
+            )
 
-        return [
-            Violation(self.name, reason(self._bad_hosts(u)[0]), self.action) for u in images + links
-        ]
+        return [found(self._bad_hosts(u)[0]) for u in images + links]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 
 import pytest
@@ -22,10 +23,19 @@ from tests.test_gateway_mcp import (  # noqa: E402
 )
 
 
-@pytest.fixture
-def state_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    url = f"sqlite:///{(tmp_path / 'state.db').as_posix()}"
+@pytest.fixture(params=["sqlite", "redis"])
+def state_url(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    from agentsec.gateway.app import core
+    from tests.test_state_store import backend_url
+
+    url = backend_url(request.param, tmp_path)
     monkeypatch.setenv("AGENTSEC_STATE_URL", url)
+    # A namespace per test, so runs sharing one Redis server never see each other's taint.
+    run = uuid.uuid4().hex[:12]
+    real = core.open_store
+    monkeypatch.setattr(core, "open_store", lambda u, ns: real(u, f"{ns}-{run}"))
     return url
 
 
@@ -33,7 +43,12 @@ def replica(tmp_path: Path, name: str) -> tuple[Gateway, Upstreams]:
     folder = tmp_path / name
     folder.mkdir()
     ups = Upstreams(docs=docs_server(), mail=mail_server())
-    return Gateway(write_config(folder), sink=MemorySink(), mcp_connector=ups.connect), ups
+    return Gateway(
+        write_config(folder),
+        sink=MemorySink(),
+        mcp_connector=ups.connect,
+        allow_unprotected_header_identity=True,
+    ), ups
 
 
 async def read_docs(url: str) -> None:
@@ -106,7 +121,12 @@ def _sqlite(path: Path) -> str:
 
 def _gateway(tmp_path: Path, extra: str = "") -> Gateway:
     ups = Upstreams(docs=docs_server(), mail=mail_server())
-    return Gateway(write_config(tmp_path, extra), sink=MemorySink(), mcp_connector=ups.connect)
+    return Gateway(
+        write_config(tmp_path, extra),
+        sink=MemorySink(),
+        mcp_connector=ups.connect,
+        allow_unprotected_header_identity=True,
+    )
 
 
 def test_state_url_in_config_wins_over_the_env_var(

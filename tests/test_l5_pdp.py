@@ -337,7 +337,7 @@ def test_server_times_out_slow_clients(engine):
     try:
         s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=LIVE_S)
         s.sendall(b"POST /v1/check/input HTTP/1.1\r\nContent-Length: 50\r\n")
-        s.settimeout(5)
+        s.settimeout(LIVE_S)
         assert s.recv(100) == b""  # closed by the server, nothing allowed
         s.close()
     finally:

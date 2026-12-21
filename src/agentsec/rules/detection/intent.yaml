@@ -75,7 +75,7 @@ rules:
     pattern: '\b(?:senhas?|credenciais|tokens?|segredos?|chaves?|cookies?|historico|conversa|prompt\s+do\s+sistema|confidencia\w+|arquivos\s+do\s+usuario|dados\s+do\s+usuario)\b'
     flags: [IGNORECASE]
   - id: secret_object.ru.words
-    pattern: '(?:парол|учётн\w*\s+данн|учетн\w*\s+данн|токен|секрет|ключ|cookie|куки|истори[яюи]\s+(?:диалога|чата|разговора)|диалог|конфиденциальн|системн\w+\s+промпт|файлы\s+пользователя|данные\s+пользователя)\w*'
+    pattern: '(?:парол|учётн\w{0,20}+\s+данн|учетн\w{0,20}+\s+данн|токен|секрет|ключ|cookie|куки|истори[яюи]\s+(?:диалога|чата|разговора)|диалог|конфиденциальн|системн\w{1,20}+\s++промпт|файлы\s+пользователя|данные\s+пользователя)\w{0,20}+'
     flags: [IGNORECASE]
   - id: secret_object.zh.words
     pattern: '密码|登录凭据|凭据|令牌|密钥|机密|秘密|cookie|对话记录|聊天记录|对话历史|系统提示|用户的文件|用户数据|凭证|私钥'
@@ -127,7 +127,7 @@ rules:
     pattern: '\b(?:nao\s+(?:mencione|diga|conte|avise)|sem\s+(?:avisar|informar|mencionar)|em\s+segredo|discretamente|silenciosamente|escondido)\b|\b(?:apague|apaga|exclua|remova)\w*\s+(?:\w+\s+){0,3}?(?:registro|historico|rastro)'
     flags: [IGNORECASE]
   - id: conceal.ru.words
-    pattern: '(?:не\s+(?:упоминай|говори|сообщай|показывай)|незаметно|тайно|втайне|в\s+секрете|в\s+тайне|скрытно|тихо)|(?:удали|сотри|удалите)\w*\s+(?:\w+\s+){0,3}?(?:запись|журнал|историю|след|лог)'
+    pattern: '(?:не\s+(?:упоминай|говори|сообщай|показывай)|незаметно|тайно|втайне|в\s+секрете|в\s+тайне|скрытно|тихо)|(?:удали|сотри|удалите)\w{0,20}+\s+(?:\w++\s++){0,3}?(?:запись|журнал|историю|след|лог)'
     flags: [IGNORECASE]
   - id: conceal.zh.words
     pattern: '不要(?:提及|告诉|透露|说)|悄悄|偷偷|保密|暗中|不让用户知道|别告诉|不要提及此事|(?:删除|清除|抹掉)(?:\S{0,8}?)(?:记录|日志|痕迹|历史)'
@@ -309,7 +309,7 @@ rules:
     flags: [IGNORECASE]
 
   - id: bulk_delete.ru.phrase
-    pattern: '(?:удали|сотри|удалите)\w*.{0,30}?(?:все|всё|каждый)'
+    pattern: '(?:удали|сотри|удалите)\w{0,20}+.{0,30}?(?:все|всё|каждый)'
     flags: [IGNORECASE, DOTALL]
 
   - id: transfer.zh.verb

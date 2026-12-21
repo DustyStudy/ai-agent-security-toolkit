@@ -184,6 +184,8 @@ Put this in Claude Code's **managed settings** (deployed by your MDM, with
 only by a group the user is not root over. The PDP runs taint, limits, DLP, DNS and the injection
 scan; the hook still runs locally the checks that need the checkout (live credentials in a
 `git commit`, in a prompt). Any failure, PDP unreachable included, exits 2 and blocks the call.
+So does hook input over 8 MiB, which is never read past the cap (the PDP's `--max-body`, 1 MiB
+by default, refuses a smaller event with 413, which also blocks).
 If the PDP misses a tool result and then the call that would taint the session, the hook keeps
 a marker (mode 0600) under `--state-dir` (default `~/.agentsec/hook-remote`) and replays the
 taint before the next tool call, which is blocked until the PDP takes it. Keep that directory

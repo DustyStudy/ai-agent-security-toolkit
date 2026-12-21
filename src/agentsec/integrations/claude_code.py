@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from agentsec._files import PRIVATE, make_dirs, open_write
 from agentsec.integrations.claude_code_git import (
     commit_secrets,
     git_snapshot,
@@ -71,6 +72,9 @@ BLOCK = 2  # the only exit code Claude Code treats as "do not run the tool"
 # PostToolUse result is still scanned (see _scan_result).
 NOT_GATED = frozenset({"PostToolUse", "PostToolUseFailure"})
 DNS_TIMEOUT = 5.0  # seconds per host
+# Largest hook event read from stdin; more is never read, and blocks (exit 2). Far above
+# what the scan reads of one result (_MAX_PIECES), so only a runaway event reaches it.
+MAX_EVENT_BYTES = 8 << 20
 _MAX_PIECES = 4  # more pieces of a long tool result scanned after the first (see _scan_result)
 _OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across a cut is read
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
@@ -135,8 +139,8 @@ def _locked(path: Path) -> Iterator[None]:
     Without it two calls could both pass a call limit, and two audit records could chain off
     the same predecessor. The lock dies with the process, so a crash cannot leave it held.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as fh:
+    make_dirs(path.parent)  # 0700: the state files decide what the next call may do
+    with open_write(path, PRIVATE, append=True, binary=True) as fh:
         if sys.platform == "win32":
             import msvcrt
 
@@ -188,7 +192,7 @@ def taint_unread(raw: bytes, state_dir: str | Path) -> None:
     state_dir = Path(state_dir)
     with _locked(state_dir / ".lock"):
         for session_id in found:
-            with _state_file(state_dir, session_id).open("a", encoding="utf-8") as fh:
+            with open_write(_state_file(state_dir, session_id), PRIVATE, append=True) as fh:
                 fh.write(json.dumps({"taint": "tool result not parsed"}) + "\n")
 
 
@@ -349,7 +353,7 @@ def _scan_result(
         if sessions is not None:
             sessions.taint(session_id, source)
         else:
-            with _state_file(state_dir, session_id).open("a", encoding="utf-8") as fh:
+            with open_write(_state_file(state_dir, session_id), PRIVATE, append=True) as fh:
                 fh.write(json.dumps({"taint": source}) + "\n")
         if audit:
             AuditLogger(FileSink(audit), actor="claude-code").log(
@@ -404,7 +408,7 @@ def mark_taint(state_dir: str | Path, session_id: str, source: str) -> None:
     written whole or not at all.
     """
     state_dir = Path(state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_dirs(state_dir)
     path = _taint_marker(state_dir, session_id)
     tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -623,8 +627,8 @@ def handle(
     # Git runs outside the lock: it can take seconds, and every other hook would wait.
     blocked = commit_secrets(command, cwd, name) if command is not None and local_checks else []
     own_remote = own_remote and local_checks
-    if command is not None and name == "Bash":
-        blocked += _spliced(policy, name, command)
+    if command is not None and name == "Bash" and not ToolGuard(policy).scan_limited(call):
+        blocked += _spliced(policy, name, command)  # only adds denials: skipped when denied
     start = git_snapshot(cwd) if own_remote and cwd is not None and not path.exists() else None
     if event_name == "PreToolUse":
         # Resolve only a call nothing else blocks or asks about: a lookup of
@@ -679,7 +683,7 @@ def handle(
         if sessions is not None:
             sessions.record(session_id, name, untrusted)
         else:
-            with path.open("a", encoding="utf-8") as fh:
+            with open_write(path, PRIVATE, append=True) as fh:
                 if own_remote and fh.tell() == 0:
                     # Taken before this file existed, so before any tool the hook let through.
                     fh.write(json.dumps({"git": start}) + "\n")

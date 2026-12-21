@@ -14,7 +14,11 @@ jwt = pytest.importorskip("jwt")
 from cryptography.hazmat.primitives.asymmetric import ec, rsa  # noqa: E402
 
 from agentsec.gateway import ConfigError, Gateway, load_config  # noqa: E402
-from agentsec.gateway.proxy_jwt import ProxyJwtSettings, ProxyJwtVerifier, TokenRejected  # noqa: E402
+from agentsec.gateway.proxy_jwt import (  # noqa: E402
+    ProxyJwtSettings,
+    ProxyJwtVerifier,
+    TokenRejected,
+)
 from agentsec.middleware.audit import MemorySink  # noqa: E402
 from tests.test_gateway import POLICY, FakeUpstream, call, chat  # noqa: E402
 

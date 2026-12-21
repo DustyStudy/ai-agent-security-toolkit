@@ -78,7 +78,7 @@ def test_tcp_syslog_frames_and_header():
 def test_json_format_over_udp():
     rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     rx.bind(("127.0.0.1", 0))
-    rx.settimeout(5)
+    rx.settimeout(LIVE_S)
     SyslogSink(f"udp://127.0.0.1:{rx.getsockname()[1]}", format="json").write(REC)
     msg = rx.recv(65536)
     rx.close()
@@ -145,7 +145,7 @@ def test_tls_syslog_verifies_the_server(tmp_path):
     t.start()
     with pytest.raises(ssl.SSLError):
         SyslogSink(f"tls://localhost:{rx2.getsockname()[1]}").write(REC)
-    t.join(5)
+    t.join(LIVE_S)
     rx2.close()
 
 
@@ -252,7 +252,7 @@ def test_gateway_ships_every_audit_record_to_the_siem(tmp_path, monkeypatch):
     )
     from tests.test_gateway import FakeUpstream
 
-    app = Gateway(cfg, transport=FakeUpstream())
+    app = Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     app.metrics.delivery[0]._wait = lambda s: None  # no real backoff sleep in the test
     assert call(app, body=chat())[0] == 200
     assert app.metrics.delivery[0].drain(5)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from agentsec.middleware.redact.formats import (
     _CLOSE_TAGS,
@@ -77,6 +78,31 @@ from agentsec.middleware.redact.values import (
     _not_a_reference,
     _not_mysql_client,
 )
+
+_NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
+
+
+def _run_then(
+    unit: str, after: str, check: Callable[[re.Match[str]], bool]
+) -> Callable[[re.Match[str]], bool]:
+    """A check: the run of ``unit`` that group 1 starts runs on to ``after``, then ``check``.
+
+    Every start inside one run shares the run's end, so the answer for a run is kept: each
+    character is read once however many value keys the run holds."""
+    run, then = re.compile("(?:" + unit + ")*+"), re.compile(after)
+    kept: list[tuple[str | None, int, int, bool]] = [(None, 0, -1, False)]
+
+    def ok(m: re.Match[str]) -> bool:
+        s, at = m.string, m.end(1)
+        text, lo, end, answer = kept[0]  # one read: another thread may replace it
+        if text is not s or not lo <= at <= end:
+            end = run.match(s, at).end()  # type: ignore[union-attr]
+            answer = then.match(s, end) is not None
+            kept[0] = (s, at, end, answer)
+        return answer and check(m)
+
+    return ok
+
 
 _CONTEXT_RULES: tuple[_Rule, ...] = (
     _Rule(
@@ -407,7 +433,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             kind,
             "secret",
             re.compile(pattern),
-            check=check,
+            check=rule_check,
             group=1,
             rest=re.compile("(?:" + unit + ")*+"),
         )
@@ -422,12 +448,18 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         for start, unit, close, check in (
             (_STR_PREFIX + '"', r"[^\"\\\n]|\\.", '"', _not_scheme_reference(1)),
             (_STR_PREFIX + "'", r"[^'\\\n]|\\.", "'", _not_scheme_reference(1)),
-            (r"(?!" + _STR_PREFIX + r"[\"'])", r"[^\s,;}\]\"']", "", _holds_value),
+            (r"(?!" + _STR_PREFIX + r"[\"'])", _NVU_UNIT, "", _holds_value),
         )
-        for value in (start + "((?:" + unit + "){1,4096}+)(?=(?:" + unit + ")*+" + close,)
-        for pattern in (
-            _nvu_name(name) + _NVU_GAP + _KEY_PATH + _NVU_VALUE_KEY + value + ")",
-            _NVU_VALUE_KEY + value + _NVU_GAP + _KEY_PATH + _nvu_name(name) + ")",
+        for group in (start + "((?:" + unit + "){1,4096}+)",)
+        for value in (group + "(?=(?:" + unit + ")*+" + close,)
+        for after in (_NVU_GAP + _KEY_PATH + _nvu_name(name),)
+        for pattern, rule_check in (
+            (_nvu_name(name) + _NVU_GAP + _KEY_PATH + _NVU_VALUE_KEY + value + ")", check),
+            # Unquoted value first: the name after the run is checked in code, once per run.
+            # In the pattern each value key in one long run ("value=value=...") reread it.
+            (_NVU_VALUE_KEY + value + after + ")", check)
+            if close
+            else (_NVU_VALUE_KEY + group, _run_then(unit, after, check)),
         )
     ),
     # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;

@@ -6,13 +6,25 @@ from __future__ import annotations
 
 import pytest
 
+from agentsec.middleware.dlp import DlpPolicy
 from agentsec.middleware.validators import (
     BlocklistLinkValidator,
     DangerousContentValidator,
     ExfilLinkValidator,
     OutputGuard,
 )
+from agentsec.middleware.validators.base import redact_hmac, redact_key
 from agentsec.sandbox.blocklist import Blocklist
+
+_KEY = b"t" * 32  # test fingerprint_key: violation details name the host only as host_hmac
+_DLP = DlpPolicy(fingerprint_key=_KEY)
+
+
+def _flags(v, host: str) -> bool:
+    """The violation is for ``host``, named by its keyed fingerprint and not in the message."""
+    mac = redact_hmac(redact_key(_KEY), host)
+    return (v.detail or {}).get("host_hmac") == mac and host not in v.message
+
 
 # A <style> element's text is never character-reference decoded, and a style attribute only
 # once, so "&num;" and "&quot;" stay literal userinfo and the fetch goes to evil.example.
@@ -25,8 +37,8 @@ _CSS_ENTITY = [
 
 @pytest.mark.parametrize("text", _CSS_ENTITY)
 def test_css_url_entity_does_not_hide_host(text: str) -> None:
-    result = OutputGuard.default(allowed_hosts=["ok.com"]).process(text)
-    assert any("evil.example" in v.message for v in result.violations), result.violations
+    result = OutputGuard.default(allowed_hosts=["ok.com"], dlp=_DLP).process(text)
+    assert any(_flags(v, "evil.example") for v in result.violations), result.violations
     assert "evil.example" not in result.text or not result.allowed
 
 
@@ -45,9 +57,9 @@ def test_css_url_entity_does_not_pass_blocklist(text: str) -> None:
     ],
 )
 def test_bare_url_entity_does_not_hide_host(text: str) -> None:
-    v = ExfilLinkValidator(["ok.com"])
+    v = ExfilLinkValidator(["ok.com"], fingerprint_key=_KEY)
     found = v.check(text)
-    assert found and all("evil.example" in x.message for x in found), found
+    assert found and all(_flags(x, "evil.example") for x in found), found
     assert "evil.example" not in v.sanitize(text)
     blocklist = BlocklistLinkValidator(Blocklist.from_entries(domains=["evil.example"]))
     assert blocklist.check(text)
@@ -135,8 +147,8 @@ def test_backslash_escaped_scheme_is_dangerous(text: str) -> None:
     ],
 )
 def test_earlier_css_comment_does_not_hide_fetch(text: str) -> None:
-    result = OutputGuard.default().process(text)
-    assert any("evil.example" in v.message for v in result.violations), result.violations
+    result = OutputGuard.default(dlp=_DLP).process(text)
+    assert any(_flags(v, "evil.example") for v in result.violations), result.violations
     assert "evil.example" not in result.text
 
 
@@ -157,10 +169,10 @@ def test_reference_cut_host_is_not_flagged() -> None:
     blocklist = BlocklistLinkValidator(Blocklist.from_entries(domains=["evil.example"]))
     assert not blocklist.check('<img src="https://good.example&#47;a.png">')
     # "&" inside a host is kept: in a <style> element this goes to a subdomain of evil.example.
-    found = ExfilLinkValidator(["ok.com"]).check(
+    found = ExfilLinkValidator(["ok.com"], fingerprint_key=_KEY).check(
         "<style>a{b:url(https://ok.com&sol;.evil.example/x)}</style>"
     )
-    assert found and "evil.example" in found[0].message
+    assert found and _flags(found[0], "ok.com&sol;.evil.example"), found
 
 
 def test_blocklist_reports_unreadable_host_as_such() -> None:

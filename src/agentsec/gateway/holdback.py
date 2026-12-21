@@ -111,9 +111,7 @@ _OPEN_VALUE = re.compile(
     r"|(?<![\w-])set[ \t]+password[ \t]+for[ \t][^=;\n]{0,256}=[ \t]*"
     r"(?:password[ \t]*\([ \t]*)?)"
     r"(['\"])(?:(?!\1)[^\\\n]|\\.|\1\1)*+\Z"
-    # An element named for a credential, its closing tag not yet here (CDATA included).
-    r"|<([\w.:-]{0,64}?(?i:pass|pwd|secret|token|key|credential|auth)[\w.:-]{0,64})"
-    r"(?:[ \t][^<>\n]{0,256})?>(?:(?!</\2\s*>)[^<]|<(?!/\2\s*>))*+\Z"
+    # (An element named for a credential, still open: _open_element.)
     # An HTML row whose label cell names a credential, the value cell still open.
     r"|(?i:pass\w*|pwd|secret\w*|token|api[_ -]?key)\W{0,8}(?i:</t[dh]>\s*<td|</dt>\s*<dd)"
     r"(?:\s[^<>]{0,256})?>(?:\s|<[^<>]{0,256}>)*+[^\s<]*+\Z"
@@ -126,13 +124,31 @@ _OPEN_VALUE = re.compile(
 )
 
 
+# An element named for a credential (CDATA included). It is open when no closing tag of its
+# name follows it; if the last opener of a name is closed, so is every earlier one. Read
+# from the openers and closers once: a body regex per opener was quadratic in openers.
+_CRED_OPENER = re.compile(
+    r"<([\w.:-]{0,64}?(?i:pass|pwd|secret|token|key|credential|auth)[\w.:-]{0,64})"
+    r"(?:[ \t][^<>\n]{0,256})?>"
+)
+_CLOSER = re.compile(r"</([\w.:-]+)\s*>")
+
+
+def _open_element(text: str) -> bool:
+    last_open = {m[1]: m.end() for m in _CRED_OPENER.finditer(text)}
+    if not last_open:
+        return False
+    last_close = {m[1]: m.start() for m in _CLOSER.finditer(text)}
+    return any(last_close.get(name, -1) < end for name, end in last_open.items())
+
+
 def _open_value(window: str) -> bool:
     # Also every reading the final check takes (JSON \u escapes, rendered Markdown and HTML),
     # or a value it finds only there streams first.
     readings = _readings(window)
     if any(c in window[1:] for c in "\\*_`<&~["):  # [1:]: the window opens with "<\n"
         readings += [fold(v) for v in _variants(window)]
-    return any(_OPEN_VALUE.search(reading) for reading in readings)
+    return any(_OPEN_VALUE.search(r) or _open_element(r) for r in readings)
 
 
 def _readings(text: str) -> list[str]:

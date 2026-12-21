@@ -78,18 +78,6 @@ def test_memory_sinks_stay_unkeyed(state_dir):
     assert not state_dir.exists()
 
 
-def test_windows_acl_failure_warns_not_crashes(tmp_path, state_dir, monkeypatch, caplog):
-    def boom(path):
-        raise OSError("icacls missing")
-
-    monkeypatch.setattr(audit, "_restrict_windows_acl", boom)
-    monkeypatch.setattr(audit, "_WINDOWS_ACL", True)  # not os.name: pathlib would break
-    with caplog.at_level(logging.WARNING, logger="agentsec"):
-        key = audit.default_chain_key()
-    assert key is not None and len(key) >= audit.MIN_CHAIN_KEY_BYTES
-    assert any("owner-only" in r.getMessage() for r in caplog.records)
-
-
 def test_no_anchor_warns_loudly(tmp_path, state_dir, caplog):
     with caplog.at_level(logging.WARNING, logger="agentsec"):
         AuditLogger(FileSink(tmp_path / "a.jsonl")).log("x")
@@ -174,7 +162,9 @@ def test_gateway_start_with_opt_out_records_it_first(tmp_path, state_dir, monkey
     from tests.test_gateway import FakeUpstream, write_config
 
     monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")
-    Gateway(write_config(tmp_path), transport=FakeUpstream())
+    Gateway(
+        write_config(tmp_path), transport=FakeUpstream(), allow_unprotected_header_identity=True
+    )
     assert _records(tmp_path / "audit.jsonl")[0]["event"] == "audit_chain_unkeyed"
 
 

@@ -112,6 +112,11 @@ Each chunk is labeled `rag:<source>`. It is trusted only when all of these hold:
 - the SHA-256 of its text, computed now, matches the stored `sha256`;
 - its `source` is in `trusted_sources`.
 
+The metadata is not keyed: anyone who can write a document's metadata can claim any `source`
+and recompute `sha256`. So never take `source` from the document itself. Set it from the
+store or collection your retriever queried (for example `{**hit.metadata, "source": "policy-handbook"}`
+only for hits from the handbook collection), and keep untrusted writers out of trusted collections.
+
 Any other chunk (unlabeled, tampered with, or from an untrusted source) taints the session as it
 is read, and is fingerprinted in the session's value labels when the policy turns them on.
 `select()` audit rows now carry `source`, `ingested_at` and `provenance` (`ok`, `missing` or

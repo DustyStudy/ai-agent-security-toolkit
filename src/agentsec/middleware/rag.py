@@ -32,6 +32,7 @@ from agentsec.flow.labels import Label, Labeled
 from agentsec.middleware.redact import fold
 
 if TYPE_CHECKING:
+    from agentsec.flow.check import ValueLabels
     from agentsec.sandbox.guard import Session
 
 __all__ = [
@@ -226,7 +227,12 @@ def _meta_str(meta: Mapping[str, Any], key: str) -> str | None:
 def provenance(chunk: Chunk) -> dict[str, Any]:
     """The chunk's ``source`` and ``ingested_at`` (metadata strings), the SHA-256 of its text as
     read now, and ``provenance``: ``ok`` when all three are recorded and the stored ``sha256``
-    matches, ``tampered`` when it does not, ``missing`` when any is absent."""
+    matches, ``tampered`` when it does not, ``missing`` when any is absent.
+
+    The hash only catches text changed after ingestion. The metadata is unkeyed: anyone who can
+    index a chunk can write any ``source`` and a matching ``sha256``. Set ``source`` from the
+    store or collection the retriever queried (one collection per trust level), never pass
+    through a ``source`` the chunk's own metadata carries."""
     meta = chunk.metadata if isinstance(chunk.metadata, Mapping) else {}
     digest = hashlib.sha256(chunk.text.encode("utf-8", "replace")).hexdigest()
     source, ingested, stored = (_meta_str(meta, k) for k in ("source", "ingested_at", "sha256"))
@@ -239,6 +245,18 @@ def provenance(chunk: Chunk) -> dict[str, Any]:
     return {"source": source, "ingested_at": ingested, "sha256": digest, "provenance": state}
 
 
+def _value_labels(session: Session) -> ValueLabels:
+    """The session's value labels, created as ToolGuard creates them (under its commit lock)."""
+    from agentsec.flow.check import ValueLabels
+    from agentsec.sandbox.guard import _COMMIT_LOCK
+
+    if session.flow is None:
+        with _COMMIT_LOCK:
+            if session.flow is None:
+                session.flow = ValueLabels()
+    return session.flow
+
+
 def label_chunks(
     chunks: Sequence[Chunk],
     session: Session | None = None,
@@ -246,9 +264,13 @@ def label_chunks(
     trusted_sources: Collection[str] = (),
 ) -> list[Labeled]:
     """Each chunk's text with a flow label from ``rag:<source>``. It is trusted only when its
-    source is in ``trusted_sources`` and :func:`provenance` is ``ok``. Every other chunk is
+    source is in ``trusted_sources`` (a set of names, never a str) and :func:`provenance` is
+    ``ok``; see :func:`provenance` for where ``source`` must come from. Every other chunk is
     untrusted and, with a ``session``, taints it now and is fingerprinted in its value labels
-    (when the policy turns them on), so a later call that copies it into a sink is caught."""
+    (created here if the guard has not yet), so a later call that copies it into a sink is
+    caught when the policy turns value labels on."""
+    if isinstance(trusted_sources, (str, bytes)):
+        raise TypeError("trusted_sources must be a collection of source names, not a string")
     out: list[Labeled] = []
     for chunk in chunks:
         prov = provenance(chunk)
@@ -256,8 +278,7 @@ def label_chunks(
         bad = prov["provenance"] != "ok" or prov["source"] not in trusted_sources
         if bad and session is not None:
             session.mark_untrusted(name)
-            if session.flow is not None:
-                session.flow.record(name, chunk.text)
+            _value_labels(session).record(name, chunk.text)
         out.append(Labeled(chunk.text, Label(frozenset({name}), untrusted=bad)))
     return out
 

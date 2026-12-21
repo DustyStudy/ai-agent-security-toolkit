@@ -93,3 +93,10 @@ def test_replay_cache_on_memory_store_warns_at_start(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="agentsec"):
         v = proxy_jwt_verifier(config, lambda url: {"keys": []})
     assert v is not None and any("memory://" in r.getMessage() for r in caplog.records)
+
+
+def test_config_email_verified_by_issuer(tmp_path):
+    assert _config(tmp_path, "").proxy_jwt.email_verified_by_issuer is False
+    assert _config(tmp_path, ", email_verified_by_issuer: true").proxy_jwt.email_verified_by_issuer
+    with pytest.raises(ConfigError, match="email_verified_by_issuer"):
+        _config(tmp_path, ", email_verified_by_issuer: 'yes'")

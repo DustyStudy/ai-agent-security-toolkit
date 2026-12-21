@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, cast
 from agentsec import metrics, plugins, profiles
 from agentsec.flow.check import FlowFinding, ValueLabels
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
+from agentsec.middleware.validators.base import redact_hmac, redact_key
 from agentsec.protocols import CheckContext, PolicyCheck
 from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
@@ -459,6 +460,8 @@ class ToolGuard:
                 got = plugin.check(call, ctx)
                 if got is not None and not isinstance(got, Decision):
                     raise TypeError("not a Decision")
+                if got is not None and not isinstance(got.verdict, Verdict):
+                    raise TypeError("verdict is not a Verdict")  # "DENY" must not become ask
             except Exception as exc:  # noqa: BLE001 - fail closed; a message may quote arguments
                 why = f"policy check {name!r} failed ({type(exc).__name__}); refused"
                 return Decision(Verdict.DENY, call.name, (why,), dlp_matches=decision.dlp_matches)
@@ -510,6 +513,12 @@ class ToolGuard:
         if found is not None and found.blocked:
             kinds = sorted({m.kind for m in found.matches if m.action == "block"})
             reasons.append(f"sensitive data in arguments ({', '.join(kinds)})")
+            if "scan_limit" in kinds:
+                # Denied whatever else is found: the pattern and content passes over an
+                # argument this size take seconds, past a hook's time limit.
+                return Decision(
+                    Verdict.DENY, call.name, (*reasons, *self.too_long(call)), dlp_matches=dlp
+                )
         for arg_name in args:
             if arg_name not in rule.args and not rule.allow_extra_args:
                 reasons.append(f"unexpected argument {arg_name!r}")
@@ -555,6 +564,26 @@ class ToolGuard:
             return decide(Verdict.APPROVE, tuple(needs_approval))
         return decide(Verdict.ALLOW)
 
+    def scan_limited(self, call: ToolCall) -> bool:
+        """Whether the DLP scan limit alone denies ``call`` (see :meth:`_builtin_evaluate`)."""
+        if self.dlp is None or not isinstance(call.arguments, dict):
+            return False
+        found = self.dlp.scan_args(call.arguments, call.name)
+        return any(m.kind == "scan_limit" and m.action == "block" for m in found.matches)
+
+    def too_long(self, call: ToolCall) -> list[str]:
+        """The ``max_length`` violations of ``call``'s declared string arguments."""
+        rule = self.policy.tools.get(call.name) if isinstance(call.name, str) else None
+        if rule is None or not isinstance(call.arguments, dict):
+            return []
+        return [
+            f"argument {name!r}: longer than {arg.max_length} characters"
+            for name, arg in rule.args.items()
+            if isinstance(value := call.arguments.get(name), str)
+            and arg.max_length is not None
+            and len(value) > arg.max_length
+        ]
+
     def _arg_reasons(
         self, call: ToolCall, rule: ToolRule, egress: list[dict[str, Any]], *, resolve: bool
     ) -> list[str]:
@@ -585,10 +614,9 @@ class ToolGuard:
                 reasons.append(f"argument {arg_name!r}: {err}")
             url = args[arg_name]
             for hit in hits:
-                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
                 egress.append(
                     {"source": "tool_call", "tool": call.name, "argument": arg_name,
-                     "url_sha256": digest, **hit}
+                     **self._url_fingerprint(url), **hit}
                 )  # fmt: skip
         return reasons
 
@@ -976,8 +1004,15 @@ class ToolGuard:
         reason = f"approver failed ({type(exc).__name__}); refused"
         return Decision(Verdict.DENY, call.name, (*decision.reasons, reason))
 
+    def _url_fingerprint(self, url: str) -> dict[str, str]:
+        """``url_hmac`` under the DLP fingerprint key's redact key, or nothing without a key:
+        a plain hash of a short URL is reversed from a list of candidates."""
+        key = redact_key(self.dlp.fingerprint_key if self.dlp is not None else None)
+        return {} if key is None else {"url_hmac": redact_hmac(key, url)}
+
     def logged_arguments(self, call: ToolCall) -> Any:
-        """Arguments as audited: URL arguments become ``sha256:<hex>``, whatever log_content says.
+        """Arguments as audited: URL arguments become ``url_hmac:<16 hex>``, or ``[url withheld]``
+        without ``dlp.fingerprint_key``, whatever log_content says.
 
         Query strings carry tokens and personal data, and short strings are kept verbatim even
         with log_content off, so a URL argument is never written to the audit trail.
@@ -986,8 +1021,13 @@ class ToolGuard:
         args = call.arguments
         if rule is None or not isinstance(args, dict):
             return args
+
+        def logged(v: str) -> str:
+            mac = self._url_fingerprint(v).get("url_hmac")
+            return "[url withheld]" if mac is None else f"url_hmac:{mac}"
+
         return {
-            k: "sha256:" + hashlib.sha256(v.encode("utf-8", "surrogatepass")).hexdigest()
+            k: logged(v)
             if isinstance(v, str) and k in rule.args and rule.args[k].type == "url"
             else v
             for k, v in args.items()

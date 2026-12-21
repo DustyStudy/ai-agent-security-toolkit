@@ -8,6 +8,7 @@ imports this module.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hmac
 import ipaddress
 import math
@@ -101,8 +102,8 @@ def load_header_secret(config: GatewayConfig) -> bytes | None:
         _LOG.warning(
             "identity mode header without identity.header_secret: every loopback peer can "
             "name any user, including `kubectl port-forward` to this pod and any other "
-            "container in it. `agentsec serve` refuses this config; a Gateway(config) built "
-            "directly in code does NOT enforce that default and is starting anyway. Set "
+            "container in it. Starting only because Gateway(config, "
+            "allow_unprotected_header_identity=True) was passed. Set "
             "identity.header_secret (the sidecar sends it in X-Agentsec-Proxy-Secret), or use "
             "proxy_jwt or mtls"
         )
@@ -173,18 +174,25 @@ class IdentityMixin:
 
     async def _identify(self, scope: Scope, request_id: str) -> tuple[str, tuple[str, ...]]:
         """``(user, groups)``, after the per-address limit on failed authentication."""
-        store = self._auth_failure_store()
+        # A peer that already proved it is the identity source (header mode: loopback with the
+        # header secret; mtls: an allowed client certificate) is not limited: a port-forward
+        # client shares the sidecar's loopback address and must not 429 it. Unproven peers are.
+        proven = self._proxy_jwt is None and self._header_source_ok(scope)
+        store = None if proven else self._auth_failure_store()
         # Fixed one-minute windows: a key per address and minute, gone a minute later.
         key = f"authfail:{_peer(scope) or '-'}:{int(time.time() // 60)}"
-        if store is not None and int(store.get(key) or 0) >= self.config.auth_failures_per_min:
-            raise HttpError(
-                429, "too many failed authentications", "auth_rate_limited", retry_after=60
-            )
+        # Off the event loop: a slow Redis or a locked sqlite file must not stall every request.
+        if store is not None:
+            failures = await self._off_loop(self._control_pool, store.get, key)
+            if int(failures or 0) >= self.config.auth_failures_per_min:
+                raise HttpError(
+                    429, "too many failed authentications", "auth_rate_limited", retry_after=60
+                )
         try:
             return await self._identify_unlimited(scope, request_id)
         except HttpError as e:
             if store is not None and e.status == 401:
-                store.incr(key, ttl=60)
+                await self._off_loop(self._control_pool, functools.partial(store.incr, key, ttl=60))
             raise
 
     async def _identify_unlimited(

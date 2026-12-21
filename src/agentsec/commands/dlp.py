@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import getpass
 import sys
-from typing import Any
+from typing import Any, cast
 
 from agentsec.middleware.dlp import DlpConfigError, allow_digest, resolve_key
 from agentsec.middleware.redact import find_sensitive, fold
+from agentsec.middleware.validators.base import redact_hmac, redact_key
 
 ORDER = 90
 
@@ -33,6 +34,13 @@ def cmd_dlp_hash(args: argparse.Namespace) -> int:
         value = sys.stdin.buffer.read().decode("utf-8")
         # One trailing newline is the shell's (echo, a file's last line), not the value's.
         value = value[:-2] if value.endswith("\r\n") else value.removesuffix("\n")
+    if args.purpose == "redact":
+        # value_hmac / host_hmac in violation details: the exact text, not folded.
+        if not value:
+            print("error: no value on stdin", file=sys.stderr)
+            return 2
+        print(redact_hmac(cast(bytes, redact_key(key)), value))
+        return 0
     # The gateway hashes the matched span folded (invisible characters dropped, fullwidth and
     # other compatibility forms made plain), so the allowlist entry must hold the same.
     value = fold(value)
@@ -65,5 +73,12 @@ def register(sub: Any) -> None:
     )
     dh.add_argument(
         "--key", required=True, help="the policy's dlp.fingerprint_key, as env:NAME or file:/path"
+    )
+    dh.add_argument(
+        "--purpose",
+        choices=("allow", "redact"),
+        default="allow",
+        help="allow: dlp.allow match.hmac_sha256 (default); redact: the 16-hex value_hmac or "
+        "host_hmac of a violation detail",
     )
     dh.set_defaults(func=cmd_dlp_hash)

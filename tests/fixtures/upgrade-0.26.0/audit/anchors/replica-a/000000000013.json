@@ -1,0 +1,10 @@
+{
+ "hash": "5ff101c0b108b04c2b826b7b900f2198925c312c108a193f42b6d3d72caa61e0",
+ "key_id": "8c649a0a4801ae73",
+ "pub_id": "47645dadd169fae9",
+ "replica_id": "replica-a",
+ "seq": 13,
+ "sig": "ma8ixACyU2uZhQubXdlvD3qnX5iz0wA84SuAoVCD537kkOJL7OSDlDkXMwUq2bjxN7tWp17zpvWgv+6i5PacBA==",
+ "sig_alg": "ed25519",
+ "ts": "2026-12-20T05:22:19.663104+00:00"
+}

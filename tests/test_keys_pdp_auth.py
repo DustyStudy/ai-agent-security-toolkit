@@ -16,6 +16,9 @@ from agentsec import keys  # noqa: E402
 from agentsec.pdp import auth  # noqa: E402
 from agentsec.pdp.credentials import mint_credential  # noqa: E402
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 A = "a" * 40
 B = "b" * 40
 NOW = 1_800_000_000  # 2027-01-15
@@ -80,15 +83,21 @@ def test_token_file_hot_reload_without_restart(tmp_path, caplog) -> None:
     clock.mono += 2.0
     assert auth.find_caller(tf, B) == "ci"
     assert auth.find_caller(tf, A) is None
-    # A broken or empty file keeps the tokens already loaded, and says so.
-    for bad in ("not a token line at all\n", ""):
-        _write(f, bad)
-        clock.mono += 2.0
-        assert auth.find_caller(tf, B) == "ci"
-    assert "not reloaded" in caplog.text
-    f.unlink()
+    # A broken file keeps only the loaded tokens still in it, and says so (stage 3 C2).
+    _write(f, f"ci {B}\nnot a token line at all\n")
     clock.mono += 2.0
     assert auth.find_caller(tf, B) == "ci"
+    assert "not parsed" in caplog.text
+    # An empty or deleted file revokes every static token.
+    _write(f, "")
+    clock.mono += 2.0
+    assert auth.find_caller(tf, B) is None
+    _write(f, f"ci {B}\n")
+    clock.mono += 2.0
+    assert auth.find_caller(tf, B) == "ci"
+    f.unlink()
+    clock.mono += 2.0
+    assert auth.find_caller(tf, B) is None
 
 
 def test_request_reload_skips_the_poll_wait(tmp_path) -> None:
@@ -173,7 +182,7 @@ def test_pdp_server_rotates_tokens_without_restart(tmp_path) -> None:
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     def status(token: str) -> int:
-        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=LIVE_S)
         body = json.dumps({"text": "hi"})
         conn.request("POST", "/v1/check/input", body, {"Authorization": f"Bearer {token}"})
         code = conn.getresponse().status

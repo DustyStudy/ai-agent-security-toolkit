@@ -1,0 +1,32 @@
+{
+  "agentsec": "0.26.0",
+  "policies": [
+    "claude-code.policy.yaml",
+    "mcp-host.policy.yaml",
+    "policy.yaml"
+  ],
+  "audit": {
+    "keyed_records": 20,
+    "anchors": [
+      "anchors\\replica-a\\000000000004.json",
+      "anchors\\replica-a\\000000000009.json",
+      "anchors\\replica-a\\000000000013.json",
+      "anchors\\replica-a\\000000000018.json"
+    ],
+    "anchors_sig_ok": true,
+    "verify_keyed": "VerifyResult(ok=True, records_checked=20, first_bad_seq=None, reason='', status='keyed')",
+    "verify_unkeyed": "VerifyResult(ok=True, records_checked=5, first_bad_seq=None, reason='', status='unkeyed')"
+  },
+  "gateway": {
+    "gateway.yaml": "loads",
+    "gateway.container.yaml": "loads"
+  },
+  "bundle": {
+    "revision": "bundle:1:53ff864267b73591:b6c1306de424cf8d",
+    "expires": "2027-06-30 00:00:00+00:00",
+    "groups": [
+      "ml-platform",
+      "*"
+    ]
+  }
+}

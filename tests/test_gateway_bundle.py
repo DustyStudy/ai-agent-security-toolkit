@@ -194,6 +194,7 @@ def gateway(tmp_path, root, upstream=None, extra=""):
         transport=upstream or FakeUpstream(),
         sink=sink,
         clock=clock,
+        allow_unprotected_header_identity=True,
     )
     return app, sink, clock
 
@@ -356,7 +357,13 @@ def test_a_bundle_published_before_the_gateway_starts_is_still_picked_up(tmp_pat
     config = write_config(tmp_path, root)  # loads revision 1
     make_bundle(root, revision=2)  # published before the Gateway is built
     sink, clock = MemorySink(), Clock()
-    app = Gateway(config, transport=FakeUpstream(), sink=sink, clock=clock)
+    app = Gateway(
+        config,
+        transport=FakeUpstream(),
+        sink=sink,
+        clock=clock,
+        allow_unprotected_header_identity=True,
+    )
     clock.t = 11
     call(app, body=chat(), headers=who("eng"))
     assert rev_of_last_request(sink).startswith("bundle:2:")

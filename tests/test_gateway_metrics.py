@@ -91,7 +91,12 @@ def test_an_event_is_counted_only_once_written(tmp_path):
             return None
 
     sink = FailingSink()
-    app = Gateway(write_config(tmp_path), transport=FakeUpstream(), sink=sink)
+    app = Gateway(
+        write_config(tmp_path),
+        transport=FakeUpstream(),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     sink.fail = True
     assert call(app, body=chat())[0] == 503
     _, text = admin(app, "/metrics")
@@ -102,7 +107,13 @@ def test_an_event_is_counted_only_once_written(tmp_path):
 def test_counting_sink_keeps_the_audit_chain_across_restarts(tmp_path):
     cfg = write_config(tmp_path)
     for _ in range(2):  # the second start resumes the chain through the wrapper
-        assert call(Gateway(cfg, transport=FakeUpstream()), body=chat())[0] == 200
+        assert (
+            call(
+                Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True),
+                body=chat(),
+            )[0]
+            == 200
+        )
     assert verify_file(tmp_path / "audit.jsonl").ok
 
 
@@ -212,7 +223,7 @@ class FlakySiem:
 def test_siem_outage_and_recovery_are_visible_and_lossless(tmp_path):
     now = [1000.0]
     config = dataclasses.replace(write_config(tmp_path), cef_file=str(tmp_path / "cef.log"))
-    app = Gateway(config, transport=FakeUpstream())
+    app = Gateway(config, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     siem, delivery = FlakySiem(), app.metrics.delivery[0]
     delivery._sink, delivery._clock, delivery._last_ok = siem, lambda: now[0], now[0]
 
@@ -245,7 +256,9 @@ def test_siem_outage_and_recovery_are_visible_and_lossless(tmp_path):
 
 
 def test_readyz_fails_and_counter_rises_when_the_audit_file_is_unwritable(tmp_path):
-    app = Gateway(write_config(tmp_path), transport=FakeUpstream())
+    app = Gateway(
+        write_config(tmp_path), transport=FakeUpstream(), allow_unprotected_header_identity=True
+    )
     assert admin(app, "/readyz")[0] == 200
     (tmp_path / "audit.jsonl").unlink()
     (tmp_path / "audit.jsonl").mkdir()  # opening a directory for append raises OSError
@@ -267,7 +280,9 @@ def test_closing_the_gateway_delivers_what_the_siem_feed_still_holds(tmp_path):
             gate.wait(5)
             got.append(record)
 
-    app = Gateway(write_config(tmp_path), transport=FakeUpstream())
+    app = Gateway(
+        write_config(tmp_path), transport=FakeUpstream(), allow_unprotected_header_identity=True
+    )
     feed = BackgroundSink(Slow())
     app.metrics.delivery = [feed]
     for i in range(3):
@@ -289,7 +304,9 @@ def test_one_feed_failing_to_close_does_not_skip_the_others(tmp_path):
         def close(self):
             closed.append("good")
 
-    app = Gateway(write_config(tmp_path), transport=FakeUpstream())
+    app = Gateway(
+        write_config(tmp_path), transport=FakeUpstream(), allow_unprotected_header_identity=True
+    )
     app.metrics.delivery = [Bad(), Good()]
     app.close(0)
     assert closed == ["bad", "good"]

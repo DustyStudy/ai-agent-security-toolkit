@@ -73,10 +73,19 @@ def kid_for(key: Any) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+_POSIX = os.name == "posix"  # its own flag: tests cover the POSIX checks on any OS
+
+
 def _owner_only(path: Path) -> bytes:
-    if os.name == "posix" and path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-        raise ValueError(f"{path} is readable by other users: chmod 600 it")
-    return path.read_bytes()
+    """A secret file's bytes, refused (on POSIX) unless only its owner can read it and that
+    owner is this user or root. Checked on the opened file, so a swapped path cannot pass."""
+    with open(path, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if _POSIX and st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise ValueError(f"{path} is readable by other users: chmod 600 it")
+        if _POSIX and st.st_uid not in (0, getattr(os, "geteuid", lambda: 0)()):
+            raise ValueError(f"{path} is owned by uid {st.st_uid}, not this user: chown it")
+        return fh.read()
 
 
 def passphrase(env: Mapping[str, str] | None = None) -> bytes | None:

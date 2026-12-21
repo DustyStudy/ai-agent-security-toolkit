@@ -25,6 +25,10 @@ is that session::
 
     store = open_store("redis://cache:6379/0", "flow")
     session_for = lambda event: shared_session(store, event["sessionId"])
+
+``sessionId`` is chosen by whoever calls ``InvokeAgent``. Key on it only when your server
+issued it (generated and stored server side, never taken from the end user's request): a
+client that picks a fresh ``sessionId`` gets a fresh, untainted session.
 """
 
 from __future__ import annotations

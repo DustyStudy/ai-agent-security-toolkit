@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from agentsec import plugins, profiles
 from agentsec.gateway.feeds import EgressSettings, FeedConfig
@@ -30,6 +30,7 @@ from agentsec.middleware.risk import RiskWindow
 from agentsec.sandbox.policy import load_yaml_strict
 from agentsec.state import StateError
 from agentsec.state import default_url as default_state_url
+from agentsec.state import redis_url as _state_redis_url
 from agentsec.state.sqlite import path_of
 
 
@@ -293,6 +294,7 @@ _SECTIONS: dict[str, set[str]] = {
         "jwks_cache_s",
         "leeway_s",
         "replay_cache",
+        "email_verified_by_issuer",
     },
     "mtls": {"ca_file", "allowed_cns"},
     "shared_state": {"redis", "key_prefix", "replica_id", "lease_s", "allow_plaintext_redis"},
@@ -479,6 +481,11 @@ def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
         jwks_cache_s=cache,
         leeway_s=float(leeway),
         replay_cache=_typed(section.get("replay_cache", False), bool, f"{where}.replay_cache"),
+        email_verified_by_issuer=_typed(
+            section.get("email_verified_by_issuer", False),
+            bool,
+            f"{where}.email_verified_by_issuer",
+        ),
     )
 
 
@@ -506,34 +513,12 @@ def _replica_id(data: dict[str, Any]) -> str:
 
 
 def redis_url(url: str, allow_plaintext: bool, field: str = "shared_state.redis") -> str:
-    """``url`` if it is TLS, a Unix socket or loopback; plain redis:// elsewhere needs
-    ``allow_plaintext``. The message never quotes the URL: it can hold the password."""
-    allow = f"{field.split('.')[0]}.allow_plaintext_redis"
+    """:func:`agentsec.state.redis_url` (the checks live there, shared with the PDP), raising
+    ConfigError."""
     try:
-        parts = urlsplit(url.strip())
-        host = parts.hostname or ""
-    except ValueError:
-        raise ConfigError(f"{field} must be a redis:// or rediss:// URL") from None
-    if not url.strip().startswith(f"{parts.scheme}:"):
-        raise ConfigError(f"{field}: write the URL scheme in lower case (rediss://)")
-    query = {k.lower() for k in parse_qs(parts.query, keep_blank_values=True)}
-    if query & {"ssl_cert_reqs", "ssl_check_hostname"} and not allow_plaintext:
-        # rediss://...?ssl_cert_reqs=none is TLS anyone on the path can read.
-        raise ConfigError(
-            f"{field}: ssl_cert_reqs and ssl_check_hostname in the URL can turn off "
-            f"certificate checks; remove them, or set {allow}: true"
-        )
-    if parts.scheme in ("rediss", "unix"):
-        return url
-    if parts.scheme != "redis":
-        raise ConfigError(f"{field} must be a redis://, rediss:// or unix:// URL")
-    if not (host and _is_loopback(host)) and not allow_plaintext:
-        raise ConfigError(
-            f"{field}: plain redis:// to a non-loopback host sends the Redis "
-            "password and every limit in clear text; use rediss:// (TLS), or set "
-            f"{allow}: true for a network you trust"
-        )
-    return url
+        return _state_redis_url(url, allow_plaintext, field)
+    except StateError as exc:
+        raise ConfigError(str(exc)) from None
 
 
 def _has_password(url: str) -> bool:

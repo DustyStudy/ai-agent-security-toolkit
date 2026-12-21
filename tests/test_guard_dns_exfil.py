@@ -195,7 +195,10 @@ def test_gateway_checks_arguments_before_the_guard_resolves(monkeypatch, tmp_pat
     message = {"role": "assistant", "content": None, "tool_calls": [leak, fine]}
     sink = MemorySink()
     app = Gateway(
-        load_config(tmp_path / "gateway.yaml"), transport=FakeUpstream(message), sink=sink
+        load_config(tmp_path / "gateway.yaml"),
+        transport=FakeUpstream(message),
+        sink=sink,
+        allow_unprotected_header_identity=True,
     )
     status, body = call(app, body=chat(tools=[tool("fetch")]))
     assert status == 200

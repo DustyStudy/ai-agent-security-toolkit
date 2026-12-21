@@ -5,20 +5,32 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
+from agentsec import profiles
+from agentsec.policy import load_policy
 from agentsec.sandbox import Policy
+from agentsec.sandbox.policy import load_yaml_strict
 
 ORDER = 70
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
     # Every failure must end in exit code 2: any other code lets the tool call through.
+    from agentsec.integrations import hook_deadline
+
+    dog: hook_deadline.Watchdog | None = None
     try:
+        dog = hook_deadline.Watchdog(hook_deadline.seconds(getattr(args, "deadline", None)), "hook")
+        from agentsec.integrations import claude_code
         from agentsec.integrations.claude_code import handle, taint_unread
 
-        raw = sys.stdin.buffer.read()
+        cap = claude_code.MAX_EVENT_BYTES
+        raw = sys.stdin.buffer.read(cap + 1)
         try:
+            if len(raw) > cap:
+                raise ValueError(f"hook input over {cap} bytes")
             event = json.loads(raw)
         except (ValueError, RecursionError):
             taint_unread(raw, args.state_dir)  # then blocks, below
@@ -26,6 +38,18 @@ def cmd_hook(args: argparse.Namespace) -> int:
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
         policy = Policy.from_yaml(args.policy)
+        try:
+            profiles.require_allowed(policy.profile, allow=args.allow_monitor, component="hook")
+        except profiles.MonitorNotAllowed:
+            # Raising here would exit 2 on every call; any other code is "no decision". So
+            # monitor without consent enforces under balanced instead, with one warning.
+            print(
+                "agentsec hook: monitor profile ignored without --allow-monitor or "
+                f"{profiles.ALLOW_ENV}=1; enforcing with the balanced profile",
+                file=sys.stderr,
+            )
+            data = load_yaml_strict(Path(args.policy).read_bytes()) or {}
+            policy = load_policy({**data, "profile": "balanced"})
         result = handle(
             event,
             policy,
@@ -34,6 +58,8 @@ def cmd_hook(args: argparse.Namespace) -> int:
             block_approvals=args.block_approvals,
             own_remote=args.allow_own_remote_push,
         )
+        if not dog.claim():
+            return 2  # the deadline passed first: the watchdog is ending the process
         # Written and flushed inside the try: an "ask" that never reaches Claude Code would
         # otherwise read as "no decision", and a flush error at exit is not exit code 2.
         if result.stdout:
@@ -42,6 +68,8 @@ def cmd_hook(args: argparse.Namespace) -> int:
             print(result.stderr, file=sys.stderr, flush=True)
         return result.exit_code
     except Exception as exc:
+        if dog is not None and not dog.claim():
+            return 2
         try:
             print(f"agentsec hook: blocked, {type(exc).__name__}: {exc}", file=sys.stderr)
         except OSError:
@@ -78,4 +106,19 @@ def register(sub: Any) -> None:
             "without approval (see docs/REFERENCE.md)."
         ),
     )
+    add_deadline(hk)
+    profiles.add_allow_monitor(hk)
     hk.set_defaults(func=cmd_hook)
+
+
+def add_deadline(parser: Any) -> None:
+    parser.add_argument(
+        "--deadline",
+        type=float,
+        default=None,
+        help=(
+            "Seconds before the hook blocks (exit 2) whatever it is doing (default "
+            "$AGENTSEC_HOOK_DEADLINE_S, else 30). Keep it below the hook timeout in Claude "
+            "Code's settings."
+        ),
+    )

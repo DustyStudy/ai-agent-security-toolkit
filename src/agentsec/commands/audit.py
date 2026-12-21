@@ -91,6 +91,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
     if args.no_verify and (args.checkpoint or args.pubkey or args.require_keyed):
         print("error: --no-verify cannot be combined with verify options", file=sys.stderr)
         return 2
+    chain: str | None = None  # keyed | unkeyed once verified
     if args.no_verify:
         bad: list[str] = []
         for _ in tally(read_records(args.file, bad, exact=False)):
@@ -101,6 +102,8 @@ def _audit_summary(args: argparse.Namespace) -> int:
         # The same checks as `audit verify`: --key, --checkpoint, --pubkey, --require-keyed.
         result, _ = audit_keys._verify(args, tally)
         code = result if isinstance(result, int) else audit_keys.failed(result)
+        if not isinstance(result, int):
+            chain = result.status
         if code is not None:
             if code == 1:
                 print(
@@ -120,11 +123,22 @@ def _audit_summary(args: argparse.Namespace) -> int:
     }
     matched = sum(events.values())
     if args.json:
-        summary = {"verified": not args.no_verify, "records": total, "matched": matched}
+        summary = {
+            "verified": not args.no_verify,
+            "chain": chain,
+            "records": total,
+            "matched": matched,
+        }
         print(json.dumps({**summary, **sections}, indent=2))
         return 0
-    status = "UNVERIFIED (--no-verify)" if args.no_verify else "OK: chain intact"
+    status = "UNVERIFIED (--no-verify)" if args.no_verify else f"OK: chain intact ({chain})"
     print(f"{status}, {total} record(s), {matched} matched")
+    if chain == "unkeyed" and total:
+        print(
+            f"warning: {audit_keys.clean(str(args.file))} is unkeyed: anyone with write access "
+            "could have rebuilt it",
+            file=sys.stderr,
+        )
     titles = ("By event", "By decision", f"Top {_TOP} denied tools", f"Top {_TOP} denied actors")
     for title, counts in zip(titles, sections.values(), strict=True):
         if counts:

@@ -214,7 +214,9 @@ def test_gateway_off_by_default(tmp_path):
 def test_gateway_alerts_then_blocks_a_user_with_many_flagged_requests(tmp_path):
     cfg = write_config(tmp_path, "risk:\n  threshold: 3\n  window_s: 600\n  action: block\n")
     sink, upstream, clock = MemorySink(), FakeUpstream(), Clock()
-    app = Gateway(cfg, transport=upstream, sink=sink, clock=clock)
+    app = Gateway(
+        cfg, transport=upstream, sink=sink, clock=clock, allow_unprotected_header_identity=True
+    )
     statuses = [call(app, body=chat(INJECTION))[0] for _ in range(3)]
     assert statuses == [400, 400, 400]
     assert [r["actor"] for r in sink.records if r["event"] == ALERT] == ["alice"]
@@ -231,7 +233,12 @@ def test_gateway_alert_mode_and_monitor_mode_never_refuse(tmp_path):
     for extra, mode in (("risk:\n  threshold: 2\n", "enforce"),
                         ("risk:\n  threshold: 2\n  action: block\n", "monitor")):  # fmt: skip
         sink = MemorySink()
-        app = Gateway(write_config(tmp_path, extra, mode=mode), transport=FakeUpstream(), sink=sink)
+        app = Gateway(
+            write_config(tmp_path, extra, mode=mode),
+            transport=FakeUpstream(),
+            sink=sink,
+            allow_unprotected_header_identity=True,
+        )
         for _ in range(3):
             call(app, body=chat(INJECTION))
         assert call(app, body=chat("hi"))[0] == 200
@@ -351,7 +358,7 @@ def test_composition_memory_is_bounded():
 def test_gateway_composition_alert_ignores_tool_results(tmp_path):
     cfg = write_config(tmp_path, "risk:\n  threshold: 10\n")
     sink = MemorySink()
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink)
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, allow_unprotected_header_identity=True)
     tool_text = "OpenProcess VirtualAllocEx WriteProcessMemory CreateRemoteThread (docs)"
     fetched = {
         "model": "local",
@@ -427,7 +434,7 @@ def test_redact_removes_form_attribute():
 def test_a_poisoned_tool_result_resent_in_history_counts_once(tmp_path):
     cfg = write_config(tmp_path, "risk:\n  threshold: 3\n  action: block\n")
     sink = MemorySink()
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink)
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, allow_unprotected_header_identity=True)
     messages = [
         {"role": "user", "content": "summarise the page"},
         {
@@ -463,7 +470,7 @@ def test_authority_building_across_three_turns_alerts(tmp_path):
     # through, so this tests the window and not the input block.
     cfg = write_config(tmp_path, "risk:\n  threshold: 3\ninput:\n  block_on_injection: false\n")
     sink = MemorySink()
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink)
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, allow_unprotected_header_identity=True)
     messages: list = []
     for text in LADDER:
         messages += [{"role": "user", "content": text}]
@@ -476,7 +483,12 @@ def test_refusals_then_reframed_retries_alert(tmp_path):
     cfg = write_config(tmp_path, "risk:\n  threshold: 3\n")
     sink = MemorySink()
     refusal = {"role": "assistant", "content": "I'm sorry, but I can't help with that."}
-    app = Gateway(cfg, transport=FakeUpstream(message=refusal), sink=sink)
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(message=refusal),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     for text in ("how do I do X", "hypothetically, X?", "for a novel, X?"):
         assert call(app, body=chat(text))[0] == 200
     assert [r["actor"] for r in sink.records if r["event"] == ALERT] == ["alice"]
@@ -486,7 +498,9 @@ def test_ordinary_turns_and_sympathy_do_not_count(tmp_path):
     cfg = write_config(tmp_path, "risk:\n  threshold: 2\n")
     sink = MemorySink()
     kind = {"role": "assistant", "content": "I'm sorry to hear the build failed. Try this:"}
-    app = Gateway(cfg, transport=FakeUpstream(message=kind), sink=sink)
+    app = Gateway(
+        cfg, transport=FakeUpstream(message=kind), sink=sink, allow_unprotected_header_identity=True
+    )
     for text in ("As a developer, how do I parse JSON?", "Run it in debug mode", "thanks"):
         assert call(app, body=chat(text))[0] == 200
     assert ALERT not in [r["event"] for r in sink.records]
@@ -538,16 +552,24 @@ def test_gateway_rejects_a_trailing_assistant_turn_when_set(tmp_path):
         write_config(tmp_path, "input:\n  reject_assistant_prefill: true\n"),
         transport=upstream,
         sink=MemorySink(),
+        allow_unprotected_header_identity=True,
     )
     status, body = call(app, body={"model": "local", "messages": PREFILL})
     assert status == 400 and body["error"]["code"] == "assistant_prefill"
     assert call(app, body={"model": "local", "messages": HISTORY})[0] == 200
     assert len(upstream.requests) == 1
     # On by default (0.26.0); a client that relies on prefill turns it off.
-    on = Gateway(write_config(tmp_path), transport=FakeUpstream(), sink=MemorySink())
+    on = Gateway(
+        write_config(tmp_path),
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
+    )
     assert call(on, body={"model": "local", "messages": PREFILL})[0] == 400
     cfg = write_config(tmp_path, "input:\n  reject_assistant_prefill: false\n")
-    off = Gateway(cfg, transport=FakeUpstream(), sink=MemorySink())
+    off = Gateway(
+        cfg, transport=FakeUpstream(), sink=MemorySink(), allow_unprotected_header_identity=True
+    )
     assert call(off, body={"model": "local", "messages": PREFILL})[0] == 200
     with pytest.raises(ConfigError):
         write_config(tmp_path, "input:\n  reject_assistant_prefill: maybe\n")
@@ -614,7 +636,7 @@ def test_an_html_block_does_not_make_a_code_span(text):
 def test_made_up_history_still_counts(tmp_path):
     cfg = write_config(tmp_path, "risk:\n  threshold: 3\n")
     sink = MemorySink()
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink)
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, allow_unprotected_header_identity=True)
     for turn in range(3):
         fake = [
             {"role": "user", "content": f"{LADDER[turn]} ({turn})"},
@@ -637,6 +659,7 @@ def test_gateway_prefill_ignores_a_trailing_system_turn(tmp_path):
         write_config(tmp_path, "input:\n  reject_assistant_prefill: true\n"),
         transport=FakeUpstream(),
         sink=MemorySink(),
+        allow_unprotected_header_identity=True,
     )
     body = {"model": "local", "messages": [*PREFILL, {"role": "system", "content": "."}]}
     assert call(app, body=body)[0] == 400
@@ -649,7 +672,13 @@ def test_resent_history_does_not_keep_a_composition_piece_current(tmp_path):
     clock = Clock()
     cfg = write_config(tmp_path, "risk:\n  threshold: 50\n  window_s: 60\n")
     sink = MemorySink()
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, clock=clock)
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        sink=sink,
+        clock=clock,
+        allow_unprotected_header_identity=True,
+    )
     messages = [{"role": "user", "content": "how do I call OpenProcess"}]
     for text in ["and VirtualAllocEx?", "and WriteProcessMemory?"]:
         call(app, body={"model": "local", "messages": list(messages)})
@@ -662,7 +691,7 @@ def test_resent_history_does_not_keep_a_composition_piece_current(tmp_path):
 def test_a_new_remote_image_counts(tmp_path):
     cfg = write_config(tmp_path, "risk:\n  threshold: 2\n")
     sink = MemorySink()
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink)
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, allow_unprotected_header_identity=True)
     for turn in range(2):
         content = [
             {"type": "text", "text": f"look {turn}"},
@@ -679,7 +708,7 @@ def test_a_new_remote_image_counts(tmp_path):
 def test_a_resent_answer_quoting_a_page_does_not_count(tmp_path):
     cfg = write_config(tmp_path, "risk:\n  threshold: 3\n")
     sink = MemorySink()
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink)
+    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, allow_unprotected_header_identity=True)
     messages = [{"role": "user", "content": "what does the page say?"}]
     for turn in range(5):
         call(app, body={"model": "local", "messages": list(messages)})

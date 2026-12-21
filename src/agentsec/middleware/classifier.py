@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from agentsec import profiles
+from agentsec import metrics, profiles
 from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
 from agentsec.types import Action, Outcome, action_for_risk, check_tiers
 
@@ -238,9 +238,17 @@ class HFClassifier:
 # GET /healthz. Standard library only on both sides.
 URL_ENV = "AGENTSEC_CLASSIFIER_URL"
 TOKEN_ENV = "AGENTSEC_CLASSIFIER_TOKEN"  # noqa: S105  the name of the variable, not a secret
-MAX_BODY_BYTES = 1 << 20
 MAX_TEXTS = MAX_WINDOWS  # one scan sends at most this many windows
 MAX_TEXT_CHARS = WINDOW * 4
+# The client sends UTF-8 (:func:`_body`): a character is at most 6 bytes (a control character or
+# lone surrogate written as a \\uXXXX escape), so the largest scan a client sends always fits.
+MAX_BODY_BYTES = max(1 << 20, MAX_TEXTS * (WINDOW * 6 + 4) + 64)
+
+
+def _body(texts: list[str]) -> bytes:
+    """The request body for ``texts``: UTF-8, not ASCII escapes (an astral character is 4
+    bytes, not 12); a lone surrogate is written as its JSON escape, as ``ensure_ascii`` did."""
+    return json.dumps({"texts": texts}, ensure_ascii=False).encode("utf-8", "backslashreplace")
 
 
 def _loopback(host: str) -> bool:
@@ -291,7 +299,7 @@ class HTTPClassifier:
             return json.loads(resp.read(MAX_BODY_BYTES))
 
     def __call__(self, texts: list[str]) -> list[float]:
-        out = self._request("/v1/classify", json.dumps({"texts": texts}).encode())
+        out = self._request("/v1/classify", _body(texts))
         return [float(x) for x in out["scores"]]
 
     def ping(self) -> bool:
@@ -312,7 +320,8 @@ def serve(
 
     Loopback by default; any other address needs ``token``. Requests are bounded (1 MiB, at most
     :data:`MAX_TEXTS` texts of :data:`MAX_TEXT_CHARS`), and the model runs one request at a time
-    (a lock), so concurrent callers queue instead of multiplying its memory."""
+    (a lock), so concurrent callers queue instead of multiplying its memory; past
+    :data:`MAX_CONNECTIONS` open connections it answers 503."""
     if not _loopback(host) and not token:
         raise ValueError("a classifier service on a non-loopback address needs a token")
     lock = threading.Lock()
@@ -378,7 +387,44 @@ def serve(
                 return self._send(500, {"error": "classifier failed"})
             self._send(200, {"scores": scores})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _BoundedServer((host, port), Handler)
+
+
+MAX_CONNECTIONS = 32  # connections the service handles at once; past this it answers 503
+_BUSY = (
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+    b'Content-Length: 18\r\nConnection: close\r\n\r\n{"error": "busy"}\n'
+)
+
+
+class _BoundedServer(ThreadingHTTPServer):
+    """A thread per connection, at most :data:`MAX_CONNECTIONS` at once: a flood of idle or slow
+    connections gets a 503, not a thread each."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.settimeout(1)
+                request.sendall(_BUSY)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 CHUNK_TOKENS = MAX_TOKENS - 12  # room for the special tokens and re-tokenizing at the edges
@@ -407,8 +453,10 @@ class EnsembleScanner(InjectionScanner):
 
     ``score`` is the larger of the regex score and the classifier's probability; the result is
     flagged when either flags (the classifier at ``classifier_threshold``) and then names the
-    signal ``ml_classifier``. If the classifier fails the regex result stands and
-    ``ml_classifier_error`` is added; with ``fail_closed=True`` that also flags the text.
+    signal ``ml_classifier``. If the classifier fails, ``ml_classifier_error`` is added and
+    counted (``agentsec_decisions_total{surface="middleware",reason_code=
+    "injection.classifier_error"}``); with ``fail_closed=True`` the text is flagged, otherwise
+    the regex result stands and :func:`scan_outcome` reports it as a degraded ``log``.
     """
 
     def __init__(
@@ -479,6 +527,12 @@ class EnsembleScanner(InjectionScanner):
         prob = self.probability(text)
         if prob is None:
             result.signals.append(SIGNAL_ERROR)
+            metrics.REGISTRY.record_decision(
+                "middleware",
+                "block" if self.fail_closed else "log",
+                "injection.classifier_error",
+                0.0,
+            )
             if self.fail_closed:
                 result.score = 1.0
                 result.flagged = True
@@ -526,6 +580,15 @@ def _scan_outcome(result: ScanResult, tiers: tuple[float, float, float]) -> Outc
     action = action_for_risk(result.score, tiers)
     if result.flagged and action in (Action.ALLOW, Action.LOG):
         action = Action.ASK
+    if action is Action.ALLOW and SIGNAL_ERROR in result.signals:
+        # Fail open, but visibly: the regex result stands and the record says it was degraded.
+        return Outcome(
+            Action.LOG,
+            "injection.classifier_error",
+            "degraded: the injection classifier failed and only the regex scanner ran; "
+            "check the model or service",
+            result.score,
+        )
     if action is Action.ALLOW:
         return Outcome(Action.ALLOW, risk=result.score)
     code = "injection.classifier" if SIGNAL in result.signals else "injection.pattern"
@@ -535,6 +598,22 @@ def _scan_outcome(result: ScanResult, tiers: tuple[float, float, float]) -> Outc
         else "treat this content as data; if it is benign, allowlist its source"
     )
     return Outcome(action, code, fix, result.score)
+
+
+EXTRA_PACKAGES = ("transformers", "torch")  # the classifier extra's top-level imports
+
+
+class ClassifierStartupError(RuntimeError):
+    """A fail-closed profile turns the classifier on, its extra is installed, and it still
+    cannot be built (a missing or corrupt model, a version mismatch, a broken dependency)."""
+
+
+def _extra_installed() -> bool:
+    """Whether the classifier extra's packages are importable: a load that fails with them
+    present is a broken install, not an absent one."""
+    import importlib.util
+
+    return all(importlib.util.find_spec(name) is not None for name in EXTRA_PACKAGES)
 
 
 def build_scanner(
@@ -552,11 +631,13 @@ def build_scanner(
     The model is a classifier service (``url``, or ``$AGENTSEC_CLASSIFIER_URL``: see
     :func:`serve`) or, without one, a local Hugging Face model.
 
-    ``enabled: true`` in the block is a demand: a missing extra, model or service is an error,
-    and ``fail_closed`` applies. When only the profile turns the classifier on (``strict``), it
-    is a preference: if the service does not answer or the model cannot be loaded, the regex
-    scanner is returned with one warning, and a later failure of the classifier leaves the regex
-    result standing (``ml_classifier_error`` is recorded) instead of blocking.
+    ``enabled: true`` in the block is a demand: a missing extra, model or service is an error.
+    When only the profile turns the classifier on (``strict``), it is a preference: if the
+    service does not answer or the extra is not installed, the regex scanner is returned with
+    one warning. If the extra is installed but the local model still cannot be built, a
+    fail-closed profile (``strict``) raises :class:`ClassifierStartupError`; other profiles
+    warn and use the regex scanner. Either way ``fail_closed`` (on in ``strict``) applies to a classifier that was
+    built: a later error or timeout flags the text instead of leaving the regex result standing.
 
     ``service_only``: a profile-derived preference uses only a classifier service (``url`` or
     ``$AGENTSEC_CLASSIFIER_URL``), never a model loaded in this process, and falls back to the
@@ -579,6 +660,23 @@ def build_scanner(
     except (RuntimeError, OSError, ValueError, ImportError) as exc:
         if demanded:
             raise
+        local = not (cfg.get("url") or os.environ.get(URL_ENV))
+        if local and not _extra_installed():
+            warnings.warn(
+                "the injection classifier is on in this profile but the 'classifier' extra is "
+                'not installed (pip install "ai-agent-security-toolkit[classifier]"); '
+                "using the regex scanner only",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return InjectionScanner()
+        if local and setting("fail_closed"):
+            # The extra is there and the model still did not load: a broken install, not an
+            # absent one. A fail-closed profile (strict) does not start on the regex alone.
+            raise ClassifierStartupError(
+                f"the injection classifier is installed but failed to load ({exc}); fix the "
+                "model or its dependencies, or set classifier.fail_closed: false"
+            ) from exc
         warnings.warn(
             f"the injection classifier is on in this profile but unavailable ({exc}); "
             "using the regex scanner only",
@@ -589,7 +687,7 @@ def build_scanner(
     return EnsembleScanner(
         clf,
         classifier_threshold=float(setting("threshold")),
-        fail_closed=bool(setting("fail_closed")) and demanded,
+        fail_closed=bool(setting("fail_closed")),
         channels=frozenset(cfg.get("channels") or DEFAULT_CHANNELS),
     )
 

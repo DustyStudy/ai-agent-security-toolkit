@@ -13,6 +13,9 @@ from agentsec.pdp.engine import Engine
 from agentsec.pdp.server import PdpServer
 from agentsec.sandbox import Policy
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 TOKEN = "t" * 40
 AUTH = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
 
@@ -34,7 +37,7 @@ def server(tmp_path):
 
 
 def req(srv, method, path, body=None, headers=None):
-    conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+    conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=LIVE_S)
     data = json.dumps(body).encode() if body is not None else None
     conn.request(method, path, body=data, headers=headers or {})
     resp = conn.getresponse()

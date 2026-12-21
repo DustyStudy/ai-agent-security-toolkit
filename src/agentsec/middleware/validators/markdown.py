@@ -324,7 +324,7 @@ _FENCE_STOP = re.compile(_CONTAINER.removeprefix("(?m)^") + "<|.*<style", re.IGN
 _TABLE_RULE = _RULES.compile("table_rule")
 
 
-def _outside_fences(text: str) -> str:
+def _fence_bodies_blanked(text: str, python_markdown: bool) -> str:
     """``text`` with the bodies of fenced code blocks blanked: a renderer shows them as code,
     so markup there fetches and runs nothing.
 
@@ -338,7 +338,13 @@ def _outside_fences(text: str) -> str:
     a block, may open or close a fence where this scan does not and shift every block after
     it, so nothing from there on is blanked. Nor is anything after a _FENCE_STOP line (in an
     HTML block a fence line is raw HTML) or a fence right after a table's row, which a renderer
-    may read as one more row."""
+    may read as one more row.
+
+    ``python_markdown``: also as Python-Markdown renders it. Without its fenced_code extension
+    (and for an indented fence, with it) backticks are a code span, which a blank line or a
+    run as long as the opener's ends, and a tilde fence is text, its raw HTML live. So only a
+    backtick fence with neither in its body is blanked; a tilde fence or a blank body line
+    ends the scan there."""
     out: list[str] = []
     pos, opener, indent, start, prev = 0, "", 0, -1, ""
     table = False
@@ -360,10 +366,15 @@ def _outside_fences(text: str) -> str:
                     # indented up to 3 past the list item the block may be in (its content
                     # starts at or before the opener's indent), or one after a tab.
                     break
+                elif python_markdown and opener in line:
+                    break  # ends Python-Markdown's code span
+            elif python_markdown:
+                break  # a blank line ends Python-Markdown's code span
         elif (
             (f := _FENCE_OPEN.match(line))
             and (len(f[1]) <= 3 or not prev.strip(" \t"))
             and not (table and "|" in prev)
+            and not (python_markdown and f[2][0] == "~")
         ):
             opener, indent, start = f[2], len(f[1]), m.end()
         elif _FENCE_LIKE.search(line) or _FENCE_STOP.match(line):
@@ -374,4 +385,11 @@ def _outside_fences(text: str) -> str:
     return "".join(out) + text[pos:]
 
 
-outside_fences = _outside_fences
+def _outside_fences(text: str) -> str:
+    """What a renderer runs: code blanked only where CommonMark and Python-Markdown agree."""
+    return _fence_bodies_blanked(text, python_markdown=True)
+
+
+def outside_fences(text: str) -> str:
+    """Prose outside CommonMark fences (a reader's view, not a renderer's: tool-call text)."""
+    return _fence_bodies_blanked(text, python_markdown=False)

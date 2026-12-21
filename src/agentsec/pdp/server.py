@@ -6,7 +6,8 @@
   the client's method, path and (with ``with_request_body``) body; an MCP ``tools/call`` in
   the body is checked as a tool call. 200 allows, 403 denies. Authenticated by the
   ``x-agentsec-pdp-token`` header, which Envoy's ``headers_to_add`` sets (and so overrides any
-  client copy).
+  client copy). Static tokens only: the session here comes from the identity header, so a
+  per-session credential (which binds its own session) is refused.
 * ``GET /healthz``: no auth, no detail.
 
 Limits: a body over ``max_body`` bytes is 413, a request without Content-Length is 411, a
@@ -33,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from agentsec import metrics
-from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, authenticate, bearer_token, find_caller
+from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, authenticate, bearer_token
 from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
 from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
 from agentsec.pdp.engine import BadRequest, Engine, decision
@@ -130,7 +131,10 @@ class PdpServer(ThreadingHTTPServer):
             self.slots.release()
 
     def caller(self, presented: str | None) -> str | None:
-        return find_caller(self.tokens, presented)
+        """The caller a static token names (the Envoy path), or None. A per-session credential
+        is refused: its bound session would be swapped for the client's identity header."""
+        ident = authenticate(self.tokens, presented, sessions=False)
+        return None if ident is None else ident.caller
 
     def identify(self, presented: str | None) -> tuple[str, str | None] | None:
         """(caller, the session its credential binds or None), or None when unknown. Looked
@@ -156,16 +160,20 @@ class PdpServer(ThreadingHTTPServer):
                 return max(1, 60 - int(now % 60))
         active = self._quota_key("active", caller)
         if store.incr(active, ttl=ACTIVE_TTL_S) > concurrent:
-            store.incr(active, -1)
+            store.incr(active, -1, ttl=ACTIVE_TTL_S)
             return 1
         return None
 
     def release(self, caller: str) -> None:
         active = self._quota_key("active", caller)
+        # Every incr passes the TTL: one that recreates an expired key must not leave it
+        # without one, or leaked slots would lock the caller out for good.
+        # shortcut: the window is fixed from the key's creation (StateStore has no expire to
+        # refresh it on admit, as gateway/shared.py does); add one if checks can outlast it.
         try:
-            if self.engine.store.incr(active, -1) < 0:
+            if self.engine.store.incr(active, -1, ttl=ACTIVE_TTL_S) < 0:
                 # The count expired under this request, so it was not in it: undo this one.
-                self.engine.store.incr(active)
+                self.engine.store.incr(active, ttl=ACTIVE_TTL_S)
         except StateError:
             pass  # the count expires on its own
 

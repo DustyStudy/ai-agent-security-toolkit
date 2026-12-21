@@ -22,6 +22,9 @@ from agentsec.sandbox.manifest import CapabilityManifest
 from agentsec.sandbox.replay import learn, read_records, replay
 from agentsec.types import ToolCall
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 TOOLS = {
     "search": {"returns_untrusted": True, "args": {"q": {"type": "string", "max_length": 50}}},
     "send_mail": {
@@ -52,7 +55,7 @@ def approver():
         "https://hooks.slack.example/services/x",
         public_url="http://127.0.0.1:0",
         listen=("127.0.0.1", 0),
-        timeout_s=5,
+        timeout_s=LIVE_S,
     )
     host, port = a.address
     a._public = f"http://{host}:{port}"
@@ -97,7 +100,7 @@ def test_webhook_approver_needs_a_post_and_keeps_args_out_of_chat(approver):
     assert "SECRET-BODY" in page and "Approve" in page
     assert out["thread"].is_alive()  # neither answered
     urllib.request.urlopen(link, data=b"answer=approve").read()
-    out["thread"].join(5)
+    out["thread"].join(LIVE_S)
     assert out["answer"] is True
     with pytest.raises(urllib.error.HTTPError):  # single use
         urllib.request.urlopen(link, data=b"answer=approve")
@@ -106,12 +109,12 @@ def test_webhook_approver_needs_a_post_and_keeps_args_out_of_chat(approver):
 def test_webhook_approver_deny_and_timeout(approver):
     out = _ask(approver, _call("send_mail", to="bob", body="x"))
     urllib.request.urlopen(_link(approver), data=b"answer=deny").read()
-    out["thread"].join(5)
+    out["thread"].join(LIVE_S)
     assert out["answer"] is False
     approver.timeout_s = 0.2
     approver.posted.clear()  # type: ignore[attr-defined]
     out = _ask(approver, _call("send_mail", to="bob", body="x"))
-    out["thread"].join(5)
+    out["thread"].join(LIVE_S)
     assert out["answer"] is False  # no answer = deny
 
 

@@ -15,6 +15,7 @@ checkpoints where the agent host cannot write (``anchoring``, see
 from __future__ import annotations
 
 import bisect
+import contextlib
 import copy
 import functools
 import hashlib
@@ -46,6 +47,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Protocol, TypeVar
 
+from agentsec import _files
 from agentsec.middleware.redact import (
     DEFAULT_MAX_SCAN_CHARS,
     find_sensitive,
@@ -81,6 +83,15 @@ _ACTIONS = frozenset({"allow", "log", "ask", "block"})
 _REPLICA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # agreed with the gateway (L1)
 # reason_code, remediation, agent_id: longer text is cut and its SHA-256 kept, like a data key.
 TOP_FIELD_CHARS = 512
+# A string is cut to its kept length plus this many chars before it is redacted: the rest is
+# dropped from the record anyway, and a secret across the kept length is still read whole.
+REDACT_LOOKAHEAD = 4096
+# Chars redacted per record (keys, values and argv lines). Redaction CPU grows with chars, so
+# a char budget bounds it where a field count would not (256 fields of 8k chars is 2M). Past
+# it each string is RECORD_CAP_MARKER: dropped, never written unredacted.
+MAX_RECORD_CHARS = 1 << 20
+RECORD_CAP_MARKER = "[TRUNCATED:record_cap]"
+_RECORD = threading.local()  # .budget: chars left to redact in the record this thread builds
 # A keyed chain changes keys only through this record: written under the new key, it carries
 # ``rotation`` = {from, to, sig}, where sig is the old key's HMAC over the new key_id, bound to
 # the record's seq and prev_hash (see rotation_sig).
@@ -139,14 +150,19 @@ class StreamSink:
 class FileSink:
     """Appends JSON lines to a file and resumes the hash chain on restart."""
 
-    def __init__(self, path: str | Path, *, fsync: bool | None = None) -> None:
+    def __init__(
+        self, path: str | Path, *, fsync: bool | None = None, mode: int = _files.LOG
+    ) -> None:
         # Absolute now, so a later chdir neither moves the file nor splits its chain key.
         self.path = Path(os.path.abspath(path))
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _files.make_dirs(self.path.parent, 0o750)
         if fsync is None:  # AGENTSEC_AUDIT_FSYNC=1: every record on disk before the call returns
             fsync = os.environ.get(ENV_FSYNC, "").lower() in ("1", "true", "yes")
         self._fsync = fsync
         self._lock = threading.Lock()
+        # Create it 0640 (or ``mode``) whatever the umask: a umask-000 service otherwise made it
+        # world-writable.
+        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode))
 
     def write(self, record: dict[str, Any]) -> None:
         line = _line(record) + "\n"
@@ -155,6 +171,15 @@ class FileSink:
             fh.flush()
             if self._fsync:
                 os.fsync(fh.fileno())
+
+    def first_record(self) -> dict[str, Any] | None:
+        """The first record, or None (no file, empty, or not a JSON object)."""
+        try:
+            with self.path.open("rb") as fh:
+                rec = _parse(fh.readline())
+        except FileNotFoundError:
+            return None
+        return rec if isinstance(rec, dict) else None
 
     def check_writable(self) -> None:
         """Raise OSError if the file cannot be opened for append (a /readyz probe, no record)."""
@@ -227,7 +252,7 @@ class FileSink:
     def _set_aside(self, fragment: bytes, offset: int) -> None:
         aside = self.path.with_name(f"{self.path.name}.torn-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}")
         # Copy first, then cut: a crash between the two leaves the fragment in both places.
-        with aside.open("xb") as out:
+        with _files.open_write(aside, _files.LOG, exclusive=True, binary=True) as out:
             out.write(fragment)
             out.flush()
             os.fsync(out.fileno())
@@ -395,6 +420,22 @@ def rotation_sig(old_key: bytes, seq: Any, prev_hash: Any, old_kid: str, new_kid
         "to": new_kid,
     }
     return hmac.new(old_key, _canonical(msg), hashlib.sha256).hexdigest()
+
+
+def _kept(text: str, limit: int, cut: bool) -> str:
+    """The first ``limit`` chars of redacted ``text``. Of a text cut before redaction, also
+    REDACT_LOOKAHEAD fewer than it has: a secret the cut split may not have matched, and a
+    long redaction before it (a key block) would otherwise shift it into the kept part."""
+    return text[: max(min(limit, len(text) - REDACT_LOOKAHEAD), 0) if cut else limit]
+
+
+def _spend(chars: int) -> bool:
+    """Take ``chars`` from the record's redaction budget: False once it is spent."""
+    left = getattr(_RECORD, "budget", None)
+    if left is None:  # not inside log()
+        return True
+    _RECORD.budget = left - chars
+    return left >= chars
 
 
 def _sha256(text: str) -> str:
@@ -600,31 +641,47 @@ def default_chain_key() -> bytes | None:
 
     path = default_chain_key_path()
     if not path.exists():
+        # Written whole to a temp file, then linked into place (never replacing): a process
+        # starting at the same time sees no key or a complete one, and the first link wins.
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        fd = -1
         try:
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _files.make_dirs(path.parent)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            if _WINDOWS_ACL:
+                try:  # owner-only while still empty: the secret is never readable by others
+                    _restrict_windows_acl(tmp)
+                except OSError as e:
+                    raise ValueError(
+                        f"cannot set an owner-only ACL on the audit chain key {path} ({e}): "
+                        f"set AGENTSEC_AUDIT_KEY=file:/path (or env:NAME, kms:PATH) to a key "
+                        f"you made with `agentsec audit-keygen` and restricted yourself, or "
+                        f"AGENTSEC_AUDIT_KEY=none to run unkeyed"
+                    ) from None
+            with os.fdopen(fd, "w", encoding="ascii") as fh:
+                fd = -1
+                fh.write(generate_chain_key() + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.link(tmp, path)
+                created = True
             except FileExistsError:
-                fd = -1  # another process made it first: use theirs
+                created = False  # another process made it first: use theirs
         except OSError as e:  # a read-only home in a container, say
             raise ValueError(
                 f"cannot create the audit chain key {path} ({e.strerror or e}): set "
                 f"AGENTSEC_AUDIT_KEY=file:/path (or env:NAME, kms:PATH) to a key you made with "
                 f"`agentsec audit-keygen`, or {ENV_STATE_DIR} to a writable directory"
             ) from None
-        if fd >= 0:
-            with os.fdopen(fd, "w", encoding="ascii") as fh:
-                fh.write(generate_chain_key() + "\n")
-            if _WINDOWS_ACL:
-                try:
-                    _restrict_windows_acl(path)
-                except OSError as e:
-                    _LOG.warning(
-                        "could not set an owner-only ACL on the audit chain key %s (%s): other "
-                        "local users may read it; restrict it, or set AGENTSEC_AUDIT_KEY",
-                        path,
-                        e,
-                    )
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            # Suppressed: under a parent that is a file this raises ENOTDIR (not ENOENT), which
+            # replaced the ValueError naming the settings to change.
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        if created:
             _LOG.warning(
                 "audit chain key generated at %s (back it up: verifying the log needs it)", path
             )
@@ -795,12 +852,26 @@ class AuditLogger:
                     "chain_key (or none); use the same key, or bind() that logger"
                 )
             last = sink.last_record()
+            if last and chain_key is None and not _keyed(last):
+                first_record = getattr(sink, "first_record", None)
+                first = first_record() if first_record is not None else None
+                if first and _keyed(first):
+                    # A keyed log whose tail (or all but its first line) was rewritten without
+                    # the key: appending unkeyed would carry the downgrade on.
+                    raise ValueError(
+                        "audit log starts HMAC-keyed but ends unkeyed (a downgrade); run "
+                        "`agentsec audit verify` on it with its key and start a new file"
+                    )
             if last and chain_key is not None and not _keyed(last):
                 # Keying an unkeyed file in place let anyone with write access rewrite its
                 # history unkeyed before the next start and have the keyed tail vouch for it.
+                # 0.26 wrote these by default; 1.0 keys by default, so this is the upgrade note.
                 raise ValueError(
-                    "audit log is unkeyed: a chain_key needs a new file (move this one aside "
-                    "and verify it with `agentsec audit verify` and no key)"
+                    f"audit log {getattr(sink, 'path', '(this sink)')} is unkeyed (written before "
+                    "1.0, which keys audit logs by default) and a keyed logger will not append "
+                    "to it: move it aside to start a new keyed log (verify the old one with "
+                    "`agentsec audit verify --allow-unkeyed`), or set AGENTSEC_AUDIT_KEY=none "
+                    "to keep logging unkeyed. See the CHANGELOG's 1.0.0 upgrade notes."
                 )
             if last and _keyed(last):
                 # Resuming a keyed chain: without its key, or with another one, the next record
@@ -827,6 +898,7 @@ class AuditLogger:
         """Append one record. ``fields`` (positional, so a ``data`` key can never set it): the
         optional top-level fields in ``RECORD_FIELDS`` (``reason_code``, ``action``, ``risk``,
         ``would_block``; ``agent_id`` and ``replica_id`` default to this logger's)."""
+        _RECORD.budget = MAX_RECORD_CHARS
         top = self._top_fields(fields or {})
         head = self._head
         with head.lock:
@@ -842,6 +914,7 @@ class AuditLogger:
                 **top,
                 "prev_hash": head.prev_hash,
             }
+            _RECORD.budget = None
             if head.secret is not None:
                 record["alg"] = HMAC_ALG
                 record["key_id"] = head.kid
@@ -956,12 +1029,17 @@ class AuditLogger:
             except RecursionError:
                 return "[REDACTED:too_deep]"
         text = _key_text(value)
+        cut = len(text) > TOP_FIELD_CHARS + REDACT_LOOKAHEAD
+        if cut:  # as _redact_head: the cut tail is dropped and the kept part is short of it
+            text = text[: TOP_FIELD_CHARS + REDACT_LOOKAHEAD]
         if self._redact:
             try:
                 text = self._redact_escaped(_relabel_json(text))
                 text = _redact_spans(text, _named_values(text))
             except RecursionError:
                 return "[REDACTED:too_deep]"
+        if cut:
+            return f"{_kept(text, TOP_FIELD_CHARS, cut)}...sha256:{_sha256(text)}"
         if len(text) > TOP_FIELD_CHARS:
             return f"{text[:TOP_FIELD_CHARS]}...sha256:{_sha256(text)}"
         return text
@@ -1172,6 +1250,13 @@ class AuditLogger:
                 )
             return [(f.start, f.end, f.kind) for f in found] + _named_values(text, argv=True)
 
+        # Each part is cut as _redact_head cuts it: its tail is dropped from the record. The
+        # line is not cut, as the parts after a cut would be logged with their flags unread;
+        # the record budget bounds it instead.
+        whole, cap = parts, self._max_field_chars + REDACT_LOOKAHEAD
+        parts = [p[:cap] for p in parts]
+        if not _spend(sum(map(len, parts)) + len(parts)):
+            return [RECORD_CAP_MARKER] * len(parts)
         merged: list[list[Any]] = []
         for a, b, kind in sorted(_argv_only(parts, find)):
             if merged and a < merged[-1][1]:
@@ -1187,6 +1272,13 @@ class AuditLogger:
                 lo, hi = max(a - starts[i], 0), min(b - starts[i], len(parts[i]))
                 if lo < hi:  # a span may start or end on the space between two parts
                     out[i] = out[i][:lo] + f"[REDACTED:{kind}]" + out[i][hi:]
+        # A part left alone is returned whole (its cleaning cuts it); a redacted one that was cut
+        # is trimmed as _kept trims, so the cut cannot leave a split secret in view.
+        for i, (w, p, o) in enumerate(zip(whole, parts, out, strict=True)):
+            if o is p:
+                out[i] = w
+            elif len(w) > cap:
+                out[i] = _kept(o, self._max_field_chars, True)
         return out
 
     def _clean_item(self, key: Any, value: Any, keep: bool) -> Any:
@@ -1210,18 +1302,25 @@ class AuditLogger:
         # Custom detectors apply to data, not to the actor, session id or event name: an
         # employee-ID pattern must not erase who did what. A key is read like a value: JSON or
         # repr text in it keeps its labels.
-        text = (
-            self._redact_escaped(_relabel_json(_key_text(key))) if self._redact else _key_text(key)
-        )
+        text = _key_text(key)
+        cut = len(text) > self._max_field_chars + REDACT_LOOKAHEAD
+        if cut:  # as _redact_head: the cut tail is dropped and the kept part is short of it
+            text = text[: self._max_field_chars + REDACT_LOOKAHEAD]
+        if self._redact:
+            if not _spend(len(text)):
+                return RECORD_CAP_MARKER
+            text = self._redact_escaped(_relabel_json(text))
         # A key carries content as easily as a value, so it gets the same length policy. The
         # hash stays in the key, so two long keys cannot collapse into one. A literal
         # "sha256:..." key is hashed too, so it cannot pose as another key's hash.
         if (
             not self._log_content
             and not keep
-            and (len(text) > self._preview_chars or text.startswith("sha256:"))
+            and (cut or len(text) > self._preview_chars or text.startswith("sha256:"))
         ):
             return f"sha256:{_sha256(text)}"
+        if cut:
+            return f"{_kept(text, self._max_field_chars, cut)}...sha256:{_sha256(text)}"
         if len(text) > self._max_field_chars:
             return f"{text[: self._max_field_chars]}...sha256:{_sha256(text)}"
         return text
@@ -1316,14 +1415,38 @@ class AuditLogger:
         out.append(deepest[cursor:])
         return self._redact_data("".join(out))
 
-    def _clean_str(self, text: str, keep: bool = False) -> Any:
+    def _redact_head(self, text: str, keep_chars: int) -> tuple[str | None, int, bool]:
+        """``text`` cut to ``keep_chars`` + REDACT_LOOKAHEAD, then redacted, so a huge string
+        costs what a short one does. Returns (text, its length with the cut tail counted,
+        whether it was cut); text is None past the record's budget."""
+        size = len(text)
+        cut = size > keep_chars + REDACT_LOOKAHEAD
+        if cut:
+            text = text[: keep_chars + REDACT_LOOKAHEAD]
         if self._redact:
+            if not _spend(len(text)):
+                return None, 0, False
             # Data only: the actor (often an address) goes through _clean_key and stays.
             text = self._redact_escaped(_relabel_json(text))
             # After the label rules, so a value they redact whole is not cut first.
             text = _redact_spans(text, _named_values(text))
-        if not self._log_content and not keep and len(text) > self._preview_chars:
-            return {"sha256": _sha256(text), "length": len(text)}
+        if not cut:
+            return text, len(text), False
+        return text, len(text) + size - keep_chars - REDACT_LOOKAHEAD, True
+
+    def _clean_str(self, text: str, keep: bool = False) -> Any:
+        cleaned, length, cut = self._redact_head(text, self._max_field_chars)
+        if cleaned is None:
+            return RECORD_CAP_MARKER
+        text = cleaned
+        if not self._log_content and not keep and length > self._preview_chars:
+            return {"sha256": _sha256(text), "length": length}
+        if cut:
+            return {
+                "truncated": _kept(text, self._max_field_chars, cut),
+                "sha256": _sha256(text),
+                "length": length,
+            }
         if len(text) > self._max_field_chars:
             return {
                 "truncated": text[: self._max_field_chars],

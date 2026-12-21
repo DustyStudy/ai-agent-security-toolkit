@@ -70,7 +70,7 @@ class _Forwarding(_Streaming):
         blocklist = self._blocklist()  # one read: this request keeps the list it started with
         if blocklist is not None and cfg.egress is not None and cfg.egress.check_model_links:
             links = BlocklistLinkValidator(
-                blocklist, lambda fields: log.log("egress_blocked", **fields)
+                blocklist, lambda fields: log.log("egress_blocked", **fields), fingerprint_key=key
             )
             guard_out = OutputGuard(
                 [*gp.output_guard.validators, links],

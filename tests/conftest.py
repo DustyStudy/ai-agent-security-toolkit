@@ -11,6 +11,8 @@ import pytest
 from agentsec.sandbox import Policy
 
 ROOT = Path(__file__).resolve().parent.parent
+REDIS_TEST_TIMEOUT_S = 30.0  # the 2 s production socket timeout flaked on a loaded host
+REDIS_MIN_TESTS = 27  # tests marked redis; raise it on purpose when adding some
 
 
 def child_pythonpath() -> str:
@@ -53,6 +55,39 @@ def _agentsec_1_0_defaults(monkeypatch):
     # 1.0 defaults the suite opts out of; tests/test_secure_defaults_*.py opt back in.
     monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # no key under the real home dir
     monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")  # ~46 test files run monitor mode
+    monkeypatch.setattr("agentsec.state.redis.TIMEOUT_S", REDIS_TEST_TIMEOUT_S)
+    monkeypatch.setattr("agentsec.gateway.shared.TIMEOUT_S", REDIS_TEST_TIMEOUT_S)
+
+
+@pytest.hookimpl(tryfirst=True)  # mark before -m deselects
+def pytest_collection_modifyitems(config, items):
+    # A backend parameter "redis" (store fixtures, backend=) means a real server: mark it so
+    # the CI redis job selects it with -m redis.
+    for item in items:
+        callspec = getattr(item, "callspec", None)
+        if callspec is not None and "redis" in callspec.params.values():
+            item.add_marker(pytest.mark.redis)
+    found = sum(1 for item in items if item.get_closest_marker("redis"))
+    required = os.environ.get("AGENTSEC_REQUIRE_REDIS") == "1"
+    if required and config.getoption("markexpr") == "redis" and found < REDIS_MIN_TESTS:
+        # A module that skips at import (a missing dependency) drops its redis tests unseen.
+        raise pytest.UsageError(
+            f"only {found} redis tests collected, expected at least {REDIS_MIN_TESTS}"
+        )
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    # CI's redis job: a redis test that skips, for any reason, fails instead.
+    report = (yield).get_result()
+    if (
+        report.skipped
+        and not hasattr(report, "wasxfail")
+        and os.environ.get("AGENTSEC_REQUIRE_REDIS") == "1"
+        and item.get_closest_marker("redis")
+    ):
+        report.outcome = "failed"
+        report.longrepr = f"AGENTSEC_REQUIRE_REDIS=1 but this redis test skipped: {report.longrepr}"
 
 
 @pytest.fixture

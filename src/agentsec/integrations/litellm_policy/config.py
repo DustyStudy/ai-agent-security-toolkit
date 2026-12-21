@@ -204,7 +204,19 @@ class PluginConfig:
             )
         except (OSError, ValueError) as exc:
             raise AgentsecConfigError(f"agentsec: agentsec_audit_log: {exc}") from exc
+        _require_allowed(kw, audit)  # check_params refused it without consent; record it once
         return cls(audit=audit, **kw)
+
+
+def _require_allowed(kw: Mapping[str, Any], audit: AuditLogger | None) -> None:
+    """Refuse monitor (profile, agentsec_mode or a policy file's ``profile: monitor``) without
+    ``AGENTSEC_ALLOW_MONITOR=1``, as the gateway and PDP do; with it, log ``profile_downgrade``."""
+    policies = [kw["policy"], *kw["team_policies"].values()]
+    modes = [kw["mode"], *(p.profile for p in policies if p.profile == "monitor")]
+    try:
+        profiles.require_allowed(kw["profile"], modes=modes, audit=audit, component="litellm")
+    except profiles.MonitorNotAllowed as exc:
+        raise AgentsecConfigError(f"agentsec: {exc}") from None
 
 
 def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str], bool]:
@@ -313,6 +325,21 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
     team_policies = {
         t: _policy(p, f"agentsec_team_policies.{t}", files, profile) for t, p in teams.items()
     }
+    # A monitor profile makes the tool policies allow every call, so an explicit enforce would
+    # withhold nothing while claiming to: refuse the contradiction rather than guess (G-M4).
+    if params.get("agentsec_mode") == "enforce":
+        monitored = [
+            key
+            for key, p in (("agentsec_policy", policy), *team_policies.items())
+            if p.profile == "monitor"
+        ]
+        if monitored:
+            raise AgentsecConfigError(
+                "agentsec: agentsec_mode: enforce, but the tool policy runs under the monitor "
+                f"profile ({', '.join(monitored)}; from agentsec_profile, $AGENTSEC_PROFILE or "
+                "the policy file's profile:), which enforces no tool call. Unset the monitor "
+                "profile, or set agentsec_mode: monitor"
+            )
     dlp = DEFAULT_DLP
     retrieval = None
     if params.get("agentsec_retrieval_policy") is not None:
@@ -325,34 +352,32 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
         if not isinstance(path, str):
             raise AgentsecConfigError("agentsec: agentsec_dlp must be a file path")
         dlp = _load(path, "agentsec_dlp", files, DlpPolicy.from_dict)
-    return (
-        {
-            "mode": mode,
-            "policy": policy,
-            "team_policies": team_policies,
-            "dlp": dlp,
-            # A link is audited, not removed: coding answers cite hosts no list can name. An
-            # image or other URL a client fetches unasked, or a link holding a key, still is.
-            "output_guard": OutputGuard.default(
-                allowed_hosts=hosts,
-                dlp=dlp,
-                links_action=Action.WARN,
-                active_content=ACTIVE_CONTENT[active],
-            ),
-            # Tool arguments: secrets only, as in the gateway (PII and links are normal).
-            "argument_guard": OutputGuard([_ArgSecrets()]),
-            "block_on_injection": flags["agentsec_block_on_injection"],
-            "unguarded": unguarded,
-            "timeout_s": float(timeout),
-            "max_stream_bytes": cap,
-            "risk": risk,
-            "reject_prefill": flags["agentsec_reject_assistant_prefill"],
-            "retrieval": retrieval,
-            "profile": profile,
-        },
-        files,
-        flags["agentsec_log_content"],
-    )
+    kw = {
+        "mode": mode,
+        "policy": policy,
+        "team_policies": team_policies,
+        "dlp": dlp,
+        # A link is audited, not removed: coding answers cite hosts no list can name. An
+        # image or other URL a client fetches unasked, or a link holding a key, still is.
+        "output_guard": OutputGuard.default(
+            allowed_hosts=hosts,
+            dlp=dlp,
+            links_action=Action.WARN,
+            active_content=ACTIVE_CONTENT[active],
+        ),
+        # Tool arguments: secrets only, as in the gateway (PII and links are normal).
+        "argument_guard": OutputGuard([_ArgSecrets()]),
+        "block_on_injection": flags["agentsec_block_on_injection"],
+        "unguarded": unguarded,
+        "timeout_s": float(timeout),
+        "max_stream_bytes": cap,
+        "risk": risk,
+        "reject_prefill": flags["agentsec_reject_assistant_prefill"],
+        "retrieval": retrieval,
+        "profile": profile,
+    }
+    _require_allowed(kw, None)
+    return kw, files, flags["agentsec_log_content"]
 
 
 def _str_list(params: Mapping[str, Any], key: str) -> list[str]:

@@ -33,6 +33,7 @@ from agentsec.gateway.app.common import (
     Transport,
 )
 from agentsec.gateway.app.limits import _AuditBudget, _Limiter, _SharedBudget, _TokenBudget
+from agentsec.gateway.app.startup import monitor_modes
 from agentsec.gateway.app.upstream import http_stream_transport, http_transport
 from agentsec.gateway.bundle import (
     MANIFEST,
@@ -52,7 +53,7 @@ from agentsec.gateway.config import (
     unpinned,
 )
 from agentsec.gateway.feeds import FeedSet
-from agentsec.gateway.identity import load_header_secret, proxy_jwt_verifier
+from agentsec.gateway.identity import check_identity, load_header_secret, proxy_jwt_verifier
 from agentsec.gateway.metrics import CountingSink, Metrics
 from agentsec.gateway.names import owner_key
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
@@ -112,7 +113,13 @@ class _GatewayCore:
         mcp_connector: Any = None,
         wall_clock: Callable[[], float] = time.time,
         shared_client: Any = None,
+        allow_unprotected_header_identity: bool = False,
     ) -> None:
+        # 1.0: header mode without identity.header_secret lets any loopback peer name any user.
+        # Refused here as in `agentsec serve`, before anything is opened; the keyword is for
+        # embedders that listen on a Unix socket or check the peer themselves.
+        if not allow_unprotected_header_identity:
+            check_identity(config)
         redact_rules.warm()  # once, before any request's check deadline starts
         self.config = config
         self._shared: SharedState | None = None
@@ -138,9 +145,8 @@ class _GatewayCore:
         delivery: list[Any] = []
         self._audit_probe: Callable[[], None] | None = None
         if sink is None:
-            sink = FileSink(config.audit_file, fsync=config.audit_fsync or None)
             # Created owner-only (POSIX; Windows uses the folder's ACL).
-            os.close(os.open(sink.path, os.O_CREAT | os.O_WRONLY, 0o600))
+            sink = FileSink(config.audit_file, fsync=config.audit_fsync or None, mode=0o600)
             self._audit_probe = sink.check_writable
             if config.cef_file:
                 # The hash-chained file is the record; CEF is a copy for the SIEM, and TeeSink
@@ -186,7 +192,7 @@ class _GatewayCore:
         try:
             profiles.require_allowed(
                 config.profile,
-                modes=[g.mode for g in config.policies.groups],
+                modes=monitor_modes(config.policies),
                 audit=self._audit,
                 component="gateway",
             )
@@ -440,6 +446,13 @@ class _GatewayCore:
                         f"revision {new.numeric_revision} is not above the current "
                         f"{current.numeric_revision} (rollback refused)"
                     )
+                try:
+                    # The start-up gate again: a bundle must not turn off blocking unconsented.
+                    profiles.require_allowed(
+                        self.config.profile, modes=monitor_modes(new), component="gateway"
+                    )
+                except profiles.MonitorNotAllowed as e:
+                    raise BundleError(str(e)) from None
                 missing = unpinned(new, self.config.mcp_upstreams)
                 if self.config.mcp_require_pins and missing:
                     raise BundleError(f"mcp.require_pins: no pins for {missing}")
@@ -455,10 +468,19 @@ class _GatewayCore:
                     )
                 return
             self._policies, self._bundle_seen, self._last_reject = new, seen, None
+            # Consent was checked above; this writes profile_downgrade when it was needed.
+            profiles.require_allowed(
+                self.config.profile,
+                modes=monitor_modes(new),
+                audit=self._audit,
+                component="gateway",
+            )
             self._audit.log(
                 "gateway_bundle_loaded",
                 policy_rev=new.revision,
                 groups=[g.group for g in new.groups],
+                modes={g.group: g.mode for g in new.groups},
+                tool_profiles={g.group: g.policy.profile for g in new.groups},
                 unpinned_mcp_upstreams=missing,
             )
             self._log_allow_expiry(new)

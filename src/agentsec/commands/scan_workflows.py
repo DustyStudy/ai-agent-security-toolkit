@@ -5,9 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from pathlib import Path
 from typing import Any
 
+from agentsec import _files
 from agentsec.commands._scan_shim import need_scan
 from agentsec.configscan import show
 
@@ -27,8 +27,8 @@ def cmd_scan_workflows(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     if args.sarif:
-        Path(args.sarif).write_text(
-            json.dumps(findings_sarif(findings), indent=2), encoding="utf-8", newline="\n"
+        _files.write_file(
+            args.sarif, json.dumps(findings_sarif(findings), indent=2), _files.PUBLIC, newline="\n"
         )
     if args.json:
         rows = [{"item": show(f.item), "kind": f.kind, "detail": f.detail} for f in findings]

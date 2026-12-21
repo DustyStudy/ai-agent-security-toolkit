@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 from agentsec.state import StateError, prefix
 
@@ -27,6 +28,28 @@ if existed == 0 and ARGV[2] ~= '' then
   redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
 return value
+"""
+
+
+# DEL only if the key still holds ARGV[1] (a lease released late keeps the new holder's).
+_CAD = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+# SET KEYS[1] only while the fence KEYS[2] holds ARGV[2]; ARGV[3]: PX in ms, or ''.
+_FENCED = """
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then
+  return 0
+end
+if ARGV[3] ~= '' then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
+else
+  redis.call('SET', KEYS[1], ARGV[1])
+end
+return 1
 """
 
 
@@ -82,6 +105,18 @@ class RedisStore:
     def delete(self, key: str) -> None:
         self._call(lambda: self._r.delete(self._key(key)))
 
+    def compare_and_delete(self, key: str, expected: bytes) -> bool:
+        keys = [self._key(key)]
+        return bool(self._call(lambda: self._r.eval(_CAD, 1, *keys, bytes(expected))))
+
+    def set_fenced(
+        self, key: str, value: bytes, fence_key: str, fence_value: bytes, ttl: float | None = None
+    ) -> bool:
+        px = _ms(ttl)
+        keys = [self._key(key), self._key(fence_key)]
+        args = [bytes(value), bytes(fence_value), "" if px is None else str(px)]
+        return bool(self._call(lambda: self._r.eval(_FENCED, 2, *keys, *args)))
+
     def close(self) -> None:
         if not self._closed:
             self._closed = True
@@ -89,6 +124,16 @@ class RedisStore:
                 self._r.close()
             except Exception:  # noqa: BLE001, S110 - closing a dead connection is not an error
                 pass
+
+
+def tls_kwargs(url: str) -> dict[str, Any]:
+    """Extra ``Redis.from_url`` arguments that make ``rediss://`` check the host name."""
+    parts = urlsplit(url)
+    if parts.scheme.lower() == "rediss" and "ssl_cert_reqs" not in parts.query.lower():
+        # redis-py 5 does not check the host name by default (6 does); the URL's own
+        # ssl_check_hostname (allowed only past --allow-plaintext-redis) still wins.
+        return {"ssl_check_hostname": True}
+    return {}
 
 
 def open(url: str, namespace: str) -> RedisStore:  # noqa: A001 - the backend entry point
@@ -99,9 +144,10 @@ def open(url: str, namespace: str) -> RedisStore:  # noqa: A001 - the backend en
             'the redis state backend needs the redis extra: pip install "ai-agent-security-toolkit'
             '[redis]"'
         ) from None
+    extra = tls_kwargs(url)
     try:
         client = redis.Redis.from_url(
-            url, socket_timeout=TIMEOUT_S, socket_connect_timeout=TIMEOUT_S
+            url, socket_timeout=TIMEOUT_S, socket_connect_timeout=TIMEOUT_S, **extra
         )
     except ValueError:
         raise StateError("redis state url is not valid (redis://host:port/db)") from None

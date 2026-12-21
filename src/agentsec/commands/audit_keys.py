@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from agentsec import _files
 from agentsec.middleware.anchor import (
     ENV_CHAIN_KEY,
     anchoring_from_env,
@@ -54,6 +55,12 @@ def add_verify_args(parser: argparse.ArgumentParser) -> None:
         help="fail an intact log whose chain is unkeyed (anyone with write access could "
         "have rebuilt it)",
     )
+    parser.add_argument(
+        "--allow-unkeyed",
+        action="store_true",
+        help="accept a wholly unkeyed log on a host that has a first-run chain key (a log "
+        "from before 1.0, or written with AGENTSEC_AUDIT_KEY=none)",
+    )
 
 
 def _chain_keys(args: argparse.Namespace) -> tuple[list[bytes], bool]:
@@ -63,7 +70,7 @@ def _chain_keys(args: argparse.Namespace) -> tuple[list[bytes], bool]:
     keys = [k for k in (load_chain_key(s) for s in specs) if k is not None]
     if specs:
         return keys, False
-    default = load_chain_key()
+    default = load_chain_key(os.environ.get(ENV_CHAIN_KEY) or "")  # never makes a key
     if default is not None:
         return [default], False
     if os.environ.get(ENV_CHAIN_KEY):
@@ -152,6 +159,23 @@ def _verify(
             keys=keys,
             require_keyed=bool(getattr(args, "require_keyed", False) or keyed_cp or explicit_key),
         )
+        if (
+            fallback_only
+            and result.ok
+            and result.status == "unkeyed"
+            and result.records_checked
+            and not getattr(args, "allow_unkeyed", False)
+        ):
+            # This host keys its logs, so a wholly unkeyed one may be a keyed log rewritten by
+            # someone without the key. Nothing in the file can tell the two apart.
+            result = VerifyResult(
+                False,
+                result.records_checked,
+                None,
+                "no keyed records: written before 1.0, or rewritten without the key (the two "
+                "look the same); if this log predates 1.0, rerun with --allow-unkeyed",
+                "unkeyed",
+            )
     except (OSError, ValueError) as exc:
         print(f"error: {clean(str(exc))}", file=sys.stderr)
         return 2, checkpoints
@@ -218,7 +242,7 @@ def cmd_keygen(args: argparse.Namespace) -> int:
         else:
             private, public = generate_signing_key()
             _write_private(Path(args.out), private)
-            Path(args.out + ".pub").write_bytes(public)
+            _files.write_file(args.out + ".pub", public, _files.PUBLIC)
             print(f"wrote {args.out} (keep on the agent host) and {args.out}.pub (verifiers)")
     except FileExistsError:
         print(f"error: {args.out} exists; not overwriting a key", file=sys.stderr)

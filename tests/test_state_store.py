@@ -1,7 +1,8 @@
 """agentsec.state: the StateStore contract, run against every backend.
 
 Redis tests run when ``AGENTSEC_TEST_REDIS_URL`` names a server (or one answers on
-localhost:6379, db 15) and skip otherwise.
+localhost:6379, db 15) and skip otherwise; with ``AGENTSEC_REQUIRE_REDIS=1`` (set in CI) a
+missing server fails them instead.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import pytest
 from agentsec.state import StateError, StateStore, default_url, open_store
 from agentsec.state.memory import MemoryStore
 from agentsec.state.sqlite import SqliteStore, path_of
+from tests.conftest import REDIS_TEST_TIMEOUT_S
 
 MakeStore = Callable[..., StateStore]
 
@@ -33,15 +35,17 @@ class _Clock:
 
 
 def redis_url() -> str | None:
-    """A Redis server for tests, or None (then redis tests skip)."""
-    url = os.environ.get("AGENTSEC_TEST_REDIS_URL") or "redis://localhost:6379/15"
+    """A Redis server for tests, or None (then redis tests skip, or fail when required)."""
+    named = os.environ.get("AGENTSEC_TEST_REDIS_URL")
+    url = named or "redis://localhost:6379/15"
+    wait = REDIS_TEST_TIMEOUT_S if named else 0.5  # a guessed server is only probed briefly
     try:
         import redis
-    except ImportError:
-        return None
-    try:
-        redis.Redis.from_url(url, socket_timeout=0.5, socket_connect_timeout=0.5).ping()
-    except Exception:  # noqa: BLE001 - no server: skip
+
+        redis.Redis.from_url(url, socket_timeout=wait, socket_connect_timeout=wait).ping()
+    except Exception as exc:  # noqa: BLE001 - no server or no redis-py: skip
+        if os.environ.get("AGENTSEC_REQUIRE_REDIS") == "1":
+            pytest.fail(f"AGENTSEC_REQUIRE_REDIS=1 but no redis server answered: {exc!r}")
         return None
     return url
 
@@ -130,14 +134,17 @@ def test_incr_counts_from_zero(store: StateStore) -> None:
 
 
 def test_ttl_in_real_time(store: StateStore) -> None:
-    store.set("k", b"v", ttl=0.3)
-    assert store.set_if_absent("j", b"1", ttl=0.3)
-    assert store.incr("q", ttl=0.3) == 1
+    ttl = 2.0  # the setup below must finish inside it, even on a loaded host
+    start = time.monotonic()
+    store.set("k", b"v", ttl=ttl)
+    assert store.set_if_absent("j", b"1", ttl=ttl)
+    assert store.incr("q", ttl=ttl) == 1
     store.set("forever", b"v")
-    store.set("k2", b"v", ttl=0.3)
+    store.set("k2", b"v", ttl=ttl)
     store.set("k2", b"v")  # a set without ttl clears the expiry
     assert store.incr("q", ttl=100) == 2  # an existing key keeps its window
-    time.sleep(0.5)
+    assert time.monotonic() - start < ttl, "setup outlived the ttl, so it proved nothing"
+    time.sleep(max(0.0, start + ttl + 1.0 - time.monotonic()))
     assert store.get("k") is None and store.get("q") is None
     assert store.set_if_absent("j", b"2", ttl=5)  # the first one expired
     assert store.get("forever") == b"v" and store.get("k2") == b"v"
@@ -202,6 +209,9 @@ def test_closed_store_refuses(store: StateStore) -> None:
 
 
 def _open_shared(url: str) -> StateStore:
+    from agentsec.state import redis as backend
+
+    backend.TIMEOUT_S = REDIS_TEST_TIMEOUT_S  # a spawned child misses the conftest fixture
     url, _, ns = url.rpartition("#")
     return open_store(url, f"proc-{ns}")
 

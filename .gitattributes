@@ -1,1 +1,2 @@
 * text=auto eol=lf
+tests/fixtures/upgrade-0.26.0/** -text

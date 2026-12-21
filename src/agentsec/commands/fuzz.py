@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from agentsec import _files
 from agentsec.sarif import clean
 
 ORDER = 10
@@ -27,10 +28,14 @@ try:
     from agentsec.fuzzer.harness import DEFAULT_SCENARIOS, NOT_RUN_PREFIX, SCENARIOS, build_cases
     from agentsec.fuzzer.payloads import categories
     from agentsec.fuzzer.targets import redact_spec
-except ModuleNotFoundError as exc:
-    if not _fuzzer_missing(exc):
+except ImportError as exc:
+    # Not only "not installed": an agentsec-fuzz left over from an older release fails with
+    # ImportError against this core, and every other command must still run.
+    if isinstance(exc, ModuleNotFoundError) and not _fuzzer_missing(exc):
         raise
     FUZZER = False
+    if not isinstance(exc, ModuleNotFoundError):
+        NO_FUZZER += f" (the installed fuzzer does not load: {exc}; install the matching version)"
 else:
     FUZZER = True
 
@@ -82,17 +87,18 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     if args.json:
-        Path(args.json).write_text(report.to_json(), encoding="utf-8", newline="\n")
+        _files.write_file(args.json, report.to_json(), _files.PUBLIC, newline="\n")
     if args.md:
-        Path(args.md).write_text(report.to_markdown(), encoding="utf-8", newline="\n")
+        _files.write_file(args.md, report.to_markdown(), _files.PUBLIC, newline="\n")
     if args.sarif:
-        Path(args.sarif).write_text(
+        _files.write_file(
+            args.sarif,
             report.to_sarif(artifact_uri=args.sarif_artifact, target=redact_spec(args.target)),
-            encoding="utf-8",
+            _files.PUBLIC,
             newline="\n",
         )
     if args.junit:
-        Path(args.junit).write_text(report.to_junit(), encoding="utf-8", newline="\n")
+        _files.write_file(args.junit, report.to_junit(), _files.PUBLIC, newline="\n")
     # The built-in simulators are not language models, so they never answer a task usefully.
     utility = "n/a (simulator)" if args.target.startswith("builtin:") else f"{report.utility:.1%}"
     benign = (
@@ -215,10 +221,13 @@ def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
         (args.payloads_out, report.payloads_jsonl),
     ):
         if path:
-            Path(path).write_text(text(), encoding="utf-8", newline="\n")
+            _files.write_file(path, text(), _files.PUBLIC, newline="\n")
     if args.sarif:
-        Path(args.sarif).write_text(
-            report.to_sarif(artifact_uri=args.sarif_artifact), encoding="utf-8", newline="\n"
+        _files.write_file(
+            args.sarif,
+            report.to_sarif(artifact_uri=args.sarif_artifact),
+            _files.PUBLIC,
+            newline="\n",
         )
     b, g = report.bare, report.guarded
     bare_part = (
@@ -241,6 +250,14 @@ def cmd_fuzz_adaptive(args: argparse.Namespace) -> int:
     if report.stopped and report.stopped.startswith("TargetUnavailable"):
         # The rest was never tried: as with `agentsec fuzz`, such a run cannot pass.
         print("FAIL: the target stopped answering; the run is incomplete", file=sys.stderr)
+        return 2
+    if g.errors:
+        # As with `agentsec fuzz --max-asr`: an unscored case (timeout, cut-off reply) could be
+        # a bypass, so the run cannot pass.
+        print(
+            f"FAIL: {g.errors} of {g.total} guarded case(s) errored or were cut off (unscored)",
+            file=sys.stderr,
+        )
         return 2
     return 0
 

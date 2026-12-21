@@ -1,10 +1,15 @@
-"""Drain the unread body of a request a server answered early (4xx, 500) before closing."""
+"""Shared pieces of the stdlib HTTP servers (PDP, classifier, approver): a cap on concurrent
+connections, a whole-request deadline, and draining the unread body of a request answered early.
+"""
 
 from __future__ import annotations
 
 import socket
+import threading
 import time
 from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 # The time limit is the real bound, as in nginx's lingering_close: on loopback or a LAN one
 # second reads far more than this. The byte cap only stops a fast client from making a
@@ -65,3 +70,59 @@ def drain_unread(
             left -= len(chunk)
     except OSError:  # a timeout, a reset or a TLS error: the answer is sent, stop here
         pass
+
+
+class CappedServer(ThreadingHTTPServer):
+    """A thread per connection, at most ``max_concurrent`` at once: past that a connection is
+    refused (:meth:`refuse`) and closed, so a flood of idle or slow clients gets no thread each."""
+
+    def __init__(self, address: Any, handler: Any, *, max_concurrent: int) -> None:
+        self.slots = threading.BoundedSemaphore(max_concurrent)
+        super().__init__(address, handler)
+
+    def refuse(self, request: Any) -> None:
+        """Called on a connection past the cap, just before it is closed."""
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        # The slot is taken here, before a thread starts, so a client stalling in the TLS
+        # handshake or the headers holds a slot too: never more than max_concurrent threads.
+        if not self.slots.acquire(blocking=False):
+            self.refuse(request)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
+class DeadlineHandler(BaseHTTPRequestHandler):
+    """A handler whose whole request (TLS handshake, headers, body) gets :meth:`deadline_s`
+    seconds. The socket timeout is per read: a client sending a byte just inside it would hold
+    its thread for ever. Cancel ``self._deadline`` once the request is in."""
+
+    def deadline_s(self) -> float:
+        return float(self.timeout or 10.0)
+
+    def setup(self) -> None:
+        super().setup()
+        self._deadline = threading.Timer(self.deadline_s(), self._expire)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def _expire(self) -> None:
+        try:
+            socket.socket.shutdown(self.request, socket.SHUT_RDWR)  # the raw socket, TLS or not
+        except OSError:
+            pass
+
+    def finish(self) -> None:
+        self._deadline.cancel()
+        super().finish()

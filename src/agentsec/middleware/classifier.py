@@ -29,12 +29,18 @@ import threading
 import urllib.request
 import warnings
 from collections.abc import Callable, Sequence
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
 from agentsec import metrics, profiles
-from agentsec._httpdrain import DRAIN_S, conflicting_framing, drain_unread
+from agentsec._httpserve import (
+    DRAIN_S,
+    CappedServer,
+    DeadlineHandler,
+    conflicting_framing,
+    drain_unread,
+)
 from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
 from agentsec.types import Action, Outcome, action_for_risk, check_tiers
 
@@ -327,9 +333,9 @@ def serve(
         raise ValueError("a classifier service on a non-loopback address needs a token")
     lock = threading.Lock()
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(DeadlineHandler):
         server_version = "agentsec-classifier"
-        timeout = 10  # a socket that stalls (half a request, a short body) frees its thread
+        timeout = 10  # per read and (DeadlineHandler) per request: a stall frees its thread
 
         def log_message(self, *args: Any) -> None:  # no access log: the bodies are untrusted text
             pass
@@ -380,7 +386,9 @@ def serve(
             if not 0 < length <= MAX_BODY_BYTES:
                 return self._reject(413, {"error": "body too large"})
             try:
-                texts = json.loads(self.rfile.read(length))["texts"]
+                raw = self.rfile.read(length)
+                self._deadline.cancel()  # the request is in: the check may take longer
+                texts = json.loads(raw)["texts"]
                 if (
                     not isinstance(texts, list)
                     or not 0 < len(texts) <= MAX_TEXTS
@@ -406,34 +414,19 @@ _BUSY = (
 )
 
 
-class _BoundedServer(ThreadingHTTPServer):
+class _BoundedServer(CappedServer):
     """A thread per connection, at most :data:`MAX_CONNECTIONS` at once: a flood of idle or slow
     connections gets a 503, not a thread each."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        super().__init__(*args, **kwargs)
+    def __init__(self, address: Any, handler: Any) -> None:
+        super().__init__(address, handler, max_concurrent=MAX_CONNECTIONS)
 
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._slots.acquire(blocking=False):
-            try:
-                request.settimeout(1)
-                request.sendall(_BUSY)
-            except OSError:
-                pass
-            self.shutdown_request(request)
-            return
+    def refuse(self, request: Any) -> None:
         try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._slots.release()
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._slots.release()
+            request.settimeout(1)
+            request.sendall(_BUSY)
+        except OSError:
+            pass
 
 
 CHUNK_TOKENS = MAX_TOKENS - 12  # room for the special tokens and re-tokenizing at the edges

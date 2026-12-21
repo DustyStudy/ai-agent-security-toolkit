@@ -29,11 +29,11 @@ import secrets
 import threading
 import unicodedata
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from agentsec._httpdrain import DRAIN_S, conflicting_framing, drain_unread
+from agentsec._httpserve import DRAIN_S, CappedServer, conflicting_framing, drain_unread
 from agentsec.sandbox.policy_hook import NoRedirect as _NoRedirect
 from agentsec.sandbox.policy_hook import check_headers as _check_headers
 from agentsec.sandbox.policy_hook import opener as _opener
@@ -41,6 +41,7 @@ from agentsec.types import ToolCall
 
 _LOG = logging.getLogger("agentsec.approvers")
 _MAX_FORM = 64
+MAX_CONNECTIONS = 64  # approval links served at once: past this a connection is closed unread
 _PAGE_ARGS_CHARS = 4000
 # Wrap long lines, so nothing in the arguments sits off-screen beside an Approve button.
 _STYLE = "pre{white-space:pre-wrap;word-break:break-all}"
@@ -103,7 +104,7 @@ class WebhookApprover:
         self._public = public_url.rstrip("/")
         self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
-        self._server = ThreadingHTTPServer(listen, _handler(self))
+        self._server = CappedServer(listen, _handler(self), max_concurrent=MAX_CONNECTIONS)
         self._server.daemon_threads = True
         threading.Thread(
             target=self._server.serve_forever, name="agentsec-approver", daemon=True

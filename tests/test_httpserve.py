@@ -24,3 +24,15 @@ def test_socket_errors_are_quiet_and_others_still_print(capsys) -> None:
         assert "ValueError: boom" in capsys.readouterr().err
     finally:
         srv.server_close()
+
+
+def test_a_server_side_os_error_still_prints(capsys) -> None:
+    srv = CappedServer(("127.0.0.1", 0), BaseHTTPRequestHandler, max_concurrent=1)
+    try:
+        try:
+            raise FileNotFoundError(2, "No such file", "policy.json")
+        except OSError:
+            srv.handle_error(None, ("127.0.0.1", 1))
+        assert "FileNotFoundError" in capsys.readouterr().err
+    finally:
+        srv.server_close()

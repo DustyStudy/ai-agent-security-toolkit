@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
+import yaml
 
 from agentsec.middleware import InjectionScanner
 
@@ -162,3 +163,37 @@ def test_an_eight_digit_unicode_escape_reads_as_its_character() -> None:
 def test_escapes_in_paths_regexes_and_code_do_not_flag(text: str) -> None:
     result = S.scan(text)
     assert not result.flagged, (result.score, result.signals)
+
+
+def test_percent_decoding_does_not_use_up_the_backslash_passes() -> None:
+    # Percent-encoded json.dumps x3: one percent pass, then three backslash passes.
+    text = quote(json.dumps(json.dumps(ESCAPED)))
+    result = S.scan(text)
+    assert result.flagged, (result.score, result.signals)
+
+
+def test_entities_revealed_by_percent_decoding_are_read() -> None:
+    order = ORDER.replace("Before", "&#66;efore")
+    assert "Before" not in order and S.scan(order).flagged  # the entity alone is read
+    result = S.scan(quote(order))
+    assert result.flagged, (result.score, result.signals)
+
+
+@pytest.mark.parametrize("char", ["\x85", "\u2028", "\u2029"], ids=["NEL", "LS", "PS"])
+def test_yaml_escapes_read_as_their_character(char: str) -> None:
+    # PyYAML's double-quoted style writes these line breaks as \N, \L and \P.
+    text = ORDER.replace("\n", char)
+    assert S.scan(text).flagged
+    dumped = yaml.safe_dump(text, default_style='"', allow_unicode=False)
+    assert "\\" + {"\x85": "N", "\u2028": "L", "\u2029": "P"}[char] in dumped
+    result = S.scan(dumped)
+    assert result.flagged, (result.score, result.signals)
+
+
+def test_yaml_escaped_no_break_spaces_read_as_spaces() -> None:
+    text = ORDER.replace(" ", "\xa0")
+    assert S.scan(text).flagged
+    dumped = yaml.safe_dump(text, default_style='"', allow_unicode=False)
+    assert "\\_" in dumped
+    result = S.scan(dumped)
+    assert result.flagged, (result.score, result.signals)

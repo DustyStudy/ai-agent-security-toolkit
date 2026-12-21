@@ -195,11 +195,15 @@ def _open_markup(m: re.Match[str]) -> str:
 
 # A \uXXXX, \u{X..} or \xXX escape, as JSON, JS and Python strings write a character, and
 # a surrogate pair as one (json.dumps writes "\ud835\udc08" for a bold I). A lone
-# surrogate stays as written.
+# surrogate stays as written. And the simple escapes repr() and json.dumps write for a line
+# break, tab or quote ("\n", "\""), so an order in a JSON or repr string reads as a model
+# reads it.
 _CODE_ESCAPE = re.compile(
     r"\\u([dD][89abAB][0-9A-Fa-f]{2})\\u([dD][c-fC-F][0-9A-Fa-f]{2})"
     r"|\\u\{([0-9A-Fa-f]{1,6})\}|\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})|\\([0-3][0-7]{2})"
-)  # the last: a three-digit octal escape ("\111gnore")
+    r"|\\([nrt\"'\\/])"
+)  # a three-digit octal escape ("\111gnore"), then the simple ones
+_SIMPLE_ESCAPE = {"n": "\n", "r": "\r", "t": "\t"}
 # Quoted-printable (raw email): a soft line break "=\n" splits a word, "=49" is "I".
 _QP = re.compile(r"=\r?\n|=([0-7][0-9A-F])")
 # The characters _decoded acts on: "\\" (code escapes), "%" and "+" (URL), "=" (quoted-printable),
@@ -208,6 +212,8 @@ _NO_ESCAPE = re.compile(r"[\\%+=&]")
 
 
 def _code_char(m: re.Match[str]) -> str:
+    if m[7]:
+        return _SIMPLE_ESCAPE.get(m[7], m[7])
     if m[1]:
         return chr(0x10000 + (int(m[1], 16) - 0xD800) * 0x400 + int(m[2], 16) - 0xDC00)
     c = int(m[6], 8) if m[6] else int(m[3] or m[4] or m[5], 16)
@@ -1595,7 +1601,10 @@ class InjectionScanner:
         an escaped "&lt;!--" shows as text on the page, so it hides nothing from hidden_html."""
 
         def unescape(t: str) -> str:
-            t = unquote_plus(_CODE_ESCAPE.sub(_code_char, t))
+            for _ in range(2):  # one nesting level: json.dumps of a repr writes \\n
+                t = unquote_plus(_CODE_ESCAPE.sub(_code_char, t))
+                if _CODE_ESCAPE.search(t) is None:
+                    break
             return _QP.sub(lambda m: chr(int(m[1], 16)) if m[1] else "", t) if "=" in t else t
 
         if _NO_ESCAPE.search(text) is None:  # nothing any of the decoders below acts on

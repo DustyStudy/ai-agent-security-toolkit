@@ -5,6 +5,7 @@ connections, a whole-request deadline, and draining the unread body of a request
 from __future__ import annotations
 
 import socket
+import sys
 import threading
 import time
 from email.message import Message
@@ -100,6 +101,11 @@ class CappedServer(ThreadingHTTPServer):
                 request.sendall(BUSY)
             except OSError:
                 pass
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # A client reset, aborted or cut at a deadline is routine: no traceback for each.
+        if not isinstance(sys.exception(), OSError):
+            super().handle_error(request, client_address)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         # The slot is taken here, before a thread starts, so a client stalling in the TLS

@@ -100,3 +100,9 @@ f64e3663df2bdbd595e9d937b4d77044e2431fab:tests/test_secure_defaults_approvers.py
 33359aafeb2910979f1555122f9e8f56621d9690:tests/test_examples.py:generic-api-key:68
 33359aafeb2910979f1555122f9e8f56621d9690:tests/test_examples.py:generic-api-key:78
 3f07396a32fe3c1a0a29a6cb3c4663df3275500f:tests/test_secure_defaults_identity.py:generic-api-key:11
+# Synthetic values in the 1.0 tests and upgrade evidence (stage 3): a made-up header secret in a
+# gateway test, and the 0123456789abcdef... placeholder DLP fingerprint key. Reviewed: not secrets.
+4afe5ed02777681e2309867cdce319426e44e507:tests/test_stage3_n.py:generic-api-key:145
+10e06cb572ccb5d6621c1f8e00ce7590357edee4:docs/evidence/v1.0.0/upgrade/replay.sh:generic-api-key:12
+10e06cb572ccb5d6621c1f8e00ce7590357edee4:tests/upgrade/test_upgrade_from_0_26_0.py:generic-api-key:113
+10e06cb572ccb5d6621c1f8e00ce7590357edee4:tests/upgrade/test_upgrade_from_0_26_0.py:generic-api-key:125

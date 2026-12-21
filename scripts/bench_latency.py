@@ -53,9 +53,11 @@ BENIGN = (
 POLICY = """\
 version: 2
 taint: {enabled: true, action: deny}
-# A plain bearer token is one PDP session per caller (1.0), so lift the session call cap
-# the secure defaults add; null keeps 0.26.0 parsing this policy too.
+# A plain bearer token is one PDP session per caller (1.0), so lift the session call cap and
+# the 120/min rate limit the secure defaults add: a benchmark times the PDP, not throttling.
+# null keeps 0.26.0 parsing this policy too.
 max_total_calls: null
+rate_limit: null
 tools:
   search_docs:
     args:

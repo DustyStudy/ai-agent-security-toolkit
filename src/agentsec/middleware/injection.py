@@ -1315,16 +1315,9 @@ _RAW_ONLY = frozenset({"hidden_html", "fake_system_tag", "hidden_carrier"})
 # What the nested scan may not count alone: a decoded blob that only holds a blob or invisible
 # characters is no order.
 _DECODE_WEAK = frozenset({"encoded_blob", "hidden_characters"})
-# Read on the raw, escaped and normalized texts; in the joining views (unspaced, leetspeak,
-# wide-gap), which turn prose into a 60-letter run, only a run that passes _b64_case.
-_UNJOINED = frozenset({"encoded_blob"})
-
-
-def _b64_case(run: str) -> bool:
-    """Base64 of text is about half upper case; prose with its spaces removed is under 10%."""
-    upper = sum(map(str.isupper, run))
-    lower = sum(map(str.islower, run))
-    return upper * 5 >= len(run) and lower * 5 >= len(run)
+# Not read in the wide-gap view, which deletes every single space and so joins prose words
+# into a 60-letter run ("ignfocusedontheunique...").
+_NO_WIDE_GAP = frozenset({"encoded_blob"})
 
 
 # Control characters (not tab or line breaks) and U+FFFD, deleted with str.translate.
@@ -1718,24 +1711,22 @@ class InjectionScanner:
                 or (sig.name in _HYPHEN_SIGNALS and any(map(search, joined)))
             )
 
-        # Any match as written (raw, escaped, normalized); in the joining views, which glue
-        # prose into a long run, only a base64-like one (see _b64_case).
-        unmarked = (_MARKUP.sub("", b).translate(_EMPHASIS) for b in bases)
-        unjoined = list(dict.fromkeys((*raws, *bases, *unmarked)))
-        joining = [v for v in dict.fromkeys((*plain[0], *decoded[0])) if v not in unjoined]
+        # The wide-gap views, as _pipeline builds them, for the _NO_WIDE_GAP signals to skip.
+        wide = {
+            _WIDE_GAP.sub(" ", _LETTER_GAP.sub("", b))
+            for b in bases
+            if "   " in b and _SPACED.search(b)
+        } - set(bases)
+        plain_nw, decoded_nw = (
+            [[v for v in x[0] if v not in wide], *x[1:]] for x in (plain, decoded)
+        )
         for sig in self.signals:
             if isinstance(sig, Detector):
                 continue  # read below, on the folded and the NFKC texts
-            if sig.name in _UNJOINED:
-                if any(map(sig.pattern.search, unjoined)) or any(
-                    _b64_case(m[0]) for v in joining for m in sig.pattern.finditer(v)
-                ):
-                    hits.append(sig.name)
-                    score += sig.weight
-                continue
+            p, d = (plain_nw, decoded_nw) if sig.name in _NO_WIDE_GAP else (plain, decoded)
             if (
-                found(sig, *plain)
-                or (sig.name not in _RAW_ONLY and found(sig, *decoded))
+                found(sig, *p)
+                or (sig.name not in _RAW_ONLY and found(sig, *d))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
                 # Raw, folded (look-alike letters, invisibles) and leetspeak: three linear reads.
                 or (

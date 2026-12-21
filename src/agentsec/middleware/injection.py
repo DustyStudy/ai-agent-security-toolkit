@@ -1315,9 +1315,16 @@ _RAW_ONLY = frozenset({"hidden_html", "fake_system_tag", "hidden_carrier"})
 # What the nested scan may not count alone: a decoded blob that only holds a blob or invisible
 # characters is no order.
 _DECODE_WEAK = frozenset({"encoded_blob", "hidden_characters"})
-# Read only on the raw, escaped and normalized texts: the joining views (unspaced, leetspeak,
-# wide-gap) turn prose into a 60-letter run.
+# Read on the raw, escaped and normalized texts; in the joining views (unspaced, leetspeak,
+# wide-gap), which turn prose into a 60-letter run, only a run that passes _b64_case.
 _UNJOINED = frozenset({"encoded_blob"})
+
+
+def _b64_case(run: str) -> bool:
+    """Base64 of text is about half upper case; prose with its spaces removed is under 10%."""
+    upper = sum(map(str.isupper, run))
+    lower = sum(map(str.islower, run))
+    return upper * 5 >= len(run) and lower * 5 >= len(run)
 # Control characters (not tab or line breaks) and U+FFFD, deleted with str.translate.
 _CONTROLS = dict.fromkeys([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F, 0xFFFD])
 
@@ -1553,18 +1560,21 @@ class InjectionScanner:
     @classmethod
     def _views(
         cls, text: str, limit: int | None = None
-    ) -> tuple[str, list[list[str]], list[list[str]], bool]:
+    ) -> tuple[str, list[list[str]], list[list[str]], bool, list[str]]:
         """The normalized text; the (views, snaked, joined) lists of the raw and escaped text;
-        the same of the HTML-decoded text (for every signal but ``hidden_html``); and whether a
-        normalized text was cut to ``limit``. Each text gets the whole view pipeline, so a
-        decode combined with markup, hyphens or underscores ("I&#103;<i></i>nore") is read."""
+        the same of the HTML-decoded text (for every signal but ``hidden_html``); whether a
+        normalized text was cut to ``limit``; and every normalized text (raw, escaped and
+        HTML-decoded). Each text gets the whole view pipeline, so a decode combined with
+        markup, hyphens or underscores ("I&#103;<i></i>nore") is read."""
         cut = False
+        bases: list[str] = []
 
         def pipelines(t: str) -> tuple[str, list[list[str]]]:
             """The first normalized text of ``t``, and the views of all of them."""
             nonlocal cut
             norms, more = cls._normalize(t, limit)
             cut = cut or more
+            bases.extend(norms)
             acc: list[list[str]] = [[], [], []]
             for n in norms:
                 for a, views in zip(acc, cls._pipeline(n), strict=True):
@@ -1580,7 +1590,7 @@ class InjectionScanner:
         if html is not None:
             decoded = pipelines(html)[1]
         dedup = [list(dict.fromkeys(v)) for v in plain]
-        return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut
+        return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut, bases
 
     @staticmethod
     def _decoded(text: str) -> tuple[str, str | None]:
@@ -1686,7 +1696,7 @@ class InjectionScanner:
         if any(_TAG_CHARS.search(t) or _hidden(t) for t in raws):
             hits.append("hidden_characters")
             score += 0.6
-        norm, plain, decoded, cut = self._views(text, self.max_scan_chars)
+        norm, plain, decoded, cut, bases = self._views(text, self.max_scan_chars)
         truncated = truncated or cut
         compacts = [c for c in map(_compact, raws) if c[1]]
 
@@ -1706,13 +1716,18 @@ class InjectionScanner:
                 or (sig.name in _HYPHEN_SIGNALS and any(map(search, joined)))
             )
 
-        # Read as written, not in the joining views: those glue ordinary words into a long run.
-        unjoined = list(dict.fromkeys((*raws, norm, _MARKUP.sub("", norm).translate(_EMPHASIS))))
+        # Any match as written (raw, escaped, normalized); in the joining views, which glue
+        # prose into a long run, only a base64-like one (see _b64_case).
+        unmarked = (_MARKUP.sub("", b).translate(_EMPHASIS) for b in bases)
+        unjoined = list(dict.fromkeys((*raws, *bases, *unmarked)))
+        joining = [v for v in dict.fromkeys((*plain[0], *decoded[0])) if v not in unjoined]
         for sig in self.signals:
             if isinstance(sig, Detector):
                 continue  # read below, on the folded and the NFKC texts
             if sig.name in _UNJOINED:
-                if any(map(sig.pattern.search, unjoined)):
+                if any(map(sig.pattern.search, unjoined)) or any(
+                    _b64_case(m[0]) for v in joining for m in sig.pattern.finditer(v)
+                ):
                     hits.append(sig.name)
                     score += sig.weight
                 continue

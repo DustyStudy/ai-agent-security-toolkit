@@ -254,6 +254,57 @@ def test_connections_past_the_cap_are_closed_not_threaded(monkeypatch):
                 out = _raw(a, b"GET /approval/x HTTP/1.1\r\nHost: x\r\n\r\n", wait=5.0)
             except (ConnectionResetError, ConnectionAbortedError):
                 out = b""  # closed with the request unread: a reset is a refusal too
-            assert status_lines(out) == []
+            assert status_lines(out) in ([], [b"503"])  # refused, never answered
     finally:
+        a.close()
+
+
+def test_trickling_clients_at_the_cap_do_not_lock_out_a_click(monkeypatch):
+    # The socket timeout is per read: with the cap held by clients sending a byte every 0.4 s,
+    # only a whole-request deadline (shortened to 1 s here) frees a slot for a real click.
+    import socket
+    import threading
+    import time
+
+    from agentsec.sandbox import approvers
+
+    monkeypatch.setattr(approvers, "MAX_CONNECTIONS", 2)
+    a = _make(monkeypatch)
+    monkeypatch.setattr(a._server.RequestHandlerClass, "timeout", 1.0)
+    stop = threading.Event()
+
+    def trickle() -> None:
+        with socket.create_connection(a.address, timeout=5) as s:
+            for byte in b"GET /approval/x HTTP/1.1\r\n":  # 10.4 s at most
+                if stop.wait(0.4):
+                    return
+                try:
+                    s.send(bytes([byte]))
+                except OSError:
+                    return
+
+    def click() -> list[bytes]:
+        try:
+            return status_lines(_raw(a, b"GET /approval/nope HTTP/1.1\r\nHost: x\r\n\r\n", 2.0))
+        except OSError:
+            return []  # closed with no answer, or a reset
+
+    threads = [threading.Thread(target=trickle, daemon=True) for _ in range(2)]
+    try:
+        for t in threads:
+            t.start()
+        time.sleep(0.3)  # both slots taken
+        started = time.monotonic()
+        first = click()
+        got: list[bytes] = []
+        while time.monotonic() - started < 1.0 + 2.0:  # the deadline plus a margin
+            if (got := click()) == [b"404"]:
+                break
+            time.sleep(0.2)
+        assert got == [b"404"], f"no answer to a click within 3 s; last: {got}"
+        assert first == [b"503"], f"a click over the cap got {first}, not a 503"
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(5)
         a.close()

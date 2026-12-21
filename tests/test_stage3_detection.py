@@ -377,7 +377,8 @@ def test_n1_rule_is_linear_on_64kb(rule_id: str) -> None:
     pairs = list(zip(_n1_inputs(rule.pattern, 8192), _n1_inputs(rule.pattern), strict=True))
     pairs.sort(key=lambda pair: took(pair[0]), reverse=True)
     for small, big in pairs[:3]:
-        runs = [(per_scan(small), took(big)) for _ in range(3)]
+        # Both through per_scan: one took(big) reads 0 or a 15.6 ms tick on Windows.
+        runs = [(per_scan(small), per_scan(big)) for _ in range(3)]
         t8, t64 = min(r[0] for r in runs), min(r[1] for r in runs)
         assert t64 < 2.0, (rule_id, big[:20], t64)  # backstop
         assert t64 < 3 * 8 * t8, (rule_id, big[:20], t8, t64)

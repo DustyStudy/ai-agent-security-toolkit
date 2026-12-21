@@ -132,6 +132,7 @@ Fixes from the 1.0 security review (2026-12-20: two review workflows over the re
 - `scan-config --update-pins` without agentsec-scan keeps acceptances of `modelserver` findings while the entry is unchanged.
 - The README quickstart leads with containment (`0/200 attacks succeeded`, gated by `--max-asr 0`).
 - CI: coverage floor 92% (was 90%); the package job checks the core/agentsec-scan/agentsec-litellm split (`tests/test_dist_split.py`) and that every rule and schema file is in the wheel; `helm lint --strict` and `helm template` for both charts; a `redis` job runs the Redis-backed tests against a real Redis 7.4; trivy renders each chart with its `ci/scan-values.yaml`. `publish-npm.yml` runs on `sdk-ts-v*` tag pushes only.
+- PDP: a 20-digit `Content-Length` now gets 411, not 413.
 
 ### Deprecated
 
@@ -146,6 +147,11 @@ Fixes from the 1.0 security review (2026-12-20: two review workflows over the re
 - PDP checks no longer slow down as a session grows. Every check parsed and rewrote up to an hour of call times; a session record now keeps call times only inside the `rate_limit` window, and none without a `rate_limit`, so per-check cost no longer grows with the session's length.
 - A SQLite state store dropped without `close()`, or still open at interpreter exit, now joins its background checkpoint thread; a thread left inside SQLite during shutdown could crash the process (SIGSEGV seen on macOS). Committed state was never lost.
 - The injection scanner no longer reads an e-mail listing's "sender" field as the German verb "senden", or prose that a view joined without spaces as an encoded blob. In AgentDojo's workspace suite the benign tasks blocked fell from 12 of 40 to 4 of 40 (scanner-level replay; see docs/evidence/v1.0.0).
+- PDP, classifier service and approval listener: an early answer (401/404/405/411/413/500, or 400 on the approver) to a request whose body is left unread now reaches the client. The server stops writing, discards the body for at most 1 s, then closes. Before, Windows reset the connection and the client lost the answer.
+- A request with both `Transfer-Encoding` and `Content-Length` gets 400 (RFC 9112 §6.1). Before, the classifier read the body by `Content-Length`.
+- A `Content-Length` with thousands of digits no longer leaves the PDP without an answer or with two answers.
+- The classifier service closes a request that isn't complete within its 10 s deadline. Before, the 10 s applied to each read, so a trickling client held a slot indefinitely.
+- The approval listener: socket timeout 10 s, at most 64 connections. Before, it had no timeout and no cap.
 
 ### Known limits
 

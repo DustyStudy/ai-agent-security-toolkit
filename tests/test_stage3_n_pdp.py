@@ -194,11 +194,19 @@ def test_n6_gateway_shared_state_rediss_sets_check_hostname(
 # --- A6: a sidecar with the header secret is never 429'd by secretless peers -------------
 
 
-def test_a6_sidecar_with_secret_not_locked_out(tmp_path: Path) -> None:
+def test_a6_sidecar_with_secret_not_locked_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    import agentsec.gateway.identity as identity
     from agentsec.gateway import Gateway
     from agentsec.middleware.audit import MemorySink
     from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
 
+    # The limiter keys failures by wall-clock minute: pin it mid-minute so 61 calls never
+    # straddle :00 and land in two windows.
+    monkeypatch.setattr(identity, "time", types.SimpleNamespace(time=lambda: 6_000_030.0))
     secret = "Zq3x9Lr0Vt7Mb2Ns5Kc8Hw1Pj4Gd6Fy-Ab_Cd"
     os.environ["AGENTSEC_TEST_A6_SECRET"] = secret
     try:

@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from agentsec._httpdrain import conflicting_framing, drain_unread
+from agentsec._httpdrain import DRAIN_S, conflicting_framing, drain_unread
 from agentsec.sandbox.policy_hook import NoRedirect as _NoRedirect
 from agentsec.sandbox.policy_hook import check_headers as _check_headers
 from agentsec.sandbox.policy_hook import opener as _opener
@@ -305,6 +305,8 @@ def _shown_args(call: ToolCall) -> str | None:
 
 def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10  # per socket read: a stalled client (half a request) frees its thread
+
         def _token(self) -> str | None:
             parts = self.path.split("?", 1)[0].split("/")
             return parts[2] if len(parts) == 3 and parts[1] == "approval" else None
@@ -344,9 +346,16 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
                     self.wfile.flush()
                 except OSError:
                     return
-                drain_unread(self.request, self.headers)
+                drain_unread(
+                    self.request, self.headers, max_s=min(DRAIN_S, self.timeout or DRAIN_S)
+                )
                 return
-            form = parse_qs(self.rfile.read(length).decode("latin-1"))
+            try:
+                raw = self.rfile.read(length)
+            except OSError:  # the socket timeout on a stalled body: drop the client
+                self.close_connection = True
+                return
+            form = parse_qs(raw.decode("latin-1"))
             answer = (form.get("answer") or [""])[0]
             who, ok = approver._who(self.headers)
             if not ok:  # neither the arguments nor an answer without a proven approver

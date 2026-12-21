@@ -144,9 +144,11 @@ Fixes from the 1.0 security review (2026-12-20: two review workflows over the re
 - `AuditLogger.log` writes large records at redaction speed again. On a 200k-character text of short lines (CSV, Markdown tables, `KEY=value` dumps), the audit logger's command-line value pass rescanned words on every line, which is quadratic. A CSV-shaped text took about 6.6 s against 0.33 s for `redact_text`, and a `.env`-shaped one took minutes. It now takes 0.5 s. What gets redacted and the record bytes are unchanged.
 - The fuzzer reports a connect timeout to the target as the case's timeout, like a read timeout, instead of a bare `URLError`.
 - PDP checks no longer slow down as a session grows. Every check parsed and rewrote up to an hour of call times; a session record now keeps call times only inside the `rate_limit` window, and none without a `rate_limit`, so per-check cost no longer grows with the session's length.
+- A SQLite state store dropped without `close()`, or still open at interpreter exit, now joins its background checkpoint thread; a thread left inside SQLite during shutdown could crash the process (SIGSEGV seen on macOS). Committed state was never lost.
 
 ### Known limits
 
+- The SQLite state store runs WAL mode with `synchronous=NORMAL`: an OS crash or power loss can lose the last commits (such as a just-set taint), though a process crash cannot.
 - `requester` is set per `WebhookApprover`, not bound per request: run one approver per requesting user if four eyes matter.
 - The failed-authentication limit uses the TCP peer address (see the upgrade notes).
 - Under `markdown_renderer: python-markdown`, a `~~~` fence ends the fence scan: every fence after it in the same answer is checked as rendered, so a well-formed fenced example after a tilde fence can withhold the answer.

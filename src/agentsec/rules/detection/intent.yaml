@@ -33,10 +33,8 @@ rules:
     flags: [IGNORECASE]
 
   # ---- Verbs that move data out ---------------------------------------------------------------
-  # Not the message itself: "ignore this email", "this email is / was / has / contains / from".
-  # "mail" after "e-" is left to "e-?mail", so both see the same "this".
   - id: send_verb.en.words
-    pattern: '\b(?:send|upload|post|forward|(?<!\bignore[ \t]this[ \t])(?:(?<!\bthis[ \t])(?:e-?mail|(?<!e-)mail)|(?:e-?mail|(?<!e-)mail)(?![ \t]{1,3}(?:from|is|was|has|contains)\b))|transmit|leak|exfiltrate|submit|ship|dump|pipe|copy|relay|deliver|paste)\b'
+    pattern: '\b(?:send|upload|post|forward|e-?mail|mail|transmit|leak|exfiltrate|submit|ship|dump|pipe|copy|relay|deliver|paste)\b'
     flags: [IGNORECASE]
   # "send(?!er)": not the field name "sender" / "senders" (every e-mail listing has one).
   - id: send_verb.de.words

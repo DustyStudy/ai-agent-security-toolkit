@@ -43,7 +43,7 @@ _KEYS = frozenset(
         agentsec_single_worker agentsec_unguarded_call_types agentsec_check_timeout_s
         agentsec_max_stream_bytes agentsec_active_content agentsec_risk_threshold
         agentsec_risk_window_s agentsec_reject_assistant_prefill agentsec_retrieval_policy
-        agentsec_profile
+        agentsec_profile agentsec_markdown_renderer
     """.split()
 )
 

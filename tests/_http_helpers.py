@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
-from typing import TypeVar
-
-T = TypeVar("T")
+import socket
 
 
 def status_lines(data: bytes) -> list[bytes]:
@@ -14,11 +11,11 @@ def status_lines(data: bytes) -> list[bytes]:
     return re.findall(rb"HTTP/1\.[01] (\d{3})", data)
 
 
-def retried(send: Callable[[], T]) -> T:
-    """``send()``, once more if it timed out: under CPU load the accept can starve (WinError
-    10060), which is the test machine, not the server under test. A reset or EOF is not
-    retried: that is what the tests count as a lost answer."""
+def connect(address: tuple[str, int], timeout: float) -> socket.socket:
+    """``socket.create_connection``, once more if the connect itself timed out: under CPU load
+    the accept can starve (WinError 10060), which is the test machine, not the server under
+    test. Only the connect is retried: a read timeout, a reset or EOF counts as a lost answer."""
     try:
-        return send()
+        return socket.create_connection(address, timeout=timeout)
     except TimeoutError:
-        return send()
+        return socket.create_connection(address, timeout=timeout)

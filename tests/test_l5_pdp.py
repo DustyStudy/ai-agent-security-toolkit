@@ -22,7 +22,7 @@ from agentsec.pdp.client import PdpClient, allowed  # noqa: E402
 from agentsec.pdp.engine import Engine  # noqa: E402
 from agentsec.pdp.server import ENVOY_TOKEN_HEADER, PdpServer, load_tokens  # noqa: E402
 from agentsec.sandbox import Policy  # noqa: E402
-from tests._http_helpers import retried, status_lines  # noqa: E402
+from tests._http_helpers import connect, status_lines  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 VECTORS = ROOT / "sdks" / "testdata" / "vectors.json"
@@ -289,6 +289,7 @@ def server(engine):
 
 def req(srv, method, path, body=None, headers=None, raw=None):
     conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=LIVE_S)
+    conn.sock = connect(("127.0.0.1", srv.server_port), LIVE_S)
     data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
     conn.request(method, path, body=data, headers=headers or {})
     resp = conn.getresponse()
@@ -342,7 +343,7 @@ def test_server_answers_413_before_closing_on_a_large_body(server):
 
 def _answers(srv, raw: bytes) -> list[bytes]:
     """The status codes a raw request gets back, read to the server's close."""
-    with socket.create_connection(("127.0.0.1", srv.server_port), timeout=LIVE_S) as s:
+    with connect(("127.0.0.1", srv.server_port), LIVE_S) as s:
         s.sendall(raw)
         data = b""
         while chunk := s.recv(65536):
@@ -354,7 +355,7 @@ def _lost(send, want, n: int = 20) -> list:
     lost = []
     for i in range(n):
         try:
-            got = retried(send)
+            got = send()
             if got != want:
                 lost.append((i, got))
         except OSError as exc:

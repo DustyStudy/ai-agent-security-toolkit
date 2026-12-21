@@ -10,7 +10,7 @@ import pytest
 
 from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.sandbox.approvers import WebhookApprover
-from tests._http_helpers import retried, status_lines
+from tests._http_helpers import connect, status_lines
 from tests.test_l4a_policy_features import _ask, _call, _link, _Resp
 
 # Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
@@ -80,6 +80,7 @@ def test_oversized_form_gets_its_400_before_the_close(monkeypatch):
 
         def oversized() -> int:
             conn = http.client.HTTPConnection(host, port, timeout=LIVE_S)
+            conn.sock = connect((host, port), LIVE_S)
             try:
                 conn.request("POST", "/approval/x", body=b"a" * (3 << 19))
                 return conn.getresponse().status
@@ -89,7 +90,7 @@ def test_oversized_form_gets_its_400_before_the_close(monkeypatch):
         lost = []
         for i in range(20):
             try:
-                if (got := retried(oversized)) != 400:
+                if (got := oversized()) != 400:
                     lost.append((i, got))
             except OSError as exc:
                 lost.append((i, exc))

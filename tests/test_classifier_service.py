@@ -12,7 +12,7 @@ import pytest
 from agentsec.middleware import classifier as clf
 from agentsec.middleware.classifier import EnsembleScanner, HTTPClassifier, build_scanner, serve
 from agentsec.middleware.injection import InjectionScanner
-from tests._http_helpers import retried, status_lines
+from tests._http_helpers import connect, status_lines
 
 # Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
 LIVE_S = 30.0
@@ -82,7 +82,6 @@ def test_early_answers_reach_the_client_before_the_close(server):
     # A body over the limit (413) or chunked (411), larger than the socket buffers: closing
     # on it unread makes the OS reset the connection, and the client loses the answer (Windows).
     import http.client
-    import socket
 
     port = server.server_address[1]
     big = b"x" * (clf.MAX_BODY_BYTES + (3 << 19))  # 1.5 MiB past the limit
@@ -91,6 +90,7 @@ def test_early_answers_reach_the_client_before_the_close(server):
 
     def too_large() -> list[bytes]:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=LIVE_S)
+        conn.sock = connect(("127.0.0.1", port), LIVE_S)
         try:
             conn.request("POST", "/v1/classify", body=big)
             return [b"%d" % conn.getresponse().status]
@@ -98,7 +98,7 @@ def test_early_answers_reach_the_client_before_the_close(server):
             conn.close()
 
     def chunked() -> list[bytes]:
-        with socket.create_connection(("127.0.0.1", port), timeout=LIVE_S) as s:
+        with connect(("127.0.0.1", port), LIVE_S) as s:
             s.sendall(msg + b"%x\r\n" % len(chunk) + chunk + b"\r\n0\r\n\r\n")
             return status_lines(s.makefile("rb").readline())  # [] on EOF: lost
 
@@ -106,7 +106,7 @@ def test_early_answers_reach_the_client_before_the_close(server):
     for i in range(20):
         for want, send in (([b"413"], too_large), ([b"411"], chunked)):
             try:
-                got = retried(send)
+                got = send()
                 if got != want:
                     lost.append((want, i, got))
             except OSError as exc:

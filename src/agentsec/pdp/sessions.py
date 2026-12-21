@@ -2,7 +2,7 @@
 restart and that every replica sharing the store sees.
 
 Each session is one JSON record (``{"calls": {tool: n}, "total": n, "taint": [source]}``,
-plus ``times``, the wall-clock times of the last hour's calls for ``rate_limit``, and ``flow``,
+plus ``times``, the wall-clock times of the calls inside the ``rate_limit`` window, and ``flow``,
 the write-back data-flow fingerprints of sensitive results, hex-encoded).
 A session is changed only under its lease (``set_if_absent`` with a TTL, so a crashed
 replica's lease runs out), which threads, processes and replicas all honour. The lease is
@@ -27,7 +27,6 @@ from contextlib import contextmanager
 from typing import Any
 
 from agentsec.sandbox import Session
-from agentsec.sandbox.guard import _RATE_HISTORY_S
 from agentsec.state import StateError, StateStore
 
 __all__ = ["SessionBusy", "StoreSessions", "session_key"]
@@ -183,16 +182,20 @@ class StoreSessions:
         }
         self._write(session_id, record)
 
-    def record(self, session_id: str, call: str, untrusted: bool, *, timed: bool = True) -> None:
-        """``timed=False`` (no ``rate_limit``) stores no call time, as ToolGuard keeps none:
-        an hour of them made every check parse and rewrite a record that grew with each call."""
+    def record(
+        self, session_id: str, call: str, untrusted: bool, *, window_s: float | None = None
+    ) -> None:
+        """``window_s``: the ``rate_limit`` window; only call times inside it are kept, the
+        only ones the rate check counts. None (no ``rate_limit``) keeps none, as ToolGuard.
+        Every check parses this record, so it must not grow with the session."""
         record = self._read(session_id)
         record["calls"][call] = record["calls"].get(call, 0) + 1
         record["total"] += 1
-        now = time.time()
-        record["times"] = [t for t in record["times"] if t > now - _RATE_HISTORY_S]
-        if timed:
-            record["times"].append(now)
+        if window_s is None:
+            record["times"] = []
+        else:
+            now = time.time()
+            record["times"] = [t for t in record["times"] if t > now - window_s] + [now]
         if untrusted and call not in record["taint"]:
             record["taint"].append(call)
         self._write(session_id, record)

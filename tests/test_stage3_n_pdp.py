@@ -87,6 +87,27 @@ def test_no_rate_limit_stores_no_call_times(store: StateStore, tmp_path: Path) -
     assert len(record["times"]) == 1
 
 
+def test_call_times_are_pruned_to_the_rate_window(store: StateStore) -> None:
+    """Only the rate_limit window is kept: an hour of times at 120/60s is up to 7200 entries,
+    parsed on every check. The rate check counts only times inside the window."""
+    import json
+    import time
+
+    from agentsec.pdp.sessions import StoreSessions
+
+    sessions, sid = StoreSessions(store), "s"
+    now = time.time()
+    old = {"calls": {}, "total": 3, "taint": [], "times": [now - 3000, now - 61, now - 30]}
+    store.set(f"session:{sid}", json.dumps(old).encode())
+    with sessions.locked(sid):
+        sessions.record(sid, "ping", False, window_s=60)
+    times = json.loads(store.get(f"session:{sid}") or b"{}")["times"]
+    assert len(times) == 2 and times[0] == now - 30 and times[1] >= now
+    with sessions.locked(sid):
+        sessions.record(sid, "ping", False, window_s=None)  # no rate_limit: none appended
+    assert json.loads(store.get(f"session:{sid}") or b"{}")["times"] == []
+
+
 def test_n3_sensitive_result_to_public_sink_is_blocked(store: StateStore, tmp_path: Path) -> None:
     a, b = _engines(FLOW, store, tmp_path)
     assert a.check_tool_call("ci", {"tool": "get_ticket", "session_id": "s"})["action"] == "allow"

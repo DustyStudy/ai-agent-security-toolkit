@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from agentsec import metrics
-from agentsec._httpdrain import DRAIN_S, drain_unread
+from agentsec._httpdrain import DRAIN_S, content_length, drain_unread, has_body
 from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, authenticate, bearer_token
 from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
 from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
@@ -227,49 +227,47 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    def _chunked(self) -> bool:
+        return "chunked" in self.headers.get("Transfer-Encoding", "").lower()
+
     def _fail(self, status: int, code: str, why: str) -> None:
         self.close_connection = True
+        drain = False
         if not self._consumed:
-            # Read a body within the limit first: closing on unread data makes the OS send a
-            # reset, and the client may lose the answer (Windows does).
-            length = self.headers.get("Content-Length", "")
-            if length.isascii() and length.isdigit() and int(length) <= self.server.max_body:
+            # The body must not be left unread at close (see drain_unread): read one within
+            # the limit first, drain any other after the answer.
+            self._consumed = True
+            n = content_length(self.headers.get("Content-Length"))
+            if not self._chunked() and n is not None and n <= self.server.max_body:
                 try:
-                    self.rfile.read(int(length))
+                    self.rfile.read(n)
                 except OSError:
                     pass
-            self._consumed = True
+            else:
+                drain = has_body(self.headers)
         self._send(status, decision("block", code, [why]))
-
-    def _reject(self, status: int, code: str, why: str) -> None:
-        """Answer a request whose body will not be read, then drain it (see drain_unread)."""
-        self._consumed = True
-        self._fail(status, code, why)
-        try:
-            self.wfile.flush()
-        except OSError:
-            return
-        drain_unread(
-            self.request,
-            self.headers.get("Content-Length"),
-            max_s=min(DRAIN_S, self.server.io_timeout_s),
-        )
+        if drain:
+            try:
+                self.wfile.flush()
+            except OSError:
+                return
+            drain_unread(self.request, self.headers, max_s=min(DRAIN_S, self.server.io_timeout_s))
 
     def _body(self) -> bytes | None:
-        self._consumed = True
-        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-            self._reject(
+        if self._chunked():
+            self._fail(
                 411, "pdp.bad_request", "chunked bodies are not accepted; send Content-Length"
             )
             return None
-        length = self.headers.get("Content-Length")
-        if length is None or not (length.isascii() and length.isdigit()):
-            self._reject(411, "pdp.bad_request", "Content-Length required")
+        n = content_length(self.headers.get("Content-Length"))
+        if n is None:
+            self._fail(411, "pdp.bad_request", "Content-Length required")
             return None
-        if int(length) > self.server.max_body:
-            self._reject(413, "pdp.too_large", f"body over {self.server.max_body} bytes")
+        if n > self.server.max_body:
+            self._fail(413, "pdp.too_large", f"body over {self.server.max_body} bytes")
             return None
-        raw = self.rfile.read(int(length))
+        self._consumed = True
+        raw = self.rfile.read(n)
         self._deadline.cancel()  # the request is in: checking it may take longer
         return raw
 

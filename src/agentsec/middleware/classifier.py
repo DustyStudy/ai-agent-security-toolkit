@@ -352,13 +352,7 @@ def serve(
                 self.wfile.flush()
             except OSError:
                 return
-            # The body is over MAX_BODY_BYTES: drain past it, so the close does not reset.
-            drain_unread(
-                self.request,
-                self.headers.get("Content-Length"),
-                max_bytes=2 * MAX_BODY_BYTES,
-                max_s=min(DRAIN_S, self.timeout or DRAIN_S),
-            )
+            drain_unread(self.request, self.headers, max_s=min(DRAIN_S, self.timeout or DRAIN_S))
 
         def _authorized(self) -> bool:
             if not token:
@@ -374,7 +368,7 @@ def serve(
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path != "/v1/classify":
-                return self._send(404, {"error": "not found"})
+                return self._reject(404, {"error": "not found"})
             if not self._authorized():
                 return self._reject(401, {"error": "unauthorized"})
             try:

@@ -344,7 +344,7 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
                     self.wfile.flush()
                 except OSError:
                     return
-                drain_unread(self.request, self.headers.get("Content-Length"))
+                drain_unread(self.request, self.headers)
                 return
             form = parse_qs(self.rfile.read(length).decode("latin-1"))
             answer = (form.get("answer") or [""])[0]

@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from agentsec._httpdrain import drain_unread
+from agentsec._httpdrain import conflicting_framing, drain_unread
 from agentsec.sandbox.policy_hook import NoRedirect as _NoRedirect
 from agentsec.sandbox.policy_hook import check_headers as _check_headers
 from agentsec.sandbox.policy_hook import opener as _opener
@@ -338,7 +338,7 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if token is None or not 0 <= length <= _MAX_FORM:
+            if token is None or not 0 <= length <= _MAX_FORM or conflicting_framing(self.headers):
                 self._send(400, "bad request", close=True)
                 try:
                     self.wfile.flush()

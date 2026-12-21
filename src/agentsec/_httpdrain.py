@@ -21,6 +21,14 @@ def content_length(value: str | None) -> int | None:
     return None
 
 
+def conflicting_framing(headers: Message) -> bool:
+    """Transfer-Encoding and Content-Length both present: refused with 400 (RFC 9112 6.1), as
+    two parsers may frame the body differently (request smuggling)."""
+    return headers.get("Transfer-Encoding") is not None and (
+        headers.get("Content-Length") is not None
+    )
+
+
 def has_body(headers: Message) -> bool:
     """Whether the request says it carries a body (chunked, or any Content-Length)."""
     return "chunked" in (headers.get("Transfer-Encoding") or "").lower() or (

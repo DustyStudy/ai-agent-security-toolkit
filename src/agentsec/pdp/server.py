@@ -34,7 +34,13 @@ from pathlib import Path
 from typing import Any
 
 from agentsec import metrics
-from agentsec._httpdrain import DRAIN_S, content_length, drain_unread, has_body
+from agentsec._httpdrain import (
+    DRAIN_S,
+    conflicting_framing,
+    content_length,
+    drain_unread,
+    has_body,
+)
 from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, authenticate, bearer_token
 from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
 from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
@@ -254,6 +260,9 @@ class _Handler(BaseHTTPRequestHandler):
             drain_unread(self.request, self.headers, max_s=min(DRAIN_S, self.server.io_timeout_s))
 
     def _body(self) -> bytes | None:
+        if conflicting_framing(self.headers):
+            self._fail(400, "pdp.bad_request", "Transfer-Encoding with Content-Length")
+            return None
         if self._chunked():
             self._fail(
                 411, "pdp.bad_request", "chunked bodies are not accepted; send Content-Length"

@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agentsec import metrics, profiles
-from agentsec._httpdrain import DRAIN_S, drain_unread
+from agentsec._httpdrain import DRAIN_S, conflicting_framing, drain_unread
 from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
 from agentsec.types import Action, Outcome, action_for_risk, check_tiers
 
@@ -371,6 +371,8 @@ def serve(
                 return self._reject(404, {"error": "not found"})
             if not self._authorized():
                 return self._reject(401, {"error": "unauthorized"})
+            if conflicting_framing(self.headers):
+                return self._reject(400, {"error": "Transfer-Encoding with Content-Length"})
             try:
                 length = int(self.headers.get("Content-Length", ""))
             except ValueError:

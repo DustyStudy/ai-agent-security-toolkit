@@ -1,6 +1,6 @@
 # Release checklist: 0.26.0
 
-The release tracker for the next version. Each criterion has a pass/fail check that someone else can rerun. Keep it current: a later session picks up from the Status and Evidence columns. Earlier trackers are in git history (`git show v0.25.0:RELEASE_CHECKLIST.md`; `git show v0.24.0:RELEASE_CHECKLIST.md`; `git show v0.23.0:RELEASE_CHECKLIST.md`; `git show v0.22.0:RELEASE_CHECKLIST.md`; `git show v0.21.0:RELEASE_CHECKLIST.md`; `git show v0.20.0:RELEASE_CHECKLIST.md`; `git show v0.19.0:RELEASE_CHECKLIST.md`; `git show v0.16.2:RELEASE_CHECKLIST.md` for 0.16.x).
+The tracker of the last completed release (0.26.0); the 1.0.0 release session replaces its header, criteria and evidence. "How a release is published" below is current for 1.0.0. Each criterion has a pass/fail check that someone else can rerun. Keep it current: a later session picks up from the Status and Evidence columns. Earlier trackers are in git history (`git show v0.25.0:RELEASE_CHECKLIST.md`; `git show v0.24.0:RELEASE_CHECKLIST.md`; `git show v0.23.0:RELEASE_CHECKLIST.md`; `git show v0.22.0:RELEASE_CHECKLIST.md`; `git show v0.21.0:RELEASE_CHECKLIST.md`; `git show v0.20.0:RELEASE_CHECKLIST.md`; `git show v0.19.0:RELEASE_CHECKLIST.md`; `git show v0.16.2:RELEASE_CHECKLIST.md` for 0.16.x).
 
 - **Release branch:** `release/0.26.0` (PR into `main`; requested through the review's main session on 2026-12-19: release PR, merge when green, tag `v0.26.0` on the merge commit; the `pypi` approvals are the maintainer's)
 - **Baseline:** `main` at `def2d971`: 0.25.0 + #331 (flaky audit check) + #344 (all Dec 19 lane work) + #347 (the three-round Dec 19 security review)
@@ -187,11 +187,12 @@ Pushing a `vX.Y.Z` tag on a commit of `main` starts two workflows. Both first re
 (`ci.yml` as a reusable workflow) on the tagged commit, and refuse a tag that is not on `main` or does
 not match `pyproject.toml`.
 
-- `release.yml`: build, SBOM, provenance attestation, GitHub Release, then PyPI through trusted
-  publishing (OIDC; no PyPI token is stored anywhere). From 0.26.0 one upload step sends two
-  projects: exactly four files named for the tag's version (the job fails on anything else), in
-  sorted order, so `agentsec-fuzz` reaches PyPI before `ai-agent-security-toolkit`, whose `fuzz`
-  extra pins it. There is no `skip-existing`: if an upload fails part way, release a new version
+- `release.yml`: build, SBOM, provenance attestation, cosign keyless signatures (a
+  `<file>.cosign.bundle` for every artifact, verified before publication), GitHub Release, then
+  PyPI through trusted publishing (OIDC; no PyPI token is stored anywhere). From 1.0.0 one upload
+  step sends four projects: exactly eight files named for the tag's version (the job fails on
+  anything else), `agentsec-fuzz`, `agentsec-litellm` and `agentsec-scan` before
+  `ai-agent-security-toolkit`, whose `fuzz`, `litellm` and `scan` extras pin them. There is no `skip-existing`: if an upload fails part way, release a new version
   rather than rerunning. Each project needs its own trusted publisher on PyPI naming `release.yml`
   and the `pypi` environment.
 - `image.yml`: build, smoke test, Trivy scan, push to ghcr.io with the workflow's own `GITHUB_TOKEN`,

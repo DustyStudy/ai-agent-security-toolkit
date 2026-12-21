@@ -87,7 +87,7 @@ Scanning and output validation scale with text length; the tool guard does not. 
 - Releases are built by a tag-triggered workflow that attaches a CycloneDX SBOM and a SLSA build provenance attestation. Verify an artifact with `gh attestation verify <file> --repo DustyStudy/ai-agent-security-toolkit`.
 - Runtime dependencies are `PyYAML` and `jsonschema`. Optional extras: `anthropic`, `mcp`, `langchain`, `langgraph`, `litellm`, `gateway`, `redis`, `classifier`, `cedar`, `audit`, `otel`, `pdp`, `bedrock` and `fuzz` (the separate `agentsec-fuzz` distribution). The `saml` extra was removed in 0.26.0.
 - CI runs CodeQL, dependency review (high-severity and GPL/AGPL licence gates) and an OpenSSF Scorecard workflow, Dependabot keeps dependencies current, and tests run on Linux, Windows and macOS.
-- The version is below 1.0, so minor releases may change public APIs. Pin a version and read the [changelog](../CHANGELOG.md) before upgrading.
+- From 1.0 the stable API follows semantic versioning ([API.md](API.md)), but the gateway is Preview and may change in a minor release. Pin a version and read the [changelog](../CHANGELOG.md) before upgrading.
 
 ## Network egress and DNS filtering
 

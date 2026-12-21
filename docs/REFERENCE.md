@@ -455,12 +455,18 @@ client = OpenAI(base_url="https://llm-gateway.corp.example/v1", api_key="unused"
 
 Setup, every setting and the failure table are in [docs/GATEWAY.md](GATEWAY.md), and the threat model and design are in [docs/design/GATEWAY.md](design/GATEWAY.md).
 
-### Gateway config keys (0.26.0)
+### Gateway config keys (1.0.0)
+
+The stable ones are listed under [Frozen keys](GATEWAY.md#frozen-keys).
 
 | Key | Meaning |
 |---|---|
 | `identity.mode` | `header` (default), `proxy_jwt` or `mtls` |
-| `identity.proxy_jwt.{header, issuer, audience, jwks_url, algorithms, user_claim, groups_claim, jwks_cache_s, leeway_s}` | verify the proxy's signed assertion; `user_claim` defaults to `email`, `groups_claim` to `groups`, `jwks_cache_s` to 600 (at least 180), `leeway_s` to 60 |
+| `identity.header_secret` | `env:NAME` or `file:/path`; required in header mode (the gateway refuses to start without it) |
+| `identity.proxy_jwt.{header, issuer, audience, jwks_url, algorithms, user_claim, groups_claim, jwks_cache_s, leeway_s, replay_cache, email_verified_by_issuer}` | verify the proxy's signed assertion; `user_claim` defaults to `email` (needs `email_verified: true` unless `email_verified_by_issuer`), `groups_claim` to `groups`, `jwks_cache_s` to 600 (at least 180), `leeway_s` to 10 (at most 60), `replay_cache` to false |
+| `state.{url, allow_plaintext_redis}` | the state store for the replay cache, the auth failure limit, MCP taint and the risk window ([STATE.md](STATE.md)) |
+| `listen.auth_failures_per_min` | failed authentications per client address per minute before `429` (default 60, 0 = off) |
+| `audit.fsync` | write each record to disk before the call returns |
 | `identity.mtls.{ca_file, allowed_cns}` | client-certificate identity; the listener requires client certificates |
 | `shared_state.{redis, key_prefix, replica_id, lease_s}` | Redis (an `env:` or `file:` reference), prefix (default `agentsec:`), replica id, lease seconds (default 30, 3 to 600) |
 | `plugins.allow` | allowed `<group>:<name>` plugins; default empty |

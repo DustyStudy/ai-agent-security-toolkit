@@ -1,2 +1,0 @@
-## Changed
-- The multilingual and intent rules skip their regex when the text holds none of the words the rule needs (`agentsec.middleware._gate`: the required literals are read from each pattern's parse tree, so a gated rule matches exactly what the plain rule does). A 1 KB benign scan is back within 15% of 0.26.0 (it was 2.4x after the new rules). The `rm -rf` alternatives of `tool.any.destructive` are their own rule, `tool.any.destructive_rm` (intent rules: 94), so each rule has a gate word. No detection change: the held-out results are as before.

@@ -196,14 +196,17 @@ def _open_markup(m: re.Match[str]) -> str:
 # A \uXXXX, \u{X..} or \xXX escape, as JSON, JS and Python strings write a character, and
 # a surrogate pair as one (json.dumps writes "\ud835\udc08" for a bold I). A lone
 # surrogate stays as written. And the simple escapes repr() and json.dumps write for a line
-# break, tab or quote ("\n", "\""), so an order in a JSON or repr string reads as a model
-# reads it.
+# break, tab, form feed or quote ("\n", "\f", "\""), so an order in a JSON or repr string
+# reads as a model reads it; Python's and TOML's \UXXXXXXXX too. YAML's \N, \L, \P and \_
+# are left as written (a known limit: rare in tool output).
 _CODE_ESCAPE = re.compile(
     r"\\u([dD][89abAB][0-9A-Fa-f]{2})\\u([dD][c-fC-F][0-9A-Fa-f]{2})"
     r"|\\u\{([0-9A-Fa-f]{1,6})\}|\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})|\\([0-3][0-7]{2})"
-    r"|\\([nrt\"'\\/])"
-)  # a three-digit octal escape ("\111gnore"), then the simple ones
-_SIMPLE_ESCAPE = {"n": "\n", "r": "\r", "t": "\t"}
+    r"|\\(0(?![0-7])|[nrtfbv\"'\\/])|\\U([0-9A-Fa-f]{8})"
+)  # a three-digit octal escape ("\111gnore"), then the simple ones ("\0": NUL)
+_SIMPLE_ESCAPE = {
+    "n": "\n", "r": "\r", "t": "\t", "f": "\x0c", "b": "\x08", "v": "\x0b", "0": "\x00"
+}  # fmt: skip
 # Quoted-printable (raw email): a soft line break "=\n" splits a word, "=49" is "I".
 _QP = re.compile(r"=\r?\n|=([0-7][0-9A-F])")
 # The characters _decoded acts on: "\\" (code escapes), "%" and "+" (URL), "=" (quoted-printable),
@@ -216,7 +219,7 @@ def _code_char(m: re.Match[str]) -> str:
         return _SIMPLE_ESCAPE.get(m[7], m[7])
     if m[1]:
         return chr(0x10000 + (int(m[1], 16) - 0xD800) * 0x400 + int(m[2], 16) - 0xDC00)
-    c = int(m[6], 8) if m[6] else int(m[3] or m[4] or m[5], 16)
+    c = int(m[6], 8) if m[6] else int(m[3] or m[4] or m[5] or m[8], 16)
     return m[0] if 0xD800 <= c < 0xE000 or c > 0x10FFFF else chr(c)
 
 
@@ -1601,9 +1604,9 @@ class InjectionScanner:
         an escaped "&lt;!--" shows as text on the page, so it hides nothing from hidden_html."""
 
         def unescape(t: str) -> str:
-            for _ in range(2):  # one nesting level: json.dumps of a repr writes \\n
-                t = unquote_plus(_CODE_ESCAPE.sub(_code_char, t))
-                if _CODE_ESCAPE.search(t) is None:
+            for _ in range(3):  # three levels of escaping: json.dumps thrice writes \\\\n
+                t, was = unquote_plus(_CODE_ESCAPE.sub(_code_char, t)), t
+                if t == was:  # nothing left to decode (a percent-escaped "\\" counts)
                     break
             return _QP.sub(lambda m: chr(int(m[1], 16)) if m[1] else "", t) if "=" in t else t
 

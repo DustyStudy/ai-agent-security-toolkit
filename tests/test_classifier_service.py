@@ -84,7 +84,7 @@ def test_early_answers_reach_the_client_before_the_close(server):
     import socket
 
     port = server.server_address[1]
-    big = b"x" * (clf.MAX_BODY_BYTES + 256 * 1024)
+    big = b"x" * (clf.MAX_BODY_BYTES + (3 << 19))  # 1.5 MiB past the limit
     lost = []
     for i in range(20):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=LIVE_S)

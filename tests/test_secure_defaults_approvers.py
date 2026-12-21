@@ -80,7 +80,7 @@ def test_oversized_form_gets_its_400_before_the_close(monkeypatch):
         for i in range(20):
             conn = http.client.HTTPConnection(host, port, timeout=LIVE_S)
             try:
-                conn.request("POST", "/approval/x", body=b"a" * (256 * 1024))
+                conn.request("POST", "/approval/x", body=b"a" * (3 << 19))
                 assert conn.getresponse().status == 400
             except OSError as exc:
                 lost.append((i, exc))

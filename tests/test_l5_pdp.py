@@ -344,6 +344,79 @@ def test_server_answers_413_before_closing_on_a_large_body(server):
     assert not lost, (f"{len(lost)} of 20 lost", lost[:3])
 
 
+def _answers(srv, raw: bytes) -> list[bytes]:
+    """The status codes a raw request gets back, read to the server's close."""
+    with socket.create_connection(("127.0.0.1", srv.server_port), timeout=LIVE_S) as s:
+        s.sendall(raw)
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+    return [line.split()[1] for line in data.split(b"\r\n") if line.startswith(b"HTTP/1.")]
+
+
+def _lost(send, want: int, n: int = 20) -> list:
+    lost = []
+    for i in range(n):
+        try:
+            got = send()
+            if got != want:
+                lost.append((i, got))
+        except OSError as exc:
+            lost.append((i, exc))
+    return lost
+
+
+@pytest.fixture
+def default_server(engine):
+    srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "ci"})  # default max_body (1 MiB)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_server_answers_413_on_a_body_past_the_default_max_body(default_server):
+    big = b"x" * (3 << 19)  # 1.5 MiB: over the default max_body and over a 1 MiB drain cap
+    lost = _lost(
+        lambda: req(default_server, "POST", "/v1/check/input", raw=big, headers=AUTH)[0], 413
+    )
+    assert not lost, (f"{len(lost)} of 20 lost", lost[:3])
+
+
+def test_server_early_answers_on_an_unread_body_reach_the_client(default_server):
+    big = b"x" * (3 << 19)
+    for path, headers, want in (
+        ("/v1/check/input", {}, 401),  # no token: answered before the body
+        ("/nope", AUTH, 404),
+    ):
+        lost = _lost(
+            lambda p=path, h=headers: req(default_server, "POST", p, raw=big, headers=h)[0], want
+        )
+        assert not lost, (path, f"{len(lost)} of 20 lost", lost[:3])
+
+
+def test_server_chunked_with_a_content_length_gets_one_411(default_server):
+    head = "".join(f"{k}: {v}\r\n" for k, v in AUTH.items()).encode()
+    start = b"POST /v1/check/input HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n" + head
+    # A Content-Length too long for int() (over 4300 digits): one 411, not a 411 then a 500.
+    huge = start + b"Content-Length: " + b"9" * 5000 + b"\r\n\r\n1\r\nx\r\n0\r\n\r\n"
+    assert _answers(default_server, huge) == [b"411"]
+    # Content-Length does not apply to a chunked body: CL 0 must not stop the drain.
+    chunk = b"x" * (256 * 1024)
+    body = b"%x\r\n" % len(chunk) + chunk + b"\r\n0\r\n\r\n"
+    lost = _lost(
+        lambda: _answers(default_server, start + b"Content-Length: 0\r\n\r\n" + body), [b"411"]
+    )
+    assert not lost, (f"{len(lost)} of 20 lost", lost[:3])
+
+
+def test_server_answers_a_huge_digit_content_length(default_server):
+    # Unauthorized, so _fail sees the length first: int() of 5000 digits raised and nothing
+    # was answered at all.
+    raw = b"POST /v1/check/input HTTP/1.1\r\nHost: x\r\nContent-Length: " + b"9" * 5000
+    assert _answers(default_server, raw + b"\r\n\r\nxx") == [b"401"]
+
+
 def test_server_drops_a_stalled_oversized_body_within_the_drain_deadline(engine):
     srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "ci"}, max_concurrent=1)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -356,17 +429,15 @@ def test_server_drops_a_stalled_oversized_body_within_the_drain_deadline(engine)
         s.sendall(msg.encode() + b"x" * 10)  # then stalls
         started = time.monotonic()
         assert s.makefile("rb").readline().split()[1] == b"413"
-        # The client stays stalled; the only slot frees once the drain gives up on it.
-        while True:
-            try:
-                if req(srv, "GET", "/healthz")[0] == 200:
-                    break
-            except OSError:  # refused while the slot is held
-                time.sleep(0.05)
+        # The client stays stalled; the only slot frees once the drain gives up on it. Timed on
+        # the server's own semaphore: no new connection, so no loopback SYN retry in the way.
+        assert srv.slots.acquire(timeout=LIVE_S), "the slot was never freed"
         held = time.monotonic() - started
+        srv.slots.release()
         s.close()
         # The drain deadline (1 s) plus a margin, far under io_timeout_s (10 s).
         assert held < 1.0 + 2.0, held
+        assert req(srv, "GET", "/healthz")[0] == 200
     finally:
         srv.shutdown()
         srv.server_close()

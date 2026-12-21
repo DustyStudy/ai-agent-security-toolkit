@@ -654,3 +654,29 @@ def test_bundle_verify_still_checks_a_present_key_and_the_reference(tmp_path, mo
     (root / "policies" / "eng.yaml").write_text("version: 1\n")  # signature still checked
     monkeypatch.delenv("AGENTSEC_TEST_DLP_KEY")
     assert main(["bundle", "verify", str(root), "--public-key", str(pub(tmp_path))]) == 1
+
+
+def _renderers(policy):
+    """The markdown renderer of every answer validator that reads fences."""
+    return {
+        v.markdown_renderer
+        for v in policy.output_guard.validators
+        if hasattr(v, "markdown_renderer")
+    }
+
+
+def test_a_bundle_entry_output_markdown_renderer_reaches_its_guard(tmp_path):
+    extra = (
+        "# a column-0 comment, so manifest()'s dedent keeps the entry's indent\n"
+        "  - group: docs\n"
+        "    tools: policies/eng.yaml\n"
+        "    models: [local]\n"
+        "    output: {markdown_renderer: python-markdown}\n"
+    )
+    policies = load(make_bundle(tmp_path / "b", extra_entries=extra))
+    assert _renderers(policies.resolve(["docs"])) == {"python-markdown"}
+    assert _renderers(policies.resolve(["eng"])) == {"commonmark"}  # gateway default
+
+    bad = extra.replace("python-markdown", "gfm")
+    with pytest.raises(BundleError, match="markdown_renderer"):
+        load(make_bundle(tmp_path / "c", extra_entries=bad))

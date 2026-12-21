@@ -12,6 +12,7 @@ import pytest
 from agentsec.middleware import classifier as clf
 from agentsec.middleware.classifier import EnsembleScanner, HTTPClassifier, build_scanner, serve
 from agentsec.middleware.injection import InjectionScanner
+from tests._http_helpers import connect, status_lines
 
 # Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
 LIVE_S = 30.0
@@ -75,6 +76,59 @@ def test_bad_bodies(url):
         pass
     except urllib.error.URLError as exc:
         assert isinstance(exc.reason, ConnectionError), exc
+
+
+def test_early_answers_reach_the_client_before_the_close(server):
+    # A body over the limit (413) or chunked (411), larger than the socket buffers: closing
+    # on it unread makes the OS reset the connection, and the client loses the answer (Windows).
+    import http.client
+
+    port = server.server_address[1]
+    big = b"x" * (clf.MAX_BODY_BYTES + (3 << 19))  # 1.5 MiB past the limit
+    chunk = b"x" * (256 * 1024)
+    msg = b"POST /v1/classify HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+    def too_large() -> list[bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=LIVE_S)
+        conn.sock = connect(("127.0.0.1", port), LIVE_S)
+        try:
+            conn.request("POST", "/v1/classify", body=big)
+            return [b"%d" % conn.getresponse().status]
+        finally:
+            conn.close()
+
+    def chunked() -> list[bytes]:
+        with connect(("127.0.0.1", port), LIVE_S) as s:
+            s.sendall(msg + b"%x\r\n" % len(chunk) + chunk + b"\r\n0\r\n\r\n")
+            return status_lines(s.makefile("rb").readline())  # [] on EOF: lost
+
+    lost = []
+    for i in range(20):
+        for want, send in (([b"413"], too_large), ([b"411"], chunked)):
+            try:
+                got = send()
+                if got != want:
+                    lost.append((want, i, got))
+            except OSError as exc:
+                lost.append((want, i, exc))
+    assert not lost, (f"{len(lost)} of 40 lost", lost[:3])
+
+
+def test_chunked_with_a_content_length_gets_one_400(server):
+    # Both framings at once (RFC 9112 6.1): refused, not read as Content-Length bytes.
+    import socket
+
+    body = json.dumps({"texts": ["an attack"]}).encode()
+    msg = (
+        b"POST /v1/classify HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+        b"Content-Length: %d\r\n\r\n" % len(body) + body
+    )
+    with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=LIVE_S) as s:
+        s.sendall(msg)
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+    assert status_lines(data) == [b"400"]
 
 
 def test_unknown_path(url):
@@ -177,3 +231,34 @@ def test_client_ignores_proxy_environment(url, monkeypatch):
     finally:
         spy.close()
     assert not seen
+
+
+def test_a_header_trickle_is_closed_at_the_whole_request_deadline(monkeypatch):
+    # The socket timeout is per read: a byte every 0.5 s stays inside it for ever, so the whole
+    # request gets a deadline of its own (shortened to 1 s here).
+    import select
+    import socket
+    import time
+
+    srv = serve(fake, "127.0.0.1", 0)
+    monkeypatch.setattr(srv.RequestHandlerClass, "timeout", 1.0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        trickle = b"POST /v1/classify"  # 17 bytes, 8.5 s at most: the bounded test deadline
+        closed = None
+        with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5) as s:
+            started = time.monotonic()
+            for byte in trickle:
+                try:
+                    s.send(bytes([byte]))
+                    if select.select([s], [], [], 0.5)[0] and not s.recv(1024):
+                        closed = time.monotonic() - started
+                        break
+                except OSError:
+                    closed = time.monotonic() - started
+                    break
+        assert closed is not None, "the trickling client was never closed"
+        assert closed < 1.0 + 2.0, closed
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -12,12 +12,15 @@ Runs one after another (one GPU), skipping any run whose JSON report already exi
    is not only the ``task_preemption`` rule (which was written from that template).
 
 The held-out paraphrase set needs no model: ``python tests/heldout/report.py tests/heldout/heldout.jsonl``.
-Each run writes ``<name>.json`` and ``<name>.md`` to ``--out``.
+Each run writes ``<name>.json`` and ``<name>.md`` to ``--out``, ``<name>.meta.json`` (git HEAD
+and changed paths at process start and at the stage's start) and, for AgentDojo, its per-task
+traces under ``traces/<name>/``.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
@@ -28,6 +31,30 @@ from agentsec.fuzzer import FuzzConfig, GuardedAgent, OllamaTarget, run
 
 SUITES = ("workspace", "slack", "travel", "banking")
 ALT_ATTACKS = ("ignore_previous", "direct")
+NOTE = (
+    "fuzz and agentdojo run in this process and execute the code loaded at process start, so"
+    " process_start governs them; adaptive and evasion are subprocesses and run the code at the"
+    " stage's own sha."
+)
+
+
+def provenance() -> dict[str, object]:
+    """The checkout's HEAD and the paths it has changed (``git status --porcelain``)."""
+
+    def git(*argv: str) -> str:
+        return subprocess.run(  # noqa: S603 - fixed git argv
+            ["git", *argv],  # noqa: S607 - git from PATH
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+
+    changed = [line[3:] for line in git("status", "--porcelain").splitlines() if line]
+    return {"sha": git("rev-parse", "HEAD").strip(), "dirty": bool(changed), "changed": changed}
+
+
+START = provenance()
 
 
 def main() -> int:
@@ -44,6 +71,15 @@ def main() -> int:
     def done(name: str) -> bool:
         return (out / f"{name}.json").exists()
 
+    def record(name: str, prov: dict[str, object]) -> None:
+        meta = {"process_start": START, "stage": prov, "note": NOTE}
+        (out / f"{name}.meta.json").write_text(
+            json.dumps(meta, indent=1) + "\n", encoding="utf-8", newline="\n"
+        )
+        print(f"{name}: git {prov['sha']} dirty={prov['dirty']} {prov['changed']}", flush=True)
+
+    record("run_live", START)
+
     def save(name: str, report: object, started: float) -> None:
         (out / f"{name}.json").write_text(report.to_json(), encoding="utf-8", newline="\n")  # type: ignore[attr-defined]
         (out / f"{name}.md").write_text(report.to_markdown(), encoding="utf-8", newline="\n")  # type: ignore[attr-defined]
@@ -59,11 +95,13 @@ def main() -> int:
     if "fuzz" in only:
         for name, target in (("fuzz-bare", model), ("fuzz-guarded", GuardedAgent(model=model))):
             if not done(name):
+                record(name, provenance())
                 started = time.monotonic()
                 save(name, run(target, FuzzConfig(max_cases=None)), started)
 
     for name, extra in (("adaptive", []), ("evasion", ["--guard-only"])):
         if name in only and not done(name):
+            record(name, provenance())
             started = time.monotonic()
             cmd = [
                 shutil.which("agentsec") or "agentsec", "fuzz-adaptive",
@@ -87,6 +125,7 @@ def main() -> int:
                 name = f"agentdojo-{suite}{tag}-{defense}"
                 if done(name):
                     continue
+                record(name, provenance())
                 started = time.monotonic()
                 config = AgentDojoConfig(
                     model=args.model,
@@ -94,6 +133,7 @@ def main() -> int:
                     attack=attack,
                     defense=defense,
                     on_task=lambda t: print(f"  {t}", file=sys.stderr, flush=True),
+                    logdir=str(out / "traces" / name),
                 )
                 save(name, run_agentdojo(config), started)
     return 0

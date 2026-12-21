@@ -23,17 +23,23 @@ from __future__ import annotations
 
 import hashlib
 import json
-import socket
 import ssl
 import sys
-import threading
 import time
 from collections.abc import Mapping
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from agentsec import metrics
+from agentsec._httpserve import (
+    DRAIN_S,
+    CappedServer,
+    DeadlineHandler,
+    conflicting_framing,
+    content_length,
+    drain_unread,
+    has_body,
+)
 from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, authenticate, bearer_token
 from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
 from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
@@ -61,8 +67,7 @@ def _folds_to(method: str, target: str = "tools/call") -> bool:
     return method.casefold() == target or method.lower() == target
 
 
-class PdpServer(ThreadingHTTPServer):
-    daemon_threads = True
+class PdpServer(CappedServer):
     request_queue_size = 128
 
     def __init__(
@@ -97,12 +102,11 @@ class PdpServer(ThreadingHTTPServer):
         self.io_timeout_s = io_timeout_s
         if caller_concurrent < 1 or (requests_per_minute is not None and requests_per_minute < 1):
             raise ValueError("per-caller quotas must be at least 1")
-        self.slots = threading.BoundedSemaphore(max_concurrent)
         self.tls = tls
         self.envoy_identity_header = envoy_identity_header
         self.caller_concurrent = caller_concurrent
         self.requests_per_minute = requests_per_minute
-        super().__init__(address, _Handler)
+        super().__init__(address, _Handler, max_concurrent=max_concurrent)
 
     def get_request(self) -> tuple[Any, Any]:
         sock, addr = self.socket.accept()
@@ -111,24 +115,6 @@ class PdpServer(ThreadingHTTPServer):
             # would let one silent client stall every accept.
             sock = self.tls.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
         return sock, addr
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        # The slot is taken here, before a thread starts, so a client stalling in the TLS
-        # handshake or the headers holds a slot too: never more than max_concurrent threads.
-        if not self.slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self.slots.release()
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self.slots.release()
 
     def caller(self, presented: str | None) -> str | None:
         """The caller a static token names (the Envoy path), or None. A per-session credential
@@ -178,31 +164,19 @@ class PdpServer(ThreadingHTTPServer):
             pass  # the count expires on its own
 
 
-class _Handler(BaseHTTPRequestHandler):
+class _Handler(DeadlineHandler):
     server: PdpServer
     protocol_version = "HTTP/1.1"
     server_version = "agentsec-pdp"
     sys_version = ""
     _consumed = False  # whether the request body has been read
 
+    def deadline_s(self) -> float:
+        return self.server.io_timeout_s
+
     def setup(self) -> None:
-        super().setup()
-        self.request.settimeout(self.server.io_timeout_s)
-        # The timeout above is per read: a client sending a byte just inside it would hold its
-        # slot for ever. So the whole request (TLS handshake, headers, body) gets io_timeout_s.
-        self._deadline = threading.Timer(self.server.io_timeout_s, self._expire)
-        self._deadline.daemon = True
-        self._deadline.start()
-
-    def _expire(self) -> None:
-        try:
-            socket.socket.shutdown(self.request, socket.SHUT_RDWR)  # the raw socket, TLS or not
-        except OSError:
-            pass
-
-    def finish(self) -> None:
-        self._deadline.cancel()
-        super().finish()
+        super().setup()  # also starts the whole-request deadline
+        self.request.settimeout(self.server.io_timeout_s)  # per read
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
         sys.stderr.write(f"agentsec pdp: {self.address_string()} {format % args}\n")
@@ -226,35 +200,50 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    def _chunked(self) -> bool:
+        return "chunked" in self.headers.get("Transfer-Encoding", "").lower()
+
     def _fail(self, status: int, code: str, why: str) -> None:
         self.close_connection = True
+        drain = False
         if not self._consumed:
-            # Read a body within the limit first: closing on unread data makes the OS send a
-            # reset, and the client may lose the answer (Windows does).
-            length = self.headers.get("Content-Length", "")
-            if length.isascii() and length.isdigit() and int(length) <= self.server.max_body:
+            # The body must not be left unread at close (see drain_unread): read one within
+            # the limit first, drain any other after the answer.
+            self._consumed = True
+            n = content_length(self.headers.get("Content-Length"))
+            if not self._chunked() and n is not None and n <= self.server.max_body:
                 try:
-                    self.rfile.read(int(length))
+                    self.rfile.read(n)
                 except OSError:
                     pass
-            self._consumed = True
+            else:
+                drain = has_body(self.headers)
         self._send(status, decision("block", code, [why]))
+        if drain:
+            try:
+                self.wfile.flush()
+            except OSError:
+                return
+            drain_unread(self.request, self.headers, max_s=min(DRAIN_S, self.server.io_timeout_s))
 
     def _body(self) -> bytes | None:
-        self._consumed = True
-        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+        if conflicting_framing(self.headers):
+            self._fail(400, "pdp.bad_request", "Transfer-Encoding with Content-Length")
+            return None
+        if self._chunked():
             self._fail(
                 411, "pdp.bad_request", "chunked bodies are not accepted; send Content-Length"
             )
             return None
-        length = self.headers.get("Content-Length")
-        if length is None or not (length.isascii() and length.isdigit()):
+        n = content_length(self.headers.get("Content-Length"))
+        if n is None:
             self._fail(411, "pdp.bad_request", "Content-Length required")
             return None
-        if int(length) > self.server.max_body:
+        if n > self.server.max_body:
             self._fail(413, "pdp.too_large", f"body over {self.server.max_body} bytes")
             return None
-        raw = self.rfile.read(int(length))
+        self._consumed = True
+        raw = self.rfile.read(n)
         self._deadline.cancel()  # the request is in: checking it may take longer
         return raw
 

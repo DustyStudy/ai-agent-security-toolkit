@@ -36,7 +36,7 @@ def test_escaped_comment_still_not_hidden_html() -> None:
 
 def test_nfkc_expansion_is_capped() -> None:
     s = InjectionScanner(max_scan_chars=1000)
-    norm, _, _, cut = s._views("㎯" * 1000, s.max_scan_chars)  # 6 characters each in NFKC
+    norm, _, _, cut, _ = s._views("㎯" * 1000, s.max_scan_chars)  # 6 characters each in NFKC
     assert cut and len(norm) <= 1000
     assert s.scan("㎯" * 1000).truncated
     assert not s.scan("a" * 1000).truncated

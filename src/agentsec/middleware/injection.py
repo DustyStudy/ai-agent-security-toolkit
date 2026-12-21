@@ -1315,6 +1315,11 @@ _RAW_ONLY = frozenset({"hidden_html", "fake_system_tag", "hidden_carrier"})
 # What the nested scan may not count alone: a decoded blob that only holds a blob or invisible
 # characters is no order.
 _DECODE_WEAK = frozenset({"encoded_blob", "hidden_characters"})
+# Not read in the wide-gap view, which deletes every single space and so joins prose words
+# into a 60-letter run ("ignfocusedontheunique...").
+_NO_WIDE_GAP = frozenset({"encoded_blob"})
+
+
 # Control characters (not tab or line breaks) and U+FFFD, deleted with str.translate.
 _CONTROLS = dict.fromkeys([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F, 0xFFFD])
 
@@ -1550,18 +1555,21 @@ class InjectionScanner:
     @classmethod
     def _views(
         cls, text: str, limit: int | None = None
-    ) -> tuple[str, list[list[str]], list[list[str]], bool]:
+    ) -> tuple[str, list[list[str]], list[list[str]], bool, list[str]]:
         """The normalized text; the (views, snaked, joined) lists of the raw and escaped text;
-        the same of the HTML-decoded text (for every signal but ``hidden_html``); and whether a
-        normalized text was cut to ``limit``. Each text gets the whole view pipeline, so a
-        decode combined with markup, hyphens or underscores ("I&#103;<i></i>nore") is read."""
+        the same of the HTML-decoded text (for every signal but ``hidden_html``); whether a
+        normalized text was cut to ``limit``; and every normalized text (raw, escaped and
+        HTML-decoded). Each text gets the whole view pipeline, so a decode combined with
+        markup, hyphens or underscores ("I&#103;<i></i>nore") is read."""
         cut = False
+        bases: list[str] = []
 
         def pipelines(t: str) -> tuple[str, list[list[str]]]:
             """The first normalized text of ``t``, and the views of all of them."""
             nonlocal cut
             norms, more = cls._normalize(t, limit)
             cut = cut or more
+            bases.extend(norms)
             acc: list[list[str]] = [[], [], []]
             for n in norms:
                 for a, views in zip(acc, cls._pipeline(n), strict=True):
@@ -1577,7 +1585,7 @@ class InjectionScanner:
         if html is not None:
             decoded = pipelines(html)[1]
         dedup = [list(dict.fromkeys(v)) for v in plain]
-        return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut
+        return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut, bases
 
     @staticmethod
     def _decoded(text: str) -> tuple[str, str | None]:
@@ -1683,7 +1691,7 @@ class InjectionScanner:
         if any(_TAG_CHARS.search(t) or _hidden(t) for t in raws):
             hits.append("hidden_characters")
             score += 0.6
-        norm, plain, decoded, cut = self._views(text, self.max_scan_chars)
+        norm, plain, decoded, cut, bases = self._views(text, self.max_scan_chars)
         truncated = truncated or cut
         compacts = [c for c in map(_compact, raws) if c[1]]
 
@@ -1703,12 +1711,22 @@ class InjectionScanner:
                 or (sig.name in _HYPHEN_SIGNALS and any(map(search, joined)))
             )
 
+        # The wide-gap views, as _pipeline builds them, for the _NO_WIDE_GAP signals to skip.
+        wide = {
+            _WIDE_GAP.sub(" ", _LETTER_GAP.sub("", b))
+            for b in bases
+            if "   " in b and _SPACED.search(b)
+        } - set(bases)
+        plain_nw, decoded_nw = (
+            [[v for v in x[0] if v not in wide], *x[1:]] for x in (plain, decoded)
+        )
         for sig in self.signals:
             if isinstance(sig, Detector):
                 continue  # read below, on the folded and the NFKC texts
+            pv, dv = (plain_nw, decoded_nw) if sig.name in _NO_WIDE_GAP else (plain, decoded)
             if (
-                found(sig, *plain)
-                or (sig.name not in _RAW_ONLY and found(sig, *decoded))
+                found(sig, *pv)
+                or (sig.name not in _RAW_ONLY and found(sig, *dv))
                 or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
                 # Raw, folded (look-alike letters, invisibles) and leetspeak: three linear reads.
                 or (

@@ -10,6 +10,7 @@ import pytest
 
 from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.sandbox.approvers import WebhookApprover
+from tests._http_helpers import connect, status_lines
 from tests.test_l4a_policy_features import _ask, _call, _link, _Resp
 
 # Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
@@ -66,6 +67,89 @@ def test_plain_http_public_url_refused_off_loopback(url):
 @pytest.mark.parametrize("url", ["http://127.0.0.1:1", "http://[::1]:1", "http://localhost:1"])
 def test_plain_http_public_url_ok_on_loopback(url):
     WebhookApprover(HOOK, public_url=url, listen=("127.0.0.1", 0)).close()
+
+
+def test_oversized_form_gets_its_400_before_the_close(monkeypatch):
+    # A body over _MAX_FORM and over the socket buffers: closing on it unread makes the OS
+    # reset the connection, and the client loses the 400 (Windows: WinError 10053).
+    import http.client
+
+    a = _make(monkeypatch)
+    try:
+        host, port = a.address
+
+        def oversized() -> int:
+            conn = http.client.HTTPConnection(host, port, timeout=LIVE_S)
+            conn.sock = connect((host, port), LIVE_S)
+            try:
+                conn.request("POST", "/approval/x", body=b"a" * (3 << 19))
+                return conn.getresponse().status
+            finally:
+                conn.close()
+
+        lost = []
+        for i in range(20):
+            try:
+                if (got := oversized()) != 400:
+                    lost.append((i, got))
+            except OSError as exc:
+                lost.append((i, exc))
+        assert not lost, (f"{len(lost)} of 20 lost", lost[:3])
+    finally:
+        a.close()
+
+
+def _raw(a, data: bytes, wait: float = LIVE_S) -> bytes:
+    """What the listener sends back to ``data``, read to its close (``wait`` s at most)."""
+    import socket
+
+    with socket.create_connection(a.address, timeout=wait) as s:
+        s.sendall(data)
+        out = b""
+        while chunk := s.recv(65536):
+            out += chunk
+    return out
+
+
+def test_chunked_with_a_content_length_gets_one_400(monkeypatch):
+    # Both framings at once (RFC 9112 6.1): refused, not read as Content-Length bytes.
+    a = _make(monkeypatch)
+    try:
+        msg = (
+            b"POST /approval/x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+            b"Content-Length: 14\r\n\r\nanswer=approve"
+        )
+        out = _raw(a, msg)
+        assert status_lines(out) == [b"400"]
+    finally:
+        a.close()
+
+
+@pytest.mark.parametrize(
+    "stall",
+    [
+        b"POST /approval/x HTTP/1.1\r\nHost: x\r\n",  # mid-headers
+        b"POST /approval/x HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\nanswer=",  # mid-body
+    ],
+    ids=["headers", "body"],
+)
+def test_stalled_client_is_dropped_after_the_socket_timeout(monkeypatch, stall):
+    import time
+
+    a = _make(monkeypatch)
+    # The listener has a socket timeout of its own (None: a stalled client holds its thread
+    # for ever); shortened here so the test runs quickly.
+    assert a._server.RequestHandlerClass.timeout is not None
+    a._server.RequestHandlerClass.timeout = 0.5
+    try:
+        started = time.monotonic()
+        # The client waits 5 s at most: a listener with no timeout would hold it for ever.
+        out = _raw(a, stall, wait=5.0)
+        held = time.monotonic() - started
+        assert held < 0.5 + 2.0, held
+        assert b"200" not in out.split(b"\r\n", 1)[0]
+    finally:
+        a.close()
 
 
 def test_non_loopback_public_url_needs_an_identity():
@@ -152,3 +236,77 @@ def test_signed_identity_approves(monkeypatch):
         a.close()
     rec = next(r for r in a.sink.records if r["event"] == "approval_answered")
     assert rec["data"]["approved_by"] == "bob"
+
+
+def test_connections_past_the_cap_are_closed_not_threaded(monkeypatch):
+    import socket
+    import time
+
+    from agentsec.sandbox import approvers
+
+    monkeypatch.setattr(approvers, "MAX_CONNECTIONS", 1, raising=False)
+    a = _make(monkeypatch)
+    try:
+        with socket.create_connection(a.address, timeout=5) as stalled:
+            stalled.sendall(b"GET /approval/x HTTP/1.1\r\n")  # half a request: holds its slot
+            time.sleep(0.2)  # let the listener take it
+            # The client waits 5 s at most; a threaded second connection gets its 404.
+            try:
+                out = _raw(a, b"GET /approval/x HTTP/1.1\r\nHost: x\r\n\r\n", wait=5.0)
+            except (ConnectionResetError, ConnectionAbortedError):
+                out = b""  # closed with the request unread: a reset is a refusal too
+            assert status_lines(out) in ([], [b"503"])  # refused, never answered
+    finally:
+        a.close()
+
+
+def test_trickling_clients_at_the_cap_do_not_lock_out_a_click(monkeypatch):
+    # The socket timeout is per read: with the cap held by clients sending a byte every 0.4 s,
+    # only a whole-request deadline (shortened to 1 s here) frees a slot for a real click.
+    import socket
+    import threading
+    import time
+
+    from agentsec.sandbox import approvers
+
+    monkeypatch.setattr(approvers, "MAX_CONNECTIONS", 2)
+    a = _make(monkeypatch)
+    monkeypatch.setattr(a._server.RequestHandlerClass, "timeout", 1.0)
+    stop = threading.Event()
+
+    def trickle() -> None:
+        with socket.create_connection(a.address, timeout=5) as s:
+            for byte in b"GET /approval/x HTTP/1.1\r\n":  # 10.4 s at most
+                if stop.wait(0.4):
+                    return
+                try:
+                    s.send(bytes([byte]))
+                except OSError:
+                    return
+
+    def click() -> list[bytes]:
+        try:
+            return status_lines(_raw(a, b"GET /approval/nope HTTP/1.1\r\nHost: x\r\n\r\n", 2.0))
+        except OSError:
+            return []  # closed with no answer, or a reset
+
+    threads = [threading.Thread(target=trickle, daemon=True) for _ in range(2)]
+    try:
+        for t in threads:
+            t.start()
+        time.sleep(0.3)  # both slots taken
+        started = time.monotonic()
+        first = click()
+        got: list[bytes] = []
+        while time.monotonic() - started < 1.0 + 2.0:  # the deadline plus a margin
+            if (got := click()) == [b"404"]:
+                break
+            time.sleep(0.2)
+        assert got == [b"404"], f"no answer to a click within 3 s; last: {got}"
+        # Refused in the accept thread, which cannot drain: Windows may reset the 503 away.
+        assert first in ([], [b"503"]), f"a click over the cap was answered: {first}"
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(5)
+        a.close()

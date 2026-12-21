@@ -29,11 +29,18 @@ import threading
 import urllib.request
 import warnings
 from collections.abc import Callable, Sequence
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
 from agentsec import metrics, profiles
+from agentsec._httpserve import (
+    DRAIN_S,
+    CappedServer,
+    DeadlineHandler,
+    conflicting_framing,
+    drain_unread,
+)
 from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
 from agentsec.types import Action, Outcome, action_for_risk, check_tiers
 
@@ -326,20 +333,32 @@ def serve(
         raise ValueError("a classifier service on a non-loopback address needs a token")
     lock = threading.Lock()
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(DeadlineHandler):
         server_version = "agentsec-classifier"
-        timeout = 10  # a socket that stalls (half a request, a short body) frees its thread
+        timeout = 10  # per read and (DeadlineHandler) per request: a stall frees its thread
 
         def log_message(self, *args: Any) -> None:  # no access log: the bodies are untrusted text
             pass
 
-        def _send(self, status: int, body: dict[str, Any]) -> None:
+        def _send(self, status: int, body: dict[str, Any], close: bool = False) -> None:
             data = json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(data)
+
+        def _reject(self, status: int, body: dict[str, Any]) -> None:
+            """Answer a request whose body will not be read, then drain it (see drain_unread)."""
+            self._send(status, body, close=True)
+            try:
+                self.wfile.flush()
+            except OSError:
+                return
+            drain_unread(self.request, self.headers, max_s=min(DRAIN_S, self.timeout or DRAIN_S))
 
         def _authorized(self) -> bool:
             if not token:
@@ -355,23 +374,21 @@ def serve(
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path != "/v1/classify":
-                return self._send(404, {"error": "not found"})
+                return self._reject(404, {"error": "not found"})
             if not self._authorized():
-                try:  # read a small body first: closing on unread bytes resets the connection
-                    n = int(self.headers.get("Content-Length", "0"))
-                    if 0 < n <= 65536:
-                        self.rfile.read(n)
-                except (ValueError, OSError):
-                    pass
-                return self._send(401, {"error": "unauthorized"})
+                return self._reject(401, {"error": "unauthorized"})
+            if conflicting_framing(self.headers):
+                return self._reject(400, {"error": "Transfer-Encoding with Content-Length"})
             try:
                 length = int(self.headers.get("Content-Length", ""))
             except ValueError:
-                return self._send(411, {"error": "content-length required"})
+                return self._reject(411, {"error": "content-length required"})
             if not 0 < length <= MAX_BODY_BYTES:
-                return self._send(413, {"error": "body too large"})
+                return self._reject(413, {"error": "body too large"})
             try:
-                texts = json.loads(self.rfile.read(length))["texts"]
+                raw = self.rfile.read(length)
+                self._deadline.cancel()  # the request is in: the check may take longer
+                texts = json.loads(raw)["texts"]
                 if (
                     not isinstance(texts, list)
                     or not 0 < len(texts) <= MAX_TEXTS
@@ -391,40 +408,14 @@ def serve(
 
 
 MAX_CONNECTIONS = 32  # connections the service handles at once; past this it answers 503
-_BUSY = (
-    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
-    b'Content-Length: 18\r\nConnection: close\r\n\r\n{"error": "busy"}\n'
-)
 
 
-class _BoundedServer(ThreadingHTTPServer):
+class _BoundedServer(CappedServer):
     """A thread per connection, at most :data:`MAX_CONNECTIONS` at once: a flood of idle or slow
     connections gets a 503, not a thread each."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        super().__init__(*args, **kwargs)
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._slots.acquire(blocking=False):
-            try:
-                request.settimeout(1)
-                request.sendall(_BUSY)
-            except OSError:
-                pass
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._slots.release()
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._slots.release()
+    def __init__(self, address: Any, handler: Any) -> None:
+        super().__init__(address, handler, max_concurrent=MAX_CONNECTIONS, busy=True)
 
 
 CHUNK_TOKENS = MAX_TOKENS - 12  # room for the special tokens and re-tokenizing at the edges

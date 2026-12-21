@@ -29,10 +29,17 @@ import secrets
 import threading
 import unicodedata
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from agentsec._httpserve import (
+    DRAIN_S,
+    CappedServer,
+    DeadlineHandler,
+    conflicting_framing,
+    drain_unread,
+)
 from agentsec.sandbox.policy_hook import NoRedirect as _NoRedirect
 from agentsec.sandbox.policy_hook import check_headers as _check_headers
 from agentsec.sandbox.policy_hook import opener as _opener
@@ -40,6 +47,7 @@ from agentsec.types import ToolCall
 
 _LOG = logging.getLogger("agentsec.approvers")
 _MAX_FORM = 64
+MAX_CONNECTIONS = 64  # approval links served at once: past this a 503, then the close
 _PAGE_ARGS_CHARS = 4000
 # Wrap long lines, so nothing in the arguments sits off-screen beside an Approve button.
 _STYLE = "pre{white-space:pre-wrap;word-break:break-all}"
@@ -102,7 +110,9 @@ class WebhookApprover:
         self._public = public_url.rstrip("/")
         self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
-        self._server = ThreadingHTTPServer(listen, _handler(self))
+        self._server = CappedServer(
+            listen, _handler(self), max_concurrent=MAX_CONNECTIONS, busy=True
+        )
         self._server.daemon_threads = True
         threading.Thread(
             target=self._server.serve_forever, name="agentsec-approver", daemon=True
@@ -303,14 +313,19 @@ def _shown_args(call: ToolCall) -> str | None:
 
 
 def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(DeadlineHandler):
+        timeout = 10  # per read and (DeadlineHandler) per request: a stall frees its slot
+
         def _token(self) -> str | None:
             parts = self.path.split("?", 1)[0].split("/")
             return parts[2] if len(parts) == 3 and parts[1] == "approval" else None
 
-        def _send(self, status: int, text: str) -> None:
+        def _send(self, status: int, text: str, close: bool = False) -> None:
             data = text.encode()
             self.send_response(status)
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
@@ -324,6 +339,7 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(data)
 
         def do_GET(self) -> None:  # noqa: N802 - http.server API
+            self._deadline.cancel()  # the request is in
             token = self._token()
             page = approver._landing(token) if token else None
             self._send(200, page) if page else self._send(404, "unknown or answered request")
@@ -334,10 +350,23 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if token is None or not 0 <= length <= _MAX_FORM:
-                self._send(400, "bad request")
+            if token is None or not 0 <= length <= _MAX_FORM or conflicting_framing(self.headers):
+                self._send(400, "bad request", close=True)
+                try:
+                    self.wfile.flush()
+                except OSError:
+                    return
+                drain_unread(
+                    self.request, self.headers, max_s=min(DRAIN_S, self.timeout or DRAIN_S)
+                )
                 return
-            form = parse_qs(self.rfile.read(length).decode("latin-1"))
+            try:
+                raw = self.rfile.read(length)
+                self._deadline.cancel()  # the request is in
+            except OSError:  # the socket timeout on a stalled body: drop the client
+                self.close_connection = True
+                return
+            form = parse_qs(raw.decode("latin-1"))
             answer = (form.get("answer") or [""])[0]
             who, ok = approver._who(self.headers)
             if not ok:  # neither the arguments nor an answer without a proven approver

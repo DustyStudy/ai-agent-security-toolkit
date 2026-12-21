@@ -56,6 +56,7 @@ Policy decision point:
 - **The Envoy endpoint accepts only static tokens.** A per-session credential in `x-agentsec-pdp-token` gets 401: give Envoy a static token from `--tokens-file`.
 - **Per-caller quotas.** `--caller-concurrent` (default 16 checks in flight per caller) and `--requests-per-minute` answer 429 with `Retry-After` to a caller over its quota. `--max-concurrent` now defaults to 256 and only caps open connections. Raise `--caller-concurrent` for a caller that runs more parallel checks.
 - **Custom state stores and session code.** A `StateStore` passed to the PDP must implement `compare_and_delete` and `set_fenced`, or every session write fails closed. `StoreSessions.record` and `taint` must run inside `locked(session_id)`; outside it they raise `SessionBusy`.
+- **PDP rate-limit history is bounded by the window.** A session record keeps call times only inside the policy's `rate_limit` window, and none without a `rate_limit`. A policy reload to a longer window therefore starts with only the previous window's history, and records written by earlier 1.0 builds drop older times on their next call.
 - **Minted JWT headers carry `kid`.** Tests or tools that compared them byte for byte must compare claims or allow `kid`. The SDK test vectors are regenerated.
 
 Detection:
@@ -141,6 +142,7 @@ Fixes from the 1.0 security review (2026-12-20: two review workflows over the re
 
 - `AuditLogger.log` writes large records at redaction speed again. On a 200k-character text of short lines (CSV, Markdown tables, `KEY=value` dumps), the audit logger's command-line value pass rescanned words on every line, which is quadratic. A CSV-shaped text took about 6.6 s against 0.33 s for `redact_text`, and a `.env`-shaped one took minutes. It now takes 0.5 s. What gets redacted and the record bytes are unchanged.
 - The fuzzer reports a connect timeout to the target as the case's timeout, like a read timeout, instead of a bare `URLError`.
+- PDP checks no longer slow down as a session grows. Every check parsed and rewrote up to an hour of call times; a session record now keeps call times only inside the `rate_limit` window, and none without a `rate_limit`, so per-check cost no longer grows with the session's length.
 
 ### Known limits
 

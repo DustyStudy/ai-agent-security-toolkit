@@ -80,19 +80,24 @@ def test_search_at_resumes_without_stepping_over_earlier_spots() -> None:
 
 def test_google_key_rule_is_linear() -> None:
     # Scaling, not a wall-clock bound: 8x the text in under 16x the time. The quadratic resume
-    # (see above) took 25-30x on the second input; linear is 7-8x. Best of 3 on thread CPU, with
-    # a 20 ms floor above Windows' ~16 ms clock tick.
-    def took(text: str) -> float:
-        runs = []
-        for _ in range(3):
-            start = time.thread_time()
+    # (see above) took 25-30x on the second input; linear is 7-8x. Best of 3 on thread CPU.
+    def took(text: str, times: int) -> float:
+        start = time.thread_time()
+        for _ in range(times):
             find_sensitive(text, max_scan_chars=len(text), raw=True)
-            runs.append(time.thread_time() - start)
-        return min(runs)
+        return time.thread_time() - start
+
+    def per_scan(text: str) -> float:
+        # Windows' thread clock ticks every 15.6 ms: repeat until the total reads >= 100 ms, so
+        # one tick can't swing the ratio (a lone 1-tick small read once failed a linear run).
+        times = 1
+        while took(text, times) < 0.1 and times < 1 << 10:
+            times *= 2
+        return min(took(text, times) for _ in range(3)) / times
 
     for make in (lambda n: "AIza" + "-" * n, lambda n: ("AIza" + "a" * 34 + "-") * (n // 39)):
-        small, large = took(make(50_000)), took(make(400_000))
-        assert large < 16 * max(small, 0.02), (small, large)
+        small, large = per_scan(make(50_000)), per_scan(make(400_000))
+        assert large < 16 * small, (small, large)
 
 
 @pytest.mark.parametrize(

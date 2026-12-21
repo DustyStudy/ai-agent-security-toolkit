@@ -19,7 +19,11 @@ PIN = "4829" + "13"
 
 
 def logged(**data):
-    return json.dumps(AuditLogger(MemorySink(), log_content=True).log("tool_result", **data))
+    record = AuditLogger(MemorySink(), log_content=True).log("tool_result", **data)
+    # Leave out the random hex fields: a digits-only secret (a PIN) can occur in a hash by chance.
+    for random_field in ("hash", "prev_hash", "session_id", "ts"):
+        record.pop(random_field, None)
+    return json.dumps(record)
 
 
 @pytest.mark.parametrize(

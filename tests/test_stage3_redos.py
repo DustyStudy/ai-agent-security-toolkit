@@ -154,16 +154,18 @@ def _reps(p, text):
 
 @pytest.mark.parametrize("rule_id", sorted(OLD))
 def test_worst_input_scales_linearly(rule_id):
-    # finditer tries every start, the strictest way to apply a rule. 8 KB against 64 KB:
-    # linear is about 8x, quadratic 64x. Best of 3, alternating so both see the same load.
+    # finditer tries every start, the strictest way to apply a rule. 8 KB against 128 KB:
+    # linear is about 16x, quadratic 256x, and the 64x limit sits 4x from each (a 64 KB
+    # probe's 24x limit was hit at 24x by a linear rule under -n auto load). Best of 3,
+    # alternating so both see the same load.
     p = _new(rule_id)
     for make in WORST[rule_id]:
-        small, large = make(8 * 1024), make(64 * 1024)
-        n8, n64 = _reps(p, small), _reps(p, large)
-        runs = [(_scan_time(p, small, n8), _scan_time(p, large, n64)) for _ in range(3)]
-        t8, t64 = min(r[0] for r in runs), min(r[1] for r in runs)
-        assert t64 < 3 * 8 * t8, (rule_id, t8, t64)
-        assert t64 < 2.0, (rule_id, t64)
+        small, large = make(8 * 1024), make(128 * 1024)
+        n8, n128 = _reps(p, small), _reps(p, large)
+        runs = [(_scan_time(p, small, n8), _scan_time(p, large, n128)) for _ in range(3)]
+        t8, t128 = min(r[0] for r in runs), min(r[1] for r in runs)
+        assert t128 < 64 * t8, (rule_id, t8, t128)
+        assert t128 < 4.0, (rule_id, t128)
 
 
 def _redact_time(text, times=1):

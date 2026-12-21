@@ -66,6 +66,48 @@ def test_n3_rate_limit_trips_at_the_pdp(store: StateStore, tmp_path: Path) -> No
     )
 
 
+def test_no_rate_limit_stores_no_call_times(store: StateStore, tmp_path: Path) -> None:
+    """Without a rate_limit the record keeps no call times: an hour of them made every check
+    parse and rewrite a record that grew with the session (the 1.0 PDP latency regression)."""
+    import json
+
+    from agentsec.pdp.sessions import session_key
+
+    a, b = _engines({"tools": RATE["tools"], "rate_limit": None}, store, tmp_path)
+    for i in range(4):
+        assert (a, b)[i % 2].check_tool_call("ci", {"tool": "ping", "session_id": "s"})[
+            "action"
+        ] == "allow"
+    record = json.loads(store.get(f"session:{session_key('ci')}") or b"{}")
+    assert record["times"] == [] and record["total"] == 4
+    # With a rate_limit the times are kept, so replicas share the window (N3).
+    a, b = _engines(RATE, store, tmp_path)
+    a.check_tool_call("rl", {"tool": "ping", "session_id": "s"})
+    record = json.loads(store.get(f"session:{session_key('rl')}") or b"{}")
+    assert len(record["times"]) == 1
+
+
+def test_call_times_are_pruned_to_the_rate_window(store: StateStore) -> None:
+    """Only the rate_limit window is kept: an hour of times at 120/60s is up to 7200 entries,
+    parsed on every check. The rate check counts only times inside the window."""
+    import json
+    import time
+
+    from agentsec.pdp.sessions import StoreSessions
+
+    sessions, sid = StoreSessions(store), "s"
+    now = time.time()
+    old = {"calls": {}, "total": 3, "taint": [], "times": [now - 3000, now - 61, now - 30]}
+    store.set(f"session:{sid}", json.dumps(old).encode())
+    with sessions.locked(sid):
+        sessions.record(sid, "ping", False, window_s=60)
+    times = json.loads(store.get(f"session:{sid}") or b"{}")["times"]
+    assert len(times) == 2 and times[0] == now - 30 and times[1] >= now
+    with sessions.locked(sid):
+        sessions.record(sid, "ping", False, window_s=None)  # no rate_limit: none appended
+    assert json.loads(store.get(f"session:{sid}") or b"{}")["times"] == []
+
+
 def test_n3_sensitive_result_to_public_sink_is_blocked(store: StateStore, tmp_path: Path) -> None:
     a, b = _engines(FLOW, store, tmp_path)
     assert a.check_tool_call("ci", {"tool": "get_ticket", "session_id": "s"})["action"] == "allow"
@@ -152,11 +194,19 @@ def test_n6_gateway_shared_state_rediss_sets_check_hostname(
 # --- A6: a sidecar with the header secret is never 429'd by secretless peers -------------
 
 
-def test_a6_sidecar_with_secret_not_locked_out(tmp_path: Path) -> None:
+def test_a6_sidecar_with_secret_not_locked_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    import agentsec.gateway.identity as identity
     from agentsec.gateway import Gateway
     from agentsec.middleware.audit import MemorySink
     from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
 
+    # The limiter keys failures by wall-clock minute: pin it mid-minute so 61 calls never
+    # straddle :00 and land in two windows.
+    monkeypatch.setattr(identity, "time", types.SimpleNamespace(time=lambda: 6_000_030.0))
     secret = "Zq3x9Lr0Vt7Mb2Ns5Kc8Hw1Pj4Gd6Fy-Ab_Cd"
     os.environ["AGENTSEC_TEST_A6_SECRET"] = secret
     try:

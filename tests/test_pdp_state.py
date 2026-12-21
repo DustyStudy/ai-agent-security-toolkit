@@ -37,6 +37,9 @@ def call(eng: Engine, tool: str, caller: str = "ci", session_id: str = "s", **kw
 
 
 def _taint_in_child(state_dir: str) -> None:
+    import faulthandler
+
+    faulthandler.enable()  # a native crash in the child prints its stack, not a bare -11
     eng = Engine(Policy.from_dict(POLICY), state_dir, profile="balanced")
     assert call(eng, "read_web") == "allow"
 

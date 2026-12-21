@@ -7,6 +7,7 @@ import pytest
 
 from agentsec.sandbox import Policy, Session, ToolGuard, argchecks
 from agentsec.types import ToolCall
+from tests.timing import cpu_budget
 
 TOOLS = {
     "get_customer": {"returns_sensitive": True, "args": {"id": {"type": "string"}}},
@@ -422,6 +423,6 @@ def test_r2_adversarial_200k_stays_fast(unit, check):
 @pytest.mark.parametrize("unit", ["aGVsbG8gd29ybGQ= ", "0a1b2c3d4e5f ", "x%40y.z&#64; ", "ab"])
 def test_r2_long_value_fingerprints_stay_fast(unit):
     s = unit * (3_900_000 // len(unit))
-    t = time.perf_counter()
-    argchecks.value_fingerprints(s)
-    assert time.perf_counter() - t < 10
+    # CPU time, not wall: a loaded CI runner took 10.5 s wall on a linear scan.
+    with cpu_budget(10, f"value_fingerprints on {unit!r}"):
+        argchecks.value_fingerprints(s)

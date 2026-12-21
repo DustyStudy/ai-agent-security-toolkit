@@ -175,7 +175,9 @@ class SessionBackend(Protocol):
 
     def load(self, session_id: str) -> Session: ...
 
-    def record(self, session_id: str, call: str, untrusted: bool) -> None: ...
+    def record(
+        self, session_id: str, call: str, untrusted: bool, *, window_s: float | None = None
+    ) -> None: ...
 
     def taint(self, session_id: str, source: str) -> None: ...
 
@@ -681,7 +683,10 @@ def handle(
         # Counted and tainted now, before the human answers a prompt and before the tool runs.
         untrusted = guard.policy.tools[name].returns_untrusted
         if sessions is not None:
-            sessions.record(session_id, name, untrusted)
+            rate = policy.rate_limit
+            sessions.record(
+                session_id, name, untrusted, window_s=None if rate is None else rate.window_s
+            )
         else:
             with open_write(path, PRIVATE, append=True) as fh:
                 if own_remote and fh.tell() == 0:

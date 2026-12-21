@@ -152,6 +152,7 @@ Fixes from the 1.0 security review (2026-12-20: two review workflows over the re
 - A `Content-Length` with thousands of digits no longer leaves the PDP without an answer or with two answers.
 - The classifier service closes a request that isn't complete within its 10 s deadline. Before, the 10 s applied to each read, so a trickling client held a slot indefinitely.
 - The approval listener: socket timeout 10 s, at most 64 connections, each closed at a 10 s whole-request deadline; over the cap, 503. Before, it had no timeout and no cap.
+- The injection scanner reads backslash-escaped text (`\n`, `\"`, and one level of nesting) as a model does: an injection inside a JSON or Python-repr string was missed (AgentDojo travel, defended: 0 of 140 blocked before).
 
 ### Known limits
 

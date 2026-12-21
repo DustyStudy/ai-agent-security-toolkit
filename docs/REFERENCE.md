@@ -470,6 +470,7 @@ The stable ones are listed under [Frozen keys](GATEWAY.md#frozen-keys).
 | `identity.mtls.{ca_file, allowed_cns}` | client-certificate identity; the listener requires client certificates |
 | `shared_state.{redis, key_prefix, replica_id, lease_s}` | Redis (an `env:` or `file:` reference), prefix (default `agentsec:`), replica id, lease seconds (default 30, 3 to 600) |
 | `plugins.allow` | allowed `<group>:<name>` plugins; default empty |
+| `output.markdown_renderer` | `commonmark` (default) or `python-markdown`: the client's renderer, which decides what fenced code the output checks skip ([GATEWAY.md](GATEWAY.md#active-content-in-answers)); LiteLLM: `agentsec_markdown_renderer` |
 
 Removed in 0.26.0: `tokens`, `scim`, `saml`, `identity.oidc`, `identity.trusted_proxies` (and mode `trusted_header`), `identity.allowed_domains`, `identity.block_personal_domains`, `admin.revoke_token`, `admin.fuzz_report` and `admin.evidence_dir`. Old configs that carry them fail to load. See the upgrade notes in the [CHANGELOG](../CHANGELOG.md) and [GATEWAY.md](GATEWAY.md).
 

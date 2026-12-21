@@ -22,6 +22,7 @@ from agentsec.pdp.client import PdpClient, allowed  # noqa: E402
 from agentsec.pdp.engine import Engine  # noqa: E402
 from agentsec.pdp.server import ENVOY_TOKEN_HEADER, PdpServer, load_tokens  # noqa: E402
 from agentsec.sandbox import Policy  # noqa: E402
+from tests._http_helpers import retried, status_lines  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 VECTORS = ROOT / "sdks" / "testdata" / "vectors.json"
@@ -335,12 +336,7 @@ def test_server_answers_413_before_closing_on_a_large_body(server):
     # A body over max_body and over the socket buffers: closing on it unread makes the OS
     # reset the connection, and the client loses the 413 (Windows: WinError 10053).
     big = b"x" * (256 * 1024)
-    lost = []
-    for i in range(20):
-        try:
-            assert req(server, "POST", "/v1/check/input", raw=big, headers=AUTH)[0] == 413
-        except OSError as exc:
-            lost.append((i, exc))
+    lost = _lost(lambda: req(server, "POST", "/v1/check/input", raw=big, headers=AUTH)[0], 413)
     assert not lost, (f"{len(lost)} of 20 lost", lost[:3])
 
 
@@ -351,14 +347,14 @@ def _answers(srv, raw: bytes) -> list[bytes]:
         data = b""
         while chunk := s.recv(65536):
             data += chunk
-    return [line.split()[1] for line in data.split(b"\r\n") if line.startswith(b"HTTP/1.")]
+    return status_lines(data)
 
 
-def _lost(send, want: int, n: int = 20) -> list:
+def _lost(send, want, n: int = 20) -> list:
     lost = []
     for i in range(n):
         try:
-            got = send()
+            got = retried(send)
             if got != want:
                 lost.append((i, got))
         except OSError as exc:

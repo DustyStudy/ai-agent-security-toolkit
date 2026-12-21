@@ -10,6 +10,7 @@ import pytest
 
 from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.sandbox.approvers import WebhookApprover
+from tests._http_helpers import retried, status_lines
 from tests.test_l4a_policy_features import _ask, _call, _link, _Resp
 
 # Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
@@ -76,16 +77,22 @@ def test_oversized_form_gets_its_400_before_the_close(monkeypatch):
     a = _make(monkeypatch)
     try:
         host, port = a.address
-        lost = []
-        for i in range(20):
+
+        def oversized() -> int:
             conn = http.client.HTTPConnection(host, port, timeout=LIVE_S)
             try:
                 conn.request("POST", "/approval/x", body=b"a" * (3 << 19))
-                assert conn.getresponse().status == 400
-            except OSError as exc:
-                lost.append((i, exc))
+                return conn.getresponse().status
             finally:
                 conn.close()
+
+        lost = []
+        for i in range(20):
+            try:
+                if (got := retried(oversized)) != 400:
+                    lost.append((i, got))
+            except OSError as exc:
+                lost.append((i, exc))
         assert not lost, (f"{len(lost)} of 20 lost", lost[:3])
     finally:
         a.close()
@@ -112,7 +119,7 @@ def test_chunked_with_a_content_length_gets_one_400(monkeypatch):
             b"Content-Length: 14\r\n\r\nanswer=approve"
         )
         out = _raw(a, msg)
-        assert [ln.split()[1] for ln in out.split(b"\r\n") if ln.startswith(b"HTTP/1.")] == [b"400"]
+        assert status_lines(out) == [b"400"]
     finally:
         a.close()
 

@@ -12,6 +12,7 @@ import pytest
 from agentsec.middleware import classifier as clf
 from agentsec.middleware.classifier import EnsembleScanner, HTTPClassifier, build_scanner, serve
 from agentsec.middleware.injection import InjectionScanner
+from tests._http_helpers import retried, status_lines
 
 # Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
 LIVE_S = 30.0
@@ -85,24 +86,31 @@ def test_early_answers_reach_the_client_before_the_close(server):
 
     port = server.server_address[1]
     big = b"x" * (clf.MAX_BODY_BYTES + (3 << 19))  # 1.5 MiB past the limit
-    lost = []
-    for i in range(20):
+    chunk = b"x" * (256 * 1024)
+    msg = b"POST /v1/classify HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+    def too_large() -> list[bytes]:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=LIVE_S)
         try:
             conn.request("POST", "/v1/classify", body=big)
-            assert conn.getresponse().status == 413
-        except OSError as exc:
-            lost.append(("413", i, exc))
+            return [b"%d" % conn.getresponse().status]
         finally:
             conn.close()
-        chunk = b"x" * (256 * 1024)
-        msg = b"POST /v1/classify HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=LIVE_S) as s:
-                s.sendall(msg + b"%x\r\n" % len(chunk) + chunk + b"\r\n0\r\n\r\n")
-                assert s.makefile("rb").readline().split()[1] == b"411"
-        except OSError as exc:
-            lost.append(("411", i, exc))
+
+    def chunked() -> list[bytes]:
+        with socket.create_connection(("127.0.0.1", port), timeout=LIVE_S) as s:
+            s.sendall(msg + b"%x\r\n" % len(chunk) + chunk + b"\r\n0\r\n\r\n")
+            return status_lines(s.makefile("rb").readline())  # [] on EOF: lost
+
+    lost = []
+    for i in range(20):
+        for want, send in (([b"413"], too_large), ([b"411"], chunked)):
+            try:
+                got = retried(send)
+                if got != want:
+                    lost.append((want, i, got))
+            except OSError as exc:
+                lost.append((want, i, exc))
     assert not lost, (f"{len(lost)} of 40 lost", lost[:3])
 
 
@@ -120,7 +128,7 @@ def test_chunked_with_a_content_length_gets_one_400(server):
         data = b""
         while chunk := s.recv(65536):
             data += chunk
-    assert [ln.split()[1] for ln in data.split(b"\r\n") if ln.startswith(b"HTTP/1.")] == [b"400"]
+    assert status_lines(data) == [b"400"]
 
 
 def test_unknown_path(url):

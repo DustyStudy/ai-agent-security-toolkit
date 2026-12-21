@@ -331,6 +331,44 @@ def test_server_rejects_bad_bodies(server):
         assert s.makefile("rb").readline().split()[1] == b"411"
 
 
+def test_server_answers_413_before_closing_on_a_large_body(server):
+    # A body over max_body and over the socket buffers: closing on it unread makes the OS
+    # reset the connection, and the client loses the 413 (Windows: WinError 10053).
+    big = b"x" * (256 * 1024)
+    lost = []
+    for i in range(20):
+        try:
+            assert req(server, "POST", "/v1/check/input", raw=big, headers=AUTH)[0] == 413
+        except OSError as exc:
+            lost.append((i, exc))
+    assert not lost, (f"{len(lost)} of 20 lost", lost[:3])
+
+
+def test_server_drops_a_stalled_oversized_body_within_the_drain_deadline(engine):
+    srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "ci"}, max_concurrent=1)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        head = "".join(f"{k}: {v}\r\n" for k, v in AUTH.items())
+        msg = (
+            f"POST /v1/check/input HTTP/1.1\r\nHost: x\r\n{head}Content-Length: 1000000000\r\n\r\n"
+        )
+        s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=LIVE_S)
+        s.sendall(msg.encode() + b"x" * 10)  # then stalls
+        started = time.monotonic()
+        f = s.makefile("rb")
+        assert f.readline().split()[1] == b"413"
+        while f.read(4096):  # the answer, then the server's close
+            pass
+        held = time.monotonic() - started
+        s.close()
+        assert held < 1.0 + 2.0, held  # the drain deadline plus a margin, not io_timeout_s
+        # The only slot is free again.
+        assert req(srv, "GET", "/healthz")[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_server_times_out_slow_clients(engine):
     srv = PdpServer(("127.0.0.1", 0), engine, {TOKEN: "ci"}, io_timeout_s=0.3)
     threading.Thread(target=srv.serve_forever, daemon=True).start()

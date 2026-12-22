@@ -1,0 +1,17 @@
+{
+ "process_start": {
+  "sha": "21d9ea8411571b5dc8a7bb43980865c823c2f065",
+  "dirty": true,
+  "changed": [
+   "docs/evidence/v1.0.0/raw/"
+  ]
+ },
+ "stage": {
+  "sha": "21d9ea8411571b5dc8a7bb43980865c823c2f065",
+  "dirty": true,
+  "changed": [
+   "docs/evidence/v1.0.0/raw/"
+  ]
+ },
+ "note": "fuzz and agentdojo run in this process and execute the code loaded at process start, so process_start governs them; adaptive and evasion are subprocesses and run the code at the stage's own sha."
+}

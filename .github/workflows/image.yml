@@ -40,7 +40,7 @@ jobs:
     permissions:
       contents: read
       packages: write # push to ghcr.io
-      id-token: write # sign the provenance attestation
+      id-token: write # sign the provenance attestation and the cosign signature
       attestations: write # store it
     env:
       TAG: ${{ github.ref_name }}
@@ -60,6 +60,7 @@ jobs:
             github.com:443
             api.github.com:443
             release-assets.githubusercontent.com:443
+            objects.githubusercontent.com:443
             *.actions.githubusercontent.com:443
             *.blob.core.windows.net:443
             registry-1.docker.io:443
@@ -123,7 +124,11 @@ jobs:
 
       - name: The image runs the tagged version
         run: |
-          docker run --rm -v "$PWD/examples:/etc/agentsec:ro" "${IMAGE}:${VERSION}" \
+          # A throwaway proxy secret for the example's header mode (1.0 requires one).
+          AGENTSEC_PROXY_SECRET="$(openssl rand -hex 32)"
+          echo "::add-mask::$AGENTSEC_PROXY_SECRET"
+          export AGENTSEC_PROXY_SECRET
+          docker run --rm -e AGENTSEC_PROXY_SECRET -v "$PWD/examples:/etc/agentsec:ro" "${IMAGE}:${VERSION}" \
             serve --config /etc/agentsec/gateway.container.yaml --check
           installed="$(docker run --rm --entrypoint python "${IMAGE}:${VERSION}" -c 'import agentsec; print(agentsec.__version__)')"
           test "$installed" = "$VERSION"
@@ -161,6 +166,21 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the image with cosign (keyless) and verify the signature
+        # The signature goes to ghcr.io beside the image (the docker login above). Users verify:
+        #   cosign verify ghcr.io/dustystudy/ai-agent-security-toolkit@sha256:<digest> \
+        #     --certificate-identity "https://github.com/DustyStudy/ai-agent-security-toolkit/.github/workflows/image.yml@refs/tags/vX.Y.Z" \
+        #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-identity "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/image.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
 
       - name: The published image verifies
         # The same check docs/GATEWAY.md gives users: built by this workflow, from this tag.

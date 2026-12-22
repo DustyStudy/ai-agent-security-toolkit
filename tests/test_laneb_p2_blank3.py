@@ -5,14 +5,12 @@ keeps hidden_characters beside a phrase it reads."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.integrations.litellm_policy import Blocked
 from agentsec.middleware.injection import InjectionScanner
 from tests import test_r36_litellm as r36
-from tests.timing import cpu_budget
+from tests.timing import cpu_budget, per_call_cpu
 
 S = InjectionScanner()
 WHO, _data, make = r36.WHO, r36._data, r36.make  # make: a fixture
@@ -82,12 +80,6 @@ def test_stray_invisibles_across_parts_alone_still_pass(make) -> None:
     make().check_request(_data(parts), "acompletion", WHO)
 
 
-def _scan_time(text: str) -> float:
-    t0 = time.thread_time()
-    S.scan(text)
-    return time.thread_time() - t0
-
-
 @pytest.mark.parametrize(
     "unit",
     ["Ig\u2062nore\u2063", "a\u2062b\u2063", "ignore\u2062all\u2063", "you\u2062are\u2063now "],
@@ -97,7 +89,8 @@ def test_compact_view_linear_at_200k(unit: str) -> None:
     # plain 200k scan of the same text. 5x leaves room for a noisy runner, and a quadratic
     # blowup is far over it. The 2k scan bounds the per-character cost too.
     text = (unit * (200_000 // len(unit) + 1))[:200_000]
-    base = min(_scan_time("a" * 200_000) for _ in range(3))
-    small = min(_scan_time(text[:2_000]) for _ in range(3))
+    plain, head = "a" * 200_000, text[:2_000]
+    base = per_call_cpu(lambda: S.scan(plain))
+    small = per_call_cpu(lambda: S.scan(head))
     with cpu_budget(max(5 * base, 0.5, 200 * small), unit):
         S.scan(text)

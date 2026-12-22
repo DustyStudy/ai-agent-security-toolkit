@@ -29,6 +29,9 @@ from tests.test_gateway_holdback import (  # noqa: F401 - blind_window is a fixt
     words,
 )
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 KEY = "test-upstream-key-" + "q7" * 6  # not secret-shaped: only its absence is checked
 INTERNAL = "http://10.9.8.7:9999/internal/billing"  # what an upstream error body may name
 
@@ -136,7 +139,9 @@ def real_gateway(tmp_path, monkeypatch, stub, *, holdback=False, timeout=10.0, k
     if holdback:
         extra += HOLDBACK
     sink = MemorySink()
-    return Gateway(write_config(tmp_path, extra), sink=sink), sink
+    return Gateway(
+        write_config(tmp_path, extra), sink=sink, allow_unprotected_header_identity=True
+    ), sink
 
 
 def upstream_errors(sink) -> list[dict]:
@@ -311,10 +316,10 @@ def test_malformed_upstream_answers_are_502(tmp_path, monkeypatch, stub, handler
     monkeypatch.setenv("AGENTSEC_TEST_UPSTREAM_KEY", KEY)
     extra = (
         f"upstreams:\n  local:\n    url: {stub.url}\n    model: m\n"
-        "limits:\n  upstream_timeout_s: 2\n  max_response_bytes: 65536\n"
+        f"limits:\n  upstream_timeout_s: {LIVE_S}\n  max_response_bytes: 65536\n"
     )
     sink = MemorySink()
-    app = Gateway(write_config(tmp_path, extra), sink=sink)
+    app = Gateway(write_config(tmp_path, extra), sink=sink, allow_unprotected_header_identity=True)
     code, body = call(app, body=chat())
     assert code == 502 and body["error"]["code"] == "upstream_error"
     assert error in upstream_errors(sink)[-1]["error"]
@@ -358,7 +363,7 @@ def test_an_unreadable_key_file_is_an_upstream_error_not_an_audit_outage(tmp_pat
         f"    api_key: file:{tmp_path / 'missing-key'}\n"
     )
     sink = MemorySink()
-    app = Gateway(write_config(tmp_path, extra), sink=sink)
+    app = Gateway(write_config(tmp_path, extra), sink=sink, allow_unprotected_header_identity=True)
     code, _ = call(app, body=chat())
     assert code == 502
     assert upstream_errors(sink)[-1]["error"] == ("upstream api key unavailable: FileNotFoundError")
@@ -433,7 +438,13 @@ def test_a_violation_in_text_delivered_before_a_cut_is_flagged(tmp_path):
     stream = FakeStream(pieces=pieces, fail_at=len(pieces) - 1)
     sink = MemorySink()
     cfg = write_config(tmp_path, extra)
-    app = Gateway(cfg, transport=FakeUpstream(), stream_transport=stream, sink=sink)
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        stream_transport=stream,
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     status, text = call(app, body=chat(stream=True))
     events, done = sse(text)
     assert status == 200 and not done and protected in content(events)
@@ -458,7 +469,13 @@ def test_an_unexpected_failure_mid_stream_is_audited(tmp_path):
 
     sink = MemorySink()
     cfg = write_config(tmp_path, HOLDBACK)
-    app = Gateway(cfg, transport=FakeUpstream(), stream_transport=broken, sink=sink)
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        stream_transport=broken,
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     status, text = call(app, body=chat(stream=True))
     events, done = sse(text)
     assert status == 200 and not done
@@ -477,7 +494,11 @@ def test_a_client_disconnect_records_the_delivered_text(tmp_path):
     sink = MemorySink()
     cfg = write_config(tmp_path, HOLDBACK)
     app = Gateway(
-        cfg, transport=FakeUpstream(), stream_transport=FakeStream(pieces=words(80)), sink=sink
+        cfg,
+        transport=FakeUpstream(),
+        stream_transport=FakeStream(pieces=words(80)),
+        sink=sink,
+        allow_unprotected_header_identity=True,
     )
     scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions"}
     scope |= {"headers": USER, "client": ("127.0.0.1", 1)}
@@ -511,6 +532,7 @@ def test_tool_calls_with_invalid_arguments_are_withheld_in_both_stream_modes(tmp
         transport=FakeUpstream(message=message),
         stream_transport=stream,
         sink=sink,
+        allow_unprotected_header_identity=True,
     )
     status, body = call(app, body=chat())
     assert status == 200
@@ -531,9 +553,11 @@ def test_failed_upstream_calls_still_count_against_the_rate_limit(tmp_path, monk
     monkeypatch.setenv("AGENTSEC_TEST_UPSTREAM_KEY", KEY)
     extra = (
         f"upstreams:\n  local:\n    url: {stub.url}\n    model: m\n"
-        "limits:\n  upstream_timeout_s: 2\n  requests_per_min: 2\n"
+        f"limits:\n  upstream_timeout_s: {LIVE_S}\n  requests_per_min: 2\n"
     )
-    app = Gateway(write_config(tmp_path, extra), sink=MemorySink())
+    app = Gateway(
+        write_config(tmp_path, extra), sink=MemorySink(), allow_unprotected_header_identity=True
+    )
     assert [call(app, body=chat())[0] for _ in range(3)] == [502, 502, 429]  # ours, not theirs
     assert len(stub.requests) == 2
 
@@ -542,7 +566,13 @@ def test_max_tokens_is_capped_on_streamed_requests(tmp_path):
     stream = FakeStream(pieces=["ok"])
     sink = MemorySink()
     cfg = write_config(tmp_path, HOLDBACK + "limits:\n  max_tokens_cap: 50\n")
-    app = Gateway(cfg, transport=FakeUpstream(), stream_transport=stream, sink=sink)
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        stream_transport=stream,
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     status, _ = call(app, body=chat(stream=True, max_tokens=100_000, max_completion_tokens=9999))
     assert status == 200
     assert stream.requests[0]["max_tokens"] == 50

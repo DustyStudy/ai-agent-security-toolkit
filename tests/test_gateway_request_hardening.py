@@ -17,6 +17,7 @@ import pytest
 from agentsec.gateway import Gateway, load_config
 from agentsec.gateway import app as gw
 from agentsec.middleware.audit import MemorySink
+from tests.conftest import child_pythonpath
 from tests.test_gateway import FakeUpstream, call, chat, gateway, write_config
 
 INLINE_IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
@@ -114,7 +115,7 @@ def scope(path, method, user, body=b""):
 
 
 def test_a_full_upstream_pool_answers_busy_and_does_not_starve_other_work(tmp_path, monkeypatch):
-    monkeypatch.setattr(gw, "MAX_CONCURRENT_UPSTREAM", 2)
+    monkeypatch.setattr(gw.common, "MAX_CONCURRENT_UPSTREAM", 2)
     release, entered = threading.Event(), threading.Semaphore(0)
     statuses = {}
 
@@ -123,7 +124,12 @@ def test_a_full_upstream_pool_answers_busy_and_does_not_starve_other_work(tmp_pa
         assert release.wait(10)
         return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
 
-    app = Gateway(write_config(tmp_path), transport=slow, sink=MemorySink())
+    app = Gateway(
+        write_config(tmp_path),
+        transport=slow,
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
+    )
     body = json.dumps(chat()).encode()
 
     def late():
@@ -163,7 +169,9 @@ def test_internal_failures_are_logged_and_audited_by_type_only(tmp_path, caplog,
         raise error
 
     sink = MemorySink()
-    app = Gateway(write_config(tmp_path), transport=broken, sink=sink)
+    app = Gateway(
+        write_config(tmp_path), transport=broken, sink=sink, allow_unprotected_header_identity=True
+    )
     with caplog.at_level(logging.ERROR, logger="agentsec.gateway"):
         got, out = call(app, body=chat())
     assert got == status and out["error"]["message"] in {"unavailable", "internal error"}
@@ -184,7 +192,12 @@ def test_a_failure_with_the_audit_log_down_still_answers(tmp_path):
             super().write(record)
 
     sink = BrokenSink()
-    app = Gateway(write_config(tmp_path), transport=FakeUpstream(), sink=sink)
+    app = Gateway(
+        write_config(tmp_path),
+        transport=FakeUpstream(),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     sink.fail = True
     assert call(app, body=chat())[0] == 503
 
@@ -204,7 +217,12 @@ def test_a_user_outside_the_allowed_groups_is_named_once(tmp_path):
     path = tmp_path / "gateway.yaml"
     path.write_text(path.read_text().replace("identity:\n", "identity:\n  allowed_groups: [ops]\n"))
     sink = MemorySink()
-    app = Gateway(load_config(path), transport=FakeUpstream(), sink=sink)
+    app = Gateway(
+        load_config(path),
+        transport=FakeUpstream(),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
     assert call(app, body=chat())[0] == 403
     (record,) = records(sink, "gateway_rejected")
     assert record["actor"] == "alice" and record["data"]["code"] == "forbidden"
@@ -232,7 +250,13 @@ class Clock:
 def test_pre_auth_records_are_budgeted_per_peer_and_summarized(tmp_path, caplog):
     clock, sink = Clock(), MemorySink()
     cfg = write_config(tmp_path, "limits:\n  requests_per_min: 1000\n")
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, clock=clock)
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        sink=sink,
+        clock=clock,
+        allow_unprotected_header_identity=True,
+    )
     # Identity headers from a peer that is not the loopback proxy: refused before any user.
     for _ in range(gw.PREAUTH_AUDIT_BURST + 5):
         assert call(app, body=chat(), peer="10.6.6.6")[0] == 401
@@ -261,7 +285,13 @@ def test_refused_identities_are_budgeted_per_user(tmp_path, caplog):
     # write audit records at line rate.
     clock, sink = Clock(), MemorySink()
     extra = "identity:\n  mode: header\n  allowed_groups: [ops]\n"
-    app = Gateway(write_config(tmp_path, extra), transport=FakeUpstream(), sink=sink, clock=clock)
+    app = Gateway(
+        write_config(tmp_path, extra),
+        transport=FakeUpstream(),
+        sink=sink,
+        clock=clock,
+        allow_unprotected_header_identity=True,
+    )
 
     def as_(user):
         return [(b"x-auth-request-user", user.encode()), (b"x-auth-request-groups", b"eng")]
@@ -286,7 +316,13 @@ def test_a_refusal_flood_cannot_hide_another_users_first_refusal(tmp_path):
     # user's first refusal: that record may be an insider's evidence.
     clock, sink = Clock(), MemorySink()
     extra = "identity:\n  mode: header\n  allowed_groups: [ops]\n"
-    app = Gateway(write_config(tmp_path, extra), transport=FakeUpstream(), sink=sink, clock=clock)
+    app = Gateway(
+        write_config(tmp_path, extra),
+        transport=FakeUpstream(),
+        sink=sink,
+        clock=clock,
+        allow_unprotected_header_identity=True,
+    )
 
     def as_(user):
         return [(b"x-auth-request-user", user.encode()), (b"x-auth-request-groups", b"eng")]
@@ -309,7 +345,13 @@ def test_every_identified_route_is_rate_limited_and_429_records_are_budgeted(tmp
     # limit, and the 429s past it must not write one record per request either.
     clock, sink = Clock(), MemorySink()
     cfg = write_config(tmp_path, "limits:\n  requests_per_min: 2\n")
-    app = Gateway(cfg, transport=FakeUpstream(), sink=sink, clock=clock)
+    app = Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        sink=sink,
+        clock=clock,
+        allow_unprotected_header_identity=True,
+    )
     assert [call(app, "/v1/models", method="GET")[0] for _ in range(3)] == [200, 200, 429]
     clock.now += 60
     assert [call(app, "/nope", method="GET")[0] for _ in range(3)] == [404, 404, 429]
@@ -404,7 +446,12 @@ def test_the_upstream_opener_ignores_proxy_settings():
         "import urllib.request as u; from agentsec.gateway import app; "
         "print(any(isinstance(h, u.ProxyHandler) for h in app._OPENER.handlers))"
     )
-    env = {**os.environ, "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9"}
+    env = {
+        **os.environ,
+        "PYTHONPATH": child_pythonpath(),
+        "http_proxy": "http://127.0.0.1:9",
+        "https_proxy": "http://127.0.0.1:9",
+    }
     out = subprocess.run(  # noqa: S603 - our own interpreter and a fixed script
         [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
     )
@@ -418,7 +465,9 @@ def test_the_upstream_opener_ignores_proxy_settings():
 def test_a_new_audit_file_is_owner_only(tmp_path):
     old = os.umask(0o022)
     try:
-        app = Gateway(write_config(tmp_path), transport=FakeUpstream())
+        app = Gateway(
+            write_config(tmp_path), transport=FakeUpstream(), allow_unprotected_header_identity=True
+        )
     finally:
         os.umask(old)
     assert stat.S_IMODE(os.stat(app.config.audit_file).st_mode) == 0o600
@@ -426,9 +475,9 @@ def test_a_new_audit_file_is_owner_only(tmp_path):
 
 def test_an_existing_audit_file_is_kept(tmp_path):
     cfg = write_config(tmp_path)
-    Gateway(cfg, transport=FakeUpstream())
+    Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     before = open(cfg.audit_file, encoding="utf-8").read()
-    Gateway(cfg, transport=FakeUpstream())
+    Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     assert before and open(cfg.audit_file, encoding="utf-8").read().startswith(before)
 
 
@@ -458,7 +507,12 @@ def test_mcp_initialize_and_session_delete_are_audited(tmp_path):
 
     sink = MemorySink()
     upstreams = m.Upstreams(docs=m.docs_server(), mail=m.mail_server())
-    app = Gateway(m.write_config(tmp_path), sink=sink, mcp_connector=upstreams.connect)
+    app = Gateway(
+        m.write_config(tmp_path),
+        sink=sink,
+        mcp_connector=upstreams.connect,
+        allow_unprotected_header_identity=True,
+    )
     with m.serving(app) as url:
         assert 200 <= asyncio.run(main(url)) < 300
     seen = [(r["actor"], r["data"]["method"], r["data"]["session"])

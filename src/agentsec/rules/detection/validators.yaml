@@ -1,0 +1,160 @@
+# Detection and parsing regexes of agentsec.middleware.validators, one rule per
+# module-level constant (id = the constant's name, lowercased, without the leading _).
+# Patterns are byte-for-byte the sources the code compiled before; bump ruleset_version
+# whenever one changes. Single-quoted where the pattern is printable ASCII; double-quoted
+# (with \x/\u escapes) only where it holds control or non-ASCII characters.
+schema_version: 1
+ruleset_version: "1.1.0"
+rules:
+  - id: num_ref
+    pattern: '&#(?:([xX])0*([0-9a-fA-F]+)|0*([0-9]+))'
+  - id: entity_ref
+    pattern: '&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]{1,31});?'
+  - id: md_inline
+    pattern: '\\|`+|<'
+  - id: md_tag
+    pattern: '<[A-Za-z][A-Za-z0-9-]*+(?:\s++[A-Za-z_:][A-Za-z0-9_.:-]*+(?:\s*+=\s*+(?:[^\s"''=<>`]++|''[^'']*+''|"[^"]*+"))?+)*+\s*+/?>|</[A-Za-z][A-Za-z0-9-]*+\s*+>'
+  - id: md_autolink
+    pattern: '<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*+|[^\s<>@]++@[^\s<>@]++)>'
+  - id: lax_tag
+    pattern: '</?[A-Za-z][^\t\n\f\r /<>]*+(?:[^<>=]++|=[\t\n\f\r ]*+(?:"[^"<]*+"|''[^''<]*+'')?+)*+>'
+  - id: tag_name
+    pattern: '</?([^\t\n\f\r />]+)'
+  - id: tag_attr
+    pattern: '[\s/]([^\s/>="'']+)(?:\s*=\s*([^\s"''=<>`]+|''[^'']*''|"[^"]*"))?'
+  - id: hiding_style
+    pattern: '(?:^|;)(?:display:none|visibility:(?:hidden|collapse)|content-visibility:hidden|(?:font-size|opacity|zoom|scale|(?:max-)?(?:width|height)):\+?(?:0*\.|0+(?![\d.]))|color:transparent|position:(?:absolute|fixed)|clip|transform|text-indent:-|(?:left|right|top|bottom|inset|margin[a-z-]*):-)'
+  - id: pct_run
+    pattern: '(?:%[0-9A-Fa-f]{2}|%[uU][0-9A-Fa-f]{4})+'
+  - id: pct_u
+    pattern: '%[uU]([0-9A-Fa-f]{4})'
+  - id: pct_overlong
+    pattern: '%[Cc]([01])%([89AaBb][0-9A-Fa-f])'
+  - id: form_run
+    pattern: '[=?][^\s&=?+]*\+|[^\s&=?+]\++[^\s&=?+]+\++[^\s&=?+]|[^\s&=?+]{2}\+[^\s&=?+]|[^\s&=?+]\+[^\s&=?+]{2}'
+  - id: bidi_explicit
+    pattern: "[\u202a-\u202e\u2066-\u2069]"
+  - id: bidi_paragraph
+    pattern: "([\x0a\x0d\u2029\x1c-\x1e\x85])"
+  - id: bidi_control
+    pattern: "[\u061c\u200f\u202a-\u202e\u2066-\u2069]"
+  - id: md_defined
+    pattern: '^[ \t>]*\[([^\[\]]{1,999})\]:'
+    flags: [MULTILINE]
+  - id: md_escape
+    pattern: '\\([!-/:-@\[-`{-~])'
+  - id: md_unescape
+    pattern: '\\([!-/:-@\[-`{-~])|&(?:#[xX][0-9a-fA-F]{1,30}|#[0-9]{1,31}|[A-Za-z][A-Za-z0-9]{1,31});'
+  - id: md_label
+    pattern: '\[((?:\\[\s\S]|[^\[\]\\]){0,999})\]'
+  - id: md_bracket
+    pattern: '\\.|!?\[|\]'
+    flags: [DOTALL]
+  - id: blank_line
+    pattern: '(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r|\n)'
+  - id: span_break
+    pattern: '(?:\r\n|\r(?!\n)|\n)[ \t]*(?=[<>#=_~+*-]|```|\d{1,9}[.)]|\[\^)|\|'
+  - id: md_ref_def
+    pattern: '(?:^|(?<=\r))(?=\ufeff?(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]|\[\^(?:\\[\s\S]|[^\[\]\\]){1,999}\]:))*[ \t]*\[((?:\\[\s\S]|[^\[\]\\]){1,999})\]:[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<?([^\x00-\x20\x7f]+)))'
+    flags: [MULTILINE]
+  - id: foreign_markup
+    pattern: '<!--(?:-?>|[\s\S]*?(?:--!?>|\Z))|<!\[CDATA\[|\]\]>|<[^<>]*>'
+  - id: foreign_leaf
+    pattern: '<!--(?:-?>|[\s\S]*?(?:--!?>|\Z))|<!\[CDATA\[|\]\]>|<[A-Za-z][^<>]*/>'
+  - id: child_element
+    pattern: '<((?!style\b)[A-Za-z][^\t\n\f\r /<>]*+)[^<>]*+>[^<]*+</\1[\t\n\f\r ]*+>'
+    flags: [IGNORECASE]
+  - id: style_start
+    pattern: '<style(?=[\s/>])'
+    flags: [IGNORECASE]
+  - id: style_end
+    pattern: '</style(?=[\s/>])'
+    flags: [IGNORECASE]
+  - id: srcset_comma
+    pattern: ',|&(?:#0*44|#x0*2c);?|&comma;'
+    flags: [IGNORECASE]
+  - id: css_url
+    pattern: 'url\([\t\n\f\r ]*(?:"((?:\\.|[^"\\])*)"?|''((?:\\.|[^''\\])*)''?|((?:\\.|[^"'')\\\t\n\f\r ])+))'
+    flags: [IGNORECASE, DOTALL]
+  - id: css_import_string
+    pattern: '"((?:\\.|[^"\\])+)|''((?:\\.|[^''\\])+)'
+    flags: [DOTALL]
+  - id: css_ws
+    pattern: '\s*'
+  # The lookbehind skips starts a scan from the previous character already covered,
+  # so finditer stays linear on long runs of blanks or digits (match is unchanged).
+  - id: refresh
+    pattern: '(?<![\t\n\f\r \d.])[\t\n\f\r ]*+[\d.]++(?![^\t\n\f\r ;,])[\t\n\f\r ]*[;,]?[\t\n\f\r ]*(?:url[\t\n\f\r ]*=[\t\n\f\r ]*)?(?:"([^"]*)|''([^'']*)|(.+))'
+    flags: [IGNORECASE, DOTALL]
+  - id: css_string
+    pattern: '\\.|"((?:\\.|[^"\\])*)"?|''((?:\\.|[^''\\])*)''?'
+    flags: [DOTALL]
+  - id: css_kept
+    pattern: '\\(.)'
+    flags: [DOTALL]
+  - id: css_newline
+    pattern: '\r\n?|\f'
+  - id: css_escape
+    pattern: '\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\n|(.))'
+    flags: [DOTALL]
+  - id: no_host
+    # Read with fullmatch; the lookbehind keeps a finditer over a long run linear.
+    pattern: '(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*+:)?[/\\]*+'
+    flags: [IGNORECASE]
+  - id: url
+    pattern: 'https?://[^\x00-\x20<>\"'')\]]+'
+    flags: [IGNORECASE]
+  - id: autolink
+    pattern: '<([a-z][a-z0-9+.-]{1,31}:[^\x00-\x20<>]*)>'
+    flags: [IGNORECASE]
+  - id: www
+    pattern: '(?<![\w.@/-])www\.[^\x00-\x20<>\"'')\]]+'
+    flags: [IGNORECASE]
+  - id: bare_authority
+    pattern: '(?:https?://|(?<![\w.@/-])www\.)([^\x00-\x20<>/?#]*)(?:[/?#][^\x00-\x20<>\"'')\]]*)?'
+    flags: [IGNORECASE]
+  - id: data_url
+    pattern: 'data:([^,]*),'
+    flags: [IGNORECASE]
+  - id: data_base64
+    pattern: ';[ ]*base64\Z'
+    flags: [IGNORECASE]
+  - id: line
+    pattern: '([^\r\n]*)(\r\n|\r|\n|$)'
+  - id: fence_open
+    # Read with match; possessive runs and the lookbehind keep it linear anywhere.
+    pattern: '(?<![ `~])( *+)(`{3,}+(?=[^`]*+\Z)|~{3,}+)'
+  - id: fence_like
+    pattern: '```|~~~'
+  - id: table_rule
+    # Read with fullmatch; a cell holds no "|", so possessive cells give the same
+    # answer, and the lookbehind keeps a finditer over a long row linear.
+    pattern: '(?<![ \t|:-]) {0,3}\|?(?:[ \t]*+:?-++:?[ \t]*+\|)++(?:[ \t]*+:?-++:?[ \t]*+)?+'
+  - id: link_data
+    pattern: '(?:[?&;=]|#(?!!?/))(?:(?=[\w+/-]*\d)(?=[\w+/-]*[A-Z])(?=[\w+/-]*[a-z])[\w+/-]{12,}|(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{16,})(?![\w+/-])'
+  - id: any_url
+    pattern: '(?<![a-z0-9+.-])https?:[^\x00-\x20<>\"''`]+|(?<![\w.@/-])www\.[^\x00-\x20<>\"''`]+'
+    flags: [IGNORECASE]
+  - id: scheme_slashes
+    pattern: '(?:https?:)?[/\\]*'
+    flags: [IGNORECASE]
+  - id: char_ref
+    pattern: '&(?=#?[A-Za-z0-9])'
+  - id: bidi_format
+    pattern: "[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]|&#(?:x0*(?:61c|200[ef]|202[a-e]|206[6-9])(?![0-9a-f])|0*(?:1564|820[67]|823[4-8]|829[4-7])(?!\\d));?|&[lr]lm;"
+    flags: [IGNORECASE]
+  - id: bidi_hint
+    pattern: 'bd[io]|dir|bidi'
+    flags: [IGNORECASE]
+  - id: bidi_tag
+    pattern: '</?bd[io](?=[\s/>])[^<>]*+>|<[a-z][\w:-]*+[^<>]*+>'
+    flags: [IGNORECASE]
+  - id: bidi_style
+    pattern: '(?<=<style)[^<>]*+>([^<]*+(?:<(?!/style)[^<]*+)*+)'
+    flags: [IGNORECASE]
+  - id: bidi_attr
+    pattern: '(?<=[\s\"''/])(?:dir|direction|unicode-bidi)\s*+=\s*+(?:\"[^\"]*+\"|''[^'']*+''|[^\s>]++)'
+    flags: [IGNORECASE]
+  - id: bidi_css
+    pattern: '(?:direction|unicode-bidi)\s*+:[^;\"''{}<>]*+;?'
+    flags: [IGNORECASE]

@@ -1,0 +1,94 @@
+# Literal regex sources of agentsec.middleware.redact, loaded by agentsec.rules.load("dlp", "redact").
+# Single-quoted: no escapes, so each pattern is byte-for-byte the source string ('' is one ').
+# Bump ruleset_version whenever a pattern changes.
+schema_version: 1
+ruleset_version: "1.0.0"
+rules:
+  - id: named.jwk_kty
+    pattern: '(?<![A-Za-z0-9_-])kty\\{0,7}[\"'']?[ \t]*:[ \t]*\\{0,7}[\"'']?(?:RSA|EC|OKP|oct)(?![A-Za-z0-9])'
+  - id: named.rman_line
+    pattern: '(?<![\w-])(?i:rman)(?![\w-])|(?<![\w-])(?i:conn(?:ect)?)[ \t]++\Z'
+  - id: named.ps_not_a_value
+    pattern: '\[?<[^<>\n]*>\]*|\[[^\[\]\n]*\][.,:;]?|(?i:string|int|bool|securestring|pscredential|flag|option|parameter|switch|argument|value|required|optional|none|is|to|for|the)[.,:;]?'
+  # a fallback's is a value
+  - id: named.lookup_key
+    pattern: '((?:(?<![\w$])(?i:get\w*|\w*env|fetch|var|input|prompt|pop|expect)[ \t]*\((?:[ \t]*(?!(?i:\w*(?:default|fallback|value)))\w+[ \t]*=)?|[\w$)\]]\[)\s*)(?:\"(?:[^\"\\\n]|\\.)*\"|''(?:[^''\\\n]|\\.)*''|`[^`\n]*`)'
+  - id: named.arg_literal
+    pattern: '(?<![\w$])(\w+[ \t]*=[ \t]*)?(\"(?:[^\"\\\n]|\\.)*\"|''(?:[^''\\\n]|\\.)*''|`[^`\n]*`)'
+  - id: named.name_literal
+    pattern: '\s*|.|(?i:(?:x-)?(?:[a-z0-9]+[-_])*(?:password|passwd|token|secret|api[-_]?key|authorization|bearer|basic))'
+  - id: named.env_fallback
+    pattern: '(?i:\w*getenv|environ\.get)[ \t]*\([^(),]*,\s*\Z'
+  # Not $(echo x) or $(printf x): the literal there is the value.
+  - id: named.reference
+    pattern: '\$(?:\{\{[ \t]*[\w.]+[ \t]*\}\}|\{[A-Za-z_][\w.]*\}|[A-Z_][A-Z0-9_]*+|\((?![ \t]*(?:echo|printf)\b)[^()\n]{0,256}\)?)'
+  - id: named.literal_key
+    pattern: '(?:(?<![\w$.-])[A-Z][A-Z0-9_]*|--[\w-]+|[?&][\w.-]+)(?:=|:[ \t]+)\Z'
+  - id: named.config_key
+    pattern: '(?m:^)[ \t]*(?:-[ \t]+)?[\w.-]+(?:=|:[ \t]+)\Z'
+  - id: named.template
+    pattern: '[fF]?([\"''`])(?:(?i:bearer|basic|token)[ \t]+)?(?:\$?\{[^{}\"''`\n]*\})+\1'
+  - id: named.f_prefix
+    pattern: '(?<![\w$])(?i:fr|rf|f)(?:\"{1,3}|''{1,3})\Z'
+  - id: rule.aws_secret_access_key
+    pattern: '(?i)(?:aws.{0,30}?(?:secret|sk)|secret[ \t_-]?access[ \t_-]?key).{0,20}?[\"''=:\s]+([A-Za-z0-9/+=]{40})(?![A-Za-z0-9]*[/+=])'
+  - id: rest.cli_credential
+    pattern: '[^\s\"''&,;]*+'
+  - id: rest.assignment_html_cell
+    pattern: '[^\s<]*+'
+  - id: rule.gateway_access_token
+    pattern: 'agt_[A-Za-z0-9_-]{43}'
+  - id: rule.gitlab_token
+    pattern: 'gl(?:pat|rt|dt|ft)-[A-Za-z0-9_-]{20,}|gl(?:cbt|oas|ptt|agent|imt|ffct|soat|wt|rtr)-(?=[A-Za-z_-]{0,64}[0-9])[A-Za-z0-9_-]{20,}+'
+  - id: rule.sendgrid_api_key
+    pattern: 'SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}'
+  - id: rule.digitalocean_token
+    pattern: 'do[opr]_v1_[a-f0-9]{64}'
+  - id: rule.shopify_token
+    pattern: 'shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}'
+  - id: rule.databricks_token
+    pattern: 'dapi[a-f0-9]{32}(?:-\d)?'
+  - id: rule.npm_token
+    pattern: 'npm_[A-Za-z0-9]{36}'
+  - id: rule.pypi_token
+    pattern: 'pypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[A-Za-z0-9_-]{16,}+'
+  - id: rule.tailscale_key
+    pattern: 'tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9-]{16,}+'
+  - id: rule.private_key_block
+    pattern: '(?:\\{0,7}[\"''](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"'']|(?m:^)[ \t]*+(?:-[ \t]++)?(?:d|p|q|dp|dq|qi|k)|[{,][ \t]*+(?:\r?\n[ \t]*+)?(?:d|p|q|dp|dq|qi|k))[ \t]*:[ \t]*+(?:\r?\n[ \t]*+)?(?:\\{0,7}[\"''])?([A-Za-z0-9_-]{16,}+=*+)(?![+/.])'
+  - id: rule.password_hash
+    pattern: '\$(?:(?:1|apr1)\$[./0-9A-Za-z]{1,8}\$[./0-9A-Za-z]{22}|2[abxy]\$\d\d\$[./0-9A-Za-z]{53}|[56]\$(?:rounds=\d{1,9}\$)?[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43,86}|g?y\$[./0-9A-Za-z]{1,32}\$[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43}|7\$[./0-9A-Za-z]{11,64}\$[./0-9A-Za-z]{43}|argon2(?:id|i|d)\$(?:v=\d{1,4}\$)?m=\d{1,10},t=\d{1,10},p=\d{1,4}\$[A-Za-z0-9+/]{8,64}\$[A-Za-z0-9+/]{16,}+)(?![./0-9A-Za-z])'
+  - id: rule.slack_token
+    pattern: '(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}+'
+  - id: rule.discord_webhook
+    pattern: 'discord(?:app)?\.com/api/(?:v[0-9]{1,2}/)?webhooks/([0-9]{5,20}/[A-Za-z0-9_-]{60,}+)'
+  - id: rule.azure_client_secret
+    pattern: '(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.-]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])'
+  - id: rule.anthropic_api_key
+    pattern: 'sk-ant-[A-Za-z0-9_-]{20,}+'
+  - id: rule.google_oauth_token
+    pattern: 'ya29\.[A-Za-z0-9_-]{20,}+'
+  - id: rule.google_api_key
+    pattern: 'AIza[0-9A-Za-z_-]{35}'
+  # Any case and spacing: a hand-edited "-----begin  private\tkey-----" kept its body.
+  # "-" only inside a label word: a word able to take "----" ran each header on to
+  # the next one, a rescan of the rest of the text per header.
+  # .ppk lines also indented, with trailing blanks, or in a JSON string (escaped \n).
+  # Bech32 is one case throughout; the prefix is specific enough to match glued.
+  - id: rule.private_key_block.2
+    pattern: '(?i:-----BEGIN[ \t]++(?:[A-Z0-9]+[ \t]++)*PRIVATE[ \t]++KEY(?:[ \t]++BLOCK)?-----)[\s\S]*?(?:(?i:-----END[ \t]++(?:[A-Z0-9]+[ \t]++)*PRIVATE[ \t]++KEY(?:[ \t]++BLOCK)?-----)|\Z)|(?i:---- BEGIN (?:[A-Z0-9]++(?:-[A-Z0-9]++)*+ ){0,8}PRIVATE KEY ----)[\s\S]*?(?:(?i:---- END (?:[A-Z0-9]++(?:-[A-Z0-9]++)*+ ){0,8}PRIVATE KEY ----)|\Z)|(?:(?<![A-Za-z0-9-])|(?<=\\[nr]))(?i:private-lines):[ \t]*+\d{1,6}[ \t]*+(?:\r?\n|\\r\\n|\\n)(?:[ \t]*+[A-Za-z0-9+/=]++[ \t]*+(?:\r?\n|\\r\\n|\\n|\Z))*+(?:[ \t]*+(?i:private-mac):[ \t]*+[0-9A-Fa-f]*+)?|(?i:AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58,}+)'
+  # Further segments too: a decoy "eyJabcdefghij." glued before a real token shifted
+  # the match by one segment and left its signature.
+  - id: rule.jwt
+    pattern: '(?<![A-Za-z0-9_-])(?:(?!eyJ)[A-Za-z0-9_-])*+(eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+(?:\.[A-Za-z0-9_-]{8,}+)*+)'
+  - id: rest.cookie_header
+    pattern: '(?:[^\r\n\"''\\]|\\(?!\\{0,6}[\"'']))*+'
+  - id: email
+    pattern: '(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){1,8}[A-Za-z]{2,63}(?![A-Za-z0-9-])'
+  - id: named.delim_row
+    pattern: '[|+]?[ \t]*+:?-+:?[ \t]*+(?:[|+][ \t]*+:?-+:?[ \t]*+)*[|+]?'
+  - id: named.psv_header_cell
+    pattern: '[ \t]*[\w.-]{1,64}[ \t]*'
+  - id: named.html_table_tag
+    pattern: '<(/?)(table|tr|t[dh])(?:\s[^<>]{0,256})?>'
+    flags: [IGNORECASE]

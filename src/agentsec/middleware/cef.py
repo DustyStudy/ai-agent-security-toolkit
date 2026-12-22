@@ -89,6 +89,7 @@ _EVENTS: dict[str, str] = {
     "mcp_tool_blocked": "MCP tool call blocked",
     "dlp_match": "Sensitive data detected",
     "audit_key_rotation": "Audit chain key rotated",
+    "pdp_session_cleared": "PDP session reset by operator",
 }
 
 
@@ -124,6 +125,10 @@ _SEVERITY: dict[str, int] = {
     "response_headers_failed": 5,
     "blocklist_reload_failed": 5,
     "blocklist_stale": 5,
+    "auth_rate_limited": 5,
+    "audit_chain_unkeyed": 5,  # AGENTSEC_AUDIT_KEY=none: a deliberate downgrade
+    "profile_downgrade": 5,  # monitor allowed by --allow-monitor / AGENTSEC_ALLOW_MONITOR
+    "approval_answered": 3,
     "injection_signal": 4,
     "upstream_error": 4,
     "mcp_upstream_error": 4,
@@ -156,6 +161,7 @@ _SEVERITY: dict[str, int] = {
     "mcp_request": 1,
     "mcp_list": 1,
     "audit_key_rotation": 3,
+    "pdp_session_cleared": 3,  # an operator wiped taint: worth seeing, not an attack
 }
 
 
@@ -194,6 +200,9 @@ def _record_severity(record: dict[str, Any], event: str, data: dict[str, Any]) -
     if record.get("action") == "block" or record.get("would_block") is True:
         sev = max(sev, 6)
     return sev
+
+
+record_severity = _record_severity
 
 
 def _epoch_ms(timestamp: Any) -> int | None:

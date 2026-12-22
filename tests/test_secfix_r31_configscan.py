@@ -96,7 +96,7 @@ def test_linked_instruction_file_out_of_the_root_is_not_opened(tmp_path, monkeyp
     unc = r"\\attacker.example\share\x.md"
     real_linked = configscan._linked
     monkeypatch.setattr(
-        configscan, "_linked", lambda p: Path(p).name == "CLAUDE.md" or real_linked(p)
+        configscan.scanner, "_linked", lambda p: Path(p).name == "CLAUDE.md" or real_linked(p)
     )
     monkeypatch.setattr(
         configscan.os, "readlink", lambda p: unc if Path(p).name == "CLAUDE.md" else ""

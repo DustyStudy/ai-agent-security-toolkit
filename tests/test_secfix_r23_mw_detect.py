@@ -4,14 +4,13 @@ under a label key."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware import AuditLogger, MemorySink
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy, ssn_labelled
 from agentsec.middleware.redact import find_sensitive, redact_text
 from agentsec.middleware.validators import OutputGuard, PIIValidator, SecretLeakValidator
+from tests.timing import per_call_cpu
 
 # Built at runtime: a key literal in the source trips secret scanners.
 _GOOGLE = "AI" + "za" + "Sy" + "Q3eGr7tUvWxYz0aBcDeFgHiJkLmNoPqU-"
@@ -80,19 +79,13 @@ def test_search_at_resumes_without_stepping_over_earlier_spots() -> None:
 
 def test_google_key_rule_is_linear() -> None:
     # Scaling, not a wall-clock bound: 8x the text in under 16x the time. The quadratic resume
-    # (see above) took 25-30x on the second input; linear is 7-8x. Best of 3 on thread CPU, with
-    # a 20 ms floor above Windows' ~16 ms clock tick.
-    def took(text: str) -> float:
-        runs = []
-        for _ in range(3):
-            start = time.thread_time()
-            find_sensitive(text, max_scan_chars=len(text), raw=True)
-            runs.append(time.thread_time() - start)
-        return min(runs)
+    # (see above) took 25-30x on the second input; linear is 7-8x. Best of 3 on thread CPU.
+    def per_scan(text: str) -> float:
+        return per_call_cpu(lambda: find_sensitive(text, max_scan_chars=len(text), raw=True))
 
     for make in (lambda n: "AIza" + "-" * n, lambda n: ("AIza" + "a" * 34 + "-") * (n // 39)):
-        small, large = took(make(50_000)), took(make(400_000))
-        assert large < 16 * max(small, 0.02), (small, large)
+        small, large = per_scan(make(50_000)), per_scan(make(400_000))
+        assert large < 16 * small, (small, large)
 
 
 @pytest.mark.parametrize(
@@ -250,13 +243,9 @@ def _deep_time(depth: int) -> float:
     deep: object = "123456789"
     for _ in range(depth):  # no recursion limit: iterative
         deep = [deep]
-    best = float("inf")
-    for _ in range(3):
-        start = time.perf_counter()
-        found = list(ssn_labelled({"ssn": deep}))
-        best = min(best, time.perf_counter() - start)
+    found = list(ssn_labelled({"ssn": deep}))
     assert found[0][1] == "ssn: 123456789" and len(found[0][0]) == depth + 1
-    return best
+    return per_call_cpu(lambda: list(ssn_labelled({"ssn": deep})))
 
 
 def test_ssn_labelled_is_linear() -> None:

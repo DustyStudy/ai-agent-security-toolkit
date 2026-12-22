@@ -88,6 +88,12 @@ paths:
       security: []
       responses:
         "200": {description: Serving.}
+  /metrics:
+    get:
+      summary: Prometheus text metrics (agentsec_decisions_total, agentsec_decision_seconds); same bearer token as the checks.
+      responses:
+        "200": {description: "Prometheus text format 0.0.4."}
+        default: {$ref: "#/components/responses/Error"}
   /v1/openapi.yaml:
     get:
       security: []
@@ -139,7 +145,7 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/Decision"}
     Error:
-      description: Bad request (400), unauthorized (401), too large (413), Content-Length missing (411), busy (503) or error (500). Always action block.
+      description: Bad request (400), unauthorized (401), too large (413), Content-Length missing (411), caller quota reached (429, with Retry-After), state store unavailable (503) or error (500). Always action block.
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Decision"}

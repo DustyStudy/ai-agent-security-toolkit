@@ -30,9 +30,11 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from agentsec.middleware.cef import _record_severity, format_cef
+from agentsec.middleware.cef import format_cef
+from agentsec.middleware.cef import record_severity as _record_severity
 from agentsec.middleware.ocsf import to_ocsf
-from agentsec.sandbox.policy_hook import _check_headers, _opener
+from agentsec.sandbox.policy_hook import check_headers as _check_headers
+from agentsec.sandbox.policy_hook import opener as _opener
 from agentsec.types import REASON_CODE
 
 _LOG = logging.getLogger("agentsec.audit")

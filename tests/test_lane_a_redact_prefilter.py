@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from agentsec.middleware import redact
-from agentsec.middleware.redact import find_sensitive
+from agentsec.middleware.redact import find_sensitive, scan
 from tests.timing import cpu_budget
 
 _PARAS = (
@@ -72,12 +72,12 @@ def realistic(n: int = 200_000, seed: int = 7) -> str:
 
 
 def _unfiltered(text: str, **kw: object) -> list[redact.Finding]:
-    old = redact._PREFILTER_ON
-    redact._PREFILTER_ON = False
+    old = scan._PREFILTER_ON
+    scan._PREFILTER_ON = False
     try:
         return find_sensitive(text, **kw)  # type: ignore[arg-type]
     finally:
-        redact._PREFILTER_ON = old
+        scan._PREFILTER_ON = old
 
 
 def _strings(path: Path) -> list[str]:
@@ -97,7 +97,7 @@ _CORPUS = sorted({s for p in _FILES for s in _strings(p) if 4 <= len(s) <= 20_00
 
 @pytest.fixture(autouse=True)
 def _filter_short_texts_too(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(redact, "_PREFILTER_MIN", 0)
+    monkeypatch.setattr(scan, "_PREFILTER_MIN", 0)
 
 
 def _mutations(s: str, rng: random.Random) -> list[str]:
@@ -240,7 +240,7 @@ def test_a_parser_that_fails_leaves_rules_unfiltered(monkeypatch: pytest.MonkeyP
     def broken(*_a: object, **_k: object) -> object:
         raise AttributeError("parser changed shape")
 
-    monkeypatch.setattr(redact._parser, "parse", broken)
+    monkeypatch.setattr(scan._parser, "parse", broken)
     for rule in _BUILTIN:
         assert redact._analyze(rule.pattern.pattern + "(?#fresh)", rule.pattern.flags) == (
             None,

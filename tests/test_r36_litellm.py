@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 import pytest
@@ -11,7 +10,7 @@ import pytest
 from agentsec.integrations import litellm_policy as lp
 from agentsec.integrations.litellm_policy import Blocked, Checker, PluginConfig, identity
 from agentsec.integrations.litellm_textcalls import text_calls
-from tests.timing import cpu_budget
+from tests.timing import cpu_budget, per_call_cpu
 
 # ------------------------------------------------------------------ B1: xLAM fenced blocks
 KNOWN = {"run_shell", "get_weather"}
@@ -99,12 +98,9 @@ def _chat(messages: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _best_cpu(checker: Checker, parts: int) -> float:
-    best = float("inf")
-    for _ in range(3):  # the fastest of three: load on the machine only adds time
-        start = time.thread_time()
-        checker.check_request(_data(_filler(parts, 11)), "acompletion", WHO)
-        best = min(best, time.thread_time() - start)
-    return best
+    return per_call_cpu(
+        lambda: checker.check_request(_data(_filler(parts, 11)), "acompletion", WHO)
+    )
 
 
 def test_many_short_parts_cost_a_small_multiple_of_the_text(make):

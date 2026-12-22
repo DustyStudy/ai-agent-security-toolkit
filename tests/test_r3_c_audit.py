@@ -14,6 +14,7 @@ from agentsec.middleware.audit import AuditLogger, FileSink
 def _env(monkeypatch):
     for name in ("AGENTSEC_AUDIT_KEY", "AGENTSEC_REPLICA_ID"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # unkeyed, no default key file
 
 
 class Rec:
@@ -153,22 +154,17 @@ def test_spaced_and_base64_views_add_no_false_positive(text):
 
 
 def test_spaced_and_base64_views_are_linear():
-    # 8x the text in under 16x the time (linear is 7-9x); best of 3 on thread CPU, 20 ms floor.
-    import time
-
+    # One 200k scan against eight 25k scans, the same total text: linear is about 1x, quadratic
+    # 8x. per_call_cpu repeats each side past Windows' 15.6 ms CPU-clock tick.
     from agentsec.middleware.redact import find_sensitive
+    from tests.timing import per_call_cpu
 
     def took(text):
-        runs = []
-        for _ in range(3):
-            start = time.thread_time()
-            find_sensitive(text, max_scan_chars=len(text))
-            runs.append(time.thread_time() - start)
-        return min(runs)
+        return per_call_cpu(lambda: find_sensitive(text, max_scan_chars=len(text)))
 
     for make in (lambda n: "a " * (n // 2), lambda n: ("QUJD" * 8 + " ") * (n // 33)):
-        small, large = took(make(25_000)), took(make(200_000))
-        assert large < 16 * max(small, 0.02), (small, large)
+        eight_small, one_large = 8 * took(make(25_000)), took(make(200_000))
+        assert one_large < 3 * eight_small, (eight_small, one_large)
 
 
 def test_cli_rotate_refuses_an_unanchored_rotation(tmp_path, monkeypatch, capsys):
@@ -212,7 +208,7 @@ def test_short_benign_text_runs_few_rules(text, monkeypatch):
     from agentsec.middleware import redact
 
     calls = []
-    monkeypatch.setattr(redact, "checkpoint", lambda: calls.append(1))
+    monkeypatch.setattr(redact.scan, "checkpoint", lambda: calls.append(1))
     redact.find_sensitive(text, max_scan_chars=len(text), include_email=True, raw=True)
     assert len(calls) <= 12, len(calls)
 

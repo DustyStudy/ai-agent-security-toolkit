@@ -104,6 +104,9 @@ def serve(config: GatewayConfig) -> None:
         raise SystemExit(
             'agentsec serve needs the gateway extra: pip install "ai-agent-security-toolkit[gateway]"'
         ) from e
+    from agentsec.gateway.identity import check_identity
+
+    check_identity(config)  # 1.0: header identity mode without header_secret refuses to start
     gateway = Gateway(config)
     if config.admin_port is not None:
         admin = uvicorn.Server(

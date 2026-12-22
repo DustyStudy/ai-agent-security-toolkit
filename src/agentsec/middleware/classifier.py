@@ -19,13 +19,28 @@ cache or a directory unless ``allow_download=True``.
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
 import numbers
+import os
 import re
+import threading
+import urllib.request
+import warnings
 from collections.abc import Callable, Sequence
+from http.server import ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
-from agentsec import profiles
+from agentsec import metrics, profiles
+from agentsec._httpserve import (
+    DRAIN_S,
+    CappedServer,
+    DeadlineHandler,
+    conflicting_framing,
+    drain_unread,
+)
 from agentsec.middleware.injection import InjectionScanner, ScanResult, Signal
 from agentsec.types import Action, Outcome, action_for_risk, check_tiers
 
@@ -191,7 +206,7 @@ class HFClassifier:
         except ImportError as exc:  # pragma: no cover - exercised without the extra
             raise RuntimeError(
                 "the ML injection classifier needs the 'classifier' extra: "
-                "pip install 'agentsec[classifier]'"
+                'pip install "ai-agent-security-toolkit[classifier]"'
             ) from exc
         self.labels = frozenset(label.upper() for label in injection_labels)
         self.batch_size = batch_size
@@ -224,6 +239,185 @@ class HFClassifier:
         return best
 
 
+# ---- the classifier as a sidecar service -------------------------------------------------------
+# One process holds the model (seconds to load, hundreds of MB) and any number of gateways, hooks
+# and workers ask it over HTTP: POST /v1/classify {"texts": [...]} -> {"scores": [...]}, and
+# GET /healthz. Standard library only on both sides.
+URL_ENV = "AGENTSEC_CLASSIFIER_URL"
+TOKEN_ENV = "AGENTSEC_CLASSIFIER_TOKEN"  # noqa: S105  the name of the variable, not a secret
+MAX_TEXTS = MAX_WINDOWS  # one scan sends at most this many windows
+MAX_TEXT_CHARS = WINDOW * 4
+# The client sends UTF-8 (:func:`_body`): a character is at most 6 bytes (a control character or
+# lone surrogate written as a \\uXXXX escape), so the largest scan a client sends always fits.
+MAX_BODY_BYTES = max(1 << 20, MAX_TEXTS * (WINDOW * 6 + 4) + 64)
+
+
+def _body(texts: list[str]) -> bytes:
+    """The request body for ``texts``: UTF-8, not ASCII escapes (an astral character is 4
+    bytes, not 12); a lone surrogate is written as its JSON escape, as ``ensure_ascii`` did."""
+    return json.dumps({"texts": texts}, ensure_ascii=False).encode("utf-8", "backslashreplace")
+
+
+def _loopback(host: str) -> bool:
+    if host in ("localhost", "ip6-localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None  # a classifier service has no redirects; following one would leak the texts
+
+
+class HTTPClassifier:
+    """A :data:`Classifier` that asks a classifier service (:func:`serve`) over HTTP.
+
+    Plain ``http://`` is for a loopback or sidecar address only (the texts are untrusted
+    content and the scores gate requests); a remote service needs ``https://``. The token, if
+    any, is sent as a bearer token and read from ``$AGENTSEC_CLASSIFIER_TOKEN`` by default.
+    Any failure raises, and :class:`EnsembleScanner` reports it as ``ml_classifier_error``."""
+
+    def __init__(self, url: str, *, token: str | None = None, timeout: float = 5.0) -> None:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"classifier url must be http(s)://host[:port], got {url!r}")
+        if parts.scheme == "http" and not _loopback(parts.hostname):
+            raise ValueError(
+                "a remote classifier service needs https:// (plain http is for loopback)"
+            )
+        self.base = f"{parts.scheme}://{parts.netloc}"
+        self.token = token if token is not None else os.environ.get(TOKEN_ENV)
+        self.timeout = timeout
+
+    def _request(self, path: str, body: bytes | None = None) -> Any:
+        # S310: the scheme was checked to be http(s) in __init__
+        req = urllib.request.Request(  # noqa: S310
+            self.base + path, data=body, method="POST" if body else "GET"
+        )
+        req.add_header("Content-Type", "application/json")
+        if self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        # ProxyHandler({}): the texts and the token go to the service, never to an HTTP(S)_PROXY
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+        with opener.open(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read(MAX_BODY_BYTES))
+
+    def __call__(self, texts: list[str]) -> list[float]:
+        out = self._request("/v1/classify", _body(texts))
+        return [float(x) for x in out["scores"]]
+
+    def ping(self) -> bool:
+        try:
+            return bool(self._request("/healthz").get("ok"))
+        except Exception:  # noqa: BLE001  any failure means the service is not there
+            return False
+
+
+def serve(
+    classifier: Classifier,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    token: str | None = None,
+) -> ThreadingHTTPServer:
+    """A classifier service around ``classifier``; call ``serve_forever()`` on the result.
+
+    Loopback by default; any other address needs ``token``. Requests are bounded (1 MiB, at most
+    :data:`MAX_TEXTS` texts of :data:`MAX_TEXT_CHARS`), and the model runs one request at a time
+    (a lock), so concurrent callers queue instead of multiplying its memory; past
+    :data:`MAX_CONNECTIONS` open connections it answers 503."""
+    if not _loopback(host) and not token:
+        raise ValueError("a classifier service on a non-loopback address needs a token")
+    lock = threading.Lock()
+
+    class Handler(DeadlineHandler):
+        server_version = "agentsec-classifier"
+        timeout = 10  # per read and (DeadlineHandler) per request: a stall frees its thread
+
+        def log_message(self, *args: Any) -> None:  # no access log: the bodies are untrusted text
+            pass
+
+        def _send(self, status: int, body: dict[str, Any], close: bool = False) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _reject(self, status: int, body: dict[str, Any]) -> None:
+            """Answer a request whose body will not be read, then drain it (see drain_unread)."""
+            self._send(status, body, close=True)
+            try:
+                self.wfile.flush()
+            except OSError:
+                return
+            drain_unread(self.request, self.headers, max_s=min(DRAIN_S, self.timeout or DRAIN_S))
+
+        def _authorized(self) -> bool:
+            if not token:
+                return True
+            presented = self.headers.get("Authorization", "")
+            return hmac.compare_digest(presented.encode(), f"Bearer {token}".encode())
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/healthz":
+                self._send(200, {"ok": True})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/v1/classify":
+                return self._reject(404, {"error": "not found"})
+            if not self._authorized():
+                return self._reject(401, {"error": "unauthorized"})
+            if conflicting_framing(self.headers):
+                return self._reject(400, {"error": "Transfer-Encoding with Content-Length"})
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return self._reject(411, {"error": "content-length required"})
+            if not 0 < length <= MAX_BODY_BYTES:
+                return self._reject(413, {"error": "body too large"})
+            try:
+                raw = self.rfile.read(length)
+                self._deadline.cancel()  # the request is in: the check may take longer
+                texts = json.loads(raw)["texts"]
+                if (
+                    not isinstance(texts, list)
+                    or not 0 < len(texts) <= MAX_TEXTS
+                    or not all(isinstance(t, str) and len(t) <= MAX_TEXT_CHARS for t in texts)
+                ):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, RecursionError):
+                return self._send(400, {"error": "expected a JSON object with a list of texts"})
+            try:
+                with lock:
+                    scores = [float(x) for x in classifier(texts)]
+            except Exception:  # noqa: BLE001  never echo a model error to the caller
+                return self._send(500, {"error": "classifier failed"})
+            self._send(200, {"scores": scores})
+
+    return _BoundedServer((host, port), Handler)
+
+
+MAX_CONNECTIONS = 32  # connections the service handles at once; past this it answers 503
+
+
+class _BoundedServer(CappedServer):
+    """A thread per connection, at most :data:`MAX_CONNECTIONS` at once: a flood of idle or slow
+    connections gets a 503, not a thread each."""
+
+    def __init__(self, address: Any, handler: Any) -> None:
+        super().__init__(address, handler, max_concurrent=MAX_CONNECTIONS, busy=True)
+
+
 CHUNK_TOKENS = MAX_TOKENS - 12  # room for the special tokens and re-tokenizing at the edges
 CHUNK_OVERLAP = 64
 
@@ -250,8 +444,10 @@ class EnsembleScanner(InjectionScanner):
 
     ``score`` is the larger of the regex score and the classifier's probability; the result is
     flagged when either flags (the classifier at ``classifier_threshold``) and then names the
-    signal ``ml_classifier``. If the classifier fails the regex result stands and
-    ``ml_classifier_error`` is added; with ``fail_closed=True`` that also flags the text.
+    signal ``ml_classifier``. If the classifier fails, ``ml_classifier_error`` is added and
+    counted (``agentsec_decisions_total{surface="middleware",reason_code=
+    "injection.classifier_error"}``); with ``fail_closed=True`` the text is flagged, otherwise
+    the regex result stands and :func:`scan_outcome` reports it as a degraded ``log``.
     """
 
     def __init__(
@@ -322,6 +518,12 @@ class EnsembleScanner(InjectionScanner):
         prob = self.probability(text)
         if prob is None:
             result.signals.append(SIGNAL_ERROR)
+            metrics.REGISTRY.record_decision(
+                "middleware",
+                "block" if self.fail_closed else "log",
+                "injection.classifier_error",
+                0.0,
+            )
             if self.fail_closed:
                 result.score = 1.0
                 result.flagged = True
@@ -369,6 +571,15 @@ def _scan_outcome(result: ScanResult, tiers: tuple[float, float, float]) -> Outc
     action = action_for_risk(result.score, tiers)
     if result.flagged and action in (Action.ALLOW, Action.LOG):
         action = Action.ASK
+    if action is Action.ALLOW and SIGNAL_ERROR in result.signals:
+        # Fail open, but visibly: the regex result stands and the record says it was degraded.
+        return Outcome(
+            Action.LOG,
+            "injection.classifier_error",
+            "degraded: the injection classifier failed and only the regex scanner ran; "
+            "check the model or service",
+            result.score,
+        )
     if action is Action.ALLOW:
         return Outcome(Action.ALLOW, risk=result.score)
     code = "injection.classifier" if SIGNAL in result.signals else "injection.pattern"
@@ -380,13 +591,49 @@ def _scan_outcome(result: ScanResult, tiers: tuple[float, float, float]) -> Outc
     return Outcome(action, code, fix, result.score)
 
 
+EXTRA_PACKAGES = ("transformers", "torch")  # the classifier extra's top-level imports
+
+
+class ClassifierStartupError(RuntimeError):
+    """A fail-closed profile turns the classifier on, its extra is installed, and it still
+    cannot be built (a missing or corrupt model, a version mismatch, a broken dependency)."""
+
+
+def _extra_installed() -> bool:
+    """Whether the classifier extra's packages are importable: a load that fails with them
+    present is a broken install, not an absent one."""
+    import importlib.util
+
+    return all(importlib.util.find_spec(name) is not None for name in EXTRA_PACKAGES)
+
+
 def build_scanner(
-    config: dict[str, Any] | None = None, *, profile: str | None = None
+    config: dict[str, Any] | None = None,
+    *,
+    profile: str | None = None,
+    service_only: bool = False,
 ) -> InjectionScanner:
-    """The scanner a config block asks for: ``{"enabled", "model", "threshold", "fail_closed",
-    "allow_download", "labels", "channels"}`` under ``classifier``. ``channels`` is never
-    taken from a profile: tool results reach the model only when the block lists them. A key the block leaves out takes the
-    profile's ``classifier.*`` value; disabled, the regex scanner alone."""
+    """The scanner a config block asks for: ``{"enabled", "url", "model", "threshold",
+    "fail_closed", "allow_download", "labels", "channels"}`` under ``classifier``. ``channels``
+    is never taken from a profile: tool results reach the model only when the block lists them
+    (the default is prose: user input and documents). A key the block leaves out takes the
+    profile's own ``classifier`` value.
+
+    The model is a classifier service (``url``, or ``$AGENTSEC_CLASSIFIER_URL``: see
+    :func:`serve`) or, without one, a local Hugging Face model.
+
+    ``enabled: true`` in the block is a demand: a missing extra, model or service is an error.
+    When only the profile turns the classifier on (``strict``), it is a preference: if the
+    service does not answer or the extra is not installed, the regex scanner is returned with
+    one warning. If the extra is installed but the local model still cannot be built, a
+    fail-closed profile (``strict``) raises :class:`ClassifierStartupError`; other profiles
+    warn and use the regex scanner. Either way ``fail_closed`` (on in ``strict``) applies to a classifier that was
+    built: a later error or timeout flags the text instead of leaving the regex result standing.
+
+    ``service_only``: a profile-derived preference uses only a classifier service (``url`` or
+    ``$AGENTSEC_CLASSIFIER_URL``), never a model loaded in this process, and falls back to the
+    regex scanner without a warning when none is named. For hooks and library helpers that run
+    once per call or per process."""
     cfg = dict(config or {})
 
     def setting(key: str) -> Any:
@@ -394,15 +641,60 @@ def build_scanner(
 
     if not setting("enabled"):
         return InjectionScanner()
-    labels = cfg.get("labels")
-    clf = HFClassifier(
-        str(cfg.get("model") or DEFAULT_MODEL),
-        injection_labels=frozenset(labels) if labels else INJECTION_LABELS,
-        allow_download=bool(cfg.get("allow_download", False)),
-    )
+    demanded = "enabled" in cfg
+    if service_only and not demanded and not (cfg.get("url") or os.environ.get(URL_ENV)):
+        # A short-lived process (a hook, a one-off scan) does not load a model for a profile's
+        # preference: it uses a service if one is named, else the regex scanner, silently.
+        return InjectionScanner()
+    try:
+        clf = _make_classifier(cfg, require_up=not demanded)
+    except (RuntimeError, OSError, ValueError, ImportError) as exc:
+        if demanded:
+            raise
+        local = not (cfg.get("url") or os.environ.get(URL_ENV))
+        if local and not _extra_installed():
+            warnings.warn(
+                "the injection classifier is on in this profile but the 'classifier' extra is "
+                'not installed (pip install "ai-agent-security-toolkit[classifier]"); '
+                "using the regex scanner only",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return InjectionScanner()
+        if local and setting("fail_closed"):
+            # The extra is there and the model still did not load: a broken install, not an
+            # absent one. A fail-closed profile (strict) does not start on the regex alone.
+            raise ClassifierStartupError(
+                f"the injection classifier is installed but failed to load ({exc}); fix the "
+                "model or its dependencies, or set classifier.fail_closed: false"
+            ) from exc
+        warnings.warn(
+            f"the injection classifier is on in this profile but unavailable ({exc}); "
+            "using the regex scanner only",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return InjectionScanner()
     return EnsembleScanner(
         clf,
         classifier_threshold=float(setting("threshold")),
         fail_closed=bool(setting("fail_closed")),
         channels=frozenset(cfg.get("channels") or DEFAULT_CHANNELS),
+    )
+
+
+def _make_classifier(cfg: dict[str, Any], *, require_up: bool) -> Classifier:
+    url = cfg.get("url") or os.environ.get(URL_ENV)
+    if url:
+        client = HTTPClassifier(
+            str(url), timeout=float(cfg.get("timeout", 5.0))
+        )  # the token comes from $AGENTSEC_CLASSIFIER_TOKEN, never from a config file
+        if require_up and not client.ping():
+            raise RuntimeError(f"no classifier service answers at {client.base}")
+        return client
+    labels = cfg.get("labels")
+    return HFClassifier(
+        str(cfg.get("model") or DEFAULT_MODEL),
+        injection_labels=frozenset(labels) if labels else INJECTION_LABELS,
+        allow_download=bool(cfg.get("allow_download", False)),
     )

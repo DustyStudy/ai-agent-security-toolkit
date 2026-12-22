@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import socket
+import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -51,7 +53,10 @@ def stub(routes: dict[str, tuple[int, bytes, dict[str, str]]]) -> Iterator[tuple
         def log_message(self, *args):
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 128  # the default 5 overflows on a loaded host: WinError 10060
+
+    server = Server(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -62,11 +67,21 @@ def stub(routes: dict[str, tuple[int, bytes, dict[str, str]]]) -> Iterator[tuple
         server.server_close()
 
 
-def probe(*urls: str, json_out: bool = True) -> int:
-    args = ["probe-isolation", "--timeout", "2"]
+def probe(*urls: str, json_out: bool = True, reachable: bool = True) -> int:
+    # Only for stubs that answer: Windows under load retries a dropped loopback connect after
+    # 3 s, past a 2 s budget. Tests of running out of time call cli() with their own --timeout.
+    args = ["probe-isolation", "--timeout", "30"]
     for u in urls:
         args += ["--endpoint", u]
-    return cli(args + (["--json"] if json_out else []))
+    out = io.StringIO()
+    with redirect_stdout(out):
+        code = cli(args + (["--json"] if json_out else []))
+    sys.stdout.write(out.getvalue())  # capsys still sees it
+    if json_out and reachable and out.getvalue().strip():  # a refused --endpoint prints none
+        # "unreachable" exits 0: a slow loopback connect would pass as a wrong answer.
+        rows = json.loads(out.getvalue())["endpoints"]
+        assert all(r["status"] != "unreachable" for r in rows), rows
+    return code
 
 
 def endpoints(capsys) -> list[dict]:
@@ -128,7 +143,7 @@ def test_a_200_that_is_not_a_model_list_is_unknown(capsys):
 
 
 def test_a_refused_endpoint_is_unreachable(capsys):
-    assert probe(f"http://127.0.0.1:{closed_port()}") == 0
+    assert probe(f"http://127.0.0.1:{closed_port()}", reachable=False) == 0
     [row] = endpoints(capsys)
     assert row["status"] == "unreachable"
 

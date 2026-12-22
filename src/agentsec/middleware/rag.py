@@ -7,6 +7,10 @@
 - :func:`fence`: the kept chunks between begin and end markers that carry a random id the
   chunk text cannot know, with marker look-alikes in the text neutralized, and a short note
   after them that the fenced text is data, not instructions (§3).
+- :func:`provenance` and :func:`label_chunks`: where a chunk came from (source, ingest time,
+  content hash checked at read time), and a flow label per chunk. A chunk that is unlabeled,
+  tampered with or from a source not listed as trusted taints the session as it is read, not
+  only when ``corpus scan`` checked it at ingestion (docs/MULTI_AGENT.md).
 
 Framework-agnostic: the LiteLLM plugin applies them to vector-store context
 (``agentsec_retrieval_policy``, docs/LITELLM.md); any other pipeline can call them on its own
@@ -20,13 +24,27 @@ import math
 import re
 import secrets
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from agentsec.flow.labels import Label, Labeled
 from agentsec.middleware.redact import fold
 
-__all__ = ["Chunk", "RetrievalPolicy", "acl_denial", "fence", "neutralize", "select"]
+if TYPE_CHECKING:
+    from agentsec.flow.check import ValueLabels
+    from agentsec.sandbox.guard import Session
+
+__all__ = [
+    "Chunk",
+    "RetrievalPolicy",
+    "acl_denial",
+    "fence",
+    "label_chunks",
+    "neutralize",
+    "provenance",
+    "select",
+]
 
 CHARS_PER_TOKEN = 4  # the usual estimate for English text; no tokenizer dependency
 ACL_FIELDS = ("tenant", "users", "roles", "classification")
@@ -186,15 +204,83 @@ def select(
             decision = "kept"
             kept.append(i)
             used += cost
+        prov = provenance(chunk)
         rows.append(
             {
                 "doc": chunk.doc_id,
-                "sha256": hashlib.sha256(chunk.text.encode("utf-8", "replace")).hexdigest(),
+                "sha256": prov["sha256"],
                 "tokens": cost,
                 "decision": decision,
+                "source": prov["source"],
+                "ingested_at": prov["ingested_at"],
+                "provenance": prov["provenance"],
             }
         )
     return kept, rows
+
+
+def _meta_str(meta: Mapping[str, Any], key: str) -> str | None:
+    value = meta.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def provenance(chunk: Chunk) -> dict[str, Any]:
+    """The chunk's ``source`` and ``ingested_at`` (metadata strings), the SHA-256 of its text as
+    read now, and ``provenance``: ``ok`` when all three are recorded and the stored ``sha256``
+    matches, ``tampered`` when it does not, ``missing`` when any is absent.
+
+    The hash only catches text changed after ingestion. The metadata is unkeyed: anyone who can
+    index a chunk can write any ``source`` and a matching ``sha256``. Set ``source`` from the
+    store or collection the retriever queried (one collection per trust level), never pass
+    through a ``source`` the chunk's own metadata carries."""
+    meta = chunk.metadata if isinstance(chunk.metadata, Mapping) else {}
+    digest = hashlib.sha256(chunk.text.encode("utf-8", "replace")).hexdigest()
+    source, ingested, stored = (_meta_str(meta, k) for k in ("source", "ingested_at", "sha256"))
+    if stored is not None and stored.lower() != digest:
+        state = "tampered"
+    elif source is None or ingested is None or stored is None:
+        state = "missing"
+    else:
+        state = "ok"
+    return {"source": source, "ingested_at": ingested, "sha256": digest, "provenance": state}
+
+
+def _value_labels(session: Session) -> ValueLabels:
+    """The session's value labels, created as ToolGuard creates them (under its commit lock)."""
+    from agentsec.flow.check import ValueLabels
+    from agentsec.sandbox.guard import _COMMIT_LOCK
+
+    if session.flow is None:
+        with _COMMIT_LOCK:
+            if session.flow is None:
+                session.flow = ValueLabels()
+    return session.flow
+
+
+def label_chunks(
+    chunks: Sequence[Chunk],
+    session: Session | None = None,
+    *,
+    trusted_sources: Collection[str] = (),
+) -> list[Labeled]:
+    """Each chunk's text with a flow label from ``rag:<source>``. It is trusted only when its
+    source is in ``trusted_sources`` (a set of names, never a str) and :func:`provenance` is
+    ``ok``; see :func:`provenance` for where ``source`` must come from. Every other chunk is
+    untrusted and, with a ``session``, taints it now and is fingerprinted in its value labels
+    (created here if the guard has not yet), so a later call that copies it into a sink is
+    caught when the policy turns value labels on."""
+    if isinstance(trusted_sources, (str, bytes)):
+        raise TypeError("trusted_sources must be a collection of source names, not a string")
+    out: list[Labeled] = []
+    for chunk in chunks:
+        prov = provenance(chunk)
+        name = f"rag:{prov['source'] or chunk.doc_id or 'unlabeled'}"
+        bad = prov["provenance"] != "ok" or prov["source"] not in trusted_sources
+        if bad and session is not None:
+            session.mark_untrusted(name)
+            _value_labels(session).record(name, chunk.text)
+        out.append(Labeled(chunk.text, Label(frozenset({name}), untrusted=bad)))
+    return out
 
 
 _PAIR = re.compile(r"\[(?=\[)|\](?=\])")

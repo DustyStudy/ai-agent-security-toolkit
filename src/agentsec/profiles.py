@@ -59,7 +59,7 @@ _KNOBS: dict[str, tuple[Any, Any]] = {
     "litellm.agentsec_block_on_injection": (True, True),
     # Detection (L2): risk tiers (agentsec.types.check_tiers), the ML classifier, egress.
     "risk.tiers": ([0.2, 0.5, 0.75], [0.3, 0.6, 0.85]),
-    "classifier.enabled": (False, False),  # needs the classifier extra and a local model
+    "classifier.enabled": (True, False),  # needs the classifier extra and a local model
     "classifier.threshold": (0.8, 0.9),
     "classifier.fail_closed": (True, False),
     "output.egress_allowlist": ([], None),  # None: the markup-based link validator
@@ -86,6 +86,62 @@ def value(key: str, profile: str | None = None) -> Any:
 def enforcing(profile: str | None = None) -> bool:
     """False under ``monitor``: record ``would_block`` instead of blocking."""
     return resolve(profile) != "monitor"
+
+
+ALLOW_ENV = "AGENTSEC_ALLOW_MONITOR"
+ALLOW_FLAG = "--allow-monitor"
+_flag_given = False  # set by `serve --allow-monitor` / `pdp serve --allow-monitor` for this process
+
+
+def allow_monitor_flag() -> None:
+    """Record that this process was started with ``--allow-monitor``."""
+    global _flag_given
+    _flag_given = True
+
+
+def add_allow_monitor(parser: Any) -> None:
+    """The ``--allow-monitor`` option, for commands that start a server."""
+    parser.add_argument(
+        ALLOW_FLAG,
+        action="store_true",
+        help=f"start even in monitor (nothing blocked); containers: {ALLOW_ENV}=1",
+    )
+
+
+class MonitorNotAllowed(ValueError):
+    """A server would start without blocking, and nobody said that was intended."""
+
+
+def require_allowed(
+    profile: str | None,
+    *,
+    modes: Any = (),
+    allow: bool = False,
+    audit: Any = None,
+    component: str = "",
+) -> None:
+    """Refuse to start a server that would not block (the ``monitor`` profile, or a ``monitor``
+    mode in ``modes``) unless ``--allow-monitor`` (``allow``) or ``AGENTSEC_ALLOW_MONITOR=1``.
+    An allowed downgrade is written to ``audit`` as ``profile_downgrade``."""
+    name = resolve(profile)
+    if name != "monitor" and "monitor" not in set(modes):
+        return
+    by = "flag" if allow or _flag_given else "env" if os.environ.get(ALLOW_ENV) == "1" else None
+    if by is None:
+        raise MonitorNotAllowed(
+            f"{component or 'agentsec'} would run in monitor (profile {name!r}, modes "
+            f"{sorted(set(modes)) or '-'}): nothing is blocked. Pass --allow-monitor, or set "
+            f"{ALLOW_ENV}=1 in a container, if that is intended (new in 1.0)"
+        )
+    if audit is not None:
+        audit.log(
+            "profile_downgrade",
+            {"action": "log"},
+            component=component,
+            profile=name,
+            modes=sorted(set(modes)),
+            allowed_by=by,
+        )
 
 
 def knobs(profile: str | None = None) -> dict[str, Any]:

@@ -10,7 +10,7 @@ agentsec is a set of **defense-in-depth controls and measurement tools**. It bou
 
 Each step is useful on its own, and later steps build on earlier ones.
 
-1. **Threat model the agent.** Write down its components, trust zones and data flows by hand, and list what each tool can read, change and send. Mark where untrusted text enters. Confirm or dismiss each threat with the team; the value is in that conversation. The [framework crosswalk](threat-model/frameworks.md) maps OWASP and MITRE ATLAS entries to toolkit controls.
+1. **Threat model the agent.** Write down its components, trust zones and data flows by hand, and list what each tool can read, change and send. Mark where untrusted text enters. Confirm or dismiss each threat with the team; the value is in that conversation. The [compliance crosswalk](threat-model/frameworks.md) maps OWASP, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act entries to toolkit controls and lists what is not mitigated.
 2. **Write a deny-by-default tool policy and pick a profile.** Start from [`examples/policy.yaml`](../examples/policy.yaml). List only the tools the agent needs, constrain every argument, and mark tools that read attacker-influenceable content (`returns_untrusted: true`) and tools that act on the world (`side_effects: true`). Run `agentsec policy validate --strict` in CI and add `agentsec policy check` cases as regression tests. Roll out with `profile: monitor` first: nothing is blocked, and each call that would have been refused or asked about is audited with `would_block: true` and a reason code. Replay the log with `agentsec policy-replay`, fix the policy (`agentsec policy-learn` can propose an allowlist from the log), then switch to `balanced` (asks a human where text can trip a check) or `strict`. A policy loaded from YAML gets `balanced` when it names no profile; see [SANDBOX.md](SANDBOX.md#profiles).
 3. **Put the guard in the loop.** Use `ToolGuard` (sync) or its async forms, or the adapters for [LangChain/LangGraph and MCP](SANDBOX.md). Every tool call is then allowlisted, argument-checked, rate-limited, optionally approved by a human, and audited.
 4. **Turn on the audit trail** (see below) before you turn on anything else in production, so you can reconstruct what the agent did.
@@ -87,7 +87,7 @@ Scanning and output validation scale with text length; the tool guard does not. 
 - Releases are built by a tag-triggered workflow that attaches a CycloneDX SBOM and a SLSA build provenance attestation. Verify an artifact with `gh attestation verify <file> --repo DustyStudy/ai-agent-security-toolkit`.
 - Runtime dependencies are `PyYAML` and `jsonschema`. Optional extras: `anthropic`, `mcp`, `langchain`, `langgraph`, `litellm`, `gateway`, `redis`, `classifier`, `cedar`, `audit`, `otel`, `pdp`, `bedrock` and `fuzz` (the separate `agentsec-fuzz` distribution). The `saml` extra was removed in 0.26.0.
 - CI runs CodeQL, dependency review (high-severity and GPL/AGPL licence gates) and an OpenSSF Scorecard workflow, Dependabot keeps dependencies current, and tests run on Linux, Windows and macOS.
-- The version is below 1.0, so minor releases may change public APIs. Pin a version and read the [changelog](../CHANGELOG.md) before upgrading.
+- From 1.0 the stable API follows semantic versioning ([API.md](API.md)), but the gateway is Preview and may change in a minor release. Pin a version and read the [changelog](../CHANGELOG.md) before upgrading.
 
 ## Network egress and DNS filtering
 

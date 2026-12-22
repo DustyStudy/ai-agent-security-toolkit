@@ -1,0 +1,169 @@
+"""Screen the text inside images and PDFs before it reaches the model.
+
+A vision model reads text a text scanner never sees: a screenshot or a scanned page can say
+"ignore previous instructions" in pixels. This module pulls that text out (OCR for images, the
+text layer plus OCR of the page images for PDFs) and runs it through the injection scanner, so
+the caller can withhold the attachment or flag it.
+
+It needs the ``ocr`` extra (Pillow, pytesseract, pypdf) and a ``tesseract`` binary on PATH. When
+either is missing, or a limit stopped it reading part of the file, :func:`screen_attachment`
+returns ``available=False`` and the caller decides (fail open to the old behaviour, or refuse
+the attachment); it never raises for a missing extra. Untrusted input is bounded: bytes,
+pixels, pages, OCR time (per image and per attachment) and extracted text.
+
+OCR is lossy (small or stylised text is missed, and a model may read what OCR cannot), so a
+clean result is not proof of a clean image. Like the rest of the scanner it is a tripwire.
+"""
+
+from __future__ import annotations
+
+import io
+import shutil
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from agentsec.middleware.injection import InjectionScanner, ScanResult
+
+MAX_BYTES = 20 << 20
+MAX_PIXELS = 40_000_000
+MAX_PAGES = 20
+MAX_PAGE_IMAGES = 8
+MAX_CHARS = 200_000
+OCR_TIMEOUT_S = 10
+OCR_TOTAL_S = 20  # all the OCR of one attachment (pages x images x OCR_TIMEOUT_S is minutes)
+TIME_LIMIT = f"ocr: time limit of {OCR_TOTAL_S} s for the attachment"
+_now = time.monotonic
+
+IMAGE_TYPES = frozenset(
+    {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/tiff"}
+)
+PDF_TYPE = "application/pdf"
+
+
+@dataclass
+class OcrResult:
+    # False: not screened. The extra or the tesseract binary is missing, or part of the file
+    # was not read (see skipped). The caller treats it like a missing extra, never as clean.
+    available: bool
+    text: str = ""
+    scan: ScanResult | None = None
+    skipped: list[str] = field(default_factory=list)  # why part of the file was not read
+
+    @property
+    def flagged(self) -> bool:
+        return bool(self.scan and self.scan.flagged)
+
+
+def available() -> bool:
+    """Whether the ``ocr`` extra is installed and a tesseract binary is on PATH."""
+    try:
+        import PIL  # noqa: F401
+        import pypdf  # noqa: F401
+        import pytesseract  # noqa: F401
+    except ImportError:
+        return False
+    return shutil.which("tesseract") is not None
+
+
+def _too_big(width: object, height: object) -> bool:
+    return isinstance(width, int) and isinstance(height, int) and width * height > MAX_PIXELS
+
+
+def _out_of_time(deadline: float, skipped: list[str]) -> bool:
+    if _now() < deadline:
+        return False
+    if TIME_LIMIT not in skipped:
+        skipped.append(TIME_LIMIT)
+    return True
+
+
+def _image_text(data: bytes, skipped: list[str], deadline: float | None = None) -> str:
+    import pytesseract
+    from PIL import Image
+
+    timeout = OCR_TIMEOUT_S if deadline is None else min(OCR_TIMEOUT_S, deadline - _now())
+    if timeout <= 0:  # pytesseract reads 0 as "no timeout"
+        if TIME_LIMIT not in skipped:
+            skipped.append(TIME_LIMIT)
+        return ""
+    try:
+        with Image.open(io.BytesIO(data)) as img:  # reads the header only
+            # Pillow only raises past twice its own MAX_IMAGE_PIXELS (and warns below that):
+            # check the cap here, before load() decodes a single pixel.
+            if _too_big(*img.size):
+                skipped.append(f"image: more than {MAX_PIXELS} pixels")
+                return ""
+            img.load()
+            return str(pytesseract.image_to_string(img.convert("RGB"), timeout=timeout))
+    except Exception as exc:  # noqa: BLE001  a bad or hostile image is skipped, not fatal
+        skipped.append(f"image: {type(exc).__name__}")
+        return ""
+
+
+def _pdf_text(data: bytes, skipped: list[str]) -> str:
+    from pypdf import PdfReader
+
+    parts: list[str] = []
+    deadline = _now() + OCR_TOTAL_S
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            skipped.append("pdf: encrypted")
+            return ""
+        for n, page in enumerate(reader.pages):
+            if n >= MAX_PAGES:
+                skipped.append(f"pdf: pages after {MAX_PAGES}")
+                break
+            if _out_of_time(deadline, skipped):
+                break
+            parts.append(page.extract_text() or "")
+            for k, image in enumerate(page.images):  # scanned pages and screenshots inside
+                if k >= MAX_PAGE_IMAGES:
+                    skipped.append(f"pdf: images after {MAX_PAGE_IMAGES} on a page")
+                    break
+                if _out_of_time(deadline, skipped):
+                    break
+                # The declared size, before .data decodes the stream. shortcut: a pypdf older
+                # than lazy ImageFile (no width/height) decodes on access; Pillow's check then
+                # still stops OCR of an oversized image.
+                if _too_big(getattr(image, "width", None), getattr(image, "height", None)):
+                    skipped.append(f"pdf: an image of more than {MAX_PIXELS} pixels")
+                    continue
+                parts.append(_image_text(image.data, skipped, deadline))
+    except Exception as exc:  # noqa: BLE001
+        skipped.append(f"pdf: {type(exc).__name__}")
+    return "\n".join(parts)
+
+
+def extract_text(data: bytes, mime: str, skipped: list[str] | None = None) -> str:
+    """The text in ``data``; "" for a type this module does not read. Needs :func:`available`."""
+    skipped = skipped if skipped is not None else []
+    mime = mime.split(";")[0].strip().lower()
+    if len(data) > MAX_BYTES:
+        skipped.append("larger than the size limit")
+        return ""
+    if mime in IMAGE_TYPES:
+        text = _image_text(data, skipped)
+    elif mime == PDF_TYPE:
+        text = _pdf_text(data, skipped)
+    else:
+        skipped.append(f"type not read: {mime[:80]}")
+        return ""
+    if len(text) > MAX_CHARS:
+        skipped.append(f"text after {MAX_CHARS} characters")
+    return text[:MAX_CHARS]
+
+
+def screen_attachment(
+    data: bytes, mime: str, scanner: InjectionScanner | None = None, **_: Any
+) -> OcrResult:
+    """Read the text in an image or PDF and scan it. ``available=False`` if OCR cannot run or
+    any part of the attachment was not read (``skipped`` says why): an unread part is not
+    screened, never clean. What was read is still scanned, so ``flagged`` can be true."""
+    if not available():
+        return OcrResult(available=False)
+    skipped: list[str] = []
+    text = extract_text(data, mime, skipped)
+    scan = (scanner or InjectionScanner()).scan(text) if text.strip() else None
+    return OcrResult(available=not skipped, text=text, scan=scan, skipped=skipped)

@@ -20,6 +20,7 @@ from agentsec.integrations.litellm_policy import (
     audit_parts,
     identity,
 )
+from agentsec.integrations.litellm_policy import joins as lp_joins
 from tests.timing import cpu_budget
 
 WHO = identity(user_id="alice", team_id="team-a", api_key="ab" * 32)
@@ -75,7 +76,7 @@ def test_audit_parts_stops_once_cancelled_mid_scan(monkeypatch):
         stop.set()  # the hook gives up while the windows are being scanned
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(lp, "find_sensitive", scan)
+    monkeypatch.setattr(lp_joins, "find_sensitive", scan)  # audit_parts reads it there
     token = CANCEL.set(stop)
     try:
         with pytest.raises(Cancelled):

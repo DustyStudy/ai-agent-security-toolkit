@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import secrets
 import subprocess
 import sys
@@ -17,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from tests.conftest import child_pythonpath
 
 from .conftest import ENABLED, HERE, IMAGE, LICENSED, Stack, base_image, http
 
@@ -621,6 +624,7 @@ def verify_audit(stack: Stack, tmp_path: Path) -> list[Path]:
         p = subprocess.run(  # noqa: S603
             [sys.executable, "-m", "agentsec.cli", "audit", "verify", str(f)],
             capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": child_pythonpath()},
         )  # fmt: skip
         assert p.returncode == 0, (f.name, p.stdout, p.stderr)
     return files

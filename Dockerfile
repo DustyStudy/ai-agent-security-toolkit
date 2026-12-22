@@ -42,9 +42,13 @@ RUN apk upgrade --no-cache \
 
 COPY --from=build /opt/agentsec /opt/agentsec
 
+# AGENTSEC_STATE_DIR: the user has no home and the root filesystem is read-only, so the audit
+# chain key made on first run lives on the data volume (keys/, mode 0700) and survives restarts.
+# For a key the log's writer cannot read, mount one and set AGENTSEC_AUDIT_KEY=file: or kms:.
 ENV PATH=/opt/agentsec/bin:$PATH \
     PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    AGENTSEC_STATE_DIR=/var/lib/agentsec/keys
 
 USER 10001:10001
 WORKDIR /etc/agentsec

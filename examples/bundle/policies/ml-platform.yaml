@@ -1,4 +1,4 @@
-version: 1
+version: 2
 taint: {enabled: true, action: deny}
 tools:
   search_docs:

@@ -14,6 +14,9 @@ import pytest
 
 from agentsec.middleware.siem import HttpSink, SyslogSink
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0  # also the sink connect timeout: loopback connects can stall under -n auto
+
 REC = {
     "seq": 7,
     "ts": "2026-12-18T00:00:00+00:00",
@@ -97,17 +100,17 @@ def test_syslog_tcp_reconnects_after_the_collector_closes() -> None:
     def serve() -> None:
         for _ in range(2):
             conn, _ = lsn.accept()
-            conn.settimeout(5)
+            conn.settimeout(LIVE_S)
             got.append(conn.recv(65536))
             conn.close()  # an idle timeout after one record
 
     t = threading.Thread(target=serve, daemon=True)
     t.start()
-    sink = SyslogSink(f"tcp://127.0.0.1:{lsn.getsockname()[1]}")
+    sink = SyslogSink(f"tcp://127.0.0.1:{lsn.getsockname()[1]}", timeout_s=LIVE_S)
     sink.write(REC)
     time.sleep(0.3)  # the collector has closed by now
     sink.write({**REC, "seq": 8})
-    t.join(5)
+    t.join(LIVE_S)
     sink.close()
     lsn.close()
     assert len(got) == 2 and b"externalId=8" in got[1]
@@ -120,13 +123,13 @@ def test_syslog_tcp_keeps_an_open_connection() -> None:
     accepted: list[socket.socket] = []
     t = threading.Thread(target=lambda: accepted.append(lsn.accept()[0]), daemon=True)
     t.start()
-    sink = SyslogSink(f"tcp://127.0.0.1:{lsn.getsockname()[1]}")
+    sink = SyslogSink(f"tcp://127.0.0.1:{lsn.getsockname()[1]}", timeout_s=LIVE_S)
     sink.write(REC)
     first = sink._sock
     sink.write({**REC, "seq": 8})
     assert sink._sock is first
     sink.close()
-    t.join(5)
+    t.join(LIVE_S)
     for c in accepted:
         c.close()
     lsn.close()

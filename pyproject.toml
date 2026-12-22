@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-agent-security-toolkit"
-version = "0.26.0"
+version = "1.0.0"
 description = "Security toolkit for LLM agents: tool-call policy and sandbox, prompt-injection and output checks, information-flow control, a policy decision point, and tamper-evident audit logging. The prompt-injection fuzzer is the separate agentsec-fuzz distribution."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -41,6 +41,8 @@ langgraph = ["langgraph>=1.0"]
 # are large and platform-specific; pin them in your own environment.
 # torch<2.10: 2.10 removed torch.jit.script, which DeBERTa in transformers 4.x uses.
 classifier = ["transformers>=4.40,<5", "torch>=2.2,<2.10"]
+# Screen the text in images and PDFs (agentsec.middleware.ocr). Also needs a tesseract binary.
+ocr = ["pillow>=10", "pytesseract>=0.3.10", "pypdf>=5"]
 # Cedar policy backend (agentsec.sandbox CedarPolicyHook).
 cedar = ["cedarpy>=4.12"]
 # Ed25519 audit checkpoints, S3 Object Lock anchoring and KMS chain keys.
@@ -49,15 +51,19 @@ audit = ["cryptography>=42", "boto3>=1.36"]
 otel = ["opentelemetry-api>=1.30"]
 # Scoped credentials for the policy decision point (the server itself is stdlib only).
 pdp = ["cryptography>=42"]
+# KMS-wrapped signing and audit keys (kms:PATH specs, docs/KEYS.md).
+aws-kms = ["cryptography>=42", "boto3>=1.36"]
 # Shared gateway state (rate limits, budgets, replica leases) across replicas.
 redis = ["redis>=5"]
 # bedrock:<modelId> fuzz targets.
 bedrock = ["boto3>=1.36"]
 # The prompt-injection fuzzer, attack corpus and mock agents ship separately so production
 # installs do not carry them. A source checkout (pip install -e .) has them already.
-fuzz = ["agentsec-fuzz==0.26.0"]
-# The guardrail runs inside the LiteLLM proxy, which needs the [proxy] extra. Tested with 1.113.4.
-litellm = ["litellm[proxy]==1.113.4"]
+fuzz = ["agentsec-fuzz==1.0.0"]
+# Infrastructure linting (model servers, Docker/Compose, vector DBs), workflow scan, inventory.
+scan = ["agentsec-scan==1.0.0"]
+# The LiteLLM guardrail ships as agentsec-litellm, which carries the litellm pin.
+litellm = ["agentsec-litellm==1.0.0"]
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
@@ -74,19 +80,28 @@ Changelog = "https://github.com/DustyStudy/ai-agent-security-toolkit/blob/main/C
 Security = "https://github.com/DustyStudy/ai-agent-security-toolkit/security/policy"
 
 [project.scripts]
-agentsec = "agentsec.cli:main"
+agentsec = "_agentsec_entry:main"
+
+[tool.setuptools]
+# The console script's entry point: outside the package, so a broken agentsec/__init__.py
+# still makes the Claude Code hook exit 2 (block).
+py-modules = ["_agentsec_entry"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-# Built as the agentsec-fuzz distribution by scripts/build_fuzz_dist.py.
-exclude = ["agentsec.fuzzer", "agentsec.fuzzer.*"]
+# Built as agentsec-fuzz / agentsec-scan by scripts/build_*_dist.py. Single modules are skipped
+# by setup.py (SPLIT_MODULES).
+exclude = ["agentsec.fuzzer", "agentsec.fuzzer.*", "agentsec.configscan.infra", "agentsec.configscan.infra.*"]
 
 [tool.setuptools.package-data]
-agentsec = ["py.typed", "pdp/openapi.yaml"]
+agentsec = ["py.typed", "pdp/openapi.yaml", "schemas/*.json", "rules/*/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]  # this checkout's src first, ahead of a shared editable install
+markers = [
+    "redis: needs a real Redis server (AGENTSEC_TEST_REDIS_URL); added by tests/conftest.py",
+]
 
 [tool.coverage.run]
 source = ["agentsec"]
@@ -110,6 +125,7 @@ ignore = ["E501"]
 [tool.mypy]
 python_version = "3.11"
 packages = ["agentsec"]
+modules = ["_agentsec_entry"]
 mypy_path = "src"
 explicit_package_bases = true
 ignore_missing_imports = true

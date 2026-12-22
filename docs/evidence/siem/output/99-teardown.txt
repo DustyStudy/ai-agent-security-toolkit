@@ -1,0 +1,4 @@
+$ docker rm -f agentsec-siem-evidence; docker ps -a --filter name=agentsec-siem-evidence --format '{{.Names}}' | wc -l
+agentsec-siem-evidence
+0
+[exit 0]

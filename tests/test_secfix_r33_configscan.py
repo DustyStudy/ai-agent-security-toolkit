@@ -195,7 +195,7 @@ def test_workflows_folder_linked_out_of_the_root_is_refused(tmp_path, monkeypatc
 
 def test_workflow_link_to_a_share_is_refused_before_it_is_opened(tmp_path, monkeypatch):
     write(tmp_path, ".github/workflows/w.yml", AGENT_WF)
-    monkeypatch.setattr(configscan, "_linked", lambda p: Path(p).name == "w.yml")
+    monkeypatch.setattr(configscan.scanner, "_linked", lambda p: Path(p).name == "w.yml")
     monkeypatch.setattr(configscan.os, "readlink", lambda p: r"\\attacker.example\share\w.yml")
     (finding,) = scan_workflows(tmp_path)
     assert finding.kind == "unparsed" and "link" in finding.detail

@@ -9,6 +9,9 @@ import time
 
 from agentsec.middleware.siem import MAX_UDP_BYTES, BackgroundSink, SyslogSink
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 REC = {
     "seq": 9,
     "ts": "2026-12-18T00:00:00+00:00",
@@ -22,7 +25,7 @@ REC = {
 def test_big_json_record_over_udp_goes_as_its_stub() -> None:
     rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     rx.bind(("127.0.0.1", 0))
-    rx.settimeout(5)
+    rx.settimeout(LIVE_S)
     try:
         SyslogSink(f"udp://127.0.0.1:{rx.getsockname()[1]}", format="json").write(REC)
         got = rx.recv(65536)
@@ -39,7 +42,7 @@ def test_huge_ints_do_not_push_the_udp_stub_past_the_limit() -> None:
     rec = {**REC, "data": {"verdict": "deny", **{f"n{i}": 10**4000 for i in range(32)}}}
     rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     rx.bind(("127.0.0.1", 0))
-    rx.settimeout(5)
+    rx.settimeout(LIVE_S)
     try:
         SyslogSink(f"udp://127.0.0.1:{rx.getsockname()[1]}", format="json").write(rec)
         got = rx.recv(65536)
@@ -73,7 +76,7 @@ def test_close_mid_send_does_not_count_the_record_in_flight() -> None:
 def _udp(rec: dict, fmt: str = "json") -> dict:
     rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     rx.bind(("127.0.0.1", 0))
-    rx.settimeout(5)
+    rx.settimeout(LIVE_S)
     try:
         SyslogSink(f"udp://127.0.0.1:{rx.getsockname()[1]}", format=fmt).write(rec)
         got = rx.recv(65536)

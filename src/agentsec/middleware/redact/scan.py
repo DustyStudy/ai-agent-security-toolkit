@@ -1,0 +1,520 @@
+"""The scan: the literal prefilter, find_sensitive, redact_text and warm."""
+
+from __future__ import annotations
+
+import bisect
+import functools
+import hashlib
+import re
+from collections.abc import Callable, Iterable
+from typing import Any
+
+from agentsec.middleware.cancel import checkpoint
+from agentsec.middleware.redact.fold import (
+    _CONTROL,
+    DEFAULT_MAX_SCAN_CHARS,
+    _folded,
+    _scan_fold_char,
+    _strip_char,
+)
+from agentsec.middleware.redact.rule import Finding, _Rule
+from agentsec.middleware.redact.rules_vendor import (
+    _EMAIL,
+    _PREFIXED_RULES,
+    _RAW_RULES,
+    _RULES,
+    _SECRET_RULES,
+)
+from agentsec.middleware.redact.tables import _table_findings
+from agentsec.middleware.redact.views import (
+    _ESC,
+    _HTML_REF,
+    _b64_views,
+    _esc_windows,
+    _pct_windows,
+    _spaced_views,
+)
+
+# Literal prefilter: from a rule's parsed regex, a set of lowercase ASCII strings one of which
+# every match must contain. A text (lowered with _LOWER) holding none of them cannot match, so
+# the rule's search is skipped: same findings, without ~170 full scans of ordinary prose.
+# Non-ASCII characters whose ASCII case match str.lower() misses: the Kelvin sign, dotted and
+# dotless i, long s (re's IGNORECASE matches them to k, i, s). Checked over all of Unicode in
+# tests/test_lane_a_redact_prefilter.py.
+_LOWER = str.maketrans({"K": "k", "İ": "i", "ı": "i", "ſ": "s"})
+_PREFILTER_ON = True  # tests turn it off to compare against the unfiltered scan
+try:  # private modules: a Python without them scans unfiltered
+    from re import _constants as _c
+    from re import _parser
+
+    _REPEATS = (_c.MAX_REPEAT, _c.MIN_REPEAT, _c.POSSESSIVE_REPEAT)
+except Exception:  # pragma: no cover
+    _PREFILTER_ON = False
+_PREFILTER_MIN = 24  # below this its setup (finding ~290 literals) costs more than it saves
+_MAX_SET = 64
+_Lits = frozenset[str] | None
+
+
+def _minimal(lits: frozenset[str]) -> frozenset[str]:
+    """Drop a string that holds another one: a text holding it holds the shorter one too."""
+    kept: list[str] = []
+    for s in sorted(lits, key=len):
+        if not any(t in s for t in kept):
+            kept.append(s)
+    return frozenset(kept)
+
+
+def _best(candidates: list[frozenset[str]]) -> _Lits:
+    ok = [_minimal(c) for c in candidates if c and "" not in c]
+    ok = [c for c in ok if len(c) <= _MAX_SET]
+    return max(ok, key=lambda c: (min(map(len, c)), -len(c)), default=None)
+
+
+_Memo = dict[int, tuple[_Lits, _Lits]]
+
+
+def _elem(op: Any, av: Any, memo: _Memo) -> tuple[_Lits, _Lits]:
+    """(exact, required) for one parsed element; see _lits. An element not named here is
+    unknown: (None, None), so it never adds a literal or extends a start."""
+    c = _c
+    if op is c.LITERAL:
+        return (frozenset({chr(av).lower()}) if 1 < av < 128 else None), None
+    if op is c.IN:
+        if all(o is c.LITERAL and 1 < a < 128 for o, a in av) and len(av) <= 8:
+            return frozenset(chr(a).lower() for _, a in av), None  # no NUL or \x01: _AFTER, _AT_0
+        return None, None
+    if op in (c.AT, c.ASSERT, c.ASSERT_NOT):  # zero-width
+        return frozenset({""}), None
+    if op not in (c.SUBPATTERN, c.ATOMIC_GROUP, c.BRANCH, *_REPEATS):
+        return None, None
+    if id(av) in memo:
+        return memo[id(av)]
+    exact: _Lits = None
+    req: _Lits = None
+    if op is c.SUBPATTERN:
+        exact, req = _lits(av[3], memo)
+    elif op is c.ATOMIC_GROUP:
+        exact, req = _lits(av, memo)
+    elif op is c.BRANCH:
+        parts = [_lits(b, memo) for b in av[1]]
+        if all(e is not None for e, _ in parts):
+            exact = frozenset().union(*(e for e, _ in parts if e is not None))
+        if all(r is not None for _, r in parts):
+            req = frozenset().union(*(r for _, r in parts if r is not None))
+    else:  # a repeat
+        lo, hi, sub = av
+        e, r = _lits(sub, memo)
+        if lo >= 1:
+            req = r if r is not None else e
+        if hi == 1 and e is not None:
+            exact = e if lo == 1 else e | {""}
+    if exact is not None and len(exact) > _MAX_SET:
+        exact = None
+    memo[id(av)] = exact, req
+    return exact, req
+
+
+def _lits(items: Iterable[tuple[Any, Any]], memo: _Memo) -> tuple[_Lits, _Lits]:
+    """(exact, required) for a parsed sequence: exact, every string the sequence matches (None:
+    not a small finite set); required, a set one of which every match contains (None: none)."""
+    run: frozenset[str] = frozenset({""})  # exact strings of the elements since the last break
+    whole: _Lits = run
+    candidates: list[frozenset[str]] = []
+    for op, av in items:
+        exact, req = _elem(op, av, memo)
+        if req is not None:
+            candidates.append(req)
+        if exact is not None and len(run) * len(exact) <= _MAX_SET:
+            run = frozenset(a + b for a in run for b in exact)
+        else:
+            candidates.append(run)
+            run = exact if exact is not None else frozenset({""})
+        if whole is not None:
+            whole = (
+                frozenset(a + b for a in whole for b in exact)
+                if exact is not None and len(whole) * len(exact) <= _MAX_SET
+                else None
+            )
+    candidates.append(run)
+    return whole, _best(candidates)
+
+
+def _starts(items: Iterable[tuple[Any, Any]], memo: _Memo) -> _Lits:
+    """A set of lowercase strings every match of a parsed sequence starts with (None: none)."""
+    c = _c
+    run: frozenset[str] = frozenset({""})
+    items = list(items)
+    for at, (op, av) in enumerate(items):
+        if run == {""} and (anchor := _anchor(op, av, memo)) is not None:
+            # What follows starts at the same place: its literals, if any, are rarer.
+            return _starts(items[at + 1 :], memo) or anchor
+        exact, _ = _elem(op, av, memo)
+        if exact is not None and len(run) * len(exact) <= _MAX_SET:
+            run = frozenset(a + b for a in run for b in exact)
+            continue
+        head: _Lits = None
+        if op is c.SUBPATTERN:
+            head = _starts(av[3], memo)
+        elif op is c.ATOMIC_GROUP:
+            head = _starts(av, memo)
+        elif op in _REPEATS and av[0] >= 1:
+            head = _starts(av[2], memo)
+        elif op is c.BRANCH:
+            heads = [_starts(b, memo) for b in av[1]]
+            if all(h is not None for h in heads):
+                head = _prefixes(frozenset().union(*(h for h in heads if h is not None)))
+        if head is not None and run == {""}:
+            run = head
+        elif head is not None and len(run) * len(head) <= 4 * _MAX_SET:
+            if not any(h[0] in (_AFTER, _AT_0) for h in head):  # an anchor ends a start
+                run = frozenset(a + b for a in run for b in head)
+        break
+    return None if "" in run else _prefixes(run)
+
+
+# Start tokens that are positions, not literals: _AT_0, the text's start; _AFTER + c, right
+# after a c. The literals hold neither character (see _elem).
+_AFTER, _AT_0 = "\x00", "\x01"
+
+
+def _anchor(op: Any, av: Any, memo: _Memo) -> _Lits:
+    """Start tokens for a zero-width element that pins where a match starts: ^ (with or
+    without re.M), \\A, a one-character lookbehind, or a group or alternation of such that
+    matches only the empty string; None for any other element (a group that goes on to
+    consume text after its anchor starts where _starts reads its body)."""
+    c = _c
+    if op in (c.SUBPATTERN, c.BRANCH) and _elem(op, av, memo)[0] != {""}:
+        return None
+    if op is c.AT and av in (c.AT_BEGINNING, c.AT_BEGINNING_LINE, c.AT_BEGINNING_STRING):
+        return frozenset({_AT_0, _AFTER + "\n"})
+    if op is c.ASSERT and av[0] == -1 and len(av[1]) == 1:
+        ((o, a),) = av[1]
+        chars = [a] if o is c.LITERAL else [x for k, x in a if k is c.LITERAL] if o is c.IN else []
+        if chars and (o is c.LITERAL or len(chars) == len(a)) and all(1 < x < 128 for x in chars):
+            return frozenset(_AFTER + chr(x).lower() for x in chars)
+        return None
+    if op is c.SUBPATTERN and len(av[3]) >= 1:
+        return _anchor(av[3][0][0], av[3][0][1], memo)
+    if op is c.BRANCH:
+        alts = [_anchor(b[0][0], b[0][1], memo) if len(b) >= 1 else None for b in av[1]]
+        if all(x is not None for x in alts):
+            return frozenset().union(*(x for x in alts if x is not None))
+    return None
+
+
+def _prefixes(lits: frozenset[str]) -> frozenset[str]:
+    """Drop a string that starts with another one: a match starting with it starts with both."""
+    kept: list[str] = []
+    for s in sorted(lits, key=len):
+        if not any(s.startswith(t) for t in kept):
+            kept.append(s)
+    return frozenset(kept)
+
+
+def _builtin_keys() -> list[tuple[re.Pattern[str], tuple[str, int]]]:
+    # re.ASCII (and re.UNICODE) change no literal: _RAW_RULES share _RULES' analysis.
+    return [
+        (r.pattern, (r.pattern.pattern, r.pattern.flags & ~(re.ASCII | re.UNICODE)))
+        for r in (*_RULES, *_RAW_RULES, _EMAIL)
+    ]
+
+
+def computed_builtin_analysis() -> dict[tuple[str, int], tuple[_Lits, _Lits]]:
+    """_analyze for every built-in rule, from scratch (about 2 s): what
+    scripts/gen_redact_analysis.py writes to _redact_analysis.py."""
+    done: dict[tuple[str, int], tuple[_Lits, _Lits]] = {}
+    for _pattern, key in _builtin_keys():
+        if key not in done:
+            done[key] = _analyze(*key)
+    return done
+
+
+@functools.cache
+def _builtin_analysis() -> dict[re.Pattern[str], tuple[_Lits, _Lits]]:
+    """_analyze for every built-in rule, once. Rules passed in ``extra`` (operator-written
+    DLP detectors, PII matchers) are not in it: they always run unfiltered. Read from the
+    generated table, so a short-lived process (a hook, one per tool call) does not parse
+    every rule on its first scan; a rule missing from the table is analysed here."""
+    from agentsec.middleware._redact_analysis import ANALYSIS
+
+    done: dict[tuple[str, int], tuple[_Lits, _Lits]] = {}
+    out = {}
+    for pattern, key in _builtin_keys():
+        if key not in done:
+            found = ANALYSIS.get(analysis_key(*key))
+            done[key] = found if found is not None else _analyze(*key)
+        out[pattern] = done[key]
+    return out
+
+
+def analysis_key(source: str, flags: int) -> str:
+    """The generated table's key for a rule: its pattern's SHA-256 (the sources are 300 KB)
+    and its flags, so an edited rule misses the table and is analysed afresh."""
+    return f"{hashlib.sha256(source.encode('utf-8', 'surrogatepass')).hexdigest()}:{int(flags)}"
+
+
+@functools.cache
+def _analysis_by_id() -> tuple[dict[int, tuple[_Lits, _Lits]], frozenset[str]]:
+    """_builtin_analysis keyed by the pattern's id (hashing a compiled pattern hashes its whole
+    program: that lookup, once per rule per pass, cost more than the scan of a short text), and
+    every literal any rule needs. The built-in patterns live as long as the module, so no other
+    pattern can have one of their ids."""
+    analysis = _builtin_analysis()
+    need = frozenset().union(*(n for n, _ in analysis.values() if n is not None))
+    return {id(p): v for p, v in analysis.items()}, need
+
+
+def _analyze(source: str, flags: int) -> tuple[_Lits, _Lits]:
+    """(one of these is in every match, every match starts with one of these); None: unknown.
+    Any failure (a parser that changed shape, a deep pattern) gives unknown: the rule runs."""
+    try:
+        data = _parser.parse(source, flags)
+        memo: _Memo = {}
+        exact, req = _lits(data, memo)
+        return _best([s for s in (exact, req) if s is not None]), _starts(data, memo)
+    except Exception:
+        return None, None
+
+
+def _gate(
+    pattern: re.Pattern[str],
+    need: _Lits,
+    heads: _Lits,
+    low: str,
+    present: frozenset[str],
+    at: dict[str, list[int] | None],
+) -> Callable[[str, int], re.Match[str] | None] | None:
+    """The search to run for a rule on a text lowered to low: None when no match can be there
+    (none of need in low, as ``present`` says), a search of only the start positions when they
+    are rare."""
+    if need is not None and need.isdisjoint(present):
+        return None
+    if heads is not None:
+        # Every match starts at one of these: try only there (match at a start is what search
+        # tries at it; lookbehinds still see the text before it). Worth it only while the
+        # starts are rare: a match call costs a few chars.
+        lists: list[list[int]] = []
+        total = 0
+        for h in heads:
+            got = at[h] if h in at else at.setdefault(h, _starts_at(low, h))
+            if got is None or (total := total + len(got)) > len(low) // _SPOT_RATE:
+                break
+            lists.append(got)
+        else:
+            spots = sorted({i for s in lists for i in s})
+            return functools.partial(_search_at, pattern, spots)
+    return pattern.search
+
+
+def _search_at(
+    pattern: re.Pattern[str], spots: list[int], text: str, pos: int
+) -> re.Match[str] | None:
+    # By index: islice(spots, k, None) steps over the first k spots on every call, which made a
+    # text with one match per spot quadratic (each search resumes past the last match).
+    for j in range(bisect.bisect_left(spots, pos), len(spots)):
+        if (m := pattern.match(text, spots[j])) is not None:
+            return m
+    return None
+
+
+_SPOT_RATE = 8
+
+
+def _starts_at(low: str, lit: str) -> list[int] | None:
+    """Where a start token starts in low; None past one per _SPOT_RATE characters."""
+    if lit == _AT_0:
+        return [0]
+    shift = 1 if lit[0] == _AFTER else 0
+    lit = lit[shift:]
+    out: list[int] = []
+    cap = len(low) // _SPOT_RATE
+    if low.count(lit) > cap:  # count skips overlaps: it never overstates
+        return None
+    i = low.find(lit)
+    while i != -1:
+        if len(out) >= cap:
+            return None
+        out.append(i + shift)
+        i = low.find(lit, i + 1)
+    return out
+
+
+def _end_of(origin: list[int], ends: list[int] | None, end: int) -> int:
+    return origin[end - 1] + 1 if ends is None else ends[end - 1]
+
+
+def _secret_first(f: Finding) -> int:
+    return f.category != "pii"
+
+
+def find_sensitive(
+    text: str,
+    *,
+    include_pii: bool = True,
+    max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
+    include_email: bool = False,
+    extra: tuple[_Rule, ...] = (),
+    rank: Callable[[Finding], int] | None = None,
+    skip: Callable[[Finding], bool] | None = None,
+    builtin: bool = True,
+    raw: bool = False,
+    escapes: bool = False,
+) -> list[Finding]:
+    """Return non-overlapping findings, ordered by position. ``extra``: more rules (DLP's
+    custom detectors), run after the built-in ones; ``builtin=False`` skips the built-in
+    secret and PII rules (not email). ``raw``: also run the built-in rules, with ASCII word
+    boundaries, on the unfolded text (folding a trailing superscript into a digit, or dropping
+    a zero-width space before a letter, breaks a value's end guard) and on the text with only
+    invisible characters dropped and fullwidth forms folded (a soft hyphen inside a value and a
+    footnote mark after it). Still missed: a trick inside a value plus a fullwidth or
+    zero-width-joined character after it, or a superscript both inside and after. Overlapping findings merge into one span
+    that keeps the kind ``rank`` scores highest (default: a secret beats PII), so a stricter
+    match is never hidden inside a laxer, longer one. ``skip`` drops a finding before the
+    merge, so it cannot take a real finding that overlaps it down with it. ``escapes``: also run
+    the secret rules on windows decoded from JSON string escapes and HTML character references;
+    off by default, so callers that block an escaped secret as evasion still see it unfound.
+
+    Only the first ``max_scan_chars`` characters are scanned; pass ``max_scan_chars=len(text)``
+    (or ``math.inf``) to scan all of it regardless of size.
+    """
+    prefix = text if len(text) <= max_scan_chars else text[:max_scan_chars]
+    scanned, origin = _folded(prefix, _scan_fold_char, controls=True)
+    found: list[Finding] = []
+    rules = (
+        *(_RULES if builtin else ()),
+        *((_EMAIL,) if include_email and include_pii else ()),
+        *extra,
+    )
+    # Each pass: text, each character's start in the caller's text, its end (None: start + 1),
+    # rules.
+    passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
+        (scanned, origin, None, rules)
+    ]
+    if _CONTROL.search(prefix):
+        # Also as written: an escape sequence takes the character after it ("ESC SP A" ends in
+        # the A of AKIA...), which the stripped view then loses.
+        passes.append((*_folded(prefix), None, rules))
+    if builtin and "%" in scanned:
+        # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
+        passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))
+    if builtin and ("&" in scanned or (escapes and "\\" in scanned)):
+        # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
+        esc = _ESC if escapes else _HTML_REF
+        passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin, esc))
+    if builtin:
+        # A vendor token base64-encoded, or spelled out with a space after every character.
+        # shortcut: one decoding round at the run's own alignment; hex, base32 and nested
+        # encodings are not read (docs/DETECTION.md).
+        passes.extend((*view, _PREFIXED_RULES) for view in _spaced_views(prefix))
+        passes.extend((*view, _PREFIXED_RULES) for view in _b64_views(prefix))
+    if raw and builtin and origin is not None:  # ASCII text folds to itself
+        passes.append((prefix, None, None, _RAW_RULES))
+        stripped = _folded(prefix, _strip_char, controls=True)
+        if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
+            passes.append((*stripped, None, _RAW_RULES))
+    for scanned, origin, ends, rules in passes:
+        # A short text costs the rules little: there the prefilter's own work would dominate.
+        filtered = _PREFILTER_ON and len(scanned) >= _PREFILTER_MIN
+        low = scanned.translate(_LOWER).lower() if filtered else ""
+        present: frozenset[str] = frozenset()  # the needed literals in low, found once
+        if filtered:
+            analysis, needed = _analysis_by_id()
+            present = frozenset(x for x in needed if x in low)
+        at: dict[str, list[int] | None] = {}
+        for rule in rules:
+            if rule.category == "pii" and not include_pii:
+                continue
+            search: Callable[[str, int], re.Match[str] | None] = rule.pattern.search
+            if filtered and (known := analysis.get(id(rule.pattern))) is not None:
+                # Most rules stop here on most texts: the per-rule cost is this check.
+                if known[0] is not None and known[0].isdisjoint(present):
+                    continue
+                gated = _gate(rule.pattern, *known, low, present, at)
+                if gated is None:
+                    continue
+                search = gated
+            checkpoint()  # an abandoned check stops here instead of scanning to the end
+            pos = 0
+            while (m := search(scanned, pos)) is not None:
+                if rule.check and not rule.check(m):
+                    # Retry from the next start, not past the rejected span: "ref 12 <card>"
+                    # would otherwise hide the card inside a longer candidate that fails.
+                    pos = m.start() + 1
+                    continue
+                start, end = m.start(rule.group), m.end(rule.group)
+                if rule.rest is not None:
+                    rest: re.Pattern[str] = (
+                        rule.rest if isinstance(rule.rest, re.Pattern) else rule.rest(m)
+                    )
+                    end = rest.match(scanned, end).end()  # type: ignore[union-attr]
+                next_pos = max(m.end(), m.start() + 1, end)  # past what was read: stays linear
+                if origin is not None:  # back to positions in the caller's text
+                    start, end = origin[start], _end_of(origin, ends, end)
+                f = Finding(rule.kind, start, end, rule.category)
+                if skip is None or not skip(f):
+                    found.append(f)
+                pos = next_pos
+        if builtin:  # the built-in rules read tables too
+            for start, end, kind in _table_findings(scanned):
+                if origin is not None:
+                    start, end = origin[start], _end_of(origin, ends, end)
+                f = Finding(kind, start, end, "secret")
+                if skip is None or not skip(f):
+                    found.append(f)
+    found.sort(key=lambda f: (f.start, -(f.end - f.start)))
+    if rank is None:
+        rank = _secret_first
+    merged: list[Finding] = []
+    # The rank of the finding whose kind merged[-1] keeps, worked out once: ranking the grown
+    # span again for every overlap (DLP folds it) cost findings x span length.
+    best: int | None = None
+    for f in found:
+        if merged and f.start < merged[-1].end:
+            previous = merged[-1]
+            if best is None:
+                best = rank(previous)
+            # The stricter kind wins: the password in "scheme://user:pw@host", or the SSN in
+            # "123-45-6789@corp.io", also reads as part of a (monitor-only) email.
+            kind, category = previous.kind, previous.category
+            if (score := rank(f)) > best:
+                kind, category, best = f.kind, f.category, score
+            merged[-1] = Finding(kind, previous.start, max(f.end, previous.end), category)
+            continue
+        merged.append(f)
+        best = None
+    return merged
+
+
+def redact_text(
+    text: str,
+    *,
+    include_pii: bool = True,
+    max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
+    raw: bool = False,
+    escapes: bool = True,
+) -> tuple[str, list[Finding]]:
+    """Replace sensitive spans with ``[REDACTED:<kind>]``. ``raw``, ``escapes``: see :func:`find_sensitive`.
+
+    Oversized fields are withheld whole because a credential can cross the scan boundary.
+    """
+    if len(text) > max_scan_chars:
+        return "[REDACTED:scan_limit]", [Finding("scan_limit", 0, len(text), "unscanned")]
+    findings = find_sensitive(
+        text, include_pii=include_pii, max_scan_chars=max_scan_chars, raw=raw, escapes=escapes
+    )
+    if not findings:
+        return text, []
+    out: list[str] = []
+    cursor = 0
+    for f in findings:
+        out.append(text[cursor : f.start])
+        out.append(f"[REDACTED:{f.kind}]")
+        cursor = f.end
+    out.append(text[cursor:])
+    return "".join(out), findings
+
+
+def warm() -> None:
+    """Load the built-in rules' analysis now (read from the generated table: milliseconds,
+    once per process). A long-lived host (the gateway, LiteLLM) calls this at startup."""
+    _builtin_analysis()

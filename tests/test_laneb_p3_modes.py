@@ -35,7 +35,10 @@ def test_mcp_endpoint_drops_a_flagged_tool_in_monitor_mode_too(tmp_path):
     upstreams = gm.Upstreams(docs=gm.docs_server(POISONED["invariant-tpa"]), mail=gm.mail_server())
     sink = MemorySink()
     app = Gateway(
-        gm.write_config(tmp_path, "mode: monitor\n"), sink=sink, mcp_connector=upstreams.connect
+        gm.write_config(tmp_path, "mode: monitor\n"),
+        sink=sink,
+        mcp_connector=upstreams.connect,
+        allow_unprotected_header_identity=True,
     )
 
     async def main():

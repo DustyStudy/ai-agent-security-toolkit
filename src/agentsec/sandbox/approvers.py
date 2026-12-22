@@ -18,20 +18,36 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import html
+import ipaddress
 import json
+import logging
+import os
 import re
 import secrets
 import threading
+import unicodedata
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from agentsec.sandbox.policy_hook import _check_headers, _NoRedirect, _opener
+from agentsec._httpserve import (
+    DRAIN_S,
+    CappedServer,
+    DeadlineHandler,
+    conflicting_framing,
+    drain_unread,
+)
+from agentsec.sandbox.policy_hook import NoRedirect as _NoRedirect
+from agentsec.sandbox.policy_hook import check_headers as _check_headers
+from agentsec.sandbox.policy_hook import opener as _opener
 from agentsec.types import ToolCall
 
+_LOG = logging.getLogger("agentsec.approvers")
 _MAX_FORM = 64
+MAX_CONNECTIONS = 64  # approval links served at once: past this a 503, then the close
 _PAGE_ARGS_CHARS = 4000
 # Wrap long lines, so nothing in the arguments sits off-screen beside an Approve button.
 _STYLE = "pre{white-space:pre-wrap;word-break:break-all}"
@@ -51,16 +67,40 @@ class WebhookApprover:
         timeout_s: float = 300.0,
         agent: str | None = None,
         headers: dict[str, str] | None = None,
+        identity: dict[str, Any] | None = None,
+        requester: str | None = None,
+        audit: Any = None,
     ) -> None:
         if kind not in ("slack", "teams"):
             raise ValueError("kind must be 'slack' or 'teams'")
         if urlsplit(webhook_url).scheme != "https":
             raise ValueError("webhook URL must be https")
-        if urlsplit(public_url).scheme not in ("https", "http"):
-            raise ValueError("public_url must be an http(s) URL")
+        parts = urlsplit(public_url)
+        loopback = _is_loopback(parts.hostname or "")
+        if not (parts.scheme == "https" or (parts.scheme == "http" and loopback)):
+            # The page carries the arguments and the answer: plain http lets the network do both.
+            raise ValueError("public_url must be https (http only for a loopback host)")
         if not (timeout_s > 0):
             raise ValueError("timeout_s must be positive")
         _check_headers(headers or {}, "webhook")
+        self._sso: tuple[str, bytes] | None = None
+        self._verifier: Any = None
+        if identity is not None:
+            self._sso, self._verifier = _identity(identity)
+        elif not loopback:
+            raise ValueError(
+                "a public_url off loopback needs identity: {header: X-Auth-Request-User, "
+                "secret: env:NAME} behind your SSO proxy, or {proxy_jwt: {...}} (new in 1.0)"
+            )
+        if requester is not None and not _norm(requester):
+            raise ValueError("requester must name a user")
+        if identity is not None and requester is None:
+            # shortcut: one requester per approver; a per-request requester is not bound yet.
+            _LOG.warning(
+                "approver has an identity but no requester: the self-approval check is off"
+            )
+        self.requester = requester
+        self.audit = audit
         self.kind = kind
         self.timeout_s = timeout_s
         self.agent = agent
@@ -70,7 +110,9 @@ class WebhookApprover:
         self._public = public_url.rstrip("/")
         self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
-        self._server = ThreadingHTTPServer(listen, _handler(self))
+        self._server = CappedServer(
+            listen, _handler(self), max_concurrent=MAX_CONNECTIONS, busy=True
+        )
         self._server.daemon_threads = True
         threading.Thread(
             target=self._server.serve_forever, name="agentsec-approver", daemon=True
@@ -114,16 +156,60 @@ class WebhookApprover:
             if not 200 <= response.status < 300:
                 raise OSError(f"webhook answered {response.status}")
 
-    def _answer(self, token: str, answer: str) -> str | None:
-        """Record an answer; what was recorded ("approve" or "deny"), None if unknown."""
+    def _who(self, headers: Any) -> tuple[str | None, bool]:
+        """``(approver, ok)`` from the request headers: who answers, as the SSO proxy or a
+        signed token says; ``ok`` False when an identity is configured and not proven."""
+        if self._sso is not None:
+            header, secret = self._sso
+            users = headers.get_all(header) or []
+            sent = headers.get_all(_PROXY_SECRET_HEADER) or []
+            if len(users) != 1 or len(sent) != 1:
+                return None, False
+            if not hmac.compare_digest(sent[0].strip().encode("latin-1", "replace"), secret):
+                return None, False
+            user = users[0].strip()
+            return (
+                (user, True) if user and len(user) <= 256 and user.isprintable() else (None, False)
+            )
+        if self._verifier is not None:
+            tokens = headers.get_all(self._verifier.settings.header) or []
+            try:
+                if len(tokens) != 1:
+                    return None, False
+                token = tokens[0].strip()
+                if self._verifier.settings.header == "authorization":
+                    scheme, _, token = token.partition(" ")
+                    token = token.strip() if scheme.lower() == "bearer" else ""
+                return self._verifier.verify(token)[0], True
+            except Exception:  # noqa: BLE001 - TokenRejected or a bad token: not proven
+                return None, False
+        return None, True  # loopback, no identity configured (local development)
+
+    def _answer(self, token: str, answer: str, who: str | None = None) -> str | None:
+        """Record an answer; what was recorded ("approve", "deny" or "self-approval")."""
         with self._lock:
             entry = self._pending.pop(token, None)  # single use
         if entry is None:
             return None
+        call: ToolCall = entry["call"]
+        reason = None
+        own = who is not None and self.requester is not None
+        if answer == "approve" and own and _same_user(who, self.requester):  # type: ignore[arg-type]
+            reason = "self-approval"  # four eyes: the requester never approves their own call
         # The page offers no Approve for arguments too large to show; a hand-made POST gets none.
-        entry["answer"] = answer == "approve" and _shown_args(entry["call"]) is not None
+        entry["answer"] = reason is None and answer == "approve" and _shown_args(call) is not None
+        if self.audit is not None:
+            self.audit.log(
+                "approval_answered",
+                {"action": "allow" if entry["answer"] else "block"},
+                tool=str(call.name),
+                answer="approve" if entry["answer"] else "deny",
+                approved_by=who,
+                requester=self.requester,
+                reason=reason,
+            )
         entry["event"].set()
-        return "approve" if entry["answer"] else "deny"
+        return reason or ("approve" if entry["answer"] else "deny")
 
     def _landing(self, token: str) -> str | None:
         """What a GET sees (and a chat link preview): no arguments, no answer."""
@@ -160,6 +246,59 @@ class WebhookApprover:
         )
 
 
+_PROXY_SECRET_HEADER = "X-Agentsec-Proxy-Secret"  # noqa: S105 - a header name, as the gateway uses
+
+
+def _same_user(a: str, b: str) -> bool:
+    """Names compared as people read them: spaces trimmed, NFKC, case folded."""
+    return bool(_norm(a)) and _norm(a) == _norm(b)
+
+
+def _norm(name: str) -> str:
+    return unicodedata.normalize("NFKC", name.strip()).casefold()
+
+
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _identity(spec: dict[str, Any]) -> tuple[tuple[str, bytes] | None, Any]:
+    """``identity`` config: ``{header, secret}`` (an SSO proxy in front sends the user in
+    ``header`` and proves itself with ``secret`` in X-Agentsec-Proxy-Secret) or
+    ``{proxy_jwt: {...}}`` (the proxy's signed assertion, as the gateway's identity.proxy_jwt)."""
+    if set(spec) == {"header", "secret"}:
+        header, ref = spec["header"], spec["secret"]
+        if not isinstance(header, str) or not header or not isinstance(ref, str):
+            raise ValueError("identity.header and identity.secret must be strings")
+        kind, _, name = ref.partition(":")
+        if kind == "env":
+            secret = os.environ.get(name, "")
+        elif kind == "file":
+            with open(name, encoding="utf-8") as fh:
+                secret = fh.read()
+        else:
+            raise ValueError("identity.secret must be 'env:NAME' or 'file:/path'")
+        if len(secret.strip()) < 32:
+            raise ValueError("identity.secret must be at least 32 random characters")
+        return (header, secret.strip().encode()), None
+    if set(spec) == {"proxy_jwt"}:
+        from agentsec.gateway.config import _proxy_jwt
+        from agentsec.gateway.proxy_jwt import ProxyJwtSettings, ProxyJwtVerifier
+
+        raw = spec["proxy_jwt"]
+        if not isinstance(raw, ProxyJwtSettings | dict):
+            raise ValueError("identity.proxy_jwt must be a mapping")
+        # The gateway's checks: leeway cap, https jwks_url, asymmetric algorithms.
+        settings = raw if isinstance(raw, ProxyJwtSettings) else _proxy_jwt(raw)
+        return None, ProxyJwtVerifier(settings)
+    raise ValueError("identity must be {header, secret} or {proxy_jwt: {...}}")
+
+
 def _shown_args(call: ToolCall) -> str | None:
     """The arguments as the page shows them, or None when too long to show whole. ASCII
     only, so bidi and zero-width characters show as escapes, not as hidden reordering; long
@@ -174,14 +313,19 @@ def _shown_args(call: ToolCall) -> str | None:
 
 
 def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(DeadlineHandler):
+        timeout = 10  # per read and (DeadlineHandler) per request: a stall frees its slot
+
         def _token(self) -> str | None:
             parts = self.path.split("?", 1)[0].split("/")
             return parts[2] if len(parts) == 3 and parts[1] == "approval" else None
 
-        def _send(self, status: int, text: str) -> None:
+        def _send(self, status: int, text: str, close: bool = False) -> None:
             data = text.encode()
             self.send_response(status)
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
@@ -195,6 +339,7 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(data)
 
         def do_GET(self) -> None:  # noqa: N802 - http.server API
+            self._deadline.cancel()  # the request is in
             token = self._token()
             page = approver._landing(token) if token else None
             self._send(200, page) if page else self._send(404, "unknown or answered request")
@@ -205,19 +350,40 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if token is None or not 0 <= length <= _MAX_FORM:
-                self._send(400, "bad request")
+            if token is None or not 0 <= length <= _MAX_FORM or conflicting_framing(self.headers):
+                self._send(400, "bad request", close=True)
+                try:
+                    self.wfile.flush()
+                except OSError:
+                    return
+                drain_unread(
+                    self.request, self.headers, max_s=min(DRAIN_S, self.timeout or DRAIN_S)
+                )
                 return
-            form = parse_qs(self.rfile.read(length).decode("latin-1"))
+            try:
+                raw = self.rfile.read(length)
+                self._deadline.cancel()  # the request is in
+            except OSError:  # the socket timeout on a stalled body: drop the client
+                self.close_connection = True
+                return
+            form = parse_qs(raw.decode("latin-1"))
             answer = (form.get("answer") or [""])[0]
+            who, ok = approver._who(self.headers)
+            if not ok:  # neither the arguments nor an answer without a proven approver
+                self._send(403, "sign in through your SSO proxy to answer")
+                return
             if answer == "view":
                 # Arguments only on a POST: link-preview fetchers only GET.
                 page = approver._page(token)
                 self._send(200, page) if page else self._send(404, "unknown or answered request")
                 return
-            recorded = approver._answer(token, answer) if answer in ("approve", "deny") else None
+            ok_answer = answer in ("approve", "deny")
+            recorded = approver._answer(token, answer, who) if ok_answer else None
             if recorded is None:
                 self._send(404, "unknown or answered request")
+                return
+            if recorded == "self-approval":
+                self._send(200, "You cannot approve your own request: recorded as deny.")
                 return
             self._send(200, f"Recorded: {recorded}.")
 

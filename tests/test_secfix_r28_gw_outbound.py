@@ -5,12 +5,12 @@ from __future__ import annotations
 
 import copy
 import json
-import time
 
 import pytest
 
 from agentsec.gateway.outbound import MAX_DECODE_LEVELS, escaped, screen, upstream_policy
 from agentsec.middleware.dlp import DlpPolicy
+from tests.timing import per_call_cpu
 
 from .test_gateway import call
 from .test_gateway_outbound import _tool_call, app_for
@@ -139,9 +139,7 @@ def test_adversarial_escapes_stay_fast(make):
 
     def cost(chars):
         text = make(chars)
-        start = time.perf_counter()
-        escaped(text, "p", policy, set())
-        return time.perf_counter() - start
+        return per_call_cpu(lambda: escaped(text, "p", policy, set()))
 
     small, big = cost(50_000), cost(200_000)
     assert big < 8 * small + 0.5, (small, big)

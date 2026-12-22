@@ -35,7 +35,7 @@ def test_examples_reference_only_what_the_gateway_emits(tmp_path, exprs):
     app._policies = dataclasses.replace(app._policies, expires=datetime.now(UTC))  # optional gauge
     emitted = set(re.findall(r"^# TYPE (\S+)", admin(app, "/metrics")[1], re.M))
     source = "".join(
-        p.read_text(encoding="utf-8") for p in Path(agentsec.gateway.__file__).parent.glob("*.py")
+        p.read_text(encoding="utf-8") for p in Path(agentsec.gateway.__file__).parent.rglob("*.py")
     )
     audited = set(re.findall(r'\.log\(\s*"(\w+)"', source))  # first argument of each audit call
     text = "\n".join(exprs())

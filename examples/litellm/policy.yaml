@@ -2,7 +2,7 @@
 # Deny-by-default: tool definitions not listed here are removed from the request, and a
 # tool call the model makes for an unlisted tool withholds the answer.
 # Validate in CI:  agentsec policy validate --strict examples/litellm/policy.yaml
-version: 1
+version: 2
 
 # A request whose history holds a tool result (role "tool") is tainted: tools marked
 # side_effects are then denied for that request.

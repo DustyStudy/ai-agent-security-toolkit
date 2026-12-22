@@ -19,6 +19,7 @@ listen:
 # Identity comes only from an identity-aware proxy in front (docs/GATEWAY.md, "Identity").
 identity:
   mode: header             # an auth proxy (such as oauth2-proxy) on this host or in this pod
+  header_secret: env:AGENTSEC_PROXY_SECRET   # required in header mode since 1.0; the proxy sends it in X-Agentsec-Proxy-Secret
   user_header: X-Auth-Request-User
   groups_header: X-Auth-Request-Groups   # headers count from a loopback peer only; others get 401
   allowed_groups: []                # empty: any user the proxy authenticated

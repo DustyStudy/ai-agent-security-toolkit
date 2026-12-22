@@ -163,7 +163,7 @@ def test_the_cef_copy_is_created_owner_only(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(os, "open", spy)
     cfg = write_config(tmp_path, "audit:\n  file: audit.jsonl\n  cef_file: audit.cef\n")
-    Gateway(cfg, transport=FakeUpstream())
+    Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     assert modes.get("audit.cef") == 0o600
     if os.name == "posix":
         assert os.stat(cfg.cef_file).st_mode & 0o077 == 0
@@ -198,7 +198,12 @@ def test_a_2026_request_with_a_live_session_id_keeps_its_owner(tmp_path, monkeyp
     monkeypatch.setattr(gwmcp, "MAX_SESSIONS", 6)
     monkeypatch.setattr(gwmcp, "MAX_USER_SESSIONS", 2)
     ups = Upstreams(docs=docs_server(), mail=mail_server())
-    app = Gateway(mcp_config(tmp_path), sink=MemorySink(), mcp_connector=ups.connect)
+    app = Gateway(
+        mcp_config(tmp_path),
+        sink=MemorySink(),
+        mcp_connector=ups.connect,
+        allow_unprotected_header_identity=True,
+    )
     meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},

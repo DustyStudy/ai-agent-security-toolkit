@@ -16,14 +16,16 @@ import time
 import uuid
 import warnings
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from agentsec import profiles
+from agentsec import metrics, plugins, profiles
 from agentsec.flow.check import FlowFinding, ValueLabels
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
+from agentsec.middleware.validators.base import redact_hmac, redact_key
+from agentsec.protocols import CheckContext, PolicyCheck
 from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg, check_path
@@ -106,6 +108,7 @@ class ToolDenied(PermissionError):
 
 
 _TAINT_PREFIX = "session has ingested untrusted content"
+TAINT_PREFIX = _TAINT_PREFIX
 _DATAFLOW_PREFIX = "arguments repeat sensitive data a tool returned"
 _RATE_PREFIX = "session rate limit of"
 _RATE_HISTORY_S = 3600.0
@@ -357,6 +360,7 @@ class ToolGuard:
         approval_timeout_s: float | None = None,
         policy_hook: Approver | None = None,
         policy_hook_timeout_s: float = 5.0,
+        policy_checks: Mapping[str, PolicyCheck] | None = None,
     ) -> None:
         """``dlp`` checks every string in a call's arguments for credentials, non-human
         identities and PII (see :mod:`agentsec.middleware.dlp`); ``None`` turns that off.
@@ -368,7 +372,12 @@ class ToolGuard:
         ``policy_hook``: called as ``hook(call, decision)`` for every call the local policy
         does not deny, before any approver, e.g. :class:`agentsec.sandbox.HttpPolicyHook` for
         an external DLP or policy service. Only ``True`` lets the call go on. Anything else, an
-        exception, or no answer within ``policy_hook_timeout_s`` denies it (fail closed)."""
+        exception, or no answer within ``policy_hook_timeout_s`` denies it (fail closed).
+
+        ``policy_checks``: name -> :class:`~agentsec.protocols.PolicyCheck` plugins, run after
+        the built-in checks (see :meth:`from_config`). ``None`` is no opinion; a deny from any
+        check wins; a check cannot turn a built-in deny into an allow; one that raises or
+        returns anything but a Decision or ``None`` denies the call (fail closed)."""
         for name, value in (
             ("approval_timeout_s", approval_timeout_s),
             ("policy_hook_timeout_s", policy_hook_timeout_s),
@@ -385,6 +394,7 @@ class ToolGuard:
             approval_timeout_s = profiles.value("tools.approval_timeout_s", policy.profile)
         self.approval_timeout_s = approval_timeout_s
         self.policy_hook = policy_hook
+        self.policy_checks = dict(policy_checks or {})
         self.policy_hook_timeout_s = policy_hook_timeout_s
         self.policy = policy
         self.dlp = dlp
@@ -423,7 +433,56 @@ class ToolGuard:
         session = session or self.default_session
         return self._dns_checked(call, self._evaluate(call, session))
 
+    @classmethod
+    def from_config(
+        cls, policy: Policy, config: Mapping[str, Any] | None, **kwargs: Any
+    ) -> ToolGuard:
+        """A guard with the ``agentsec.policy_checks`` plugins that ``plugins.allow`` names."""
+        found = plugins.load("agentsec.policy_checks", plugins.allow_list(config))
+        return cls(
+            policy,
+            policy_checks={n: cast(PolicyCheck, plugins.instance(o)) for n, o in found.items()},
+            **kwargs,
+        )
+
     def _evaluate(self, call: ToolCall, session: Session) -> Decision:
+        decision = self._builtin_evaluate(call, session)
+        if not self.policy_checks or decision.verdict == Verdict.DENY:
+            return decision
+        ctx = CheckContext(
+            self.policy,
+            session.id,
+            {"tainted": session.tainted, "total_calls": session.total_calls},
+        )
+        asks: list[str] = []
+        for name, plugin in self.policy_checks.items():
+            try:
+                got = plugin.check(call, ctx)
+                if got is not None and not isinstance(got, Decision):
+                    raise TypeError("not a Decision")
+                if got is not None and not isinstance(got.verdict, Verdict):
+                    raise TypeError("verdict is not a Verdict")  # "DENY" must not become ask
+            except Exception as exc:  # noqa: BLE001 - fail closed; a message may quote arguments
+                why = f"policy check {name!r} failed ({type(exc).__name__}); refused"
+                return Decision(Verdict.DENY, call.name, (why,), dlp_matches=decision.dlp_matches)
+            if got is None or got.verdict == Verdict.ALLOW:
+                continue
+            msgs = tuple(f"policy check {name!r}: {r}" for r in got.reasons) or (
+                f"policy check {name!r}",
+            )
+            if got.verdict == Verdict.DENY:
+                return Decision(Verdict.DENY, call.name, msgs, dlp_matches=decision.dlp_matches)
+            asks.extend(msgs)
+        if asks:
+            return Decision(
+                Verdict.APPROVE,
+                call.name,
+                decision.reasons + tuple(asks),
+                dlp_matches=decision.dlp_matches,
+            )
+        return decision
+
+    def _builtin_evaluate(self, call: ToolCall, session: Session) -> Decision:
         """:meth:`evaluate` without the URL checks that need DNS (see :meth:`_dns_checked`).
 
         A lookup of ``<data>.attacker.example`` hands ``<data>`` to that domain's name server,
@@ -454,6 +513,12 @@ class ToolGuard:
         if found is not None and found.blocked:
             kinds = sorted({m.kind for m in found.matches if m.action == "block"})
             reasons.append(f"sensitive data in arguments ({', '.join(kinds)})")
+            if "scan_limit" in kinds:
+                # Denied whatever else is found: the pattern and content passes over an
+                # argument this size take seconds, past a hook's time limit.
+                return Decision(
+                    Verdict.DENY, call.name, (*reasons, *self.too_long(call)), dlp_matches=dlp
+                )
         for arg_name in args:
             if arg_name not in rule.args and not rule.allow_extra_args:
                 reasons.append(f"unexpected argument {arg_name!r}")
@@ -499,6 +564,26 @@ class ToolGuard:
             return decide(Verdict.APPROVE, tuple(needs_approval))
         return decide(Verdict.ALLOW)
 
+    def scan_limited(self, call: ToolCall) -> bool:
+        """Whether the DLP scan limit alone denies ``call`` (see :meth:`_builtin_evaluate`)."""
+        if self.dlp is None or not isinstance(call.arguments, dict):
+            return False
+        found = self.dlp.scan_args(call.arguments, call.name)
+        return any(m.kind == "scan_limit" and m.action == "block" for m in found.matches)
+
+    def too_long(self, call: ToolCall) -> list[str]:
+        """The ``max_length`` violations of ``call``'s declared string arguments."""
+        rule = self.policy.tools.get(call.name) if isinstance(call.name, str) else None
+        if rule is None or not isinstance(call.arguments, dict):
+            return []
+        return [
+            f"argument {name!r}: longer than {arg.max_length} characters"
+            for name, arg in rule.args.items()
+            if isinstance(value := call.arguments.get(name), str)
+            and arg.max_length is not None
+            and len(value) > arg.max_length
+        ]
+
     def _arg_reasons(
         self, call: ToolCall, rule: ToolRule, egress: list[dict[str, Any]], *, resolve: bool
     ) -> list[str]:
@@ -529,10 +614,9 @@ class ToolGuard:
                 reasons.append(f"argument {arg_name!r}: {err}")
             url = args[arg_name]
             for hit in hits:
-                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
                 egress.append(
                     {"source": "tool_call", "tool": call.name, "argument": arg_name,
-                     "url_sha256": digest, **hit}
+                     **self._url_fingerprint(url), **hit}
                 )  # fmt: skip
         return reasons
 
@@ -920,8 +1004,15 @@ class ToolGuard:
         reason = f"approver failed ({type(exc).__name__}); refused"
         return Decision(Verdict.DENY, call.name, (*decision.reasons, reason))
 
+    def _url_fingerprint(self, url: str) -> dict[str, str]:
+        """``url_hmac`` under the DLP fingerprint key's redact key, or nothing without a key:
+        a plain hash of a short URL is reversed from a list of candidates."""
+        key = redact_key(self.dlp.fingerprint_key if self.dlp is not None else None)
+        return {} if key is None else {"url_hmac": redact_hmac(key, url)}
+
     def logged_arguments(self, call: ToolCall) -> Any:
-        """Arguments as audited: URL arguments become ``sha256:<hex>``, whatever log_content says.
+        """Arguments as audited: URL arguments become ``url_hmac:<16 hex>``, or ``[url withheld]``
+        without ``dlp.fingerprint_key``, whatever log_content says.
 
         Query strings carry tokens and personal data, and short strings are kept verbatim even
         with log_content off, so a URL argument is never written to the audit trail.
@@ -930,8 +1021,13 @@ class ToolGuard:
         args = call.arguments
         if rule is None or not isinstance(args, dict):
             return args
+
+        def logged(v: str) -> str:
+            mac = self._url_fingerprint(v).get("url_hmac")
+            return "[url withheld]" if mac is None else f"url_hmac:{mac}"
+
         return {
-            k: "sha256:" + hashlib.sha256(v.encode("utf-8", "surrogatepass")).hexdigest()
+            k: logged(v)
             if isinstance(v, str) and k in rule.args and rule.args[k].type == "url"
             else v
             for k, v in args.items()
@@ -940,11 +1036,15 @@ class ToolGuard:
     def _first_check(self, call: ToolCall, session: Session, refuse: str | None) -> Decision:
         """Audit the request; :meth:`_evaluate`, denied with ``refuse`` when it is given."""
         self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
+        started = time.monotonic()
         decision = self._evaluate(call, session)
         if refuse is not None and decision.verdict != Verdict.DENY:
             decision = Decision(
                 Verdict.DENY, call.name, (refuse,), dlp_matches=decision.dlp_matches
             )
+        metrics.record_decision(
+            "toolguard", decision.action, decision.reason_code, time.monotonic() - started
+        )
         return self._audit_dlp(decision, session)
 
     def _begin(self, call: ToolCall, session: Session, refuse: str | None = None) -> Decision:
@@ -1299,6 +1399,9 @@ def _warn_if_shared(session: Session | None) -> None:
             UserWarning,
             stacklevel=3,
         )
+
+
+warn_if_shared = _warn_if_shared
 
 
 def _is_coroutine_callable(fn: Callable[..., Any]) -> bool:

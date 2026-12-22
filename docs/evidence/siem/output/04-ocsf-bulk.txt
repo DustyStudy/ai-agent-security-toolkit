@@ -1,0 +1,3 @@
+$ python helpers.py bulk ocsf data/agentsec.ocsf.ndjson agentsec-ocsf | curl -s -XPOST 'http://127.0.0.1:19200/_bulk?refresh=true' -H 'content-type: application/x-ndjson' --data-binary @- | python -c "import json,sys; r=json.load(sys.stdin); print('errors:', r['errors'], 'items:', len(r['items']), 'statuses:', sorted({i['index']['status'] for i in r['items']}))"
+errors: False items: 15 statuses: [201]
+[exit 0]

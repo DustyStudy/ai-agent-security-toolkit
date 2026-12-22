@@ -194,6 +194,7 @@ def gateway(tmp_path, root, upstream=None, extra=""):
         transport=upstream or FakeUpstream(),
         sink=sink,
         clock=clock,
+        allow_unprotected_header_identity=True,
     )
     return app, sink, clock
 
@@ -356,14 +357,20 @@ def test_a_bundle_published_before_the_gateway_starts_is_still_picked_up(tmp_pat
     config = write_config(tmp_path, root)  # loads revision 1
     make_bundle(root, revision=2)  # published before the Gateway is built
     sink, clock = MemorySink(), Clock()
-    app = Gateway(config, transport=FakeUpstream(), sink=sink, clock=clock)
+    app = Gateway(
+        config,
+        transport=FakeUpstream(),
+        sink=sink,
+        clock=clock,
+        allow_unprotected_header_identity=True,
+    )
     clock.t = 11
     call(app, body=chat(), headers=who("eng"))
     assert rev_of_last_request(sink).startswith("bundle:2:")
 
 
 def test_a_huge_signature_file_is_not_read_into_memory(tmp_path, monkeypatch):
-    import agentsec.gateway.app as app_mod
+    import agentsec.gateway.app.core as app_mod
 
     root = make_bundle(tmp_path / "b")
     app, sink, clock = gateway(tmp_path, root)
@@ -647,3 +654,29 @@ def test_bundle_verify_still_checks_a_present_key_and_the_reference(tmp_path, mo
     (root / "policies" / "eng.yaml").write_text("version: 1\n")  # signature still checked
     monkeypatch.delenv("AGENTSEC_TEST_DLP_KEY")
     assert main(["bundle", "verify", str(root), "--public-key", str(pub(tmp_path))]) == 1
+
+
+def _renderers(policy):
+    """The markdown renderer of every answer validator that reads fences."""
+    return {
+        v.markdown_renderer
+        for v in policy.output_guard.validators
+        if hasattr(v, "markdown_renderer")
+    }
+
+
+def test_a_bundle_entry_output_markdown_renderer_reaches_its_guard(tmp_path):
+    extra = (
+        "# a column-0 comment, so manifest()'s dedent keeps the entry's indent\n"
+        "  - group: docs\n"
+        "    tools: policies/eng.yaml\n"
+        "    models: [local]\n"
+        "    output: {markdown_renderer: python-markdown}\n"
+    )
+    policies = load(make_bundle(tmp_path / "b", extra_entries=extra))
+    assert _renderers(policies.resolve(["docs"])) == {"python-markdown"}
+    assert _renderers(policies.resolve(["eng"])) == {"commonmark"}  # gateway default
+
+    bad = extra.replace("python-markdown", "gfm")
+    with pytest.raises(BundleError, match="markdown_renderer"):
+        load(make_bundle(tmp_path / "c", extra_entries=bad))

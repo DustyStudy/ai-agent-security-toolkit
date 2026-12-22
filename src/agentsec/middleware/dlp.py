@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import re
+import re._compiler as _sre_compiler
 import re._constants as _sre  # a pattern's parsed form, for ReDoS probes
 import re._parser as _sre_parser
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
@@ -27,30 +28,50 @@ from pathlib import Path
 from types import MemberDescriptorType, ModuleType
 from typing import Any
 
+from agentsec import rules
 from agentsec.middleware.audit import (
-    _KEY_WORDS,
-    _argv_only,
-    _argv_runs,
-    _credential_key,
-    _nv_label,
-    _nv_value_key,
-    _ssn_key,
+    KEY_WORDS as _KEY_WORDS,
+)
+from agentsec.middleware.audit import (
+    argv_only as _argv_only,
+)
+from agentsec.middleware.audit import (
+    argv_runs as _argv_runs,
+)
+from agentsec.middleware.audit import (
+    credential_key as _credential_key,
+)
+from agentsec.middleware.audit import (
+    nv_label as _nv_label,
+)
+from agentsec.middleware.audit import (
+    nv_value_key as _nv_value_key,
+)
+from agentsec.middleware.audit import (
+    ssn_key as _ssn_key,
 )
 from agentsec.middleware.redact import (
-    _EMAIL,
-    _RULES,
     DEFAULT_MAX_SCAN_CHARS,
     Finding,
-    _Rule,
     find_sensitive,
     fold,
 )
-from agentsec.middleware.redact import _REFERENCE as _TEXT_REFERENCE
+from agentsec.middleware.redact import (
+    EMAIL as _EMAIL,
+)
+from agentsec.middleware.redact import REFERENCE as _TEXT_REFERENCE
+from agentsec.middleware.redact import (
+    RULES as _RULES,
+)
+from agentsec.middleware.redact import (
+    Rule as _Rule,
+)
 
 SURFACES = ("output", "tool_args", "tool_results", "upstream")
 CATEGORIES = ("credentials", "nhi", "pii")
 MODES = ("monitor", "redact", "block")
 _RANK = {"monitor": 0, "redact": 1, "block": 2}
+RANK = _RANK
 
 # Secrets recognised by their context; everything else in the secret category is recognised
 # by its issuer's own format (a non-human identity).
@@ -114,6 +135,7 @@ _RESERVED_KINDS = frozenset({"scan_limit", "unscanned"})
 
 # $TOKEN, ${TOKEN}, %TOKEN%, {{ secrets.X }}: a reference to a secret, not the secret. Upper
 # case only, as text redaction reads one: $uperS3cretPw and %Pa55word% are passwords.
+# Built from redact's REFERENCE, so it stays in code; the literal patterns are in rules/dlp/dlp.yaml.
 _REFERENCE = re.compile(_TEXT_REFERENCE.pattern + r"|%[A-Z_][A-Z0-9_]*+%|\{\{[^{}]{1,200}\}\}")
 
 # Published example values that are never real credentials or people. Matches are still
@@ -619,6 +641,9 @@ def _builtin(value: str, kind: str) -> bool:
     return value in _BUILTIN_VALUES
 
 
+builtin = _builtin
+
+
 class _TooDeep(Exception):
     """Arguments nested past ``MAX_ARG_DEPTH``: not scanned, so the call fails closed."""
 
@@ -954,10 +979,11 @@ def _auth_type(key: str, value: Any) -> bool:
 # "$(...)", "{{...}}" and "%...%", whose insides can be the credential itself.
 # Only after Bearer or Token, and only an UPPER_SNAKE name: "$hunter2" reads as a password.
 _PLACEHOLDER_SCHEMES = frozenset({"bearer", "token"})
-_SCHEME_VAR = re.compile(r"\$(?:[A-Z][A-Z0-9_]{0,63}|\{[A-Za-z_][A-Za-z0-9_]{0,63}\})")
+_PATTERNS = rules.load("dlp", "dlp")
+_SCHEME_VAR = _PATTERNS.compile("named.scheme_var")
 # Letters and digits alternating twice in one word ("TR0UB4DOR", "Q8ZR2"): a secret, not a
 # variable name (OAUTH2_TOKEN, S3_KEY, SHA256 alternate once).
-_RANDOM_NAME = re.compile(r"[A-Za-z][0-9]+[A-Za-z]+[0-9]")
+_RANDOM_NAME = _PATTERNS.compile("named.random_name")
 
 
 def _scheme_placeholder(scheme: str, rest: str) -> bool:
@@ -1170,7 +1196,7 @@ def _detectors(raw: Any) -> tuple[tuple[_Rule, ...], dict[str, str]]:
         for ex in () if counter in (None, []) else _names(counter, f"{where}.counter_examples"):
             if pattern.search(ex) is not None:
                 raise DlpConfigError(f"{where}: pattern matches counter-example {ex!r}")
-        _redos_check(source, where)
+        _redos_check(source, where, sorted(_names(entry.get("examples"), f"{where}.examples")))
         rules.append(_Rule(kind, "pii" if category == "pii" else "secret", pattern))
         custom[kind] = category
     return tuple(rules), custom
@@ -1209,6 +1235,7 @@ import faulthandler, json, re, sys, time
 job = json.load(sys.stdin)
 pattern, n, chars = re.compile(job["pattern"]), job["n"], job["chars"]
 bases = [c * n for c in chars] + [("".join(chars) * (n // len(chars) + 1))[:n]]
+bases += [(u * (n // len(u) + 1))[:n] for u in job["units"]]
 for probe in (p for b in bases for p in (b, b[:-1] + "\\x00")):
     faulthandler.dump_traceback_later(job["wall_s"], exit=True)
     start = time.thread_time()
@@ -1220,12 +1247,50 @@ for probe in (p for b in bases for p in (b, b[:-1] + "\\x00")):
 """
 
 
-def _redos_check(source: str, where: str) -> None:
+def _repeat_units(source: str, examples: Sequence[str] = ()) -> list[str]:
+    """Short strings each repeated group matches once (the "000-" of (?:[0-9]{3}-)+), and the
+    examples: a run of one, with or without a tail that fails, is the slow input for a
+    pattern whose blowup needs a multi-character unit, which single-character runs miss."""
+    parsed = _sre_parser.parse(source)
+    units: list[str] = []
+    candidates = [*_probe_chars(source), *"aA0 -_.:/x\u00e9\u4e2d"]
+    flags = parsed.state.flags
+
+    def one_char(node: Any) -> str:
+        test = _sre_compiler.compile(_sre_parser.SubPattern(parsed.state, [node]), flags)
+        return next((c for c in candidates if test.fullmatch(c)), "")
+
+    def sample(nodes: Any) -> str:
+        out = ""
+        for op, av in nodes:
+            if op is _sre.LITERAL:
+                out += chr(av)
+            elif op in (_sre.IN, _sre.NOT_LITERAL, _sre.ANY):
+                out += one_char((op, av))
+            elif op in (_sre.MAX_REPEAT, _sre.MIN_REPEAT, _sre.POSSESSIVE_REPEAT):
+                unit = sample(av[2])
+                if unit and av[1] > 1:
+                    units.append(unit)
+                out += unit * min(av[0], 64)
+            elif op is _sre.SUBPATTERN:
+                out += sample(av[-1])
+            elif op is _sre.ATOMIC_GROUP:
+                out += sample(av)
+            elif op is _sre.BRANCH:
+                out += [sample(branch) for branch in av[1]][0]  # every branch's units
+        return out[:256]  # nested counts ((?:a{999}){999}) stay small
+
+    sample(parsed)
+    return list(dict.fromkeys(u for u in [*units, *examples] if len(u) > 1))[:16]
+
+
+def _redos_check(source: str, where: str, examples: Sequence[str] = ()) -> None:
     # A catastrophic pattern cannot be interrupted in-process, so it runs in a child we can kill.
     job = json.dumps(
         {
             "pattern": source,
             "chars": _probe_chars(source),
+            "units": _repeat_units(source, examples),
             "n": REDOS_PROBE_CHARS,
             "budget_ms": REDOS_BUDGET_MS,
             "wall_s": REDOS_WALL_S,
@@ -1259,6 +1324,9 @@ def _resolve(ref: str) -> str:
     if kind == "file":
         return Path(value).read_text(encoding="utf-8").strip()
     raise DlpConfigError("dlp.fingerprint_key must be 'env:NAME' or 'file:/path'")
+
+
+resolve = _resolve
 
 
 DEFAULT_DLP = DlpPolicy()

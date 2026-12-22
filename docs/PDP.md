@@ -36,14 +36,25 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
 
 * **Auth**: `Authorization: Bearer <token>`; the caller name from the tokens file namespaces
   sessions (caller A cannot taint or reset caller B's session) and is the audit actor. Add
-  `--client-ca` for mTLS on top.
+  `--client-ca` for mTLS on top. A bearer token is one session for all of its caller's runs:
+  once tainted, it stays tainted across restarts until an operator clears it
+  ([STATE.md](STATE.md#clearing-a-session)). **For taint per agent run, use per-session
+  credentials** (`--session-key`, `agentsec pdp mint-session`; see [KEYS.md](KEYS.md)).
 * **Transport**: plain HTTP only on loopback; anything else needs `--tls-cert/--tls-key`
   (TLS 1.3) or an explicit `--allow-plain-http` behind a TLS-terminating proxy or mesh.
 * **Limits**: body over `--max-body` (1 MiB) → 413; no `Content-Length` → 411; a client that
   has not sent its whole request (TLS handshake, headers, body) within `--io-timeout` (10 s) is
-  dropped, however slowly it trickles; more
-  than `--max-concurrent` (64) open connections, stalled ones included, and a new one is closed
-  at once. One request per connection.
+  dropped, however slowly it trickles. `--max-concurrent` (default 256) is a
+  pre-authentication ceiling on open connections: with that many open, stalled ones included, a
+  new one is closed at once, before any token is read. It bounds sockets, not work; the per-caller
+  quotas below bound work. One request per connection.
+* **Per-caller quotas**: `--caller-concurrent` (checks in flight per caller, default 16) and
+  `--requests-per-minute` (no limit unless set), and the per-tenant values set with `--tenants`
+  (below), apply after authentication, per caller. Over a quota the PDP answers `429` with
+  a `Retry-After` header; every agentsec client reads that as `block`. See [STATE.md](STATE.md).
+* **Clearing a session**: taint outlives restarts, and only an operator can lift it:
+  `agentsec pdp clear-session --state-dir DIR --caller NAME [--session ID] [--audit FILE]`
+  (see [STATE.md](STATE.md#clearing-a-session)).
 * **Profiles**: a `profile:` in the policy file wins, then `--profile strict|balanced|monitor`,
   then `$AGENTSEC_PROFILE`, else `balanced` (`agentsec.profiles`); the answers and the tool
   checks use the same one. Answers are `agentsec.types.Outcome` fields (empty
@@ -173,6 +184,8 @@ Put this in Claude Code's **managed settings** (deployed by your MDM, with
 only by a group the user is not root over. The PDP runs taint, limits, DLP, DNS and the injection
 scan; the hook still runs locally the checks that need the checkout (live credentials in a
 `git commit`, in a prompt). Any failure, PDP unreachable included, exits 2 and blocks the call.
+So does hook input over 8 MiB, which is never read past the cap (the PDP's `--max-body`, 1 MiB
+by default, refuses a smaller event with 413, which also blocks).
 If the PDP misses a tool result and then the call that would taint the session, the hook keeps
 a marker (mode 0600) under `--state-dir` (default `~/.agentsec/hook-remote`) and replays the
 taint before the next tool call, which is blocked until the PDP takes it. Keep that directory
@@ -181,11 +194,22 @@ out of the agent's writable paths, as for the local hook's state.
 `--profile balanced` if Claude Code should show its permission prompt for calls that need
 approval; `strict` blocks them.
 
+## State and tenants
+
+* **State store.** Session taint, call counts and quotas live in a SQLite database,
+  `pdp-state.db`, in `--state-dir` by default, so they survive a restart. Set
+  `AGENTSEC_STATE_URL` (`sqlite:///path`, `redis://host:port/db`) to share them across replicas.
+  A store that cannot answer fails closed (503, read as `block`). Details: [STATE.md](STATE.md).
+* **Tenants.** `agentsec pdp serve --tenants tenants.yaml` gives named callers their own
+  policy, profile and quotas. The file is `version: 1` and is checked against
+  `agentsec/schemas/tenants-v1.json`; a caller not listed gets the server's own settings, and a
+  bad file stops the server at startup. Format and an example: [STATE.md](STATE.md#pdp-tenants).
+
 ## Limits
 
-* State is files under `--state-dir` with a file lock, as for the hook: one PDP process per state
-  directory. Several replicas need sticky routing by caller, or a shared-state backend (planned
-  with the gateway's Redis backend).
+* Without a shared state store, run one PDP process per `--state-dir`: with the default SQLite
+  file, several replicas need sticky routing by caller. Point `AGENTSEC_STATE_URL` at Redis to
+  run more than one.
 * Credentials bind the tool and its arguments, not the tool server's own identity beyond
   `aud`; give each tool server its own `--audience` PDP (or deployment) if they must not accept
   each other's credentials. A call allowed after a human `ask` gets no credential.

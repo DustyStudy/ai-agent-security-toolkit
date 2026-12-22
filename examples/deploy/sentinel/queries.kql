@@ -1,0 +1,43 @@
+// agentsec queries for Microsoft Sentinel. NOT RUN against Sentinel: written against the
+// columns in table.json and the CEF fields the formatter writes (see README.md).
+
+// ---- Custom table AgentSec_CL (OCSF through the Logs Ingestion API) ----
+
+// Refused tool calls, with why.
+AgentSec_CL
+| where Activity == "tool_decision" and Action == "Denied"
+| project TimeGenerated, Actor, SessionId, Tool, ReasonCode, Reasons = Data.reasons
+| order by TimeGenerated desc
+
+// Refusals by tool and reason, last day.
+AgentSec_CL
+| where TimeGenerated > ago(1d) and Activity == "tool_decision" and Action == "Denied"
+| summarize Refusals = count() by Tool, ReasonCode
+| order by Refusals desc
+
+// Sessions with several refusals in ten minutes: an agent probing the policy.
+AgentSec_CL
+| where Activity == "tool_decision" and Action == "Denied"
+| summarize Refusals = count(), Tools = make_set(Tool) by SessionId, Window = bin(TimeGenerated, 10m)
+| where Refusals >= 5
+
+// Audit-chain gaps: each record's PrevHash must be the previous record's hash.
+AgentSec_CL
+| order by Seq asc
+| serialize
+| extend ExpectedPrev = prev(RecordHash), PrevSeq = prev(Seq)
+| where Seq > 0 and (PrevHash != ExpectedPrev or Seq != PrevSeq + 1)
+
+// ---- CommonSecurityLog (CEF through the Azure Monitor Agent) ----
+// CEF fields land as: DeviceVendor=agentsec, DeviceEventClassID=<event>, Activity=<name>,
+// LogSeverity=<0-10>, SourceUserName=suser, DeviceExternalID=session, DeviceAction=act,
+// DeviceCustomString1=tool, DeviceCustomString2=reasons, DeviceCustomString3=record hash,
+// DeviceCustomString4=previous hash, ExternalID=seq, Message=msg.
+
+CommonSecurityLog
+| where DeviceVendor == "agentsec" and DeviceEventClassID == "tool_decision" and DeviceAction != "allow"
+| project TimeGenerated, SourceUserName, DeviceExternalID, ToolName = DeviceCustomString1, DeviceAction, Reasons = DeviceCustomString2, LogSeverity
+
+CommonSecurityLog
+| where DeviceVendor == "agentsec" and toint(LogSeverity) >= 6
+| summarize Events = count() by DeviceEventClassID, DeviceCustomString1

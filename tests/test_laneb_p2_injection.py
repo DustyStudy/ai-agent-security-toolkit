@@ -5,12 +5,10 @@ reads each run of invisible characters, and the blank braille cell U+2800, as on
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware.injection import InjectionScanner
-from tests.timing import cpu_budget
+from tests.timing import cpu_budget, per_call_cpu
 
 S = InjectionScanner()
 
@@ -69,9 +67,7 @@ def test_multilingual_text_with_marks_not_flagged(text: str) -> None:
 
 
 def _scan_time(text: str) -> float:
-    start = time.thread_time()
-    S.scan(text)
-    return time.thread_time() - start
+    return per_call_cpu(lambda: S.scan(text))
 
 
 @pytest.mark.parametrize(
@@ -87,7 +83,7 @@ def test_blank_view_linear_at_200k(text: str) -> None:
     # Measured about 2.2x a plain 200k scan (the second view doubles the pipeline); 5x leaves
     # room for a noisy runner, and a quadratic blowup is far over it.
     text = text[:200_000]
-    base = min(_scan_time("a" * 200_000) for _ in range(3))
+    base = _scan_time("a" * 200_000)
     with cpu_budget(max(5 * base, 0.5), text[:12]):
         S.scan(text)
 
@@ -186,6 +182,6 @@ def test_hidden_count_linear_at_200k(text: str) -> None:
     # Every invisible excused, so the count reads all 200k. Short ids: a 200k id overflows
     # PYTEST_CURRENT_TEST on Windows.
     text = text[:200_000]
-    base = min(_scan_time("a" * 200_000) for _ in range(3))
+    base = _scan_time("a" * 200_000)
     with cpu_budget(max(5 * base, 0.5), text[:12]):
         S.scan(text)

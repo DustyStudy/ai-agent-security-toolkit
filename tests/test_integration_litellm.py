@@ -226,6 +226,27 @@ def test_key_and_team_opt_outs_are_ignored_and_audited(guard, tmp_path: Path) ->
 
 
 # ---------------------------------------------------------------------- pre-call
+class _Metrics:
+    def __init__(self) -> None:
+        self.rows: list[tuple[str, str, str | None, float]] = []
+
+    def record_decision(self, source: str, action: str, code: str | None, secs: float) -> None:
+        self.rows.append((source, action, code, secs))
+
+
+def test_decisions_are_counted_in_core_metrics(guard, monkeypatch) -> None:
+    from agentsec.integrations import litellm as mod
+
+    fake = _Metrics()
+    monkeypatch.setattr(mod, "metrics", fake)
+    g = guard()
+    _pre(g, _chat("hello"))
+    _http("injection", 400, _pre, g, _chat(INJECTION))
+    assert fake.rows[0][:3] == ("litellm", "allow", None)
+    assert any(row[1] == "block" and row[2] for row in fake.rows)
+    assert all(row[3] >= 0 for row in fake.rows)
+
+
 def test_clean_request_passes_and_is_marked(guard) -> None:
     data = _chat("hello")
     assert _pre(guard(), data) is data

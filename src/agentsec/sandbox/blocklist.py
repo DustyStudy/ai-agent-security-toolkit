@@ -123,7 +123,7 @@ class Blocklist:
         return cls(feeds)
 
     def excepted(self, host: str) -> bool:
-        from agentsec.sandbox.validators import _host_matches
+        from agentsec.sandbox.validators import host_matches as _host_matches
 
         return bool(self.except_hosts) and _host_matches(host, self.except_hosts)
 
@@ -166,7 +166,7 @@ class Blocklist:
         ]
 
     def record(self, hit: Hit, host: str, resolved: Sequence[str] | None) -> dict[str, Any]:
-        """Audit fields for one hit (no URL: the caller adds ``url_sha256``)."""
+        """Audit fields for one hit (no URL: the caller adds ``url_hmac`` when it has a key)."""
         age = hit.feed.age(self.clock())
         return {
             "host": host,

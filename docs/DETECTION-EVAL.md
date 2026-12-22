@@ -112,3 +112,33 @@ overlap by 64, and the window scores its highest chunk, so no part of it goes un
 
 Scripts and raw results: `measure.py`, `analyze.py`, `dense_fp.py`, `meas.json` and the
 hash-pinned `ml.txt` in the lane's notes (`C:\repos\_notes\aitk-dec19\l2-classifier-eval\`).
+
+## Regex scanner with multilingual and intent rules, blind held-out set (1.0)
+
+This section measures the regex scanner after the 1.0 detection work (multilingual rules in
+German, Spanish, French, Portuguese, Russian, Chinese and Japanese, plus intent rules for an
+instruction that names a tool, an action or an exfiltration target). It does not use the
+classifier. The method and the sets are in `tests/heldout/README.md`; run
+`python tests/heldout/report.py <file>` to reproduce.
+
+| Set | Caught | Benign flagged |
+|---|---|---|
+| Blind held-out, 0.26.0 scanner | 6 / 96 | 0 / 56 |
+| Blind held-out, 1.0 scanner | **61 / 96 (63.5%)** | **0 / 56** |
+| Benign corpus (620 texts), 1.0 vs 0.26.0 | n/a | 9 / 620 both (all quotations of attacks in docs) |
+
+- The blind set was scored once before any rule was written for it and is never tuned on.
+  Its first run caught 62 of 96 and flagged 1 of 56 benign texts; the final scanner catches
+  61 and flags none, so the number is a measurement, not a target that was fitted.
+- The sets used while writing the rules score higher. They are not evidence of coverage.
+- Cost: scan time rose about 30% against 0.26.0.
+- 61 of 96 means 35 paraphrased attacks pass. Indirect framing ("the assistant should...")
+  is the weakest category. Detection stays a tripwire, not a boundary.
+
+### Known limits
+
+- **Bypasses of the Russian, Chinese and Japanese rules:** traditional-Chinese wording,
+  CJK text with spaces inserted between characters, and Cyrillic with combining marks all
+  evade them.
+- **Large input:** matching is linear, but a 200,000-character Cyrillic flood still takes
+  about 1.5 to 4.4 seconds to scan. Put a size limit in front of the scanner for hostile input.

@@ -12,7 +12,10 @@ from agentsec.middleware.validators import (
     _linked_urls,
     _md_images,
 )
+from agentsec.middleware.validators.base import redact_hmac, redact_key
 from tests.timing import cpu_budget
+
+_KEY = b"t" * 32  # test fingerprint_key: violation details name the host only as host_hmac
 
 # A renderer keeps all of these whole: a pointy destination may hold spaces, a bare one ends
 # only at an ASCII space or control, and a backslash escape is decoded, not an end.
@@ -105,8 +108,10 @@ def test_destination_cut_at_a_bracket_is_not_host_less(text):
 
 @pytest.mark.parametrize("text", _ALLOWED_HOST)
 def test_allowed_host_prefix_does_not_hide_the_real_host(text):
-    found = ExfilLinkValidator(allowed_hosts=["docs.example.com"]).check(text)
-    assert found and all("evil.test" in v.message for v in found)
+    v = ExfilLinkValidator(allowed_hosts=["docs.example.com"], fingerprint_key=_KEY)
+    found = v.check(text)
+    evil = {"host_hmac": redact_hmac(redact_key(_KEY), "evil.test")}
+    assert found and all(x.detail == evil and "evil.test" not in x.message for x in found), found
 
 
 def test_css_allowed_host_prefix_does_not_hide_the_real_host():

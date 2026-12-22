@@ -1,0 +1,1 @@
+{"mappings":{"properties":{"time":{"type":"date","format":"epoch_millis"}}}}

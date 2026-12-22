@@ -15,7 +15,12 @@ from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
 
 def app_for(tmp_path, extra=""):
     sink = MemorySink()
-    return Gateway(write_config(tmp_path, extra=extra), transport=FakeUpstream(), sink=sink), sink
+    return Gateway(
+        write_config(tmp_path, extra=extra),
+        transport=FakeUpstream(),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    ), sink
 
 
 @pytest.mark.parametrize("peer", ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"])

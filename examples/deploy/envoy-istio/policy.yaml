@@ -1,0 +1,17 @@
+# Tool policy for the Envoy example: deny by default, one read-only tool, one tool that
+# needs a human (Envoy has nobody to ask, so the PDP answers 403 for it).
+version: 2
+profile: balanced
+
+tools:
+  lookup:
+    description: Search the internal knowledge base.
+    args:
+      query: {type: string, required: true, max_length: 200}
+
+  deploy:
+    description: Deploy a build.
+    side_effects: true
+    require_approval: true
+    args:
+      service: {type: string, required: true, max_length: 64}

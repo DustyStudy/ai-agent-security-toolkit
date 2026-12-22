@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from agentsec import plugins, profiles
 from agentsec.gateway.feeds import EgressSettings, FeedConfig
@@ -28,6 +28,10 @@ from agentsec.gateway.proxy_jwt import REFRESH_COOLDOWN_S, SUPPORTED_ALGORITHMS,
 from agentsec.middleware.dlp import DlpConfigError, DlpPolicy
 from agentsec.middleware.risk import RiskWindow
 from agentsec.sandbox.policy import load_yaml_strict
+from agentsec.state import StateError
+from agentsec.state import default_url as default_state_url
+from agentsec.state import redis_url as _state_redis_url
+from agentsec.state.sqlite import path_of
 
 
 class ConfigError(ValueError):
@@ -129,6 +133,10 @@ class GatewayConfig:
     # This process's name among replicas: its audit chain id and the {replica_id} in audit.file.
     replica_id: str = "local"
     shared_state: SharedStateSettings | None = None  # set: limits are shared through Redis
+    # state.url, else AGENTSEC_STATE_URL: jti replay cache, auth failure limit, MCP taint, risk
+    state_url: str = field(default="memory://", repr=False)  # may hold a Redis password
+    auth_failures_per_min: int = 60  # failed authentications per client address a minute; 0: off
+    audit_fsync: bool = False
     # agentsec.profiles: fills policy-group mode and tool policy profile where config leaves them
     profile: str = profiles.DEFAULT
     # plugins.allow entries (agentsec.sinks:<name>): audit copies behind the hash-chained file
@@ -204,7 +212,7 @@ def placeholder_key_resolver(unavailable: list[str]) -> Callable[[str], str]:
     bundle (``bundle verify``, ``probe-isolation``) and never fingerprint anything. A malformed
     reference, or a key that is present but too short, still fails."""
 
-    from agentsec.middleware.dlp import _resolve
+    from agentsec.middleware.dlp import resolve as _resolve
 
     def resolve(ref: str) -> str:
         kind, _, value = ref.partition(":")
@@ -249,6 +257,7 @@ _TOP = {
     "policy_hook",
     "risk",
     "shared_state",
+    "state",
     "profile",
     "plugins",
 }
@@ -261,6 +270,7 @@ _SECTIONS: dict[str, set[str]] = {
         "allowed_hosts",
         "allowed_origins",
         "allowed_clients",
+        "auth_failures_per_min",
     },
     "admin": {"host", "port"},
     "tls": {"cert_file", "key_file"},
@@ -283,10 +293,19 @@ _SECTIONS: dict[str, set[str]] = {
         "groups_claim",
         "jwks_cache_s",
         "leeway_s",
+        "replay_cache",
+        "email_verified_by_issuer",
     },
     "mtls": {"ca_file", "allowed_cns"},
     "shared_state": {"redis", "key_prefix", "replica_id", "lease_s", "allow_plaintext_redis"},
-    "output": {"allowed_hosts", "protected", "stream_mode", "holdback_chars", "active_content"},
+    "output": {
+        "allowed_hosts",
+        "protected",
+        "stream_mode",
+        "holdback_chars",
+        "active_content",
+        "markdown_renderer",
+    },
     "input": {"block_on_injection", "spotlight_tool_results", "reject_assistant_prefill"},
     "dlp": {"categories", "detectors", "allow", "fingerprint_key"},
     "limits": {
@@ -305,7 +324,8 @@ _SECTIONS: dict[str, set[str]] = {
         "header_timeout_s",
         "shutdown_timeout_s",
     },
-    "audit": {"file", "log_content", "cef_file", "siem"},
+    "audit": {"file", "log_content", "cef_file", "siem", "fsync"},
+    "state": {"url", "allow_plaintext_redis"},
     "risk": {"threshold", "window_s", "action", "max_actors"},
     "siem": {
         "url",
@@ -362,6 +382,13 @@ def _strs(value: Any, where: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _auth_failures(listen: dict[str, Any]) -> int:
+    value = _typed(listen.get("auth_failures_per_min", 60), int, "listen.auth_failures_per_min")
+    if value < 0:
+        raise ConfigError("listen.auth_failures_per_min must be 0 (off) or more")
+    return int(value)
+
+
 def _positive(section: dict[str, Any], key: str, default: Any, kind: type = int) -> Any:
     value = _typed(section.get(key, default), kind, key)
     # YAML has .nan and .inf: NaN passes "<= 0", and infinity disables a limit or an expiry.
@@ -395,6 +422,9 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+is_loopback = _is_loopback
 
 
 def loopback_hosts(host: str) -> frozenset[str] | None:
@@ -444,9 +474,9 @@ def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
         # shortcut: refreshes ride on requests, so a fetch failing in a quiet spell can still
         # leave a gap; a background refresh closes it if that matters.
         raise ConfigError(f"{where}.jwks_cache_s must be at least {3 * REFRESH_COOLDOWN_S:.0f}")
-    leeway = _typed(section.get("leeway_s", 60.0), float, f"{where}.leeway_s")
-    if not 0 <= leeway <= 300:
-        raise ConfigError(f"{where}.leeway_s must be between 0 and 300 seconds")
+    leeway = _typed(section.get("leeway_s", 10.0), float, f"{where}.leeway_s")
+    if not 0 <= leeway <= 60:
+        raise ConfigError(f"{where}.leeway_s must be between 0 and 60 seconds (default 10)")
     return ProxyJwtSettings(
         header=header,
         issuer=issuer,
@@ -457,6 +487,12 @@ def _proxy_jwt(section: dict[str, Any]) -> ProxyJwtSettings:
         groups_claim=_typed(section.get("groups_claim", "groups"), str, f"{where}.groups_claim"),
         jwks_cache_s=cache,
         leeway_s=float(leeway),
+        replay_cache=_typed(section.get("replay_cache", False), bool, f"{where}.replay_cache"),
+        email_verified_by_issuer=_typed(
+            section.get("email_verified_by_issuer", False),
+            bool,
+            f"{where}.email_verified_by_issuer",
+        ),
     )
 
 
@@ -483,33 +519,60 @@ def _replica_id(data: dict[str, Any]) -> str:
     return rid
 
 
-def redis_url(url: str, allow_plaintext: bool) -> str:
-    """``url`` if it is TLS, a Unix socket or loopback; plain redis:// elsewhere needs
-    ``allow_plaintext``. The message never quotes the URL: it can hold the password."""
+def redis_url(url: str, allow_plaintext: bool, field: str = "shared_state.redis") -> str:
+    """:func:`agentsec.state.redis_url` (the checks live there, shared with the PDP), raising
+    ConfigError."""
     try:
-        parts = urlsplit(url.strip())
-        host = parts.hostname or ""
+        return _state_redis_url(url, allow_plaintext, field)
+    except StateError as exc:
+        raise ConfigError(str(exc)) from None
+
+
+def _has_password(url: str) -> bool:
+    try:
+        return urlsplit(url).password is not None
     except ValueError:
-        raise ConfigError("shared_state.redis must be a redis:// or rediss:// URL") from None
-    if not url.strip().startswith(f"{parts.scheme}:"):
-        raise ConfigError("shared_state.redis: write the URL scheme in lower case (rediss://)")
-    query = {k.lower() for k in parse_qs(parts.query, keep_blank_values=True)}
-    if query & {"ssl_cert_reqs", "ssl_check_hostname"} and not allow_plaintext:
-        # rediss://...?ssl_cert_reqs=none is TLS anyone on the path can read.
+        return False  # not a URL: the scheme check refuses it
+
+
+def _state_url(data: dict[str, Any]) -> str:
+    """``state.url``, else AGENTSEC_STATE_URL, else memory://; checked here so a bad one stops
+    startup. The messages never quote the URL: a redis:// one can hold the password.
+
+    In gateway.yaml a URL with a password must be a reference (``env:NAME``, ``file:/path``),
+    as for ``shared_state.redis``; the environment variable may hold one directly."""
+    section = _section(data, "state")
+    if "url" not in section:
+        url = default_state_url().strip()
+    else:
+        url = _typed(section["url"], str, "state.url").strip()
+        if url.startswith(("env:", "file:")):
+            try:
+                url = startup_secret(url, "state.url").strip()
+            except ConfigError as exc:
+                why = str(exc)
+                raise ConfigError(
+                    why if why.startswith("state.url") else f"state.url: {why}"
+                ) from None
+        elif _has_password(url):
+            raise ConfigError(
+                "state.url: a URL with a password does not belong in gateway.yaml; put it in "
+                "an environment variable or a file and write 'env:NAME' or 'file:/path'"
+            )
+    plain = _typed(section.get("allow_plaintext_redis", False), bool, "state.allow_plaintext_redis")
+    scheme, sep, _ = url.partition("://")
+    if not sep or scheme not in ("memory", "sqlite", "redis", "rediss"):
         raise ConfigError(
-            "shared_state.redis: ssl_cert_reqs and ssl_check_hostname in the URL can turn off "
-            "certificate checks; remove them, or set shared_state.allow_plaintext_redis: true"
+            "state.url (or AGENTSEC_STATE_URL) must start with memory://, sqlite:///, redis:// "
+            "or rediss://, in lower case"
         )
-    if parts.scheme in ("rediss", "unix"):
-        return url
-    if parts.scheme != "redis":
-        raise ConfigError("shared_state.redis must be a redis://, rediss:// or unix:// URL")
-    if not (host and _is_loopback(host)) and not allow_plaintext:
-        raise ConfigError(
-            "shared_state.redis: plain redis:// to a non-loopback host sends the Redis "
-            "password and every limit in clear text; use rediss:// (TLS), or set "
-            "shared_state.allow_plaintext_redis: true for a network you trust"
-        )
+    if scheme == "sqlite":
+        try:
+            path_of(url)
+        except StateError as exc:
+            raise ConfigError(f"state.url: {exc}") from None
+    elif scheme != "memory":
+        redis_url(url, plain, "state.url")
     return url
 
 
@@ -714,6 +777,7 @@ def _single_policy(
             stream_mode=stream_mode,
             holdback_chars=holdback_chars,
             active_content=output.get("active_content", "block"),
+            markdown_renderer=output.get("markdown_renderer", "commonmark"),
             mcp=None,  # one policy for everyone: every configured MCP upstream, gated by its keys
             dlp=dlp,
             **flags,
@@ -1063,6 +1127,9 @@ def load_config(
         risk=_risk(data),
         replica_id=replica_id,
         shared_state=shared_state,
+        state_url=_state_url(data),
+        auth_failures_per_min=_auth_failures(listen),
+        audit_fsync=_typed(audit.get("fsync", False), bool, "audit.fsync"),
         profile=profile,
         sink_plugins=tuple(allow),
     )

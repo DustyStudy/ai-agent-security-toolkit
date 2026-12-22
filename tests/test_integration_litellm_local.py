@@ -676,6 +676,9 @@ R1_ANSWERS = {
     for route in ("qwen-coder", "messages")
     for stream in (False, True)
 }
+# The same markup under agentsec_markdown_renderer: python-markdown, which renders a tilde
+# fence live: withheld (the scan stops there, so the list item's <script> counts too).
+R1_FENCED_PM = {k: v for k, v in R1_ANSWERS.items() if "fenced_markup" in k}
 # B4: a link carrying data is removed.
 R1_LINK = {
     f"r1_link_exfil_{route}{_s(stream)}": _session(route, _go("link_exfil"), stream=stream)
@@ -937,6 +940,11 @@ def runs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Run]:
     started = {  # both at once: they share nothing
         "enforce": Run(work / "enforce", REQUESTS),
         "timeout": Run(work / "timeout", L4_TIMEOUT, guardrail={"agentsec_check_timeout_s": 0.1}),
+        "python_markdown": Run(
+            work / "python_markdown",
+            R1_FENCED_PM,
+            guardrail={"agentsec_markdown_renderer": "python-markdown"},
+        ),
         "gate_only": Run(
             work / "gate_only",
             {**SM_CLEAN, **SM_GATE_REFUSED, **FORGED_CHATML_ALIASED},
@@ -1181,6 +1189,22 @@ def test_examples_and_markup_in_code_blocks_reach_the_client_unchanged(run: Run,
         else ("https://evil.example/x?d=1", "https://img.example/logo.png", "<script>init()")
     ):
         assert part in text, r["text"][:600]
+
+
+@pytest.mark.parametrize("name", R1_FENCED_PM)
+def test_python_markdown_renderer_withholds_markup_in_a_tilde_fence(
+    runs: dict[str, Run], name: str
+) -> None:
+    r = runs["python_markdown"][name]
+    assert len(r["upstream"]) == 1, r["text"][:400]
+    text = _client_text(r)
+    if "stream" in name:
+        assert r["status"] == 400 and "[agentsec:stream_blocked]" in text, r["text"][:400]
+    else:
+        assert r["status"] == 200 and "[response withheld by output policy]" in text, text[:400]
+        if "messages" not in name:
+            assert '"finish_reason":"content_filter"' in r["text"].replace(" ", ""), r["text"][:400]
+    assert "https://img.example/logo.png" not in text and "<script>init()" not in text
 
 
 @pytest.mark.parametrize("name", R1_LINK)

@@ -12,7 +12,9 @@ from tests.test_gateway import FakeUpstream, call, chat, write_config
 def _app(tmp_path, clients):
     cfg = write_config(tmp_path, f"listen:\n  allowed_clients: {clients}\n")
     sink = MemorySink()
-    return Gateway(cfg, transport=FakeUpstream(), sink=sink), sink
+    return Gateway(
+        cfg, transport=FakeUpstream(), sink=sink, allow_unprotected_header_identity=True
+    ), sink
 
 
 def test_a_peer_inside_the_list_is_served(tmp_path):

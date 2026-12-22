@@ -32,6 +32,9 @@ from tests.test_litellm_policy import (
 from tests.timing import BUDGET_SCALE
 
 TINY = "limits:\n  dlp_check_timeout_s: 0.2\n  dlp_check_s_per_char: 0.000000001\n"
+# The work before an outbound Spin (input screen, outbound screen/joined) is ~16 ms of CPU on a
+# dev box, but a gen-2 GC on a noisy Windows runner can charge it the whole 0.2 s.
+OUTBOUND_TIMEOUT_S = 0.2 * BUDGET_SCALE
 
 
 class Spin:
@@ -76,8 +79,9 @@ def test_litellm_policy_keeps_its_names():
     assert litellm_policy._live is checkpoint
 
 
-def app_for(tmp_path, mode: str, on_secret: str = "off"):
-    write_config(tmp_path, TINY, mode=mode)
+def app_for(tmp_path, mode: str, on_secret: str = "off", timeout_s: float = 0.2):
+    limits = TINY.replace("dlp_check_timeout_s: 0.2\n", f"dlp_check_timeout_s: {timeout_s}\n")
+    write_config(tmp_path, limits, mode=mode)
     path = tmp_path / "gateway.yaml"
     if on_secret != "off":
         text = path.read_text().replace(
@@ -85,7 +89,11 @@ def app_for(tmp_path, mode: str, on_secret: str = "off"):
         )
         path.write_text(text)
     up, sink = FakeUpstream(), MemorySink()
-    return Gateway(load_config(path), transport=up, sink=sink), up, sink
+    return (
+        Gateway(load_config(path), transport=up, sink=sink, allow_unprotected_header_identity=True),
+        up,
+        sink,
+    )
 
 
 SECRET = "key " + fake_aws_key() + " " + "pad " * 500
@@ -99,14 +107,15 @@ def test_gateway_outbound_timeout_follows_the_outbound_policy(
     """Not the group's mode: a secret outbound DLP would block or redact is never forwarded
     unchecked, even in a monitor group; where outbound only audits, the request goes on."""
     spin = Spin()
-    monkeypatch.setattr(gateway_app, "labelled", spin)  # inside the outbound screen
-    app, up, sink = app_for(tmp_path, mode, on_secret)
+    monkeypatch.setattr(gateway_app.screening, "labelled", spin)  # inside the outbound screen
+    app, up, sink = app_for(tmp_path, mode, on_secret, timeout_s=OUTBOUND_TIMEOUT_S)
     start = time.monotonic()
     status, body = call(app, body=chat(SECRET))
-    assert spin.started.is_set()
-    # The worker stopped looping within ~1 s of the 0.2 s deadline.
-    assert spin.exited.is_set() and spin.exit_at - start < 0.2 + 1.0 * BUDGET_SCALE
     timeouts = [r["data"] for r in sink.records if r["event"] == "gateway_check_timeout"]
+    assert spin.started.is_set(), (status, timeouts)  # else: deadline hit before the outbound spin
+    # The worker stopped looping within ~1 s of the deadline.
+    assert spin.exited.is_set()
+    assert spin.exit_at - start < OUTBOUND_TIMEOUT_S + 1.0 * BUDGET_SCALE
     closed = on_secret != "off"
     assert timeouts == [{"stage": "outbound", "upstream": "local", "enforced": closed}]
     if closed:
@@ -120,7 +129,7 @@ def test_gateway_outbound_timeout_follows_the_outbound_policy(
 @pytest.mark.parametrize("mode", ["enforce", "monitor"])
 def test_gateway_input_screen_timeout_fails_closed(tmp_path, monkeypatch, mode):
     spin = Spin()
-    monkeypatch.setattr(gateway_app, "join_budget", spin)  # inside the input screen
+    monkeypatch.setattr(gateway_app.screening, "join_budget", spin)  # inside the input screen
     app, up, sink = app_for(tmp_path, mode)
     start = time.monotonic()
     status, body = call(app, body=chat("hello"))
@@ -225,8 +234,9 @@ def test_litellm_hook_timeout_stops_the_worker(tmp_path, monkeypatch):
 
 
 def test_gateway_real_scan_of_a_large_request_stops_at_its_deadline(tmp_path):
-    # No patch: outbound.py's own checkpoints stop a 144k-char scan at the deadline.
-    app, up, _ = app_for(tmp_path, "enforce", "block")
+    # No patch: outbound.py's own checkpoints stop a 144k-char scan at the deadline. The scan
+    # takes ~0.2 s of CPU, so a 0.2 s deadline was a coin flip; 0.02 s leaves a 10x margin.
+    app, up, _ = app_for(tmp_path, "enforce", "block", timeout_s=0.02)
     status, body = call(app, body=chat("lorem ipsum dolor " * 8_000))
     assert status == 503 and body["error"]["code"] == "check_timeout" and up.requests == []
 

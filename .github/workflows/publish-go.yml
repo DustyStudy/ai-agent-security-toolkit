@@ -1,0 +1,69 @@
+name: Publish Go (sdks/go)
+
+# A Go module is published by its git tag: proxy.golang.org fetches the tagged source from
+# GitHub, with no credentials. Because the module lives in sdks/go, its tags are
+# sdks/go/vX.Y.Z. This workflow checks such a tag and then asks the proxy for it so
+# pkg.go.dev indexes it; it never writes anywhere.
+on:
+  push:
+    tags: ["sdks/go/v*"]
+  workflow_dispatch: # run it against a sdks/go/v* tag; any other ref stops at the tag check
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            go.dev:443
+            dl.google.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            proxy.golang.org:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the ancestry check below needs history
+      - name: The tagged commit is on main
+        # A tag can point at any commit, including one that was never reviewed or merged.
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main: release tags must point at a commit merged to main"
+            exit 1
+          fi
+      - name: Tag matches the module
+        # go.mod carries no version: the tag is the version. v2+ would need a /v2 module path.
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          module="$(awk '$1 == "module" {print $2}' sdks/go/go.mod)"
+          want="github.com/${GITHUB_REPOSITORY}/sdks/go"
+          [ "${module,,}" = "${want,,}" ] || { echo "::error::go.mod module $module is not $want"; exit 1; }
+          [[ "$REF" =~ ^refs/tags/sdks/go/v[01]\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::ref $REF is not refs/tags/sdks/go/vX.Y.Z with X in 0..1"; exit 1; }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sdks/go/go.mod
+          cache: false
+      - name: Vet and test
+        working-directory: sdks/go
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+          go test -race ./...
+      - name: Ask the module proxy for the tag
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          module="$(awk '$1 == "module" {print $2}' sdks/go/go.mod)"
+          cd "$RUNNER_TEMP"  # outside the module, so go list resolves it from the proxy
+          GOPROXY=https://proxy.golang.org go list -m "$module@${REF##*/}"

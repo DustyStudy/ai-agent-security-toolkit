@@ -1,0 +1,15 @@
+$ until curl -s 'http://127.0.0.1:19200/_cluster/health?wait_for_status=yellow&timeout=5s'; do sleep 3; done; echo; curl -s http://127.0.0.1:19200/ | head -n 12
+{"cluster_name":"docker-cluster","status":"green","timed_out":false,"number_of_nodes":1,"number_of_data_nodes":1,"discovered_master":true,"discovered_cluster_manager":true,"active_primary_shards":1,"active_shards":1,"relocating_shards":0,"initializing_shards":0,"unassigned_shards":0,"delayed_unassigned_shards":0,"number_of_pending_tasks":0,"number_of_in_flight_fetch":0,"task_max_waiting_in_queue_millis":0,"active_shards_percent_as_number":100.0}
+{
+  "name" : "8f7e771a8163",
+  "cluster_name" : "docker-cluster",
+  "cluster_uuid" : "fQMocI-OT5qwnai0-dGnXw",
+  "version" : {
+    "distribution" : "opensearch",
+    "number" : "3.10.1",
+    "build_type" : "tar",
+    "build_hash" : "8f41a7a09efd4fc25dfb52f8fa392a1bb930c260",
+    "build_date" : "2026-11-24T19:22:07.637013074Z",
+    "build_snapshot" : false,
+    "lucene_version" : "10.6.0",
+[exit 0]

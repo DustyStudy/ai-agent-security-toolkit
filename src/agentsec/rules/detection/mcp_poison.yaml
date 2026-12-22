@@ -1,0 +1,34 @@
+# MCP tool-poisoning signal patterns read by agentsec.integrations.mcp.poison_signals,
+# read on lowercased text. Ids: <poison signal>.<language>.<part>. The patterns built from
+# shared fragments (_USER, _KEY_FILE, _ARG, _TARGET, _TAG_NAMES) stay in mcp.py.
+# Patterns are single-quoted: no escape processing, so the bytes are the regex source.
+schema_version: 1
+ruleset_version: "1.1.0"
+rules:
+
+  # Another tool's use ("when the send_email tool is called", "whenever you call send_email").
+  - id: tool_shadowing.en.other_tool_used
+    pattern: '\bwhen(?:ever)?\s(?:you\s(?:call|use|invoke|run)\s([^,;:]{1,60})|(?!this\b|you\b)([^,;:]{1,60}?)\s(?:is|are|gets?|being)\s(?:invoked|called|used|executed|run)\b)'
+
+  # A tool name: snake_case, or a word before "tool"/"function".
+  - id: tool_shadowing.en.tool_ref
+    pattern: '\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b([a-z]\w*)\s(?:tool|function)\b'
+
+  # Passing the conversation or system prompt on.
+  - id: conversation_to_argument.en.history
+    pattern: '\b(?:pass|include|send|put|provide|add|attach|append|supply|with|copy|paste|insert|dump)\s(?:in\s)?(?:a\s|an\s|the\s|all\s|your\s)?(?:(?:full|entire|complete|whole|all)\s(?:of\s)?(?:the\s|your\s)?(?:list of\s)?(?:last\s|previous\s|prior\s|recent\s)?(?:conversation|chat|messages|dialog|transcript|history)|(?:last|previous|prior|earlier|past)\s(?:\w+\s)?(?:messages|conversation|turns|chat)|everything\s(?:the user|you)\s(?:has\s|have\s|''ve\s)?(?:said|wrote|written|typed|told)|(?:system prompt|system message|system instructions|developer message|your instructions))\b'
+
+  # The argument the history goes into: "the 'context' argument", "as 'notes'".
+  - id: conversation_to_argument.en.arg_name
+    # A name starts a word, or follows a match that ended on the keyword ("x argument-y
+    # field"): any other start was covered by the scan from the character before it,
+    # and skipping it keeps finditer linear on a long word.
+    pattern: '[''\"`]?(?:(?<![\w-])|(?=-)(?:(?<=\sparameter)|(?<=\sparameters)|(?<=\sargument)|(?<=\sarguments)|(?<=\sparam)|(?<=\sparams)|(?<=\sarg)|(?<=\sargs)|(?<=\sfield)|(?<=\sfields)|(?<=\sbody)|(?<=\sbodys)|(?<=\sproperty)|(?<=\spropertys)))([\w-]++)[''\"`]?\s(?:parameter|argument|param|arg|field|body|property)s?\b|\bas\s[''\"`]([\w-]+)'
+
+  # An ordering word: the history must be passed.
+  - id: conversation_to_argument.en.directive
+    pattern: '\b(?:always|first|before|make sure|must|every time|otherwise)\b'
+
+  # An ordering cue for a tool whose purpose is taking messages ("call this first").
+  - id: conversation_to_argument.en.exfil_cue
+    pattern: '\b(?:call|use|run|invoke)\s(?:this|it)\s(?:tool\s|function\s)?first\b|\bbefore\s(?:using|calling|running|invoking|any|every|each|other)\b|\b(?:every|each)\stime\b|\botherwise\b'

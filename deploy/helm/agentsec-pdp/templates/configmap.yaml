@@ -1,0 +1,10 @@
+{{- if not .Values.existingPolicyConfigMap }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agentsec.fullname" . }}-policy
+  labels:
+    {{- include "agentsec.labels" . | nindent 4 }}
+data:
+  {{- toYaml .Values.policy | nindent 2 }}
+{{- end }}

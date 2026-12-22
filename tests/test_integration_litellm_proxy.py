@@ -30,7 +30,8 @@ except Exception as exc:  # noqa: BLE001 - any import failure means no usable pr
 import yaml  # noqa: E402
 
 from agentsec.middleware import verify_file  # noqa: E402
-from tests.conftest import fake_aws_key, fake_github_token  # noqa: E402
+from agentsec.middleware.anchor import load_chain_key  # noqa: E402
+from tests.conftest import child_pythonpath, fake_aws_key, fake_github_token  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES = ROOT / "examples" / "litellm"
@@ -379,11 +380,19 @@ def _config(work: Path, dlp: str | None = None, **guardrail: Any) -> None:
     (work / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
 
-def _start(work: Path, requests: dict[str, Any], **options: Any) -> subprocess.Popen[bytes]:
+def _start(
+    work: Path, requests: dict[str, Any], allow_monitor: bool = False, **options: Any
+) -> subprocess.Popen[bytes]:
     spec = {"requests": list(requests.values()), **options}
     (work / "requests.json").write_text(json.dumps(spec), encoding="utf-8")
-    path = os.pathsep.join(p for p in (str(ROOT), os.environ.get("PYTHONPATH")) if p)
-    env = {**os.environ, "PYTHONPATH": path, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
+    env = {**os.environ, "PYTHONPATH": child_pythonpath(), "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
+    # The 1.0 default: no AGENTSEC_AUDIT_KEY, so the proxy makes its own chain key, here under
+    # the run's directory rather than the runner's home.
+    env.pop("AGENTSEC_AUDIT_KEY", None)
+    env["AGENTSEC_STATE_DIR"] = str(work / "state")
+    env.pop("AGENTSEC_ALLOW_MONITOR", None)  # 1.0 refuses monitor without consent (A5)
+    if allow_monitor:
+        env["AGENTSEC_ALLOW_MONITOR"] = "1"
     with open(work / "driver.log", "wb") as log:  # a file, not a pipe: runs go in parallel
         return subprocess.Popen(
             [sys.executable, __file__, "config.yaml", "requests.json", "out.json"],
@@ -428,7 +437,7 @@ def runs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Run]:
     base = tmp_path_factory.mktemp("litellm-proxy")
     plans: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {
         "enforce": ({}, ENFORCE, {}),
-        "monitor": ({"agentsec_mode": "monitor"}, MONITOR, {}),
+        "monitor": ({"agentsec_mode": "monitor"}, MONITOR, {"allow_monitor": True}),
         "dlp_block": ({"dlp": "categories:\n  nhi: {upstream: block}\n"}, DLP_BLOCK, {}),
         "broken": ({}, BROKEN, {"break_checker": True}),
         "bad_policy": ({"agentsec_policy": "missing-policy.yaml"}, BROKEN, {}),
@@ -626,7 +635,9 @@ def test_responses_route(runs):
 
 def test_audit_log_verifies_and_holds_no_secret(runs):
     run = runs["enforce"]
-    result = verify_file(run.audit())
+    key = load_chain_key(f"file:{run.work / 'state' / 'audit-chain.key'}")  # the proxy's own
+    assert key is not None and all("alg" in r for r in run.records())  # keyed by default
+    result = verify_file(run.audit(), keys=[key])
     assert result.ok, result
     text = run.audit().read_text(encoding="utf-8")
     assert fake_aws_key() not in text

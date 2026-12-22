@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import random
 import re
-import time
 from html import unescape
 
 import pytest
@@ -14,7 +13,7 @@ from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.policyset import group_policy
 from agentsec.middleware.validators import OutputGuard
 from agentsec.sandbox.policy import Policy
-from tests.timing import cpu_budget
+from tests.timing import cpu_budget, per_call_cpu
 
 
 def prose(n: int) -> str:
@@ -34,11 +33,7 @@ def _warm_cost(guard: OutputGuard, text: str) -> float:
     15.6 ms, so a single 16 ms check read as 0 (or, cold, as 0.5 s) and set a budget at the
     stream's real cost."""
     guard.process(text)
-    runs, start = 0, time.thread_time()
-    while (spent := time.thread_time() - start) < 0.2:
-        guard.process(text)
-        runs += 1
-    return spent / runs
+    return per_call_cpu(lambda: guard.process(text), min_total_s=0.2, rounds=1)
 
 
 def _budget(guard: OutputGuard, text: str, held: Holdback) -> tuple[float, str]:

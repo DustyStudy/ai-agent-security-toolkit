@@ -180,7 +180,7 @@ agentsec policy-learn audit.jsonl -o learned.yaml # propose an allowlist from ca
 agentsec policy-replay policy.yaml audit.jsonl --json --fail-on-block   # what the policy would have allowed, asked or blocked, by reason code
 ```
 
-- **PDP:** `agentsec pdp serve --policy P --state-dir D --tokens-file F [--host --port --profile --audit --signing-key --credential-ttl --audience --tls-cert --tls-key --client-ca --allow-plain-http --max-body --io-timeout --max-concurrent --block-approvals]` (`--profile` defaults to `$AGENTSEC_PROFILE`, else `balanced`); `agentsec pdp keygen --out KEY` (writes KEY with mode 0600 and KEY.pub, never overwrites); `agentsec hook-remote --pdp-url URL [--token-file F | $AGENTSEC_PDP_TOKEN] [--timeout S] [--block-approvals] [--state-dir D]`. Answers carry `reason_code` (empty on allow). Python: `agentsec.pdp.{PdpClient, allowed, verify_credential, mint_credential, ReplayCache, canonical_json, args_digest, CredentialError}`. See [PDP.md](PDP.md).
+- **PDP:** `agentsec pdp serve --policy P --state-dir D --tokens-file F [--host --port --profile --audit --signing-key --credential-ttl --audience --tls-cert --tls-key --client-ca --allow-plain-http --max-body --io-timeout --max-concurrent --block-approvals]` (`--profile` defaults to `$AGENTSEC_PROFILE`, else `balanced`); `agentsec pdp keygen --out KEY` (writes KEY with mode 0600 and KEY.pub, never overwrites); `agentsec hook-remote --pdp-url URL [--token-file F | $AGENTSEC_PDP_TOKEN] [--timeout S] [--block-approvals] [--state-dir D] [--deadline S]`. Answers carry `reason_code` (empty on allow). Python: `agentsec.pdp.{PdpClient, allowed, verify_credential, mint_credential, ReplayCache, canonical_json, args_digest, CredentialError}`. See [PDP.md](PDP.md).
 - **Tool policy keys:** `profile: strict|balanced|monitor` (or `AGENTSEC_PROFILE`; default `balanced` for `Policy.from_dict`/`from_yaml`); `rate_limit: {max_calls, window_s}` per session (sliding window); `flow: {value_labels, action, plan_waives_taint}`; per tool `accepts_untrusted`. `arg_checks_targets_only` and `arg_checks_native_off` scope the content checks (balanced applies `ssrf` only to fetch targets, and skips `shell` on shell and command tools and `sql` on SQL and query tools; strict checks every string). Explicit keys always win over the profile.
 - **Decisions** carry `action` (`allow|log|ask|block`), `reason_code` and `remediation`. `monitor` never blocks: it audits `would_block: true`.
 - **Python:** `agentsec.profiles` (`resolve`, `value`, `enforcing`, `knobs`); `agentsec.sandbox` `WebhookApprover`, `load_approver`, `OpaPolicyHook`, `CedarPolicyHook`, `CapabilityManifest`, `RateLimit`; `agentsec.flow` (names in `agentsec.flow.__all__`); `agentsec.types.Outcome`.
@@ -406,7 +406,7 @@ Every CEF value is escaped and bounded, so attacker-influenced text cannot forge
 
 ## 4. Framework crosswalk
 
-The OWASP LLM Top 10, OWASP Agentic Top 10 and MITRE ATLAS mappings are a static page, [threat-model/frameworks.md](threat-model/frameworks.md), last generated with 0.25.0. The threat-model generator (`agentsec threatmodel`) was removed in 0.26.0.
+The OWASP LLM Top 10, OWASP Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act mappings are one hand-maintained page, [threat-model/frameworks.md](threat-model/frameworks.md), written for 1.0. Each row says what is mitigated, what is partly covered and what is not.
 
 ## 5. Put a gateway in front of local models and MCP servers (preview)
 
@@ -455,15 +455,22 @@ client = OpenAI(base_url="https://llm-gateway.corp.example/v1", api_key="unused"
 
 Setup, every setting and the failure table are in [docs/GATEWAY.md](GATEWAY.md), and the threat model and design are in [docs/design/GATEWAY.md](design/GATEWAY.md).
 
-### Gateway config keys (0.26.0)
+### Gateway config keys (1.0.0)
+
+The stable ones are listed under [Frozen keys](GATEWAY.md#frozen-keys).
 
 | Key | Meaning |
 |---|---|
 | `identity.mode` | `header` (default), `proxy_jwt` or `mtls` |
-| `identity.proxy_jwt.{header, issuer, audience, jwks_url, algorithms, user_claim, groups_claim, jwks_cache_s, leeway_s}` | verify the proxy's signed assertion; `user_claim` defaults to `email`, `groups_claim` to `groups`, `jwks_cache_s` to 600 (at least 180), `leeway_s` to 60 |
+| `identity.header_secret` | `env:NAME` or `file:/path`; required in header mode (the gateway refuses to start without it) |
+| `identity.proxy_jwt.{header, issuer, audience, jwks_url, algorithms, user_claim, groups_claim, jwks_cache_s, leeway_s, replay_cache, email_verified_by_issuer}` | verify the proxy's signed assertion; `user_claim` defaults to `email` (needs `email_verified: true` unless `email_verified_by_issuer`), `groups_claim` to `groups`, `jwks_cache_s` to 600 (at least 180), `leeway_s` to 10 (at most 60), `replay_cache` to false |
+| `state.{url, allow_plaintext_redis}` | the state store for the replay cache, the auth failure limit, MCP taint and the risk window ([STATE.md](STATE.md)) |
+| `listen.auth_failures_per_min` | failed authentications per client address per minute before `429` (default 60, 0 = off) |
+| `audit.fsync` | write each record to disk before the call returns |
 | `identity.mtls.{ca_file, allowed_cns}` | client-certificate identity; the listener requires client certificates |
 | `shared_state.{redis, key_prefix, replica_id, lease_s}` | Redis (an `env:` or `file:` reference), prefix (default `agentsec:`), replica id, lease seconds (default 30, 3 to 600) |
 | `plugins.allow` | allowed `<group>:<name>` plugins; default empty |
+| `output.markdown_renderer` | `commonmark` (default) or `python-markdown`: the client's renderer, which decides what fenced code the output checks skip ([GATEWAY.md](GATEWAY.md#active-content-in-answers)); LiteLLM: `agentsec_markdown_renderer` |
 
 Removed in 0.26.0: `tokens`, `scim`, `saml`, `identity.oidc`, `identity.trusted_proxies` (and mode `trusted_header`), `identity.allowed_domains`, `identity.block_personal_domains`, `admin.revoke_token`, `admin.fuzz_report` and `admin.evidence_dir`. Old configs that carry them fail to load. See the upgrade notes in the [CHANGELOG](../CHANGELOG.md) and [GATEWAY.md](GATEWAY.md).
 
@@ -482,7 +489,7 @@ Removed in 0.26.0: `tokens`, `scim`, `saml`, `identity.oidc`, `identity.trusted_
 | LLM09 Misinformation | Out of scope |
 | LLM10 Unbounded consumption | Per-session call limits, subprocess timeouts and output caps; per-user rate, concurrency, body and response limits in the gateway |
 
-The [crosswalk](threat-model/frameworks.md) (a static page from 0.25.0) shows which toolkit controls back each of the ten OWASP agentic risks. A mapping means a threat is an instance of, or contributes to, that entry, not that the entry is mitigated. NIST AI RMF and ISO/IEC 42001 are not mapped.
+The [crosswalk](threat-model/frameworks.md) shows which toolkit controls back each of the ten OWASP agentic risks, and maps NIST AI RMF, ISO/IEC 42001 and EU AI Act articles. A mapping means a control helps with an entry, not that the entry is mitigated; the page marks gaps "not mitigated".
 
 ## Honest limitations
 

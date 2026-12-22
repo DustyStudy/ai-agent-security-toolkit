@@ -33,7 +33,8 @@ except ImportError as exc:  # pragma: no cover - exercised only without the opti
         'agentsec.integrations.langchain needs LangChain: pip install "ai-agent-security-toolkit[langchain]"'
     ) from exc
 
-from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard, _warn_if_shared
+from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
+from agentsec.sandbox.guard import warn_if_shared as _warn_if_shared
 from agentsec.types import ToolCall
 
 __all__ = ["guard_tool", "guard_tools"]

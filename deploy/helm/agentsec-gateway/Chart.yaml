@@ -2,8 +2,8 @@ apiVersion: v2
 name: agentsec-gateway
 description: The agentsec gateway, an OpenAI-compatible policy proxy, behind an identity-aware proxy.
 type: application
-version: 0.26.0
-appVersion: "0.26.0"
+version: 1.0.0
+appVersion: "1.0.0"
 annotations:
   licenses: MIT
 home: https://github.com/DustyStudy/ai-agent-security-toolkit

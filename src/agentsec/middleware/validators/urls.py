@@ -1,0 +1,228 @@
+"""URLs in markup: what a client fetches or links, from HTML, CSS, markdown and data: URLs."""
+
+from __future__ import annotations
+
+import binascii
+import re
+from urllib.parse import unquote_to_bytes
+
+from agentsec import rules
+from agentsec.middleware.validators.css import (
+    _CSS_IMAGE_SETS,
+    _CSS_IMPORT_STRING,
+    _CSS_KEPT,
+    _CSS_STRINGS,
+    _CSS_URL,
+    _css_gap_end,
+    _css_unescape,
+    css_decoded,
+)
+from agentsec.middleware.validators.decoding import _unescape
+from agentsec.middleware.validators.markdown import (
+    _MD_DEST,
+    _MD_REF_DEF,
+    _labels,
+    _md_dest,
+    _md_images,
+    _md_urls,
+)
+from agentsec.middleware.validators.tags import _html_attrs
+
+_RULES = rules.load("detection", "validators")
+
+
+_FETCH_ATTRS = {"src", "poster", "background", "data"}
+# Elements whose href is fetched without a click: stylesheets/preloads and SVG resources.
+# <base> too: it re-bases every relative fetch after it (images included) onto its host.
+_FETCH_HREF_TAGS = {"link", "image", "use", "feimage", "base", "script"}  # SVG <script href>
+# SVG animation can point an image's href anywhere: <set attributeName=href to=...>.
+_ANIMATE_TAGS = {"set", "animate"}
+_ANIMATE_ATTRS = {"to", "from", "by", "values"}
+# Markup an SVG <style>'s CSS text leaves out. A comment ends at "-->", "--!>" or an abrupt
+# "<!-->", or runs to the end unclosed; a tag ends at the next "<" or ">": each scan is linear.
+_FOREIGN_MARKUP = _RULES.compile("foreign_markup")
+# Comments, CDATA markers and self-closing tags, then an innermost element with its content
+# (no "<" inside). Possessive, so a long name or attribute run is scanned once per start.
+# A <style> itself is kept: removing it would remove the CSS being read.
+_FOREIGN_LEAF = _RULES.compile("foreign_leaf")
+_CHILD_ELEMENT = _RULES.compile("child_element")
+_CHILD_PASSES = 8
+# A <style> element's text, to its end tag or the next <style>. The tag name must end there,
+# so a custom element such as <style-guide> is not one.
+_STYLE_START = _RULES.compile("style_start")
+STYLE_START = _STYLE_START
+_STYLE_END = _RULES.compile("style_end")
+STYLE_END = _STYLE_END
+# What a <style> nested deeper than _CHILD_PASSES reads as: an untrusted fetch with data.
+_NESTED_FETCH = " url(https://nested-style.invalid/?nested=1)"
+# A srcset comma, written or as a character reference ("&#44;" splits a browser's list too).
+_SRCSET_COMMA = _RULES.compile("srcset_comma")
+SRCSET_COMMA = _SRCSET_COMMA
+# HTML splits srcset and ping on ASCII whitespace only: a raw U+00A0 is part of the URL.
+_ASCII_WS = "\t\n\f\r "
+_ASCII_WS_RUN = re.compile(f"[{_ASCII_WS}]+")
+# <meta http-equiv=refresh content="0; url='//x'">, read as the HTML refresh algorithm does:
+# a delay, then ";", "," or whitespace, then an optional "url =" and an optional quote. Any
+# meta content is read this way, which fails closed.
+_REFRESH = _RULES.compile("refresh")
+_NO_HOST = _RULES.compile("no_host")
+# Stripped from both ends before a URL is read: the URL parser's C0 controls and space, plus
+# the Unicode spaces a markdown renderer's JS trim() removes first (markdown-it's mdurl).
+_URL_TRIM = "".join(map(chr, range(0x21))) + "\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004"
+URL_TRIM = _URL_TRIM
+_URL_TRIM += "\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+# Autolinks and bare URLs end only at an ASCII space or control, as in CommonMark and
+# cmark-gfm: NBSP and U+3000 are part of "<https://ok.com\xa0@evil.com>" (host evil.com).
+_URL = _RULES.compile("url")
+_AUTOLINK = _RULES.compile("autolink")
+_LINK_ATTRS = {"href", "xlink:href", "action", "formaction"}
+# GFM extended autolinks: "www." text becomes an http link with no scheme written.
+_WWW = _RULES.compile("www")
+# GFM runs a bare URL on past ")", "]" and quotes, so before the first "/", "?" or "#" they are
+# userinfo: "https://ok.com)@evil.com/" goes to evil.com. Group 1 is that authority. A match
+# consumes its authority, and the next "https://" holds a "/", so the scan stays linear.
+_BARE_AUTHORITY = _RULES.compile("bare_authority")
+
+
+def _fetched_urls(text: str) -> list[str]:
+    """URLs a renderer fetches with no click: images, srcset, poster, stylesheets, CSS, and a
+    <base> href (relative fetches after it go to its host)."""
+    urls, refs = _md_images(text)
+    # Every definition of a label counts, not only the first: one inside a code block is not
+    # a definition to a renderer, so the "first" one cannot be picked reliably here.
+    definitions: dict[str, list[str]] = {}
+    for label, pointy, bare in _MD_REF_DEF.findall(text):
+        for key in _labels(label):
+            definitions.setdefault(key, []).extend(_md_urls(pointy or bare))
+    if definitions:
+        # A set: each referenced label's URLs are added once, however often it is used
+        # (otherwise N references x M definitions of one label is quadratic).
+        used = set().union(*map(_labels, refs))
+        urls += dict.fromkeys(u for key in used & definitions.keys() for u in definitions[key])
+    for tag_name, name, value in _html_attrs(text):
+        urls += _attr_urls(tag_name, name, value)
+    # Style attributes are HTML-decoded once, then CSS-decoded, before the URL is read. A
+    # <style> element's text is not HTML-decoded at all, so the text is read as written too.
+    # In SVG a <style> is foreign content: its comments, CDATA markers and child elements are
+    # not CSS ("u<!---->rl("), so the text is also read with them removed (all of it: fails
+    # closed).
+    found = []
+    foreign = css_decoded(_FOREIGN_MARKUP.sub("", text))
+    for css in dict.fromkeys((css_decoded(text), _css_unescape(text), foreign, _child_text(text))):
+        found += _CSS_URL.findall(css)
+        closes = [m.start() for m in re.finditer(r"\*/", css)]
+        gap_ends: dict[int, int] = {}
+        for m in re.finditer("@import", css, re.IGNORECASE):
+            if s := _CSS_IMPORT_STRING.match(css, _css_gap_end(css, m.end(), closes, gap_ends)):
+                found.append(s.groups())
+        for image_set, string in zip(_CSS_IMAGE_SETS, _CSS_STRINGS, strict=True):
+            for args in image_set.findall(css):
+                found += string.findall(args)
+    return urls + list(dict.fromkeys(_CSS_KEPT.sub(r"\1", u) for g in found for u in g if u))
+
+
+fetched_urls = _fetched_urls
+
+
+def _child_text(text: str) -> str:
+    """Text as an SVG <style>'s CSS: child elements dropped with their content ("u<b>zz</b>rl("
+    is "url("), innermost first, at most _CHILD_PASSES levels; then any markup left. Each
+    pass is linear. A <style> still holding child elements after that reads as a fetch."""
+    text = _FOREIGN_LEAF.sub("", text)
+    for _ in range(_CHILD_PASSES):
+        inner = _CHILD_ELEMENT.sub("", text)
+        if inner == text:
+            break
+        text = inner
+    else:  # deeper nesting may still hide url() in a <style>: fail closed
+        pieces = _STYLE_START.split(text)[1:]
+        if any(_CHILD_ELEMENT.search(_STYLE_END.split(p, 1)[0]) for p in pieces):
+            return css_decoded(_FOREIGN_MARKUP.sub("", text)) + _NESTED_FETCH
+    return css_decoded(_FOREIGN_MARKUP.sub("", text))
+
+
+def _attr_urls(tag_name: str, name: str, value: str) -> list[str]:
+    """URLs one attribute fetches with no click (see _fetched_urls). List attributes are split
+    as a browser does, after decoding character references, and as written, so sanitize finds
+    each item in the text; any disagreement adds items."""
+    if name in {"srcset", "imagesrcset"}:
+        # "a.png 1x, b.png 2x": the URL is the first token of each candidate.
+        return list(dict.fromkeys(
+            _ASCII_WS_RUN.split(c.strip(_ASCII_WS))[0] for v in (_unescape(value), value)
+            for c in _SRCSET_COMMA.split(v) if c.strip(_ASCII_WS)
+        ))  # fmt: skip
+    if tag_name in _ANIMATE_TAGS and name in _ANIMATE_ATTRS:
+        return list(
+            dict.fromkeys(
+                u.strip() for v in (_unescape(value), value) for u in v.split(";") if u.strip()
+            )
+        )
+    if name == "srcdoc" and tag_name == "iframe":  # its images load with no click
+        return _fetched_urls(_unescape(value))
+    if tag_name == "meta" and name == "content":  # http-equiv=refresh navigates
+        return list(dict.fromkeys(
+            u for v in (_unescape(value), value) if (m := _REFRESH.match(v))
+            for u in m.groups() if u
+        ))  # fmt: skip
+    if name in _FETCH_ATTRS or (name in {"href", "xlink:href"} and tag_name in _FETCH_HREF_TAGS):
+        return [value]
+    return []
+
+
+attr_urls = _attr_urls
+
+
+def _linked_urls(text: str) -> list[str]:
+    """URLs a click follows: markdown inline and reference links, autolinks, HTML href on any
+    tag (and ping), and bare http(s) and "www." URLs. A superset (code spans and unused definitions included), so
+    an extra hit fails closed; each one goes through the same _fetch_host as an image."""
+    urls = [
+        u
+        for t in re.finditer(r"\]", text)
+        if (m := _MD_DEST.match(text, t.end()))
+        for u in _md_urls(_md_dest(m))
+    ]
+    urls += [u for _, pointy, bare in _MD_REF_DEF.findall(text) for u in _md_urls(pointy or bare)]
+    urls += _AUTOLINK.findall(text)
+    for _, name, value in _html_attrs(text):
+        if name in _LINK_ATTRS:
+            urls.append(value)
+        elif name == "ping":  # a click POSTs to each URL in the list, split after decoding
+            urls += [u for v in (_unescape(value), value) for u in _ASCII_WS_RUN.split(v) if u]
+    urls += [m[0] for m in _BARE_AUTHORITY.finditer(text) if "@" in m[1]]
+    return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
+
+
+# A data: URL in a data: URL is read this many levels deep; deeper ones fail closed.
+_DATA_URL_DEPTH = 2
+_DATA_URL = _RULES.compile("data_url")
+_DATA_BASE64 = _RULES.compile("data_base64")
+_BASE64_WS = re.compile(rb"[\t\n\f\r ]")
+
+
+def _data_url_texts(url: str) -> list[str] | None:
+    """The text a data: URL holds, read in UTF-8 and in each WHATWG encoding that can read
+    its ASCII differently (its charset, an @charset rule or a BOM picks the one a browser
+    uses; all are read, which fails closed); None if ``url`` is not a
+    data: URL. Decoded as the WHATWG data: URL processor does: the fragment dropped, the body
+    percent-decoded, then forgiving-base64-decoded if the type ends in ";base64". Raises
+    ValueError for a base64 body that does not decode."""
+    url = re.sub(r"[\t\n\r]", "", url.strip(_URL_TRIM)).partition("#")[0]
+    if not (m := _DATA_URL.match(url)):
+        return None
+    body = unquote_to_bytes(url[m.end() :])
+    if _DATA_BASE64.search(m[1].rstrip(_ASCII_WS)):
+        body = _BASE64_WS.sub(b"", body)
+        if len(body) % 4 == 0:
+            body = body.removesuffix(b"=").removesuffix(b"=")
+        if len(body) % 4 == 1 or not re.fullmatch(rb"[A-Za-z0-9+/]*", body):
+            raise ValueError("invalid base64")
+        body = binascii.a2b_base64(body + b"=" * (-len(body) % 4))
+    # ASCII in UTF-16 always has a zero byte; ISO-2022-JP needs ESC to leave ASCII.
+    encodings = ["utf-8"] + ["utf-16-le", "utf-16-be"] * (b"\0" in body)
+    encodings += ["iso2022_jp"] * (b"\x1b" in body)
+    # Shift_JIS, GBK/GB18030 and Big5 (as WHATWG decodes them) take "\" as a trail byte, so
+    # "\x81\\" swallows it and the next quote ends a CSS string. The URL's charset or an
+    # @charset rule can pick one; gb18030 pairs every lead byte 0x81-0xFE, so all fail closed.
+    encodings += ["cp932", "gb18030", "big5hkscs"] * bool(re.search(rb"[\x80-\xff]", body))
+    return list(dict.fromkeys(body.decode(e, "replace") for e in encodings))

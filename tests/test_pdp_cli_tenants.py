@@ -1,0 +1,105 @@
+"""`agentsec pdp serve` tenancy and quota flags, and the operator's `pdp clear-session`."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from agentsec.cli import main
+
+TOKEN = "t" * 40
+
+
+class _Stop(Exception):
+    pass
+
+
+def _serve_args(tmp_path, *extra: str) -> list[str]:
+    pol = tmp_path / "policy.yaml"
+    pol.write_text("version: 2\n")
+    tok = tmp_path / "tokens"
+    tok.write_text(f"ci {TOKEN}\n")
+    return [
+        "pdp", "serve", "--policy", str(pol), "--state-dir", str(tmp_path),
+        "--tokens-file", str(tok), *extra,
+    ]  # fmt: skip
+
+
+@pytest.fixture
+def captured(monkeypatch) -> dict:
+    """Stand in for PdpServer: record what serve built, then stop before listening."""
+    seen: dict = {}
+
+    def fake(address, engine, tokens, **kw):
+        seen.update(kw, engine=engine)
+        raise _Stop
+
+    monkeypatch.setattr("agentsec.pdp.server.PdpServer", fake)
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    return seen
+
+
+def test_serve_defaults_reach_the_server(tmp_path, captured) -> None:
+    with pytest.raises(_Stop):
+        main(_serve_args(tmp_path))
+    assert captured["max_concurrent"] == 256
+    assert captured["caller_concurrent"] == 16
+    assert captured["requests_per_minute"] is None
+    assert captured["engine"].tenants == {}
+
+
+def test_serve_passes_tenants_and_quotas(tmp_path, captured) -> None:
+    tenants = tmp_path / "tenants.yaml"
+    tenants.write_text("version: 1\ntenants:\n  ci: {profile: strict, max_concurrent: 2}\n")
+    args = _serve_args(
+        tmp_path, "--tenants", str(tenants), "--max-concurrent", "9",
+        "--caller-concurrent", "3", "--requests-per-minute", "30",
+    )  # fmt: skip
+    with pytest.raises(_Stop):
+        main(args)
+    assert (captured["max_concurrent"], captured["caller_concurrent"]) == (9, 3)
+    assert captured["requests_per_minute"] == 30
+    assert captured["engine"].tenants["ci"].max_concurrent == 2
+
+
+def test_serve_refuses_a_bad_tenants_file(tmp_path, captured, capsys) -> None:
+    tenants = tmp_path / "tenants.yaml"
+    tenants.write_text("version: 1\ntenant: {}\n")
+    assert main(_serve_args(tmp_path, "--tenants", str(tenants))) == 2
+    assert "unknown top-level" in capsys.readouterr().err
+    assert not captured
+
+
+def _taint(state_dir, caller: str, session: str | None = None) -> None:
+    from agentsec.pdp.engine import state_url
+    from agentsec.pdp.sessions import StoreSessions, session_key
+    from agentsec.state import open_store
+
+    store = open_store(state_url(state_dir), "pdp")
+    sessions, sid = StoreSessions(store), session_key(caller, session)
+    with sessions.locked(sid):  # writes are fenced by the session lease
+        sessions.record(sid, "fetch", True)
+    store.close()
+
+
+def test_clear_session(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    _taint(tmp_path, "ci")
+    _taint(tmp_path, "ci", "s1")
+    audit = tmp_path / "audit.jsonl"
+    base = ["pdp", "clear-session", "--state-dir", str(tmp_path), "--caller", "ci"]
+    assert main([*base, "--audit", str(audit)]) == 0
+    assert main(base) == 1  # already cleared
+    assert main([*base, "--session", "s1"]) == 0  # the bound session is its own record
+    assert main([*base, "--session", "s1"]) == 1
+    url = f"sqlite:///{(tmp_path / 'pdp-state.db').as_posix()}"
+    assert main(["pdp", "clear-session", "--state-url", url, "--caller", "other"]) == 1
+    (record,) = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert record["event"] == "pdp_session_cleared"
+    assert record["data"]["caller"] == "ci" and record["data"]["cleared"] is True
+
+
+def test_clear_session_needs_exactly_one_store(tmp_path) -> None:
+    with pytest.raises(SystemExit):
+        main(["pdp", "clear-session", "--caller", "ci"])

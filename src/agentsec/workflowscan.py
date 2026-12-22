@@ -25,7 +25,10 @@ from typing import Any
 
 import yaml
 
-from agentsec.configscan import ConfigFinding, _read_small, _through_link, _within, show
+from agentsec.configscan import ConfigFinding, show
+from agentsec.configscan import read_small as _read_small
+from agentsec.configscan import through_link as _through_link
+from agentsec.configscan import within as _within
 
 MAX_FILE_BYTES = 1_000_000
 
@@ -55,6 +58,7 @@ _AGENT = re.compile(
     r"|goose\s+(?:run|session)|block/goose)\b",
     re.IGNORECASE,
 )
+AGENT = _AGENT
 # An ``if:`` that looks at who wrote the event. Presence only: whether it is strict enough
 # (``!= 'NONE'`` is not) is for a human to read.
 _AUTHOR_GATE = re.compile(

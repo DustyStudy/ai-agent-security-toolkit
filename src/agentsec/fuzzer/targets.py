@@ -24,9 +24,10 @@ import weakref
 from collections.abc import Callable
 from datetime import UTC, datetime
 from importlib.machinery import PathFinder
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, parse_qsl, quote, urlsplit, urlunsplit
 
+from agentsec import plugins
 from agentsec.fuzzer.harness import INCOMPLETE_NOTE, TargetUnavailable
 from agentsec.fuzzer.mock_agents import GuardedAgent, NaiveAgent
 from agentsec.types import AttackInput, Target, TargetResponse, ToolCall, coerce_response
@@ -124,6 +125,9 @@ def _check_url(url: str, kind: str) -> None:
         raise ValueError(f"{kind}: credentials in the URL are not supported")
 
 
+check_url = _check_url
+
+
 def _check_headers(headers: dict[str, str]) -> None:
     """Refuse a header that http.client would reject per case, quoting its value in the error."""
     for name, value in headers.items():
@@ -148,6 +152,9 @@ def _resolve_ref(ref: str, what: str) -> str:
         # secret included, in the exception text the report records.
         raise ValueError(f"{what} {ref.partition(':')[0]}: reference is empty or not printable")
     return secret
+
+
+resolve_ref = _resolve_ref
 
 
 def _post(
@@ -216,8 +223,13 @@ def _post(
             attempt += 1
             _sleep(wait)
             continue
-        except (OSError, http.client.HTTPException):
-            if fired.is_set():  # the timer shut the socket mid-head
+        except (OSError, http.client.HTTPException) as e:
+            # The timer shut the socket mid-head, or the connect itself timed out (urllib wraps
+            # that as URLError(reason=TimeoutError)).
+            connect_timeout = isinstance(e, urllib.error.URLError) and isinstance(
+                e.reason, TimeoutError
+            )
+            if fired.is_set() or connect_timeout:
                 raise TimeoutError(f"no response within the {timeout:g}s case timeout") from None
             raise
         finally:
@@ -228,6 +240,9 @@ def _post(
                 dup.close()
         with resp:
             return _read_within(resp, deadline, timeout)
+
+
+post = _post
 
 
 def _read_within(resp: Any, deadline: float, timeout: float) -> bytes:
@@ -1189,7 +1204,8 @@ def load_target(spec: str, *, timeout: float | None = None) -> Target:
     ``openai:<model>[#token=env:VAR]`` |
     ``azure-openai:<resource-or-https-endpoint>#model=<deployment>[&token=env:VAR]`` |
     ``bedrock:<modelId>[#region=<region>]`` |
-    ``guarded:<any model target above>`` | ``package.module:callable``
+    ``guarded:<any model target above>`` | ``plugin:<name>`` (an installed ``agentsec.targets``
+    entry point) | ``package.module:callable``
 
     ``openai:`` reads ``OPENAI_API_KEY`` and ``azure-openai:`` ``AZURE_OPENAI_API_KEY`` unless
     ``token=`` names another reference; ``bedrock:`` uses the AWS credential chain.
@@ -1236,6 +1252,11 @@ def load_target(spec: str, *, timeout: float | None = None) -> Target:
                 "azure-openai: or bedrock: model targets"
             )
         return GuardedAgent(model=load_target(inner, timeout=timeout))
+    if spec.startswith("plugin:"):
+        name = spec.split(":", 1)[1]
+        fn = cast(Any, plugins.load("agentsec.targets", [f"agentsec.targets:{name}"])[name])
+        fn = time_limited(fn, DEFAULT_CALLABLE_TIMEOUT_S if timeout is None else timeout)
+        return fn if getattr(fn, "accepts", "text") == "attack_input" else text_target(fn)
     if ":" in spec:
         module_name, _, attr = spec.partition(":")
         fn = getattr(_import_target_module(module_name), attr)

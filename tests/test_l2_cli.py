@@ -1,7 +1,7 @@
 import argparse
 import io
 
-from agentsec import cli_l2
+from agentsec.commands import honeytoken as cli_l2
 
 
 def _run(argv, stdin="", monkeypatch=None):

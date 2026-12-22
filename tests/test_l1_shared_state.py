@@ -1,14 +1,23 @@
 """Shared state through Redis: limits and budgets hold across replicas, and each replica id
-(its audit chain) is held by one live replica only. Redis is faked; no server needed."""
+(its audit chain) is held by one live replica only. The core cases also run on a real Redis
+(the ``shared_redis`` and ``gateway_store`` fixtures); fault injection stays on FakeRedis."""
 
 from __future__ import annotations
+
+import time
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from agentsec.gateway import ConfigError, Gateway
 from agentsec.gateway.shared import Limited, SharedState, SharedStateError
 from agentsec.middleware.audit import MemorySink
-from tests.test_gateway import FakeUpstream, call, chat, write_config
+from agentsec.state import StateStore, open_store
+from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
+from tests.test_state_store import backend_url, redis_url
 
 
 class FakeRedis:
@@ -66,24 +75,60 @@ class FakeRedis:
 SHARED = "shared_state:\n  redis: env:AGENTSEC_TEST_REDIS\n  replica_id: {rid}\n"
 
 
-def replica(tmp_path, redis, rid="r1", extra=""):
-    cfg = write_config(tmp_path, extra=SHARED.format(rid=rid) + extra)
-    return Gateway(cfg, transport=FakeUpstream(), sink=MemorySink(), shared_client=redis)
+@pytest.fixture(params=["fake", "redis"])
+def shared_redis(request: pytest.FixtureRequest) -> Iterator[tuple[Any, str]]:
+    """``(client, key_prefix)``: FakeRedis, or a real server under a prefix of its own."""
+    if request.param == "fake":
+        yield FakeRedis(), "agentsec:"
+        return
+    url = redis_url()
+    if url is None:
+        pytest.skip("no redis server (set AGENTSEC_TEST_REDIS_URL)")
+    from agentsec.gateway.shared import connect
+
+    client = connect(url)
+    yield client, f"agentsec-test-{uuid.uuid4().hex[:12]}:"
+    client.close()
 
 
-def test_rate_limits_hold_across_replicas(tmp_path):
-    redis = FakeRedis()
+@pytest.fixture(params=["memory", "redis"])
+def gateway_store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[StateStore]:
+    """The gateway's state store (state.url), in a namespace of its own."""
+    store = open_store(backend_url(request.param, tmp_path), f"gw-{uuid.uuid4().hex[:12]}")
+    yield store
+    store.close()
+
+
+def replica(tmp_path, redis, rid="r1", extra="", prefix="agentsec:"):
+    shared = SHARED.format(rid=rid) + f"  key_prefix: '{prefix}'\n"
+    cfg = write_config(tmp_path, extra=shared + extra)
+    return Gateway(
+        cfg,
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+        shared_client=redis,
+        allow_unprotected_header_identity=True,
+    )
+
+
+def test_rate_limits_hold_across_replicas(tmp_path, shared_redis):
+    redis, prefix = shared_redis
     limits = "limits:\n  requests_per_min: 3\n"
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
-    a = replica(tmp_path / "a", redis, "a", limits)
-    b = replica(tmp_path / "b", redis, "b", limits)
+    a = replica(tmp_path / "a", redis, "a", limits, prefix)
+    b = replica(tmp_path / "b", redis, "b", limits, prefix)
+    for app in (a, b):  # one fixed minute: calls straddling a real minute boundary reset the count
+        app._shared._clock = lambda: 600.0
     statuses = [call(app, body=chat())[0] for app in (a, b, a, b)]
+    a.close()
+    b.close()
     assert statuses == [200, 200, 200, 429]
 
 
-def test_concurrency_counts_across_replicas_and_is_released():
-    state = SharedState(FakeRedis(), clock=lambda: 0.0)
+def test_concurrency_counts_across_replicas_and_is_released(shared_redis):
+    redis, prefix = shared_redis
+    state = SharedState(redis, prefix, clock=lambda: 0.0)
     state.acquire("alice", per_min=100, concurrent=1)
     with pytest.raises(Limited):
         state.acquire("alice", per_min=100, concurrent=1)
@@ -120,15 +165,68 @@ def test_users_are_hashed_in_redis_keys():
     assert redis.data and not any("alice" in k for k in redis.data)
 
 
-def test_a_replica_id_is_held_by_one_live_replica(tmp_path):
-    redis = FakeRedis()
+def test_a_replica_id_is_held_by_one_live_replica(tmp_path, shared_redis):
+    redis, prefix = shared_redis
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
-    first = replica(tmp_path / "a", redis, "r1")
+    first = replica(tmp_path / "a", redis, "r1", prefix=prefix)
     with pytest.raises(ConfigError, match="held by another live replica"):
-        replica(tmp_path / "b", redis, "r1")
+        replica(tmp_path / "b", redis, "r1", prefix=prefix)
     first.close()
-    replica(tmp_path / "b", redis, "r1").close()  # free once released
+    replica(tmp_path / "b", redis, "r1", prefix=prefix).close()  # free once released
+
+
+def test_a_lease_renews_only_while_it_is_ours(shared_redis):
+    redis, prefix = shared_redis
+    lease = SharedState(redis, prefix).claim("r1", 30)
+    try:
+        assert lease.renew_once()
+        redis.set(f"{prefix}replica:r1", "someone-else")
+        assert not lease.renew_once()
+    finally:
+        lease.release()
+    assert redis.get(f"{prefix}replica:r1") == "someone-else"  # release keeps another's lease
+
+
+def _auth_gateway(tmp_path, store):
+    tmp_path.mkdir()
+    gw = Gateway(
+        write_config(tmp_path, extra="listen: {auth_failures_per_min: 3}\n"),
+        transport=FakeUpstream(),
+        sink=MemorySink(),
+        allow_unprotected_header_identity=True,
+    )
+    gw.use_auth_failure_store(store)
+    return gw
+
+
+def test_auth_failures_are_counted_across_replicas(tmp_path, gateway_store):
+    a = _auth_gateway(tmp_path / "a", gateway_store)
+    b = _auth_gateway(tmp_path / "b", gateway_store)
+
+    def attempt(app):  # identity headers from a non-loopback peer: 401
+        return call(app, body=chat(), headers=USER, peer="10.0.0.9")[0]
+
+    if time.time() % 60 > 50:  # the count is per wall-clock minute: start inside one
+        time.sleep(61 - time.time() % 60)
+    assert [attempt(a), attempt(a), attempt(b)] == [401, 401, 401]
+    assert attempt(a) == 429
+    assert attempt(b) == 429
+
+
+def test_a_replayed_jti_is_refused_on_another_replica(gateway_store):
+    pytest.importorskip("jwt")
+    from agentsec.gateway.proxy_jwt import TokenRejected
+    from tests.test_l1_proxy_jwt import token, verifier
+
+    a, b = verifier(replay_cache=True), verifier(replay_cache=True)
+    a.use_store(gateway_store)
+    b.use_store(gateway_store)
+    tok = token(jti=f"jti-{uuid.uuid4().hex}")
+    a.verify(tok)
+    with pytest.raises(TokenRejected, match="replayed"):
+        b.verify(tok)
+    b.verify(token(jti=f"jti-{uuid.uuid4().hex}"))  # another token still passes
 
 
 def test_a_lost_lease_makes_the_replica_unready(tmp_path):

@@ -1,0 +1,56 @@
+// Splits a CEF extension into its key=value pairs. A value runs to the next " key=": an "=" in a
+// value is escaped as \= by agentsec, so it cannot fake a key. Then undoes \\ \= \n \r.
+String s = ctx.cef.extension;
+int n = s.length();
+List ks = new ArrayList();
+List kb = new ArrayList();
+List vb = new ArrayList();
+int i = 0;
+while (i < n) {
+  if (i == 0 || s.charAt(i - 1) == (char) ' ') {
+    int j = i;
+    if (Character.isLetter(s.charAt(j))) {
+      j++;
+      while (j < n && Character.isLetterOrDigit(s.charAt(j))) { j++; }
+      if (j < n && s.charAt(j) == (char) '=') {
+        ks.add(s.substring(i, j));
+        kb.add(i);
+        vb.add(j + 1);
+        i = j + 1;
+        continue;
+      }
+    }
+  }
+  i++;
+}
+Map ext = new HashMap();
+for (int k = 0; k < ks.size(); k++) {
+  int end = k + 1 < ks.size() ? (int) kb.get(k + 1) - 1 : n;
+  int b = (int) vb.get(k);
+  String raw = b <= end ? s.substring(b, end) : '';
+  StringBuilder sb = new StringBuilder();
+  for (int c = 0; c < raw.length(); c++) {
+    char ch = raw.charAt(c);
+    if (ch == (char) '\\' && c + 1 < raw.length()) {
+      c++;
+      char nx = raw.charAt(c);
+      if (nx == (char) 'n') { sb.append((char) 10); }
+      else if (nx == (char) 'r') { sb.append((char) 13); }
+      else { sb.append(nx); }
+    } else {
+      sb.append(ch);
+    }
+  }
+  ext.put(ks.get(k), sb.toString());
+}
+// csN carries its name in csNLabel: expose the value under that name.
+for (int c = 1; c <= 6; c++) {
+  String lab = 'cs' + c + 'Label';
+  if (ext.containsKey(lab)) {
+    ext.put(ext.get(lab), ext.get('cs' + c));
+    ext.remove('cs' + c);
+    ext.remove(lab);
+  }
+}
+ctx.cef.ext = ext;
+if (ext.containsKey('rt')) { ctx.event_time = Long.parseLong((String) ext.get('rt')); }

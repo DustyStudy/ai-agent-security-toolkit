@@ -12,8 +12,9 @@ import time
 from collections.abc import Callable
 from urllib.parse import SplitResult, urlsplit
 
-from agentsec.gateway.config import GatewayConfig, _is_loopback
-from agentsec.sandbox.validators import _parse_ip_literal
+from agentsec.gateway.config import GatewayConfig
+from agentsec.gateway.config import is_loopback as _is_loopback
+from agentsec.sandbox.validators import parse_ip_literal as _parse_ip_literal
 
 
 def _is_unspecified(host: str) -> bool:

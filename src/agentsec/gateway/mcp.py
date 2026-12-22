@@ -10,6 +10,8 @@ checked under the identity and group policy of the HTTP request that carried it:
   refuses any tool that did not pass a listing first;
 - taint and listing state live per user, shared by all their sessions and upstreams, so
   they cannot be dropped by opening a new session; a session id is bound to its opener;
+  with a shared state store (``state.url`` or ``AGENTSEC_STATE_URL``) taint is also read and
+  written there on every request, so another replica or a restart keeps it;
 - a tool result is scanned for injection, has secrets redacted, and is withheld if it is
   flagged, too large or impossible to scan, before the client sees it.
 
@@ -21,25 +23,29 @@ from __future__ import annotations
 import asyncio
 import bisect
 import contextlib
+import hashlib
 import itertools
 import json
 import logging
 import time
 from collections.abc import AsyncIterator, Callable, MutableMapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
 from agentsec.gateway.names import name_key, owner_key
 from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
-from agentsec.integrations.litellm_policy import _cross_matches, _Stop
+from agentsec.integrations.litellm_policy import Stop as _Stop
+from agentsec.integrations.litellm_policy import cross_matches as _cross_matches
 from agentsec.integrations.mcp import (
     MAX_RESULT_BLOCKS,
     GuardedMCPClient,
     ToolPins,
-    _strings,
     split_tool_names,
+)
+from agentsec.integrations.mcp import (
+    strings as _strings,
 )
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.injection import InjectionScanner, ScanResult, spotlight
@@ -53,6 +59,9 @@ from agentsec.middleware.validators import (
 )
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
+
+if TYPE_CHECKING:
+    from agentsec.state import StateStore
 
 _LOG = logging.getLogger("agentsec.gateway.mcp")
 
@@ -218,6 +227,8 @@ class _State:
     locks: dict[tuple[Rev, str], asyncio.Lock] = field(default_factory=dict)
     # Tools the last listing withheld for an instruction split across them: not callable.
     split: set[str] = field(default_factory=set)
+    # Taint sources the shared store already holds (written only when this grows).
+    stored: frozenset[str] = frozenset()
 
     def drop(self, key: tuple[Rev, str]) -> None:
         self.clients.pop(key, None)
@@ -247,8 +258,10 @@ class McpGateway:
         clock: Callable[[], float] = time.monotonic,
         blocklist: Callable[[], Blocklist | None] = lambda: None,
         hook_args: Callable[[str], dict[str, Any]] = lambda user: {},
+        store: StateStore | None = None,
     ) -> None:
         require_sdk()
+        self._store = store  # None: taint lives in this process only
         from mcp import types
         from mcp.server.lowlevel import Server
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -394,20 +407,23 @@ class McpGateway:
     def _sweep(self) -> None:
         now = self._clock()
         idle = self._config.mcp_session_idle_s
-        # Only untainted state goes, idle or over capacity: evicting a tainted user would reset
-        # their taint (wait out the idle time, come back clean). An idle tainted user's
-        # upstream connections still close. Users are authenticated, so tainted state is
-        # bounded by the users.
+
+        # Without a store only untainted state goes, idle or over capacity: evicting a tainted
+        # user would reset their taint (wait out the idle time, come back clean). An idle
+        # tainted user's upstream connections still close. Users are authenticated, so tainted
+        # state is bounded by the users. With a store the taint is kept there, so any may go
+        # once all its taint is stored (a failed _save_taint leaves this copy the only one).
+        def keep(st: _State) -> bool:
+            return st.session.tainted and (
+                self._store is None or not st.stored.issuperset(st.session.taint_sources)
+            )
+
         for st in self._states.values():
-            if now - st.last_used > idle and st.session.tainted:
+            if now - st.last_used > idle and keep(st):
                 st.close()
-        stale = [
-            u
-            for u, st in self._states.items()
-            if now - st.last_used > idle and not st.session.tainted
-        ]
+        stale = [u for u, st in self._states.items() if now - st.last_used > idle and not keep(st)]
         clean = sorted(
-            (u for u, st in self._states.items() if u not in stale and not st.session.tainted),
+            (u for u, st in self._states.items() if u not in stale and not keep(st)),
             key=lambda u: self._states[u].last_used,
         )
         excess = len(self._states) - len(stale) - MAX_STATES
@@ -491,8 +507,53 @@ class McpGateway:
             state.clients[key] = client
             return client
 
+    def _taint_key(self, state: _State) -> str:
+        # Hashed: names stay out of the store. owner_key: one person in every letter case.
+        return "mcp.taint:" + hashlib.sha256(owner_key(state.user).encode()).hexdigest()[:32]
+
+    def _load_taint(self, state: _State) -> None:
+        """Take in the taint another replica (or this one before a restart) recorded."""
+        if self._store is None:
+            return
+        raw = self._store.get(self._taint_key(state))
+        sources = json.loads(raw) if raw else []
+        if not isinstance(sources, list) or not all(isinstance(s, str) for s in sources):
+            raise ValueError("shared MCP taint record is malformed")  # refuse: fail closed
+        for source in sources:
+            state.session.mark_untrusted(source)
+        state.stored = frozenset(sources)
+
+    def _save_taint(self, state: _State) -> None:
+        """Record new taint for every replica. Taint is only ever added, never removed."""
+        if self._store is None or not state.session.tainted:
+            return
+        if state.stored.issuperset(state.session.taint_sources):
+            return
+        # shortcut: read-merge-write, so two replicas adding sources at once may keep only
+        # one side's new sources; the taint itself is never lost (both write a non-empty list).
+        raw = self._store.get(self._taint_key(state))
+        merged = sorted(set(json.loads(raw) if raw else []) | set(state.session.taint_sources))
+        self._store.set(self._taint_key(state), json.dumps(merged).encode())
+        state.stored = frozenset(merged)
+
     async def _list_tools(self, ctx: Any, params: Any) -> Any:
         caller, state, rev = self._caller(ctx)
+        # Off the event loop: a store round trip must not stall other users' requests.
+        await asyncio.to_thread(self._load_taint, state)
+        try:
+            return await self._list_tools_for(caller, state, rev)
+        finally:
+            await asyncio.to_thread(self._save_taint, state)
+
+    async def _call_tool(self, ctx: Any, params: Any) -> Any:
+        caller, state, rev = self._caller(ctx)
+        await asyncio.to_thread(self._load_taint, state)
+        try:
+            return await self._call_tool_for(caller, state, rev, params)
+        finally:
+            await asyncio.to_thread(self._save_taint, state)
+
+    async def _list_tools_for(self, caller: Caller, state: _State, rev: Rev) -> Any:
         tools: list[Any] = []
         for name in self._reachable(caller):
             found: list[Any] = []
@@ -523,8 +584,7 @@ class McpGateway:
         state.audit.log("gateway_mcp_list", upstreams=self._reachable(caller), tools=len(tools))
         return self._types.ListToolsResult(tools=tools)
 
-    async def _call_tool(self, ctx: Any, params: Any) -> Any:
-        caller, state, rev = self._caller(ctx)
+    async def _call_tool_for(self, caller: Caller, state: _State, rev: Rev, params: Any) -> Any:
         name = params.name
         upstream = name.split(NAMESPACE, 1)[0] if NAMESPACE in name else ""
         if upstream not in self._reachable(caller):

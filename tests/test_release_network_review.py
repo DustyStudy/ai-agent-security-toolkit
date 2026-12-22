@@ -16,6 +16,9 @@ from agentsec.sandbox import HttpPolicyHook, Policy, ToolGuard, Verdict
 from agentsec.types import ToolCall
 from tests.test_gateway import FakeUpstream, call, chat, gateway
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
 POLICY = Policy.from_dict({"tools": {"send": {"args": {"to": {}}}}})
 CALL = ToolCall(name="send", arguments={"to": "a@example.com"})
 
@@ -187,7 +190,7 @@ def test_siem_a_collector_that_rejects_everything_keeps_the_backlog_and_counts_d
     try:
         for i in range(MAX_CONSECUTIVE_REJECTS + 5):
             bg.write({"seq": i, "event": "x"})
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + LIVE_S
         while bg.dropped < MAX_CONSECUTIVE_REJECTS and time.monotonic() < deadline:
             time.sleep(0.01)
         time.sleep(0.1)
@@ -246,7 +249,9 @@ def test_gateway_refuses_to_start_with_secrets_that_are_not_header_values(tmp_pa
         tmp_path, "policy_hook:\n  url: https://dlp.example/check\n  auth: env:HOOK_KEY\n"
     )
     with pytest.raises(ValueError) as e:
-        Gateway(cfg, transport=FakeUpstream(), sink=MemorySink())
+        Gateway(
+            cfg, transport=FakeUpstream(), sink=MemorySink(), allow_unprotected_header_identity=True
+        )
     assert marker not in str(e.value)
 
     monkeypatch.setenv("SIEM_KEY", f"{marker}\r\nX-Extra: 1")
@@ -256,7 +261,7 @@ def test_gateway_refuses_to_start_with_secrets_that_are_not_header_values(tmp_pa
         "    - url: https://siem.example/events\n      auth: env:SIEM_KEY\n",
     )
     with pytest.raises(ValueError) as e:
-        Gateway(cfg, transport=FakeUpstream())
+        Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     assert marker not in str(e.value)
 
 
@@ -289,7 +294,11 @@ def test_serve_reports_an_unusable_secret_as_a_config_error(tmp_path, monkeypatc
         "    - url: https://siem.example/events\n      auth: env:SIEM_KEY\n",
     )
     monkeypatch.setattr(
-        agentsec.gateway, "serve", lambda config: Gateway(config, transport=FakeUpstream())
+        agentsec.gateway,
+        "serve",
+        lambda config: Gateway(
+            config, transport=FakeUpstream(), allow_unprotected_header_identity=True
+        ),
     )
     assert main(["serve", "--config", str(tmp_path / "gateway.yaml")]) == 2
     out, err = capsys.readouterr()

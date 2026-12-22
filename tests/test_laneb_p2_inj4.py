@@ -7,13 +7,11 @@ S-7: LiteLLM's join of clean parts added hidden_characters to a weak join-only s
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.integrations.litellm_policy import _join_signals
 from agentsec.middleware.injection import InjectionScanner
-from tests.timing import cpu_budget
+from tests.timing import cpu_budget, per_call_cpu
 
 S = InjectionScanner()
 SH, FSI, PDI = "\u00ad", "\u2068", "\u2069"
@@ -139,9 +137,7 @@ def test_stray_invisibles_beside_a_weak_join_signal_pass() -> None:
 
 
 def _scan_time(text: str) -> float:
-    t0 = time.thread_time()
-    S.scan(text)
-    return time.thread_time() - t0
+    return per_call_cpu(lambda: S.scan(text))
 
 
 GLUE = "a\u2062b\u2063c "
@@ -162,7 +158,7 @@ GLUE = "a\u2062b\u2063c "
 def test_compact_and_decoded_views_linear_at_200k(unit: str) -> None:
     body = (unit * (200_000 // len(unit) + 1))[: 200_000 - 2 * len(GLUE)]
     text = GLUE + body + GLUE
-    base = min(_scan_time("a" * 200_000) for _ in range(3))
-    small = min(_scan_time(GLUE + body[:2_000] + GLUE) for _ in range(3))
+    base = _scan_time("a" * 200_000)
+    small = _scan_time(GLUE + body[:2_000] + GLUE)
     with cpu_budget(max(5 * base, 0.5, 200 * small), unit):
         S.scan(text)

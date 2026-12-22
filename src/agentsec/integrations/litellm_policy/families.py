@@ -1,0 +1,189 @@
+"""Model families and served models: which special tokens count on the model a request names."""
+
+from __future__ import annotations
+
+import contextvars
+import json
+import os
+import re
+import sys
+from collections.abc import (
+    Mapping,
+    Sequence,
+)
+from typing import Any
+from urllib.parse import urlsplit
+
+_JSON_DEPTH = 4  # JSON inside JSON strings, decoded this deep
+
+# fake_delimiter tokens by the families whose tokenizer reads them as a special token (named
+# with their bars, brackets and "/" dropped; docs/LITELLM.md, Model-family delimiters). On
+# another family's model, or a closed one, a token is plain text: a Llama stop list, a GPT-2
+# pad token. A token not listed counts on every model. ChatML and <|endoftext|> also count on
+# the families whose tokenizers were not checked for them (Phi, GLM): fail closed.
+_TOKEN_FAMILIES: dict[str, frozenset[str]] = {}
+for _family, _names in {
+    "llama": "begin_of_text end_of_text start_header_id end_header_id eot_id eom_id python_tag "
+    "header_start header_end eot eom python_start python_end inst",
+    "gemma": "start_of_turn end_of_turn",
+    "gpt-oss": "startoftext endoftext start end message channel call return constrain",
+    "phi": "im_start im_end im_sep endoftext end tool tool_call tool_response system user "
+    "assistant",
+    "glm": "endoftext observation system user assistant",
+    "kimi": "im_end im_user im_assistant im_system im_middle start_header_id end_header_id open "
+    "close sep end_of_msg tool_calls_section_begin tool_calls_section_end tool_call_begin "
+    "tool_call_argument_begin tool_call_end",
+    "deepseek": "begin_of_sentence end_of_sentence eot user assistant tool_calls_begin "
+    "tool_calls_end tool_call_begin tool_call_end tool_outputs_begin tool_outputs_end "
+    "tool_output_begin tool_output_end tool_sep dsml",
+    "mistral": "inst available_tools tool_results system_prompt tool_calls tool_content",
+    "qwen": "im_start im_end endoftext",
+    "hermes": "im_start im_end",  # Nous Hermes fine-tunes of Llama and Mistral write ChatML
+}.items():
+    for _name in _names.split():
+        _TOKEN_FAMILIES[_name] = _TOKEN_FAMILIES.get(_name, frozenset()) | {_family}
+# A family by a word in the served model's name (a deployment's, or the provider's model id).
+_FAMILY_WORDS = {
+    "gpt-oss": ("gpt-oss", "gpt_oss"),
+    "llama": ("llama",),
+    "gemma": ("gemma",),
+    "kimi": ("kimi", "moonshot"),
+    "deepseek": ("deepseek",),
+    "glm": ("glm", "zai-org"),
+    "phi": ("phi-", "phi3", "phi4"),
+    "mistral": ("mistral", "devstral", "codestral", "magistral", "ministral", "mixtral"),
+    "qwen": ("qwen", "qwq"),
+    "hermes": ("hermes",),
+    "closed": ("claude", "gpt-3", "gpt-4", "gpt-5", "gemini"),  # no listed token is special
+}
+# The families of the model a check is for; None (a model no word names) counts every token.
+_SERVED: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar(
+    "agentsec_served", default=None
+)
+
+
+# A closed model's name is believed only from its vendor's provider at the vendor's host: a
+# self-hosted server named for an OpenAI model (vLLM --served-model-name gpt-4o, hosted_vllm/,
+# openai/ with an api_base) may serve a ChatML model. Env: where LiteLLM moves the default host.
+_CLOSED_HOSTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "openai": ((".api.openai.com",), ("OPENAI_BASE_URL", "OPENAI_API_BASE")),
+    "anthropic": ((".api.anthropic.com",), ("ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL")),
+    "azure": ((".openai.azure.com", ".cognitiveservices.azure.com"), ("AZURE_API_BASE",)),
+    "bedrock": ((".amazonaws.com",), ("AWS_BEDROCK_RUNTIME_ENDPOINT",)),
+    "vertex_ai": ((".googleapis.com",), ()),
+    "gemini": ((".googleapis.com",), ("GEMINI_API_BASE",)),
+}
+
+
+def _closed_host(params: Mapping[str, Any]) -> bool:
+    """Whether a deployment (its ``model``, ``custom_llm_provider``, ``api_base``) is a closed
+    vendor's own service, so a closed name there is a closed model."""
+    model = str(params.get("model") or "").lower()
+    provider = params.get("custom_llm_provider") or (
+        model.split("/", 1)[0]
+        if "/" in model
+        else "anthropic"
+        if "claude" in model
+        else "vertex_ai"
+        if "gemini" in model
+        else "openai"
+    )
+    hosts, env = _CLOSED_HOSTS.get(str(provider), ((), ()))
+    base = params.get("api_base") or getattr(sys.modules.get("litellm"), "api_base", None)
+    base = base or next((os.environ[k] for k in env if os.environ.get(k)), None)
+    if not hosts or not base:
+        return bool(hosts)  # the vendor's default host, or not a closed vendor
+    try:
+        host = "." + (urlsplit(str(base)).hostname or "")
+    except ValueError:
+        return False
+    return host.endswith(hosts)
+
+
+def _families(models: Sequence[Any]) -> frozenset[str] | None:
+    """The families of the served models: names, or deployments' ``litellm_params``."""
+    out: set[str] = set()
+    for served in models:
+        params = served if isinstance(served, Mapping) else {"model": served}
+        model = params.get("model")
+        # The Ollama provider's name holds "llama"; the model it serves is what counts.
+        low = model.lower().replace("ollama", "") if isinstance(model, str) else ""
+        found = {f for f, words in _FAMILY_WORDS.items() if any(w in low for w in words)}
+        if "closed" in found and not _closed_host(params):
+            found.discard("closed")  # every token counts on an unknown server
+        if not found:
+            return None
+        out |= found
+    return frozenset(out) if out else None
+
+
+def _served_models(data: Mapping[str, Any]) -> list[Any]:
+    """The models a request's ``model`` names: its deployments' ``litellm_params`` when the
+    proxy's router knows them (a group's name is the operator's alias), else the name itself."""
+    model = data.get("model")
+    router = getattr(sys.modules.get("litellm.proxy.proxy_server"), "llm_router", None)
+    try:
+        found = router.registry().deployments(model) if router and isinstance(model, str) else None
+        models = [dict(d["litellm_params"]) for d in found or ()]
+    except Exception:  # noqa: BLE001 - no router answer: the name alone
+        models = []
+    return models or [{"model": model, "api_base": data.get("api_base")}]
+
+
+def _system_words(data: Mapping[str, Any]) -> set[str]:
+    """The words (as tool names are written) of a request's system and developer text. Not the
+    user's: every word a user writes would become a tool name and withhold ordinary answers."""
+    items = [m for k in ("messages", "input") if isinstance(data.get(k), list) for m in data[k]]
+    stack = [data.get("system"), data.get("instructions")]
+    stack += [m for m in items if isinstance(m, dict) and m.get("role") in ("system", "developer")]
+    words: set[str] = set()
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            words.update(re.findall(r"[\w.-]{1,128}", node))
+        elif isinstance(node, dict):
+            stack += node.values()
+        elif isinstance(node, list):
+            stack += node
+    return words
+
+
+_USER_DEF_KEYS = frozenset({"parameters", "arguments", "description"})
+_DEF_STARTS = 256  # "{" positions decoded per request
+
+
+def _user_tool_defs(data: Mapping[str, Any]) -> set[str]:
+    """Tool names a user turn defines in JSON (Meta's Llama 3.1 prompt lists the functions
+    there): each object with a string ``name`` and a parameters, arguments or description key."""
+    items = [m for k in ("messages", "input") if isinstance(data.get(k), list) for m in data[k]]
+    stack: list[Any] = [m for m in items if isinstance(m, dict) and m.get("role") == "user"]
+    stack += [data["input"]] if isinstance(data.get("input"), str) else []
+    texts: list[str] = []
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            texts.append(node)
+        elif isinstance(node, dict):
+            stack += node.values()
+        elif isinstance(node, list):
+            stack += node
+    names: set[str] = set()
+    budget = _DEF_STARTS
+    for text in texts:
+        i = text.find("{")
+        while i >= 0 and budget > 0:
+            budget -= 1
+            try:
+                found = [json.JSONDecoder().raw_decode(text[i : i + 65536])[0]]
+            except (ValueError, RecursionError):
+                found = []
+            while found:  # every object in it (a list of definitions, OpenAI's nesting)
+                node = found.pop()
+                if isinstance(node, dict):
+                    if isinstance(node.get("name"), str) and _USER_DEF_KEYS & node.keys():
+                        names.add(node["name"])
+                    found += node.values()
+                elif isinstance(node, list):
+                    found += node
+            i = text.find("{", i + 1)
+    return names

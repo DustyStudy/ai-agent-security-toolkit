@@ -35,6 +35,10 @@ def _frames(conn: socket.socket, n: int) -> list[bytes]:
     return out
 
 
+# Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
+LIVE_S = 30.0
+
+
 class _Listener:
     """A one-connection TCP (optionally TLS) syslog receiver."""
 
@@ -53,14 +57,14 @@ class _Listener:
         conn.close()
 
     def join(self) -> list[bytes]:
-        self._t.join(5)
+        self._t.join(LIVE_S)
         self.server.close()
         return self.frames
 
 
 def test_tcp_syslog_frames_and_header():
     rx = _Listener(2)
-    sink = SyslogSink(f"tcp://127.0.0.1:{rx.port}", hostname="gw 1")
+    sink = SyslogSink(f"tcp://127.0.0.1:{rx.port}", hostname="gw 1", timeout_s=LIVE_S)
     sink.write(REC)
     sink.write({**REC, "event": "x y\nz"})
     first, second = rx.join()
@@ -74,7 +78,7 @@ def test_tcp_syslog_frames_and_header():
 def test_json_format_over_udp():
     rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     rx.bind(("127.0.0.1", 0))
-    rx.settimeout(5)
+    rx.settimeout(LIVE_S)
     SyslogSink(f"udp://127.0.0.1:{rx.getsockname()[1]}", format="json").write(REC)
     msg = rx.recv(65536)
     rx.close()
@@ -130,7 +134,7 @@ def test_tls_syslog_verifies_the_server(tmp_path):
     server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     server_ctx.load_cert_chain(cert, key)
     rx = _Listener(1, server_ctx)
-    sink = SyslogSink(f"tls://localhost:{rx.port}", ssl_context=tls_context(cert))
+    sink = SyslogSink(f"tls://localhost:{rx.port}", ssl_context=tls_context(cert), timeout_s=LIVE_S)
     sink.write(REC)
     frames = rx.join()  # keep the client open until read: Windows resets on unread data
     sink.close()
@@ -141,7 +145,7 @@ def test_tls_syslog_verifies_the_server(tmp_path):
     t.start()
     with pytest.raises(ssl.SSLError):
         SyslogSink(f"tls://localhost:{rx2.getsockname()[1]}").write(REC)
-    t.join(5)
+    t.join(LIVE_S)
     rx2.close()
 
 
@@ -248,7 +252,7 @@ def test_gateway_ships_every_audit_record_to_the_siem(tmp_path, monkeypatch):
     )
     from tests.test_gateway import FakeUpstream
 
-    app = Gateway(cfg, transport=FakeUpstream())
+    app = Gateway(cfg, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     app.metrics.delivery[0]._wait = lambda s: None  # no real backoff sleep in the test
     assert call(app, body=chat())[0] == 200
     assert app.metrics.delivery[0].drain(5)

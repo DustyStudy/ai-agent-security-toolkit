@@ -29,6 +29,9 @@ def _cell(text: str) -> str:
     )
 
 
+cell = _cell
+
+
 @dataclass
 class FuzzReport:
     generated_at: str

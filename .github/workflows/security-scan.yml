@@ -67,7 +67,13 @@ jobs:
       - name: Check configuration with Trivy
         run: |
           bash scripts/install-trivy.sh
-          "$RUNNER_TEMP/trivy" config --severity MEDIUM,HIGH,CRITICAL --exit-code 1 .
+          # The charts refuse to render with default values, so a plain scan would skip them
+          # silently. Scan them one by one with placeholder values (ci/scan-values.yaml).
+          "$RUNNER_TEMP/trivy" config --ignorefile .trivyignore.yaml --skip-dirs deploy/helm --severity MEDIUM,HIGH,CRITICAL --exit-code 1 .
+          for chart in deploy/helm/*/; do
+            "$RUNNER_TEMP/trivy" config --helm-values "${chart}ci/scan-values.yaml" \
+              --severity MEDIUM,HIGH,CRITICAL --exit-code 1 "$chart"
+          done
 
   trivy:
     name: Vulnerabilities and misconfiguration (Trivy)
@@ -92,7 +98,7 @@ jobs:
 
       - name: Run trivy filesystem scan
         run: |
-          "$RUNNER_TEMP/trivy" fs . --scanners vuln,misconfig --severity HIGH,CRITICAL \
+          "$RUNNER_TEMP/trivy" fs . --scanners vuln,misconfig --ignorefile .trivyignore.yaml --severity HIGH,CRITICAL \
             --file-patterns 'pip:requirements/requirements-.*\.txt' --skip-dirs .git --format sarif --output trivy-results.sarif --exit-code 1
 
       # Tracks the major tag like the repo's CodeQL workflow does; GitHub

@@ -11,16 +11,12 @@ import pytest
 
 from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.middleware.redact import redact_text
+from tests.timing import per_call_cpu
 
 
 def _cpu(fn: Callable[[], object]) -> float:
-    # Best of three: a ratio of CPU times, no wall-clock bound.
-    best = float("inf")
-    for _ in range(3):
-        start = time.process_time()
-        fn()
-        best = min(best, time.process_time() - start)
-    return best
+    # A ratio of per-call CPU times, no wall-clock bound.
+    return per_call_cpu(fn, clock=time.process_time)
 
 
 @pytest.mark.parametrize(

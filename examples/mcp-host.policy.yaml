@@ -2,7 +2,7 @@
 # registry, file and HTTP tools: the toolset of the agent-driven intrusion in "local LLMs for
 # automated attacks" (shell_execute, reg_write, fs_read, fs_write, net_http_get).
 # Validate in CI:  agentsec policy validate --strict examples/mcp-host.policy.yaml
-version: 1
+version: 2
 
 # After a file or web page is read, anything with side effects goes to a human.
 taint:

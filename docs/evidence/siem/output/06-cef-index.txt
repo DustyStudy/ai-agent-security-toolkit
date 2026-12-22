@@ -1,0 +1,2 @@
+$ curl -s -XPUT http://127.0.0.1:19200/agentsec-cef -H 'content-type: application/json' -d @mapping-cef.json
+{"acknowledged":true,"shards_acknowledged":true,"index":"agentsec-cef"}[exit 0]

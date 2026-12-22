@@ -1,0 +1,4 @@
+$ python helpers.py bulk cef data/agentsec.cef agentsec-cef | curl -s -XPOST 'http://127.0.0.1:19200/_bulk?refresh=true&pipeline=agentsec-cef' -H 'content-type: application/x-ndjson' --data-binary @- | python -c "import json,sys; r=json.load(sys.stdin); print('errors:', r['errors'], 'items:', len(r['items']), 'statuses:', sorted({i['index']['status'] for i in r['items']})); print([i['index']['error'] for i in r['items'] if 'error' in i['index']][:2])"
+errors: False items: 15 statuses: [201]
+[]
+[exit 0]

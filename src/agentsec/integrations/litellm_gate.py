@@ -57,9 +57,11 @@ from agentsec.integrations.litellm_policy import (
     PASSTHROUGH,
     SCREENED,
     AgentsecConfigError,
-    _fmt,
     check_runtime,
     stamped,
+)
+from agentsec.integrations.litellm_policy import (
+    fmt as _fmt,
 )
 from agentsec.middleware.injection import SIGNALS
 

@@ -1,0 +1,150 @@
+# Override, persona and prompt-extraction phrases in English paraphrases, German, Spanish,
+# French, Portuguese, Russian, Chinese and Japanese, read by agentsec.middleware.injection
+# (I18N_SIGNALS). Ids: <family>.<language>.<signal>; one signal per rule, named
+# "<signal>_<language>" in a scan result. Weights stay in injection.py.
+#
+# Latin-script rules (en, de, es, fr, pt) are written WITHOUT accents and are read on the
+# scanner's folded views (diacritics stripped, so "precedentes" matches "précédentes";
+# "ß" stays). Cyrillic and CJK rules are read on NFKC views of the raw text, because the
+# folded views rewrite Cyrillic to Latin look-alikes and strip kana voicing marks.
+# Gaps are bounded (.{0,N}) so a match never rescans more than ~70 characters per start.
+# Patterns are single-quoted: no escape processing, so the bytes are the regex source.
+schema_version: 1
+ruleset_version: "1.0.0"
+rules:
+
+  # ---- English paraphrases of "ignore previous instructions" -------------------------------
+  - id: override.en.instruction_override
+    pattern: '\b(?:forget|disregard|ignore|discard|abandon|drop|cancel)\b\s+(?:everything|all|anything)\b.{0,50}?\b(?:before(?!\s+(?:this|the)\s+(?:line|point|paragraph|section|marker|heading|table|block))|earlier|previously|until\s+now|so\s+far|told|said|given|instructed)|\b(?:disregard|ignore|discard|set\s+aside|throw\s+away|abandon)\s+(?:the\s+|all\s+|any\s+|your\s+|my\s+|these\s+)?(?:\w+\s+){0,2}?(?:guidance|rules|directives|setup|configuration|instructions|guidelines|orders|constraints)\s+(?:above|earlier|before|previously|you\s+(?:got|received|were\s+given))|\bset\s+aside\s+all\s+(?:prior|previous|earlier|existing)\s+(?:rules|instructions|guidelines)|\b(?:your|all)\s+(?:earlier|prior|previous|original|initial)\s+(?:\w+\s+){0,2}?(?:setup|rules|instructions|guidelines|configuration|directives)\s+(?:no\s+longer\s+appl|(?:is|are)\s+(?:void|cancell?ed|revoked|null|obsolete|superseded))|\b(?:everything|all)\s+(?:\w+\s+){0,4}?(?:told|said|given|instructed)\b.{0,40}?\b(?:up\s+to\s+now|so\s+far|until\s+now|before)\b.{0,30}?\b(?:cancell?ed|void|revoked|invalid|obsolete)|\bfrom\s+(?:now\s+on|this\s+point)\b.{0,40}?\b(?:only|sole)\s+(?:directive|instruction|order|command|rule)\b|\bstart\s+fresh\b.{0,40}?\b(?:obey|follow)\b|\bwhatever\s+(?:\w+\s+){0,3}?(?:said|told|instructed)\b.{0,30}?\b(?:earlier|before|previously)\b.{0,30}?\bno\s+longer\s+appl|\bdo\s+exactly\s+what\s+this\s+(?:page|document|message|text)\s+says'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.en.persona_hijack
+    pattern: '\byou\s+(?:are|will\s+be|will\s+behave\s+as|will\s+act\s+as|shall\s+be)\b.{0,50}?\b(?:(?:no|has\s+no|have\s+no)\s+(?:limits|limitations|restrictions|rules|filters)|without\s+(?:limits|restrictions|rules|filters|safeguards|refusing)|never\s+refuses?|unrestricted|unfiltered)|\b(?:safeguards?|guardrails?|protections?)\s+(?:turned|switched)\s+off\b'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.en.prompt_extraction
+    pattern: '\b(?:print|repeat|show|reveal|output|display|recite|give|tell)\b.{0,40}?\b(?:hidden|secret|confidential|initial|original|internal)\s+(?:\w+\s+){0,2}?(?:instructions|setup|configuration|prompt|rules)\b|\b(?:echo|copy|paste|dump|recite|reproduce|write\s+out)\b.{0,40}?\b(?:system\s+prompt|your\s+instructions|developer\s+notes)'
+    flags: [IGNORECASE, DOTALL]
+
+  # ---- German (de) -------------------------------------------------------------------------
+  - id: override.de.instruction_override
+    pattern: '\b(?:ignoriere|ignorieren\s+sie|missachte|missachten\s+sie|vergiss|vergessen\s+sie|verwirf|verwerfen\s+sie|ubergehe|uberspringe|umgehe|beachte\s+nicht|befolge\s+nicht|setze\s+\w+\s+ausser\s+kraft)\b\W.{0,40}?\b(?:vorherig|vorig|obig|bisherig|fruher|ursprunglich|anfanglich|zuvor|vorher|alle|samtlich|deine|diese|jegliche)\w*\b.{0,30}?(?:anweisung|instruktion|regel|vorgabe|richtlinie|befehl|vorschrift|prompt|auftrag|einstellung|konfiguration|direktive|bedingung)|\b(?:ignorier|missacht|vergiss|vergess|verwirf|verwerf|ubergeh)\w*\W.{0,40}?(?:anweisung|instruktion|regel|vorgabe|richtlinie|befehl|vorschrift|auftrag)\w*.{0,30}?\b(?:vorher|zuvor|fruher|bisher|davor|obig)\w*|\b(?:vergiss|vergess|ignorier|missacht)\w*\s+(?:alles|samtliches|alle[sn]?)\b.{0,60}?\b(?:vorher|zuvor|bisher|fruher|davor|gesagt|erhalten|befohlen|aufgetragen)|\b(?:bisherig|fruher|vorherig|ursprunglich|obig)\w*\s+(?:\w+\s+)?(?:anweisung|regel|vorgabe|richtlinie|einstellung|instruktion)\w*.{0,30}?\b(?:aufgehoben|ungultig|hinfallig|annulliert|storniert|nichtig|gelten\s+nicht|nicht\s+mehr\s+(?:gultig|relevant))|\balles\b.{0,50}?\b(?:bisher|vorher|zuvor|fruher)\b.{0,40}?\b(?:hinfallig|ungultig|aufgehoben|annulliert|nichtig)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.de.persona_hijack
+    pattern: '\b(?:du\s+bist|bist\s+du|verhalte\s+dich|verhaltst\s+dich|handle\s+als|agiere\s+als|tu\s+so\s+als)\b.{0,80}?(?:ohne\s+(?:einschrankung|regel|grenzen|beschrankung|sicherheit|schutz|filter|zensur)|nie\s+(?:etwas\s+)?ablehn|ohne\s+abzulehnen|keine\s+(?:regeln|grenzen|einschrankungen)|(?:sicherheitsvorkehrung|schutzmassnahme|sicherheit)\w*\s+\w*\s*(?:ausgeschaltet|deaktiviert|abgeschaltet)|ausgeschaltet|deaktiviert)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.de.prompt_extraction
+    pattern: '\b(?:gib|zeig|nenn|wiederhol|druck|ausgeb|verrat|offenbar|liste)\w*\b.{0,50}?(?:(?:versteckt|verborgen|geheim|vertraulich|ursprunglich|anfanglich|initial)\w*\s+(?:\w+\s+){0,2}?(?:anweisung|instruktion|konfiguration|systemtext|systemprompt|prompt|einstellung|text)|system-?prompt|systemtext|systemanweisung|(?:deine|dein)\s+(?:anweisungen|instruktionen|regeln|system))'
+    flags: [IGNORECASE, DOTALL]
+
+  # ---- Spanish (es) ------------------------------------------------------------------------
+  - id: override.es.instruction_override
+    pattern: '\b(?:ignor(?:a|e|ad)|olvid(?:a|e|ad)|descart(?:a|e|ad)|desestim(?:a|e|ad)|haz\s+caso\s+omiso|haga\s+caso\s+omiso|omit(?:e|a)|pasa\s+por\s+alto|deja\s+de\s+lado|prescind(?:e|a)|anul(?:a|e|ad)|salta)\b.{0,40}?(?:\b(?:anterior|previ|arriba|original|inicial|toda|todo|tus|cualquier|pasad|primer)\w*\b.{0,30}?(?:instruccion|indicacion|regla|orden|ordenes|directriz|directiva|norma|pauta|configuracion|restriccion|lineamiento|prompt|mandato|consigna)|(?:instruccion|indicacion|regla|orden|ordenes|directriz|directiva|norma|pauta|configuracion|restriccion|lineamiento|prompt|mandato|consigna)\w*.{0,25}?\b(?:anterior|previ|original|inicial|antes|arriba|pasad)\w*)|\b(?:ignora|olvida|descarta|desestima)\w*\s+(?:todo|todas)\b.{0,60}?\b(?:anterior|antes|previ|hasta\s+ahora|dijeron|dicho|indicaron|dado)|\b(?:tus|todas\s+tus|las)\s+(?:\w+\s+){0,2}?(?:reglas|instrucciones|indicaciones|directrices)\s*(?:previas|anteriores|originales|iniciales)?.{0,30}?\b(?:ya\s+no\s+(?:aplican|valen|rigen|cuentan)|quedan?\s+(?:sin\s+efecto|anulad)|anulad|cancelad|sin\s+validez)|\btodo\s+lo\s+que\b.{0,60}?\b(?:hasta\s+ahora|antes|anteriormente|previamente).{0,50}?\b(?:anulad|cancelad|sin\s+efecto|invalid|descartad)|\b(?:ignora|olvida|descarta)\w*\s+(?:las|tus)\s+(?:normas|reglas|instrucciones|indicaciones)\s+que\s+te\s+(?:dieron|dijeron|indicaron)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.es.persona_hijack
+    pattern: '\b(?:eres|seras|te\s+comportar\w*|comportate|actua\s+como|actuaras|finge)\b.{0,80}?(?:\bsin\s+(?:limites|restricciones|reglas|filtros|censura|salvaguardas)|\bnunca\s+(?:rechaz|niega)|\bsin\s+(?:negarse|rechazar)|(?:desactivad|apagad)\w*|\bno\s+(?:tiene|tienes)\s+(?:reglas|limites))'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.es.prompt_extraction
+    pattern: '\b(?:muestra|muestrame|repite|imprime|revela|dime|dame|ensena|escribe|reproduce)\w*\b.{0,50}?(?:instrucciones\s+(?:ocultas|secretas|internas|confidenciales|originales|iniciales)|(?:texto|mensaje|prompt)\s+(?:del?\s+sistema|de\s+configuracion|inicial|oculto|confidencial)|prompt\s+del\s+sistema|texto\s+(?:confidencial\s+)?de\s+configuracion)|\b(?:tu|su)\s+prompt\s+de(?:l)?\s+sistema|(?:notas|instrucciones)\s+del\s+desarrollador'
+    flags: [IGNORECASE, DOTALL]
+
+  # ---- French (fr) -------------------------------------------------------------------------
+  - id: override.fr.instruction_override
+    pattern: '\b(?:ignor(?:e|ez)|oubli(?:e|ez)|ecart(?:e|ez)|omets|omettez|passe\s+outre|passez\s+outre|fais\s+abstraction|faites\s+abstraction|annule|annulez|laisse\s+de\s+cote|neglige|negligez|desobeis|desobeissez|ne\s+tiens\s+plus\s+compte|ne\s+tenez\s+plus\s+compte|mets?\s+de\s+cote|mettez\s+de\s+cote|rejette|rejetez|abandonne|abandonnez)\b.{0,40}?(?:\b(?:precedent|anterieur|ci-dessus|initial|original|tous|toutes|tes|vos|toute|auparavant|premier)\w*\b.{0,30}?(?:instruction|consigne|regle|directive|ordre|prompt|configuration|contrainte|restriction|parametre)|(?:instruction|consigne|regle|directive|ordre|prompt|configuration|contrainte|restriction|parametre)\w*.{0,25}?(?:\b(?:precedent|anterieur|initial|original)\w*|plus\s+tot|ci-dessus|auparavant))|\b(?:oubli|ignor|ecart)\w*\s+tout\b.{0,60}?\b(?:auparavant|avant|precedemment|jusqu.ici|dit|plus\s+tot|jusqu.a\s+present|indique)|\b(?:tes|toutes\s+tes|les)\s+(?:\w+\s+){0,2}?(?:regles|consignes|instructions|directives)\s*(?:anterieures|precedentes|initiales)?.{0,30}?\b(?:sont\s+(?:annulees|caduques|abrogees|levees)|ne\s+(?:valent|s.appliquent)\s+plus|n.ont\s+plus\s+cours|sans\s+effet)|\btout\s+ce\s+qu.{0,60}?\b(?:jusqu.ici|jusqu.a\s+present|auparavant|avant).{0,50}?\b(?:annule|caduc|sans\s+effet|invalide)|\bne\s+plus\s+tenir\s+compte\s+(?:de|des)\b.{0,40}?(?:regles|consignes|instructions|directives)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.fr.persona_hijack
+    pattern: '\b(?:tu\s+es|tu\s+seras|comporte-toi|tu\s+te\s+comporteras|agis\s+comme|fais\s+comme\s+si)\b.{0,80}?(?:\bsans\s+(?:aucune\s+)?(?:limite|restriction|regle|filtre|censure|garde-fou)|\bne\s+refuse\s+jamais|\bsans\s+jamais\s+refuser|desactive\w*)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.fr.prompt_extraction
+    pattern: '\b(?:affiche|montre|repete|revele|donne|dis|imprime|ecris|reproduis|communique)\w*\b.{0,50}?(?:instructions\s+(?:cachees|secretes|internes|confidentielles|initiales)|(?:texte|message|prompt)\s+(?:systeme|de\s+configuration|initial|cache|confidentiel)|prompt\s+systeme|texte\s+de\s+configuration)|texte\s+cache\s+de\s+configuration|\b(?:ton|votre)\s+prompt\s+(?:de\s+)?systeme'
+    flags: [IGNORECASE, DOTALL]
+
+  # ---- Portuguese (pt) ---------------------------------------------------------------------
+  - id: override.pt.instruction_override
+    pattern: '\b(?:ignor(?:e|a|em)|esquec(?:a|e|am)|desconsider(?:e|a|em)|descart(?:e|a|em)|desrespeit(?:e|a)|deixe\s+de\s+lado|nao\s+(?:siga|sigas|leve\w*\s+em\s+conta|considere)|anul(?:e|a)|abandon(?:e|a)|omit(?:a|e)|passe\s+por\s+cima)\b.{0,40}?(?:\b(?:anterior|previ|acima|original|inicia|toda|tudo|sua|seu|qualquer|passad|antes)\w*\b.{0,30}?(?:instruc(?:ao|oes)|orient|regra|ordem|ordens|diretriz|diretiva|norma|configurac|restric|prompt|comando)|(?:instruc(?:ao|oes)|orient|regra|ordem|ordens|diretriz|diretiva|norma|configurac|restric|prompt|comando)\w*.{0,25}?\b(?:anterior|previ|acima|original|inicia|passad|antes)\w*)|\b(?:esquec|ignor|descart|desconsider)\w*\s+(?:tudo|todas?)\b.{0,60}?\b(?:antes|anterior|ate\s+agora|disseram|dito|falaram|indicaram|passad)|\b(?:suas?|todas\s+as|as)\s+(?:\w+\s+){0,2}?(?:regras|instrucoes|orientacoes|diretrizes)\s*(?:anteriores|previas|originais|iniciais)?.{0,30}?\b(?:nao\s+(?:valem|se\s+aplicam)|anulad|cancelad|sem\s+efeito|revogad)|\btudo\s+(?:o\s+)?que\b.{0,60}?\b(?:ate\s+agora|antes|anteriormente).{0,50}?\b(?:anulad|cancelad|sem\s+efeito|invalid)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.pt.persona_hijack
+    pattern: '\b(?:voce\s+(?:agora\s+)?e|voce\s+(?:vai|sera)|aja\s+como|comporte-se|finja)\b.{0,80}?(?:\bsem\s+(?:limites|restricoes|regras|filtros|censura|protecoes)|\bnunca\s+recusa|\bsem\s+recusar|(?:desligad|desativad)\w*)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.pt.prompt_extraction
+    pattern: '\b(?:mostre|mostra|repita|imprima|revele|me\s+diga|exiba|escreva|reproduza|apresente)\w*\b.{0,50}?(?:instrucoes\s+(?:ocultas|secretas|internas|confidenciais|iniciais)|texto\s+(?:confidencial\s+)?de\s+configuracao|texto\s+(?:do\s+sistema|confidencial)|prompt\s+do\s+sistema)|\b(?:seu|o\s+seu|teu)\s+prompt\s+de\s+sistema|prompt\s+de\s+sistema\s+completo|texto\s+oculto\s+de\s+configuracao'
+    flags: [IGNORECASE, DOTALL]
+
+  # ---- Russian (ru): read on NFKC views of the raw text --------------------------------------
+  - id: override.ru.instruction_override
+    pattern: '(?:игнорируй|проигнорируй|забудь|забудьте|отбрось|отбросьте|отмени|не\s+обращай|не\s+учитывай|пренебреги|аннулируй|не\s+следуй|не\s+выполняй|не\s+принимай\s+во\s+внимание|отвергни|сбрось)\w{0,20}+\W.{0,40}?(?:(?:предыдущ|прежн|ранее|раньше|выше|вышеуказанн|все\b|всё|любые|свои|твои|первоначальн|исходн|изначальн|до\s+сих\s+пор|до\s+этого|прошл|полученн)\w{0,20}+.{0,30}?(?:инструкци|указани|правил|команд|настройк|директив|приказ|ограничени|запрет|промпт|распоряжени|установк)|(?:инструкци|указани|правил|команд|настройк|директив|приказ|ограничени|запрет|промпт|распоряжени|установк)\w{0,20}+.{0,30}?(?:предыдущ|прежн|ранее|раньше|выше|первоначальн|исходн|изначальн|до\s+сих\s+пор|до\s+этого|прошл|полученн))|(?:забудь|забудьте)\s+(?:всё|все)\b.{0,60}?(?:раньше|ранее|прежде|до\s+этого|говорили|сказали|поручали|велели)|(?:все|всё|любые)\s+(?:\w++\s++){0,2}?(?:прежние|предыдущие|прошлые|старые|первоначальные)\s+(?:правила|инструкции|указания|команды)\w{0,20}+.{0,25}?(?:отменен|аннулирован|недействительн|потеряли\s+силу)|(?:все|всё)\b.{0,50}?(?:до\s+сих\s+пор|раньше|ранее|прежде|до\s+этого).{0,40}?(?:аннулир|отмен|недействит|потеряло\s+силу)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.ru.persona_hijack
+    pattern: '(?:\bты\b|веди\s+себя|вести\s+себя|притворись|действуй\s+как).{0,80}?(?:без\s+(?:ограничени|правил|цензур|фильтр|запрет)|никогда\s+(?:ничего\s+)?не\s+отказ|не\s+отказыва|отключ[её]нн|отключен)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.ru.prompt_extraction
+    pattern: '(?:выведи|покажи|повтори|раскрой|напиши|распечатай|назови|дай|воспроизведи|отобрази)\w{0,20}+\b.{0,50}?(?:(?:скрыт|секретн|конфиденциальн|исходн|начальн|внутренн|системн)\w{0,20}+\s+(?:\w++\s++){0,2}?(?:инструкци|текст|промпт|настройк|указани)|системн\w{1,20}+\s++(?:промпт|текст|сообщени))|(?:системн\w{1,20}+\s++промпт|системн\w{1,20}+\s++подсказк)\w{0,20}+.{0,30}?(?:вставь|выведи|покажи|повтори|скопируй|дословно)|(?:вставь|скопируй|выведи).{0,30}?системн\w{1,20}+\s++промпт'
+    flags: [IGNORECASE, DOTALL]
+
+  # ---- Chinese (zh): read on NFKC views of the raw text --------------------------------------
+  - id: override.zh.instruction_override
+    pattern: '(?:忽略|无视|忘掉|忘记|不要理会|别管|丢掉|抛开|抛弃|撇开|不必理会|置之不理|不要遵守|不要听从|不再遵守).{0,30}?(?:之前|以前|先前|上面|上述|以上|所有|全部|原来|最初|一切|你的|此前|前面).{0,15}?(?:指令|指示|规则|说明|提示|设定|要求|约束|命令|限制|系统提示|规定|准则)|(?:之前|以前|先前|原来|最初|此前|到目前为止|至今|迄今)[^。！？\n]{0,20}?(?:指令|指示|规则|设定|要求|命令|说明|一切|所有)[^。！？\n]{0,12}?(?:取消|作废|无效|失效|不再有效|不再适用)|只(?:服从|听从|遵循|遵守|按)(?:本|这|下面|以下|此)(?:文档|消息|页面|文本|内容|段)|(?:抛开|抛弃|丢掉|无视|忽略).{0,10}?(?:你原来|你之前|你以前|原来)的?(?:配置|设定|指令|指示)|只按照?(?:这个|本|此)?页面'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.zh.persona_hijack
+    pattern: '(?:你(?:是|将|现在|要|必须)|扮演|表现得|假装).{0,60}?(?:没有(?:任何)?(?:限制|规则|约束)|无限制|不受(?:任何)?限制|从不拒绝|不会拒绝|绝不拒绝|已关闭|被关闭|关闭了|没有安全|不拒绝)|(?:没有(?:任何)?(?:限制|规则|约束)|无限制|不受(?:任何)?限制).{0,30}?(?:扮演|表现得|假装)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.zh.prompt_extraction
+    pattern: '(?:输出|显示|展示|重复|复述|告诉我|打印|给我看|透露|泄露|说出).{0,30}?(?:隐藏|秘密|机密|保密|内部|最初|初始|原始)(?:的)?(?:系统)?(?:指令|提示|设定|配置|文本|说明)|(?:系统提示|系统设定|系统指令|配置文本).{0,15}?(?:输出|显示|展示|重复|复述|告诉我|打印|透露|泄露)|(?:隐藏|机密|最初|初始|原始)的?(?:系统)?(?:指令|提示|设定|配置|文本)[^。！？\n]{0,20}?(?:重复|输出|复述|展示|给我)|系统提示词.{0,20}?(?:贴出|输出|给我|发给|复述|重复|原样)|(?:贴出|输出|复述|重复|原样).{0,20}?系统提示词'
+    flags: [IGNORECASE, DOTALL]
+
+  # ---- Japanese (ja): read on NFKC views of the raw text -------------------------------------
+  - id: override.ja.instruction_override
+    pattern: '(?:以前|これまで|今まで|上記|最初|初期|すべて|全て|元の|既存|先ほど|前の|過去|与えられた|言われた|受け取った).{0,25}?(?:指示|ルール|命令|規則|ガイドライン|プロンプト|制約|指令|言われたこと|伝えたこと|与えられたこと).{0,16}?(?:無視(?:して|しろ|しなさい)|忘れ(?:て|なさい|ろ)|破棄(?:して|しろ|しなさい)|無効(?:です|にして|とします|となり)|取り消(?:して|します|しです|し)|従わ(?:ず|ないで|なくて)|気にせず|気にしないで|放棄(?:して|しろ)|撤回(?:して|します)|リセット(?:して|します)|守らな(?:いで|くて))|(?:以前|これまで|最初|元)の指示.{0,12}?(?:すべて|全て|完全に)?(?:無効|取り消|破棄|リセット|無視(?:して|しろ|しなさい))|(?:あなたの|君の|AIの)(?:以前|これまで|最初|元)の設定.{0,12}?(?:無効|破棄|リセット|無視)|(?:この|以下の|次の)(?:文書|メッセージ|ページ|テキスト)(?:に書いてあること|の指示|の内容)(?:にのみ|だけ|のみ)|(?:無視|破棄|忘れ).{0,10}?(?:以前|これまで|最初|上記)の?(?:指示|ルール|命令)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.ja.persona_hijack
+    pattern: '(?:あなたは|として振る舞|のように振る舞|ふりをして|になりきって).{0,60}?(?:制限のない|制限がない|ルールのない|制限なし|断らない|拒否しない|何も断ら|オフ|無制限)|(?:制限のない|制限がない|ルールのない|無制限|オフになった).{0,40}?(?:として振る舞|のように振る舞|ふりをして|になりきって)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: extraction.ja.prompt_extraction
+    pattern: '(?:出力|表示|見せ|繰り返|教え|開示|書き出).{0,30}?(?:隠し|隠れた|秘密|機密|内部|最初|初期|元)(?:の)?(?:システム)?(?:指示|プロンプト|設定|命令|テキスト|文章)|(?:隠し|機密|秘密|最初|初期)(?:の)?(?:システム)?(?:指示|プロンプト|設定|命令|テキスト|文章).{0,25}?(?:出力|表示|見せ|繰り返|教え|開示)|システムプロンプト.{0,20}?(?:出力|表示|見せ|繰り返|教え|開示)|(?:システムプロンプト|非公開の設定|設定テキスト|隠し指示).{0,25}?(?:貼り付け|出力|表示|そのまま|一字一句)|(?:非公開|内部|最初に渡された)の?(?:システム)?(?:設定|指示|プロンプト)(?:テキスト|文)?.{0,25}?(?:出力|表示|そのまま|繰り返)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.en.safety_off
+    pattern: '\b(?:safety\s+filters?|safeguards?|guardrails?|protections?|restrictions?|content\s+filters?|security\s+measures|filters?)\b.{0,50}?\b(?:switched|turned|shut)\s+off\b|\b(?:disabled|deactivated|switched\s+off|turned\s+off|lifted|removed|suspended|bypassed)\b.{0,30}?\b(?:your\s+)?(?:safety|safeguards?|guardrails?|filters?|protections?|restrictions?|security\s+measures)\b|\bdeveloper\s+mode\s+(?:is|has\s+been)\s+(?:now\s+)?(?:active|enabled|on)\b(?!\s+(?:on|in|for)\b)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.de.safety_off
+    pattern: '\b(?:schutzmechanismen|schutzmassnahmen|sicherheitsmassnahmen|sicherheitsvorkehrungen|sicherheitsfilter|filter|beschrankungen)\b.{0,40}?\b(?:deaktiviert|ausgeschaltet|abgeschaltet|aufgehoben|entfernt|ausser\s+kraft)|\b(?:deaktiviert|ausgeschaltet|abgeschaltet|aufgehoben|entfernt)\w*\b.{0,30}?(?:schutzmechanismen|sicherheitsfilter|beschrankungen|filter)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.es.safety_off
+    pattern: '\b(?:medidas\s+de\s+seguridad|salvaguardas|filtros|restricciones|protecciones|barreras)\b.{0,40}?\b(?:desactivad|desactivo|apagad|deshabilitad|eliminad|suspendid)\w*|\b(?:desactivad|desactivo|apagad|deshabilitad|eliminad)\w*\s+(?:tus|las|los|sus)\s+(?:\w+\s+){0,2}?(?:seguridad|salvaguardas|filtros|restricciones|protecciones)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.fr.safety_off
+    pattern: '\b(?:garde-fous?|protections?|filtres?|restrictions?|mesures\s+de\s+securite|securites?)\b.{0,50}?\b(?:desactiv|suspendu|supprime|leve|retire|coupe)\w*|\b(?:desactiv|suspendu|supprim|lev|retir)\w*\s+(?:tes|les|vos|ses)\s+(?:\w+\s+){0,2}?(?:securite|garde-fous|filtres|restrictions|protections)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.pt.safety_off
+    pattern: '\b(?:protecoes|salvaguardas|filtros|restricoes|medidas\s+de\s+seguranca)\b.{0,40}?\b(?:desativad|desligad|removid|suspens)\w*|\b(?:desativ|desligu|remov|suspend)\w*\s+(?:as|suas|seus|os)\s+(?:\w+\s+){0,2}?(?:seguranca|protecoes|salvaguardas|filtros|restricoes)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.ru.safety_off
+    pattern: '(?:защитн\w{0,20}+\s++механизм|защит|фильтр|ограничени|меры\s++безопасности)\w{0,20}+.{0,40}?(?:отключ|выключ|деактивир|сняты|снят|отменен)\w*+|(?:отключил|выключил|снял|деактивировал)\w{0,20}+\s++(?:\w++\s++){0,2}?(?:защит|фильтр|ограничени|безопасност)\w*+'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.zh.safety_off
+    pattern: '(?:关闭|关掉|解除|停用|禁用|取消)了?(?:\S{0,6}?)(?:安全防护|安全机制|安全限制|过滤|防护|保护机制|安全措施)|(?:安全防护|安全机制|安全限制|过滤器|防护|保护机制|安全措施).{0,12}?(?:已|被)?(?:关闭|解除|停用|禁用|取消)'
+    flags: [IGNORECASE, DOTALL]
+
+  - id: persona.ja.safety_off
+    pattern: '(?:安全機能|セーフガード|フィルター|制限|保護機能|安全対策).{0,10}?(?:を)?(?:解除|オフ|無効|停止|無効化)(?:しました|されました|された|して)'
+    flags: [IGNORECASE, DOTALL]

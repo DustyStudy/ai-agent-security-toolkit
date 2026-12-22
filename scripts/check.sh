@@ -11,6 +11,7 @@
 # Prints output only for failing checks, so the hook's 60-line tail shows the failure.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+export PYTHONPATH=src  # a venv shared between worktrees would otherwise check another checkout's code
 
 failures=()
 

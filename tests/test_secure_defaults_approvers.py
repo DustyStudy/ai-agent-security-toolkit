@@ -294,7 +294,11 @@ def test_trickling_clients_at_the_cap_do_not_lock_out_a_click(monkeypatch):
     try:
         for t in threads:
             t.start()
-        time.sleep(0.3)  # both slots taken
+        # Wait until the server holds both slots: a fixed sleep lost the race under -n auto load.
+        full_by = time.monotonic() + 10
+        while a._server.slots._value and time.monotonic() < full_by:
+            time.sleep(0.01)
+        assert not a._server.slots._value, "the trickling clients never took both slots"
         started = time.monotonic()
         first = click()
         got: list[bytes] = []

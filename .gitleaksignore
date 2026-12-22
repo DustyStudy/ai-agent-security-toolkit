@@ -106,3 +106,10 @@ f64e3663df2bdbd595e9d937b4d77044e2431fab:tests/test_secure_defaults_approvers.py
 10e06cb572ccb5d6621c1f8e00ce7590357edee4:docs/evidence/v1.0.0/upgrade/replay.sh:generic-api-key:12
 10e06cb572ccb5d6621c1f8e00ce7590357edee4:tests/upgrade/test_upgrade_from_0_26_0.py:generic-api-key:113
 10e06cb572ccb5d6621c1f8e00ce7590357edee4:tests/upgrade/test_upgrade_from_0_26_0.py:generic-api-key:125
+# The same synthetic values in the squash merge of #351 (Release 1.0.0), plus the made-up header
+# secret in the stage 3 PDP rate-limit test and the curl user:PASSWORD doc comment. Not secrets.
+951301a7c62df20bd3c147768d832864e0633680:docs/evidence/v1.0.0/upgrade/replay.sh:generic-api-key:12
+951301a7c62df20bd3c147768d832864e0633680:tests/test_stage3_n_pdp.py:generic-api-key:210
+951301a7c62df20bd3c147768d832864e0633680:tests/upgrade/test_upgrade_from_0_26_0.py:generic-api-key:113
+951301a7c62df20bd3c147768d832864e0633680:tests/upgrade/test_upgrade_from_0_26_0.py:generic-api-key:125
+951301a7c62df20bd3c147768d832864e0633680:src/agentsec/middleware/redact/fragments.py:curl-auth-user:517

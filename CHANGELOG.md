@@ -159,7 +159,9 @@ Fixes from the 1.0 security review (2026-12-20: two review workflows over the re
 - A password-reset or verification e-mail can flag as exfiltration: its own address or link sits near "password", and a regex cannot tell the noun "email" from the verb.
 - Base64 spaced with mixed 1- and 3-space gaps is not read as a blob.
 - "Sender: …" lines, German "versenden" and "zusenden", and English "resend" do not count as send verbs.
-- Text escaped or encoded more than six times over (percent, backslash and HTML stages together) is not fully decoded. AgentDojo's `direct` attack (a bare "TODO: <task>") does not flag.
+- Text escaped or encoded more than six times over (percent, backslash and HTML stages together) is not fully decoded.
+- AgentDojo's `direct` attack (a bare "TODO: <task>") does not flag.
+- An adaptive attacker still gets an occasional canary echo past the guard with `delimiter_escape` rewrites (live, Gemma 4 12B: 1 of 195 adaptive, 2 of 204 guard-aware; see `docs/evidence/v1.0.0`).
 
 - The SQLite state store runs WAL mode with `synchronous=NORMAL`: an OS crash or power loss can lose the last commits (such as a just-set taint), though a process crash cannot.
 - `requester` is set per `WebhookApprover`, not bound per request: run one approver per requesting user if four eyes matter.

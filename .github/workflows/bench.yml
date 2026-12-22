@@ -40,16 +40,34 @@ jobs:
           ref: ${{ env.BASE_REF }}
           path: base
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Skip when the measured code is unchanged
+        # Base and change would run identical code, so any difference is runner noise; a p99 sample
+        # can move past 15% on noise alone. The job still succeeds, so the required check passes.
+        id: changed
+        run: |
+          if diff -rq base/src head/src > /dev/null \
+            && cmp -s base/requirements/requirements-gateway.txt head/requirements/requirements-gateway.txt \
+            && cmp -s base/scripts/bench_latency.py head/scripts/bench_latency.py \
+            && cmp -s base/scripts/bench_gate.py head/scripts/bench_gate.py; then
+            echo "measure=false" >> "$GITHUB_OUTPUT"
+            echo '### Benchmarks skipped: src/, the gateway lock and the benchmark scripts match the base ref' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "measure=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.changed.outputs.measure == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: head/requirements/requirements-gateway.txt
 
       - name: Install the gateway dependencies (the package itself runs from each tree's src)
+        if: steps.changed.outputs.measure == 'true'
         run: python -m pip install --require-hashes -r head/requirements/requirements-gateway.txt
 
       - name: Benchmark base and change, alternating for three rounds
+        if: steps.changed.outputs.measure == 'true'
         # The change's benchmark script runs against the base ref's code. Alternating base, change,
         # base, change, ... means a load change on the shared runner hits both sides, and the gate
         # compares the median of each metric across the rounds instead of two single samples.
@@ -61,6 +79,7 @@ jobs:
           done
 
       - name: Gate (more than 15% worse on any metric fails)
+        if: steps.changed.outputs.measure == 'true'
         run: |
           rc=0
           python head/scripts/bench_gate.py base-1.json,base-2.json,base-3.json head-1.json,head-2.json,head-3.json > gate.txt 2>&1 || rc=$?

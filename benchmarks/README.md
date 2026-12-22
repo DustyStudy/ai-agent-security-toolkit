@@ -35,6 +35,8 @@ Absolute numbers depend on the machine, so the gate never compares across machin
   metric (p99 included) per side, so a load change on the shared runner between two runs cannot
   decide it. The limit is still 15% on every metric. To pass several files, comma-separate them:
   `bench_gate.py base-1.json,base-2.json,base-3.json head-1.json,head-2.json,head-3.json`.
+  When `src/`, the gateway lock and the two benchmark scripts all match the base ref, the job
+  skips measuring and passes: both sides would run the same code, so any difference is noise.
 * **Locally against `baseline.json`**: pass `--normalize`. Every result carries `calibration_us`,
   the time of a fixed pure-Python loop; the gate scales the current latencies by
   `baseline.calibration_us / current.calibration_us` (and throughput by the inverse). This is a

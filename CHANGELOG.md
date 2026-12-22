@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Changed
 
 - The TypeScript SDK is published to npm as `@dustystudy/agentsec-pdp`, starting at 1.0.1 (tag `sdk-ts-v1.0.1`). The `@agentsec` scope on npm belongs to someone else, so `@agentsec/pdp` 1.0.0 was never published. The code is the same as 1.0.0. Install it with `npm install @dustystudy/agentsec-pdp`.
+- The example agent loops (`examples/agent_loop.py`, `examples/async_agent_loop.py`) default to `claude-sonnet-5-6`.
 
 ## [1.0.1] - 2026-12-22
 

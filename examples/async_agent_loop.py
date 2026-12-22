@@ -57,7 +57,7 @@ async def run_agent(
     client: Any,
     user_message: str,
     *,
-    model: str = "claude-sonnet-5",
+    model: str = "claude-sonnet-5-6",
     audit_path: str | Path = "audit.jsonl",
     max_turns: int = 6,
 ) -> str:

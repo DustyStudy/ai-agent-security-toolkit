@@ -1,4 +1,4 @@
-name: Publish npm (@agentsec/pdp)
+name: Publish npm (@dustystudy/agentsec-pdp)
 
 # Push a tag like sdk-ts-v0.26.0 to publish sdks/ts to npm with trusted publishing: npm
 # exchanges the publish job's OIDC token for a short-lived credential, so no NPM_TOKEN or
@@ -77,7 +77,7 @@ jobs:
     timeout-minutes: 10
     environment:
       name: npm
-      url: https://www.npmjs.com/package/@agentsec/pdp
+      url: https://www.npmjs.com/package/@dustystudy/agentsec-pdp
     permissions:
       contents: read
       id-token: write # npm trusted publishing and provenance

@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import * as pdp from "@agentsec/pdp";
+import * as pdp from "@dustystudy/agentsec-pdp";
 
 test("the built package loads and exports the API", () => {
   for (const name of ["PdpClient", "verifyCredential", "canonicalJson", "argsDigest", "ReplayCache", "allowed"]) {

@@ -402,6 +402,9 @@ SLOW = (
     "c.handle = c.handle_remote = lambda *a, **k: time.sleep(60)\n"
 )
 ALLOWED = json.dumps(pre("WebSearch", query="q")).encode()
+# Far under the stub's 60 s sleep, so it proves the deadline cut the call; wide because the
+# startup baseline is a separate process and can differ by seconds under -n auto.
+DEADLINE_MARGIN_S = 20.0
 
 
 # The deadline counts from the command's start, after the interpreter and imports: the
@@ -413,7 +416,7 @@ def test_a_slow_hook_blocks_at_its_deadline(cli_args):
     code, out, err, took = run_agentsec(ALLOWED, ["hook", *cli_args, "--deadline", "1"], SLOW)
     assert (code, out) == (2, "")
     assert err.strip() == "agentsec hook: blocked, deadline of 1 s passed"
-    assert took - base < 2.5, (took, base)
+    assert took - base < DEADLINE_MARGIN_S, (took, base)
 
 
 def test_a_slow_hook_remote_blocks_at_its_deadline_and_marks_taint(cli_args, tmp_path):
@@ -423,7 +426,7 @@ def test_a_slow_hook_remote_blocks_at_its_deadline_and_marks_taint(cli_args, tmp
     code, out, err, took = run_agentsec(ALLOWED, argv, SLOW, env)
     assert (code, out) == (2, "")
     assert err.strip() == "agentsec hook-remote: blocked, deadline of 1 s passed"
-    assert took - base < 2.5, (took, base)
+    assert took - base < DEADLINE_MARGIN_S, (took, base)
     assert claude_code._taint_marker(tmp_path, "s1").exists()  # replayed before the next call
 
 

@@ -153,7 +153,9 @@ async def client(url, user="alice"):
 
 
 def run(coro):
-    return asyncio.run(coro)
+    # The deadline keeps a timer armed: under -n auto load a Windows proactor loop once sat in
+    # an untimed _poll after a to_thread result arrived (lost wakeup); now it wakes or fails.
+    return asyncio.run(asyncio.wait_for(coro, 60))
 
 
 def text(result):

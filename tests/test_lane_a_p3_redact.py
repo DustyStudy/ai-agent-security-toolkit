@@ -37,12 +37,18 @@ def _adversarial(unit: str) -> str:
 
 
 def _cpu(text: str) -> float:
-    best = float("inf")
-    for _ in range(3):
+    # Per-scan thread CPU, best of 3. Windows' thread clock ticks every 15.6 ms, so repeat
+    # until the total reads >= 100 ms: a lone scan read 0 and 2 ticks and failed the ratio.
+    def took(times: int) -> float:
         start = time.thread_time()
-        find_sensitive(text, max_scan_chars=len(text))
-        best = min(best, time.thread_time() - start)
-    return best
+        for _ in range(times):
+            find_sensitive(text, max_scan_chars=len(text))
+        return time.thread_time() - start
+
+    times = 1
+    while took(times) < 0.1 and times < 1 << 10:
+        times *= 2
+    return min(took(times) for _ in range(3)) / times
 
 
 # --- P3-1: JSON string escapes and HTML character references ---------------------------------

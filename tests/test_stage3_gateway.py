@@ -208,9 +208,15 @@ def test_tainted_mcp_state_whose_taint_is_not_stored_is_not_swept(tmp_path, monk
 def test_port_forward_failures_cannot_rate_limit_the_sidecar(tmp_path, monkeypatch):
     """A6: the sidecar (loopback, with the header secret) is never 429'd by failures that a
     port-forward client (loopback, no secret) runs up; that client is still limited."""
+    import types
+
+    from agentsec.gateway import identity
     from tests.test_gateway import USER, call, chat
     from tests.test_secure_defaults_identity import SECRET
 
+    # The limiter keys failures by wall-clock minute: pin it mid-minute so the calls never
+    # straddle :00 and land in two windows.
+    monkeypatch.setattr(identity, "time", types.SimpleNamespace(time=lambda: 6_000_030.0))
     monkeypatch.setenv("AGENTSEC_TEST_HDR", SECRET)
     app = Gateway(
         write_config(

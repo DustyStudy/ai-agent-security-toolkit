@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
-from agentsec.gateway import Gateway
+import types
+
+import pytest
+
+from agentsec.gateway import Gateway, identity
 from agentsec.middleware.audit import MemorySink
 from agentsec.state import open_store
 from tests.test_gateway import USER, FakeUpstream, call, chat, write_config
 
 LISTEN = "listen: {auth_failures_per_min: 3}\n"
+
+
+@pytest.fixture(autouse=True)
+def _one_minute(monkeypatch):
+    # The limiter keys failures by wall-clock minute: pin it mid-minute so a test's calls never
+    # straddle :00 and land in two windows.
+    monkeypatch.setattr(identity, "time", types.SimpleNamespace(time=lambda: 6_000_030.0))
 
 
 def _gw(tmp_path, store=None):

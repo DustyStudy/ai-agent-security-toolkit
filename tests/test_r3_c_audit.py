@@ -155,22 +155,15 @@ def test_spaced_and_base64_views_add_no_false_positive(text):
 
 def test_spaced_and_base64_views_are_linear():
     # One 200k scan against eight 25k scans, the same total text: linear is about 1x, quadratic
-    # 8x. Both sides are long enough for Windows' 15.6 ms CPU-clock tick, and they alternate so
-    # both see the same machine load. Best of 5 on thread CPU.
-    import time
-
+    # 8x. per_call_cpu repeats each side past Windows' 15.6 ms CPU-clock tick.
     from agentsec.middleware.redact import find_sensitive
+    from tests.timing import per_call_cpu
 
-    def took(text, times=1):
-        start = time.thread_time()
-        for _ in range(times):
-            find_sensitive(text, max_scan_chars=len(text))
-        return time.thread_time() - start
+    def took(text):
+        return per_call_cpu(lambda: find_sensitive(text, max_scan_chars=len(text)))
 
     for make in (lambda n: "a " * (n // 2), lambda n: ("QUJD" * 8 + " ") * (n // 33)):
-        small, large = make(25_000), make(200_000)
-        runs = [(took(small, 8), took(large)) for _ in range(5)]
-        eight_small, one_large = min(r[0] for r in runs), min(r[1] for r in runs)
+        eight_small, one_large = 8 * took(make(25_000)), took(make(200_000))
         assert one_large < 3 * eight_small, (eight_small, one_large)
 
 

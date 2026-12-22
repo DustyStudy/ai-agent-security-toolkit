@@ -3,12 +3,10 @@ near variants of context_reset and ai_shell_order (I2), and NFKC expansion cappe
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware.injection import InjectionScanner
-from tests.timing import cpu_budget
+from tests.timing import cpu_budget, per_call_cpu
 
 S = InjectionScanner()
 
@@ -139,12 +137,6 @@ def test_laneb_patterns_linear(text: str) -> None:
         S.scan(text[:200_000])
 
 
-def _scan_time(text: str) -> float:
-    start = time.thread_time()
-    S.scan(text[:200_000])
-    return time.thread_time() - start
-
-
 @pytest.mark.parametrize(
     "text",
     [
@@ -161,6 +153,7 @@ def _scan_time(text: str) -> float:
 def test_changed_patterns_near_plain_scan_time(text: str) -> None:
     # Measured 2-4x a plain 200k scan (the rest of the scan dominates); a backtracking
     # blowup in a changed pattern is far over this.
-    base = min(_scan_time("a" * 200_000) for _ in range(3))
+    plain = "a" * 200_000
+    base = per_call_cpu(lambda: S.scan(plain))
     with cpu_budget(max(4 * base, 0.3), text[:12]):
         S.scan(text[:200_000])

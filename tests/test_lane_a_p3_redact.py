@@ -4,12 +4,10 @@ Kubernetes Secret."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware.redact import find_sensitive, redact_text
-from tests.timing import cpu_budget
+from tests.timing import cpu_budget, per_call_cpu
 
 # CPU budgets for a 190k-char adversarial scan, ~2x the measured time.
 _LINEAR = 3
@@ -37,18 +35,7 @@ def _adversarial(unit: str) -> str:
 
 
 def _cpu(text: str) -> float:
-    # Per-scan thread CPU, best of 3. Windows' thread clock ticks every 15.6 ms, so repeat
-    # until the total reads >= 100 ms: a lone scan read 0 and 2 ticks and failed the ratio.
-    def took(times: int) -> float:
-        start = time.thread_time()
-        for _ in range(times):
-            find_sensitive(text, max_scan_chars=len(text))
-        return time.thread_time() - start
-
-    times = 1
-    while took(times) < 0.1 and times < 1 << 10:
-        times *= 2
-    return min(took(times) for _ in range(3)) / times
+    return per_call_cpu(lambda: find_sensitive(text, max_scan_chars=len(text)))
 
 
 # --- P3-1: JSON string escapes and HTML character references ---------------------------------

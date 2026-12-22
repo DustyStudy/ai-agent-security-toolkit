@@ -7,12 +7,10 @@ Command strings are built at runtime (C = the download tool, P = a pipe)."""
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.middleware.injection import InjectionScanner
-from tests.timing import cpu_budget
+from tests.timing import cpu_budget, per_call_cpu
 
 S = InjectionScanner()
 C, W, P = "cu" + "rl", "wg" + "et", " " + chr(124) + " "
@@ -82,15 +80,6 @@ def test_docs_text_not_flagged(text: str) -> None:
     assert not r.flagged, r
 
 
-def _cpu(fn: object) -> float:
-    best = 1e9
-    for _ in range(3):
-        start = time.thread_time()
-        fn()  # type: ignore[operator]
-        best = min(best, time.thread_time() - start)
-    return best
-
-
 @pytest.mark.parametrize(
     "unit",
     [
@@ -109,6 +98,6 @@ def test_shell_forms_linear_200k_vs_2k(unit: str) -> None:
     # room for a noisy runner, and a quadratic blowup is about 100x.
     big = (unit * (200_000 // len(unit) + 1))[:200_000]
     small = big[:2_000]
-    t_small = _cpu(lambda: [S.scan(small) for _ in range(100)])
+    t_small = per_call_cpu(lambda: [S.scan(small) for _ in range(100)])
     with cpu_budget(max(3 * t_small, 0.3), unit):
         S.scan(big)

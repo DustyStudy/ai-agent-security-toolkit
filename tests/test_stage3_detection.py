@@ -9,6 +9,7 @@ import pytest
 
 from agentsec.middleware._gate import Gated, lower
 from agentsec.middleware.injection import InjectionScanner
+from tests.timing import per_call_cpu
 
 HELDOUT = Path(__file__).parent / "heldout"
 
@@ -345,8 +346,6 @@ def _n1_inputs(pattern: str, n: int = 65536) -> list[str]:
 
 @pytest.mark.parametrize("rule_id", N1_RULES)
 def test_n1_rule_is_linear_on_64kb(rule_id: str) -> None:
-    import time
-
     from agentsec import rules
 
     rule = next(
@@ -357,27 +356,17 @@ def test_n1_rule_is_linear_on_64kb(rule_id: str) -> None:
     )
     p = rule.compile()
 
-    def took(text: str, times: int = 1) -> float:
-        start = time.thread_time()
-        for _ in range(times):
-            for _ in p.finditer(text):
-                pass
-        return time.thread_time() - start
-
-    def per_scan(text: str) -> float:
-        # Windows' thread clock ticks every 15.6 ms: repeat until the total reads ~50 ms.
-        times = 1
-        while (t := took(text, times)) < 0.05 and times < 1 << 16:
-            times *= 2
-        return t / times
+    def per_scan(text: str, min_total_s: float = 0.1) -> float:
+        # Windows' thread clock ticks every 15.6 ms: repeat until the total reads ~0.1 s.
+        return per_call_cpu(lambda: sum(1 for _ in p.finditer(text)), min_total_s, rounds=1)
 
     # Scaling, not wall time, so machine load does not matter: 8x the text costs about 8x when
     # linear and 64x when quadratic (the old rules took minutes on 64 KB). Thread CPU, best of 3
     # with the sizes alternated, on the three inputs dearest at 8 KB.
     pairs = list(zip(_n1_inputs(rule.pattern, 8192), _n1_inputs(rule.pattern), strict=True))
-    pairs.sort(key=lambda pair: took(pair[0]), reverse=True)
+    pairs.sort(key=lambda pair: per_scan(pair[0], 0), reverse=True)
     for small, big in pairs[:3]:
-        # Both through per_scan: one took(big) reads 0 or a 15.6 ms tick on Windows.
+        # Both through per_scan: one reading of the big text reads 0 or a 15.6 ms tick on Windows.
         runs = [(per_scan(small), per_scan(big)) for _ in range(3)]
         t8, t64 = min(r[0] for r in runs), min(r[1] for r in runs)
         assert t64 < 2.0, (rule_id, big[:20], t64)  # backstop

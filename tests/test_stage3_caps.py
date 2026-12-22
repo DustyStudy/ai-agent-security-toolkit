@@ -6,13 +6,13 @@ from __future__ import annotations
 import base64
 import json
 import os
-import time
 
 from agentsec.middleware import AuditLogger, MemorySink
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS
 from agentsec.middleware.validators.base import Action
 from agentsec.middleware.validators.leaks import PIIValidator, SecretLeakValidator
 from tests.conftest import fake_aws_key, fake_github_token
+from tests.timing import per_call_cpu
 
 MAX = 4000  # AuditLogger's default max_field_chars
 LOOKAHEAD = 4096  # audit.REDACT_LOOKAHEAD
@@ -127,17 +127,14 @@ def _gm1(n: int) -> str:
 
 def _log_time(value) -> float:
     log = AuditLogger(MemorySink(), chain_key=None)
-    start = time.thread_time()
-    log.log("model_output", text=value)
-    return time.thread_time() - start
+    return per_call_cpu(lambda: log.log("model_output", text=value))
 
 
 def test_logging_a_huge_adversarial_field_costs_about_an_8k_one():
     # The backslash makes the field read with its escapes decoded too (up to 4 levels), which
     # the old code did up to DEFAULT_MAX_SCAN_CHARS: 199,000 chars was its costliest size.
     small, large = "\\n" + _gm1(8 * 1024), "\\n" + _gm1(199_000)
-    runs = [(_log_time(small), _log_time(large)) for _ in range(3)]
-    t8, t200 = min(r[0] for r in runs), min(r[1] for r in runs)
+    t8, t200 = _log_time(small), _log_time(large)
     assert t200 < 3 * t8 + 0.05, (t8, t200)  # 0.05 s: Windows' 15.6 ms CPU-clock tick
     assert t200 < 2.0, (t8, t200)
 
@@ -145,8 +142,7 @@ def test_logging_a_huge_adversarial_field_costs_about_an_8k_one():
 def test_logging_a_huge_adversarial_argv_part_costs_about_an_8k_one():
     small = ["mysql", "--user", "x", _gm1(8 * 1024)]
     large = ["mysql", "--user", "x", _gm1(200 * 1024)]
-    runs = [(_log_time(small), _log_time(large)) for _ in range(3)]
-    t8, t200 = min(r[0] for r in runs), min(r[1] for r in runs)
+    t8, t200 = _log_time(small), _log_time(large)
     assert t200 < 3 * t8 + 0.05, (t8, t200)
     assert t200 < 2.0, (t8, t200)
 

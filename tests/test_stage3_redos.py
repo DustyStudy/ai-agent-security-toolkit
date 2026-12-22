@@ -4,12 +4,12 @@ import ast
 import pathlib
 import random
 import re
-import time
 import warnings
 
 import pytest
 
 from agentsec import rules
+from tests.timing import per_call_cpu
 
 _WS = r"[\t\n\f\r ]"
 # The patterns before the fix, to check the new ones give the same matches.
@@ -136,20 +136,8 @@ def test_hand_picked_cases_match_as_before():
                 assert _result(new, how, s) == _result(old, how, s), (rule_id, how, s)
 
 
-def _scan_time(p, text, times):
-    start = time.thread_time()
-    for _ in range(times):
-        for _m in p.finditer(text):
-            pass
-    return (time.thread_time() - start) / times
-
-
-def _reps(p, text):
-    """Repeats of a scan that read at least ~50 ms on Windows' 15.6 ms CPU tick."""
-    reps = 1
-    while _scan_time(p, text, reps) * reps < 0.05 and reps < 4096:
-        reps *= 2
-    return reps
+def _scan_time(p, text):
+    return per_call_cpu(lambda: sum(1 for _m in p.finditer(text)), rounds=1)
 
 
 @pytest.mark.parametrize("rule_id", sorted(OLD))
@@ -161,20 +149,21 @@ def test_worst_input_scales_linearly(rule_id):
     p = _new(rule_id)
     for make in WORST[rule_id]:
         small, large = make(8 * 1024), make(128 * 1024)
-        n8, n128 = _reps(p, small), _reps(p, large)
-        runs = [(_scan_time(p, small, n8), _scan_time(p, large, n128)) for _ in range(3)]
+        runs = [(_scan_time(p, small), _scan_time(p, large)) for _ in range(3)]
         t8, t128 = min(r[0] for r in runs), min(r[1] for r in runs)
         assert t128 < 64 * t8, (rule_id, t8, t128)
         assert t128 < 4.0, (rule_id, t128)
 
 
-def _redact_time(text, times=1):
+def _redact_time(text):
     from agentsec.middleware.redact import find_sensitive
 
-    start = time.thread_time()
-    for _ in range(times):
-        find_sensitive(text, raw=True, include_email=True, escapes=True, max_scan_chars=len(text))
-    return time.thread_time() - start
+    return per_call_cpu(
+        lambda: find_sensitive(
+            text, raw=True, include_email=True, escapes=True, max_scan_chars=len(text)
+        ),
+        rounds=1,
+    )
 
 
 # G-M1: a value key in one long run reread the run per key; G-L4: "--name=" tried the
@@ -187,7 +176,7 @@ def test_redact_value_first_and_name_flag_scale_linearly(unit):
         return (unit * (n // len(unit) + 1))[:n]
 
     small, large = make(25_000), make(200_000)
-    runs = [(_redact_time(small, 8), _redact_time(large)) for _ in range(3)]
+    runs = [(8 * _redact_time(small), _redact_time(large)) for _ in range(3)]
     eight_small, one_large = min(r[0] for r in runs), min(r[1] for r in runs)
     assert one_large < 3 * eight_small, (unit, eight_small, one_large)
     assert one_large < 10.0, (unit, one_large)  # about 60 s (value=) and 8 s (--name=) before
@@ -230,14 +219,14 @@ def test_open_value_scales_linearly_in_openers():
     def make(n):
         return "<pass>" * (n // 6) + "</pass>" + "The report is fine. " * 400
 
-    def took(text, times):
-        start = time.thread_time()
-        for _ in range(times):
-            _open_value(text)
-        return (time.thread_time() - start) / times
-
     small, large = make(8 * 1024), make(64 * 1024)
-    runs = [(took(small, 64), took(large, 8)) for _ in range(3)]
+    runs = [
+        (
+            per_call_cpu(lambda: _open_value(small), rounds=1),
+            per_call_cpu(lambda: _open_value(large), rounds=1),
+        )
+        for _ in range(3)
+    ]
     t8, t64 = min(r[0] for r in runs), min(r[1] for r in runs)
     assert t64 < 3 * 8 * t8, (t8, t64)
     assert t64 < 2.0, t64

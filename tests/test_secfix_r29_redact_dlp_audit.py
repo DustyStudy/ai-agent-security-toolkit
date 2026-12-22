@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import base64
 import json
-import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,7 +19,7 @@ from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import DlpValidator, OutputGuard
 from agentsec.sandbox import Policy, ToolGuard
 from agentsec.types import ToolCall
-from tests.timing import BUDGET_SCALE, cpu_budget
+from tests.timing import BUDGET_SCALE, cpu_budget, per_call_cpu
 
 # Each 200k-char scan in test_new_rules_stay_linear: up to ~2.1 s CPU alone, up to ~7.1 s under
 # pytest -n auto (24 workers); 8 s (x BUDGET_SCALE) keeps a 2x margin and a quadratic blowup
@@ -333,9 +332,7 @@ def test_new_rules_stay_linear() -> None:
 def test_blank_runs_stay_linear(shape: Any) -> None:
     def cost(n: int) -> float:
         text = shape(n)
-        start = time.thread_time()
-        redact_text(text, max_scan_chars=len(text), raw=True)
-        return time.thread_time() - start
+        return per_call_cpu(lambda: redact_text(text, max_scan_chars=len(text), raw=True))
 
     small, big = cost(50_000), cost(200_000)
     # 4x the input: linear is ~4x the time, quadratic ~16x.

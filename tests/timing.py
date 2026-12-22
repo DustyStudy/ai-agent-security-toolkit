@@ -28,3 +28,26 @@ def cpu_budget(
     yield
     elapsed = clock() - start
     assert elapsed < seconds * BUDGET_SCALE, f"{elapsed:.2f}s CPU over {seconds}s budget {what}"
+
+
+def per_call_cpu(
+    fn: Callable[[], object],
+    min_total_s: float = 0.1,
+    rounds: int = 3,
+    clock: Callable[[], float] = time.thread_time,
+) -> float:
+    """CPU seconds one ``fn()`` call takes: best of ``rounds``, each repeating ``fn`` until it
+    has used ``min_total_s``. Windows' thread clock ticks every 15.6 ms, so one short call reads
+    0 or one whole tick; compare these per-call numbers, not single readings, in ratio checks.
+    """
+    best = float("inf")
+    for _ in range(rounds):
+        calls, start = 0, clock()
+        while True:
+            fn()
+            calls += 1
+            used = clock() - start
+            if used >= min_total_s:
+                break
+        best = min(best, used / calls)
+    return best

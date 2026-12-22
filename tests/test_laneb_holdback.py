@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agentsec.gateway import ConfigError
@@ -14,7 +12,7 @@ from agentsec.middleware.validators import OutputGuard
 from agentsec.sandbox.policy import Policy
 from tests.test_gateway import call, chat, write_config
 from tests.test_gateway_holdback import HOLDBACK, FakeStream, app_for, content, sse
-from tests.timing import cpu_budget
+from tests.timing import cpu_budget, per_call_cpu
 
 VALUE = "".join(["Zq7", "#kP", "2vL", "m9x"])  # synthetic test value
 
@@ -84,9 +82,7 @@ def test_a_stall_behind_an_open_bracket_does_not_rescan_every_chunk():
     hold = 2048
     guard = OutputGuard.default()
     body = "[" + "<a>" * ((8 * hold - 10) // 3)  # under the cap: never switches to buffering
-    start = time.thread_time()
-    guard.process(body)  # buffer mode: one check of the whole answer
-    base = time.thread_time() - start
+    base = per_call_cpu(lambda: guard.process(body))  # buffer mode: one check of the answer
     held = Holdback(guard, hold)
     with cpu_budget(max(5 * base, 0.5), "vs buffer mode"):
         held.feed(body[0])

@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-22
+
+Packaging-only release: the code is the same as 1.0.0.
+
+### Fixed
+
+- 1.0.0 was tagged but never published. `release.yml` and `image.yml` failed at startup because the repository's allowed-actions list didn't include `sigstore/cosign-installer`, so nothing reached PyPI, ghcr.io or the GitHub Releases page. The `v1.0.0` tag is protected and can't be moved, so 1.0.1 is the first published 1.0 release. Read the [1.0.0] notes below when upgrading from 0.26. The Go SDK published `sdks/go/v1.0.0` normally; the TypeScript and Java SDKs stay at 1.0.0.
+
 ## [1.0.0] - 2026-12-20
 
 First stable release. From 1.0.0 the stable API, the policy file format (schema v2), the CLI commands and flags and the audit record format follow semantic versioning ([docs/API.md](docs/API.md)); the gateway stays Preview. Audit logs are keyed by default; the gateway and the PDP keep their state (taint, replay caches, rate limits, quotas) in a shared SQLite or Redis store that survives restarts and is seen by every replica; the PDP gains tenants, per-caller quotas and per-session credentials; every signature carries a key id, so every key rotates without downtime, and signing keys can be encrypted or KMS-wrapped; detection gains multilingual and intent rules, a classifier service and OCR; taint crosses sub-agents and retrieved chunks; policy-check plugins and Prometheus metrics; the infrastructure scanners and the LiteLLM guardrail move to their own distributions; release artifacts are signed. Then a security review of all of it (the Security section). Major release with breaking changes: read the upgrade notes before you upgrade from 0.26.
@@ -1560,7 +1568,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.26.0...v1.0.0
 [0.26.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.24.0...v0.25.0

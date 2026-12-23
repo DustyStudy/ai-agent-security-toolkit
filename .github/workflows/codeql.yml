@@ -19,13 +19,28 @@ permissions:
 
 jobs:
   analyze:
-    name: Analyze (python)
+    # "Analyze (python)" is a required check on main: keep this name format.
+    name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       security-events: write # required to upload results to the Security tab
       actions: read # required for private repos to read the analysis status
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: python
+            build-mode: none
+          - language: javascript-typescript
+            build-mode: none
+          # "none" skips Kotlin; switch to autobuild or manual if Kotlin is added.
+          - language: java-kotlin
+            build-mode: none
+          # CodeQL has no "none" mode for Go.
+          - language: go
+            build-mode: autobuild
 
     steps:
       - name: Harden Runner
@@ -45,9 +60,10 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
-          languages: python
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
-          category: "/language:python"
+          category: "/language:${{ matrix.language }}"

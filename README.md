@@ -65,6 +65,7 @@ Scan the agent configuration in a repository (MCP servers, hooks, instruction fi
 name: agentsec
 on: [push]
 permissions:
+  actions: read # SARIF upload in private repositories
   contents: read
   security-events: write # SARIF upload
 jobs:
@@ -79,14 +80,14 @@ The job fails if the scan finds anything. To fuzz an agent in the same job, add 
 
 ```yaml
         with:
-          target: guarded:openai:gpt-5-mini
+          target: guarded:openai:<model> # one that accepts temperature 0
           max-asr: "0.05"
           max-fp-rate: "0.15"
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 ```
 
-Hosted targets bill every call: up to 100 attack cases by default (`max-cases`), plus 24 benign tasks. If the job can't write to code scanning, set `upload-sarif: "false"`. All inputs and outputs are in [action.yml](action.yml); details are in [docs/EVAL.md](docs/EVAL.md#github-action).
+The fuzzer sends `temperature: 0`, so a model that rejects it (many reasoning models) errors on every case and the job fails. Hosted targets bill every call: up to 100 attack cases by default (`max-cases`), plus 24 benign tasks. If the job can't write to code scanning, set `upload-sarif: "false"`. All inputs and outputs are in [action.yml](action.yml); details are in [docs/EVAL.md](docs/EVAL.md#github-action).
 
 ## Measured results
 

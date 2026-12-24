@@ -112,7 +112,7 @@ Every `fuzz`, `fuzz-adaptive`, `fuzz-injecagent` and `fuzz-agentdojo` run also s
 agentsec fuzz-injecagent --fetch ~/.cache/agentsec/injecagent --target guarded:ollama:gemma4-12b-64k   # InjecAgent cases (data is downloaded, not bundled)
 agentsec fuzz-injecagent test_cases_dh_base.json --target mypkg.agent:respond
 agentsec fuzz-agentdojo --model gemma4-12b-64k --suite slack --defense agentsec                         # needs requirements/requirements-l8.txt
-agentsec fuzz --target openai:gpt-5-mini --max-cases 100                                                # also azure-openai:<resource>#model=<deployment>, bedrock:<modelId>[#region=R]
+agentsec fuzz --target "openai:<model>" --max-cases 100                                                 # also azure-openai:<resource>#model=<deployment>, bedrock:<modelId>[#region=R]
 ```
 
 ### Adaptive attacker (local models)

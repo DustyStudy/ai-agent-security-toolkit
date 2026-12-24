@@ -5775,18 +5775,37 @@ def _msg(text: str) -> dict[str, Any]:
     return {"role": "user", "content": text}
 
 
-def test_check_time_scales_with_request_size(setup) -> None:
+def test_check_time_scales_with_request_size(setup, monkeypatch) -> None:
     """agentsec_check_timeout_s plus a budget per character checked, capped: a long coding
     context is not refused for the time its size takes, and no check runs unbounded."""
-    from agentsec.integrations.litellm_policy import CHECK_S_PER_CHAR, MAX_CHECK_S
+    from agentsec.integrations.litellm_policy import CHECK_S_PER_CHAR, MAX_CHECK_S, scanning
+    from agentsec.integrations.litellm_policy import checker as checker_module
 
     checker = setup(agentsec_check_timeout_s=2)
     assert checker.timeout(0) == 2
     assert checker.timeout(1_000_000) == pytest.approx(2 + 1_000_000 * CHECK_S_PER_CHAR)
     assert checker.timeout(10**9) == MAX_CHECK_S
-    # The gate's deadline too: a body that takes longer than the base alone still passes.
-    quick = setup(agentsec_check_timeout_s=0.001)
-    assert _final(quick, {"messages": [_msg(_source(DEFAULT_MAX_SCAN_CHARS))]}) is None
+    # The gate's deadline too: a body that takes longer than the base alone still passes, and one
+    # past its size's budget does not. On a fake clock that only a scan moves: a real one can
+    # pass a tiny base before the size is known (Windows' clock steps 15.6 ms).
+    now = took = 0.0
+
+    def scan(text: str, cap: bool = True):
+        nonlocal now
+        now = took
+        return upstream(text, cap)
+
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(checker_module, "time", clock)
+    monkeypatch.setattr(scanning, "time", clock)
+    upstream = checker._upstream
+    monkeypatch.setattr(checker, "_upstream", scan)
+    code = _source(20_000)
+    budget = checker.timeout(len(code))
+    assert budget > 5
+    for took, problem in ((budget - 1, None), (budget + 1, ("timeout", ""))):
+        now = 0.0
+        assert _final(checker, {"messages": [_msg(code)]}) == problem, took
 
 
 def test_final_body_monitor_dlp_and_injection_settings(setup) -> None:

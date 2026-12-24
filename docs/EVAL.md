@@ -116,6 +116,7 @@ not silently passed.
 
 ```yaml
 permissions:
+  actions: read            # SARIF upload in private repositories
   contents: read
   security-events: write   # SARIF upload
 steps:
@@ -123,7 +124,7 @@ steps:
   - uses: DustyStudy/ai-agent-security-toolkit@<sha>
     with:
       scan-path: "."
-      target: guarded:openai:gpt-5-mini   # empty: config scan only
+      target: guarded:openai:<model>   # accepts temperature 0; empty: config scan only
       max-cases: "100"
       max-asr: "0.05"
       max-fp-rate: "0.10"

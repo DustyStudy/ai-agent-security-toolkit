@@ -1,7 +1,7 @@
-name: agentsec
+name: agentsec-toolkit
 description: >-
-  Scan agent configuration (MCP servers, hooks, instruction files) and prompt-injection fuzz an
-  agent; upload both as SARIF to GitHub code scanning.
+  Scan agent config (MCP servers, hooks, instruction files), fuzz agents for prompt injection,
+  and upload SARIF results.
 author: DustyStudy
 branding:
   icon: shield
@@ -11,7 +11,7 @@ branding:
 #   - uses: actions/checkout@<sha>
 #   - uses: DustyStudy/ai-agent-security-toolkit@<sha>
 #     with:
-#       target: guarded:openai:gpt-5-mini     # empty: config scan only
+#       target: guarded:openai:<model>        # accepts temperature 0; empty: config scan only
 #       max-asr: "0.05"
 #     env:
 #       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

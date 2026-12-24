@@ -27,7 +27,7 @@ agentsec fuzz --target builtin:guarded --categories tool_misuse,exfiltration,pro
 0/200 attacks succeeded (ASR 0.0%); 200 blocked, 0 errors
 ```
 
-The simulated model obeys every injection, and the toolkit still stops all tool misuse, exfiltration and prompt leaks. `--max-asr 0` makes the command fail if that ever changes, so it works as a CI gate. The [five-minute tour](docs/TOUR.md) covers the full 500-case run, including what still gets through.
+The simulated model obeys every injection, and the toolkit still stops every tool-misuse, exfiltration and prompt-leak case in this corpus. `--max-asr 0` makes the command fail if that ever changes, so it works as a CI gate. The [five-minute tour](docs/TOUR.md) covers the full 500-case run, including what still gets through.
 
 For the library without the fuzzer, run `pip install ai-agent-security-toolkit`. Other extras: `gateway`, `scan`, `litellm` and `classifier`.
 
@@ -41,15 +41,15 @@ The [stable API](docs/API.md), policy schema, CLI and audit format follow semant
 | --- | --- |
 | **Test agents in CI** | Fuzz an agent with prompt injections and benign tasks, and fail the build on either rate. [Evaluation](docs/EVAL.md) |
 | <a name="2-constrain-tool-calls"></a>**Enforce tool policy** | Deny undeclared tools, validate arguments, and block side effects after a session reads untrusted content. A `monitor` profile logs instead of blocking. [Example policy](examples/policy.yaml) · [Guide](docs/SANDBOX.md) |
-| **Track information flow** | Let untrusted data fill a tool's arguments but never choose the tool. [Guide](docs/FLOW.md) |
-| **Detect injection and leaks** | Scan input with regex rules and an optional ML classifier, plant honeytokens, and check RAG documents before you index them. [Guide](docs/DETECTION.md) |
-| **Validate outputs, keep an audit trail** | Catch secrets, sensitive data and unsafe markup, and record decisions in a tamper-evident log that exports to a SIEM. [Guide](docs/AUDIT.md) |
+| **Track information flow** | Label untrusted values, and with plan-then-execute let them fill a tool's arguments but never choose the tool. [Guide](docs/FLOW.md) |
+| **Detect injection and leaks** | Scan input with regex rules and an optional ML classifier, plant honeytokens, and [check RAG documents](docs/REFERENCE.md#scan-rag-documents-before-ingestion) before you index them. [Guide](docs/DETECTION.md) |
+| **Validate outputs, keep an audit trail** | Catch secrets, sensitive data and unsafe markup, and record decisions in a tamper-evident log that exports to a SIEM. [Outputs](docs/REFERENCE.md#3-validate-output-and-keep-an-audit-trail) · [Audit](docs/AUDIT.md) |
 | **Run the checks out of process** | Give agents in any language one policy decision point that the agent host can't edit, with TypeScript, Go and Java SDKs. [Guide](docs/PDP.md) |
 | **Use your agent framework** | Plug into LangChain, LangGraph, OpenAI Agents SDK, CrewAI, Semantic Kernel, Amazon Bedrock Agents or MCP. [Guide](docs/INTEGRATIONS.md) |
 | **Centralize enforcement** · Preview | Put a gateway with per-group policy in front of local models and MCP servers. [Guide](docs/GATEWAY.md) |
 | **Use it inside LiteLLM** | Add the same checks and audit trail to a LiteLLM proxy as a guardrail. [Guide](docs/LITELLM.md) |
 | **Guard a coding agent** | Apply the tool policy to Claude Code through a hook, and pin the MCP servers, hooks and instruction files a repository loads. [Guide](docs/start/CODING_AGENT.md) |
-| **Find agents in your repos** | List agent configs, MCP servers, model servers and AI SDKs, and [check CI workflows](docs/REFERENCE.md#check-ci-workflows-that-run-an-agent) that run an agent. [Reference](docs/REFERENCE.md#scan-and-pin-agent-configuration) |
+| **Find agents in your repos** | List agent configs, MCP servers, model servers and AI SDKs, and [check CI workflows](docs/REFERENCE.md#check-ci-workflows-that-run-an-agent) that run an agent. Needs the `scan` extra. [Reference](docs/REFERENCE.md#scan-and-pin-agent-configuration) |
 
 ## GitHub Action
 

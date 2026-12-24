@@ -125,6 +125,10 @@ Older evaluations used other models and are not comparable: Qwen2.5-Coder 14B (0
 
 ## How it works
 
+A 47-second walkthrough (narrated, with captions):
+
+https://github.com/user-attachments/assets/186928c3-cac2-43d3-b956-1f2f8a149dff
+
 ```mermaid
 flowchart LR
   U[User and retrieved content] --> S[Screen input]

@@ -73,7 +73,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: DustyStudy/ai-agent-security-toolkit@362777fe06690c7d4eda00dec2c7344acf5d4d2b # v1.0.1
+      - uses: DustyStudy/ai-agent-security-toolkit@ece2c2b34fdf68b00920f9c673b1aea55cd9174c # v1.0.2
 ```
 
 The job fails if the scan finds anything. To fuzz an agent in the same job, add a target and limits to the last step:

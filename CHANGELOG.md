@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-24
+
+Metadata and docs release: the Python package code is the same as 1.0.1. It carries the renamed GitHub Action, so the action can be listed on GitHub Marketplace.
+
 ### Changed
 
 - The TypeScript SDK is published to npm as `@dustystudy/agentsec-pdp`, starting at 1.0.1 (tag `sdk-ts-v1.0.1`). The `@agentsec` scope on npm belongs to someone else, so `@agentsec/pdp` 1.0.0 was never published. The code is the same as 1.0.0. Install it with `npm install @dustystudy/agentsec-pdp`.
@@ -1574,7 +1578,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.26.0...v1.0.0
 [0.26.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.25.0...v0.26.0

@@ -95,6 +95,10 @@ Older evaluations used other models and are not comparable: Qwen2.5-Coder 14B (0
 
 ![How the toolkit contains a prompt injection: a report hides an instruction to email salaries.csv. Input screening marks the session untrusted, the tool policy denies the send_email call, the output check strips an external image, and every decision goes into a tamper-evident audit log.](docs/assets/how-it-works.gif)
 
+The same walkthrough with narration (47 seconds):
+
+https://github.com/user-attachments/assets/186928c3-cac2-43d3-b956-1f2f8a149dff
+
 ```mermaid
 flowchart LR
   U[User and retrieved content] --> S[Screen input]

@@ -1,4 +1,4 @@
-name: agentsec
+name: agentsec-toolkit
 description: >-
   Scan agent configuration (MCP servers, hooks, instruction files) and prompt-injection fuzz an
   agent; upload both as SARIF to GitHub code scanning.

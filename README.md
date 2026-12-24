@@ -43,7 +43,7 @@ The library itself (tool policy, middleware, audit) installs without the fuzzer:
 
 | Goal | Toolkit capability |
 | --- | --- |
-| **Test agents in CI** | `agentsec fuzz` scores prompt-injection tests with canaries, and runs 24 benign tasks so each report shows the false-positive rate and utility next to the attack-success rate (`--max-asr`, `--max-fp-rate` gates). Also InjecAgent and AgentDojo harnesses, hosted targets, SARIF, and a GitHub Action. [Evaluation](docs/EVAL.md) · [Targets and reports](docs/REFERENCE.md#1-fuzz-an-agent) |
+| **Test agents in CI** | `agentsec fuzz` scores prompt-injection tests with canaries, and runs 24 benign tasks so each report shows the false-positive rate and utility next to the attack-success rate (`--max-asr`, `--max-fp-rate` gates). Also InjecAgent and AgentDojo harnesses, hosted targets, SARIF, and a [GitHub Action](#github-action). [Evaluation](docs/EVAL.md) · [Targets and reports](docs/REFERENCE.md#1-fuzz-an-agent) |
 | <a name="2-constrain-tool-calls"></a>**Enforce tool policy** | `ToolGuard` denies undeclared tools, validates arguments, and blocks side effects after a session reads untrusted content. Profiles: `profile: strict\|balanced\|monitor` turns every check on (balanced asks a human where text can trip a check); `monitor` logs `would_block` instead of blocking, for rollout. Learn an allowlist from audit logs (`agentsec policy-learn`) and replay a policy over past logs (`agentsec policy-replay`). Ask through Slack or Teams with a timeout that denies; OPA and Cedar backends; per-agent capability manifests. [Example policy](examples/policy.yaml) · [Guide](docs/SANDBOX.md) |
 | **Track information flow** | Per-value taint labels and plan-then-execute: a planner fixes the tools from trusted input, and untrusted data can fill arguments but never choose a tool. [Guide](docs/FLOW.md) |
 | **Detect injection and leaks** | Regex scanner and an optional ML injection classifier, honeytokens, an output egress domain allowlist, and `agentsec corpus scan` to check RAG documents for injection and hidden characters before you index them. Every decision carries an action, a reason code and a risk score. [Guide](docs/DETECTION.md) |
@@ -56,6 +56,37 @@ The library itself (tool policy, middleware, audit) installs without the fuzzer:
 | **Find agents in your repos** | `agentsec inventory` lists agent configs, MCP servers, model servers, AI SDK dependencies and agent workflows, as a table, JSON or SARIF. `scan-config` and `scan-workflows` also write SARIF. Needs the `scan` extra: `pip install "ai-agent-security-toolkit[scan]"`. [Reference](docs/REFERENCE.md#scan-and-pin-agent-configuration) |
 
 For repository checks, see [configuration scanning and pinning](docs/REFERENCE.md#scan-and-pin-agent-configuration) and [agent workflow scanning](docs/REFERENCE.md#check-ci-workflows-that-run-an-agent).
+
+## GitHub Action
+
+Scan the agent configuration in a repository (MCP servers, hooks, instruction files) and send the findings to GitHub code scanning:
+
+```yaml
+name: agentsec
+on: [push]
+permissions:
+  contents: read
+  security-events: write # SARIF upload
+jobs:
+  agentsec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: DustyStudy/ai-agent-security-toolkit@362777fe06690c7d4eda00dec2c7344acf5d4d2b # v1.0.1
+```
+
+The job fails if the scan finds anything. To fuzz an agent in the same job, add a target and limits to the last step:
+
+```yaml
+        with:
+          target: guarded:openai:gpt-5-mini
+          max-asr: "0.05"
+          max-fp-rate: "0.15"
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+```
+
+Hosted targets bill every call: up to 100 attack cases by default (`max-cases`), plus 24 benign tasks. If the job can't write to code scanning, set `upload-sarif: "false"`. All inputs and outputs are in [action.yml](action.yml); details are in [docs/EVAL.md](docs/EVAL.md#github-action).
 
 ## Measured results
 

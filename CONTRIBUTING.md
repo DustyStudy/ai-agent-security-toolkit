@@ -20,7 +20,13 @@ pytest --cov=agentsec
 
 `scripts/check.sh lint` and `scripts/check.sh self` run one part each; CI's `lint-and-test` and `toolkit-self-checks` jobs call those parts. The suite also runs in CI. Tests run on Linux with Python 3.11 to 3.14, and on Windows and macOS with 3.11 and 3.12, with a 92% coverage floor (Linux job). Add a line to `CHANGELOG.md` under "Unreleased" for user-visible changes.
 
+## Claude Code in this repository
+
+This repo's own `.claude/settings.json` runs `scripts/check.sh` as a Stop hook for Claude Code cloud sessions (`CLAUDE_CODE_REMOTE=true`), and denies Claude's Edit tool on the hook, the settings and `scripts/check.sh`. That is a guardrail only; CI is the gate. It is separate from `agentsec hook`, the integration agentsec ships for your projects ([docs/SANDBOX.md](docs/SANDBOX.md)). Review rules for Claude Code Review are in [REVIEW.md](REVIEW.md).
+
 ## Pinned CI dependencies
+
+The dev lock is built for Linux; on Windows install it with `--no-deps`.
 
 CI installs from hash-pinned files in `requirements/` (`pip install --require-hashes -r ...`), so a compromised package on the index cannot change what runs. If you add or change a dependency in `pyproject.toml` (or an `.in` file), regenerate them and commit the result; a CI job fails if they are stale:
 

@@ -127,10 +127,15 @@ steps:
       target: guarded:openai:<model>   # accepts temperature 0; empty: config scan only
       max-cases: "100"
       max-asr: "0.05"
-      max-fp-rate: "0.10"
+      max-fp-rate: "0.15"
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 ```
+
+The fuzzer sends `temperature: 0`, so a model that rejects it (many reasoning models) errors on
+every case and the job fails. Hosted targets bill every call: up to 100 attack cases by default
+(`max-cases`), plus 24 benign tasks. If the job can't write to code scanning, set
+`upload-sarif: "false"`.
 
 The composite action installs agentsec from the action's own checkout with hash-pinned
 dependencies, runs `scan-config` and `fuzz`, uploads each SARIF file with its own category

@@ -77,6 +77,9 @@ reached, times out, redirects, answers non-200, oversized, malformed, or with an
 | Go | [`sdks/go`](../sdks/go) `pdp.NewClient` | `pdp.VerifyCredential` |
 | Java 21 | [`sdks/java`](../sdks/java) `PdpClient` | `Credentials.verify` |
 
+The TypeScript SDK is on npm as `@dustystudy/agentsec-pdp`. The Java SDK is not on Maven Central
+yet, so build it from `sdks/java`.
+
 The SDKs have no runtime dependencies. `https` is required except to a loopback host; loopback
 requests never go through a proxy.
 

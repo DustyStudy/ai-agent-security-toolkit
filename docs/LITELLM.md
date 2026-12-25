@@ -53,10 +53,10 @@ Another LiteLLM base: `docker build -f examples/litellm/docker/Dockerfile --buil
 
 ### pip, into an existing LiteLLM
 
-LiteLLM 1.113.7 needs an agentsec release after 1.0.2. 0.18.0 is the first release with the plugin: 0.17.1 and earlier have neither the `[litellm]` extra nor `agentsec.integrations.litellm`. Pin both packages:
+LiteLLM 1.113.7 needs agentsec 1.0.3 or later. 0.18.0 is the first release with the plugin: 0.17.1 and earlier have neither the `[litellm]` extra nor `agentsec.integrations.litellm`. Pin both packages:
 
 ```bash
-pip install "ai-agent-security-toolkit[litellm]>1.0.2" "litellm[proxy]==1.113.7"
+pip install "ai-agent-security-toolkit[litellm]>=1.0.3" "litellm[proxy]==1.113.7"
 ```
 
 To install from a checkout of this repository instead: `pip install "./[litellm]" "litellm[proxy]==1.113.7"` from the repository root.

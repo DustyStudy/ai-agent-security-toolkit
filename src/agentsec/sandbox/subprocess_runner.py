@@ -500,6 +500,10 @@ _GIT_SAFE_CONFIG = (
     # A local-path or file:// remote starts receive-pack/upload-pack as a child that drops the
     # GIT_CONFIG_* pins above, so it would run the target repository's hooks and config.
     ("protocol.file.allow", "never"),
+    # A misspelled subcommand must not become an alias the refusal below never matched.
+    ("help.autocorrect", "0"),
+    # A "%n" there adds lines, such as "exec <cmd>", to the todo list of a plain rebase.
+    ("rebase.instructionFormat", "%s"),
 )
 _GIT_EXT_DIFF_SUBCOMMANDS = ("diff", "log", "show", "blame", "annotate", "whatchanged")
 # reflog's other subcommands reject diff options; bare "git reflog [<opts>]" is "reflog show".
@@ -526,7 +530,14 @@ _GIT_ESCAPING_SUBCOMMANDS = {
     # remote-fd talks over file descriptors its argument names. Nothing needs them directly.
     "remote-ext": "it is a transport helper that runs the command its argument names",
     "remote-fd": "it is a transport helper for file descriptors its argument names",
+    "merge-index": "it runs the program its argument names",
+    "shell": "it runs the command its argument names",
 }
+# bisect view/visualize start `git <args...>` and run starts a program. git reads the form from
+# the first argument only; a custom term (bisect start --term-new) is not on the list.
+_GIT_BISECT_FORMS = frozenset({
+    "start", "bad", "good", "new", "old", "terms", "skip", "next", "reset", "replay", "log",
+})  # fmt: skip
 # Subcommand spelling: Windows finds libexec scripts (git-<name>) case-insensitively, so
 # "Filter-Branch" would get past the lists above, and "--" names internal helpers
 # (difftool--helper, submodule--helper foreach, web--browse) that run commands.
@@ -546,16 +557,21 @@ _GIT_HARMLESS_GLOBALS = frozenset({
 _GIT_CONFIG_LISTING = (
     "config", "--show-scope", "-z", "--get-regexp",
     r"^(tar|remote|url|core|credential|submodule|filter|merge|diff|gpg|pager|trailer"
-    r"|interactive|browser|man|web|extensions|alias|difftool|mergetool)\.",
+    r"|interactive|browser|man|web|extensions|alias|difftool|mergetool|include|includeif|gc"
+    r"|lfs)\.",
 )  # fmt: skip
 # Refused for every subcommand: filters run on changed files (status, diff, add), merge drivers
-# in merge/rebase/stash, trailer commands in commit --trailer.
+# in merge/rebase/stash, trailer commands in commit --trailer. An includeIf may not hold now but
+# hold later in the same command (stash branch, worktree add), and git lists no key of a file it
+# does not include yet. The lfs keys run commands through the stock LFS filter allowed below.
 _GIT_COMMAND_KEYS = re.compile(
     r"tar\..+\.command|remote\..+\.(uploadpack|receivepack|vcs)|url\.ext::.*"
     r"|core\.alternaterefscommand|submodule\..+\.update|filter\..+\.(clean|smudge|process)"
     r"|merge\..+\.driver|pager\..+"
     r"|trailer\..+\.(command|cmd)|interactive\.difffilter|(browser|man)\..+\.(cmd|path)"
-    r"|web\.browser|(difftool|mergetool)\..+\.(cmd|path)"
+    r"|web\.browser|(difftool|mergetool)\..+\.(cmd|path)|includeif\..+\.path"
+    r"|gc\.recentobjectshook|lfs\.extension\..+\.(clean|smudge)"
+    r"|lfs\.customtransfer\..+\.(path|args)"
 )
 # Transport commands: refused for subcommands that reach a remote (and all, in a partial clone).
 # The plumbing counts too: http-fetch/http-push and the remote-<scheme> helpers ask
@@ -565,14 +581,28 @@ _GIT_NETWORK_SUBCOMMANDS = frozenset({
     "fetch", "pull", "push", "ls-remote", "clone", "submodule", "remote",
     "fetch-pack", "send-pack", "request-pull", "credential", "http-fetch", "http-push",
     "remote-http", "remote-https", "remote-ftp", "remote-ftps", "upload-pack", "receive-pack",
-    "lfs",
+    "lfs", "subtree", "svn", "p4", "cvsimport", "cvsexportcommit", "archimport",
 })  # fmt: skip
+# Subcommands that write files through the smudge filter: with LFS set up in any scope, git-lfs
+# downloads from inside that filter, so these reach the network too.
+_GIT_SMUDGE_SUBCOMMANDS = frozenset({
+    "checkout", "switch", "restore", "reset", "merge", "rebase", "cherry-pick", "revert", "am",
+    "stash", "worktree", "read-tree", "checkout-index", "archive", "cat-file", "apply", "bisect",
+    "sparse-checkout", "merge-recursive", "merge-resolve", "merge-octopus", "merge-subtree",
+    "merge-one-file", "quiltimport",
+})  # fmt: skip
+# A config file the repository includes from cwd_roots can appear or change while one of these
+# runs (a checkout, .git/COMMIT_EDITMSG), after the listing and before the next git process.
+_GIT_LATE_CONFIG_SUBCOMMANDS = _GIT_SMUDGE_SUBCOMMANDS | {
+    "commit", "pull", "subtree", "svn", "p4", "cvsimport",
+}  # fmt: skip
+_GIT_LFS_DOWNLOAD_KEYS = ("filter.lfs.smudge", "filter.lfs.process")
 # Signing programs: refused for subcommands that sign or verify, and for a signature format
 # (%G?, %(signature)) or --show-signature (log.showSignature is pinned off).
 _GIT_GPG_KEYS = re.compile(r"gpg\.program|gpg\..+\.program|gpg\.ssh\.defaultkeycommand")
 _GIT_SIGNING_SUBCOMMANDS = frozenset({
     "commit", "tag", "merge", "pull", "rebase", "cherry-pick", "revert", "am", "push",
-    "verify-commit", "verify-tag", "commit-tree", "for-each-ref", "fmt-merge-msg",
+    "verify-commit", "verify-tag", "commit-tree", "for-each-ref", "fmt-merge-msg", "subtree",
 })  # fmt: skip
 # Diff drivers: refused unless the subcommand gets --no-ext-diff --no-textconv.
 _GIT_DIFF_KEYS = re.compile(r"diff\.external|diff\..+\.(command|textconv)")
@@ -590,8 +620,10 @@ def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
     a command for ``git *args``."""
     fields = listing.decode("utf-8", "replace").split("\0")
     local = []
+    lfs = False
     for scope, item in zip(fields[::2], fields[1::2], strict=False):
         key, _, value = item.partition("\n")
+        lfs = lfs or key.lower() in _GIT_LFS_DOWNLOAD_KEYS  # usually in global or system config
         if scope in ("local", "worktree"):
             local.append((key.lower(), value))
     partial = any(
@@ -602,7 +634,7 @@ def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
         for k, v in local
     )
     sub, rest = (args[0], args[1:]) if args else ("", ())
-    network = partial or sub in _GIT_NETWORK_SUBCOMMANDS
+    network = partial or sub in _GIT_NETWORK_SUBCOMMANDS or (lfs and sub in _GIT_SMUDGE_SUBCOMMANDS)
     signs = (
         sub in _GIT_SIGNING_SUBCOMMANDS
         or _git_option(rest, "--show-signature")
@@ -629,6 +661,15 @@ def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
             return key
         if _GIT_DIFF_KEYS.fullmatch(key) and not _git_shows_diffs(args):
             return key
+        # worktree remove runs `git status` in the other worktree, whose own config.worktree
+        # is not listed here.
+        if (
+            sub == "worktree"
+            and "remove" in rest
+            and key == "extensions.worktreeconfig"
+            and value.lower() not in ("false", "no", "off", "0")
+        ):
+            return key
     return None
 
 
@@ -647,12 +688,25 @@ def _git_shows_diffs(args: Sequence[str]) -> bool:
     )
 
 
+def _git_parsed(args: Sequence[str]) -> Sequence[str]:
+    """The part of ``args`` git may still read as options: up to a "--" (or --end-of-options)
+    that does not follow an option. One that does may be that option's value (grep -e -- -O<cmd>),
+    so it ends nothing, as in :func:`check_options`."""
+    after_option = False
+    for i, a in enumerate(args):
+        if a in ("--", "--end-of-options"):
+            if not after_option:
+                return args[:i]
+            after_option = False
+        else:
+            after_option = _is_option_like(a)
+    return args
+
+
 def _git_option(args: Sequence[str], long: str, short: str = "", takes_value: str = "") -> bool:
     """``args`` (after the subcommand) pass ``long``, an abbreviation of it, or ``short`` in a
     short cluster; ``takes_value`` letters take the rest of their word (-msave, -Fv)."""
-    for a in args:
-        if a in ("--", "--end-of-options"):
-            return False
+    for a in _git_parsed(args):
         name = a.split("=", 1)[0]
         if a[:2] == "--" and len(name) > 2 and long.startswith(name):
             return True  # an ambiguous prefix is an error in git, so refusing it costs nothing
@@ -678,9 +732,7 @@ def _git_verbose(args: Sequence[str]) -> bool:
 def _git_submodule_diff(args: Sequence[str]) -> bool:
     """``args`` pass --submodule with a value other than short or log (diff runs `git diff`
     inside the submodule). Its value takes "="; a following "diff" is refused anyway."""
-    for i, a in enumerate(args):
-        if a in ("--", "--end-of-options"):
-            return False
+    for i, a in enumerate(_git_parsed(args)):
         name, eq, value = a.partition("=")
         if len(name) > 2 and "--submodule".startswith(name):
             if value.lower() not in ("", "short", "log"):
@@ -706,7 +758,7 @@ def _git_runs_option_command(args: Sequence[str]) -> bool:
         or (sub == "rebase" and _git_option(rest, "", "x", "sXCS"))
         # grep -O[<cmd>] / --open-files-in-pager[=<cmd>] runs <cmd> on the matching files
         or (sub == "grep" and _git_option(rest, "--open-files-in-pager", "O", "ABCefm"))
-        or (sub == "bisect" and words[:1] == ["run"])
+        or (sub == "bisect" and bool(rest) and rest[0] not in _GIT_BISECT_FORMS)
         or (sub == "clone" and _git_option(rest, "--config", "c", "obju"))
         or (sub in ("clone", "init") and _git_option(rest, "--template"))
         # global and system config live outside the roots and are not listed before a command,
@@ -762,14 +814,83 @@ def _git_submodule_names(keys: Sequence[str]) -> set[str]:
 def _git_ignore_submodules_off(args: Sequence[str]) -> bool:
     """``git *args`` passes --ignore-submodules=none/untracked, which looks inside submodules.
     A bare --ignore-submodules means all."""
-    for a in args[1:]:
-        if a in ("--", "--end-of-options"):
-            return False
+    for a in _git_parsed(args[1:]):
         name, _, value = a.partition("=")
         if len(name) > 2 and "--ignore-submodules".startswith(name):
             if value.lower() not in ("", "dirty", "all"):
                 return True
     return False
+
+
+# These run `git status` inside a nested repository (a gitlink in the index) when they match it,
+# with that repository's own config and hooks and without the pins, whatever the ignore setting.
+_GIT_NESTED_BY_PATH = ("add", "stage", "rm")
+# These (and describe --dirty/--broken) do so only for a gitlink .gitmodules does not name, which the
+# per-name ignore pin cannot cover: they start diff-index or diff-files, which skip the general pin.
+_GIT_NESTED_UNNAMED = (
+    "stash", "rebase", "merge", "pull", "subtree", "svn", "p4", "cvsexportcommit",
+)  # fmt: skip
+_GIT_INDEX_BYTES = 64 << 20  # index listing; about 500 000 files, more is refused
+
+
+def _git_pathspecs(args: Sequence[str]) -> list[str]:
+    """The paths ``git *args`` (add, stage or rm) is limited to, or [] for the whole work tree."""
+    end = args.index("--") if "--" in args else len(args)
+    paths = [a for a in args[1:end] if not a.startswith("-")] + list(args[end + 1 :])
+    if (
+        "--end-of-options" in args
+        or any(p.startswith(":") for p in paths)  # magic: ":/" is the top, ":!x" excludes
+        or _git_option(args[1:], "--pathspec-from-file")
+    ):
+        return []
+    return paths
+
+
+def _git_nested_checkout(tree: str, path: bytes) -> bool:
+    """The gitlink ``path`` is checked out as a repository; without one git runs nothing there."""
+    try:
+        return os.path.lexists(os.path.join(tree, os.fsdecode(path), ".git"))
+    except UnicodeDecodeError:  # Windows: git maps such a name in its own way
+        return True
+
+
+def _git_late_include(
+    listing: bytes, args: Sequence[str], env: Mapping[str, str], roots: Sequence[str]
+) -> bool:
+    """The repository's config includes a file that ``git *args`` could itself bring in."""
+    if not args or args[0] not in _GIT_LATE_CONFIG_SUBCOMMANDS:
+        return False
+    fields = listing.decode("utf-8", "replace").split("\0")
+    for scope, item in zip(fields[::2], fields[1::2], strict=False):
+        key, _, value = item.partition("\n")
+        if key.lower() == "include.path" and scope in ("local", "worktree"):
+            if value.startswith("~/"):
+                value = env["HOME"] + value[1:] if env.get("HOME") else ""
+            if not _safe_entry(value, roots):  # a relative path: beside the repository's config
+                return True
+    return False
+
+
+def _git_global_config_in_roots(env: Mapping[str, str], roots: Sequence[str]) -> bool:
+    """git run with ``env`` reads its global config from a file the agent can write."""
+    names = {k.upper(): v for k, v in env.items()} if os.name == "nt" else env
+    if "GIT_CONFIG_GLOBAL" in names:  # the constructor checked it, and git reads no other
+        return False
+    homes = [names["HOME"]] if "HOME" in names else []
+    if os.name == "nt":
+        if not names.get("HOME"):  # Git for Windows sets HOME from these
+            if "HOMEDRIVE" in names and "HOMEPATH" in names:
+                homes.append(names["HOMEDRIVE"] + names["HOMEPATH"])
+            if "USERPROFILE" in names:
+                homes.append(names["USERPROFILE"])
+    files = [
+        os.path.join(h, *f) for h in homes for f in ((".gitconfig",), (".config", "git", "config"))
+    ]
+    if names.get("XDG_CONFIG_HOME"):
+        files.append(os.path.join(names["XDG_CONFIG_HOME"], "git", "config"))
+    if os.name == "nt" and names.get("APPDATA"):
+        files.append(os.path.join(names["APPDATA"], "Git", "config"))
+    return not all(_safe_entry(f, roots) for f in files)
 
 
 def _safe_entry(entry: str, roots: Sequence[str]) -> bool:
@@ -1355,6 +1476,7 @@ class SafeCommandRunner:
         workdir: str,
         executable: str | None = None,
         child_env: Mapping[str, str] | None = None,
+        limit: int | None = None,
     ) -> tuple[bytes, bytes, int, bool, bool]:
         """Run ``argv`` and read its output incrementally, stopping the process at the cap.
 
@@ -1362,7 +1484,7 @@ class SafeCommandRunner:
         then lets us truncate it, so a command that prints gigabytes exhausts the host's memory
         before ``max_output_bytes`` is ever consulted.
         """
-        limit = self.max_output_bytes
+        limit = self.max_output_bytes if limit is None else limit
         # Windows: keep the checked cwd from being swapped for a junction until the child has
         # it. The child opens its own cwd handle only during startup, after resume, so this is
         # held until the run ends; the child's own handle blocks renames for as long anyway.
@@ -1538,6 +1660,9 @@ class SafeCommandRunner:
         git_globals: list[str] = []
         if os.path.splitext(os.path.basename(exe))[0].lower() == "git":
             child_env = _git_env(self._env)
+            if _git_global_config_in_roots(self._env, self.cwd_roots):
+                # HOME stays: other tools and git's own identity lookup use it.
+                child_env["GIT_CONFIG_GLOBAL"] = os.devnull  # git cannot open _NULL_PROGRAM
             # Every check below reads args[0] as the subcommand, so only global options that
             # change nothing git runs or reads may come first (-c, -C, --exec-path, --git-dir
             # and the rest would undo the checks or leave cwd_roots).
@@ -1570,14 +1695,41 @@ class SafeCommandRunner:
             elif args and args[0] in ("cat-file", "grep") and any(map(_git_convert_option, args)):
                 # grep refuses options after its pattern, so these two can't take ours last.
                 raise CommandDenied(f"git {args[0]} may not run textconv or filter drivers")
+            if args and args[0] in ("diff-files", "diff-index"):
+                # They skip the diff.ignoreSubmodules pin. First, so a caller's "all" still wins;
+                # none and untracked are refused below.
+                args = [args[0], "--ignore-submodules=dirty", *args[1:]]
 
-        def start(argv: list[str]) -> tuple[bytes, bytes, int, bool, bool]:
+        def start(
+            argv: list[str], limit: int | None = None
+        ) -> tuple[bytes, bytes, int, bool, bool]:
             if self._prefix:  # the prefix cds to workdir; unshare then starts argv0 by path
                 return self._run_bounded(
-                    [*self._prefix, workdir, *argv], workdir, child_env=child_env
+                    [*self._prefix, workdir, *argv], workdir, child_env=child_env, limit=limit
                 )
             # exec the checked file itself, whatever happens to the link later
-            return self._run_bounded(argv, workdir, executable=exe, child_env=child_env)
+            return self._run_bounded(
+                argv, workdir, executable=exe, child_env=child_env, limit=limit
+            )
+
+        def nested(paths: Sequence[str], tree: str) -> list[str]:
+            """The checked-out nested repositories that ``paths`` (all, if empty) match."""
+            # git matches the paths itself, as the command will; "sub/" must match "sub" too.
+            spec = [*git_globals, "ls-files", "-s", "-z", "--full-name", "--"]
+            spec += [*paths, *(p.rstrip("/\\") or p for p in paths)]
+            if not paths:
+                spec = ["-C", tree, "ls-files", "-s", "-z"]
+            out, err, code, timed_out, overflow = start([argv0, *spec], _GIT_INDEX_BYTES)
+            if code != 0 or timed_out or overflow:
+                raise CommandDenied(
+                    "git may not run: its index could not be listed: "
+                    + err[-300:].decode("utf-8", "replace")
+                )
+            entries = [e.partition(b"\t") for e in out.split(b"\0")]
+            links = {path for mode, _, path in entries if mode[:6] == b"160000"}
+            return sorted(
+                p.decode("utf-8", "surrogateescape") for p in links if _git_nested_checkout(tree, p)
+            )
 
         if child_env is not None:
             # git config only reads config files; it runs no fsmonitor, hook or driver.
@@ -1592,6 +1744,11 @@ class SafeCommandRunner:
             key = _git_command_key(out, args)
             if key is not None:
                 raise CommandDenied(f"git may not run: the repository config sets {key}")
+            if _git_late_include(out, args, self._env, self.cwd_roots):
+                raise CommandDenied(
+                    f"git {args[0]} may not run: the repository config includes a file inside "
+                    "the allowed roots, which the command could change after this check"
+                )
             if _git_ignore_submodules_off(args):
                 raise CommandDenied("git may not look inside submodules (--ignore-submodules)")
             fields = out.decode("utf-8", "replace").split("\0")
@@ -1620,8 +1777,9 @@ class SafeCommandRunner:
                         f"git may not run: its work tree or git directory {path!r} is outside "
                         "the allowed roots"
                     )
+            tree = os.fsdecode(top[0].rstrip(b"\r\n"))
             if top[2] == 0:  # not 0: no work tree, so no submodule to look into
-                gitmodules = os.path.join(top[0].decode("utf-8", "replace").strip(), ".gitmodules")
+                gitmodules = os.path.join(tree, ".gitmodules")
                 # git reads .gitmodules from the work tree, else the index, else HEAD.
                 sources = (
                     [["-f", gitmodules]]
@@ -1643,9 +1801,31 @@ class SafeCommandRunner:
                         )
             if len(names) > _GIT_SUBMODULE_CAP:
                 raise CommandDenied(f"git may not run: more than {_GIT_SUBMODULE_CAP} submodules")
+            if any("\ufffd" in n for n in names):  # not UTF-8: the pin would miss the real name
+                raise CommandDenied("git may not run: a submodule name is not valid UTF-8")
             child_env = _git_env(
                 child_env, [(f"submodule.{n}.ignore", "dirty") for n in sorted(names)]
             )
+            if top[2] == 0 and args:
+                found: list[str] = []
+                if args[0] in _GIT_NESTED_BY_PATH:
+                    found = nested(_git_pathspecs(args), tree)
+                elif args[0] in _GIT_NESTED_UNNAMED or (
+                    args[0] == "describe"
+                    and any(_git_option(args[1:], o) for o in ("--dirty", "--broken"))
+                ):
+                    found = nested((), tree)
+                    # Fails for a path that .gitmodules does not name; it runs nothing inside.
+                    specs = [f":(top,literal){p}" for p in found]
+                    if found and len(found) <= _GIT_SUBMODULE_CAP:
+                        status = start([argv0, "submodule", "status", "--", *specs])
+                        if status[2] == 0 and not status[4]:
+                            found = []
+                if found:
+                    raise CommandDenied(
+                        f"git {args[0]} may not run: it would run git inside the nested "
+                        f"repository {found[0]!r}, whose own config and hooks are not checked"
+                    )
         argv = [argv0, *git_globals, *args]
         out, err, code, timed_out, overflow = start(argv)
 

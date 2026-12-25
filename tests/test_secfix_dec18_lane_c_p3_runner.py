@@ -44,7 +44,7 @@ def test_git_option_command_refused(args):
         ["grep", "-n", "x"],
         ["grep", "-eO", "x"],  # -e takes "O" as the pattern
         ["grep", "-A3", "x"],
-        ["grep", "-n", "--", "-O"],
+        ["grep", "-n", "x", "--", "-O"],
         ["log", "-O", "order.txt"],  # log -O<orderfile> reads a file, runs nothing
         ["bisect", "start", "HEAD", "HEAD~1"],
         ["bisect", "good"],

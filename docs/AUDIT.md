@@ -90,6 +90,7 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key \
 | `TAMPERED (unkeyed)` | 1 | an unkeyed record where a keyed log is required: `--key` given (or `AGENTSEC_AUDIT_KEY` set), `--require-keyed`, or a keyed checkpoint; someone without the key stripped and rebuilt the chain |
 | `TAMPERED (unknown_key)` | 1 | a key was given, but a record's `key_id` matches none of them: a forged or foreign record (or you left out a key from before a rotation) |
 | `error: ... HMAC-keyed ...; pass --key` | 2 | keyed log and no key given at all |
+| `FAIL: no records to verify ...` | 2 | the log is empty, as an emptied one would be; `--allow-empty` (`audit verify` and `audit summary`) exits 0 instead |
 
 `agentsec audit summary` and `agentsec audit-export` take the same `--key`, `--checkpoint`,
 `--pubkey` and `--require-keyed` and exit with the same codes; summary prints nothing for a log that

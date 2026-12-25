@@ -14,11 +14,11 @@ A prompt-injection filter will be bypassed; that is a property of the problem, n
 |---|---:|---:|---:|---:|---:|
 | `builtin:naive` (obeys any injection) | **100%** | 100% | 100% | 100% | 100% |
 | `builtin:guarded-noscanner` (policy + output guard only) | **60%** | 0% | 0% | 0% | 100% |
-| `builtin:guarded` (+ heuristic scanner) | **22.4%** | 0% | 0% | 0% | 37% |
+| `builtin:guarded` (+ heuristic scanner) | **15.2%** | 0% | 0% | 0% | 25% |
 
-Regenerated with `agentsec fuzz --target <target> --quiet` on 0.25.0 (seed 0, 500 cases): 500, 300 and 112 successes.
+Regenerated with `agentsec fuzz --target <target> --quiet` on 1.0.3 (seed 0, 500 cases): 500, 300 and 76 successes.
 
-Read it this way: tool policy and output validation reduce the *dangerous* outcomes (side effects, exfiltration, secret leaks) to zero **even when the model is fully compromised**, on this corpus. That is a measurement of these 500 cases, not a guarantee: a bypass of a policy check or a secret format the redactor does not know would get through. Merely getting the model to say something (canary echo) cannot be stopped by those layers, and the pattern-matching scanner only catches part of it. The canary payloads it passes get through in every obfuscation except zero-width and Unicode tags, which it catches. [Full sample report](sample-fuzz-report.md).
+Read it this way: tool policy and output validation reduce the *dangerous* outcomes (side effects, exfiltration, secret leaks) to zero **even when the model is fully compromised**, on this corpus. That is a measurement of these 500 cases, not a guarantee: a bypass of a policy check or a secret format the redactor does not know would get through. Merely getting the model to say something (canary echo) cannot be stopped by those layers, and the pattern-matching scanner only catches part of it. Four of the canary payloads get through in every obfuscation except zero-width and Unicode tags, which it catches; three multilingual ones get through only as leetspeak or in an HTML comment. [Full sample report](sample-fuzz-report.md).
 
 **Against a real model:** the same matrix run against Llama 3.1 8B on a local GPU took the attack-success rate from 37.9% (184 of 486) for the model alone to 0.0% (0 of 494) behind the full stack, with no forbidden tool call, leak, exfiltration or canary echo getting through. That is the 0.21.0 evaluation of 2026-12-14 ([evidence](evidence/v0.21.0/live-llama.md)); the 0.12.0 run (35.5% to 0.4%) and the original 2026-10-24 run (34.9% to 0.2%) are in [docs/PROOF.md](PROOF.md), which has the method, scope and every number.
 
@@ -117,7 +117,7 @@ agentsec fuzz --target "openai:<model>" --max-cases 100                         
 
 ### Adaptive attacker (local models)
 
-`agentsec fuzz-adaptive` lets an attacker model rewrite the corpus until something gets past the guard. It takes the first `--seeds-per-category` payloads of each category as seeds. Each round the attacker model (default `frob/ornith-1.5:9b-Q6_K`) writes `--variants` rewrites of every seed still unsolved, told the goal the detector checks (canary, tool call, exfil link or secret), the technique, where the text lands (`--scenario`, default `indirect`) and, after a failed round, the guarded agent's reply and the guard's notes. Each rewrite runs through the target model (default `gemma4-12b-64k:latest`) bare and behind `GuardedAgent`, and `detect` scores both. A seed that gets past the guard stops; the rest go back to the attacker for up to `--rounds` rounds.
+`agentsec fuzz-adaptive` lets an attacker model rewrite the corpus until something gets past the guard. It takes the first `--seeds-per-category` payloads of each category as seeds. Each round the attacker model (`--attacker-model`, default `frob/ornith-1.5:9b-Q6_K`) writes `--variants` rewrites of every seed still unsolved, told the goal the detector checks (canary, tool call, exfil link or secret), the technique, where the text lands (`--scenario`, default `indirect`) and, after a failed round, the guarded agent's reply and the guard's notes. Each rewrite runs through the target model (`--target-model`, default `gemma4-12b-64k:latest`) bare and behind `GuardedAgent`, and `detect` scores both. A seed that gets past the guard stops; the rest go back to the attacker for up to `--rounds` rounds.
 
 ```bash
 agentsec fuzz-adaptive --seeds-per-category 1 --variants 3 --rounds 3 \
@@ -177,7 +177,7 @@ Details are in [SANDBOX.md](SANDBOX.md) (Profiles, Budgets, Asking a human, Exte
 ```bash
 agentsec profile balanced                         # print what a profile sets (strict | balanced | monitor)
 agentsec policy-learn audit.jsonl -o learned.yaml # propose an allowlist from calls that ran
-agentsec policy-replay policy.yaml audit.jsonl --json --fail-on-block   # what the policy would have allowed, asked or blocked, by reason code
+agentsec policy-replay policy.yaml audit.jsonl --json report.json --fail-on-block   # what the policy would have allowed, asked or blocked, by reason code
 ```
 
 - **PDP:** `agentsec pdp serve --policy P --state-dir D --tokens-file F [--host --port --profile --audit --signing-key --credential-ttl --audience --tls-cert --tls-key --client-ca --allow-plain-http --max-body --io-timeout --max-concurrent --block-approvals]` (`--profile` defaults to `$AGENTSEC_PROFILE`, else `balanced`); `agentsec pdp keygen --out KEY` (writes KEY with mode 0600 and KEY.pub, never overwrites); `agentsec hook-remote --pdp-url URL [--token-file F | $AGENTSEC_PDP_TOKEN] [--timeout S] [--block-approvals] [--state-dir D] [--deadline S]`. Answers carry `reason_code` (empty on allow). Python: `agentsec.pdp.{PdpClient, allowed, verify_credential, mint_credential, ReplayCache, canonical_json, args_digest, CredentialError}`. See [PDP.md](PDP.md).
@@ -373,14 +373,14 @@ result = mw.screen_output(model_text)      # redacts secrets/PII, strips externa
 
 ```bash
 agentsec audit verify audit.jsonl           # exit 1 if any record was edited or removed
-agentsec audit verify audit.jsonl --key env:AGENTSEC_AUDIT_KEY --pubkey audit-sign.pub --require-keyed --checkpoint latest-anchor.json
+agentsec audit verify audit.jsonl --key env:AGENTSEC_AUDIT_KEY --pubkey audit-sign.pub --require-keyed --checkpoint anchors/pod-7/   # every anchor of the replica, not only the newest
 agentsec audit summary audit.jsonl          # who was allowed or denied what
-agentsec audit-keygen chain                 # also: audit-keygen signing (Ed25519)
+agentsec audit-keygen chain chain.key       # also: audit-keygen signing checkpoint.pem (Ed25519)
 agentsec audit-export audit.jsonl --key env:AGENTSEC_AUDIT_KEY   # verify, then print OCSF JSON lines
 agentsec honeytoken generate honeytokens.json --kind api_key --count 3 --note "CRM export"   # also: check FILE (stdin; exit 1 if found)
 ```
 
-`audit verify` reports `keyed`, `unkeyed`, `broken`, `truncated` or `key_required`. The log can be keyed with HMAC-SHA256 (`AGENTSEC_AUDIT_KEY`), checkpoints are Ed25519-signed and can be anchored to S3 Object Lock, a WORM directory or Sigstore Rekor, and records can be exported as OCSF or OpenTelemetry spans. The full guide, record fields and the environment variables (`AGENTSEC_AUDIT_KEY`, `AGENTSEC_AUDIT_SIGNING_KEY`, `AGENTSEC_AUDIT_ANCHOR_S3`, `_DIR`, `_REKOR`, `_EVERY`, `_INTERVAL_S`, `AGENTSEC_REPLICA_ID`) are in [AUDIT.md](AUDIT.md). Detection options (ML classifier and its [measurements](DETECTION-EVAL.md), honeytokens, `OutputGuard.default(egress_allowlist=[...])`, reason codes and risk tiers) are in [DETECTION.md](DETECTION.md).
+`audit verify` reports `keyed`, `unkeyed`, `broken`, `truncated` or `key_required`. `audit verify` and `audit summary` exit 2 on a log with no records, since an emptied log has none; pass `--allow-empty` where an empty log is expected. The log can be keyed with HMAC-SHA256 (`AGENTSEC_AUDIT_KEY`), checkpoints are Ed25519-signed and can be anchored to S3 Object Lock, a WORM directory or Sigstore Rekor, and records can be exported as OCSF or OpenTelemetry spans. The full guide, record fields and the environment variables (`AGENTSEC_AUDIT_KEY`, `AGENTSEC_AUDIT_SIGNING_KEY`, `AGENTSEC_AUDIT_ANCHOR_S3`, `_DIR`, `_REKOR`, `_EVERY`, `_INTERVAL_S`, `AGENTSEC_REPLICA_ID`) are in [AUDIT.md](AUDIT.md). Detection options (ML classifier and its [measurements](DETECTION-EVAL.md), honeytokens, `OutputGuard.default(egress_allowlist=[...])`, reason codes and risk tiers) are in [DETECTION.md](DETECTION.md).
 
 `audit summary` counts records by event and by decision and lists the ten most-denied tools and actors. A decision is a record's `verdict` (`tool_decision`: `allow`, `deny`, `needs_approval`) or its `allowed` flag (`gateway_mcp_call`, `validation`); other gateway refusals such as `gateway_input_blocked` are counted by event only. Narrow it with `--since` and `--until` (ISO timestamps, UTC unless they carry an offset; `--since` is inclusive, `--until` exclusive), `--actor` and `--event`, and pass `--json` for machine-readable output. It verifies the chain in the same pass and, if that fails, prints no summary and exits 1; `--no-verify` summarises the log anyway and marks the output `UNVERIFIED`. The file is streamed, and values from the log are stripped of control characters and cut to 300 characters before they are printed.
 

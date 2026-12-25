@@ -6,7 +6,7 @@ Where the implementation differs from the text below:
 - The rollback floor is kept in its own `egress.state_file`, not the bundle's state file, so the bundle state format is unchanged.
 - `egress_blocked` has no `enforced` field: the record is written by `ToolGuard`, which does not know the group's mode. The request's `gateway_request` record carries `mode`.
 - Metrics: matches count under the existing `agentsec_gateway_events_total{event="egress_blocked"}` rather than a per-list counter; per-list age is `agentsec_gateway_blocklist_age_seconds{list}`. `/readyz` lists stale ones.
-- The admin dashboard, with its "Egress feeds" table, was removed in 0.26.0. Where the text below names the dashboard, use `/metrics` and the Grafana examples ([docs/GATEWAY.md](../GATEWAY.md#metrics-and-readiness)).
+- The admin dashboard, with its "Egress feeds" table, was removed in 0.26.0. Where the text below names the dashboard, use `/metrics` (`agentsec_gateway_blocklist_age_seconds`, see [docs/GATEWAY.md](../GATEWAY.md#metrics-and-readiness)); the Grafana example has no feed panel.
 
 ## Problem
 

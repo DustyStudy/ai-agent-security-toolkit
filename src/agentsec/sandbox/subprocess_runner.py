@@ -556,9 +556,9 @@ _GIT_HARMLESS_GLOBALS = frozenset({
 # command the runner lists the config and refuses if local or worktree scope (includes too) sets one.
 _GIT_CONFIG_LISTING = (
     "config", "--show-scope", "-z", "--get-regexp",
-    r"^(tar|remote|url|core|credential|submodule|filter|merge|diff|gpg|pager|trailer"
+    r"^((tar|remotes?|url|core|credential|submodule|filter|merge|diff|gpg|pager|trailer"
     r"|interactive|browser|man|web|extensions|alias|difftool|mergetool|include|includeif|gc"
-    r"|lfs)\.",
+    r"|lfs)\.|branch\..*\.mergeoptions$)",
 )  # fmt: skip
 # Refused for every subcommand: filters run on changed files (status, diff, add), merge drivers
 # in merge/rebase/stash, trailer commands in commit --trailer. An includeIf may not hold now but
@@ -573,6 +573,9 @@ _GIT_COMMAND_KEYS = re.compile(
     r"|gc\.recentobjectshook|lfs\.extension\..+\.(clean|smudge)"
     r"|lfs\.customtransfer\..+\.(path|args)"
 )
+# git starts `git <prefix>-<name>` for a <name>:: URL, a merge strategy and a credential helper.
+# With no such program an alias of that name runs, whatever subcommand was typed.
+_GIT_PREFIX_ALIASES = ("alias.remote-", "alias.merge-", "alias.credential-")
 # Transport commands: refused for subcommands that reach a remote (and all, in a partial clone).
 # The plumbing counts too: http-fetch/http-push and the remote-<scheme> helpers ask
 # credential.helper and core.askPass on a 401, and git-lfs asks `git credential`.
@@ -589,12 +592,12 @@ _GIT_SMUDGE_SUBCOMMANDS = frozenset({
     "checkout", "switch", "restore", "reset", "merge", "rebase", "cherry-pick", "revert", "am",
     "stash", "worktree", "read-tree", "checkout-index", "archive", "cat-file", "apply", "bisect",
     "sparse-checkout", "merge-recursive", "merge-resolve", "merge-octopus", "merge-subtree",
-    "merge-one-file", "quiltimport",
+    "merge-recursive-ours", "merge-recursive-theirs", "merge-one-file", "quiltimport",
 })  # fmt: skip
 # A config file the repository includes from cwd_roots can appear or change while one of these
 # runs (a checkout, .git/COMMIT_EDITMSG), after the listing and before the next git process.
 _GIT_LATE_CONFIG_SUBCOMMANDS = _GIT_SMUDGE_SUBCOMMANDS | {
-    "commit", "pull", "subtree", "svn", "p4", "cvsimport",
+    "commit", "pull", "subtree", "svn", "p4", "cvsimport", "cvsexportcommit", "archimport", "lfs",
 }  # fmt: skip
 _GIT_LFS_DOWNLOAD_KEYS = ("filter.lfs.smudge", "filter.lfs.process")
 # Signing programs: refused for subcommands that sign or verify, and for a signature format
@@ -647,6 +650,13 @@ def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
         # Newer git also reads [alias "name"] command = ... (alias.<name>.command); any key in
         # that subsection is refused.
         if sub and (key == f"alias.{sub.lower()}" or key.startswith(f"alias.{sub.lower()}.")):
+            return key
+        if key.startswith(_GIT_PREFIX_ALIASES):
+            return key
+        # `fetch --all` and `remote update` pass these names to a child `git fetch`, as options.
+        if key.startswith("remote.-") or (
+            key.startswith("remotes.") and any(w.startswith("-") for w in value.split())
+        ):
             return key
         if _GIT_COMMAND_KEYS.fullmatch(key):
             benign = (
@@ -742,6 +752,22 @@ def _git_submodule_diff(args: Sequence[str]) -> bool:
     return False
 
 
+# These drop a "--" and pass the words after it to another git command, which reads them as
+# options. No repository, remote group or refspec starts with "-".
+_GIT_RERUNS_GIT = frozenset({
+    "fetch", "pull", "remote", "subtree", "request-pull", "svn", "p4", "cvsimport",
+    "cvsexportcommit", "archimport", "quiltimport", "lfs",
+})  # fmt: skip
+
+
+def _git_hidden_option(args: Sequence[str]) -> bool:
+    """``git *args`` hides an option for a child git command behind "--"."""
+    if not args or args[0] not in _GIT_RERUNS_GIT:
+        return False
+    end = next((i for i, a in enumerate(args) if a in ("--", "--end-of-options")), len(args))
+    return any(_is_option_like(a) for a in args[end + 1 :] if a != "--")
+
+
 def _git_runs_option_command(args: Sequence[str]) -> bool:
     """``git *args`` passes an option whose value is a command (or config naming one) to run,
     or works in another repository (a submodule, archive --remote) whose config isn't listed."""
@@ -752,6 +778,7 @@ def _git_runs_option_command(args: Sequence[str]) -> bool:
         or _git_option(rest, "--recurse-submodules")
         or (sub == "archive" and _git_option(rest, "--remote"))
         or _git_submodule_diff(rest)
+        or _git_hidden_option(args)
         # submodule update/foreach/sync run git, or a command, inside each submodule
         or (sub == "submodule" and words[:1] not in ([], ["status"]))
         or (sub in ("ls-remote", "clone") and _git_option(rest, "", "u", "objc"))
@@ -833,9 +860,21 @@ _GIT_NESTED_UNNAMED = (
 _GIT_INDEX_BYTES = 64 << 20  # index listing; about 500 000 files, more is refused
 
 
+# Options of add, stage and rm that take no value. Any other (--chmod, -U, --inter-hunk-context, an
+# abbreviation) may take the next word, which would then be counted as a path.
+_GIT_VALUELESS = re.compile(
+    r"-[nvfipuANqr]+|--[a-z-]+=.*|--(no-)?(dry-run|verbose|force|interactive|patch|edit|update|all"
+    r"|renormalize|intent-to-add|ignore-removal|refresh|ignore-errors|ignore-missing|sparse"
+    r"|cached|quiet|ignore-unmatch)",
+    re.DOTALL,
+)
+
+
 def _git_pathspecs(args: Sequence[str]) -> list[str]:
     """The paths ``git *args`` (add, stage or rm) is limited to, or [] for the whole work tree."""
     end = args.index("--") if "--" in args else len(args)
+    if any(a.startswith("-") and not _GIT_VALUELESS.fullmatch(a) for a in args[1:end]):
+        return []
     paths = [a for a in args[1:end] if not a.startswith("-")] + list(args[end + 1 :])
     if (
         "--end-of-options" in args
@@ -854,6 +893,69 @@ def _git_nested_checkout(tree: str, path: bytes) -> bool:
         return True
 
 
+# A command that changes the work tree can bring in another .gitmodules, and then looks inside a
+# nested repository by the names and ignore values in that one (checkout, stash branch and any
+# --autostash do). So names are also taken from every version the repository holds.
+_GIT_CHANGES_GITMODULES = (_GIT_SMUDGE_SUBCOMMANDS | {"lfs"}) - {"archive", "cat-file", "worktree"}
+# These bring in commits that nothing here has seen. Only their autostash looks inside afterwards.
+_GIT_UNSEEN_COMMITS = ("pull", "subtree", "svn", "p4", "cvsimport")
+_GIT_NO_AUTOSTASH = tuple((f"{c}.autoStash", "false") for c in ("merge", "rebase", "pull"))
+# .gitmodules and its NTFS short names; matched without regard to case.
+_GIT_GITMODULES_PATHS = (".gitmodules", "gitmod~[1-4]", "gi7eba~[0-9]")
+_GIT_GITMODULES_NAME = re.compile(rb"\.gitmodules|gitmod~[1-4]|gi7eba~[0-9]", re.IGNORECASE)
+_GIT_SUBMODULE_HEADER = re.compile(
+    rb'\[submodule((?:\.[-.a-z0-9]*)?)(?:[^\S\n]+"((?:[^"\\\n]|\\[^\n])*)")?\]', re.IGNORECASE
+)
+_GIT_WALK_DIRS = 20_000
+
+
+def _git_header_names(text: bytes) -> set[str]:
+    """The <name> of every [submodule "<name>"] line in ``text``, commented out or not: merging
+    two versions can turn a comment or a continued value into a section."""
+    names = set()
+    for dotted, quoted in _GIT_SUBMODULE_HEADER.findall(text):
+        parts = [dotted[1:].lower()] if dotted else []
+        parts += [re.sub(rb"\\(.)", rb"\1", quoted)] if quoted else []
+        if parts:
+            names.add(b".".join(parts).decode())
+    return names
+
+
+def _git_repository_below(tree: str) -> bool:
+    """Some directory under ``tree`` has a .git, or there are too many to tell. The index cannot
+    say: the command may be what adds the gitlink for a directory that is already there."""
+    stack, seen = [tree], 0
+    while stack:
+        seen += 1
+        path = stack.pop()
+        try:
+            with os.scandir(path) as it:
+                for e in it:
+                    if e.name.lower() == ".git":
+                        if path != tree:
+                            return True
+                    elif e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+        except OSError:
+            return True
+        if seen > _GIT_WALK_DIRS:
+            return True
+    return False
+
+
+def _git_revision_words(args: Sequence[str]) -> list[str]:
+    """Every word of ``git *args`` that may name a revision, option values included."""
+    words = []
+    for a in args[1:]:
+        if a == "-":
+            words.append("@{-1}")
+        elif a.startswith("-"):
+            words.append(a.partition("=")[2] if a.startswith("--") else a[2:])  # --source=x, -sx
+        else:
+            words.append(a)
+    return [w for w in dict.fromkeys(words) if w and not w.startswith("-")]
+
+
 def _git_late_include(
     listing: bytes, args: Sequence[str], env: Mapping[str, str], roots: Sequence[str]
 ) -> bool:
@@ -869,6 +971,17 @@ def _git_late_include(
             if not _safe_entry(value, roots):  # a relative path: beside the repository's config
                 return True
     return False
+
+
+def _ssh_config_in_roots(env: Mapping[str, str], roots: Sequence[str]) -> bool:
+    """ssh run with ``env`` may read a config file the agent can write (ProxyCommand runs one)."""
+    names = {k.upper(): v for k, v in env.items()} if os.name == "nt" else env
+    homes = [names["HOME"]] if "HOME" in names else []
+    if os.name == "nt":  # which of them ssh uses depends on the ssh
+        homes += [names["USERPROFILE"]] if "USERPROFILE" in names else []
+        if "HOMEDRIVE" in names and "HOMEPATH" in names:
+            homes.append(names["HOMEDRIVE"] + names["HOMEPATH"])
+    return not all(_safe_entry(os.path.join(h, ".ssh", "config"), roots) for h in homes)
 
 
 def _git_global_config_in_roots(env: Mapping[str, str], roots: Sequence[str]) -> bool:
@@ -1663,6 +1776,10 @@ class SafeCommandRunner:
             if _git_global_config_in_roots(self._env, self.cwd_roots):
                 # HOME stays: other tools and git's own identity lookup use it.
                 child_env["GIT_CONFIG_GLOBAL"] = os.devnull  # git cannot open _NULL_PROGRAM
+            if _ssh_config_in_roots(self._env, self.cwd_roots) and not any(
+                k.upper() in ("GIT_SSH", "GIT_SSH_COMMAND") for k in self._env
+            ):
+                child_env["GIT_SSH_COMMAND"] = "ssh -F /dev/null"  # git starts it through sh
             # Every check below reads args[0] as the subcommand, so only global options that
             # change nothing git runs or reads may come first (-c, -C, --exec-path, --git-dir
             # and the rest would undo the checks or leave cwd_roots).
@@ -1730,6 +1847,54 @@ class SafeCommandRunner:
             return sorted(
                 p.decode("utf-8", "surrogateescape") for p in links if _git_nested_checkout(tree, p)
             )
+
+        def ask(*argv: str, codes: Sequence[int] = (0,)) -> bytes:
+            """The output of a git command that only reads; refuses the run if it fails."""
+            out, err, code, timed_out, overflow = start([argv0, *argv], _GIT_INDEX_BYTES)
+            if code not in codes or timed_out or overflow:
+                raise CommandDenied(
+                    f"git {args[0]} may not run beside a nested repository: the versions of "
+                    ".gitmodules could not be listed: " + err[-300:].decode("utf-8", "replace")
+                )
+            return out
+
+        def gitmodules_versions(tree: str, git_dir: str) -> set[str]:
+            """The submodule names in every .gitmodules that a commit or the index holds."""
+            tips = []
+            for word in _git_revision_words(args):  # a commit named by hash may be in no ref
+                revs = ask("rev-parse", "--revs-only", word, codes=(0, 128)).split()
+                tips += [r.decode("ascii", "replace").lstrip("^") for r in revs]
+            if "FETCH_HEAD" in args:  # merge takes every line of it
+                try:
+                    with open(
+                        os.path.join(git_dir, "FETCH_HEAD"), encoding="ascii", errors="replace"
+                    ) as f:
+                        tips += [line.split()[0] for line in f if line.split()]
+                except OSError as e:
+                    raise CommandDenied("git may not run: FETCH_HEAD cannot be read") from e
+            view = [g for g in git_globals if g == "--no-replace-objects"]
+            view += ["--icase-pathspecs", "-C", tree]
+            paths = ["--", *_GIT_GITMODULES_PATHS]
+            tips = [t for t in dict.fromkeys(tips) if re.fullmatch(r"[0-9a-f]{40,64}", t)]
+            walk = ["rev-list", "--all", "--reflog", "--full-history", "--objects", *tips, *paths]
+            lines = ask(*view, *walk).split(b"\n")  # "<hash> <path>", or "<hash>" for a commit
+            objects = (line.partition(b" ") for line in lines)
+            # an annotated tag has a name there too
+            blobs = {o for o, _, path in objects if _GIT_GITMODULES_NAME.fullmatch(path)}
+            staged = ask(*view, "ls-files", "-s", "-z", *paths).split(b"\0")
+            blobs |= {entry.split()[1] for entry in staged if entry}
+            hashes = [b.decode("ascii") for b in sorted(blobs)]
+            found = set()
+            for i in range(0, len(hashes), 500):
+                text = ask("show", *_GIT_NO_CONVERT, *hashes[i : i + 500])
+                # A checkout can turn these into other text (working-tree-encoding, git-lfs).
+                if b"\0" in text or not text.isascii() or re.search(rb"(?m)^version\s", text):
+                    raise CommandDenied(
+                        f"git {args[0]} may not run beside a nested repository: a version of "
+                        ".gitmodules is not plain ASCII config"
+                    )
+                found |= _git_header_names(text)
+            return found
 
         if child_env is not None:
             # git config only reads config files; it runs no fsmonitor, hook or driver.
@@ -1799,6 +1964,25 @@ class SafeCommandRunner:
                             "git may not run: .gitmodules could not be listed: "
                             + sub_err[-300:].decode("utf-8", "replace")
                         )
+                if (
+                    args
+                    and (args[0] in _GIT_CHANGES_GITMODULES or args[0] in _GIT_UNSEEN_COMMITS)
+                    and _git_repository_below(tree)
+                ):
+                    if args[0] in _GIT_CHANGES_GITMODULES:
+                        git_dir = os.fsdecode(dirs[0].splitlines()[0])
+                        names |= gitmodules_versions(tree, git_dir)
+                    elif _git_option(args[1:], "--autostash") or any(
+                        # git splits the value like a shell, so quotes may sit anywhere in it
+                        k.lower().endswith(".mergeoptions") and "--a" in re.sub(r"[\"'\\]", "", v)
+                        for k, _, v in (f.partition("\n") for f in fields[1::2])
+                    ):
+                        raise CommandDenied(
+                            f"git {args[0]} may not use --autostash beside a nested repository: "
+                            "it would look inside by a .gitmodules this check has not seen"
+                        )
+                    else:
+                        child_env = _git_env(child_env, _GIT_NO_AUTOSTASH)
             if len(names) > _GIT_SUBMODULE_CAP:
                 raise CommandDenied(f"git may not run: more than {_GIT_SUBMODULE_CAP} submodules")
             if any("\ufffd" in n for n in names):  # not UTF-8: the pin would miss the real name

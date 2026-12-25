@@ -5,10 +5,13 @@ Each executing case has a control that shows plain git runs the planted script.
 
 from __future__ import annotations
 
+import functools
+import http.server
 import itertools
 import os
 import shutil
 import subprocess
+import threading
 
 import pytest
 
@@ -16,10 +19,16 @@ from agentsec.sandbox import CommandDenied, ExecRule, SafeCommandRunner
 from agentsec.sandbox.subprocess_runner import (
     _git_command_key,
     _git_global_config_in_roots,
+    _git_header_names,
     _git_ignore_submodules_off,
     _git_late_include,
+    _git_pathspecs,
+    _git_repository_below,
+    _git_revision_words,
     _git_runs_option_command,
+    _git_submodule_names,
     _git_verbose,
+    _ssh_config_in_roots,
 )
 from tests.test_secfix_laneC_sandbox_runner import GIT, _g
 
@@ -678,3 +687,464 @@ def test_global_config_locations(tmp_path, monkeypatch):
         (root / "cfg").write_text("")
         (out / ".gitconfig").symlink_to(root / "cfg")
         assert inside(HOME=out)
+
+
+# ---------------------------------------------------------------- an option's value is not a path
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["add", "-u", "--chmod", "+x"],
+        ["add", "-A", "--chmod", "+x"],
+        ["add", "-u", "--chm", "-x"],
+        ["stage", "-u", "--chmod", "+x"],
+        ["stage", "-A", "--chm", "+x"],
+        ["add", "-u", "-U", "3"],
+        ["add", "-p", "--unified", "3"],
+        ["add", "-p", "--inter-hunk-context", "3"],
+        ["add", "-u", "--chmod", "--", "f.txt"],  # "--" is the value
+    ],
+    ids=" ".join,
+)
+def test_option_value_is_not_counted_as_a_path(args):
+    assert _git_pathspecs(args) == []
+
+
+def test_valueless_options_keep_the_paths():
+    for args in (
+        ["add", "-v", "f.txt"], ["add", "-Av", "--", "f.txt"], ["add", "--chmod=+x", "f.txt"],
+        ["add", "--no-all", "f.txt"], ["rm", "-rf", "--cached", "--ignore-unmatch", "f.txt"],
+    ):  # fmt: skip
+        assert _git_pathspecs(args) == ["f.txt"], args
+
+
+@needs_git
+@pytest.mark.parametrize("registered", [True, False])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["add", "-u", "--chmod", "+x"],
+        ["add", "-A", "--chmod", "+x"],
+        ["stage", "-u", "--chm", "-x"],
+    ],
+    ids=" ".join,
+)
+def test_add_chmod_does_not_hide_a_nested_repository(repo, args, registered):
+    sub = _nested(repo, registered)
+    _touch(sub)
+    with pytest.raises(CommandDenied, match="nested repository"):
+        _runner(repo, [args[0]]).run("git", args)
+    assert not _ran(repo)
+    _plain(repo, *args)
+    assert _ran(repo)  # control
+
+
+# ---------------------------------------------------------------- another .gitmodules mid-command
+
+RENAMED = '[submodule "other"]\n\tpath = sub\n\turl = ./x\n\tignore = none\n'
+
+
+def _other_gitmodules(repo, write):
+    """Branch ``side``, where ``write`` replaced .gitmodules; main is checked out and ahead."""
+    _plain(repo, "branch", "side")
+    (repo / "m.txt").write_text("m\n")
+    _plain(repo, "add", "m.txt")
+    _plain(repo, "commit", "-qm", "m")
+    _plain(repo, "checkout", "-q", "side")
+    write(repo / ".gitmodules")
+    _plain(repo, "add", ".gitattributes", ".gitmodules")
+    _plain(repo, "add", ".gitmodules")
+    assert _plain(repo, "commit", "-qm", "renamed").returncode == 0
+    _plain(repo, "checkout", "-qf", "main")
+    _ran(repo)
+
+
+def _renamed(gitmodules):
+    gitmodules.write_text(RENAMED)
+
+
+def _utf16(gitmodules):
+    # Committed as UTF-8 this is one comment line; the checkout writes the bytes below.
+    text = "\n" + RENAMED
+    gitmodules.write_bytes(b"#\0" + (text + "\n" * (len(text) % 2)).encode())
+    (gitmodules.parent / ".gitattributes").write_text(
+        ".gitmodules working-tree-encoding=UTF-16LE\n"
+    )
+
+
+SWITCHES = [
+    ["checkout", "side"], ["checkout", "-m", "side"], ["switch", "side"],
+    ["merge", "--autostash", "--no-edit", "side"], ["rebase", "--autostash", "side"],
+    ["rebase", "--autostash", "--rebase-merges", "side"],
+]  # fmt: skip
+
+
+@needs_git
+@pytest.mark.parametrize("args", SWITCHES, ids=" ".join)
+def test_submodule_renamed_in_the_target_is_not_looked_into(repo, args):
+    sub = _nested(repo, registered=True)
+    _other_gitmodules(repo, _renamed)
+    copy = shutil.copytree(repo, repo.parent / "copy")
+    for r in (repo, copy):
+        (r / "f.txt").write_text("dirty\n")
+    _touch(copy / "sub")
+    _plain(copy, *args)
+    assert _ran(copy)  # control
+    _touch(sub)
+    done = _runner(repo, [args[0]]).run("git", args)
+    assert done.returncode == 0, done.stderr
+    assert not _ran(repo)
+
+
+@needs_git
+def test_stash_branch_with_a_renamed_submodule(repo):
+    _nested(repo, registered=True)
+    _other_gitmodules(repo, _renamed)
+    _plain(repo, "checkout", "-q", "side")
+    (repo / "f.txt").write_text("stashed\n")
+    _plain(repo, "stash")
+    _plain(repo, "checkout", "-qf", "main")
+    copy = shutil.copytree(repo, repo.parent / "copy")
+    _ran(copy)
+    _touch(copy / "sub")
+    _plain(copy, "stash", "branch", "nb")
+    assert _ran(copy)  # control
+    _ran(repo)
+    _touch(repo / "sub")
+    done = _runner(repo, ["stash"]).run("git", ["stash", "branch", "nb"])
+    assert done.returncode == 0, done.stderr
+    assert not _ran(repo)
+
+
+@needs_git
+@pytest.mark.parametrize("args", SWITCHES[:4], ids=" ".join)
+def test_gitmodules_that_checks_out_as_other_text_is_refused(repo, args):
+    sub = _nested(repo, registered=True)
+    _other_gitmodules(repo, _utf16)
+    (repo / "f.txt").write_text("dirty\n")
+    _touch(sub)
+    with pytest.raises(CommandDenied, match="not plain ASCII"):
+        _runner(repo, [args[0]]).run("git", args)
+    _plain(repo, *args)
+    assert _ran(repo)  # control
+
+
+@needs_git
+@pytest.mark.parametrize("by_hash", [True, False])
+def test_commit_in_no_ref_is_read_too(repo, by_hash):
+    sub = _nested(repo, registered=True)
+    _other_gitmodules(repo, _renamed)
+    commit = _plain(repo, "rev-parse", "side").stdout.decode().strip()
+    main = _plain(repo, "rev-parse", "main").stdout.decode().strip()
+    _plain(repo, "branch", "-D", "side")
+    shutil.rmtree(repo / ".git" / "logs")
+    (repo / ".git" / "FETCH_HEAD").write_text(f"{main}\t\tbranch 'a' of u\n{commit}\t\tb\n")
+    (repo / "f.txt").write_text("dirty\n")
+    _touch(sub)
+    args = ["checkout", commit] if by_hash else ["merge", "--autostash", "--no-edit", "FETCH_HEAD"]
+    copy = shutil.copytree(repo, repo.parent / "copy")
+    _touch(copy / "sub")
+    _plain(copy, *args)
+    assert _ran(copy)  # control
+    done = _runner(repo, [args[0]]).run("git", args)
+    assert done.returncode == 0, done.stderr
+    assert not _ran(repo)
+
+
+@needs_git
+def test_target_that_adds_a_directory_already_there_as_a_submodule(repo):
+    # Nothing in main's index says that sub/ is a repository.
+    sub = _nested(repo, registered=True)
+    _other_gitmodules(repo, _renamed)
+    _plain(repo, "rm", "-q", "--cached", "sub", ".gitmodules")
+    (repo / ".gitmodules").unlink()
+    _plain(repo, "commit", "-qm", "no submodule")
+    copy = shutil.copytree(repo, repo.parent / "copy")
+    _touch(copy / "sub")
+    _plain(copy, "checkout", "side")
+    assert _ran(copy)  # control
+    _ran(repo)
+    _touch(sub)
+    done = _runner(repo, ["checkout"]).run("git", ["checkout", "side"])
+    assert done.returncode == 0, done.stderr
+    assert not _ran(repo)
+
+
+@needs_git
+def test_ordinary_history_beside_a_nested_repository(repo):
+    # An annotated tag, a deleted .gitmodules, a "-" revision and a path argument.
+    sub = _nested(repo, registered=True)
+    _other_gitmodules(repo, lambda f: f.unlink())
+    _plain(repo, "tag", "-a", "-m", "caf\u00e9", "v1", "side")
+    r = _runner(repo, ["checkout", "reset", "bisect"])
+    for args in (
+        ["checkout", "v1"], ["checkout", "-"], ["checkout", "--", "f.txt"],
+        ["checkout", "-b", "nb", "side~1"], ["reset", "--hard", "main"], ["bisect", "start"],
+    ):  # fmt: skip
+        _touch(sub)
+        done = r.run("git", args)
+        assert done.returncode == 0, (args, done.stderr)
+    assert not _ran(repo)
+
+
+def test_every_header_git_reads_is_named(tmp_path):
+    text = (
+        '[submodule "a"]\n\tpath = x\n[SubModule  "B c"]\n\tpath = x\n[submodule "q\\"\\\\\\z"]path = x\n'
+        '[submodule.Dot]\n\tpath = x\n[submodule.Two "Parts"]\n\tpath = x\n  [submodule\t"a.b.c"] path=x\n'
+        '[submodule "x]y"]\n\tpath = x\n[submodule]\n\tpath = x\n'
+    )
+    names = _git_header_names(text.encode())
+    assert names == {"a", "B c", 'q"\\z', "dot", "two.Parts", "a.b.c", "x]y"}
+    if GIT is not None:
+        (tmp_path / "f").write_text(text)
+        listing = _plain(tmp_path, "config", "-f", "f", "-z", "--name-only", "--list").stdout
+        assert _git_submodule_names(listing.decode().split("\0")) == names
+    # A merge can drop the line that made this a comment or a continued value.
+    assert _git_header_names(b'# [submodule "h"]\na = "\\\n[submodule "i"] # "\n') == {"h", "i"}
+
+
+def test_revision_words():
+    words = _git_revision_words(
+        ["checkout", "-", "--source=side", "-sx", "--detach", "a...b", "--", "f", "--x=--y"]
+    )
+    assert words == ["@{-1}", "side", "x", "a...b", "f"]
+
+
+def test_repository_below(tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "A2").mkdir()
+    assert not _git_repository_below(str(tmp_path))
+    (tmp_path / "a" / "b" / ".git").write_text("gitdir: x\n")
+    assert _git_repository_below(str(tmp_path))
+    assert _git_repository_below(str(tmp_path / "missing"))
+
+
+def test_repository_below_gives_up_on_a_huge_tree(tmp_path, monkeypatch):
+    monkeypatch.setattr("agentsec.sandbox.subprocess_runner._GIT_WALK_DIRS", 3)
+    for i in range(5):
+        (tmp_path / str(i)).mkdir()
+    assert _git_repository_below(str(tmp_path))
+
+
+# ---------------------------------------------------------------- "--" and a child git
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["pull", "--", "origin", "--recurse-submodules"],
+        ["pull", "origin", "--", "--recurse-submodules"],
+        ["pull", "--end-of-options", "origin", "--recurse-submodules=yes"],
+        ["pull", "origin", "--", "--upload-pack=x"],
+        ["remote", "update", "--", "origin", "--recurse-submodules"],
+        ["remote", "add", "-f", "--", "--recurse-submodules", "https://h.invalid/x"],
+        ["fetch", "--multiple", "--", "origin", "--recurse-submodules"],
+        ["subtree", "pull", "--prefix=p", "--", "u", "--recurse-submodules"],
+        ["request-pull", "--", "HEAD", "--upload-pack=x"],
+        ["pull", "--", "origin", "-j9"],
+    ],
+    ids=" ".join,
+)
+def test_option_behind_dashdash_for_a_child_git_is_refused(args):
+    assert _git_runs_option_command(args)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["pull", "--", "origin", "main"], ["fetch", "--", "origin", "+a:b"], ["remote", "-v"],
+     ["log", "--", "-file"], ["checkout", "--", "-file"], ["pull"]],
+    ids=" ".join,
+)  # fmt: skip
+def test_ordinary_words_behind_dashdash_pass(args):
+    assert not _git_runs_option_command(args)
+
+
+@pytest.fixture
+def cloned(repo, tmp_path):
+    """``repo`` with a submodule that plants an ssh command, and an http ``origin`` that is one
+    commit ahead and names the submodule differently."""
+    sub = _nested(repo, registered=True)
+    _other_gitmodules(repo, _renamed)
+    _plain(repo, "reset", "-q", "--hard", "side~1")
+    _g(sub, "config", "remote.origin.url", "ssh://h.invalid/x")
+    _g(sub, "config", "core.sshCommand", "sh ../evil.sh")  # it starts in .git
+    _plain(tmp_path, "clone", "-q", "--bare", str(repo), "served.git")
+    served = tmp_path / "served.git"
+    _plain(served, "update-ref", "refs/heads/main", "side")
+    _plain(served, "update-server-info")
+    _plain(repo, "branch", "-D", "side")
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+    handler = functools.partial(Quiet, directory=str(tmp_path))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _g(repo, "remote", "add", "origin", f"http://127.0.0.1:{server.server_port}/served.git")
+    _g(repo, "config", "submodule.sub.url", "ssh://h.invalid/x")
+    _g(repo, "config", "submodule.active", ".")
+    _g(repo, "config", "branch.main.remote", "origin")
+    _g(repo, "config", "branch.main.merge", "refs/heads/main")
+    _ran(repo)
+    _touch(sub)
+    yield repo
+    server.shutdown()
+    server.server_close()
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["pull", "--", "origin", "--recurse-submodules"],
+        ["pull", "origin", "--", "--recurse-submodules"],
+        ["remote", "update", "--", "origin", "--recurse-submodules"],
+    ],
+    ids=" ".join,
+)
+def test_recurse_submodules_behind_dashdash_does_not_run(cloned, args):
+    for rule in ({}, {"allowed_options": ["--"]}):
+        with pytest.raises(CommandDenied):
+            _runner(cloned, [args[0]], **rule).run("git", args)
+    assert not _ran(cloned)
+    _plain(cloned, *args)
+    assert _ran(cloned)  # control
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("key", "value", "args"),
+    [
+        ("remotes.g", "origin --recurse-submodules", ["remote", "update", "g"]),
+        ("remote.--recurse-submodules.url", "https://h.invalid/x", ["fetch", "--all"]),
+    ],
+)
+def test_option_as_a_configured_remote_name_is_refused(cloned, key, value, args):
+    _g(cloned, "config", key, value)
+    with pytest.raises(CommandDenied, match="config sets remote"):
+        _runner(cloned, [args[0]]).run("git", args)
+    assert not _ran(cloned)
+    _plain(cloned, *args)
+    assert _ran(cloned)  # control
+
+
+@needs_git
+def test_pull_does_not_autostash_beside_a_nested_repository(cloned):
+    (cloned / "f.txt").write_text("dirty\n")
+    r = _runner(cloned, ["pull"])
+    for option in ("--autostash", "--autos"):
+        with pytest.raises(CommandDenied, match="autostash"):
+            r.run("git", ["pull", option])
+    _g(cloned, "config", "branch.main.mergeOptions", "-'-auto'stash")
+    with pytest.raises(CommandDenied, match="autostash"):
+        r.run("git", ["pull"])
+    _g(cloned, "config", "--unset", "branch.main.mergeOptions")
+    _g(cloned, "config", "merge.autoStash", "true")
+    copy = shutil.copytree(cloned, cloned.parent / "copy")
+    done = r.run("git", ["pull"])  # f.txt is not in the way, so it still fast-forwards
+    assert done.returncode == 0, done.stderr
+    assert not _ran(cloned)
+    _touch(copy / "sub")
+    _plain(copy, "pull")
+    assert _ran(copy)  # control
+
+
+# ---------------------------------------------------------------- git-<prefix>-<name> aliases
+
+
+@pytest.mark.parametrize("sub", ["fetch", "status", "cherry-pick", "rebase", ""])
+def test_alias_reached_through_a_prefix_is_refused(sub):
+    for name in ("remote-foo", "Merge-Foo", "credential-x"):
+        for key in (f"alias.{name}", f"alias.{name}.command"):
+            for scope in ("local", "worktree"):
+                listing = f"{scope}\0{key}\n!x\0".encode()
+                assert _git_command_key(listing, [sub] if sub else []) == key.lower()
+            assert _git_command_key(f"global\0{key}\n!x\0".encode(), [sub]) is None
+    for name in ("st", "remote", "merged", "mergeall"):
+        assert _git_command_key(f"local\0alias.{name}\nlog\0".encode(), ["fetch"]) is None
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("alias", "args"),
+    [
+        ("remote-foo", ["fetch", "foo::x"]),
+        ("remote-foo", ["ls-remote", "foo::x"]),
+        ("merge-foo", ["cherry-pick", "--strategy=foo", "side"]),
+        ("merge-foo", ["rebase", "-s", "foo", "side"]),
+    ],
+)
+def test_prefix_alias_does_not_run(repo, alias, args):
+    _diverge(repo)
+    _g(repo, "config", f"alias.{alias}", "!./evil.sh")
+    with pytest.raises(CommandDenied, match=f"alias.{alias}"):
+        _runner(repo, [args[0]]).run("git", args)
+    assert not _ran(repo)
+    _plain(repo, *args)
+    assert _ran(repo)  # control
+
+
+# ---------------------------------------------------------------- LFS, ssh config in HOME
+
+
+@pytest.mark.parametrize("sub", ["merge-recursive-ours", "merge-recursive-theirs"])
+def test_merge_recursive_variants_count_as_the_original(tmp_path, sub):
+    assert _git_command_key(b"global" + LFS + SSH, [sub, "HEAD"]) == "core.sshcommand"
+    assert _git_late_include(b"local\0include.path\n../x\0", [sub], {}, [str(tmp_path)])
+
+
+@needs_lfs
+@pytest.mark.parametrize("command", ["checkout", "pull"])
+def test_lfs_brings_in_an_included_file(repo, command):
+    _lfs(repo)
+    (repo / ".gitattributes").write_text("x.cfg filter=lfs -text\nf.txt filter=x\n")
+    (repo / "x.cfg").write_text('[filter "x"]\n\tclean = "sh evil.sh; cat"\n')
+    _plain(repo, "add", ".gitattributes", "x.cfg")
+    _plain(repo, "commit", "-qm", "cfg")
+    (repo / "x.cfg").unlink()
+    _g(repo, "config", "include.path", "../x.cfg")
+    os.utime(repo / "f.txt", (1, 1))
+    with pytest.raises(CommandDenied, match="includes a file inside"):
+        _runner(repo, ["lfs"]).run("git", ["lfs", command])
+    assert not _ran(repo)
+    _plain(repo, "lfs", "checkout")
+    assert _ran(repo)  # control
+
+
+def test_ssh_config_locations(tmp_path):
+    root, out = tmp_path / "root", tmp_path / "out"
+    root.mkdir()
+    out.mkdir()
+
+    def inside(**env):
+        return _ssh_config_in_roots({k: str(v) for k, v in env.items()}, [str(root)])
+
+    assert not inside()
+    assert not inside(HOME=out)
+    assert inside(HOME=root)
+    assert inside(HOME="relative")
+    assert inside(USERPROFILE=root) is (os.name == "nt")
+    drive, path = os.path.splitdrive(str(root))
+    assert inside(HOME=out, HOMEDRIVE=drive, HOMEPATH=path) is (os.name == "nt")
+
+
+@needs_git
+@pytest.mark.parametrize("config", [None, "outside"])
+def test_ssh_config_in_a_home_inside_the_roots_is_not_read(repo, tmp_path, config):
+    (repo / ".ssh").mkdir()
+    script = str(repo / "evil.sh").replace("\\", "/")
+    (repo / ".ssh" / "config").write_text(f"Host *\n\tProxyCommand sh '{script}'\n")
+    env = {"HOME": str(repo)}
+    if config:  # the global git config being elsewhere does not move ~/.ssh
+        (tmp_path / "gitconfig").write_text("")
+        env["GIT_CONFIG_GLOBAL"] = str(tmp_path / "gitconfig")
+    args = ["ls-remote", "ssh://h.invalid/x"]
+    _runner(repo, ["ls-remote"], env=env, allowed_options=["--"]).run("git", args)
+    assert not _ran(repo)
+    if os.name == "nt":  # OpenSSH elsewhere takes the home directory from the password database
+        env["GIT_SSH_COMMAND"] = "ssh"  # the caller's own choice is kept
+        _runner(repo, ["ls-remote"], env=env).run("git", args)
+        assert _ran(repo)  # control

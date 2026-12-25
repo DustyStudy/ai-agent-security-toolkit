@@ -12,7 +12,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from agentsec.middleware.siem import HttpSink, SyslogSink
+from agentsec.middleware.cef import record_severity
+from agentsec.middleware.siem import HttpSink, SyslogSink, _stub
 
 # Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
 LIVE_S = 30.0  # also the sink connect timeout: loopback connects can stall under -n auto
@@ -64,6 +65,13 @@ def test_http_content_refusal_sends_a_bare_stub(status: int, rec: dict) -> None:
     assert len(bodies) == 3 and b"<script>" not in bodies[1]
     assert b"siem_stub" in bodies[1] and b'"seq":7' in bodies[1]
     assert b"siem_stub" not in bodies[2]
+
+
+@pytest.mark.parametrize("text", [True, False])
+def test_a_stub_keeps_the_stage_that_ranks_a_check_timeout(text: bool) -> None:
+    record = {**REC, "event": "gateway_check_timeout", "data": {"stage": "delivered"}}
+    stub = _stub(record, 1, text=text)
+    assert record_severity(stub, stub["event"], stub["data"]) == 8
 
 
 @pytest.mark.parametrize("status", [500, 503, 429])

@@ -28,6 +28,14 @@ def default_mode(profile: str) -> str:
     return "enforce" if profiles.enforcing(profile) else "monitor"
 
 
+def enforced_profile(profile: str, mode: str) -> str:
+    """The profile a group's checks take: ``profile``, but ``balanced`` where ``mode: enforce``
+    (always explicit under the monitor profile) wins over ``monitor``."""
+    if mode == "enforce" and not profiles.enforcing(profile):
+        return profiles.DEFAULT
+    return profile
+
+
 def tool_policy(raw: bytes | str, profile: str) -> Policy:
     """A tool policy YAML file, with ``profile`` filled in when the file names none, so the
     profile's argument checks, budgets and approval timeout apply (an explicit key wins)."""
@@ -37,6 +45,18 @@ def tool_policy(raw: bytes | str, profile: str) -> Policy:
     if not isinstance(data, dict):
         return Policy.from_dict(data)  # its own "must be a mapping" error, as before
     return load_policy(data, profile=profile)
+
+
+def mcp_tool_policy(raw: bytes | str, policy: Policy, profile: str) -> Policy | None:
+    """The enforcing copy of a monitor-profile ``policy`` for ``/mcp``, where the gateway itself
+    would run a call the policy refuses. None when ``policy`` enforces already.
+
+    Loaded again, not copied: the monitor profile filled in the ``strict`` limits."""
+    if not policy.monitor:
+        return None
+    from agentsec.policy import load_policy
+
+    return load_policy({**load_yaml_strict(raw), "profile": enforced_profile(profile, "enforce")})
 
 
 STREAM_MODES = {"buffer", "holdback"}
@@ -62,6 +82,8 @@ class GroupPolicy:
     result_guard: OutputGuard = field(
         default_factory=lambda: OutputGuard([DlpValidator(DEFAULT_DLP, "tool_results")])
     )
+    # What /mcp calls are checked under when ``policy`` runs under the monitor profile.
+    mcp_policy: Policy | None = None
 
 
 def stream_settings(output: dict[str, Any], where: str) -> tuple[str, int]:
@@ -98,7 +120,10 @@ def group_policy(
     dlp: DlpPolicy = DEFAULT_DLP,
     active_content: str = "block",
     markdown_renderer: str = "commonmark",
+    profile: str | None = None,
+    mcp_policy: Policy | None = None,
 ) -> GroupPolicy:
+    """``profile``: the gateway's resolved profile (None: the environment's, else balanced)."""
     protected = tuple(protected)
     if not isinstance(active_content, str) or active_content not in ACTIVE_CONTENT:
         raise ValueError(f"output.active_content must be one of {', '.join(ACTIVE_CONTENT)}")
@@ -150,6 +175,10 @@ def group_policy(
             dlp=dlp,
             active_content=ACTIVE_CONTENT[active_content],
             markdown_renderer=markdown_renderer,
+            # ``mode`` decides what is delivered. Left out, the guard would read the environment's
+            # profile again, and AGENTSEC_PROFILE=monitor would switch off an enforcing group.
+            report_only=False,
+            profile=enforced_profile(profiles.resolve(profile), mode),
         ),
         argument_guard=OutputGuard(arg_validators),
         block_on_injection=block_on_injection,
@@ -160,6 +189,7 @@ def group_policy(
         mcp=None if mcp is None else frozenset(mcp),
         dlp=dlp,
         result_guard=OutputGuard(result_validators),
+        mcp_policy=mcp_policy,
     )
 
 

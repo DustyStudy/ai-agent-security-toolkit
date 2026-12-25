@@ -71,8 +71,14 @@ class Reply:
         return out
 
 
-def http(method: str, path: str, body: Any = None, key: str | None = None) -> Reply:
-    headers = {"Content-Type": "application/json"}
+def http(
+    method: str,
+    path: str,
+    body: Any = None,
+    key: str | None = None,
+    content_type: str = "application/json",
+) -> Reply:
+    headers = {"Content-Type": content_type}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     data = None if body is None else json.dumps(body).encode()

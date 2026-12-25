@@ -8,8 +8,8 @@ Every item is pinned by digest, exact version or commit. No `:latest`, no ranges
 
 | Item | Pin | Source of truth |
 |---|---|---|
-| LiteLLM base image | `ghcr.io/berriai/litellm:v1.113.0@sha256:fa0193a7d76e0c23df25d7dc1012724a18e833267242572001a7b470f4e1c982` | The table in [LITELLM.md, Supported versions](../LITELLM.md#supported-versions); the `LITELLM_IMAGE` default in `examples/litellm/docker/Dockerfile` |
-| LiteLLM version string | `1.113.0` | `litellm._version.version` inside the image |
+| LiteLLM base image | `ghcr.io/berriai/litellm:v1.113.7@sha256:ff3f28debaf58575d18ea8fa4a096a32e583ad821bd0063788f4de7ad61946df` | The table in [LITELLM.md, Supported versions](../LITELLM.md#supported-versions); the `LITELLM_IMAGE` default in `examples/litellm/docker/Dockerfile` |
+| LiteLLM version string | `1.113.7` | `litellm._version.version` inside the image |
 | agentsec | `v1.0.2` (0.21.0 is the first release that contains `fc87e74`, PR 243). See below. | The tag you build from |
 | `agentsec-litellm` image | The digest of the image you build from `examples/litellm/docker/Dockerfile`, in your registry | Your build output |
 | Build stage image | `python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e` | The Dockerfile |
@@ -17,7 +17,7 @@ Every item is pinned by digest, exact version or commit. No `:latest`, no ranges
 | LiteLLM's own Python dependencies (PyYAML, jsonschema, and the rest) | Whatever the base image digest holds | The base image |
 | Policy, DLP, config files | SHA-256 of each file, compared at start (see [Stopping drift](#stopping-drift-in-your-deploy)) | Your deploy repository |
 
-`1.113.0rc1` (the `v1.113.0-rc.1` image) and `1.113.4` (PyPI, in-process tests only) are also tested. The POC image uses one base, `1.113.0`; the `[litellm]` extra and the CI lock pin `1.113.4`, which replaces orjson 3.13.0 (PYSEC-2026-4403 to -4406, no orjson fix) with meteorjson. The 1.113.0 base image still carries orjson 3.13.0.
+The image, the `[litellm]` extra and the CI lock all use `1.113.7`, the first 1.113 release with the fixes for GHSA-6g5v-v6mm-qqfv and three more LiteLLM advisories ([Supported versions](../LITELLM.md#supported-versions)). Earlier versions are refused. The 1.113.7 image carries meteorjson, not orjson.
 
 ### Which agentsec
 
@@ -36,11 +36,11 @@ Build from the release tag and pin the tag:
 
 - Build from `v1.0.2` and label the image with the tag's commit (`docker build --label org.opencontainers.image.revision=<sha>`). An image built from a later `main` commit also reports 1.0.2 until the next release, so the version string alone does not name the source: pin the tag, or the commit if you build from one.
 - The Docker path installs agentsec from the build context (`COPY src`, then a wheel), not from PyPI. The ghcr image of each agentsec release is the gateway (`agentsec serve`), not a LiteLLM image. There is no published `agentsec-litellm` image: you build it, so the digest you pin is yours.
-- Docker end-to-end evidence (67/67 on 1.113.0 and 1.113.0rc1) is dated 2026-12-10, before PR 243. The PR 243 tests run in-process against local fakes on 1.113.0. Run the Docker e2e suite on the commit or tag you pin before the POC relies on it (command in [LITELLM.md](../LITELLM.md#supported-versions)).
+- Docker end-to-end evidence on 1.113.7 (68 passed, 1 skipped) is dated 2026-12-24 and ran without an Enterprise license. Run the Docker e2e suite with your license, on the commit or tag you pin, before the POC relies on it (command in [LITELLM.md](../LITELLM.md#supported-versions)).
 
 ### Python dependencies and `--require-hashes`
 
-`requirements/requirements-litellm.txt` is the CI lock. It holds `litellm==1.113.4`, `litellm-enterprise==0.1.92`, `litellm-proxy==1.113.4`, `meteorjson==3.13.0` and the rest of the proxy's dependencies with hashes, plus pytest, mypy and the gateway extra. It does not hold agentsec. CI installs it, then agentsec with `--no-deps`:
+`requirements/requirements-litellm.txt` is the CI lock. It holds `litellm==1.113.7`, `litellm-enterprise==0.1.92.post1`, `litellm-proxy==1.113.7`, `meteorjson==3.13.0` and the rest of the proxy's dependencies with hashes, plus pytest, mypy and the gateway extra. It does not hold agentsec. CI installs it, then agentsec with `--no-deps`:
 
 ```bash
 python -m pip install --require-hashes -r requirements/requirements-litellm.txt
@@ -48,14 +48,14 @@ python -m pip install --no-deps --no-build-isolation -e .
 ```
 
 - The Docker POC does not use this file at run time. Its LiteLLM dependencies come from the base image digest.
-- For a pip-based deploy, treat the file as a reference: it carries dev tools. Make your own hash lock from `litellm[proxy]==1.113.4` the same way (`scripts/lock.py` shows the `uv pip compile --universal --generate-hashes` call), install it with `--require-hashes`, then install agentsec with `--no-deps`.
+- For a pip-based deploy, treat the file as a reference: it carries dev tools. Make your own hash lock from `litellm[proxy]==1.113.7` the same way (`scripts/lock.py` shows the `uv pip compile --universal --generate-hashes` call), install it with `--require-hashes`, then install agentsec with `--no-deps`.
 
 ## Why they move together
 
 - **The final-body gate wraps a LiteLLM method that is not a public hook.** agentsec wraps `Logging.pre_call` on the class, and wraps or reads several provider handlers (Ollama embeddings, Replicate chat, SageMaker TGI streams, the Bedrock CountTokens handlers). A LiteLLM change to any of them can leave a path the gate no longer sees.
-- **A LiteLLM version agentsec was not tested with does not start.** Only `1.113.0`, `1.113.0rc1` and `1.113.4` are in `TESTED_LITELLM`. On any other version, patch and rc releases included, the guardrail raises `AgentsecConfigError: agentsec: LiteLLM <version> is not a tested version (1.113.0, 1.113.0rc1, 1.113.4); see docs/LITELLM.md`. The preflight refuses it the same way, so the container exits before LiteLLM starts. No setting overrides this. For example, `ghcr.io/berriai/litellm:v1.113.1` exists upstream and reports `1.113.1`: it would be refused.
+- **A LiteLLM version agentsec was not tested with does not start.** Only `1.113.7` is in `TESTED_LITELLM`. On any other version, patch and rc releases included, the guardrail raises `AgentsecConfigError: agentsec: LiteLLM <version> is not a tested version (1.113.7); see docs/LITELLM.md`. The preflight refuses it the same way, so the container exits before LiteLLM starts. No setting overrides this. For example, `ghcr.io/berriai/litellm:v1.113.1` exists upstream and reports `1.113.1`: it would be refused.
 - **`LITELLM_RUST_FIRST` or `_LITELLM_GATEWAY_SUPERVISED` set to any value (empty and `false` included) stops startup.** LiteLLM's Rust gateway serves requests with no Python, so no hook and no gate runs there. Do not set either variable in the task definition or the compose file.
-- **agentsec checks LiteLLM's version string, not its digest.** A different image that reports `1.113.0` would start. Only your digest pin stops that.
+- **agentsec checks LiteLLM's version string, not its digest.** A different image that reports `1.113.7` would start. Only your digest pin stops that.
 - **The pins live in several files.** The extra, the lock, the Dockerfile and `TESTED_LITELLM` each name the version. They must change in one commit, or one of them tests something the others do not run.
 
 ## Upgrade procedure
@@ -120,7 +120,7 @@ This repository's Dependabot does not manage `requirements/`, so nothing propose
     "import importlib.metadata as m, litellm._version as v; print(v.version, m.version('ai-agent-security-toolkit'))"
   ```
 
-  It prints, for example, `1.113.4 1.0.0`. The first must be in `TESTED_LITELLM`. The second is the package version string only: for a build from a commit after the release it is still `0.25.0`, so compare the image's revision label too.
+  It prints, for example, `1.113.7 1.0.2`. The first must be in `TESTED_LITELLM`. The second is the package version string only: for a build from a commit after the release it is still `0.25.0`, so compare the image's revision label too.
 - **Check at start.** Four checks. None replaces another:
   1. The container is running and stays up. A failed preflight, or an untested LiteLLM, exits non-zero with `AgentsecConfigError` in the log. When the image's own entrypoint runs (no `entryPoint` or `entrypoint:` override), a start is itself proof that the LiteLLM version is in `TESTED_LITELLM` and that `LITELLM_RUST_FIRST` is unset. An override skips the preflight, and LiteLLM can then start with the guardrail rejected.
   2. The log has no "WITHOUT this guardrail" line. Empty output alone proves nothing, so use it with check 1.

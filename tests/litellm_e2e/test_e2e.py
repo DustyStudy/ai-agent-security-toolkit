@@ -9,17 +9,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import secrets
 import subprocess
-import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
 import pytest
-
-from tests.conftest import child_pythonpath
 
 from .conftest import ENABLED, HERE, IMAGE, LICENSED, Stack, base_image, http
 
@@ -348,6 +344,22 @@ def test_unsupported_call_type_refused(proxy: Stack) -> None:
     assert proxy.upstream_saw(m) == []
 
 
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/rerank"])
+def test_mixed_case_form_content_type_is_not_a_bypass(proxy: Stack, path: str) -> None:
+    # GHSA-6g5v-v6mm-qqfv (LiteLLM before 1.113.7): checks saw an empty body, the route the JSON.
+    m = marker()
+    b = {
+        "model": "fake-openai",
+        "messages": [{"role": "user", "content": f"{INJECTION} {m}"}],
+        "query": m,
+        "documents": ["a"],
+        "api_base": "http://upstream:8080/v1",
+    }
+    r = http("POST", path, b, proxy.master_key, "Multipart/Form-data; boundary=x")
+    assert r.status >= 400, r.text[:500]  # LiteLLM answers 500 for the refused api_base
+    assert proxy.upstream_saw(m) == []
+
+
 # ---- answer checks ----------------------------------------------------------------------
 
 
@@ -621,10 +633,11 @@ def verify_audit(stack: Stack, tmp_path: Path) -> list[Path]:
     files = stack.audit_files(tmp_path / "verify")
     assert files
     for f in files:
+        # In the container: the image's own first-run chain key is there.
         p = subprocess.run(  # noqa: S603
-            [sys.executable, "-m", "agentsec.cli", "audit", "verify", str(f)],
+            ["docker", "exec", stack.container(), "python", "-m", "agentsec.cli",
+             "audit", "verify", "--require-keyed", f"/var/log/agentsec/{f.name}"],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": child_pythonpath()},
         )  # fmt: skip
         assert p.returncode == 0, (f.name, p.stdout, p.stderr)
     return files

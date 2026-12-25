@@ -21,7 +21,7 @@ PATHS = [
     for m in ("litellm", "litellm_gate", "litellm_preflight", "litellm_rag")
 ]
 # Tested with this version. The one place to change it.
-LITELLM_PIN = "litellm[proxy]==1.113.4"
+LITELLM_PIN = "litellm[proxy]==1.113.7"
 
 
 def main() -> int:

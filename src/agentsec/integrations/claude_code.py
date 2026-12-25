@@ -37,10 +37,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
@@ -50,6 +52,8 @@ from typing import Any, Protocol
 
 from agentsec._files import PRIVATE, make_dirs, open_write
 from agentsec.integrations.claude_code_git import (
+    MAX_COMMENT_JOINS,
+    comment_views,
     commit_secrets,
     git_snapshot,
     join_lines,
@@ -62,7 +66,7 @@ from agentsec.middleware.injection import ScanResult
 from agentsec.sandbox import Policy, Session, ToolGuard
 from agentsec.sandbox.guard import TAINT_PREFIX as _TAINT_PREFIX
 from agentsec.sandbox.guard import Decision, Verdict
-from agentsec.sandbox.policy import dns_check_enabled
+from agentsec.sandbox.policy import ArgRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg
 from agentsec.sandbox.validators import default_resolver as _default_resolver
 from agentsec.types import ToolCall
@@ -80,10 +84,12 @@ _OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
 
 
-def unquoted(command: str) -> str:
+def unquoted(command: str, comments: bool = False) -> str:
     """``command`` with bash's quotes and backslash escapes removed, as the program sees its
     words: ``ma''in`` is ``main``, ``"git"`` is ``git``, ``\\rm`` is ``rm``. Blanks and
     operators inside quotes become ``_``, so a quoted message cannot start a command here.
+    ``comments``: a ``#`` that starts a word runs to the end of its line, quotes and all, so
+    the apostrophe in ``# don't`` does not quote the next line.
 
     shortcut: no expansion ($'\\x41', variables, globs); the raw command is checked as well.
     """
@@ -91,6 +97,12 @@ def unquoted(command: str) -> str:
     i, n = 0, len(command)
     while i < n:
         c = command[i]
+        if comments and c == "#" and (i == 0 or command[i - 1] in " \t\n;&|()<>`"):
+            end = command.find("\n", i)
+            end = n if end < 0 else end
+            out.append(command[i:end])
+            i = end
+            continue
         if c == "\\":
             out.append(command[i + 1 : i + 2])
             i += 2
@@ -113,16 +125,43 @@ def unquoted(command: str) -> str:
     return "".join(out)
 
 
-def _spliced(policy: Policy, name: str, command: str) -> list[str]:
-    """The command's deny_patterns matches once its quotes are removed (``ma''in``, ``"git"``).
-    The raw command is checked by the policy itself; this only adds denials."""
+def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[str]:
+    """What the policy's ``command`` rule says of the other ways the shell may read ``raw``;
+    the policy itself checks ``joined``. This only adds denials, so a wrong guess about a
+    ``#`` or a quote cannot let a command through.
+
+    * A comment that ends in a continuation (:func:`comment_views`): the whole rule.
+    * Quotes removed (``ma''in``, ``"git"``; Bash): ``deny_patterns``. Read three ways: the
+      whole text, with comments skipped, and line by line, so an apostrophe in a comment or a
+      here-doc cannot make the lines after it look quoted.
+    """
     rule = policy.tools.get(name)
     arg = rule.args.get("command") if rule is not None else None
-    plain = unquoted(command)
-    if arg is None or plain == command:
+    if arg is None:
         return []
-    errors = check_arg(plain, arg, resolve=False)
-    return [f"{e} (quotes removed)" for e in errors if e.startswith("matches denied pattern")]
+    views = comment_views(raw, name)
+    if views is None:
+        return [f"more than {MAX_COMMENT_JOINS} lines with a '#' end in a line continuation"]
+    errors = [f"{e} (a comment ends at its line)" for v in views for e in _rule_errors(v, arg)]
+    if name == "Bash":
+        texts = dict.fromkeys([joined, *views])
+        plain = dict.fromkeys(
+            p
+            for t in texts
+            for p in (unquoted(t), unquoted(t, True), "\n".join(map(unquoted, t.split("\n"))))
+        )
+        errors += [
+            f"{e} (quotes removed)"
+            for p in plain
+            if p not in texts
+            for e in _rule_errors(p, arg)
+            if e.startswith("matches denied pattern")
+        ]
+    return list(dict.fromkeys(errors))
+
+
+def _rule_errors(value: str, arg: ArgRule) -> list[str]:
+    return check_arg(value, arg, resolve=False)
 
 
 @dataclass(frozen=True)
@@ -203,6 +242,7 @@ def load_session(path: Path, session_id: str) -> Session:
     session = Session(id=session_id)
     if not path.exists():
         return session
+    times: list[float] = []
     for i, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
         record = json.loads(line)
         if i == 0 and isinstance(record, dict) and set(record) == {"git"}:
@@ -223,6 +263,15 @@ def load_session(path: Path, session_id: str) -> Session:
             raise ValueError("session state: 'untrusted' must be true or false")
         if untrusted:
             session.mark_untrusted(name)
+        if "time" in record:  # absent in a record an older version wrote
+            at = record["time"]
+            if type(at) not in (int, float) or not math.isfinite(at):
+                raise ValueError("session state: 'time' must be a finite number")
+            times.append(at)
+    # Wall-clock times read onto this process's monotonic clock, which the rate check uses. One
+    # in the future (the clock was set back) counts as now: it must not leave the window.
+    now, offset = time.time(), time.monotonic() - time.time()
+    session.call_times.extend(sorted(min(t, now) + offset for t in times))
     return session
 
 
@@ -403,11 +452,12 @@ def _taint_marker(state_dir: Path, session_id: str) -> Path:
 
 
 def mark_taint(state_dir: str | Path, session_id: str, source: str) -> None:
-    """Remember locally that ``session_id`` must be tainted at the PDP (``hook-remote``).
+    """Remember that ``session_id`` is tainted without waiting for the state lock.
 
-    Written when the PDP could not be told, so a later call does not run untainted once the
-    PDP is back: :func:`handle_remote` replays it before the next tool call. Mode 0600,
-    written whole or not at all.
+    For a result that went unchecked (the deadline passed, the scan failed, the PDP could not
+    be told), so a later call does not run untainted: :func:`handle` reads it as taint, and
+    :func:`handle_remote` replays it to the PDP before the next tool call. Mode 0600, written
+    whole or not at all.
     """
     state_dir = Path(state_dir)
     make_dirs(state_dir)
@@ -611,34 +661,45 @@ def handle(
         return _locked(lock_file) if sessions is None else sessions.locked(sid)
 
     def load() -> Session:
-        return load_session(path, sid) if sessions is None else sessions.load(sid)
+        if sessions is not None:
+            return sessions.load(sid)
+        session = load_session(path, sid)
+        if os.path.lexists(_taint_marker(path.parent, sid)):
+            session.mark_untrusted("a tool result that was not checked")
+        return session
 
     call = ToolCall(name, event.get("tool_input", {}), id=str(event.get("tool_use_id", "")))
     raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
+    command: str | None = None
     if event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str):
         # The shell deletes a line continuation before it reads words, even inside a word
         # (git \<newline>push), so the policy's patterns see the command without them. Each
         # shell's own only: in bash \\<newline> is an escaped backslash and a newline, and
         # PowerShell joins only after a backtick; a newline wrongly removed hides a command.
-        call = ToolCall(name, {**call.arguments, "command": join_lines(raw, name)}, id=call.id)
+        command = join_lines(raw, name)
+        call = ToolCall(name, {**call.arguments, "command": command}, id=call.id)
     resolver = _resolve_urls(policy, name, None)  # replays no answers: any lookup fails
     cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
-    raw = call.arguments.get("command") if isinstance(call.arguments, dict) else None
-    shell = event_name == "PreToolUse" and name in SHELL_TOOLS and isinstance(raw, str)
-    command: str | None = raw if shell else None
-    # Git runs outside the lock: it can take seconds, and every other hook would wait.
-    blocked = commit_secrets(command, cwd, name) if command is not None and local_checks else []
     own_remote = own_remote and local_checks
-    if command is not None and name == "Bash" and not ToolGuard(policy).scan_limited(call):
-        blocked += _spliced(policy, name, command)  # only adds denials: skipped when denied
-    start = git_snapshot(cwd) if own_remote and cwd is not None and not path.exists() else None
+    blocked: list[str] = []
+    start = refused = None
     if event_name == "PreToolUse":
+        with lock():
+            early = ToolGuard(policy)._evaluate(call, load())
+        if early.verdict == Verdict.DENY:
+            refused = early  # nothing below can allow it, so no git runs for it
+        else:
+            # Git runs outside the lock: it can take seconds, and every other hook would wait.
+            if command is not None and local_checks:
+                blocked += commit_secrets(command, cwd, name)
+            if command is not None and not ToolGuard(policy).scan_limited(call):
+                blocked += _other_readings(policy, name, str(raw), command)
+            if own_remote and cwd is not None and not path.exists():
+                start = git_snapshot(cwd)
         # Resolve only a call nothing else blocks or asks about: a lookup of
         # <data>.attacker.example is itself exfiltration, so a call that taint, DLP or a limit
         # refuses, or that the person may decline, must not reach a name server.
-        with lock():
-            early = ToolGuard(policy)._evaluate(call, load())
-        if early.verdict == Verdict.ALLOW:
+        if early.verdict == Verdict.ALLOW and not blocked:
             resolver = _resolve_urls(policy, name, call.arguments)
     with lock():
         logger = AuditLogger(FileSink(audit), actor="claude-code") if audit else None
@@ -647,6 +708,8 @@ def handle(
         if event_name == "PreToolUse":
             # As ToolGuard does: audit the request, evaluate, and record each DLP finding.
             decision = guard._first_check(call, session, None)
+            if refused is not None and decision.verdict != Verdict.DENY:
+                decision = refused  # a limit that has eased since: the checks above were skipped
             if blocked and decision.verdict != Verdict.DENY:
                 decision = Decision(Verdict.DENY, name, tuple(blocked))
             if (
@@ -692,7 +755,8 @@ def handle(
                 if own_remote and fh.tell() == 0:
                     # Taken before this file existed, so before any tool the hook let through.
                     fh.write(json.dumps({"git": start}) + "\n")
-                fh.write(json.dumps({"call": name, "untrusted": untrusted}) + "\n")
+                record = {"call": name, "untrusted": untrusted, "time": time.time()}
+                fh.write(json.dumps(record) + "\n")
     if decision.verdict == Verdict.APPROVE:
         reason = f"agentsec policy: {decision.message()}"
         if any(

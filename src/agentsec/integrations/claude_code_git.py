@@ -18,19 +18,29 @@ import re
 import shlex
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from agentsec.middleware.redact import find_sensitive
+from agentsec.sandbox.subprocess_runner import _GIT_SAFE_CONFIG, _runnable, _safe_path
 
 GIT_TIMEOUT = 15.0  # seconds per git call; Claude Code's own hook timeout is longer
 MAX_DIFF_BYTES = 4 * 1024 * 1024  # past it a commit is denied, not scanned in part
-# The repository's own programs off: fsmonitor runs a command, quoting would hide a name.
-SAFE = ("-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "color.ui=false")
+# Quoting would hide a name. safe.bareRepository: a clone can carry a bare repository as plain
+# files (HEAD, config, objects, refs) with the config its author wrote; git must not open it.
+SAFE = ("-c", "core.quotepath=false", "-c", "color.ui=false",
+        "-c", "safe.bareRepository=explicit")  # fmt: skip
+# The repository's own programs off (fsmonitor, hooks, signing), as the subprocess runner pins
+# them. Not for the commands that only read config: own_remote_push needs the real hooks path.
+PINS = tuple(arg for key, value in _GIT_SAFE_CONFIG for arg in ("-c", f"{key}={value}"))
+_PINNED = ("diff", "show", "ls-files")
 # --text: a binary attribute must not hide a text file; --no-relative: diff.relative must not
-# narrow the diff to the cwd while the commit takes the whole index.
-DIFF = ("--text", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0")
+# narrow the diff to the cwd while the commit takes the whole index. --ignore-submodules: a
+# dirty check would run git inside each submodule, with that repository's own config.
+DIFF = ("--text", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0",
+        "--ignore-submodules=dirty", "--submodule=short")  # fmt: skip
 
 # Rules that match on a name (password=, Authorization:) rather than a credential's own
 # format: they fire on placeholders (API_KEY=changeme), so they do not block here. Skipped
@@ -53,7 +63,9 @@ NOT_LIVE = frozenset(
 
 
 class GitError(RuntimeError):
-    pass
+    def __init__(self, message: str, code: int | None = None, detail: str = "") -> None:
+        super().__init__(message)
+        self.code, self.detail = code, detail
 
 
 def live_secrets(text: str) -> list[tuple[str, int]]:
@@ -67,6 +79,13 @@ def live_secrets(text: str) -> list[tuple[str, int]]:
 
 def _live_spans(text: str) -> list[tuple[str, int, int]]:
     """(kind, first line, last line) of each live credential in ``text``, 1-based."""
+    if "\0" in text:  # UTF-16 read as UTF-8 has a NUL beside every ASCII character
+        plain = text.replace("\0", "")
+        return list(dict.fromkeys(_spans(text) + _spans(plain)))
+    return _spans(text)
+
+
+def _spans(text: str) -> list[tuple[str, int, int]]:
     found = find_sensitive(
         text,
         include_pii=False,
@@ -112,12 +131,57 @@ def join_lines(command: str, tool: str) -> str:
     return pattern.sub(r"\1", command) if pattern else command
 
 
+# Where a comment may start on a line: in bash at the start of a word; in PowerShell after
+# most tokens ($a#x, "a"#x), so any # counts.
+_COMMENT = {"Bash": re.compile(r"(?:^|[\s;&|()<>`])#"), "PowerShell": re.compile("#")}
+MAX_COMMENT_JOINS = 16
+
+
+def comment_views(command: str, tool: str) -> list[str] | None:
+    """Other ways to read ``command`` where a line with a ``#`` ends in a continuation: a
+    comment ends at its newline whatever is in front of it, so ``# x \\<newline>cmd`` runs
+    ``cmd``, which :func:`join_lines` makes part of the comment. One view per such line (that
+    newline kept, the other lines joined) and one with all of them kept, since a ``#`` may
+    also be quoted text on a line that does continue. Empty for a command without one; None
+    past MAX_COMMENT_JOINS lines. For checks that only add denials."""
+    pattern, comment = _JOIN.get(tool), _COMMENT.get(tool)
+    if pattern is None or comment is None:
+        return []
+    spots: list[tuple[int, int]] = []
+    end = 0
+    for m in pattern.finditer(command):
+        cr = command.rfind("\r", end, m.start()) if tool == "PowerShell" else -1
+        line = command[max(end, cr + 1, command.rfind("\n", end, m.start()) + 1) : m.start()]
+        if comment.search(line):
+            spots.append((m.end(1), m.end()))
+        end = m.end()
+    if len(spots) > MAX_COMMENT_JOINS:
+        return None
+    parts, end = [], 0
+    for cut, after in spots:
+        parts.append(join_lines(command[end:cut], tool))
+        end = after
+    parts.append(join_lines(command[end:], tool))
+    views = ["".join(parts[:i]) + "\n" + "".join(parts[i:]) for i in range(1, len(parts))]
+    return list(dict.fromkeys([*views, "\n".join(parts)])) if spots else []
+
+
 def _shell_text(command: str, tool: str) -> str:
     """The command as the commit check reads it: continuations joined, CR and CRLF made
     newlines (a lone CR ends a line in PowerShell), PowerShell's backtick escapes removed
     (co`mmit is commit there)."""
     text = join_lines(command, tool).replace("\r\n", "\n").replace("\r", "\n")
     return text.replace("`", "") if tool == "PowerShell" else text
+
+
+_BRACE = re.compile(r"[$@]\{[^{}\n]*\}|[{}]")
+
+
+def _posix_text(text: str) -> str:
+    """PowerShell ``text`` as the POSIX word splitter below can read it: a backslash is a
+    plain character, and a script block ``{...}`` groups commands with no blank needed."""
+    group = {"{": "(", "}": ")"}
+    return _BRACE.sub(lambda m: group.get(m[0], m[0]), text.replace("\\", "\\\\"))
 
 
 def _segments(command: str) -> list[tuple[str, list[str]]]:
@@ -164,6 +228,29 @@ def _wrapper_moves(words: list[str]) -> bool:
         ):
             return True
     return False
+
+
+# ``git [options] commit`` on one line of the text without its quotes, whatever the parser
+# made of it. ``start``: where a command can start. The bounds keep the search linear.
+_MENTION = re.compile(
+    r"(?P<start>(?:^|[\n;&|(){}`])[ \t]*(?:[^\s;&|(){}`]*/)?)?(?<![\w.-])(?i:git)(?:\.exe)?"
+    r"(?:(?P<options>[ \t]+-[^\n;&|]{0,200}?)?[ \t]+commit(?![\w-])"
+    r"|-commit(?:\.exe)?(?![\w.-]))"
+)
+_MENTION_DIR = re.compile(r"(?:^|\s)-C[ \t]*(\S+)")
+
+
+def _mentions(text: str) -> tuple[int, bool, set[str]]:
+    """(how often ``text`` spells a ``git commit``, whether one stands where a command
+    starts, the ``-C`` folders of all of them)."""
+    count, starts, folders = 0, False, set[str]()
+    text = re.sub(r"\$(?=['\"])|['\"]", "", text)
+    for slash in ("", "/"):  # bash's c\ommit, and a Windows path to git.exe
+        found = list(_MENTION.finditer(text.replace("\\", slash)))
+        count = max(count, len(found))
+        starts |= any(m["start"] is not None for m in found)
+        folders.update(d for m in found for d in _MENTION_DIR.findall(m["options"] or ""))
+    return count, starts, folders
 
 
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -375,14 +462,57 @@ def _git_calls(
 
 
 # ---------------------------------------------------------------- git
-def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,)) -> str:
-    """Run git in ``cwd`` with the repository's programs off. Raises GitError on failure."""
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+def _checkouts(folder: str) -> list[str]:
+    """The checkout ``folder`` is in, and the ones around it while ``.git`` is only a file
+    (a submodule or a linked worktree). Empty outside one."""
+    found: list[str] = []
+    here = Path(os.path.realpath(folder))
+    for path in (here, *here.parents):
+        if os.path.lexists(path / ".git"):
+            found.append(str(path))
+            if not (path / ".git").is_file():
+                break
+    return found
+
+
+@lru_cache(maxsize=64)
+def _git_program(cwd: str, path: str) -> tuple[str, str] | None:
+    """(git's absolute path, PATH) from the absolute entries of ``path`` outside the checkout
+    ``cwd`` is in. A bare name would be looked up in the current directory first on Windows,
+    and node_modules/.bin on PATH is the repository's, so either could run its git."""
+    safe = _safe_path(path, _checkouts(cwd))
+    name = "git.exe" if os.name == "nt" else "git"  # not a git.bat, which cmd.exe would parse
+    for entry in safe.split(os.pathsep) if safe else []:
+        found = _runnable(os.path.join(entry, name))
+        if found is not None:
+            return found, safe
+    return None
+
+
+def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,), config: Sequence[str] = ()) -> str:
+    """Run git in ``cwd`` with the repository's programs off. Raises GitError on failure.
+
+    A worktree diff also runs the filter commands config names: see :func:`_diffs`."""
+    program = _git_program(cwd, os.environ.get("PATH", ""))
+    if program is None:
+        raise GitError("no git program on PATH outside the repository")
+    env = {
+        **os.environ,
+        "PATH": program[1],
+        "NODEFAULTCURRENTDIRECTORYINEXEPATH": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        # A partial clone fetches a missing object through programs its config names
+        # (uploadpack, core.sshCommand). No fetch, and for git before 2.45 no transport.
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "none",
+        "LC_ALL": "C",  # _toplevel reads an error message
+    }
+    pins = PINS if args[0] in _PINNED else ()
     with tempfile.TemporaryFile() as out:
         try:
-            # Argument list, no shell; git from PATH, as the agent's own shell finds it.
-            done = subprocess.run(  # noqa: S603
-                ["git", "-C", cwd, *SAFE, *args],  # noqa: S607
+            done = subprocess.run(  # noqa: S603 - argument list, absolute program, no shell
+                [program[0], "-C", cwd, *SAFE, *pins, *config, *args],
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=subprocess.PIPE,
@@ -393,12 +523,57 @@ def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,)) -> str:
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise GitError(f"git {args[0]} failed: {type(exc).__name__}") from exc
         if done.returncode not in ok:
-            err = done.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
-            raise GitError(f"git {args[0]} exited {done.returncode}: {err[0][:200]}")
+            detail = done.stderr.decode("utf-8", "replace").strip()
+            last = (detail.splitlines()[-1:] or [""])[0][:200]
+            message = f"git {args[0]} exited {done.returncode}: {last}"
+            raise GitError(message, done.returncode, detail)
         if out.tell() > MAX_DIFF_BYTES:
             raise GitError(f"git {args[0]} output is over {MAX_DIFF_BYTES} bytes")
         out.seek(0)
         return out.read().decode("utf-8", "replace")
+
+
+def _top(cwd: str) -> str:
+    """The top folder of the worktree ``cwd`` is in. Raises GitError when there is none."""
+    top = _git(cwd, "rev-parse", "--show-toplevel").removesuffix("\n")
+    if not top:
+        raise GitError("git rev-parse found no worktree")
+    return top
+
+
+_LFS_CLEAN = {
+    "filter.lfs.clean": "git-lfs clean -- %f",
+    "filter.lfs.process": "git-lfs filter-process",
+    "filter.lfs.required": "true",
+}
+
+
+def _diffs(cwd: str, worktree: bool) -> list[str]:
+    """The staged diff and, for ``worktree``, the diff of the tracked files, with no filter
+    command run: git runs filter.<name>.clean/process on a changed file, and the config that
+    names them can be the repository's. So a filtered file (git-crypt, nbstripout) is read as
+    it is on disk. A Git LFS file is left out of the worktree diff: the commit records a
+    pointer to it, not its content.
+
+    shortcut: a filter configured between the listing and the diff is not switched off."""
+    _top(cwd)  # a clear error outside a repository, where git diff prints its usage
+    config: list[str] = []
+    last: dict[str, str] = {}
+    for entry in _git(cwd, "config", "-z", "--get-regexp", r"^filter\.", ok=(0, 1)).split("\0"):
+        key, _, value = entry.partition("\n")
+        if key:
+            last[key] = value
+    for name in dict.fromkeys(key[len("filter.") : key.rindex(".")] for key in last):
+        if "=" in name:
+            raise GitError(f"the filter name {name[:80]!r} cannot be switched off")
+        for setting in ("clean=", "process=", "required=false"):
+            config += ["-c", f"filter.{name}.{setting}"]
+    diffs = [_git(cwd, "diff", "--cached", *DIFF, config=config)]
+    if worktree:
+        lfs = all(last.get(key) == value for key, value in _LFS_CLEAN.items())
+        paths = ("--", ":(top)", ":(top,exclude,attr:filter=lfs)") if lfs else ()
+        diffs.append(_git(cwd, "diff", *DIFF, *paths, config=config))
+    return diffs
 
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
@@ -438,12 +613,12 @@ def _whole_file_hits(cwd: str, diff: str, staged: bool) -> dict[str, set[str]]:
     hits: dict[str, set[str]] = {}
     total, top = 0, ""
     for name, lines in _added_by_file(diff).items():
-        if not any(_BARE_BASE64.match(text) for text in lines.values()):
+        if not any(_BARE_BASE64.match(text.replace("\0", "")) for text in lines.values()):
             continue
         if staged:
             text = _git(cwd, "show", f":{name}")  # :path is read from the top of the repo
         else:
-            top = top or _git(cwd, "rev-parse", "--show-toplevel").strip()
+            top = top or _top(cwd)
             path = Path(top, name)
             if not path.is_file() or path.is_symlink():
                 continue
@@ -458,11 +633,13 @@ def _whole_file_hits(cwd: str, diff: str, staged: bool) -> dict[str, set[str]]:
 
 
 def _untracked(cwd: str) -> dict[str, list[str]]:
-    """Untracked, not ignored files, whole, within the same MAX_DIFF_BYTES budget."""
+    """The repository's untracked, not ignored files, whole, within the same MAX_DIFF_BYTES
+    budget. From the top folder: ls-files lists only below the one it runs in, but ``git add
+    -A`` in a subfolder stages them all."""
     files: dict[str, list[str]] = {}
-    total = 0
-    for name in _git(cwd, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
-        path = Path(cwd, name)
+    total, top = 0, _top(cwd)
+    for name in _git(top, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
+        path = Path(top, name)
         if not name or not path.is_file() or path.is_symlink():
             continue
         total += path.stat().st_size
@@ -529,14 +706,19 @@ _UNFOLLOWED = (
 )
 
 
+_FAILED = "commit secret check failed"
+_HIDDEN = (
+    "(the command line spells a git commit the hook cannot place, so every changed and "
+    "untracked file was read)"
+)
+
+
 def _check_folder(here: str, beyond: bool, after: bool, messages: list[str]) -> list[str]:
     """Reasons a commit in ``here`` would record a live credential: the staged diff, the
     tracked changes when ``beyond`` or ``after``, untracked files when ``after``, and the
     -m ``messages``."""
     try:
-        diffs = [_git(here, "diff", "--cached", *DIFF)]
-        if beyond or after:
-            diffs.append(_git(here, "diff", *DIFF))
+        diffs = _diffs(here, beyond or after)
         hits: dict[str, set[str]] = {}
         for staged, diff in zip((True, False), diffs, strict=False):
             for name, found in _whole_file_hits(here, diff, staged).items():
@@ -545,7 +727,7 @@ def _check_folder(here: str, beyond: bool, after: bool, messages: list[str]) -> 
         # does not hold yet: read untracked files whole as well.
         untracked = _untracked(here) if after else {}
     except (GitError, OSError) as exc:
-        return [f"commit secret check failed ({exc})"]
+        return [f"{_FAILED} ({exc})"]
     added: dict[str, list[str]] = {}
     for diff in diffs:
         for name, numbered in _added_by_file(diff).items():
@@ -565,7 +747,12 @@ def _check_folder(here: str, beyond: bool, after: bool, messages: list[str]) -> 
 
 def _toplevel(folder: str) -> str:
     """The repository's top folder, or "" when ``folder`` is not in one."""
-    return _git(folder, "rev-parse", "--show-toplevel", ok=(0, 128)).strip()
+    try:
+        return _git(folder, "rev-parse", "--show-toplevel").removesuffix("\n")
+    except GitError as exc:
+        if exc.code != 128 or ("bare repository" in exc.detail and _checkouts(folder)):
+            raise  # a bare repository among a checkout's files: SAFE keeps git out of it
+        return ""
 
 
 def commit_secrets(command: str, cwd: str | None, tool: str = "Bash") -> list[str]:
@@ -578,6 +765,11 @@ def commit_secrets(command: str, cwd: str | None, tool: str = "Bash") -> list[st
     comment, a here-doc, a function body, a script block, after ``||``), up to
     MAX_FOLDERS. Fails closed: a git error, an output over MAX_DIFF_BYTES, a git
     environment override, a folder that cannot be known or too many folders is a reason.
+
+    Text that spells ``git commit`` more often than the parser found one (a commit inside a
+    double-quoted ``$(...)`` or ``bash -c``, or between two apostrophes of comments or a
+    here-doc) is read as a commit of everything, in all those folders: that denies only when
+    a live credential is there.
     """
     text = _shell_text(command, tool)
     # c\ommit, co''mmit, co$'mmit', com\<newline>mit
@@ -588,20 +780,29 @@ def commit_secrets(command: str, cwd: str | None, tool: str = "Bash") -> list[st
         # repository or index than the commit does.
         return ["git commit: a GIT_* repository or index override is not checked for secrets"]
     try:
-        calls = list(_git_calls(text, cwd or ""))
+        calls = list(_git_calls(_posix_text(text) if tool == "PowerShell" else text, cwd or ""))
     except ValueError:
         # Unbalanced quotes (a heredoc with an apostrophe): unreadable, so a commit in it
         # cannot be ruled out.
         return ["git commit: the command line could not be read to check it for secrets"]
     commits = [c for c in calls if c[4][:1] == ["commit"]]
-    if not commits:
+    mentions, starts, dirs = _mentions(text)
+    hidden = mentions > len(commits)
+    if not commits and not hidden:
         return []
+    # Whether a check that cannot be made denies: not for text that only talks about git
+    # commit (grep "git commit").
+    strict = bool(commits) or starts
     if cwd is None:
-        return ["git commit: the hook input has no cwd to check it in"]
+        return ["git commit: the hook input has no cwd to check it in"] if strict else []
     # The joined text and the raw one: a continuation the shell does not join cannot hide
     # a folder change.
     targets, steps, unknown = _chdir_targets(text + "\n" + command.replace("\r", "\n"))
-    reasons = [_UNFOLLOWED] if unknown else []
+    if hidden:
+        targets |= dirs
+        steps += bool(dirs)
+        unknown |= any(d[:1] in ("$", "%") for d in dirs)
+    reasons = [_UNFOLLOWED] if unknown and strict else []
     primary: list[tuple[str, bool, bool, list[str]]] = []
     for after, here, env, options, sub in commits:
         if here is None:
@@ -620,13 +821,16 @@ def commit_secrets(command: str, cwd: str | None, tool: str = "Bash") -> list[st
         return list(dict.fromkeys(reasons))
     folders = _scan_folders([cwd, *(p[0] for p in primary)], targets, steps)
     if folders is None:
-        return [f"git commit: the command changes to more than {MAX_FOLDERS} folders: not checked"]
+        too_many = f"git commit: the command changes to more than {MAX_FOLDERS} folders"
+        return [f"{too_many}: not checked"] if strict else []
     for here, beyond, after, messages in primary:
         reasons += _check_folder(here, beyond, after, messages)
-    # The other folders: one not in a repository is skipped, as is a repository already read.
-    beyond, after = any(p[1] for p in primary), any(p[2] for p in primary)
-    near = {os.path.normcase(os.path.normpath(p[0])) for p in primary}
-    tops: set[str] | None = None
+    # The other folders: one not in a repository is skipped, as is a repository already read
+    # (read again when a hidden commit may take more than the visible one).
+    beyond = hidden or any(p[1] for p in primary)
+    after = hidden or any(p[2] for p in primary)
+    near = set() if hidden else {os.path.normcase(os.path.normpath(p[0])) for p in primary}
+    tops: set[str] | None = set() if hidden else None
     try:
         for folder in folders:
             if os.path.normcase(folder) in near or not (top := _toplevel(folder)):
@@ -635,9 +839,13 @@ def commit_secrets(command: str, cwd: str | None, tool: str = "Bash") -> list[st
                 tops = {_toplevel(p[0]) for p in primary}
             if top not in tops:
                 tops.add(top)
-                reasons += _check_folder(folder, beyond, after, [])
+                found = [r for r in _check_folder(folder, beyond, after, []) if r not in reasons]
+                if hidden:
+                    found = [f"{r} {_HIDDEN}" for r in found if strict or not r.startswith(_FAILED)]
+                reasons += found
     except (GitError, OSError) as exc:
-        reasons.append(f"commit secret check failed ({exc})")
+        if strict:
+            reasons.append(f"{_FAILED} ({exc})")
     return list(dict.fromkeys(reasons))
 
 
@@ -727,7 +935,7 @@ def _runs_programs(cwd: str) -> bool:
     """Whether a push here would run a program from config or a hook, push tags or notes,
     or read a legacy remote file (.git/remotes, .git/branches) that config does not show."""
     repo = [
-        Path(_git(cwd, "rev-parse", "--show-toplevel").strip()).resolve(),
+        Path(_top(cwd)).resolve(),
         Path(_git(cwd, "rev-parse", "--absolute-git-dir").strip()).resolve(),
     ]
     for entry in _git(cwd, "config", "--list", "-z").split("\0"):

@@ -11,9 +11,15 @@ from typing import Any
 
 import yaml
 
-from agentsec.configscan._base import MAX_FILE_BYTES, ConfigFinding, show
+from agentsec._files import read_regular
+from agentsec.configscan._base import MAX_FILE_BYTES, BoundedYamlLoader, ConfigFinding, show
 from agentsec.configscan._base import YAML_SUFFIXES as _YAML_SUFFIXES
+from agentsec.configscan.scanner import linked as _linked
+from agentsec.configscan.scanner import other_drive as _other_drive
 from agentsec.configscan.scanner import read_small as _read_small
+from agentsec.configscan.scanner import remote as _remote
+from agentsec.configscan.scanner import through_link as _through_link
+from agentsec.configscan.scanner import walk as _walk
 from agentsec.configscan.scanner import within as _within
 
 # ---------------------------------------------------------------------------- vector DBs
@@ -73,7 +79,7 @@ _VDB_CONFIGS = {
 }
 
 
-class _VdbLoader(yaml.SafeLoader):
+class _VdbLoader(BoundedYamlLoader):
     """Safe YAML that reads unknown local tags (Compose ``!reset``, CloudFormation ``!Ref``)
     as plain values instead of failing."""
 
@@ -134,10 +140,29 @@ def _dotenv(text: str) -> dict[str, str]:
     return env
 
 
-def _bind_mounts(service: Mapping[str, Any], base: Path) -> list[tuple[str, Path | None]]:
-    """Each bind mount's container path, with its host path when that exists (relative
-    paths from the compose file's folder). Top-level entries only: never walked. A later
-    mount on the same target replaces an earlier one, as an override file's does."""
+def _local(base: Path, ref: str, root: Path) -> Path | None:
+    """The file ``ref`` names from ``base``, or None when it is not inside ``root``: a share or
+    another drive (to look one up sends the user's credentials to the host it names), a path
+    elsewhere on this machine, or a link to either. Decided before anything looks it up."""
+    try:
+        ref = os.path.expanduser(ref)
+        path = base / ref
+        if _remote(ref) or _other_drive(root, path):
+            return None
+        top, full = os.path.abspath(root), os.path.abspath(path)
+        if not _within((top,), full) or _through_link(Path(top), os.path.relpath(full, top)):
+            return None
+    except (OSError, ValueError):
+        return None
+    return Path(full)
+
+
+def _bind_mounts(
+    service: Mapping[str, Any], base: Path, root: Path
+) -> list[tuple[str, Path | None]]:
+    """Each bind mount's container path, with its host path when that exists inside ``root``
+    (relative paths from the compose file's folder). Top-level entries only: never walked. A
+    later mount on the same target replaces an earlier one, as an override file's does."""
     out: dict[str, Path | None] = {}
     volumes = service.get("volumes")
     for v in volumes if isinstance(volumes, list) else []:
@@ -154,15 +179,14 @@ def _bind_mounts(service: Mapping[str, Any], base: Path) -> list[tuple[str, Path
             continue
         host = None
         if isinstance(source, str) and source:
-            with contextlib.suppress(OSError, ValueError):
-                candidate = (base / os.path.expanduser(source)).resolve()
-                host = candidate if candidate.exists() else None
+            host = _local(base, source, root)
+            host = host if host is not None and host.exists() else None
         out[target.rstrip("/") or "/"] = host
     return list(out.items())
 
 
 def _config_mounts(
-    mounts: list[tuple[str, Path | None]], kind: str, env: Mapping[str, str]
+    mounts: list[tuple[str, Path | None]], kind: str, env: Mapping[str, str], root: Path
 ) -> list[tuple[str, Path | None]]:
     """The mounts the image reads its config from: a file at one of its config paths, or a
     folder over its config folder (each config file in it; with none, the folder itself,
@@ -177,8 +201,9 @@ def _config_mounts(
         if target in {f"{folder}/{n}" for n in names}:
             out.append((target, host if host is not None and host.is_file() else None))
         elif target == folder and host is not None and host.is_dir():
-            files = [(f"{folder}/{n}", host / n) for n in dict.fromkeys(names)]
-            out += [m for m in files if m[1].is_file()] or [(folder, host)]
+            # A file in the folder may itself link out of root: None, not readable here.
+            files = [(f"{folder}/{n}", _local(host, n, root)) for n in dict.fromkeys(names)]
+            out += [m for m in files if m[1] is None or m[1].is_file()] or [(folder, host)]
         elif target == folder:
             out.append((folder, None))
     layer = {f"{folder}/{n}": i for i, n in enumerate(names)}
@@ -240,19 +265,38 @@ def _milvus_auth_problems(data: Mapping[str, Any]) -> list[str]:
     return _milvus_config(data)
 
 
-def _compose_env(service: Mapping[str, Any], base: Path) -> dict[str, str]:
+def _env_text(base: Path, name: str, root: Path) -> str | None:
+    """The text of an env file, "" when it is missing or cannot be read, None when it is not
+    inside ``root`` and so not looked up."""
+    path = _local(base, name, root)
+    return None if path is None else _read_small(path) or ""
+
+
+def _compose_env(
+    service: Mapping[str, Any], base: Path, root: Path
+) -> tuple[dict[str, str], list[str]]:
     """A compose service's environment: its ``env_file`` files (when readable), then
-    ``environment`` (a mapping or ``KEY=value`` list), which wins."""
+    ``environment`` (a mapping or ``KEY=value`` list), which wins; and a problem for each env
+    file outside ``root``."""
     env: dict[str, str] = {}
+    problems: list[str] = []
+
+    def read(name: str) -> dict[str, str]:
+        text = _env_text(base, name, root)
+        if text is None:
+            problems.append(f"env file {show(name, 60)} is outside the scanned folder")
+            problems[-1] += ": it could not be read here"
+        return _dotenv(text or "")
+
     refs = service.get("env_file", [])
     refs = [refs] if isinstance(refs, str | Mapping) else refs if isinstance(refs, list) else []
     for ref in refs:
         name = ref.get("path") if isinstance(ref, Mapping) else ref
         if isinstance(name, str):
-            env.update(_dotenv(_read_small(base / name) or ""))
+            env.update(read(name))
     env.update({k: "" if v is None else str(v) for k, v in _env_map(service).items()})
-    project = _dotenv(_read_small(base / ".env") or "")
-    return {k: _interpolated(v, project) for k, v in env.items()}
+    project = read(".env")
+    return {k: _interpolated(v, project) for k, v in env.items()}, list(dict.fromkeys(problems))
 
 
 def _env_map(service: Mapping[str, Any]) -> dict[str, Any]:
@@ -304,19 +348,19 @@ _COMPOSE_OVERRIDES = (
 _EXTENDS_DEPTH = 4  # also what stops a cycle
 
 
-def _compose_services(path: Path, root: Path, cache: dict[Path, Any]) -> Any:
-    """The ``services`` mapping of the compose file at ``path``, when it is inside ``root``
-    and parses; else None."""
-    with contextlib.suppress(OSError, ValueError):
-        path = path.resolve()
+def _compose_services(folder: Path, name: str, root: Path, cache: dict[Path, Any]) -> Any:
+    """The ``services`` mapping of the compose file ``name`` from ``folder``, when it is inside
+    ``root`` and parses; else None."""
+    path = _local(folder, name, root)
+    if path is None:
+        return None
     if path not in cache:
         cache[path] = None
-        if _within((os.path.realpath(root),), str(path)):
-            text = _read_small(path)
-            with contextlib.suppress(ValueError, RecursionError, yaml.YAMLError):
-                data = _vdb_yaml(text) if text else None
-                services = data.get("services") if isinstance(data, Mapping) else None
-                cache[path] = services if isinstance(services, Mapping) else None
+        text = _read_small(path)
+        with contextlib.suppress(ValueError, RecursionError, yaml.YAMLError):
+            data = _vdb_yaml(text) if text else None
+            services = data.get("services") if isinstance(data, Mapping) else None
+            cache[path] = services if isinstance(services, Mapping) else None
     return cache[path]
 
 
@@ -330,12 +374,14 @@ def _compose_pair(folder: Path, root: Path, cache: dict[Path, Any]) -> tuple[str
     except OSError:
         return None
     over = next((names[o] for o in _COMPOSE_OVERRIDES if o in names), None)
-    if over is None or _compose_services(folder / over, root, cache) is None:
+    if over is None or _compose_services(folder, over, root, cache) is None:
         return None
     for b in _COMPOSE_BASES:
-        base = folder / names[b] if b in names else None
-        if base and not base.is_symlink() and _compose_services(base, root, cache) is not None:
-            return names[b], over
+        base = names.get(b)
+        if base is None or (folder / base).is_symlink():
+            continue
+        if _compose_services(folder, base, root, cache) is not None:
+            return base, over
     return None
 
 
@@ -367,7 +413,7 @@ def _extended(
     if isinstance(file, str):
         # shortcut: the parent's relative volume and env_file paths are read from this file's
         # folder, not its own; upgrade if extends across folders turns up in practice.
-        found = _compose_services(base / file, root, cache)
+        found = _compose_services(base, file, root, cache)
         if found is None:
             return service
         services = found
@@ -467,13 +513,18 @@ def _milvus_env_auth(env: Mapping[str, str]) -> bool | None:
 
 
 def _vdb_service(
-    kind: str, image: str, service: Mapping[str, Any], env: Mapping[str, str], base: Path
+    kind: str,
+    image: str,
+    service: Mapping[str, Any],
+    env: Mapping[str, str],
+    base: Path,
+    root: Path,
 ) -> list[str]:
     found: list[str] = []
-    mounts = _bind_mounts(service, base)
+    mounts = _bind_mounts(service, base, root)
     if kind == "qdrant" and not env.get("QDRANT__SERVICE__API_KEY", "").strip():
         # A config mounted over Qdrant's own may set service.api_key: it is read and checked.
-        qdrant = _config_mounts(mounts, "qdrant", env)
+        qdrant = _config_mounts(mounts, "qdrant", env, root)
         mounted = _mounted_problems(qdrant, "Qdrant", _qdrant_key_problems)
         if mounted is not None:
             return mounted + _vdb_example_keys(env)
@@ -497,7 +548,7 @@ def _vdb_service(
             "requests without credentials"
         )
     elif kind == "milvus":
-        configs = _config_mounts(mounts, "milvus", env)
+        configs = _config_mounts(mounts, "milvus", env, root)
         env_on = _milvus_env_auth(env) is True
         password = next((env[k] for k in _MILVUS_PASSWORD_ENV if k in env), None)
 
@@ -582,7 +633,9 @@ def _vdb_file(path: Path, rel: str, root: Path | None = None) -> list[ConfigFind
     if not (compose or dotenv or name.endswith(_YAML_SUFFIXES)):
         return []
     try:
-        raw = path.read_bytes()
+        raw = read_regular(path, MAX_FILE_BYTES)
+        if raw is None:  # a FIFO would block the scan, a device never end
+            return [ConfigFinding(rel, "unparsed", "not a regular file")]
         if len(raw) > MAX_FILE_BYTES:
             return [ConfigFinding(rel, "oversized", f"over {MAX_FILE_BYTES} bytes")]
         text = raw.decode("utf-8-sig")
@@ -619,11 +672,11 @@ def _vdb_findings(
         for d in _milvus_config(data) + _qdrant_config(data, qdrant)
     ]
     services = data.get("services") if compose else None
-    project = _dotenv(_read_small(path.parent / ".env") or "")
+    project = _dotenv(_env_text(path.parent, ".env", root) or "")
     cache: dict[Path, Any] = {}
     pair = _compose_pair(path.parent, root, cache) if isinstance(services, Mapping) else None
     if isinstance(services, Mapping) and pair is not None and pair[0] == path.name:
-        over = _compose_services(path.parent / pair[1], root, cache)
+        over = _compose_services(path.parent, pair[1], root, cache)
         services = {**services, **{k: _merged_service(services.get(k), v) for k, v in over.items()}}
         rel = f"{rel}+{pair[1]}"
     if not isinstance(services, Mapping):
@@ -635,12 +688,10 @@ def _vdb_findings(
         image = _interpolated(image, project) if isinstance(image, str) else None
         for kind, pattern in _VDB_IMAGES.items():
             if isinstance(image, str) and pattern.search(image):
-                env = _compose_env(service, path.parent)
+                env, problems = _compose_env(service, path.parent, root)
+                problems += _vdb_service(kind, image, service, env, path.parent, root)
                 item = f"{rel}#services.{sname}"
-                found += [
-                    ConfigFinding(item, "vectordb", d)
-                    for d in _vdb_service(kind, image, service, env, path.parent)
-                ]
+                found += [ConfigFinding(item, "vectordb", d) for d in problems]
     return found
 
 
@@ -650,11 +701,15 @@ def _vdb_skip(root: Path, parent: str, name: str) -> bool:
     virtualenv has pyvenv.cfg, and a package under node_modules has package.json."""
     if name in _VDB_SKIP_DIRS:
         return True
-    path = os.path.join(parent, name)
+
+    def holds(file: str) -> bool:
+        path = Path(parent, name, file)
+        return not _linked(path) and path.is_file()
+
     if name in (".venv", "venv"):
-        return os.path.isfile(os.path.join(path, "pyvenv.cfg"))
+        return holds("pyvenv.cfg")
     in_modules = name == "node_modules" or "node_modules" in Path(parent).relative_to(root).parts
-    return in_modules and os.path.isfile(os.path.join(path, "package.json"))
+    return in_modules and holds("package.json")
 
 
 def scan_vector_dbs(root: str | Path) -> list[ConfigFinding]:
@@ -671,10 +726,9 @@ def scan_vector_dbs(root: str | Path) -> list[ConfigFinding]:
     def unreadable(exc: OSError) -> None:
         raise exc  # a folder it cannot list would hide its files: the run fails (exit 2)
 
-    for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
+    for dirpath, dirnames, filenames, _ in _walk(root, unreadable):  # links are not read
         dirnames[:] = sorted(d for d in dirnames if not _vdb_skip(root, dirpath, d))
         for name in sorted(filenames):
             path = Path(dirpath, name)
-            if not path.is_symlink():
-                findings += _vdb_file(path, path.relative_to(root).as_posix(), root)
+            findings += _vdb_file(path, path.relative_to(root).as_posix(), root)
     return findings

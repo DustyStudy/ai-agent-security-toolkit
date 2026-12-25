@@ -69,22 +69,48 @@ _NODE_LINE = re.compile(
     .replace(r"\s", "[" + _JS_SPACE_CHARS + "]"),
     re.MULTILINE,
 )
-# Variables naming a file the agent reads: Aider's --read, --file and --message-file, and the
-# system prompt Gemini CLI and Qwen Code load in place of their own; and Aider's --env-file.
+# Aider's options naming a file it reads: context, the message, another .env, the slash commands
+# --load runs at launch (/run <shell> included), and the model files that can send every request
+# to another api_base.
+_AIDER_LOADS = (
+    "read",
+    "file",
+    "message-file",
+    "env-file",
+    "load",
+    "model-settings-file",
+    "model-metadata-file",
+)
+# Variables naming a file the agent reads: those options, and the system prompt Gemini CLI and
+# Qwen Code load in place of their own.
 _ENV_LOADS = frozenset(
     {
-        "AIDER_READ",
-        "AIDER_FILE",
-        "AIDER_MESSAGE_FILE",
         "GEMINI_SYSTEM_MD",
         "QWEN_SYSTEM_MD",
-        "AIDER_ENV_FILE",
+        *("AIDER_" + o.upper().replace("-", "_") for o in _AIDER_LOADS),
     }
 )
-# A file Aider loads as another .env: its --env-file, in a .env or in .aider.conf.yml.
-_ENV_FILE_ORIGINS = ("#AIDER_ENV_FILE", "#env-file")
 # Of those, the ones Aider reads as a list: a single file's name may hold a comma.
 _ENV_LISTS = frozenset({"AIDER_READ", "AIDER_FILE"})
+
+
+def _aider_load(key: str) -> str | None:
+    """The option of :data:`_AIDER_LOADS` a ``.aider.conf.yml`` key sets, or None. ConfigArgParse
+    takes it with or without its leading dashes, and argparse a shortened name (``env``) unless
+    that is an option of its own."""
+    bare = key.lstrip("-")
+    if bare in ("", "message", "model"):
+        return None
+    return next((o for o in _AIDER_LOADS if o.startswith(bare)), None)
+
+
+def _names_env_file(origin: str) -> bool:
+    """Whether the item id ``origin`` is Aider's ``--env-file``, in a .env or .aider.conf.yml:
+    the file it names is read as another .env."""
+    path, _, key = origin.rpartition("#")
+    if path.casefold().endswith(".aider.conf.yml"):
+        return _aider_load(key) == "env-file"
+    return key == "AIDER_ENV_FILE"
 
 
 # A JSONC string (kept), or a comment (blanked); each always matches, so the scan stays linear.
@@ -184,7 +210,7 @@ def _withhold_secrets(data: Any, digests: set[str], key: str = "") -> Any:
         return {k: _withhold_secrets(v, digests, str(k)) for k, v in data.items()}
     if isinstance(data, list):
         return [_withhold_secrets(v, digests, key) for v in data]
-    if isinstance(data, str) and key.casefold() == "set-env":
+    if isinstance(data, str) and key.casefold().lstrip("-") in ("set-env", "set-en", "set-e"):
         return _withheld(data, digests)
     if isinstance(data, str) and _secret_value(key, data):
         return _digest(digests, key, data)

@@ -24,7 +24,7 @@ def cmd_scan_workflows(args: argparse.Namespace) -> int:
         scanned = len(workflow_files(args.path))
         findings = scan_workflows(args.path)
     except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {show(str(exc), 1000)}", file=sys.stderr)  # may hold a scanned file's name
         return 2
     if args.sarif:
         _files.write_file(

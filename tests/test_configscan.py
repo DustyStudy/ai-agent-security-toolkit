@@ -188,24 +188,9 @@ def test_symlinked_agent_directory_is_an_item_and_its_target_is_scanned(tmp_path
     assert set(scan_config(tmp_path / ".claude").items) == {"settings.json#hooks.SessionStart"}
 
 
-def walk_like_posix(monkeypatch) -> None:
-    # POSIX os.walk lists a dangling link to a directory as a name; Windows as a directory.
-    real_walk = os.walk
-
-    def posix_walk(top, **kwargs):
-        for directory, subdirs, names in real_walk(top, **kwargs):
-            dangling = [d for d in subdirs if not Path(directory, d).exists()]
-            subdirs[:] = [d for d in subdirs if d not in dangling]
-            yield directory, subdirs, names + dangling
-
-    monkeypatch.setattr(os, "walk", posix_walk)
-
-
-def test_a_dangling_link_named_like_an_agent_directory_is_an_item_and_flagged(
-    tmp_path, monkeypatch
-):
+def test_a_dangling_link_named_like_an_agent_directory_is_an_item_and_flagged(tmp_path):
     # A committed ".claude -> node_modules/pkg/cfg" dangles on a clean checkout and resolves
-    # after install. POSIX os.walk lists a dangling link as a name, not a directory.
+    # after install.
     (tmp_path / ".github").mkdir()
     for i, name in enumerate((".claude", ".vscode", "docs", ".github/hooks", ".mcp.json")):
         target = tmp_path / "gone" / str(i)
@@ -213,7 +198,6 @@ def test_a_dangling_link_named_like_an_agent_directory_is_an_item_and_flagged(
         link_dir(tmp_path / name, target)
         target.rmdir()
     (tmp_path / "gone").rmdir()
-    walk_like_posix(monkeypatch)
     scan = scan_config(tmp_path)
     assert {i: scan.items[i].kind for i in scan.items} == {
         ".claude": "symlink",
@@ -232,12 +216,11 @@ def test_a_dangling_link_named_like_an_agent_directory_is_an_item_and_flagged(
     assert (".claude", "new") in kinds(check_pins(scan, {}))
 
 
-def test_a_dangling_github_link_is_flagged(tmp_path, monkeypatch):
+def test_a_dangling_github_link_is_flagged(tmp_path):
     # After install, .github/hooks/*.json would resolve through the link and steer the agent.
     (tmp_path / "gone").mkdir()
     link_dir(tmp_path / ".github", tmp_path / "gone")
     (tmp_path / "gone").rmdir()
-    walk_like_posix(monkeypatch)
     scan = scan_config(tmp_path)
     assert set(scan.items) == {".github"}
     assert kinds(scan.findings) == {(".github", "unparsed")}

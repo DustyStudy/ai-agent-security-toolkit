@@ -61,13 +61,13 @@ def test_nested_configs_walk_once(tmp_path, monkeypatch):
             write(folder, f"f{k}.txt", "x")
         folder = folder / "a"
     walks = []
-    real = os.walk
+    real = configscan.scanner.walk
 
     def counting(top, *args, **kwargs):
         walks.append(top)
         return real(top, *args, **kwargs)
 
-    monkeypatch.setattr(os, "walk", counting)
+    monkeypatch.setattr(configscan.scanner, "walk", counting)
     scan_config(tmp_path)
     # scan_config's own walk, and one for every config folder's globs.
     assert len(walks) == 2

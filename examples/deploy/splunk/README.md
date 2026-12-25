@@ -14,7 +14,7 @@ Ingestion config, sample events and searches for the audit and SIEM events agent
 
 | Path | What |
 |---|---|
-| `default/inputs.conf` | HEC input `agentsec` (sourcetype `agentsec:ocsf`, index `agentsec`) and a TCP input for CEF lines |
+| `default/inputs.conf` | HEC input `agentsec` (sourcetype `agentsec:ocsf`, index `agentsec`) and a TCP input for CEF lines, off by default |
 | `default/indexes.conf` | the `agentsec` index |
 | `default/props.conf`, `default/transforms.conf` | timestamps, line breaking, field extraction for OCSF JSON (`agentsec:ocsf`) and CEF (`agentsec:cef`) |
 | `samples/agentsec.ocsf.ndjson`, `samples/agentsec.cef` | 15 real events each (allow, deny, taint block, a value forging a CEF event) |
@@ -44,6 +44,11 @@ with octet-counted framing. Splunk's own TCP input does not read that framing, s
 with syslog-ng, rsyslog or Splunk Connect for Syslog and forward lines to the `tcp://5514`
 input (or to HEC) with sourcetype `agentsec:cef`. The CEF regexes also match a line behind a
 syslog header.
+
+The `tcp://5514` input is plaintext and does not check who sends, so it ships off
+(`disabled = 1`) and accepts only `127.0.0.1` once you turn it on for a relay on the same host.
+For a relay on another host, use HEC or a `[tcp-ssl:5514]` input with `acceptFrom` and an
+`[SSL]` stanza that sets `serverCert` and `requireClientCert = true`.
 
 Splunk's CEF app ("Splunk Add-on for CEF") is an alternative to `agentsec:cef`; the field names
 there differ from the ones in `props.conf` here.

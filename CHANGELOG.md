@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-24
+
+Security and fix release for the LiteLLM guardrail. Nothing else in the package changes.
+
 ### Upgrade notes
 
 - **The LiteLLM guardrail starts only on LiteLLM 1.113.7.** 1.113.0rc1, 1.113.0 and 1.113.4 are now refused at start-up. Upgrade LiteLLM and agentsec together, or rebuild the image from `examples/litellm/docker/Dockerfile`.
@@ -1590,7 +1594,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.3...HEAD
+[1.0.3]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v0.26.0...v1.0.0

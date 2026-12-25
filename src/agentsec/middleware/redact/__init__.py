@@ -46,5 +46,6 @@ from agentsec.middleware.redact.tables import CSV_HEADER_CELL as CSV_HEADER_CELL
 from agentsec.middleware.redact.tables import DELIM_ROW as DELIM_ROW
 from agentsec.middleware.redact.tables import HEADER_LABEL as HEADER_LABEL
 from agentsec.middleware.redact.tables import PSV_HEADER_CELL as PSV_HEADER_CELL
+from agentsec.middleware.redact.tables import RECORD_ROW as RECORD_ROW
 from agentsec.middleware.redact.tables import table_cells as table_cells
 from agentsec.middleware.redact.values import REFERENCE as REFERENCE

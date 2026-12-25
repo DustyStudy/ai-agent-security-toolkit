@@ -6,8 +6,9 @@ import itertools
 import re
 from collections.abc import Iterator
 
+from agentsec.middleware.cancel import checkpoint
 from agentsec.middleware.redact.formats import _QUALIFIER
-from agentsec.middleware.redact.fragments import _CREDENTIAL_NAME, _KEY_START, _PW_NAME
+from agentsec.middleware.redact.fragments import _CREDENTIAL_NAME, _KEY_START, _NUM, _PW_NAME
 from agentsec.middleware.redact.rule import _PATTERNS
 from agentsec.middleware.redact.values import _PLACEHOLDER, _REFERENCE
 
@@ -26,11 +27,13 @@ DELIM_ROW = _DELIM_ROW
 _HEADER_LABEL = re.compile(
     r"[^|,\t]{0,64}?(?:("
     + _KEY_START
-    + r"(?i:(?:pg|ssh|mysql_?)?(?:password|pass[ \t]?phrase|passwd|pwd)))|"
+    + r"(?i:(?:pg|ssh|mysql_?)?(?:password|pass[ \t]?phrase|passwd|pwd)"
+    + _NUM
+    + "))|"
     + _KEY_START
-    + r"(?i:api[_ -]?key|client[_ -]?secret|(?:access|auth|refresh|id|identity|bearer)[_ -]?token"
+    + r"(?i:(?:api[_ .-]?key|(?:app|client)[_ -]?secret|license[_ -]?key|(?:access|auth|refresh|id|identity|bearer)[_ -]?token"
     r"|(?:private|secret|signing|encryption|account|shared[_ -]?access|secret[_ -]?access)"
-    r"[_ -]?key))" + _QUALIFIER
+    r"[_ -]?key)" + _NUM + "))" + _QUALIFIER
 )
 HEADER_LABEL = _HEADER_LABEL
 # A header cell: one name, or up to 4 plain words right after the separator (the AWS console
@@ -44,6 +47,10 @@ CSV_HEADER_CELL = _CSV_HEADER_CELL
 # sqlite3's a|b|c header, with no delimiter row: one-word cells only, so a shell pipe is not one.
 _PSV_HEADER_CELL = _PATTERNS.compile("named.psv_header_cell")
 PSV_HEADER_CELL = _PSV_HEADER_CELL
+# psql's expanded output (\x, psql -x): "-[ RECORD 1 ]---" (a "+" first with border 2), then a
+# "label | value" line per column.
+_RECORD_ROW = re.compile(r"\+?-\[ RECORD \d{1,20} \][-+]*+")
+RECORD_ROW = _RECORD_ROW
 _CSV_CELL = {
     sep: re.compile(r"(?:^|" + sep + r")[ \t]*(\"(?:[^\"\n]|\"\"){0,4096}\"|[^" + sep + r"\n]*)")
     for sep in ",;"
@@ -57,6 +64,8 @@ _NOT_A_CELL_VALUE = re.compile(
     + r"|(?i:required|optional|yes|no|none|n/a|null|nil|true|false|string|str|int|integer"
     r"|bool|boolean|number|text|secret|password|sensitive|hidden|masked|redacted|empty|unset)"
 )
+
+_Findings = Iterator[tuple[int, int, str]]
 
 
 def _table_cells(line: str, kind: str) -> list[tuple[int, int]]:
@@ -95,12 +104,77 @@ def _value_cell(text: str, a: int, b: int) -> bool:
     return not _NOT_A_CELL_VALUE.fullmatch(value) and not _REFERENCE.fullmatch(value)
 
 
-def _table_findings(text: str) -> Iterator[tuple[int, int, str]]:
+def _label_value(line: str, label: tuple[int, int], cell: tuple[int, int]) -> str | None:
+    """The kind of a value cell after its label cell: one token, as the row rule takes."""
+    m = _TABLE_LABEL.fullmatch(line, *label)
+    a, b = cell
+    if m is None or b - a < 4 or re.search(r"\s", line[a:b]) or not _value_cell(line, a, b):
+        return None
+    return "password_assignment" if m.group(1) else "secret_assignment"
+
+
+def _windows(
+    cells: list[tuple[int, int]], columns: dict[int, str], extra: int
+) -> list[tuple[int, int, str]]:
+    """Where each credential column's value may be: its own cell and the ``extra`` after it.
+    Overlapping windows of one kind are one span, so a row's cells are read once however many
+    credential columns it has."""
+    spans: dict[str, list[list[int]]] = {}  # by kind: [first cell, last cell]
+    for col, (a, b) in enumerate(cells):
+        if a < b and (kind := columns.get(col)) is not None:
+            end = min(col + extra, len(cells) - 1)
+            seen = spans.setdefault(kind, [])
+            if seen and col <= seen[-1][1]:
+                seen[-1][1] = end
+            else:
+                seen.append([col, end])
+    return [(cells[i][0], cells[j][1], kind) for kind, seen in spans.items() for i, j in seen]
+
+
+def _record_findings(lines: list[str], starts: list[int], i: int) -> _Findings:
+    """The credentials in one psql expanded record, whose header is line ``i``."""
+    boxed = lines[i].lstrip().startswith("+")
+    kind = None
+    for j in range(i + 1, len(lines)):
+        checkpoint()
+        line = lines[j]
+        a, b = len(line) - len(line.lstrip()), len(line.rstrip())
+        if boxed and b - a >= 2 and line[a] == line[b - 1] == "|":
+            a, b = a + 1, b - 1
+        bar = line.find("|", a, b)
+        if bar < 0 or _RECORD_ROW.fullmatch(line.strip()):
+            return
+        # The value is the rest of the line: a "|" in it is its own.
+        (la, lb), (va, vb) = _trimmed(line, a, bar), _trimmed(line, bar + 1, b)
+        held = va < vb and _value_cell(line, va, vb)
+        if la < lb:
+            if (m := _HEADER_LABEL.fullmatch(line, la, lb)) is not None:
+                kind = "password_assignment" if m.group(1) else "secret_assignment"
+            else:
+                kind = _label_value(line, (la, lb), (va, vb))
+        else:  # the value of the line above goes on (psql ends each broken line with a "+")
+            held = va < vb
+        if kind is not None and held:
+            yield starts[j] + va, starts[j] + vb, kind
+
+
+def _trimmed(line: str, a: int, b: int) -> tuple[int, int]:
+    while a < b and line[a] in " \t":
+        a += 1
+    while b > a and line[b - 1] in " \t\r":
+        b -= 1
+    return a, b
+
+
+def _table_findings(text: str) -> _Findings:
     lines = text.split("\n")
     starts = list(itertools.accumulate((len(x) + 1 for x in lines), initial=0))
     i = 0
     while i < len(lines):
+        checkpoint()
         line = lines[i]
+        if "[ RECORD " in line and _RECORD_ROW.fullmatch(line.strip()):
+            yield from _record_findings(lines, starts, i)
         kind = None
         bare = line.rstrip("\r")
         if "|" in line:
@@ -129,6 +203,7 @@ def _table_findings(text: str) -> Iterator[tuple[int, int, str]]:
             continue
         j = i + (2 if kind == "md" else 1)
         while j < len(lines) and lines[j].strip():
+            checkpoint()
             row = lines[j]
             if kind == "md" and "|" not in row:
                 break
@@ -140,22 +215,13 @@ def _table_findings(text: str) -> Iterator[tuple[int, int, str]]:
                 break
             extra = max(extra, 0) if kind != "md" else 0
             base = starts[j]
-            for col, (a, b) in enumerate(cells):
-                if col in columns and a < b:
-                    end = cells[min(col + extra, len(cells) - 1)][1]
-                    if _value_cell(row, a, end):
-                        yield base + a, base + end, columns[col]
-                # A label cell then its value (a pipe-less row the row rule cannot anchor):
-                # one token, as the row rule takes.
-                if (
-                    kind == "md"
-                    and col + 1 < len(cells)
-                    and (m := _TABLE_LABEL.fullmatch(row, a, b)) is not None
-                ):
-                    c, d = cells[col + 1]
-                    if d - c >= 4 and not re.search(r"\s", row[c:d]) and _value_cell(row, c, d):
-                        kind_ = "password_assignment" if m.group(1) else "secret_assignment"
-                        yield base + c, base + d, kind_
+            for a, b, name in _windows(cells, columns, extra):
+                if _value_cell(row, a, b):
+                    yield base + a, base + b, name
+            # A label cell then its value (a pipe-less row the row rule cannot anchor).
+            for label, cell in itertools.pairwise(cells) if kind == "md" else ():
+                if (kind_ := _label_value(row, label, cell)) is not None:
+                    yield base + cell[0], base + cell[1], kind_
             j += 1
         i = j
     if "<" in text:
@@ -186,7 +252,14 @@ def _html_value_cell(text: str, a: int, b: int) -> bool:
     )
 
 
-def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
+def _html_row(text: str, row: list[tuple[int, int]], columns: dict[int, str]) -> _Findings:
+    # By cell, not by column: a wide header over many short rows would cost columns x rows.
+    for col, (a, b) in enumerate(row):
+        if a < b and col in columns and _html_value_cell(text, a, b):
+            yield a, b, columns[col]
+
+
+def _html_table_findings(text: str) -> _Findings:
     """An HTML table whose <th> header row names a credential column: the <td> cells under
     it in the rows below hold the values."""
     columns: dict[int, str] = {}
@@ -194,6 +267,7 @@ def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
     header_row = True
     opened: int | None = None
     for m in _HTML_TABLE_TAG.finditer(text):
+        checkpoint()
         tag = m.group(2).lower()
         if opened is not None:  # any table tag ends the open cell
             row.append(_html_cell(text, opened, m.start()))
@@ -210,16 +284,11 @@ def _html_table_findings(text: str) -> Iterator[tuple[int, int, str]]:
                 if (label := _HEADER_LABEL.fullmatch(text, a, b)) is not None:
                     columns[col] = "password_assignment" if label.group(1) else "secret_assignment"
         elif row:
-            for col, kind in columns.items():
-                if col < len(row) and (span := row[col])[0] < span[1]:
-                    if _html_value_cell(text, *span):
-                        yield span[0], span[1], kind
+            yield from _html_row(text, row, columns)
         row, header_row = [], True
         if tag == "table":
             columns = {}
     if opened is not None:
         row.append(_html_cell(text, opened, len(text)))
     if row and not header_row:
-        for col, kind in columns.items():
-            if col < len(row) and row[col][0] < row[col][1] and _html_value_cell(text, *row[col]):
-                yield row[col][0], row[col][1], kind
+        yield from _html_row(text, row, columns)

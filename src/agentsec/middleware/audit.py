@@ -1885,6 +1885,8 @@ def _named_credential_key(key: str) -> str | None:
     return None
 
 
+named_credential_key = _named_credential_key
+
 _SHORT_FLAG = re.compile(r"-{1,2}[A-Za-z][\w-]{0,30}")
 
 

@@ -7,8 +7,8 @@ import re
 from agentsec.middleware.redact.fragments import (
     _CMD_PATH,
     _CMD_PREFIX,
-    _CREDENTIAL_NAME,
-    _PW_NAME,
+    _CREDENTIAL_WORD,
+    _PW_WORD,
     _REDACTED,
 )
 from agentsec.middleware.redact.rule import _PATTERNS, _Rule
@@ -96,7 +96,7 @@ _PLACEHOLDER = r"%[A-Za-z_]\w*+%|(?i:your[-_][a-z_-]*+)|<[\w -]{1,64}>"
 # A name for a credential: lowercase or camelCase (db_password, apiKey), or a constant with an
 # underscore before the word (OPENAI_API_KEY). A password can look like a name (SuperSecret).
 _CREDENTIAL_VAR = (
-    r"(?:(?=[a-z_$])[\w$]*?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + ")"
+    r"(?:(?=[a-z_$])[\w$]*?(?:" + _PW_WORD + "|" + _CREDENTIAL_WORD + ")"
     r"|[A-Z][A-Z0-9_]*?_(?:PASSWORD|PASSWD|PWD|PASS|SECRET|TOKEN|KEY))(?![\w$])"
 )
 _NO_VALUE = re.compile(
@@ -177,6 +177,15 @@ def _config_line(m: re.Match[str], start: int) -> bool:
     )
 
 
+def _own_name(m: re.Match[str], code: str) -> bool:
+    """The value names its own numbered key: password1=password1, password1 = form.password1."""
+    key = _NUMBERED_KEY.search(m.string, max(m.start(1) - 80, 0), m.start(1))
+    return key is not None and re.fullmatch(r"(?:[\w$]+\.)*" + re.escape(key[1]), code) is not None
+
+
+_NUMBERED_KEY = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]{0,64}\d)[\"']?\]?[ \t]*[:=][ \t]*\Z")
+
+
 def _holds_value(m: re.Match[str]) -> bool:
     """Whether the value in group 1 of an assignment match holds a value (see _NO_VALUE)."""
     value = m.group(1)
@@ -218,10 +227,11 @@ def _holds_value(m: re.Match[str]) -> bool:
         # the shape of a whole call or subscript: a7)Kp[2x9Qm and r8[Tq.9!zW] are passwords.
         bracketed = "(" in code or "[" in code
         return bracketed and _config_line(m, start) and not _CALL.fullmatch(called.rstrip(";,!"))
-    if not re.fullmatch(_CREDENTIAL_VAR, code):
+    if not re.fullmatch(_CREDENTIAL_VAR, code) and not _own_name(m, code):
         return True
     return bool(
-        re.fullmatch(r"[a-z0-9_]+", code)
+        code != "credential"  # Azure SDK calls: credential=credential on its own line
+        and re.fullmatch(r"[a-z0-9_]+", code)
         and _CONFIG_KEY.search(m.string, max(start - 200, 0), start)
         and _CONFIG_END.match(m.string, start + len(code))
     )

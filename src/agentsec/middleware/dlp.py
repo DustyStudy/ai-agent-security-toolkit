@@ -42,6 +42,9 @@ from agentsec.middleware.audit import (
     credential_key as _credential_key,
 )
 from agentsec.middleware.audit import (
+    named_credential_key as _named_credential_key,
+)
+from agentsec.middleware.audit import (
     nv_label as _nv_label,
 )
 from agentsec.middleware.audit import (
@@ -125,7 +128,9 @@ MAX_UNIT_CHARS = 1_000_000  # all strings in one tool call
 MAX_UNIT_STRINGS = 10_000
 MAX_ARG_DEPTH = 64  # nesting in one tool call; deeper fails closed
 MAX_MATCH_RECORDS = 50  # per unit; the rest are counted, not described
-MAX_PATTERN_CHARS = 512  # custom detector pattern
+MAX_PATTERN_CHARS = 512  # custom detector or allowlist pattern
+# An allowlist pattern sees one matched value at a time; a longer value is never allowed.
+MAX_ALLOW_VALUE_CHARS = 1024
 REDOS_PROBE_CHARS = 64 * 1024
 REDOS_BUDGET_MS = 50.0  # CPU time per adversarial probe (Windows ticks are ~15.6 ms)
 REDOS_WALL_S = 2.0  # wall time per probe before the child is stopped (a catastrophic pattern)
@@ -235,7 +240,12 @@ class AllowEntry:
         if self.hmac_sha256 is not None:
             # No key, no match: an empty key would make the digest as weak as a plain hash.
             return bool(key) and hmac.compare_digest(allow_digest(key, value), self.hmac_sha256)
-        return self.pattern is not None and self.pattern.fullmatch(value) is not None
+        # The load check timed the pattern on values up to this long: a longer one is not run.
+        return (
+            self.pattern is not None
+            and len(value) <= MAX_ALLOW_VALUE_CHARS
+            and self.pattern.fullmatch(value) is not None
+        )
 
 
 @dataclass(frozen=True)
@@ -598,10 +608,15 @@ def _allow_entry(entry: Any, i: int, today: date, category_of: dict[str, str]) -
         # A pattern broad enough to be useful for a credential is an off switch.
         if any(category_of[k] != "pii" for k in kinds):
             raise DlpConfigError(f"{where}: pattern is for pii kinds only; use hmac_sha256")
+        if len(value) > MAX_PATTERN_CHARS:
+            raise DlpConfigError(
+                f"{where}.match.pattern is longer than {MAX_PATTERN_CHARS} characters"
+            )
         try:
             fields["pattern"] = re.compile(value)
         except re.error as e:
             raise DlpConfigError(f"{where}.match.pattern: {e}") from None
+        _redos_check(value, f"{where}.match", whole=True)
     else:
         raise DlpConfigError(
             f"{where}.match takes exactly one of email_domain, hmac_sha256, pattern"
@@ -944,6 +959,15 @@ def _keyed(
             # leaves are read both ways: a credential key under it keeps its own name too.
             yield from _ssn_leaves(value, path, extra, depth)
         return
+    if _pin_key(key):  # it takes only 4-12 digits, so a number under it is one: {"pin": 4821}
+        value = _plain(value)
+        if isinstance(value, int) and not isinstance(value, bool):
+            yield path, f"pin: {json.dumps(value)}"
+            return
+        if isinstance(value, list | tuple):
+            for i, v in enumerate(value):
+                yield from _keyed(key, v, f"{path}[{i}]", extra, depth + 1)
+            return
     # A header keeps its name (Authorization, Cookie). Any other key gets the word its kind
     # is named for: the text rules miss names (auth, sessionToken) the audit logger decides.
     name = (
@@ -954,6 +978,12 @@ def _keyed(
         else "secret"
     )
     yield from _named(name, value, path, extra, depth)
+
+
+def _pin_key(key: str) -> bool:
+    """The key names a credential only for its digits (pin, user_pin), as the audit log reads it."""
+    key = key[-200:]
+    return _credential_key(key) is not None and _named_credential_key(key) is None
 
 
 # A bare scheme name ({"Authorization": {"enum": ["Bearer"]}} in a tool schema) carries no
@@ -1012,6 +1042,8 @@ def _named(
             inner = "password" if _credential_key(key[-200:]) == "password_assignment" else name
             if _auth_type(key, v):
                 yield sub, v  # {"auth": {"type": "oauth2"}}: a type name, scanned bare
+            elif name == "secret" and _pin_key(key):  # {"auth": {"pin": 4821}}
+                yield from _keyed(key, v, sub, extra, depth + 1)
             else:
                 yield from _named(inner, v, sub, extra, depth + 1)
             if name != "ssn" and _ssn_key(key[-200:]):  # {"auth": {"ssn": 123456789}}
@@ -1236,21 +1268,29 @@ job = json.load(sys.stdin)
 pattern, n, chars = re.compile(job["pattern"]), job["n"], job["chars"]
 bases = [c * n for c in chars] + [("".join(chars) * (n // len(chars) + 1))[:n]]
 bases += [(u * (n // len(u) + 1))[:n] for u in job["units"]]
+bases += [(h + u * (n // len(u) + 1))[:n] for h, u in job["heads"]]
 for probe in (p for b in bases for p in (b, b[:-1] + "\\x00")):
     faulthandler.dump_traceback_later(job["wall_s"], exit=True)
     start = time.thread_time()
-    for _ in pattern.finditer(probe):
-        pass
+    if job["whole"]:
+        pattern.fullmatch(probe)
+    else:
+        for _ in pattern.finditer(probe):
+            pass
     faulthandler.cancel_dump_traceback_later()
     if (time.thread_time() - start) * 1000 > job["budget_ms"]:
         sys.exit(3)
 """
 
 
-def _repeat_units(source: str, examples: Sequence[str] = ()) -> list[str]:
+def _repeat_units(
+    source: str, examples: Sequence[str] = (), heads: list[tuple[str, str]] | None = None
+) -> list[str]:
     """Short strings each repeated group matches once (the "000-" of (?:[0-9]{3}-)+), and the
     examples: a run of one, with or without a tail that fails, is the slow input for a
-    pattern whose blowup needs a multi-character unit, which single-character runs miss."""
+    pattern whose blowup needs a multi-character unit, which single-character runs miss.
+    ``heads`` collects (text before it, unit) per repeated group: fullmatch reaches the group
+    in "staff-(\\w+\\.?)+@" only after its prefix."""
     parsed = _sre_parser.parse(source)
     units: list[str] = []
     candidates = [*_probe_chars(source), *"aA0 -_.:/x\u00e9\u4e2d"]
@@ -1260,7 +1300,7 @@ def _repeat_units(source: str, examples: Sequence[str] = ()) -> list[str]:
         test = _sre_compiler.compile(_sre_parser.SubPattern(parsed.state, [node]), flags)
         return next((c for c in candidates if test.fullmatch(c)), "")
 
-    def sample(nodes: Any) -> str:
+    def sample(nodes: Any, before: str = "") -> str:
         out = ""
         for op, av in nodes:
             if op is _sre.LITERAL:
@@ -1268,30 +1308,43 @@ def _repeat_units(source: str, examples: Sequence[str] = ()) -> list[str]:
             elif op in (_sre.IN, _sre.NOT_LITERAL, _sre.ANY):
                 out += one_char((op, av))
             elif op in (_sre.MAX_REPEAT, _sre.MIN_REPEAT, _sre.POSSESSIVE_REPEAT):
-                unit = sample(av[2])
+                unit = sample(av[2], before + out)
                 if unit and av[1] > 1:
                     units.append(unit)
+                    if heads is not None:
+                        heads.append((before + out, unit))
                 out += unit * min(av[0], 64)
             elif op is _sre.SUBPATTERN:
-                out += sample(av[-1])
+                out += sample(av[-1], before + out)
             elif op is _sre.ATOMIC_GROUP:
-                out += sample(av)
-            elif op is _sre.BRANCH:
-                out += [sample(branch) for branch in av[1]][0]  # every branch's units
+                out += sample(av, before + out)
+            elif op is _sre.BRANCH:  # every branch's units
+                samples = [sample(branch, before + out) for branch in av[1]]
+                if heads is not None:  # (?:a|b|ab)+ is slow only on its last branch
+                    heads.extend((before + out, s) for s in samples if s)
+                out += samples[0]
         return out[:256]  # nested counts ((?:a{999}){999}) stay small
 
     sample(parsed)
     return list(dict.fromkeys(u for u in [*units, *examples] if len(u) > 1))[:16]
 
 
-def _redos_check(source: str, where: str, examples: Sequence[str] = ()) -> None:
+def _redos_check(
+    source: str, where: str, examples: Sequence[str] = (), *, whole: bool = False
+) -> None:
+    """``whole``: an allowlist pattern, run with fullmatch on one value, so probed that way."""
     # A catastrophic pattern cannot be interrupted in-process, so it runs in a child we can kill.
+    heads: list[tuple[str, str]] = []
+    units = _repeat_units(source, examples, heads)
+    size = MAX_ALLOW_VALUE_CHARS if whole else REDOS_PROBE_CHARS
     job = json.dumps(
         {
             "pattern": source,
             "chars": _probe_chars(source),
-            "units": _repeat_units(source, examples),
-            "n": REDOS_PROBE_CHARS,
+            "units": units,
+            "heads": list(dict.fromkeys(heads)) if whole else [],
+            "whole": whole,
+            "n": size,
             "budget_ms": REDOS_BUDGET_MS,
             "wall_s": REDOS_WALL_S,
         }
@@ -1310,7 +1363,7 @@ def _redos_check(source: str, where: str, examples: Sequence[str] = ()) -> None:
     if done.returncode != 0:
         raise DlpConfigError(
             f"{where}.pattern takes over {REDOS_BUDGET_MS:.0f} ms on a "
-            f"{REDOS_PROBE_CHARS // 1024} KB adversarial input"
+            f"{size // 1024} KB adversarial input"
         )
 
 

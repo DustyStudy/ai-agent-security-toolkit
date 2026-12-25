@@ -9,7 +9,8 @@ It needs the ``ocr`` extra (Pillow, pytesseract, pypdf) and a ``tesseract`` bina
 either is missing, or a limit stopped it reading part of the file, :func:`screen_attachment`
 returns ``available=False`` and the caller decides (fail open to the old behaviour, or refuse
 the attachment); it never raises for a missing extra. Untrusted input is bounded: bytes,
-pixels, pages, OCR time (per image and per attachment) and extracted text.
+pixels, pages, frames, OCR time (per image and per attachment), extracted text and the image
+formats Pillow may open (its EPS plugin runs Ghostscript on the file).
 
 OCR is lossy (small or stylised text is missed, and a model may read what OCR cannot), so a
 clean result is not proof of a clean image. Like the rest of the scanner it is a tripwire.
@@ -18,8 +19,10 @@ clean result is not proof of a clean image. Like the rest of the scanner it is a
 from __future__ import annotations
 
 import io
+import itertools
 import shutil
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,7 +30,7 @@ from agentsec.middleware.injection import InjectionScanner, ScanResult
 
 MAX_BYTES = 20 << 20
 MAX_PIXELS = 40_000_000
-MAX_PAGES = 20
+MAX_PAGES = 20  # of a PDF; also the frames of one GIF, PNG, TIFF or WebP
 MAX_PAGE_IMAGES = 8
 MAX_CHARS = 200_000
 OCR_TIMEOUT_S = 10
@@ -39,6 +42,9 @@ IMAGE_TYPES = frozenset(
     {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/tiff"}
 )
 PDF_TYPE = "application/pdf"
+# What IMAGE_TYPES and the images in a PDF hold. The type a caller names says nothing about the
+# bytes, and Pillow picks its decoder from the bytes.
+IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "BMP", "TIFF", "JPEG2000")
 
 
 @dataclass
@@ -78,27 +84,59 @@ def _out_of_time(deadline: float, skipped: list[str]) -> bool:
     return True
 
 
+def _views(img: Any) -> Iterator[Any]:
+    """The frame as each picture a viewer could see. With transparency: the colours alone (a
+    model that drops alpha), then over white and over black, since text drawn only in the alpha
+    channel is one flat colour without a background."""
+    from PIL import Image
+
+    yield img.convert("RGB")
+    if "A" not in img.getbands() and "transparency" not in img.info:
+        return
+    rgba = img.convert("RGBA")
+    if rgba.getextrema()[3] == (255, 255):  # fully opaque
+        return
+    for colour in ("white", "black"):
+        page = Image.new("RGBA", rgba.size, colour)
+        yield Image.alpha_composite(page, rgba).convert("RGB")
+
+
 def _image_text(data: bytes, skipped: list[str], deadline: float | None = None) -> str:
     import pytesseract
     from PIL import Image
 
-    timeout = OCR_TIMEOUT_S if deadline is None else min(OCR_TIMEOUT_S, deadline - _now())
-    if timeout <= 0:  # pytesseract reads 0 as "no timeout"
-        if TIME_LIMIT not in skipped:
-            skipped.append(TIME_LIMIT)
-        return ""
+    deadline = _now() + OCR_TOTAL_S if deadline is None else deadline
+    texts: list[str] = []
     try:
-        with Image.open(io.BytesIO(data)) as img:  # reads the header only
-            # Pillow only raises past twice its own MAX_IMAGE_PIXELS (and warns below that):
-            # check the cap here, before load() decodes a single pixel.
-            if _too_big(*img.size):
-                skipped.append(f"image: more than {MAX_PIXELS} pixels")
-                return ""
-            img.load()
-            return str(pytesseract.image_to_string(img.convert("RGB"), timeout=timeout))
+        if _out_of_time(deadline, skipped):
+            return ""
+        # Reads the header only.
+        with Image.open(io.BytesIO(data), formats=IMAGE_FORMATS) as img:
+            for frame in itertools.count():
+                if frame:  # not n_frames: Pillow reads a whole GIF to count them
+                    try:
+                        img.seek(frame)
+                    except EOFError:
+                        break
+                if frame >= MAX_PAGES:
+                    skipped.append(f"image: frames after {MAX_PAGES}")
+                    break
+                # Pillow only raises past twice its own MAX_IMAGE_PIXELS (and warns below that):
+                # check the cap here, before load() decodes a single pixel.
+                if _too_big(*img.size):
+                    skipped.append(f"image: more than {MAX_PIXELS} pixels")
+                    break
+                img.load()
+                for view in _views(img):
+                    if _out_of_time(deadline, skipped):
+                        return "\n".join(texts)
+                    timeout = min(OCR_TIMEOUT_S, deadline - _now())
+                    text = str(pytesseract.image_to_string(view, timeout=timeout))
+                    if text not in texts:  # a still frame or an opaque-looking view reads the same
+                        texts.append(text)
     except Exception as exc:  # noqa: BLE001  a bad or hostile image is skipped, not fatal
         skipped.append(f"image: {type(exc).__name__}")
-        return ""
+    return "\n".join(texts)
 
 
 def _pdf_text(data: bytes, skipped: list[str]) -> str:

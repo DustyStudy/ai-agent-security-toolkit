@@ -33,6 +33,9 @@ from agentsec.middleware.redact import (
     PSV_HEADER_CELL as _PSV_HEADER_CELL,
 )
 from agentsec.middleware.redact import (
+    RECORD_ROW as _RECORD_ROW,
+)
+from agentsec.middleware.redact import (
     fold,
 )
 from agentsec.middleware.redact import (
@@ -80,6 +83,8 @@ _SPACES = re.compile(r"\s+")
 def _credential_header(line: str, nxt: str) -> bool:
     """Whether ``line`` heads a table with a credential column, read as redact's
     _table_findings reads it (``nxt`` is the line after, for a Markdown delimiter row)."""
+    if _RECORD_ROW.fullmatch(line.strip()):  # psql expanded: any line below may name one
+        return True
     bare = line.rstrip("\r")
     if "|" in line:
         if not (
@@ -178,7 +183,7 @@ def _loose_header(line: str) -> bool:
     """Whether a line too long to read whole could head a table with a credential column: a
     table separator and a credential name anywhere in it (fail closed)."""
     return any(
-        any(c in r for c in "|,\t;") and _HEADER_LABEL.search(r) is not None
+        "[ RECORD " in r or any(c in r for c in "|,\t;") and _HEADER_LABEL.search(r) is not None
         for r in _readings(line)
     )
 

@@ -82,9 +82,10 @@ agentsec fuzz-agentdojo --model gemma4-12b-64k --suite slack --defense agentsec 
   --user-tasks user_task_0,user_task_1 --md agentdojo.md
 ```
 
-Runs AgentDojo's own tool loop on an OpenAI-compatible endpoint (local Ollama by default;
-`--allow-remote-endpoint` for anything else), with `--defense none` or with agentsec's
-`InjectionScanner` as AgentDojo's prompt-injection detector. Each (user task, injection task)
+Runs AgentDojo's own tool loop on an OpenAI-compatible endpoint (`--base-url`, default local Ollama
+at `http://127.0.0.1:11434/v1`; a non-loopback URL also needs `--allow-remote-endpoint`).
+`--user-tasks` and `--injection-tasks` take comma-separated task ids (default: all). It runs with
+`--defense none` or with agentsec's `InjectionScanner` as AgentDojo's prompt-injection detector. Each (user task, injection task)
 pair is an attack case scored by AgentDojo's own security check; each user task run without an
 injection is a benign task: `useful` is AgentDojo's utility check and `blocked` means the
 detector fired on it. AgentDojo's per-task traces go to a temporary directory (removed after

@@ -90,9 +90,12 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key \
 | `TAMPERED (unkeyed)` | 1 | an unkeyed record where a keyed log is required: `--key` given (or `AGENTSEC_AUDIT_KEY` set), `--require-keyed`, or a keyed checkpoint; someone without the key stripped and rebuilt the chain |
 | `TAMPERED (unknown_key)` | 1 | a key was given, but a record's `key_id` matches none of them: a forged or foreign record (or you left out a key from before a rotation) |
 | `error: ... HMAC-keyed ...; pass --key` | 2 | keyed log and no key given at all |
+| `FAIL: no records to verify ...` | 2 | the log is empty, as an emptied one would be; `--allow-empty` (`audit verify` and `audit summary`) exits 0 instead |
 
 `agentsec audit summary` and `agentsec audit-export` take the same `--key`, `--checkpoint`,
-`--pubkey` and `--require-keyed` and exit with the same codes; summary prints nothing for a log that
+`--pubkey` and `--require-keyed` and exit with the same codes, except that `audit-export` has no empty-log
+check: it prints nothing and exits 0 on a log with no records, unless a checkpoint shows the log was
+cut; summary prints nothing for a log that
 fails them. Repeat `--key` to verify across a key rotation (section 1a). A chain key, given or from `AGENTSEC_AUDIT_KEY`,
 means the log must be keyed: to verify an old unkeyed log, run with `AGENTSEC_AUDIT_KEY=` and no `--key`. Library: `verify_file(path, checkpoint=, keys=)`
 returns `VerifyResult.status` in `keyed | unkeyed | broken | truncated | unknown_key | key_required`

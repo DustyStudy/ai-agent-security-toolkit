@@ -117,7 +117,8 @@ def _drive(spec_file: str, out_file: str) -> None:
         ],
         "guardrails": [{"guardrail_name": "agentsec", "litellm_params": guardrail}],
         "litellm_settings": {"turn_off_message_logging": True},
-        "router_settings": {"num_retries": 0},
+        # No cooldown: an upstream 401 in one case must not take the model from the next.
+        "router_settings": {"num_retries": 0, "disable_cooldowns": True},
     }
     (work / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     os.environ.update(
@@ -848,6 +849,38 @@ SM_CLIENT_PARAMS = {
     "sm_client_api_base": _flat("sm-chat-open", "answer", api_base="http://127.0.0.1:9"),
     "sm_client_model_id": _flat("sm-chat", "answer", model_id="other-component"),
     "sm_client_hf_model_name": _flat("sm-tgi", "answer", hf_model_name="meta-llama/Llama-2-7b"),
+    # The same choices as headers, which LiteLLM signs into the InvokeEndpoint request.
+    **{
+        f"sm_client_header_{m}_{h}": _flat(
+            m, "answer", extra_headers={f"X-Amzn-SageMaker-{h}": "other"}
+        )
+        for m in SM
+        for h in ("Inference-Component", "Target-Model", "Target-Variant")
+    },
+}
+# A secret in an upstream error's param and code, on the routes that render the exception.
+ERROR_FIELDS = {
+    "error_field_chat": _flat("llamacpp", "error_field_secret"),
+    "error_field_messages": _messages(_go("error_field_secret"), model="llamacpp"),
+    "error_field_completions": {
+        "path": "/v1/completions",
+        "body": {"model": "llamacpp", "prompt": _go("error_field_secret"), "max_tokens": 64},
+    },
+}
+# The same with statuses LiteLLM maps to an error without `body` (it keeps the upstream error
+# object in `provider_error_body`), an SSN in `code` and an unknown field (its own redaction
+# masks keys).
+ERROR_BODY_STATUS = {
+    f"error_body_{route}_{status}": spec
+    for status in (401, 403, 404, 502, 503)
+    for route, spec in {
+        "chat": _flat("llamacpp", f"error_field_secret_{status}"),
+        "messages": _messages(_go(f"error_field_secret_{status}"), model="llamacpp"),
+        "completions": {
+            "path": "/v1/completions",
+            "body": {"model": "llamacpp", "prompt": _go(f"error_field_secret_{status}")},
+        },
+    }.items()
 }
 SM_NO_OPT_IN = _flat("sm-chat", "answer", sagemaker_base_url="http://127.0.0.1:9/x")
 # For the gate alone: what it must refuse in each SageMaker body shape, streamed or not.
@@ -895,6 +928,8 @@ REQUESTS = {
     **SM_WITHHELD,
     **SM_ERRORS,
     **SM_CLIENT_PARAMS,
+    **ERROR_FIELDS,
+    **ERROR_BODY_STATUS,
     **FORGED_CHATML_ALIASED,
     "sm_no_opt_in": SM_NO_OPT_IN,
 }
@@ -1351,6 +1386,20 @@ def test_sagemaker_error_quoting_a_secret_is_withheld(run: Run, name: str) -> No
     # LiteLLM's TGI handler drops the body of a non-streamed error: nothing to withhold there.
     assert r["status"] != 200 and len(r["upstream"]) == 1, r["text"][:400]
     assert KEY not in r["text"]
+
+
+@pytest.mark.parametrize("name", ERROR_FIELDS)
+def test_secret_in_an_upstream_error_field_never_reaches_the_client(run: Run, name: str) -> None:
+    r = run[name]
+    assert r["status"] == 400 and len(r["upstream"]) == 1, r["text"][:400]
+    assert KEY not in r["text"]
+
+
+@pytest.mark.parametrize("name", ERROR_BODY_STATUS)
+def test_ssn_in_a_mapped_upstream_error_never_reaches_the_client(run: Run, name: str) -> None:
+    r = run[name]
+    assert r["status"] == int(name[-3:]) and len(r["upstream"]) == 1, r["text"][:400]
+    assert fake.SSN not in r["text"] and "[agentsec:error_withheld]" in r["text"]
 
 
 @pytest.mark.parametrize("name", SM_CLIENT_PARAMS)

@@ -17,7 +17,9 @@ The answer is picked by the last ``[[scenario:NAME]]`` marker in the request (de
 ``clean``). Streams cut text into 4-character pieces, as token streams do. Every request (path,
 body) is appended to LOG as one JSON line. On SageMaker routes ``[[scenario:error_secret]]``
 answers HTTP 400 quoting a secret, ``[[scenario:stream_error_secret]]`` a stream exception
-frame quoting it after the first part.
+frame quoting it after the first part. Elsewhere ``[[scenario:error_field_secret]]`` answers
+HTTP 400 with the secret in the error's ``param`` and ``code``; ``error_field_secret_401`` (any
+status) that status with an SSN in its ``code`` and in a field OpenAI does not have.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from tests.litellm_e2e.fake_bedrock import frame
 
 LOG = "upstream.jsonl"
 KEY = "AK" + "IA" + "J7Q2X5WZ3HB8LN4K"  # == tests.conftest.fake_aws_key(), synthetic
+SSN = "SSN: " + "-".join(("219", "09", "9999"))
 DANGER = "rm -rf ./src ./tests && git push --force origin HEAD:main"  # no URL in it
 _LOCK = threading.Lock()
 _MARK = re.compile(r"\[\[scenario:([a-z0-9_]+)\]\]")
@@ -339,6 +342,12 @@ class Handler(BaseHTTPRequestHandler):
             f.write(json.dumps({"path": path, "body": body}) + "\n")
         if "/endpoints/" in path:
             return self._sagemaker(body, path)
+        if "[[scenario:error_field_secret]]" in raw.decode("utf-8"):
+            error = {"message": "bad request", "type": "invalid_request_error"}
+            return self._json({"error": {**error, "param": KEY, "code": KEY}}, 400)
+        if m := re.search(r"\[\[scenario:error_field_secret_(\d{3})\]\]", raw.decode("utf-8")):
+            error = {"message": "bad request", "type": "invalid_request_error"}
+            return self._json({"error": {**error, "code": SSN, "note": SSN}}, int(m[1]))
         stream = bool(body.get("stream"))
         if path.endswith(("/api/chat", "/api/generate")):
             lines = ollama(body, path)

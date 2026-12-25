@@ -83,6 +83,26 @@ def write_file(
         fh.write(data)
 
 
+def create_key_pair(out: str | os.PathLike[str], private: bytes, public: bytes) -> Path:
+    """Write a private key to ``out`` (0600) and its public key to ``<out>.pub`` (0644, the path
+    returned). FileExistsError if either is there: a key in place may be in use, and a file or
+    link planted at the .pub would let someone else swap the key verifiers trust. Both are
+    opened before either is written, so a refusal leaves no private key behind."""
+    out = Path(out)
+    pub = out.with_name(out.name + ".pub")
+    fd = open_fd(out, PRIVATE, exclusive=True)
+    try:
+        pub_fd = open_fd(pub, PUBLIC, exclusive=True)
+    except BaseException:
+        os.close(fd)
+        out.unlink()
+        raise
+    with os.fdopen(fd, "wb") as fh, os.fdopen(pub_fd, "wb") as pub_fh:
+        fh.write(private)
+        pub_fh.write(public)
+    return pub
+
+
 def write_atomic(path: str | os.PathLike[str], data: str, mode: int) -> None:
     """Write a new file with ``mode`` beside ``path``, sync it, then rename it into place: a
     crash leaves the old content or the new, and an old file's wider mode is not kept."""

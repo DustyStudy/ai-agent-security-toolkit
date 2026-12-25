@@ -32,8 +32,18 @@ def _iso(text: str) -> datetime:
     return when if when.tzinfo else when.replace(tzinfo=UTC)  # the logger writes UTC
 
 
-def _decision(data: dict[str, Any]) -> str | None:
-    """The decision a record carries: the guard's ``verdict``, or the MCP gateway's ``allowed``."""
+# A PDP action in the guard's words, so one count covers both. "log" let the call go on.
+_PDP_VERDICTS = {"allow": "allow", "log": "allow", "ask": "needs_approval", "block": "deny"}
+
+
+def _decision(event: Any, data: dict[str, Any]) -> str | None:
+    """The decision a record carries: the guard's ``verdict``, the PDP's ``action``, or the MCP
+    gateway's ``allowed``."""
+    if event == "pdp_decision":
+        # The PDP's guard already logged a tool call's tool_decision: do not count it twice.
+        return (
+            None if data.get("check") == "tool-call" else _PDP_VERDICTS.get(str(data.get("action")))
+        )
     verdict, allowed = data.get("verdict"), data.get("allowed")
     if isinstance(verdict, str):
         return verdict
@@ -78,7 +88,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
             data = rec.get("data")
             if not isinstance(data, dict):
                 continue
-            decision = _decision(data)
+            decision = _decision(rec.get("event"), data)
             if decision is None:
                 continue
             decisions[clean(decision)] += 1
@@ -134,11 +144,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
     status = "UNVERIFIED (--no-verify)" if args.no_verify else f"OK: chain intact ({chain})"
     print(f"{status}, {total} record(s), {matched} matched")
     if chain == "unkeyed" and total:
-        print(
-            f"warning: {audit_keys.clean(str(args.file))} is unkeyed: anyone with write access "
-            "could have rebuilt it",
-            file=sys.stderr,
-        )
+        audit_keys.warn_unkeyed(args.file)
     titles = ("By event", "By decision", f"Top {_TOP} denied tools", f"Top {_TOP} denied actors")
     for title, counts in zip(titles, sections.values(), strict=True):
         if counts:

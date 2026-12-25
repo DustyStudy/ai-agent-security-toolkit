@@ -193,11 +193,37 @@ def severity(event: str, data: dict[str, Any]) -> int:
     return _SEVERITY.get(name, 1)
 
 
+_OUTCOME: dict[str, Callable[[Any], bool]] = {
+    "action": lambda v: isinstance(v, str) and v in ("allow", "log", "ask", "block"),
+    "reason_code": lambda v: isinstance(v, str) and v != "",
+    "risk": lambda v: isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v <= 1,
+    "would_block": lambda v: isinstance(v, bool),
+}
+
+
+def outcome(record: dict[str, Any]) -> dict[str, Any]:
+    """The ``action``, ``reason_code``, ``risk`` and ``would_block`` a record carries: its
+    top-level fields, else the ones the guard and the PDP put in ``data``. Only for those two
+    events: ``action`` in another record's data (``dlp_match``, say) is not a decision."""
+    data = record.get("data")
+    sources = [record]
+    if record.get("event") in ("tool_decision", "pdp_decision") and isinstance(data, dict):
+        sources.append(data)
+    out: dict[str, Any] = {}
+    for name, valid in _OUTCOME.items():
+        for source in sources:
+            if valid(value := source.get(name)):
+                out[name] = value
+                break
+    return out
+
+
 def _record_severity(record: dict[str, Any], event: str, data: dict[str, Any]) -> int:
-    """``severity``, raised to 6 for a record whose top-level ``action`` is block or that a
-    stricter profile would have blocked (monitor mode), as the OCSF export ranks it."""
+    """``severity``, raised to 6 for a record whose ``action`` is block or that a stricter
+    profile would have blocked (monitor mode), as the OCSF export ranks it."""
     sev = severity(event, data)
-    if record.get("action") == "block" or record.get("would_block") is True:
+    found = outcome(record)
+    if found.get("action") == "block" or found.get("would_block"):
         sev = max(sev, 6)
     return sev
 
@@ -247,8 +273,8 @@ def format_cef(
         fields += [("cs2", "; ".join(map(str, data["reasons"]))), ("cs2Label", "reasons")]
     if data.get("tool_session"):
         fields += [("cs5", data["tool_session"]), ("cs5Label", "guardSession")]
-    if isinstance(record.get("reason_code"), str):
-        fields += [("cs6", record["reason_code"]), ("cs6Label", "reasonCode")]
+    if (code := outcome(record).get("reason_code")) is not None:
+        fields += [("cs6", code), ("cs6Label", "reasonCode")]
     fields.append(("msg", data))
 
     head = "|".join(

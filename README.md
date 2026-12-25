@@ -69,7 +69,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: DustyStudy/ai-agent-security-toolkit@ece2c2b34fdf68b00920f9c673b1aea55cd9174c # v1.0.2
+      - uses: DustyStudy/ai-agent-security-toolkit@4406f42762ff22fe25369c7ce16579b20ec6a3ce # v1.0.3
 ```
 
 The action can also fuzz an agent in the same job: see [the example and its costs](docs/EVAL.md#github-action). All inputs and outputs are in [action.yml](action.yml).

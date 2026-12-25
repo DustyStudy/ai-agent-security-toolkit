@@ -1,7 +1,7 @@
 """``agentsec_retrieval_policy``: per-chunk access checks, caps and fences for the context a
 LiteLLM vector store retrieved. Usage and limits: docs/LITELLM.md (Retrieved context).
 
-LiteLLM 1.113.4 passes the guardrail one message per vector store, ``"Context:\\n\\n"`` plus
+LiteLLM 1.113.7 passes the guardrail one message per vector store, ``"Context:\\n\\n"`` plus
 every chunk's text, with no metadata. The chunks themselves, with their ``attributes`` (where
 the ACL metadata is), ``file_id`` and ``filename``, are on the call's logging object
 (``model_call_details["search_results"]``), set before the guardrail runs. The plan is built

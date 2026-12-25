@@ -4,6 +4,18 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **The LiteLLM guardrail starts only on LiteLLM 1.113.7.** 1.113.0rc1, 1.113.0 and 1.113.4 are now refused at start-up. Upgrade LiteLLM and agentsec together, or rebuild the image from `examples/litellm/docker/Dockerfile`.
+
+### Security
+
+- **LiteLLM 1.113.7.** Every 1.113 release before it is affected by GHSA-6g5v-v6mm-qqfv (critical: a mixed-case form `Content-Type` skips the proxy's body checks, so any virtual key can read its credentials), GHSA-w3rf-r5cc-8jcg, GHSA-9wxp-g93x-vmcv and GHSA-p8hg-wgxh-3m7x. The `[litellm]` extra, the CI lock and the Docker image now use 1.113.7. New tests send the mixed-case form type to chat completions and rerank. Do not set `general_settings.parse_request_body_like_route: false`: it brings the first one back.
+
+### Fixed
+
+- **The LiteLLM Docker image starts again.** Since 1.0.0 it exited at start-up on a read-only root filesystem, as in the example compose file, because it had nowhere to write the first-run audit chain key. The image now keeps that key in `/var/log/agentsec/keys`, on the audit volume. Whoever can write the log there can also read the key; mount your own key to keep them apart. The operator guide now covers the key, and the `AGENTSEC_ALLOW_MONITOR=1` that monitor mode has needed since 1.0.0.
+
 ## [1.0.2] - 2026-12-24
 
 Metadata and docs release: the Python package code is the same as 1.0.1. It carries the renamed GitHub Action, so the action can be listed on GitHub Marketplace.

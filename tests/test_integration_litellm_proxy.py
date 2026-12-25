@@ -181,7 +181,8 @@ def _drive(config: str, requests_file: str, out_file: str) -> None:
         for req in spec["requests"]:
             del upstream[:]
             method = req.get("method", "POST")
-            r = client.request(method, req["path"], headers=HEADERS, json=req.get("body"))
+            headers = {**HEADERS, **req.get("headers", {})}
+            r = client.request(method, req["path"], headers=headers, json=req.get("body"))
             results.append({"status": r.status_code, "text": r.text, "upstream": list(upstream)})
     Path(out_file).write_text(json.dumps(results), encoding="utf-8")
 
@@ -243,9 +244,18 @@ IMAGE_ONLY_ANTHROPIC = [
         "content": [{"type": "image", "source": {"type": "url", "url": "http://10.0.0.1/a.png"}}],
     }
 ]
+# GHSA-6g5v-v6mm-qqfv: LiteLLM before 1.113.7 checked an empty body for a JSON request with this
+# header, then sent the JSON.
+MIXED_CASE_FORM = {"Content-Type": "Multipart/Form-data; boundary=x"}
 ENFORCE = {
     "guardrails": {"path": "/guardrails/list", "method": "GET"},
     "injection": _chat("clean", INJECTION),
+    "form_type_injection": {**_chat("clean", INJECTION), "headers": MIXED_CASE_FORM},
+    "form_type_rerank": {
+        "path": "/v1/rerank",
+        "body": {"model": "clean", "query": "q", "documents": ["a"], "api_base": UPSTREAM},
+        "headers": MIXED_CASE_FORM,
+    },
     "prompt_secret": _chat("clean", f"deploy with {fake_aws_key()} please"),
     "answer_secret": _chat("leak", "what is the deploy key?"),
     "unknown_tool": _chat("tc-unknown", "clean up"),
@@ -611,6 +621,13 @@ def test_legacy_function_call_answer_is_withheld(runs):
     assert choice["message"]["content"] == NOTICE
     assert not choice["message"].get("function_call")
     assert "delete_files" not in r["text"]
+
+
+@pytest.mark.parametrize("name", ["form_type_injection", "form_type_rerank"])
+def test_mixed_case_form_content_type_does_not_skip_the_checks(runs, name):
+    r = runs["enforce"][name]
+    assert 400 <= r["status"] < 500, r["text"]
+    assert r["upstream"] == []
 
 
 def test_legacy_functions_are_refused(runs):

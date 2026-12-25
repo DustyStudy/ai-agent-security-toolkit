@@ -6025,7 +6025,7 @@ def test_check_runtime_refuses_untested_litellm_and_its_rust_gateway() -> None:
         check_runtime("1.114.0", {})
     for name in ("LITELLM_RUST_FIRST", "_LITELLM_GATEWAY_SUPERVISED"):
         with pytest.raises(AgentsecConfigError, match=name):
-            check_runtime("1.113.0", {name: "0"})
+            check_runtime("1.113.7", {name: "0"})
 
 
 # ---------------------------------------------------------------------- review round 23 (Codex)

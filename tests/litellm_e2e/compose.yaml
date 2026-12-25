@@ -32,6 +32,7 @@ services:
       LITELLM_LOCAL_MODEL_COST_MAP: "True"
       LITELLM_TELEMETRY: "False"
       STORE_MODEL_IN_DB: "False"
+      AGENTSEC_ALLOW_MONITOR: "1"   # config-monitor.yaml; no effect in enforce mode
     command: ["--config", "/etc/agentsec/${AGENTSEC_E2E_CONFIG:-config.yaml}", "--port", "4000"]
     volumes:
       - ./config:/etc/agentsec:ro

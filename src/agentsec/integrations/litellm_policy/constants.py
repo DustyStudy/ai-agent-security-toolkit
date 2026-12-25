@@ -246,7 +246,7 @@ Path_ = tuple[str | int, ...]
 
 # LiteLLM versions the final-body gate (litellm_gate) was tested with: it wraps a method that
 # is not a public hook. The rc's own version string, as its image reports it.
-TESTED_LITELLM = frozenset({"1.113.0", "1.113.0rc1", "1.113.4"})
+TESTED_LITELLM = frozenset({"1.113.7"})
 # LiteLLM's Rust gateway serves /v1/messages with no Python, so no hook or gate runs there.
 _RUST_ENV = ("LITELLM_RUST_FIRST", "_LITELLM_GATEWAY_SUPERVISED")
 # Gemini built-in tool keys by the policy name that allows them (others: their snake_case).

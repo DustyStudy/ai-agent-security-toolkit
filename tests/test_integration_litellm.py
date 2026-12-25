@@ -1134,10 +1134,12 @@ def test_gate_team_policy_is_the_request_hook_key_not_client_metadata(gated, tmp
 def test_gate_refuses_untested_litellm_and_rust_gateway_at_start(guard, monkeypatch) -> None:
     from agentsec.integrations import litellm_gate
 
-    monkeypatch.setattr(litellm_gate, "LITELLM_VERSION", "1.120.0")
-    with pytest.raises(AgentsecConfigError, match=r"LiteLLM 1\.120\.0 is not a tested version"):
-        guard()
-    monkeypatch.setattr(litellm_gate, "LITELLM_VERSION", "1.113.0rc1")
+    # 1.113.4 was supported until GHSA-6g5v-v6mm-qqfv: a version with a known hole must not start.
+    for version in ("1.120.0", "1.113.4"):
+        monkeypatch.setattr(litellm_gate, "LITELLM_VERSION", version)
+        with pytest.raises(AgentsecConfigError, match=f"LiteLLM {version} is not a tested version"):
+            guard()
+    monkeypatch.setattr(litellm_gate, "LITELLM_VERSION", "1.113.7")
     guard()
     monkeypatch.setenv("LITELLM_RUST_FIRST", "true")
     with pytest.raises(AgentsecConfigError, match="LITELLM_RUST_FIRST"):

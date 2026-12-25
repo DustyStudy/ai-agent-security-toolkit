@@ -1,6 +1,6 @@
 """agentsec_retrieval_policy on LiteLLM's vector-store context: per-chunk ACL from the search
 results' attributes, caps, fences, the answer's copy of the results, and the audit record.
-Messages are built exactly as LiteLLM 1.113.4's VectorStorePreCallHook builds them."""
+Messages are built exactly as LiteLLM 1.113.7's VectorStorePreCallHook builds them."""
 
 from __future__ import annotations
 

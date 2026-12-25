@@ -8,16 +8,14 @@ The guardrail runs inside the [LiteLLM proxy](https://docs.litellm.ai/docs/simpl
 
 ## Supported versions
 
-Only LiteLLM 1.113.4, 1.113.0 and 1.113.0rc1 start (the version string `litellm._version.version` reports; the v1.113.0-rc.1 image reports `1.113.0rc1`). The [final-body gate](#final-body-gate) wraps a LiteLLM method that is not a public hook, so on any other version, patch and rc releases included, the guardrail refuses to load: `AgentsecConfigError: agentsec: LiteLLM <version> is not a tested version (1.113.0, 1.113.0rc1, 1.113.4); see docs/LITELLM.md`, and the [preflight](#preflight) fails the same way. The `[litellm]` extra pins `litellm[proxy]==1.113.4` (1.113.0 ships orjson 3.13.0, open advisories PYSEC-2026-4403 to -4406; 1.113.4 replaces it with meteorjson); 1.113.0rc1 is the v1.113.0-rc.1 image. Supporting a new version is a code change, on every LiteLLM upgrade: re-check the wrapped internals, run the e2e suite and the in-process tests against it, then add it to `TESTED_LITELLM` in `litellm_policy.py`.
+Only LiteLLM 1.113.7 starts (the version string `litellm._version.version` reports). 1.113.0rc1, 1.113.0 and 1.113.4 were supported up to agentsec 1.0.2 and are now refused: every 1.113 release before 1.113.7 is affected by four LiteLLM advisories, [GHSA-6g5v-v6mm-qqfv](https://github.com/BerriAI/litellm/security/advisories/GHSA-6g5v-v6mm-qqfv) (critical: any virtual key can read the proxy's credentials), GHSA-w3rf-r5cc-8jcg, GHSA-9wxp-g93x-vmcv and GHSA-p8hg-wgxh-3m7x. Do not set `general_settings.parse_request_body_like_route: false`: it brings the first one back. The [final-body gate](#final-body-gate) wraps a LiteLLM method that is not a public hook, so on any other version, patch and rc releases included, the guardrail refuses to load: `AgentsecConfigError: agentsec: LiteLLM <version> is not a tested version (1.113.7); see docs/LITELLM.md`, and the [preflight](#preflight) fails the same way. The `[litellm]` extra pins `litellm[proxy]==1.113.7`. Supporting a new version is a code change, on every LiteLLM upgrade: re-check the wrapped internals, run the e2e suite and the in-process tests against it, then add it to `TESTED_LITELLM` in `litellm_policy.py`.
 
 It also refuses to start when `LITELLM_RUST_FIRST` or `_LITELLM_GATEWAY_SUPERVISED` (LiteLLM's supervised Rust-gateway worker) is set to any value, `false` and empty included: `AgentsecConfigError: agentsec: LITELLM_RUST_FIRST is set: LiteLLM's Rust gateway serves requests the guardrail cannot check; unset it`. The Rust gateway serves requests with no Python, so neither the hooks nor the gate would run. The preflight checks both variables too. If the gate's wrappers are not in place after loading (a modified LiteLLM), startup stops with `the final-body gate could not be installed`; the preflight does not check this one.
 
 | LiteLLM | Artifact | Evidence |
 |---|---|---|
-| 1.113.0 | `ghcr.io/berriai/litellm:v1.113.0@sha256:fa0193a7d76e0c23df25d7dc1012724a18e833267242572001a7b470f4e1c982` | Docker e2e suite, Enterprise license active: 67/67 passed (2026-12-10). The Dockerfile default. |
-| 1.113.0rc1 | `ghcr.io/berriai/litellm:v1.113.0-rc.1@sha256:5e87f49054d9184044967fdc1602e506895bf2cd6455f15e174aa1fe01835cf7` (litellm-enterprise 0.1.92, Python 3.13.18) | Docker e2e suite, Enterprise license active: 67/67 passed (2026-12-10). |
-| 1.113.0 | PyPI `litellm[proxy]==1.113.0` | In-process tests with LiteLLM's own objects and proxy (`AGENTSEC_REQUIRE_LITELLM_PROXY=1 pytest --no-cov` on the seven LiteLLM test files CI runs), agentsec 0.21.0 (2026-12-13): 1538 passed. The full suite of that release, run without the LiteLLM extra (its proxy tests skip): 7430 passed, 167 skipped, coverage 90.99%. |
-| 1.113.4 | PyPI `litellm[proxy]==1.113.4` (meteorjson 3.13.0 in place of orjson) | In-process tests, same seven files and command as the 1.113.0 row, on `main` after 0.21.0 (2026-12-14): 1538 passed. No Docker e2e run on a 1.113.4 image yet; the Dockerfile default stays the 1.113.0 image. |
+| 1.113.7 | `ghcr.io/berriai/litellm:v1.113.7@sha256:ff3f28debaf58575d18ea8fa4a096a32e583ad821bd0063788f4de7ad61946df` | Docker e2e suite without an Enterprise license: 68 passed, 1 skipped (the license test) (2026-12-24). The Dockerfile default. |
+| 1.113.7 | PyPI `litellm[proxy]==1.113.7` | In-process tests with LiteLLM's own objects and proxy (`AGENTSEC_REQUIRE_LITELLM_PROXY=1 pytest --no-cov` on the LiteLLM test files CI runs) (2026-12-24): 1647 passed. |
 
 Run the e2e suite (Docker running, from the repository root):
 
@@ -55,15 +53,15 @@ Another LiteLLM base: `docker build -f examples/litellm/docker/Dockerfile --buil
 
 ### pip, into an existing LiteLLM
 
-0.18.0 is the first release with the plugin: 0.17.1 and earlier have neither the `[litellm]` extra nor `agentsec.integrations.litellm`. Pin both packages:
+LiteLLM 1.113.7 needs an agentsec release after 1.0.2. 0.18.0 is the first release with the plugin: 0.17.1 and earlier have neither the `[litellm]` extra nor `agentsec.integrations.litellm`. Pin both packages:
 
 ```bash
-pip install "ai-agent-security-toolkit[litellm]>=0.18.0" "litellm[proxy]==1.113.4"
+pip install "ai-agent-security-toolkit[litellm]>1.0.2" "litellm[proxy]==1.113.7"
 ```
 
-To install from a checkout of this repository instead: `pip install "./[litellm]" "litellm[proxy]==1.113.4"` from the repository root.
+To install from a checkout of this repository instead: `pip install "./[litellm]" "litellm[proxy]==1.113.7"` from the repository root.
 
-The extra installs `litellm[proxy]==1.113.4`. Keep that pin when you install LiteLLM yourself: on any other version the guardrail refuses to start. agentsec must be importable by the Python that runs the proxy: LiteLLM loads the class by its import path.
+The extra installs `litellm[proxy]==1.113.7`. Keep that pin when you install LiteLLM yourself: on any other version the guardrail refuses to start. agentsec must be importable by the Python that runs the proxy: LiteLLM loads the class by its import path.
 
 Outside the Docker image nothing runs the preflight for you. LiteLLM starts **without** the guardrail when it rejects the entry itself (a missing `mode`, for example) and only logs "WITHOUT this guardrail". Run the [preflight](#preflight) with the same arguments before `litellm`, and start the proxy only if it exits 0:
 
@@ -97,7 +95,7 @@ Check the policy before you deploy: `agentsec policy validate --strict /etc/agen
 |---|---|---|---|
 | `agentsec_policy` | path | required | ToolGuard policy YAML. Tools are default-deny. Lint warnings go to the `litellm_start` record. |
 | `agentsec_audit_log` | path | required | JSONL audit file. Must contain `{pid}` (replaced by the worker's process id: one hash chain per worker), unless `agentsec_single_worker` is true. |
-| `agentsec_mode` | `enforce` or `monitor` | `enforce` | `monitor` runs and audits every check (`enforced: false`) and changes nothing. |
+| `agentsec_mode` | `enforce` or `monitor` | `enforce` | `monitor` runs and audits every check (`enforced: false`) and changes nothing; it needs `AGENTSEC_ALLOW_MONITOR=1` in the environment, or the proxy does not start. |
 | `agentsec_dlp` | path | built-in policy | DLP policy YAML (surfaces `upstream`, `output`, `tool_args`). |
 | `agentsec_allowed_hosts` | list of strings | `[]` | Hosts that images and other URLs a client fetches unasked (Markdown and HTML images, `srcset`, stylesheets, CSS `url()`) in answers may point at; others are rewritten. Links and bare URLs to any host are delivered and audited (`exfil_link`, action `warn`), except one that carries a credential, which is rewritten. Markup inside a fenced code block is code: it fetches nothing and is not dangerous markup (see Answers). |
 | `agentsec_block_on_injection` | bool | `true` | `false`: injection signals are audited, not blocked. |
@@ -291,7 +289,7 @@ The request hook is unchanged: it stays the first check and the only place that 
 
 ## Amazon Bedrock
 
-Tested on LiteLLM 1.113.0 against a local fake of the Bedrock runtime, not against AWS. `tests/litellm_e2e/fake_bedrock.py` serves Converse (JSON, and the AWS eventstream with its CRC framing), InvokeModel, InvokeModelWithResponseStream (Anthropic events with `amazon-bedrock-invocationMetrics` on `message_stop`, as Bedrock sends them), CountTokens and Knowledge Base Retrieve. `tests/test_integration_litellm_bedrock.py` runs the real LiteLLM proxy app in-process with agentsec in enforce mode and the shipped `examples/litellm/dlp.yaml` (with `upstream: block`, so prompt secrets are refused rather than redacted), and fails if any request leaves the machine. 176 tests, about a minute; CI runs them in the `litellm-integration` job. Bedrock deployments use SigV4 keys (`aws_access_key_id`, `aws_secret_access_key`, `aws_region_name`) with `api_base` or `aws_bedrock_runtime_endpoint`.
+Tested on LiteLLM 1.113.7 against a local fake of the Bedrock runtime, not against AWS. `tests/litellm_e2e/fake_bedrock.py` serves Converse (JSON, and the AWS eventstream with its CRC framing), InvokeModel, InvokeModelWithResponseStream (Anthropic events with `amazon-bedrock-invocationMetrics` on `message_stop`, as Bedrock sends them), CountTokens and Knowledge Base Retrieve. `tests/test_integration_litellm_bedrock.py` runs the real LiteLLM proxy app in-process with agentsec in enforce mode and the shipped `examples/litellm/dlp.yaml` (with `upstream: block`, so prompt secrets are refused rather than redacted), and fails if any request leaves the machine. 176 tests, about a minute; CI runs them in the `litellm-integration` job. Bedrock deployments use SigV4 keys (`aws_access_key_id`, `aws_secret_access_key`, `aws_region_name`) with `api_base` or `aws_bedrock_runtime_endpoint`.
 
 | Tested | Tests | Result |
 |---|---|---|
@@ -357,13 +355,13 @@ acl:
 - **Retries and monitor mode.** A second search on the same call (LiteLLM replacing `search_results`) is filtered again. In `agentsec_mode: monitor` every decision is recorded (`enforced: false`) and nothing is changed.
 - **Fences.** Each kept chunk is sent between `[[AGENTSEC RETRIEVED DATA n BEGIN id=<random>]]` and `[[... END id=<random>]]` markers, followed by a short note that the fenced text is data, not instructions. The id is new for each request; in the chunk text, invisible characters are dropped, fullwidth forms folded, `[[`/`]]` split and the word `agentsec` broken, so a chunk can neither close its fence nor forge one. The kept chunks of all stores are also checked joined, in retrieval order, so an injection split across two chunks is still refused.
 - **Audit.** One `litellm_retrieval` record per request (document ids, hashes, decisions; see [Audit events](#audit-events)).
-- **Fails closed.** A context message that matches no search result (another guardrail changed it first, or a LiteLLM version builds it differently) is dropped and audited `unmatched`; search results of an unknown shape are cleared. Put agentsec first in `guardrails` when you use this. Tested with LiteLLM 1.113.4's `VectorStorePreCallHook`.
+- **Fails closed.** A context message that matches no search result (another guardrail changed it first, or a LiteLLM version builds it differently) is dropped and audited `unmatched`; search results of an unknown shape are cleared. Put agentsec first in `guardrails` when you use this. Tested with LiteLLM 1.113.7's `VectorStorePreCallHook`.
 
 Known limits: LiteLLM's RAG query route (`litellm/rag/rag_query.py`) and the Responses `file_search` emulation (see Bedrock operator guidance) build context without this hook; agentsec controls neither the embedding model nor the vector store, so embedding inversion, poisoning at the store and the store's own access control are out of scope. Scan documents before ingestion with `agentsec corpus` and check vector database deployments with `agentsec scan-config --vector-db` (docs/REFERENCE.md).
 
 ## Amazon SageMaker
 
-Tested on LiteLLM 1.113.0 against a local fake of the SageMaker runtime, not against AWS: `tests/litellm_e2e/fake_openai_compat.py` answers `/endpoints/{name}/invocations` (TGI generate, the Messages API and TGI/TEI embeddings) and `/invocations-response-stream` (an AWS eventstream of `PayloadPart` frames cut at any byte, and an exception frame). `tests/test_integration_litellm_local.py` sends LiteLLM's default `runtime.sagemaker.us-east-1.amazonaws.com` requests to it, signed with fake keys; embeddings go there through boto3 and `AWS_ENDPOINT_URL_SAGEMAKER_RUNTIME`. Deployments: `sagemaker_chat/...` (the Messages API of an LMI/vLLM or TGI container, which applies the model's own chat template), `sagemaker/...` with `hf_model_name: codellama/CodeLlama-34b-Instruct-hf` (TGI generate; LiteLLM writes the `[INST]` prompt), and `sagemaker/...` embeddings.
+Tested on LiteLLM 1.113.7 against a local fake of the SageMaker runtime, not against AWS: `tests/litellm_e2e/fake_openai_compat.py` answers `/endpoints/{name}/invocations` (TGI generate, the Messages API and TGI/TEI embeddings) and `/invocations-response-stream` (an AWS eventstream of `PayloadPart` frames cut at any byte, and an exception frame). `tests/test_integration_litellm_local.py` sends LiteLLM's default `runtime.sagemaker.us-east-1.amazonaws.com` requests to it, signed with fake keys; embeddings go there through boto3 and `AWS_ENDPOINT_URL_SAGEMAKER_RUNTIME`. Deployments: `sagemaker_chat/...` (the Messages API of an LMI/vLLM or TGI container, which applies the model's own chat template), `sagemaker/...` with `hf_model_name: codellama/CodeLlama-34b-Instruct-hf` (TGI generate; LiteLLM writes the `[INST]` prompt), and `sagemaker/...` embeddings.
 
 | Tested | Result |
 |---|---|
@@ -387,7 +385,7 @@ This section is for LiteLLM in front of open-weight models (Qwen3-Coder, GLM, De
 
 ### Tested servers and routes
 
-Tested on LiteLLM 1.113.0 against a local fake server, not against real model servers. The fake is `tests/litellm_e2e/fake_openai_compat.py` (stdlib only). It answers:
+Tested on LiteLLM 1.113.7 against a local fake server, not against real model servers. The fake is `tests/litellm_e2e/fake_openai_compat.py` (stdlib only). It answers:
 
 - the OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and `/v1/embeddings` (JSON, or SSE in 4-character pieces);
 - Ollama's `/api/chat` and `/api/generate` (JSON or NDJSON streams);
@@ -675,7 +673,7 @@ The guardrail fails closed, so some requests that legitimate clients send are no
 | Message or input item `content` given as token IDs | `dlp_input` or `injection` | Send text. |
 | Text split across content parts, messages or `prompt` list items so that the joined text matches a DLP redact or block rule (rarely, the end of one message and the start of the next form a credential pattern) | `dlp_input` | Remove the value, or narrow the DLP rule. |
 | A JSON string with `\uXXXX` escapes (tool-call arguments, a tool result) whose decoded text matches a DLP redact or block rule | `dlp_input` | Remove the value; it cannot be redacted inside the escaped text. |
-| Any LiteLLM other than 1.113.4, 1.113.0 or 1.113.0rc1 (a `pip install` that moves LiteLLM, a newer image) | startup stops (`AgentsecConfigError`), also in the preflight | Pin a [supported version](#supported-versions). A LiteLLM upgrade needs an agentsec change. |
+| Any LiteLLM other than 1.113.7 (a `pip install` that moves LiteLLM, a newer image) | startup stops (`AgentsecConfigError`), also in the preflight | Pin a [supported version](#supported-versions). A LiteLLM upgrade needs an agentsec change. |
 | `LITELLM_RUST_FIRST` or `_LITELLM_GATEWAY_SUPERVISED` set, to any value | startup stops (`AgentsecConfigError`), also in the preflight | Unset it. |
 | `agentsec_unguarded_call_types` naming a call type whose other spelling is checked (`aanthropic_messages`, for example) | startup stops (`AgentsecConfigError`) | Remove it. Either spelling of an unchecked type (`transcription`, `atranscription`) exempts it everywhere. |
 | A request the provider mapper turns into a body that fails the [final-body gate](#final-body-gate): a hosted tool the mapper adds or renames and the policy does not name, text the mapper joins or decodes into a DLP match (redact refuses here), a file reference or inline media the mapper creates while upstream DLP acts | `final_body` | Read `litellm_final_body_blocked` (`reason`, `paths`). Name the tool in the policy (see the gate's tool table), remove the value, or narrow the DLP rule. |
@@ -689,7 +687,7 @@ The guardrail fails closed, so some requests that legitimate clients send are no
 | Failure | Enforce | Monitor |
 |---|---|---|
 | Bad `agentsec_*` key, value or file; weakening LiteLLM key; audit path not writable | proxy does not start (`AgentsecConfigError` in the log) | same |
-| LiteLLM not 1.113.4, 1.113.0 or 1.113.0rc1; `LITELLM_RUST_FIRST` or `_LITELLM_GATEWAY_SUPERVISED` set; the final-body gate could not be installed | proxy does not start (`AgentsecConfigError`); the preflight stops the first two before LiteLLM starts | same |
+| LiteLLM not 1.113.7; `LITELLM_RUST_FIRST` or `_LITELLM_GATEWAY_SUPERVISED` set; the final-body gate could not be installed | proxy does not start (`AgentsecConfigError`); the preflight stops the first two before LiteLLM starts | same |
 | The [final-body gate](#final-body-gate) would refuse the body LiteLLM is about to send (policy, DLP, injection, file or media, `timeout`, `size_limit`, `unreadable`, `error`) | HTTP 400 `[agentsec:final_body]`, nothing sent, audited `litellm_final_body_blocked` | audited (`enforced: false`), sent |
 | The gate cannot read LiteLLM's registered guardrails or the call's details | HTTP 400 `[agentsec:final_body]`, nothing sent, no record | same |
 | An answer to a call that went upstream without passing the gate | HTTP 500 `[agentsec:final_body_unchecked]` (streams: before the first item; streamed `/v1/responses`: 200 with a `response.failed` event), audited `litellm_final_body_unchecked` (`withheld: true`) | audited (`withheld: false`), delivered |
@@ -741,12 +739,20 @@ Reason, source and location paths (where in the request or answer a finding was)
 
 A non-streamed withheld answer has no `x-litellm-call-id` header; find its records by the request's `user` field (recorded as `end_user`).
 
-Verify each file (copy it out of the volume first, e.g. `docker compose cp litellm:/var/log/agentsec ./audit`):
+The files are HMAC-keyed. With `AGENTSEC_AUDIT_KEY` unset, the Docker image makes the key on first run at `/var/log/agentsec/keys/audit-chain.key`, on the audit volume. Whoever can write that volume can then also read the key; to keep them apart, mount a key and set `AGENTSEC_AUDIT_KEY=file:/path` (or `kms:/path`). Outside the image, on a read-only filesystem, set `AGENTSEC_AUDIT_KEY` or `AGENTSEC_STATE_DIR`, or the proxy does not start.
+
+Verify each file in the container, where the key is:
 
 ```bash
-agentsec audit verify audit/litellm-<pid>.jsonl          # 0 intact, 1 tampered, 2 error or empty
-agentsec audit verify --checkpoint cp.json audit/litellm-<pid>.jsonl   # also detects truncation
-agentsec audit summary --event litellm_input_blocked audit/litellm-<pid>.jsonl
+docker compose exec litellm python -m agentsec.cli audit verify --require-keyed /var/log/agentsec/litellm-<pid>.jsonl   # 0 intact, 1 tampered, 2 error or empty
+```
+
+Or copy it out (`docker compose cp litellm:/var/log/agentsec ./audit`) and give the key:
+
+```bash
+agentsec audit verify --key file:<key> audit/litellm-<pid>.jsonl
+agentsec audit verify --key file:<key> --checkpoint cp.json audit/litellm-<pid>.jsonl   # also detects truncation
+agentsec audit summary --key file:<key> --event litellm_input_blocked audit/litellm-<pid>.jsonl
 ```
 
 The plugin does not write checkpoints. To detect truncation, make your own: at regular intervals, copy the `seq` and `hash` of the last record of each file as a JSON object (`{"seq": ..., "hash": "..."}`) to storage the container cannot write, and later verify against it. A checkpoint made later from the same file proves nothing about earlier truncation.
@@ -763,9 +769,9 @@ On AWS, [`examples/litellm/aws`](../examples/litellm/aws/README.md) ships these 
 | Container exits at start, other `AgentsecConfigError` | A bad `agentsec_*` key, value or file, or a weakening LiteLLM key. | Fix what the message names. |
 | Container exits at start, `AgentsecConfigError: agentsec preflight: ...` | The [preflight](#preflight) refused the config: no `--config`, an unreadable config, an `include:`, a bad, empty or conflicting `CONFIG_FILE_PATH`, a config from a bucket, no agentsec entry, no `guardrail_name`, a `guardrail_name` or `guardrail_id` shared with another entry, `litellm_params` LiteLLM's own parser rejects (the message names the fields), a `mode` without `pre_call` and `post_call`, `default_on` not `true`, a bad `agentsec_*` param (an `os.environ/...` value fails too), `policies` that name agentsec, or an `os.environ/` guardrail name, id, class or policy value. | Fix what the message names. Write `agentsec_*` values and the guardrail entry into the config file itself, inline any included files, and keep agentsec out of `policies`. |
 | Proxy starts (pip install), log says "WITHOUT this guardrail", no new `litellm_start` record | LiteLLM rejected the guardrail entry before agentsec ran, and the preflight was not run. `/guardrails/list` still lists it. | Run the [preflight](#preflight) before `litellm`. LiteLLM's own validation of the entry failed, for example a missing `mode` or a `guardrail` value that is not a dotted class path. Fix the entry. (A wrong dotted import path stops the proxy at startup instead.) Proof of a loaded guardrail: the log line is absent and a `litellm_start` record exists for this start. `x-litellm-applied-guardrails` is no proof: it appears only on error replies. |
-| Startup stops (or the preflight exits 1): `LiteLLM <version> is not a tested version` | The installed LiteLLM is not 1.113.4, 1.113.0 or 1.113.0rc1 ([Supported versions](#supported-versions)). | Pin a tested version (`litellm[proxy]==1.113.4`) or use the pinned image. |
+| Startup stops (or the preflight exits 1): `LiteLLM <version> is not a tested version` | The installed LiteLLM is not 1.113.7 ([Supported versions](#supported-versions)). | Pin a tested version (`litellm[proxy]==1.113.7`) or use the pinned image. |
 | Startup stops (or the preflight exits 1): `LITELLM_RUST_FIRST is set` (or `_LITELLM_GATEWAY_SUPERVISED is set`) | LiteLLM's Rust gateway is turned on; it serves requests the guardrail cannot check. Any value counts, `false` included. | Unset the variable. |
-| Startup stops: `the final-body gate could not be installed` | LiteLLM's internals differ from the tested release (a patched or rebuilt LiteLLM). | Use the pinned image or `litellm[proxy]==1.113.4` as published. |
+| Startup stops: `the final-body gate could not be installed` | LiteLLM's internals differ from the tested release (a patched or rebuilt LiteLLM). | Use the pinned image or `litellm[proxy]==1.113.7` as published. |
 | Startup stops: `agentsec_unguarded_call_types cannot exempt a checked call type` | A listed name, or its other spelling (`aanthropic_messages` for `anthropic_messages`), is a checked call type. | Remove it. |
 | 400 `[agentsec:final_body] request refused by policy` (on the OpenAI SDK path prefixed `OpenAIException - `) | The body LiteLLM built for the provider failed the [final-body gate](#final-body-gate), often a shape the provider mapper created (joined text, decoded arguments, an added or renamed hosted tool). | Read the `litellm_final_body_blocked` record's `reason` and `paths`, then use the rows below. |
 | 400 `[agentsec:final_body]`, reason `hosted_tool` | The provider body holds a tool the provider runs and the policy does not name under the gate's names: an Anthropic server tool the mapper adds (code execution for a file reference), a Gemini built-in, a Bedrock `systemTool` other than Nova grounding, `mcp_servers`. | Add the policy entry from the gate's tool table (`code_execution`, `web_search`, `system_tool`, `url_context`, ...), or drop the tool. |
@@ -796,7 +802,7 @@ On AWS, [`examples/litellm/aws`](../examples/litellm/aws/README.md) ships these 
 
 ## Rollback
 
-1. In `.env`, set `AGENTSEC_LITELLM_IMAGE` to the previous image, for example the base `ghcr.io/berriai/litellm:v1.113.0@sha256:fa0193a7d76e0c23df25d7dc1012724a18e833267242572001a7b470f4e1c982`.
+1. In `.env`, set `AGENTSEC_LITELLM_IMAGE` to the previous image, for example the base `ghcr.io/berriai/litellm:v1.113.7@sha256:ff3f28debaf58575d18ea8fa4a096a32e583ad821bd0063788f4de7ad61946df`.
 2. Remove the `agentsec` entry from `guardrails:` in `config.yaml` (keep the rest). Do both steps: the agentsec image's preflight refuses a config without the entry.
 3. `docker compose up -d` (no `--build`, no `down -v`: the audit volume keeps its records).
 4. Verify: `GET /guardrails/list` no longer lists `agentsec`, and a normal request returns 200.

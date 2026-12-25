@@ -37,7 +37,7 @@ pip install "ai-agent-security-toolkit[pdp]"         # optional: signed credenti
 pip install "ai-agent-security-toolkit[cedar]"       # optional: Cedar policy backend
 pip install "ai-agent-security-toolkit[bedrock]"     # optional: bedrock: fuzz targets (boto3)
 pip install "ai-agent-security-toolkit[langchain]"   # optional: LangChain and LangGraph tools
-pip install "ai-agent-security-toolkit[litellm]"     # optional: LiteLLM guardrail (installs litellm[proxy]==1.113.4 only)
+pip install "ai-agent-security-toolkit[litellm]"     # optional: LiteLLM guardrail (installs litellm[proxy]==1.113.7 only)
 pip install -e ".[dev]"                              # from a clone, for development
 ```
 

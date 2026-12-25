@@ -1,6 +1,6 @@
 # Design: data-loss prevention for credentials, non-human identities and PII
 
-Status: design approved 2026-11-23; implemented in #148, #149 and the follow-up PR. The admin dashboard named below was removed in 0.26.0; use `/metrics` and the Grafana examples ([docs/GATEWAY.md](../GATEWAY.md#metrics-and-readiness)). Owner: TBD.
+Status: design approved 2026-11-23; implemented in #148, #149 and the follow-up PR. The admin dashboard named below was removed in 0.26.0; use `/metrics` (`agentsec_gateway_dlp_matches_total`, see [docs/GATEWAY.md](../GATEWAY.md#metrics-and-readiness)); the Grafana example has no DLP panel. Owner: TBD.
 
 ## Problem
 

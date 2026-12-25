@@ -309,7 +309,7 @@ ONLY_READS = Policy.from_dict(
     [
         ("git status", "Bash", True),
         (f"git {BS}\nstatus", "Bash", True),  # a real continuation still joins
-        (f"git log {BS}\r\n--oneline", "Bash", True),
+        (f"git log {BS}\r\n--oneline", "Bash", False),  # joins in Git for Windows only
         ("git log HEAD#1 `\n-3", "Bash", False),  # a backtick joins nothing in bash
         (f"git log --grep=a#1 {BS}\n-3", "Bash", True),  # no comment: # inside a word
         ("git status # ok", "Bash", True),
@@ -483,7 +483,7 @@ def test_mention_search_stays_linear():
         "git -C " * (n // 7),
     ):
         start = time.perf_counter()
-        claude_code_git._mentions(text)
+        claude_code_git._hidden_commits(text)
         claude_code_git._posix_text(text)
         assert time.perf_counter() - start < 5.0, text[:8]
 

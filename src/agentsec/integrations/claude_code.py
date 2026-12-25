@@ -130,10 +130,12 @@ def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[st
     the policy itself checks ``joined``. This only adds denials, so a wrong guess about a
     ``#`` or a quote cannot let a command through.
 
-    * A comment that ends in a continuation (:func:`comment_views`): the whole rule.
+    * A newline kept after a continuation (:func:`comment_views`): the whole rule.
     * Quotes removed (``ma''in``, ``"git"``; Bash): ``deny_patterns``. Read three ways: the
       whole text, with comments skipped, and line by line, so an apostrophe in a comment or a
-      here-doc cannot make the lines after it look quoted.
+      here-doc cannot make the lines after it look quoted. Where all three can be wrong (a
+      here-doc, a quote that is open at a line's end) also with only the quote characters and
+      backslashes dropped, which no quote state changes.
     """
     rule = policy.tools.get(name)
     arg = rule.args.get("command") if rule is not None else None
@@ -141,14 +143,19 @@ def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[st
         return []
     views = comment_views(raw, name)
     if views is None:
-        return [f"more than {MAX_COMMENT_JOINS} lines with a '#' end in a line continuation"]
-    errors = [f"{e} (a comment ends at its line)" for v in views for e in _rule_errors(v, arg)]
+        return [f"more than {MAX_COMMENT_JOINS} line continuations that may not join"]
+    errors = [f"{e} (with a line break kept)" for v in views for e in _rule_errors(v, arg)]
     if name == "Bash":
         texts = dict.fromkeys([joined, *views])
         plain = dict.fromkeys(
             p
             for t in texts
             for p in (unquoted(t), unquoted(t, True), "\n".join(map(unquoted, t.split("\n"))))
+        )
+        plain |= dict.fromkeys(
+            re.sub(r"\$(?=['\"])|['\"\\]", "", t)
+            for t in texts
+            if "<<" in t or any(x.count("'") % 2 or x.count('"') % 2 for x in t.split("\n"))
         )
         errors += [
             f"{e} (quotes removed)"
@@ -587,7 +594,7 @@ def handle_remote(
     raw = arguments.get("command") if isinstance(arguments, dict) else None
     if name in SHELL_TOOLS and isinstance(raw, str):
         cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
-        blocked = commit_secrets(join_lines(raw, name), cwd, name)
+        blocked = commit_secrets(raw, cwd, name)
         if blocked:
             return HookResult(BLOCK, stderr=f"agentsec policy: {'; '.join(blocked)}")
     answer = client.check(
@@ -691,7 +698,7 @@ def handle(
         else:
             # Git runs outside the lock: it can take seconds, and every other hook would wait.
             if command is not None and local_checks:
-                blocked += commit_secrets(command, cwd, name)
+                blocked += commit_secrets(str(raw), cwd, name)
             if command is not None and not ToolGuard(policy).scan_limited(call):
                 blocked += _other_readings(policy, name, str(raw), command)
             if own_remote and cwd is not None and not path.exists():
@@ -719,6 +726,7 @@ def handle(
                 and decision.verdict == Verdict.APPROVE
                 and all(r.startswith(_TAINT_PREFIX) for r in decision.reasons)
                 and cwd is not None
+                and "\r" not in str(raw)  # a CR LF continuation may not join
                 and own_remote_push(command, cwd, _start_git(path))
             ):
                 # Taint is the only reason to ask, and the push goes to a remote the session

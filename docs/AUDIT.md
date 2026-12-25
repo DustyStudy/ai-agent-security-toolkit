@@ -93,7 +93,9 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key \
 | `FAIL: no records to verify ...` | 2 | the log is empty, as an emptied one would be; `--allow-empty` (`audit verify` and `audit summary`) exits 0 instead |
 
 `agentsec audit summary` and `agentsec audit-export` take the same `--key`, `--checkpoint`,
-`--pubkey` and `--require-keyed` and exit with the same codes; summary prints nothing for a log that
+`--pubkey` and `--require-keyed` and exit with the same codes, except that `audit-export` has no empty-log
+check: it prints nothing and exits 0 on a log with no records, unless a checkpoint shows the log was
+cut; summary prints nothing for a log that
 fails them. Repeat `--key` to verify across a key rotation (section 1a). A chain key, given or from `AGENTSEC_AUDIT_KEY`,
 means the log must be keyed: to verify an old unkeyed log, run with `AGENTSEC_AUDIT_KEY=` and no `--key`. Library: `verify_file(path, checkpoint=, keys=)`
 returns `VerifyResult.status` in `keyed | unkeyed | broken | truncated | unknown_key | key_required`

@@ -74,12 +74,14 @@ def audited(tmp_path):
         ("/envoy/ext_authz/mcp", rpc("lookup"), ENVOY),
     ],
 )
-def test_a_damaged_audit_log_is_a_generic_500(audited, capsys, path, body, headers):
+def test_a_damaged_audit_log_is_a_generic_fault(audited, capsys, path, body, headers):
     srv, log = audited
     log.write_bytes(DAMAGED)
     status, _, raw = req(srv, "POST", path, body, headers)
     answer = json.loads(raw)
-    assert (status, answer["action"], answer["reason_code"]) == (500, "block", "pdp.error")
+    # 403 for Envoy: with failure_mode_allow it lets a request through on a 5xx.
+    fault = 403 if headers is ENVOY else 500
+    assert (status, answer["action"], answer["reason_code"]) == (fault, "block", "pdp.error")
     assert answer["reasons"] == ["internal error"]
     assert log.name in capsys.readouterr().err  # the operator still sees the cause
 

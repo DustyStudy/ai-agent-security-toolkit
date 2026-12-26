@@ -377,7 +377,9 @@ class _Handler(DeadlineHandler):
         except Exception as exc:  # noqa: BLE001 - any failure must answer, and deny
             self.log_message("error %s: %s", type(exc).__name__, exc)
             try:
-                self._fail(500, "pdp.error", "internal error")
+                # Envoy with failure_mode_allow lets a request through on a 5xx, not on a 403.
+                status = 403 if self.path.startswith(ENVOY_PREFIX) else 500
+                self._fail(status, "pdp.error", "internal error")
             except OSError:
                 pass
 

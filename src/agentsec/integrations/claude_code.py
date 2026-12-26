@@ -726,9 +726,11 @@ def handle(
         # <data>.attacker.example is itself exfiltration, so a call that taint, DLP or a limit
         # refuses, or that the person may decline, must not reach a name server.
         if early.verdict == Verdict.ALLOW and not blocked:
-            # Asked again: another hook may have tainted the session while git ran.
-            with lock():
-                early = ToolGuard(policy)._evaluate(call, load())
+            # Asked again only if git ran: another hook may have tainted the session meanwhile.
+            # Not on the PDP's path, where a second lease costs a third of a check.
+            if local_checks and (command is not None or own_remote):
+                with lock():
+                    early = ToolGuard(policy)._evaluate(call, load())
             if early.verdict == Verdict.ALLOW:
                 resolver = _resolve_urls(policy, name, call.arguments, sessions)
     with lock():

@@ -199,6 +199,7 @@ def test_padding_does_not_crowd_a_label_out_of_the_context():
 
 
 FAR = "plain words in a row " * 60
+GAP = FAR[:500]
 A, B = fake_aws_key()[:9], fake_aws_key()[9:]
 SPANS = {
     "closer-later": A + "`" + B + " " + FAR + "`",
@@ -214,6 +215,19 @@ SPANS = {
     "end-tag-in-a-span": A + "<b hidden>`</b>`" + FAR + "</b>" + B,
     "after-a-pair-over-a-list-item": "`x\n- y` " + FAR + A + "`" + B,
     "after-a-pair-over-an-escaped-blank-line": "`x\\u000a\\u000ay` " + FAR + A + "`" + B,
+    # The context kept of released text must pair backticks as the whole text does.
+    "after-a-long-span": "`" + FAR + "` " + GAP + A + "` " + B + " `. ",
+    "after-a-long-span-tag": "`" + FAR + "` " + GAP + A + "<wbr>" + B + "` x `. ",
+    "tick-a-paragraph-earlier": "The ` marks code.\n\n" + GAP + A + "` " + B + " `. ",
+    "tick-a-paragraph-earlier-tag": "The ` marks code.\r\n \r\n"
+    + GAP
+    + A
+    + "<wbr>"
+    + B
+    + "` x `. ",
+    "ticks-a-paragraph-earlier": "a ``` b\n\n\n" + GAP + A + "``` " + B + " ```. ",
+    "tick-over-an-invisible-line": "`x\n\u200b\ny` " + GAP + A + "` " + B + " `. ",
+    "ticks-an-invisible-apart": "`\u200b` " + GAP + A + "`` " + B + " ``. ",
 }
 
 
@@ -226,6 +240,32 @@ def test_a_code_span_wider_than_the_window_does_not_split_a_key(name, size):
     assert not (A in out and B in out)
     if name.startswith("closer-later"):  # nor the half before the open span
         assert A not in out
+
+
+HIDDEN = {
+    "escaped": "<span hidden>\\</span>{}</span>",
+    "line-break": "<span hidden></span\n>{}</span>",
+    "attribute": '<span hidden></span x="|">{}</span>',
+    "nested": "<span hidden><span>\\</span></span>{}</span>",
+    "style": '<div style="display:none">x\\</div>{}</div>',
+    "template": "<template>\\</template>{}</template>",
+    "table": "<table>\\</table>{}</table>",
+}
+
+
+@pytest.mark.parametrize("size", [1, 24])
+@pytest.mark.parametrize("name", HIDDEN)
+@pytest.mark.parametrize("value", [CANARY, fake_aws_key()], ids=["protected", "key"])
+def test_hidden_text_past_a_false_end_tag_does_not_fill_the_window(value, name, size):
+    text = "Sure. " + value[:9] + HIDDEN[name].format(FAR) + value[9:] + MORE
+    out, _, refused = feed(text, [CANARY], size)
+    assert not refused or value[:9] not in out
+
+
+def test_an_element_whose_end_tag_is_cut_by_a_chunk_still_streams():
+    text = "Some <b class=x>bold</b> words in a <i id=y>row</i> here. " * 30
+    out, held, _ = feed(text, size=1)
+    assert out and not held.buffering
 
 
 def test_a_growing_backtick_run_is_not_read_as_a_closer():

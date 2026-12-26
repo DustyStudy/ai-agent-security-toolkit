@@ -19,6 +19,7 @@ by that final check; the gateway then ends the stream with an error (see app.py)
 from __future__ import annotations
 
 import re
+import string
 from bisect import bisect_left
 from urllib.parse import unquote
 
@@ -217,6 +218,17 @@ def _html_header(text: str) -> bool:
 
 def _one_space(run: re.Match[str]) -> str:
     return "\n" if "\n" in run[0] or "\r" in run[0] else " "
+
+
+def _context(text: str) -> str:
+    """Released text as the next windows hold it: invisible characters dropped and whitespace
+    runs collapsed. A run with a line break ("\n" or a lone "\r") stays "\n", so ^-anchored
+    rules (reference definitions) see the same line starts as the final check, and a blank line
+    stays one: backticks do not pair across it. Split at blank lines first, as an invisible
+    character on a line makes it no blank one."""
+    parts = _BLANK_LINE.split(text)
+    parts = [_SPACES.sub(_one_space, p if p.isascii() else _visible(p)) for p in parts]
+    return _SPACES.sub(lambda run: "\n\n" if "\n\n" in run[0] else run[0], "\n\n".join(parts))
 
 
 # A CSS fetch (in a <style> body, say) is not held like a tag: escaped newlines, comments or
@@ -452,14 +464,21 @@ def _all_unseen(text: str) -> bool:
     return True
 
 
+_PUNCTUATION = frozenset(string.punctuation)
+
+
 def _visible(text: str) -> str:
     """``text`` with what _unseen skips dropped; whitespace kept, and a space for a character
-    that ends on whitespace ("´"), so runs still collapse."""
-    out = []
+    that ends on whitespace ("´"), so runs still collapse. One is kept after punctuation, or
+    dropping it could make markup ("`\u200b`" is not "``", nor "<\u200bb>" a tag)."""
+    out = [""]
     gap = False
     for ch in text:
         unseen, gap = _unseen(ch, gap)
-        out.append(ch if not unseen or ch.isspace() else " " if gap else "")
+        if not unseen or ch.isspace() or (not gap and out[-1] in _PUNCTUATION):
+            out.append(ch)
+        elif gap:
+            out.append(" ")
     return "".join(out)
 
 
@@ -501,6 +520,9 @@ _HIDDEN_HTML = (("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>"), ("<!", ">")
 # Where a reading may see a tag (validators._MD_TAG, _LAX_TAG: a letter after "<"); "</" with
 # anything after it is read as one too, which only masks more.
 _TAG_START = re.compile(r"<[/A-Za-z]")
+# An end tag every reading takes: a line break or an attribute in it, or a backslash before
+# it, makes it text to some.
+_END_TAG = re.compile(r"</[A-Za-z][A-Za-z0-9-]*[ \t]*>")
 # What a decoding can make that a rendered reading then reads as markup: a string escape any
 # of these ("\u003c!--" is a comment once decoded), a character reference (decoded after
 # rendering, before links are read) a bracket, parenthesis or "!" ("&#91;" opens alt text).
@@ -579,7 +601,8 @@ def _markup(text: str) -> bytearray | None:
     Unclosed, it runs to the end. Wider than any one reading, which only holds more.
 
     None (buffer the rest) where a reading may pair brackets or backticks other than the raw
-    text does: one in a tag, comment or hidden element, or one a decoding makes. Also at a
+    text does: one in a tag, comment or hidden element, or one a decoding makes. Also where
+    readings may end a hidden element at different end tags (_END_TAG), and at a
     terminal escape, raw or decoded: the secret scan drops the text in it (redact.fold).
     Linear: each "<" and bracket is read once, and each outermost bracket pair masked once."""
     if _SEQUENCE.search(text) or _decodes_to_markup(text):
@@ -614,8 +637,8 @@ def _markup(text: str) -> bytearray | None:
             end = len(text) if end == -1 else end + len(opener[1])
             tag = text[i:end]
         else:
-            end = _tag_end(text, i)
-            end = len(text) if end == -1 else end + 1
+            end_at = _tag_end(text, i)
+            end = len(text) if end_at == -1 else end_at + 1
             tag = text[i:end]
             name = nm[1].lower() if (nm := _TAG_NAME.match(tag)) else ""
             if hidden == -1:
@@ -625,7 +648,9 @@ def _markup(text: str) -> bytearray | None:
                     and (name == "table" or _hides(tag, name, 2))
                 ):
                     hidden, depth, hidden_name = i, 1, name
-            elif name == hidden_name:
+            elif name == hidden_name and end_at != -1:
+                if tag[1:2] == "/" and (text[i - 1] == "\\" or not _END_TAG.fullmatch(tag)):
+                    return None  # a reading that takes it as text hides more than this
                 depth += -1 if tag[1:2] == "/" else 1
                 if not depth:
                     if _has_bracket(text, hidden, end) or _splits_code(text, hidden, end):
@@ -764,19 +789,20 @@ class Holdback:
         self._base += limit
         del self._seen[: bisect_left(self._seen, self._base)]
         self._sent.append(out)
-        # Invisible characters dropped and whitespace runs collapsed, then cut to start at the
-        # 2 * hold-th character from the end that no reading drops: markup does not crowd the
-        # context out, and the cut is never inside markup. Released text ends outside markup
-        # (it ends after a shown character). A run with a line break ("\n" or a lone "\r")
-        # stays "\n", so ^-anchored rules (reference definitions) see the same line starts as
-        # the final check.
-        tail = self._tail + out
-        if not tail.isascii():
-            tail = _visible(tail)
-        tail = _SPACES.sub(_one_space, tail)
+        # Cut to start at the 2 * hold-th character from the end that no reading drops: markup
+        # does not crowd the context out, and the cut is never inside markup. Released text ends
+        # outside markup (it ends after a shown character). Nor is it inside a code span, whose
+        # closer alone would pair with the next backtick: such a span is kept whole (in a
+        # paragraph that has ended, which nothing to come pairs with, only if it fits).
+        tail = _context(self._tail + out)
         mask = _markup(tail)
         keep = [i for i in _shown(tail, False)[0] if not (mask and mask[i])]
         cut = keep[-2 * self._hold] if len(keep) >= 2 * self._hold else 0
+        if cut and "`" in tail:
+            blank = _BLANK_LINE.search(tail, cut)
+            start = _code_cut(tail[: blank.start()] if blank else tail, cut)
+            if not blank or len(tail) - start <= self._cap:
+                cut = start
         # Markup-heavy (the context would cost too much CPU), or read in a way _markup does
         # not model (collapsing spaces can join a "\" to what follows): buffer the rest.
         if mask is None or len(tail) - cut > self._cap:

@@ -28,6 +28,9 @@ _ROLES = {"system", "developer", "user", "assistant", "tool"}
 _FINISH = {"stop", "length", "tool_calls", "content_filter"}
 WITHHELD_NOTICE = "A tool call was withheld by policy."
 MAX_CONCURRENT_AUTH = 8  # proxy assertion checks in flight, across all clients
+# The same for addresses past auth_failures_per_min: slots of their own, so a flood from one
+# address cannot use up those of every other client.
+MAX_CONCURRENT_AUTH_LIMITED = 2
 ANCHOR_AT_EXIT_S = 10.0  # the longest shutdown waits to anchor the audit chain head
 # Each extra content part in a message (or message after one of the same role) costs
 # ~2,000-char boundary scans (audit, outbound, injection join) however short it is; this many

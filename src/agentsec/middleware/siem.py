@@ -68,7 +68,7 @@ class RecordRejected(OSError):
 # Under the 1 MB request cap common to HTTP collectors (Azure Monitor Logs Ingestion, others).
 MAX_BODY_BYTES = 512 * 1024
 # Stub data keeps scalars that rank or explain the event, never caller text such as tool names.
-_STUB_TEXT_KEYS = frozenset({"verdict", "kind", "action", "code"})
+_STUB_TEXT_KEYS = frozenset({"verdict", "kind", "action", "code", "stage"})
 # action and would_block rank the event (OCSF, CEF); reason_code is cut to [A-Za-z0-9_.:+-].
 _STUB_BARE_KEYS = (
     "seq",

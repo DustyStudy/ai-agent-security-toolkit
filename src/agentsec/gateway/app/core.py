@@ -23,6 +23,7 @@ from agentsec.gateway.app.common import (
     _LOG,
     AUDIT_KEEP_FIELDS,
     MAX_CONCURRENT_AUTH,
+    MAX_CONCURRENT_AUTH_LIMITED,
     PREAUTH_AUDIT_BURST,
     PREAUTH_AUDIT_PER_MIN,
     HttpError,
@@ -211,6 +212,7 @@ class _GatewayCore:
         self._scanner = build_scanner(profile=config.profile)
         self._proxy_jwt = proxy_jwt_verifier(config, jwks_fetch)
         self._auth_slots = asyncio.Semaphore(MAX_CONCURRENT_AUTH)
+        self._limited_auth_slots = asyncio.Semaphore(MAX_CONCURRENT_AUTH_LIMITED)
         self._limiter = _Limiter(config.requests_per_min, config.concurrent_requests, clock)
         self._budget: _TokenBudget | _SharedBudget | None = None
         if config.tokens_per_user_per_day is not None:
@@ -265,9 +267,11 @@ class _GatewayCore:
             common.MAX_CONCURRENT_UPSTREAM, thread_name_prefix="agentsec-upstream"
         )
         self._upstream_active = 0
-        # Auth holds at most MAX_CONCURRENT_AUTH of these; the rest serve policy and limits.
+        # Auth holds at most MAX_CONCURRENT_AUTH + MAX_CONCURRENT_AUTH_LIMITED of these; the rest
+        # serve policy and limits.
         self._control_pool = ThreadPoolExecutor(
-            2 * MAX_CONCURRENT_AUTH, thread_name_prefix="agentsec-control"
+            2 * MAX_CONCURRENT_AUTH + MAX_CONCURRENT_AUTH_LIMITED,
+            thread_name_prefix="agentsec-control",
         )
         hook = config.policy_hook
         # Read once at start, like upstream keys: a missing secret refuses startup.

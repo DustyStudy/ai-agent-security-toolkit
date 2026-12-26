@@ -99,15 +99,17 @@ class _Forwarding(_Streaming):
         try:
             # Within the deadline: a request of many long tool definitions costs seconds to scan.
             removed_tools = self._filter_tools(req, log, enforce, gp.policy)
-            blocked, old = self._screen_messages(req, mw, session)
+            blocked, old, refused = self._screen_messages(req, mw, session)
             if blocked:
                 log.log(
                     "gateway_input_blocked",
                     reasons=blocked,
-                    enforced=enforce,
+                    enforced=enforce or refused,
                     **({"history_only": True} if old else {}),
                 )
-                if enforce:
+                # A remote image in monitor mode too, as audio and file parts: the model server
+                # would fetch whatever address the user names (SSRF).
+                if enforce or refused:
                     raise HttpError(400, "request blocked by input policy", "input_blocked")
             stage = "outbound"
             self._screen_outbound(req, upstream, log, gp)

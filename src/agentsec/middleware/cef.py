@@ -174,6 +174,8 @@ def severity(event: str, data: dict[str, Any]) -> int:
         return 3 if data.get("allowed") is True else 6
     if name == "mcp_result":
         return 6 if data.get("withheld") else 1
+    if name == "check_timeout" and data.get("stage") == "delivered":
+        return 8  # the client already has text that no check finished on
     if event == "tool_decision":
         return {"deny": 6, "needs_approval": 5}.get(str(data.get("verdict")), 3)
     if event == "pdp_decision":  # same scale as the guard's tool_decision

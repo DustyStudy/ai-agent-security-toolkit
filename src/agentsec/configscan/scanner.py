@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import fnmatch
 import os
 import re
@@ -67,6 +68,10 @@ MAX_IMPORTS = 1000
 MAX_WALK = 100_000
 # Links one check reads through, chained or nested, before it gives up (as POSIX's 40).
 _MAX_LINK_HOPS = 40
+# A longer or deeper path is not looked up: each folder on its way costs a lookup that itself
+# grows with the path. 4096 is PATH_MAX, and _imports' limit.
+_MAX_REF = 4096
+_MAX_REF_PARTS = 255
 
 
 def _reads_through(context: tuple[str, ...], parts: tuple[str, ...]) -> bool:
@@ -127,13 +132,17 @@ _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+://")
 _GLOB = re.compile(r"[*?\[{]|[@+!]\(|^!")
 # Glob syntax _wide only approximates: a pattern using it that matches no file is reported.
 _GLOB_GROUP = re.compile(r"[\[{]|[@+?!*]\(|^!")
-# A group at the start of a pattern with a member that is an absolute or home path: {/etc/x,a}.
-_GROUP_ABSOLUTE = re.compile(r"[@+?!*]?[{(][^})]*?(?<=[{(,|])[/\\~]")
-# Braces are expanded before the path is read, so they can build a "..": .{.,x}/a.md has a member
-# that is a lone dot, and .{,x}./a.md an empty member with dots beside a brace.
-_LONE_DOT = re.compile(r"[{,]\.[,}]")
-_EMPTY_MEMBER = re.compile(r"[{,][,}]")
-_DOTS_AT_BRACE = re.compile(r"(?:^|[/\\{},])\.{1,2}\{|\}\.{1,2}(?:[/\\{},]|$)")
+# A brace, a parenthesis or extglob group, and a class of one character, with no group inside.
+_BRACES = re.compile(r"\$?\{([^{}]*)\}")
+_PARENS = re.compile(r"([@+?!*]?)\(([^()]*)\)")
+_EXTGLOB = re.compile(r"[@+?!*]\(")
+_PAREN_IN_CLASS = re.compile(r"\[[^\[\]/()|]*[()|]")
+_ONE_CHAR = re.compile(r"\[([^\]\[/\\!^])\]")
+_CASE_RANGE = re.compile(r"(?:[A-Z]\.\.[a-z]|[a-z]\.\.[A-Z])(?:\.\..*)?")
+# In an expanded pattern: any text inside one path part, and any text, "/" included.
+_ANY_PART, _ANY = "\0", "\1"
+# What expanding the globs of one config may cost: the characters built, and 1000 a pattern.
+_EXPAND_BUDGET = 2_000_000
 
 
 def _unescape(ref: str) -> str:
@@ -146,18 +155,90 @@ def _escapes_out(ref: str) -> bool:
     return p.startswith(("/", "~")) or ".." in p.split("/")
 
 
-def _leads_out(pattern: str) -> bool:
-    """Whether a relative glob may name a path outside its folder, with ``\\`` as an escape too."""
-    if _escapes_out(pattern):
+def _readings(pattern: str) -> tuple[str, str]:
+    """A glob with each backslash read as a separator, and as an escape (an escaped special
+    character becomes :data:`_ANY_PART`)."""
+
+    def escaped(m: re.Match[str]) -> str:
+        return _ANY_PART if m[1] in "*?[]{}()!@+|,\\" else m[1]
+
+    return pattern.replace("\\", "/"), re.sub(r"(?s)\\(.?)", escaped, pattern)
+
+
+def _expansions(pattern: str, room: list[int]) -> set[str] | None:
+    """Every pattern the groups of a glob may stand for, with only ``*``, ``?``,
+    :data:`_ANY_PART` and :data:`_ANY` left in them. None when a group is left open, which
+    each glob library reads its own way, or past the budget in ``room``."""
+    separators, escapes = _readings(pattern)
+    found = _expanded(escapes, room)
+    if found is not None and separators != escapes:
+        # Left open in this reading only, it is an escaped bracket: docs/\[id\].md
+        found |= _expanded(separators, room) or set()
+    return None if room[0] < 0 else found
+
+
+def _expanded(pattern: str, room: list[int]) -> set[str] | None:
+    out: set[str] = set()
+    todo = [pattern]
+    while todo:
+        p = todo.pop()
+        if m := _BRACES.search(p):  # first, as brace expansion comes before the rest
+            start, end, group = m.start(1) - 1, m.end(), m[1]
+            options = set(group.split(","))
+            if "," not in group or m[0][0] == "$":  # a range, or kept as written
+                options.add(_ANY if "/" in group else _ANY_PART)
+            if _CASE_RANGE.fullmatch(group):
+                options.add("")  # {Z..a} holds a backslash, which escapes to nothing
+        elif "{" in p or "}" in p:
+            return None
+        elif _EXTGLOB.search(p) and _PAREN_IN_CLASS.search(p):
+            return None  # @(a[)].md: which of the two ends first differs too
+        elif m := _PARENS.search(p):
+            start, end = m.span()
+            options = set(m[2].split("|"))
+            if m[1] != "@":  # repeated, negated or optional
+                options = {o for o in options if "/" in o or "." in o}
+                options.add(_ANY if "/" in m[2] else _ANY_PART)
+        elif _EXTGLOB.search(p):
+            return None
+        else:
+            p = _ONE_CHAR.sub(r"\1", p)  # [.] is a plain dot to Node
+            start = p.find("[")
+            if start < 0:
+                out.add(p)
+                room[0] -= 1000
+                continue
+            part_end = p.find("/", start) % (len(p) + 1)  # -1, none, becomes len(p)
+            end = p.rfind("]", start, part_end) + 1
+            if not end:
+                return None
+            # So is [.-.], and there may be two of them.
+            options = {_ANY_PART, *((".", "..") if "." in p[start:end] else ())}
+        room[0] -= len(options) * (50 + len(p))
+        if room[0] < 0:
+            return None
+        todo += [p[:start] + o + p[end:] for o in options]
+    return out
+
+
+def _parts(pattern: str) -> list[str]:
+    """The path parts of an expanded pattern, with a star for each :data:`_ANY_PART`."""
+
+    def starred(part: str) -> str:
+        if part and not part.strip(_ANY_PART):
+            return "?*"  # not a plain "*": it may name a link, as [lm] or {a..c} does
+        # The lookbehind keeps a long run linear.
+        run = r"(?<!\*)\**\0[*\0]*"
+        return re.sub(run, lambda m: "**" if "**" in m[0] else "*", part)
+
+    return [starred(part) for part in pattern.split("/") if part not in ("", ".")]
+
+
+def _outside(pattern: str) -> bool:
+    """Whether an expanded pattern names a path outside its folder."""
+    if pattern.startswith(("/", "~")) or re.match(r"[A-Za-z]:", pattern):
         return True
-    for p in {pattern, _unescape(pattern)}:
-        if ".." in re.split(r"[/\\{}(),|]", p):
-            return True
-        if _GROUP_ABSOLUTE.match(p) or _LONE_DOT.search(p):
-            return True
-        if _EMPTY_MEMBER.search(p) and _DOTS_AT_BRACE.search(p):
-            return True
-    return False
+    return any(part.replace(_ANY_PART, "") == ".." for part in pattern.split("/"))
 
 
 def _linked(path: Path) -> bool:
@@ -217,7 +298,9 @@ def _tree(scan: ConfigScan, top: Path) -> list[str] | None:
             return files
         if files is not None and key.startswith(done.rstrip(os.sep) + os.sep):
             prefix = Path(os.path.relpath(top_abs, done_abs)).as_posix() + "/"
-            return [f[len(prefix) :] for f in files if f.startswith(prefix)]
+            # Sorted, so they lie together ("0" is the character after "/").
+            end = bisect.bisect_left(files, prefix[:-1] + "0")
+            return [f[len(prefix) :] for f in files[bisect.bisect_left(files, prefix) : end]]
     listed: list[str] = []
     for directory, subdirs, names, links in walk(top_abs):
         subdirs[:] = sorted(d for d in subdirs if d != ".git")
@@ -235,6 +318,7 @@ def _tree(scan: ConfigScan, top: Path) -> list[str] | None:
         if scan._walk_count > MAX_WALK:
             scan._walked[key] = (top_abs, None)
             return None
+    listed.sort()
     scan._walked[key] = (top_abs, listed)
     return listed
 
@@ -242,7 +326,10 @@ def _tree(scan: ConfigScan, top: Path) -> list[str] | None:
 def _through_link(base: Path, ref: str) -> bool:
     """Whether ``base / ref``, lexically inside ``base``, leaves it through a link or junction.
     Checked a component at a time with lstat and readlink, so one to a share or another drive
-    is refused before anything opens it. So is a ``ref`` that names a share or another drive."""
+    is refused before anything opens it. So is a ``ref`` that names a share or another drive, or
+    is too long to look up (:data:`_MAX_REF`, :data:`_MAX_REF_PARTS`)."""
+    if len(ref) > _MAX_REF or len(Path(ref).parts) > _MAX_REF_PARTS:
+        return True
     if _remote(ref) or _other_drive(base, base / ref):
         return True
     path = base
@@ -340,11 +427,8 @@ def _wide(pattern: str) -> set[str]:
             return p[: m.start()] + "\0" if cut else p
         return p
 
-    def escaped(m: re.Match[str]) -> str:
-        return "\0" if m[1] in "*?[]{}()!@+|,\\" else m[1]
-
     out = set()
-    for p in {pattern.replace("\\", "/"), re.sub(r"(?s)\\(.?)", escaped, pattern)}:
+    for p in set(_readings(pattern)):
         for opener, closer in ((r"\{", "}"), (r"[@+?!*]\(", ")"), (r"\[", "]")):
             if closer == "]":
                 p = "/".join(blank(part, opener, closer, cut=False) for part in p.split("/"))
@@ -354,48 +438,72 @@ def _wide(pattern: str) -> set[str]:
     return out
 
 
+def _matcher(globs: set[str]) -> Callable[[str], object]:
+    """One match for every pattern at once, with fnmatch's case rule (os.path.normcase).
+    fnmatch's * also crosses "/", so "**/", which may match no folder, becomes "*"."""
+    flags = re.IGNORECASE if os.path.normcase("A") == "a" else 0
+    flat = sorted({re.sub(r"\*\*/?", "*", g) for g in globs})
+    return re.compile("|".join(map(fnmatch.translate, flat)), flags).match
+
+
 def _behind_links(
     scan: ConfigScan, origin: str, base: Path, tree: list[str], patterns: set[str]
 ) -> list[str]:
-    """The files the patterns reach through the links to folders in ``tree``. A link out of
-    ``base``, or more to list than the budget, is reported."""
-    split = []
-    for p in patterns:
-        parts = p.split("/")
-        fixed = next((i for i, part in enumerate(parts) if "**" in part), len(parts))
-        split.append((parts, fixed))  # the parts before its first **
+    """The files the patterns, as :func:`_expansions` gives them, may reach through the links to
+    folders in ``tree``. A link out of ``base``, or more to list than the budget, is reported."""
 
-    def reaches(link: list[str], p: list[str], fixed: int) -> bool:
-        if fixed == 0:  # **/x: what an unnamed link holds is matched where it really is
-            named = (part for part in p[:-1] if part != "*" and "**" not in part)
-            return any(fnmatch.fnmatch(link[-1], part) for part in named)
+    split = []
+    last = set()
+    for p in patterns:
+        parts = _parts(p)
+        crossing = (i for i, part in enumerate(parts) if "**" in part or _ANY in part)
+        fixed = next(crossing, len(parts))  # the parts before the first that may cross "/"
+        split.append((parts, fixed, _ANY in p))
+        name = parts[-1] if parts else ""
+        last.add("*" + name.rpartition(_ANY)[2] if _ANY in name else name)
+
+    def reaches(link: list[str], p: list[str], fixed: int, free: bool) -> bool:
+        if fixed == 0 and not free:  # **/x: what an unnamed link holds is matched where it is
+            names = (part for part in p[:-1] if part != "*" and "**" not in part)
+            return any(fnmatch.fnmatch(link[-1], part) for part in names)
         return len(p) > min(len(link), fixed) and all(map(fnmatch.fnmatch, link, p[:fixed]))
 
-    links = [f[:-1] for f in tree if f.endswith("/")]
-    done: set[tuple[str, str]] = set()  # so a link to its own parent ends
+    named = _matcher(last)
+    # Each link, with the real folders of the links it was met behind: one of them again is a loop.
+    links = [(f[:-1], frozenset[str]()) for f in tree if f.endswith("/")]
+    held: dict[str, tuple[list[str], list[str]]] = {}  # a real folder's links, and files to match
     out: list[str] = []
-    budget = 1_000_000  # patterns tried on links; a link followed costs 1000 and 10 a file
+    # A pattern tried on a link costs 1, a link followed 50 for each folder in its path, which is
+    # looked up, and a folder it leads to 1000 and 10 a file, the first time only: in a pnpm or
+    # npm workspace many links lead to one.
+    budget = 5_000_000
     while links and budget > 0:
-        link = links.pop()
+        link, above = links.pop()
         parts = link.split("/")
         budget -= len(split)
-        if not any(reaches(parts, p, fixed) for p, fixed in split):
+        if not any(reaches(parts, *p) for p in split):
             continue
+        budget -= 50 * len(parts)
         if _through_link(base, link):
             detail = f"loads {show(link)}, a link out of {show(str(base))}: not followed"
             scan.findings.append(ConfigFinding(origin, "unparsed", detail))
             continue
         real = os.path.realpath(base / link)
-        if any(link.startswith(at + "/") and real == target for at, target in done):
-            continue  # a link met again inside itself
-        done.add((link, real))
-        inner = _tree(scan, base / link)
-        if inner is None:
-            budget = 0
-            break
-        budget -= 1000 + 10 * len(inner)
-        links += [f"{link}/{f[:-1]}" for f in inner if f.endswith("/")]
-        out += [f"{link}/{f}" for f in inner if not f.endswith("/")]
+        if real in above:
+            continue
+        if real not in held:
+            inner = _tree(scan, base / link)
+            if inner is None:
+                budget = 0
+                break
+            budget -= 1000 + 10 * len(inner)
+            files = [f for f in inner if not f.endswith("/") and named(f.rpartition("/")[2])]
+            held[real] = [f[:-1] for f in inner if f.endswith("/")], files
+        subs, files = held[real]
+        budget -= 10 * (len(subs) + len(files))
+        above |= {real}
+        links += [(f"{link}/{sub}", above) for sub in subs]
+        out += [f"{link}/{f}" for f in files]
     if budget <= 0:
         detail = "its patterns: too many files behind links to list: not followed"
         scan.findings.append(ConfigFinding(origin, "unparsed", detail))
@@ -407,20 +515,30 @@ def _expand(scan: ConfigScan, origin: str, base: Path, refs: list[str]) -> list[
     the config's folder. A URL, or a pattern or folder outside it, is reported, not followed."""
     out: list[Path] = []
     patterns: dict[str, set[str]] = {}
+    reached: set[str] = set()  # the same patterns expanded, to say which links they go through
+    room = [_EXPAND_BUDGET]
     too_many = f"over {MAX_WALK} files to list in this scan: not followed"
     for ref in refs if len(refs) <= MAX_IMPORTS else []:
         outside = _remote(ref) or ref.startswith("~") or PureWindowsPath(ref).anchor != ""
         outside = outside or ref.startswith("/") or ".." in re.split(r"[/\\]", ref)
-        if "\\" in ref and not outside:
-            patterns[ref] = _wide(ref)  # an escape to a POSIX glob, even with no wildcard
+        glob = _GLOB.search(ref) is not None
+        escaped = "\\" in ref and not _remote(ref)  # to a POSIX glob, even with no wildcard
+        forms = _expansions(ref, room) if escaped or glob else set()
+        leads = (escaped and _escapes_out(ref)) or (glob and any(map(_outside, forms or ())))
+        if (escaped or glob) and not outside and not leads:
+            # The expanded forms too: @{,x}(a).md makes a group that _wide does not see.
+            stars = {"/".join(_parts(form)).replace(_ANY, "*") for form in forms or ()}
+            patterns[ref] = _wide(ref) | stars
+            reached |= forms or set()
         if _URL.match(ref):
             detail = f"loads {show(ref)}, a URL: not pinned or scanned"
-        elif _GLOB.search(ref) or ("\\" in ref and not _remote(ref) and _escapes_out(ref)):
-            if not outside and not _leads_out(ref):
-                patterns[ref] = _wide(ref)
-                continue
-            patterns.pop(ref, None)
+        elif leads or (glob and outside):
             detail = f"loads {show(ref)}, a pattern outside {show(str(base))}: not followed"
+        elif forms is None and not outside:
+            detail = f"loads {show(ref)}, a pattern with a group left open or too many to expand"
+            detail += ": an agent may load other files than those pinned here"
+        elif glob:
+            continue
         elif outside:
             # Decided before any lookup, as _follow does: a UNC path or another drive is not
             # stat-ed. _follow reports a file outside the root.
@@ -430,7 +548,8 @@ def _expand(scan: ConfigScan, origin: str, base: Path, refs: list[str]) -> list[
                 continue
             detail = f"loads {show(ref)}, a folder outside {show(str(base))}: not followed"
         elif _through_link(base, ref):
-            detail = f"loads {show(ref)}, a link out of {show(str(base))}: not followed"
+            detail = f"loads {show(ref)}, a link out of {show(str(base))} or too long a path"
+            detail += ": not followed"
         elif os.path.isdir(base / ref):
             files = _tree(scan, base / ref)
             if files is None:
@@ -448,18 +567,10 @@ def _expand(scan: ConfigScan, origin: str, base: Path, refs: list[str]) -> list[
         if tree is None:
             scan.findings.append(ConfigFinding(origin, "unparsed", f"its patterns: {too_many}"))
         else:
-            # One pass, every pattern at once; fnmatch's case rule (os.path.normcase). fnmatch's *
-            # also crosses "/", so "**/", which may match no folder, becomes "*".
-            flags = re.IGNORECASE if os.path.normcase("A") == "a" else 0
-
-            def matcher(globs: set[str]) -> Callable[[str], object]:
-                flat = sorted(re.sub(r"\*\*/?", "*", g) for g in globs)
-                return re.compile("|".join(map(fnmatch.translate, flat)), flags).match
-
             globs = set().union(*patterns.values())
             files = [f for f in tree if not f.endswith("/")]
-            files += _behind_links(scan, origin, base, tree, globs)
-            match = matcher(globs)
+            files += _behind_links(scan, origin, base, tree, reached)
+            match = _matcher(globs)
             matched = []
             for f in files:
                 if match(f):
@@ -469,7 +580,7 @@ def _expand(scan: ConfigScan, origin: str, base: Path, refs: list[str]) -> list[
             out += [base / f for f in matched]
             # Plain wildcards may match nothing yet; other syntax may be read wrongly here.
             for ref, wide in patterns.items() if len(out) <= MAX_IMPORTS else ():
-                if _GLOB_GROUP.search(ref) and not any(map(matcher(wide), matched)):
+                if _GLOB_GROUP.search(ref) and not any(map(_matcher(wide), matched)):
                     detail = f"loads {show(ref)}, a pattern that matches no file here: not pinned"
                     scan.findings.append(ConfigFinding(origin, "unparsed", detail))
     if len(out) > MAX_IMPORTS or len(refs) > MAX_IMPORTS:

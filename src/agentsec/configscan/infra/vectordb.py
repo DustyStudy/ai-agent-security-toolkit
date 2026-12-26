@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -273,20 +274,20 @@ def _env_text(base: Path, name: str, root: Path) -> str | None:
 
 
 def _compose_env(
-    service: Mapping[str, Any], base: Path, root: Path
+    service: Mapping[str, Any], read_env: Callable[[str], dict[str, str] | None]
 ) -> tuple[dict[str, str], list[str]]:
     """A compose service's environment: its ``env_file`` files (when readable), then
     ``environment`` (a mapping or ``KEY=value`` list), which wins; and a problem for each env
-    file outside ``root``."""
+    file outside the root (``read_env`` gives None)."""
     env: dict[str, str] = {}
     problems: list[str] = []
 
     def read(name: str) -> dict[str, str]:
-        text = _env_text(base, name, root)
-        if text is None:
+        found = read_env(name)
+        if found is None:
             problems.append(f"env file {show(name, 60)} is outside the scanned folder")
             problems[-1] += ": it could not be read here"
-        return _dotenv(text or "")
+        return found or {}
 
     refs = service.get("env_file", [])
     refs = [refs] if isinstance(refs, str | Mapping) else refs if isinstance(refs, list) else []
@@ -672,7 +673,13 @@ def _vdb_findings(
         for d in _milvus_config(data) + _qdrant_config(data, qdrant)
     ]
     services = data.get("services") if compose else None
-    project = _dotenv(_env_text(path.parent, ".env", root) or "")
+
+    @functools.cache  # YAML aliases can repeat one env_file thousands of times
+    def read_env(name: str) -> dict[str, str] | None:
+        text = _env_text(path.parent, name, root)
+        return None if text is None else _dotenv(text)
+
+    project = read_env(".env")
     cache: dict[Path, Any] = {}
     pair = _compose_pair(path.parent, root, cache) if isinstance(services, Mapping) else None
     if isinstance(services, Mapping) and pair is not None and pair[0] == path.name:
@@ -685,10 +692,16 @@ def _vdb_findings(
         service = _extended(services, sname, path.parent, root, cache)
         image = service.get("image") if isinstance(service, Mapping) else None
         # image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.12.0} names its image through Compose.
-        image = _interpolated(image, project) if isinstance(image, str) else None
+        written = image if isinstance(image, str) else ""
+        image = _interpolated(written, project or {})
+        known = any(p.search(image) for p in _VDB_IMAGES.values())  # _compose_env reports those
+        if project is None and "$" in written and not known:
+            detail = f"image {show(written, 60)} may be set by a .env outside the scanned folder"
+            detail += ": it could not be read here"
+            found.append(ConfigFinding(f"{rel}#services.{sname}", "unparsed", detail))
         for kind, pattern in _VDB_IMAGES.items():
-            if isinstance(image, str) and pattern.search(image):
-                env, problems = _compose_env(service, path.parent, root)
+            if pattern.search(image):
+                env, problems = _compose_env(service, read_env)
                 problems += _vdb_service(kind, image, service, env, path.parent, root)
                 item = f"{rel}#services.{sname}"
                 found += [ConfigFinding(item, "vectordb", d) for d in problems]

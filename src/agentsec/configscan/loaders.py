@@ -81,6 +81,8 @@ _AIDER_LOADS = (
     "model-settings-file",
     "model-metadata-file",
 )
+# Aider's options holding a secret, beside set-env.
+_AIDER_KEYS = ("api-key", "openai-api-key", "anthropic-api-key")
 # Variables naming a file the agent reads: those options, and the system prompt Gemini CLI and
 # Qwen Code load in place of their own.
 _ENV_LOADS = frozenset(
@@ -96,9 +98,9 @@ _ENV_LISTS = frozenset({"AIDER_READ", "AIDER_FILE"})
 
 def _aider_load(key: str) -> str | None:
     """The option of :data:`_AIDER_LOADS` a ``.aider.conf.yml`` key sets, or None. ConfigArgParse
-    takes it with or without its leading dashes, and argparse a shortened name (``env``) unless
-    that is an option of its own."""
-    bare = key.lstrip("-")
+    strips the dashes around it (``read-`` is ``--read``), and argparse takes a shortened name
+    (``env``) unless that is an option of its own."""
+    bare = key.strip("-")
     if bare in ("", "message", "model"):
         return None
     return next((o for o in _AIDER_LOADS if o.startswith(bare)), None)
@@ -201,18 +203,23 @@ def _withheld(value: str, digests: set[str]) -> str:
     return f"{names}{_digest(digests, 'AIDER_SET_ENV', value)}"
 
 
-def _withhold_secrets(data: Any, digests: set[str], key: str = "") -> Any:
+def _withhold_secrets(data: Any, digests: set[str], key: str = "", *, aider: bool = False) -> Any:
     """A copy of a parsed config file with each string held by a secret-named key (an env or
     MCP server's env entry, Aider's api-key) as its secret digest, and Aider's set-env pairs
     withheld: a pin file is often committed where the config (settings.local.json) is not, and a
-    fast hash of a short secret there gives it away."""
+    fast hash of a short secret there gives it away. In a ``.aider.conf.yml`` (``aider``) a key
+    counts as every option it may be short for."""
     if isinstance(data, Mapping):
-        return {k: _withhold_secrets(v, digests, str(k)) for k, v in data.items()}
+        return {k: _withhold_secrets(v, digests, str(k), aider=aider) for k, v in data.items()}
     if isinstance(data, list):
-        return [_withhold_secrets(v, digests, key) for v in data]
-    if isinstance(data, str) and key.casefold().lstrip("-") in ("set-env", "set-en", "set-e"):
+        return [_withhold_secrets(v, digests, key, aider=aider) for v in data]
+    if not isinstance(data, str):
+        return data
+    bare = key.casefold().strip("-")
+    short = bare if aider else ""
+    if bare == "set-env" or (short and "set-env".startswith(short)):
         return _withheld(data, digests)
-    if isinstance(data, str) and _secret_value(key, data):
+    if _secret_value(key, data) or (short and any(o.startswith(short) for o in _AIDER_KEYS)):
         return _digest(digests, key, data)
     return data
 

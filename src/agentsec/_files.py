@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
 import stat
 import uuid
 from pathlib import Path
@@ -25,6 +26,9 @@ PRIVATE_DIR = 0o700
 PUBLIC_DIR = 0o755
 
 _BINARY = getattr(os, "O_BINARY", 0)  # Windows: no CRLF translation below Python's own
+
+# Not all of /dev: /dev/shm is an ordinary writable folder, and a build may check out there.
+_DESCRIPTOR = re.compile(r"/dev/(?:stdout|stderr|fd/\d+)|/proc/(?:self|thread-self|\d+)/fd/\d+")
 
 
 def make_dirs(path: str | os.PathLike[str], mode: int = PRIVATE_DIR) -> None:
@@ -84,9 +88,9 @@ def write_file(
     """``Path.write_text``/``write_bytes``, a new file created with ``mode``.
 
     A link at ``path`` is replaced, not followed: a scanned repository can commit
-    ``config.sarif`` as a link to a file outside it. Links under /dev and /proc (/dev/stdout)
-    are followed, and so is a linked folder on the way to ``path``."""
-    link = os.path.islink(path) and not os.path.abspath(path).startswith(("/dev/", "/proc/"))
+    ``config.sarif`` as a link to a file outside it. A link to an open file of the process
+    (/dev/stdout) is followed, and so is a linked folder on the way to ``path``."""
+    link = os.path.islink(path) and not _DESCRIPTOR.fullmatch(os.path.abspath(path))
     if link:
         os.unlink(path)
     binary = isinstance(data, bytes)

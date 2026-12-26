@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+
+- **Gateway on Windows:** connections reset before they were accepted closed the listening port for good while the process stayed up, with no sign-in needed. The main and admin listeners now keep accepting. **Action:** `agentsec serve` on Windows needs uvicorn 0.36 or later.
+- **Gateway:** a client that never read its answers, `GET /healthz` included, held its connection with no time limit and could fill `limits.max_connections`. It is now reset after one to two times `limits.upstream_timeout_s` without reading. A slow client that keeps reading still gets the whole answer.
+- **Gateway:** one long line in an upstream's event stream, sent in small chunks, cost quadratic CPU (holdback mode). The cost is now linear.
+
 ### Added
 
 - **Every gateway and LiteLLM block and allow record says so in the same fields.** `action` (`allow`, `log`, `block`), `reason_code` and, in monitor mode, `would_block` are now top-level fields of the records that decide something: input, outbound, output, tool, stream, MCP, budget, identity and other refusals, and the final allow of a request (NIST SP 800-53 AU-3). The tool guard's `tool_decision` and `policy_hook` records have them too, wherever the guard runs. The reason codes are a fixed set, never request content or a tool name. All earlier `data` keys keep their names and values, and old logs still verify and export as before. The fields and codes are in [docs/AUDIT.md](docs/AUDIT.md#5b-decisions-in-gateway-and-litellm-records).

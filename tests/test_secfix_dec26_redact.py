@@ -242,3 +242,42 @@ def test_rows_that_hold_no_secret_stay(text: str) -> None:
 @pytest.mark.parametrize("unit", [f"{PW},a1b2c3D\n", f"{PW}|abc1\n", PW * 8 + ",", "a.b-c_,x\n"])
 def test_key_value_rows_stay_linear(unit: str) -> None:
     _slow(unit)
+
+
+# --- XML: .NET settings, and an element's value on its own line -----------------------------------
+
+
+@pytest.mark.parametrize("gap", ["", "\n    ", "\r\n\t"])
+def test_a_dotnet_setting_loses_its_value(gap: str) -> None:
+    text = f'<setting name="Db.Password" serializeAs="String">{gap}<value>{S}</value>'
+    assert _hidden(text).endswith(f">{gap}<value>{MARK}</value>")
+    _hidden(json.dumps({"config": text}))
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+@pytest.mark.parametrize("value", [S, f"<![CDATA[{S}]]>"])
+def test_an_element_value_on_its_own_line_is_cut(value: str, eol: str) -> None:
+    for before, after in ((f"{eol}  ", eol), (f"{eol}  ", ""), ("", f"{eol}  ")):
+        text = f"<db.{PW}>{before}{{}}{after}</db.{PW}>"
+        assert _hidden(text.format(value)) == text.format(MARK)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"<{PW}>\n  ${{env.PW}}\n</{PW}>",
+        f"<{PW}>\n  Must be long\n</{PW}>",
+        f"<{PW}>\n  <min>12345678</min>\n</{PW}>",
+        '<setting name="Host" serializeAs="String"><value>db01.internal</value></setting>',
+    ],
+)
+def test_xml_without_a_secret_stays(text: str) -> None:
+    assert redact_text(text)[0] == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["<setting ", f'<setting name="{PW}" ', f"<{PW}>\n", f"<{PW}>\nabcd", f"<{PW}>\n<![CDATA["],
+)
+def test_xml_stays_linear(unit: str) -> None:
+    _slow(unit)

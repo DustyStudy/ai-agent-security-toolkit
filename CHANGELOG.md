@@ -25,6 +25,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Redaction: an `Authorization` token with a character such as `|`, `!` or `$` inside is cut whole. Before, a Laravel Sanctum token (`Bearer 7|...`) lost only its id and the secret part stayed. `Bearer 7|...` with no header name is now found too. **Action:** rotate Sanctum tokens that reached logs or answers redacted by an earlier version.
 - Redaction: a line break inside a quoted CSV or TSV cell no longer ends the table. Before, a password manager's export (LastPass, Bitwarden, KeePass) with one multi-line note kept the passwords after it, often with no finding at all.
 - Redaction: a CSV or sqlite3 row that holds a credential's name and value (`db_password,x`, `db_password|x`) loses the value. Before, the row was read as a table header: the value stayed and the names in the rows below it were redacted.
+- Redaction: the `<value>` of a .NET `<setting name="Password" ...>` is redacted (before, only its `serializeAs` attribute was), and so is an XML credential element's one-word value on its own line.
 
 ### Fixed
 

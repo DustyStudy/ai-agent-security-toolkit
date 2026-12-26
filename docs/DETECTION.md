@@ -41,7 +41,11 @@ Measured numbers for the regex scanner and the ensemble with a real Hugging Face
 (detection, benign false positives, latency) are in [DETECTION-EVAL.md](DETECTION-EVAL.md).
 The classifier runs on user input and documents by default; tool results only when
 `classifier.channels` lists `tool_result`. Data-shaped content (numbers, base64, logs, JSON) is
-always left to the regex, but JSON's prose string values are still classified.
+always left to the regex, but JSON's prose string values are still classified (every value of a
+repeated key; short values and short keys of several words are also joined, each alone and in
+document order). Not classified: prose split into one-word keys, which read as identifiers, and
+joined pieces shorter than 40 characters. Text that only looks like JSON (a no-break space before
+it, nesting too deep to parse) is classified as prose.
 
 `EnsembleScanner` adds a text classifier trained on injections. It is an `InjectionScanner`, so
 anything that takes `scanner=` takes it unchanged:

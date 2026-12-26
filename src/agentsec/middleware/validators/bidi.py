@@ -9,9 +9,11 @@ from agentsec import rules
 from agentsec.middleware.cancel import checkpoint
 from agentsec.middleware.validators.base import Action, Violation
 from agentsec.middleware.validators.content import _blank_code_spans
-from agentsec.middleware.validators.css import css_decoded
-from agentsec.middleware.validators.markdown import _outside_fences
+from agentsec.middleware.validators.css import _css_gap_end, css_decoded
+from agentsec.middleware.validators.decoding import _unescape
+from agentsec.middleware.validators.markdown import _list_attrs, _outside_fences
 from agentsec.middleware.validators.markdown import markdown_renderer as _check_renderer
+from agentsec.middleware.validators.tags import _InTagEventHandler
 
 _RULES = rules.load("detection", "validators")
 
@@ -235,31 +237,85 @@ _BIDI_TAG = _RULES.compile("bidi_tag")
 _BIDI_STYLE = _RULES.compile("bidi_style")
 _BIDI_ATTR = _RULES.compile("bidi_attr")
 _BIDI_CSS = _RULES.compile("bidi_css")
+_BIDI_ATTRS = frozenset(("dir", "direction", "unicode-bidi"))
+# A property with a comment before its ":", which _BIDI_CSS does not read, and what follows it.
+_BIDI_COMMENTED = re.compile(r"(?:direction|unicode-bidi)(?=\s*+/\*)", re.IGNORECASE)
+_BIDI_VALUE = re.compile(r""":[^;"'{}<>]*+;?""")
+_STYLE_BODY = re.compile(r"[^<]*+(?:<(?!/style)[^<]*+)*+", re.IGNORECASE)
+
+
+def _bidi_css_spans(text: str, start: int, stop: int) -> list[tuple[int, int]]:
+    """Each direction and unicode-bidi declaration in the CSS ``text[start:stop]``, also one with
+    comments before its ":" ("direction/**/:rtl"). Those are found from the property, as
+    _css_gap_end does, so a "/*" in a string before it hides none, and the scan is linear."""
+    css = text[start:stop]
+    spans = [m.span() for m in _BIDI_CSS.finditer(css)]
+    if "/*" in css:
+        closes = [m.start() for m in re.finditer(r"\*/", css)]
+        ends: dict[int, int] = {}
+        for m in _BIDI_COMMENTED.finditer(css):
+            if value := _BIDI_VALUE.match(css, _css_gap_end(css, m.end(), closes, ends)):
+                spans.append((m.start(), value.end()))
+    return [(start + a, start + b) for a, b in spans]
+
+
+def _bidi_list_spans(view: str) -> list[tuple[int, int]]:
+    """As _bidi_markup_spans, from Python-Markdown attribute lists ("*x*{: dir=rtl }")."""
+    spans: list[tuple[int, int]] = []
+    for name, value, start, end in _list_attrs(view):
+        if name == "dir" and _unescape(value).strip().lower() in ("rtl", "ltr", "auto"):
+            spans.append((start, end))
+        elif name == "style":
+            spans += _bidi_css_spans(view, start, end)
+    return spans
+
+
+def _bidi_tag_spans(view: str) -> list[tuple[int, int]]:
+    """As _bidi_markup_spans, from tags tokenised as a browser does (_InTagEventHandler): a
+    quoted "<" or ">" in one (``<p title=">" dir=rtl>``) ends _BIDI_TAG and _BIDI_STYLE early."""
+    spans: list[tuple[int, int]] = []
+    styled = 0  # end of the last <style> body read: each is read once
+    for start, end in sorted(set(_InTagEventHandler._tags(view))):
+        if view[start + 1] in "!?/" or not view.startswith(">", end):
+            continue
+        name = re.match(r"<([^\t\n\f\r />]*)", view[start:end])[1].lower()  # type: ignore[index]
+        if name in ("bdo", "bdi"):
+            spans.append((start, end + 1))
+            continue
+        for m in _InTagEventHandler._ATTR.finditer(view, start + 1 + len(name), end):
+            if not m[2]:
+                continue
+            if m[1].lower() in _BIDI_ATTRS:
+                spans.append(m.span())
+            elif m[1].lower() == "style" and m.lastindex:
+                spans += _bidi_css_spans(view, *m.span(m.lastindex))
+        if name == "style" and end >= styled:
+            styled = _STYLE_BODY.match(view, end + 1).end()  # type: ignore[union-attr]
+            spans += _bidi_css_spans(view, end + 1, styled)
+    return spans
 
 
 def _bidi_markup_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int, int]]:
     """Where ``text`` sets direction in markup a client renders (not in fenced code or
     code spans, which show it as text)."""
-    if "<" not in text or not _BIDI_HINT.search(text):
+    listed = renderer == "python-markdown" and "{" in text
+    if not ("<" in text or listed) or not _BIDI_HINT.search(text):
         return []
-    view = _blank_code_spans(_outside_fences(text, renderer))
+    view = _blank_code_spans(_outside_fences(text, renderer), renderer)
     if len(view) != len(text):
         view = text
-    spans: list[tuple[int, int]] = []
+    spans = _bidi_tag_spans(view) + (_bidi_list_spans(view) if listed else [])
     for tag in _BIDI_TAG.finditer(view):
         if tag[0][1:3].lower() in ("bd", "/b") and re.match(r"</?bd[io]", tag[0], re.I):
             spans.append(tag.span())
             continue
-        for pattern in (_BIDI_ATTR, _BIDI_CSS):
-            spans += [
-                (tag.start() + m.start(), tag.start() + m.end()) for m in pattern.finditer(tag[0])
-            ]
-    for style in _BIDI_STYLE.finditer(view):
         spans += [
-            (style.start(1) + m.start(), style.start(1) + m.end())
-            for m in _BIDI_CSS.finditer(style[1])
+            (tag.start() + m.start(), tag.start() + m.end()) for m in _BIDI_ATTR.finditer(tag[0])
         ]
-    return spans
+        spans += _bidi_css_spans(view, *tag.span())
+    for style in _BIDI_STYLE.finditer(view):
+        spans += _bidi_css_spans(view, *style.span(1))
+    return list(dict.fromkeys(spans))
 
 
 def _drop_spans(text: str, spans: list[tuple[int, int]]) -> str:
@@ -290,7 +346,9 @@ class BidiControlValidator:
         n = len(_BIDI_FORMAT.findall(text)) + len(_bidi_markup_spans(text, self.markdown_renderer))
         if n:
             return [Violation(self.name, "bidi controls removed", Action.REDACT, {"count": n})]
-        if "<" in text and _bidi_markup_spans(css_decoded(text), self.markdown_renderer):
+        if ("<" in text or "{" in text) and _bidi_markup_spans(
+            css_decoded(text), self.markdown_renderer
+        ):
             return [Violation(self.name, "escaped bidi markup", Action.BLOCK)]
         return []
 

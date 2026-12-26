@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -132,28 +132,30 @@ def _write_access(permissions: Any, work: _Work) -> str:
     return "all" if permissions == "write-all" else "none"
 
 
-def _ungated_agent(job: Mapping[Any, Any], repo: Path | None, work: _Work) -> str | None:
+def _ungated_agent(job: Mapping[Any, Any], env: Any, repo: Path | None, work: _Work) -> str | None:
     """The first ``uses:`` or ``run:`` (of the job or a step) that names an agent with no gate,
-    or a local composite action (``uses: ./...``) under ``repo`` whose steps run one.
+    or a local composite action (``uses: ./...``) under ``repo`` whose steps run one. ``env`` is
+    the workflow's own.
 
     Every match is checked: a gated step that only mentions an agent must not cover a later
     step that runs one.
     """
     if _gated(job, work):
         return None
-    matrix = _matrix(job, work)
+    values = {"matrix": _matrix(job, work)}
 
     def value(m: re.Match[str]) -> str:
-        found = matrix.get(m[1].casefold(), m[0])
+        found = values[m[1].casefold()].get((m[2] or m[3]).casefold(), m[0])
         work.spend(len(found))
         return found
 
     for step in chain([job], _steps(job, work)):
         if not _gated(step, work):
             run = step.get("run")
-            if matrix and isinstance(run, str):  # run: ${{ matrix.tool }} -p "$BODY"
+            if isinstance(run, str) and "${{" in run:  # run: ${{ matrix.tool }} -p "$BODY"
                 work.spend(len(run))
-                step = {"uses": step.get("uses"), "run": _MATRIX_REF.sub(value, run)}
+                values["env"] = _env([env, job.get("env"), step.get("env")], work)
+                step = {"uses": step.get("uses"), "run": _VALUE_REF.sub(value, run)}
             work.reads = _ACTION_READS
             found = _agent_in(step, repo, 0, frozenset(), work)
             if found is not None:
@@ -165,19 +167,37 @@ def _ungated_agent(job: Mapping[Any, Any], repo: Path | None, work: _Work) -> st
     return None
 
 
-_MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", re.IGNORECASE)
+_VALUE_REF = re.compile(
+    r"\$\{\{\s*(matrix|env)(?:\.([A-Za-z0-9_-]+)|\[\s*'([^']+)'\s*\])\s*\}\}", re.IGNORECASE
+)
+
+
+def _env(maps: list[Any], work: _Work) -> dict[str, str]:
+    """The static text of the ``env:`` maps, as :func:`_strings` gives it: a value that is an
+    expression (``${{ inputs.x }}``) is left out."""
+    found = _strings(maps, work)
+    for key, value in found.items():
+        head, *rest = value.split("${{")
+        found[key] = " ".join([head, *(part.partition("}}")[2] for part in rest)])
+    return {k: v for k, v in found.items() if v.strip()}
 
 
 def _matrix(job: Mapping[Any, Any], work: _Work) -> dict[str, str]:
-    """The job's matrix keys (case-folded, as GitHub reads contexts) and their string values
-    joined, from the lists and the ``include`` entries, for matching in ``run:``."""
+    """The job's matrix, from the lists and the ``include`` entries, as :func:`_strings` gives
+    it."""
     strategy = job.get("strategy")
     matrix = strategy.get("matrix") if isinstance(strategy, Mapping) else None
     if not isinstance(matrix, Mapping):
         return {}
     include = matrix.get("include")
+    return _strings(chain([matrix], include if isinstance(include, list) else ()), work)
+
+
+def _strings(rows: Iterable[Any], work: _Work) -> dict[str, str]:
+    """The keys of ``rows`` (case-folded, as GitHub reads contexts) and all their string values
+    joined, for matching in ``run:``."""
     values: dict[str, list[str]] = {}
-    for row in chain([matrix], include if isinstance(include, list) else ()):
+    for row in rows:
         work.spend(10)
         for key, given in row.items() if isinstance(row, Mapping) else ():
             work.spend(10)
@@ -400,7 +420,7 @@ def _scan_file(
         for name, job in jobs.items():
             if not isinstance(job, Mapping):
                 continue
-            step = _ungated_agent(job, repo, work)
+            step = _ungated_agent(job, workflow.get("env"), repo, work)
             if step is None:
                 continue
             work.spend(10 * len(step) + len(secrets))

@@ -42,8 +42,8 @@ import re
 import sys
 import threading
 import uuid
-from collections.abc import Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -173,6 +173,10 @@ class SessionBackend(Protocol):
 
     def locked(self, session_id: str) -> AbstractContextManager[None]: ...
 
+    @property
+    def idle(self) -> Callable[[], AbstractContextManager[object]]:
+        """Entered, with no session locked, around a wait that uses no CPU (a DNS lookup)."""
+
     def load(self, session_id: str) -> Session: ...
 
     def record(
@@ -258,7 +262,9 @@ def _resolve(host: str) -> list[str]:
     return found[0]
 
 
-def _resolve_urls(policy: Policy, name: str, args: Any) -> Resolver:
+def _resolve_urls(
+    policy: Policy, name: str, args: Any, sessions: SessionBackend | None = None
+) -> Resolver:
     """Resolve the call's URL hosts now, and return a resolver that only replays the answers.
 
     A slow DNS server would otherwise stall every other hook process behind the lock. A host
@@ -267,7 +273,8 @@ def _resolve_urls(policy: Policy, name: str, args: Any) -> Resolver:
     answers: dict[str, list[str]] = {}
 
     def lookup(host: str) -> list[str]:
-        answers[host] = _resolve(host)
+        with nullcontext() if sessions is None else sessions.idle():
+            answers[host] = _resolve(host)
         return answers[host]
 
     def replay(host: str) -> list[str]:
@@ -643,7 +650,7 @@ def handle(
         with lock():
             early = ToolGuard(policy)._evaluate(call, load())
         if early.verdict == Verdict.ALLOW:
-            resolver = _resolve_urls(policy, name, call.arguments)
+            resolver = _resolve_urls(policy, name, call.arguments, sessions)
     with lock():
         logger = AuditLogger(FileSink(audit), actor="claude-code") if audit else None
         guard = ToolGuard(policy, audit=logger, resolver=resolver)

@@ -117,6 +117,8 @@ function postDirect(
     const headers = { ...options.headers, "content-length": String(Buffer.byteLength(body)) };
     const req = node.request(url, { ...options, headers, agent: new node.Agent() }, resolve);
     req.on("error", reject);
+    // A 101 answer closes the request with no response, no error and no timeout after it.
+    req.on("close", () => reject(new Error("connection closed without an answer")));
     req.end(body);
   });
 }

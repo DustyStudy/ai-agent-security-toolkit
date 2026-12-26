@@ -167,13 +167,14 @@ test("a loopback request never goes through a proxy", async () => {
   }
 });
 
-test("a loopback PDP that redirects, trickles or cuts its answer blocks", async () => {
+test("a loopback PDP that redirects, trickles, cuts or upgrades its answer blocks", async () => {
   let hits = 0;
   const srv = createServer((req, res) => {
     hits++;
     const how = req.url!.split("/")[1];
     if (how === "redirect") return res.writeHead(302, { location: "/ok/v1/check/input" }).end();
     if (how === "ok") return res.end('{"action":"allow"}');
+    if (how === "upgrade") return req.socket.write("HTTP/1.1 101 X\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n");
     res.writeHead(200, { "content-length": "100" });
     res.write(" ");
     if (how === "cut") return setTimeout(() => res.destroy(), 20);
@@ -186,13 +187,13 @@ test("a loopback PDP that redirects, trickles or cuts its answer blocks", async 
     const ask = (how: string, slashes = "") => new PdpClient(`${url}/${how}${slashes}`, "tok", 400).check("input", { text: "x" });
     assert.equal((await ask("ok", "///")).action, "allow"); // a base path, trailing slashes dropped
     hits = 0;
-    for (const how of ["redirect", "cut", "drip"]) {
+    for (const how of ["redirect", "cut", "drip", "upgrade"]) {
       const started = Date.now();
       const d = await ask(how);
       assert.equal(d.reason_code, "pdp.unavailable", how);
       assert.ok(Date.now() - started < 3000, how);
     }
-    assert.equal(hits, 3); // the redirect was not followed
+    assert.equal(hits, 4); // the redirect was not followed
   } finally {
     srv.closeAllConnections();
     srv.close();

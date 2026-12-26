@@ -76,6 +76,8 @@ def _folds_to(method: str, target: str = "tools/call") -> bool:
 # A check of a body larger than this can take seconds of CPU, all in this process under one GIL.
 # Only HEAVY_SLOTS of them run at once, each for another caller, so one caller's large bodies
 # do not run every other caller's checks into their clients' 5 s timeout.
+# shortcut: a scan that waits for its classifier service keeps its slot (up to that service's 5 s
+# timeout a piece); give it back there too if a slow service holds up other checks.
 # shortcut: smaller checks are bounded by the in-flight quota only, and with several callers
 # flooding at once the rest slow down; run checks in a process pool if that is not enough.
 HEAVY_BYTES = 2048
@@ -84,31 +86,35 @@ HEAVY_SLOTS = 2
 HEAVY_WAIT_S = 30.0
 
 
+class _NoSlot(RuntimeError):
+    """A check that gave its slot back while it waited got no new one in time."""
+
+
 class _HeavyChecks:
-    """The slots large checks run in: the waiting caller served longest ago goes next."""
+    """The slots large checks run in: the waiting caller served longest ago goes next. A slot is
+    for CPU work: a check gives it back (:meth:`idle`) while it waits for DNS or its session."""
 
     def __init__(self) -> None:
         self._changed = threading.Condition()
         self._running: set[str] = set()
         self._waiting: Counter[str] = Counter()
-        self._served: dict[str, int] = {}  # callers here now -> the number of their last turn
+        # Callers here now -> the number of their last turn. One that just came gets a place
+        # behind every caller already waiting, and before the one served last. Not 0: a caller
+        # sending one check at a time would then always go before one with several in flight.
+        self._served: dict[str, float] = {}
         self._turns = 0
+        self._here = threading.local()  # .caller: whose slot this thread runs in, if any
 
     def _next(self) -> str | None:
         if len(self._running) >= HEAVY_SLOTS:
             return None
         ready = [c for c in self._waiting if c not in self._running]
-        return min(ready, key=lambda c: self._served.get(c, 0), default=None)
+        return min(ready, key=self._served.__getitem__, default=None)
 
-    @contextmanager
-    def slot(self, caller: str, size: int, limit: int = HEAVY_BYTES) -> Iterator[bool]:
-        """Whether ``caller`` may run a check of ``size`` bytes now; over ``limit``, in its turn.
-        Never ask for a slot under a session's lease: a check in a slot may be waiting for it."""
-        if size <= limit:
-            yield True
-            return
+    def _enter(self, caller: str) -> bool:
         with self._changed:
             self._waiting[caller] += 1
+            self._served.setdefault(caller, self._turns - 0.5)
             mine = self._changed.wait_for(lambda: self._next() == caller, HEAVY_WAIT_S)
             self._waiting[caller] -= 1
             if not self._waiting[caller]:
@@ -117,19 +123,50 @@ class _HeavyChecks:
                 self._running.add(caller)
                 self._turns += 1
                 self._served[caller] = self._turns
+                self._here.caller = caller
             self._moved(caller)
-        try:
-            yield mine
-        finally:
-            if mine:
-                with self._changed:
-                    self._running.discard(caller)
-                    self._moved(caller)
+        return mine
+
+    def _leave(self, caller: str) -> None:
+        self._here.caller = None
+        with self._changed:
+            self._running.discard(caller)
+            self._moved(caller)
 
     def _moved(self, caller: str) -> None:
         if caller not in self._waiting and caller not in self._running:
             self._served.pop(caller, None)
         self._changed.notify_all()
+
+    @contextmanager
+    def slot(self, caller: str, size: int, limit: int = HEAVY_BYTES) -> Iterator[bool]:
+        """Whether ``caller`` may run a check of ``size`` bytes now; over ``limit``, in its turn.
+        Never ask for a slot under a session's lease: the wait can outlast it."""
+        if size <= limit:
+            yield True
+            return
+        mine = self._enter(caller)
+        try:
+            yield mine
+        finally:
+            if mine and self._here.caller is not None:  # None: idle() got no slot back
+                self._leave(caller)
+
+    @contextmanager
+    def idle(self) -> Iterator[bool]:
+        """Give this thread's slot back for a wait that uses no CPU, then wait for a new turn
+        (:class:`_NoSlot` if none comes). Yields False, and does nothing, if it has no slot.
+        Never under a session's lease, as for :meth:`slot`."""
+        caller = getattr(self._here, "caller", None)
+        if caller is None:
+            yield False
+            return
+        self._leave(caller)
+        try:
+            yield True
+        finally:  # also after an error: a check whose lookup failed still has work to do
+            if not self._enter(caller):
+                raise _NoSlot("no slot for a large check")
 
 
 class PdpServer(CappedServer):
@@ -172,6 +209,7 @@ class PdpServer(CappedServer):
         self.caller_concurrent = caller_concurrent
         self.requests_per_minute = requests_per_minute
         self.heavy = _HeavyChecks()
+        engine.sessions.idle = self.heavy.idle
         super().__init__(address, _Handler, max_concurrent=max_concurrent)
 
     def get_request(self) -> tuple[Any, Any]:
@@ -374,6 +412,9 @@ class _Handler(DeadlineHandler):
         except (BadRequest, ValueError) as exc:
             self._send(400, decision("block", "pdp.bad_request", [str(exc)]))
             return
+        except _NoSlot:
+            self._busy()
+            return
         finally:
             self.server.release(caller)
         self._send(200, out)
@@ -461,6 +502,8 @@ class _Handler(DeadlineHandler):
                     self._envoy_calls(caller, message, session)
                 else:
                     self._busy()
+        except _NoSlot:
+            self._busy()
         finally:
             self.server.release(caller)
 

@@ -55,8 +55,10 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   a `Retry-After` header; every agentsec client reads that as `block`. See [STATE.md](STATE.md).
 * **Large checks**: checks run in one process, and one of 200,000 characters can take a second of
   CPU or more. A check with a body over 2 KiB (32 KiB for a scan that asks a classifier) therefore
-  waits its turn: one at a time per caller, two in all, `429` after 30 s. One caller with many
-  slow checks in flight then no longer runs the others into their 5 s client timeout. A caller
+  waits its turn: one at a time per caller, two in all, `429` after 30 s. While it waits for a
+  DNS answer or a busy session it lets another check run, then waits for a new turn. One caller
+  with many slow checks in flight then no longer runs the others into their 5 s client timeout.
+  Callers get about equal shares of the turns, however many checks each has in flight. A caller
   that sends bodies in a tight loop, or several callers flooding at once, can still slow the
   others that far: set `--requests-per-minute` if callers are not trusted to pace themselves.
 * **Clearing a session**: taint outlives restarts, and only an operator can lift it:

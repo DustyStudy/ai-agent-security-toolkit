@@ -8,6 +8,7 @@ import json
 import sys
 import threading
 import time
+from collections import Counter
 
 import pytest
 
@@ -25,6 +26,7 @@ from agentsec.pdp.auth import TokenFile, authenticate, load_tokens  # noqa: E402
 from agentsec.pdp.engine import MAX_TOOL_CHARS, BadRequest, Engine, Tenant, load_tenants  # noqa: E402
 from agentsec.pdp.server import PdpServer  # noqa: E402
 from agentsec.pdp.sessions import MAX_SOURCE_CHARS, MAX_SOURCES, session_key  # noqa: E402
+from agentsec.policy import load_policy  # noqa: E402
 from agentsec.sandbox import Policy  # noqa: E402
 from tests.conftest import fake_aws_key  # noqa: E402
 from tests.test_l5_pdp import INJECTION, req  # noqa: E402
@@ -140,6 +142,20 @@ def test_a_tenant_policy_is_built_under_the_right_profile(tmp_path):
     # The server's own tools come along when only the profile differs.
     kept = _tenants(tmp_path, "profile: strict", profile="balanced").policy
     assert kept is not None and set(kept.tools) == set(TOOLS)
+
+
+@pytest.mark.parametrize("blank", ["profile:\n", "profile: null\n", "profile: ~\n"])
+def test_a_blank_profile_in_a_policy_file_names_none(tmp_path, monkeypatch, blank):
+    # It used to fall back to $AGENTSEC_PROFILE or balanced, on a strict server too.
+    monkeypatch.setenv(profiles.ENV, "balanced")
+    want = _tenants(tmp_path, "policy: own.yaml").policy
+    for entry, server in (("", "strict"), (", profile: strict", "balanced")):
+        got = _tenants(tmp_path, "policy: own.yaml" + entry, own=blank, profile=server).policy
+        assert got == want and got.profile == "strict"
+    # The server's own policy file and the gateway's go the same way.
+    data = {"version": 2, "tools": {}, "profile": None}
+    assert load_policy(data, profile="strict") == want
+    assert data["profile"] is None  # the caller's mapping is not changed
 
 
 def test_a_tenant_policy_file_keeps_its_explicit_settings(tmp_path):
@@ -299,6 +315,32 @@ def test_the_caller_served_longest_ago_goes_next(monkeypatch):
     assert order.index("ok") == 1
 
 
+def test_a_caller_with_several_checks_in_flight_gets_its_share_of_turns(monkeypatch):
+    monkeypatch.setattr(server_mod, "HEAVY_SLOTS", 1)
+    heavy, big = server_mod._HeavyChecks(), server_mod.HEAVY_BYTES + 1
+    turns: Counter[str] = Counter()
+    stop = threading.Event()
+
+    def loop(caller: str) -> None:
+        while not stop.is_set():
+            with heavy.slot(caller, big) as mine:
+                turns[caller] += mine
+                time.sleep(0.002)
+
+    # Three callers send one check at a time (each leaves and comes back), one sends four.
+    names = ["a", "b", "c", *["team"] * 4]
+    threads = [threading.Thread(target=loop, args=(n,)) for n in names]
+    for t in threads:
+        t.start()
+    _until(lambda: sum(turns.values()) >= 200)
+    stop.set()
+    for t in threads:
+        t.join(20)
+    assert turns["team"] >= 25, turns  # was 1 or 2: it always went last
+    assert min(turns[n] for n in "abc") >= 25, turns
+    assert not heavy._running and not heavy._waiting and not heavy._served
+
+
 def test_a_slot_is_given_back_on_an_error_and_refused_after_the_wait(monkeypatch):
     monkeypatch.setattr(server_mod, "HEAVY_WAIT_S", 0.05)
     heavy, big = server_mod._HeavyChecks(), server_mod.HEAVY_BYTES + 1
@@ -353,6 +395,130 @@ def test_only_a_scan_that_waits_for_a_classifier_gets_the_larger_limit(server, m
     with server.heavy.slot("ci", server_mod.HEAVY_BYTES_CLASSIFIER + 1):
         assert req(server, "POST", "/v1/check/input", big, auth)[0] == 200
         assert req(server, "POST", "/v1/check/output", big, auth)[0] == 429
+
+
+# ---------------------------------------------------------------- waits inside a large check
+
+PAD = "The quick brown fox. " * 200
+CI, OTHER = {"Authorization": "Bearer " + "t" * 40}, {"Authorization": "Bearer " + "u" * 40}
+
+
+@pytest.fixture
+def one_slot(tmp_path, monkeypatch):
+    """A PDP with one slot for large checks and a ``fetch`` tool whose URL host is resolved."""
+    monkeypatch.setattr(server_mod, "HEAVY_SLOTS", 1)
+    fetch = {"allow": True, "allow_extra_args": True, "args": {"url": {"type": "url"}}}
+    policy = Policy.from_dict({"version": 2, "tools": {"fetch": fetch}})
+    srv = PdpServer(
+        ("127.0.0.1", 0),
+        Engine(policy, tmp_path, profile="balanced"),
+        {"t" * 40: "ci", "u" * 40: "other"},
+        envoy_identity_header="x-user",
+    )
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+@pytest.fixture
+def slow_dns(monkeypatch):
+    """(a lookup has started, let it answer, what it answers: addresses or an error)"""
+    started, answer = threading.Event(), threading.Event()
+    result: list = ["93.184.216.34"]
+
+    def resolve(host):
+        started.set()
+        answer.wait(20)
+        if isinstance(result[0], Exception):
+            raise result[0]
+        return result
+
+    monkeypatch.setattr(claude_code, "DNS_TIMEOUT", 20)
+    monkeypatch.setattr(claude_code, "_default_resolver", resolve)
+    yield started, answer, result
+    answer.set()
+
+
+def _large_call(srv, via: str) -> tuple[threading.Thread, list]:
+    args = {"url": "https://a.example.com/", "note": PAD}
+    if via == "check":
+        path, headers = "/v1/check/tool-call", CI
+        body: dict = {"tool": "fetch", "session_id": "s", "arguments": args}
+    else:
+        path, headers = "/envoy/ext_authz/mcp", {"x-agentsec-pdp-token": "t" * 40, "x-user": "ann"}
+        params = {"name": "fetch", "arguments": args}
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    got: list = []
+    t = threading.Thread(target=lambda: got.append(req(srv, "POST", path, body, headers)))
+    t.start()
+    return t, got
+
+
+@pytest.mark.parametrize("via", ["check", "envoy"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_slow_lookup_holds_no_slot(one_slot, slow_dns, monkeypatch, via, fails):
+    monkeypatch.setattr(server_mod, "HEAVY_WAIT_S", 5)
+    started, answer, result = slow_dns
+    if fails:
+        result[0] = OSError("no such host")
+    call, got = _large_call(one_slot, via)
+    assert started.wait(20)
+    for who in (OTHER, CI):  # another caller, and another check of the same one
+        assert req(one_slot, "POST", "/v1/check/output", {"text": PAD}, who)[0] == 200
+    assert not got
+    answer.set()
+    call.join(20)
+    status, _headers, body = got[0]
+    assert json.loads(body)["action"] == ("block" if fails else "allow")
+    assert status == (403 if fails and via == "envoy" else 200)
+    assert not one_slot.heavy._running and not one_slot.heavy._served
+
+
+@pytest.mark.parametrize("via", ["check", "envoy"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_check_that_gets_no_slot_after_its_lookup_is_429(
+    one_slot, slow_dns, monkeypatch, via, fails
+):
+    # The work after the lookup is CPU again: it must not run without a slot.
+    started, answer, result = slow_dns
+    if fails:
+        result[0] = OSError("no such host")
+    call, got = _large_call(one_slot, via)
+    assert started.wait(20)
+    monkeypatch.setattr(server_mod, "HEAVY_WAIT_S", 0.05)
+    with one_slot.heavy.slot("other", server_mod.HEAVY_BYTES + 1) as mine:
+        assert mine
+        answer.set()
+        call.join(20)
+        assert one_slot.heavy._running == {"other"}
+    status, headers, body = got[0]
+    assert status == 429 and headers["Retry-After"] == "1"
+    assert json.loads(body)["action"] == "block"
+    # Not counted as a call: it was never allowed.
+    key = session_key("ci", "ann" if via == "envoy" else None)
+    assert one_slot.engine.sessions.load(key).total_calls == 0
+
+
+def test_a_wait_for_a_busy_session_holds_no_slot_and_a_wait_for_a_slot_no_session(
+    one_slot, slow_dns
+):
+    slow_dns[1].set()
+    heavy, sessions = one_slot.heavy, one_slot.engine.sessions
+    with sessions.locked(session_key("ci")):
+        call, got = _large_call(one_slot, "check")
+        _until(lambda: heavy._turns == 1 and not heavy._running)
+        other = heavy.slot("other", server_mod.HEAVY_BYTES + 1)
+        assert other.__enter__()
+    # The session is free and "other" has the slot: the call waits for it with the session let go.
+    _until(lambda: heavy._waiting["ci"] == 1)
+    with sessions.locked(session_key("ci")):
+        assert not got
+    other.__exit__(None, None, None)
+    call.join(20)
+    assert got[0][0] == 200 and json.loads(got[0][2])["action"] == "allow"
+    assert sessions.load(session_key("ci")).total_calls == 1
+    assert not heavy._running and not heavy._waiting and not sessions._local
 
 
 # ---------------------------------------------------------------- token file

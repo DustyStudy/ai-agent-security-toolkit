@@ -22,8 +22,8 @@ import json
 import secrets
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
 from agentsec.sandbox import Session
@@ -33,6 +33,7 @@ __all__ = ["SessionBusy", "StoreSessions", "session_key"]
 
 LEASE_S = 30.0  # a crashed holder's lease runs out after this
 WAIT_S = 10.0  # how long a check waits for another replica holding the session
+BRIEF_S = 0.25  # how much of that it waits before it gives its slot back
 
 
 def session_key(caller: str, session: str | None = None) -> str:
@@ -75,6 +76,9 @@ class StoreSessions:
     ) -> None:
         self._store = store
         self._lease_s, self._wait_s = lease_s, wait_s
+        # Entered around a wait that uses no CPU: gives this thread's slot for large checks back
+        # and takes a new one after. Its value is true if there was one. The server sets it.
+        self.idle: Callable[[], AbstractContextManager[object]] = nullcontext
         # session id -> [lock, users]; an entry lives only while some thread wants the session
         self._local: dict[str, list[Any]] = {}
         self._local_guard = threading.Lock()
@@ -83,44 +87,69 @@ class StoreSessions:
 
     @contextmanager
     def locked(self, session_id: str) -> Iterator[None]:
-        deadline = time.monotonic() + self._wait_s
         with self._local_guard:
             entry = self._local.setdefault(session_id, [threading.Lock(), 0])
             entry[1] += 1
         try:
-            # Polling the store alone starves threads: the holder's own next check usually
-            # wins the lease again, and 4 parallel checks of one session had a p99 of 78 ms.
-            if not entry[0].acquire(timeout=self._wait_s):
-                raise SessionBusy("session is busy (another check of it is still running)")
+            token = self._wait(entry[0], session_id)
             try:
-                with self._leased(session_id, deadline):
-                    yield
+                yield
             finally:
-                entry[0].release()
+                self._drop(entry[0], session_id, token)
         finally:
             with self._local_guard:
                 entry[1] -= 1
                 if not entry[1]:
                     del self._local[session_id]
 
-    @contextmanager
-    def _leased(self, session_id: str, deadline: float) -> Iterator[None]:
-        """The store lease, which other processes and replicas honour."""
-        key = f"lock:{session_id}"
-        token = secrets.token_hex(16).encode()
-        delay = 0.001
-        while not self._store.set_if_absent(key, token, ttl=self._lease_s):
-            if time.monotonic() >= deadline:
+    def _wait(self, lock: threading.Lock, session_id: str) -> bytes:
+        """Take the session, or raise SessionBusy. A long wait is spent in :attr:`idle`. If that
+        gave a slot back, the session is let go before a new slot is asked for (that wait can
+        outlast a lease), then tried again."""
+        deadline = time.monotonic() + self._wait_s
+        token = self._take(lock, session_id, min(BRIEF_S, self._wait_s))
+        while token is None:
+            with self.idle() as gave_back:
+                token = self._take(lock, session_id, max(0.0, deadline - time.monotonic()))
+                busy = token is None
+                if gave_back and token is not None:
+                    self._drop(lock, session_id, token)
+                    token = None
+            if busy:
                 raise SessionBusy("session is busy (another check of it is still running)")
-            time.sleep(delay)
-            delay = min(delay * 2, 0.02)
-        self._held[session_id] = token
+            if token is None:
+                token = self._take(lock, session_id, BRIEF_S)
+        return token
+
+    def _take(self, lock: threading.Lock, session_id: str, wait_s: float) -> bytes | None:
+        """The token of a new lease on the session, or None if it stayed busy for ``wait_s``."""
+        deadline = time.monotonic() + wait_s
+        # Polling the store alone starves threads: the holder's own next check usually
+        # wins the lease again, and 4 parallel checks of one session had a p99 of 78 ms.
+        if not lock.acquire(timeout=wait_s):
+            return None
+        token: bytes | None = None
         try:
-            yield
+            # The store lease, which other processes and replicas honour.
+            new, delay = secrets.token_hex(16).encode(), 0.001
+            while not self._store.set_if_absent(f"lock:{session_id}", new, ttl=self._lease_s):
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(delay)
+                delay = min(delay * 2, 0.02)
+            self._held[session_id] = token = new
+            return token
         finally:
+            if token is None:
+                lock.release()
+
+    def _drop(self, lock: threading.Lock, session_id: str, token: bytes) -> None:
+        try:
             del self._held[session_id]
             # Atomic: a lease that expired and was taken since is the new holder's to delete.
-            self._store.compare_and_delete(key, token)
+            self._store.compare_and_delete(f"lock:{session_id}", token)
+        finally:
+            lock.release()
 
     def _read(self, session_id: str) -> dict[str, Any]:
         raw = self._store.get(f"session:{session_id}")
